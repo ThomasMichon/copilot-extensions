@@ -9,10 +9,22 @@ import hashlib
 import json
 import math
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from typing import Any
 from urllib.parse import quote, urlencode
 
 from .azure_observation_reads import AdoReader, MAX_RESPONSE_BYTES
+
+Document = dict[str, Any]
+
+ADO_VERDICT_VOTES: dict[str, int] = {
+    "APPROVED": 10,
+    "APPROVED_WITH_SUGGESTIONS": 5,
+    "NO_VOTE": 0,
+    "WAITING_FOR_AUTHOR": -5,
+    "CHANGES_REQUESTED": -10,
+    "REJECTED": -10,
+}
 
 
 class ReviewContextUnavailable(RuntimeError):
@@ -22,19 +34,19 @@ class ReviewContextUnavailable(RuntimeError):
 @dataclass(frozen=True)
 class NativeReviewResponse:
     status: int
-    body: dict
+    body: Document
     continuation: str = ""
     late: bool = False
 
 
 @dataclass(frozen=True)
 class NativeActionOutcome:
-    receipt: dict
+    receipt: Document
     confirmed: bool
-    response: dict | None = field(default=None, repr=False)
+    response: Document | None = field(default=None, repr=False)
 
 
-def _native_id(value, *, numeric=False):
+def _native_id(value: object, *, numeric: bool = False) -> bool:
     if type(value) is int:
         return 0 < value <= 2**63 - 1
     return (
@@ -44,7 +56,7 @@ def _native_id(value, *, numeric=False):
 
 
 class _BoundReader(AdoReader):
-    def __init__(self, context):
+    def __init__(self, context: AdoReviewContext) -> None:
         self.context = context
         scope = context.scope
         self.api_base = scope["endpoint"].rstrip("/")
@@ -55,7 +67,7 @@ class _BoundReader(AdoReader):
         )
         self.project_base = self.api_base + "/" + quote(scope["project_id"], safe="") + "/_apis"
 
-    def json(self, url, *, query=None):
+    def json(self, url: str, *, query: Document | None = None) -> tuple[Document, str]:
         result = self.context.call("GET", url, None, query=query)
         if result.status != 200:
             raise ReviewContextUnavailable("native review read did not succeed")
@@ -76,7 +88,13 @@ class AdoReviewContext:
     expected reference at dispatch. No auth/HTTP client or credential is created.
     """
 
-    def __init__(self, scope, *, request, credential_binding, checkpoint, review_check):
+    supported_verdicts: frozenset[str] = frozenset(ADO_VERDICT_VOTES)
+
+    def __init__(
+        self, scope: Document, *, request: Callable[..., NativeReviewResponse],
+        credential_binding: Callable[[], object], checkpoint: Callable[[], None],
+        review_check: Callable[..., Any],
+    ) -> None:
         if not all(callable(value) for value in (request, credential_binding, checkpoint, review_check)):
             raise ValueError("existing protected transport/binding/checks required")
         self._scope = copy.deepcopy(scope)
@@ -86,19 +104,21 @@ class AdoReviewContext:
         if self.pinned is None or isinstance(self.pinned, (str, int, float, bool, dict, list, tuple)):
             raise ValueError("an actual private credential binding reference is required")
         self.reader = _BoundReader(self)
-        self.remaining = None
-        self._permission_url = None
+        self.remaining: Callable[[], float] | None = None
+        self._permission_url: str | None = None
 
     @property
-    def scope(self):
+    def scope(self) -> Document:
         return copy.deepcopy(self._scope)
 
-    def check(self):
+    def check(self) -> None:
         self.checkpoint()
         if self.credential_binding() is not self.pinned:
             raise ReviewContextUnavailable("write credential binding changed")
 
-    def call(self, method, url, body, *, query=None):
+    def call(
+        self, method: str, url: str, body: Document | None, *, query: Document | None = None,
+    ) -> NativeReviewResponse:
         self.check()
         if self.remaining is None:
             raise ReviewContextUnavailable("write context lacks a finite operation budget")
@@ -138,7 +158,7 @@ class AdoReviewContext:
             return NativeReviewResponse(result.status, result.body, result.continuation, late=True)
         return result
 
-    def read_state(self):
+    def read_state(self) -> Document:
         identity = self.reader.identity().get("authorizedUser")
         if not isinstance(identity, dict) or identity.get("id") != self.scope["principal_id"]:
             raise ReviewContextUnavailable("actual write principal differs from selected native principal")
@@ -166,7 +186,7 @@ class AdoReviewContext:
         source = latest.get("sourceRefCommit")
         common = latest.get("commonRefCommit")
         merged = pr.get("lastMergeSourceCommit")
-        if any(not isinstance(value, dict) for value in (source, common, merged)):
+        if not (isinstance(source, dict) and isinstance(common, dict) and isinstance(merged, dict)):
             raise ReviewContextUnavailable("native source commit evidence is malformed")
         head = merged.get("commitId")
         if source.get("commitId") != head:
@@ -177,7 +197,7 @@ class AdoReviewContext:
         }
         return {"revision": revision, "discussions": copy.deepcopy(list(discussions.records)), "pr": pr}
 
-    def read_decision_inputs(self):
+    def read_decision_inputs(self) -> Document:
         """Existing caller policy opts into fresh bound statuses/evaluations, not configurations."""
         statuses = self.reader.statuses()
         evaluations = self.reader.evaluations(self.scope["project_id"], self.scope["number"])
@@ -188,11 +208,11 @@ class AdoReviewContext:
             },
         }
 
-    def require_review_permissions(self, current: dict) -> None:
+    def require_review_permissions(self, current: Document) -> None:
         """Evaluate native effective caller permission through the pinned read owner."""
         from .azure_review_permissions import require_review_permissions
 
-        def read(url: str) -> dict:
+        def read(url: str) -> Document:
             previous = self._permission_url
             self._permission_url = url
             try:
@@ -208,19 +228,19 @@ class AdoReviewContext:
         except (ValueError, KeyError, TypeError, UnicodeError):
             raise ReviewContextUnavailable("native review permission information is unavailable") from None
 
-    def check_review(self, operation: dict, action: dict, current: dict) -> None:
+    def check_review(self, operation: Document, action: Document, current: Document) -> None:
         """Check the selected owner's policy; native factories extend its prerequisites."""
         self.review_check(operation, action, current, context=self)
 
     @staticmethod
-    def marker(operation, action):
+    def marker(operation: Document, action: Document) -> str:
         value = {
             "scope": operation["intent"]["scope"], "operation_id": operation["intent"]["operation_id"],
             "intent_id": operation["intent_id"], "action_id": action["id"],
         }
         return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
-    def perform(self, operation, action):
+    def perform(self, operation: Document, action: Document) -> NativeActionOutcome:
         kind = action["kind"]
         base = self.reader.base
         if kind == "comment":
@@ -262,7 +282,10 @@ class AdoReviewContext:
                 and not result.body.get("isDeleted")
             )
         else:
-            vote = {"APPROVED": 10, "CHANGES_REQUESTED": -10}[action["verdict"]]
+            verdict = action["verdict"]
+            if verdict not in ADO_VERDICT_VOTES:
+                raise ValueError(f"unsupported native review verdict: {verdict!r}")
+            vote = ADO_VERDICT_VOTES[verdict]
             result = self.call(
                 "PUT", base + "/reviewers/" + quote(self.scope["principal_id"], safe="") + "?api-version=7.1",
                 {"vote": vote},
@@ -283,7 +306,7 @@ class AdoReviewContext:
             copy.deepcopy(result.body) if confirmed else None,
         )
 
-    def reconcile(self, operation, action):
+    def reconcile(self, operation: Document, action: Document) -> Document | None:
         """Native create-thread markers only; current vote/content is never proof."""
         if action["kind"] != "comment":
             return None
@@ -291,7 +314,7 @@ class AdoReviewContext:
 
     def reconcile_comment_identity(
         self, *, operation_id: str, intent_id: str, action_id: str, body_id: str,
-    ) -> dict | None:
+    ) -> Document | None:
         """Read only: original marker plus exact content digest, never a sendable body."""
         for value in (operation_id, action_id):
             if not isinstance(value, str) or not 1 <= len(value) <= 128 or any(ord(c) < 32 for c in value):
@@ -310,8 +333,8 @@ class AdoReviewContext:
         return self._reconcile_comment(operation, {"id": action_id}, matches)
 
     def _reconcile_comment(
-        self, operation: dict, action: dict, matches_content: Callable[[object], bool],
-    ) -> dict | None:
+        self, operation: Document, action: Document, matches_content: Callable[[object], bool],
+    ) -> Document | None:
         threads = self.reader.threads()
         if not threads.complete:
             return None
@@ -349,7 +372,9 @@ class AdoReviewContext:
 
 
 @contextmanager
-def protected_review_context(factory, scope, remaining):
+def protected_review_context(
+    factory: Callable[[], Any], scope: Document, remaining: Callable[[], float],
+) -> Iterator[AdoReviewContext]:
     """Owner-supplied normal context; capability/type checks never authenticate it."""
     with factory() as context:
         if not isinstance(context, AdoReviewContext) or context.scope != scope:

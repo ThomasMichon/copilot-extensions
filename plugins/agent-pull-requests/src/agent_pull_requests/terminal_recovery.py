@@ -6,6 +6,7 @@ import copy
 import math
 from dataclasses import asdict
 from collections.abc import Callable
+from typing import Any, cast
 
 from . import review_intent
 from .attention import Cursor
@@ -15,9 +16,10 @@ from . import review_comment_mapping
 
 PROTOCOL = "agent-pull-requests.terminal-recovery/v1"
 MAX_RECORDS = review_intent.MAX_OPERATIONS
+Document = dict[str, Any]
 
 
-def policy(value: object) -> dict:
+def policy(value: object) -> Document:
     if not isinstance(value, dict) or set(value) != {"owner", "deadline_at", "escalation_ref"}:
         raise ValueError("original bounded recovery owner/deadline/escalation required")
     for name in ("owner", "escalation_ref"):
@@ -27,7 +29,7 @@ def policy(value: object) -> dict:
     return copy.deepcopy(value)
 
 
-def binding(record: dict) -> dict:
+def binding(record: Document) -> Document:
     """Only for original receipt/capture validation, never executable intent."""
     return {
         "intent": {
@@ -40,7 +42,7 @@ def binding(record: dict) -> dict:
     }
 
 
-def _reservation(record: dict, receipt_bytes: int) -> int:
+def _reservation(record: Document, receipt_bytes: int) -> int:
     baseline = copy.deepcopy(record)
     baseline["reserved_bytes"] = 0
     for action in baseline["actions"]:
@@ -56,7 +58,7 @@ def _reservation(record: dict, receipt_bytes: int) -> int:
     )
 
 
-def validate(document: dict) -> int:
+def validate(document: Document) -> int:
     """Strict optional reader extension; reserve recovery growth with active reviews."""
     state = document["terminal_recovery"]
     if (
@@ -154,7 +156,12 @@ def validate(document: dict) -> int:
             for name in ("thread_id", "comment_id"):
                 if name in action and (type(action[name]) is not int or action[name] <= 0):
                     raise ValueError("invalid compact native identity")
-            if kind == "verdict" and action["verdict"] not in ("APPROVED", "CHANGES_REQUESTED", "COMMENTED"):
+            allowed_verdicts = (
+                review_intent.SUPPORTED_VERDICTS
+                if document.get("review_verdict_version") == 1
+                else review_intent.LEGACY_VERDICTS
+            )
+            if kind == "verdict" and action["verdict"] not in (*allowed_verdicts, "COMMENTED"):
                 raise ValueError("invalid compact verdict")
             if action["state"] == "retired":
                 if action["attempt_id"] is not None or action["receipt"] is not None:
@@ -184,7 +191,7 @@ def validate(document: dict) -> int:
     return sum(record["reserved_bytes"] for record in state["operations"])
 
 
-def compact(document: dict, scope: dict, cursor: Cursor, policies: dict) -> dict:
+def compact(document: Document, scope: Document, cursor: Cursor, policies: Document) -> Document:
     """Called only while the workspace's actual drain/lifecycle exclusion is held."""
     row = TerminalRetentionStore.selected(document, scope, cursor)
     if row["drain"] != "drained" or "terminal_recovery" not in document:
@@ -247,7 +254,7 @@ def compact(document: dict, scope: dict, cursor: Cursor, policies: dict) -> dict
 class TerminalRecoveryStore:
     """Explicit internal reader; compact records cannot allocate or send an action."""
 
-    def __init__(self, owner) -> None:
+    def __init__(self, owner: Any) -> None:
         from .watch_replay_store import ReplayStore
         if not isinstance(owner, ReplayStore) or not owner.terminal_recovery:
             raise ValueError("explicit terminal recovery reader required")
@@ -256,7 +263,7 @@ class TerminalRecoveryStore:
     def adopt(
         self, *, lifecycle_checkpoint: Callable[[], None], expires_at: int,
         checkpoint: Callable[[], None] | None = None,
-    ) -> dict:
+    ) -> Document:
         if not callable(lifecycle_checkpoint) or checkpoint is not None and not callable(checkpoint):
             raise ValueError("actual exclusive reader lifecycle checkpoint required")
 
@@ -265,7 +272,7 @@ class TerminalRecoveryStore:
                 checkpoint()
             lifecycle_checkpoint()
 
-        def adopt(document: dict) -> dict:
+        def adopt(document: Document) -> Document:
             lifecycle_checkpoint()
             if "terminal_retention" not in document:
                 raise ValueError("terminal intent adoption required before recovery")
@@ -279,7 +286,7 @@ class TerminalRecoveryStore:
         return self.owner._review_transaction(adopt, expires_at=expires_at, checkpoint=current)
 
     @staticmethod
-    def selected(document: dict, scope: dict, operation_id: str) -> dict:
+    def selected(document: Document, scope: Document, operation_id: str) -> Document:
         review_intent.text(operation_id, 128)
         state = document.get("terminal_recovery")
         record = next(
@@ -287,21 +294,21 @@ class TerminalRecoveryStore:
         ) if state is not None else None
         if record is None or record["scope"] != _scope(scope):
             raise ValueError("compact recovery missing or outside selected scope")
-        return record
+        return cast(Document, record)
 
     def inspect(
-        self, scope: dict, operation_id: str, *, expires_at: int,
+        self, scope: Document, operation_id: str, *, expires_at: int,
         checkpoint: Callable[[], None] | None = None,
-    ) -> dict:
+    ) -> Document:
         return self.owner._review_transaction(
             lambda document: self.selected(document, scope, operation_id),
             expires_at=expires_at, checkpoint=checkpoint, persist=False,
         )
 
     def record(
-        self, original: dict, action_id: str, receipt: dict, *, expires_at: int,
+        self, original: Document, action_id: str, receipt: Document, *, expires_at: int,
         checkpoint: Callable[[], None],
-    ) -> dict:
+    ) -> Document:
         """Only attributable native readback may resolve an original unknown attempt."""
         original, receipt = copy.deepcopy(original), copy.deepcopy(receipt)
 
@@ -310,7 +317,7 @@ class TerminalRecoveryStore:
             if self.owner.clock() >= original["recovery"]["deadline_at"]:
                 raise TimeoutError("original recovery deadline requires escalation")
 
-        def record(document: dict) -> dict:
+        def record(document: Document) -> Document:
             current = self.selected(document, original["scope"], original["operation_id"])
             if any(current[name] != original[name] for name in current if name != "actions"):
                 raise ValueError("recovery readback changed original custody")
@@ -338,6 +345,6 @@ class TerminalRecoveryStore:
             state.update(state="confirmed", receipt=validated)
             if "comment_observation" in state:
                 state["comment_observation"] = None
-            return state
+            return cast(Document, state)
 
         return self.owner._review_transaction(record, expires_at=expires_at, checkpoint=current)

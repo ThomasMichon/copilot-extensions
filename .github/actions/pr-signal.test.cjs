@@ -145,3 +145,74 @@ test("startStatus publishes a pending commit status on the head", async () => {
   assert.deepEqual([calls.statuses[0].sha, calls.statuses[0].context, calls.statuses[0].state], [HEAD, "guard", "pending"]);
   await assert.rejects(signal.startStatus({ github, context: runContext({}), name: "guard", headSha: "x" }));
 });
+
+test("groupPullsByHead groups full PR summaries per head in ascending PR order", () => {
+  const p2 = { number: 2, head_sha: HEAD, base_sha: OTHER, author: "bob", draft: false };
+  const p1 = { number: 1, head_sha: HEAD, base_sha: OTHER, author: "alice", draft: false };
+  const p3 = { number: 3, head_sha: OTHER, base_sha: HEAD, author: "carol", draft: true };
+  assert.deepEqual(signal.groupPullsByHead([p2, p3, p1]), [
+    { head: HEAD, numbers: [1, 2], pulls: [p1, p2] },
+    { head: OTHER, numbers: [3], pulls: [p3] },
+  ]);
+});
+
+test("finishStatus accepts a shared-head numbers array and stays current while any PR remains open on head", async () => {
+  const { github, calls } = fakeGithub([pr(1, OTHER), pr(2, HEAD)]);
+  const base = { github, context: runContext({ head_sha: HEAD }), core, name: "guard", base: "dev" };
+  assert.equal(await signal.finishStatus({ ...base, numbers: [1, 2], headSha: HEAD, outcome: "success" }), true);
+  assert.equal(calls.statuses[0].state, "success");
+});
+
+test("selectReviewPulls skips ineligible/covered PRs and fails safe on API errors", async () => {
+  const BOT = "copilot-pull-request-reviewer[bot]";
+  const NOW = Date.parse("2026-12-16T23:00:00Z");
+  const makePr = (number, author = "alice", overrides = {}) => ({
+    number, head_sha: HEAD, base_sha: OTHER, author, draft: false, ...overrides,
+  });
+  const state = {
+    1: { collab: true, pending: [], events: [], reviews: [] }, // needs nudge
+    2: { collab: false, pending: [], events: [], reviews: [] }, // non-collaborator -> skip
+    3: { collab: true, pending: [{ login: BOT, type: "Bot" }], events: [], reviews: [] }, // pending -> skip
+    4: { collab: true, pending: [], events: [], reviews: [{ user: { login: BOT, type: "Bot" }, state: "COMMENTED", commit_id: HEAD, submitted_at: "2026-12-16T22:50:00Z" }] }, // reviewed -> skip
+    5: { collab: true, pending: [], events: [], reviews: [{ user: { login: BOT, type: "Bot" }, state: "DISMISSED", commit_id: HEAD, submitted_at: "2026-12-16T22:50:00Z" }] }, // dismissed -> needs nudge
+    6: { collab: true, pending: [], events: [{ event: "review_requested", requested_reviewer: { login: "Copilot", type: "Bot" }, created_at: "2026-12-16T22:57:00Z" }], reviews: [] }, // within 5m grace -> skip
+    7: { collab: true, pending: [], events: [{ event: "review_requested", requested_reviewer: { login: "Copilot", type: "Bot" }, created_at: "2026-12-16T22:54:00Z" }], reviews: [] }, // past 5m grace -> needs nudge
+    8: { error: new Error("rate limited") }, // transient API error -> fail safe include
+  };
+  const github = {
+    paginate: async (fn, args) => (await fn(args)).data,
+    rest: {
+      repos: {
+        checkCollaborator: async ({ username }) => {
+          const entry = Object.values(state).find((s) => s.username === username);
+          if (username === "outsider") throw Object.assign(new Error("not found"), { status: 404 });
+          if (username === "flaky") throw state[8].error;
+          return { data: {} };
+        },
+      },
+      pulls: {
+        listRequestedReviewers: async ({ pull_number }) => ({ data: { users: state[pull_number].pending } }),
+        listReviews: async ({ pull_number }) => ({ data: state[pull_number].reviews }),
+      },
+      issues: {
+        listEventsForTimeline: async ({ issue_number }) => ({ data: state[issue_number].events }),
+      },
+    },
+  };
+  const warnings = [];
+  const pulls = [
+    makePr(1), makePr(2, "outsider"), makePr(3), makePr(4), makePr(5),
+    makePr(6), makePr(7), makePr(8, "flaky"), makePr(9, "alice", { draft: true }),
+  ];
+  const selected = await signal.selectReviewPulls({
+    github, context: runContext({ head_sha: HEAD }),
+    core: { info() {}, warning: (m) => warnings.push(m) }, pulls, now: NOW,
+  });
+  assert.deepEqual(selected.map((p) => p.number), [1, 5, 7, 8]);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /PR #8/);
+  // Manual dispatch never pre-selects review requests.
+  assert.deepEqual(await signal.selectReviewPulls({
+    github, context: { eventName: "workflow_dispatch", repo, payload: {} }, core, pulls, now: NOW,
+  }), []);
+});

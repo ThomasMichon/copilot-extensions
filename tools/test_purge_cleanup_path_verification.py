@@ -270,7 +270,11 @@ def test_waited_check_names_match_their_producing_workflows() -> None:
     pr_gate = source_workflow(ROOT, "ci.yml")["jobs"]["pr-gate"]["name"]
     assert "github.event_name == 'pull_request' && 'PR gate (required check)'" in pr_gate
     guard = source_workflow(ROOT, "workflow-lockdown-guard.yml")["jobs"]
-    assert {"workflow-lockdown-guard", "source-attribution"} <= set(guard)
+    assert "workflow-lockdown-guard" in guard
+    assert any(
+        step.get("name") == "Require public-safe source metadata"
+        for step in guard["workflow-lockdown-guard"]["steps"]
+    )
     assert source_workflow(ROOT, "purge-consumed-changefiles.yml")["jobs"]["purge"][
         "timeout-minutes"
     ] == 30
