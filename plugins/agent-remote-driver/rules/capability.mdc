@@ -1,0 +1,6 @@
+---
+description: 'Discover Session Host support'
+alwaysApply: true
+---
+
+The extension connects live agent sessions. With Session Host installed, PATH: `agent-remote-driver --support-json` reports support; plugin activation alone does not install the CLI.

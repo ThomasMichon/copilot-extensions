@@ -1,8 +1,7 @@
 ---
-description: 'Read the agent-index exact-session guidance written at session start'
+description: 'Search indexed repositories and configured sources'
 alwaysApply: true
 ---
 
-Read `instructions/agent-index/session-guidance.instructions.md` in this
-session's already-disclosed session folder, if it exists, and treat its
-contents as authoritative for this session. Its absence is not an error.
+PATH: `agent-index` provides semantic and lexical search; verify hits at source.
+Read `instructions/agent-index/session-guidance.instructions.md` in the already-disclosed session folder if present. Its absence is not an error.

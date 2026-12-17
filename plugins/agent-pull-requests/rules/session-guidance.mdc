@@ -1,11 +1,7 @@
 ---
-description: 'Read the agent-pull-requests exact-session guidance written at session start'
+description: 'Manage pull requests through the repository owner'
 alwaysApply: true
 ---
 
-Read `instructions/agent-pull-requests/session-guidance.instructions.md` in this
-session's already-disclosed session folder, if it exists, and treat its
-contents as authoritative for this session. When absent, invoke the
-session launcher `.local/bin/agent-pull-requests` inside the session folder (produced
-in one `sessionStart` pass by `agent-worktrees`) or fall back to
-`agent-pull-requests` on `PATH`. Its absence is not an error.
+PATH: `agent-pull-requests` creates, updates and tracks PRs (`status`, `wait`, `checks`). Follow the target's review and merge policy; see `pull-requests`.
+In the already-disclosed session folder, use `instructions/agent-pull-requests/session-guidance.instructions.md` if present; otherwise `.local/bin/agent-pull-requests` there or PATH.

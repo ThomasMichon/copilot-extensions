@@ -1,0 +1,6 @@
+---
+description: 'Discover private knowledge bindings'
+alwaysApply: true
+---
+
+Skill: `binding-knowledge` configures a harness's separate knowledge repository and state home.
