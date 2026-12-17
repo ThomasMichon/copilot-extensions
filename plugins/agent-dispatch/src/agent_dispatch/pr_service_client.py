@@ -255,6 +255,12 @@ def validate_identity(raw: object, scope: PRServiceScope) -> dict[str, str]:
         identity[key] = val.strip()
     if identity["provider"] not in SUPPORTED_PROVIDERS:
         raise PRServiceUnavailableError("feed_unavailable_or_scope_changed")
+    if identity["provider"] == "azure-devops" and (
+        scope.expected_provider != "azure-devops"
+        or scope.expected_endpoint is None
+        or scope.expected_repo is None
+    ):
+        raise PRServiceUnavailableError("feed_unavailable_or_scope_changed")
     if not validate_repo_slug(identity["repo"], provider=identity["provider"]):
         raise PRServiceUnavailableError("feed_unavailable_or_scope_changed")
     parsed_ep = urlsplit(identity["endpoint"])

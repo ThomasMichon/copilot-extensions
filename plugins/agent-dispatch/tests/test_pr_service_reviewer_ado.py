@@ -93,10 +93,16 @@ def test_emitter_identity_allows_git_remote_ado_lane_when_scope_explicitly_pinne
     identity = validate_emitter_identity(raw, pinned, SPACED_LANE)
     assert identity["repo"] == SPACED_REPO
 
-    # Fail closed if ADO scope is not explicitly pinned.
-    unpinned = PRServiceScope(expected_provider="azure-devops")
-    with pytest.raises(PRServiceUnavailableError, match="pr_service_identity_mismatch"):
-        validate_emitter_identity(raw, unpinned, SPACED_LANE)
+    # Fail closed if ADO scope is not explicitly pinned (including omitted provider).
+    for unpinned in (
+        PRServiceScope(expected_provider="azure-devops"),
+        PRServiceScope(),
+        PRServiceScope(expected_repo=SPACED_REPO),
+    ):
+        with pytest.raises(PRServiceUnavailableError):
+            validate_identity(raw, unpinned)
+        with pytest.raises(PRServiceUnavailableError):
+            validate_emitter_identity(raw, unpinned, SPACED_LANE)
 
 
 def test_ado_emitter_and_evaluator_config_require_explicit_endpoint_and_expected_repo() -> None:
@@ -184,9 +190,10 @@ def test_synthesize_pr_service_reviewer_loop_and_task_round_trip_for_ado() -> No
     assert parsed.repo == SPACED_REPO
     assert parsed.target_repo == f"exampleorg.visualstudio.com/{SPACED_REPO}"
 
-    # Mismatched payload_ref prefix vs inline target_repo fails closed.
-    tampered = {
-        **fields,
-        "payload_ref": "exampleorg.visualstudio.com/Other Project/OtherRepo#4242",
-    }
-    assert parse_task_pr_reference(tampered, scope) is None
+    # Mismatched payload_ref prefix vs inline target_repo fails closed (even with invalid suffix).
+    for bad_ref in (
+        "exampleorg.visualstudio.com/Other Project/OtherRepo#4242",
+        "exampleorg.visualstudio.com/Other Project/OtherRepo#invalid",
+    ):
+        tampered = {**fields, "payload_ref": bad_ref}
+        assert parse_task_pr_reference(tampered, scope) is None
