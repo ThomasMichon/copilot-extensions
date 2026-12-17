@@ -68,12 +68,13 @@ class Admission:
 
 
 def ping_reply(server: Any) -> dict[str, Any]:
+    from . import source_serving
     from .execution_context import descriptor
 
     return {
         "ok": True, "pong": True, "sessions": server.pool.size, "attached": server._attached,
         "pid": os.getpid(), "version": server._version,
-        "runtime_root": str(server._runtime_root) if server._runtime_root else None,
+        "runtime_root": source_serving.advertised_runtime_root(server),
         "fresh_admission": CONTRACT, "draining": server._draining,
         "ready": server._server is not None and server._server.is_serving(),
         "execution_context": descriptor(),
@@ -139,7 +140,7 @@ def ensure_current(handle: str | Path) -> Admission | None:
     layout = require_selected()
     if layout is None:
         return None
-    root_path = source_serving.canonical_runtime_root(Path(layout[2]))
+    root_path = Path(layout[2])
     root = str(root_path)
 
     def qualified(reply: dict[str, Any]) -> bool:

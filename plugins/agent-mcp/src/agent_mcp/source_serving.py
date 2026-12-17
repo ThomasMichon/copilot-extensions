@@ -11,25 +11,8 @@ from pathlib import Path
 from typing import Any
 
 
-def canonical_runtime_root(root: Path) -> Path:
-    """Drop an unnecessary Windows ``\\\\?\\`` prefix when plain refers to the same directory."""
-    if os.name != "nt":
-        return root
-    raw = str(root)
-    if not raw.startswith("\\\\?\\"):
-        return root
-    if raw.upper().startswith("\\\\?\\UNC\\"):
-        plain = Path("\\\\" + raw[8:])
-    else:
-        plain = Path(raw[4:])
-    if not plain.is_absolute() or not plain.drive:
-        return root
-    try:
-        if os.path.samefile(plain, root):
-            return plain.resolve()
-    except (OSError, RuntimeError, ValueError):
-        pass
-    return root
+ADVERTISED_ROOT_ENV = "AGENT_MCP_ADVERTISED_RUNTIME_ROOT"
+_advertised_roots: dict[Path, str] = {}
 
 
 def same_directory(first: Path, second: Path) -> bool:
@@ -43,6 +26,27 @@ def same_directory(first: Path, second: Path) -> bool:
         return False
 
 
+def _capture_advertised_root(physical: Path) -> None:
+    """Bind an authenticated incumbent-compatible spelling without altering physical custody."""
+    requested = os.environ.pop(ADVERTISED_ROOT_ENV, None)
+    if isinstance(requested, str) and requested and same_directory(Path(requested), physical):
+        _advertised_roots[physical] = requested
+    else:
+        _advertised_roots.pop(physical, None)
+
+
+def advertised_runtime_root(server: Any) -> str | None:
+    """Return the advertised installation identity separately from the physical path."""
+    runtime_root = getattr(server, "_runtime_root", None)
+    if runtime_root is None:
+        return None
+    root_path = Path(runtime_root)
+    advertised = _advertised_roots.get(root_path)
+    if advertised is not None and same_directory(Path(advertised), root_path):
+        return advertised
+    return str(runtime_root)
+
+
 def installed_generation(version: str | None) -> tuple[Path | None, str | None]:
     """Resolve the installed selector root without confusing it with MCP data."""
     from agent_procutil._daemon_instance_identity import runtime_slot_paths
@@ -51,7 +55,9 @@ def installed_generation(version: str | None) -> tuple[Path | None, str | None]:
 
     layout = runtime_slot_paths(Path(sys.prefix))
     if layout is not None and layout[0] == version and is_source_build_version(version):
-        return canonical_runtime_root(Path(layout[2])), version
+        physical = Path(layout[2])
+        _capture_advertised_root(physical)
+        return physical, version
     if layout is not None and Path(sys.prefix).name == ".venv":
         from .cutover import ControlError, _installed_slot
 
@@ -60,7 +66,10 @@ def installed_generation(version: str | None) -> tuple[Path | None, str | None]:
         except ControlError:
             pass
         else:
-            return canonical_runtime_root(Path(installed[2])), installed[0]
+            physical = Path(installed[2])
+            _capture_advertised_root(physical)
+            return physical, installed[0]
+    os.environ.pop(ADVERTISED_ROOT_ENV, None)
     return None, version
 
 
@@ -82,7 +91,7 @@ def control_ping_reply(server: Any) -> dict[str, Any]:
         "ok": True, "pong": True, "draining": server._draining,
         "attached": server._attached, "sessions": server.pool.size,
         "pid": os.getpid(), "version": server._version,
-        "runtime_root": str(server._runtime_root) if server._runtime_root else None,
+        "runtime_root": advertised_runtime_root(server),
         "data_socket": str(server.socket_path),
         "ready": server._server is not None and server._server.is_serving()
         and not server._closing and not server._draining,
@@ -191,8 +200,30 @@ def require_installation_owner(fixed: Path, endpoint: Any, root: Path) -> dict[s
     return reply
 
 
+def incumbent_owner(
+    fixed: Path, previous: Any, physical_version: str, *, runtime_root: Path, deadline: float,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Authenticate any live incumbent once; return ``(reusable, advertised_root)``."""
+    from zdd.diagnostics import process_start_time
+
+    if (
+        previous is None or previous.pid is None
+        or process_start_time(previous.pid) != previous.process_start_time
+    ):
+        return None, None
+    reply = require_installation_owner(fixed, previous, runtime_root)
+    advertised = reply.get("runtime_root")
+    incumbent_root = advertised if isinstance(advertised, str) else None
+    reusable = ready_owner(
+        fixed, previous, physical_version, runtime_root=runtime_root, deadline=deadline,
+        owner_reply=reply,
+    )
+    return reusable, incumbent_root
+
+
 def ready_owner(
     fixed: Path, endpoint: Any, version: str, *, runtime_root: Path, deadline: float,
+    owner_reply: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Qualify the exact installation, native generation and authenticated handle."""
     from zdd import routing
@@ -202,7 +233,10 @@ def ready_owner(
 
     if endpoint is None or process_start_time(endpoint.pid) != endpoint.process_start_time:
         return None
-    reply = require_installation_owner(fixed, endpoint, runtime_root)
+    reply = (
+        owner_reply if owner_reply is not None
+        else require_installation_owner(fixed, endpoint, runtime_root)
+    )
     if (
         endpoint.version != version
         or reply.get("ready") is not True or reply.get("draining")
@@ -247,7 +281,7 @@ def recover_publication(
         if current == incoming:
             result = ready_owner(
                 fixed, incoming, incoming.version,
-                runtime_root=canonical_runtime_root(Path(layout[2])), deadline=deadline,
+                runtime_root=Path(layout[2]), deadline=deadline,
             )
             _require_selected(layout)
             if result is not None and Path(result["data_socket"]) == data_socket:

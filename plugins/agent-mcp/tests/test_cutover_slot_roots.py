@@ -26,7 +26,7 @@ def test_installation_root_accepts_extended_length_spelling(tmp_path: Path) -> N
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows extended-length spelling")
-def test_installation_matches_and_canonical_root_accept_extended_spelling(
+def test_installation_matches_accepts_extended_and_plain_spellings(
     tmp_path: Path,
 ) -> None:
     root = tmp_path / "install"
@@ -41,9 +41,167 @@ def test_installation_matches_and_canonical_root_accept_extended_spelling(
     assert _source_serving.installation_matches({"runtime_root": extended}, root)
     assert not _source_serving.installation_matches({"runtime_root": str(other)}, extended_path)
     assert not _source_serving.installation_matches({"runtime_root": "install"}, extended_path)
-    assert _source_serving.canonical_runtime_root(extended_path) == root.resolve()
-    missing_extended = Path("\\\\?\\" + str(tmp_path / "missing-install"))
-    assert _source_serving.canonical_runtime_root(missing_extended) == missing_extended
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows extended-length spelling")
+def test_near_max_path_keeps_extended_physical_root_separate_from_advertised_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+
+    # Build a root near Windows MAX_PATH (260) so the root itself fits plain Win32
+    # while its ``current-version`` child crosses 260 characters.
+    base = tmp_path.resolve()
+    segments: list[str] = []
+    current = base
+    while len(str(current)) < 210:
+        segments.append("d" * 30)
+        current = current / ("d" * 30)
+    pad = max(1, 250 - len(str(current)) - 1)
+    root = current / ("r" * pad)
+    extended_root = Path("\\\\?\\" + str(root))
+    extended_root.mkdir(parents=True)
+    version = "0.6.1-dev1+source." + "a" * 40 + "." + "0" * 15 + "1"
+    (extended_root / "current-version").write_text(version, encoding="utf-8")
+    slot = extended_root / "versions" / version
+    plain_root = str(root)
+    assert len(plain_root) < 260
+    assert len(str(root / "current-version")) > 260
+    assert os.path.samefile(root, extended_root)
+
+    monkeypatch.setattr(sys, "prefix", str(slot))
+    monkeypatch.setenv(_source_serving.ADVERTISED_ROOT_ENV, plain_root)
+    physical, resolved_version = _source_serving.installed_generation(version)
+    assert physical == extended_root
+    assert resolved_version == version
+    assert _source_serving.ADVERTISED_ROOT_ENV not in os.environ
+
+    real_read_text = Path.read_text
+
+    def fail_plain_long_child(self: Path, *args: Any, **kwargs: Any) -> str:
+        text = str(self)
+        if not text.startswith("\\\\?\\") and len(text) > 260:
+            raise FileNotFoundError(text)
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", fail_plain_long_child)
+    server = SimpleNamespace(
+        _runtime_root=physical,
+        _version=version,
+        _draining=False,
+        _attached=0,
+        _closing=False,
+        _server=SimpleNamespace(is_serving=lambda: True),
+        pool=SimpleNamespace(size=0),
+        socket_path=tmp_path / "serve.sock",
+    )
+    assert _source_serving.generation_selected(server) is True
+    assert _source_serving.control_ping_reply(server)["runtime_root"] == plain_root
+    assert _incoming.ping_reply(server)["runtime_root"] == plain_root
+
+    # Foreign advertised root hints are ignored without replacing physical custody.
+    other = tmp_path / "other"
+    other.mkdir()
+    monkeypatch.setenv(_source_serving.ADVERTISED_ROOT_ENV, str(other))
+    physical_again, _ = _source_serving.installed_generation(version)
+    assert physical_again == extended_root
+    assert _source_serving.advertised_runtime_root(server) == str(extended_root)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows extended-length spelling")
+@pytest.mark.parametrize("incumbent_kind", ["plain", "extended"])
+@pytest.mark.parametrize("successor_kind", ["plain", "extended"])
+def test_legacy_incumbent_advertised_spelling_preserved_across_plain_and_extended_migration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    incumbent_kind: str, successor_kind: str,
+) -> None:
+    import sys
+    from zdd import diagnostics, routing
+    from agent_mcp import serve as _serve
+
+    root = tmp_path / "install"
+    root.mkdir()
+    plain = str(root.resolve())
+    extended = "\\\\?\\" + plain
+    incumbent_root = Path(plain if incumbent_kind == "plain" else extended)
+    successor_root = Path(plain if successor_kind == "plain" else extended)
+    new_version = "0.6.1-dev1+source." + "b" * 40 + "." + "0" * 15 + "2"
+    (successor_root / "current-version").write_text(new_version, encoding="utf-8")
+
+    home = tmp_path / "sockets" / "current"
+    home.mkdir(parents=True)
+    fixed = home / "serve.sock"
+    monkeypatch.setenv("AGENT_MCP_SERVE_SOCKET", str(fixed))
+    monkeypatch.setattr(_serve, "_HAS_AF_UNIX", False)
+
+    births: dict[int, str] = {1111: "101", 2222: "202"}
+    monkeypatch.setattr(diagnostics, "process_start_time", lambda pid: births.get(pid))
+    monkeypatch.setattr(routing, "_pid_alive", lambda pid: pid in births)
+    monkeypatch.setattr(_cutover, "pick_free_port", lambda: 23456)
+    monkeypatch.setattr(
+        _cutover,
+        "source_data_owner",
+        lambda path: 1111 if (_serve._read_endpoint(path) or {}).get("port") == 12001 else 2222,
+    )
+
+    routing.publish_active(
+        home, bind="127.0.0.1", port=12002, pid=1111, version="0.6.0-dev1",
+        generation=1, process_start_time="101",
+    )
+    _serve._endpoint_path(fixed).write_text(
+        '{"port": 12001, "token": "old-data"}', encoding="utf-8",
+    )
+    _serve._control_token_path(home, 1111).write_text("old-control", encoding="utf-8")
+
+    spawned: dict[str, Any] = {}
+
+    def fake_spawn(ctx: Any, port: int) -> Any:
+        spawned["ctx"] = ctx
+        _serve._endpoint_path(ctx.new_socket_path).write_text(
+            '{"port": 23457, "token": "new-data"}', encoding="utf-8",
+        )
+        # Simulate the spawned successor resolving its physical slot + advertised root.
+        monkeypatch.setattr(sys, "prefix", str(successor_root / "versions" / new_version))
+        if ctx.advertised_runtime_root:
+            monkeypatch.setenv(_source_serving.ADVERTISED_ROOT_ENV, ctx.advertised_runtime_root)
+        phys, ver = _source_serving.installed_generation(new_version)
+        spawned["server"] = SimpleNamespace(
+            _runtime_root=phys,
+            _version=ver,
+            _draining=False,
+            _attached=0,
+            _closing=False,
+            _server=SimpleNamespace(is_serving=lambda: True),
+            pool=SimpleNamespace(size=0),
+            socket_path=ctx.new_socket_path,
+        )
+        return SimpleNamespace(pid=2222, poll=lambda: None, wait=lambda timeout: 0)
+
+    def fake_control(host: str, port: int, token: str, req: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        if port == 12002:
+            return {
+                "ok": True, "pong": True, "ready": True, "draining": False,
+                "pid": 1111, "version": "0.6.0-dev1",
+                "data_socket": str(fixed), "runtime_root": str(incumbent_root),
+            }
+        reply = _source_serving.control_ping_reply(spawned["server"])
+        reply["pid"] = 2222
+        return reply
+
+    monkeypatch.setattr(_cutover, "spawn_passive_daemon", fake_spawn)
+    monkeypatch.setattr(_cutover, "control_request", fake_control)
+
+    layout = (new_version, successor_root / "versions" / new_version, successor_root)
+    result = _cutover._run_slot_startup(layout, new_version, health_timeout=5, fixed_socket=fixed)
+    assert result["ok"] is True
+    assert spawned["ctx"].advertised_runtime_root == str(incumbent_root)
+    assert spawned["server"]._runtime_root == successor_root
+
+    # Pre-fix incumbent self-retirement (ready_replacement) compares via resolve() equality:
+    successor_ping = _source_serving.control_ping_reply(spawned["server"])
+    advertised = successor_ping["runtime_root"]
+    assert isinstance(advertised, str)
+    assert Path(advertised).resolve() == incumbent_root.resolve()
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows extended-length spelling")
@@ -82,7 +240,7 @@ def test_incoming_accepts_and_ensure_current_handle_extended_length_spelling(
         },
     )
     admission = _incoming.ensure_current(tmp_path / "serve.sock")
-    assert admission == _incoming.Admission("incoming-gen", plain)
+    assert admission == _incoming.Admission("incoming-gen", extended)
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows extended-length spelling")

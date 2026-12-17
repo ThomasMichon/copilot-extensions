@@ -120,6 +120,7 @@ class _CutoverContext:
     token_by_port: dict[int, str]
     config_home: Path | None = None
     fixed_socket: Path | None = None
+    advertised_runtime_root: str | None = None
 
 
 def spawn_passive_daemon(
@@ -146,6 +147,7 @@ def spawn_passive_daemon(
     """
     from agent_procutil import spawn_daemon, windowless_python, windowless_python_env
 
+    from . import source_serving
     from .sockio import daemon_env_overrides
 
     # Anchor every path against THIS process's cwd before the spawn: the
@@ -163,6 +165,9 @@ def spawn_passive_daemon(
     if ctx.fixed_socket is not None:
         env_overrides["AGENT_MCP_SERVE_SOCKET"] = os.path.abspath(ctx.fixed_socket)
     env_overrides["AGENT_MCP_CONTROL_TOKEN"] = ctx.new_control_token
+    advertised_root = getattr(ctx, "advertised_runtime_root", None)
+    if isinstance(advertised_root, str) and advertised_root:
+        env_overrides[source_serving.ADVERTISED_ROOT_ENV] = advertised_root
     env_overrides.update(windowless_python_env(python))
     home.mkdir(parents=True, exist_ok=True)
     proc = spawn_daemon(cmd, cwd=home, log_path=log_path,
@@ -666,7 +671,7 @@ def _run_slot_startup(
     if not 0 < health_timeout <= 3600:
         raise ControlError("Source startup requires a bounded positive health timeout")
     _require_selected(layout)
-    runtime_root = source_serving.canonical_runtime_root(Path(layout[2]))
+    runtime_root = Path(layout[2])
     fixed = Path(sockio.absolute_handle(fixed_socket)) if fixed_socket is not None else source_fixed_socket()
     home = fixed.parent
     home.mkdir(parents=True, exist_ok=True)
@@ -707,7 +712,7 @@ def _run_slot_startup(
         refusal = refuse_existing_owner(raw, qualify_installation=False)
         if refusal:
             raise routing.ActivePublicationRefused(refusal)
-        reusable = source_serving.ready_owner(
+        reusable, incumbent_root = source_serving.incumbent_owner(
             fixed, previous, physical_version, runtime_root=runtime_root, deadline=deadline,
         )
         _require_selected(layout)
@@ -740,7 +745,8 @@ def _run_slot_startup(
             generation += 1
         ctx = _CutoverContext(
             home, candidate_socket, home / f"serve-g{generation}.log",
-            secrets.token_hex(16), None, {}, config_home=ipc.default_home_dir(), fixed_socket=fixed,
+            secrets.token_hex(16), None, {}, config_home=ipc.default_home_dir(),
+            fixed_socket=fixed, advertised_runtime_root=incumbent_root,
         )
         port = pick_free_port()
         process = spawn_passive_daemon(ctx, port)
