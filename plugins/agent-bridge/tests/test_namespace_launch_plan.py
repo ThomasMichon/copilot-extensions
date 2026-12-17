@@ -488,3 +488,48 @@ async def test_bash_env_keeps_reads_on_gate(
 
     assert await names() == ["other@payload:clean"]
     assert provider.passes == 4
+
+
+@pytest.mark.asyncio
+async def test_footprint_switch_and_new_app_marker_invalidate_cached_plan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Changing install-footprint or publishing apps/<app>/current-version invalidates a warm cache."""
+    monkeypatch.setenv("FAKE_AGENT", "agent")
+    home = tmp_path / "home"
+    suite = home / ".copilot-extensions"
+    suite.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    provider = Provider(tmp_path)
+    # Place runtime_root at legacy ~/.fake so resolve-runtime's candidate is ~/.copilot-extensions/apps/fake.
+    legacy_app = home / ".fake"
+    provider.runtime.rename(legacy_app)
+    provider.runtime = legacy_app
+    provider.slot = legacy_app / "versions" / "1.0"
+    provider.python = provider.slot / "bin" / "python"
+    gate = provider.payload / "scripts" / "runtime-gate.sh"
+    gate.write_text(
+        gate.read_text(encoding="utf-8").replace(str(tmp_path / "runtime"), str(legacy_app)),
+        encoding="utf-8",
+    )
+
+    planner, runner = _planner(provider), Runner()
+    await _calls(planner, provider, runner, 3)
+    assert provider.passes == 2
+
+    # 1. Switching install-footprint to "new" after warming invalidates replay.
+    (suite / "install-footprint").write_text("new\n", encoding="utf-8")
+    await planner.run(list(provider.cmd), runner, timeout=30)
+    assert provider.passes == 3
+
+    # Warm again under selector=new while apps/fake/current-version is still absent.
+    await _calls(planner, provider, runner, 2)
+    assert provider.passes == 4
+
+    # 2. Publishing a previously absent new-root current-version invalidates replay.
+    new_app = suite / "apps" / "fake"
+    new_app.mkdir(parents=True)
+    (new_app / "current-version").write_text("2.0\n", encoding="utf-8")
+    await planner.run(list(provider.cmd), runner, timeout=30)
+    assert provider.passes == 5
+
