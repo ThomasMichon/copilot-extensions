@@ -60,6 +60,8 @@ class PersistentDecisionClient:
         self._proc_pgid: int | None = None
         self._proc_start_time: float | None = None
         self._stderr_task: asyncio.Task[None] | None = None
+        self._cleanup_task: asyncio.Task[None] | None = None
+        self._single_attempts: set[asyncio.Task[dict[str, Any]]] = set()
         self._stderr_tail: deque[str] = deque(maxlen=32)
         self._io_lock = asyncio.Lock()
         self._next_id = 0
@@ -71,7 +73,10 @@ class PersistentDecisionClient:
 
     @property
     def running(self) -> bool:
-        return self._proc is not None and self._proc.returncode is None
+        return (
+            self._cleanup_task is None and self._proc is not None
+            and self._proc.returncode is None
+        )
 
     async def _ensure_started_locked(self) -> asyncio.subprocess.Process:
         if self._closed:
@@ -80,6 +85,8 @@ class PersistentDecisionClient:
             raise DecisionRpcError(
                 "Decision router is disabled by configuration", kind="notEnabled"
             )
+        if self._cleanup_task is not None:
+            await self._cleanup_process_locked()
         if self._proc is not None and self._proc.returncode is None:
             return self._proc
         await self._cleanup_process_locked()
@@ -278,6 +285,20 @@ class PersistentDecisionClient:
             return False
 
     async def _cleanup_process_locked(self) -> None:
+        task = self._cleanup_task
+        if task is None or (task.done() and (task.cancelled() or task.exception() is not None)):
+            if self._proc is None:
+                self._cleanup_task = None
+                return
+            task = asyncio.create_task(self._settle_process(), name="bridge-decision-cleanup")
+            # A request cancellation may leave the cleanup awaiting the child.
+            # Observe any failure even if no other request comes to collect it.
+            task.add_done_callback(lambda completed: None if completed.cancelled() else completed.exception())
+            self._cleanup_task = task
+        await asyncio.shield(task)
+        self._cleanup_task = None
+
+    async def _settle_process(self) -> None:
         proc = self._proc
         owned_pgid = self._proc_pgid
         leader_start = self._proc_start_time
@@ -311,6 +332,8 @@ class PersistentDecisionClient:
                                 self._signal_verified_member(m_pid, m_start, signal.SIGKILL)
                         with contextlib.suppress(Exception):
                             await asyncio.wait_for(proc.wait(), timeout=2.0)
+                if proc.returncode is None:
+                    raise DecisionRpcError("Decision server child exit is unconfirmed", kind="unavailable")
 
                 # Identity-verified descendant sweep on POSIX: never signal an
                 # unverified numeric PGID (protects against PGID reuse after an
@@ -412,7 +435,17 @@ class PersistentDecisionClient:
         params: dict[str, Any],
         *,
         timeout_s: float,
+        admission_deadline: float | None = None,
     ) -> dict[str, Any]:
+        def remaining() -> float:
+            if admission_deadline is None:
+                return timeout_s
+            seconds = admission_deadline - time.monotonic()
+            if seconds <= 0.0:
+                raise DecisionRpcError("Single-attempt decision exceeded its deadline", kind="timeout")
+            return seconds
+
+        remaining()
         proc = await self._ensure_started_locked()
         if proc.stdin is None or proc.stdout is None:
             raise DecisionRpcError("Decision server stdio pipes unavailable", kind="unavailable")
@@ -422,16 +455,22 @@ class PersistentDecisionClient:
             {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}
         ).encode("utf-8")
         frame = f"Content-Length: {len(payload)}\r\n\r\n".encode("ascii") + payload
+        write_budget = remaining()
         try:
             proc.stdin.write(frame)
-            await asyncio.wait_for(proc.stdin.drain(), timeout=min(5.0, timeout_s))
+            await asyncio.wait_for(proc.stdin.drain(), timeout=min(5.0, write_budget))
+        except asyncio.CancelledError:
+            await self._cleanup_process_locked()
+            raise
         except (OSError, asyncio.TimeoutError, TimeoutError) as exc:
             await self._cleanup_process_locked()
             raise DecisionRpcError(
                 f"Failed writing to decision server: {exc}", kind="unavailable"
             ) from exc
 
-        deadline = time.monotonic() + timeout_s
+        deadline = (
+            time.monotonic() + timeout_s if admission_deadline is None else admission_deadline
+        )
         try:
             while True:
                 if time.monotonic() >= deadline:
@@ -516,6 +555,44 @@ class PersistentDecisionClient:
         result = await self.call_rpc("models.list", {})
         models = result.get("decisionModels")
         return [m for m in models if isinstance(m, dict)] if isinstance(models, list) else []
+
+    async def ask_once(
+        self, *, context: dict[str, Any], questions: list[dict[str, Any]],
+        model: str | None = None, timeout_ms: int,
+    ) -> dict[str, Any]:
+        """Use exactly one resident RPC attempt, including time spent waiting for its lock."""
+        timeout_s = timeout_ms / 1000
+        deadline = time.monotonic() + timeout_s
+        params = {
+            "model": model or self._config.primary_model,
+            "context": context, "questions": questions, "timeoutMs": timeout_ms,
+        }
+
+        async def send() -> dict[str, Any]:
+            async with self._io_lock:
+                return await self._send_once_locked(
+                    "decisions.ask", params, timeout_s=timeout_s, admission_deadline=deadline,
+                )
+
+        task = asyncio.create_task(send(), name="bridge-single-decision")
+        self._single_attempts.add(task)
+
+        def settled(completed: asyncio.Task[dict[str, Any]]) -> None:
+            self._single_attempts.discard(completed)
+            if not completed.cancelled():
+                completed.exception()
+
+        task.add_done_callback(settled)
+        try:
+            done, _ = await asyncio.wait((task,), timeout=max(0.0, deadline - time.monotonic()))
+            if not done or time.monotonic() >= deadline:
+                raise DecisionRpcError("Single-attempt decision exceeded its deadline", kind="timeout")
+            return task.result()
+        finally:
+            if not task.done():
+                # The task still owns the I/O lock or has registered its
+                # shielded cleanup. The caller's deadline does not wait on it.
+                task.cancel()
 
     async def ask(
         self,
