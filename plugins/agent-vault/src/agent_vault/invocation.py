@@ -192,12 +192,20 @@ def parse_scoped_invocation(
 
 
 def _leading_command(remaining: list[str]) -> str | None:
+    positionals: list[str] = []
     for token in remaining:
         if token == "--":
-            return None
-        if not token.startswith("-"):
-            return token
-    return None
+            break
+        if token.startswith("-"):
+            continue
+        positionals.append(token)
+        if len(positionals) == 2:
+            break
+    if not positionals:
+        return None
+    if len(positionals) >= 2 and (positionals[0], positionals[1]) == ("cache", "status"):
+        return "cache-status"
+    return positionals[0]
 
 
 class InvocationContract(TypedDict):

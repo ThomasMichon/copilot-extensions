@@ -377,3 +377,33 @@ def test_review_regressions_non_strict_unknown_vault_group_ownership_colons_root
     with invocation.use_invocation_scope(vault="gamma"):
         assert rootless_runner(SimpleNamespace(json=False)) == 0
     assert calls == ["gamma"]
+
+    # 7. Rootless --vault gamma launched from inside repo-a does NOT import repo-a's cache entries.
+    monkeypatch.chdir(multi_repo_env.repo_a)
+    with invocation.use_invocation_scope(vault="gamma"):
+        gamma_targets = multi_repo.resolve_aggregate_targets(args, include_entries=True)
+    assert len(gamma_targets) == 1
+    assert gamma_targets[0].context.vault_name == "gamma"
+    assert gamma_targets[0].entries == ()
+
+    # 8. Noun-verb alias 'cache status' is recognized as an aggregate command.
+    assert invocation._leading_command(["cache", "status", "--json"]) == "cache-status"
+
+    # 9. Ungrouped repo entry stays '/token' even when launched from GroupA's checkout.
+    assert multi_repo._qualify_entry_for_batch("token", None) == "/token"
+
+    # 10. Local-cache multi-vault sweep with colliding normalized entry fails closed.
+    (multi_repo_env.repo_a / ".agent-vault.json").write_text(
+        json.dumps({"enabled": True, "vault": "alpha", "cache_entries": ["shared/secret"]}),
+        encoding="utf-8",
+    )
+    (multi_repo_env.repo_c / ".agent-vault.json").write_text(
+        json.dumps({"enabled": True, "vault": "beta", "cache_entries": ["shared/secret"]}),
+        encoding="utf-8",
+    )
+    with invocation.use_invocation_scope(projects=("repo-a", "repo-c")):
+        assert multi_repo.run_scoped_aggregate(
+            SimpleNamespace(entry=[], manifest=None, machine=None, json=False),
+            lambda _a: 0,
+            include_entries=True,
+        ) == 2

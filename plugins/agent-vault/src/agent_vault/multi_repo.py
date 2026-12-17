@@ -220,7 +220,8 @@ def resolve_aggregate_targets(
 
 def _qualify_entry_for_batch(entry: str, group: str | None) -> str:
     """Root-qualify an entry with its owning repository's group so distinct groups never collide."""
-    normalized = config.normalize_entry(entry, group)
+    # Pass explicit "" (never None) so normalize_entry never falls back to ambient CWD's group.
+    normalized = config.normalize_entry(entry, group or "")
     return f"/{normalized}" if normalized and not normalized.startswith("/") else normalized
 
 
@@ -230,11 +231,18 @@ def group_targets_by_vault(targets: Sequence[ScopedTarget]) -> list[VaultBatch]:
     Each distinct ``(kpdb, vault_name, service_owned)`` partition executes in one
     batch so each distinct backing store unlocks at most once while preserving
     every target's group scope and cache-maintenance ownership boundary.
+    ``selected-service`` targets also keep distinct group bindings separated so
+    ``service_cache_store.binding_for()`` stores/verifies under the right group
+    while reusing the unlocked service vault.
     """
     order: list[str] = []
     buckets: dict[str, list[ScopedTarget]] = {}
     for target in targets:
-        key = f"{target.context.kpdb or ''}|{target.context.vault_name or ''}|{int(target.service_owned)}"
+        group_part = (target.context.group or "") if target.service_owned else ""
+        key = (
+            f"{target.context.kpdb or ''}|{target.context.vault_name or ''}|"
+            f"{int(target.service_owned)}|{group_part}"
+        )
         if key not in buckets:
             order.append(key)
             buckets[key] = []
@@ -367,6 +375,25 @@ def run_scoped_aggregate(
         print("Error: no matching repositories or vaults selected.", file=sys.stderr)
         return 1
     batches = group_targets_by_vault(targets)
+    if include_entries:
+        local_vault_keys: dict[tuple[str, str], str] = {}
+        for batch in batches:
+            if batch.service_owned:
+                continue
+            vault_id = batch.kpdb or batch.vault_name or "(default)"
+            for entry, field in batch.entries:
+                norm_key = (config.normalize_entry(entry, batch.group or ""), field)
+                previous = local_vault_keys.get(norm_key)
+                if previous is not None and previous != vault_id:
+                    print(
+                        f"Error: local credential cache cannot isolate identical entry "
+                        f"{norm_key[0]!r} [{field}] across distinct vaults "
+                        f"({previous} vs {vault_id}); narrow with --project or --vault, "
+                        "or use selected-service cache maintenance.",
+                        file=sys.stderr,
+                    )
+                    return 2
+                local_vault_keys[norm_key] = vault_id
     emit_json = always_json or bool(getattr(args, "json", False))
     envelope_batches: list[dict[str, Any]] = []
     exit_code = 0
