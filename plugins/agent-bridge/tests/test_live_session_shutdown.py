@@ -111,7 +111,19 @@ def test_shutdown_live_session_by_worktree_handle_from_pane_lifecycle(tmp_path: 
     other_dir.mkdir(parents=True)
 
     with TestClient(app) as client:
+        import os
+        import subprocess
+        import sys
+
         from agent_bridge.placement_locality import sync_resolver_locality
+
+        def _dead_pid() -> int:
+            proc = subprocess.Popen([sys.executable, "-c", "pass"])
+            proc.wait(timeout=10)
+            return proc.pid
+
+        dead_pid_1 = _dead_pid()
+        dead_pid_2 = _dead_pid()
 
         app.state.federation_spoke = _FakeSpoke()
         local_machine = sync_resolver_locality(app.state.db, getattr(app.state, "resolver", None))
@@ -126,7 +138,7 @@ def test_shutdown_live_session_by_worktree_handle_from_pane_lifecycle(tmp_path: 
                 "worktree_id": "wt-pane-9",
                 "cwd": str(wt_dir),
                 "machine": "remote-other-host",
-                "pid": 6262,
+                "pid": dead_pid_1,
                 "process_started_at": 1700000100.0,
             },
         )
@@ -147,7 +159,40 @@ def test_shutdown_live_session_by_worktree_handle_from_pane_lifecycle(tmp_path: 
         assert remote_only.json()["ended"] is False
         assert app.state.db.get_live_session("remote-pane-row") is not None
 
-        # Register a local session (same worktree_id + cwd + local machine) and test guards.
+        # Register a still-running unrelated local CLI in the same worktree (venue=None, live PID).
+        # After the exiting pane's CLI deregisters cleanly first, a subsequent pane_lifecycle
+        # shutdown notification must leave the unrelated live local CLI completely untouched.
+        unrelated_reg = client.post(
+            "/api/v1/live-sessions",
+            headers=headers,
+            json={
+                "session_id": "unrelated-live-cli",
+                "worktree_id": "wt-pane-9",
+                "cwd": str(wt_dir),
+                "machine": local_machine,
+                "pid": os.getpid(),
+                "process_started_at": 1700000050.0,
+            },
+        )
+        assert unrelated_reg.status_code == 200
+        unrelated_only = client.post(
+            "/api/v1/live-sessions/wt-pane-9/shutdown",
+            headers=headers,
+            json={
+                "worktree_id": "wt-pane-9",
+                "worktree_path": str(wt_dir),
+                "mux_session": "wt-pane-9",
+                "exit_code": 0,
+                "reason": "pane_exited",
+                "source": "pane_lifecycle",
+                "pane_ended_at": time.time() + 10.0,
+            },
+        )
+        assert unrelated_only.status_code == 200
+        assert unrelated_only.json()["ended"] is False
+        assert app.state.db.get_live_session("unrelated-live-cli") is not None
+
+        # Register a dead local session (simulating a crashed/SIGKILLed pane CLI) alongside the live one.
         reg = client.post(
             "/api/v1/live-sessions",
             headers=headers,
@@ -156,7 +201,7 @@ def test_shutdown_live_session_by_worktree_handle_from_pane_lifecycle(tmp_path: 
                 "worktree_id": "wt-pane-9",
                 "cwd": str(wt_dir),
                 "machine": local_machine,
-                "pid": 5151,
+                "pid": dead_pid_1,
                 "process_started_at": 1700000100.0,
             },
         )
@@ -266,10 +311,11 @@ def test_shutdown_live_session_by_worktree_handle_from_pane_lifecycle(tmp_path: 
         assert notified[0]["session_id"] == "live-pane-1"
         assert notified[0]["exit_code"] == 130
         assert notified[0]["source"] == "pane_lifecycle"
-        # Remote row with same worktree_id + cwd must remain untouched after local shutdown.
+        # Remote row and unrelated live local CLI must remain untouched after dead pane shutdown.
         assert app.state.db.get_live_session("remote-pane-row") is not None
+        assert app.state.db.get_live_session("unrelated-live-cli") is not None
 
-        # Implicit-local pane shutdown must match a local row stored under the OS hostname
+        # Implicit-local pane shutdown must match a dead local row stored under the OS hostname
         # even when the resolver advertises a different logical machine key.
         import socket
         from types import SimpleNamespace
@@ -292,7 +338,7 @@ def test_shutdown_live_session_by_worktree_handle_from_pane_lifecycle(tmp_path: 
                 "worktree_id": "wt-alias-1",
                 "cwd": str(alias_dir),
                 "machine": os_host,
-                "pid": 8282,
+                "pid": dead_pid_2,
                 "process_started_at": 1700000200.0,
             },
         )

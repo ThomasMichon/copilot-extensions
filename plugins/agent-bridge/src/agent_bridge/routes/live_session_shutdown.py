@@ -108,21 +108,37 @@ def _pane_candidate_matches(
     # Local pane notifications without an explicit remote machine never target remote-venue rows.
     if not req.machine and isinstance(venue.get("kind"), str) and venue["kind"].strip():
         return False
+    pane_associated = False
     if req.mux_session:
         v_mux = (
             venue.get("mux_session_name")
             or venue.get("mux_session")
             or venue.get("session_name")
         )
-        if isinstance(v_mux, str) and v_mux and v_mux != req.mux_session:
-            return False
+        if isinstance(v_mux, str) and v_mux:
+            if v_mux != req.mux_session:
+                return False
+            pane_associated = True
     if req.session_incarnation:
         v_inc = venue.get("session_incarnation") or venue.get("native_session_incarnation")
-        if isinstance(v_inc, str) and v_inc and v_inc != req.session_incarnation:
-            return False
+        if isinstance(v_inc, str) and v_inc:
+            if v_inc != req.session_incarnation:
+                return False
+            pane_associated = True
     if req.pane_id:
         v_pane = venue.get("pane_id")
-        if isinstance(v_pane, str) and v_pane and v_pane != req.pane_id:
+        if isinstance(v_pane, str) and v_pane:
+            if v_pane != req.pane_id:
+                return False
+            pane_associated = True
+    # Ordinary local registrations carry venue=None (no pane association). Never remove an
+    # unassociated candidate unless its local process has provably exited so a still-running
+    # unrelated CLI in the same worktree is never touched after the exiting pane deregisters.
+    if not pane_associated:
+        from ..db_core import local_pid_alive
+
+        row_pid = row.get("pid")
+        if not isinstance(row_pid, int) or local_pid_alive(row_pid) is not False:
             return False
     return True
 
