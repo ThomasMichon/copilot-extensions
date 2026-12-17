@@ -38,6 +38,12 @@ from .dynamic_subscriptions_federation import (
     validate_observe_request,
     validate_retire_request,
 )
+from .master_cold_recovery import (
+    DEFAULT_COLD_RETRY_DELAYS,
+    fetch_with_cold_recovery,
+    has_fresh_single_pr_facts,
+)
+from .refresh_hints import REFRESH_HINT_PROTOCOL, validate_refresh_hint_number
 from .repository_contract import PROTOCOL as REPOSITORY_PROTOCOL
 from .watch_contract import PRSnapshot
 
@@ -57,9 +63,18 @@ _DEFAULT_FILENAME = "master.json"
 class MasterUnavailableError(RuntimeError):
     """Fail-closed refusal when the configured upstream master cannot serve fresh state."""
 
-    def __init__(self, code: str, detail: str = "") -> None:
+    def __init__(
+        self,
+        code: str,
+        detail: str = "",
+        *,
+        retryable: bool = False,
+        refresh_hint_sent: bool = False,
+    ) -> None:
         self.code = code
         self.detail = detail
+        self.retryable = retryable
+        self.refresh_hint_sent = refresh_hint_sent
         super().__init__(f"{code}: {detail}" if detail else code)
 
 
@@ -307,32 +322,43 @@ def _build_snapshot_and_status(
             "master_identity_mismatch",
             f"expected provider {expected_provider!r}, got {identity.get('provider')!r}",
         )
-    if inventory.get("outcome") != "complete":
-        raise MasterUnavailableError(
-            "master_inventory_incomplete", str(inventory.get("outcome") or "unknown"),
-        )
+    inv_outcome = str(inventory.get("outcome") or "unknown")
     inv_observed = inventory.get("observed_at")
     now = response.get("now")
     ref_now = (
         float(now) if isinstance(now, (int, float)) and not isinstance(now, bool) else clock()
     )
-    if (
-        not isinstance(inv_observed, (int, float))
-        or isinstance(inv_observed, bool)
-        or ref_now - float(inv_observed) > max_age_seconds
-    ):
-        raise MasterUnavailableError("master_inventory_stale", "inventory observation expired")
     entry = next(
         (item for item in pulls if isinstance(item, dict) and item.get("number") == number),
         None,
     )
+    if not has_fresh_single_pr_facts(entry, ref_now=ref_now, max_age_seconds=max_age_seconds):
+        if inv_outcome != "complete":
+            raise MasterUnavailableError(
+                "master_inventory_incomplete", inv_outcome, retryable=True,
+            )
+        if (
+            not isinstance(inv_observed, (int, float))
+            or isinstance(inv_observed, bool)
+            or ref_now - float(inv_observed) > max_age_seconds
+        ):
+            raise MasterUnavailableError(
+                "master_inventory_stale", "inventory observation expired", retryable=True,
+            )
     if entry is None:
-        raise MasterUnavailableError("master_pr_not_found", f"{repo}#{number}")
+        raise MasterUnavailableError("master_pr_not_found", f"{repo}#{number}", retryable=True)
     if entry.get("error"):
-        raise MasterUnavailableError("master_pr_observation_error", str(entry["error"]))
+        err_text = str(entry["error"])
+        raise MasterUnavailableError(
+            "master_pr_observation_error",
+            err_text,
+            retryable=(err_text == "snapshot_unavailable"),
+        )
     facts = entry.get("facts")
     if not isinstance(facts, dict):
-        raise MasterUnavailableError("master_pr_facts_unavailable", f"{repo}#{number}")
+        raise MasterUnavailableError(
+            "master_pr_facts_unavailable", f"{repo}#{number}", retryable=True,
+        )
     pr_observed = entry.get("observed_at")
     pr_state = str(facts.get("pr_state") or "open")
     merged = bool(facts.get("merged", False))
@@ -343,7 +369,7 @@ def _build_snapshot_and_status(
         or isinstance(pr_observed, bool)
         or ref_now - float(pr_observed) > max_age_seconds
     ):
-        raise MasterUnavailableError("master_pr_stale", f"{repo}#{number}")
+        raise MasterUnavailableError("master_pr_stale", f"{repo}#{number}", retryable=True)
     raw_mergeable = facts.get("mergeable")
     mergeable = "" if raw_mergeable is None else ("MERGEABLE" if raw_mergeable else "CONFLICTING")
     review_decision = _derive_review_decision(facts)
@@ -397,6 +423,7 @@ def _build_snapshot_and_status(
         "source": "master",
         "observedAt": pr_observed,
         "inventoryObservedAt": inv_observed,
+        "inventoryOutcome": inv_outcome,
         "eventCursor": response.get("cursor"),
     }
     return snapshot, status
@@ -412,6 +439,7 @@ class _TargetBinding:
     provider: str
     endpoint: str
     author_exclusions_supported: bool = False
+    refresh_hint_supported: bool = False
 
 
 def _validate_target_slug(target: str) -> str:
@@ -432,11 +460,15 @@ class MasterClient:
         credential_runner: (
             Callable[[tuple[str, ...], float], subprocess.CompletedProcess[str]] | None
         ) = None,
+        sleep: Callable[[float], None] = time.sleep,
+        cold_retry_delays: tuple[float, ...] = DEFAULT_COLD_RETRY_DELAYS,
     ) -> None:
         self.config = config
         self._clock = clock
         self._monotonic = monotonic_clock
         self._credential_runner = credential_runner
+        self._sleep = sleep
+        self._cold_retry_delays = tuple(max(0.0, float(d)) for d in cold_retry_delays)
         self._discovered_targets: dict[str, str] | None = None
         self._ambiguous_repos: set[str] = set()
         self._discovered_at: float | None = None
@@ -547,8 +579,11 @@ class MasterClient:
 
     def _exchange(
         self, method: str, path: str, body: dict[str, Any] | None = None,
+        *, accepted_statuses: tuple[int, ...] = (200,), deadline_override: float | None = None,
     ) -> dict[str, Any]:
         deadline = self._monotonic() + self.config.timeout_seconds
+        if deadline_override is not None:
+            deadline = min(deadline, deadline_override)
         raw = b""
         for attempt in range(2):
             remaining = deadline - self._monotonic()
@@ -571,7 +606,7 @@ class MasterClient:
             try:
                 with self._opener().open(req, timeout=remaining) as resp:
                     status = getattr(resp, "status", 200)
-                    if status != 200:
+                    if status not in accepted_statuses:
                         raise MasterUnavailableError("master_http_error", f"HTTP {status}")
                     raw = self._read_bounded(resp, deadline=deadline)
                 break
@@ -657,6 +692,12 @@ class MasterClient:
             and type(ae.get("max_authors")) is int
             and ae["max_authors"] >= 1
         )
+        rh = payload.get("refresh_hint")
+        refresh_hint_supported = (
+            isinstance(rh, dict)
+            and rh.get("supported") is True
+            and rh.get("protocol") == REFRESH_HINT_PROTOCOL
+        )
         self._bindings[slug] = _TargetBinding(
             protocol=payload["protocol"],
             namespace=payload["namespace"],
@@ -666,6 +707,7 @@ class MasterClient:
             provider=str(identity.get("provider") or ""),
             endpoint=str(identity.get("endpoint") or ""),
             author_exclusions_supported=author_exclusions_supported,
+            refresh_hint_supported=refresh_hint_supported,
         )
         return payload
 
@@ -679,6 +721,7 @@ class MasterClient:
 
     def _repository_operation(
         self, target: str, operation: str, payload: dict[str, Any],
+        *, deadline_override: float | None = None,
     ) -> dict[str, Any]:
         binding = self._binding(target)
         if "exclude_authors" in payload and not binding.author_exclusions_supported:
@@ -687,13 +730,12 @@ class MasterClient:
                 f"target {binding.target!r} does not advertise author-exclusions support",
             )
         envelope = {
-            "protocol": binding.protocol,
-            "namespace": binding.namespace,
-            "repository_key": binding.repository_key,
-            "request": payload,
+            "protocol": binding.protocol, "namespace": binding.namespace,
+            "repository_key": binding.repository_key, "request": payload,
         }
         response = self._exchange(
             "POST", f"/v1/repositories/{binding.target}/{operation}", envelope,
+            deadline_override=deadline_override,
         )
         if (
             response.get("protocol") != binding.protocol
@@ -843,6 +885,63 @@ class MasterClient:
         """Record an observed PR snapshot upstream to refresh activity or retire terminal PRs."""
         return self._subscription_operation("observe", validate_observe_request(payload))
 
+    def refresh_hint(
+        self, target: str, number: int, *, deadline_override: float | None = None,
+    ) -> dict[str, Any]:
+        """Request a bounded prioritized refresh of one PR on a refresh-hint-capable master."""
+        pr_number = validate_refresh_hint_number(number)
+        binding = self._binding(target)
+        if not binding.refresh_hint_supported:
+            raise MasterUnavailableError(
+                "master_refresh_hint_unsupported",
+                f"target {binding.target!r} does not advertise refresh-hint support",
+            )
+        envelope = {
+            "protocol": binding.protocol, "namespace": binding.namespace,
+            "repository_key": binding.repository_key, "request": {"number": pr_number},
+        }
+        response = self._exchange(
+            "POST", f"/v1/repositories/{binding.target}/refresh-hint",
+            envelope, accepted_statuses=(200, 202), deadline_override=deadline_override,
+        )
+        if (
+            response.get("protocol") != binding.protocol
+            or response.get("namespace") != binding.namespace
+            or response.get("repository_key") != binding.repository_key
+            or response.get("target") != binding.target
+            or not isinstance(response.get("result"), dict)
+        ):
+            raise MasterUnavailableError(
+                "master_response_invalid", "invalid refresh-hint response envelope",
+            )
+        return dict(response["result"])
+
+    def _query_and_build_pr(
+        self, binding: _TargetBinding, repo: str, number: int,
+        *, expected_provider: str | None = None, deadline_override: float | None = None,
+    ) -> tuple[PRSnapshot, dict[str, Any]]:
+        response = self._repository_operation(
+            binding.target, "query", {"number": number}, deadline_override=deadline_override,
+        )
+        resp_identity = response.get("identity") if isinstance(response, dict) else None
+        resp_provider = resp_identity.get("provider") if isinstance(resp_identity, dict) else None
+        resp_endpoint = resp_identity.get("endpoint") if isinstance(resp_identity, dict) else None
+        if (
+            not isinstance(resp_provider, str) or not resp_provider.strip()
+            or not isinstance(resp_endpoint, str) or not resp_endpoint.strip()
+            or resp_provider.casefold() != binding.provider.casefold()
+            or resp_endpoint.rstrip("/") != binding.endpoint.rstrip("/")
+        ):
+            raise MasterUnavailableError(
+                "master_identity_mismatch",
+                f"query identity differs from target binding ({binding.provider} {binding.endpoint})",
+            )
+        return _build_snapshot_and_status(
+            repo=repo, number=number, response=response,
+            max_age_seconds=self.config.max_age_seconds, clock=self._clock,
+            expected_provider=expected_provider or binding.provider,
+        )
+
     def fetch_pr(
         self, repo: str, number: int, *, expected_provider: str | None = None,
     ) -> tuple[PRSnapshot, dict[str, Any]]:
@@ -866,31 +965,15 @@ class MasterClient:
                 "master_identity_mismatch",
                 f"expected provider {expected_provider!r}, target bound to {binding.provider!r}",
             )
-        response = self.query(target, {"number": number})
-        resp_identity = response.get("identity") if isinstance(response, dict) else None
-        resp_provider = (
-            resp_identity.get("provider") if isinstance(resp_identity, dict) else None
-        )
-        resp_endpoint = (
-            resp_identity.get("endpoint") if isinstance(resp_identity, dict) else None
-        )
-        if (
-            not isinstance(resp_provider, str) or not resp_provider.strip()
-            or not isinstance(resp_endpoint, str) or not resp_endpoint.strip()
-            or resp_provider.casefold() != binding.provider.casefold()
-            or resp_endpoint.rstrip("/") != binding.endpoint.rstrip("/")
-        ):
-            raise MasterUnavailableError(
-                "master_identity_mismatch",
-                f"query identity differs from target binding ({binding.provider} {binding.endpoint})",
-            )
-        return _build_snapshot_and_status(
-            repo=repo,
-            number=number,
-            response=response,
-            max_age_seconds=self.config.max_age_seconds,
-            clock=self._clock,
-            expected_provider=expected_provider or binding.provider,
+        return fetch_with_cold_recovery(
+            fetch_once=lambda dl: self._query_and_build_pr(
+                binding, repo, number, expected_provider=expected_provider, deadline_override=dl,
+            ),
+            send_hint=lambda dl: self.refresh_hint(binding.target, number, deadline_override=dl),
+            refresh_hint_supported=binding.refresh_hint_supported,
+            retry_delays=self._cold_retry_delays, timeout_seconds=self.config.timeout_seconds,
+            monotonic=self._monotonic, sleep=self._sleep, error_type=MasterUnavailableError,
+            make_error=lambda c, d, r, s: MasterUnavailableError(c, d, retryable=r, refresh_hint_sent=s),
         )
 
 
