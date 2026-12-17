@@ -898,14 +898,35 @@ def extract_incumbent_companion_config(
     return prev_image, prev_config_revision
 
 
+def _network_attachment_keys(container: dict[str, Any]) -> tuple[tuple[str, str], ...] | None:
+    """Extract sorted (network_name, network_id) attachments from NetworkSettings.Networks."""
+    settings = container.get("NetworkSettings")
+    if settings is None:
+        return None
+    if not isinstance(settings, dict):
+        return (("__invalid__", ""),)
+    networks = settings.get("Networks")
+    if networks is None:
+        return None
+    if not isinstance(networks, dict):
+        return (("__invalid__", ""),)
+    return tuple(
+        sorted(
+            (str(name), str(entry.get("NetworkID", "")) if isinstance(entry, dict) else "__invalid__")
+            for name, entry in networks.items()
+        )
+    )
+
+
 def assert_container_unchanged(
     before: dict[str, Any],
     after: dict[str, Any],
     *,
     fingerprint: Callable[[dict[str, Any]], str],
 ) -> None:
-    """Assert a container did not mutate or restart between two readback inspections."""
+    """Assert a container did not mutate, switch networks, or restart between two readback inspections."""
     if (fingerprint(after) != fingerprint(before)
+            or _network_attachment_keys(after) != _network_attachment_keys(before)
             or any(after.get("State", {}).get(key) != before["State"].get(key)
                    for key in ("Running", "Status", "Paused", "Restarting",
                                "Dead", "Pid", "StartedAt"))):

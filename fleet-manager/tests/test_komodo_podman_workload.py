@@ -2424,3 +2424,56 @@ def test_podman_trusted_systemd_readback_accepts_podman_5_4_safe_tmpfs_defaults(
                 podman_socket=PODMAN_SOCK,
                 trusted_systemd=True,
             )
+
+
+def test_assert_container_unchanged_rejects_podman_bridge_network_drift() -> None:
+    """Changing NetworkSettings.Networks between paired Podman inspections must fail closed."""
+    from fleet_manager.komodo_workload_specs import assert_container_unchanged
+
+    base: dict[str, Any] = {
+        "Id": "e" * 64,
+        "Image": RAW_IMAGE_HEX,
+        "Config": {
+            "Image": IMAGE,
+            "User": "1000:1000",
+            "Env": ["PATH=/usr/bin"],
+            "Cmd": ["run"],
+            "Entrypoint": [],
+            "Labels": {"fleet-manager.owner": "owner-ref"},
+        },
+        "State": {
+            "Running": True,
+            "Status": "running",
+            "Paused": False,
+            "Restarting": False,
+            "Dead": False,
+            "Pid": 55,
+            "StartedAt": "2026-06-01T00:00:00Z",
+        },
+        "HostConfig": {
+            "Privileged": False,
+            "Memory": 536870912,
+            "MemorySwap": 536870912,
+            "NetworkMode": "bridge",
+        },
+        "NetworkSettings": {
+            "Networks": {"worker-stack_default": {"NetworkID": "net-1"}},
+        },
+        "Mounts": [],
+    }
+    same = deepcopy(base)
+    assert_container_unchanged(base, same, fingerprint=native_fingerprint)
+
+    # Switch to a foreign network (same NetworkMode="bridge" & identical native_fingerprint!)
+    switched_name = deepcopy(base)
+    switched_name["NetworkSettings"]["Networks"] = {"foreign_net": {"NetworkID": "net-2"}}
+    assert native_fingerprint(switched_name) == native_fingerprint(base)
+    with pytest.raises(PlanError, match="changed during readback"):
+        assert_container_unchanged(base, switched_name, fingerprint=native_fingerprint)
+
+    # Recreated network with different NetworkID also fails closed
+    switched_id = deepcopy(base)
+    switched_id["NetworkSettings"]["Networks"] = {"worker-stack_default": {"NetworkID": "net-999"}}
+    with pytest.raises(PlanError, match="changed during readback"):
+        assert_container_unchanged(base, switched_id, fingerprint=native_fingerprint)
+
