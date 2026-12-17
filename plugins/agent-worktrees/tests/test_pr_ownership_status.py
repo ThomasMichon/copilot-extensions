@@ -89,7 +89,8 @@ def selected(
         (allocation_link_discovery, "registered_projects"), (pr_sweep, "collect_local"),
         (pr_sweep, "provider_inventory"), (providers, "resolve_token"),
         (providers, "account_token_for_slug"), (providers, "actor_viewer_permission"),
-        (GitHubProvider, "list_open_pull_records"), (GiteaProvider, "_curl"),
+        (GitHubProvider, "list_open_pull_records"),
+        (GiteaProvider, "list_open_pull_records"), (GiteaProvider, "_curl"),
         (git_ops, "git"),
         (cfg, "load_project_config"),
         (session_projection, "read"), (session_projection, "is_restored"),
@@ -165,11 +166,58 @@ def test_refresh_routes_share_registry_and_keep_authorities_distinct(
     monkeypatch.setattr(repos, "list_repos", entries)
     result = status.read_status("source-wt", config)
     routes = {route["authority"]: route for route in result["refresh_routes"] if route["authority"]}
-    assert routes["forge.example"]["status"] == ("configured" if provider == "github" else "unavailable")
+    assert routes["forge.example"]["status"] == "configured"
+    assert routes["forge.example"]["command"] == [
+        "--project", "source", "pr-sweep", "example/widgets", "--json",
+    ]
     assert routes["github.com"]["status"] == "unavailable"
     assert routes["github.com"]["command"] is None
     assert registry_reads == [True]
     assert len(result["open_prs"]) == 2
+
+
+def test_gitea_path_prefixed_refresh_route_and_unsupported_provider_error(
+    selected: tuple[cfg.Config, Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config, source_path, _parent_path = selected
+    gitea_config = replace(config, repos={"source": replace(
+        config.default_repo,
+        pr=cfg.PRConfig(provider="gitea", api_base="https://forge.example/gitea"),
+    )})
+    source = tracking.load_record(source_path)
+    source.prs = [tracking.PRRecord(
+        state="open", provider="gitea", repo="example/widgets", number=9,
+        url="https://forge.example/gitea/example/widgets/pulls/9",
+    )]
+    source_path.unlink()
+    tracking.save_record(source, source_path)
+    monkeypatch.setattr(repos, "list_repos", lambda **_kwargs: [
+        repos.RepoEntry(name="source", remote="https://forge.example/gitea/example/widgets.git"),
+    ])
+    result = status.read_status("source-wt", gitea_config)
+    assert result["refresh_routes"][0]["status"] == "configured"
+    assert result["refresh_routes"][0]["authority"] == "forge.example/gitea"
+    assert result["refresh_commands"] == [
+        ["--project", "source", "pr-sweep", "example/widgets", "--json"],
+    ]
+
+    # Azure DevOps still does not implement repository PR inventories.
+    ado_config = replace(config, repos={"source": replace(
+        config.default_repo,
+        pr=cfg.PRConfig(provider="azure-devops", api_base="https://dev.azure.com/org"),
+    )})
+    source.prs = [tracking.PRRecord(
+        state="open", provider="azure-devops", repo="project/widgets", number=4,
+        url="https://dev.azure.com/org/project/_git/widgets/pullrequest/4",
+    )]
+    source_path.unlink()
+    tracking.save_record(source, source_path)
+    monkeypatch.setattr(repos, "list_repos", lambda **_kwargs: [
+        repos.RepoEntry(name="source", remote="https://dev.azure.com/org/project/_git/widgets"),
+    ])
+    ado_result = status.read_status("source-wt", ado_config)
+    assert ado_result["refresh_routes"][0]["status"] == "unavailable"
+    assert "does not support repository PR inventories" in ado_result["refresh_routes"][0]["error"]
 
 
 def test_mixed_case_registration_preserves_executable_target_spelling(

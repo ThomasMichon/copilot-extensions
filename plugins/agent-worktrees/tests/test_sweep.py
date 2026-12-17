@@ -449,3 +449,252 @@ def test_self_heal_noop_when_nothing_qualifies(monkeypatch):
     monkeypatch.setattr(sweep, "safe_of", lambda claim, config: True)
     assert sweep.self_heal(rec, types.SimpleNamespace(), save=False) == []
     assert rec.resources[0].state == "active"
+
+
+# ── Gitea PR merge checks (#16633) ───────────────────────────────────────────
+
+def _gitea_config(
+    api_base: str = "https://gitea.example.test",
+    *,
+    token_env: str = "TEST_GITEA_TOKEN",
+    provider: str = "gitea",
+):
+    from agent_worktrees import config as cfg
+    return cfg.Config(
+        srcroot="/tmp/src",
+        machine="worker-a",
+        platform="linux",
+        repo_name="demo",
+        repos={
+            "demo": cfg.RepoConfig(
+                anchor="/tmp/src/demo",
+                worktree_root="/tmp/src/worktrees",
+                pr=cfg.PRConfig(
+                    enabled=True,
+                    provider=provider,
+                    api_base=api_base,
+                    token_env=token_env,
+                ),
+            ),
+        },
+    )
+
+
+def test_gitea_pr_url_parts_parses_valid_and_rejects_invalid():
+    assert sweep._gitea_pr_url_parts("https://gitea.example.test/owner/repo/pulls/123") == (
+        "https", "gitea.example.test", None, "", "owner/repo", 123,
+    )
+    assert sweep._gitea_pr_url_parts(
+        "http://gitea.example.test:3000/gitea/owner/repo/pulls/45/",
+    ) == ("http", "gitea.example.test", 3000, "/gitea", "owner/repo", 45)
+    assert sweep._gitea_pr_url_parts(
+        tracking_claims.canonicalize_ref("pr", "https://gitea.example.test/owner/repo/pulls/9"),
+    ) == ("https", "gitea.example.test", None, "", "owner/repo", 9)
+    # Wrong kind, GitHub /pull/, query/fragment, userinfo, dot-segments, non-positive
+    for bad in (
+        "issue:https://gitea.example.test/owner/repo/pulls/9",
+        "https://gitea.example.test/owner/repo/pull/9",
+        "https://gitea.example.test/owner/repo/pulls/0",
+        "https://gitea.example.test/owner/repo/pulls/9?tab=files",
+        "https://gitea.example.test/owner/repo/pulls/9#discussion",
+        "https://user:pass@gitea.example.test/owner/repo/pulls/9",
+        "https://gitea.example.test/../repo/pulls/9",
+        "owner/repo#9",
+        "123",
+    ):
+        assert sweep._gitea_pr_url_parts(bad) is None
+
+
+def test_gitea_pr_merged_tri_state_contract(monkeypatch):
+    from agent_worktrees import providers
+    from agent_worktrees.providers.base import ProviderError, PullResult
+
+    conf = _gitea_config()
+    monkeypatch.setenv("TEST_GITEA_TOKEN", "synthetic-token")
+    url = "https://gitea.example.test/owner/repo/pulls/123"
+    seen: list[tuple[str, int, str, str | None]] = []
+
+    class _FakeGitea:
+        name = "gitea"
+
+        def __init__(self, result: PullResult | Exception):
+            self._result = result
+
+        def get_pull(self, repo: str, number: int, *, api_base: str = "", token: str | None = None):
+            seen.append((repo, number, api_base, token))
+            if isinstance(self._result, Exception):
+                raise self._result
+            return self._result
+
+    # Definitively merged -> True
+    monkeypatch.setattr(
+        providers, "get_provider",
+        lambda _name: _FakeGitea(PullResult(number=123, state="merged", merged=True)),
+    )
+    assert sweep.pr_merged(url, conf) is True
+    assert seen == [("owner/repo", 123, "https://gitea.example.test", "synthetic-token")]
+
+    # Open -> None (spare)
+    monkeypatch.setattr(
+        providers, "get_provider",
+        lambda _name: _FakeGitea(PullResult(number=123, state="open", merged=False)),
+    )
+    assert sweep.pr_merged(url, conf) is None
+
+    # Closed but unmerged -> None (spare)
+    monkeypatch.setattr(
+        providers, "get_provider",
+        lambda _name: _FakeGitea(PullResult(number=123, state="closed", merged=False)),
+    )
+    assert sweep.pr_merged(url, conf) is None
+
+    # API / network error -> None (spare, never raises)
+    monkeypatch.setattr(
+        providers, "get_provider",
+        lambda _name: _FakeGitea(ProviderError("HTTP 500")),
+    )
+    assert sweep.pr_merged(url, conf) is None
+
+
+def test_gitea_pr_merged_spares_unconfigured_host_and_missing_token(monkeypatch):
+    from agent_worktrees import pr_config, providers
+
+    conf = _gitea_config(api_base="https://gitea.example.test/gitea")
+    monkeypatch.setattr(
+        pr_config, "resolve_repo_config_for_slug",
+        lambda *_a, **_k: pr_config.ForeignRepoResolution(None),
+    )
+    monkeypatch.setattr(
+        providers, "get_provider",
+        lambda _name: (_ for _ in ()).throw(AssertionError("provider should not be called")),
+    )
+    # Different host -> spare without querying provider
+    assert sweep.pr_merged("https://unconfigured.example.test/owner/repo/pulls/7", conf) is None
+    # Same host but wrong base prefix -> spare without querying provider
+    assert sweep.pr_merged("https://gitea.example.test/owner/repo/pulls/7", conf) is None
+    # Matching host+prefix, but token missing -> spare without querying provider
+    monkeypatch.delenv("TEST_GITEA_TOKEN", raising=False)
+    assert sweep.pr_merged("https://gitea.example.test/gitea/owner/repo/pulls/7", conf) is None
+
+
+def test_gitea_pr_merged_uses_foreign_registered_repo_binding(monkeypatch):
+    from agent_worktrees import config as cfg, pr_config, providers
+    from agent_worktrees.providers.base import PullResult
+
+    github_conf = _gitea_config(api_base="", provider="github")
+    foreign_repo = cfg.RepoConfig(
+        anchor="/tmp/foreign",
+        worktree_root="/tmp/foreign-wt",
+        pr=cfg.PRConfig(
+            enabled=True,
+            provider="gitea",
+            api_base="https://forge.example.test",
+            token_env="FOREIGN_GITEA_TOKEN",
+        ),
+    )
+    monkeypatch.setenv("FOREIGN_GITEA_TOKEN", "foreign-token")
+    monkeypatch.setattr(
+        pr_config, "resolve_repo_config_for_slug",
+        lambda _cfg, slug, **_k: pr_config.ForeignRepoResolution(foreign_repo, "foreign")
+        if slug == "team/service" else pr_config.ForeignRepoResolution(None),
+    )
+    calls = []
+
+    class _FakeGitea:
+        def get_pull(self, repo, number, *, api_base="", token=None):
+            calls.append((repo, number, api_base, token))
+            return PullResult(number=number, state="merged", merged=True)
+
+    monkeypatch.setattr(providers, "get_provider", lambda _name: _FakeGitea())
+    assert sweep.pr_merged("https://forge.example.test/team/service/pulls/88", github_conf) is True
+    assert calls == [("team/service", 88, "https://forge.example.test", "foreign-token")]
+
+
+def test_claims_sweep_dry_run_and_apply_release_merged_gitea_pr(
+    tmp_path, monkeypatch, capfd,
+):
+    import argparse
+    import json
+    from machine_transport import LocalExecutionContext
+    import agent_worktrees.__main__ as m
+    from agent_worktrees import claim_history, config as cfg, providers, record_reporting
+    from agent_worktrees.providers.base import PullResult
+
+    tdir = tmp_path / ".demo" / "worktrees"
+    tdir.mkdir(parents=True)
+    monkeypatch.setattr(cfg, "project_dir", lambda name=None: tmp_path / f".{name}")
+    monkeypatch.setattr(cfg, "tracking_dir", lambda: tdir)
+    platform = cfg.detect_platform()
+    reporter = LocalExecutionContext("worker-a", "worker-a", platform, "worker-a", None)
+    monkeypatch.setattr(record_reporting, "local_context", lambda *_a, **_k: reporter)
+    conf = cfg.Config(
+        srcroot=str(tmp_path),
+        machine="worker-a",
+        platform=platform,
+        repo_name="demo",
+        repos={
+            "demo": cfg.RepoConfig(
+                anchor=str(tmp_path),
+                worktree_root=str(tmp_path / ".demo"),
+                pr=cfg.PRConfig(
+                    enabled=True,
+                    provider="gitea",
+                    api_base="https://gitea.example.test",
+                    token_env="TEST_GITEA_TOKEN",
+                ),
+            ),
+        },
+    )
+    monkeypatch.setattr(cfg, "load_config", lambda *a, **k: conf)
+    monkeypatch.setenv("TEST_GITEA_TOKEN", "synthetic-token")
+
+    merged_url = "https://gitea.example.test/owner/repo/pulls/10"
+    open_url = "https://gitea.example.test/owner/repo/pulls/11"
+    rec = tracking.create_new_record(
+        "wt-gitea", "worktree/wt-gitea", str(tmp_path / ".demo" / "wt-gitea"), "demo",
+        "worker-a", platform, tdir,
+    )
+    for url in (merged_url, open_url):
+        tracking.add_resource_claim(
+            rec,
+            tracking.ResourceClaim(
+                kind="pr", ref=url, created_at=tracking._now_iso(), state="active",
+            ),
+            save=False,
+        )
+    tracking.save_record(rec, tdir / "wt-gitea.yaml")
+
+    query_counts: dict[int, int] = {}
+
+    class _FakeGitea:
+        def get_pull(self, repo, number, *, api_base="", token=None):
+            query_counts[number] = query_counts.get(number, 0) + 1
+            if number == 10:
+                return PullResult(number=10, state="merged", merged=True)
+            return PullResult(number=11, state="open", merged=False)
+
+    monkeypatch.setattr(providers, "get_provider", lambda _name: _FakeGitea())
+
+    # Dry-run identifies only the merged PR without mutating on-disk state.
+    rc = m.cmd_claims(argparse.Namespace(target=["sweep"], apply=False, json=True))
+    assert rc == 0
+    dry = json.loads(capfd.readouterr().out)
+    assert dry["applied"] is False and dry["count"] == 1
+    assert dry["reclaimed"][0] == {
+        "owner": "wt-gitea", "kind": "pr", "ref": merged_url,
+    }
+    assert query_counts == {10: 1, 11: 1}  # memoized across gone_of + safe_of
+    still_active = tracking.load_record(tdir / "wt-gitea.yaml")
+    assert [c.state for c in still_active.resources] == ["active", "active"]
+
+    # --apply settles merged Gitea PR as released and records history note="merged".
+    rc = m.cmd_claims(argparse.Namespace(target=["sweep"], apply=True, json=True))
+    assert rc == 0
+    applied = json.loads(capfd.readouterr().out)
+    assert applied["applied"] is True and applied["count"] == 1
+    updated = tracking.load_record(tdir / "wt-gitea.yaml")
+    assert [c.state for c in updated.resources] == ["released", "active"]
+    events = claim_history.history_for_ref(merged_url)
+    assert [e["event"] for e in events] == ["released"]
+    assert events[0]["note"] == "merged"
+
