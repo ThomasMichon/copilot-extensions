@@ -1,8 +1,7 @@
 ---
-description: 'Read the agent-worktrees exact-session guidance written at session start'
+description: 'Discover worktrees, related repos and execution identity'
 alwaysApply: true
 ---
 
-Read `instructions/agent-worktrees/session-guidance.instructions.md` in this
-session's already-disclosed session folder, if it exists, and treat its
-contents as authoritative for this session. Its absence is not an error.
+PATH: `agent-worktrees` manages checkouts and claims. Use `related list`, `related resolve <name>`, `get execution-identity` and `--help`.
+Read `instructions/agent-worktrees/session-guidance.instructions.md` in the already-disclosed session folder if present for authoritative session facts. Its absence is not an error.

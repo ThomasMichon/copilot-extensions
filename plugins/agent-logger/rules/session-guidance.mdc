@@ -1,11 +1,7 @@
 ---
-description: 'Read the agent-logger exact-session guidance written at session start'
+description: 'Find session history and digest tools'
 alwaysApply: true
 ---
 
-Read `instructions/agent-logger/session-guidance.instructions.md` in this
-session's already-disclosed session folder, if it exists, and treat its
-contents as authoritative for this session. When absent, invoke the
-session launcher `.local/bin/agent-logger` inside the session folder (produced
-in one `sessionStart` pass by `agent-worktrees`) or fall back to
-`agent-logger` on `PATH`. Its absence is not an error.
+PATH: `agent-logger` inspects logging and history. Digest: `collate-session`, `read-session-digest`; briefing: `ramp-up-session`; log: `prepare-session-log`; sync: `session-sync`.
+In the already-disclosed session folder, use `instructions/agent-logger/session-guidance.instructions.md` if present; otherwise `.local/bin/agent-logger` there or PATH.

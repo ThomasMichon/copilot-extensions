@@ -8,6 +8,8 @@ tests cover its contract and apply it to every shipped rule. See
 from __future__ import annotations
 
 import importlib.util
+import json
+import re
 from pathlib import Path
 
 import pytest
@@ -20,6 +22,54 @@ assert _spec is not None and _spec.loader is not None
 checker = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(checker)
 rule_errors = checker.rule_errors
+
+
+@pytest.mark.parametrize(
+    "plugin",
+    json.loads((REPO / ".github/plugin/marketplace.json").read_text(encoding="utf-8"))["plugins"],
+    ids=lambda plugin: plugin["name"],
+)
+def test_each_enabled_plugin_advertises_its_own_entrypoint(plugin: dict[str, str]) -> None:
+    root = REPO / plugin["source"]
+    bodies = []
+    for rule in checker._plugin_rules(root):
+        header, body = rule.read_text(encoding="utf-8").split("\n---\n", 1)
+        if "alwaysApply: true" in header.splitlines():
+            bodies.append(body)
+    assert bodies, f"No always-on guidance for {plugin['name']}"
+    invocation = root / "payload-invocation.json"
+    scripts: list[str] = []
+    if invocation.is_file():
+        payload = json.loads(invocation.read_text(encoding="utf-8"))
+        scripts = [entry["command"] for entry in payload.get("commands", [payload])]
+        assert scripts
+    elif plugin["name"] == "agent-remote-driver":
+        # The independent Session Host application, not the connector, installs this CLI.
+        scripts = ["agent-remote-driver"]
+    if scripts:
+        for name in scripts:
+            assert any("PATH" in body and re.search(rf"`{re.escape(name)}(?:`| )", body)
+                       for body in bodies), f"Missing PATH hint for {name}"
+    else:
+        skills = [path.parent.name for path in (root / "skills").glob("*/SKILL.md")]
+        assert any(f"`{name}`" in body for name in skills for body in bodies), (
+            f"Missing skill hint for {plugin['name']}"
+        )
+
+
+def test_suite_discovery_keeps_distinct_routes_and_a_bounded_footprint() -> None:
+    for plugin, hints in {
+        "agent-worktrees": ("related list", "related resolve", "get execution-identity"),
+        "agent-machines": ("agent-machines plan",),
+        "agent-bridge": ("machines", "list --fleet", "send"),
+        "agent-dispatch": ("tasks", "card show"),
+    }.items():
+        pointer = checker.PLUGINS_DIR / plugin / "rules" / "session-guidance.mdc"
+        body = pointer.read_text(encoding="utf-8").split("\n---\n", 1)[1]
+        assert all(hint in body for hint in hints), plugin
+    # Count normalized source, not a model-specific token estimate.
+    total = sum(len(path.read_text(encoding="utf-8").encode()) for path in checker.shipped_rules())
+    assert total <= 30 * 1024, f"{total} rule bytes; move procedures to the owning skills"
 
 
 @pytest.mark.parametrize(
