@@ -300,19 +300,17 @@ class WebhookRelayMatch:
     """Declarative event/action/actor/state matcher for one relay rule."""
 
     event: str
+    repository: str
     actions: tuple[str, ...] = ()
     actors: tuple[str, ...] = ()
     actor_types: tuple[str, ...] = ()
     review_states: tuple[str, ...] = ()
     base_branches: tuple[str, ...] = ()
-    repository: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.event, str) or not _EVENT_RE.fullmatch(self.event):
             raise ValueError(f"invalid relay match event: {self.event!r}")
-        if self.repository is not None and (
-            not isinstance(self.repository, str) or not _REPO_RE.fullmatch(self.repository)
-        ):
+        if not isinstance(self.repository, str) or not _REPO_RE.fullmatch(self.repository):
             raise ValueError(f"invalid relay match repository: {self.repository!r}")
 
     @classmethod
@@ -335,11 +333,12 @@ class WebhookRelayMatch:
         if not isinstance(raw_event, str) or not raw_event.strip():
             raise ValueError("relay match requires a non-empty event")
         repo_raw = raw.get("repository")
-        repo = repo_raw.strip() if isinstance(repo_raw, str) and repo_raw.strip() else None
-        if repo_raw is not None and repo is None:
-            raise ValueError("relay match repository must be a non-empty owner/repo string")
+        repo = repo_raw.strip() if isinstance(repo_raw, str) and repo_raw.strip() else ""
+        if not repo or not _REPO_RE.fullmatch(repo):
+            raise ValueError("relay match requires an explicit owner/repo repository")
         return cls(
             event=raw_event.strip().casefold(),
+            repository=repo,
             actions=_str_tuple(raw.get("actions"), field="actions", lowercase=True),
             actors=_str_tuple(raw.get("actors"), field="actors", lowercase=True),
             actor_types=_str_tuple(raw.get("actor_types"), field="actor_types", lowercase=True),
@@ -349,11 +348,12 @@ class WebhookRelayMatch:
             base_branches=_str_tuple(
                 raw.get("base_branches"), field="base_branches", lowercase=False
             ),
-            repository=repo,
         )
 
     def matches(self, facts: WebhookEventFacts) -> bool:
         if facts.event.casefold() != self.event:
+            return False
+        if facts.repository is None or facts.repository.casefold() != self.repository.casefold():
             return False
         if self.actions and (facts.action is None or facts.action.casefold() not in self.actions):
             return False
@@ -369,10 +369,6 @@ class WebhookRelayMatch:
             return False
         if self.base_branches and (
             facts.base_ref is None or facts.base_ref not in self.base_branches
-        ):
-            return False
-        if self.repository is not None and (
-            facts.repository is None or facts.repository.casefold() != self.repository.casefold()
         ):
             return False
         return True

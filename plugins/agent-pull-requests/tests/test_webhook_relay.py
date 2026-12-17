@@ -398,11 +398,14 @@ def test_fact_extraction_and_matchers_github_and_gitea() -> None:
     gitea_matcher = WebhookRelayMatch.parse(
         {
             "event": "pull_request_approved",
+            "repository": "org/private",
             "actors": ["reviewer-bot"],
             "review_states": ["approved"],
         }
     )
     assert gitea_matcher.matches(gitea_facts)
+    with pytest.raises(ValueError, match="repository"):
+        WebhookRelayMatch.parse({"event": "pull_request_approved"})
 
 
 def test_resolve_relay_token_raw_and_json_envelope() -> None:
@@ -704,6 +707,78 @@ def test_egress_rate_limit_enforced_across_backlog_window_boundary() -> None:
 
     assert len(forge.requests) == 2
     assert all(o.ok for o in outcomes)
+
+
+def test_concurrent_close_waits_for_drain_and_non_pr_events_do_not_coalesce() -> None:
+    gate = threading.Event()
+    entered = threading.Event()
+    second_close_done = threading.Event()
+    outcomes: list[RelayDeliveryOutcome] = []
+
+    def gated_token(_rule: Any, _timeout: float) -> str:
+        entered.set()
+        gate.wait(timeout=5.0)
+        return "gho_close_tok"
+
+    with _MockForgeServer(responses=[204, 204]) as forge:
+        cfg = WebhookRelayConfig.parse(
+            _wrap_config(
+                [
+                    _base_rule_dict(
+                        rule_id="deploy-relay",
+                        api_base=forge.url,
+                        extra_match={
+                            "event": "deployment_status",
+                            "actions": ["created"],
+                            "actors": [],
+                            "review_states": [],
+                            "base_branches": [],
+                            "repository": "octocat/example",
+                        },
+                        extra_dispatch={
+                            "cooldown_seconds": 60.0,
+                            "payload_fields": ["event", "action"],
+                        },
+                    )
+                ],
+                max_concurrent=1,
+            ),
+            require_credential_command=False,
+            allow_loopback_http=True,
+        )
+        dispatcher = WebhookRelayDispatcher(
+            cfg,
+            token_provider=gated_token,
+            on_outcome=outcomes.append,
+        )
+        body = json.dumps(
+            {"action": "created", "repository": {"full_name": "octocat/example"}}
+        ).encode("utf-8")
+        # Two distinct non-PR deliveries within 60s cooldown must BOTH queue (never coalesce).
+        assert (
+            dispatcher.submit("example", "deployment_status", "dep-1", body)[0].status == "queued"
+        )
+        assert entered.wait(timeout=5.0)
+        assert (
+            dispatcher.submit("example", "deployment_status", "dep-2", body)[0].status == "queued"
+        )
+
+        # Simulate SIGTERM daemon thread + main-thread finally calling close() concurrently.
+        t1 = threading.Thread(target=dispatcher.close, kwargs={"timeout": 5.0})
+        t2 = threading.Thread(
+            target=lambda: (dispatcher.close(timeout=5.0), second_close_done.set())
+        )
+        t1.start()
+        t2.start()
+        # Neither close() caller may return while the in-flight dispatch is still blocked.
+        assert not second_close_done.wait(timeout=0.15)
+        gate.set()
+        t1.join(timeout=5.0)
+        t2.join(timeout=5.0)
+        assert second_close_done.is_set()
+
+    assert len(forge.requests) == 2
+    assert len(outcomes) == 2 and all(o.ok for o in outcomes)
 
 
 def test_dispatcher_queue_full_and_dry_run_and_build_request() -> None:

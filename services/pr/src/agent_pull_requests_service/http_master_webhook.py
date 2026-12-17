@@ -47,6 +47,23 @@ def process_verified_webhook(
 
     relays = submit_relay(target, event_name, delivery_id, raw_body)
     if any(item.get("status") in RETRYABLE_RELAY_REJECTIONS for item in relays):
+        if kind == "refresh":
+            # Keep read-only observer refresh decoupled from outbound relay saturation.
+            try:
+                reader = reader_factory(target)
+                reader.deadline = deadline
+                ping_fn = getattr(reader, "webhook_ping", None)
+                if callable(ping_fn):
+                    ping_fn(event=event_name, delivery_id=delivery_id)
+            except (
+                LocalWebhookUnsupported,
+                OSError,
+                ValueError,
+                TypeError,
+                KeyError,
+                AttributeError,
+            ):
+                pass
         return 503, {
             "error": "webhook_relay_unavailable",
             "protocol": WEBHOOK_PROTOCOL,

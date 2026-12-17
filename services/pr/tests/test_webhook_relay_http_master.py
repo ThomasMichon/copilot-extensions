@@ -143,6 +143,7 @@ def test_http_master_webhook_relay_end_to_end() -> None:
                         "match": {
                             "event": "deployment_status",
                             "actions": ["created"],
+                            "repository": "octocat/example",
                         },
                         "dispatch": {
                             "provider": "github",
@@ -279,7 +280,9 @@ def test_http_master_webhook_relay_end_to_end() -> None:
                 assert "relays" not in human_doc
 
             # 4. Non-refresh event matched by relay rule is accepted (not dropped as ignored).
-            dep_body = json.dumps({"action": "created"}).encode("utf-8")
+            dep_body = json.dumps(
+                {"action": "created", "repository": {"full_name": "octocat/example"}}
+            ).encode("utf-8")
             dep_req = urllib.request.Request(
                 server.url + "/v1/webhooks/example",
                 data=dep_body,
@@ -305,7 +308,8 @@ def test_http_master_webhook_relay_end_to_end() -> None:
             thread.join(timeout=5)
 
     assert len(receiver.received) == 2
-    assert receiver.received[0] == {
+    by_event = {item["body"]["event_type"]: item for item in receiver.received}
+    assert by_event["maintainer-approval-review-submitted"] == {
         "path": "/repos/octocat/example/dispatches",
         "auth": ("Bear" + "er ") + fake_token,
         "body": {
@@ -313,7 +317,7 @@ def test_http_master_webhook_relay_end_to_end() -> None:
             "client_payload": {"pull_request_number": 321, "head_sha": _SHA},
         },
     }
-    assert receiver.received[1]["body"]["event_type"] == "deployment-observed"
+    assert "deployment-observed" in by_event
 
 
 def test_serve_master_cli_accepts_webhook_relay_config(tmp_path: Path) -> None:
@@ -330,7 +334,10 @@ def test_serve_master_cli_accepts_webhook_relay_config(tmp_path: Path) -> None:
                     {
                         "id": "r1",
                         "target": "example",
-                        "match": {"event": "pull_request_review"},
+                        "match": {
+                            "event": "pull_request_review",
+                            "repository": "octocat/example",
+                        },
                         "dispatch": {
                             "provider": "github",
                             "kind": "repository_dispatch",
@@ -383,7 +390,10 @@ def test_http_master_returns_503_on_relay_saturation_and_preserves_partial_dedup
                     {
                         "id": "rule-a",
                         "target": "example",
-                        "match": {"event": "pull_request_review"},
+                        "match": {
+                            "event": "pull_request_review",
+                            "repository": "octocat/example",
+                        },
                         "dispatch": {
                             "provider": "github",
                             "kind": "repository_dispatch",
@@ -396,7 +406,10 @@ def test_http_master_returns_503_on_relay_saturation_and_preserves_partial_dedup
                     {
                         "id": "rule-b",
                         "target": "example",
-                        "match": {"event": "pull_request_review"},
+                        "match": {
+                            "event": "pull_request_review",
+                            "repository": "octocat/example",
+                        },
                         "dispatch": {
                             "provider": "github",
                             "kind": "repository_dispatch",
@@ -428,7 +441,13 @@ def test_http_master_returns_503_on_relay_saturation_and_preserves_partial_dedup
         thread.start()
         try:
             # First delivery puts rule-a into the single worker and rule-b into queue slot 1/2.
-            body1 = json.dumps({"action": "submitted", "pull_request": {"number": 1}}).encode()
+            body1 = json.dumps(
+                {
+                    "action": "submitted",
+                    "pull_request": {"number": 1},
+                    "repository": {"full_name": "octocat/example"},
+                }
+            ).encode()
             req1 = urllib.request.Request(
                 server.url + "/v1/webhooks/example",
                 data=body1,
@@ -445,8 +464,14 @@ def test_http_master_returns_503_on_relay_saturation_and_preserves_partial_dedup
             assert entered.wait(timeout=5.0)
 
             # Second delivery hits partial admission: rule-a takes queue slot 2/2 (queued),
-            # rule-b hits queue_full -> HTTP 503 with rule-a dedup preserved.
-            body2 = json.dumps({"action": "submitted", "pull_request": {"number": 2}}).encode()
+            # rule-b hits queue_full -> HTTP 503 with rule-a dedup AND observer ping preserved.
+            body2 = json.dumps(
+                {
+                    "action": "submitted",
+                    "pull_request": {"number": 2},
+                    "repository": {"full_name": "octocat/example"},
+                }
+            ).encode()
             req2 = urllib.request.Request(
                 server.url + "/v1/webhooks/example",
                 data=body2,
@@ -467,6 +492,7 @@ def test_http_master_returns_503_on_relay_saturation_and_preserves_partial_dedup
                 ("rule-a", "queued"),
                 ("rule-b", "queue_full"),
             ]
+            assert ("pull_request_review", "sat-2") in reader.pings
 
             # Release worker; redelivering sat-2 deduplicates rule-a and queues rule-b -> 202.
             gate.set()

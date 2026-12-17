@@ -262,7 +262,7 @@ class _QueuedDispatch:
     rule: WebhookRelayRule
     facts: WebhookEventFacts
     delivery_key: tuple[str, str] | None
-    coalesce_key: tuple[str, str, int | None, str | None]
+    coalesce_key: tuple[str, str, int | None, str | None] | None
     prior_coalesce: float | None
     admitted_at: float
 
@@ -286,6 +286,7 @@ class WebhookRelayDispatcher:
         self._on_outcome = on_outcome
         self._lock = threading.Lock()
         self._closed = False
+        self._shutdown_done = threading.Event()
         self._stop = threading.Event()
         self._queue: queue.Queue[_QueuedDispatch | None] = queue.Queue(
             maxsize=config.max_queue_size
@@ -335,7 +336,7 @@ class WebhookRelayDispatcher:
     ) -> tuple[
         RelayAdmissionStatus,
         tuple[str, str] | None,
-        tuple[str, str, int | None, str | None],
+        tuple[str, str, int | None, str | None] | None,
         float | None,
         float,
     ]:
@@ -343,8 +344,16 @@ class WebhookRelayDispatcher:
         delivery_key = (
             (rule.id, facts.delivery_id) if facts.delivery_id is not None else None
         )
-        coalesce_key = (rule.id, facts.target, facts.pull_request_number, facts.head_sha)
-        prior_coalesce = self._coalesce_ts.get(coalesce_key)
+        # Only coalesce by PR/head identity when at least one of those fields is present;
+        # non-PR events must not collapse onto a shared (None, None) bucket.
+        coalesce_key = (
+            (rule.id, facts.target, facts.pull_request_number, facts.head_sha)
+            if (facts.pull_request_number is not None or facts.head_sha is not None)
+            else None
+        )
+        prior_coalesce = (
+            self._coalesce_ts.get(coalesce_key) if coalesce_key is not None else None
+        )
 
         if self._closed:
             return "closed", delivery_key, coalesce_key, prior_coalesce, now
@@ -354,7 +363,8 @@ class WebhookRelayDispatcher:
             return "duplicate_delivery", delivery_key, coalesce_key, prior_coalesce, now
 
         if (
-            rule.dispatch.cooldown_seconds > 0
+            coalesce_key is not None
+            and rule.dispatch.cooldown_seconds > 0
             and prior_coalesce is not None
             and (now - prior_coalesce) < rule.dispatch.cooldown_seconds
         ):
@@ -371,10 +381,11 @@ class WebhookRelayDispatcher:
             while len(self._seen_deliveries) > MAX_DELIVERY_HISTORY:
                 self._seen_deliveries.popitem(last=False)
 
-        self._coalesce_ts[coalesce_key] = now
-        self._coalesce_ts.move_to_end(coalesce_key)
-        while len(self._coalesce_ts) > MAX_DELIVERY_HISTORY:
-            self._coalesce_ts.popitem(last=False)
+        if coalesce_key is not None:
+            self._coalesce_ts[coalesce_key] = now
+            self._coalesce_ts.move_to_end(coalesce_key)
+            while len(self._coalesce_ts) > MAX_DELIVERY_HISTORY:
+                self._coalesce_ts.popitem(last=False)
 
         if rule.dispatch.dry_run:
             window.append(now)
@@ -386,13 +397,13 @@ class WebhookRelayDispatcher:
     def _release_reservation_locked(
         self,
         delivery_key: tuple[str, str] | None,
-        coalesce_key: tuple[str, str, int | None, str | None],
+        coalesce_key: tuple[str, str, int | None, str | None] | None,
         prior_coalesce: float | None,
         admitted_at: float,
     ) -> None:
         if delivery_key is not None and self._seen_deliveries.get(delivery_key) == admitted_at:
             self._seen_deliveries.pop(delivery_key, None)
-        if self._coalesce_ts.get(coalesce_key) == admitted_at:
+        if coalesce_key is not None and self._coalesce_ts.get(coalesce_key) == admitted_at:
             if prior_coalesce is None:
                 self._coalesce_ts.pop(coalesce_key, None)
             else:
@@ -632,55 +643,61 @@ class WebhookRelayDispatcher:
     def close(self, timeout: float = 5.0) -> None:
         """Close admission, drain accepted work within timeout, and report unsettled items."""
         with self._lock:
-            if self._closed:
-                return
-            self._closed = True
-            workers = list(self._workers)
-        deadline = time.monotonic() + max(0.1, timeout)
-        # Drain accepted dispatches before signaling workers to exit so graceful
-        # shutdown never silently discards already-acknowledged 202 work.
-        self.drain(timeout=max(0.0, deadline - time.monotonic()))
-        self._stop.set()
-        unsettled: list[_QueuedDispatch] = []
-        while True:
-            try:
-                leftover = self._queue.get_nowait()
-            except queue.Empty:
-                break
-            self._queue.task_done()
-            if leftover is not None:
-                unsettled.append(leftover)
-        for item in unsettled:
-            with self._lock:
-                self._decrement_pending_locked(item.rule.id)
-                self._release_reservation_locked(
-                    item.delivery_key,
-                    item.coalesce_key,
-                    item.prior_coalesce,
-                    item.admitted_at,
+            already_closing = self._closed
+            if not already_closing:
+                self._closed = True
+                workers = list(self._workers)
+        if already_closing:
+            self._shutdown_done.wait(timeout=max(0.1, timeout))
+            return
+        try:
+            deadline = time.monotonic() + max(0.1, timeout)
+            # Drain accepted dispatches before signaling workers to exit so graceful
+            # shutdown never silently discards already-acknowledged 202 work.
+            self.drain(timeout=max(0.0, deadline - time.monotonic()))
+            self._stop.set()
+            unsettled: list[_QueuedDispatch] = []
+            while True:
+                try:
+                    leftover = self._queue.get_nowait()
+                except queue.Empty:
+                    break
+                self._queue.task_done()
+                if leftover is not None:
+                    unsettled.append(leftover)
+            for item in unsettled:
+                with self._lock:
+                    self._decrement_pending_locked(item.rule.id)
+                    self._release_reservation_locked(
+                        item.delivery_key,
+                        item.coalesce_key,
+                        item.prior_coalesce,
+                        item.admitted_at,
+                    )
+                LOG.warning(
+                    "webhook relay rule=%s target=%s delivery=%s unsettled on shutdown",
+                    item.rule.id,
+                    item.facts.target,
+                    item.facts.delivery_id,
                 )
-            LOG.warning(
-                "webhook relay rule=%s target=%s delivery=%s unsettled on shutdown",
-                item.rule.id,
-                item.facts.target,
-                item.facts.delivery_id,
-            )
-            self._emit_outcome(
-                RelayDeliveryOutcome(
-                    rule_id=item.rule.id,
-                    target=item.facts.target,
-                    delivery_id=item.facts.delivery_id,
-                    ok=False,
-                    http_status=None,
-                    error="shutdown_unsettled",
-                    attempts=0,
+                self._emit_outcome(
+                    RelayDeliveryOutcome(
+                        rule_id=item.rule.id,
+                        target=item.facts.target,
+                        delivery_id=item.facts.delivery_id,
+                        ok=False,
+                        http_status=None,
+                        error="shutdown_unsettled",
+                        attempts=0,
+                    )
                 )
-            )
-        for _ in workers:
-            try:
-                self._queue.put_nowait(None)
-            except queue.Full:
-                break
-        for worker in workers:
-            remaining = max(0.05, deadline - time.monotonic())
-            worker.join(timeout=remaining)
+            for _ in workers:
+                try:
+                    self._queue.put_nowait(None)
+                except queue.Full:
+                    break
+            for worker in workers:
+                remaining = max(0.05, deadline - time.monotonic())
+                worker.join(timeout=remaining)
+        finally:
+            self._shutdown_done.set()

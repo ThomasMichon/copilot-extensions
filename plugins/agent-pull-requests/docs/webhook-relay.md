@@ -13,9 +13,11 @@ under an explicitly configured credential.
 
 ## Security and operational boundaries
 
-- **Verified ingress only:** Relay rules run only after constant-time
-  HMAC-SHA256 verification (`X-Hub-Signature-256` and/or `X-Gitea-Signature`)
-  succeeds on `POST /v1/webhooks/<target>`.
+- **Verified ingress and explicit repository binding:** Relay rules run only
+  after constant-time HMAC-SHA256 verification (`X-Hub-Signature-256` and/or
+  `X-Gitea-Signature`) succeeds on `POST /v1/webhooks/<target>`. Every rule
+  requires an explicit `match.repository` (`owner/repo`) so a shared webhook
+  secret cannot be abused to redirect deliveries across targets.
 - **Separate credential authority:** Relay rules never inherit ambient shell
   tokens or read-only PR observation credentials. Each live rule declares its
   own absolute `credential_command` argv (or an embedded host supplies an
