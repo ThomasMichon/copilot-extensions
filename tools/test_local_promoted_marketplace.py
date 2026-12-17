@@ -851,6 +851,21 @@ def test_sddl_explicit_user_access_detects_owner_rights_and_admin_owner() -> Non
         f"O:{user_sid}D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{user_sid})",
         user_sid, directory=True,
     )
+    # Inherit-only (IO) allow ACE grants no access to the directory itself.
+    assert not _publish._sddl_has_explicit_user_access(
+        f"O:{user_sid}D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICIIO;FA;;;{user_sid})",
+        user_sid, directory=True,
+    )
+    # Read+execute hex mask (0x001200a9) lacks FILE_GENERIC_WRITE and must fail check.
+    assert not _publish._sddl_has_explicit_user_access(
+        f"O:{user_sid}D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x001200a9;;;{user_sid})",
+        user_sid, directory=True,
+    )
+    # Hex mask covering FILE_GENERIC_READ | FILE_GENERIC_WRITE (0x0012019f / 0x001f01ff) passes.
+    assert _publish._sddl_has_explicit_user_access(
+        f"O:{user_sid}D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x0012019f;;;{user_sid})",
+        user_sid, directory=True,
+    )
     # Canonical explicit TokenUser SDDL (protected and inherited) passes.
     assert _publish._sddl_has_explicit_user_access(
         f"O:{user_sid}D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{user_sid})",
@@ -962,4 +977,101 @@ def test_windows_inplace_sync_repairs_legacy_owner_rights_dacl_and_pins_token_us
         )
     finally:
         selector_tmp.unlink(missing_ok=True)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows ACL regression tests")
+def test_windows_same_commit_unchanged_repairs_legacy_dacl_and_rejects_junction_ancestor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ctypes
+    from ctypes import wintypes
+
+    import _local_promoted_marketplace_publish as _publish
+    from source_preparation_process import procutil_module
+
+    owner_mod = procutil_module("_daemon_instance_owner")
+    user_sid = owner_mod._current_sids(os.getpid())[0]
+
+    def _apply_legacy_owner_rights_dacl(path: Path) -> None:
+        advapi, kernel = owner_mod._apis()
+        advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+            wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = wintypes.BOOL
+        advapi.GetSecurityDescriptorDacl.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(wintypes.BOOL),
+            ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.BOOL),
+        ]
+        advapi.GetSecurityDescriptorDacl.restype = wintypes.BOOL
+        advapi.SetNamedSecurityInfoW.argtypes = [
+            wintypes.LPWSTR, ctypes.c_int, wintypes.DWORD,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        advapi.SetNamedSecurityInfoW.restype = wintypes.DWORD
+        sd = ctypes.c_void_p()
+        assert advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)",
+            1, ctypes.byref(sd), None,
+        )
+        try:
+            present, dacl, defaulted = wintypes.BOOL(), ctypes.c_void_p(), wintypes.BOOL()
+            assert advapi.GetSecurityDescriptorDacl(
+                sd, ctypes.byref(present), ctypes.byref(dacl), ctypes.byref(defaulted),
+            )
+            assert present.value
+            assert advapi.SetNamedSecurityInfoW(
+                str(path), 1, _publish._SDDL_PROTECTED_DACL_INFO, None, None, dacl, None,
+            ) == 0
+        finally:
+            kernel.LocalFree(sd)
+
+    # Part A: Same-commit promote_local (action == "unchanged") still repairs legacy OWNER RIGHTS DACL.
+    repo, _main_commit, _dev_commit = base_tests._make_repo(tmp_path)
+    dev_commit = _write_full_marketplace(repo)
+    base_tests._install_fake_pipeline(monkeypatch)
+    output = tmp_path / "promoted"
+    first = producer.promote_local(repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
+    assert first["action"] == "promoted"
+
+    market = output / "marketplace"
+    _apply_legacy_owner_rights_dacl(market)
+    assert not _publish._sddl_has_explicit_user_access(
+        _publish._read_windows_sddl(market), user_sid, directory=True,
+    )
+
+    second = producer.promote_local(repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
+    assert second["action"] == "unchanged"
+    assert _publish._sddl_has_explicit_user_access(
+        _publish._read_windows_sddl(market), user_sid, directory=True,
+    )
+    assert _publish._sddl_has_explicit_user_access(
+        _publish._read_windows_sddl(market / ".github" / "plugin" / "marketplace.json"),
+        user_sid, directory=False,
+    )
+
+    # Part B: Linked/junctioned ancestor inside dst is rejected before mutating external directory ACL.
+    external = tmp_path / "external-tree"
+    (external / "demo").mkdir(parents=True)
+    _apply_legacy_owner_rights_dacl(external / "demo")
+    src = tmp_path / "src-junc"
+    (src / "plugins" / "demo").mkdir(parents=True)
+    (src / "plugins" / "demo" / "plugin.json").write_text('{"name":"demo"}\n', encoding="utf-8")
+    dst = tmp_path / "dst-junc"
+    dst.mkdir()
+    junc = dst / "plugins"
+    subprocess.run(
+        ["cmd.exe", "/c", "mklink", "/J", str(junc), str(external)],
+        check=True, capture_output=True, text=True, creationflags=_CREATION_FLAGS,
+    )
+    try:
+        with pytest.raises(marketplace.LocalPromotionError, match="must not traverse links"):
+            _publish._sync_directory_in_place(src, dst, deadline=time.monotonic() + 30.0)
+        # External directory's legacy DACL must remain untouched because repair refused the junction.
+        assert not _publish._sddl_has_explicit_user_access(
+            _publish._read_windows_sddl(external / "demo"), user_sid, directory=True,
+        )
+    finally:
+        junc.rmdir()
+
 

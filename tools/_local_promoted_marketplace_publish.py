@@ -112,7 +112,7 @@ def _exchange_directories(first: Path, second: Path) -> bool:
 _SDDL_OWNER_DACL_INFO = 0x5  # OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION
 _SDDL_PROTECTED_DACL_INFO = 0x80000004  # PROTECTED_DACL_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION
 _SDDL_PROTECTED_OWNER_DACL_INFO = 0x80000005  # OWNER | DACL | PROTECTED_DACL
-_WIN_FILE_RW_MASK = 0x00120089  # FILE_GENERIC_READ (0x00120089)
+_WIN_FILE_RW_MASK = 0x0012019F  # FILE_GENERIC_READ (0x00120089) | FILE_GENERIC_WRITE (0x00120116)
 
 
 def _sddl_has_explicit_user_access(
@@ -124,7 +124,8 @@ def _sddl_has_explicit_user_access(
     instead of an explicit ``TokenUser`` ACE fail under S4U scheduled tasks, where
     ``TokenOwner`` defaults to ``BUILTIN\\Administrators`` (deny-only in non-elevated
     UAC-filtered tokens). Requiring an explicit allow ACE for ``user_sid`` (with
-    ``OI`` and ``CI`` inheritance flags on directories) detects and repairs that trap.
+    ``OI`` and ``CI`` inheritance flags on directories, and without ``IO``
+    inherit-only) detects and repairs that trap.
     """
     if not sddl or not user_sid:
         return False
@@ -165,7 +166,7 @@ def _sddl_has_explicit_user_access(
             continue
         if ace_type in ("D", "OD"):
             return False
-        if ace_type != "A":
+        if ace_type != "A" or "IO" in ace_flags:
             continue
         if directory and ("OI" not in ace_flags or "CI" not in ace_flags):
             continue
@@ -186,8 +187,11 @@ def _sddl_rights_grant_access(rights: str) -> bool:
 
 
 def _read_windows_sddl(path: Path) -> str:
+    if sys.platform != "win32":
+        return ""
     from ctypes import wintypes
 
+    _fs.ordinary(path)
     owner_mod = procutil_module("_daemon_instance_owner")
     advapi, kernel = owner_mod._apis()
     advapi.GetNamedSecurityInfoW.argtypes = [
@@ -223,7 +227,7 @@ def _read_windows_sddl(path: Path) -> str:
 
 
 def _windows_file_has_explicit_user_access(path: Path, user_sid: str) -> bool:
-    if os.name != "nt":
+    if sys.platform != "win32":
         return True
     try:
         return _sddl_has_explicit_user_access(
@@ -239,10 +243,11 @@ def _ensure_windows_explicit_user_dir_acl(directory: Path) -> bool:
     Returns ``True`` when the directory's owner/DACL was updated, ``False`` when
     it already satisfied explicit-user access or on non-Windows platforms.
     """
-    if os.name != "nt" or not os.path.lexists(directory):
+    if sys.platform != "win32" or not os.path.lexists(directory):
         return False
     from ctypes import wintypes
 
+    _fs.ordinary(directory)
     owner_mod = procutil_module("_daemon_instance_owner")
     user_sid = owner_mod._current_sids(os.getpid())[0]
     sddl = _read_windows_sddl(directory)
@@ -311,6 +316,87 @@ def _ensure_windows_explicit_user_dir_acl(directory: Path) -> bool:
         return True
     finally:
         kernel.LocalFree(descriptor)
+
+
+def repair_windows_footprint_acls(target: Path, *, deadline: float) -> bool:
+    """Repair legacy Windows ACLs on an existing unchanged promoted footprint.
+
+    Fast-paths without taking the exclusive rw lease when the root, mirrored
+    top-level directories, manifests, and marketplace catalog already grant
+    explicit ``TokenUser`` access. When any checked entry needs migration, holds
+    the exclusive footprint lease and repairs ordinary directories plus any
+    files lacking explicit ``TokenUser`` access via atomic ``os.replace``.
+    """
+    if sys.platform != "win32" or not os.path.lexists(target):
+        return False
+    owner_mod = procutil_module("_daemon_instance_owner")
+    user_sid = owner_mod._current_sids(os.getpid())[0]
+
+    check_dirs = [target, *(target / d for d in ("apps", "source", "wheels", MARKETPLACE_DIR))]
+    check_files = [
+        target / _fs.MANIFEST_NAME,
+        target / _fs.INSTALL_SOURCE_NAME,
+        target / MARKETPLACE_MANIFEST_NAME,
+        *(target / MARKETPLACE_DIR / rel for rel in _MARKETPLACE_JSON_REL),
+    ]
+    needs_repair = False
+    for d in check_dirs:
+        if os.path.lexists(d):
+            _fs.ordinary(d)
+            if stat.S_ISDIR(d.lstat().st_mode) and not _sddl_has_explicit_user_access(
+                _read_windows_sddl(d), user_sid, directory=True,
+            ):
+                needs_repair = True
+                break
+    if not needs_repair:
+        for f in check_files:
+            if os.path.lexists(f):
+                _fs.ordinary(f)
+                if stat.S_ISREG(f.lstat().st_mode) and not _windows_file_has_explicit_user_access(
+                    f, user_sid,
+                ):
+                    needs_repair = True
+                    break
+    if not needs_repair:
+        return False
+
+    repaired = False
+    with _fs.hold_footprint_lease(target, exclusive=True, deadline=deadline):
+        if _ensure_windows_explicit_user_dir_acl(target):
+            repaired = True
+        for d in check_dirs[1:]:
+            if not os.path.lexists(d):
+                continue
+            _fs.ordinary(d)
+            if not stat.S_ISDIR(d.lstat().st_mode):
+                continue
+            if _ensure_windows_explicit_user_dir_acl(d):
+                repaired = True
+            for root_str, dirnames, filenames in os.walk(d, followlinks=False):
+                preparation._remaining(deadline)
+                current = Path(root_str)
+                for dirname in dirnames:
+                    sub = current / dirname
+                    _fs.ordinary(sub)
+                    if stat.S_ISDIR(sub.lstat().st_mode) and _ensure_windows_explicit_user_dir_acl(sub):
+                        repaired = True
+                for filename in filenames:
+                    entry = current / filename
+                    _fs.ordinary(entry)
+                    if stat.S_ISREG(entry.lstat().st_mode) and not _windows_file_has_explicit_user_access(
+                        entry, user_sid,
+                    ):
+                        _write_file_atomic(entry, entry.read_bytes(), mode=0o600, deadline=deadline)
+                        repaired = True
+        for f in check_files[:3]:
+            if os.path.lexists(f):
+                _fs.ordinary(f)
+                if stat.S_ISREG(f.lstat().st_mode) and not _windows_file_has_explicit_user_access(
+                    f, user_sid,
+                ):
+                    _write_file_atomic(f, f.read_bytes(), mode=0o600, deadline=deadline)
+                    repaired = True
+    return repaired
 
 
 def _write_temp_bytes(path: Path, data: bytes, *, mode: int = 0o600) -> None:
@@ -463,13 +549,15 @@ def _sync_directory_in_place(src: Path, dst: Path, *, deadline: float) -> None:
             else:
                 payload_files.append(rel)
 
-    if os.name == "nt":
+    if sys.platform == "win32":
         for rel_dir in sorted(src_dirs):
             preparation._remaining(deadline)
             candidate_dir = dst / rel_dir
-            if os.path.lexists(candidate_dir) and candidate_dir.is_dir():
-                if _ensure_windows_explicit_user_dir_acl(candidate_dir):
-                    repaired_acl = True
+            if os.path.lexists(candidate_dir):
+                _fs.ordinary(candidate_dir)
+                if stat.S_ISDIR(candidate_dir.lstat().st_mode):
+                    if _ensure_windows_explicit_user_dir_acl(candidate_dir):
+                        repaired_acl = True
 
     expected_files = set(payload_files) | set(plugin_manifests) | set(catalog_files)
     for rel in (*sorted(payload_files), *sorted(plugin_manifests), *sorted(catalog_files)):
