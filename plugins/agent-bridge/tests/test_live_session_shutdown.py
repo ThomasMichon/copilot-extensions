@@ -14,7 +14,7 @@ from agent_bridge.models import ServiceConfig
 def test_shutdown_live_session_emits_session_ended_notifies_federation_and_guards_pid(
     tmp_path: Any,
 ) -> None:
-    token = "test-shutdown-tok"
+    token = "test-shutdown-tok"  # noqa: S105
     headers = build_federation_auth_headers(token)
     cfg = ServiceConfig(db_path=str(tmp_path / "bridge.db"))
     app = create_app(config=cfg, token=token)
@@ -91,7 +91,7 @@ def test_shutdown_live_session_emits_session_ended_notifies_federation_and_guard
 
 
 def test_shutdown_live_session_by_worktree_handle_from_pane_lifecycle(tmp_path: Any) -> None:
-    token = "test-pane-tok"
+    token = "test-pane-tok"  # noqa: S105
     headers = build_federation_auth_headers(token)
     cfg = ServiceConfig(db_path=str(tmp_path / "bridge.db"))
     app = create_app(config=cfg, token=token)
