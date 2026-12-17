@@ -487,10 +487,19 @@ class MasterClient:
                         timeout=min(10.0, budget),
                         **no_window_kwargs(),
                     )
+            except subprocess.TimeoutExpired:
+                self._cached_auth = None
+                self._auth_expires_at = 0.0
+                raise MasterUnavailableError(
+                    "master_credential_unavailable", "credential command timed out",
+                ) from None
             except (OSError, subprocess.SubprocessError) as exc:
                 self._cached_auth = None
                 self._auth_expires_at = 0.0
-                raise MasterUnavailableError("master_credential_unavailable", str(exc)) from None
+                raise MasterUnavailableError(
+                    "master_credential_unavailable",
+                    f"credential command execution failed ({type(exc).__name__})",
+                ) from None
             token = proc.stdout.rstrip("\r\n")
             if (
                 proc.returncode != 0
@@ -595,7 +604,13 @@ class MasterClient:
                     self._invalidate_auth(auth_header)
                     continue
                 raise MasterUnavailableError("master_http_error", f"HTTP {exc.code}") from None
-            except (urllib.error.URLError, OSError, TimeoutError) as exc:
+            except TimeoutError:
+                raise MasterUnavailableError("master_timeout", "request timed out") from None
+            except urllib.error.URLError as exc:
+                if isinstance(exc.reason, TimeoutError):
+                    raise MasterUnavailableError("master_timeout", "request timed out") from None
+                raise MasterUnavailableError("master_unreachable", str(exc)) from None
+            except OSError as exc:
                 raise MasterUnavailableError("master_unreachable", str(exc)) from None
         try:
             text = raw.decode("utf-8").strip()

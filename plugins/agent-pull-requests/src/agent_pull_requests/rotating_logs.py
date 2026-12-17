@@ -35,8 +35,12 @@ _AUTH_BASIC = "Bas" + "ic"
 
 _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
+        re.compile(r"(?i)\b((?:set-)?cookie|authorization)\s*:\s*[^\r\n]+"),
+        r"\1: [REDACTED]",
+    ),
+    (
         re.compile(
-            rf"(?i)\b(?:{_AUTH_BEARER}|{_AUTH_TOKEN}|{_AUTH_BASIC})\s+[A-Za-z0-9._~+/=-]{{6,}}"
+            rf"(?i)\b(?:{_AUTH_BEARER}|{_AUTH_TOKEN}|{_AUTH_BASIC})\s+[A-Za-z0-9._~+/=-]{{4,}}"
         ),
         "[REDACTED_AUTH]",
     ),
@@ -49,12 +53,8 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         "[REDACTED_TOKEN]",
     ),
     (
-        re.compile(r"(?i)(https?://)([^/\s:@]+):([^/\s@]+)@"),
+        re.compile(r"(?i)(https?://)([^/\s@]+)@"),
         r"\1[REDACTED]@",
-    ),
-    (
-        re.compile(r"(?i)\b((?:set-)?cookie)\s*:\s*[^\r\n]+"),
-        r"\1: [REDACTED]",
     ),
     (
         re.compile(
@@ -373,6 +373,8 @@ def append_jsonl(
         encoded = (
             json.dumps(envelope, separators=(",", ":"), ensure_ascii=True) + "\n"
         ).encode("utf-8")
+        if max_bytes <= 0 or len(encoded) > max_bytes:
+            return False
         lock_path = target.with_name(f"{filename}.lock")
         with _advisory_lock(lock_path) as acquired:
             if not acquired:
@@ -383,6 +385,12 @@ def append_jsonl(
                 backup_count=backup_count,
                 incoming_bytes=len(encoded),
             )
+            if target.exists():
+                try:
+                    if target.stat().st_size + len(encoded) > max_bytes:
+                        return False
+                except OSError:
+                    return False
             flags = os.O_CREAT | os.O_APPEND | os.O_WRONLY | getattr(os, "O_BINARY", 0)
             if hasattr(os, "O_NOFOLLOW"):
                 flags |= os.O_NOFOLLOW
@@ -486,6 +494,56 @@ def log_daemon_event(
         max_bytes=max_bytes,
         backup_count=backup_count,
     )
+
+
+class AsyncDaemonLogSink:
+    """Bounded, non-blocking background writer so resident pollers never wait on disk I/O."""
+
+    def __init__(self, *, state_root: Path | None = None, max_queued: int = 64) -> None:
+        import queue
+        import threading
+
+        self._state_root = state_root
+        self._queue: queue.Queue[dict[str, str] | None] = queue.Queue(maxsize=max_queued)
+        self._closed = False
+        self._thread = threading.Thread(
+            target=self._run, name="apr-daemon-log-writer", daemon=True,
+        )
+        self._thread.start()
+
+    def offer(self, *, event: str, key: str = "", code: str = "", detail: str = "") -> bool:
+        if self._closed:
+            return False
+        try:
+            self._queue.put_nowait({
+                "event": event, "key": key, "code": code, "detail": detail,
+            })
+            return True
+        except Exception:
+            return False
+
+    def _run(self) -> None:
+        while True:
+            item = self._queue.get()
+            if item is None:
+                return
+            log_daemon_event(
+                event=item["event"],
+                key=item["key"],
+                code=item["code"],
+                detail=item["detail"],
+                state_root=self._state_root,
+            )
+
+    def close(self, *, timeout_s: float = 0.5) -> None:
+        from contextlib import suppress
+
+        if self._closed:
+            return
+        self._closed = True
+        with suppress(Exception):
+            self._queue.put_nowait(None)
+        self._thread.join(timeout=timeout_s)
 
 
 def instrument_cli(main: Any) -> Any:

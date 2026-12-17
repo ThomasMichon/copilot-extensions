@@ -801,11 +801,22 @@ def test_real_argparse_and_handled_protocol_error_classify_telemetry_reasons(
         == 1
     )
 
+    # 3. Handled ValueError validation failure classifies as `usage_error`.
+    def _handled_value_err() -> int:
+        try:
+            raise ValueError("--interval must be positive")
+        except ValueError as exc:
+            standalone_cli.emit_error(str(exc), json_mode=True)
+            return 2
+
+    assert _run(monkeypatch, ["wait", "--repo", "o/r", "--number", "1"], _handled_value_err) == 2
+
     records = _readback(root)
     if sys.platform.startswith("linux") or sys.platform == "win32":
         assert [(r["event"]["action"], r["event"]["reason"]) for r in records] == [
             ("status", "usage_error"),
             ("status", "provider_error"),
+            ("wait", "usage_error"),
         ]
     else:
         assert records == []

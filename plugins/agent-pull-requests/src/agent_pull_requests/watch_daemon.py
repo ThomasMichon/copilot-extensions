@@ -162,6 +162,7 @@ class WatchDaemon:
         self._idle_exit = idle_exit
         self._persist_enabled = persist
         self._state_root = state_root
+        self._log_sink = rotating_logs.AsyncDaemonLogSink(state_root=state_root) if persist else None
         self._persistence_error: str | None = None
         self._observation_errors: dict[str, str] = {}
         self._persist_lock = threading.RLock()
@@ -195,7 +196,6 @@ class WatchDaemon:
                 self._reattach_from_disk()
             except BaseException:
                 from .watch_retirement import WatchRetirement
-
                 with WatchRetirement(close_owner=self.close):
                     raise
 
@@ -800,6 +800,8 @@ class WatchDaemon:
         with self._lifecycle_operation(timeout) as deadline:
             self._close_mutation_admission(deadline)
             self._stop_workers(deadline, bounded=False)
+            if self._log_sink is not None:
+                self._log_sink.close()
 
     def _stop_workers(
         self, deadline: float, *, bounded: bool, preserve_queued: bool = False,
@@ -875,19 +877,17 @@ class WatchDaemon:
                     snap = None
                     if key.worktrees_command:
                         self._observation_errors[str(key)] = "native_snapshot_unavailable"
-                    if self._persist_enabled:
-                        rotating_logs.log_daemon_event(event="poll_error", key=str(key), code=getattr(exc, "code", "") or type(exc).__name__, detail=str(exc), state_root=self._state_root)
+                    if self._log_sink is not None:
+                        self._log_sink.offer(event="poll_error", key=str(key), code=getattr(exc, "code", "") or type(exc).__name__, detail=str(exc))
                 if self._shutdown_event.is_set():
                     break
                 if snap is not None and key.protocol and not key.worktrees_command:
                     try:
-                        self._dynamic.observe_snapshot(
-                            key.repo, key.number, snap, protocol=key.protocol, api_base=key.api_base,
-                        )
+                        self._dynamic.observe_snapshot(key.repo, key.number, snap, protocol=key.protocol, api_base=key.api_base)
                     except (OSError, PermissionError) as exc:
                         self._persistence_error = "dynamic_state_write_failed"
-                        if self._persist_enabled:
-                            rotating_logs.log_daemon_event(event="persistence_error", key=str(key), code="dynamic_state_write_failed", detail=str(exc), state_root=self._state_root)
+                        if self._log_sink is not None:
+                            self._log_sink.offer(event="persistence_error", key=str(key), code="dynamic_state_write_failed", detail=str(exc))
                 try:
                     with self._persist_lock:
                         before = self._registry.revision()

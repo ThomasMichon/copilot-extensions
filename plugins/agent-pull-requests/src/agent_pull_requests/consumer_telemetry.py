@@ -530,6 +530,8 @@ def classify_failure_reason(
         for needle, mapped in _SUBSTRING_REASON_RULES:
             if needle in token:
                 return mapped
+    if isinstance(exc, ValueError):
+        return "usage_error"
     if exit_code == 130:
         return "interrupted"
     return "other"

@@ -60,7 +60,10 @@ def test_secret_redaction_strips_tokens_headers_and_sensitive_keys() -> None:
     scheme = "Bear" + "er "
     raw_header = scheme + "gho_SuperSecretToken1234567890"
     sample = (
-        f"auth failed: {raw_header} url=https://alice:hunter2@example.test/api "
+        f"auth failed: Authorization: {raw_header}\n"
+        "url=https://alice:hunter2@example.test/api "
+        "url2=https://opaque-user-only@example.test/repo "
+        "url3=https://opaque-empty-pw:@example.test/repo "
         'token=mysecretvalue123 github_pat_AbCdEfGhIjKlMnOpQrStUv '
         '{"access_token": "opaque-json-secret"} '
         "password='opaque-single-secret' Cookie: a=cookie1secret; b=cookie2secret"
@@ -69,6 +72,8 @@ def test_secret_redaction_strips_tokens_headers_and_sensitive_keys() -> None:
     for leaked in (
         "gho_SuperSecretToken1234567890",
         "hunter2",
+        "opaque-user-only",
+        "opaque-empty-pw",
         "mysecretvalue123",
         "github_pat_AbCdEfGhIjKlMnOpQrStUv",
         "opaque-json-secret",
@@ -106,6 +111,73 @@ def test_append_jsonl_drops_entry_when_lock_unavailable(
     ok = rotating_logs.append_jsonl(logs_dir, "cli.jsonl", {"stream": "cli", "detail": "x"})
     assert ok is False
     assert not (logs_dir / "cli.jsonl").exists()
+
+
+def test_append_jsonl_drops_oversized_record_and_when_rotation_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    logs_dir = tmp_path / "logs"
+    # Single record larger than max_bytes must be dropped instead of exceeding cap.
+    assert (
+        rotating_logs.append_jsonl(
+            logs_dir, "cli.jsonl", {"stream": "cli", "detail": "x" * 200}, max_bytes=64,
+        )
+        is False
+    )
+    assert not (logs_dir / "cli.jsonl").exists()
+
+    # If file is full and rotation fails, append must drop rather than breaching max_bytes.
+    assert rotating_logs.append_jsonl(
+        logs_dir, "cli.jsonl", {"stream": "cli", "detail": "a" * 80}, max_bytes=200,
+    )
+    monkeypatch.setattr(rotating_logs, "_rotate_locked", lambda *a, **k: False)
+    size_before = (logs_dir / "cli.jsonl").stat().st_size
+    assert (
+        rotating_logs.append_jsonl(
+            logs_dir, "cli.jsonl", {"stream": "cli", "detail": "b" * 120}, max_bytes=200,
+        )
+        is False
+    )
+    assert (logs_dir / "cli.jsonl").stat().st_size == size_before
+
+
+def test_master_timeout_and_credential_timeout_classify_and_never_leak_argv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+    import urllib.error
+
+    monkeypatch.setenv("AGENT_PULL_REQUESTS_HOME", str(tmp_path))
+
+    # 1. Credential command timeout must not echo secret CLI argv.
+    def _timeout_cred(cmd: tuple[str, ...], timeout: float) -> Any:
+        raise subprocess.TimeoutExpired(cmd=list(cmd), timeout=timeout)
+
+    cfg = master_federation.MasterConfig(
+        url="https://master.example",
+        credential_command=(str(tmp_path / "helper"), "--password", "opaqueCredentialValue9764"),
+    )
+    client = master_federation.MasterClient(cfg, credential_runner=_timeout_cred)
+    with pytest.raises(master_federation.MasterUnavailableError) as exc_info:
+        client._authorize()
+    assert exc_info.value.code == "master_credential_unavailable"
+    assert "opaqueCredentialValue9764" not in exc_info.value.detail
+    assert "opaqueCredentialValue9764" not in (tmp_path / "logs" / "master.jsonl").read_text(
+        encoding="utf-8",
+    )
+
+    # 2. URLError wrapping TimeoutError must map to master_timeout, not master_unreachable.
+    class _TimeoutOpener:
+        def open(self, *_a: Any, **_k: Any) -> Any:
+            raise urllib.error.URLError(TimeoutError("timed out"))
+
+    client2 = master_federation.MasterClient(
+        master_federation.MasterConfig(url="http://127.0.0.1:19999"),
+    )
+    monkeypatch.setattr(client2, "_opener", lambda: _TimeoutOpener())
+    with pytest.raises(master_federation.MasterUnavailableError) as exc_info2:
+        client2.health()
+    assert exc_info2.value.code == "master_timeout"
 
 
 def test_concurrent_writers_preserve_valid_jsonl(tmp_path: Path) -> None:
