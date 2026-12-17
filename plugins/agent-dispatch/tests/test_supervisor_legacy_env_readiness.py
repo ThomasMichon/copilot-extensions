@@ -6,12 +6,13 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import time
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
-from agent_dispatch import supervisor_lane_status as lane
+from agent_dispatch import __version__, supervisor_lane_status as lane
 from agent_dispatch import supervisor_processes
 from agent_dispatch.single_instance import SingleInstance, lock_path_for
 from agent_dispatch.supervisor_status_io import runtime_status_path
@@ -30,7 +31,7 @@ def _write_master_status(
     lock = SingleInstance(lock_path_for(run_directory, scope))
     assert lock.acquire()
     payload: dict[str, Any] = {
-        "runtime_version": lane.__version__,
+        "runtime_version": __version__,
         "cycle_state": "completed",
         "generation": {"pid": pid, "start_token": start_token},
     }
@@ -168,7 +169,7 @@ def test_ensure_serve_waits_through_master_handoff_without_spawning_duplicate(
 
     monkeypatch.setattr(lane, "require_selected_runtime", lambda _root: None)
     monkeypatch.setattr(lane, "HANDOFF_GRACE_SECONDS", 5.0)
-    monkeypatch.setattr(lane.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(time, "sleep", lambda _seconds: None)
     monkeypatch.setattr("agent_dispatch.config.run_dir", lambda: run_directory)
     monkeypatch.setattr(
         "agent_dispatch.action_controls.action_decision",
