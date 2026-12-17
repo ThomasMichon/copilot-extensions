@@ -1,0 +1,509 @@
+"""Tests for #16634: partial-skip claims sweep, bounded lease/task probes, and pruned-child safety."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from machine_transport import LocalExecutionContext
+
+from agent_worktrees import (
+    activity,
+    claim_history,
+    claim_providers,
+    claims_cli,
+    claims_sweep_cli,
+    config as cfg,
+    execution_spaces,
+    finalize,
+    git_ops,
+    lease_config,
+    lease_store,
+    obligations,
+    record_reporting,
+    sweep,
+    sweep_lease,
+    task_claim_registry,
+    tracking,
+)
+
+
+def _setup_project(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    machine: str = "worker-a",
+    project: str = "demo",
+) -> tuple[Path, cfg.Config]:
+    tdir = tmp_path / f".{project}" / "worktrees"
+    tdir.mkdir(parents=True, exist_ok=True)
+    platform = cfg.detect_platform()
+    reporter = LocalExecutionContext(machine, machine, platform, machine, None)
+    monkeypatch.setattr(record_reporting, "local_context", lambda *_a, **_k: reporter)
+    monkeypatch.setattr(cfg, "project_dir", lambda name=None: tmp_path / f".{name or project}")
+    monkeypatch.setattr(cfg, "tracking_dir", lambda: tdir)
+    conf = cfg.Config(
+        srcroot=str(tmp_path),
+        machine=machine,
+        platform=platform,
+        repo_name=project,
+        repos={
+            project: cfg.RepoConfig(
+                anchor=str(tmp_path),
+                worktree_root=str(tmp_path / f".{project}"),
+            ),
+        },
+    )
+    monkeypatch.setattr(cfg, "load_config", lambda *_a, **_k: conf)
+    return tdir, conf
+
+
+def _make_record(
+    tdir: Path,
+    worktree_id: str,
+    *,
+    project: str = "demo",
+    machine: str = "worker-a",
+    platform: str | None = None,
+    owner_ref: str | None = None,
+    resources: list[tracking.ResourceClaim] | None = None,
+) -> tracking.WorktreeRecord:
+    plat = platform or cfg.detect_platform()
+    rec = tracking.create_new_record(
+        worktree_id,
+        f"worktree/{worktree_id}",
+        str(tdir.parent / worktree_id),
+        project,
+        machine,
+        plat,
+        tdir,
+    )
+    rec.owner_ref = owner_ref
+    rec.resources = list(resources or [])
+    tracking.save_record(rec, tdir / f"{worktree_id}.yaml")
+    return rec
+
+
+# ── 1. Partial-skip & owned-child settlement in _claims_sweep ────────────────
+
+def test_claims_sweep_apply_continues_past_refused_record_and_reports_skipped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
+) -> None:
+    tdir, _conf = _setup_project(tmp_path, monkeypatch)
+    _make_record(
+        tdir,
+        "wt-a-refused",
+        resources=[tracking.ResourceClaim(kind="pr", ref="o/r#1", state="active")],
+    )
+    _make_record(
+        tdir,
+        "wt-b-eligible",
+        resources=[tracking.ResourceClaim(kind="pr", ref="o/r#2", state="active")],
+    )
+
+    def _mutation_gate(rec: tracking.WorktreeRecord, _config: cfg.Config) -> None:
+        if rec.worktree_id == "wt-a-refused":
+            raise execution_spaces.ExecutionSpaceError(
+                "record belongs to a different execution space/platform",
+            )
+
+    monkeypatch.setattr(claims_sweep_cli, "require_record_mutation", _mutation_gate)
+    monkeypatch.setattr(
+        sweep, "make_resolvers",
+        lambda _cfg: (lambda _c: True, lambda _c: True),
+    )
+    logged: list[dict[str, Any]] = []
+    monkeypatch.setattr(activity, "log_event", lambda name, **kw: logged.append({"name": name, **kw}))
+
+    rc = claims_cli._claims_sweep(argparse.Namespace(apply=True, json=True))
+    assert rc == 0
+    out = json.loads(capfd.readouterr().out)
+    assert out["applied"] is True
+    assert out["count"] == 1
+    assert out["reclaimed"] == [{"owner": "wt-b-eligible", "kind": "pr", "ref": "o/r#2"}]
+    assert out["skipped_count"] == 1
+    assert out["skipped"][0]["worktree_id"] == "wt-a-refused"
+    assert "different execution space" in out["skipped"][0]["reason"]
+
+    # Refused record stayed untouched; eligible record settled on disk.
+    refused = tracking.load_record(tdir / "wt-a-refused.yaml")
+    eligible = tracking.load_record(tdir / "wt-b-eligible.yaml")
+    assert refused.resources[0].state == "active"
+    assert eligible.resources[0].state == "released"
+    assert len(logged) == 1 and logged[0]["worktree_id"] == "wt-b-eligible"
+
+
+def test_claims_sweep_apply_settles_pr_and_session_on_owned_child_sparing_other_kinds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
+) -> None:
+    tdir, _conf = _setup_project(tmp_path, monkeypatch)
+    _make_record(
+        tdir,
+        "wt-child",
+        owner_ref="worker-a/parent-proj/wt-parent",
+        resources=[
+            tracking.ResourceClaim(kind="pr", ref="o/r#10", state="active"),
+            tracking.ResourceClaim(
+                kind="session", ref="worker-a/demo/wt-child#dead-sess", state="active",
+            ),
+            tracking.ResourceClaim(
+                kind="worktree", ref="worker-a/demo/wt-grandchild", state="active",
+            ),
+        ],
+    )
+    _make_record(
+        tdir,
+        "wt-peer",
+        resources=[tracking.ResourceClaim(kind="pr", ref="o/r#11", state="active")],
+    )
+
+    def _mutation_gate(rec: tracking.WorktreeRecord, _config: cfg.Config) -> None:
+        if rec.worktree_id == "wt-child":
+            raise execution_spaces.OwnedChildParentUnprovenError(
+                "owned local record requires its original receiving allocation or proven local parent",
+            )
+
+    monkeypatch.setattr(claims_sweep_cli, "require_record_mutation", _mutation_gate)
+    monkeypatch.setattr(
+        sweep, "make_resolvers",
+        lambda _cfg: (lambda _c: True, lambda _c: True),
+    )
+
+    rc = claims_cli._claims_sweep(argparse.Namespace(apply=True, json=True))
+    assert rc == 0
+    out = json.loads(capfd.readouterr().out)
+    assert out["count"] == 3
+    reclaimed_pairs = {(r["owner"], r["kind"], r["ref"]) for r in out["reclaimed"]}
+    assert reclaimed_pairs == {
+        ("wt-child", "pr", "o/r#10"),
+        ("wt-child", "session", "worker-a/demo/wt-child#dead-sess"),
+        ("wt-peer", "pr", "o/r#11"),
+    }
+    # Non-PR/non-session worktree claim on the unproven child was spared and surfaced in skipped.
+    assert out["skipped_count"] == 1
+    assert out["skipped"][0]["worktree_id"] == "wt-child"
+
+    child = tracking.load_record(tdir / "wt-child.yaml")
+    by_kind = {c.kind: c.state for c in child.resources}
+    assert by_kind["pr"] == obligations.RELEASED
+    assert by_kind["session"] == obligations.ABANDONED
+    assert by_kind["worktree"] == obligations.ACTIVE
+
+    peer = tracking.load_record(tdir / "wt-peer.yaml")
+    assert peer.resources[0].state == obligations.RELEASED
+
+
+def test_claims_sweep_apply_owned_child_with_only_pr_and_session_has_no_skipped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
+) -> None:
+    tdir, _conf = _setup_project(tmp_path, monkeypatch)
+    _make_record(
+        tdir,
+        "wt-child",
+        owner_ref="worker-a/parent-proj/wt-parent",
+        resources=[tracking.ResourceClaim(kind="pr", ref="o/r#22", state="active")],
+    )
+
+    def _mutation_gate(rec: tracking.WorktreeRecord, _config: cfg.Config) -> None:
+        raise execution_spaces.OwnedChildParentUnprovenError(
+            "owned local record requires its original receiving allocation or proven local parent",
+        )
+
+    monkeypatch.setattr(claims_sweep_cli, "require_record_mutation", _mutation_gate)
+    monkeypatch.setattr(
+        sweep, "make_resolvers",
+        lambda _cfg: (lambda _c: True, lambda _c: True),
+    )
+
+    rc = claims_cli._claims_sweep(argparse.Namespace(apply=True, json=True))
+    assert rc == 0
+    out = json.loads(capfd.readouterr().out)
+    assert out["count"] == 1
+    assert out["skipped"] == [] and out["skipped_count"] == 0
+
+
+def test_claims_sweep_apply_all_records_refused_returns_nonzero_with_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
+) -> None:
+    tdir, _conf = _setup_project(tmp_path, monkeypatch)
+    _make_record(
+        tdir,
+        "wt-foreign",
+        resources=[tracking.ResourceClaim(kind="pr", ref="o/r#1", state="active")],
+    )
+
+    def _refuse(_rec: tracking.WorktreeRecord, _config: cfg.Config) -> None:
+        raise execution_spaces.ExecutionSpaceError(
+            "record belongs to a different execution space/platform",
+        )
+
+    monkeypatch.setattr(claims_sweep_cli, "require_record_mutation", _refuse)
+    monkeypatch.setattr(
+        sweep, "make_resolvers",
+        lambda _cfg: (lambda _c: True, lambda _c: True),
+    )
+    rc = claims_cli._claims_sweep(argparse.Namespace(apply=True, json=True))
+    assert rc == 1
+    out = json.loads(capfd.readouterr().out)
+    assert out["count"] == 0 and out["skipped_count"] == 1
+    assert "different execution space" in out["error"]
+
+
+# ── 2. Bounded/cached lease inspection & conservative terminal task checks ───
+
+def test_lease_session_caches_unconfigured_and_short_circuits_unreachable_store(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings_calls = 0
+
+    def _unconfigured() -> Any:
+        nonlocal settings_calls
+        settings_calls += 1
+        raise lease_config.ConfigError("no lease store configured")
+
+    monkeypatch.setattr(lease_config, "load_lease_settings", _unconfigured)
+    session = sweep_lease.LeaseSweepSession(None)
+    for idx in range(20):
+        assert session.lease_disposition("container", f"ctr-{idx}") is None
+    assert settings_calls == 1
+
+    # Unreachable origin short-circuits after first GitError across remaining claims.
+    inspect_calls = 0
+    fake_settings = lease_config.LeaseSettings(origin="https://unreachable.example.test/store.git")
+    monkeypatch.setattr(task_claim_registry, "load_task_claim_settings", lambda: fake_settings)
+
+    class _FailingStore:
+        def __init__(self, _settings: Any) -> None:
+            pass
+
+        def inspect(self, _kind: str, _ref: str) -> Any:
+            nonlocal inspect_calls
+            inspect_calls += 1
+            raise lease_store.GitError("network timeout")
+
+    monkeypatch.setattr(lease_store, "GitLeaseStore", _FailingStore)
+    session2 = sweep_lease.LeaseSweepSession(None)
+    for idx in range(30):
+        assert session2.lease_disposition("task", f"legacy-{idx}") is None
+    assert inspect_calls == 1
+
+
+def test_lease_session_prefetches_remote_refs_once_for_real_store(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_settings = lease_config.LeaseSettings(origin="https://store.example.test/leases.git")
+    monkeypatch.setattr(task_claim_registry, "load_task_claim_settings", lambda: fake_settings)
+    prefetch_calls = 0
+    inspect_calls = 0
+
+    def _fake_prefetch(
+        origin: str, ref_prefix: str, **_kwargs: Any,
+    ) -> set[str]:
+        nonlocal prefetch_calls
+        prefetch_calls += 1
+        return set()  # no lease refs exist on remote
+
+    def _fail_inspect(self: lease_store.GitLeaseStore, _kind: str, _ref: str) -> Any:
+        nonlocal inspect_calls
+        inspect_calls += 1
+        raise AssertionError("inspect should not be called when ref is absent from prefetch")
+
+    monkeypatch.setattr(sweep_lease, "_prefetch_remote_lease_refs", _fake_prefetch)
+    monkeypatch.setattr(lease_store.GitLeaseStore, "inspect", _fail_inspect)
+
+    session = sweep_lease.LeaseSweepSession(None)
+    for idx in range(40):
+        assert session.lease_disposition("task", f"legacy-task-{idx}") is None
+    assert prefetch_calls == 1
+    assert inspect_calls == 0
+
+
+def test_lease_session_per_claim_protocol_error_does_not_poison_healthy_store(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_settings = lease_config.LeaseSettings(origin="https://store.example.test/leases.git")
+    monkeypatch.setattr(task_claim_registry, "load_task_claim_settings", lambda: fake_settings)
+    settled_snap = SimpleNamespace(record=SimpleNamespace(context={"disposition": "released"}))
+
+    class _MixedStore:
+        def __init__(self, _settings: Any) -> None:
+            pass
+
+        def inspect(self, _kind: str, ref: str) -> Any:
+            if ref == "bad:ref":
+                raise ValueError("invalid lease key")
+            if ref == "good-ref":
+                return settled_snap
+            return None
+
+    monkeypatch.setattr(lease_store, "GitLeaseStore", _MixedStore)
+    session = sweep_lease.LeaseSweepSession(None)
+    assert session.lease_disposition("task", "bad:ref") is None
+    assert session.lease_disposition("task", "good-ref") == obligations.RELEASED
+
+
+def test_task_provider_terminal_settles_only_confirmed_completed_or_abandoned(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    uuid_done = "550e8400-e29b-41d4-a716-446655440001"
+    uuid_abandoned = "550e8400-e29b-41d4-a716-446655440002"
+    uuid_active = "550e8400-e29b-41d4-a716-446655440003"
+    uuid_queued = "550e8400-e29b-41d4-a716-446655440004"
+    uuid_missing = "550e8400-e29b-41d4-a716-446655440005"
+
+    responses: dict[str, dict[str, Any]] = {
+        f"dispatch-task:{uuid_done}": {"available": True, "exists": True, "state": "completed"},
+        f"dispatch-task:{uuid_abandoned}": {"available": True, "exists": True, "state": "abandoned"},
+        f"dispatch-task:{uuid_active}": {"available": True, "exists": True, "state": "started"},
+        f"dispatch-task:{uuid_queued}": {"available": True, "exists": True, "state": "queued"},
+        f"dispatch-task:{uuid_missing}": {"available": True, "exists": False},
+        "dispatch-local-task:t-done": {"available": True, "exists": True, "state": "completed"},
+        "dispatch-central-task:t-running": {"available": True, "exists": True, "state": "claimed"},
+    }
+    monkeypatch.setattr(
+        claim_providers, "discover_claim_providers",
+        lambda *_a, **_k: (
+            {
+                "dispatch-task": object(),
+                "dispatch-local-task": object(),
+                "dispatch-central-task": object(),
+            },
+            [],
+        ),
+    )
+    monkeypatch.setattr(
+        claim_providers, "resolve_claim_status",
+        lambda ref, **_k: responses.get(ref, {"available": False, "reason": "unknown"}),
+    )
+
+    session = sweep_lease.LeaseSweepSession(None)
+    assert session.task_provider_terminal(uuid_done) is True
+    assert session.task_provider_terminal(uuid_abandoned) is True
+    assert session.task_provider_terminal("dispatch-local-task:t-done") is True
+    # Active, queued, 404/absent, non-UUID legacy watcher refs -> spared (None).
+    assert session.task_provider_terminal(uuid_active) is None
+    assert session.task_provider_terminal(uuid_queued) is None
+    assert session.task_provider_terminal(uuid_missing) is None
+    assert session.task_provider_terminal("dispatch-central-task:t-running") is None
+    assert session.task_provider_terminal("deadbeef:42") is None
+
+
+def test_task_provider_terminal_spares_conflicting_explicit_authorities(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    uuid_conflict = "550e8400-e29b-41d4-a716-446655440099"
+    responses: dict[str, dict[str, Any]] = {
+        f"dispatch-task:{uuid_conflict}": {
+            "available": False, "reason": "explicit authority required",
+        },
+        f"dispatch-local-task:{uuid_conflict}": {
+            "available": True, "exists": True, "state": "completed",
+        },
+        f"dispatch-central-task:{uuid_conflict}": {
+            "available": True, "exists": True, "state": "queued",
+        },
+    }
+    monkeypatch.setattr(
+        claim_providers, "discover_claim_providers",
+        lambda *_a, **_k: (
+            {
+                "dispatch-task": object(),
+                "dispatch-local-task": object(),
+                "dispatch-central-task": object(),
+            },
+            [],
+        ),
+    )
+    monkeypatch.setattr(
+        claim_providers, "resolve_claim_status",
+        lambda ref, **_k: responses[ref],
+    )
+    session = sweep_lease.LeaseSweepSession(None)
+    assert session.task_provider_terminal(uuid_conflict) is None
+
+
+# ── 3. safe_of() for finalized-then-pruned child worktrees ───────────────────
+
+def test_safe_of_proves_pruned_child_via_durable_claim_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _tdir, conf = _setup_project(tmp_path, monkeypatch)
+    child_ref = "worker-a/demo/wt-pruned"
+    claim = tracking.ResourceClaim(kind="worktree", ref=child_ref, state="active")
+
+    # Child tracking YAML does not exist -> (None, True)
+    assert sweep.load_claim_child_record(child_ref, conf) == (None, True)
+
+    # Without durable evidence -> fails closed (None).
+    monkeypatch.setattr(claim_history, "history_for_ref", lambda _ref: [])
+    monkeypatch.setattr(
+        git_ops, "git",
+        lambda *_a, **_k: subprocess.CompletedProcess([], 1, "", ""),
+    )
+    assert sweep.safe_of(claim, conf) is None
+
+    # Durable history showing finalized transition -> proves safe (True).
+    monkeypatch.setattr(
+        claim_history, "history_for_ref",
+        lambda ref: [
+            {"ts": "2026-01-01T00:00:00+00:00", "kind": "worktree", "ref": child_ref, "event": "claimed"},
+            {"ts": "2026-01-01T01:00:00+00:00", "kind": "worktree", "ref": child_ref, "event": "released", "note": "finalized"},
+        ] if ref == child_ref else [],
+    )
+    assert sweep.safe_of(claim, conf) is True
+
+    # Re-claimed AFTER an earlier release -> NOT proven safe (None).
+    monkeypatch.setattr(
+        claim_history, "history_for_ref",
+        lambda ref: [
+            {"ts": "2026-01-01T01:00:00+00:00", "kind": "worktree", "ref": child_ref, "event": "released", "note": "finalized"},
+            {"ts": "2026-01-01T02:00:00+00:00", "kind": "worktree", "ref": child_ref, "event": "claimed"},
+        ] if ref == child_ref else [],
+    )
+    assert sweep.safe_of(claim, conf) is None
+
+    # Abandoned / orphaned note -> NOT proven safe (None).
+    monkeypatch.setattr(
+        claim_history, "history_for_ref",
+        lambda ref: [
+            {"ts": "2026-01-01T01:00:00+00:00", "kind": "worktree", "ref": child_ref, "event": "released", "note": "abandoned"},
+        ] if ref == child_ref else [],
+    )
+    assert sweep.safe_of(claim, conf) is None
+
+
+def test_safe_of_proves_pruned_child_via_upstream_branch_containment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _tdir, conf = _setup_project(tmp_path, monkeypatch)
+    child_ref = "worker-a/demo/wt-merged-branch"
+    claim = tracking.ResourceClaim(kind="worktree", ref=child_ref, state="active")
+
+    monkeypatch.setattr(claim_history, "history_for_ref", lambda _ref: [])
+    monkeypatch.setattr(
+        git_ops, "git",
+        lambda *_a, **_k: subprocess.CompletedProcess([], 0, "abc123\n", ""),
+    )
+    monkeypatch.setattr(
+        finalize, "_is_content_on_upstream",
+        lambda branch, upstream, *, cwd: branch == "refs/heads/worktree/wt-merged-branch",
+    )
+    assert sweep.safe_of(claim, conf) is True
+
+    # Branch exists but is NOT contained on upstream -> fails closed (None).
+    monkeypatch.setattr(
+        finalize, "_is_content_on_upstream",
+        lambda branch, upstream, *, cwd: False,
+    )
+    assert sweep.safe_of(claim, conf) is None
+
+    # Cross-machine missing child -> unjudgeable -> fails closed (None).
+    foreign_claim = tracking.ResourceClaim(
+        kind="worktree", ref="other-host/demo/wt-merged-branch", state="active",
+    )
+    assert sweep.safe_of(foreign_claim, conf) is None

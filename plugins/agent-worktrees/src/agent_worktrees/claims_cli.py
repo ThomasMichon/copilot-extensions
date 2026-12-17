@@ -21,10 +21,8 @@ from . import (
     claims_selectors,
     claims_transitive_cli,
     derived_claims_cli,
-    obligations,
     output,
     producer_views_cli,
-    terminal_claim_reconcile,
     tracking,
     tracking_claims,
     worktree_identity,
@@ -590,144 +588,9 @@ def _claims_settle(args: argparse.Namespace, ref: str) -> int:
 
 def _claims_sweep(args: argparse.Namespace) -> int:
     """Never-wedge reclaim sweep over local ledgers (resource-obligation Ph4)."""
-    config = cfg.load_config()
-    apply = getattr(args, "apply", False)
-    from . import session_lease
-    from . import sweep as sweep_mod
-    from .execution_spaces import ExecutionSpaceError, require_record_mutation
+    from .claims_sweep_cli import claims_sweep
 
-    gone_of, safe_of = sweep_mod.make_resolvers(config)
-
-    def _judge(claim: tracking_claims.ResourceClaim) -> tuple[bool | None, bool | None]:
-        try:
-            gone = gone_of(claim)
-        except Exception:
-            gone = None
-        try:
-            safe = safe_of(claim)
-        except Exception:
-            safe = None
-        return gone, safe
-
-    def _key(claim: tracking_claims.ResourceClaim) -> tuple[str, str, str]:
-        return claim.ref, claim.state, claim.claim_nonce
-
-    reclaimed: list[dict[str, str]] = []
-    tdir = cfg.tracking_dir()
-    for rec in tracking.list_records(tdir):
-        rec_path = tdir / f"{rec.worktree_id}.yaml"
-        # Pre-lock verdicts apply only to the claim state they judged; a
-        # session lease is local, so it is re-judged against the record and
-        # activity seen at commit time, never from a stale pre-lock read.
-        verdicts: dict[tuple[str, str, str], tuple[bool | None, bool | None]] = {}
-        for claim in rec.resources:
-            if claim.kind == "session" or (
-                not claim.is_unsettled
-                and not session_lease.expired_finalized_self_claim(rec, claim)
-            ) or tracking_claims.claim_handoff_reservation(rec, claim):
-                continue
-            verdicts[_key(claim)] = _judge(claim)
-        fresh: dict[tuple[str, str, str], tuple[bool | None, bool | None]] = {}
-
-        def _verdict(claim: tracking_claims.ResourceClaim) -> tuple[bool | None, bool | None]:
-            key = _key(claim)
-            if claim.kind != "session":
-                return verdicts.get(key, (None, None))
-            if key not in fresh:
-                fresh[key] = _judge(claim)
-            return fresh[key]
-
-        def _gone(claim: tracking_claims.ResourceClaim) -> bool | None:
-            return _verdict(claim)[0]
-
-        def _safe(claim: tracking_claims.ResourceClaim) -> bool | None:
-            return _verdict(claim)[1]
-
-        if apply:
-            with tracking._RecordLock(rec_path, require_sidecar=True):
-                rec = tracking.load_record(rec_path)
-                try:
-                    require_record_mutation(rec, config)
-                except ExecutionSpaceError as exc:
-                    if args.json:
-                        return output._json_error(str(exc))
-                    output.err(str(exc))
-                    return 1
-                flipped = tracking_claims.sweep_abandoned_obligations(
-                    rec,
-                    gone_of=_gone,
-                    safe_of=_safe,
-                    save=False,
-                )
-                cached_pr_refs = terminal_claim_reconcile.release_cached_terminal_pr_claims(rec)
-                if cached_pr_refs:
-                    seen_refs = {c.ref for c in flipped}
-                    for claim in rec.resources:
-                        if claim.ref in cached_pr_refs and claim.ref not in seen_refs:
-                            flipped.append(claim)
-                if flipped:
-                    tracking.save_record(rec, rec_path)
-                    # Append immediately, still inside this record's own
-                    # lock, using THIS record's own machine (never the
-                    # ambient config's -- a renamed/migrated machine can
-                    # differ) -- never deferred to a later batch pass,
-                    # so a later record's failure can't silently drop an
-                    # already-persisted transition's history entry.
-                    for c in flipped:
-                        claim_history.record_event(
-                            kind=c.kind, ref=c.ref, worktree_id=rec.worktree_id,
-                            machine=rec.execution_machine, event="released",
-                            # A `pr`-kind claim swept this way is a clean,
-                            # provably-merged hand-back (RELEASED), never
-                            # an involuntary reclaim -- only a non-pr kind
-                            # is genuinely `abandoned` here.
-                            note=(
-                                "abandoned" if c.state != obligations.RELEASED
-                                else "lease-expired" if c.kind == "session"
-                                else "merged"
-                            ),
-                            project=rec.repo,  # THIS record's own project (sweep spans projects)
-                        )
-        else:
-            before = {c.ref: c.state for c in rec.resources}
-            flipped = tracking_claims.sweep_abandoned_obligations(
-                rec,
-                gone_of=_gone,
-                safe_of=_safe,
-                save=False,
-            )
-            cached_pr_refs = terminal_claim_reconcile.release_cached_terminal_pr_claims(rec)
-            if cached_pr_refs:
-                seen_refs = {c.ref for c in flipped}
-                for claim in rec.resources:
-                    if claim.ref in cached_pr_refs and claim.ref not in seen_refs:
-                        flipped.append(claim)
-        for c in flipped:
-            reclaimed.append({"owner": rec.worktree_id, "kind": c.kind, "ref": c.ref})
-        if flipped and not apply:
-            for c in rec.resources:
-                if c.ref in before:
-                    c.state = before[c.ref]
-
-    if apply:
-        for r in reclaimed:
-            activity.log_event(
-                "claim_abandoned",
-                worktree_id=r["owner"],
-                kind=r["kind"],
-                ref=r["ref"],
-            )
-    if args.json:
-        output._json_output({"applied": apply, "reclaimed": reclaimed, "count": len(reclaimed)})
-        return 0
-    if not reclaimed:
-        print("claims sweep: no abandonable obligations found.")
-        return 0
-    verb = "Abandoned" if apply else "Would abandon (dry-run; pass --apply)"
-    print(f"{verb} {len(reclaimed)} obligation(s):")
-    for r in reclaimed:
-        print(f"  · {r['owner']}: {r['kind']} {r['ref']}")
-    return 0
+    return claims_sweep(args)
 
 
 def _claims_reconcile_at_rest(args: argparse.Namespace) -> int:
