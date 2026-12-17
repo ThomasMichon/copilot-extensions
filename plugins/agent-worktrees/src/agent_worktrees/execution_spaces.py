@@ -423,11 +423,16 @@ def require_record_mutation(record: Any, config: Any, *, recover_receiving: bool
                     and retained_checkout.resolve_retired_finalized_owner(owner, config, child=record) is not None
                 )
                 if not (retired_owner_authorized or authorizes_retired_parent(record, config) or retired_finalized_parent):
-                    if owner.session:
+                    if getattr(record, "is_paired", False):
+                        guidance = (
+                            "Next step: inspect the paired worktree state and run "
+                            "'agent-worktrees --project <harness-repo> cleanup --worktree-id <harness-id> --paired' "
+                            "for joint pair cleanup."
+                        )
+                    elif owner.session:
                         guidance = (
                             f"Next step: inspect parent worktree '{owner.project}/{owner.worktree_id}' "
-                            "(session-qualified owner refs are outside finalize --recover-retired-owner and "
-                            "doctor --repair-orphaned-owner) and confirm it is finalized with its claim settled."
+                            "and confirm it is finalized with its claim settled before retrying cleanup."
                         )
                     else:
                         guidance = (

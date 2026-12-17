@@ -550,6 +550,42 @@ def test_session_qualified_owner_ref_guidance_omits_unsupported_recovery_command
     assert "--recover-retired-owner old-host" not in msg
 
 
+def test_paired_record_owner_ref_guidance_routes_to_joint_cleanup(
+    existing_pair: SimpleNamespace,
+) -> None:
+    parent, child = _make_finalized_pair(existing_pair)
+    _git_retire_checkout(existing_pair.anchors["harness"], parent.worktree_path, parent.branch)
+    loaded_child = tracking.load_record(child.yaml_path)
+    with pytest.raises(execution_spaces.ExecutionSpaceError) as exc_info:
+        execution_spaces.require_record_mutation(loaded_child, existing_pair.configs["knowledge"])
+    msg = str(exc_info.value)
+    assert "Next step:" in msg
+    assert "--paired" in msg
+    assert "--recover-retired-owner" not in msg
+
+
+def test_legacy_retired_primary_rejects_branch_recreated_during_liveness_probe(
+    existing_pair: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    parent, child = _make_finalized_pair(existing_pair)
+    _git_retire_checkout(existing_pair.anchors["harness"], parent.worktree_path, parent.branch)
+    recreated = {"done": False}
+
+    def recreate_branch_on_probe(rec: tracking.WorktreeRecord, **kw: Any) -> sessions.LiveVerdict:
+        if rec.worktree_id == parent.worktree_id and not recreated["done"]:
+            recreated["done"] = True
+            _git("branch", parent.branch, "HEAD", cwd=existing_pair.anchors["harness"])
+        return sessions.LiveVerdict()
+
+    monkeypatch.setattr(sessions, "verify_worktree_active", recreate_branch_on_probe)
+    code, report = _joint_cli(tracking.load_record(parent.yaml_path), capsys)
+    assert code == 1 and not report["removed"], json.dumps(report)
+    assert "reappeared" in report["reason"]
+    assert git_ops.local_branch_exists(parent.branch, cwd=existing_pair.anchors["harness"])
+    assert Path(child.worktree_path).is_dir()
+
+
 def test_atomic_json_write_retries_transient_windows_permission_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

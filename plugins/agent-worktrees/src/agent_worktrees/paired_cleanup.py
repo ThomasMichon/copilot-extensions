@@ -390,6 +390,8 @@ def reap_pair(
                 result.update(ok=True, already_retired=True, reason="pair already retired; completed history retained")
                 return result
             receipt, _ = _capture((primary, sibling), configs)
+            if legacy_retired and receipt["branch_heads"][0]["head"] is not None:
+                raise ValueError("retired harness branch reappeared before joint cleanup admission")
             if receipt_path.exists():
                 retained_receipt = _read(receipt_path)
                 if not _compatible(receipt, retained_receipt):
