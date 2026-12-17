@@ -803,3 +803,126 @@ def test_queued_source_choice_cannot_change_before_participant_execution(
     monkeypatch.setattr(update_driver, "status", lambda *args, **kwargs: request)
     assert update_driver_cli.cmd_update_request([]) == 1
     assert "source changed after submission" in capsys.readouterr().err
+
+
+def test_bulk_git_operations_use_600s_cap_while_metadata_keeps_120s_and_honors_deadline(
+    repository: tuple[Path, str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, _release, _development = repository
+    monkeypatch.delenv(source.GIT_TIMEOUT_ENV, raising=False)
+    actual = subprocess.run
+    observed: list[tuple[str, float]] = []
+
+    def record(command: list[str], **options: Any) -> subprocess.CompletedProcess[str]:
+        idx = command.index("-C") + 2
+        observed.append((command[idx], float(options["timeout"])))
+        return cast(subprocess.CompletedProcess[str], actual(command, **options))
+
+    monkeypatch.setattr(subprocess, "run", record)
+    with source.acquire(
+        config.RuntimeSource("main", str(repo)), root=tmp_path / "manager",
+        deadline=time.monotonic() + 1800,
+    ):
+        pass
+
+    by_op: dict[str, list[float]] = {}
+    for op, timeout in observed:
+        by_op.setdefault(op, []).append(timeout)
+    for bulk in ("clone", "checkout", "fetch"):
+        assert bulk in by_op, by_op
+        assert all(timeout == source.DEFAULT_BULK_GIT_TIMEOUT_S for timeout in by_op[bulk]), by_op[bulk]
+    for meta in ("rev-parse", "status", "config", "merge-base"):
+        assert meta in by_op, by_op
+        assert all(timeout == source.DEFAULT_GIT_TIMEOUT_S for timeout in by_op[meta]), by_op[meta]
+
+    # Tighter caller deadline strictly bounds bulk operations (even with a larger env override).
+    observed.clear()
+    monkeypatch.setenv(source.GIT_TIMEOUT_ENV, "900")
+    source._git(repo, "rev-parse", "HEAD", deadline=time.monotonic() + 12)
+    assert len(observed) == 1 and 0 < observed[0][1] <= 12.0
+
+
+def test_git_timeout_env_override_applies_and_rejects_invalid_values(
+    repository: tuple[Path, str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, release, _development = repository
+    actual = subprocess.run
+    observed: list[float] = []
+
+    def record(command: list[str], **options: Any) -> subprocess.CompletedProcess[str]:
+        observed.append(float(options["timeout"]))
+        return cast(subprocess.CompletedProcess[str], actual(command, **options))
+
+    monkeypatch.setattr(subprocess, "run", record)
+    monkeypatch.setenv(source.GIT_TIMEOUT_ENV, "900")
+    assert source._git(repo, "rev-parse", "HEAD") == release
+    assert observed == [900.0]
+
+    # Explicit environment mapping overrides ambient os.environ.
+    observed.clear()
+    assert source._git(repo, "rev-parse", "HEAD", environment={**os.environ, source.GIT_TIMEOUT_ENV: "45"}) == release
+    assert observed == [45.0]
+
+    # Invalid values fail closed before spawning Git or creating runtime-sources state.
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: pytest.fail("invalid env override spawned Git"))
+    for bad in ("", "   ", "0", "-10", "3601", "nan", "inf", "not-a-number"):
+        monkeypatch.setenv(source.GIT_TIMEOUT_ENV, bad)
+        with pytest.raises(source.SourceAcquisitionError, match=source.GIT_TIMEOUT_ENV):
+            with source.acquire(config.RuntimeSource("main", str(repo)), root=tmp_path / "untouched"):
+                pytest.fail("invalid timeout override reached consumption")
+    assert not (tmp_path / "untouched").exists()
+
+
+def test_git_timeout_error_surfaces_override_env_and_cleanup_lock_never_masks_it(
+    repository: tuple[Path, str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, _release, _development = repository
+    monkeypatch.delenv(source.GIT_TIMEOUT_ENV, raising=False)
+    actual_run = subprocess.run
+    sleeps: list[float] = []
+    monkeypatch.setattr(time, "sleep", sleeps.append)
+
+    def timeout_on_checkout(command: list[str], **options: Any) -> subprocess.CompletedProcess[str]:
+        idx = command.index("-C") + 2
+        if command[idx] == "checkout":
+            raise subprocess.TimeoutExpired(command, options["timeout"])
+        return cast(subprocess.CompletedProcess[str], actual_run(command, **options))
+
+    real_cleanup = tempfile.TemporaryDirectory.cleanup
+    cleanup_calls: list[int] = []
+
+    def always_locked(self: tempfile.TemporaryDirectory[str]) -> None:
+        cleanup_calls.append(1)
+        err = PermissionError("sharing violation during AV scan")
+        setattr(err, "winerror", 32)
+        raise err
+
+    monkeypatch.setattr(subprocess, "run", timeout_on_checkout)
+    monkeypatch.setattr(tempfile.TemporaryDirectory, "cleanup", always_locked)
+    try:
+        with pytest.raises(source.SourceAcquisitionError, match=source.GIT_TIMEOUT_ENV) as exc_info:
+            with source.acquire(config.RuntimeSource("main", str(repo)), root=tmp_path / "manager"):
+                pytest.fail("timed-out checkout cannot be admitted")
+        assert "timed out" in str(exc_info.value)
+        assert len(cleanup_calls) == source._SCRATCH_CLEANUP_ATTEMPTS
+        assert len(sleeps) == source._SCRATCH_CLEANUP_ATTEMPTS - 1
+    finally:
+        monkeypatch.setattr(tempfile.TemporaryDirectory, "cleanup", real_cleanup)
+
+    # Without an active error, transient cleanup lock retries and succeeds.
+    flaky_attempts = [0]
+    tmp_dir = tempfile.TemporaryDirectory(dir=tmp_path)
+
+    def flaky_cleanup() -> None:
+        flaky_attempts[0] += 1
+        if flaky_attempts[0] < 3:
+            err = PermissionError("transient lock")
+            setattr(err, "winerror", 32)
+            raise err
+        real_cleanup(tmp_dir)
+
+    monkeypatch.setattr(tmp_dir, "cleanup", flaky_cleanup)
+    source._cleanup_scratch(tmp_dir, active_error=False)
+    assert flaky_attempts[0] == 3
+    assert not Path(tmp_dir.name).exists()
+

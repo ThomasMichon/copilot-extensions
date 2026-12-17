@@ -112,7 +112,7 @@ def repair_selection(arguments: list[str]) -> Iterator[ResolvedSource | None]:
                 return
             if metadata.get("kind") == "promoted-checkout":
                 selection = RuntimeSource("exact", repo=str(folder), ref=metadata["commit"])
-    with acquire(selection) as resolved:
+    with acquire(selection, deadline=deadline) as resolved:
         yield resolved
 
 

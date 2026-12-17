@@ -8,30 +8,32 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import subprocess
 import sys
 import tempfile
-from collections.abc import Iterator
+import time
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
-import math
 from pathlib import Path
-import time
 
 from agent_procutil import no_window_kwargs
+from .git_routing import checkout_environment
 
 from .runtime_source_config import RuntimeSource
 from .runtime_identity import running_payload_dir, runtime_scripts
 from .source_config import absolute_local_source, default_root
 
-_GIT_ROUTING_ENV = {
-    "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
-    "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_PREFIX",
-    "GIT_CEILING_DIRECTORIES", "GIT_DISCOVERY_ACROSS_FILESYSTEM",
-    "GIT_SHALLOW_FILE", "GIT_GRAFT_FILE", "GIT_REPLACE_REF_BASE", "GIT_CONFIG",
-}
+GIT_TIMEOUT_ENV = "WORKTREE_MANAGER_RUNTIME_SOURCE_GIT_TIMEOUT_SEC"
+DEFAULT_GIT_TIMEOUT_S: float = 120.0
+DEFAULT_BULK_GIT_TIMEOUT_S: float = 600.0
+MAX_GIT_TIMEOUT_S: float = 3600.0
+_BULK_GIT_COMMANDS = frozenset({"clone", "fetch", "checkout"})
+_SCRATCH_CLEANUP_ATTEMPTS = 5
+_SCRATCH_CLEANUP_BACKOFF_S = 0.2
 
 
 class SourceAcquisitionError(RuntimeError):
@@ -66,7 +68,7 @@ def _ordinary(path: Path) -> None:
             raise SourceAcquisitionError(f"Runtime source path must not be linked: {candidate}")
 
 
-def _remaining(deadline: float | None, cap: float = 120) -> float:
+def _remaining(deadline: float | None, cap: float = DEFAULT_GIT_TIMEOUT_S) -> float:
     if deadline is None:
         return cap
     if isinstance(deadline, bool) or not isinstance(deadline, (int, float)) or not math.isfinite(deadline):
@@ -77,14 +79,67 @@ def _remaining(deadline: float | None, cap: float = 120) -> float:
     return min(cap, remaining)
 
 
+def _git_timeout_cap(
+    arguments: Sequence[str], environment: Mapping[str, str] | None,
+) -> float:
+    default = (
+        DEFAULT_BULK_GIT_TIMEOUT_S
+        if arguments and arguments[0] in _BULK_GIT_COMMANDS
+        else DEFAULT_GIT_TIMEOUT_S
+    )
+    source_env: Mapping[str, str] = os.environ if environment is None else environment
+    raw = source_env.get(GIT_TIMEOUT_ENV)
+    if raw is None:
+        return default
+    message = (
+        f"{GIT_TIMEOUT_ENV} must be a positive finite number no greater than {int(MAX_GIT_TIMEOUT_S)}"
+    )
+    try:
+        timeout = float(raw.strip())
+    except (AttributeError, TypeError, ValueError):
+        raise SourceAcquisitionError(message) from None
+    if not math.isfinite(timeout) or not 0 < timeout <= MAX_GIT_TIMEOUT_S:
+        raise SourceAcquisitionError(message)
+    return timeout
+
+
+def _is_transient_cleanup_error(error: OSError) -> bool:
+    if isinstance(error, PermissionError):
+        return True
+    return os.name == "nt" and getattr(error, "winerror", None) in {5, 32, 33}
+
+
+def _detach_scratch_finalizer(scratch: tempfile.TemporaryDirectory[str]) -> None:
+    finalizer = getattr(scratch, "_finalizer", None)
+    detach = getattr(finalizer, "detach", None)
+    if callable(detach):
+        detach()
+
+
+def _cleanup_scratch(
+    scratch: tempfile.TemporaryDirectory[str], *, active_error: bool,
+) -> None:
+    """Retry transient Windows sharing locks on temp cleanup without masking in-flight errors."""
+    for attempt in range(_SCRATCH_CLEANUP_ATTEMPTS):
+        try:
+            scratch.cleanup()
+            return
+        except OSError as error:
+            if not _is_transient_cleanup_error(error) or attempt == _SCRATCH_CLEANUP_ATTEMPTS - 1:
+                if active_error:
+                    _detach_scratch_finalizer(scratch)
+                    return
+                raise
+            time.sleep(_SCRATCH_CLEANUP_BACKOFF_S)
+
+
 def _git(
     checkout: Path, *arguments: str, deadline: float | None = None,
     environment: dict[str, str] | None = None,
 ) -> str:
-    environment = {
-        key: value for key, value in (os.environ if environment is None else environment).items()
-        if key.upper() not in _GIT_ROUTING_ENV
-    }
+    cap = _git_timeout_cap(arguments, environment)
+    timeout = _remaining(deadline, cap=cap)
+    environment = checkout_environment(os.environ if environment is None else environment)
     environment.update(
         GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0",
     )
@@ -96,8 +151,13 @@ def _git(
              "-c", f"core.hooksPath={os.devnull}", "-c", "gc.auto=0",
              "-C", str(checkout), *arguments],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
-            env=environment, timeout=_remaining(deadline), check=False, **no_window_kwargs(),
+            env=environment, timeout=timeout, check=False, **no_window_kwargs(),
         )
+    except subprocess.TimeoutExpired as error:
+        raise SourceAcquisitionError(
+            f"Runtime source Git operation failed: {error} "
+            f"(override per-command cap via {GIT_TIMEOUT_ENV}, bounded by the overall operation deadline)"
+        ) from error
     except (OSError, subprocess.SubprocessError) as error:
         raise SourceAcquisitionError(f"Runtime source Git operation failed: {error}") from error
     _remaining(deadline)
@@ -159,6 +219,7 @@ def acquire(
     )
 
     _remaining(deadline)
+    _git_timeout_cap(("checkout",), environment)
     git_command = _git if deadline is None and environment is None else partial(
         _git, deadline=deadline, environment=environment,
     )
@@ -181,13 +242,16 @@ def acquire(
         owner["branch_repository"] = authority
     acquired_authority = False
     source_root.mkdir(parents=True, exist_ok=True)
-    with construction_lease(source_root, digest, timeout=_remaining(deadline, 60)):
+    with construction_lease(source_root, digest, timeout=_remaining(deadline, DEFAULT_BULK_GIT_TIMEOUT_S)):
         _ordinary(checkout)
         if not checkout.exists():
             checkout.parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.TemporaryDirectory(
+            scratch = tempfile.TemporaryDirectory(
                 prefix=".a-" if compact else ".acquire-", dir=checkout.parent,
-            ) as temporary:
+            )
+            active_error = False
+            try:
+                temporary = scratch.name
                 staging = Path(temporary) if compact else Path(temporary) / "checkout"
                 git_command(
                     Path(temporary), "clone", "--no-hardlinks", "--no-checkout",
@@ -230,14 +294,23 @@ def acquire(
                         )))
                         if _validate(staging, owner, deadline=deadline, environment=environment) != initial_head:
                             raise SourceAcquisitionError("Runtime source checkout moved during initialization")
+            except BaseException:
+                active_error = True
+                raise
+            finally:
+                _cleanup_scratch(scratch, active_error=active_error)
         head = _validate(checkout, owner, deadline=deadline, environment=environment)
         branch = selection.branch
         remote_ref = f"refs/remotes/origin/{branch}"
         main_ref = "refs/remotes/origin/main"
         if not acquired_authority:
             refspecs = [f"+refs/heads/{branch}:{remote_ref}"]
-            if authority is None and branch != "main":
-                refspecs.append(f"+refs/heads/main:{main_ref}")
+            if authority is None:
+                if branch == "main":
+                    # Promotion commits refer to frozen Dev history outside Main's ancestry.
+                    refspecs = ["+refs/heads/*:refs/remotes/origin/*"]
+                else:
+                    refspecs.append(f"+refs/heads/main:{main_ref}")
             git_command(
                 checkout, "fetch", "--no-tags", *(["--", authority] if authority else ["origin"]),
                 *refspecs,
