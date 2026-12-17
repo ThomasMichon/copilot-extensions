@@ -29,6 +29,26 @@ Every mutation names the exact revision it observed. A stale revision,
 generation, native head or conclusion revision is refused with no effect; it
 is never retried against a newer state on the caller's behalf.
 
+## Decision-assisted routing previews
+
+`agent-dispatch routing-advisory next <charter-id> --repo <lane>` explicitly
+consults the selected local Bridge decision endpoint to suggest a queued
+finite child of the accepted charter. `routing-advisory pool <task-id> --repo
+<lane>` similarly suggests an eligible pool for an unclaimed manual task.
+Both require the existing Dispatch control authority. They do not start
+services, change priority or targeting, place or lease a task, suspend a
+worker, or deliver a wake.
+
+The preview excludes held, unavailable, and out-of-scope work before
+inference. It sends bounded titles and routing labels to the configured
+decision backend, never prompts, payloads, session IDs, or worktree paths;
+use it only in lanes whose metadata is approved for that backend. The
+default model is `microsoft-decision-1-1`, with an explicit
+`--model gpt-6-luna-decisions` alternative and no automatic replay.
+A large, changed, or unreadable candidate set, a refusal, or a low-confidence
+or close result yields `defer`. A suggestion is not an admission receipt;
+the normal claim, placement, start, and recovery fences remain authoritative.
+
 | Operation | Effect |
 |-----------|--------|
 | `reconcile` | Upsert one declared lane; never retires, accepts or launches |

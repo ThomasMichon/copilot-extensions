@@ -1,0 +1,144 @@
+"""Decision previews use bounded authority snapshots and never mutate a task."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import httpx
+import pytest
+
+from agent_dispatch.pool_instances import PoolInstanceDefinition
+from agent_dispatch.queue import TaskQueue
+from agent_dispatch.queue_common import Task
+from agent_dispatch.registrar import Filters
+from agent_dispatch.routing_advisory import read_candidates
+from agent_dispatch.routing_advisory_cli import MODELS, recommend
+from tests.test_standing_admission import accept, admission, materialization  # noqa: F401
+from tests.test_standing_charter_exposure import CONTROL, DATA, app
+
+
+def _response(value: float = 0.95) -> dict[str, Any]:
+    return {"answers": [{
+        "name": "dispatch_target",
+        "kind": "choice",
+        "probabilities": [
+            {"value": "option-0", "probability": value},
+            {"value": "defer", "probability": 1 - value},
+        ],
+    }]}
+
+
+def _snapshot() -> dict[str, Any]:
+    return {
+        "mode": "next", "subject_id": "charter", "subject_revision": 0, "basis": 4,
+        "label": "Triage", "tags": ["docs"], "candidates": [
+            {"ref": ["original-task-id"], "revision": 123, "label": "Update help", "tags": []},
+        ],
+    }
+
+
+def _next(
+    read: Callable[[], object], ask: Callable[[dict[str, Any]], object],
+) -> dict[str, object]:
+    return recommend(read, ask, model=MODELS[0], mode="next", subject_id="charter")
+
+
+def test_inference_is_single_pass_and_does_not_receive_real_ids() -> None:
+    calls: list[dict[str, Any]] = []
+
+    def ask(body: dict[str, Any]) -> object:
+        calls.append(body)
+        assert "original-task-id" not in str(body)
+        assert body["model"] == MODELS[0]
+        assert body["questions"][0]["options"][0]["value"] == "option-0"
+        return _response()
+
+    result = _next(_snapshot, ask)
+    assert len(calls) == 1
+    assert result["advisory"] is True and result["selected"] == ["original-task-id"]
+
+
+@pytest.mark.parametrize(("response", "reason"), [
+    (_response(0.62), "decision_uncertain"),
+    ({"answers": [{"name": "dispatch_target", "kind": "refused"}]}, "invalid_or_refused_decision"),
+    ({"answers": [{"name": "dispatch_target", "kind": "choice", "probabilities": [
+        {"value": "unoffered", "probability": 0.95}, {"value": "defer", "probability": 0.05},
+    ]}]}, "invalid_or_refused_decision"),
+])
+def test_uncertain_refused_or_unknown_choices_defer(
+    response: object, reason: str,
+) -> None:
+    result = _next(_snapshot, lambda _: response)
+    assert result["selected"] is None and result["reason"] == reason
+
+
+def test_changed_candidate_scope_and_transport_failure_defer() -> None:
+    snapshots = iter([_snapshot(), {**_snapshot(), "unavailable": "charter_held"}])
+    result = _next(lambda: next(snapshots), lambda _: _response())
+    assert result["selected"] is None and result["reason"] == "candidate_snapshot_changed"
+
+    def offline(_: dict[str, Any]) -> object:
+        raise httpx.ConnectError("fixture offline")
+
+    result = _next(_snapshot, offline)
+    assert result["selected"] is None and result["reason"] == "decision_bridge_unavailable"
+
+
+def test_pool_candidates_reuse_queue_matching_without_placing_or_reserving(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    queue = TaskQueue(tmp_path / "routing.sqlite")
+    task = queue.create("Review docs", repo="example/tools", target_machine="test-host")
+    assert isinstance(task, Task)
+    pools = (
+        PoolInstanceDefinition("docs", "test-host", "linux", 0, 1, Filters()),
+        PoolInstanceDefinition("elsewhere", "different-host", "linux", 0, 1, Filters()),
+    )
+    monkeypatch.setattr(queue, "_pool_catalog_from_conn", lambda *_a, **_kw: SimpleNamespace(
+        revision=7, ready=True, configured_ready=True, definitions=pools,
+    ))
+    snapshot = read_candidates(queue, "pool", task.id, "example/tools")
+    assert [candidate.ref for candidate in snapshot.candidates] == [pools[0].identity]
+    assert queue.get(task.id) == task
+    with queue._connect() as conn:
+        assert conn.execute("SELECT count(*) FROM spawn_reservations").fetchone()[0] == 0
+
+
+def test_advisory_snapshot_api_requires_control_authority_and_exact_lane(tmp_path: Path) -> None:
+    queue = TaskQueue(tmp_path / "routing.sqlite")
+    task = queue.create("Private queue work", repo="example/tools")
+    assert isinstance(task, Task)
+    with app(queue) as api:
+        path = "/routing-advisory/pool"
+        params = {"subject_id": task.id, "repo": "example/tools"}
+        assert api.get(path, params=params, headers=DATA).status_code == 403
+        wrong = api.get(path, params={**params, "repo": "different/tools"}, headers=CONTROL)
+        assert wrong.status_code == 409
+        read = api.get(path, params=params, headers=CONTROL)
+        assert read.status_code == 200
+        assert read.json()["unavailable"] == "catalog_not_ready"
+        assert queue.get(task.id) == task
+
+
+def test_next_candidates_require_accepted_parent_and_exclude_held_work(
+    admission: SimpleNamespace,  # noqa: F811 -- pytest fixture
+) -> None:
+    queue = admission.queue
+    before = admission.task
+    repo = before.repo
+    assert read_candidates(queue, "next", before.id, repo).unavailable == (
+        "standing_charter_not_available"
+    )
+    charter = accept(admission)  # type: ignore[no-untyped-call]
+    ready = queue.create("Ready", repo=repo, standing_parent_id=charter.id)
+    held = queue.create("Held", repo=repo, standing_parent_id=charter.id)
+    queue.set_hold(held.id, reason="Review prerequisite", actor="operator")
+    queue.create("Different worktree", repo=repo, standing_parent_id=charter.id,
+                 target_worktree="not-assigned-worktree")
+    queue.create("Unrelated work", repo=repo)
+    snapshot = read_candidates(queue, "next", charter.id, repo)
+    assert [candidate.ref for candidate in snapshot.candidates] == [(ready.id,)]
+    assert queue.get(ready.id) == ready

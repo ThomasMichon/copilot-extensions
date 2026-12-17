@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Any, Literal
-
 from collections.abc import Callable
+from typing import Any, Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr
@@ -18,6 +17,7 @@ from .queue_common import Task
 from .queue_records import TaskError
 from .queue_standing_charters import StandingCharterDeclaration
 from .queue_standing_recovery import StandingRecoveryGrant
+from .routing_advisory import RoutingMode, read_candidates
 
 STANDING_CAPABILITY_VERSION = 1
 _Text = Field(min_length=1, max_length=1024)
@@ -148,6 +148,15 @@ def register_standing_routes(
         unavailable_message="standing charter operations require configured control authority",
         forbidden_message="invalid or missing standing charter control authority",
     ))]
+
+    @app.get("/routing-advisory/{mode}", dependencies=control)
+    def advisory_candidates(
+        mode: RoutingMode, subject_id: str, repo: str,
+    ) -> dict[str, object]:
+        try:
+            return read_candidates(queue, mode, subject_id, repo).document()
+        except TaskError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     def mutate(action: str, op: Callable[[], Task], task_id: str | None = None) -> dict[str, Any]:
         try:

@@ -1,0 +1,9 @@
+{
+  "comment": "Add opt-in, read-only decision previews for pool and next-task routing",
+  "changes": [
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    }
+  ]
+}

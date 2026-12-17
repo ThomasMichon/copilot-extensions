@@ -688,6 +688,8 @@ def build_parser() -> argparse.ArgumentParser:
     register_handoff_claim_commands(sub)
     from .standing_cli import register_standing_commands
     register_standing_commands(sub)
+    from .routing_advisory_cli import register_routing_commands
+    register_routing_commands(sub)
     register_steering_commands(sub)
     register_attention_commands(sub)
     from .category_cli import register_category_commands
