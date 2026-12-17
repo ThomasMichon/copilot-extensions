@@ -46,10 +46,34 @@ def _resolve_read_worktree_session(
     worktree_id: str,
     *,
     exclude_session_id: str | None = None,
+    project: str | None = None,
+    owner: str | None = None,
+    target_dir: str | None = None,
+    requested_worktree_id: str | None = None,
+    creating_agent: bool = False,
+    standalone_target: bool = False,
+    owner_projects: dict[str, str] | None = None,
 ) -> str | None:
     from .target_resolution_cli import resolve_workspace
 
-    hydrated = resolve_workspace(client, worktree_id, exclude_session_id=exclude_session_id)
+    scope: dict[str, Any] = {}
+    if project is not None:
+        scope["project"] = project
+    if owner is not None:
+        scope["owner"] = owner
+    if target_dir is not None:
+        scope["target_dir"] = target_dir
+    if requested_worktree_id is not None:
+        scope["worktree_id"] = requested_worktree_id
+    if creating_agent:
+        scope["creating_agent"] = True
+    if standalone_target:
+        scope["standalone_target"] = True
+    if owner_projects:
+        scope["owner_projects"] = owner_projects
+    hydrated = resolve_workspace(
+        client, worktree_id, exclude_session_id=exclude_session_id, **scope,
+    )
     if hydrated is not None:
         session_id = hydrated["session_id"]
         return session_id if session_id != exclude_session_id else None
@@ -65,6 +89,8 @@ def _resolve_read_worktree_session(
     for session in sessions:
         session_id = str(session.get("session_id") or "")
         if not session_id or session.get("worktree_id") != worktree_id:
+            continue
+        if project is not None and session.get("project") != project:
             continue
         if exclude_session_id and session_id == exclude_session_id:
             continue
@@ -515,6 +541,61 @@ def _session_failure_detail(client: Any, session_id: str) -> str | None:
             if message:
                 return message
     return None
+
+
+def _resolve_target_scope(
+    client: Any,
+    target: str,
+    *,
+    force_new: bool = False,
+    project: str | None = None,
+    target_dir: str | None = None,
+    worktree_id: str | None = None,
+) -> tuple[dict[str, Any], list[dict[str, Any]] | None]:
+    """Derive explicit project/owner scope for workspace-completeness checks."""
+    core = _core()
+    explicit_project = project or getattr(core, "_PROJECT_OVERRIDE", None)
+    if not (force_new or explicit_project or target_dir is not None or worktree_id is not None):
+        return {}, None
+    from .session_targeting_cli import _match_agents
+
+    agents = _read_agent_inventory(client)
+    owner_projects = {
+        a["name"]: a["project"]
+        for a in agents
+        if isinstance(a, dict)
+        and isinstance(a.get("name"), str) and a["name"]
+        and isinstance(a.get("project"), str) and a["project"]
+    }
+    matched_names = _match_agents(target, agents) if agents else []
+    scope: dict[str, Any] = {}
+    if owner_projects:
+        scope["owner_projects"] = owner_projects
+    if target_dir is not None:
+        scope["target_dir"] = target_dir
+    if worktree_id is not None:
+        scope["requested_worktree_id"] = worktree_id
+    if len(matched_names) == 1:
+        matched_name = matched_names[0]
+        entry = next((a for a in agents if isinstance(a, dict) and a.get("name") == matched_name), {})
+        entry_project = entry.get("project") if isinstance(entry.get("project"), str) and entry.get("project") else None
+        resolved_project = explicit_project or entry_project
+        if resolved_project:
+            scope["project"] = resolved_project
+        if matched_name:
+            scope["owner"] = matched_name
+        if force_new:
+            scope["creating_agent"] = True
+            if resolved_project is None and worktree_id is None:
+                scope["standalone_target"] = True
+    else:
+        if explicit_project:
+            scope["project"] = explicit_project
+        if force_new:
+            scope["creating_agent"] = True
+            if explicit_project is None and worktree_id is None and target_dir is not None:
+                scope["standalone_target"] = True
+    return scope, agents
 
 
 def validate_anchor_create_args(args: Any) -> tuple[bool, str | None]:

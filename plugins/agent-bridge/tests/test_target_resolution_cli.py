@@ -512,3 +512,207 @@ def test_targets_parser_preserves_union_and_source_observations(monkeypatch: Any
     assert result["sources"]["session_host"]["availability"] == "unavailable"
     assert calls == [{"ensure": False}]
     assert client.calls == []
+
+
+def test_unconfigured_standalone_session_host_does_not_block_create(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Absent standalone_session_host source never blocks unscoped or create lookups.
+    absent_client = _client()
+    assert resolve_workspace(absent_client, "worker") is None
+
+    # Failed standalone_session_host observation still fails closed for unscoped
+    # handles (even with an empty target list), but does not DoS explicit create.
+    client = _client(sources={
+        "standalone_session_host": {
+            "availability": "unavailable", "reason": "instance_observation_unavailable",
+        },
+    })
+    client.list_agents = lambda: [{"name": "worker", "project": None, "worktree_discovery": False}]
+    with pytest.raises(BridgeClientError) as unscoped:
+        resolve_workspace(client, "unknown-handle")
+    assert unscoped.value.status == 503
+    assert unscoped.value.detail["reason"] == "target_inventory_incomplete"
+    assert unscoped.value.detail["incomplete_sources"] == [
+        {"source": "standalone_session_host", "availability": "unavailable"},
+    ]
+
+    started: list[tuple[str, str | None]] = []
+
+    def start(_client: Any, agent: str, **kwargs: Any) -> str:
+        started.append((agent, kwargs.get("target_dir")))
+        return "created-session"
+
+    monkeypatch.setattr(cli, "_start_agent_session", start)
+    assert cli._resolve_target(
+        client, "worker", force_new=True, target_dir="/workspace/ephemeral",
+    ) == "created-session"
+    assert started == [("worker", "/workspace/ephemeral")]
+
+
+def test_scoped_workspace_miss_refuses_foreign_project_session() -> None:
+    foreign_workspace = _workspace("foreign-owner", "/workspace/other")
+    foreign_workspace["project"] = "other-repo"
+    foreign_workspace["worktree"]["session_id"] = "control"
+    client = _client(foreign_workspace)
+    client.list_sessions = lambda: [{
+        "session_id": "foreign-sid", "worktree_id": "workspace",
+        "project": "other-repo", "status": "idle",
+    }]
+    with pytest.raises(BridgeClientError) as mismatched:
+        resolve_workspace(client, "workspace", project="target-repo")
+    assert mismatched.value.status == 404
+    assert mismatched.value.detail["reason"] == "workspace_project_mismatch"
+
+    # Session-list fallback also filters by project when resolve_workspace returns None.
+    empty_client = _client()
+    empty_client.list_sessions = lambda: [{
+        "session_id": "foreign-sid", "worktree_id": "workspace",
+        "project": "other-repo", "status": "idle",
+    }]
+    assert _resolve_read_worktree_session(empty_client, "workspace", project="target-repo") is None
+
+
+def test_live_standalone_session_host_collision_still_fails_closed() -> None:
+    colliding = {
+        "kind": "session_host", "handle": "live-standalone",
+        "sources": ["daemon-instance"],
+        "registration": {"session_id": "live-standalone", "cwd": "/workspace/demo"},
+    }
+    client = _client(colliding, sources={
+        "standalone_session_host": {"availability": "unavailable", "reason": "host_metadata_unconfirmed"},
+    })
+    with pytest.raises(BridgeClientError) as refused:
+        cli._resolve_target(client, "live-standalone")
+    assert refused.value.status == 409
+    assert refused.value.detail["reason"] == "registered_transport_unavailable"
+
+    unbound = {
+        "kind": "session_host", "handle": "host-instance:deadbeef",
+        "sources": ["daemon-instance"],
+        "registration": {"session_id": None, "cwd": None},
+    }
+    unscoped_client = _client(unbound, sources={
+        "standalone_session_host": {"availability": "unavailable", "reason": "host_metadata_unconfirmed"},
+    })
+    with pytest.raises(BridgeClientError) as held:
+        resolve_workspace(unscoped_client, "unknown-handle")
+    assert held.value.status == 503
+    assert held.value.detail["reason"] == "target_inventory_incomplete"
+    assert held.value.detail["incomplete_sources"] == [
+        {"source": "standalone_session_host", "availability": "unavailable"},
+    ]
+    assert resolve_workspace(unscoped_client, "worker", creating_agent=True) is None
+
+
+def test_unrelated_degraded_project_does_not_block_scoped_create(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    worktrees_source = {
+        "completeness": "incomplete",
+        "sources": {
+            "healthy-agent": {
+                "completeness": "complete", "freshness": "fresh",
+                "diagnostic": None, "project": "healthy-repo",
+            },
+            "broken-agent": {
+                "completeness": "incomplete", "freshness": "stale",
+                "diagnostic": "source-degraded", "project": "other-repo",
+            },
+        },
+    }
+    client = _client(sources={"worktrees": worktrees_source})
+    client.list_agents = lambda: [
+        {"name": "healthy-agent", "project": "healthy-repo", "worktree_discovery": True},
+        {"name": "standalone-agent", "project": None, "worktree_discovery": False},
+        {"name": "broken-agent", "project": "other-repo", "worktree_discovery": True},
+    ]
+    started: list[tuple[str, str | None, str | None]] = []
+
+    def start(_client: Any, agent: str, **kwargs: Any) -> str:
+        started.append((agent, kwargs.get("worktree_id"), kwargs.get("target_dir")))
+        return f"sid-{agent}"
+
+    monkeypatch.setattr(cli, "_start_agent_session", start)
+    assert cli._resolve_target(
+        client, "healthy-agent", force_new=True, project="healthy-repo",
+        worktree_id="wt-1", target_dir="/workspace/wt-1",
+    ) == "sid-healthy-agent"
+    assert cli._resolve_target(
+        client, "standalone-agent", force_new=True, target_dir="/workspace/ephemeral",
+    ) == "sid-standalone-agent"
+    assert started == [
+        ("healthy-agent", "wt-1", "/workspace/wt-1"),
+        ("standalone-agent", None, "/workspace/ephemeral"),
+    ]
+
+
+def test_degraded_target_project_still_fails_closed() -> None:
+    worktrees_source = {
+        "completeness": "incomplete",
+        "sources": {
+            "healthy-agent": {
+                "completeness": "complete", "freshness": "fresh",
+                "diagnostic": None, "project": "healthy-repo",
+            },
+            "broken-agent": {
+                "completeness": "incomplete", "freshness": "stale",
+                "diagnostic": "source-degraded", "project": "target-repo",
+            },
+        },
+    }
+    client = _client(sources={"worktrees": worktrees_source})
+    client.list_agents = lambda: [
+        {"name": "broken-agent", "project": "target-repo", "worktree_discovery": True},
+    ]
+    with pytest.raises(BridgeClientError) as refused:
+        cli._resolve_target(
+            client, "broken-agent", force_new=True, project="target-repo",
+            worktree_id="wt-1", target_dir="/workspace/wt-1",
+        )
+    assert refused.value.status == 503
+    assert refused.value.detail["reason"] == "target_inventory_incomplete"
+    assert refused.value.detail["incomplete_sources"] == [{
+        "source": "broken-agent", "completeness": "incomplete",
+        "freshness": "stale", "diagnostic": "source-degraded",
+    }]
+
+
+@pytest.mark.parametrize("worktree_discovery", [True, False])
+def test_roster_serialized_standalone_profile_without_target_dir_ignores_unrelated_degraded_project(
+    monkeypatch: pytest.MonkeyPatch, worktree_discovery: bool,
+) -> None:
+    from agent_bridge.agent_registry import AgentConfig, AgentResolver
+
+    resolver = AgentResolver(
+        agents={
+            "standalone": AgentConfig(
+                name="standalone", project=None, worktree_discovery=worktree_discovery,
+            ),
+        },
+        machines={},
+    )
+    roster = [resolver._agent_to_dict(resolver.agents["standalone"])]
+    assert roster[0]["worktree_discovery"] is worktree_discovery
+
+    client = _client(sources={
+        "worktrees": {
+            "completeness": "incomplete",
+            "sources": {
+                "broken-agent": {
+                    "completeness": "incomplete", "freshness": "stale",
+                    "diagnostic": "source-degraded", "project": "other-repo",
+                },
+            },
+        },
+    })
+    client.list_agents = lambda: roster
+    started: list[str] = []
+
+    def start_standalone(_client: Any, agent: str, **_kwargs: Any) -> str:
+        started.append(agent)
+        return "sid-standalone"
+
+    monkeypatch.setattr(cli, "_start_agent_session", start_standalone)
+    assert cli._resolve_target(client, "standalone", force_new=True) == "sid-standalone"
+    assert started == ["standalone"]

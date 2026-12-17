@@ -83,7 +83,19 @@ async def resume_singleton_anchor(
             raise _refuse("live_holder", "Singleton ownership changed before native load")
         if session.status != SessionStatus.STOPPED:
             raise _refuse("singleton_execution_unconfirmed", "Singleton execution is not confirmed stopped")
-        session = await manager.resume_session(session.session_id, drain=False, allow_recreate=False)
+        try:
+            session = await manager.resume_session(session.session_id, drain=False, allow_recreate=False)
+        except Exception as exc:
+            from .acp_diagnostics import unwrap_resume_error
+
+            if (
+                unwrap_resume_error(exc) is not None
+                and session.status == SessionStatus.STOPPED
+                and session.client is None
+            ):
+                db.release_worktree_ownership(session_id=session.session_id)
+                store.release_workspace_gate(anchor, delivery)
+            raise
     else:
         known = db.execute_read(
             "SELECT id FROM sessions WHERE json_extract(target_json, '$.worktree_id')=?",

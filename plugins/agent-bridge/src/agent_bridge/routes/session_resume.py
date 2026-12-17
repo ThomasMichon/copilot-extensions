@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 from fastapi import APIRouter, Body, HTTPException, Request
 from fastapi.responses import JSONResponse
@@ -56,7 +57,17 @@ async def resume_session(
             status_code=502,
             detail=ProviderTargetRefreshError.public_message,
         ) from exc
-    except RuntimeError as exc:
+    except (ConnectionError, TimeoutError, asyncio.TimeoutError, RuntimeError) as exc:
+        from ..acp_diagnostics import connection_error_detail, unwrap_resume_error
+
+        unwrapped = unwrap_resume_error(exc)
+        if isinstance(unwrapped, ConnectionError):
+            raise HTTPException(status_code=502, detail=connection_error_detail(unwrapped)) from exc
+        if isinstance(unwrapped, (TimeoutError, asyncio.TimeoutError)):
+            raise HTTPException(
+                status_code=504,
+                detail={"reason": "acp_resume_timeout", "detail": str(exc) or "ACP resume timed out"},
+            ) from exc
         raise HTTPException(status_code=500, detail=str(exc))
 
     info = _session_info(session, mgr)

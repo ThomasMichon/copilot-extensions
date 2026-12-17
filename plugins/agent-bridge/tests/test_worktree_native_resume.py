@@ -1475,3 +1475,170 @@ def test_daemon_downgrade_cannot_select_legacy_fresh_fallback(monkeypatch: pytes
         client.resume_worktree("wt-example")
     assert request.call_count == 1
     assert request.call_args.args[1].endswith("/resume/acp")
+
+
+@pytest.mark.asyncio
+async def test_acp_resume_connection_closed_returns_structured_502_and_releases_locks(
+    boundary: SimpleNamespace,
+) -> None:
+    from agent_bridge.acp_diagnostics import AcpConnectionClosedError
+    from agent_bridge.routes import session_resume as session_resume_route
+
+    async def fail_closed(
+        session_id: str, *, drain: bool = True, allow_recreate: bool = False,
+        owner_native_resume: bool = False,
+    ) -> Session:
+        session = _session(boundary.manager, session_id)
+        session.status = SessionStatus.STOPPED
+        session.client = None
+        raise AcpConnectionClosedError(
+            "Connection closed", exit_code=1, stderr_tail="legacy transcript incompatible",
+            attempts=3,
+        )
+
+    boundary.manager.resume_session = AsyncMock(side_effect=fail_closed)
+    app = FastAPI()
+    app.state.db = boundary.db
+    app.state.session_manager = boundary.manager
+    app.state.resolver = boundary.request.app.state.resolver
+    app.include_router(native_resume.router)
+    app.include_router(session_resume_route.router, prefix="/api/v1/sessions")
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://fixture",
+    ) as api:
+        resp = await api.post("/api/v1/worktrees/wt-example/resume/acp")
+        assert resp.status_code == 502
+        detail = resp.json()["detail"]
+        assert detail["reason"] == "acp_connection_closed"
+        assert detail["exit_code"] == 1
+        assert detail["stderr_tail"] == "legacy transcript incompatible"
+        assert detail["attempts"] == 3
+        # Gate and worktree ownership were released cleanly so no orphan locks remain.
+        assert not boundary.db.execute_read("SELECT * FROM acquisition_launch_gates")
+        assert boundary.db.reserve_worktree_ownership("wt-example", "next-owner", now=time.time())
+        boundary.db.release_worktree_ownership(session_id="next-owner")
+
+        # Session-level resume route also classifies ConnectionError as 502 (never uncaught 500).
+        sid = boundary.manager.list_sessions()[0].session_id
+        session_resp = await api.post(f"/api/v1/sessions/{sid}/resume")
+        assert session_resp.status_code == 502
+        assert session_resp.json()["detail"]["reason"] == "acp_connection_closed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_kind", ["wrapped_connection", "wrapped_timeout", "direct_timeout", "cleanup_pending"])
+async def test_hosted_tracker_wrapped_resume_errors_classify_and_release_locks_safely(
+    boundary: SimpleNamespace, failure_kind: str,
+) -> None:
+    from agent_bridge.acp_diagnostics import AcpConnectionClosedError
+    from agent_bridge.connect import CleanupPendingConnectError, ConnectStage, ConnectTracker
+    from agent_bridge.routes import session_resume as session_resume_route
+
+    async def fail_resume(
+        session_id: str, *, drain: bool = True, allow_recreate: bool = False,
+        owner_native_resume: bool = False,
+    ) -> Session:
+        session = _session(boundary.manager, session_id)
+        session.status = SessionStatus.STOPPED
+        session.client = None
+        if failure_kind == "direct_timeout":
+            raise asyncio.TimeoutError("resume timed out")
+        tracker = ConnectTracker()
+        with tracker.stage(ConnectStage.LAUNCH_ACP):
+            if failure_kind == "wrapped_connection":
+                raise AcpConnectionClosedError(
+                    "Connection closed", exit_code=1, stderr_tail="hosted child died",
+                )
+            if failure_kind == "wrapped_timeout":
+                raise asyncio.TimeoutError("hosted launch timed out")
+            raise CleanupPendingConnectError(
+                ConnectStage.LAUNCH_ACP, "cleanup inconclusive",
+                cause=AcpConnectionClosedError("Connection closed"),
+            )
+
+    boundary.manager.resume_session = AsyncMock(side_effect=fail_resume)
+    app = FastAPI()
+    app.state.db = boundary.db
+    app.state.session_manager = boundary.manager
+    app.state.resolver = boundary.request.app.state.resolver
+    app.include_router(native_resume.router)
+    app.include_router(session_resume_route.router, prefix="/api/v1/sessions")
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://fixture",
+    ) as api:
+        resp = await api.post("/api/v1/worktrees/wt-example/resume/acp")
+        sid = boundary.manager.list_sessions()[0].session_id
+        session_resp = await api.post(f"/api/v1/sessions/{sid}/resume")
+        if failure_kind == "wrapped_connection":
+            assert resp.status_code == 502
+            assert resp.json()["detail"]["reason"] == "acp_connection_closed"
+            assert resp.json()["detail"]["exit_code"] == 1
+            assert resp.json()["detail"]["stderr_tail"] == "hosted child died"
+            assert not boundary.db.execute_read("SELECT * FROM acquisition_launch_gates")
+            assert session_resp.status_code == 502
+            assert session_resp.json()["detail"]["reason"] == "acp_connection_closed"
+        elif failure_kind in {"wrapped_timeout", "direct_timeout"}:
+            assert resp.status_code == 504
+            assert resp.json()["detail"]["reason"] == "acp_resume_timeout"
+            assert not boundary.db.execute_read("SELECT * FROM acquisition_launch_gates")
+            assert boundary.db.reserve_worktree_ownership("wt-example", "cli-fallback", now=time.time())
+            boundary.db.release_worktree_ownership(session_id="cli-fallback")
+            assert session_resp.status_code == 504
+            assert session_resp.json()["detail"]["reason"] == "acp_resume_timeout"
+        else:
+            # Pending cleanup must retain its launch gate and never unwrap.
+            assert resp.status_code == 502
+            assert resp.json()["detail"]["reason"] == "native_resume_failed"
+            assert boundary.db.execute_read("SELECT * FROM acquisition_launch_gates")
+            assert session_resp.status_code == 500
+
+
+@pytest.mark.asyncio
+async def test_singleton_resume_timeout_releases_gate_when_stopped_without_client(
+    singleton_boundary: SimpleNamespace,
+) -> None:
+    boundary = singleton_boundary
+    session = _singleton_session(boundary)
+
+    async def timeout_load(session_id: str, *, drain: bool, allow_recreate: bool) -> Session:
+        session.status = SessionStatus.STOPPED
+        session.client = None
+        raise asyncio.TimeoutError("singleton load timed out")
+
+    boundary.manager.resume_session = AsyncMock(side_effect=timeout_load)
+    with pytest.raises(HTTPException) as refused:
+        await native_resume.resume_native_worktree("example@anchor", boundary.request, "acp")
+    assert refused.value.status_code == 504
+    assert _detail(refused)["reason"] == "acp_resume_timeout"
+    assert not boundary.db.execute_read("SELECT * FROM acquisition_launch_gates")
+    assert not boundary.db.execute_read(
+        "SELECT * FROM worktree_ownership WHERE worktree_id=?", ("example@anchor",),
+    )
+
+
+@pytest.mark.asyncio
+async def test_singleton_resume_cleanup_pending_retains_gate_and_ownership(
+    singleton_boundary: SimpleNamespace,
+) -> None:
+    from agent_bridge.session_host.spawner import RemoteSpawnCleanupPendingError
+
+    boundary = singleton_boundary
+    session = _singleton_session(boundary)
+
+    async def failed_teardown(session_id: str, *, drain: bool, allow_recreate: bool) -> Session:
+        session.status = SessionStatus.STOPPED
+        session.client = None
+        raise RemoteSpawnCleanupPendingError("child teardown failed")
+
+    boundary.manager.resume_session = AsyncMock(side_effect=failed_teardown)
+    with pytest.raises(HTTPException) as refused:
+        await native_resume.resume_native_worktree("example@anchor", boundary.request, "acp")
+    assert refused.value.status_code == 502
+    assert _detail(refused)["reason"] == "native_resume_failed"
+    assert boundary.db.execute_read("SELECT * FROM acquisition_launch_gates")
+    owned = boundary.db.execute_read(
+        "SELECT session_id FROM worktree_ownership WHERE worktree_id=?", ("example@anchor",),
+    )
+    assert len(owned) == 1 and owned[0]["session_id"] == session.session_id
