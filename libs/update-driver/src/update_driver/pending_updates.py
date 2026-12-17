@@ -30,13 +30,20 @@ def _require_ordinary(path: Path, expected: Callable[[int], bool]) -> None:
 
 
 def staged_app_manager_ready(app_root: Path) -> bool:
-    """Return True only when ``app_root`` selects an existing, completed staged Manager slot."""
+    """Return True only when ``app_root`` selects a completed, single-link staged Manager slot with an interpreter."""
     try:
         current = app_root / "current-version"
         _require_ordinary(app_root, stat.S_ISDIR)
-        _require_ordinary(current, stat.S_ISREG)
+        current_info = current.lstat()
+        if (
+            not stat.S_ISREG(current_info.st_mode)
+            or current_info.st_nlink != 1
+            or getattr(current_info, "st_file_attributes", 0) & 0x400
+        ):
+            return False
         with current.open("rb") as stream:
-            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            fd_info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(fd_info.st_mode) or fd_info.st_nlink != 1:
                 return False
             raw = stream.read(4097)
         if len(raw) > 4096:
@@ -49,9 +56,16 @@ def staged_app_manager_ready(app_root: Path) -> bool:
         slot_dir = versions_dir / slot
         _require_ordinary(slot_dir, stat.S_ISDIR)
         complete_file = slot_dir / ".install-complete.json"
-        _require_ordinary(complete_file, stat.S_ISREG)
+        complete_info = complete_file.lstat()
+        if (
+            not stat.S_ISREG(complete_info.st_mode)
+            or complete_info.st_nlink != 1
+            or getattr(complete_info, "st_file_attributes", 0) & 0x400
+        ):
+            return False
         with complete_file.open("rb") as stream:
-            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            fd_info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(fd_info.st_mode) or fd_info.st_nlink != 1:
                 return False
             marker_bytes = stream.read(65537)
         if len(marker_bytes) > 65536:
@@ -68,7 +82,7 @@ def staged_app_manager_ready(app_root: Path) -> bool:
         marker = json.loads(marker_bytes.decode("utf-8"), object_pairs_hook=_unique_pairs)
         allowed = {"version", "completed_at", "pid", "payload_hash"}
         required = {"version", "completed_at", "pid"}
-        return (
+        if not (
             isinstance(marker, dict)
             and required.issubset(marker)
             and set(marker).issubset(allowed)
@@ -79,7 +93,26 @@ def staged_app_manager_ready(app_root: Path) -> bool:
             and not isinstance(marker.get("pid"), bool)
             and marker["pid"] >= 0
             and ("payload_hash" not in marker or isinstance(marker["payload_hash"], str))
-        )
+        ):
+            return False
+        venv_dir = slot_dir / ".venv"
+        if os.path.lexists(venv_dir):
+            _require_ordinary(venv_dir, stat.S_ISDIR)
+        subpaths = ("Scripts/python.exe", "bin/python") if os.name == "nt" else ("bin/python", "Scripts/python.exe")
+        for env_dir in (venv_dir, slot_dir):
+            if not env_dir.is_dir():
+                continue
+            for sub in subpaths:
+                candidate = env_dir / sub
+                if not os.path.lexists(candidate):
+                    continue
+                if os.name == "nt":
+                    if candidate.is_file() and not candidate.is_symlink():
+                        return True
+                else:
+                    if candidate.is_file() and os.access(candidate, os.X_OK):
+                        return True
+        return False
     except (OSError, UnicodeError, ValueError):
         return False
 

@@ -82,6 +82,18 @@ def _run_request(
                         raise driver.StateError("engine installation changed after submission")
                     custody.assert_owned()
                     with custody.execution_scope():
+                        if verb == "launch-update" and "--auto" in flags:
+                            from update_driver.core import automatic_update_refusal
+
+                            refusal = automatic_update_refusal(request.spec)
+                            if refusal is not None:
+                                text = json.dumps({
+                                    "ok": False,
+                                    "reason": "automatic-update-refused",
+                                    "message": refusal,
+                                })
+                                _publish_result(request, text)
+                                return 3
                         buffer = _ProtocolBuffer()
                         with redirect_stdout(buffer):
                             code = execute(args)
@@ -91,13 +103,11 @@ def _run_request(
                         _publish_result(request, text)
                         return code
         project, cwd = cfg.active_project(), update_driver_cli._invocation_cwd()
-        context = update_driver_cli._request_context(
-            infer_manager_root=(
-                verb == "launch-update"
-                and ("--auto" in flags or (flags[:1] == ["automatic"] and "--no-update" not in flags))
-            ),
-            automatic=("--auto" in flags),
-        )
+        context = update_driver_cli._request_context()
+        if verb == "launch-update" and (
+            "--auto" in flags or (flags[:1] == ["automatic"] and "--no-update" not in flags)
+        ):
+            context = update_driver_cli._with_inferred_manager_root(context)
         selected = update_driver_cli._current_authority(
             driver,
             context=dict(context).get("COPILOT_EXTENSIONS_CONTEXT", ""), cwd=str(cwd),

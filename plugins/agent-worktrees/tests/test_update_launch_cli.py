@@ -475,7 +475,7 @@ def test_automatic_worker_refusal_is_durable_without_foreground_fallback(
     monkeypatch.setattr(boundary.cfg, "active_project", lambda: "fixture-project")
     monkeypatch.setattr(boundary.cfg, "install_dir", lambda: tmp_path / "runtime")
     monkeypatch.setattr(boundary.update_driver_cli, "_invocation_cwd", lambda: tmp_path)
-    monkeypatch.setattr(boundary.update_driver_cli, "_request_context", lambda **_: ())
+    monkeypatch.setattr(boundary.update_driver_cli, "_request_context", lambda: ())
     monkeypatch.setattr(driver, "runtime_command", lambda *a: (
         (sys.executable, "-c", "raise AssertionError('no foreground execution')"), {},
     ))

@@ -183,22 +183,31 @@ def _request_context(
                 raise ValueError("Manager root requires an absolute invocation directory")
             context["WORKTREE_MANAGER_ROOT"] = str(root.resolve())
     elif infer_manager_root and not context.get("COPILOT_EXTENSIONS_CONTEXT"):
-        # Pin the active application-footprint Manager root on requests that consult
-        # Manager policy (standalone update / launch-update) so a retained worker from
-        # a previous release enforces the app Manager's policy instead of ~/.worktree-manager.
-        from update_driver.pending_updates import staged_app_manager_ready
-
-        from .reconcile_application_footprint import (
-            application_runtime_dir,
-            install_footprint,
-        )
-
-        profile_home = Path.home()
-        if install_footprint(profile_home) == "new":
-            app_root = application_runtime_dir("worktree-manager", profile_home)
-            if staged_app_manager_ready(app_root):
-                context["WORKTREE_MANAGER_ROOT"] = str(app_root.resolve())
+        return _with_inferred_manager_root(tuple(context.items()))
     return tuple(context.items())
+
+
+def _with_inferred_manager_root(
+    raw_context: tuple[tuple[str, str], ...],
+) -> tuple[tuple[str, str], ...]:
+    """Pin the active completed app Manager root on requests that consult Manager policy."""
+    context = dict(raw_context)
+    if context.get("WORKTREE_MANAGER_ROOT") or context.get("COPILOT_EXTENSIONS_CONTEXT"):
+        return raw_context
+    from update_driver.pending_updates import staged_app_manager_ready
+
+    from .reconcile_application_footprint import (
+        application_runtime_dir,
+        install_footprint,
+    )
+
+    profile_home = Path.home()
+    if install_footprint(profile_home) == "new":
+        app_root = application_runtime_dir("worktree-manager", profile_home)
+        if staged_app_manager_ready(app_root):
+            context["WORKTREE_MANAGER_ROOT"] = str(app_root.resolve())
+            return tuple(context.items())
+    return raw_context
 
 
 @contextmanager

@@ -653,14 +653,41 @@ def test_update_driver_request_context_uses_app_footprint_manager_root_on_select
     malformed_marker_refusal = automatic_updates.automatic_update_refusal(auto_spec)
     assert malformed_marker_refusal is not None and "maintenance.automatic is false" in malformed_marker_refusal
 
-    # Once app Manager has a valid completed staged slot (versions/<slot>/.install-complete.json),
-    # standalone/launch-update requests (infer_manager_root=True) and automatic controller
-    # requests pin WORKTREE_MANAGER_ROOT to app Manager so even a retained worker follows
-    # app Manager's policy over a conflicting legacy opt-out.
+    # A valid completion marker WITHOUT a slot Python interpreter must NOT be treated as ready.
     (slot_dir / ".install-complete.json").write_text(
         json.dumps({"version": "1.0.0", "completed_at": "2026-12-16T00:00:00Z", "pid": 1}),
         encoding="utf-8",
     )
+    assert "WORKTREE_MANAGER_ROOT" not in dict(
+        update_driver_cli._request_context(controller=True, cwd=tmp_path, automatic=True)
+    )
+    no_python_refusal = automatic_updates.automatic_update_refusal(auto_spec)
+    assert no_python_refusal is not None and "maintenance.automatic is false" in no_python_refusal
+
+    # Add a slot Python interpreter, then verify a hard-linked .install-complete.json is rejected.
+    import os as _os
+
+    py_rel = Path(".venv") / ("Scripts/python.exe" if _os.name == "nt" else "bin/python")
+    py_path = slot_dir / py_rel
+    py_path.parent.mkdir(parents=True, exist_ok=True)
+    py_path.write_bytes(b"fixture")
+    if _os.name != "nt":
+        py_path.chmod(0o755)
+    hardlink = tmp_path / "hardlinked-complete.json"
+    _os.link(slot_dir / ".install-complete.json", hardlink)
+    try:
+        assert "WORKTREE_MANAGER_ROOT" not in dict(
+            update_driver_cli._request_context(controller=True, cwd=tmp_path, automatic=True)
+        )
+        hardlink_refusal = automatic_updates.automatic_update_refusal(auto_spec)
+        assert hardlink_refusal is not None and "maintenance.automatic is false" in hardlink_refusal
+    finally:
+        hardlink.unlink()
+
+    # Once app Manager has a valid single-link completed staged slot with an interpreter,
+    # standalone/launch-update requests (infer_manager_root=True) and automatic controller
+    # requests pin WORKTREE_MANAGER_ROOT to app Manager so even a retained worker follows
+    # app Manager's policy over a conflicting legacy opt-out.
     (expected_app_mgr / "config.toml").write_text("[maintenance]\nautomatic = true\n", encoding="utf-8")
     ctx_standalone = dict(
         update_driver_cli._request_context(controller=False, cwd=tmp_path, infer_manager_root=True, automatic=True)
@@ -679,6 +706,71 @@ def test_update_driver_request_context_uses_app_footprint_manager_root_on_select
         authority="standalone",
     )
     assert automatic_updates.automatic_update_refusal(pinned_auto_spec) is None
+
+    # Executor-side refusal for unpinned launch-update --auto --no-update --with-reconcile
+    # when selector=new and unready app Manager disables automatic updates while legacy allows them.
+    import argparse as _argparse
+    from contextlib import nullcontext as _nullcontext
+    from types import SimpleNamespace as _SimpleNamespace
+    from agent_worktrees import update_driver_json_cli
+
+    py_path.unlink()
+    (legacy_mgr / "config.toml").write_text("[maintenance]\nautomatic = true\n", encoding="utf-8")
+    (expected_app_mgr / "config.toml").write_text("[maintenance]\nautomatic = false\n", encoding="utf-8")
+    install_dir = tmp_path / "engine-install"
+    install_dir.mkdir()
+    log_path = tmp_path / "launch-auto.log"
+    launch_flags = ["automatic", "--auto", "--no-update", "--with-reconcile"]
+    launch_spec = ud_core.RequestSpec(
+        backend="engine-launch-update",
+        project="sample-project",
+        argv=tuple(launch_flags),
+        cwd=str(tmp_path),
+        source=str(install_dir.resolve()),
+        context=(("AGENT_HOME", str(agent_home)),),
+        authority="standalone",
+    )
+    fake_request = _SimpleNamespace(id="req-launch-auto", state="running", spec=launch_spec, log_path=log_path)
+
+    class _FakeCustody:
+        request_id = "req-launch-auto"
+        root = tmp_path
+
+        def __enter__(self) -> _FakeCustody:
+            return self
+
+        def __exit__(self, *_a: object) -> None:
+            pass
+
+        def assert_owned(self) -> None:
+            pass
+
+        def execution_scope(self) -> object:
+            return _nullcontext()
+
+    import update_driver as _driver
+
+    monkeypatch.setattr(_driver, "borrowed_custody", lambda: _FakeCustody())
+    monkeypatch.setattr(_driver, "status", lambda *_a, **_kw: fake_request)
+    monkeypatch.setattr(cfg, "install_dir", lambda: install_dir)
+    called: list[bool] = []
+
+    def _exec(_a: _argparse.Namespace) -> int:
+        called.append(True)
+        return 0
+
+    rc = update_driver_json_cli._run_request(
+        "launch-update",
+        launch_flags,
+        _argparse.Namespace(),
+        _exec,
+    )
+    assert rc == 3
+    assert not called
+    published = json.loads(log_path.with_suffix(".result.json").read_text(encoding="utf-8"))
+    assert published["ok"] is False
+    assert published["reason"] == "automatic-update-refused"
+    assert "maintenance.automatic is false" in published["message"]
 
     # Explicit WORKTREE_MANAGER_ROOT skips selector discovery even if install-footprint is corrupt,
     # and non-policy JSON requests (infer_manager_root=False, e.g. stage-update) never read the selector.

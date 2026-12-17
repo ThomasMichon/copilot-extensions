@@ -170,9 +170,16 @@ def automatic_update_refusal(spec: RequestSpec) -> str | None:
                     try:
                         current = app_root / "current-version"
                         _ordinary(app_root, _stat.S_ISDIR)
-                        _ordinary(current, _stat.S_ISREG)
+                        current_info = current.lstat()
+                        if (
+                            not _stat.S_ISREG(current_info.st_mode)
+                            or current_info.st_nlink != 1
+                            or getattr(current_info, "st_file_attributes", 0) & 0x400
+                        ):
+                            return False
                         with current.open("rb") as stream:
-                            if not _stat.S_ISREG(_os.fstat(stream.fileno()).st_mode):
+                            fd_info = _os.fstat(stream.fileno())
+                            if not _stat.S_ISREG(fd_info.st_mode) or fd_info.st_nlink != 1:
                                 return False
                             raw = stream.read(4097)
                         if len(raw) > 4096:
@@ -184,9 +191,16 @@ def automatic_update_refusal(spec: RequestSpec) -> str | None:
                         _ordinary(app_root / "versions", _stat.S_ISDIR)
                         _ordinary(slot_dir, _stat.S_ISDIR)
                         complete = slot_dir / ".install-complete.json"
-                        _ordinary(complete, _stat.S_ISREG)
+                        complete_info = complete.lstat()
+                        if (
+                            not _stat.S_ISREG(complete_info.st_mode)
+                            or complete_info.st_nlink != 1
+                            or getattr(complete_info, "st_file_attributes", 0) & 0x400
+                        ):
+                            return False
                         with complete.open("rb") as stream:
-                            if not _stat.S_ISREG(_os.fstat(stream.fileno()).st_mode):
+                            fd_info = _os.fstat(stream.fileno())
+                            if not _stat.S_ISREG(fd_info.st_mode) or fd_info.st_nlink != 1:
                                 return False
                             marker_bytes = stream.read(65537)
                         if len(marker_bytes) > 65536:
@@ -203,7 +217,7 @@ def automatic_update_refusal(spec: RequestSpec) -> str | None:
                         marker = json.loads(marker_bytes.decode("utf-8"), object_pairs_hook=_unique_pairs)
                         allowed = {"version", "completed_at", "pid", "payload_hash"}
                         required = {"version", "completed_at", "pid"}
-                        return (
+                        if not (
                             isinstance(marker, dict)
                             and required.issubset(marker)
                             and set(marker).issubset(allowed)
@@ -214,7 +228,30 @@ def automatic_update_refusal(spec: RequestSpec) -> str | None:
                             and not isinstance(marker.get("pid"), bool)
                             and marker["pid"] >= 0
                             and ("payload_hash" not in marker or isinstance(marker["payload_hash"], str))
+                        ):
+                            return False
+                        venv_dir = slot_dir / ".venv"
+                        if _os.path.lexists(venv_dir):
+                            _ordinary(venv_dir, _stat.S_ISDIR)
+                        subpaths = (
+                            ("Scripts/python.exe", "bin/python")
+                            if _os.name == "nt"
+                            else ("bin/python", "Scripts/python.exe")
                         )
+                        for env_dir in (venv_dir, slot_dir):
+                            if not env_dir.is_dir():
+                                continue
+                            for sub in subpaths:
+                                candidate = env_dir / sub
+                                if not _os.path.lexists(candidate):
+                                    continue
+                                if _os.name == "nt":
+                                    if candidate.is_file() and not candidate.is_symlink():
+                                        return True
+                                else:
+                                    if candidate.is_file() and _os.access(candidate, _os.X_OK):
+                                        return True
+                        return False
                     except (OSError, UnicodeError, ValueError):
                         return False
 
