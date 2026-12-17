@@ -49,6 +49,10 @@ def _validate_endpoint_url(value: str | None) -> str | None:
         )
     if not parsed.netloc or not parsed.hostname:
         raise ValueError("federation endpoint must include a hostname")
+    # Accessing parsed.port validates numeric syntax and 0..65535 range.
+    port = parsed.port
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError("federation endpoint port must be between 1 and 65535")
     return cleaned.rstrip("/")
 
 

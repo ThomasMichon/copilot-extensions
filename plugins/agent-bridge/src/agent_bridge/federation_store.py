@@ -5,6 +5,8 @@ from __future__ import annotations
 import secrets
 import time
 from collections import OrderedDict
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from threading import Lock
 from typing import Any, Literal
@@ -163,13 +165,34 @@ class FederationHubStore:
     def _emit_fleet(self, event: str, data: dict[str, Any]) -> SseEvent:
         return self.fleet_event_log.append(event, data)
 
-    def _spoke_lock(self, spoke_id: str, *, create: bool = False) -> Lock | None:
-        with self._lock:
-            lock = self._spoke_locks.get(spoke_id)
-            if lock is None and create:
-                lock = Lock()
-                self._spoke_locks[spoke_id] = lock
-            return lock
+    @contextmanager
+    def _acquire_spoke_lock(self, spoke_id: str, *, create: bool = False) -> Iterator[bool]:
+        """Acquire the current per-spoke lock, retrying if eviction replaced it."""
+        while True:
+            with self._lock:
+                lock = self._spoke_locks.get(spoke_id)
+                if lock is None:
+                    if not create:
+                        yield False
+                        return
+                    lock = Lock()
+                    self._spoke_locks[spoke_id] = lock
+            with lock:
+                with self._lock:
+                    current = self._spoke_locks.get(spoke_id)
+                    if current is lock:
+                        still_valid = True
+                    elif current is None and create:
+                        self._spoke_locks[spoke_id] = lock
+                        still_valid = True
+                    else:
+                        still_valid = False
+                if still_valid:
+                    yield True
+                    return
+                if not create:
+                    yield False
+                    return
 
     def _rebuild_indexes_locked(self) -> None:
         self._session_owner.clear()
@@ -269,9 +292,7 @@ class FederationHubStore:
     def register_spoke(self, hello: HelloFrame, *, now: float | None = None) -> HelloAckFrame:
         """Register or reconnect a spoke and return ingested cursor watermarks."""
         ts = time.time() if now is None else now
-        spoke_lock = self._spoke_lock(hello.spoke_id, create=True)
-        assert spoke_lock is not None
-        with spoke_lock:
+        with self._acquire_spoke_lock(hello.spoke_id, create=True):
             with self._lock:
                 existing = self._spokes.get(hello.spoke_id)
                 same_epoch = existing is not None and existing.epoch == hello.epoch
@@ -301,6 +322,12 @@ class FederationHubStore:
                     existing.disconnected_at = None
                     if not same_epoch:
                         existing.epoch = hello.epoch
+                        existing.agents.clear()
+                        existing.worktrees.clear()
+                        existing.sessions.clear()
+                        existing.live_sessions.clear()
+                        existing.pending_questions.clear()
+                        existing.pending_prompts.clear()
                         existing.session_cursors.clear()
                         existing.live_cursors.clear()
                         self._purge_spoke_streams_locked(hello.spoke_id)
@@ -322,10 +349,9 @@ class FederationHubStore:
     def apply_snapshot(self, frame: SnapshotFrame, *, now: float | None = None) -> bool:
         """Atomically replace a spoke's cached fleet state for its active epoch."""
         ts = time.time() if now is None else now
-        spoke_lock = self._spoke_lock(frame.spoke_id, create=False)
-        if spoke_lock is None:
-            return False
-        with spoke_lock:
+        with self._acquire_spoke_lock(frame.spoke_id, create=False) as acquired:
+            if not acquired:
+                return False
             with self._lock:
                 spoke = self._spokes.get(frame.spoke_id)
                 if spoke is None or spoke.epoch != frame.epoch:
@@ -390,17 +416,18 @@ class FederationHubStore:
     def apply_delta(self, frame: StateDeltaFrame, *, now: float | None = None) -> bool:
         """Apply an incremental upsert or remove delta for a spoke's active epoch."""
         ts = time.time() if now is None else now
-        spoke_lock = self._spoke_lock(frame.spoke_id, create=False)
-        if spoke_lock is None:
-            return False
-        with spoke_lock:
+        with self._acquire_spoke_lock(frame.spoke_id, create=False) as acquired:
+            if not acquired:
+                return False
             with self._lock:
                 spoke = self._spokes.get(frame.spoke_id)
                 if spoke is None or spoke.epoch != frame.epoch:
                     return False
                 spoke.last_heartbeat_at = ts
+                needs_rebuild = False
                 if spoke.status == "stale":
                     spoke.status = "connected"
+                    needs_rebuild = True
 
                 mapping_by_kind: dict[str, dict[str, Any]] = {
                     "agent": spoke.agents,
@@ -412,7 +439,9 @@ class FederationHubStore:
                 }
                 bucket = mapping_by_kind[frame.kind]
                 if frame.action == "remove":
-                    bucket.pop(frame.key, None)
+                    existed = bucket.pop(frame.key, None) is not None
+                    if existed and frame.kind not in ("pending_questions", "pending_prompts"):
+                        needs_rebuild = True
                     if frame.kind == "session":
                         self._retire_session_stream_locked(frame.spoke_id, frame.key)
                     elif frame.kind == "live_session":
@@ -423,7 +452,12 @@ class FederationHubStore:
                             [dict(x) for x in frame.item] if isinstance(frame.item, list) else []
                         )
                     elif isinstance(frame.item, dict):
+                        previous = bucket.get(frame.key)
                         bucket[frame.key] = dict(frame.item)
+                        if previous is None:
+                            needs_rebuild = True
+                        elif frame.kind == "session" and previous.get("acp_session_id") != frame.item.get("acp_session_id"):
+                            needs_rebuild = True
                         if frame.kind == "session":
                             self._retired_session_logs.pop((frame.spoke_id, frame.key), None)
                             self._retired_session_watermarks.pop(
@@ -434,7 +468,8 @@ class FederationHubStore:
                             self._retired_live_watermarks.pop(
                                 (frame.spoke_id, spoke.epoch, frame.key), None
                             )
-                self._rebuild_indexes_locked()
+                if needs_rebuild:
+                    self._rebuild_indexes_locked()
 
             self._emit_fleet(
                 "state_delta",
@@ -454,12 +489,11 @@ class FederationHubStore:
     ) -> SseEvent | None:
         """Ingest one managed-session event, serialized per spoke with epoch coordination."""
         ts = time.time() if now is None else now
-        spoke_lock = self._spoke_lock(frame.spoke_id, create=False)
-        if spoke_lock is None:
-            return None
         stream_key: StreamKey = (frame.spoke_id, frame.session_id)
         dedup_key = (frame.spoke_id, frame.epoch, frame.session_id)
-        with spoke_lock:
+        with self._acquire_spoke_lock(frame.spoke_id, create=False) as acquired:
+            if not acquired:
+                return None
             with self._lock:
                 spoke = self._spokes.get(frame.spoke_id)
                 if spoke is None or spoke.epoch != frame.epoch:
@@ -518,13 +552,12 @@ class FederationHubStore:
     ) -> SseEvent | None:
         """Ingest one represented live-session event, serialized per spoke with epoch coordination."""
         ts = time.time() if now is None else now
-        spoke_lock = self._spoke_lock(frame.spoke_id, create=False)
-        if spoke_lock is None:
-            return None
         safe_data = sanitize_represented_event(frame.event, frame.data)
         stream_key: StreamKey = (frame.spoke_id, frame.session_id)
         dedup_key = (frame.spoke_id, frame.epoch, frame.session_id)
-        with spoke_lock:
+        with self._acquire_spoke_lock(frame.spoke_id, create=False) as acquired:
+            if not acquired:
+                return None
             with self._lock:
                 spoke = self._spokes.get(frame.spoke_id)
                 if spoke is None or spoke.epoch != frame.epoch:
@@ -625,6 +658,7 @@ class FederationHubStore:
         """Transition silent spokes to stale and evict expired disconnected spokes."""
         ts = time.time() if now is None else now
         staled: list[str] = []
+        evict_candidates: list[str] = []
         evicted: list[str] = []
         with self._lock:
             for spoke_id, spoke in list(self._spokes.items()):
@@ -639,12 +673,31 @@ class FederationHubStore:
                     and spoke.disconnected_at is not None
                     and ts - spoke.disconnected_at > self.disconnect_evict_s
                 ):
-                    evicted.append(spoke_id)
+                    evict_candidates.append(spoke_id)
+            if staled:
+                self._rebuild_indexes_locked()
+
+        # Coordinate each eviction under its per-spoke lock so eviction never
+        # races an in-flight registration or event ingestion.
+        for spoke_id in evict_candidates:
+            with self._acquire_spoke_lock(spoke_id, create=False) as acquired:
+                if not acquired:
+                    continue
+                with self._lock:
+                    candidate = self._spokes.get(spoke_id)
+                    if (
+                        candidate is None
+                        or candidate.status != "disconnected"
+                        or candidate.disconnected_at is None
+                        or ts - candidate.disconnected_at <= self.disconnect_evict_s
+                    ):
+                        continue
                     self._spokes.pop(spoke_id, None)
                     self._spoke_locks.pop(spoke_id, None)
                     self._purge_spoke_streams_locked(spoke_id)
-            if staled or evicted:
-                self._rebuild_indexes_locked()
+                    self._rebuild_indexes_locked()
+                    evicted.append(spoke_id)
+
         for spoke_id in staled:
             self._emit_fleet("spoke_stale", {"spoke_id": spoke_id})
         for spoke_id in evicted:
@@ -683,16 +736,31 @@ class FederationHubStore:
                     rows.append(_annotate(item, spoke))
             return rows
 
+    def _resolve_agent_target_locked(
+        self, agent_name: str, *, spoke_id: str | None = None
+    ) -> tuple[str | None, str]:
+        if spoke_id is not None:
+            return self._resolve_agent_spoke_locked(agent_name, spoke_id=spoke_id), agent_name
+        # Prefer exact matches first so namespaced agent names containing ':'
+        # (e.g. 'ssh:host-a') resolve directly before falling back to '<spoke>:<agent>'.
+        if agent_name in self._agent_owners:
+            return self._resolve_agent_spoke_locked(agent_name, spoke_id=None), agent_name
+        parsed_spoke, bare_name = _split_qualified_agent(agent_name, None)
+        if parsed_spoke is not None:
+            return self._resolve_agent_spoke_locked(bare_name, spoke_id=parsed_spoke), bare_name
+        return None, agent_name
+
     def get_agent(self, agent_name: str, *, spoke_id: str | None = None) -> dict[str, Any] | None:
-        target_spoke, bare_name = _split_qualified_agent(agent_name, spoke_id)
         with self._lock:
-            resolved_spoke = self._resolve_agent_spoke_locked(bare_name, spoke_id=target_spoke)
+            resolved_spoke, resolved_name = self._resolve_agent_target_locked(
+                agent_name, spoke_id=spoke_id
+            )
             if resolved_spoke is None:
                 return None
             spoke = self._spokes.get(resolved_spoke)
-            if spoke is None or bare_name not in spoke.agents:
+            if spoke is None or resolved_name not in spoke.agents:
                 return None
-            return _annotate(spoke.agents[bare_name], spoke)
+            return _annotate(spoke.agents[resolved_name], spoke)
 
     def _resolve_agent_spoke_locked(
         self, agent_name: str, *, spoke_id: str | None = None
@@ -805,7 +873,16 @@ class FederationHubStore:
         with self._lock:
             target_spoke = spoke_id if spoke_id is not None else self._session_owner.get(session_id)
             if target_spoke is not None:
-                return self._session_logs.get((target_spoke, session_id))
+                log = self._session_logs.get((target_spoke, session_id))
+                if log is not None:
+                    return log
+                # Resolve acp_session_id alias to its canonical session_id on the owning spoke.
+                spoke = self._spokes.get(target_spoke)
+                if spoke is not None:
+                    for canonical_id, row in spoke.sessions.items():
+                        if row.get("acp_session_id") == session_id:
+                            return self._session_logs.get((target_spoke, canonical_id))
+                return None
             # Only search retired logs when no active owner is known.
             for (_s_id, sid), log in reversed(self._session_logs.items()):
                 if sid == session_id:
@@ -870,9 +947,9 @@ class FederationHubStore:
     def resolve_spoke_for_agent(
         self, agent_name: str, *, spoke_id: str | None = None
     ) -> str | None:
-        target_spoke, bare_name = _split_qualified_agent(agent_name, spoke_id)
         with self._lock:
-            return self._resolve_agent_spoke_locked(bare_name, spoke_id=target_spoke)
+            resolved_spoke, _ = self._resolve_agent_target_locked(agent_name, spoke_id=spoke_id)
+            return resolved_spoke
 
     def is_spoke_connected(self, spoke_id: str) -> bool:
         with self._lock:

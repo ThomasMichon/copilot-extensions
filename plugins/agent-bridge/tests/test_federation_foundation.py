@@ -80,6 +80,12 @@ class TestFederationConfig:
                 reconnect_max_s=5.0,
             )
         with pytest.raises(ValidationError):
+            FederationSpokeConfig(endpoint="https://hub.example.com:99999")
+        with pytest.raises(ValidationError):
+            FederationSpokeConfig(endpoint="https://hub.example.com:0")
+        with pytest.raises(ValidationError):
+            FederationSpokeConfig(endpoint="https://hub.example.com:notaport")
+        with pytest.raises(ValidationError):
             ServiceConfig(
                 federated_endpoint="ftp://bad.example.com",
                 federation=FederationSpokeConfig(token_env="HUB_TOKEN"),
@@ -870,3 +876,39 @@ class TestFederationHubStore:
         # No ep-1 session_event or live_session_event may ever appear after ep-2 spoke_connected
         for later in fleet_events[ep2_connect_idx + 1 :]:
             assert later.data.get("epoch") != "ep-1"
+        # Registering ep-2 clears prior epoch's cached entities until a new snapshot arrives
+        assert store.list_sessions() == []
+        assert store.list_live_sessions() == []
+
+    def test_exact_namespaced_agent_and_acp_alias_event_log_lookup(self) -> None:
+        store = FederationHubStore()
+        store.register_spoke(HelloFrame(spoke_id="spoke-a", epoch="ep-a"), now=100.0)
+        store.apply_snapshot(
+            SnapshotFrame(
+                spoke_id="spoke-a",
+                epoch="ep-a",
+                agents=[{"name": "ssh:host-a"}],
+                sessions=[{"session_id": "escrow-1", "acp_session_id": "acp-durable-1", "status": "idle"}],
+            ),
+            now=101.0,
+        )
+        # Exact colon-containing agent name matches before '<spoke>:<agent>' splitting
+        assert store.resolve_spoke_for_agent("ssh:host-a") == "spoke-a"
+        agent = store.get_agent("ssh:host-a")
+        assert agent is not None and agent["name"] == "ssh:host-a"
+
+        # Event log indexed by canonical escrow session_id is also reachable via acp_session_id alias
+        store.ingest_session_event(
+            SessionEventFrame(
+                spoke_id="spoke-a",
+                epoch="ep-a",
+                session_id="escrow-1",
+                seq=1,
+                event="agent_message",
+                data={"content": "via-canonical"},
+            ),
+            now=102.0,
+        )
+        canonical_log = store.get_session_event_log("escrow-1")
+        alias_log = store.get_session_event_log("acp-durable-1")
+        assert canonical_log is not None and alias_log is canonical_log
