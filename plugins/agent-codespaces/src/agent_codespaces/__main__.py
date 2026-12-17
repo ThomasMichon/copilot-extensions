@@ -1402,8 +1402,10 @@ def _ssh_session(
     # lock is acquired (below), so a busy-target rejection can't leak a hold
     # that would linger until its TTL.
     from . import connection_owner as _owner
+    from .owner_hold_renewal import OwnerHoldLease
     owner_tenant = f"ssh:{os.getpid()}"
     defer_to_owner = _owner.should_defer_to_owner(config, no_relay=args.no_relay)
+    owner_hold = OwnerHoldLease(args.name, owner_tenant)
 
     # The remote command is assembled inside _run() -- AFTER the relay is up and
     # any --stage-plugin payloads are staged -- so their on-CodeSpace
@@ -1461,13 +1463,8 @@ def _ssh_session(
             )
             relay_token = relay_launch.scoped_relay_token(args.name, config)
             relay_env = _make_relay_env(relay_port)
-        if defer_to_owner:
-            try:
-                _owner.hold(args.name, owner_tenant)
-                log.info("Deferring credential relay for %s to the Connection Owner (tenant=%s)", args.name, owner_tenant)
-            except Exception as exc:
-                log.warning("Owner hold for %s failed (%s) -- owning the relay directly instead", args.name, exc)
-                defer_to_owner = False
+        if defer_to_owner and not owner_hold.acquire():
+            defer_to_owner = False
 
         # Stage 3 (ssh-to-target): a Shutdown CodeSpace boots on connect, so be
         # patient -- retry to the boot deadline, then fail fast with a clear,
@@ -1775,26 +1772,16 @@ def _ssh_session(
             )
             raise
         finally:
-            # Settle the CodeSpace obligation on the borrowing worktree if its
-            # work is at-rest (resource-obligation-settlement Ph3b-wiring/2).
-            # Runs while the SSH channel is still up (before disconnect), so the
-            # read-only cleanliness probe can execute. Best-effort + degrade-safe:
-            # un-probeable / dirty / no holder-ref -> the obligation stays active
-            # (never settled blind).
-            if fence_holder_ref and settle_on_disconnect:
-                await _settle_codespace_on_disconnect(
-                    manager, args.name, fence_holder_ref,
-                )
-            if relay_forward is not None:
-                await relay_forward.stop()
-            # Release the Connection Owner hold this tenant placed (idempotent;
-            # the Owner tears the relay down only when no tenant holds it).
-            if defer_to_owner:
-                try:
-                    _owner.release(args.name, owner_tenant)
-                except Exception as exc:
-                    log.debug("Owner release for %s failed: %s", args.name, exc)
-            await manager.disconnect(args.name)
+            try:
+                if fence_holder_ref and settle_on_disconnect:
+                    await _settle_codespace_on_disconnect(
+                        manager, args.name, fence_holder_ref,
+                    )
+                if relay_forward is not None:
+                    await relay_forward.stop()
+            finally:
+                owner_hold.close()
+                await manager.disconnect(args.name)
 
     try:
         return asyncio.run(_run_with_cleanup())
