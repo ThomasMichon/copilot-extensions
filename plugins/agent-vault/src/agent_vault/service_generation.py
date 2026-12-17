@@ -669,56 +669,55 @@ class ServiceGeneration:
             self.has_generation = False
 
 
-def _format_unready_reason(
-    endpoint: Endpoint | None,
-    status: dict[str, Any] | None,
-    *,
-    selection_valid: bool,
-    run_directory: Path,
-) -> str:
-    if not selection_valid:
-        return (
-            f"selection-superseded (selected={selected_generation()!r}, "
-            f"expected={PROCESS_GENERATION!r})"
-        )
-    if endpoint is None:
-        return f"no-endpoint (run_dir={run_directory})"
-    if status is None:
-        return f"endpoint-unreachable (pid={endpoint.pid}, transport={endpoint.transport})"
-    if not same_generation(status):
-        return (
-            f"generation-mismatch (pid={status.get('pid')}, "
-            f"observed={status.get('runtime_generation')!r}, expected={PROCESS_GENERATION!r})"
-        )
-    return (
-        f"not-accepting-work (pid={status.get('pid')}, "
-        f"accepting_work={status.get('accepting_work')!r}, "
-        f"predecessor_retirement={status.get('predecessor_retirement')!r}, "
-        f"auth_handoff={status.get('auth_handoff')!r})"
-    )
-
-
-def _report_unready(
-    elapsed: float,
-    endpoint: Endpoint | None,
-    status: dict[str, Any] | None,
-    *,
-    selection_valid: bool,
-    run_directory: Path,
-) -> None:
-    reason = _format_unready_reason(
-        endpoint, status, selection_valid=selection_valid, run_directory=run_directory,
-    )
-    message = f"agent-vault ensure-selected not ready after {elapsed:.1f}s: {reason}"
-    log.warning("%s", message)
-    with contextlib.suppress(OSError):
-        print(message, file=sys.stderr)
-
-
 def ensure_selected(timeout: float = 60.0) -> bool:
     """Ensure the selected generation, waiting up to timeout seconds (60 by default)."""
     from . import service
     from .launch import spawn_service
+
+    def _report_unready(
+        elapsed: float,
+        endpoint: Any,
+        status: dict[str, Any] | None,
+        *,
+        selection_valid: bool,
+        run_directory: Any,
+    ) -> None:
+        import contextlib as _contextlib
+        import sys as _sys
+
+        if not selection_valid:
+            sel_fn = globals().get("selected_generation")
+            current_sel = sel_fn() if callable(sel_fn) else None
+            reason = (
+                f"selection-superseded (selected={current_sel!r}, "
+                f"expected={PROCESS_GENERATION!r})"
+            )
+        elif endpoint is None:
+            reason = f"no-endpoint (run_dir={run_directory})"
+        elif status is None:
+            reason = (
+                f"endpoint-unreachable (pid={getattr(endpoint, 'pid', None)}, "
+                f"transport={getattr(endpoint, 'transport', None)})"
+            )
+        elif not same_generation(status):
+            reason = (
+                f"generation-mismatch (pid={status.get('pid')}, "
+                f"observed={status.get('runtime_generation')!r}, "
+                f"expected={PROCESS_GENERATION!r})"
+            )
+        else:
+            reason = (
+                f"not-accepting-work (pid={status.get('pid')}, "
+                f"accepting_work={status.get('accepting_work')!r}, "
+                f"predecessor_retirement={status.get('predecessor_retirement')!r}, "
+                f"auth_handoff={status.get('auth_handoff')!r})"
+            )
+        message = f"agent-vault ensure-selected not ready after {elapsed:.1f}s: {reason}"
+        logger = globals().get("log")
+        if logger is not None and callable(getattr(logger, "warning", None)):
+            logger.warning("%s", message)
+        with _contextlib.suppress(OSError):
+            print(message, file=_sys.stderr)
 
     run_directory = service.run_dir()
     if not selected():

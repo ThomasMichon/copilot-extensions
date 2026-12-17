@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+import time
 from typing import Any, cast
 
 import pytest
@@ -166,7 +167,7 @@ def test_ensure_selected_emits_diagnostic_reason_on_failure(
     monkeypatch.setattr(service_generation, "read_endpoint", lambda _root: endpoint)
     monkeypatch.setattr(service_generation, "endpoint_health", lambda _ep: health)
     monkeypatch.setattr("agent_vault.launch.spawn_service", lambda _args: None)
-    monkeypatch.setattr(service_generation.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
 
     assert service_generation.ensure_selected(timeout=0.01) is False
     stderr = capsys.readouterr().err
