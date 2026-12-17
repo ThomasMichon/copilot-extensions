@@ -10,10 +10,11 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-import tempfile
 import time
 from typing import cast
 from urllib.parse import unquote, urlsplit
+
+from agent_procutil._daemon_instance_owner import private_temp_dir
 
 from . import harness_state, registered_suite, runtime_source_repository, source_config
 from .config_write_lock import config_write_lock, retained_sidecar_lock
@@ -373,8 +374,8 @@ def first_registration(root: Path, srcroot: Path, repository: str) -> Path:
             ("footprint.json", {"schema": "copilot-extensions.suite-footprint", "version": 1,
                                 "root": str(root), "default_project": name, "srcroot": str(srcroot)}),
         )
-        with tempfile.TemporaryDirectory(dir=root) as temporary:
-            staging = Path(temporary) / "registry"
+        with private_temp_dir(root) as temporary:
+            staging = temporary / "registry"
             staging.mkdir()
             for filename, document in documents:
                 write_private(staging / filename, (json.dumps(document) + "\n").encode("utf-8"))

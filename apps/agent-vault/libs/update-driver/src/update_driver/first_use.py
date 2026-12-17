@@ -17,6 +17,7 @@ from typing import Any, Callable
 from agent_procutil import no_window_kwargs
 
 from . import core
+from ._directory import create_queue_directory
 from .participant import ENVIRONMENT_KEY, borrowed_custody, participant_environment
 
 
@@ -631,7 +632,7 @@ def _execute(admission: dict[str, Any], *, root: Path, client_only: bool = False
                 runtime_root / ".install-stage" if legacy_stage
                 else root / "provision-inputs"
             )
-            inputs.mkdir(mode=0o700, parents=True, exist_ok=True)
+            create_queue_directory(inputs, exist_ok=True)
             destination = inputs / custody.request_id
             if legacy_stage:
                 # Keep legacy staging reapers off this live, queue-owned native tree.

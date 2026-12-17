@@ -7,7 +7,8 @@ from importlib.resources import files
 import json
 import os
 from pathlib import Path
-import tempfile
+
+from agent_procutil._daemon_instance_owner import mkdir_private, private_temp_dir
 
 CONNECTOR_ENV = "COPILOT_DRIVER_NATIVE_CONNECTOR"
 CONNECTOR_CONTRACT = "driver-native-v1"
@@ -139,7 +140,7 @@ def stage_extension(attempt_directory: Path, *, native_connector: bool = False) 
     digest = hashlib.sha256()
     for name, content in sorted(assets.items()):
         digest.update(name.encode() + b"\0" + content + b"\0")
-    attempt_directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    mkdir_private(attempt_directory, parents=True, exist_ok=True)
     destination = attempt_directory / ("headed-extension-" + digest.hexdigest()[:16])
 
     def verify() -> None:
@@ -151,8 +152,8 @@ def stage_extension(attempt_directory: Path, *, native_connector: bool = False) 
     if destination.exists():
         verify()
         return destination
-    with tempfile.TemporaryDirectory(prefix=".headed-stage-", dir=attempt_directory) as temporary:
-        staged = Path(temporary) / "plugin"
+    with private_temp_dir(attempt_directory, prefix=".headed-stage-") as temporary:
+        staged = temporary / "plugin"
         for name, content in assets.items():
             target = staged / name
             target.parent.mkdir(parents=True, exist_ok=True)

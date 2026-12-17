@@ -25,6 +25,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from ._daemon_instance_owner import mkdtemp_private
+
 BREADCRUMB = "scratch-owner.json"
 SCHEMA = "agent-procutil.scratch-owner/v1"
 ROOT_ENV = "AGENT_SCRATCH_ROOT"
@@ -71,7 +73,7 @@ def create_labeled_scratch(
     base.mkdir(parents=True, exist_ok=True)
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     label = prefix if prefix.endswith("-") else prefix + "-"
-    path = Path(tempfile.mkdtemp(prefix=f"{label}{stamp}-", dir=str(base)))
+    path = mkdtemp_private(base, prefix=f"{label}{stamp}-")
     record = {
         "schema": SCHEMA,
         "created_at": datetime.now(timezone.utc).isoformat(),
@@ -112,7 +114,9 @@ def labeled_scratch(
 
 def _is_link(st: os.stat_result) -> bool:
     attributes = getattr(st, "st_file_attributes", 0)
-    return stat.S_ISLNK(st.st_mode) or bool(attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+    return stat.S_ISLNK(st.st_mode) or bool(
+        attributes & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    )
 
 
 # POSIX cleanup walks by directory descriptor so a directory swapped for a link
@@ -131,6 +135,8 @@ _BREADCRUMB_LIMIT = 1 << 20
 
 
 def _win_pin(path: str) -> int:
+    if sys.platform != "win32":
+        raise NotImplementedError("Windows handle pinning requires Windows")
     import ctypes
     import msvcrt
     from ctypes import wintypes
@@ -147,7 +153,7 @@ def _win_pin(path: str) -> int:
     if handle in (None, ctypes.c_void_p(-1).value):
         raise ctypes.WinError(ctypes.get_last_error())
     try:
-        return msvcrt.open_osfhandle(handle, os.O_RDONLY)
+        return int(msvcrt.open_osfhandle(handle, os.O_RDONLY))
     except BaseException:
         kernel32.CloseHandle(handle)
         raise
@@ -180,7 +186,9 @@ def _ref(fd: int, path: str, name: str) -> tuple[str, int | None]:
 
 def _remove_link(target: str, st: os.stat_result, dir_fd: int | None = None) -> None:
     # A directory link (junction or symlink) is removed itself; its target is untouched.
-    directory = bool(getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_DIRECTORY)
+    directory = bool(
+        getattr(st, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_DIRECTORY", 0)
+    )
     first, second = (os.rmdir, os.unlink) if directory else (os.unlink, os.rmdir)
     try:
         first(target, dir_fd=dir_fd)

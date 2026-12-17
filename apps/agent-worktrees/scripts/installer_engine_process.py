@@ -188,7 +188,12 @@ class _RetentionScope:
 
     def __init__(self, directory: Path, root: Path, runtime: ModuleType, custody: ExitStack) -> None:
         self.directory = directory.absolute()
-        self.directory.mkdir(mode=0o700, exist_ok=False)
+        loader = getattr(runtime, "_runtime_component", None)
+        identity = loader("versioned_runtime_identity") if callable(loader) else _load_resource(
+            "_installer_scope_identity",
+            next(p for p in (Path(__file__).with_name("versioned_runtime_identity.py"), Path(__file__).resolve().parent.parent / "versioned-runtime" / "versioned_runtime_identity.py") if p.is_file()),
+        )
+        identity.mkdir_private(self.directory, exist_ok=False)
         self.directory = self.directory.resolve(strict=True)
         self.root = root.resolve()
         self.runtime = runtime
