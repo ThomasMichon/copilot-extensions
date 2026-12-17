@@ -195,6 +195,8 @@ def test_one_trusted_entry_point_preserves_both_checks(workflow: dict[Any, Any])
     }
     step_ids = [item.get("id") for item in guard["steps"]]
     assert step_ids.index("check") < step_ids.index("setup_python")
+    setup_python = next(item for item in guard["steps"] if item.get("id") == "setup_python")
+    assert setup_python["if"] == "always() && steps.checkout.outcome == 'success'"
     assert "source-attribution" not in jobs
     review = jobs["request-review"]
     assert review["name"] == "request-review-if-collaborator (#${{ matrix.pr.number }})"
