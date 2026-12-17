@@ -58,6 +58,9 @@ def test_pane_end_notifies_local_bridge_shutdown_with_exact_auth_header(
             json.dumps({"active": {"port": port}}), encoding="utf-8"
         )
         monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(cfg_dir))
+        # Ensure environment HTTP_PROXY is never used for loopback bridge shutdown calls
+        monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+        monkeypatch.setenv("http_proxy", "http://127.0.0.1:1")
 
         started = pane_lifecycle.admit(
             "start",

@@ -122,9 +122,31 @@ def test_shutdown_live_session_by_worktree_handle_from_pane_lifecycle(tmp_path: 
                 "machine": "host-a",
                 "pid": 5151,
                 "process_started_at": 1700000100.0,
+                "venue": {
+                    "kind": "ssh",
+                    "target": "host-a",
+                    "mux_session_name": "wt-pane-9-real",
+                },
             },
         )
         assert reg.status_code == 200
+
+        # Different canonical mux_session_name must NOT touch the registered session.
+        wrong_mux = client.post(
+            "/api/v1/live-sessions/wt-pane-9/shutdown",
+            headers=headers,
+            json={
+                "worktree_id": "wt-pane-9",
+                "worktree_path": str(wt_dir),
+                "mux_session": "wt-pane-9-other",
+                "exit_code": 0,
+                "reason": "pane_exited",
+                "source": "pane_lifecycle",
+                "pane_ended_at": time.time() + 10.0,
+            },
+        )
+        assert wrong_mux.status_code == 200
+        assert wrong_mux.json()["ended"] is False
 
         # Cross-project worktree_path mismatch must NOT touch proj-a's live session.
         cross = client.post(
@@ -178,6 +200,7 @@ def test_shutdown_live_session_by_worktree_handle_from_pane_lifecycle(tmp_path: 
             json={
                 "worktree_id": "wt-pane-9",
                 "worktree_path": str(wt_dir),
+                "mux_session": "wt-pane-9-real",
                 "exit_code": 130,
                 "reason": "pane_exited",
                 "source": "pane_lifecycle",

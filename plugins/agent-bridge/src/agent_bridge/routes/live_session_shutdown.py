@@ -82,7 +82,11 @@ def _pane_candidate_matches(row: dict[str, Any], req: ShutdownLiveSessionRequest
     # Guard against mux incarnation / pane mismatch when venue carries mux fields.
     venue = _parse_venue(row.get("venue"))
     if req.mux_session:
-        v_mux = venue.get("mux_session") or venue.get("session_name")
+        v_mux = (
+            venue.get("mux_session_name")
+            or venue.get("mux_session")
+            or venue.get("session_name")
+        )
         if isinstance(v_mux, str) and v_mux and v_mux != req.mux_session:
             return False
     if req.session_incarnation:

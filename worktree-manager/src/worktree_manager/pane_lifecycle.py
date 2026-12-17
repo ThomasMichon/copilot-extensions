@@ -269,8 +269,9 @@ def _notify_bridge_pane_exited(
             "Authorization": auth_value,
         },
     )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        with opener.open(req, timeout=timeout_s) as resp:
             return {"applied": 200 <= resp.status < 300, "status": resp.status}
     except (OSError, urllib.error.URLError, ValueError):
         return {"applied": False, "reason": "bridge-unreachable"}
