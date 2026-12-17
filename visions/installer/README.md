@@ -115,4 +115,4 @@ authoritative configuration.
 
 - [Plugin Service Model](../plugin-services/README.md) · [Suite invariants](../../docs/INVARIANTS.md) · [Compatibility ledger](../../docs/COMPATIBILITY.md)
 - Child visions: [Configurator](configurator/README.md) · [Application footprints](application-footprints/README.md) · [Supplementary installables](supplementary-installables/README.md)
-- Related visions: [Picker](../picker/README.md) · [Agent Fabric](../agent-fabric/README.md) · [Session Hosting](../session-hosting/README.md)
+- Related visions: [Picker](../picker/README.md) · [Agent Fabric](../agent-fabric/README.md) · [Session Hosting](../session-hosting/README.md) · [Machine state and maintenance](../plugins/agent-machines/README.md)

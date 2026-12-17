@@ -33,12 +33,9 @@ from .tracking_lookup import (
 from .effort_focus import ActiveEffort, active_effort_from_mapping
 from .dispatch_cohort import DispatchCohort
 from .record_io import load_record_uncached
-from . import record_machine_identity
 from .worktree_machine_identity import WorktreeMachineIdentity
 from .tracking_session_activations import SessionActivation as SessionActivation
-from . import tracking_session_activations as session_activations
-from . import session_model_state as _session_model_state
-from . import tracking_pr_attribution as _pr_attribution
+from . import record_machine_identity, sparse_checkout, session_model_state as _session_model_state, tracking_pr_attribution as _pr_attribution, tracking_session_activations as session_activations
 
 _load_record_uncached = load_record_uncached
 _VALID_ATTRIBUTION_MODES = _pr_attribution._VALID_ATTRIBUTION_MODES
@@ -797,6 +794,7 @@ class WorktreeRecord(record_machine_identity.RecordMachineIdentityView, _RecordR
     # resuming a session here, instead of the venue's bare default. Absent =
     # no charter bound (the common case; the venue's default agent drives).
     bound_agent: str | None = None
+    sparse_mode: str | None = None; sparse_paths: list[str] = field(default_factory=list)  # noqa: E702
     model_selection: _session_model_state.SessionModelSelection | None = None
     pending_seed: str | None = None  # queued first-turn prompt; see create --seed
     # Monotonic counter, bumped on every claim/restore (pending_seed.py) --
@@ -2047,8 +2045,8 @@ def parse_record_data(
         creation_nonce=str(data.get("creation_nonce", "") or ""),
         resources=resources_list,
         last_finalize_released=last_finalize_released_list,
-        bound_agent=(str(data["bound_agent"]) if data.get("bound_agent")
-                     and str(data["bound_agent"]).strip() else None),
+        bound_agent=(str(data["bound_agent"]) if data.get("bound_agent") and str(data["bound_agent"]).strip() else None),
+        sparse_mode=sparse_checkout.record_fields_from_mapping(data)[0], sparse_paths=sparse_checkout.record_fields_from_mapping(data)[1],
         model_selection=_session_model_state.from_mapping(data),
         pending_seed=(str(data["pending_seed"]) if data.get("pending_seed") else None),
         pending_seed_revision=int(data.get("pending_seed_revision", 0) or 0),
@@ -2815,6 +2813,7 @@ def _save_record_contents_unlocked(
     # when set, so an unbound worktree's YAML stays byte-identical.
     if record.bound_agent:
         content += yaml.safe_dump({"bound_agent": record.bound_agent}, sort_keys=False)
+    content += sparse_checkout.serialize_record_fields(record, _yaml_scalar)
     content += _session_model_state.serialize_record_fields(record, _yaml_scalar)
     if record.pending_seed:
         # yaml.safe_dump (not the hand-rolled _yaml_scalar, which only

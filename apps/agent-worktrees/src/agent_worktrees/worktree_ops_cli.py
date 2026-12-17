@@ -197,6 +197,8 @@ def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
         "the venue's bare default. A charter is a spawn profile, never "
         "its own first-class agent-bridge target.",
     )
+    from . import sparse_checkout
+    sparse_checkout.add_sparse_args(p)
     p.add_argument(
         "--no-pair",
         action="store_true",
@@ -486,6 +488,8 @@ def cmd_create(args: argparse.Namespace) -> int:
                     inherit_parent_session=not (is_system or no_owner),
                     dispatch_attempt=dispatch_attempt,
                     bound_agent=getattr(args, "bound_agent", None),
+                    sparse_paths=getattr(args, "sparse_paths", None),
+                    sparse_mode=getattr(args, "sparse_mode", None),
                     no_pair=getattr(args, "no_pair", False),
                     pending_seed=getattr(args, "seed", None),
                     **({"copilot_args": _seed_args} if (_seed_args := session_model_state.cli_args_from_namespace(args)) else {}),

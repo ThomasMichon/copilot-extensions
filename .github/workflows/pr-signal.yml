@@ -8,12 +8,14 @@
 # repositories restrict it unless an Actions policy allows it.
 #
 # The run name carries a push's previous head so consumers can re-evaluate
-# pull requests left on it, or a review event's action (`submitted`/`edited`/
-# `dismissed`) so review-independent consumers can skip non-dismissal reviews.
+# pull requests left on it, a review event's action (`submitted`/`edited`/
+# `dismissed`) so review-independent consumers can skip non-dismissal reviews,
+# or `label`/`metadata` for label and title/body-only PR edits so approval
+# checks can skip non-review-affecting activity without changing source checks.
 # It is only a selection hint: consumers validate its shape and re-read every
 # PR from the API.
 name: Pull request signal
-run-name: Pull request signal ${{ github.event.before || (github.event_name == 'pull_request_review' && github.event.action || '') }}
+run-name: Pull request signal ${{ github.event.before || (github.event_name == 'pull_request_review' && github.event.action) || (github.event_name == 'pull_request' && (github.event.action == 'labeled' || github.event.action == 'unlabeled') && 'label') || (github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes != null && github.event.changes.base == null && (github.event.changes.title != null || github.event.changes.body != null) && 'metadata') || '' }}
 
 on:
   pull_request:

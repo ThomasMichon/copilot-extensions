@@ -96,11 +96,12 @@ def step(job: dict[str, Any], name: str) -> dict[str, Any]:
 
 def assert_coalesces_only_identical_signals(
     workflow: dict[Any, Any], catchup: bool = False, ignore_review: bool = False,
+    ignore_non_approval: bool = False,
 ) -> None:
     # Queued runs coalesce only when the signal's head, PR numbers and run-name
     # hint (its whole selection) match, or (for maintainer-approval) when both
-    # are CI/scheduled staleHeads catch-ups; ignored review signals keep their
-    # own run-ID group so they cannot displace pending PR signals, and running
+    # are CI/scheduled staleHeads catch-ups; ignored signals keep their own
+    # run-ID group so they cannot displace pending PR signals, and running
     # jobs and other triggers never coalesce.
     group = " ".join(workflow["concurrency"]["group"].split())
     assert workflow["concurrency"]["cancel-in-progress"] is False
@@ -117,8 +118,18 @@ def assert_coalesces_only_identical_signals(
         "format('{0}-ignored-review-{1}', github.workflow, github.run_id) || "
         if ignore_review else ""
     )
+    non_approval_prefix = (
+        "github.event_name == 'workflow_run' && "
+        "github.event.workflow_run.path == '.github/workflows/pr-signal.yml' && "
+        "(github.event.workflow_run.display_title == 'Pull request signal label' || "
+        "github.event.workflow_run.display_title == 'Pull request signal metadata' || "
+        "(github.event.workflow_run.event == 'pull_request_review' && "
+        "github.event.workflow_run.display_title == 'Pull request signal edited')) && "
+        "format('{0}-ignored-{1}', github.workflow, github.run_id) || "
+        if ignore_non_approval else ""
+    )
     assert group == (
-        "${{ " + catchup_prefix + review_prefix
+        "${{ " + catchup_prefix + review_prefix + non_approval_prefix
         + "github.event_name == 'workflow_run' && format('{0}-signal-{1}-{2}-{3}', "
         "github.workflow, github.event.workflow_run.head_sha, "
         "join(github.event.workflow_run.pull_requests.*.number, ','), "
@@ -131,7 +142,7 @@ def test_maintainer_approval_coalesces_signals_and_catches_up_on_a_schedule() ->
     approval = yaml.safe_load(
         (WORKFLOW.parent / "maintainer-approval.yml").read_text(encoding="utf-8")
     )
-    assert_coalesces_only_identical_signals(approval, catchup=True)
+    assert_coalesces_only_identical_signals(approval, catchup=True, ignore_non_approval=True)
     triggers = approval["on"] if "on" in approval else approval[True]
     assert triggers["workflow_run"] == {
         "workflows": ["Pull request signal", "CI"], "types": ["completed"],
@@ -140,10 +151,14 @@ def test_maintainer_approval_coalesces_signals_and_catches_up_on_a_schedule() ->
         "types": ["maintainer-approval-review-submitted"],
     }
     assert triggers["schedule"] == [{"cron": "*/5 * * * *"}]
-    job_groups = [
-        job["concurrency"]["group"] for job in approval["jobs"].values() if "concurrency" in job
-    ]
-    assert job_groups == ["maintainer-approval-${{ github.repository }}-${{ matrix.head }}"]
+    assert approval["jobs"]["evaluate"]["concurrency"] == {
+        "group": "maintainer-approval-${{ github.repository }}-${{ matrix.head }}",
+        "cancel-in-progress": False,
+    }
+    resolve_conc = approval["jobs"]["resolve"]["concurrency"]
+    assert resolve_conc["cancel-in-progress"] is False
+    assert "format('maintainer-approval-{0}-{1}', github.repository, github.event.workflow_run.head_sha)" in resolve_conc["group"]
+    assert "format('maintainer-approval-resolve-{0}', github.run_id)" in resolve_conc["group"]
 
 
 def test_signal_coalescing_keys_cover_every_selection_input() -> None:
@@ -338,7 +353,9 @@ def test_lockdown_skips_review_status_publishers_while_preserving_review_request
     approval = yaml.safe_load(
         (WORKFLOW.parent / "maintainer-approval.yml").read_text(encoding="utf-8")
     )
-    assert "if" not in approval["jobs"]["resolve"]
+    assert "Pull request signal label" in approval["jobs"]["resolve"]["if"]
+    assert "Pull request signal metadata" in approval["jobs"]["resolve"]["if"]
+    assert "Pull request signal edited" in approval["jobs"]["resolve"]["if"]
     signal = yaml.safe_load(
         (WORKFLOW.parent / "pr-signal.yml").read_text(encoding="utf-8")
     )
@@ -377,3 +394,95 @@ def test_lockdown_isolates_ignored_review_signals_from_pr_signal_queue(
         .replace("||", "or")
     )
     assert eval(expr, {"__builtins__": {}}, {"fmt": lambda s, *a: s.format(*a)}) == expected_group
+
+
+@pytest.mark.parametrize(
+    "event_name,wf_path,signal_event,title,expected_wf_group,expected_resolve,expected_job_group,expected_inline",
+    [
+        (
+            "workflow_run", ".github/workflows/pr-signal.yml", "pull_request", "Pull request signal ",
+            "Maintainer approval-signal-aaa-42-Pull request signal ", True,
+            "maintainer-approval-owner/repo-aaa", "aaa",
+        ),
+        (
+            "workflow_run", ".github/workflows/pr-signal.yml", "pull_request",
+            "Pull request signal " + "b" * 40,
+            "Maintainer approval-signal-aaa-42-Pull request signal " + "b" * 40, True,
+            "maintainer-approval-resolve-100", "",
+        ),
+        (
+            "workflow_run", ".github/workflows/pr-signal.yml", "pull_request", "Pull request signal label",
+            "Maintainer approval-ignored-100", False,
+            "maintainer-approval-resolve-100", "",
+        ),
+        (
+            "workflow_run", ".github/workflows/pr-signal.yml", "pull_request", "Pull request signal metadata",
+            "Maintainer approval-ignored-100", False,
+            "maintainer-approval-resolve-100", "",
+        ),
+        (
+            "workflow_run", ".github/workflows/pr-signal.yml", "pull_request_review", "Pull request signal submitted",
+            "Maintainer approval-signal-aaa-42-Pull request signal submitted", True,
+            "maintainer-approval-owner/repo-aaa", "aaa",
+        ),
+        (
+            "workflow_run", ".github/workflows/pr-signal.yml", "pull_request_review", "Pull request signal dismissed",
+            "Maintainer approval-signal-aaa-42-Pull request signal dismissed", True,
+            "maintainer-approval-owner/repo-aaa", "aaa",
+        ),
+        (
+            "workflow_run", ".github/workflows/pr-signal.yml", "pull_request_review", "Pull request signal edited",
+            "Maintainer approval-ignored-100", False,
+            "maintainer-approval-resolve-100", "",
+        ),
+        (
+            "workflow_run", ".github/workflows/ci.yml", "pull_request", "CI PR #42",
+            "Maintainer approval-catchup", True,
+            "maintainer-approval-resolve-100", "",
+        ),
+        (
+            "schedule", "", "", "",
+            "Maintainer approval-catchup", True,
+            "maintainer-approval-resolve-100", "",
+        ),
+    ],
+)
+def test_maintainer_approval_isolates_non_approval_signals_and_inlines_single_head(
+    event_name: str,
+    wf_path: str,
+    signal_event: str,
+    title: str,
+    expected_wf_group: str,
+    expected_resolve: bool,
+    expected_job_group: str,
+    expected_inline: str,
+) -> None:
+    approval = yaml.safe_load(
+        (WORKFLOW.parent / "maintainer-approval.yml").read_text(encoding="utf-8")
+    )
+
+    def eval_expr(raw: str) -> Any:
+        inner = " ".join(raw.split()).removeprefix("${{").removesuffix("}}").strip()
+        expr = (
+            inner.replace("github.event_name", repr(event_name))
+            .replace("github.event.workflow_run.path", repr(wf_path))
+            .replace("github.event.workflow_run.event", repr(signal_event))
+            .replace("github.workflow", repr("Maintainer approval"))
+            .replace("github.repository", repr("owner/repo"))
+            .replace("github.run_id", repr("100"))
+            .replace("github.event.workflow_run.head_sha", repr("aaa"))
+            .replace("join(github.event.workflow_run.pull_requests.*.number, ',')", repr("42"))
+            .replace("github.event.workflow_run.display_title", repr(title))
+            .replace("format(", "fmt(")
+            .replace("!(", "not (")
+            .replace("&&", "and")
+            .replace("||", "or")
+        )
+        return eval(expr, {"__builtins__": {}}, {"fmt": lambda s, *a: s.format(*a)})
+
+    assert eval_expr(approval["concurrency"]["group"]) == expected_wf_group
+    assert bool(eval_expr(approval["jobs"]["resolve"]["if"])) is expected_resolve
+    assert eval_expr(approval["jobs"]["resolve"]["concurrency"]["group"]) == expected_job_group
+    resolve_step = step(approval["jobs"]["resolve"], "Resolve open dev pull request heads from the API")
+    assert eval_expr(resolve_step["env"]["INLINE_HEAD"]) == expected_inline
+

@@ -20,7 +20,7 @@ from contextlib import contextmanager
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import cast, overload
+from typing import Any, cast, overload
 from plugin_resolve.git import resolve_git
 
 
@@ -1460,20 +1460,16 @@ def prepare_worktree_base(
 
 
 def create_worktree(
-    anchor: str | Path,
-    worktree_path: str,
-    branch: str,
-    start_point: str,
+    anchor: str | Path, worktree_path: str, branch: str, start_point: str, *, sparse: Any = None,
 ) -> None:
     """Create a new git worktree on a new branch (long paths enabled on Windows)."""
-    from . import git_longpaths
+    from . import git_longpaths, sparse_checkout
 
     git_longpaths.ensure_repository(anchor)
-    git(
-        *git_longpaths.invocation_args(),
-        "worktree", "add", worktree_path, "-b", branch, start_point, "--quiet",
-        cwd=anchor,
-    )
+    if sparse is not None:
+        sparse_checkout.create_sparse_worktree(anchor, worktree_path, branch, start_point, sparse)
+        return
+    git(*git_longpaths.invocation_args(), "worktree", "add", worktree_path, "-b", branch, start_point, "--quiet", cwd=anchor)
 
 
 def remove_worktree(anchor: str | Path, worktree_path: str) -> bool:
