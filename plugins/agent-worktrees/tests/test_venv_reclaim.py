@@ -459,3 +459,36 @@ def test_cleanup_fallback_completes_when_git_worktree_remove_deletes_git_root_pa
     assert not checkout.exists()
     assert any("worktree" in call and "prune" in call for call in pruned)
 
+
+def test_cleanup_prunes_worktree_metadata_when_git_remove_deletes_dir_but_returns_false(
+    reapable: tracking.WorktreeRecord, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    checkout = Path(reapable.worktree_path)
+
+    def dir_gone_but_failed(_anchor: str, path: str, *_a: Any, **_kw: Any) -> bool:
+        venv_reclaim.remove_tree(Path(path))
+        return False
+
+    pruned: list[tuple[Any, ...]] = []
+    real_git = git_ops.git
+
+    def dispatch_git(*args: Any, **kwargs: Any) -> Any:
+        if "prune" in args:
+            pruned.append(args)
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        return real_git(*args, **kwargs)
+
+    monkeypatch.setattr(git_ops, "remove_worktree", dir_gone_but_failed)
+    monkeypatch.setattr(git_ops, "local_branch_exists", lambda *_a, **_kw: False)
+    monkeypatch.setattr("agent_worktrees.cleanup_reap.permissions.merge_permissions", lambda *_a, **_kw: None)
+    monkeypatch.setattr("agent_worktrees.cleanup_reap.permissions.remove_trusted_folder", lambda *_a, **_kw: None)
+    monkeypatch.setattr("agent_worktrees.cleanup_reap.tracking.retire_record", lambda *_a, **_kw: True)
+    monkeypatch.setattr("agent_worktrees.cleanup_reap.disposition_history.remove", lambda *_a, **_kw: None)
+    monkeypatch.setattr("agent_worktrees.cleanup_reap.handoff_trace.remove_trace", lambda *_a, **_kw: None)
+    monkeypatch.setattr("agent_worktrees.cleanup_reap.activity.log_event", lambda *_a, **_kw: None)
+    monkeypatch.setattr(git_ops, "git", dispatch_git)
+    failures, warnings = _reap(reapable, tmp_path)
+    assert failures == 0, warnings
+    assert not checkout.exists()
+    assert any("worktree" in call and "prune" in call for call in pruned)
+

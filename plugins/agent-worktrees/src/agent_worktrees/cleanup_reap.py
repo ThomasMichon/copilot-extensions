@@ -147,11 +147,11 @@ def _reap_locked(
             if wt_dir.exists():
                 warnings.append(f"Directory still present: {wt_dir}")
                 failures += 1
-            elif not removed_via_git:
-                git_ops.git(
-                    "-c", "core.fsmonitor=false", "worktree", "prune",
-                    cwd=repo.anchor, check=False,
-                )
+        if not removed_via_git and not wt_dir.exists():
+            git_ops.git(
+                "-c", "core.fsmonitor=false", "worktree", "prune",
+                cwd=repo.anchor, check=False,
+            )
 
     if rec.branch and rec.branch != repo.default_branch and git_ops.local_branch_exists(rec.branch, cwd=repo.anchor):
         if not git_ops.delete_branch(rec.branch, cwd=repo.anchor, force=True):
