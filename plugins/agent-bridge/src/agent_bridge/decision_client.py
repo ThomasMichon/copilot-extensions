@@ -60,6 +60,7 @@ class PersistentDecisionClient:
         self._proc_pgid: int | None = None
         self._proc_start_time: float | None = None
         self._stderr_task: asyncio.Task[None] | None = None
+        self._cleanup_task: asyncio.Task[None] | None = None
         self._stderr_tail: deque[str] = deque(maxlen=32)
         self._io_lock = asyncio.Lock()
         self._next_id = 0
@@ -71,7 +72,10 @@ class PersistentDecisionClient:
 
     @property
     def running(self) -> bool:
-        return self._proc is not None and self._proc.returncode is None
+        return (
+            self._cleanup_task is None and self._proc is not None
+            and self._proc.returncode is None
+        )
 
     async def _ensure_started_locked(self) -> asyncio.subprocess.Process:
         if self._closed:
@@ -80,6 +84,8 @@ class PersistentDecisionClient:
             raise DecisionRpcError(
                 "Decision router is disabled by configuration", kind="notEnabled"
             )
+        if self._cleanup_task is not None:
+            await self._cleanup_process_locked()
         if self._proc is not None and self._proc.returncode is None:
             return self._proc
         await self._cleanup_process_locked()
@@ -278,6 +284,19 @@ class PersistentDecisionClient:
             return False
 
     async def _cleanup_process_locked(self) -> None:
+        task = self._cleanup_task
+        if task is None:
+            if self._proc is None:
+                return
+            task = asyncio.create_task(self._settle_process(), name="bridge-decision-cleanup")
+            # A request cancellation may leave the cleanup awaiting the child.
+            # Observe any failure even if no other request comes to collect it.
+            task.add_done_callback(lambda completed: None if completed.cancelled() else completed.exception())
+            self._cleanup_task = task
+        await asyncio.shield(task)
+        self._cleanup_task = None
+
+    async def _settle_process(self) -> None:
         proc = self._proc
         owned_pgid = self._proc_pgid
         leader_start = self._proc_start_time
@@ -311,6 +330,8 @@ class PersistentDecisionClient:
                                 self._signal_verified_member(m_pid, m_start, signal.SIGKILL)
                         with contextlib.suppress(Exception):
                             await asyncio.wait_for(proc.wait(), timeout=2.0)
+                if proc.returncode is None:
+                    raise DecisionRpcError("Decision server child exit is unconfirmed", kind="unavailable")
 
                 # Identity-verified descendant sweep on POSIX: never signal an
                 # unverified numeric PGID (protects against PGID reuse after an

@@ -10,7 +10,7 @@ from .admission_holds import inhibited
 from .core_v2.bridge_sync import has_retained_core_v2_resources
 from .queue_common import Task, machine_matches
 from .queue_execution_handoff import closed_execution
-from .queue_pool_placement import pool_assignment, require_historical_exclusivity, select_pool
+from .queue_pool_placement import pool_assignment, pools_with_capacity, require_historical_exclusivity
 from .queue_records import Status, TaskError
 from .queue_task_relationships import latest_relationship
 
@@ -104,21 +104,23 @@ def _pool_snapshot(
     if len(catalog.definitions) > 128:
         return snapshot(unavailable="catalog_too_large")
     candidates: list[Candidate] = []
-    for definition in catalog.definitions:
-        if inhibited(
+    available = tuple(
+        definition for definition in catalog.definitions if not inhibited(
             pool=None, instance=definition.identity, labels=task.labels, kind=task.kind, agents=(),
-        ):
-            continue
-        try:
-            selected = select_pool(conn, task, (definition,), scoped_admission=True)
-        except TaskError:
-            continue
-        candidates.append(Candidate(
-            selected.identity, float(catalog.revision), _label(selected.registration_id),
-            _tags(sorted(selected.filters.permit.get("task-type", ()))),
-        ))
-        if len(candidates) > MAX_CANDIDATES:
-            return snapshot(unavailable="candidate_set_too_large")
+        )
+    )
+    if not available:
+        return snapshot(unavailable="no_available_pool")
+    try:
+        for selected in pools_with_capacity(conn, task, available, scoped_admission=True):
+            candidates.append(Candidate(
+                selected.identity, float(catalog.revision), _label(selected.registration_id),
+                _tags(sorted(selected.filters.permit.get("task-type", ()))),
+            ))
+            if len(candidates) > MAX_CANDIDATES:
+                return snapshot(unavailable="candidate_set_too_large")
+    except TaskError:
+        return snapshot(unavailable="no_available_pool")
     return snapshot(tuple(candidates), None if candidates else "no_available_pool")
 
 

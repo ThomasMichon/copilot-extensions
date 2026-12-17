@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass
 import json
 import sqlite3
@@ -321,11 +322,7 @@ def pool_lane_load(
     return load
 
 
-def select_pool(
-    conn: sqlite3.Connection, task: Task, definitions: tuple[PoolInstanceDefinition, ...],
-    *, execution_machine: str | None = None, scoped_admission: bool = False,
-) -> PoolInstanceDefinition:
-    """Recheck retained routing and count accountable reservations, never caller slots."""
+def _placement_accountability(conn: sqlite3.Connection) -> ReservationAccountability:
     accounting = ReservationAccountability(conn)
     legacy = conn.execute(
         "SELECT s.* FROM spawn_reservations s"
@@ -334,6 +331,39 @@ def select_pool(
     ).fetchall()
     if any(accounting.accountable(row) for row in legacy):
         raise TaskError("pool placement requires reconciliation of unaccounted legacy capacity")
+    return accounting
+
+
+def pools_with_capacity(
+    conn: sqlite3.Connection, task: Task, candidates: tuple[PoolInstanceDefinition, ...],
+    *, scoped_admission: bool = False,
+) -> Iterator[PoolInstanceDefinition]:
+    """Check multiple candidates in one transaction-local accountability snapshot."""
+    yield from _pools_with_capacity(
+        conn, task, candidates, _placement_accountability(conn), scoped_admission=scoped_admission,
+    )
+
+
+def _pools_with_capacity(
+    conn: sqlite3.Connection, task: Task, candidates: tuple[PoolInstanceDefinition, ...],
+    accounting: ReservationAccountability, *, scoped_admission: bool,
+) -> Iterator[PoolInstanceDefinition]:
+    holds = waiter_hold_snapshot(scoped_admission)
+    for pool in candidates:
+        if not _permits(pool, task):
+            continue
+        if pool_lane_load(
+            conn, pool.identity, accounting=accounting, cutoff=pool.max_concurrent, waiter_holds=holds,
+        ) < pool.max_concurrent:
+            yield pool
+
+
+def select_pool(
+    conn: sqlite3.Connection, task: Task, definitions: tuple[PoolInstanceDefinition, ...],
+    *, execution_machine: str | None = None, scoped_admission: bool = False,
+) -> PoolInstanceDefinition:
+    """Recheck retained routing and count accountable reservations, never caller slots."""
+    accounting = _placement_accountability(conn)
     retained = pool_assignment(conn, task.id)
     candidates = definitions
     if execution_machine is not None:
@@ -349,14 +379,11 @@ def select_pool(
         )
         if not candidates or not _permits(candidates[0], task):
             raise TaskError("retained pool assignment is unavailable or routing is unsatisfiable")
-    holds = waiter_hold_snapshot(scoped_admission)
-    for pool in candidates:
-        if not _permits(pool, task):
-            continue
-        if pool_lane_load(
-            conn, pool.identity, accounting=accounting, cutoff=pool.max_concurrent, waiter_holds=holds,
-        ) < pool.max_concurrent:
-            return pool
+    selected = next(_pools_with_capacity(
+        conn, task, candidates, accounting, scoped_admission=scoped_admission,
+    ), None)
+    if selected is not None:
+        return selected
     if retained is not None:
         raise TaskError("retained pool assignment is waiting for capacity")
     raise TaskError("no eligible pool instance has capacity")

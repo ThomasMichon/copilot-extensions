@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -42,3 +44,66 @@ def test_single_attempt_http_never_retries_or_falls_back(
     assert response.status_code == status
     assert response.json()["detail"]["kind"] == kind
     assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_partial_frame_timeout_does_not_reuse_stream_during_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = PersistentDecisionClient(DecisionRouterConfig())
+    dirty_stream = asyncio.StreamReader()
+    dirty_stream.feed_data(b"Content-Length: 31\r\n\r\n{")
+    clean_stream = asyncio.StreamReader()
+    response = b'{"id":2,"result":{"fresh":true}}'
+    clean_stream.feed_data(f"Content-Length: {len(response)}\r\n\r\n".encode() + response)
+    writes: list[str] = []
+
+    async def drain() -> None:
+        return None
+
+    def process(name: str, stream: asyncio.StreamReader) -> Any:
+        return SimpleNamespace(
+            stdin=SimpleNamespace(write=lambda _: writes.append(name), drain=drain),
+            stdout=stream, stderr=None, returncode=None, pid=None,
+        )
+
+    dirty = process("dirty", dirty_stream)
+    clean = process("clean", clean_stream)
+    client._proc = dirty
+    cleanup_started, allow_cleanup = asyncio.Event(), asyncio.Event()
+    next_request_waiting = asyncio.Event()
+    cleanup = client._cleanup_process_locked
+
+    async def settle() -> None:
+        if client._proc is dirty:
+            cleanup_started.set()
+            await allow_cleanup.wait()
+        client._proc = None
+
+    async def spawn(*_args: Any, **_kwargs: Any) -> Any:
+        return clean
+
+    async def track_cleanup() -> None:
+        if cleanup_started.is_set():
+            next_request_waiting.set()
+        await cleanup()
+
+    monkeypatch.setattr(client, "_settle_process", settle)
+    monkeypatch.setattr(client, "_cleanup_process_locked", track_cleanup)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+
+    async def ask(timeout_ms: int) -> dict[str, Any]:
+        return await client.ask_once(context={}, questions=[], timeout_ms=timeout_ms)
+
+    with pytest.raises(DecisionRpcError, match="exceeded its deadline"):
+        await ask(10)
+    assert cleanup_started.is_set() and not client.running
+    next_request = asyncio.create_task(ask(800))
+    try:
+        await asyncio.wait_for(next_request_waiting.wait(), timeout=0.5)
+        assert writes == ["dirty"] and not next_request.done()
+    finally:
+        allow_cleanup.set()
+    assert await next_request == {"fresh": True}
+    assert writes == ["dirty", "clean"]
+    await client.close()

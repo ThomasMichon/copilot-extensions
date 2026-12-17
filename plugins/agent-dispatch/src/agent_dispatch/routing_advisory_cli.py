@@ -186,12 +186,16 @@ def run_advisory(args: argparse.Namespace) -> int:
             args, ensure=False, allow_ssh_failover=False, read_only=True, control_read=True,
         ) as client:
             def read() -> object:
-                return client._unwrap(client._http.get(
+                response = client._http.get(
                     f"/routing-advisory/{args.routing_mode}",
                     params={"subject_id": args.subject_id, "repo": args.repo},
                     headers=client._control_headers(),
                     timeout=3.5,
-                ))
+                )
+                try:
+                    return client._unwrap(response)
+                except ValueError as exc:
+                    raise DispatchError(502, "invalid decision candidate snapshot response") from exc
 
             result = recommend(read, _bridge_ask, model=args.model,
                                mode=args.routing_mode, subject_id=args.subject_id)

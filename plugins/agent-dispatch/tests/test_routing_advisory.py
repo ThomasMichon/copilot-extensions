@@ -14,11 +14,12 @@ import httpx
 import pytest
 
 from agent_dispatch import __main__ as cli
-from agent_dispatch import routing_advisory_cli
+from agent_dispatch import queue_pool_placement, routing_advisory_cli
 from agent_dispatch.client import DispatchClient
 from agent_dispatch.pool_instances import PoolInstanceDefinition
 from agent_dispatch.queue import TaskQueue
 from agent_dispatch.queue_common import Task
+from agent_dispatch.queue_pool_accountability import ReservationAccountability
 from agent_dispatch.registrar import Filters
 from agent_dispatch.routing_advisory import read_candidates
 from agent_dispatch.routing_advisory_cli import MODELS, recommend
@@ -101,13 +102,24 @@ def test_pool_candidates_reuse_queue_matching_without_placing_or_reserving(
     assert isinstance(task, Task)
     pools = (
         PoolInstanceDefinition("docs", "test-host", "linux", 0, 1, Filters()),
-        PoolInstanceDefinition("elsewhere", "different-host", "linux", 0, 1, Filters()),
+        *(
+            PoolInstanceDefinition(f"elsewhere-{index}", "different-host", "linux", 0, 1, Filters())
+            for index in range(100)
+        ),
     )
+    load_count = 0
+    def load_accountability(conn: Any) -> Any:
+        nonlocal load_count
+        load_count += 1
+        return ReservationAccountability(conn)
+
+    monkeypatch.setattr(queue_pool_placement, "ReservationAccountability", load_accountability)
     monkeypatch.setattr(queue, "_pool_catalog_from_conn", lambda *_a, **_kw: SimpleNamespace(
         revision=7, ready=True, configured_ready=True, definitions=pools,
     ))
     snapshot = read_candidates(queue, "pool", task.id, "example/tools")
     assert [candidate.ref for candidate in snapshot.candidates] == [pools[0].identity]
+    assert load_count == 1
     assert queue.get(task.id) == task
     with queue._connect() as conn:
         assert conn.execute("SELECT count(*) FROM spawn_reservations").fetchone()[0] == 0
@@ -129,17 +141,24 @@ def test_advisory_snapshot_api_requires_control_authority_and_exact_lane(tmp_pat
         assert queue.get(task.id) == task
 
 
-def test_cli_carries_control_auth_without_autostart_or_failover(
+@pytest.mark.parametrize("malformed_read", [None, 1, 2])
+def test_cli_carries_control_auth_and_defers_malformed_snapshots(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    malformed_read: int | None,
 ) -> None:
+    reads = 0
     def resolve(args: argparse.Namespace, *, read_only: bool) -> tuple[str, str]:
         assert read_only
         return ("http://coordinator.example", "data")
 
     def open_client(url: str, **kwargs: Any) -> DispatchClient:
         def send(req: httpx.Request) -> httpx.Response:
+            nonlocal reads
             assert req.method == "GET"
             assert req.headers["Authorization"] == CONTROL["Authorization"]
+            reads += 1
+            if reads == malformed_read:
+                return httpx.Response(200, content=b"{broken")
             return httpx.Response(200, json=_snapshot())
 
         return DispatchClient(url, transport=httpx.MockTransport(send), **kwargs)
@@ -156,7 +175,16 @@ def test_cli_carries_control_auth_without_autostart_or_failover(
         repo="example/tools", control_token="control",
     ))
     assert result == 0
-    assert json.loads(capsys.readouterr().out)["selected"] == ["original-task-id"]
+    captured = capsys.readouterr()
+    outcome = json.loads(captured.out)
+    assert captured.err == ""
+    if malformed_read is None:
+        assert outcome["selected"] == ["original-task-id"]
+    else:
+        assert outcome["selected"] is None
+        assert outcome["reason"] == (
+            "candidate_read_unavailable" if malformed_read == 1 else "candidate_recheck_unavailable"
+        )
 
 
 def test_next_candidates_require_accepted_parent_and_exclude_held_work(
