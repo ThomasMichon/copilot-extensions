@@ -40,7 +40,7 @@ def _candidate_pair_ids() -> list[str]:
         and rec.pair_kind == "worktree"
         and rec.kind not in tracking.MANAGED_KINDS
         and rec.status != "archived"
-        and rec.dispatch_attempt is None
+        and (rec.dispatch_attempt is None or rec.status == "finalized")
     ]
     eligible.sort(key=lambda rec: (rec.started_at or "", rec.worktree_id))
     return [rec.worktree_id for rec in eligible]

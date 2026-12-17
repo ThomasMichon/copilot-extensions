@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, cast
 from agent_procutil.owned_budget import OwnedExecutionBudget
 from agent_procutil.owned_process import OwnedCleanupError
 from pr_filters import Expression, PROTOCOL as FILTER_PROTOCOL
+from pr_filters.acquisition import PROTOCOL_V2 as ACQUISITION_PROTOCOL_V2
 from pr_filters.acquisition import plan
 
 from .filtered_state import Checkpoint, Document, facts as validate_facts
@@ -42,6 +43,7 @@ class _QualifiedSupport(dict[str, Any]):
 def qualify(
     binding: NativeObservationBinding, *, checkpoint: Checkpoint,
     budget: OwnedExecutionBudget | None = None,
+    native_groups: bool = False,
 ) -> Document:
     identity = cast(RepositoryIdentity, binding.repository_identity)
     result = _invoke(
@@ -50,12 +52,29 @@ def qualify(
     )
     try:
         value = json_object(result.stdout.encode())
-        support: Document = value["providers"][identity.provider]
+        versions = value.get("result_versions")
+        if native_groups:
+            if not (isinstance(versions, list) and any(type(item) is int and item == 3 for item in versions)):
+                raise ValueError
+            providers_v3 = value.get("providers_v3")
+            if not isinstance(providers_v3, dict):
+                raise ValueError
+            support: Document = providers_v3[identity.provider]
+            if (
+                not isinstance(support, dict)
+                or support.get("assigned_groups_semantics") != "native-container-ids/v1"
+                or "assigned" not in support.get("groups", [])
+                or not isinstance(support.get("acquisition"), dict)
+                or support["acquisition"].get("protocol") != ACQUISITION_PROTOCOL_V2
+            ):
+                raise ValueError
+        else:
+            support = value["providers"][identity.provider]
         if result.returncode or value["protocol"] != PROTOCOL or value["filter_protocol"] != FILTER_PROTOCOL or (
             value["credential"] != "observe/per-request" or value["effects"] != "read-only"
             or value.get("query_rotation") != "offset/v1"
         ) or any(type(value[name]) is not int or not lower <= value[name] <= upper for name, lower, upper in (
-            ("max_pages", 4, 20), ("max_pulls", 200, 1000), ("max_requests", 1, 64),
+            ("max_pages", 20 if native_groups else 4, 20), ("max_pulls", 200, 1000), ("max_requests", 1, 64),
             ("max_seconds", 60, 60), ("max_capture_bytes", 1, 1_048_584),
             ("max_json_bytes", 1, 1_048_576),
         )):
@@ -63,12 +82,14 @@ def qualify(
         selected = Expression.parse({"protocol": FILTER_PROTOCOL, "where": {"repo": [identity.repo]}})
         selected.require(support, {identity.repo})
         plan(selected, support.get("acquisition", {}))
-        versions = value.get("result_versions")
         qualified = _QualifiedSupport(support)
-        qualified.result_version = (
-            2 if isinstance(versions, list) and any(type(item) is int and item == 2 for item in versions)
-            else 1
-        )
+        if native_groups:
+            qualified.result_version = 3
+        else:
+            qualified.result_version = (
+                2 if isinstance(versions, list) and any(type(item) is int and item == 2 for item in versions)
+                else 1
+            )
     except (ValueError, KeyError, TypeError, UnicodeError, RecursionError):
         raise RepositoryNativeUnsupported("selected native population contract unsupported") from None
     checkpoint()
@@ -89,6 +110,7 @@ def population(
     deadline: float | None = None, on_capture: Checkpoint | None = None,
     owner_checkpoint: Checkpoint | None = None,
     on_retry_after: Callable[[int], None] | None = None,
+    native_groups: bool = False,
 ) -> Document:
     """Keep immutable input until the actual native reader and cleanup settle."""
     start_checkpoint = checkpoint if start_checkpoint is None else start_checkpoint
@@ -98,8 +120,9 @@ def population(
     budget = OwnedExecutionBudget(deadline - 1, 2)
     start_checkpoint()
     _seconds(budget, qualified=False)
-    support = qualify(binding, checkpoint=start_checkpoint, budget=budget)
-    result_version = 2 if getattr(support, "result_version", 1) == 2 else 1
+    support = qualify(binding, checkpoint=start_checkpoint, budget=budget, native_groups=native_groups)
+    result_version = 3 if native_groups else (2 if getattr(support, "result_version", 1) == 2 else 1)
+    max_pages = 20 if native_groups else 4
     identity = cast(RepositoryIdentity, binding.repository_identity)
     expression.require(support, {identity.repo})
     plan(expression, support["acquisition"])
@@ -115,8 +138,8 @@ def population(
             "--credential-command", json.dumps(binding.credential_command),
             "--filter-file", filename,
             "--query-offset", str(query_offset),
-            *(("--result-version", "2") if result_version == 2 else ()),
-            "--max-pages", "4", "--max-pulls", "200",
+            *(("--result-version", str(result_version)) if result_version >= 2 else ()),
+            "--max-pages", str(max_pages), "--max-pulls", "200",
         ]
         admitted = False
         def capture() -> None:
@@ -139,13 +162,13 @@ def population(
     finally:
         if not retained:
             Path(filename).unlink()
-    expected_fields = _V2_RESULT_FIELDS if result_version == 2 else _V1_RESULT_FIELDS
+    expected_fields = _V2_RESULT_FIELDS if result_version >= 2 else _V1_RESULT_FIELDS
     try:
         value = json_object(result.stdout.encode())
         # Record validated transport cooldown only when provider/endpoint match our scope,
         # before pull-body validation or subscriber-withdrawal checks.
         if (
-            result_version == 2
+            result_version >= 2
             and not result.returncode
             and value.get("provider") == identity.provider
             and value.get("api_base") == identity.endpoint
@@ -161,14 +184,14 @@ def population(
             value["schema"] != "agent-worktrees.pr-population"
             or type(value["version"]) is not int or value["version"] != result_version
         ) or (
-            result_version == 2 and value["retry_after_seconds"] is not None
+            result_version >= 2 and value["retry_after_seconds"] is not None
             and (type(value["retry_after_seconds"]) is not int
                  or not 1 <= value["retry_after_seconds"] <= _MAX_RETRY_AFTER_SECONDS)
         ) or (value["provider"], value["api_base"], value["repo"], value["filter_revision"]) != (
             identity.provider, identity.endpoint, identity.repo, expression.revision,
         ) or value["outcome"] not in ("complete", "partial", "unavailable") or (
-            type(value["pages"]) is not int or not 0 <= value["pages"] <= 4
-            or type(value["max_pages"]) is not int or value["max_pages"] != 4
+            type(value["pages"]) is not int or not 0 <= value["pages"] <= max_pages
+            or type(value["max_pages"]) is not int or value["max_pages"] != max_pages
             or type(value["max_pulls"]) is not int or value["max_pulls"] != 200
             or not isinstance(value["error"], str) or len(value["error"]) > 128
             or not isinstance(value["pulls"], list) or len(value["pulls"]) > 200
@@ -184,7 +207,7 @@ def population(
             ) or pull["match"] not in ("match", "nonmatch", "unknown"):
                 raise ValueError
             numbers.add(pull["number"])
-            validate_facts(pull["facts"], identity)
+            validate_facts(pull["facts"], identity, native_groups=native_groups)
     except (ValueError, KeyError, TypeError, UnicodeError, RecursionError):
         raise RepositoryNativeUnavailable(qualified=True) from None
     checkpoint()

@@ -293,7 +293,7 @@ def _revalidate_cleanup_safety(
             latest, fresh_info, failures=failures, warnings=warnings, reaped=reap is not None,
         )
 
-    from .retained_checkout import prepared_record
+    from .retained_checkout import prepared_record, retired_finalized_cleanup_scope
 
     try:
         from . import worktree_lifecycle
@@ -301,7 +301,7 @@ def _revalidate_cleanup_safety(
         # After lifecycle admission (busy launch refuses first), before the lock.
         with worktree_lifecycle.guard(yaml_path), prepared_record(yaml_path, repo), (
             tracking._RecordLock(yaml_path, require_sidecar=True)
-        ):
+        ), retired_finalized_cleanup_scope():
             from .execution_spaces import ExecutionSpaceError, require_cleanup_identity
 
             try:
@@ -329,7 +329,9 @@ def _revalidate_cleanup_safety(
             mux = sessions._list_mux_sessions()
             if mux is None:
                 return RevalidationResult(
-                    False, "mux presence is unknown; cleanup deferred", "mux-unknown",
+                    False,
+                    "mux presence is unknown; cleanup deferred. Next step: run 'psmux ls' (Windows) or 'tmux ls' (POSIX), then retry cleanup.",
+                    "mux-unknown",
                 )
             fresh_info, active_paths, session_ctx = _fresh_liveness(latest, retired)
             if sessions.mux_session_name(latest.worktree_id) in mux and session_lease.pane_holds_checkout(
@@ -655,7 +657,8 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
             for w in result.warnings:
                 output.warn(w)
             failures += result.failures
-            cleaned_count += 1
+            if not result.failures:
+                cleaned_count += 1
 
         # Prune stale worktree entries
         git_ops.prune_worktrees(cwd=repo.anchor)

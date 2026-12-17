@@ -42,14 +42,18 @@ OPERATIONS = {
 }
 
 
-def contract() -> dict[str, object]:
-    return {
+def contract(*, native_groups: bool = False) -> dict[str, object]:
+    result: dict[str, object] = {
         "protocol": PROTOCOL, "filter_protocol": FILTER_PROTOCOL,
-        "storage": "repository_cache_version:3", "continuing": True,
+        "storage": "repository_cache_version:4" if native_groups else "repository_cache_version:3",
+        "continuing": True,
         "effects": "local-subscription-state", "forge_writes": False, "task_emissions": False,
         "response_bytes": RESPONSE_BYTES, "renewal": "absolute-expiry/v1",
         "receipt_retention_seconds": 86400,
     }
+    if native_groups:
+        result["assigned_groups"] = "native-container-ids/v1"
+    return result
 
 
 def status(row: Document, now: int) -> str:

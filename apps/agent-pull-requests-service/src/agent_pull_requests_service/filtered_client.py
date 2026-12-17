@@ -17,6 +17,17 @@ class PopulationClient(LocalClient):
     route = "populations"
     storage = "repository_cache_version:3"
 
+    def __init__(self, path: Path, namespace: str, target: str, *, storage_version: int = 3) -> None:
+        if type(storage_version) is not int or storage_version not in (3, 4):
+            raise LocalClientError("unsupported filtered storage version")
+        super().__init__(path, namespace, target)
+        self.storage = f"repository_cache_version:{storage_version}"
+
+    def _accept_selection(self, selected: dict[str, Any]) -> None:
+        super()._accept_selection(selected)
+        if self.storage == "repository_cache_version:4" and self.binding is not None:
+            self.binding = {**self.binding, "storage": self.storage}
+
 
 def add_commands(commands: Any) -> None:
     for operation in OPERATIONS:
@@ -24,6 +35,7 @@ def add_commands(commands: Any) -> None:
         parser.add_argument("--socket", type=Path, required=True)
         parser.add_argument("--namespace", required=True)
         parser.add_argument("--target", required=operation != "list", default="listing")
+        parser.add_argument("--storage-version", type=int, choices=(3, 4), default=3)
         if operation in ("capabilities", "list"):
             continue
         if operation == "subscribe":
@@ -46,7 +58,10 @@ def add_commands(commands: Any) -> None:
 def run(args: argparse.Namespace) -> int:
     try:
         operation = args.command.removeprefix("population-")
-        client = PopulationClient(args.socket, args.namespace, args.target)
+        client = PopulationClient(
+            args.socket, args.namespace, args.target,
+            storage_version=getattr(args, "storage_version", 3),
+        )
         if operation in ("list", "capabilities"):
             print(json.dumps(client._http("GET", operation), allow_nan=False))
             return 0

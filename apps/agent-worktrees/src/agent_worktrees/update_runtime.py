@@ -642,6 +642,9 @@ def _execute_runtime_step(step: update_runtime_plan.RuntimeUpdateStep) -> str:
             and report.get("schema") == "agent-ssh.driver-result"
             and report.get("version") == 1 and report.get("state") in {"ready", "applied"}
         ):
+            detail = report.get("detail")
+            if isinstance(detail, str) and "; warning: " in detail:
+                output.warn(f"SSH driver dependency maintenance: {detail.split('; warning: ', 1)[1]}")
             return status
         detail = report.get("detail", "invalid result") if isinstance(report, dict) else "invalid result"
         return f"SSH driver dependency maintenance failed: {detail}"

@@ -27,6 +27,12 @@ from .repository_contract import CONSUMER_BINDING_PROTOCOL, RepositoryIdentity
 from .repository_projection import RepositoryProjection
 from .filtered_projection import FilteredProjection
 from .filtered_state import Checkpoint, Document
+from .refresh_hints import (
+    MAX_PENDING_REFRESH_HINTS,
+    REFRESH_HINT_PROTOCOL,
+    RefreshHintQueueFull,
+    validate_refresh_hint_number,
+)
 from .repository_stream import LocalStreamResponse
 
 PATH = re.compile(r"/v1/(repositories|populations)/([a-z0-9][a-z0-9-]{0,63})/([a-z]+(?:-[a-z]+)*)")
@@ -64,7 +70,7 @@ def profile(owner: RepositoryGatewayOwner) -> tuple[
         from . import filtered_subscriptions
         return "populations", filtered_subscriptions.OPERATIONS, (
             cast(_SubscriptionFactory, filtered_subscriptions.FilteredSubscriptions)
-        ), filtered_subscriptions.contract
+        ), (lambda: filtered_subscriptions.contract(native_groups=owner.store.repository_filtered_groups))
     return "repositories", OPERATIONS, cast(_SubscriptionFactory, RepositorySubscriptions), (
         lambda: contract(reviewer_actions=owner.store.repository_activity)
     )
@@ -125,10 +131,17 @@ async def handle(owner: RepositoryGatewayOwner, request: LocalServiceRequest) ->
                 extra["webhook_ping"] = {
                     "protocol": "agent-pull-requests.webhook-ping/v1", "supported": True,
                 }
+            if callable(getattr(owner, "on_refresh_hint", None)):
+                extra["refresh_hint"] = {
+                    "protocol": REFRESH_HINT_PROTOCOL,
+                    "supported": True,
+                    "max_pending": MAX_PENDING_REFRESH_HINTS,
+                }
         return response(200, {**binding, **declaration(), "identity": identity.document(), **extra})
     streaming = operation == "stream" and owner.store.repository_activity and not owner.store.repository_filtered
     webhook_ping = operation == "webhook-ping" and route == "repositories"
-    if (operation not in operations and not streaming and not webhook_ping) or request.method != "POST":
+    refresh_hint = operation == "refresh-hint" and route == "repositories"
+    if (operation not in operations and not streaming and not webhook_ping and not refresh_hint) or request.method != "POST":
         return response(405, {"error": "repository_operation_refused"})
     if len(request.body) > BODY_BYTES:
         return response(413, {"error": "repository_request_limit"})
@@ -137,13 +150,19 @@ async def handle(owner: RepositoryGatewayOwner, request: LocalServiceRequest) ->
     try:
         value = json_object(request.body)
         required = {"protocol", "namespace", "repository_key", "request"}
-        optional = {"expected_consumer"} if route == "repositories" else set()
+        optional = {"expected_consumer"} if route == "repositories" else {"storage"}
         if not required <= value.keys() or value.keys() - required - optional or (
             not isinstance(value["request"], dict)
         ):
             raise ValueError
         if any(value[name] != binding[name] for name in ("protocol", "namespace", "repository_key")):
             return response(409, {"error": "repository_binding_mismatch"})
+        if route == "populations":
+            if owner.store.repository_filtered_groups:
+                if value.get("storage") != "repository_cache_version:4":
+                    return response(409, {"error": "repository_binding_mismatch"})
+            elif "storage" in value:
+                return response(409, {"error": "repository_binding_mismatch"})
         if "expected_consumer" in value and value["expected_consumer"] != scope.consumer:
             return response(409, {"error": "repository_consumer_mismatch"})
     except (ValueError, UnicodeError, RecursionError):
@@ -172,6 +191,28 @@ async def handle(owner: RepositoryGatewayOwner, request: LocalServiceRequest) ->
             result = wake_fn(target)
         except RequestDisconnected:
             return response(503, {"error": "repository_request_unavailable", "outcome": "uncertain"})
+        return response(202, {**binding, "result": result})
+
+    if refresh_hint:
+        req_body = value["request"]
+        if set(req_body) != {"number"}:
+            return response(400, {"error": "invalid_repository_request"})
+        try:
+            pr_number = validate_refresh_hint_number(req_body["number"])
+        except ValueError:
+            return response(400, {"error": "invalid_repository_request"})
+        hint_fn = getattr(owner, "on_refresh_hint", None)
+        if not callable(hint_fn):
+            return response(503, {"error": "refresh_hint_unavailable"})
+        try:
+            owner._check(request)
+            result = hint_fn(target, identity.key, pr_number)
+        except RefreshHintQueueFull:
+            return response(429, {"error": "refresh_hint_queue_full"})
+        except RequestDisconnected:
+            return response(503, {"error": "repository_request_unavailable", "outcome": "uncertain"})
+        except ValueError:
+            return response(400, {"error": "invalid_repository_request"})
         return response(202, {**binding, "result": result})
 
     stream = None

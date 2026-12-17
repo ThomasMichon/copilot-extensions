@@ -30,7 +30,7 @@ from urllib.parse import urlsplit
 from agent_procutil.daemon_instances import daemon_entrypoint
 
 from .local_client import PROTOCOL as REPOSITORY_PROTOCOL
-from .local_client import LocalClient, LocalWebhookUnsupported
+from .local_client import LocalClient, LocalRefreshHintUnsupported, LocalWebhookUnsupported
 from .webhook_verify import (
     MAX_WEBHOOK_BYTES,
     WEBHOOK_PROTOCOL,
@@ -52,10 +52,13 @@ FEDERATED_OPERATIONS = FEDERATED_READS | FEDERATED_SUBSCRIPTIONS
 _STRUCTURED_PROTOCOL_ERRORS: dict[str, int] = {
     "invalid_repository_request": 400,
     "repository_registration_not_found": 404,
+    "repository_binding_mismatch": 409,
+    "repository_consumer_mismatch": 409,
     "repository_request_conflict": 409,
     "repository_history_gap": 410,
     "repository_request_expired": 410,
     "repository_response_limit": 413,
+    "refresh_hint_queue_full": 429,
 }
 _TARGET_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 
@@ -90,6 +93,10 @@ class LocalSocketReader:
     ) -> dict[str, Any]:
         self.client.deadline = self.deadline
         return self.client.webhook_ping(event=event, delivery_id=delivery_id)
+
+    def refresh_hint(self, *, number: int) -> dict[str, Any]:
+        self.client.deadline = self.deadline
+        return self.client.refresh_hint(number=number)
 
 
 def _validate_capability(value: object) -> str:
@@ -588,7 +595,7 @@ class HttpMasterServer:
                 if target not in owner.config.targets:
                     self._send_json(403, {"error": "repository_scope_refused"})
                     return
-                if operation not in FEDERATED_OPERATIONS and operation != "webhook-ping":
+                if operation not in FEDERATED_OPERATIONS and operation not in ("webhook-ping", "refresh-hint"):
                     self._send_json(405, {"error": "repository_operation_refused"})
                     return
                 try:
@@ -675,6 +682,38 @@ class HttpMasterServer:
                             result = ping_fn(event=event_arg, delivery_id=delivery_arg)
                         except LocalWebhookUnsupported:
                             self._send_json(501, {"error": "webhook_ping_unsupported"})
+                            return
+                        self._send_json(
+                            202,
+                            {
+                                "protocol": cap_protocol,
+                                "namespace": cap_namespace,
+                                "repository_key": cap_repo_key,
+                                "target": target,
+                                "result": result,
+                            },
+                        )
+                        return
+                    if operation == "refresh-hint":
+                        if set(body) != {"protocol", "namespace", "repository_key", "request"}:
+                            self._send_json(400, {"error": "invalid_repository_request"})
+                            return
+                        hint_fn = getattr(reader, "refresh_hint", None)
+                        if not callable(hint_fn):
+                            self._send_json(501, {"error": "refresh_hint_unsupported"})
+                            return
+                        req_doc = body["request"]
+                        if set(req_doc) != {"number"}:
+                            self._send_json(400, {"error": "invalid_repository_request"})
+                            return
+                        raw_num = req_doc["number"]
+                        if type(raw_num) is not int or not 1 <= raw_num <= 2_147_483_647:
+                            self._send_json(400, {"error": "invalid_repository_request"})
+                            return
+                        try:
+                            result = hint_fn(number=raw_num)
+                        except LocalRefreshHintUnsupported:
+                            self._send_json(501, {"error": "refresh_hint_unsupported"})
                             return
                         self._send_json(
                             202,

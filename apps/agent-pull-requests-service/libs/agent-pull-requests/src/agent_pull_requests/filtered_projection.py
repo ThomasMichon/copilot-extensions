@@ -33,6 +33,7 @@ class FilteredProjection:
         if not store.repository_filtered:
             raise ValueError("filtered projection requires selected storage generation")
         self.store = store
+        self.native_groups = store.repository_filtered_groups
         self.identities = {identity.key: identity for identity in identities}
         if any(identity.namespace != store.namespace for identity in self.identities.values()):
             raise ValueError("filtered namespace differs")
@@ -63,7 +64,11 @@ class FilteredProjection:
             constraints = self.capabilities[key]["acquisition"]
             queries = {query for row in rows for query in plan(self.expression(row), constraints)
                        if query is not None}
-            if len(queries) > constraints["max_query_branches"]:
+            branch_limit = (
+                min(constraints["max_query_branches"], 20)
+                if self.native_groups else constraints["max_query_branches"]
+            )
+            if len(queries) > branch_limit:
                 raise FilterError("population query branch limit after independent withdrawal")
 
     @staticmethod
@@ -74,7 +79,8 @@ class FilteredProjection:
         repository = self.repository(state, row["target"])
         selected = self.expression(row)
         row["members"] = [
-            p["number"] for p in repository["pulls"] if selected.evaluate(p["facts"], now=now) == MATCH
+            p["number"] for p in repository["pulls"]
+            if selected.evaluate(p["facts"], now=now, native_assigned_groups=self.native_groups) == MATCH
         ]
         row["projected"] = {str(p["number"]): copy.deepcopy(p) for p in repository["pulls"]
                             if p["number"] in row["members"]}
@@ -134,7 +140,7 @@ class FilteredProjection:
             number = pull["number"]
             if type(number) is not int or number < 1 or number in prepared:
                 raise ValueError("invalid or duplicate acquired population identity")
-            validate_facts(pull["facts"], identity)
+            validate_facts(pull["facts"], identity, native_groups=self.native_groups)
             prepared[number] = copy.deepcopy(pull["facts"])
         if len(prepared) > MAX_PULLS:
             raise ValueError("population acquisition capacity exceeded")
@@ -176,10 +182,16 @@ class FilteredProjection:
                 pending = set(row["pending_removals"])
                 if scan["outcome"] == "complete":
                     pending.update(set(row["members"]) - prepared.keys())
-                pending.difference_update(number for number, facts in prepared.items()
-                                          if selected.evaluate(facts, now=observed_at) == MATCH)
-                pending.update(number for number in row["members"] if number in known
-                               and selected.evaluate(known[number], now=observed_at) == NONMATCH)
+                pending.difference_update(
+                    number for number, facts in prepared.items()
+                    if selected.evaluate(facts, now=observed_at, native_assigned_groups=self.native_groups) == MATCH
+                )
+                pending.update(
+                    number for number in row["members"] if number in known
+                    and selected.evaluate(
+                        known[number], now=observed_at, native_assigned_groups=self.native_groups,
+                    ) == NONMATCH
+                )
                 row["pending_removals"] = sorted(pending)
                 # Row rollback must retain nonmembership proved by this accepted scan.
                 before = copy.deepcopy(row)
@@ -191,7 +203,9 @@ class FilteredProjection:
                 for number, facts in {**retained, **known, **prepared}.items():
                     # Incomplete discovery never proves absence. Cached facts
                     # may still prove clock-driven departure without a new head.
-                    result = selected.evaluate(facts, now=observed_at)
+                    result = selected.evaluate(
+                        facts, now=observed_at, native_assigned_groups=self.native_groups,
+                    )
                     if number in pending:
                         result = NONMATCH
                     if result == MATCH:

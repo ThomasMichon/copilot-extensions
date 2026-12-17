@@ -15,6 +15,7 @@ from urllib.parse import quote, urlencode, urlsplit
 
 from pr_filters import PROTOCOL, Expression
 from pr_filters.acquisition import PROTOCOL as ACQUISITION_PROTOCOL
+from pr_filters.acquisition import PROTOCOL_V2 as ACQUISITION_PROTOCOL_V2
 from pr_filters.acquisition import plan
 
 from .base import ProviderError, run_cli
@@ -28,11 +29,18 @@ MAX_IDENTITIES = 128
 MAX_HEADER_BYTES = 32768
 MAX_RETRY_AFTER_SECONDS = 86400
 DEFAULT_RATE_LIMIT_SECONDS = 60
-RESULT_VERSIONS = (1, 2)
+RESULT_VERSIONS = (1, 2, 3)
 ACQUISITION: dict[str, Any] = {
     "protocol": ACQUISITION_PROTOCOL, "user_ids": "uuid-lowercase",
     "query_fields": {"from": "creatorId", "assigned": "reviewerId"},
     "max_query_branches": MAX_REQUESTS,
+}
+ACQUISITION_V2: dict[str, Any] = {
+    "protocol": ACQUISITION_PROTOCOL_V2, "user_ids": "uuid-lowercase",
+    "group_ids": "uuid-lowercase",
+    "query_fields": {"from": "creatorId", "assigned": "reviewerId"},
+    "query_group_fields": {"assigned": "reviewerId"},
+    "max_query_branches": MAX_PAGES,
 }
 CAPABILITIES: dict[str, Any] = {
     "protocol": PROTOCOL,
@@ -40,6 +48,13 @@ CAPABILITIES: dict[str, Any] = {
     "groups": [],
     "age_fields": ["created"],
     "acquisition": ACQUISITION,
+}
+CAPABILITIES_V3: dict[str, Any] = {
+    "protocol": PROTOCOL,
+    "fields": ["repo", "from", "assigned", "age", "tags", "publication"],
+    "groups": ["assigned"],
+    "age_fields": ["created"],
+    "acquisition": ACQUISITION_V2,
 }
 _GUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
@@ -69,6 +84,13 @@ def contract() -> dict[str, Any]:
             "identity_semantics": "canonical lowercase IdentityRef.id UUID",
             "tags_semantics": "native PR labels; separate bounded read",
         }},
+        "providers_v3": {"azure-devops": {
+            **CAPABILITIES_V3,
+            "assigned_semantics": "native individual reviewer user IDs",
+            "assigned_groups_semantics": "native-container-ids/v1",
+            "identity_semantics": "canonical lowercase IdentityRef.id UUID",
+            "tags_semantics": "native PR labels; separate bounded read",
+        }},
         "unsupported_providers": ["github", "gitea"],
         "credential": "observe/per-request", "effects": "read-only",
         "max_pages": MAX_PAGES, "max_pulls": MAX_PULLS, "page_size": PAGE_SIZE,
@@ -82,8 +104,10 @@ def contract() -> dict[str, Any]:
 
 def validate(
     provider: str, repo: object, api_base: object, expression: Expression,
-    max_pages: int, max_pulls: int,
+    max_pages: int, max_pulls: int, *, result_version: int = 1,
 ) -> list[tuple[str, str] | None]:
+    if type(result_version) is not int or result_version not in RESULT_VERSIONS:
+        raise ValueError("unsupported population result version")
     if provider != "azure-devops" or (
         not isinstance(repo, str) or repo.count("/") != 1 or len(repo) > 256
         or any(not part or part in (".", "..") for part in repo.split("/"))
@@ -102,6 +126,9 @@ def validate(
     endpoint.port
     if any(part in (".", "..") for part in endpoint.path.split("/")) or "%" in endpoint.path:
         raise ValueError("population requires a literal organization endpoint")
+    if result_version == 3:
+        expression.require(CAPABILITIES_V3, {repo})
+        return plan(expression, ACQUISITION_V2)
     expression.require(CAPABILITIES, {repo})
 
     return plan(expression, ACQUISITION)
@@ -237,24 +264,44 @@ def _identity(value: object) -> str | None:
     return identity.lower() if isinstance(identity, str) and _GUID.fullmatch(identity.lower()) else None
 
 
-def _facts(row: dict[str, Any], repo: str) -> dict[str, Any]:
+def _facts(row: dict[str, Any], repo: str, *, include_assigned_groups: bool = False) -> dict[str, Any]:
     author = _identity(row.get("createdBy"))
     if isinstance(row.get("createdBy"), dict) and row["createdBy"].get("isContainer", False) is not False:
         author = None
     reviewers = row.get("reviewers")
     assigned: list[str] | None = None
-    if isinstance(reviewers, list) and len(reviewers) <= MAX_IDENTITIES and all(
+    assigned_groups: list[str] | None = None
+    if include_assigned_groups:
+        if isinstance(reviewers, list) and len(reviewers) <= MAX_IDENTITIES and all(
+            isinstance(item, dict) and _identity(item) is not None
+            and type(item.get("isContainer", False)) is bool
+            for item in reviewers
+        ):
+            assigned = sorted({
+                cast(str, _identity(item))
+                for item in reviewers
+                if item.get("isContainer", False) is False
+            })
+            assigned_groups = sorted({
+                cast(str, _identity(item))
+                for item in reviewers
+                if item.get("isContainer", False) is True
+            })
+    elif isinstance(reviewers, list) and len(reviewers) <= MAX_IDENTITIES and all(
         isinstance(item, dict) and _identity(item) is not None
         and item.get("isContainer", False) is False for item in reviewers
     ):
         assigned = sorted({cast(str, _identity(item)) for item in reviewers})
     draft = row.get("isDraft")
-    return {
+    base: dict[str, Any] = {
         "repo": repo, "from": [author] if author is not None else None,
         "assigned": assigned, "created_at": _instant(row.get("creationDate")),
         "activity_at": None, "tags": None,
         "publication": ("draft" if draft else "published") if type(draft) is bool else None,
     }
+    if include_assigned_groups:
+        base["assigned_groups"] = assigned_groups
+    return base
 
 
 def _page(value: object, repo: str) -> list[dict[str, Any]]:
@@ -312,7 +359,11 @@ def population(
 ) -> dict[str, Any]:
     if type(result_version) is not int or result_version not in RESULT_VERSIONS:
         raise ValueError("unsupported population result version")
-    queries = validate(provider, repo, api_base, expression, max_pages, max_pulls)
+    native_groups = result_version == 3
+    queries = validate(
+        provider, repo, api_base, expression, max_pages, max_pulls,
+        result_version=result_version,
+    )
     if type(query_offset) is not int or not 0 <= query_offset < MAX_REQUESTS:
         raise ValueError("population query offset outside bounded rotation")
     start = query_offset % len(queries)
@@ -360,6 +411,16 @@ def population(
                 _note_retry(retry_after)
                 rows = _page(payload, repo)
                 if seen.intersection(row["pullRequestId"] for row in rows):
+                    # Reconcile conflicting facts on repeated rows to None before failing the scan
+                    # so partial results never publish a definite entry/departure from stale metadata.
+                    for row in rows:
+                        number = row["pullRequestId"]
+                        if number in known:
+                            facts = _facts(row, repo, include_assigned_groups=native_groups)
+                            accepted = known[number]["facts"]
+                            for key, value in facts.items():
+                                if accepted[key] != value:
+                                    accepted[key] = None
                     raise ValueError("population page repeated")
                 result["pages"] += 1
                 if not rows:
@@ -371,11 +432,13 @@ def population(
                 for row in rows:
                     number = row["pullRequestId"]
                     seen.add(number)
-                    facts = _facts(row, repo)
+                    facts = _facts(row, repo, include_assigned_groups=native_groups)
                     if number not in known:
                         member: dict[str, Any] = {
                             "number": number, "facts": facts,
-                            "match": expression.evaluate(facts, now=now),
+                            "match": expression.evaluate(
+                                facts, now=now, native_assigned_groups=native_groups,
+                            ),
                         }
                         known[number] = member
                         result["pulls"].append(member)
@@ -438,14 +501,16 @@ def population(
             result.update(outcome="partial", error="metadata_unavailable")
             break
     for member in result["pulls"]:
-        member["match"] = expression.evaluate(member["facts"], now=now)
+        member["match"] = expression.evaluate(
+            member["facts"], now=now, native_assigned_groups=native_groups,
+        )
     # Activity is deliberately unsupported; tags are omitted when undemanded by the filter.
     ignored_none = {"activity_at"} if needs_tags else {"activity_at", "tags"}
     if any(any(value is None for key, value in member["facts"].items()
                if key not in ignored_none) or member["match"] == "unknown"
            for member in result["pulls"]):
         result.update(outcome="partial", error=result["error"] or "metadata_incomplete")
-    if result_version == 2:
+    if result_version >= 2:
         result["retry_after_seconds"] = retry_after_seconds
     members, result["pulls"] = result["pulls"], []
     size = len(json.dumps(result, allow_nan=False).encode("utf-8")) + 64

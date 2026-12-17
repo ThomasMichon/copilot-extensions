@@ -114,11 +114,13 @@ class WatchGateway:
         local: bool = False,
         repositories: Any = None,
         on_wake: Callable[[str], dict[str, Any]] | None = None,
+        on_refresh_hint: Callable[[str, str, int], dict[str, Any]] | None = None,
     ) -> None:
         if type(local) is not bool:
             raise ValueError("explicit local profile selection required")
         self.local, self.repositories = local, repositories
         self.on_wake = on_wake
+        self.on_refresh_hint = on_refresh_hint
         if repositories is not None and repositories.store is not store:
             raise ValueError("repository projection must use the existing storage owner")
         if local:

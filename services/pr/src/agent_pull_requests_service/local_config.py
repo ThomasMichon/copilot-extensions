@@ -33,7 +33,7 @@ class _CoreSelection(TypedDict, total=False):
 
 
 def core(
-    *, filtered: bool = False, reviewer_actions: bool = False,
+    *, filtered: bool = False, filtered_groups: bool = False, reviewer_actions: bool = False,
     native_read_concurrency: int | None = None,
     github_snapshot_batches: bool = False,
     stale_pending_cooldown_seconds: int | None = None,
@@ -51,6 +51,8 @@ def core(
     ):
         raise ValueError("stale_pending_cooldown_seconds requires github_snapshot_batches and 60..86400")
     try:
+        if type(filtered_groups) is not bool or (filtered_groups and not filtered):
+            raise ValueError
         if type(github_snapshot_batches) is not bool or type(stale_reminders_storage) is not bool or (
             filtered and (reviewer_actions or github_snapshot_batches or stale_reminders_storage)
         ):
@@ -58,16 +60,27 @@ def core(
         if stale_reminders_storage and not reviewer_actions:
             raise ValueError
         if filtered:
-            from agent_pull_requests.filtered_subscriptions import contract
+            from agent_pull_requests.filtered_subscriptions import contract as filtered_contract
+            declared_storage = (
+                filtered_contract(native_groups=True).get("storage")
+                if filtered_groups else filtered_contract().get("storage")
+            )
+            expected_storage = "repository_cache_version:4" if filtered_groups else "repository_cache_version:3"
         else:
-            from agent_pull_requests.repository_subscriptions import contract
+            from agent_pull_requests.repository_subscriptions import contract as repo_contract
+            declared_storage = repo_contract().get("storage")
+            expected_storage = "repository_cache_version:2"
         from agent_pull_requests.watch_service import WatchService
         from fleet_manager.local_service_handler import LocalServiceRequest
-        if contract().get("storage") != f"repository_cache_version:{3 if filtered else 2}" or (
+        if declared_storage != expected_storage or (
             "local_socket" not in inspect.signature(WatchService).parameters
             or "response_limit" not in inspect.signature(LocalServiceRequest).parameters
         ):
             raise ValueError
+        if filtered_groups:
+            from agent_pull_requests.watch_replay_store import ReplayStore
+            if "repository_filtered_groups" not in inspect.signature(ReplayStore).parameters:
+                raise ValueError
         if native_read_concurrency is not None:
             from agent_pull_requests.watch_observer import ReplayObserver
             for factory in (WatchService, ReplayObserver):
@@ -125,6 +138,7 @@ class LocalHostConfig:
     workspaces: None = None
     reports: None = None
     filtered: bool = False
+    filtered_groups: bool = False
     reviewer_actions: bool = False
     stale_reminders_storage: bool = False
     native_read_concurrency: int | None = None
@@ -155,14 +169,19 @@ class LocalHostConfig:
         if self.stale_pending_cooldown_seconds is not None:
             options["stale_pending_cooldown_seconds"] = self.stale_pending_cooldown_seconds
         core(
-            filtered=self.filtered, reviewer_actions=self.reviewer_actions,
+            filtered=self.filtered, filtered_groups=self.filtered_groups,
+            reviewer_actions=self.reviewer_actions,
             **options,
         )
         self._private_root()
         if self.filtered:
+            filtered_options: dict[str, Any] = (
+                {"repository_filtered_groups": True} if self.filtered_groups else {}
+            )
             return ReplayStore(
                 self.root, self.namespace, repository_cache=True, repository_continuing=True,
                 repository_filtered=True,
+                **filtered_options,
             )
         selected: _ActivitySelection = {"repository_activity": True} if self.reviewer_actions else {}
         if self.stale_reminders_storage:
@@ -204,7 +223,9 @@ class LocalHostConfig:
             "stale_reminders_storage",
             "native_read_concurrency", "github_snapshot_batches",
             "stale_pending_cooldown_seconds"})
-        filtered = (value["version"], value["profile"]) == (3, "repository-filtered/v1")
+        filtered_v1 = (value["version"], value["profile"]) == (3, "repository-filtered/v1")
+        filtered_v2 = (value["version"], value["profile"]) == (4, "repository-filtered/v2")
+        filtered = filtered_v1 or filtered_v2
         if value["schema"] != "agent-pull-requests.service" or type(value["version"]) is not int or (
             not filtered and (value["version"], value["profile"]) != (2, "repository-local/v1")
         ):
@@ -243,7 +264,8 @@ class LocalHostConfig:
         if stale_cooldown is not None:
             options["stale_pending_cooldown_seconds"] = stale_cooldown
         core(
-            filtered=filtered, reviewer_actions=reviewer_actions,
+            filtered=filtered, filtered_groups=filtered_v2,
+            reviewer_actions=reviewer_actions,
             **options,
         )
         from .repository_config import RepositoryConfig
@@ -254,7 +276,8 @@ class LocalHostConfig:
             ),
             _seconds(value.get("interval", 5)), _seconds(value.get("operation_seconds", 60)),
             _seconds(value.get("drain_timeout", 60)),
-            filtered=filtered, reviewer_actions=reviewer_actions,
+            filtered=filtered, filtered_groups=filtered_v2,
+            reviewer_actions=reviewer_actions,
             stale_reminders_storage=stale_storage,
             native_read_concurrency=concurrency,
             github_snapshot_batches=batches,
