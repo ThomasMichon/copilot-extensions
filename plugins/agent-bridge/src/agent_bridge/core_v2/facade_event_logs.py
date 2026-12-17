@@ -3,33 +3,29 @@
 from __future__ import annotations
 
 import contextlib
-from collections import OrderedDict
 from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
     from .facade import CoreV2SessionFacade
 
-_MAX_RETIRED_EVENT_LOGS = 256
-
 
 class _FacadeEventLogsMixin:
-    """Expose active and recently retired EventLogs without SQLite queries."""
+    """Expose active EventLogs without SQLite queries and notify retirement consumers."""
 
     def _retire_event_log(self, sid: str) -> None:
-        """Retire an ended session's EventLog while keeping it boundedly available for federation drain."""
+        """Pop an ended session's EventLog and hand it to registered retirement consumers only.
+
+        When no consumer is registered (e.g. federation disabled), the EventLog is
+        released immediately with zero retention overhead.
+        """
         facade = cast("CoreV2SessionFacade", self)
         ev_log = facade._event_logs.pop(sid, None)
         if ev_log is None:
             return
-        retired: OrderedDict[str, Any] | None = getattr(facade, "_retired_event_logs", None)
-        if retired is None:
-            retired = OrderedDict()
-            setattr(facade, "_retired_event_logs", retired)
-        retired[sid] = ev_log
-        retired.move_to_end(sid)
-        while len(retired) > _MAX_RETIRED_EVENT_LOGS:
-            retired.popitem(last=False)
-        for cb in list(getattr(facade, "_event_log_retired_callbacks", ())):
+        callbacks = list(getattr(facade, "_event_log_retired_callbacks", ()))
+        if not callbacks:
+            return
+        for cb in callbacks:
             with contextlib.suppress(Exception):
                 cb(sid, ev_log)
 
@@ -55,12 +51,6 @@ class _FacadeEventLogsMixin:
         facade = cast("CoreV2SessionFacade", self)
         pairs: list[tuple[str, Any]] = list(facade._event_logs.items())
         seen = set(facade._event_logs)
-        retired = getattr(facade, "_retired_event_logs", None)
-        if isinstance(retired, dict):
-            for sid, ev_log in retired.items():
-                if sid not in seen and ev_log is not None:
-                    pairs.append((sid, ev_log))
-                    seen.add(sid)
         for sess in facade._legacy.list_sessions():
             sid = getattr(sess, "session_id", None)
             ev_log = getattr(sess, "event_log", None)

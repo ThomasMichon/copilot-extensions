@@ -21,6 +21,7 @@ from .federation_config import FederationSpokeConfig, build_federation_auth_head
 from .federation_wire import (
     FEDERATION_CAPABILITY,
     FEDERATION_CAPABILITY_VERSION,
+    FEDERATION_PROTOCOL_VERSION,
     HelloAckFrame,
     HelloFrame,
     PingFrame,
@@ -547,6 +548,11 @@ class FederationSpokeClient:
             ack = parse_wire_frame(json.loads(raw_ack))
             if not isinstance(ack, HelloAckFrame):
                 raise RuntimeError(f"Expected hello_ack from hub, got {ack.type!r}")
+            if ack.protocol_version != FEDERATION_PROTOCOL_VERSION:
+                raise RuntimeError(
+                    f"Unsupported federation hub protocol_version={ack.protocol_version!r} "
+                    f"(expected {FEDERATION_PROTOCOL_VERSION})"
+                )
             self._hub_id = ack.hub_id
             self._hub_epoch = ack.hub_epoch
             self._transport_mode = "ws"
@@ -680,6 +686,11 @@ class FederationSpokeClient:
                 )
             r.raise_for_status()
             ack = HelloAckFrame.model_validate(r.json())
+            if ack.protocol_version != FEDERATION_PROTOCOL_VERSION:
+                raise RuntimeError(
+                    f"Unsupported federation hub protocol_version={ack.protocol_version!r} "
+                    f"(expected {FEDERATION_PROTOCOL_VERSION})"
+                )
             self._hub_id = ack.hub_id
             self._hub_epoch = ack.hub_epoch
             self._transport_mode = "http_sse"

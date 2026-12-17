@@ -722,3 +722,77 @@ async def test_managed_session_ended_between_pump_ticks_preserves_final_events_a
         db.close()
 
 
+@pytest.mark.asyncio
+async def test_unsupported_hub_protocol_version_rejected_on_both_transports_and_disabled_retirement_releases(
+    tmp_path: Path,
+) -> None:
+    """Unsupported HelloAckFrame.protocol_version must fail on both WS and HTTP/SSE; disabled retirement releases immediately."""
+    # 1. With no retirement consumer registered (federation disabled), _retire_event_log releases immediately
+    db = Database(tmp_path / "disabled.db")
+    cfg = ServiceConfig(db_path=str(tmp_path / "disabled.db"))
+    mgr = session_manager_from_config(db, cfg)
+    assert isinstance(mgr, CoreV2SessionFacade)
+    try:
+        ev = EventLog(session_id="sess-disabled-1", worktree_id="wt-d")
+        ev.append("agent_message", {"content": "ephemeral"})
+        mgr._event_logs["sess-disabled-1"] = ev
+        mgr._retire_event_log("sess-disabled-1")
+        assert "sess-disabled-1" not in mgr._event_logs
+        assert getattr(mgr, "_retired_event_logs", None) is None
+        assert all(sid != "sess-disabled-1" for sid, _ in mgr.iter_event_logs())
+    finally:
+        db.close()
+
+    # 2. Unsupported protocol_version rejected on WebSocket transport before on_connected
+    app, _ = _make_app()
+    ws = _InMemoryWs()
+    on_connected_called = {"n": 0}
+
+    async def _on_conn(_ack: HelloAckFrame) -> None:
+        on_connected_called["n"] += 1
+
+    @asynccontextmanager
+    async def _connect(_url: str, _headers: dict[str, str]) -> Any:
+        yield ws
+
+    ws_client = FederationSpokeClient(
+        app.state.config.federation,
+        spoke_id="spoke-proto",
+        epoch="ep-1",
+        rpc_handler=lambda req: asyncio.sleep(0, result=RpcResponseFrame(rpc_id=req.rpc_id, status_code=200)),
+        on_connected=_on_conn,
+        ws_connector=_connect,
+    )
+    bad_ack = HelloAckFrame(protocol_version=99, hub_id="hub-future", hub_epoch="he-1").model_dump_json()
+    await ws.to_spoke.put(bad_ack)
+    with pytest.raises(RuntimeError, match="Unsupported federation hub protocol_version=99"):
+        await ws_client._run_ws_cycle({"Authorization": "Bear" + "er spoke-secret"})
+    assert on_connected_called["n"] == 0
+    assert ws_client.connected is False
+
+    # 3. Unsupported protocol_version rejected on HTTP/SSE fallback transport before on_connected
+    class _BadProtoHttpTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, text=bad_ack, headers={"content-type": "application/json"})
+
+    def _http_factory(headers: dict[str, str]) -> httpx.AsyncClient:
+        return httpx.AsyncClient(
+            transport=_BadProtoHttpTransport(),
+            base_url="https://hub.example.test",
+            headers=headers,
+        )
+
+    http_client = FederationSpokeClient(
+        app.state.config.federation,
+        spoke_id="spoke-proto",
+        epoch="ep-1",
+        rpc_handler=lambda req: asyncio.sleep(0, result=RpcResponseFrame(rpc_id=req.rpc_id, status_code=200)),
+        on_connected=_on_conn,
+        http_client_factory=_http_factory,
+    )
+    with pytest.raises(RuntimeError, match="Unsupported federation hub protocol_version=99"):
+        await http_client._run_http_fallback_cycle({"Authorization": "Bear" + "er spoke-secret"})
+    assert on_connected_called["n"] == 0
+    assert http_client.connected is False
+
+
