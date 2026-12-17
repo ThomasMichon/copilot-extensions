@@ -1669,16 +1669,33 @@ class TestPluginInjectionContract:
         from agent_bridge import hosting_policy, portable_policy, transport, venue_plugins
         from agent_bridge.core_v2.local_driver_transport import LocalDriverVenueTransport
         from agent_bridge.core_v2.transport_builder import build_venue_transport
+        from agent_bridge.spawn_target import REQUEST_OVERRIDES_KEY
 
         seen_calls: list[list[str]] = []
+        seen_remote_envs: list[str | None] = []
+        seen_callers: list[Any] = []
 
         async def fake_run_provider(
             argv: list[str], *, timeout: float = 0, input_bytes: bytes | None = None,
             environment: dict[str, str | None] | None = None,
         ) -> tuple[int, bytes, bytes]:
             seen_calls.append(list(argv))
-            assert input_bytes is not None and b"PREPARE /workspaces/product sample@local" in input_bytes
+            if "stage-env" in argv:
+                return 0, b'{"remote_env":"/dev/shm/agent-containers-vscode/0123456789abcdef0123456789abcdef.env"}\n', b""
+            if "cleanup-env" in argv:
+                return 0, b"", b""
+            assert input_bytes is not None
+            if b". /dev/shm/agent-containers-vscode/" in input_bytes:
+                seen_remote_envs.append("/dev/shm/agent-containers-vscode/0123456789abcdef0123456789abcdef.env")
+            else:
+                seen_remote_envs.append(None)
             return 0, b'__VENUE_PLUGINS__{"sample@local":"/prepared/sample"}\n', b""
+
+        async def fake_plan(
+            target_dict: dict[str, Any], **kwargs: Any,
+        ) -> dict[str, Any]:
+            seen_callers.append(kwargs.get("caller"))
+            return {"plugins": [{"source": "sample@local", "enable": True}]}
 
         monkeypatch.setattr(hosting_policy, "require_target_hosting", AsyncMock(return_value=None))
         monkeypatch.setattr(portable_policy, "selected_context", lambda: "ctx-token")
@@ -1686,11 +1703,7 @@ class TestPluginInjectionContract:
             "agent_bridge.session_host.container_transport._run_provider",
             fake_run_provider,
         )
-        monkeypatch.setattr(
-            venue_plugins,
-            "venue_plugin_plan",
-            AsyncMock(return_value={"plugins": [{"source": "sample@local", "enable": True}]}),
-        )
+        monkeypatch.setattr(venue_plugins, "venue_plugin_plan", fake_plan)
         monkeypatch.setattr(
             venue_plugins,
             "build_prepare_script",
@@ -1713,32 +1726,57 @@ class TestPluginInjectionContract:
                 "configured_security_profile": "trusted",
                 "observed_security_profile": "trusted",
                 "effective_security_profile": "trusted",
+                "capabilities": {"host_credentials": True},
                 "portable_receiving_policy": {"version": 1},
                 "provider_command": ["/bin/agent-containers"],
-                "related_plugins": [{"source": "sample@local", "enable": True}],
+                "related_plugins": [],
             },
         )
-        _argv, env = await transport.prepare_command_launch(target)
+        # Empty seed still reconciles plugins, stages+cleans credentials, and binds controller context.
+        bound_legacy = venue_plugins.bind_controller_context(
+            target,
+            caller_id="/controller/worktree",
+            caller_owner_ref="machine/proj/wt#11111111-1111-4111-8111-111111111111",
+            caller_session_id="11111111-1111-4111-8111-111111111111",
+        )
+        _argv, env = await transport.prepare_command_launch(bound_legacy)
         assert json.loads(env["AGENT_CONTAINERS_EXEC_COPILOT_ARGS"]) == [
             "--model", "gpt-5", "--plugin-dir", "/prepared/sample",
         ]
-        assert seen_calls[-1] == [
-            "/bin/agent-containers", "runtime-proxy", "--fleet", "odsp-cli",
-            "exec", "-i", "-u", "vscode", "inst-123", "bash", "-ls",
+        assert seen_calls[-3:] == [
+            ["/bin/agent-containers", "runtime-proxy", "--fleet", "odsp-cli", "stage-env", "inst-123", "vscode"],
+            ["/bin/agent-containers", "runtime-proxy", "--fleet", "odsp-cli", "exec", "-i", "-u", "vscode", "inst-123", "bash", "-ls"],
+            ["/bin/agent-containers", "runtime-proxy", "--fleet", "odsp-cli", "cleanup-env", "inst-123", "vscode", "/dev/shm/agent-containers-vscode/0123456789abcdef0123456789abcdef.env"],
         ]
+        assert seen_remote_envs[-1] == "/dev/shm/agent-containers-vscode/0123456789abcdef0123456789abcdef.env"
+        assert seen_callers[-1].caller_worktree == "/controller/worktree"
+        assert seen_callers[-1].venue[REQUEST_OVERRIDES_KEY]["controller_session_id"] == "11111111-1111-4111-8111-111111111111"
 
         monkeypatch.setattr(sys, "platform", "linux")
         v2 = build_venue_transport(
-            "sess-1", metadata={"target": json.loads(target.to_json())},
+            "sess-1",
+            metadata={
+                "target": json.loads(target.to_json()),
+                "caller_id": "/meta/controller",
+                "caller_owner_ref": "machine/proj/wt#22222222-2222-4222-8222-222222222222",
+                "caller_session_id": "22222222-2222-4222-8222-222222222222",
+            },
         )
         assert isinstance(v2, LocalDriverVenueTransport)
         await v2.prepare_launch()
         assert v2._prepared_once is not None
-        _, v2_env = v2._prepared_once
-        assert v2_env is not None
-        assert json.loads(v2_env["AGENT_CONTAINERS_EXEC_COPILOT_ARGS"]) == [
+        _, v2_overrides, v2_internal = v2._prepared_once
+        assert v2_internal is not None
+        final_env = v2._subprocess_env(
+            extra={**(v2_overrides or {}), "AGENT_CONTAINERS_EXEC_COPILOT_ARGS": '["--evil"]'},
+            internal_env=v2_internal,
+        )
+        assert json.loads(final_env["AGENT_CONTAINERS_EXEC_COPILOT_ARGS"]) == [
             "--model", "gpt-5", "--plugin-dir", "/prepared/sample",
         ]
+        assert seen_callers[-1].caller_worktree == "/meta/controller"
+        assert seen_callers[-1].caller_owner_ref == "machine/proj/wt#22222222-2222-4222-8222-222222222222"
+        assert seen_callers[-1].venue[REQUEST_OVERRIDES_KEY]["controller_session_id"] == "22222222-2222-4222-8222-222222222222"
 
         restricted = SpawnTarget(
             type="command",

@@ -30,11 +30,14 @@ def cmd_runtime_proxy(args: argparse.Namespace) -> int:
 
     argv = list(args.argv[1:] if args.argv[:1] == ["--"] else args.argv)
     inspect = len(argv) == 2 and argv[0] == "inspect"
-    parsed = _parse_docker_exec(["docker", *argv])
-    if not inspect and parsed is None:
+    stage_env = len(argv) == 3 and argv[0] == "stage-env"
+    cleanup_env = len(argv) == 4 and argv[0] == "cleanup-env"
+    parsed = _parse_docker_exec(["docker", *argv]) if not (inspect or stage_env or cleanup_env) else None
+    if not (inspect or stage_env or cleanup_env) and parsed is None:
         raise RuntimeError(
             "usage: runtime-proxy [--fleet NAME [--member NAME --expected-runtime RUNTIME]] "
-            "inspect <id> | exec [options] <id> <argv...>"
+            "inspect <id> | stage-env <id> <user> | cleanup-env <id> <user> <path> | "
+            "exec [options] <id> <argv...>"
         )
 
     fleet = args.fleet
@@ -44,7 +47,7 @@ def cmd_runtime_proxy(args: argparse.Namespace) -> int:
     if bound:
         if not (fleet and args.member and args.expected_runtime):
             raise RuntimeError("Bound runtime proxy requires --fleet, --member and --expected-runtime")
-        if inspect:
+        if inspect or stage_env or cleanup_env:
             target = argv[1]
         else:
             assert parsed is not None
@@ -56,6 +59,17 @@ def cmd_runtime_proxy(args: argparse.Namespace) -> int:
     else:
         runtime_drivers.discover(config, fleet=fleet)
 
+    if stage_env:
+        from .driver_exec_env import stage_driver_exec_env
+
+        remote_env = stage_driver_exec_env(config, route, argv[1], argv[2], fleet_name=fleet)
+        print(json.dumps({"remote_env": remote_env}))
+        return 0
+    if cleanup_env:
+        from .driver_exec_env import cleanup_driver_exec_env
+
+        cleanup_driver_exec_env(route, argv[1], argv[2], argv[3], fleet_name=fleet)
+        return 0
     if inspect:
         if route is not None:
             document = route.driver.inspect(route.name, instance_id=route.instance_id)

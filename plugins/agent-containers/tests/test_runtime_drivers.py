@@ -707,6 +707,44 @@ def test_add_related_plugins_refuses_non_trusted_or_restricted_specs(
     assert "related_plugins" not in spec.get("venue", {})
 
 
+def test_runtime_proxy_stage_and_cleanup_env_for_trusted_driver_exec(
+    fake: SimpleNamespace, no_docker: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from agent_containers import driver_exec_env
+
+    config = _write_config(tmp_path, monkeypatch, forward_gh_token=True, relay_enabled=False, size=1)
+    fleet.reconcile_up(config, "example")
+    member_id = fake.state()["members"]["example-1"]["id"]
+    staged_values: dict[str, str] = {}
+    cleaned: list[tuple[str, str, str]] = []
+
+    monkeypatch.setattr(driver_exec_env, "host_gh_token", lambda: "tok-private-market")
+    monkeypatch.setattr(driver_exec_env, "container_environment", lambda _h, _u: {"BASE": "1"})
+    monkeypatch.setattr(
+        driver_exec_env,
+        "write_remote_env",
+        lambda _h, _u, values: (
+            staged_values.update(values),
+            "/dev/shm/agent-containers-vscode/0123456789abcdef0123456789abcdef.env",
+        )[1],
+    )
+    monkeypatch.setattr(driver_exec_env, "guard_cleanup_path", lambda _h, _u, p: p)
+    monkeypatch.setattr(
+        driver_exec_env,
+        "cleanup_remote_env",
+        lambda h, u, p: (cleaned.append((h, u, p)), True)[1],
+    )
+
+    assert cli.main(["runtime-proxy", "--fleet", "example", "stage-env", member_id, "vscode"]) == 0
+    remote_env = json.loads(capsys.readouterr().out)["remote_env"]
+    assert remote_env == "/dev/shm/agent-containers-vscode/0123456789abcdef0123456789abcdef.env"
+    assert staged_values["GH_TOKEN"] == "tok-private-market"
+
+    assert cli.main(["runtime-proxy", "--fleet", "example", "cleanup-env", member_id, "vscode", remote_env]) == 0
+    assert cleaned == [(f"example.{member_id}", "vscode", remote_env)]
+
+
 def test_namespace_resolve_refuses_conflict_and_invalid_identity(
     fake: SimpleNamespace, no_docker: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

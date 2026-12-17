@@ -292,6 +292,45 @@ def with_controller_origin(
     })
 
 
+def bind_controller_context(
+    target: Any,
+    *,
+    caller_id: str | None = None,
+    caller_owner_ref: str | None = None,
+    caller_session_id: str | None = None,
+    copilot_args: list[str] | None = None,
+) -> Any:
+    """Bind metadata-supplied controller/owner/session provenance onto ``target``."""
+    from dataclasses import replace
+
+    from .caller_session import normalize_caller_session_id
+    from .spawn_target import REQUEST_OVERRIDES_KEY as _REQUEST_OVERRIDES_KEY
+
+    bound = replace(target, copilot_args=list(copilot_args)) if copilot_args is not None else target
+    existing_venue = bound.venue if isinstance(bound.venue, dict) else {}
+    existing_overrides = existing_venue.get(_REQUEST_OVERRIDES_KEY)
+    overrides = existing_overrides if isinstance(existing_overrides, dict) else {}
+    controller_origin = overrides.get(
+        "controller_worktree_origin",
+        "explicit" if bound.caller_worktree is not None else "affinity",
+    )
+    if caller_id and bound.caller_worktree is None and controller_origin != "explicit":
+        bound = replace(bound, caller_worktree=caller_id)
+    if caller_owner_ref is not None and bound.caller_owner_ref is None:
+        bound = replace(bound, caller_owner_ref=caller_owner_ref)
+    effective_session = caller_session_id if caller_session_id is not None else overrides.get("controller_session_id")
+    normalized_session = (
+        normalize_caller_session_id(str(effective_session))
+        if isinstance(effective_session, str) and effective_session
+        else None
+    )
+    return with_controller_origin(
+        bound,
+        str(controller_origin),
+        caller_session_id=normalized_session,
+    )
+
+
 def _controller_machine_matches(row: Mapping[str, object], owner_machine: str) -> bool:
     from machine_transport import split_machine_environment
 
@@ -685,6 +724,8 @@ class _DriverExecPluginTransport:
 
 async def prepare_driver_exec_plugins(target: Any) -> list[str]:
     """Stage host-selected plugins inside a trusted driver-exec container before launch."""
+    from .session_host.container_transport import _run_provider
+
     venue = getattr(target, "venue", None)
     if not isinstance(venue, dict) or venue.get("transport") != "driver-exec":
         return []
@@ -695,12 +736,18 @@ async def prepare_driver_exec_plugins(target: Any) -> list[str]:
         or venue.get("observed_security_profile") == "restricted"
     ):
         raise RuntimeError("Restricted venues cannot receive host plugin projection")
-    if not venue.get("related_plugins"):
+    effective_profile = venue.get("effective_security_profile")
+    has_seeded = bool(venue.get("related_plugins"))
+    if effective_profile is None and not has_seeded:
         return []
     if (
-        venue.get("effective_security_profile") != "trusted"
+        effective_profile != "trusted"
         or venue.get("security_profile") != "trusted"
         or venue.get("dispatch_only")
+        or any(
+            key in venue and venue.get(key) != "trusted"
+            for key in ("configured_security_profile", "observed_security_profile")
+        )
     ):
         raise RuntimeError("Restricted venues cannot receive host plugin projection")
     workspace = venue.get("workspace_folder")
@@ -749,8 +796,51 @@ async def prepare_driver_exec_plugins(target: Any) -> list[str]:
             *provider, "runtime-proxy",
             *(["--fleet", fleet] if isinstance(fleet, str) and fleet else []),
         ]
+    capabilities = venue.get("capabilities")
+    stage_credentials = isinstance(capabilities, dict) and bool(capabilities.get("host_credentials"))
+    remote_env: str | None = None
+    if stage_credentials:
+        rc, out, err = await (
+            _run_provider([*runtime, "stage-env", instance, user], timeout=90, environment=environment)
+            if environment is not None
+            else _run_provider([*runtime, "stage-env", instance, user], timeout=90)
+        )
+        if rc:
+            raise RuntimeError(
+                "Trusted driver-exec credential staging failed: "
+                + (err.decode(errors="replace").strip() or f"exit {rc}")
+            )
+        try:
+            payload = json.loads(out.decode(errors="replace"))
+        except ValueError as exc:
+            raise RuntimeError("Trusted driver-exec credential staging returned invalid JSON") from exc
+        raw_env = payload.get("remote_env") if isinstance(payload, dict) else None
+        if raw_env is not None and not isinstance(raw_env, str):
+            raise RuntimeError("Trusted driver-exec credential staging returned invalid remote_env")
+        remote_env = raw_env
     transport = _DriverExecPluginTransport(
         [*runtime, "exec", "-i", "-u", user, instance],
         environment,
     )
-    return await prepare_venue_plugins(venue, transport, workspace, caller=target)
+    try:
+        return await prepare_venue_plugins(
+            venue, transport, workspace, remote_env=remote_env, caller=target,
+        )
+    finally:
+        if remote_env:
+            rc, _out, err = await (
+                _run_provider(
+                    [*runtime, "cleanup-env", instance, user, remote_env],
+                    timeout=90, environment=environment,
+                )
+                if environment is not None
+                else _run_provider(
+                    [*runtime, "cleanup-env", instance, user, remote_env],
+                    timeout=90,
+                )
+            )
+            if rc:
+                logging.getLogger("agent-bridge").warning(
+                    "Driver-exec plugin env cleanup failed for %s: %s",
+                    instance, err.decode(errors="replace").strip(),
+                )

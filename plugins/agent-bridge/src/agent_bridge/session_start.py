@@ -752,16 +752,16 @@ class _SessionStartMixin:
                     model=model, effort=effort, custody=hosted,
                 )
             else:
-                # Process-owned (front-owns-stdio) transport, kept only until
-                # each target reaches its own Session Host (#566): an SSH agent
-                # (a Host on its target machine), an elevated agent (an
-                # elevated Host) and an agent-containers member (its agent runs
-                # inside the member). Never reachable for a local target.
-                # Emits per-stage checkpoints (auth-env, ssh-connect, worktree).
+                # Process-owned (front-owns-stdio) transport for SSH, elevated,
+                # and container driver-exec targets (#566).
                 await prepare_session(session, self._db)
+                from .venue_plugins import bind_controller_context
+                spawn_target = bind_controller_context(
+                    target, caller_id=caller_id, caller_session_id=session.caller_session_id,
+                )
                 core = _core()
                 agent_proc = await core.spawn(
-                    target,
+                    spawn_target,
                     tracker=tracker,
                     connect_timeout=connect_timeout,
                     session_id=session_id,

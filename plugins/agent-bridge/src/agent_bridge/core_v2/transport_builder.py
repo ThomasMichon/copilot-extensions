@@ -292,35 +292,9 @@ def build_venue_transport(session_id: str, metadata: Mapping[str, Any]) -> Venue
             ),
         )
 
-    prepare_target: SpawnTarget | None = None
-    if (
-        target.type == "local"
-        and target.local_plugin_preparation
-        and not target.spawn_command
-        and not target.codespace
-        and not target.container
-    ):
-        from dataclasses import replace
+    def _bind_from_metadata(extra_args: list[str] | None = None) -> SpawnTarget:
+        from agent_bridge.venue_plugins import bind_controller_context
 
-        from agent_bridge.caller_session import normalize_caller_session_id
-        from agent_bridge.spawn_target import REQUEST_OVERRIDES_KEY
-        from agent_bridge.venue_plugins import with_controller_origin
-
-        bound = target
-        raw_extra = metadata.get("copilot_args")
-        if isinstance(raw_extra, list) and raw_extra:
-            bound = replace(
-                bound,
-                copilot_args=[*bound.copilot_args, *(str(item) for item in raw_extra)],
-            )
-        existing_venue = bound.venue if isinstance(bound.venue, dict) else {}
-        existing_overrides = existing_venue.get(REQUEST_OVERRIDES_KEY)
-        controller_origin = (
-            existing_overrides if isinstance(existing_overrides, dict) else {}
-        ).get(
-            "controller_worktree_origin",
-            "explicit" if bound.caller_worktree is not None else "affinity",
-        )
         raw_caller_id = metadata.get("caller_id")
         caller_id = (
             str(raw_caller_id) if isinstance(raw_caller_id, str) and raw_caller_id else None
@@ -337,15 +311,23 @@ def build_venue_transport(session_id: str, metadata: Mapping[str, Any]) -> Venue
             if isinstance(raw_caller_session_id, str) and raw_caller_session_id
             else None
         )
-        if caller_id and bound.caller_worktree is None and controller_origin != "explicit":
-            bound = replace(bound, caller_worktree=caller_id)
-        if caller_owner_ref is not None and bound.caller_owner_ref is None:
-            bound = replace(bound, caller_owner_ref=caller_owner_ref)
-        prepare_target = with_controller_origin(
-            bound,
-            str(controller_origin),
-            caller_session_id=normalize_caller_session_id(caller_session_id),
+        return bind_controller_context(
+            target,
+            caller_id=caller_id,
+            caller_owner_ref=caller_owner_ref,
+            caller_session_id=caller_session_id,
+            copilot_args=extra_args,
         )
+
+    prepare_target: SpawnTarget | None = None
+    if (
+        target.type == "local"
+        and target.local_plugin_preparation
+        and not target.spawn_command
+        and not target.codespace
+        and not target.container
+    ):
+        prepare_target = _bind_from_metadata(_extra_copilot_args(target, metadata))
     merged_env.pop(_CONTAINERS_POLICY_CONTEXT_ENV, None)
     merged_env.pop(_CONTAINERS_COPILOT_ARGS_ENV, None)
     driver_exec_target: SpawnTarget | None = None
@@ -355,10 +337,9 @@ def build_venue_transport(session_id: str, metadata: Mapping[str, Any]) -> Venue
             merged_env[_CONTAINERS_COPILOT_ARGS_ENV] = json.dumps(extra_args)
         if _declares_driver_exec_policy(target):
             merged_env[_CONTAINERS_POLICY_CONTEXT_ENV] = policy_context
-            if isinstance(target.venue, dict) and target.venue.get("related_plugins"):
-                from dataclasses import replace
-
-                driver_exec_target = replace(target, copilot_args=extra_args)
+            venue = target.venue if isinstance(target.venue, dict) else {}
+            if venue.get("effective_security_profile") is not None or venue.get("related_plugins"):
+                driver_exec_target = _bind_from_metadata(extra_args)
     local_cwd = (
         resolve_local_subdir(target.cwd or fallback_cwd, target.subdir)
         if target.type == "local"
