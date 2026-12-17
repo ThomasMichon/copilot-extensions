@@ -15,12 +15,14 @@ import pytest
 pytest.importorskip("textual", reason="textual not installed (optional TUI dep)")
 
 from textual.app import App  # noqa: E402
-from textual.widgets import Button, Input, Static  # noqa: E402
+from textual.widgets import Button, Input, Select, Static  # noqa: E402
 
 from worktree_manager.production_picker.picker_tui import omnibox_client as oc  # noqa: E402
 from worktree_manager.production_picker.picker_tui.engine import (  # noqa: E402
     OmniboxResult,
     OmniboxScreen,
+    PickerApp,
+    PickerScreen,
 )
 
 
@@ -76,16 +78,49 @@ def test_omnibox_client_resolves_local_bridge_and_degrades_fail_closed(
     monkeypatch.delenv("AGENT_BRIDGE_URL", raising=False)
     monkeypatch.delenv("AGENT_BRIDGE_TOKEN", raising=False)
 
-    bridge_dir = tmp_path / ".agent-bridge"
+    # 1. Real bridge published active.json (active.port) + auth.yaml format
+    bridge_dir = tmp_path / "bridge-cfg"
     bridge_dir.mkdir()
-    (bridge_dir / "routing.json").write_text(
-        json.dumps({"host": "127.0.0.1", "port": 9912}), encoding="utf-8"
+    (bridge_dir / "active.json").write_text(
+        json.dumps({"active": {"port": 9912}}), encoding="utf-8"
     )
     (bridge_dir / "auth.yaml").write_text("token: 'secret-tok'\n", encoding="utf-8")
 
-    url, tok = oc.resolve_bridge_endpoint(home=tmp_path)
+    url, tok = oc.resolve_bridge_endpoint(config_dir=bridge_dir)
     assert url == "http://127.0.0.1:9912"
     assert tok == "secret-tok"
+
+    # 2. Fallback to config.yaml port when active.json is absent
+    cfg_dir = tmp_path / "bridge-cfg-yaml"
+    cfg_dir.mkdir()
+    (cfg_dir / "config.yaml").write_text("port: 9913\n", encoding="utf-8")
+    (cfg_dir / "auth.yaml").write_text("token: 'yaml-tok'\n", encoding="utf-8")
+    url2, tok2 = oc.resolve_bridge_endpoint(config_dir=cfg_dir)
+    assert url2 == "http://127.0.0.1:9913"
+    assert tok2 == "yaml-tok"
+
+    # 3. Unsupported action or omnibox_outcome is rejected fail-closed
+    bad_action = oc.parse_verdict(
+        {
+            "action": "future-unknown-action",
+            "omnibox_outcome": "route-existing",
+            "target_worktree_id": "wt-should-not-trust",
+        }
+    )
+    assert bad_action.degraded is True
+    assert bad_action.target_worktree_id is None
+    assert "decision_engine_invalid_response" in bad_action.gate_reasons
+
+    bad_outcome = oc.parse_verdict(
+        {
+            "action": "route-existing",
+            "omnibox_outcome": "future-unknown-outcome",
+            "target_worktree_id": "wt-should-not-trust",
+        }
+    )
+    assert bad_outcome.degraded is True
+    assert bad_outcome.target_worktree_id is None
+    assert "decision_engine_invalid_response" in bad_outcome.gate_reasons
 
     # Unconfigured bridge degrades fail-closed
     unconf = oc.route_prompt("hi", bridge_url="", bridge_token="")
@@ -247,5 +282,215 @@ def test_omnibox_screen_route_override_disambiguate_degraded_and_cancel() -> Non
             await pilot.pause()
         release.set()
         assert host4.result is None
+
+    asyncio.run(_run())
+
+
+def test_omnibox_invalidation_disambig_guard_offline_route_coalescing_and_picker_dispatch() -> None:
+    async def _run() -> None:
+        # 1. Editing prompt after verdict invalidates classification and disables Confirm
+        modal_inv = OmniboxScreen(route_fn=lambda _p: _sample_verdict())
+        host_inv = _Host(modal_inv)
+        async with host_inv.run_test() as pilot:
+            inp = modal_inv.query_one("#omnibox-prompt", Input)
+            inp.value = "Original prompt"
+            await pilot.press("enter")
+            for _ in range(30):
+                if modal_inv._verdict is not None:
+                    break
+                await asyncio.sleep(0.02)
+            await pilot.pause()
+            assert modal_inv.query_one("#omnibox-confirm-btn", Button).disabled is False
+            inp.value = "Edited prompt text"
+            await pilot.pause()
+            assert modal_inv._verdict is None
+            assert modal_inv.query_one("#omnibox-confirm-btn", Button).disabled is True
+            await pilot.press("escape")
+            await pilot.pause()
+
+        # 2. disambiguate-top2 with create-worktree outcome keeps Confirm disabled until resolved
+        ambig_create = _sample_verdict(
+            action="disambiguate-top2",
+            outcome="create-worktree",
+            target_id=None,
+            candidates=(
+                oc.OmniboxCandidate("wt-x-1111", "1111", 0.55, "Alpha"),
+                oc.OmniboxCandidate("wt-y-2222", "2222", 0.40, "Beta"),
+            ),
+            gate_reasons=("duplicate_spawn_guard:1111=0.55",),
+        )
+        modal_amb = OmniboxScreen(route_fn=lambda _p: ambig_create)
+        host_amb = _Host(modal_amb)
+        async with host_amb.run_test() as pilot:
+            modal_amb.query_one("#omnibox-prompt", Input).value = "Build alpha feature"
+            await pilot.press("enter")
+            for _ in range(30):
+                if modal_amb._verdict is not None:
+                    break
+                await asyncio.sleep(0.02)
+            await pilot.pause()
+            assert modal_amb.query_one("#omnibox-confirm-btn", Button).disabled is True
+            # Explicit override '1' resolves disambiguation and enables Confirm
+            await pilot.press("1")
+            await pilot.pause()
+            assert modal_amb.query_one("#omnibox-confirm-btn", Button).disabled is False
+            await pilot.press("enter")
+            await pilot.pause()
+        assert isinstance(host_amb.result, OmniboxResult)
+        assert host_amb.result.outcome == "create-worktree"
+
+        # 3. Offline degraded mode -> press '2' -> choose target from manual Select -> Confirm
+        modal_off = OmniboxScreen(
+            route_fn=lambda _p: oc.degraded_verdict("decision_engine_unavailable"),
+            worktrees=[("wt-manual-9999", "Manual Target WT")],
+        )
+        host_off = _Host(modal_off)
+        async with host_off.run_test() as pilot:
+            modal_off.query_one("#omnibox-prompt", Input).value = "Send offline prompt"
+            await pilot.press("enter")
+            for _ in range(30):
+                if modal_off._verdict is not None:
+                    break
+                await asyncio.sleep(0.02)
+            await pilot.pause()
+            await pilot.press("2")
+            await pilot.pause()
+            sel = modal_off.query_one("#omnibox-target-select", Select)
+            assert sel.display is True
+            assert modal_off.query_one("#omnibox-confirm-btn", Button).disabled is True
+            sel.value = "wt-manual-9999"
+            await pilot.pause()
+            assert modal_off.query_one("#omnibox-confirm-btn", Button).disabled is False
+            modal_off.query_one("#omnibox-confirm-btn", Button).press()
+            await pilot.pause()
+        assert isinstance(host_off.result, OmniboxResult)
+        assert host_off.result.outcome == "route-existing"
+        assert host_off.result.target_worktree_id == "wt-manual-9999"
+
+        # 4. Concurrent duplicate submissions stay bounded to 1 active worker
+        active_calls = 0
+        max_concurrent = 0
+        entered = threading.Event()
+        unblock = threading.Event()
+
+        def _guarded_route(_p: str) -> oc.OmniboxVerdict:
+            nonlocal active_calls, max_concurrent
+            active_calls += 1
+            max_concurrent = max(max_concurrent, active_calls)
+            entered.set()
+            unblock.wait(timeout=2.0)
+            active_calls -= 1
+            return _sample_verdict()
+
+        modal_conc = OmniboxScreen(route_fn=_guarded_route)
+        host_conc = _Host(modal_conc)
+        async with host_conc.run_test() as pilot:
+            inp = modal_conc.query_one("#omnibox-prompt", Input)
+            inp.value = "Same prompt"
+            await pilot.press("enter")
+            assert await asyncio.to_thread(entered.wait, 2.0)
+            await pilot.pause()
+            assert modal_conc.query_one("#omnibox-route-btn", Button).disabled is True
+            await pilot.press("enter")
+            await pilot.press("enter")
+            unblock.set()
+            for _ in range(30):
+                if modal_conc._verdict is not None:
+                    break
+                await asyncio.sleep(0.02)
+            await pilot.pause()
+            await pilot.press("escape")
+            await pilot.pause()
+        assert max_concurrent == 1
+
+        # 5. Real PickerApp: Ctrl+P opens OmniboxScreen (not CommandPalette) and
+        #    confirming dispatches into real Picker workflows (create, route, queue).
+        class _FakeSource:
+            LOCAL = ("Local", "WSL")
+            LOCAL_LABEL = "Local"
+
+            def machines(self) -> list[tuple[str, str]]:
+                return [("Local", "WSL")]
+
+            def load(self) -> list[dict[str, Any]]:
+                return [
+                    {
+                        "raw": {"id": "demo-wt-1234", "status": "active", "title": "Demo WT"},
+                        "id4": "1234",
+                        "machine": "Local",
+                        "env": "WSL",
+                        "title": "Demo WT",
+                        "state": "active",
+                        "age": "1m",
+                        "used": "1m",
+                        "sess": "idle",
+                        "sess_turns": "1",
+                        "claims_summary": "",
+                        "mux_live": False,
+                        "source_kind": "machine-ssh",
+                    }
+                ]
+
+            def bucket(
+                self, rows: list[dict[str, Any]]
+            ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+                return (rows, [], [])
+
+            def for_machine(
+                self, rows: list[dict[str, Any]], _m: str, _e: str
+            ) -> list[dict[str, Any]]:
+                return rows
+
+            def is_local(self, _m: str, _e: str) -> bool:
+                return True
+
+        app = PickerApp(_FakeSource(), live=False, mock_mode=True)  # type: ignore[no-untyped-call]
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            picker = app.query_one(PickerScreen)
+            picker.data = _FakeSource().load()
+            picker._omnibox_route_fn = lambda _p: _sample_verdict()
+            await pilot.press("ctrl+p")
+            await pilot.pause()
+            assert isinstance(app.screen, OmniboxScreen)
+            app.screen.query_one("#omnibox-prompt", Input).value = "Check demo"
+            await pilot.press("enter")
+            for _ in range(30):
+                if isinstance(app.screen, OmniboxScreen) and app.screen._verdict is not None:
+                    break
+                await asyncio.sleep(0.02)
+            await pilot.pause()
+            await pilot.press("enter")
+            await pilot.pause()
+        assert isinstance(app.result, dict)
+        assert app.result["action"] == "resume"
+        assert app.result["worktree_id"] == "demo-wt-1234"
+        assert app.result["options"]["seed_prompt"] == "Check demo"
+
+        # 5b. PickerApp create-worktree + queue-task dispatch callbacks
+        queued: list[str] = []
+
+        def _fake_queue(prompt_text: str) -> dict[str, str]:
+            queued.append(prompt_text)
+            return {"id": "task-99"}
+
+        app_create = PickerApp(  # type: ignore[no-untyped-call]
+            _FakeSource(), live=False, mock_mode=True
+        )
+        async with app_create.run_test() as pilot:
+            await pilot.pause()
+            picker = app_create.query_one(PickerScreen)
+            picker._handle_omnibox_result(
+                OmniboxResult("queue-task", "Nightly audit", None, None),
+                queue_fn=_fake_queue,
+            )
+            assert queued == ["Nightly audit"]
+            picker._handle_omnibox_result(
+                OmniboxResult("create-worktree", "Spin up telemetry worker", None, None)
+            )
+            await pilot.pause()
+        assert isinstance(app_create.result, dict)
+        assert app_create.result["action"] == "new"
+        assert app_create.result["options"]["seed_prompt"] == "Spin up telemetry worker"
 
     asyncio.run(_run())

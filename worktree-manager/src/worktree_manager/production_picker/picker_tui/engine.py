@@ -553,6 +553,10 @@ class PickerScreen(
 
 
 class PickerApp(App):
+    ENABLE_COMMAND_PALETTE = False
+    BINDINGS = [
+        Binding("ctrl+p", "open_omnibox", "omnibox", show=False, priority=True),
+    ]
     CSS = """
     Screen { background: $surface; }
     PendingBindingScreen { width: 100%; height: 100%; padding: 1 2; }
@@ -706,3 +710,11 @@ class PickerApp(App):
         # No launch decision was made -- self.result stays None, exactly like
         # the user confirming "quit" on QuitConfirmScreen with no selection.
         self.exit()
+
+    def action_open_omnibox(self) -> None:
+        """Open the Universal Prompt Omnibox from the mounted PickerScreen."""
+        try:
+            picker = self.query_one(PickerScreen)
+        except Exception:
+            return
+        picker.action_open_omnibox()

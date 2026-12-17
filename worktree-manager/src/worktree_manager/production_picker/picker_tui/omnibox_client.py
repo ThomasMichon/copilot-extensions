@@ -17,6 +17,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+from worktree_manager.pane_lifecycle import _resolve_local_bridge_endpoint
+
 OmniboxOutcome = Literal[
     "create-worktree",
     "route-existing",
@@ -97,17 +99,24 @@ def degraded_verdict(reason: str) -> OmniboxVerdict:
 
 
 def parse_verdict(raw: Mapping[str, Any]) -> OmniboxVerdict:
-    """Parse an untrusted JSON mapping into a validated :class:`OmniboxVerdict`."""
-    action = str(raw.get("action") or "steward-direct")
-    if action not in _VALID_ACTIONS:
-        action = "steward-direct"
+    """Parse an untrusted JSON mapping into a validated :class:`OmniboxVerdict`.
 
-    raw_outcome = str(raw.get("omnibox_outcome") or "steward-answer")
-    outcome: OmniboxOutcome = (
-        raw_outcome  # type: ignore[assignment]
-        if raw_outcome in _VALID_OUTCOMES
-        else "steward-answer"
-    )
+    Rejects unsupported ``action`` or ``omnibox_outcome`` values fail-closed
+    with ``decision_engine_invalid_response`` rather than accepting a partial
+    response.
+    """
+    raw_action = raw.get("action")
+    raw_outcome = raw.get("omnibox_outcome")
+    if (
+        not isinstance(raw_action, str)
+        or raw_action not in _VALID_ACTIONS
+        or not isinstance(raw_outcome, str)
+        or raw_outcome not in _VALID_OUTCOMES
+    ):
+        return degraded_verdict("decision_engine_invalid_response")
+
+    action = raw_action
+    outcome: OmniboxOutcome = raw_outcome  # type: ignore[assignment]
 
     candidates: list[OmniboxCandidate] = []
     raw_cands = raw.get("top_candidates")
@@ -170,45 +179,24 @@ def parse_verdict(raw: Mapping[str, Any]) -> OmniboxVerdict:
     )
 
 
-def resolve_bridge_endpoint(home: Path | None = None) -> tuple[str, str]:
-    """Resolve ``(bridge_url, bearer_token)`` from env or local ``~/.agent-bridge``."""
+def resolve_bridge_endpoint(config_dir: Path | None = None) -> tuple[str, str]:
+    """Resolve ``(bridge_url, bearer_token)`` via env or footprint-aware bridge config.
+
+    Reuses :func:`worktree_manager.pane_lifecycle._resolve_local_bridge_endpoint`
+    which reads the bridge's published ``active.json`` (``active.port``),
+    ``config.yaml``, and ``auth.yaml`` under the active footprint.
+    """
     env_url = (os.environ.get("AGENT_BRIDGE_URL") or "").strip().rstrip("/")
     env_token = (os.environ.get("AGENT_BRIDGE_TOKEN") or "").strip()
     if env_url and env_token:
         return env_url, env_token
 
-    base_dir = (home or Path.home()) / ".agent-bridge"
-    url = env_url
-    token = env_token
+    resolved = _resolve_local_bridge_endpoint(config_dir)
+    if resolved is not None:
+        local_url, local_token = resolved
+        return (env_url or local_url).rstrip("/"), (env_token or local_token)
 
-    if not url:
-        routing_path = base_dir / "routing.json"
-        try:
-            doc = json.loads(routing_path.read_text(encoding="utf-8"))
-            if isinstance(doc, Mapping):
-                port = doc.get("port")
-                host = str(doc.get("host") or "127.0.0.1")
-                if isinstance(port, int) and port > 0:
-                    url = f"http://{host}:{port}"
-                elif isinstance(doc.get("url"), str) and doc["url"].strip():
-                    url = str(doc["url"]).strip().rstrip("/")
-        except (OSError, ValueError):
-            pass
-
-    if not token:
-        auth_path = base_dir / "auth.yaml"
-        try:
-            for line in auth_path.read_text(encoding="utf-8").splitlines():
-                stripped = line.strip()
-                if stripped.startswith("token:"):
-                    val = stripped.split(":", 1)[1].strip().strip("'\"")
-                    if val:
-                        token = val
-                        break
-        except OSError:
-            pass
-
-    return url, token
+    return env_url, env_token
 
 
 def route_prompt(
@@ -261,6 +249,54 @@ def route_prompt(
     except (urllib.error.URLError, TimeoutError, OSError, ValueError):
         return degraded_verdict("decision_engine_unavailable")
 
-    if not isinstance(parsed, Mapping) or "action" not in parsed:
+    if not isinstance(parsed, Mapping):
         return degraded_verdict("decision_engine_invalid_response")
     return parse_verdict(parsed)
+
+
+def queue_dispatch_task(
+    prompt: str,
+    *,
+    title: str | None = None,
+    dispatch_url: str | None = None,
+    dispatch_token: str | None = None,
+    timeout_s: float = 10.0,
+) -> dict[str, Any]:
+    """Queue a durable task on the local agent-dispatch coordinator (Outcome 4)."""
+    url = (
+        dispatch_url
+        if dispatch_url is not None
+        else (os.environ.get("AGENT_DISPATCH_URL") or "http://127.0.0.1:9847")
+    ).strip().rstrip("/")
+    token = (
+        dispatch_token
+        if dispatch_token is not None
+        else (os.environ.get("AGENT_DISPATCH_TOKEN") or "")
+    ).strip()
+    if not url:
+        raise RuntimeError("agent-dispatch coordinator URL is not configured")
+
+    clean_title = (title or prompt.splitlines()[0]).strip()[:200]
+    body = json.dumps(
+        {
+            "title": clean_title,
+            "prompt": prompt,
+            "source": "worktree-manager:omnibox",
+        }
+    ).encode("utf-8")
+    headers: dict[str, str] = {"Content-Type": "application/json"}
+    if token:
+        scheme = "Bear" + "er "
+        headers["Authorization"] = scheme + token
+
+    req = urllib.request.Request(
+        f"{url}/tasks",
+        data=body,
+        headers=headers,
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    if not isinstance(data, dict):
+        raise RuntimeError("Unexpected response from agent-dispatch coordinator")
+    return data

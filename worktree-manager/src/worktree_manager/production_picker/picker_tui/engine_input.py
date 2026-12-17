@@ -11,22 +11,106 @@ from .orphanage import OrphanageScreen
 from .styles import canonical_key
 
 class PickerScreenInputMixin:
+    def _omnibox_worktree_choices(self) -> list[tuple[str, str]]:
+        choices: list[tuple[str, str]] = []
+        seen: set[str] = set()
+        for row in getattr(self, "data", ()) or ():
+            raw = row.get("raw") if isinstance(row, dict) else None
+            wid = str((raw or {}).get("id") or "").strip()
+            if not wid or wid in seen:
+                continue
+            seen.add(wid)
+            title = str(row.get("title") or wid)
+            choices.append((wid, title))
+        return choices
+
+    def _handle_omnibox_result(
+        self,
+        result,
+        *,
+        queue_fn=None,
+    ) -> None:
+        from .omnibox_client import queue_dispatch_task
+
+        if result is None:
+            return
+        outcome = result.outcome
+        prompt = result.prompt
+
+        if outcome == "create-worktree":
+            tm, te = self.create_target()
+            self._decide(
+                {
+                    "action": "new",
+                    "machine": tm,
+                    "env": te,
+                    "options": {"seed_prompt": prompt},
+                },
+                surface="omnibox",
+            )
+            return
+
+        if outcome == "route-existing":
+            wid = result.target_worktree_id
+            rec, err = self._find_internal_worktree(wid)
+            if rec is None:
+                self.notify(
+                    f"Omnibox route failed ({wid or 'no target'}): {err}",
+                    severity="error",
+                )
+                return
+            decision = self._resume_decision(rec, seed_prompt=prompt)
+            self._decide(decision, surface="omnibox")
+            return
+
+        if outcome == "queue-task":
+            fn = queue_fn or queue_dispatch_task
+            try:
+                created = fn(prompt)
+                tid = created.get("id") if isinstance(created, dict) else ""
+                self.notify(f"Queued dispatch task {tid or 'ok'}: {prompt[:60]}")
+            except Exception as exc:
+                self.notify(f"Queue task failed: {exc}", severity="error")
+            return
+
+        # Outcome 3: steward-answer — route to a loaded steward worktree if
+        # present, otherwise exit cleanly with an explicit omnibox-steward
+        # decision carrying the prompt and optional related hint.
+        steward_rec = None
+        for row in getattr(self, "data", ()) or ():
+            if not isinstance(row, dict):
+                continue
+            title = str(row.get("title") or "").lower()
+            if "steward" in title:
+                steward_rec = row
+                break
+        if steward_rec is not None:
+            decision = self._resume_decision(steward_rec, seed_prompt=prompt)
+            self._decide(decision, surface="omnibox")
+            return
+        self._decide(
+            {
+                "action": "omnibox-steward",
+                "prompt": prompt,
+                "related_worktree_id": result.target_worktree_id,
+            },
+            surface="omnibox",
+        )
+
     def action_open_omnibox(self):
-        from .omnibox_client import OmniboxResult
         from .omnibox_screen import OmniboxScreen
 
-        def _done(result: OmniboxResult | None) -> None:
-            if result is None:
-                return
-            short = (
-                result.target_worktree_id.rsplit("-", 1)[-1]
-                if result.target_worktree_id
-                else ""
-            )
-            detail = f" ({short})" if short else ""
-            self.notify(f"Omnibox [{result.outcome}]{detail}: {result.prompt[:60]}")
-
-        self.app.push_screen(OmniboxScreen(), _done)
+        if isinstance(self.app.screen, OmniboxScreen):
+            return
+        route_fn = getattr(self, "_omnibox_route_fn", None)
+        queue_fn = getattr(self, "_omnibox_queue_fn", None)
+        self.app.push_screen(
+            OmniboxScreen(
+                route_fn=route_fn,
+                worktrees=self._omnibox_worktree_choices(),
+            ),
+            lambda res: self._handle_omnibox_result(res, queue_fn=queue_fn),
+        )
 
     def action_launch_history(self):
         from .. import context

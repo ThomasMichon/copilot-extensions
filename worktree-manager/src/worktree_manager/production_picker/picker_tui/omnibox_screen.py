@@ -14,7 +14,7 @@ closed into manual 4-outcome selection when the decision router is offline.
 from __future__ import annotations
 
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
 
 from rich.text import Text
@@ -23,7 +23,7 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.events import Key
 from textual.screen import ModalScreen
-from textual.widgets import Button, Input, Static
+from textual.widgets import Button, Input, Select, Static
 
 from .omnibox_client import (
     OmniboxOutcome,
@@ -64,6 +64,7 @@ class OmniboxScreen(ModalScreen[OmniboxResult | None]):  # type: ignore[misc]
     }
     OmniboxScreen #omnibox-verdict { height: auto; padding: 0 0 1 0; }
     OmniboxScreen #omnibox-gate { height: auto; padding: 0 0 1 0; }
+    OmniboxScreen #omnibox-target-select { margin: 0 0 1 0; }
     OmniboxScreen #omnibox-keybar { height: auto; padding: 0 0 1 0; }
     OmniboxScreen #omnibox-buttons { height: auto; align: right middle; }
     OmniboxScreen #omnibox-buttons Button { margin: 0 0 0 1; }
@@ -78,15 +79,22 @@ class OmniboxScreen(ModalScreen[OmniboxResult | None]):  # type: ignore[misc]
         *,
         route_fn: RouteFn | None = None,
         initial_prompt: str = "",
+        worktrees: Sequence[tuple[str, str]] = (),
     ) -> None:
         super().__init__()
         self._route_fn: RouteFn = route_fn or route_prompt
         self._initial_prompt = initial_prompt
+        self._worktrees: tuple[tuple[str, str], ...] = tuple(worktrees)
         self._classifying = False
+        self._worker_lock = threading.Lock()
+        self._worker_active = False
+        self._pending_job: tuple[int, str] | None = None
         self._request_seq = 0
+        self._classified_prompt: str | None = None
         self._verdict: OmniboxVerdict | None = None
         self._selected_outcome: OmniboxOutcome = "steward-answer"
         self._selected_target_id: str | None = None
+        self._disambiguation_resolved = True
 
     def compose(self) -> ComposeResult:
         with Vertical(id="omnibox-frame"):
@@ -97,6 +105,12 @@ class OmniboxScreen(ModalScreen[OmniboxResult | None]):  # type: ignore[misc]
             )
             yield Static("", id="omnibox-verdict")
             yield Static("", id="omnibox-gate")
+            yield Select(
+                options=self._target_select_options(),
+                prompt="Select target worktree...",
+                allow_blank=True,
+                id="omnibox-target-select",
+            )
             yield Static("", id="omnibox-keybar")
             with Horizontal(id="omnibox-buttons"):
                 yield Button("Route", id="omnibox-route-btn", variant="default")
@@ -105,16 +119,47 @@ class OmniboxScreen(ModalScreen[OmniboxResult | None]):  # type: ignore[misc]
 
     def on_mount(self) -> None:
         self.query_one("#omnibox-frame", Vertical).border_title = "Universal Prompt Omnibox"
+        self.query_one("#omnibox-target-select", Select).display = False
         self._refresh_view()
         self.call_after_refresh(lambda: self.query_one("#omnibox-prompt", Input).focus())
 
     def action_cancel(self) -> None:
-        self._request_seq += 1
+        with self._worker_lock:
+            self._request_seq += 1
+            self._pending_job = None
         self.dismiss(None)
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        if event.input.id != "omnibox-prompt":
+            return
+        if (
+            self._classified_prompt is not None
+            and event.value.strip() != self._classified_prompt
+        ):
+            with self._worker_lock:
+                self._request_seq += 1
+                self._pending_job = None
+            self._classifying = False
+            self._verdict = None
+            self._classified_prompt = None
+            self._selected_target_id = None
+            self._disambiguation_resolved = True
+            self._refresh_view()
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         if event.input.id == "omnibox-prompt":
             self._start_classification(event.value)
+
+    def on_select_changed(self, event: Select.Changed) -> None:
+        if event.select.id != "omnibox-target-select":
+            return
+        if isinstance(event.value, str) and event.value:
+            self._selected_target_id = event.value
+            self._selected_outcome = "route-existing"
+            self._disambiguation_resolved = True
+        else:
+            self._selected_target_id = None
+        self._refresh_view()
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         bid = event.button.id
@@ -129,8 +174,6 @@ class OmniboxScreen(ModalScreen[OmniboxResult | None]):  # type: ignore[misc]
     def on_key(self, event: Key) -> None:
         if self._verdict is None:
             return
-        # Allow numeric 1-4 override and a/b/c disambiguation when prompt input
-        # is not focused, OR when Ctrl+1..4 / F-shortcuts are used.
         focused = self.app.focused
         in_input = isinstance(focused, Input)
         key = event.key.lower()
@@ -138,7 +181,11 @@ class OmniboxScreen(ModalScreen[OmniboxResult | None]):  # type: ignore[misc]
             for num, outcome, _ in _OUTCOME_ORDER:
                 if key == num:
                     self._selected_outcome = outcome
+                    self._disambiguation_resolved = True
                     self._refresh_view()
+                    btn = self.query_one("#omnibox-confirm-btn", Button)
+                    if not btn.disabled:
+                        btn.focus()
                     event.stop()
                     return
             if self._verdict.action == "disambiguate-top2" and key in ("a", "b", "c"):
@@ -147,62 +194,128 @@ class OmniboxScreen(ModalScreen[OmniboxResult | None]):  # type: ignore[misc]
                     cand = self._verdict.top_candidates[idx]
                     self._selected_target_id = cand.worktree_id
                     self._selected_outcome = "route-existing"
+                    self._disambiguation_resolved = True
                     self._refresh_view()
+                    btn = self.query_one("#omnibox-confirm-btn", Button)
+                    if not btn.disabled:
+                        btn.focus()
                     event.stop()
                     return
-            if key == "enter" and self._can_confirm():
+            if key == "enter" and not isinstance(focused, Select) and self._can_confirm():
                 self._confirm()
                 event.stop()
                 return
+
+    def _target_select_options(self) -> list[tuple[str, str]]:
+        seen: dict[str, str] = {}
+        if self._verdict is not None:
+            for cand in self._verdict.top_candidates:
+                seen[cand.worktree_id] = (
+                    f"{cand.short_id} · {cand.title[:36]} ({round(cand.probability * 100)}%)"
+                )
+        for wid, label in self._worktrees:
+            if wid and wid not in seen:
+                short = wid.rsplit("-", 1)[-1]
+                seen[wid] = f"{short} · {label[:40]}"
+        return [(label, wid) for wid, label in seen.items()]
 
     def _start_classification(self, raw_prompt: str) -> None:
         prompt = raw_prompt.strip()
         if not prompt:
             return
-        self._request_seq += 1
-        seq = self._request_seq
-        self._classifying = True
-        self._refresh_view()
         app = self.app
+        should_spawn = False
+        with self._worker_lock:
+            if self._classifying and self._classified_prompt == prompt:
+                return
+            self._request_seq += 1
+            seq = self._request_seq
+            self._classified_prompt = prompt
+            self._classifying = True
+            if self._worker_active:
+                self._pending_job = (seq, prompt)
+            else:
+                self._worker_active = True
+                self._pending_job = (seq, prompt)
+                should_spawn = True
+
+        self._refresh_view()
+        if not should_spawn:
+            return
 
         def _worker() -> None:
-            try:
-                verdict = self._route_fn(prompt)
-            except Exception:
-                verdict = degraded_verdict("decision_engine_unavailable")
-            if seq != self._request_seq or not self.is_mounted or not app.is_running:
-                return
-            try:
-                app.call_from_thread(self._apply_verdict, seq, verdict)
-            except RuntimeError:
-                pass
+            while True:
+                with self._worker_lock:
+                    job = self._pending_job
+                    self._pending_job = None
+                    if job is None:
+                        self._worker_active = False
+                        return
+                    job_seq, job_prompt = job
+                try:
+                    verdict = self._route_fn(job_prompt)
+                except Exception:
+                    verdict = degraded_verdict("decision_engine_unavailable")
+                with self._worker_lock:
+                    stale = job_seq != self._request_seq
+                if stale or not self.is_mounted or not app.is_running:
+                    continue
+                try:
+                    app.call_from_thread(self._apply_verdict, job_seq, job_prompt, verdict)
+                except RuntimeError:
+                    with self._worker_lock:
+                        self._worker_active = False
+                        self._pending_job = None
+                    return
 
         thread = threading.Thread(target=_worker, name="wm-omnibox-route", daemon=True)
         thread.start()
 
-    def _apply_verdict(self, seq: int, verdict: OmniboxVerdict) -> None:
+    def _apply_verdict(self, seq: int, prompt: str, verdict: OmniboxVerdict) -> None:
         if seq != self._request_seq or not self.is_mounted:
+            return
+        current_text = self.query_one("#omnibox-prompt", Input).value.strip()
+        if current_text != prompt:
             return
         self._classifying = False
         self._verdict = verdict
-        self._selected_outcome = verdict.omnibox_outcome
-        if verdict.target_worktree_id:
-            self._selected_target_id = verdict.target_worktree_id
-        elif verdict.action == "disambiguate-top2":
+        if verdict.action == "disambiguate-top2":
+            self._selected_outcome = "route-existing"
             self._selected_target_id = None
+            self._disambiguation_resolved = False
         else:
-            self._selected_target_id = verdict.related_worktree_id
+            self._selected_outcome = verdict.omnibox_outcome
+            self._selected_target_id = verdict.target_worktree_id or verdict.related_worktree_id
+            self._disambiguation_resolved = True
+
+        sel = self.query_one("#omnibox-target-select", Select)
+        opts = self._target_select_options()
+        with sel.prevent(Select.Changed):
+            sel.set_options(opts)
+            if self._selected_target_id and any(val == self._selected_target_id for _, val in opts):
+                sel.value = self._selected_target_id
+            else:
+                sel.clear()
+
         self._refresh_view()
-        # Move focus to Confirm (or keybar) so 1-4 / a/b / Enter work immediately.
         btn = self.query_one("#omnibox-confirm-btn", Button)
         if not btn.disabled:
             btn.focus()
+        elif sel.display:
+            sel.focus()
         else:
             self.query_one("#omnibox-cancel-btn", Button).focus()
 
     def _can_confirm(self) -> bool:
         prompt = self.query_one("#omnibox-prompt", Input).value.strip()
-        if not prompt or self._classifying or self._verdict is None:
+        if (
+            not prompt
+            or self._classifying
+            or self._verdict is None
+            or prompt != self._classified_prompt
+        ):
+            return False
+        if not self._disambiguation_resolved:
             return False
         if self._selected_outcome == "route-existing" and not self._selected_target_id:
             return False
@@ -230,11 +343,16 @@ class OmniboxScreen(ModalScreen[OmniboxResult | None]):  # type: ignore[misc]
         verdict_widget = self.query_one("#omnibox-verdict", Static)
         gate_widget = self.query_one("#omnibox-gate", Static)
         keybar_widget = self.query_one("#omnibox-keybar", Static)
+        route_btn = self.query_one("#omnibox-route-btn", Button)
         confirm_btn = self.query_one("#omnibox-confirm-btn", Button)
+        target_sel = self.query_one("#omnibox-target-select", Select)
+
+        route_btn.disabled = self._classifying
 
         if self._classifying:
             verdict_widget.update(Text("Routing prompt via decision engine...", style="#ffaf00"))
             gate_widget.update("")
+            target_sel.display = False
             keybar_widget.update(Text("Esc cancel", style="dim"))
             confirm_btn.disabled = True
             return
@@ -245,23 +363,20 @@ class OmniboxScreen(ModalScreen[OmniboxResult | None]):  # type: ignore[misc]
                 Text("Press Enter to classify into Create / Route / Steward / Queue.", style="dim")
             )
             gate_widget.update("")
+            target_sel.display = False
             keybar_widget.update(Text("Enter route · Esc cancel", style="dim"))
             confirm_btn.disabled = True
             return
 
-        # Band 2: Verdict summary
-        badge = (
-            "DISAMBIGUATE"
-            if v.action == "disambiguate-top2" and not self._selected_target_id
-            else _OUTCOME_BADGES[self._selected_outcome]
-        )
+        needs_disambig = not self._disambiguation_resolved
+        badge = "DISAMBIGUATE" if needs_disambig else _OUTCOME_BADGES[self._selected_outcome]
         line = Text()
         badge_style = (
             "bold #ff4444"
             if any(r.startswith("safety:") for r in v.gate_reasons)
             else (
                 "bold #ffaa00"
-                if badge == "DISAMBIGUATE"
+                if needs_disambig
                 else ("bold #7a7a92" if v.degraded else "bold #4ecca3")
             )
         )
@@ -276,7 +391,6 @@ class OmniboxScreen(ModalScreen[OmniboxResult | None]):  # type: ignore[misc]
             line.append(f"({pct}%) · {v.tier} · {round(v.latency_ms)}ms", style="dim")
         verdict_widget.update(line)
 
-        # Band 4: Conditional gate / disambiguation
         gate_lines: list[Any] = []
         if v.gate_reasons:
             g = Text("Gate: ", style="bold #ffaa00")
@@ -294,15 +408,18 @@ class OmniboxScreen(ModalScreen[OmniboxResult | None]):  # type: ignore[misc]
                 )
             gate_lines.append(opts)
         if gate_lines:
-            combined = Text("\n").join(gate_lines)
-            gate_widget.update(combined)
+            gate_widget.update(Text("\n").join(gate_lines))
         else:
             gate_widget.update("")
 
-        # Band 3: 1-4 override keybar
+        show_target = self._selected_outcome == "route-existing" and bool(
+            self._target_select_options()
+        )
+        target_sel.display = show_target
+
         bar = Text()
         for num, outcome, label in _OUTCOME_ORDER:
-            selected = outcome == self._selected_outcome
+            selected = not needs_disambig and outcome == self._selected_outcome
             rec = "*" if outcome == v.omnibox_outcome else ""
             style = "bold reverse #ffaf00" if selected else "dim"
             bar.append(f" [{num}] {label}{rec} ", style=style)
