@@ -631,9 +631,21 @@ def _execute_runtime_step(step: update_runtime_plan.RuntimeUpdateStep) -> str:
     environment = dict(step.environment)
     environment["COPILOT_EXTENSIONS_INSTALL_PROJECT_ROOT"] = str(contexts[0])
     environment["COPILOT_PROJECT_DIR"] = str(contexts[0])
+    maintenance_timeout = 3600.0
+    raw_budget = environment.get("AGENT_SSH_DRIVER_DEPENDENCIES_BUDGET_SEC", "").strip()
+    if raw_budget:
+        import math
+
+        try:
+            parsed_budget = float(raw_budget)
+        except ValueError:
+            parsed_budget = None
+        if parsed_budget is not None and math.isfinite(parsed_budget) and 0 < parsed_budget <= 3600:
+            argv.extend(("--budget-seconds", raw_budget))
+            maintenance_timeout = min(3600.0, parsed_budget + 30.0)
     try:
         result = run_caller_owned(
-            argv, cwd=contexts[0], env=environment, timeout=3600,
+            argv, cwd=contexts[0], env=environment, timeout=maintenance_timeout,
             max_stdout_bytes=65536, max_stderr_bytes=65536,
         )
         report = json.loads(result.stdout)
