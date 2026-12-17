@@ -206,10 +206,14 @@ def test_next_candidates_require_accepted_parent_and_exclude_held_work(
     queue.set_hold(held.id, reason="Review prerequisite", actor="operator")
     queue.create("Different worktree", repo=repo, standing_parent_id=charter.id,
                  target_worktree="not-assigned-worktree")
+    reserved = queue.create("In flight on legacy worker", repo=repo, standing_parent_id=charter.id)
+    reservation, created = queue.reserve_spawn(reserved.id, reserved_by="legacy")
+    assert created and queue.get(reserved.id).status == "queued"
     queue.create("Unrelated work", repo=repo)
     snapshot = read_candidates(queue, "next", charter.id, repo)
     assert {candidate.ref for candidate in snapshot.candidates} == {(ready.id,), (other.id,)}
     assert queue.get(ready.id) == ready
+    assert queue.latest_reservation(reserved.id) == reservation
     changed = queue.reconcile_standing_charter(
         charter.title, replace(admission.declaration, materialization_ref="roles/other"),
         repo=repo, expected_revision=charter.standing_revision,
