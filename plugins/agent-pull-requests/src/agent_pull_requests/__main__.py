@@ -717,13 +717,15 @@ def _cmd_serve_restart(args: argparse.Namespace) -> int:
     interpreter -- the update/reattach path: every durable subscription
     survives (see ``_cmd_serve``'s own docstring), so 'restart to pick up
     an update' never orphans a caller that's suspended waiting on a PR."""
+    if_running = bool(getattr(args, "if_running", False))
     if _WATCH_INVOCATION is not None:
         from .watch_entry import ensure
 
-        was_running = ensure(_WATCH_INVOCATION, restart=True)
+        was_running = ensure(_WATCH_INVOCATION, restart=True, if_running=if_running)
+        restarted = was_running if if_running else True
         if args.json:
-            print(json.dumps({"restarted": True, "was_running": was_running}))
-        else:
+            print(json.dumps({"restarted": restarted, "was_running": was_running}))
+        elif restarted:
             print("agent-pull-requests: watch daemon restarted")
         return 0
     from single_instance_lease import AlreadyRunningError, SingleInstance
@@ -734,7 +736,6 @@ def _cmd_serve_restart(args: argparse.Namespace) -> int:
     from .watch_transition_fresh import bootstrap_fresh_isolated_root
 
     root = state_dir()
-    if_running = bool(getattr(args, "if_running", False))
     if not if_running:
         bootstrap_fresh_isolated_root(root)
     mode = preflight_watch_state(root)

@@ -193,6 +193,7 @@ def run_target(
 
 def ensure(
     invocation: WatchInvocation, *, restart: bool = False,
+    if_running: bool = False,
     poll_interval: float = 30.0, timeout: float = 120.0,
 ) -> bool:
     """Ensure an owner is ready; report whether guarded discovery found one."""
@@ -206,12 +207,14 @@ def ensure(
         preflight_watch_state(installation.state_root, installation=installation)
     with installation.transaction(timeout=timeout, environment={}) as guard:
         invocation.require_current()
-        if not os.path.lexists(installation.run_root / "watch-owner-transaction.json"):
+        if not if_running and not os.path.lexists(installation.run_root / "watch-owner-transaction.json"):
             bootstrap_fresh_isolated_root(
                 installation.state_root, installation=installation, guard=guard,
             )
         preflight_watch_state(installation.state_root, installation=installation, guard=guard)
         owner = incumbent(invocation, guard, timeout=timeout)
+        if owner is None and if_running:
+            return False
         if owner is not None and not restart and owner.instance.runtime == invocation.runtime:
             incumbent_master = owner.health(timeout=timeout).get("masterConfig")
             if incumbent_master != effective_master:

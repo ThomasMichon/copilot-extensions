@@ -201,3 +201,59 @@ def test_restart_if_running_preserves_idle_hosts_and_fails_closed_on_unreachable
         holder.release()
 
 
+def test_governed_restart_if_running_does_not_start_idle_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    import argparse
+    import contextlib
+    import json
+    from typing import Any
+
+    from agent_pull_requests import __main__ as cli, watch_entry
+
+    run_root = tmp_path / "run"
+    state_root = tmp_path / "state"
+    plugin_root = tmp_path / "plugin"
+    run_root.mkdir()
+    state_root.mkdir()
+    plugin_root.mkdir()
+
+    class _FakeInstallation:
+        def __init__(self) -> None:
+            self.run_root = run_root
+            self.state_root = state_root
+            self.plugin_root = plugin_root
+
+        @contextlib.contextmanager
+        def transaction(self, **_kwargs: Any) -> Any:
+            yield object()
+
+    class _FakeInvocation:
+        def __init__(self) -> None:
+            self.runtime = object()
+
+        def require_current(self) -> None:
+            return None
+
+        def fresh_installation(self) -> _FakeInstallation:
+            return _FakeInstallation()
+
+    started: list[bool] = []
+    bootstrapped: list[bool] = []
+    monkeypatch.setattr(watch_entry, "preflight_watch_state", lambda *_a, **_kw: "idle")
+    monkeypatch.setattr(watch_entry, "incumbent", lambda *_a, **_kw: None)
+    monkeypatch.setattr(watch_entry, "run_target", lambda *_a, **_kw: started.append(True))
+    monkeypatch.setattr(
+        "agent_pull_requests.watch_transition_fresh.bootstrap_fresh_isolated_root",
+        lambda *_a, **_kw: bootstrapped.append(True),
+    )
+    monkeypatch.setattr(cli, "_WATCH_INVOCATION", _FakeInvocation())
+
+    rc = cli._cmd_serve_restart(argparse.Namespace(json=True, if_running=True))
+    assert rc == 0
+    assert json.loads(capsys.readouterr().out) == {"restarted": False, "was_running": False}
+    assert started == []
+    assert bootstrapped == []
+
+
+
