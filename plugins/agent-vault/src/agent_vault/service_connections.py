@@ -53,6 +53,46 @@ async def settle_owned(awaitable: Awaitable[T]) -> T:
     return result
 
 
+CLIENT_DRAIN_TIMEOUT = 5.0
+CLIENT_CLOSE_TIMEOUT = 2.0
+
+
+def _abort_writer(writer: asyncio.StreamWriter) -> None:
+    transport = getattr(writer, "transport", None)
+    abort = getattr(transport, "abort", None)
+    if callable(abort):
+        with contextlib.suppress(Exception):
+            abort()
+
+
+async def drain_client(
+    writer: asyncio.StreamWriter, *, timeout: float | None = None,
+) -> None:
+    """Drain a client reply with a bounded timeout so dead peers cannot wedge shutdown."""
+    limit = CLIENT_DRAIN_TIMEOUT if timeout is None else timeout
+    try:
+        await asyncio.wait_for(writer.drain(), timeout=limit)
+    except (TimeoutError, asyncio.TimeoutError):
+        _abort_writer(writer)
+        raise
+
+
+async def close_client(
+    writer: asyncio.StreamWriter, *, timeout: float | None = None,
+) -> None:
+    """Close a client stream and abort its transport if wait_closed stalls."""
+    limit = CLIENT_CLOSE_TIMEOUT if timeout is None else timeout
+    writer.close()
+    try:
+        await settle_owned(asyncio.wait_for(writer.wait_closed(), timeout=limit))
+    except (TimeoutError, asyncio.TimeoutError):
+        _abort_writer(writer)
+        with contextlib.suppress(Exception):
+            log.warning("Vault client close did not settle within %ss; aborting transport", limit)
+    except Exception:
+        pass
+
+
 class VaultConnections:
     SERVER_CLOSE_GRACE = 2.0
     # Health-only pings and diagnostics get their own small pool so they still

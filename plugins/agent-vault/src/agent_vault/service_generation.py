@@ -669,25 +669,95 @@ class ServiceGeneration:
             self.has_generation = False
 
 
+def _format_unready_reason(
+    endpoint: Endpoint | None,
+    status: dict[str, Any] | None,
+    *,
+    selection_valid: bool,
+    run_directory: Path,
+) -> str:
+    if not selection_valid:
+        return (
+            f"selection-superseded (selected={selected_generation()!r}, "
+            f"expected={PROCESS_GENERATION!r})"
+        )
+    if endpoint is None:
+        return f"no-endpoint (run_dir={run_directory})"
+    if status is None:
+        return f"endpoint-unreachable (pid={endpoint.pid}, transport={endpoint.transport})"
+    if not same_generation(status):
+        return (
+            f"generation-mismatch (pid={status.get('pid')}, "
+            f"observed={status.get('runtime_generation')!r}, expected={PROCESS_GENERATION!r})"
+        )
+    return (
+        f"not-accepting-work (pid={status.get('pid')}, "
+        f"accepting_work={status.get('accepting_work')!r}, "
+        f"predecessor_retirement={status.get('predecessor_retirement')!r}, "
+        f"auth_handoff={status.get('auth_handoff')!r})"
+    )
+
+
+def _report_unready(
+    elapsed: float,
+    endpoint: Endpoint | None,
+    status: dict[str, Any] | None,
+    *,
+    selection_valid: bool,
+    run_directory: Path,
+) -> None:
+    reason = _format_unready_reason(
+        endpoint, status, selection_valid=selection_valid, run_directory=run_directory,
+    )
+    message = f"agent-vault ensure-selected not ready after {elapsed:.1f}s: {reason}"
+    log.warning("%s", message)
+    with contextlib.suppress(OSError):
+        print(message, file=sys.stderr)
+
+
 def ensure_selected(timeout: float = 60.0) -> bool:
     """Ensure the selected generation, waiting up to timeout seconds (60 by default)."""
     from . import service
     from .launch import spawn_service
 
+    run_directory = service.run_dir()
     if not selected():
+        _report_unready(0.0, None, None, selection_valid=False, run_directory=run_directory)
         return False
-    status = endpoint_health(read_endpoint(service.run_dir()))
+    endpoint = read_endpoint(run_directory)
+    status = endpoint_health(endpoint)
     if status is not None and same_generation(status) and status.get("accepting_work") is True:
-        return selected()
+        if selected():
+            return True
+        _report_unready(0.0, endpoint, status, selection_valid=False, run_directory=run_directory)
+        return False
     if not selected():
+        _report_unready(0.0, endpoint, status, selection_valid=False, run_directory=run_directory)
         return False
     spawn_service(["--foreground", "--persistent"])
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
+    started = time.monotonic()
+    deadline = started + timeout
+    now = started
+    while (now := time.monotonic()) < deadline:
         if not selected():
+            _report_unready(
+                max(0.0, now - started), endpoint, status,
+                selection_valid=False, run_directory=run_directory,
+            )
             return False
-        status = endpoint_health(read_endpoint(service.run_dir()))
+        endpoint = read_endpoint(run_directory)
+        status = endpoint_health(endpoint)
         if status is not None and same_generation(status) and status.get("accepting_work") is True:
-            return selected()
+            if selected():
+                return True
+            _report_unready(
+                max(0.0, now - started), endpoint, status,
+                selection_valid=False, run_directory=run_directory,
+            )
+            return False
         time.sleep(0.1)
+    _report_unready(
+        max(0.0, now - started), endpoint, status,
+        selection_valid=True, run_directory=run_directory,
+    )
     return False
