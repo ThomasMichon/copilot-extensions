@@ -20,7 +20,7 @@ from urllib.parse import quote, urlencode, urlsplit
 from .azure_observation_reads import MAX_RESPONSE_BYTES
 from .azure_owned_review import (
     ADO_VERDICT_VOTES, AdoReviewContext, Document, NativeActionOutcome,
-    NativeReviewResponse, ReviewContextUnavailable,
+    NativeReviewResponse, ReviewContextUnavailable, enforce_ado_mutation_allowed,
 )
 
 
@@ -58,6 +58,7 @@ def ado_review_context_factory(
     ):
         raise _unavailable()
     scope = copy.deepcopy(scope)
+    enforce_ado_mutation_allowed("review_context_factory")
     try:
         tls = ssl.create_default_context(cafile=cafile)
         tls.minimum_version = ssl.TLSVersion.TLSv1_2
@@ -114,6 +115,12 @@ def ado_review_context_factory(
             super().check_review(operation, action, current)
 
         def perform(self, operation: Document, action: Document) -> NativeActionOutcome:
+            kind = action.get("kind", "unknown")
+            vote_code = (
+                ADO_VERDICT_VOTES.get(action.get("verdict", ""))
+                if kind == "verdict" else None
+            )
+            enforce_ado_mutation_allowed(str(kind), vote=vote_code)
             if (
                 self._selected is not None or action["kind"] not in review.actions
                 or operation.get("intent", {}).get("scope") != self.scope

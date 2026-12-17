@@ -1,0 +1,798 @@
+"""Tests for ADO population_filter observation, cooldown propagation, and open-PR deselection."""
+
+from __future__ import annotations
+
+import copy
+import json
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+from pr_filters import PROTOCOL as FILTER_PROTOCOL, Expression
+
+from agent_pull_requests import repository_reviewer
+from agent_pull_requests.population_inventory_observer import (
+    inventory as population_inventory,
+    qualify as qualify_population_binding,
+)
+from agent_pull_requests.repository_contract import MAX_PULLS, RepositoryIdentity
+from agent_pull_requests.repository_native import RepositoryNativeUnsupported
+from agent_pull_requests.repository_projection import RepositoryProjection
+from agent_pull_requests.review_workspace import _digest, build_generation
+from agent_pull_requests.watch_contract import PRSnapshot
+from agent_pull_requests.watch_observer import NativeObservationBinding, ReplayObserver
+from agent_pull_requests.watch_provider import decode_snapshot
+from agent_pull_requests.watch_replay_store import ReplayStore
+
+ENDPOINT = "https://dev.azure.com/example"
+REPO = "Project/repository"
+USER_A = "11111111-1111-1111-1111-111111111111"
+USER_B = "22222222-2222-2222-2222-222222222222"
+GROUP_A = "33333333-3333-3333-3333-333333333333"
+AUTHOR = "44444444-4444-4444-4444-444444444444"
+
+
+def _ado_filter(*, user: str = USER_A, group: str = GROUP_A) -> Expression:
+    return Expression.parse({
+        "protocol": FILTER_PROTOCOL,
+        "where": {
+            "all": [
+                {"repo": [REPO]},
+                {
+                    "any": [
+                        {"assigned": {"users": [user]}},
+                        {"assigned": {"groups": [group]}},
+                    ]
+                },
+            ]
+        },
+    })
+
+
+def _make_native_script(tmp_path: Path) -> tuple[Path, Path, Path]:
+    script = tmp_path / "native_ado.py"
+    log = tmp_path / "calls.jsonl"
+    control = tmp_path / "control.json"
+    control.write_text("{}", encoding="utf-8")
+    script.write_text(
+        '''
+import hashlib, json, sys
+from pathlib import Path
+log, control = map(Path, sys.argv[1:3])
+args = sys.argv[3:]
+settings = json.loads(control.read_text(encoding="utf-8"))
+with log.open("a", encoding="utf-8") as stream:
+    stream.write(json.dumps(args) + "\\n")
+
+if args[:3] == ["pr-watch", "population", "--contract"]:
+    providers_v3 = {
+        "azure-devops": {
+            "protocol": "agent-pull-requests.filters/v1",
+            "fields": ["repo", "from", "assigned", "age", "tags", "publication"],
+            "groups": ["assigned"],
+            "age_fields": ["created"],
+            "assigned_groups_semantics": "native-container-ids/v1",
+            "acquisition": {
+                "protocol": "agent-pull-requests.filter-acquisition/v2",
+                "user_ids": "uuid-lowercase",
+                "group_ids": "uuid-lowercase",
+                "query_fields": {"from": "creatorId", "assigned": "reviewerId"},
+                "query_group_fields": {"assigned": "reviewerId"},
+                "max_query_branches": 20,
+            },
+        }
+    }
+    doc = {
+        "protocol": "agent-worktrees.pr-population/v1",
+        "filter_protocol": "agent-pull-requests.filters/v1",
+        "result_versions": settings.get("result_versions", [1, 2, 3]),
+        "providers": {"azure-devops": providers_v3["azure-devops"]},
+        "providers_v3": settings.get("providers_v3", providers_v3),
+        "credential": "observe/per-request",
+        "effects": "read-only",
+        "max_pages": 20,
+        "max_pulls": 1000,
+        "max_requests": 64,
+        "max_seconds": 60,
+        "max_capture_bytes": 1048584,
+        "max_json_bytes": 1048576,
+        "query_rotation": settings.get("query_rotation", "offset/v1"),
+    }
+    print(json.dumps(doc))
+    sys.exit(0)
+
+if args[:3] == ["pr-watch", "inventory", "--contract"]:
+    doc = {
+        "protocol": "agent-worktrees.pr-inventory/v1",
+        "providers": ["github", "gitea"],
+        "credential": "observe/per-request",
+        "effects": "none",
+        "snapshot_request_budget": 16,
+        "snapshot_capture_bytes": 1048584,
+        "snapshot_explicit_binding": {
+            "version": 1,
+            "scope": "selected-file",
+            "local_checkout": "not-required",
+            "providers": settings.get("snapshot_providers", ["github", "gitea", "azure-devops"]),
+        },
+    }
+    print(json.dumps(doc))
+    sys.exit(0)
+
+if args[:2] == ["pr-watch", "population"]:
+    repo = args[2]
+    filter_path = Path(args[args.index("--filter-file") + 1])
+    revision = hashlib.sha256(filter_path.read_bytes()).hexdigest()
+    ver = int(args[args.index("--result-version") + 1])
+    pulls = settings.get("pulls", [])
+    doc = {
+        "schema": "agent-worktrees.pr-population",
+        "version": ver,
+        "provider": "azure-devops",
+        "api_base": "https://dev.azure.com/example",
+        "repo": repo,
+        "filter_revision": revision,
+        "outcome": settings.get("outcome", "complete"),
+        "pages": settings.get("pages", 1),
+        "max_pages": 20,
+        "max_pulls": 200,
+        "error": settings.get("error", ""),
+        "retry_after_seconds": settings.get("retry_after_seconds"),
+        "pulls": pulls,
+    }
+    print(json.dumps(doc))
+    sys.exit(0)
+
+if args[:2] == ["pr-watch", "snapshot"]:
+    repo = args[2]
+    number = int(args[3])
+    doc = {
+        "schema": "agent-worktrees.pr-snapshot",
+        "version": 1,
+        "provider": "azure-devops",
+        "api_base": "https://dev.azure.com/example",
+        "repo": repo,
+        "pr": number,
+        "pr_state": settings.get("pr_state", "open"),
+        "merged": settings.get("merged", False),
+        "head_sha": f"{number:040x}",
+        "base_ref": "main",
+        "base_sha": "b" * 40,
+        "mergeable": True,
+        "checks_state": "success",
+        "checks_complete": True,
+        "title": f"PR {number}",
+        "draft": False,
+        "author": "44444444-4444-4444-4444-444444444444",
+        "reviews": [],
+        "reviews_complete": True,
+        "check_failures": [],
+        "updated_at": "2026-12-16T10:00:00Z",
+    }
+    print(json.dumps(doc))
+    sys.exit(0)
+
+sys.exit(2)
+''',
+        encoding="utf-8",
+    )
+    return script, log, control
+
+
+def _pull_fact(number: int, match: str) -> dict[str, Any]:
+    return {
+        "number": number,
+        "facts": {
+            "repo": REPO,
+            "from": [AUTHOR],
+            "assigned": [USER_A] if match == "match" else [],
+            "assigned_groups": [],
+            "created_at": 100,
+            "activity_at": None,
+            "tags": None,
+            "publication": "published",
+        },
+        "match": match,
+    }
+
+
+def _binding(
+    tmp_path: Path,
+    script: Path,
+    log: Path,
+    control: Path,
+    *,
+    account: str = "ado-reader",
+    expr: Expression | None = None,
+) -> tuple[RepositoryIdentity, NativeObservationBinding]:
+    identity = RepositoryIdentity("ns-ado", "azure-devops", ENDPOINT, account, REPO)
+    prefix = (sys.executable, "-I", str(script), str(log), str(control))
+    binding = NativeObservationBinding(
+        identity.key,
+        identity.repo,
+        sys.executable,
+        prefix,
+        (sys.executable, "-I", "cred"),
+        identity,
+        str(tmp_path / "native.yaml"),
+        population_filter=expr if expr is not None else _ado_filter(),
+    )
+    return identity, binding
+
+
+def _snapshot(identity: RepositoryIdentity, number: int, *, pr_state: str = "open") -> PRSnapshot:
+    return decode_snapshot(
+        {
+            "schema": "agent-worktrees.pr-snapshot",
+            "version": 1,
+            "provider": identity.provider,
+            "api_base": identity.endpoint,
+            "repo": identity.repo,
+            "pr": number,
+            "pr_state": pr_state,
+            "merged": False,
+            "head_sha": f"{number:040x}",
+            "base_ref": "main",
+            "base_sha": "b" * 40,
+            "mergeable": True,
+            "checks_state": "success",
+            "checks_complete": True,
+            "title": f"PR {number}",
+            "draft": False,
+            "author": AUTHOR,
+            "reviews": [],
+            "reviews_complete": True,
+            "updated_at": "2026-12-16T10:00:00Z",
+        },
+        identity.repo,
+        number,
+    )
+
+
+def test_qualification_ordering_succeeds_for_ado_v3_and_fails_closed_without_v3(
+    tmp_path: Path,
+) -> None:
+    script, log, control = _make_native_script(tmp_path)
+    _identity, binding = _binding(tmp_path, script, log, control)
+
+    # Succeeds even though inventory --contract providers is strictly ["github", "gitea"].
+    qualify_population_binding(binding, checkpoint=lambda: None)
+    calls = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+    assert calls[0][:3] == ["pr-watch", "population", "--contract"]
+    assert calls[1][:3] == ["pr-watch", "inventory", "--contract"]
+
+    # Fails closed when result_versions omits 3 (never downgrades to v2).
+    control.write_text(json.dumps({"result_versions": [1, 2]}), encoding="utf-8")
+    with pytest.raises(RepositoryNativeUnsupported):
+        qualify_population_binding(binding, checkpoint=lambda: None)
+
+    # Fails closed when snapshot_explicit_binding omits azure-devops.
+    control.write_text(json.dumps({"snapshot_providers": ["github", "gitea"]}), encoding="utf-8")
+    with pytest.raises(RepositoryNativeUnsupported):
+        qualify_population_binding(binding, checkpoint=lambda: None)
+
+
+def test_query_rotation_cursor_match_inclusion_and_partial_scan_non_eviction(
+    tmp_path: Path,
+) -> None:
+    script, log, control = _make_native_script(tmp_path)
+    identity, binding = _binding(tmp_path, script, log, control)
+    now = [1_797_418_800.0]
+    store = ReplayStore(
+        tmp_path / "store",
+        "ns-ado",
+        clock=lambda: now[0],
+        repository_cache=True,
+        repository_continuing=True,
+        repository_activity=True,
+    )
+    store.provision()
+    observer = ReplayObserver(store, bindings=(binding,))
+
+    # Cycle 1: complete scan with match + nonmatch; only matched PR #10 is admitted.
+    control.write_text(
+        json.dumps({"outcome": "complete", "pulls": [_pull_fact(10, "match"), _pull_fact(11, "nonmatch")]}),
+        encoding="utf-8",
+    )
+    res1 = observer.cycle(expires_at=int(now[0]) + 120)
+    assert res1["status"] == "observed"
+    assert isinstance(observer.repositories, RepositoryProjection)
+    assert observer.repositories.members(expires_at=int(now[0]) + 120) == frozenset({
+        (identity.key, identity.repo, 10),
+    })
+
+    # Cycle 2: partial scan omits PR #10 and includes an "unknown" PR #12 + matched PR #13.
+    # PR #10 MUST stay a member (partial scan never infers departure), and #12 ("unknown") MUST NOT enter!
+    now[0] += 10
+    control.write_text(
+        json.dumps({
+            "outcome": "partial",
+            "error": "page_limit",
+            "pages": 20,
+            "pulls": [_pull_fact(12, "unknown"), _pull_fact(13, "match")],
+        }),
+        encoding="utf-8",
+    )
+    observer.cycle(expires_at=int(now[0]) + 120)
+    members_after_partial = observer.repositories.members(expires_at=int(now[0]) + 120)
+    assert members_after_partial == frozenset({
+        (identity.key, identity.repo, 10),
+        (identity.key, identity.repo, 13),
+    })
+
+    # Verify query_offset rotated 0 -> 1 across the two population calls.
+    pop_calls = [
+        json.loads(line)
+        for line in log.read_text(encoding="utf-8").splitlines()
+        if json.loads(line)[:2] == ["pr-watch", "population"] and "--contract" not in json.loads(line)
+    ]
+    offsets = [int(call[call.index("--query-offset") + 1]) for call in pop_calls]
+    assert offsets == [0, 1]
+
+    # Direct check: even if a buggy caller returns outcome="complete" with match="unknown",
+    # population_inventory downgrades to partial and excludes the unknown pull.
+    control.write_text(
+        json.dumps({"outcome": "complete", "pulls": [_pull_fact(14, "unknown"), _pull_fact(15, "match")]}),
+        encoding="utf-8",
+    )
+    inv = population_inventory(observer, binding, expires_at=int(now[0]) + 120, checkpoint=None)
+    assert inv["outcome"] == "partial"
+    assert inv["numbers"] == [15]
+
+
+def test_ado_retry_after_cooldown_blocks_snapshot_and_refresh_hint_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    script, log, control = _make_native_script(tmp_path)
+    identity, binding = _binding(tmp_path, script, log, control, account="ado-account-a")
+    other_id, other_binding = _binding(tmp_path, script, log, control, account="ado-account-b")
+    now = [1_797_418_800.0]
+    mono = [1000.0]
+    monkeypatch.setattr("agent_pull_requests.watch_observer.time.monotonic", lambda: mono[0])
+
+    store = ReplayStore(
+        tmp_path / "store",
+        "ns-ado",
+        clock=lambda: now[0],
+        repository_cache=True,
+        repository_continuing=True,
+        repository_activity=True,
+    )
+    store.provision()
+    observer = ReplayObserver(store, bindings=(binding, other_binding))
+
+    # Cycle 1: HTTP-200 population returns PR #42 WITH Retry-After=90s.
+    # Queue a refresh-hint for PR #42 as well — neither periodic nor hinted ADO snapshot may fire!
+    control.write_text(
+        json.dumps({
+            "outcome": "complete",
+            "retry_after_seconds": 90,
+            "pulls": [_pull_fact(42, "match")],
+        }),
+        encoding="utf-8",
+    )
+    observer.enqueue_refresh_hint(identity.key, 42)
+    observer.cycle(expires_at=int(now[0]) + 120)
+
+    calls = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+    snap_calls_c1 = [c for c in calls if c[:2] == ["pr-watch", "snapshot"]]
+    # Account A (cooled down by its own population call) must have ZERO snapshot calls!
+    assert len(snap_calls_c1) == 0
+    assert observer.has_pending_refresh_hints() is True
+    assert observer.last_cycle_needs_hint_followup is False
+
+    # Cycle 2 (still inside 90s cooldown): account-a skips both population AND snapshot;
+    # once account-b's cooldown is cleared separately, only account-b runs.
+    mono[0] += 30.0
+    now[0] += 30.0
+    # Clear only account-b's cooldown bucket to verify per-(provider, endpoint, account) scoping.
+    observer._ado_cooldown_not_before.pop(observer._ado_cooldown_bucket(other_id), None)
+    control.write_text(
+        json.dumps({"outcome": "complete", "retry_after_seconds": None, "pulls": [_pull_fact(42, "match")]}),
+        encoding="utf-8",
+    )
+    observer.cycle(expires_at=int(now[0]) + 120)
+    calls2 = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+    snap_calls_c2 = [c for c in calls2 if c[:2] == ["pr-watch", "snapshot"]]
+    # Exactly 1 snapshot (for account-b); account-a is still cooled down so its hint stays pending.
+    assert len(snap_calls_c2) == 1
+    assert observer.has_pending_refresh_hints() is True
+
+    # Cycle 3 (past 90s cooldown): account-a runs population + snapshot and clears its hint.
+    mono[0] += 70.0
+    now[0] += 70.0
+    observer.cycle(expires_at=int(now[0]) + 120)
+    assert observer.has_pending_refresh_hints() is False
+    assert observer.last_cycle_hints_completed == 1
+
+
+def test_open_pr_deselection_skips_reviewer_actions_and_refresh_hint_never_restores_membership(
+    tmp_path: Path,
+) -> None:
+    script, log, control = _make_native_script(tmp_path)
+    identity, binding = _binding(tmp_path, script, log, control)
+    now = [1_797_418_800.0]
+    store = ReplayStore(
+        tmp_path / "store",
+        "ns-ado",
+        clock=lambda: now[0],
+        repository_cache=True,
+        repository_continuing=True,
+        repository_activity=True,
+    )
+    store.provision()
+    observer = ReplayObserver(store, bindings=(binding,))
+
+    # Cycle 1: PR #77 matches filter -> member=True, reviewer_actions emits initial_verdict.
+    control.write_text(
+        json.dumps({"outcome": "complete", "pulls": [_pull_fact(77, "match")]}),
+        encoding="utf-8",
+    )
+    observer.cycle(expires_at=int(now[0]) + 120)
+    state = store._review_transaction(lambda d: d["repository_cache"], expires_at=int(now[0]) + 120)
+    _proj1, actions1 = repository_reviewer.projection(
+        state, identity, "consumer-1", reviewer=USER_A, now=int(now[0]) + 5,
+    )
+    assert [a["pr"] for a in actions1] == [77]
+
+    # Cycle 2: PR #77 is reassigned away while STILL OPEN -> complete filtered scan omits it.
+    now[0] += 20
+    control.write_text(
+        json.dumps({"outcome": "complete", "pulls": [], "pr_state": "open"}),
+        encoding="utf-8",
+    )
+    observer.cycle(expires_at=int(now[0]) + 120)
+    state2 = store._review_transaction(lambda d: d["repository_cache"], expires_at=int(now[0]) + 120)
+    _proj2, actions2 = repository_reviewer.projection(
+        state2, identity, "consumer-1", reviewer=USER_A, now=int(now[0]) + 5,
+    )
+    assert actions2 == []
+    pull77 = state2["repositories"][0]["pulls"][0]
+    assert pull77["member"] is False and pull77["facts"]["pr_state"] == "open"
+
+    # Cycle 3: refresh-hint on retained nonmember #77 refreshes facts WITHOUT restoring member=True!
+    now[0] += 20
+    observer.enqueue_refresh_hint(identity.key, 77)
+    observer.cycle(expires_at=int(now[0]) + 120)
+    assert observer.last_cycle_hints_completed == 1
+    state3 = store._review_transaction(lambda d: d["repository_cache"], expires_at=int(now[0]) + 120)
+    _proj3, actions3 = repository_reviewer.projection(
+        state3, identity, "consumer-1", reviewer=USER_A, now=int(now[0]) + 5,
+    )
+    assert actions3 == []
+    pull77_after = state3["repositories"][0]["pulls"][0]
+    assert pull77_after["member"] is False
+
+
+def test_open_nonmember_churn_does_not_exhaust_400_row_cap_and_protects_active_reviews(
+    tmp_path: Path,
+) -> None:
+    now = [int(time.time())]
+    store = ReplayStore(
+        tmp_path / "store",
+        "ns-ado",
+        clock=lambda: float(now[0]),
+        repository_cache=True,
+        repository_continuing=True,
+        repository_activity=True,
+    )
+    store.provision()
+    identity = RepositoryIdentity("ns-ado", "azure-devops", ENDPOINT, "ado-reader", REPO)
+    projection = RepositoryProjection(
+        store, (identity,), filtered_inventory_keys=(identity.key,),
+    )
+
+    # Admit an active (unsettled) review operation holding PR #1 so eviction must protect it!
+    root = Path(__file__).resolve().parents[3]
+    evidence = json.loads(
+        (root / "plugins" / "agent-pull-requests" / "docs" / "review-evidence.example.json")
+        .read_text(encoding="utf-8")
+    )
+    evidence["sections"]["pull_request"]["data"]["pullRequestId"] = 1
+    evidence["scope"]["endpoint"] = ENDPOINT
+    evidence["scope"]["number"] = 1
+    evidence["sections"]["discussions"] = {
+        "observed_from": "2026-10-30T00:00:03Z",
+        "observed_to": "2026-10-30T00:00:04Z",
+        "data": [],
+        "complete": True,
+        "errors": [],
+    }
+    evidence["sections"]["changes"]["data"] = []
+    generation = build_generation(evidence)["generation"]
+    scope = generation["scope"]
+    source: dict[str, Any] = {
+        "schema": "agent-pull-requests.local-source",
+        "version": 1,
+        "scope": copy.deepcopy(scope),
+        "revision": copy.deepcopy(generation["revision"]),
+        "complete": True,
+        "errors": [],
+        "files": [],
+        "workspace_id": "synthetic-source",
+    }
+    source["id"] = _digest(source)
+    store.admit_review(
+        {
+            "schema": "agent-pull-requests.review-intent",
+            "version": 1,
+            "operation_id": "active-op-pr-1",
+            "scope": copy.deepcopy(scope),
+            "generation_id": generation["id"],
+            "source_id": source["id"],
+            "revision": {k: generation["revision"][k] for k in ("head_sha", "common_sha", "iteration")},
+            "actions": [{"id": "v1", "kind": "verdict", "verdict": "APPROVED"}],
+        },
+        expires_at=now[0] + 600,
+    )
+
+    cap = MAX_PULLS * 2
+    # Batch 1: 200 open PRs (#1..#200).
+    batch1 = list(range(1, MAX_PULLS + 1))
+    projection.apply(
+        {identity.key: {"outcome": "complete", "numbers": batch1, "pages": 1, "error": ""}},
+        {(identity.key, identity.repo, n): _snapshot(identity, n) for n in batch1},
+        expires_at=now[0] + 600,
+    )
+    # Batch 2: 200 new open PRs (#201..#400); batch1 departs while STILL OPEN (deselected!).
+    now[0] += 10
+    batch2 = list(range(MAX_PULLS + 1, cap + 1))
+    projection.apply(
+        {identity.key: {"outcome": "complete", "numbers": batch2, "pages": 1, "error": ""}},
+        {(identity.key, identity.repo, n): _snapshot(identity, n) for n in batch2},
+        expires_at=now[0] + 600,
+    )
+    # Batch 3: 50 more open PRs (#401..#450) — must NOT raise RepositoryBackpressure!
+    # Oldest deselected nonmembers (#2..#51) are evicted, while PR #1 (held by active review!) is protected!
+    now[0] += 10
+    batch3 = list(range(cap + 1, cap + 51))
+    projection.apply(
+        {
+            identity.key: {
+                "outcome": "complete",
+                "numbers": [*batch2[50:], *batch3],
+                "pages": 1,
+                "error": "",
+            }
+        },
+        {(identity.key, identity.repo, n): _snapshot(identity, n) for n in batch3},
+        expires_at=now[0] + 600,
+    )
+    # PR #1 protected; PR #2 evicted; PR #450 admitted.
+    assert [p["number"] for p in projection.query(identity.key, number=1, expires_at=now[0] + 600)["pulls"]] == [1]
+    assert projection.query(identity.key, number=2, expires_at=now[0] + 600)["pulls"] == []
+    assert [p["number"] for p in projection.query(identity.key, number=450, expires_at=now[0] + 600)["pulls"]] == [450]
+    # plans() does NOT waste snapshot reads on unselected open nonmembers (e.g. #100),
+    # while keeping active-review PR #1 eligible.
+    planned = projection.plans(
+        {identity.key: {"outcome": "complete", "numbers": [*batch2[50:], *batch3]}},
+        expires_at=now[0] + 600,
+    )
+    assert (identity.key, identity.repo, 1) in planned
+    assert (identity.key, identity.repo, 100) not in planned
+
+
+def test_complete_scan_after_two_partial_scans_fills_400_rows_evicts_before_admitting(
+    tmp_path: Path,
+) -> None:
+    now = [int(time.time())]
+    store = ReplayStore(
+        tmp_path / "store-partial-to-complete",
+        "ns-ado",
+        clock=lambda: float(now[0]),
+        repository_cache=True,
+        repository_continuing=True,
+        repository_activity=True,
+    )
+    store.provision()
+    identity = RepositoryIdentity("ns-ado", "azure-devops", ENDPOINT, "ado-reader", REPO)
+    expr = _ado_filter()
+    projection = RepositoryProjection(
+        store,
+        (identity,),
+        filtered_inventory_revisions={identity.key: expr.revision},
+    )
+
+    # Protect PR #1 via an active review operation.
+    root = Path(__file__).resolve().parents[3]
+    evidence = json.loads(
+        (root / "plugins" / "agent-pull-requests" / "docs" / "review-evidence.example.json")
+        .read_text(encoding="utf-8")
+    )
+    evidence["sections"]["pull_request"]["data"]["pullRequestId"] = 1
+    evidence["scope"]["endpoint"] = ENDPOINT
+    evidence["scope"]["number"] = 1
+    evidence["sections"]["discussions"] = {
+        "observed_from": "2026-10-30T00:00:03Z",
+        "observed_to": "2026-10-30T00:00:04Z",
+        "data": [],
+        "complete": True,
+        "errors": [],
+    }
+    evidence["sections"]["changes"]["data"] = []
+    generation = build_generation(evidence)["generation"]
+    scope = generation["scope"]
+    source: dict[str, Any] = {
+        "schema": "agent-pull-requests.local-source",
+        "version": 1,
+        "scope": copy.deepcopy(scope),
+        "revision": copy.deepcopy(generation["revision"]),
+        "complete": True,
+        "errors": [],
+        "files": [],
+        "workspace_id": "synthetic-source",
+    }
+    source["id"] = _digest(source)
+    store.admit_review(
+        {
+            "schema": "agent-pull-requests.review-intent",
+            "version": 1,
+            "operation_id": "active-op-pr-1-partial",
+            "scope": copy.deepcopy(scope),
+            "generation_id": generation["id"],
+            "source_id": source["id"],
+            "revision": {k: generation["revision"][k] for k in ("head_sha", "common_sha", "iteration")},
+            "actions": [{"id": "v1", "kind": "verdict", "verdict": "APPROVED"}],
+        },
+        expires_at=now[0] + 600,
+    )
+
+    cap = MAX_PULLS * 2
+    # Two partial scans fill all 400 rows with member=True!
+    batch1 = list(range(1, MAX_PULLS + 1))
+    projection.apply(
+        {
+            identity.key: {
+                "outcome": "partial",
+                "numbers": batch1,
+                "pages": 20,
+                "error": "page_limit",
+                "filter_revision": expr.revision,
+            }
+        },
+        {(identity.key, identity.repo, n): _snapshot(identity, n) for n in batch1},
+        expires_at=now[0] + 600,
+    )
+    now[0] += 10
+    batch2 = list(range(MAX_PULLS + 1, cap + 1))
+    projection.apply(
+        {
+            identity.key: {
+                "outcome": "partial",
+                "numbers": batch2,
+                "pages": 20,
+                "error": "page_limit",
+                "filter_revision": expr.revision,
+            }
+        },
+        {(identity.key, identity.repo, n): _snapshot(identity, n) for n in batch2},
+        expires_at=now[0] + 600,
+    )
+    assert len(projection.members(expires_at=now[0] + 600)) == cap
+
+    # Subsequent complete scan drops all 400 old members and admits #401, #402 cleanly!
+    now[0] += 10
+    projection.apply(
+        {
+            identity.key: {
+                "outcome": "complete",
+                "numbers": [cap + 1, cap + 2],
+                "pages": 1,
+                "error": "",
+                "filter_revision": expr.revision,
+            }
+        },
+        {
+            (identity.key, identity.repo, cap + 1): _snapshot(identity, cap + 1),
+            (identity.key, identity.repo, cap + 2): _snapshot(identity, cap + 2),
+        },
+        expires_at=now[0] + 600,
+    )
+    assert projection.members(expires_at=now[0] + 600) == frozenset({
+        (identity.key, identity.repo, cap + 1),
+        (identity.key, identity.repo, cap + 2),
+    })
+    # Active-review PR #1 was protected while unprotected #2 and #3 were evicted.
+    assert [p["number"] for p in projection.query(identity.key, number=1, expires_at=now[0] + 600)["pulls"]] == [1]
+    assert projection.query(identity.key, number=2, expires_at=now[0] + 600)["pulls"] == []
+    assert projection.query(identity.key, number=3, expires_at=now[0] + 600)["pulls"] == []
+
+
+def test_filter_revision_change_and_reload_invalidates_stale_complete_coverage(
+    tmp_path: Path,
+) -> None:
+    from agent_pull_requests.repository_audit import audit as repository_audit
+
+    script, log, control = _make_native_script(tmp_path)
+    expr_a = _ado_filter(user=USER_A, group=GROUP_A)
+    expr_b = _ado_filter(user=USER_B, group=GROUP_A)
+    assert expr_a.revision != expr_b.revision
+
+    identity, binding_a = _binding(tmp_path, script, log, control, expr=expr_a)
+    now = [1_797_418_800.0]
+    store_root = tmp_path / "store-rev"
+    store1 = ReplayStore(
+        store_root,
+        "ns-ado",
+        clock=lambda: now[0],
+        repository_cache=True,
+        repository_continuing=True,
+        repository_activity=True,
+    )
+    store1.provision()
+    observer1 = ReplayObserver(store1, bindings=(binding_a,))
+
+    # Run complete cycle under filter revision A -> PR #10 is active member with filter_revision=rev_A.
+    control.write_text(
+        json.dumps({"outcome": "complete", "pulls": [_pull_fact(10, "match")]}),
+        encoding="utf-8",
+    )
+    observer1.cycle(expires_at=int(now[0]) + 120)
+    state_a = store1._review_transaction(lambda d: d["repository_cache"], expires_at=int(now[0]) + 120)
+    audit_a = repository_audit(
+        state_a, identity, "consumer-1", now=int(now[0]) + 5, number=10, activity=True,
+    )
+    assert audit_a["inventory"]["outcome"] == "complete"
+    assert audit_a["inventory"]["filter_revision"] == expr_a.revision
+    assert audit_a["inventory"]["last_complete_at"] is not None
+    assert audit_a["pull"]["member"] is True
+
+    # Reload ReplayStore with edited filter revision B.
+    now[0] += 30
+    store2 = ReplayStore(
+        store_root,
+        "ns-ado",
+        clock=lambda: now[0],
+        repository_cache=True,
+        repository_continuing=True,
+        repository_activity=True,
+    )
+    _, binding_b = _binding(tmp_path, script, log, control, expr=expr_b)
+    observer2 = ReplayObserver(store2, bindings=(binding_b,))
+    assert isinstance(observer2.repositories, RepositoryProjection)
+
+    # First, reconcile_filter_revisions invalidates stale rev-A complete coverage & members!
+    assert observer2.repositories.reconcile_filter_revisions(expires_at=int(now[0]) + 120) is True
+    state_inv = store2._review_transaction(lambda d: d["repository_cache"], expires_at=int(now[0]) + 120)
+    inv_doc = state_inv["repositories"][0]["inventory"]
+    assert inv_doc["outcome"] == "unavailable"
+    assert inv_doc["error"] == "filter_revision_changed"
+    assert inv_doc["last_complete_at"] is None
+    assert inv_doc["filter_revision"] == expr_b.revision
+    assert observer2.repositories.members(expires_at=int(now[0]) + 120) == frozenset()
+    _proj_inv, actions_inv = repository_reviewer.projection(
+        state_inv, identity, "consumer-1", reviewer=USER_B, now=int(now[0]) + 5,
+    )
+    assert actions_inv == []
+
+    # A partial scan for rev B does NOT restore complete coverage or stale PR #10!
+    now[0] += 15
+    control.write_text(
+        json.dumps({"outcome": "partial", "error": "page_limit", "pages": 20, "pulls": []}),
+        encoding="utf-8",
+    )
+    observer2.cycle(expires_at=int(now[0]) + 120)
+    state_part = store2._review_transaction(lambda d: d["repository_cache"], expires_at=int(now[0]) + 120)
+    assert state_part["repositories"][0]["inventory"]["outcome"] == "partial"
+    assert state_part["repositories"][0]["inventory"]["last_complete_at"] is None
+    assert state_part["repositories"][0]["inventory"]["filter_revision"] == expr_b.revision
+    assert observer2.repositories.members(expires_at=int(now[0]) + 120) == frozenset()
+
+    # Once a fresh complete scan for rev B commits with PR #20, complete coverage is restored.
+    now[0] += 15
+    control.write_text(
+        json.dumps({"outcome": "complete", "pulls": [_pull_fact(20, "match")]}),
+        encoding="utf-8",
+    )
+    observer2.cycle(expires_at=int(now[0]) + 120)
+    state_b = store2._review_transaction(lambda d: d["repository_cache"], expires_at=int(now[0]) + 120)
+    inv_b = state_b["repositories"][0]["inventory"]
+    assert inv_b["outcome"] == "complete"
+    assert inv_b["error"] == ""
+    assert inv_b["last_complete_at"] is not None
+    assert inv_b["filter_revision"] == expr_b.revision
+    assert observer2.repositories.members(expires_at=int(now[0]) + 120) == frozenset({
+        (identity.key, identity.repo, 20),
+    })

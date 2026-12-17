@@ -62,6 +62,10 @@ def _read_outcome(
         return empty, True
     if binding.snapshot_batch is None:
         target = group[0]
+        if owner._is_ado_cooled_down(binding):
+            if on_deferred is not None:
+                on_deferred(group)
+            return empty, True
         return [(target, owner._read(
             target, binding, stopped=stopped, expires_at=expires_at, checkpoint=checkpoint,
         ))], False
@@ -188,6 +192,10 @@ def consume(
                         for target in selected:
                             deferred_keys.add((target.account, target.repo, target.number))
                 if skip_deferred:
+                    groups.pop(index)
+                    continue
+                if owner._is_ado_cooled_down(binding):
+                    record_deferred(tuple(selected), None)
                     groups.pop(index)
                     continue
                 if key is not None and key in busy:

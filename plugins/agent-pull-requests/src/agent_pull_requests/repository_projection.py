@@ -5,7 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import uuid
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from .repository_contract import (
@@ -145,19 +145,49 @@ def _trim_bytes(state: dict[str, Any], now: int, first_new: int, version: int) -
         state["events"] = events[removed:]
 
 
+def _active_review_numbers(document: dict[str, Any], identity: RepositoryIdentity) -> frozenset[int]:
+    """Return PR numbers currently held by unsettled review operations on this repository."""
+    held: set[int] = set()
+    for row in document.get("reviews", ()):
+        if not isinstance(row, dict):
+            continue
+        intent = row.get("intent")
+        scope = intent.get("scope") if isinstance(intent, dict) else None
+        if not isinstance(scope, dict):
+            continue
+        if (
+            scope.get("provider") != identity.provider
+            or not endpoint_matches(identity.provider, scope.get("endpoint"), identity.endpoint)
+        ):
+            continue
+        actions = row.get("actions")
+        if isinstance(actions, list) and any(
+            not isinstance(action, dict) or action.get("state") != "confirmed"
+            for action in actions
+        ):
+            number = scope.get("number")
+            if type(number) is int and number >= 1:
+                held.add(number)
+    return frozenset(held)
+
+
 def _evict_departed_tombstone(
     row: dict[str, Any],
     known: dict[int, dict[str, Any]] | None = None,
     *,
     protected: frozenset[int] = frozenset(),
+    allow_deselected_open: bool = False,
 ) -> bool:
     """Evict the oldest confirmed-terminal departed pull to bound retained summaries.
 
-    Active members, returning PRs in the current scan, and unresolved departures
-    (missing facts or still-open facts) are never evicted because the observer
-    still needs to retain or reconcile them.
+    Active members, returning PRs in the current scan, and protected PRs
+    (including unresolved departures on unfiltered repositories and PRs held by
+    active review operations) are never evicted. On ``population_filter``
+    targets (``allow_deselected_open=True``), once no terminal tombstones remain,
+    confirmed non-member deselections (even while still open) may be evicted in
+    oldest-first order so assignment churn cannot exhaust the 400-row ring.
     """
-    candidates = [
+    terminal_candidates = [
         (index, pull["departed_at"], pull["number"])
         for index, pull in enumerate(row["pulls"])
         if not pull["member"]
@@ -167,6 +197,16 @@ def _evict_departed_tombstone(
         and isinstance(pull.get("facts"), dict)
         and (pull["facts"].get("merged") is True or pull["facts"].get("pr_state") == "closed")
     ]
+    candidates = terminal_candidates
+    if not candidates and allow_deselected_open:
+        candidates = [
+            (index, pull["departed_at"], pull["number"])
+            for index, pull in enumerate(row["pulls"])
+            if not pull["member"]
+            and pull["number"] not in protected
+            and pull["departed_at"] is not None
+            and pull.get("error") != "selection_reentry_unconfirmed"
+        ]
     if not candidates:
         return False
     index, _, number = min(candidates, key=lambda item: (item[1], item[2]))
@@ -184,16 +224,103 @@ def _new_repository(identity: RepositoryIdentity) -> dict[str, Any]:
     }
 
 
+def _validate_filter_revision(value: object) -> str:
+    if (
+        not isinstance(value, str)
+        or not value
+        or len(value) > 128
+        or any(ord(ch) < 32 for ch in value)
+    ):
+        raise ValueError("invalid filtered inventory revision")
+    return value
+
+
+def _invalidate_filter_revision(
+    state: dict[str, Any], row: dict[str, Any], key: str, expected_revision: str, now: int,
+) -> bool:
+    """Invalidate stale complete coverage and member claims after a filter_revision change."""
+    inv = row["inventory"]
+    if inv.get("filter_revision") == expected_revision:
+        return False
+    has_prior_state = (
+        inv.get("outcome") != "unknown"
+        or inv.get("last_complete_at") is not None
+        or inv.get("filter_revision") is not None
+        or any(pull["member"] for pull in row["pulls"])
+    )
+    if not has_prior_state:
+        return False
+    if (inv["outcome"], inv["error"]) != ("unavailable", "filter_revision_changed"):
+        _event(state, key, None, "coverage", {
+            "outcome": "unavailable", "error": "filter_revision_changed",
+        }, now)
+    row["inventory"] = {
+        "outcome": "unavailable",
+        "observed_at": now,
+        "last_complete_at": None,
+        "error": "filter_revision_changed",
+        "pages": 0,
+        "filter_revision": expected_revision,
+    }
+    for pull in row["pulls"]:
+        if pull["member"]:
+            pull.update(member=False, departed_at=now)
+            _event(state, key, pull["number"], "departure", pull["facts"], now)
+    return True
+
+
 class RepositoryProjection:
     """One selected namespace's current-state/event view over ReplayStore custody."""
 
-    def __init__(self, store: ReplayStore, identities: Iterable[RepositoryIdentity]) -> None:
+    def __init__(
+        self,
+        store: ReplayStore,
+        identities: Iterable[RepositoryIdentity],
+        *,
+        filtered_inventory_keys: Iterable[str] = (),
+        filtered_inventory_revisions: Mapping[str, str] | None = None,
+    ) -> None:
         self.store = store
         self.identities = {identity.key: identity for identity in identities}
+        revs = {
+            key: _validate_filter_revision(rev)
+            for key, rev in (filtered_inventory_revisions or {}).items()
+        }
+        self._filtered_inventory_revisions: dict[str, str] = revs
+        self._filtered_inventory_keys: frozenset[str] = frozenset(filtered_inventory_keys) | frozenset(revs)
         if not store.repository_cache or any(
             identity.namespace != store.namespace for identity in self.identities.values()
         ):
             raise ValueError("repository projection requires its selected namespace owner")
+
+    def reconcile_filter_revisions(
+        self, *, expires_at: int, checkpoint: Callable[[], None] | None = None,
+    ) -> bool:
+        """Invalidate persisted coverage whenever a configured population_filter revision changed."""
+        if not self._filtered_inventory_revisions:
+            return False
+
+        def reconcile(document: dict[str, Any]) -> bool:
+            state = document["repository_cache"]
+            now = int(self.store.clock())
+            first_new = state["next_sequence"]
+            invalidated = False
+            for key, expected_rev in self._filtered_inventory_revisions.items():
+                if key not in self.identities:
+                    continue
+                row = next((
+                    r for r in state["repositories"]
+                    if RepositoryIdentity.parse(r["identity"]).key == key
+                ), None)
+                if row is not None and _invalidate_filter_revision(state, row, key, expected_rev, now):
+                    invalidated = True
+            if invalidated:
+                _trim_bytes(state, now, first_new, 2 if self.store.repository_continuing else 1)
+            return invalidated
+
+        return self.store._review_transaction(
+            reconcile, expires_at=expires_at, checkpoint=checkpoint, persist=True,
+        )
 
     def _transaction(
         self, operation: Callable[[dict[str, Any]], _T], *, expires_at: int,
@@ -209,24 +336,33 @@ class RepositoryProjection:
         self, inventories: dict[str, dict[str, Any]], **authority: Any,
     ) -> dict[ObservationKey, ObservationTarget]:
         """Plan members and unresolved departures without acquiring forge evidence."""
-        def plan(state: dict[str, Any]) -> dict[ObservationKey, ObservationTarget]:
+        def plan(document: dict[str, Any]) -> dict[ObservationKey, ObservationTarget]:
+            state = document["repository_cache"]
             targets: dict[ObservationKey, ObservationTarget] = {}
             for key, identity in self.identities.items():
                 previous = next((row for row in state["repositories"]
                                  if RepositoryIdentity.parse(row["identity"]).key == key), None)
                 numbers = set(inventories[key]["numbers"])
                 if previous is not None:
-                    numbers.update(pull["number"] for pull in previous["pulls"] if (
-                        pull["member"] or pull["facts"] is None
-                        or pull.get("error") == "selection_reentry_unconfirmed"
-                        or pull["facts"]["pr_state"] == "open" and not pull["facts"]["merged"]
-                    ))
+                    if key in self._filtered_inventory_keys:
+                        held = _active_review_numbers(document, identity)
+                        numbers.update(pull["number"] for pull in previous["pulls"] if (
+                            pull["member"]
+                            or pull.get("error") == "selection_reentry_unconfirmed"
+                            or pull["number"] in held
+                        ))
+                    else:
+                        numbers.update(pull["number"] for pull in previous["pulls"] if (
+                            pull["member"] or pull["facts"] is None
+                            or pull.get("error") == "selection_reentry_unconfirmed"
+                            or pull["facts"]["pr_state"] == "open" and not pull["facts"]["merged"]
+                        ))
                 for number in sorted(numbers)[:MAX_PULLS * 2]:
                     targets[(key, identity.repo, number)] = ObservationTarget(
                         key, identity.repo, number, frozenset(),
                     )
             return targets
-        return self._transaction(plan, **authority)
+        return self.store._review_transaction(plan, persist=False, **authority)
 
     def members(self, **authority: Any) -> frozenset[ObservationKey]:
         """Read effective membership, retaining members across incomplete scans."""
@@ -294,7 +430,8 @@ class RepositoryProjection:
         observed_at = int(self.store.clock()) if observed_at is None else observed_at
         if type(observed_at) is not int or not 0 <= observed_at <= self.store.clock():
             raise ValueError("invalid observation cycle timestamp")
-        def apply(state: dict[str, Any]) -> dict[str, Any]:
+        def apply(document: dict[str, Any]) -> dict[str, Any]:
+            state = document["repository_cache"]
             now = int(self.store.clock())
             first_new = state["next_sequence"]
             for key, identity in self.identities.items():
@@ -313,8 +450,15 @@ class RepositoryProjection:
                         for (snap_key, _repo, num), snap in snapshots.items()
                         if snap_key == key and snap is not None
                     )
+                    allow_deselected_open = key in self._filtered_inventory_keys
+                    held_reviews = (
+                        _active_review_numbers(document, identity)
+                        if allow_deselected_open else frozenset()
+                    )
                     self._apply_inventory(
-                        state, row, key, scan, observed_at, now, initial, protected=pending,
+                        state, row, key, scan, observed_at, now, initial,
+                        protected=pending | held_reviews,
+                        allow_deselected_open=allow_deselected_open,
                     )
                 known = {pull["number"]: pull for pull in row["pulls"]}
                 for number, pull in known.items():
@@ -365,18 +509,32 @@ class RepositoryProjection:
                     pull.update(facts=facts, observed_at=observed_at, error="")
             _trim_bytes(state, now, first_new, 2 if self.store.repository_continuing else 1)
             return {"status": "projected", "cursor": state["next_sequence"] - 1}
-        return self._transaction(apply, persist=True, **authority)
+        return self.store._review_transaction(apply, persist=True, **authority)
 
     def _apply_inventory(
         self, state: dict[str, Any], row: dict[str, Any], key: str, scan: dict[str, Any],
         observed_at: int, now: int, initial: bool, *, protected: frozenset[int] = frozenset(),
+        allow_deselected_open: bool = False,
     ) -> None:
-        coverage = {
+        expected_rev = self._filtered_inventory_revisions.get(key)
+        scan_rev_raw = scan.get("filter_revision")
+        active_rev: str | None = None
+        if expected_rev is not None:
+            if scan_rev_raw is not None and _validate_filter_revision(scan_rev_raw) != expected_rev:
+                raise ValueError("inventory filter_revision differs from configured population_filter")
+            active_rev = expected_rev
+        elif scan_rev_raw is not None and allow_deselected_open:
+            active_rev = _validate_filter_revision(scan_rev_raw)
+        if active_rev is not None:
+            _invalidate_filter_revision(state, row, key, active_rev, now)
+        coverage: dict[str, Any] = {
             "outcome": scan["outcome"], "observed_at": observed_at, "pages": scan["pages"],
             "error": scan["error"], "last_complete_at": (
                 observed_at if scan["outcome"] == "complete" else row["inventory"]["last_complete_at"]
             ),
         }
+        if active_rev is not None:
+            coverage["filter_revision"] = active_rev
         if (coverage["outcome"], coverage["error"]) != (
             row["inventory"]["outcome"], row["inventory"]["error"],
         ):
@@ -385,7 +543,16 @@ class RepositoryProjection:
             }, now)
         row["inventory"] = coverage
         known = {pull["number"]: pull for pull in row["pulls"]}
-        incoming = frozenset(scan["numbers"]) | protected
+        incoming_numbers = frozenset(scan["numbers"])
+        incoming = incoming_numbers | protected
+        # Mark confirmed complete-scan departures BEFORE admitting new rows so
+        # newly deselected open non-members on population_filter targets can be
+        # evicted cleanly when the retention ring is already at capacity.
+        if scan["outcome"] == "complete":
+            for number, pull in known.items():
+                if number not in incoming_numbers and pull["member"]:
+                    pull.update(member=False, departed_at=now)
+                    _event(state, key, number, "departure", pull["facts"], now)
         for number in scan["numbers"]:
             if number in known and not known[number]["member"]:
                 known[number].update(
@@ -396,20 +563,21 @@ class RepositoryProjection:
             if number not in known:
                 if (
                     len(row["pulls"]) >= MAX_PULLS * 2
-                    and not _evict_departed_tombstone(row, known, protected=incoming)
+                    and not _evict_departed_tombstone(
+                        row, known, protected=incoming,
+                        allow_deselected_open=allow_deselected_open,
+                    )
                 ):
                     raise RepositoryBackpressure("retained repository summary capacity reached")
-                pull: dict[str, Any] = {"number": number, "member": True, "departed_at": None,
-                                      "observed_at": None, "error": "", "facts": None}
+                new_pull: dict[str, Any] = {
+                    "number": number, "member": True, "departed_at": None,
+                    "observed_at": None, "error": "", "facts": None,
+                }
                 if self.store.repository_activity:
-                    pull["activity"] = None
-                row["pulls"].append(pull)
-                known[number] = pull
+                    new_pull["activity"] = None
+                row["pulls"].append(new_pull)
+                known[number] = new_pull
                 _event(state, key, number, "baseline" if initial else "entry", None, now)
-        for number, pull in known.items():
-            if scan["outcome"] == "complete" and number not in scan["numbers"] and pull["member"]:
-                pull.update(member=False, departed_at=now)
-                _event(state, key, number, "departure", pull["facts"], now)
 
     def query(
         self, key: str, *, after: int = 0, limit: int = 16, number: int | None = None,

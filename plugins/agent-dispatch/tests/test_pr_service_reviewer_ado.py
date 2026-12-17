@@ -199,6 +199,255 @@ def test_synthesize_pr_service_reviewer_loop_and_task_round_trip_for_ado() -> No
         assert parse_task_pr_reference(tampered, scope) is None
 
 
+class _FakeAuditClient:
+    def __init__(self, doc: dict[str, Any]) -> None:
+        self._doc = doc
+
+    def audit(
+        self,
+        _target: str,
+        *,
+        number: int,
+        reviewer: str,
+        max_age_seconds: int,
+        deadline: float | None = None,
+    ) -> dict[str, Any]:
+        _ = (number, reviewer, max_age_seconds, deadline)
+        return dict(self._doc)
+
+
+@pytest.mark.parametrize("pull_doc", [
+    {
+        "outcome": "observed",
+        "number": 4242,
+        "member": False,
+        "observed_at": 1_700_000_000,
+        "error": "",
+        "facts": {
+            "pr_state": "open",
+            "merged": False,
+            "head_sha": "a" * 40,
+            "base_sha": "b" * 40,
+        },
+    },
+    {"number": 4242, "outcome": "not_observed"},
+])
+def test_evaluator_settles_confirmed_complete_scan_deselection(pull_doc: dict[str, Any]) -> None:
+    from agent_dispatch.producers.evaluator import Abandon
+    from agent_dispatch.producers.pr_service_reviewer_evaluator import (
+        PRServiceReviewerEvaluator,
+        check_retained_tasks,
+    )
+    from agent_dispatch.relevance_evaluation import RelevanceJudgment
+
+    now = 1_700_000_060
+    cfg: dict[str, Any] = {
+        "target": "spo-core",
+        "reviewer": REVIEWER_UUID,
+        "provider": "azure-devops",
+        "endpoint": ADO_LEGACY_ENDPOINT,
+        "expected_repo": SPACED_REPO,
+    }
+    doc = {
+        "identity": {
+            "namespace": "pr-master",
+            "provider": "azure-devops",
+            "endpoint": ADO_LEGACY_ENDPOINT,
+            "account": "ado-reader",
+            "repo": SPACED_REPO,
+        },
+        "inventory": {
+            "outcome": "complete",
+            "observed_at": now - 10,
+            "error": "",
+            "filter_revision": "f" * 64,
+        },
+        "pull": pull_doc,
+    }
+    client = _FakeAuditClient(doc)
+    task = {
+        "task_id": "t-ado-1",
+        "payload_ref": f"exampleorg.visualstudio.com/{SPACED_REPO}#4242",
+        "payload_inline": (
+            '{"reviewer_loop":{"pr_number":4242,"repo":"SharePoint Online/SPO.Core",'
+            '"provider":"azure-devops","endpoint":"https://exampleorg.visualstudio.com",'
+            '"target_repo":"exampleorg.visualstudio.com/SharePoint Online/SPO.Core"}}'
+        ),
+    }
+
+    retained = check_retained_tasks(
+        cfg,
+        [{"snapshot": task}],
+        clock=lambda: float(now),
+        pr_client=client,  # type: ignore[arg-type]
+    )
+    assert retained["t-ado-1"]["verdict"] == "obsolete"
+    assert "deselected" in retained["t-ado-1"]["reason"]
+
+    evaluator = PRServiceReviewerEvaluator(
+        cfg, clock=lambda: float(now), pr_client=client,  # type: ignore[arg-type]
+    )
+    reconsider = evaluator.evaluate({"type": "task.reconsider", "task": task})
+    assert len(reconsider) == 1
+    assert isinstance(reconsider[0], RelevanceJudgment)
+    assert reconsider[0].verdict == "obsolete"
+
+    submitted = evaluator.evaluate({"type": "task.submitted", "task": task})
+    assert len(submitted) == 1
+    assert isinstance(submitted[0], Abandon)
+    assert "deselected" in (submitted[0].reason or "")
+
+
+@pytest.mark.parametrize("inv_outcome", ["partial", "unavailable"])
+def test_evaluator_never_cancels_on_partial_or_unavailable_inventory(inv_outcome: str) -> None:
+    from agent_dispatch.producers.evaluator import NoOp
+    from agent_dispatch.producers.pr_service_reviewer_evaluator import (
+        PRServiceReviewerEvaluator,
+        check_retained_tasks,
+    )
+    from agent_dispatch.relevance_evaluation import RelevanceJudgment
+
+    now = 1_700_000_060
+    cfg: dict[str, Any] = {
+        "target": "spo-core",
+        "reviewer": REVIEWER_UUID,
+        "provider": "azure-devops",
+        "endpoint": ADO_LEGACY_ENDPOINT,
+        "expected_repo": SPACED_REPO,
+    }
+    doc = {
+        "identity": {
+            "namespace": "pr-master",
+            "provider": "azure-devops",
+            "endpoint": ADO_LEGACY_ENDPOINT,
+            "account": "ado-reader",
+            "repo": SPACED_REPO,
+        },
+        "inventory": {"outcome": inv_outcome, "observed_at": now - 10, "error": "page_limit"},
+        "pull": {"number": 4242, "outcome": "not_observed"},
+    }
+    client = _FakeAuditClient(doc)
+    task = {
+        "task_id": "t-ado-2",
+        "payload_ref": f"exampleorg.visualstudio.com/{SPACED_REPO}#4242",
+        "payload_inline": (
+            '{"reviewer_loop":{"pr_number":4242,"repo":"SharePoint Online/SPO.Core",'
+            '"provider":"azure-devops","endpoint":"https://exampleorg.visualstudio.com",'
+            '"target_repo":"exampleorg.visualstudio.com/SharePoint Online/SPO.Core"}}'
+        ),
+    }
+
+    retained = check_retained_tasks(
+        cfg,
+        [{"snapshot": task}],
+        clock=lambda: float(now),
+        pr_client=client,  # type: ignore[arg-type]
+    )
+    assert retained["t-ado-2"]["verdict"] == "unknown"
+
+    evaluator = PRServiceReviewerEvaluator(
+        cfg, clock=lambda: float(now), pr_client=client,  # type: ignore[arg-type]
+    )
+    reconsider = evaluator.evaluate({"type": "task.reconsider", "task": task})
+    assert len(reconsider) == 1
+    assert isinstance(reconsider[0], RelevanceJudgment)
+    assert reconsider[0].verdict == "unknown"
+
+    submitted = evaluator.evaluate({"type": "task.submitted", "task": task})
+    assert len(submitted) == 1
+    assert isinstance(submitted[0], NoOp)
+
+
+@pytest.mark.parametrize(("provider", "endpoint", "repo", "lane"), [
+    ("github", "https://api.github.com", "owner/repo", "github.com/owner/repo"),
+    ("gitea", "https://gitea.example.test", "owner/repo", "gitea.example.test/owner/repo"),
+])
+def test_evaluator_never_deselects_unfiltered_github_or_gitea_repositories(
+    provider: str, endpoint: str, repo: str, lane: str,
+) -> None:
+    from agent_dispatch.producers.evaluator import NoOp, Reject
+    from agent_dispatch.producers.pr_service_reviewer_evaluator import (
+        PRServiceReviewerEvaluator,
+        check_retained_tasks,
+    )
+    from agent_dispatch.relevance_evaluation import RelevanceJudgment
+
+    now = 1_700_000_060
+    cfg: dict[str, Any] = {
+        "target": "unfiltered-repo",
+        "reviewer": "reviewer-bot",
+        "provider": provider,
+        "endpoint": endpoint,
+        "expected_repo": repo,
+    }
+    identity = {
+        "namespace": "pr-master",
+        "provider": provider,
+        "endpoint": endpoint,
+        "account": "reviewer-bot",
+        "repo": repo,
+    }
+    task = {
+        "task_id": "t-unfiltered-1",
+        "payload_ref": f"{lane}#99",
+        "payload_inline": (
+            f'{{"reviewer_loop":{{"pr_number":99,"repo":"{repo}",'
+            f'"provider":"{provider}","endpoint":"{endpoint}","target_repo":"{lane}"}}}}'
+        ),
+    }
+
+    # Case 1: Unfiltered inventory (no filter_revision) + pull outcome="not_observed"
+    # MUST fail closed (unknown / NoOp), NEVER settle as deselected!
+    doc_missing = {
+        "identity": identity,
+        "inventory": {"outcome": "complete", "observed_at": now - 10, "error": ""},
+        "pull": {"number": 99, "outcome": "not_observed"},
+    }
+    client_missing = _FakeAuditClient(doc_missing)
+    retained_missing = check_retained_tasks(
+        cfg, [{"snapshot": task}], clock=lambda: float(now), pr_client=client_missing,  # type: ignore[arg-type]
+    )
+    assert retained_missing["t-unfiltered-1"]["verdict"] == "unknown"
+    ev_missing = PRServiceReviewerEvaluator(
+        cfg, clock=lambda: float(now), pr_client=client_missing,  # type: ignore[arg-type]
+    )
+    rec_missing = ev_missing.evaluate({"type": "task.reconsider", "task": task})
+    assert isinstance(rec_missing[0], RelevanceJudgment) and rec_missing[0].verdict == "unknown"
+    sub_missing = ev_missing.evaluate({"type": "task.submitted", "task": task})
+    assert isinstance(sub_missing[0], NoOp)
+
+    # Case 2: Unfiltered inventory (no filter_revision) + member=False with unreconciled open facts
+    # MUST NOT abandon as deselected (reconciliation may yet confirm merged=True!).
+    doc_nonmember_open = {
+        "identity": identity,
+        "inventory": {"outcome": "complete", "observed_at": now - 10, "error": ""},
+        "pull": {
+            "outcome": "observed",
+            "number": 99,
+            "member": False,
+            "observed_at": now - 20,
+            "error": "",
+            "facts": {
+                "pr_state": "open",
+                "merged": False,
+                "head_sha": "a" * 40,
+                "base_sha": "b" * 40,
+            },
+        },
+    }
+    client_open = _FakeAuditClient(doc_nonmember_open)
+    retained_open = check_retained_tasks(
+        cfg, [{"snapshot": task}], clock=lambda: float(now), pr_client=client_open,  # type: ignore[arg-type]
+    )
+    assert retained_open["t-unfiltered-1"]["verdict"] == "needed"
+    ev_open = PRServiceReviewerEvaluator(
+        cfg, clock=lambda: float(now), pr_client=client_open,  # type: ignore[arg-type]
+    )
+    sub_open = ev_open.evaluate({"type": "task.submitted", "task": task})
+    assert isinstance(sub_open[0], Reject)
+
+
+
 def test_pr_service_client_capabilities_parses_ado_identity_for_pinned_callers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

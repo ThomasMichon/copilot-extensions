@@ -439,6 +439,10 @@ class ForgeCommentClient:
         remaining_budget: Callable[[], float] | None = None,
     ) -> dict[str, Any]:
         """Post one PR conversation comment and verify readback contains the canonical marker."""
+        if identity.provider == "azure-devops":
+            from .protocol_base import enforce_ado_mutation_allowed
+
+            enforce_ado_mutation_allowed("stale_reminder_comment")
         budget = remaining_budget() if remaining_budget is not None else None
         token = self._token(timeout=budget)
         api_base = resolve_api_base(identity)
@@ -713,6 +717,10 @@ class StaleReminderRunner:
                         comment_status = "failed"
                         comment_error = str(existing.get("comment_error") or "comment delivery in retry backoff")[:256]
                     else:
+                        if identity.provider == "azure-devops" and not target_cfg.comments.dry_run:
+                            from .protocol_base import enforce_ado_mutation_allowed
+
+                            enforce_ado_mutation_allowed("stale_reminder_comment")
                         client = self._client_factory(target_cfg.comments)
                         try:
                             _remaining_authority()

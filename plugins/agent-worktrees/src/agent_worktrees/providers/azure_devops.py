@@ -886,6 +886,9 @@ class AzureDevOpsProvider:
         token: str | None = None,
     ) -> str:
         """Post a general PR comment as a new (status-1 "active") thread."""
+        from .azure_owned_review import enforce_ado_mutation_allowed
+
+        enforce_ado_mutation_allowed("post_comment")
         if not api_base:
             return "Azure DevOps provider needs the org URL (api_base)."
         auth_header, auth_error = self._auth_header(token)
@@ -929,7 +932,13 @@ class AzureDevOpsProvider:
         thread when given (ADO votes carry no free text of their own).
         ``COMMENTED`` casts no vote -- it only posts ``body``.
         """
+        from .azure_owned_review import ADO_VERDICT_VOTES, enforce_ado_mutation_allowed
+
         canonical = event.upper()
+        enforce_ado_mutation_allowed(
+            "submit_review",
+            vote=0 if canonical == "COMMENTED" else ADO_VERDICT_VOTES.get(canonical),
+        )
         if canonical not in ("APPROVED", "CHANGES_REQUESTED", "COMMENTED"):
             return (
                 f"azure-devops: unknown review event {event!r} (expected one "

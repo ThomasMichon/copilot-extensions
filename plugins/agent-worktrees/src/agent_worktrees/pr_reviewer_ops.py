@@ -102,6 +102,10 @@ def pr_comment(
     try:
         from . import providers
 
+        if provider_name == "azure-devops":
+            from .providers.azure_owned_review import enforce_ado_mutation_allowed
+
+            enforce_ado_mutation_allowed("pr_comment")
         provider = providers.get_provider(provider_name)
         token = providers.account_token_for_slug(target_repo, config.default_repo.pr)
         error = provider.post_comment(
@@ -136,6 +140,17 @@ def pr_review(
     try:
         from . import providers
 
+        if provider_name == "azure-devops":
+            from .providers.azure_owned_review import (
+                ADO_VERDICT_VOTES,
+                enforce_ado_mutation_allowed,
+            )
+
+            canonical_event = event.upper()
+            enforce_ado_mutation_allowed(
+                "pr_review",
+                vote=0 if canonical_event == "COMMENTED" else ADO_VERDICT_VOTES.get(canonical_event),
+            )
         provider = providers.get_provider(provider_name)
         token = providers.account_token_for_slug(target_repo, config.default_repo.pr)
         error = provider.submit_review(

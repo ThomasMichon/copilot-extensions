@@ -142,7 +142,21 @@ def validate(
             raise ValueError("repository namespace mismatch or repeated target")
         targets[identity.key] = identity.provider
         coverage = row["inventory"]
-        _fields(coverage, "outcome observed_at last_complete_at error pages")
+        has_filter_rev = isinstance(coverage, dict) and "filter_revision" in coverage
+        _fields(
+            coverage,
+            "outcome observed_at last_complete_at error pages"
+            + (" filter_revision" if has_filter_rev else ""),
+        )
+        if has_filter_rev:
+            frev = coverage["filter_revision"]
+            if (
+                not isinstance(frev, str)
+                or not frev
+                or len(frev) > 128
+                or any(ord(ch) < 32 for ch in frev)
+            ):
+                raise ValueError("invalid inventory filter_revision")
         if coverage["outcome"] not in ("complete", "partial", "unavailable", "unknown"):
             raise ValueError("invalid inventory coverage")
         for field in ("observed_at", "last_complete_at"):
