@@ -246,3 +246,95 @@ def test_federated_cli_and_standalone_verbs_push_intent_upstream_and_run_standal
         assert legacy_out["ok"] is True
         assert legacy_out["federated"] is False
         assert "does not advertise" in legacy_out["federation_note"]
+
+
+def test_federated_round1_fixes_daemon_mirror_identity_cancel_explicit_master_and_concrete_binding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify daemon mirroring, full-identity local cancel, explicit --master-config propagation, offline lifetime sync, and concrete inferred binding."""
+    import shutil
+    import subprocess
+
+    home = tmp_path / "home"
+    local_state = tmp_path / "local-state"
+    default_master_state = tmp_path / "default-master"
+    explicit_master_state = tmp_path / "explicit-master"
+    home.mkdir()
+    local_state.mkdir()
+    monkeypatch.setenv("AGENT_HOME", str(home))
+    monkeypatch.setenv("AGENT_PULL_REQUESTS_HOME", str(local_state))
+    monkeypatch.delenv("AGENT_PULL_REQUESTS_MASTER_CONFIG", raising=False)
+    monkeypatch.setattr(cli, "_WATCH_INVOCATION", None)
+
+    daemon_calls: list[tuple[str, dict[str, Any]]] = []
+    local_store = DynamicSubscriptionStore(state_root=local_state, persist=True)
+
+    def _fake_daemon(kind: str, payload: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        daemon_calls.append((kind, dict(payload)))
+        if kind == "ensure_subscription":
+            return {"ok": True, **local_store.ensure(
+                scope=payload["scope"], repo=payload["repo"], protocol=payload["protocol"],
+                perspective=payload["perspective"], number=payload.get("number"),
+                api_base=payload.get("api_base", ""), subscriber_id=payload.get("subscriber_id", ""),
+                filter_intent=payload.get("filter_intent"),
+            )}
+        if kind == "retire_subscription" and payload.get("subscription_id"):
+            cancelled = local_store.cancel(str(payload["subscription_id"]))
+            return {"ok": cancelled is not None, "retired": [cancelled] if cancelled else []}
+        return {"error": "unsupported"}
+
+    monkeypatch.setattr(cli, "_watch_request", _fake_daemon)
+
+    # 1. Pre-existing offline author lifetime subscription is synchronized upstream on subsequent enroll_for_read:
+    cfg = ResolvedRepoConfig(repo="org/sync", protocol="github", perspective="author")
+    local_store.ensure(scope="pr", repo="org/sync", protocol="github", perspective="author", number=55, subscriber_id="offline-author")
+
+    with (
+        _FakeFederatedMaster(default_master_state, advertise_subscriptions=True) as default_master,
+        _FakeFederatedMaster(explicit_master_state, advertise_subscriptions=True) as explicit_master,
+    ):
+        _write_master_json(local_state, default_master.url)
+        explicit_cfg = _write_master_json(tmp_path / "explicit-cfg", explicit_master.url)
+
+        # Synchronize pre-existing offline lifetime subscription to explicit --master-config (NOT default master):
+        sync_res = enroll_for_read(
+            "org/sync", 55, config=cfg, state_root=local_state, master_config=explicit_cfg,
+        )
+        assert sync_res["federated"] is True
+        assert len(explicit_master.store.list_subscriptions(scope="pr", repo="org/sync")) == 1
+        assert explicit_master.store.list_subscriptions(scope="pr", repo="org/sync")[0]["subscriber_id"] == "offline-author"
+        assert len(default_master.store.list_subscriptions(scope="pr", repo="org/sync")) == 0
+
+        # 2. Federated subscribe mirrors through running WatchDaemon AND cancel retires BOTH master and local mirror despite distinct UUIDs:
+        daemon_calls.clear()
+        assert cli.main([
+            "subscribe", "--repo", "org/daemon-mirror", "--number", "77",
+            "--scope", "pr", "--perspective", "author", "--json",
+        ]) == 0
+        sub_out = json.loads(capsys.readouterr().out)
+        master_id = sub_out["subscription"]["subscription_id"]
+        assert any(kind == "ensure_subscription" and p["repo"] == "org/daemon-mirror" for kind, p in daemon_calls)
+        local_matches = local_store.list_subscriptions(repo="org/daemon-mirror", include_retired=False)
+        assert len(local_matches) == 1
+        assert local_matches[0]["subscription_id"] != master_id
+
+        assert cli.main(["subscriptions", "cancel", master_id, "--json"]) == 0
+        cancel_out = json.loads(capsys.readouterr().out)
+        assert cancel_out["ok"] is True
+        assert len(default_master.store.list_subscriptions(repo="org/daemon-mirror", include_retired=False)) == 0
+        assert len(local_store.list_subscriptions(repo="org/daemon-mirror", include_retired=False)) == 0
+
+    # 3. Concretely inferred Gitea checkout has binding_concrete=True (never silently matches a GitHub master):
+    from agent_pull_requests.repo_config import resolve_repo_config
+
+    git_bin = shutil.which("git") or "git"
+    gitea_wt = tmp_path / "gitea-wt"
+    gitea_wt.mkdir()
+    subprocess.run([git_bin, "init", "-b", "main"], cwd=gitea_wt, check=True, capture_output=True)  # noqa: S603
+    subprocess.run([git_bin, "remote", "add", "origin", "https://gitea.example.test/owner/sample.git"], cwd=gitea_wt, check=True, capture_output=True)  # noqa: S603
+    inferred_gitea = resolve_repo_config("owner/sample", cwd=gitea_wt, home=home)
+    assert inferred_gitea.protocol == "gitea"
+    assert inferred_gitea.binding_concrete is True
+    unbound_default = resolve_repo_config("other/unbound", cwd=gitea_wt, home=home)
+    assert unbound_default.protocol == "github"
+    assert unbound_default.binding_concrete is False

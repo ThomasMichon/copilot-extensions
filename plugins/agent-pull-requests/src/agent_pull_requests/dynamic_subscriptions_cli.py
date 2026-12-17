@@ -119,6 +119,41 @@ def _resolve_master_client(args: argparse.Namespace, state_root: Path) -> Any:
     return resolve_client(explicit=getattr(args, "master_config", None), state_root=state_root)
 
 
+def _subscription_identity(item: dict[str, Any]) -> tuple[str, str, int, str, str, str, str]:
+    from .dynamic_subscriptions import _normalize_api_base
+
+    return (
+        str(item.get("scope") or ""),
+        str(item.get("repo") or "").casefold(),
+        int(item.get("number") or 0),
+        str(item.get("protocol") or ""),
+        _normalize_api_base(item.get("api_base") or ""),
+        str(item.get("perspective") or ""),
+        str(item.get("subscriber_id") or ""),
+    )
+
+
+def _retire_matching_local(
+    root: Path, watch_request: WatchRequest, retired_items: list[Any], fallback_sub_id: str,
+) -> None:
+    """Retire local mirror subscriptions matching master-retired entries by full identity."""
+    target_keys = {
+        _subscription_identity(item)
+        for item in retired_items
+        if isinstance(item, dict)
+    }
+    store = DynamicSubscriptionStore(state_root=root, persist=True)
+    local_ids: list[str] = []
+    for sub in store.list_subscriptions(include_retired=False):
+        sid = str(sub.get("subscription_id") or "")
+        if sid and (sid == fallback_sub_id or _subscription_identity(sub) in target_keys):
+            local_ids.append(sid)
+    for sid in local_ids:
+        resp = watch_request("retire_subscription", {"subscription_id": sid}, boot_wait_s=0.0, boot=False)
+        if not isinstance(resp, dict) or resp.get("error"):
+            store.cancel(sid)
+
+
 def _cmd_subscribe(
     args: argparse.Namespace, watch_request: WatchRequest, resolve_root: StateRootResolver,
 ) -> int:
@@ -159,20 +194,22 @@ def _cmd_subscribe(
         if client is not None:
             if client.supports_dynamic_subscriptions():
                 master_res = client.ensure_subscription(payload)
-                store = DynamicSubscriptionStore(state_root=root, persist=True)
-                store.ensure(
-                    scope=scope,
-                    repo=resolved.repo,
-                    protocol=resolved.protocol,
-                    perspective=resolved.perspective,
-                    number=args.number,
-                    api_base=resolved.api_base,
-                    subscriber_id=args.subscriber_id,
-                    filter_intent=filter_intent,
-                    idle_ttl_seconds=args.idle_ttl,
-                    max_staleness_seconds=args.max_staleness,
-                    ttl_seconds=args.ttl,
-                )
+                daemon_res = watch_request("ensure_subscription", payload, boot_wait_s=0.0, boot=False)
+                if not isinstance(daemon_res, dict) or daemon_res.get("error"):
+                    store = DynamicSubscriptionStore(state_root=root, persist=True)
+                    store.ensure(
+                        scope=scope,
+                        repo=resolved.repo,
+                        protocol=resolved.protocol,
+                        perspective=resolved.perspective,
+                        number=args.number,
+                        api_base=resolved.api_base,
+                        subscriber_id=args.subscriber_id,
+                        filter_intent=filter_intent,
+                        idle_ttl_seconds=args.idle_ttl,
+                        max_staleness_seconds=args.max_staleness,
+                        ttl_seconds=args.ttl,
+                    )
                 return _emit(
                     {"ok": True, "source": "master", "federated": True, **master_res},
                     json_mode=bool(args.json),
@@ -283,8 +320,7 @@ def _cmd_cancel(
             if client.supports_dynamic_subscriptions():
                 master_res = client.retire_subscription({"subscription_id": args.subscription_id})
                 retired = master_res.get("retired") or []
-                store = DynamicSubscriptionStore(state_root=root, persist=True)
-                store.cancel(args.subscription_id)
+                _retire_matching_local(root, watch_request, retired, args.subscription_id)
                 return _emit(
                     {
                         "ok": bool(retired),
@@ -343,11 +379,13 @@ def _cmd_abandon(
             if client.supports_dynamic_subscriptions():
                 master_res = client.retire_subscription(payload)
                 retired = master_res.get("retired") or []
-                store = DynamicSubscriptionStore(state_root=root, persist=True)
-                store.abandon_pr(
-                    args.repo, args.number,
-                    protocol=args.protocol, api_base=args.api_base, perspective=args.perspective,
-                )
+                daemon_res = watch_request("retire_subscription", payload, boot_wait_s=0.0, boot=False)
+                if not isinstance(daemon_res, dict) or daemon_res.get("error"):
+                    store = DynamicSubscriptionStore(state_root=root, persist=True)
+                    store.abandon_pr(
+                        args.repo, args.number,
+                        protocol=args.protocol, api_base=args.api_base, perspective=args.perspective,
+                    )
                 return _emit(
                     {
                         "ok": bool(retired),

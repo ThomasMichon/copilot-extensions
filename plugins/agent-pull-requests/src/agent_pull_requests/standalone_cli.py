@@ -470,7 +470,7 @@ def _fetch_from_master_if_covered(
     active = client if client is not None else resolve_client_for_args(args, state_root=state_root)
     if active is None:
         return None
-    has_binding = bool(getattr(args, "protocol", None) or getattr(args, "api_base", None)) or config.source != "inferred"
+    has_binding = config.binding_concrete or bool(getattr(args, "protocol", None) or getattr(args, "api_base", None))
     if has_binding:
         if not _master_binding_matches(active, repo, config.protocol, config.api_base):
             return None
@@ -571,13 +571,14 @@ def run_status(
             return 0
 
         repo, number, config = resolve_pr_target(args, verb="status")
+        m_cfg = getattr(args, "master_config", None)
         want_threads = bool(getattr(args, "threads", False) or getattr(args, "resolve_threads", False))
         if getattr(args, "resolve_threads", False):
             enroll_for_review_lifecycle(
-                repo, number, config=config, watch_request=watch_request, state_root=root,
+                repo, number, config=config, watch_request=watch_request, state_root=root, master_config=m_cfg,
             )
         else:
-            enroll_for_read(repo, number, config=config, watch_request=watch_request, state_root=root)
+            enroll_for_read(repo, number, config=config, watch_request=watch_request, state_root=root, master_config=m_cfg)
 
         if getattr(args, "no_live", False):
             cached = read_cached_snapshot(
@@ -613,7 +614,7 @@ def run_status(
                 master_snap, status = master_result
                 observe_snapshot(
                     repo, number, master_snap,
-                    config=config, watch_request=watch_request, state_root=root,
+                    config=config, watch_request=watch_request, state_root=root, master_config=m_cfg,
                 )
             else:
                 if status_override is not None:
@@ -644,12 +645,9 @@ def run_status(
                     state_root=root,
                 )
                 observe_snapshot(
-                    repo,
-                    number,
+                    repo, number,
                     snapshot_from_status(status, provider=config.protocol, fallback_checks_state=prior_checks),
-                    config=config,
-                    watch_request=watch_request,
-                    state_root=root,
+                    config=config, watch_request=watch_request, state_root=root, master_config=m_cfg,
                 )
     except (ValueError, RuntimeError, ProtocolError, OSError) as exc:
         emit_error(str(exc), json_mode=want_json, repo=getattr(args, "repo", None), number=getattr(args, "number", None))
@@ -729,7 +727,14 @@ def run_wait(
         if not math.isfinite(interval) or interval < 0 or not math.isfinite(timeout) or timeout < 0:
             raise ValueError("wait --interval and --timeout must be finite and non-negative")
         repo, number, config = resolve_pr_target(args, verb="wait")
-        enroll_for_read(repo, number, config=config, watch_request=watch_request, state_root=root)
+        from .master_cli import resolve_client_for_args
+
+        m_cfg = getattr(args, "master_config", None)
+        master_client = resolve_client_for_args(args, state_root=root)
+        enroll_for_read(
+            repo, number, config=config, watch_request=watch_request, state_root=root,
+            master_config=m_cfg, master_client=master_client,
+        )
 
         raw_until = getattr(args, "until", None)
         until_tokens = _validate_until_tokens(raw_until)
@@ -742,9 +747,6 @@ def run_wait(
             raise ValueError(f"--until 'votes_changed' is unsupported for {config.protocol} (use approvals_changed or review_changed)")
         since_cursor = str(getattr(args, "since", None) or "").strip()
 
-        from .master_cli import resolve_client_for_args
-
-        master_client = resolve_client_for_args(args, state_root=root)
         driver = get_protocol_driver(config.protocol)
         deadline = time.monotonic() + timeout
         baseline_snap: PRSnapshot | None = (
@@ -792,6 +794,7 @@ def run_wait(
                     )
             observe_snapshot(
                 repo, number, snap, config=config, watch_request=watch_request, state_root=root,
+                master_config=m_cfg, master_client=master_client,
             )
             last_status = status
             last_snap = snap
