@@ -340,15 +340,6 @@ def test_nonblank_copilot_home_preserved_verbatim_and_invalid_ancestors_rejected
     assert errors == ["profile layer 1 rejected"]
     assert not data["_inputs"]
 
-    target = tmp_path / "gone-target"
-    target.mkdir()
-    dangling = tmp_path / "dangling-home"
-    directory_link(dangling, target)
-    target.rmdir()
-    data, errors = profile.load_profile(tmp_path, None, {"COPILOT_HOME": str(dangling)})
-    assert errors == ["profile layer 1 rejected"]
-    assert not data["_inputs"]
-
 
 @pytest.mark.parametrize("present", [False, True])
 @pytest.mark.parametrize("unsafe_component", ["home", "file"])
@@ -567,7 +558,8 @@ def test_physical_copilot_home_with_legacy_link_and_native_cache(
     for path in (home, cli_home, repo):
         path.mkdir()
     directory_link(home / ".copilot", cli_home)
-    env = {**os.environ, "HOME": str(home), "USERPROFILE": str(home),
+    base_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env = {**base_env, "HOME": str(home), "USERPROFILE": str(home),
            "COPILOT_HOME": str(cli_home), "COPILOT_CUSTOM_INSTRUCTIONS_DIRS": "",
            "XDG_CONFIG_HOME": str(home / "config"), "APPDATA": str(home / "AppData"),
            "COPILOT_PLUGIN_ROOT": str(SCRIPTS.parent),
@@ -637,6 +629,23 @@ def test_physical_copilot_home_with_legacy_link_and_native_cache(
         if stale.exists():
             assert stale.read_text(encoding="utf-8") != expected
     cache.write_text(json.dumps(cached), encoding="utf-8")
+    # A missing optional profile's ancestor turning into a regular file must invalidate warm cache.
+    platform_parent = home / "config"
+    platform_parent.write_text("not a directory", encoding="utf-8")
+    result = run(native, {**payload, "sessionId": "file-ancestor"}, env)
+    assert result.returncode == 0, result.stderr
+    ancestor_file = target.parents[3] / "file-ancestor" / "instructions" / "ai-attribution" / target.name
+    if ancestor_file.exists():
+        assert ancestor_file.read_text(encoding="utf-8") != expected
+    platform_parent.unlink()
+    # A dangling link/junction COPILOT_HOME must be rejected without treating the profile as absent.
+    gone_target = tmp_path / "gone-target"
+    gone_target.mkdir()
+    dangling = tmp_path / "dangling-home"
+    directory_link(dangling, gone_target)
+    gone_target.rmdir()
+    _, dangling_errors = profile.load_profile(home, repo, {**env, "COPILOT_HOME": str(dangling)})
+    assert dangling_errors == ["profile layer 2 rejected"]
     # A cached lexical probe must still reject a newly introduced unsafe path.
     config.unlink()
     outside = tmp_path / "outside"

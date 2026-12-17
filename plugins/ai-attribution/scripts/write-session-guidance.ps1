@@ -102,8 +102,11 @@ try {
                 $anc = [IO.Path]::GetFullPath($ch)
                 while ($anc) {
                     $ancItem = Get-Item -LiteralPath $anc -Force -ErrorAction SilentlyContinue
-                    if ($ancItem -and $ancItem.Attributes.HasFlag([System.IO.FileAttributes]::ReparsePoint)) {
-                        throw 'COPILOT_HOME traverses a reparse point'
+                    if ($ancItem -and (
+                        $ancItem.Attributes.HasFlag([System.IO.FileAttributes]::ReparsePoint) -or
+                        -not $ancItem.PSIsContainer
+                    )) {
+                        throw 'COPILOT_HOME traverses an unsafe path'
                     }
                     $anc = [IO.Path]::GetDirectoryName($anc)
                 }
@@ -147,11 +150,16 @@ try {
                             foreach ($probe in $data.profile_probes) {
                                 $profilePath = $probe.path
                                 $componentPath = $profilePath
+                                $isLeaf = $true
                                 while ($componentPath) {
                                     $component = Get-Item -LiteralPath $componentPath -Force -ErrorAction SilentlyContinue
-                                    if ($component -and $component.Attributes.HasFlag([System.IO.FileAttributes]::ReparsePoint)) {
+                                    if ($component -and (
+                                        $component.Attributes.HasFlag([System.IO.FileAttributes]::ReparsePoint) -or
+                                        (-not $isLeaf -and -not $component.PSIsContainer)
+                                    )) {
                                         throw 'Unsafe profile path'
                                     }
+                                    $isLeaf = $false
                                     $parentPath = Split-Path -Parent $componentPath
                                     if ($parentPath -eq $componentPath) { break }
                                     $componentPath = $parentPath

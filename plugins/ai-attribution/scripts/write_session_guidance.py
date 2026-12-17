@@ -195,9 +195,9 @@ def _copilot_root(home: Path, *, explicit_home: bool = False) -> Path | None:
         raw_override = os.environ.get("COPILOT_HOME", "")
         override = raw_override if raw_override.strip() else ""
         if override:
-            if not os.path.isabs(override):
-                return None
             copilot_root = Path(override)
+            if not copilot_root.is_absolute():
+                return None
             reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 1024)
             for cursor in (*reversed(copilot_root.parents), copilot_root):
                 try:

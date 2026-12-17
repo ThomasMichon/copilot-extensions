@@ -84,7 +84,7 @@ if [[ -n "$session_id" && "$session_id" =~ $SESSION_ID_PATTERN \
             fi
             anc="$COPILOT_HOME"
             while [[ "$anc" != "/" && "$anc" != "." ]]; do
-                if [[ -L "$anc" ]]; then
+                if [[ -L "$anc" || ( -e "$anc" && ! -d "$anc" ) ]]; then
                     run_python_fallback "$stdin_text"
                     exit 0
                 fi
@@ -131,11 +131,13 @@ if [[ -n "$session_id" && "$session_id" =~ $SESSION_ID_PATTERN \
                             && IFS= read -r -d '' expected \
                             && IFS= read -r -d '' kind; do
                             component="$profile_path"
+                            is_leaf=1
                             while [[ "$component" != "/" && "$component" != "." ]]; do
-                                if [[ -L "$component" ]]; then
+                                if [[ -L "$component" ]] || [[ "$is_leaf" -eq 0 && -e "$component" && ! -d "$component" ]]; then
                                     run_python_fallback "$stdin_text"
                                     exit 0
                                 fi
+                                is_leaf=0
                                 case "$component" in
                                     */*) component="${component%/*}"; component="${component:-/}" ;;
                                     *) component="." ;;
