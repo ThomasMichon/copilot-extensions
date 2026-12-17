@@ -217,17 +217,19 @@ core of the principles above; a reviewer checks a change against these.
   and non-forced conditional parking.** In `agent-bridge/core_v2`, only
   `SessionActor` (`actor.py` / `actor_lifecycle.py`) mutates `_state`, and
   foreground turn-idle (`status == "idle"`) is never equivalent to parkability:
-  `quiescent` requires `status == "idle"`, not stopping, and all eight async
-  obligation classes (`reattach_pending`, `adopted_turn`,
-  `active_background_tasks`, `active_background_shells`, `active_schedules`,
-  `active_subscriptions`, `pending_queue`, `pending_interaction`) absent, with
-  startup reattach never clobbering durable `RUNNING` to `IDLE` before Host
-  confirmation. In `agent-dispatch/core_v2`, only the `TaskStoreV2` store layer
-  mutates `tasks.status`, `auto_suspend_on_idle` gates on quiescence with
-  non-forced `if_quiescent=true` parking and restores `STARTED` on HTTP `409`,
-  and neither `core_v2` package imports sibling internals or retired
-  custody/fencing modules. Enforced by `tools/check-state-machine-boundaries.py`
-  and the promotion-gated `core_v2` invariant suites; see
+  `quiescent` requires `status == "idle"`, not stopping, connected liveness, no
+  in-flight prompt/tool/continuation, and all eight async obligation classes
+  (`reattach_pending`, `adopted_turn`, `active_background_tasks`,
+  `active_background_shells`, `active_schedules`, `active_subscriptions`,
+  `pending_queue`, `pending_interaction`) absent, with startup reattach never
+  clobbering durable `RUNNING` to `IDLE` before Host confirmation. In
+  `agent-dispatch/core_v2`, only the `TaskStoreV2` store layer mutates
+  `tasks.status`, `auto_suspend_on_idle` gates on quiescence with non-forced
+  `if_quiescent=true` parking and restores `STARTED` on HTTP `409`, and neither
+  `core_v2` package imports sibling internals or retired custody/fencing
+  modules. Structural boundaries are enforced by
+  `tools/check-state-machine-boundaries.py` and
+  `tools/promotion_unit_tests/test_state_machine_boundaries.py`; see
   [`state-machine-coordination.md`](state-machine-coordination.md).
   (Serves *Vision agent-bridge*, *Vision agent-dispatch*, and *Vision
   agent-fabric*.)

@@ -8,8 +8,8 @@ Prescriptive design pattern for the coordination state machines across
   [`visions/plugins/agent-dispatch/README.md`](../../visions/plugins/agent-dispatch/README.md) ·
   [`visions/agent-fabric/README.md`](../../visions/agent-fabric/README.md)
 - **Enforced by:** `tools/check-state-machine-boundaries.py` (wired into
-  `tools/run-source-ast-guards.py` and `tools/promotion_unit_tests/test_state_machine_boundaries.py`),
-  plus the promotion-gated `core_v2` functional invariant suites in `tools/promotion_unit_tests/`.
+  `tools/run-source-ast-guards.py` and verified on both PR CI and `dev -> main`
+  promotion via `tools/promotion_unit_tests/test_state_machine_boundaries.py`).
 
 ---
 
@@ -97,8 +97,10 @@ Bridge computes and exposes two orthogonal fields on session status:
 - `status`: foreground turn state (`starting`, `running`, `idle`, `stopping`,
   `stopped`, `ended`, `failed`).
 - `quiescent: bool` and `busy_reasons: list[str]`: `quiescent` is `True` **if
-  and only if** `status == "idle"`, `stopping` is `False`, and every async
-  obligation class is absent:
+  and only if** `status == "idle"`, `stopping` is `False`, liveness is not
+  `disconnected`, no foreground prompt is in flight, no out-of-turn
+  continuation or pending tool call is active, and every async obligation class
+  is absent:
   1. `reattach_pending` (pre-reattach startup fence before `reattach_session_hosts()` completes)
   2. `adopted_turn` (surviving Host not yet confirmed `turn_in_flight=False` with `turn_tracking_reliable=True`)
   3. `active_background_tasks` (in-process sub-agents)
@@ -107,6 +109,7 @@ Bridge computes and exposes two orthogonal fields on session status:
   6. `active_subscriptions` (durable Bridge status subscriptions watching peers)
   7. `pending_queue` (queued inbound prompts / managed messages / pending-receipt turns)
   8. `pending_interaction` (outstanding `ask_user` / permission waiters)
+  9. `pending_tools` / `out_of_turn_continuation` / in-flight foreground prompt / `disconnected` liveness (active ACP tool calls, continuation turns, or disconnected session transport tracked by `evaluate_session_quiescence()`)
 
 #### Startup Reattach & Non-Clobbering Durability
 
@@ -150,5 +153,5 @@ Bridge computes and exposes two orthogonal fields on session status:
 
 | Check | Enforcement Point | What It Prevents |
 |---|---|---|
-| `tools/check-state-machine-boundaries.py` | Required PR CI (`run-source-ast-guards.py`) & promotion unit packet (`test_state_machine_boundaries.py`) | Illegal `._state` writes outside `SessionActor`, raw `UPDATE tasks SET status` outside `TaskStoreV2`, `force=true` on `park_session`, missing `if_quiescent` / `BridgeSessionBusyError` handling on `idle_turn` parking, cross-plugin internal imports, and retired custody/fencing back-imports |
-| `tools/promotion_unit_tests/test_*core_v2*.py` | Required PR CI (`unit-tests`) & `dev -> main` release gate (`validate-and-promote.yml` `source-units`) | Behavioral regressions in Bridge 4-state transitions, all 8 quiescence obligation classes, Dispatch lifecycle/dedup/reclaim/self-healing, and end-to-end Bridge<->Dispatch coupling |
+| `tools/check-state-machine-boundaries.py` | Required PR CI (`run-source-ast-guards.py`) & `dev -> main` release gate (`tools/promotion_unit_tests/test_state_machine_boundaries.py`) | Illegal `._state` writes outside `SessionActor`, raw or dynamically assembled `UPDATE tasks SET` status mutations outside `TaskStoreV2`, `force=true` on `park_session`, missing or inverted `if_quiescent` / `BridgeSessionBusyError` -> `restore_suspended_to_started` handling on parking paths, cross-plugin internal imports, and retired custody/fencing back-imports |
+| Behavioral `core_v2` test suites (`plugins/agent-bridge/tests/test_core_v2_*.py`, `plugins/agent-dispatch/tests/test_core_v2_*.py`, and any promotion-packet behavioral tests under `tools/promotion_unit_tests/`) | Plugin test runs and promotion unit packet (`validate-and-promote.yml` `source-units` for suites admitted to `tools/promotion_unit_tests/`) | Behavioral regressions in Bridge 4-state transitions, quiescence obligation classes, Dispatch lifecycle/dedup/reclaim/self-healing, and Bridge<->Dispatch coupling |

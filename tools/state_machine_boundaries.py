@@ -312,15 +312,42 @@ def _check_imports_for_module(
     return violations
 
 
-def _catches_busy_error(try_node: ast.Try) -> bool:
+def _catches_busy_error_and_restores(try_node: ast.Try) -> bool:
     for handler in try_node.handlers:
         if handler.type is None:
             continue
-        for sub in ast.walk(handler.type):
-            if isinstance(sub, ast.Name) and sub.id == "BridgeSessionBusyError":
-                return True
-            if isinstance(sub, ast.Attribute) and sub.attr == "BridgeSessionBusyError":
-                return True
+        matches_busy = any(
+            (isinstance(sub, ast.Name) and sub.id == "BridgeSessionBusyError")
+            or (isinstance(sub, ast.Attribute) and sub.attr == "BridgeSessionBusyError")
+            for sub in ast.walk(handler.type)
+        )
+        if not matches_busy:
+            continue
+        calls_restore = any(
+            isinstance(sub, ast.Call) and _call_target_name(sub) == "restore_suspended_to_started"
+            for stmt in handler.body
+            for sub in ast.walk(stmt)
+        )
+        if calls_restore:
+            return True
+    return False
+
+
+def _is_idle_turn_quiescent_expr(expr: ast.expr | None) -> bool:
+    """Return True if ``expr`` enables conditional parking for ``idle_turn`` suspensions."""
+    if _is_literal_bool(expr, True):
+        return True
+    if (
+        isinstance(expr, ast.Compare)
+        and len(expr.ops) == 1
+        and isinstance(expr.ops[0], ast.Eq)
+        and len(expr.comparators) == 1
+    ):
+        sides = (expr.left, expr.comparators[0])
+        return any(
+            isinstance(side, ast.Constant) and side.value == "idle_turn"
+            for side in sides
+        )
     return False
 
 
@@ -352,7 +379,7 @@ def _find_park_calls_with_busy_guard(
 
     def visit(node: ast.AST, in_busy_try: bool) -> None:
         if isinstance(node, ast.Try):
-            guarded = in_busy_try or _catches_busy_error(node)
+            guarded = in_busy_try or _catches_busy_error_and_restores(node)
             for stmt in node.body:
                 visit(stmt, guarded)
             for handler in node.handlers:
@@ -463,15 +490,15 @@ def _check_quiescent_park_contract(repo_root: Path) -> list[str]:
                             "if_quiescent=True"
                         )
                 else:
-                    if iq_expr is None or _is_literal_bool(iq_expr, False):
+                    if not _is_idle_turn_quiescent_expr(iq_expr):
                         violations.append(
                             f"[quiescent-park-contract] {rel}:{call.lineno}: {fn_name} must pass "
-                            "a non-False if_quiescent expression"
+                            "if_quiescent=True or an equality check against 'idle_turn'"
                         )
                 if not guarded:
                     violations.append(
                         f"[quiescent-park-contract] {rel}:{call.lineno}: {fn_name} must wrap its "
-                        "park call in try/except BridgeSessionBusyError"
+                        "park call in try/except BridgeSessionBusyError calling restore_suspended_to_started"
                     )
     return violations
 
