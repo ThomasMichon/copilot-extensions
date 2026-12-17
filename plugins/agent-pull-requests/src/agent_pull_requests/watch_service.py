@@ -403,7 +403,10 @@ class WatchService:
                         if binding.repository_identity is not None:
                             if self.store.repository_filtered:
                                 from .filtered_native import qualify
-                                support = qualify(binding, checkpoint=self._check)
+                                support = qualify(
+                                    binding, checkpoint=self._check,
+                                    native_groups=self.store.repository_filtered_groups,
+                                )
                                 cast("FilteredProjection", self.observer.repositories).capabilities[binding.account] = support
                             else:
                                 from .repository_native import qualify as qualify_legacy

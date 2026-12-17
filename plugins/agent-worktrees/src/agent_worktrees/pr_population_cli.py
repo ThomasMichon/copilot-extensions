@@ -23,7 +23,7 @@ def dispatch(argv: list[str]) -> int:
     parser.add_argument("--max-pages", type=int, default=4)
     parser.add_argument("--max-pulls", type=int, default=200)
     parser.add_argument("--query-offset", type=int, default=0)
-    parser.add_argument("--result-version", type=int, choices=(1, 2), default=1)
+    parser.add_argument("--result-version", type=int, choices=(1, 2, 3), default=1)
     parser.add_argument("--seconds", type=int, default=60)
     parser.add_argument("--json", action="store_true")
     try:
@@ -48,8 +48,10 @@ def dispatch(argv: list[str]) -> int:
             expression: Expression = Expression.loads(stream.read(MAX_BYTES + 1))
         from .pr_inventory_config import load_binding
         selected = load_binding(Path(args.config), args.repo, providers=("azure-devops",))
-        validate(selected.provider, args.repo, selected.api_base, expression,
-                 args.max_pages, args.max_pulls)
+        validate(
+            selected.provider, args.repo, selected.api_base, expression,
+            args.max_pages, args.max_pulls, result_version=args.result_version,
+        )
         from .pr_credential_command import command_source
         source = command_source(
             args.credential_command, remaining=lambda: deadline - time.monotonic(),

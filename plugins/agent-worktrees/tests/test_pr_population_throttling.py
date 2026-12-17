@@ -282,7 +282,7 @@ def test_curl_transfer_error_and_non_utf8_body_still_preserve_retry_after_header
 def test_contract_advertises_result_versions_and_cli_accepts_result_version_2(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    assert pop.contract()["result_versions"] == [1, 2]
+    assert pop.contract()["result_versions"] == [1, 2, 3]
     config = tmp_path / "native.json"
     config.write_text(
         json.dumps({"repos": {"target": {"pr": {
