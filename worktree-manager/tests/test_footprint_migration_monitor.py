@@ -265,17 +265,41 @@ def test_a_refused_termination_leaves_the_live_holder_unretired(
     ]
 
 
-def test_post_update_legacy_daemon_reconciliation_retires_legacy_monitor_and_surfaces_legacy_bridge(
+def _write_monitor_routing(root: Path, pid: int, started: int) -> None:
+    routing_dir = root / monitor.ROUTING_DIR
+    routing_dir.mkdir(parents=True, exist_ok=True)
+    (routing_dir / "active.json").write_text(
+        json.dumps({
+            "active": {
+                "pid": pid,
+                "process_start_time": str(started),
+                "client_host": "127.0.0.1",
+                "port": 49123,
+            },
+        }),
+        encoding="utf-8",
+    )
+
+
+def test_post_update_legacy_daemon_reconciliation_retires_verified_legacy_monitor_and_ensures_replacement(
     tmp_path: Path,
 ) -> None:
-    """Post-update reconciliation retires legacy ~/.agent-worktrees status-monitor without force-stopping legacy agent-bridge."""
+    """Reconciliation retires only routing-verified legacy monitors, ensures replacement, and preserves legacy bridge."""
     home = tmp_path / "home"
+    suite = home / ".copilot-extensions"
+    suite.mkdir(parents=True)
+    (suite / "install-footprint").write_text("new\n", encoding="utf-8")
     legacy_aw = home / ".agent-worktrees"
     legacy_bridge = home / ".agent-bridge"
-    new_aw = home / ".copilot-extensions" / "apps" / "agent-worktrees"
+    new_aw = suite / "apps" / "agent-worktrees"
     legacy_aw.mkdir(parents=True)
     legacy_bridge.mkdir(parents=True)
     new_aw.mkdir(parents=True)
+
+    # 37260 is genuinely registered under legacy ~/.agent-worktrees/status-monitor-routing/active.json.
+    _write_monitor_routing(legacy_aw, 37260, 100)
+    # 21972 is genuinely registered in legacy ~/.agent-bridge/agent-bridge.pid.
+    (legacy_bridge / "agent-bridge.pid").write_text("21972\n", encoding="utf-8")
 
     legacy_monitor = ProcessInfo(
         37260, 1,
@@ -283,11 +307,12 @@ def test_post_update_legacy_daemon_reconciliation_retires_legacy_monitor_and_sur
         f'"{legacy_aw / "versions" / "1.47.4-dev1" / "Scripts" / "python.exe"}" -m agent_worktrees status-monitor',
         started=100,
     )
-    new_monitor = ProcessInfo(
-        48001, 1,
-        str(new_aw / "versions" / "1.48.20-dev1" / ".venv" / "Scripts" / "python.exe"),
-        f'"{new_aw / "versions" / "1.48.20-dev1" / ".venv" / "Scripts" / "python.exe"}" -m agent_worktrees status-monitor',
-        started=200,
+    # 39999 uses the legacy interpreter binary, but serves a different AGENT_HOME (not in legacy_aw routing).
+    unrelated_legacy_interpreter_monitor = ProcessInfo(
+        39999, 1,
+        str(legacy_aw / "versions" / "1.47.4-dev1" / "Scripts" / "python.exe"),
+        f'"{legacy_aw / "versions" / "1.47.4-dev1" / "Scripts" / "python.exe"}" -m agent_worktrees status-monitor',
+        started=110,
     )
     legacy_bridge_proc = ProcessInfo(
         21972, 1,
@@ -297,6 +322,7 @@ def test_post_update_legacy_daemon_reconciliation_retires_legacy_monitor_and_sur
     )
 
     retired_calls: list[tuple[list[Path], list[int], float]] = []
+    ensured_homes: list[Path] = []
 
     def fake_retire(
         roots: list[Path], holders: list[ProcessInfo], *, grace: float = 15.0,
@@ -304,16 +330,90 @@ def test_post_update_legacy_daemon_reconciliation_retires_legacy_monitor_and_sur
         retired_calls.append((list(roots), [h.pid for h in holders], grace))
         return [{"pid": h.pid, "method": "shutdown", "exited": True} for h in holders]
 
+    def record_ensured(target_home: Path) -> bool:
+        ensured_homes.append(target_home)
+        return True
+
+    # Legacy-only census (no new monitor running): retires 37260, ignores unrelated 39999, ensures new monitor.
     report = monitor.reconcile_post_update_legacy_daemons(
         home,
-        enumerator=lambda: [legacy_monitor, new_monitor, legacy_bridge_proc],
+        enumerator=lambda: [legacy_monitor, unrelated_legacy_interpreter_monitor, legacy_bridge_proc],
         retire_fn=fake_retire,
+        ensure_new_monitor=record_ensured,
     )
 
-    # Only legacy ~/.agent-worktrees status-monitor (37260) is retired; new-footprint monitor (48001) is untouched.
     assert retired_calls == [([legacy_aw], [37260], monitor.POST_UPDATE_MONITOR_GRACE_S)]
     assert report["retired_monitors"] == [{"pid": 37260, "method": "shutdown", "exited": True}]
     assert report["remaining_monitors"] == []
-    # Co-running legacy agent-bridge (21972) is reported for advisory action, never force-killed.
     assert report["legacy_bridge_pids"] == [21972]
+    assert report["replacement_monitor_ensured"] is True
+    assert ensured_homes == [home]
+
+
+def test_post_update_legacy_daemon_reconciliation_excludes_aliased_roots_and_aborts_on_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Indirect/aliased legacy roots and mid-run rollback to legacy must never retire monitors."""
+    from worktree_manager import footprint_migration_copy as copying
+
+    home = tmp_path / "home"
+    suite = home / ".copilot-extensions"
+    suite.mkdir(parents=True)
+    (suite / "install-footprint").write_text("new\n", encoding="utf-8")
+    legacy_aw = home / ".agent-worktrees"
+    legacy_aw.mkdir(parents=True)
+    _write_monitor_routing(legacy_aw, 48001, 200)
+    active_monitor = ProcessInfo(
+        48001, 1, "python", "python -m agent_worktrees status-monitor", started=200,
+    )
+
+    # 1. Alias/junction root (classify -> "indirect") is excluded from census and retirement.
+    monkeypatch.setattr(copying, "classify", lambda p: "indirect" if p == legacy_aw else "missing")
+    retired_alias: list[int] = []
+
+    def retire_alias(
+        _roots: list[Path], holders: list[ProcessInfo], **_kw: object,
+    ) -> list[dict[str, Any]]:
+        for h in holders:
+            retired_alias.append(h.pid)
+        return [{"pid": h.pid, "exited": True} for h in holders]
+
+    report_alias = monitor.reconcile_post_update_legacy_daemons(
+        home,
+        enumerator=lambda: [active_monitor],
+        retire_fn=retire_alias,
+        ensure_new_monitor=lambda _h: True,
+    )
+    assert retired_alias == []
+    assert report_alias["retired_monitors"] == []
+    assert report_alias["replacement_monitor_ensured"] is False
+    monkeypatch.undo()
+
+    # 2. Selector flips to "legacy" (rollback) between initial check and retirement -> zero retirements.
+    selector_reads = [True, False]
+    retired_rollback: list[int] = []
+    ensured_rollback: list[Path] = []
+
+    def retire_rb(
+        _roots: list[Path], holders: list[ProcessInfo], **_kw: object,
+    ) -> list[dict[str, Any]]:
+        for h in holders:
+            retired_rollback.append(h.pid)
+        return [{"pid": h.pid, "exited": True} for h in holders]
+
+    def ensure_rb(target_home: Path) -> bool:
+        ensured_rollback.append(target_home)
+        return True
+
+    report_rb = monitor.reconcile_post_update_legacy_daemons(
+        home,
+        enumerator=lambda: [active_monitor],
+        retire_fn=retire_rb,
+        is_new_selected=lambda _h: selector_reads.pop(0) if selector_reads else False,
+        ensure_new_monitor=ensure_rb,
+    )
+    assert retired_rollback == []
+    assert ensured_rollback == []
+    assert report_rb["retired_monitors"] == []
+    assert report_rb["replacement_monitor_ensured"] is False
 

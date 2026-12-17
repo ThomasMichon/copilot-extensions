@@ -92,18 +92,18 @@ def _selector_is_new(suite_root: Path) -> bool:
 
 def install_dir() -> Path:
     """The active agent-dispatch install root for this process."""
-    app_root = _running_application_install_dir()
     override = os.environ.get(INSTALL_DIR_ENV)
     if override:
         override_path = Path(override).expanduser()
         if (
-            app_root is not None
-            and not os.environ.get("COPILOT_EXTENSIONS_CONTEXT")
+            not os.environ.get("COPILOT_EXTENSIONS_CONTEXT")
             and normalized_path(override_path) == normalized_path(legacy_install_dir())
-            and _selector_is_new(app_root.parent.parent)
         ):
-            return app_root
+            app_root = _running_application_install_dir()
+            if app_root is not None and _selector_is_new(app_root.parent.parent):
+                return app_root
         return override_path
+    app_root = _running_application_install_dir()
     if app_root is not None:
         return app_root
     return legacy_install_dir()

@@ -88,18 +88,29 @@ def test_app_footprint_dispatch_ignores_stale_legacy_install_dir_override_under_
     assert install_paths.sibling_install_dir("agent-worktrees") == home / ".agent-worktrees"
 
     # With selector=new, a running apps/agent-dispatch slot ignores stale legacy override
-    # and resolves siblings under apps/<sibling> instead of ~/.agent-worktrees.
+    # and resolves siblings + registrar supervisor profile root under apps/.
     (suite / "install-footprint").write_text("new\n", encoding="utf-8")
     assert install_paths.install_dir() == app_root
     assert install_paths.sibling_install_dir("agent-worktrees") == suite / "apps" / "agent-worktrees"
     assert install_paths.sibling_install_dir("agent-bridge") == suite / "apps" / "agent-bridge"
 
-    # Explicit non-legacy custom override and explicit COPILOT_EXTENSIONS_CONTEXT remain honored.
+    from agent_dispatch import registrar_discovery
+
+    assert registrar_discovery.install_dir() == app_root
+
+    # Custom non-legacy override and explicit COPILOT_EXTENSIONS_CONTEXT stay on the
+    # filesystem-free fast path without touching _running_application_install_dir().
+    def _forbid_slot_probe() -> Path | None:
+        raise AssertionError("custom/cell override must not probe running application slot")
+
+    monkeypatch.setattr(install_paths, "_running_application_install_dir", _forbid_slot_probe)
     custom = tmp_path / "custom-dispatch"
     monkeypatch.setenv("AGENT_DISPATCH_INSTALL_DIR", str(custom))
     assert install_paths.install_dir() == custom
+    assert registrar_discovery.install_dir() == custom
 
     monkeypatch.setenv("AGENT_DISPATCH_INSTALL_DIR", str(legacy_root))
     monkeypatch.setenv("COPILOT_EXTENSIONS_CONTEXT", str(tmp_path / "cell" / "install.json"))
     assert install_paths.install_dir() == legacy_root
+    assert registrar_discovery.install_dir() == legacy_root
 

@@ -12,7 +12,9 @@ records none) nothing is signalled, and the drain waits for the operator.
 from __future__ import annotations
 
 import json
+import os
 import socket
+import subprocess
 import time
 from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
@@ -157,35 +159,95 @@ def retire(
 POST_UPDATE_MONITOR_GRACE_S = 15.0
 
 
+def _new_footprint_active_and_unmigrating(home: Path) -> bool:
+    """Return True only when ``new`` is selected and no migration maintenance/fence is active."""
+    from . import application_footprints, footprint_migration_state as states
+
+    suite = states.suite_root(home)
+    if os.path.lexists(suite / "maintenance"):
+        return False
+    if os.path.lexists(suite / "footprint-migration" / "fence"):
+        return False
+    return application_footprints.install_footprint(home) == "new"
+
+
+def _ensure_selected_new_monitor(home: Path) -> bool:
+    """Invoke the selected ``new``-footprint ``agent-worktrees status-monitor-restart``."""
+    from . import footprint_migration_services as services
+
+    launcher, pin_root = services.side_launcher(home, "agent-worktrees", "new")
+    if launcher is None or not launcher.is_file():
+        return False
+    env = services.side_environment(
+        services.scrubbed_environment(), home, "agent-worktrees", "new", pin_root=pin_root,
+    )
+    try:
+        proc = subprocess.run(
+            services.launcher_argv(launcher, ["status-monitor-restart"]),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=30,
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        return proc.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def reconcile_post_update_legacy_daemons(
     home: Path,
     *,
     enumerator: processes.Enumerator = processes.enumerate_processes,
     retire_fn: Callable[..., list[dict[str, Any]]] = retire,
     grace: float = POST_UPDATE_MONITOR_GRACE_S,
+    is_new_selected: Callable[[Path], bool] = _new_footprint_active_and_unmigrating,
+    ensure_new_monitor: Callable[[Path], bool] = _ensure_selected_new_monitor,
 ) -> dict[str, Any]:
     """Retire session-less legacy status-monitor holders and surface legacy bridge daemons.
 
     Runs only on ``install-footprint=new`` hosts after an ordinary update:
-    - Any co-running legacy ``~/.agent-worktrees`` ``status-monitor`` hosts no
-      interactive sessions and is retired cleanly via :func:`retire` so it stops
-      competing with the new-footprint monitor and releases legacy venv locks.
-    - Any co-running legacy ``~/.agent-bridge`` daemon is **never** force-killed
-      automatically (it may host live sessions); its PIDs are returned for
-      operator-visible advisory reporting.
+    - Excludes symlinked/junctioned legacy roots via ``footprint_migration_copy.classify()``
+      so an alias pointing at the new application root can never select the active monitor.
+    - Requires routing/PID-record state-root attribution (``state_writers``), never bare
+      interpreter/command-line matches, so a legacy interpreter serving another ``AGENT_HOME``
+      root is never terminated.
+    - Coordinates with footprint switching by revalidating ``is_new_selected(home)`` before
+      census, before every retirement call, and before ensuring the replacement monitor.
+    - Ensures the selected ``new``-footprint monitor after retiring a legacy monitor so a
+      no-op update never leaves active sessions without a status producer.
+    - Never force-stops co-running legacy ``~/.agent-bridge`` daemons (surfaces PIDs only).
     """
-    from . import footprint_migration_services as services
+    from . import (
+        footprint_migration_copy as copying,
+        footprint_migration_services as services,
+    )
+
+    empty: dict[str, Any] = {
+        "retired_monitors": [],
+        "remaining_monitors": [],
+        "legacy_bridge_pids": [],
+        "replacement_monitor_ensured": False,
+    }
+    if not is_new_selected(home):
+        return empty
 
     legacy_aw = home / ".agent-worktrees"
     legacy_bridge = home / ".agent-bridge"
-    existing_roots = [root for root in (legacy_aw, legacy_bridge) if root.is_dir()]
+    aw_ordinary = copying.classify(legacy_aw) == "directory"
+    br_ordinary = copying.classify(legacy_bridge) == "directory"
+    existing_roots = [
+        root
+        for root, ok in ((legacy_aw, aw_ordinary), (legacy_bridge, br_ordinary))
+        if ok
+    ]
     if not existing_roots:
-        return {"retired_monitors": [], "remaining_monitors": [], "legacy_bridge_pids": []}
+        return empty
 
-    aw_pat = [processes._root_pattern(legacy_aw)]
-    br_pat = [processes._root_pattern(legacy_bridge)]
-    aw_writer = services.state_writers([legacy_aw]) if legacy_aw.is_dir() else (lambda _p: False)
-    br_writer = services.state_writers([legacy_bridge]) if legacy_bridge.is_dir() else (lambda _p: False)
+    aw_writer = services.state_writers([legacy_aw]) if aw_ordinary else (lambda _p: False)
+    br_writer = services.state_writers([legacy_bridge]) if br_ordinary else (lambda _p: False)
 
     census = processes.census(
         existing_roots,
@@ -194,34 +256,29 @@ def reconcile_post_update_legacy_daemons(
     )
     legacy_monitors = [
         proc for proc in census.holders
-        if legacy_aw.is_dir()
-        and services._status_monitor(proc)
-        and (
-            processes._under(proc.exe, aw_pat)
-            or processes._under(proc.cmdline, aw_pat)
-            or aw_writer(proc)
-        )
+        if aw_ordinary and services._status_monitor(proc) and aw_writer(proc)
     ]
     legacy_bridges = [
         proc for proc in census.holders
-        if legacy_bridge.is_dir()
-        and services._bridge_daemon(proc)
-        and (
-            processes._under(proc.exe, br_pat)
-            or processes._under(proc.cmdline, br_pat)
-            or br_writer(proc)
-        )
+        if br_ordinary and services._bridge_daemon(proc) and br_writer(proc)
     ]
     retired: list[dict[str, Any]] = []
     remaining: list[dict[str, Any]] = []
-    if legacy_monitors:
-        for outcome in retire_fn([legacy_aw], legacy_monitors, grace=grace):
+    for proc in legacy_monitors:
+        # Revalidate selector/migration state immediately before every destructive call.
+        if not is_new_selected(home):
+            break
+        for outcome in retire_fn([legacy_aw], [proc], grace=grace):
             if outcome.get("exited"):
                 retired.append(outcome)
             else:
                 remaining.append(outcome)
+    replacement_ensured = False
+    if retired and is_new_selected(home):
+        replacement_ensured = bool(ensure_new_monitor(home))
     return {
         "retired_monitors": retired,
         "remaining_monitors": remaining,
         "legacy_bridge_pids": sorted({proc.pid for proc in legacy_bridges}),
+        "replacement_monitor_ensured": replacement_ensured,
     }
