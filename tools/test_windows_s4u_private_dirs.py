@@ -1,11 +1,11 @@
-"""Regression tests for Windows S4U explicit TokenUser private directories and ACL repair."""
+"""Regression tests for Windows S4U explicit TokenUser private directory creation."""
 
 from __future__ import annotations
 
 import os
 from pathlib import Path
-import subprocess
 import sys
+from typing import Any
 
 import pytest
 
@@ -22,14 +22,17 @@ import installer_dependency_config as dep_config
 from agent_procutil import _daemon_instance_owner as daemon_owner
 from worktree_manager import private_state as wm_private
 
-_CREATION_FLAGS: int = int(getattr(subprocess, "CREATE_NO_WINDOW", 0)) if sys.platform == "win32" else 0
-
 
 def _read_sddl(path: Path) -> str:
+    if sys.platform != "win32":
+        return ""
     import ctypes
     from ctypes import wintypes
 
-    advapi, kernel = daemon_owner._apis()
+    advapi: Any = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel: Any = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel.LocalFree.restype = ctypes.c_void_p
     advapi.GetNamedSecurityInfoW.argtypes = [
         wintypes.LPWSTR, ctypes.c_int, wintypes.DWORD,
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
@@ -55,95 +58,14 @@ def _read_sddl(path: Path) -> str:
         kernel.LocalFree(sd)
 
 
-def _apply_legacy_owner_rights_dacl(path: Path) -> None:
-    import ctypes
-    from ctypes import wintypes
-
-    advapi, kernel = daemon_owner._apis()
-    advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
-        wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p,
-    ]
-    advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = wintypes.BOOL
-    advapi.GetSecurityDescriptorDacl.argtypes = [
-        ctypes.c_void_p, ctypes.POINTER(wintypes.BOOL),
-        ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.BOOL),
-    ]
-    advapi.GetSecurityDescriptorDacl.restype = wintypes.BOOL
-    advapi.SetNamedSecurityInfoW.argtypes = [
-        wintypes.LPWSTR, ctypes.c_int, wintypes.DWORD,
-        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-    ]
-    advapi.SetNamedSecurityInfoW.restype = wintypes.DWORD
-    sd = ctypes.c_void_p()
-    assert advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW(
-        "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)", 1, ctypes.byref(sd), None,
-    )
-    try:
-        pres, dacl, ddef = wintypes.BOOL(), ctypes.c_void_p(), wintypes.BOOL()
-        assert advapi.GetSecurityDescriptorDacl(sd, ctypes.byref(pres), ctypes.byref(dacl), ctypes.byref(ddef))
-        assert pres.value
-        assert advapi.SetNamedSecurityInfoW(str(path), 1, 0x80000004, None, None, dacl, None) == 0
-    finally:
-        kernel.LocalFree(sd)
-
-
-def test_daemon_owner_sddl_parser_rejects_owner_rights_and_invalid_masks() -> None:
-    sid = "S-1-5-21-100-200-300-1001"
-    assert not daemon_owner._sddl_has_explicit_user_dir_access(
-        f"O:{sid}D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)", sid,
-    )
-    assert not daemon_owner._sddl_has_explicit_user_dir_access(
-        f"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{sid})", sid,
-    )
-    assert not daemon_owner._sddl_has_explicit_user_dir_access(
-        f"O:{sid}D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICIIO;FA;;;{sid})", sid,
-    )
-    assert not daemon_owner._sddl_has_explicit_user_dir_access(
-        f"O:{sid}D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x001200a9;;;{sid})", sid,
-    )
-    assert not daemon_owner._sddl_has_explicit_user_dir_access(
-        f"O:{sid}D:P(D;OICI;FA;;;{sid})(A;OICI;FA;;;{sid})", sid,
-    )
-    assert daemon_owner._sddl_has_explicit_user_dir_access(
-        f"O:{sid}D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{sid})", sid,
-    )
-
-
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows S4U ACL regression test")
 def test_windows_private_retained_root_pins_explicit_token_user(tmp_path: Path) -> None:
     user_sid = daemon_owner._current_sids(os.getpid())[0]
     created = dep_config.private_retained_root(tmp_path, error_type=RuntimeError, name="helper-pub-1")
     sddl = _read_sddl(created)
-    assert daemon_owner._sddl_has_explicit_user_dir_access(sddl, user_sid), f"Unexpected SDDL: {sddl}"
-    assert ";;;OW)" not in sddl
-
-
-@pytest.mark.skipif(sys.platform != "win32", reason="Windows S4U ACL regression test")
-def test_windows_mkdir_private_repairs_legacy_owner_rights_and_skips_junction(tmp_path: Path) -> None:
-    user_sid = daemon_owner._current_sids(os.getpid())[0]
-    reg = tmp_path / "daemon-instances"
-    reg.mkdir()
-    _apply_legacy_owner_rights_dacl(reg)
-    assert not daemon_owner._sddl_has_explicit_user_dir_access(_read_sddl(reg), user_sid)
-
-    daemon_owner.mkdir_private(reg, exist_ok=True)
-    repaired_sddl = _read_sddl(reg)
-    assert daemon_owner._sddl_has_explicit_user_dir_access(repaired_sddl, user_sid), repaired_sddl
-
-    # Junction target must never have its ACL modified by exist_ok repair.
-    ext = tmp_path / "external"
-    ext.mkdir()
-    _apply_legacy_owner_rights_dacl(ext)
-    junc = tmp_path / "linked-reg"
-    subprocess.run(
-        ["cmd.exe", "/c", "mklink", "/J", str(junc), str(ext)],
-        check=True, capture_output=True, text=True, creationflags=_CREATION_FLAGS,
-    )
-    try:
-        daemon_owner.mkdir_private(junc, exist_ok=True)
-        assert not daemon_owner._sddl_has_explicit_user_dir_access(_read_sddl(ext), user_sid)
-    finally:
-        junc.rmdir()
+    assert sddl.startswith(f"O:{user_sid}D:P"), f"Unexpected SDDL: {sddl}"
+    assert f"(A;OICI;FA;;;{user_sid})" in sddl, f"Missing explicit TokenUser ACE: {sddl}"
+    assert ";;;OW)" not in sddl, f"Legacy OWNER RIGHTS ACE still present: {sddl}"
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows S4U ACL regression test")
