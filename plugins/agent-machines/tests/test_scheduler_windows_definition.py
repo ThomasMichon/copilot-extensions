@@ -643,24 +643,46 @@ def test_selector_like_home_is_not_a_machine_argument() -> None:
 
 @pytest.mark.parametrize("kind", ["self", "fleet"])
 @pytest.mark.parametrize(
-    ("user_id", "expected"),
+    ("user_id", "observed_computer", "expected"),
     [
-        ("User", True),
-        ("user", True),
-        ("USER", True),
-        ("AnotherUser", False),
-        (" User ", False),
-        ("user@example.com", False),
-        ("S-1-5-21-1-2-3-1001", False),
-        (r"OTHER\User", False),
+        ("User", "EXAMPLE", True),
+        ("user", "example", True),
+        ("USER", "EXAMPLE", True),
+        ("User", "WORKSTATION", False),
+        ("User", None, False),
+        ("AnotherUser", "EXAMPLE", False),
+        (" User ", "EXAMPLE", False),
+        ("user@example.com", "EXAMPLE", False),
+        ("S-1-5-21-1-2-3-1001", "EXAMPLE", False),
+        ("S-1-5-18", "EXAMPLE", False),
+        (r"OTHER\User", "EXAMPLE", False),
     ],
 )
-def test_unqualified_local_principal_matches_qualified_current_user(
-    kind: str, user_id: str, expected: bool,
+def test_unqualified_local_principal_matches_verified_local_authority_only(
+    kind: str, user_id: str, observed_computer: str | None, expected: bool,
 ) -> None:
     evidence = payload(kind, "sweep")
     evidence["user_id"] = user_id
+    if observed_computer is not None:
+        evidence["observed_computer"] = observed_computer
     assert owned(kind, "sweep", evidence) is expected
+
+
+def test_unqualified_local_account_starting_with_s_hyphen_is_accepted_and_domain_collision_rejected() -> None:
+    evidence = payload("self", "sweep")
+    evidence["user_id"] = "s-build"
+    evidence["observed_computer"] = "WORKSTATION"
+    snapshot = retirement.windows_task_snapshot(
+        SimpleNamespace, SELF_TIERS["sweep"].task_name, evidence,
+    )
+    assert retirement.windows_definition_owned(
+        "self", self_update_tasks, snapshot, "sweep",
+        home=HOME, expected_user=r"WORKSTATION\s-build",
+    ) is True
+    assert retirement.windows_definition_owned(
+        "self", self_update_tasks, snapshot, "sweep",
+        home=HOME, expected_user=r"CORP\s-build",
+    ) is False
 
 
 @pytest.mark.parametrize(("kind", "tier"), [("self", "sweep"), ("fleet", "sweep"), ("self", "watchdog")])
@@ -697,6 +719,7 @@ def test_self_update_task_definition_matches_unqualified_user_and_offset_across_
     evidence = payload("self", "sweep", home=tmp_path, machine="example-node")
     evidence.update(
         user_id="User",
+        observed_computer="EXAMPLE",
         logon_type=task_logon,
         start_boundary="2026-12-07T03:00:00-08:00",
     )
