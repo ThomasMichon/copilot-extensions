@@ -152,16 +152,23 @@ See [one-shot scope, exact command inputs and partial-result semantics](pr-sweep
 ## Fleet worktree inventory
 
 `[--project <project>] fleet [--json] [--timeout N] [--tracking-status S]
-[--all]` reads one project's worktrees on every Copilot-enabled, SSH-ready
-machine × environment in `machines.yaml`. It starts exactly one
-`list --json --passive` per target: the current environment runs this runtime
-locally, and each remote one runs
+[--all] [--refresh|--live]` reads one project's worktrees on every
+Copilot-enabled, SSH-ready machine × environment in `machines.yaml`. Unless
+`--refresh`/`--live` or `--all` is passed, it first checks the local resident
+`status-monitor`'s `FleetMirrorStore` (`fleet-mirror-read`) passively and
+serves remote peers whose `conn_state` is `"live"` directly from the local
+mirror without SSH (including Windows `pwsh` peers keyed as
+`<machine>:<env>`), preserving `conn_state`, `observed_at`, `availability`,
+and `reporting_context` provenance. The local environment and any remaining
+remote targets are probed concurrently with bounded parallelism, running
+exactly one `list --json --passive` per probed target: the current environment
+runs this runtime locally, and each remote one runs
 `agent-worktrees --project <project> list --json --passive` over
 `ssh -o BatchMode=yes`, so a host needs the owner command but no `<project>`
 binstub.
 
 `--json` prints `{"version": 1, "hosts": [{"machine", "env", "reachable",
-"worktrees", "projection"?, "availability"?, "reporting_context"?,
+"worktrees", "projection"?, "availability"?, "mirror"?, "reporting_context"?,
 "reporting_context_error"?, "error"?}]}`.
 Host-level `machine` / `env` identify the configured source route. An optional
 version-1 `reporting_context` supplies the serving host's current descriptive
