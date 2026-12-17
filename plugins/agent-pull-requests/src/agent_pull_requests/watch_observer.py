@@ -25,6 +25,7 @@ from .repository_native import (
 from .repository_projection import RepositoryProjection, commit_ancestry, normalized, validate_identity
 from .filtered_projection import FilteredProjection, PopulationDemand
 from .filtered_state import Authority, Checkpoint, Document
+from .refresh_hints import RefreshHintQueue
 
 _MAX_READS = 4
 _CHECK_INTERVAL = 0.1
@@ -161,7 +162,23 @@ class ReplayObserver:
         self._query_cursors: dict[str, int] = {}
         # In-process monotonic cooldown keyed by (provider, canonical_api_base, namespace).
         self._population_not_before: dict[tuple[str, str, str], float] = {}
+        self._refresh_hints = RefreshHintQueue()
+        self.last_cycle_hints_completed = 0
+        self.last_cycle_needs_hint_followup = False
         self._cycle = threading.Lock()
+
+    def enqueue_refresh_hint(self, repository_key: str, number: int) -> Document:
+        """Queue a single-PR refresh hint for the next serialized cycle."""
+        if (
+            self.repositories is None
+            or self.store.repository_filtered
+            or repository_key not in self.repositories.identities
+        ):
+            raise ValueError("refresh_hint_unsupported")
+        return self._refresh_hints.enqueue(repository_key, number)
+
+    def has_pending_refresh_hints(self) -> bool:
+        return self._refresh_hints.has_pending()
 
     def cycle(
         self, *, expires_at: int, checkpoint: Callable[[], None] | None = None,
@@ -294,8 +311,24 @@ class ReplayObserver:
                     prepared.pop(k, None)
                     prepared_ancestry.pop(k, None)
 
-        def capture(target: ObservationTarget, snapshot: PRSnapshot | None) -> None:
-            capture_batch([(target, snapshot)])
+        self.last_cycle_hints_completed = 0
+        self.last_cycle_needs_hint_followup = False
+        pre_waiting_hints = self._refresh_hints.snapshot()
+
+        def _complete_waiting_hints(committed_keys: list[TargetKey]) -> None:
+            for key in committed_keys:
+                pre_gen = pre_waiting_hints.get((key[0], key[2]))
+                if pre_gen is not None:
+                    if self._refresh_hints.complete(key[0], key[2], pre_gen):
+                        self.last_cycle_hints_completed += 1
+                    elif (key[0], key[2]) in self._refresh_hints.snapshot():
+                        self.last_cycle_needs_hint_followup = True
+
+        def capture_waiting(target: ObservationTarget, snapshot: PRSnapshot | None) -> None:
+            capture_batch([(target, snapshot)], on_committed=_complete_waiting_hints)
+
+        def capture_waiting_batch(reads: list[tuple[ObservationTarget, PRSnapshot | None]]) -> None:
+            capture_batch(reads, on_committed=_complete_waiting_hints)
 
         for binding in self.bindings.values():
             if binding.repository_identity is None:
@@ -316,13 +349,14 @@ class ReplayObserver:
                 target.account, target.repo
             ) == (binding.account, binding.repo)]
             result = self._consume(
-                current, on_read=capture, on_read_batch=capture_batch,
+                current, on_read=capture_waiting, on_read_batch=capture_waiting_batch,
                 deferred_scopes=deferred_scopes, **authority,
             )
             if result["status"] != "observed":
                 return result
             for name in totals:
                 totals[name] += result[name]
+        pre_inventory_hints = self._refresh_hints.snapshot()
         for binding in self.bindings.values():
             if (binding.account, binding.repo) not in qualified:
                 continue
@@ -349,6 +383,16 @@ class ReplayObserver:
             scan["outcome"] == "unavailable" for scan in inventories.values()
         )
         repository_targets = self._disk_call(lambda: repositories.plans(inventories, **authority), **authority)
+        complete_repo_keys = {
+            repo_key for repo_key, scan in inventories.items()
+            if scan.get("outcome") == "complete"
+        }
+        known_pairs = {(key[0], key[2]) for key in repository_targets}
+        self._refresh_hints.prune_unknown(
+            pre_inventory_hints,
+            complete_repo_keys=complete_repo_keys,
+            known_pairs=known_pairs,
+        )
         seen = set(prepared)
         while len(prepared) > _MAX_REPOSITORY_READS:
             batch = {key: prepared.pop(key) for key in list(prepared)[:_MAX_REPOSITORY_READS]}
@@ -371,6 +415,7 @@ class ReplayObserver:
         keys = sorted(key for key in repository_targets if key not in seen and key[:2] in qualified)
         if keys:
             current_keys = self._disk_call(lambda: repositories.members(**authority), **authority)
+            # Keep the full un-excluded rings so periodic cursors never skip indices across hinted cycles.
             all_members = [key for key in keys if key in current_keys]
             all_reconcile = [key for key in keys if key not in current_keys]
             members, rotated_members, member_start = self._select_window(
@@ -381,19 +426,39 @@ class ReplayObserver:
                 all_reconcile, self._repository_reconcile_cursor, _MAX_READS,
                 self._deferred_reconcile_resume,
             )
-            selected: list[TargetKey] = []
+            periodic_pool: list[TargetKey] = []
             width = max(1, _MAX_READS - 1)
             for offset in range(0, len(members), width):
-                selected.extend(members[offset:offset + width])
+                periodic_pool.extend(members[offset:offset + width])
                 index = offset // width
                 if index < len(reconcile):
-                    selected.append(reconcile[index])
-            selected.extend(reconcile[(len(members) + width - 1) // width:])
-            selected = selected[:_MAX_REPOSITORY_READS]
+                    periodic_pool.append(reconcile[index])
+            periodic_pool.extend(reconcile[(len(members) + width - 1) // width:])
+            periodic_pool = periodic_pool[:_MAX_REPOSITORY_READS]
+
+            hinted_keys, claimed_hints, has_hint_overflow = self._refresh_hints.select_targets(
+                keys,
+                periodic_runnable_count=len(periodic_pool),
+                max_total=_MAX_REPOSITORY_READS,
+            )
+            if has_hint_overflow:
+                self.last_cycle_needs_hint_followup = True
+            hinted_set = set(hinted_keys)
+            periodic_budget = max(0, _MAX_REPOSITORY_READS - len(hinted_keys))
+            periodic_only = [key for key in periodic_pool if key not in hinted_set][:periodic_budget]
+            # Interleave hinted and periodic lanes so backpressure on one lane cannot starve the other.
+            selected: list[TargetKey] = []
+            for idx in range(max(len(hinted_keys), len(periodic_only))):
+                if idx < len(hinted_keys):
+                    selected.append(hinted_keys[idx])
+                if idx < len(periodic_only):
+                    selected.append(periodic_only[idx])
             selected_set = set(selected)
             selected_members = [key for key in members if key in selected_set]
             selected_reconcile = [key for key in reconcile if key in selected_set]
-            member_keys = set(members)
+            selected_member_set = set(selected_members)
+            selected_reconcile_set = set(selected_reconcile)
+            member_keys = set(members) | {key for key in hinted_keys if key in current_keys}
             completed = [0, 0]
             completed_keys: set[TargetKey] = set()
             deferred_keys: set[TargetKey] = set()
@@ -402,7 +467,16 @@ class ReplayObserver:
                 for key in committed_keys:
                     if key not in completed_keys:
                         completed_keys.add(key)
-                        completed[0 if key in member_keys else 1] += 1
+                        if key in selected_member_set:
+                            completed[0] += 1
+                        elif key in selected_reconcile_set:
+                            completed[1] += 1
+                        claimed_gen = claimed_hints.get((key[0], key[2]))
+                        if claimed_gen is not None:
+                            if self._refresh_hints.complete(key[0], key[2], claimed_gen):
+                                self.last_cycle_hints_completed += 1
+                            elif (key[0], key[2]) in self._refresh_hints.snapshot():
+                                self.last_cycle_needs_hint_followup = True
 
             def progress(target: ObservationTarget, snapshot: PRSnapshot | None) -> None:
                 capture_batch([(target, snapshot)], on_committed=_record_committed)
