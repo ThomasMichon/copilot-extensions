@@ -635,9 +635,12 @@ def test_resolver_routes_driver_member_through_exec_wrapper(
     assert spec["venue"]["provider_command"] == ["/payload/bin/agent-containers"]
     assert member.container_id and spec["venue"]["instance_id"] == member.container_id
     assert spec["venue"]["workspace_folder"] == "/workspaces/example"
+    assert spec["venue"]["repo"] == "example-repo"
     assert spec["user"] == "vscode"
-    with pytest.raises(RuntimeError, match="cannot receive host plugin projection"):
-        resolver.add_related_plugins(spec, ["example-plugin"])
+    resolver.add_related_plugins(spec, ["example-plugin"])
+    assert spec["venue"]["related_plugins"] == [
+        {"source": "example-plugin", "enable": True},
+    ]
     venue = spec["venue"]
     assert venue["transport"] == "driver-exec"
     assert venue["driver"] == "example-driver"
@@ -646,6 +649,62 @@ def test_resolver_routes_driver_member_through_exec_wrapper(
     assert venue["ready"] is True
     assert asyncio.run(resolver.ContainerResolver().target_repo("example-1")) == "example-repo"
     asyncio.run(resolver.ContainerResolver().ensure_ready("example-1"))
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        {
+            "type": "command",
+            "security_profile": "restricted",
+            "venue": {
+                "transport": "provider-exec",
+                "security_profile": "restricted",
+                "configured_security_profile": "restricted",
+                "observed_security_profile": "restricted",
+                "effective_security_profile": "restricted",
+            },
+        },
+        {
+            "type": "command",
+            "security_profile": "trusted",
+            "venue": {
+                "transport": "driver-exec",
+                "security_profile": "restricted",
+                "configured_security_profile": "trusted",
+                "observed_security_profile": "restricted",
+                "effective_security_profile": "restricted",
+            },
+        },
+        {
+            "type": "command",
+            "security_profile": "trusted",
+            "venue": {
+                "transport": "driver-exec",
+                "security_profile": "trusted",
+                "configured_security_profile": "trusted",
+                "observed_security_profile": "trusted",
+                "effective_security_profile": "trusted",
+                "dispatch_only": True,
+            },
+        },
+        {
+            "type": "command",
+            "security_profile": "trusted",
+            "venue": {
+                "transport": "driver-exec",
+                "security_profile": "trusted",
+            },
+        },
+    ],
+    ids=["restricted", "profile-mismatch", "dispatch-only", "missing-effective-profile"],
+)
+def test_add_related_plugins_refuses_non_trusted_or_restricted_specs(
+    spec: dict[str, Any],
+) -> None:
+    with pytest.raises(RuntimeError, match="Restricted containers cannot receive host plugin projection"):
+        resolver.add_related_plugins(spec, ["example-plugin"])
+    assert "related_plugins" not in spec.get("venue", {})
 
 
 def test_namespace_resolve_refuses_conflict_and_invalid_identity(

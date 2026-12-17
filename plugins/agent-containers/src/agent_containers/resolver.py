@@ -94,13 +94,47 @@ def target_repo_for_cli(name: str) -> int:
     return 0
 
 
+def _trusted_driver_exec_venue(spec: dict[str, Any]) -> dict[str, Any] | None:
+    """Return ``spec['venue']`` when it represents a trusted driver-exec member."""
+    venue = spec.get("venue")
+    if not isinstance(venue, dict):
+        return None
+    if (
+        venue.get("transport") != "driver-exec"
+        or venue.get("effective_security_profile") != TRUSTED_PROFILE
+        or venue.get("security_profile") != TRUSTED_PROFILE
+        or spec.get("security_profile") != TRUSTED_PROFILE
+        or venue.get("dispatch_only")
+    ):
+        return None
+    for key in ("configured_security_profile", "observed_security_profile"):
+        if key in venue and venue.get(key) != TRUSTED_PROFILE:
+            return None
+    return venue
+
+
 def add_related_plugins(
     spec: dict[str, Any], sources: list[str | dict[str, Any]],
 ) -> dict[str, Any]:
     if sources:
-        if not spec.get("container"):
+        plugins = [selection_spec(value) for value in sources]
+        container = spec.get("container")
+        if isinstance(container, dict) and container:
+            venue = spec.get("venue")
+            if (
+                spec.get("security_profile") == RESTRICTED_PROFILE
+                or container.get("security_profile") == RESTRICTED_PROFILE
+                or (isinstance(venue, dict) and (
+                    venue.get("effective_security_profile") == RESTRICTED_PROFILE
+                    or venue.get("security_profile") == RESTRICTED_PROFILE
+                ))
+            ):
+                raise RuntimeError("Restricted containers cannot receive host plugin projection")
+            container["related_plugins"] = plugins
+        elif (venue := _trusted_driver_exec_venue(spec)) is not None:
+            venue["related_plugins"] = plugins
+        else:
             raise RuntimeError("Restricted containers cannot receive host plugin projection")
-        spec["container"]["related_plugins"] = [selection_spec(value) for value in sources]
     return spec
 
 
@@ -837,6 +871,9 @@ class ContainerResolver:
                 # no agent-worktrees inside the member (#13366).
                 spec["venue"]["portable_receiving_policy"] = {"version": 1}
                 spec["venue"]["provider_command"] = payload_command_argv()
+                repo = getattr(info, "repo", None) or fleet.repo
+                if repo:
+                    spec["venue"]["repo"] = repo
         if driver_exec_only and (plan is None or plan.ssh):
             raise RuntimeError("Namespace resolution requires a driver-exec member; SSH was not prepared")
         if not restricted and (plan is None or plan.ssh):

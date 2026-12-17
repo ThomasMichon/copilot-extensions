@@ -464,7 +464,12 @@ async def venue_plugin_plan(
     from .session_host.container_transport import _run_provider
     from .transport import _reresolve_stale_interpreter
 
-    if target.get("security_profile") == "restricted":
+    if (
+        target.get("security_profile") == "restricted"
+        or target.get("effective_security_profile") == "restricted"
+        or target.get("configured_security_profile") == "restricted"
+        or target.get("observed_security_profile") == "restricted"
+    ):
         raise RuntimeError("Restricted venues cannot receive host plugin projection")
     if controller_cwd is None:
         from .spawn_target import REQUEST_OVERRIDES_KEY

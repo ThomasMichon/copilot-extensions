@@ -1597,6 +1597,47 @@ class TestPluginInjectionContract:
         assert call.await_args.kwargs["extra_plugins"] == refs
 
     @pytest.mark.asyncio
+    async def test_related_metadata_wired_on_trusted_driver_exec_venue_only(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from unittest.mock import AsyncMock
+
+        r = AgentResolver({}, {})
+        refs = [PluginRef("a@m"), PluginRef("b@m", enable=False)]
+        trusted_target = SpawnTarget(
+            type="command",
+            spawn_command=["provider"],
+            venue={
+                "transport": "driver-exec",
+                "security_profile": "trusted",
+                "configured_security_profile": "trusted",
+                "observed_security_profile": "trusted",
+                "effective_security_profile": "trusted",
+            },
+        )
+        monkeypatch.setattr(r, "_related_plugins_for", AsyncMock(return_value=refs))
+        monkeypatch.setattr(r, "_call_resolver", AsyncMock(return_value=trusted_target))
+        resolved = await r._resolve_with_plugins(_PluginAwareResolver(), "driver-1")
+        assert resolved.venue is not None
+        assert resolved.venue["related_plugins"] == [
+            {"source": "a@m", "enable": True}, {"source": "b@m", "enable": False},
+        ]
+
+        restricted_target = SpawnTarget(
+            type="command",
+            spawn_command=["provider"],
+            venue={
+                "transport": "provider-exec",
+                "security_profile": "restricted",
+                "effective_security_profile": "restricted",
+            },
+        )
+        monkeypatch.setattr(r, "_call_resolver", AsyncMock(return_value=restricted_target))
+        resolved_restricted = await r._resolve_with_plugins(_PluginAwareResolver(), "restricted-1")
+        assert resolved_restricted.venue is not None
+        assert "related_plugins" not in resolved_restricted.venue
+
+    @pytest.mark.asyncio
     async def test_legacy_resolver_without_kwarg_still_works(self) -> None:
         # _MockResolver.resolve has no extra_plugins kwarg; with empty sourcing
         # (the default) it must resolve fine.
