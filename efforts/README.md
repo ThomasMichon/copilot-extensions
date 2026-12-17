@@ -8,9 +8,6 @@ that pattern to this repository.
 
 ## Active effort index
 
-[Compact plugin discovery](active/compact-plugin-discovery/README.md) tracks
-the default command and capability pointers for #16730.
-
 The [Native ADO Worker Credentials](active/native-ado-worker-credentials/README.md)
 plan addresses #16470 through the existing credential owner and native publication
 path, with immutable worker policy and separate rollout authorization.
@@ -211,6 +208,7 @@ new behavior, nor permission to resume held implementation or deployment.
 
 | Effort | Outcome | Coordination |
 |--------|---------|--------------|
+| [Compact plugin discovery](2026/12/17%20compact-plugin-discovery/README.md) | All 25 plugins advertise a command or skill; rule sources reduced by 61%. | #16730, #16731, #16733 |
 | [Architecture, Vision, and CLI-Surface Simplification](2026/12/13%20architecture-and-cli-simplification/README.md) | Done; Phases 1–4 (`#16262`–`#16351`) promoted to `main` (`#16358`), 19 KillSwitch GUIDs (`1.02 ms` revert), `PATH`-first `[CLI-RELEARN]`, `libs/cli-core`, and 5 orchestration drills qualified across Windows and Linux | #16260; preserves #7028 (`source-managed-runtime-installs`) and #7947 (`reconstructible-runtime-state`) |
 | [Conflict-Free Submissions](2026/12/13%20conflict-free-submissions/README.md) | Done; derived unit packet, retired same-PR hash pins, contribution rule and weekly conflict-hotspot report merged | #15653; Phase 6 measurement in #15725 |
 | [Vault Cache Observation](2026/12/13%20vault-cache-observation/README.md) | Done; implementation released and isolated Windows observation packet qualified | #14983; preserves #12900 maintenance and existing protection/lifecycle owners; no production rollout or consumer acceptance |
