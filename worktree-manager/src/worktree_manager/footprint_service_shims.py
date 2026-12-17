@@ -1,0 +1,203 @@
+"""Retained legacy-footprint service-entrypoint shims for Windows and POSIX.
+
+When a migrated machine runs under ``install-footprint=new``, retained scheduled
+tasks or systemd units may still launch legacy ``~/.<app>/bin/<entrypoint>``
+scripts. These shims preserve each launcher's exact platform CLI contract while
+redirecting both the Python interpreter and the application's state-root
+environment variable to ``~/.copilot-extensions/apps/<app>``.
+"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+_LOGGER_REPO_ENV_LINE_RE = re.compile(
+    r"^\$env:(AGENT_LOGGER_REPO_CONFIG|AGENT_WORKTREES_REPOS_YAML)\s*=\s*'(?:[^']|'')*'$"
+)
+
+
+def extract_logger_repo_config_lines(text: str) -> tuple[str, ...]:
+    """Extract literal repository-config assignments from ``session-sync-task.ps1``."""
+    found: dict[str, str] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        match = _LOGGER_REPO_ENV_LINE_RE.fullmatch(line)
+        if match and match.group(1) not in found:
+            found[match.group(1)] = line
+    return tuple(
+        found[key]
+        for key in ("AGENT_LOGGER_REPO_CONFIG", "AGENT_WORKTREES_REPOS_YAML")
+        if key in found
+    )
+
+
+def _ps1_select_python_block(app: str, root_env: str) -> str:
+    return (
+        "$profileRoot = if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }\n"
+        f"$newRoot = Join-Path (Join-Path (Join-Path $profileRoot '.copilot-extensions') 'apps') '{app}'\n"
+        f"[Environment]::SetEnvironmentVariable('{root_env}', $newRoot)\n"
+        "$env:AGENT_RT_ROOT = $newRoot\n"
+        "$verFile = Join-Path $newRoot 'current-version'\n"
+        "if (-not (Test-Path -LiteralPath $verFile -PathType Leaf)) {\n"
+        f"    throw \"Selected application '{app}' has no current-version at $verFile\"\n"
+        "}\n"
+        "$ver = (Get-Content -LiteralPath $verFile -Raw).Trim()\n"
+        "$slot = Join-Path (Join-Path $newRoot 'versions') $ver\n"
+        "$py = $null\n"
+        "foreach ($rel in @('.venv\\Scripts\\python.exe', '.venv\\bin\\python')) {\n"
+        "    $cand = Join-Path $slot $rel\n"
+        "    if (Test-Path -LiteralPath $cand -PathType Leaf) { $py = $cand; break }\n"
+        "}\n"
+        "if (-not $py) { throw \"Selected application interpreter not found under $slot\" }\n"
+    )
+
+
+def codespaces_owner_ps1_shim(marker: str) -> str:
+    """PowerShell shim matching ``plugins/agent-codespaces/scripts/codespaces-owner.ps1``."""
+    return (
+        "param([switch]$EnsureSelected)\n"
+        f"# {marker}\n"
+        "$ErrorActionPreference = 'Stop'\n"
+        "if ($EnsureSelected -and $args.Count) {\n"
+        "    throw 'Selected-owner ensure does not accept command arguments.'\n"
+        "}\n"
+        "$_arguments = @($args)\n"
+        + _ps1_select_python_block("agent-codespaces", "AGENT_CODESPACES_HOME")
+        + "Remove-Item Env:PYTHONHOME, Env:PYTHONPATH -ErrorAction SilentlyContinue\n"
+        "$env:PYTHONUTF8 = '1'\n"
+        "$_previousLocation = Get-Location\n"
+        "try {\n"
+        "    Set-Location -LiteralPath $newRoot\n"
+        "    $ErrorActionPreference = 'Continue'\n"
+        "    if ($EnsureSelected) {\n"
+        "        & $py -I -B -X utf8 -c "
+        "'from agent_codespaces.connection_owner import ensure_owner_running; "
+        "raise SystemExit(0 if ensure_owner_running(None) else 1)'\n"
+        "    } elseif ($PSVersionTable.PSVersion -lt [version]'7.3' -or\n"
+        "        (Get-Variable PSNativeCommandArgumentPassing -ValueOnly -ErrorAction SilentlyContinue) -eq 'Legacy') {\n"
+        "        $_json = ConvertTo-Json -InputObject $_arguments -Compress\n"
+        "        $_encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($_json))\n"
+        "        $_bootstrap = \"import base64,json,runpy,sys;sys.argv=['agent_codespaces']+"
+        "json.loads(base64.b64decode(sys.argv[1]));"
+        "runpy.run_module('agent_codespaces',run_name='__main__',alter_sys=True)\"\n"
+        "        & $py -I -B -X utf8 -c $_bootstrap $_encoded\n"
+        "    } else {\n"
+        "        & $py -I -B -X utf8 -m agent_codespaces @_arguments\n"
+        "    }\n"
+        "    $_exitCode = $LASTEXITCODE\n"
+        "} finally {\n"
+        "    Set-Location -LiteralPath $_previousLocation.ProviderPath\n"
+        "}\n"
+        "exit $_exitCode\n"
+    )
+
+
+def logger_sync_task_ps1_shim(
+    marker: str, *, repo_config_lines: tuple[str, ...] = (),
+) -> str:
+    """PowerShell shim matching ``bin/session-sync-task.ps1`` (from ``logger-sync.ps1``)."""
+    repo_block = "".join(f"{line}\n" for line in repo_config_lines)
+    return (
+        f"# {marker}\n"
+        "$ErrorActionPreference = 'Stop'\n"
+        "if ($args.Count) {\n"
+        "    throw 'Scheduled Logger sync does not accept command arguments.'\n"
+        "}\n"
+        + _ps1_select_python_block("agent-logger", "AGENT_LOGGER_HOME")
+        + repo_block
+        + "Remove-Item Env:PYTHONHOME, Env:PYTHONPATH -ErrorAction SilentlyContinue\n"
+        "$env:PYTHONUTF8 = '1'\n"
+        "$_previousLocation = Get-Location\n"
+        "try {\n"
+        "    Set-Location -LiteralPath $newRoot\n"
+        "    $ErrorActionPreference = 'Continue'\n"
+        "    $_exitCode = 1\n"
+        "    $LASTEXITCODE = 1\n"
+        "    & $py -I -B -X utf8 -m agent_logger.sync.engine run --prune\n"
+        "    $_commandSucceeded = $?\n"
+        "    if ($_commandSucceeded -or ($LASTEXITCODE -is [int] -and $LASTEXITCODE -ne 0)) {\n"
+        "        $_exitCode = $LASTEXITCODE\n"
+        "    }\n"
+        "} finally {\n"
+        "    Set-Location -LiteralPath $_previousLocation.ProviderPath\n"
+        "}\n"
+        "exit $_exitCode\n"
+    )
+
+
+def _sh_service_entrypoint_shim(
+    marker: str,
+    app: str,
+    root_env: str,
+    module_args: tuple[str, ...],
+    *,
+    chdir_root: bool = False,
+) -> str:
+    mod_tokens = " ".join(f"'{tok}'" for tok in module_args)
+    cd_line = 'cd -- "$new_root"\n' if chdir_root else ""
+    return (
+        "#!/bin/sh\n"
+        f"# {marker}\n"
+        "set -eu\n"
+        'profile="${HOME:-${USERPROFILE:-}}"\n'
+        f'new_root="$profile/.copilot-extensions/apps/{app}"\n'
+        f'export {root_env}="$new_root"\n'
+        'export AGENT_RT_ROOT="$new_root"\n'
+        'ver="$(tr -d \' \\t\\r\\n\' < "$new_root/current-version")"\n'
+        'slot="$new_root/versions/$ver"\n'
+        'if [ -x "$slot/.venv/bin/python" ]; then\n'
+        '    py="$slot/.venv/bin/python"\n'
+        'elif [ -f "$slot/.venv/Scripts/python.exe" ]; then\n'
+        '    py="$slot/.venv/Scripts/python.exe"\n'
+        "else\n"
+        '    echo "Selected application interpreter not found under $slot" >&2\n'
+        "    exit 126\n"
+        "fi\n"
+        "unset PYTHONHOME PYTHONPATH\n"
+        "export PYTHONUTF8=1\n"
+        f"{cd_line}"
+        f'exec "$py" -I -B -X utf8 -m {mod_tokens} "$@"\n'
+    )
+
+
+def collect_service_targets(
+    legacy_bin: Path, app: str, *, marker: str,
+) -> list[tuple[Path, bytes, bool]]:
+    """Collect retained service-entrypoint shim targets present under ``legacy_bin``."""
+    targets: list[tuple[Path, bytes, bool]] = []
+    if app == "agent-codespaces":
+        ps1_dest = legacy_bin / "codespaces-owner.ps1"
+        if ps1_dest.is_file() and not ps1_dest.is_symlink():
+            targets.append((ps1_dest, codespaces_owner_ps1_shim(marker).encode("utf-8"), False))
+        sh_dest = legacy_bin / "codespaces-owner.sh"
+        if sh_dest.is_file() and not sh_dest.is_symlink():
+            targets.append((
+                sh_dest,
+                _sh_service_entrypoint_shim(
+                    marker, "agent-codespaces", "AGENT_CODESPACES_HOME",
+                    ("agent_codespaces", "owner"), chdir_root=True,
+                ).encode("utf-8"),
+                True,
+            ))
+    elif app == "agent-logger":
+        ps1_dest = legacy_bin / "session-sync-task.ps1"
+        if ps1_dest.is_file() and not ps1_dest.is_symlink():
+            existing = ps1_dest.read_text(encoding="utf-8", errors="replace")
+            repo_lines = extract_logger_repo_config_lines(existing)
+            targets.append((
+                ps1_dest,
+                logger_sync_task_ps1_shim(marker, repo_config_lines=repo_lines).encode("utf-8"),
+                False,
+            ))
+        sh_dest = legacy_bin / "logger-sync.sh"
+        if sh_dest.is_file() and not sh_dest.is_symlink():
+            targets.append((
+                sh_dest,
+                _sh_service_entrypoint_shim(
+                    marker, "agent-logger", "AGENT_LOGGER_HOME",
+                    ("agent_logger.sync.engine",),
+                ).encode("utf-8"),
+                True,
+            ))
+    return targets

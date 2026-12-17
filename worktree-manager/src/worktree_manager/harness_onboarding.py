@@ -170,8 +170,9 @@ def _refresh_onboarded_overlays(
         migration_services.scrubbed_environment(), home, "agent-worktrees", "new",
         pin_root=pin_root,
     )
-    if local_promoted_folder is not None and not env.get(promoted_footprint.OVERRIDE_ENV):
+    if local_promoted_folder is not None:
         env[promoted_footprint.OVERRIDE_ENV] = str(local_promoted_folder)
+        env.pop(promoted_footprint.OVERRIDE_DISABLE_ENV, None)
     args = ["refresh-promoted-overlays", "--json"]
     for anchor_path in anchors.values():
         args.extend(["--checkout", str(anchor_path)])
