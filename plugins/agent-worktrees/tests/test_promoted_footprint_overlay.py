@@ -1447,3 +1447,57 @@ def test_unchanged_sync_fast_path_skips_git_and_ledger_writes_and_worker_marks_r
     assert doc["extraKnownMarketplaces"]["copilot-extensions"]["source"]["path"] == const_market.as_posix()
 
 
+def test_non_utf8_git_exclude_falls_back_cleanly_and_checkout_lock_respects_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+
+    suite_root = tmp_path / "suite-state"
+    monkeypatch.setattr(pfo, "default_suite_root", lambda: suite_root)
+    footprint = tmp_path / "local-promoted"
+    _make_constant_promoted_footprint(footprint, commit="f" * 40)
+    _write_override_config(suite_root, footprint)
+    monkeypatch.delenv(OVERRIDE_ENV, raising=False)
+    monkeypatch.delenv("COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT_DISABLE", raising=False)
+
+    # 1. Non-UTF-8 bytes in .git/info/exclude fall back cleanly instead of raising UnicodeDecodeError.
+    wt = _init_git_repo(tmp_path / "non-utf8-exclude-wt")
+    first = pfo.sync_checkout_overlay(wt, suite_root=suite_root, env={}, ensure_trust=False)
+    assert first["action"] == "stamped"
+    exclude_file = wt / ".git" / "info" / "exclude"
+    exclude_file.write_bytes(b"# Windows-1252 comment: caf\xe9\n/.github/copilot/settings.local.json\n")
+    assert pfo._git_exclude_already_present(wt) is False
+    second = pfo.sync_checkout_overlay_best_effort(wt, suite_root=suite_root, env={}, ensure_trust=False)
+    assert second["action"] == "unchanged"
+    assert second["changed"] is False
+
+    # 2. Contention on the checkout overlay transaction lock honors short lock_timeout without stalling 30s.
+    import threading
+
+    settings_path = wt / ".github" / "copilot" / "settings.local.json"
+    lock_target = knowledge_plugins._overlay_lock_target(settings_path)
+    lock_held = threading.Event()
+    release_lock = threading.Event()
+
+    def _hold_lock() -> None:
+        with tracking._RecordLock(lock_target, timeout=5.0, require_sidecar=True):
+            lock_held.set()
+            release_lock.wait(timeout=10.0)
+
+    holder = threading.Thread(target=_hold_lock, daemon=True)
+    holder.start()
+    assert lock_held.wait(timeout=5.0)
+    try:
+        started = time.monotonic()
+        contended = pfo.sync_checkout_overlay_best_effort(
+            wt, suite_root=suite_root, env={}, ensure_trust=False, lock_timeout=0.05,
+        )
+        elapsed = time.monotonic() - started
+    finally:
+        release_lock.set()
+        holder.join(timeout=5.0)
+    assert contended["action"] == "error"
+    assert elapsed < 5.0
+
+
+

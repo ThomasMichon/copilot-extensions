@@ -1457,13 +1457,17 @@ def test_shims_migrate_runtime_root_pointers_and_all_app_resolvers_with_rollback
         pointer.parent.mkdir(parents=True, exist_ok=True)
         pointer.write_text(f"{home / ('.' + app)}\n", encoding="utf-8")
 
-    # Seed legacy bin/resolve-runtime.{ps1,sh,cmd} for non-worktrees migrated apps.
+    # Seed legacy bin/resolve-runtime.{ps1,sh} and retained service entrypoints.
     cs_bin = home / ".agent-codespaces" / "bin"
     cs_bin.mkdir(parents=True, exist_ok=True)
     orig_cs_ps1 = "# original codespaces resolver\n$AgentRtPy = 'legacy'\n"
     orig_cs_sh = "#!/bin/sh\nAGENT_RT_PY='legacy'\n"
+    orig_owner_ps1 = "# original codespaces-owner\n"
+    orig_owner_sh = "#!/bin/sh\necho original\n"
     (cs_bin / "resolve-runtime.ps1").write_text(orig_cs_ps1, encoding="utf-8")
     (cs_bin / "resolve-runtime.sh").write_text(orig_cs_sh, encoding="utf-8")
+    (cs_bin / "codespaces-owner.ps1").write_text(orig_owner_ps1, encoding="utf-8")
+    (cs_bin / "codespaces-owner.sh").write_text(orig_owner_sh, encoding="utf-8")
 
     installed = shims.install(home)
     assert installed["status"] == "installed"
@@ -1474,19 +1478,30 @@ def test_shims_migrate_runtime_root_pointers_and_all_app_resolvers_with_rollback
     # Protected SSH carrier pointer is never touched.
     assert (suite / "agent-ssh" / "runtime-root").read_text(encoding="utf-8").strip() == str(home / ".agent-ssh")
 
-    # Non-worktrees app resolve-runtime.{ps1,sh} are shimmed with default_app=agent-codespaces.
+    # Non-worktrees app resolve-runtime.{ps1,sh} preserve the trace-contract header required by runtime-gate.
     shimmed_ps1 = (cs_bin / "resolve-runtime.ps1").read_text(encoding="utf-8")
     shimmed_sh = (cs_bin / "resolve-runtime.sh").read_text(encoding="utf-8")
     assert shims.SHIM_MARKER in shimmed_ps1 and ".agent-codespaces" in shimmed_ps1
+    assert "# Trace contract: normal/read-only/ready-v1" in shimmed_ps1
     assert shims.SHIM_MARKER in shimmed_sh and ".agent-codespaces" in shimmed_sh
+    assert "# Trace contract: normal/read-only/ready-v1" in shimmed_sh
 
-    # Rollback restores both runtime-root pointers and legacy resolve-runtime.* byte-for-byte.
+    # Retained service entrypoints (codespaces-owner.{ps1,sh}) forward BOTH interpreter and state root.
+    owner_ps1 = (cs_bin / "codespaces-owner.ps1").read_text(encoding="utf-8")
+    owner_sh = (cs_bin / "codespaces-owner.sh").read_text(encoding="utf-8")
+    assert shims.SHIM_MARKER in owner_ps1 and "AGENT_CODESPACES_HOME" in owner_ps1
+    assert "agent_codespaces" in owner_ps1 and "owner" in owner_ps1
+    assert shims.SHIM_MARKER in owner_sh and 'export AGENT_CODESPACES_HOME="$new_root"' in owner_sh
+
+    # Rollback restores runtime-root pointers, resolvers, and service entrypoints byte-for-byte.
     removed = shims.remove(home)
     assert removed["status"] == "removed"
     for app in ("agent-worktrees", "agent-codespaces", "agent-dispatch"):
         assert (suite / app / "runtime-root").read_text(encoding="utf-8") == f"{home / ('.' + app)}\n"
     assert (cs_bin / "resolve-runtime.ps1").read_text(encoding="utf-8") == orig_cs_ps1
     assert (cs_bin / "resolve-runtime.sh").read_text(encoding="utf-8") == orig_cs_sh
+    assert (cs_bin / "codespaces-owner.ps1").read_text(encoding="utf-8") == orig_owner_ps1
+    assert (cs_bin / "codespaces-owner.sh").read_text(encoding="utf-8") == orig_owner_sh
 
 
 

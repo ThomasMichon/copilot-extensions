@@ -341,6 +341,7 @@ def _cmd_launcher_shim(app: str, cmd: str, root_env: str | None = None) -> str:
 def _resolve_runtime_ps1_shim(default_app: str = "agent-worktrees") -> str:
     return (
         f"# {SHIM_MARKER}\n"
+        "# Trace contract: normal/read-only/ready-v1\n"
         "param([ValidateSet('normal', 'read-only', 'ready')][string]$TraceMode = 'normal')\n"
         "$AgentRtPy = $null\n"
         "$AwPy = $null\n"
@@ -375,6 +376,7 @@ def _resolve_runtime_sh_shim(default_app: str = "agent-worktrees") -> str:
     return (
         "# shellcheck shell=sh\n"
         f"# {SHIM_MARKER}\n"
+        "# Trace contract: normal/read-only/ready-v1\n"
         'AGENT_RT_PY=""\n'
         'AW_PY=""\n'
         '_rt_profile="${HOME:-${USERPROFILE:-}}"\n'
@@ -435,6 +437,70 @@ def _resolve_runtime_cmd_shim(default_app: str = "agent-worktrees") -> str:
         '    set "AGENT_RT_PY=%_CE_PY%"\r\n'
         '    set "AW_PY=%_CE_PY%"\r\n'
         ")\r\n"
+    )
+
+
+_RETAINED_SERVICE_ENTRYPOINTS: dict[str, tuple[tuple[str, str, tuple[str, ...]], ...]] = {
+    "agent-codespaces": (
+        ("codespaces-owner", "AGENT_CODESPACES_HOME", ("agent_codespaces", "owner")),
+    ),
+    "agent-logger": (
+        ("logger-sync", "AGENT_LOGGER_HOME", ("agent_logger.sync.engine",)),
+    ),
+}
+
+
+def _service_entrypoint_ps1_shim(app: str, root_env: str, module_args: tuple[str, ...]) -> str:
+    mod_tokens = ", ".join(f"'{tok}'" for tok in module_args)
+    return (
+        f"# {SHIM_MARKER}\n"
+        "$ErrorActionPreference = 'Stop'\n"
+        "$profileRoot = if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }\n"
+        f"$newRoot = Join-Path (Join-Path (Join-Path $profileRoot '.copilot-extensions') 'apps') '{app}'\n"
+        f"[Environment]::SetEnvironmentVariable('{root_env}', $newRoot)\n"
+        "$env:AGENT_RT_ROOT = $newRoot\n"
+        "$verFile = Join-Path $newRoot 'current-version'\n"
+        "if (-not (Test-Path -LiteralPath $verFile -PathType Leaf)) {\n"
+        f"    throw \"Selected application '{app}' has no current-version at $verFile\"\n"
+        "}\n"
+        "$ver = (Get-Content -LiteralPath $verFile -Raw).Trim()\n"
+        "$slot = Join-Path (Join-Path $newRoot 'versions') $ver\n"
+        "$py = $null\n"
+        "foreach ($rel in @('.venv\\Scripts\\python.exe', '.venv\\bin\\python')) {\n"
+        "    $cand = Join-Path $slot $rel\n"
+        "    if (Test-Path -LiteralPath $cand -PathType Leaf) { $py = $cand; break }\n"
+        "}\n"
+        "if (-not $py) { throw \"Selected application interpreter not found under $slot\" }\n"
+        "Remove-Item Env:PYTHONHOME, Env:PYTHONPATH -ErrorAction SilentlyContinue\n"
+        "$env:PYTHONUTF8 = '1'\n"
+        f"& $py -I -B -X utf8 -m @({mod_tokens}) @args\n"
+        "exit $LASTEXITCODE\n"
+    )
+
+
+def _service_entrypoint_sh_shim(app: str, root_env: str, module_args: tuple[str, ...]) -> str:
+    mod_tokens = " ".join(f"'{tok}'" for tok in module_args)
+    return (
+        "#!/bin/sh\n"
+        f"# {SHIM_MARKER}\n"
+        "set -eu\n"
+        'profile="${HOME:-${USERPROFILE:-}}"\n'
+        f'new_root="$profile/.copilot-extensions/apps/{app}"\n'
+        f'export {root_env}="$new_root"\n'
+        'export AGENT_RT_ROOT="$new_root"\n'
+        'ver="$(tr -d \' \\t\\r\\n\' < "$new_root/current-version")"\n'
+        'slot="$new_root/versions/$ver"\n'
+        'if [ -x "$slot/.venv/bin/python" ]; then\n'
+        '    py="$slot/.venv/bin/python"\n'
+        'elif [ -f "$slot/.venv/Scripts/python.exe" ]; then\n'
+        '    py="$slot/.venv/Scripts/python.exe"\n'
+        "else\n"
+        '    echo "Selected application interpreter not found under $slot" >&2\n'
+        "    exit 126\n"
+        "fi\n"
+        "unset PYTHONHOME PYTHONPATH\n"
+        "export PYTHONUTF8=1\n"
+        f'exec "$py" -I -B -X utf8 -m {mod_tokens} "$@"\n'
     )
 
 
@@ -568,6 +634,14 @@ def _collect_targets(home: Path) -> list[tuple[Path, bytes, bool]]:
                     dest = legacy_root / "bin" / name
                     if dest.is_file() and not dest.is_symlink():
                         targets.append((dest, content, executable))
+                for stem, svc_env, mod_args in _RETAINED_SERVICE_ENTRYPOINTS.get(app, ()):
+                    for suffix, content, executable in (
+                        (".ps1", _service_entrypoint_ps1_shim(app, svc_env, mod_args).encode("utf-8"), False),
+                        (".sh", _service_entrypoint_sh_shim(app, svc_env, mod_args).encode("utf-8"), True),
+                    ):
+                        dest = legacy_root / "bin" / f"{stem}{suffix}"
+                        if dest.is_file() and not dest.is_symlink():
+                            targets.append((dest, content, executable))
         runtime_root_pointer = states.suite_root(home) / app / "runtime-root"
         if runtime_root_pointer.is_file() and not runtime_root_pointer.is_symlink():
             new_app_root = states.suite_root(home) / "apps" / app

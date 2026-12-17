@@ -372,7 +372,7 @@ def _git_exclude_already_present(checkout: Path) -> bool:
         if not exclude_path.is_file() or exclude_path.is_symlink():
             return False
         return _GIT_EXCLUDE_RULE in [line.strip() for line in exclude_path.read_text(encoding="utf-8").splitlines()]
-    except OSError:
+    except (OSError, UnicodeError):
         return False
 
 
@@ -426,7 +426,7 @@ def sync_checkout_overlay(
                 "trusted": False,
             }
 
-    with kp._overlay_transaction(settings_path):
+    with kp._overlay_transaction(settings_path, timeout=lock_timeout):
         _check_ordinary_checkout_settings(checkout, settings_path)
         prior = _read_ledger_entry(ledger_file, entry_key, lock_timeout=lock_timeout)
         prior_value = prior.get("value") if isinstance(prior, dict) else None
