@@ -316,6 +316,97 @@ def test_custody_conduit_and_host_accept_extended_length_root_spelling(
     assert cfg == "demo"
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows extended-length spelling")
+@pytest.mark.parametrize("request_kind", ["plain", "extended"])
+@pytest.mark.parametrize("backend_kind", ["plain", "extended"])
+async def test_run_backend_echoes_validated_root_for_legacy_custody_host_ack(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    request_kind: str, backend_kind: str,
+) -> None:
+    from agent_mcp import backend as _backend
+    from agent_mcp import custody_contract as _custody_contract
+    from agent_mcp import execution_context as _execution_context
+    from agent_mcp import request_context as _request_context
+
+    root = tmp_path / "install"
+    root.mkdir()
+    version = "0.6.1-dev1+source." + "c" * 40 + "." + "0" * 15 + "3"
+    (root / "current-version").write_text(version, encoding="utf-8")
+    plain = str(root.resolve())
+    extended = "\\\\?\\" + plain
+    request_root_str = plain if request_kind == "plain" else extended
+    backend_root = Path(plain if backend_kind == "plain" else extended)
+
+    sent: list[dict[str, Any]] = []
+
+    async def fake_send(_writer: Any, message: dict[str, Any]) -> None:
+        sent.append(message)
+
+    server = SimpleNamespace(
+        _token="tok",
+        _runtime_root=backend_root,
+        _version=version,
+        _draining=False,
+        _closing=False,
+        _attached=0,
+        _send=fake_send,
+        _touch=lambda: None,
+    )
+
+    class _NoopSession:
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        async def run(self) -> None:
+            return None
+
+    monkeypatch.setattr(_incoming, "launch_generation", lambda: version)
+    monkeypatch.setattr(
+        _execution_context, "load_config", lambda bridge, _req, _loader, **_kw: bridge,
+    )
+    monkeypatch.setattr(_backend, "BackendSession", _NoopSession)
+
+    await _backend.run_backend(
+        server,
+        {
+            "token": "tok",
+            "contract": _custody_contract.CONTRACT,
+            "bridge": "demo",
+            "epoch": 1,
+            "generation": version,
+            "runtime_root": request_root_str,
+            "configuration_context": _request_context.capture_context("demo"),
+        },
+        cast(Any, SimpleNamespace()),
+        cast(Any, SimpleNamespace()),
+    )
+    assert len(sent) == 1
+    ack = sent[0]
+    assert ack["ok"] is True
+    # Legacy custody hosts check ack.get("runtime_root") == str(self.root) with raw string equality:
+    assert ack["runtime_root"] == request_root_str
+
+    # Foreign root is still rejected before sending any admission acknowledgement.
+    sent.clear()
+    foreign = tmp_path / "foreign"
+    foreign.mkdir()
+    await _backend.run_backend(
+        server,
+        {
+            "token": "tok",
+            "contract": _custody_contract.CONTRACT,
+            "bridge": "demo",
+            "epoch": 1,
+            "generation": version,
+            "runtime_root": str(foreign),
+            "configuration_context": _request_context.capture_context("demo"),
+        },
+        cast(Any, SimpleNamespace()),
+        cast(Any, SimpleNamespace()),
+    )
+    assert len(sent) == 1 and sent[0]["ok"] is False
+
+
 def test_installation_root_refuses_relative_spelling(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
