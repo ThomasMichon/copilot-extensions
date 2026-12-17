@@ -555,7 +555,7 @@ def _create_worktree_core(
             "caller_worktree": caller_worktree, "owner_ref": owner_ref,
             "dispatch_attempt": dispatch_attempt, "launch_preflight": launch_preflight,
             "recovery": recovery, "bound_agent": bound_agent,
-            "sparse_paths": list(resolved_sparse.persisted_paths()) if resolved_sparse is not None else None,
+            "sparse_paths": list(resolved_sparse.effective_patterns()) if resolved_sparse is not None else None,
             "sparse_mode": resolved_sparse.mode if resolved_sparse is not None else None,
             "no_pair": no_pair, "pending_seed": pending_seed,
             "defer_projections": defer_projections,

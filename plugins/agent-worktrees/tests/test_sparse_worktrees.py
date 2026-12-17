@@ -64,6 +64,13 @@ class TestSparseValidation:
         with pytest.raises(ValueError):
             sparse_checkout.normalize_sparse_path(bad)
 
+    def test_effective_patterns_distinguish_inherited_unanchored_from_explicit_literal(self) -> None:
+        inherited = sparse_checkout.SparseCheckoutSpec(mode="no-cone", paths=(), raw_patterns=("foo",))
+        explicit = sparse_checkout.SparseCheckoutSpec(mode="no-cone", paths=("foo",))
+        assert inherited.effective_patterns() == ("foo",)
+        assert explicit.effective_patterns() == ("/foo/",)
+        assert inherited.effective_patterns() != explicit.effective_patterns()
+
     def test_escapes_metacharacters_in_literal_no_cone_patterns(self) -> None:
         spec = sparse_checkout.SparseCheckoutSpec(
             mode="no-cone", paths=("apps/[id]", "apps/a*b", "apps/q?mark"),

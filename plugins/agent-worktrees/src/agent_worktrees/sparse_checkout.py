@@ -35,6 +35,9 @@ class SparseCheckoutSpec:
     def persisted_paths(self) -> tuple[str, ...]:
         return self.raw_patterns if self.raw_patterns else self.paths
 
+    def effective_patterns(self) -> tuple[str, ...]:
+        return tuple(self.non_cone_patterns()) if self.mode == "no-cone" else self.paths
+
     def non_cone_patterns(self) -> list[str]:
         if self.raw_patterns:
             return list(self.raw_patterns)
