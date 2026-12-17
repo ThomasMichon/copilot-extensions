@@ -205,6 +205,8 @@ def claims_sweep(
                 bool,
                 tuple[int, int, int, int] | None,
                 str | None,
+                str | None,
+                Any,
             ],
         ] = {}
         for claim in rec.resources:
@@ -223,14 +225,25 @@ def claims_sweep(
                 child_existed = bool(child_path is not None and child_path.exists())
                 hist_before = _history_stat_sig()
                 anchor_path = _child_anchor_path(claim.ref, config)
+                parsed_child = tracking_claims.parse_claim_ref(claim.ref)
+                child_wid = parsed_child.worktree_id if parsed_child is not None else None
                 # Collect HEAD snapshots ONCE per anchor OUTSIDE the record lock.
                 if anchor_path and anchor_path not in anchor_snaps_before:
                     anchor_snaps_before[anchor_path] = (
                         sweep_worktree.collect_anchor_head_snapshots(anchor_path)
                     )
+                branch_ref_sig_before = (
+                    sweep_worktree.child_branch_ref_sig(anchor_path, child_wid)
+                    if anchor_path and child_wid else None
+                )
                 verdicts[key] = _judge(claim)
                 worktree_guards[key] = (
-                    child_path, child_existed, hist_before, anchor_path,
+                    child_path,
+                    child_existed,
+                    hist_before,
+                    anchor_path,
+                    child_wid,
+                    branch_ref_sig_before,
                 )
             else:
                 verdicts[key] = _judge(claim)
@@ -248,7 +261,14 @@ def claims_sweep(
                     guard = worktree_guards.get(key)
                     checked = verdict
                     if guard is not None:
-                        child_path, child_existed, hist_before, anchor_path = guard
+                        (
+                            child_path,
+                            child_existed,
+                            hist_before,
+                            anchor_path,
+                            child_wid,
+                            branch_ref_sig_before,
+                        ) = guard
                         # Revalidate via pre-collected targeted stat() only (zero Git
                         # and zero directory walks under the parent lock), memoized
                         # once per anchor and once per claim.
@@ -259,6 +279,13 @@ def claims_sweep(
                         ):
                             checked = (None, None)
                         elif _history_stat_sig() != hist_before:
+                            checked = (None, None)
+                        elif (
+                            anchor_path
+                            and child_wid
+                            and sweep_worktree.child_branch_ref_sig(anchor_path, child_wid)
+                            != branch_ref_sig_before
+                        ):
                             checked = (None, None)
                         elif anchor_path:
                             if anchor_path not in anchor_unchanged_cache:

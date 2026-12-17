@@ -198,6 +198,26 @@ def anchor_head_snapshots_unchanged(
     return True
 
 
+def child_branch_ref_sig(
+    anchor: str, worktree_id: str,
+) -> tuple[tuple[int, int, int, int] | None, tuple[int, int, int, int] | None] | None:
+    """O(1) stat signature of the child's loose branch ref and ``packed-refs``."""
+    git_dir = _resolve_git_common_dir(anchor)
+    if git_dir is None:
+        return None
+    loose = git_dir / "refs" / "heads" / "worktree" / worktree_id
+    packed = git_dir / "packed-refs"
+
+    def _stat_sig(p: Path) -> tuple[int, int, int, int] | None:
+        try:
+            st = p.stat()
+            return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+        except OSError:
+            return None
+
+    return (_stat_sig(loose), _stat_sig(packed))
+
+
 def anchor_worktrees_dir_sig(anchor: str) -> tuple[int, int, int] | None:
     """O(1) single-stat signature of the anchor's ``worktrees`` directory (no scandir)."""
     git_dir = _resolve_git_common_dir(anchor)
@@ -491,6 +511,7 @@ def _branch_proves_pruned_child_safe(
     branch = f"refs/heads/worktree/{worktree_id}"
     upstream = f"{repo.remote}/{repo.default_branch}"
     try:
+        ref_sig_before = child_branch_ref_sig(str(repo.anchor), worktree_id)
         with git_repository_environment.repository_identity_scope():
             # Check cheap branch existence first before running any worktree census.
             verify = git_ops.git(
@@ -508,6 +529,8 @@ def _branch_proves_pruned_child_safe(
             if _finalize._is_content_on_upstream(  # type: ignore[attr-defined]
                 branch, upstream, cwd=repo.anchor,
             ):
+                if child_branch_ref_sig(str(repo.anchor), worktree_id) != ref_sig_before:
+                    return None  # branch ref moved during containment inspection
                 return True
     except Exception:
         return None

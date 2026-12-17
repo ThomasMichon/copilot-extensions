@@ -1453,3 +1453,57 @@ def test_claims_sweep_apply_spares_pruned_child_when_linked_checkout_switches_br
     assert out["count"] == 0
     parent = tracking.load_record(tdir / "wt-parent.yaml")
     assert parent.resources[0].state == obligations.ACTIVE
+
+
+def test_claims_sweep_apply_spares_pruned_child_when_branch_ref_advances_before_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
+) -> None:
+    from contextlib import contextmanager
+
+    tdir, _conf = _setup_project(tmp_path, monkeypatch)
+    history_file = tmp_path / "claim-history.jsonl"
+    monkeypatch.setattr(claim_history, "history_path", lambda: history_file)
+
+    loose_ref = tmp_path / ".git" / "refs" / "heads" / "worktree" / "wt-advancing"
+    loose_ref.parent.mkdir(parents=True)
+    loose_ref.write_text("a" * 40 + "\n", encoding="utf-8")
+
+    def _git_branch_contained(*args: Any, **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if args[:2] == ("worktree", "list"):
+            return subprocess.CompletedProcess(list(args), 0, "", "")
+        return subprocess.CompletedProcess(list(args), 0, "a" * 40 + "\n", "")
+
+    monkeypatch.setattr(git_ops, "git", _git_branch_contained)
+    monkeypatch.setattr(
+        finalize, "_is_content_on_upstream",
+        lambda branch, upstream, *, cwd: True,
+    )
+
+    child_ref = "worker-a/demo/wt-advancing"
+    _make_record(
+        tdir,
+        "wt-parent",
+        resources=[tracking.ResourceClaim(kind="worktree", ref=child_ref, state="active")],
+    )
+    monkeypatch.setattr(claims_sweep_cli, "require_record_mutation", lambda *_a, **_k: None)
+
+    real_lock = tracking._RecordLock
+    advanced = False
+
+    @contextmanager
+    def _branch_advancing_lock(path: Path, **kwargs: Any) -> Any:
+        nonlocal advanced
+        if path.name == "wt-parent.yaml" and not advanced:
+            advanced = True
+            # Child branch tip advances with unmerged work while waiting for parent lock.
+            loose_ref.write_text("b" * 40 + "\n", encoding="utf-8")
+        with real_lock(path, **kwargs):
+            yield
+
+    monkeypatch.setattr(tracking, "_RecordLock", _branch_advancing_lock)
+    rc = claims_cli._claims_sweep(argparse.Namespace(apply=True, json=True))
+    assert rc == 0
+    out = json.loads(capfd.readouterr().out)
+    assert out["count"] == 0
+    parent = tracking.load_record(tdir / "wt-parent.yaml")
+    assert parent.resources[0].state == obligations.ACTIVE
