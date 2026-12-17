@@ -32,7 +32,8 @@ import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Any
+from functools import lru_cache
+from typing import Any, Protocol
 from xml.sax.saxutils import escape as xml_escape
 
 from agent_procutil.daemon_instances import admit_daemon_instance
@@ -538,9 +539,68 @@ def _validate_keeper_cli_args(
     return [wsl_exe, "-d", distro, "--user", user, "--", "sh", "-ec", keepalive_cmd]
 
 
-_CREATE_SUSPENDED = 0x00000004
 _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
 _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+_PROC_THREAD_ATTRIBUTE_JOB_LIST = 0x0002000D
+_EXTENDED_STARTUPINFO_PRESENT = 0x00080000
+_STARTF_USESHOWWINDOW = 0x00000001
+_SW_HIDE = 0
+_WAIT_OBJECT_0 = 0x00000000
+_WAIT_TIMEOUT = 0x00000102
+
+
+class _KeepaliveProcess(Protocol):
+    def poll(self) -> int | None: ...
+    def wait(self, timeout: float | None = None) -> int: ...
+    def terminate(self) -> None: ...
+    def kill(self) -> None: ...
+
+
+@lru_cache(maxsize=1)
+def _win32_kernel32() -> Any:
+    if sys.platform != "win32":
+        raise NotImplementedError("Windows Job Object child spawn is only supported on Windows")
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    signatures: dict[str, tuple[list[Any], Any]] = {
+        "CreateJobObjectW": ([wintypes.LPVOID, wintypes.LPCWSTR], wintypes.HANDLE),
+        "SetInformationJobObject": (
+            [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD], wintypes.BOOL,
+        ),
+        "InitializeProcThreadAttributeList": (
+            [wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(ctypes.c_size_t)],
+            wintypes.BOOL,
+        ),
+        "UpdateProcThreadAttribute": (
+            [
+                wintypes.LPVOID, wintypes.DWORD, ctypes.c_size_t, wintypes.LPVOID,
+                ctypes.c_size_t, wintypes.LPVOID, wintypes.LPVOID,
+            ],
+            wintypes.BOOL,
+        ),
+        "DeleteProcThreadAttributeList": ([wintypes.LPVOID], None),
+        "CreateProcessW": (
+            [
+                wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.LPVOID, wintypes.LPVOID,
+                wintypes.BOOL, wintypes.DWORD, wintypes.LPVOID, wintypes.LPCWSTR,
+                wintypes.LPVOID, wintypes.LPVOID,
+            ],
+            wintypes.BOOL,
+        ),
+        "WaitForSingleObject": ([wintypes.HANDLE, wintypes.DWORD], wintypes.DWORD),
+        "GetExitCodeProcess": (
+            [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)], wintypes.BOOL,
+        ),
+        "TerminateProcess": ([wintypes.HANDLE, wintypes.UINT], wintypes.BOOL),
+        "CloseHandle": ([wintypes.HANDLE], wintypes.BOOL),
+    }
+    for name, (argtypes, restype) in signatures.items():
+        fn = getattr(kernel32, name)
+        fn.argtypes = argtypes
+        fn.restype = restype
+    return kernel32
 
 
 class _KillOnCloseJob:
@@ -555,109 +615,212 @@ class _KillOnCloseJob:
             return
         self._handle = None
         if sys.platform == "win32":
-            import ctypes
             from ctypes import wintypes
 
-            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-            kernel32.CloseHandle.restype = wintypes.BOOL
-            kernel32.CloseHandle(wintypes.HANDLE(handle))
+            _win32_kernel32().CloseHandle(wintypes.HANDLE(handle))
 
 
-def _bind_child_to_kill_on_close_job(
-    proc: subprocess.Popen[Any],
-    *,
-    suspended: bool,
-) -> _KillOnCloseJob | None:
-    """Bind a Windows child process to a keeper-owned KILL_ON_JOB_CLOSE Job Object."""
+class _WindowsChildProcess:
+    """Minimal Popen-like process handle wrapper for an atomic Job-bound CreateProcessW child."""
+
+    def __init__(self, args: list[str], handle: int, pid: int) -> None:
+        self.args = list(args)
+        self.pid = pid
+        self.returncode: int | None = None
+        self._handle: int | None = handle
+
+    def wait(self, timeout: float | None = None) -> int:
+        if self.returncode is not None:
+            return self.returncode
+        if self._handle is None:
+            raise OSError("Windows keeper child process handle is closed")
+        if sys.platform != "win32":
+            raise NotImplementedError("Windows child wait is only supported on Windows")
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = _win32_kernel32()
+        if timeout is None:
+            while True:
+                status = int(kernel32.WaitForSingleObject(wintypes.HANDLE(self._handle), 250))
+                if status != _WAIT_TIMEOUT:
+                    break
+        else:
+            milliseconds = 0 if timeout <= 0 else min(0xFFFFFFFE, max(1, int(timeout * 1000)))
+            status = int(kernel32.WaitForSingleObject(wintypes.HANDLE(self._handle), milliseconds))
+            if status == _WAIT_TIMEOUT:
+                raise subprocess.TimeoutExpired(self.args, timeout)
+        if status != _WAIT_OBJECT_0:
+            raise ctypes.WinError(ctypes.get_last_error())
+        exit_code = wintypes.DWORD()
+        if not kernel32.GetExitCodeProcess(wintypes.HANDLE(self._handle), ctypes.byref(exit_code)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        self.returncode = int(exit_code.value)
+        return self.returncode
+
+    def poll(self) -> int | None:
+        if self.returncode is not None:
+            return self.returncode
+        try:
+            return self.wait(timeout=0)
+        except subprocess.TimeoutExpired:
+            return None
+
+    def terminate(self) -> None:
+        if self.poll() is not None or self._handle is None:
+            return
+        if sys.platform != "win32":
+            return
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = _win32_kernel32()
+        if not kernel32.TerminateProcess(wintypes.HANDLE(self._handle), 1):
+            err = ctypes.get_last_error()
+            if self.poll() is None:
+                raise ctypes.WinError(err)
+
+    def kill(self) -> None:
+        self.terminate()
+
+    def close(self) -> None:
+        handle = self._handle
+        if handle is None:
+            return
+        self._handle = None
+        if sys.platform == "win32":
+            from ctypes import wintypes
+
+            _win32_kernel32().CloseHandle(wintypes.HANDLE(handle))
+
+
+def _spawn_windows_job_child(
+    cmd: list[str],
+    spawn_kwargs: dict[str, Any],
+) -> tuple[_WindowsChildProcess, _KillOnCloseJob]:
+    """Spawn a Windows child atomically inside a keeper-owned KILL_ON_JOB_CLOSE Job Object."""
     if sys.platform != "win32":
-        return None
+        raise NotImplementedError("Windows Job Object child spawn is only supported on Windows")
     import ctypes
     from ctypes import wintypes
 
-    raw_handle = getattr(proc, "_handle", None)
-    if raw_handle is None:
-        raise OSError("Windows keeper child process handle is unavailable for Job assignment")
-    proc_handle = wintypes.HANDLE(int(raw_handle))
+    from agent_procutil import no_window_flags
 
     class _BasicLimitInfo(ctypes.Structure):
         _fields_ = [
             ("PerProcessUserTimeLimit", wintypes.LARGE_INTEGER),
             ("PerJobUserTimeLimit", wintypes.LARGE_INTEGER),
             ("LimitFlags", wintypes.DWORD),
-            ("MinimumWorkingSetSize", ctypes.c_size_t),
-            ("MaximumWorkingSetSize", ctypes.c_size_t),
-            ("ActiveProcessLimit", wintypes.DWORD),
-            ("Affinity", ctypes.c_size_t),
-            ("PriorityClass", wintypes.DWORD),
-            ("SchedulingClass", wintypes.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t), ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", wintypes.DWORD), ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", wintypes.DWORD), ("SchedulingClass", wintypes.DWORD),
         ]
 
     class _IoCounters(ctypes.Structure):
-        _fields_ = [
-            ("ReadOperationCount", ctypes.c_ulonglong),
-            ("WriteOperationCount", ctypes.c_ulonglong),
-            ("OtherOperationCount", ctypes.c_ulonglong),
-            ("ReadTransferCount", ctypes.c_ulonglong),
-            ("WriteTransferCount", ctypes.c_ulonglong),
-            ("OtherTransferCount", ctypes.c_ulonglong),
-        ]
+        _fields_ = [(n, ctypes.c_ulonglong) for n in (
+            "ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
+            "ReadTransferCount", "WriteTransferCount", "OtherTransferCount",
+        )]
 
     class _ExtendedLimitInfo(ctypes.Structure):
         _fields_ = [
-            ("BasicLimitInformation", _BasicLimitInfo),
-            ("IoInfo", _IoCounters),
-            ("ProcessMemoryLimit", ctypes.c_size_t),
-            ("JobMemoryLimit", ctypes.c_size_t),
-            ("PeakProcessMemoryUsed", ctypes.c_size_t),
-            ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ("BasicLimitInformation", _BasicLimitInfo), ("IoInfo", _IoCounters),
+            ("ProcessMemoryLimit", ctypes.c_size_t), ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t),
         ]
 
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
-    kernel32.CreateJobObjectW.restype = wintypes.HANDLE
-    kernel32.SetInformationJobObject.argtypes = [
-        wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD,
-    ]
-    kernel32.SetInformationJobObject.restype = wintypes.BOOL
-    kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
-    kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
-    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-    kernel32.CloseHandle.restype = wintypes.BOOL
+    class _StartupInfoW(ctypes.Structure):
+        _fields_ = [
+            ("cb", wintypes.DWORD), ("lpReserved", wintypes.LPWSTR),
+            ("lpDesktop", wintypes.LPWSTR), ("lpTitle", wintypes.LPWSTR),
+            *[(n, wintypes.DWORD) for n in (
+                "dwX", "dwY", "dwXSize", "dwYSize", "dwXCountChars", "dwYCountChars",
+                "dwFillAttribute", "dwFlags",
+            )],
+            ("wShowWindow", wintypes.WORD), ("cbReserved2", wintypes.WORD),
+            ("lpReserved2", ctypes.POINTER(wintypes.BYTE)),
+            ("hStdInput", wintypes.HANDLE), ("hStdOutput", wintypes.HANDLE),
+            ("hStdError", wintypes.HANDLE),
+        ]
 
+    class _StartupInfoExW(ctypes.Structure):
+        _fields_ = [("StartupInfo", _StartupInfoW), ("lpAttributeList", wintypes.LPVOID)]
+
+    class _ProcessInformation(ctypes.Structure):
+        _fields_ = [
+            ("hProcess", wintypes.HANDLE), ("hThread", wintypes.HANDLE),
+            ("dwProcessId", wintypes.DWORD), ("dwThreadId", wintypes.DWORD),
+        ]
+
+    kernel32 = _win32_kernel32()
     job_handle = kernel32.CreateJobObjectW(None, None)
     if not job_handle:
         raise ctypes.WinError(ctypes.get_last_error())
 
+    proc_info = _ProcessInformation()
+    proc_handle_transferred = False
     try:
         limit_info = _ExtendedLimitInfo()
         limit_info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
         if not kernel32.SetInformationJobObject(
-            wintypes.HANDLE(job_handle),
-            _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
-            ctypes.byref(limit_info),
-            ctypes.sizeof(limit_info),
+            wintypes.HANDLE(job_handle), _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+            ctypes.byref(limit_info), ctypes.sizeof(limit_info),
         ):
             raise ctypes.WinError(ctypes.get_last_error())
 
-        if not kernel32.AssignProcessToJobObject(wintypes.HANDLE(job_handle), proc_handle):
+        attr_size = ctypes.c_size_t(0)
+        kernel32.InitializeProcThreadAttributeList(None, 1, 0, ctypes.byref(attr_size))
+        if not attr_size.value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        attr_buf = ctypes.create_string_buffer(attr_size.value)
+        if not kernel32.InitializeProcThreadAttributeList(attr_buf, 1, 0, ctypes.byref(attr_size)):
             raise ctypes.WinError(ctypes.get_last_error())
 
-        if suspended:
-            ntdll = ctypes.WinDLL("ntdll", use_last_error=True)
-            ntdll.NtResumeProcess.argtypes = [wintypes.HANDLE]
-            ntdll.NtResumeProcess.restype = ctypes.c_long
-            status = int(ntdll.NtResumeProcess(proc_handle))
-            if status != 0:
-                raise OSError(f"NtResumeProcess failed with NTSTATUS 0x{status & 0xFFFFFFFF:08x}")
+        jobs = (ctypes.c_void_p * 1)(int(job_handle))
+        try:
+            if not kernel32.UpdateProcThreadAttribute(
+                attr_buf, 0, _PROC_THREAD_ATTRIBUTE_JOB_LIST,
+                ctypes.byref(jobs), ctypes.sizeof(jobs), None, None,
+            ):
+                raise ctypes.WinError(ctypes.get_last_error())
 
-        return _KillOnCloseJob(int(job_handle))
+            startup_info = _StartupInfoExW()
+            startup_info.StartupInfo.cb = ctypes.sizeof(_StartupInfoExW)
+            startup_info.StartupInfo.dwFlags = _STARTF_USESHOWWINDOW
+            startup_info.StartupInfo.wShowWindow = _SW_HIDE
+            startup_info.lpAttributeList = ctypes.cast(attr_buf, wintypes.LPVOID)
+
+            cmd_buf = ctypes.create_unicode_buffer(subprocess.list2cmdline(cmd))
+            creation_flags = (
+                int(spawn_kwargs.get("creationflags", 0))
+                | no_window_flags()
+                | _EXTENDED_STARTUPINFO_PRESENT
+            )
+            if not kernel32.CreateProcessW(
+                None, cmd_buf, None, None, False, creation_flags, None, None,
+                ctypes.byref(startup_info), ctypes.byref(proc_info),
+            ):
+                raise ctypes.WinError(ctypes.get_last_error())
+        finally:
+            kernel32.DeleteProcThreadAttributeList(attr_buf)
+
+        if proc_info.hThread:
+            kernel32.CloseHandle(proc_info.hThread)
+            proc_info.hThread = None
+
+        proc = _WindowsChildProcess(cmd, int(proc_info.hProcess), int(proc_info.dwProcessId))
+        proc_handle_transferred = True
+        return proc, _KillOnCloseJob(int(job_handle))
     except BaseException:
+        if proc_info.hThread:
+            kernel32.CloseHandle(proc_info.hThread)
+        if proc_info.hProcess and not proc_handle_transferred:
+            kernel32.CloseHandle(proc_info.hProcess)
         kernel32.CloseHandle(wintypes.HANDLE(job_handle))
         raise
 
 
-def _terminate_child(proc: subprocess.Popen[Any]) -> None:
+def _terminate_child(proc: _KeepaliveProcess) -> None:
     """Ensure the spawned wsl.exe keepalive child is stopped before releasing keeper admission."""
     if proc.poll() is not None:
         return
@@ -679,20 +842,15 @@ def _terminate_child(proc: subprocess.Popen[Any]) -> None:
 
 
 def _run_child_keepalive(cmd: list[str], spawn_kwargs: dict[str, Any]) -> int:
-    effective_kwargs = dict(spawn_kwargs)
-    suspended = False
-    if sys.platform == "win32":
-        effective_kwargs["creationflags"] = (
-            int(effective_kwargs.get("creationflags", 0)) | _CREATE_SUSPENDED
-        )
-        suspended = True
-    proc = subprocess.Popen(cmd, **effective_kwargs)
+    proc: _KeepaliveProcess
     job: _KillOnCloseJob | None = None
+    if sys.platform == "win32":
+        proc, job = _spawn_windows_job_child(cmd, spawn_kwargs)
+    else:
+        proc = subprocess.Popen(cmd, **spawn_kwargs)
     previous_sigterm: Any = None
     installed_sigterm = False
     try:
-        if sys.platform == "win32":
-            job = _bind_child_to_kill_on_close_job(proc, suspended=suspended)
         if threading.current_thread() is threading.main_thread() and hasattr(signal, "SIGTERM"):
             def _handle_sigterm(_signum: int, _frame: Any) -> None:
                 _terminate_child(proc)
@@ -706,6 +864,9 @@ def _run_child_keepalive(cmd: list[str], spawn_kwargs: dict[str, Any]) -> int:
         if installed_sigterm:
             signal.signal(signal.SIGTERM, previous_sigterm)
         _terminate_child(proc)
+        close_proc = getattr(proc, "close", None)
+        if callable(close_proc):
+            close_proc()
         if job is not None:
             job.close()
 
