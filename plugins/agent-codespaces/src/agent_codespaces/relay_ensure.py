@@ -269,6 +269,11 @@ def _shim_pinned_root(binary: str) -> Path | _UnresolvableShimRoot | None:
         return _expand_literal_root(_decode_ps_root_rhs(match.group(1)))
     if (match := _BAT_ROOT_ASSIGN_RE.search(text)) is not None:
         return _expand_literal_root(match.group(1).strip())
+    path = Path(binary)
+    if path.suffix.lower() in {".cmd", ".bat"}:
+        sibling_ps1 = path.with_suffix(".ps1")
+        if sibling_ps1.is_file():
+            return _shim_pinned_root(str(sibling_ps1))
     return None
 
 

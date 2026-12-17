@@ -439,6 +439,14 @@ def test_shim_pinned_root_parses_shell_escaped_install_sh_formats(
     assert resolved is not None
     assert resolved[0] == [str(matching)]
 
+    # Windows .cmd wrapper delegating to a sibling .ps1 shim pointing elsewhere is rejected
+    cmd_wrapper = bin_dir / "agent-bridge.cmd"
+    ps1_target = bin_dir / "agent-bridge.ps1"
+    cmd_wrapper.write_text('@echo off\npowershell -File "%~dp0agent-bridge.ps1" %*\n', encoding="utf-8")
+    ps1_target.write_text("$_root = 'C:\\other\\bridge-root'\n", encoding="utf-8")
+    monkeypatch.setattr("shutil.which", lambda name: str(cmd_wrapper) if name == "agent-bridge" else None)
+    assert relay_ensure._bridge_cli_command() is None
+
 
 def test_ensure_async_cancellation_terminates_wrapper_and_child_tree(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
