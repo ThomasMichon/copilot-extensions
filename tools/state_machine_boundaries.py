@@ -36,6 +36,7 @@ DISPATCH_STATUS_OWNERS: frozenset[str] = frozenset({
     "store_attachments.py",
     "store_reclaim.py",
     "dead_letter_recovery.py",
+    "bridge_sync.py",
 })
 
 RETIRED_CUSTODY_MODULES: frozenset[str] = frozenset({
@@ -50,6 +51,10 @@ RETIRED_CUSTODY_MODULES: frozenset[str] = frozenset({
 _SQL_STATUS_UPDATE_RE = re.compile(
     r"\bUPDATE\s+tasks\s+SET\b(?:(?!\bWHERE\b)[^;])*\bstatus\s*=",
     re.IGNORECASE | re.DOTALL,
+)
+_SQL_UPDATE_TASKS_SET_RE = re.compile(
+    r"\bUPDATE\s+tasks\s+SET\b",
+    re.IGNORECASE,
 )
 _FORCE_TRUE_RE = re.compile(r"\bforce\s*=\s*true\b", re.IGNORECASE)
 _IF_QUIESCENT_TRUE_RE = re.compile(r"\bif_quiescent\s*=\s*true\b", re.IGNORECASE)
@@ -157,6 +162,56 @@ def _check_bridge_state_owner(repo_root: Path) -> list[str]:
     return violations
 
 
+def _dynamic_update_tasks_lines(tree: ast.AST) -> list[int]:
+    """Return line numbers of ``UPDATE tasks SET`` expressions with dynamic ``SET`` clauses."""
+    lines: list[int] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.JoinedStr):
+            seen_update_set = False
+            seen_where = False
+            dynamic_in_set = False
+            prefix_parts: list[str] = []
+            for part in node.values:
+                if isinstance(part, ast.Constant) and isinstance(part.value, str):
+                    prefix_parts.append(part.value)
+                    joined = "".join(prefix_parts)
+                    if not seen_update_set and _SQL_UPDATE_TASKS_SET_RE.search(joined):
+                        seen_update_set = True
+                    if seen_update_set and re.search(
+                        r"\bUPDATE\s+tasks\s+SET\b.*\bWHERE\b", joined, re.IGNORECASE | re.DOTALL,
+                    ):
+                        seen_where = True
+                elif isinstance(part, ast.FormattedValue):
+                    if seen_update_set and not seen_where:
+                        dynamic_in_set = True
+            if dynamic_in_set:
+                lines.append(getattr(node, "lineno", 0))
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Mod)):
+            if any(
+                isinstance(sub, ast.Constant)
+                and isinstance(sub.value, str)
+                and _SQL_UPDATE_TASKS_SET_RE.search(sub.value)
+                and not re.search(r"\bUPDATE\s+tasks\s+SET\b.*\bWHERE\b", sub.value, re.IGNORECASE | re.DOTALL)
+                for sub in (node.left, node.right)
+            ):
+                lines.append(getattr(node, "lineno", 0))
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "format"
+            and isinstance(node.func.value, ast.Constant)
+            and isinstance(node.func.value.value, str)
+            and _SQL_UPDATE_TASKS_SET_RE.search(node.func.value.value)
+            and not re.search(
+                r"\bUPDATE\s+tasks\s+SET\b(?:(?!\{).)*\bWHERE\b",
+                node.func.value.value,
+                re.IGNORECASE | re.DOTALL,
+            )
+        ):
+            lines.append(getattr(node, "lineno", 0))
+    return lines
+
+
 def _check_dispatch_boundaries(repo_root: Path) -> list[str]:
     violations: list[str] = []
     base = repo_root / DISPATCH_CORE_V2
@@ -170,11 +225,19 @@ def _check_dispatch_boundaries(repo_root: Path) -> list[str]:
         assert tree is not None
         rel = path.relative_to(repo_root).as_posix()
         if path.name not in DISPATCH_STATUS_OWNERS:
+            seen_lines: set[int] = set()
             for lineno, text in _extract_string_fragments(tree):
                 if _SQL_STATUS_UPDATE_RE.search(text):
+                    seen_lines.add(lineno)
                     violations.append(
                         f"[dispatch-status-owner] {rel}:{lineno}: SQL UPDATE tasks SET status "
                         "is allowed only in TaskStoreV2 store modules"
+                    )
+            for lineno in _dynamic_update_tasks_lines(tree):
+                if lineno not in seen_lines:
+                    violations.append(
+                        f"[dispatch-status-owner] {rel}:{lineno}: dynamically assembled "
+                        "SQL UPDATE tasks SET is allowed only in TaskStoreV2 store modules"
                     )
         violations.extend(_check_imports_for_module(tree, rel, forbidden_plugin="agent_bridge"))
     violations.extend(_check_quiescent_park_contract(repo_root))
@@ -204,6 +267,67 @@ def _check_imports_for_module(
     return violations
 
 
+def _catches_busy_error(try_node: ast.Try) -> bool:
+    for handler in try_node.handlers:
+        if handler.type is None:
+            continue
+        for sub in ast.walk(handler.type):
+            if isinstance(sub, ast.Name) and sub.id == "BridgeSessionBusyError":
+                return True
+            if isinstance(sub, ast.Attribute) and sub.attr == "BridgeSessionBusyError":
+                return True
+    return False
+
+
+def _call_target_name(call: ast.Call) -> str:
+    if isinstance(call.func, ast.Name):
+        return call.func.id
+    if isinstance(call.func, ast.Attribute):
+        return call.func.attr
+    return ""
+
+
+def _keyword_arg(call: ast.Call, name: str) -> ast.expr | None:
+    for kw in call.keywords:
+        if kw.arg == name:
+            return kw.value
+    return None
+
+
+def _is_literal_bool(expr: ast.expr | None, expected: bool) -> bool:
+    return isinstance(expr, ast.Constant) and expr.value is expected
+
+
+def _find_park_calls_with_busy_guard(
+    fn: ast.FunctionDef | ast.AsyncFunctionDef,
+    target_names: frozenset[str],
+) -> list[tuple[ast.Call, bool]]:
+    """Return ``(call, guarded_by_busy_error)`` for matching park calls inside ``fn``."""
+    found: list[tuple[ast.Call, bool]] = []
+
+    def visit(node: ast.AST, in_busy_try: bool) -> None:
+        if isinstance(node, ast.Try):
+            guarded = in_busy_try or _catches_busy_error(node)
+            for stmt in node.body:
+                visit(stmt, guarded)
+            for handler in node.handlers:
+                for stmt in handler.body:
+                    visit(stmt, in_busy_try)
+            for stmt in node.orelse:
+                visit(stmt, in_busy_try)
+            for stmt in node.finalbody:
+                visit(stmt, in_busy_try)
+            return
+        if isinstance(node, ast.Call) and _call_target_name(node) in target_names:
+            found.append((node, in_busy_try))
+        for child in ast.iter_child_nodes(node):
+            visit(child, in_busy_try)
+
+    for stmt in fn.body:
+        visit(stmt, False)
+    return found
+
+
 def _check_quiescent_park_contract(repo_root: Path) -> list[str]:
     violations: list[str] = []
     adapter_path = repo_root / DISPATCH_CORE_V2 / "bridge_adapter.py"
@@ -221,7 +345,7 @@ def _check_quiescent_park_contract(repo_root: Path) -> list[str]:
             fragments = _extract_string_fragments(park_fn)
             has_if_quiescent = False
             for lineno, text in fragments:
-                if "/stop" in text and _FORCE_TRUE_RE.search(text):
+                if _FORCE_TRUE_RE.search(text):
                     violations.append(
                         f"[quiescent-park-contract] {rel}:{lineno}: park_session must never "
                         "issue /stop with force=true"
@@ -240,29 +364,70 @@ def _check_quiescent_park_contract(repo_root: Path) -> list[str]:
         violations.append(f"[quiescent-park-contract] {rounds_err}")
     elif rounds_tree is not None:
         rel = rounds_path.relative_to(repo_root).as_posix()
-        has_if_quiescent_kw = False
-        catches_busy_error = False
-        for node in ast.walk(rounds_tree):
-            if isinstance(node, ast.Call):
-                for kw in node.keywords:
-                    if kw.arg == "if_quiescent":
-                        has_if_quiescent_kw = True
-            elif isinstance(node, ast.ExceptHandler) and node.type is not None:
-                for sub in ast.walk(node.type):
-                    if isinstance(sub, ast.Name) and sub.id == "BridgeSessionBusyError":
-                        catches_busy_error = True
-                    elif isinstance(sub, ast.Attribute) and sub.attr == "BridgeSessionBusyError":
-                        catches_busy_error = True
-        if not has_if_quiescent_kw:
+        helper_fn = _find_function(rounds_tree, "_invoke_park_session")
+        if helper_fn is None:
             violations.append(
-                f"[quiescent-park-contract] {rel}: supervisor_rounds must pass if_quiescent "
-                "when parking idle_turn sessions"
+                f"[quiescent-park-contract] {rel}: missing _invoke_park_session() helper"
             )
-        if not catches_busy_error:
-            violations.append(
-                f"[quiescent-park-contract] {rel}: supervisor_rounds must catch "
-                "BridgeSessionBusyError to restore STARTED on HTTP 409"
+        else:
+            forwards_true = any(
+                _is_literal_bool(_keyword_arg(node, "if_quiescent"), True)
+                for node in ast.walk(helper_fn)
+                if isinstance(node, ast.Call)
             )
+            raises_busy = any(
+                isinstance(node, ast.Raise)
+                and node.exc is not None
+                and any(
+                    (isinstance(sub, ast.Name) and sub.id == "BridgeSessionBusyError")
+                    or (isinstance(sub, ast.Attribute) and sub.attr == "BridgeSessionBusyError")
+                    for sub in ast.walk(node.exc)
+                )
+                for node in ast.walk(helper_fn)
+            )
+            if not forwards_true or not raises_busy:
+                violations.append(
+                    f"[quiescent-park-contract] {rel}:{helper_fn.lineno}: _invoke_park_session must "
+                    "forward if_quiescent=True and raise BridgeSessionBusyError when unsupported"
+                )
+
+        park_targets = frozenset({"_invoke_park_session", "park_session", "park_fn"})
+        for fn_name, require_literal_true in (
+            ("_try_auto_suspend_quiescent", True),
+            ("_reconcile_suspended_attachment", False),
+        ):
+            fn = _find_function(rounds_tree, fn_name)
+            if fn is None:
+                violations.append(
+                    f"[quiescent-park-contract] {rel}: missing {fn_name}() parking path"
+                )
+                continue
+            calls = _find_park_calls_with_busy_guard(fn, park_targets)
+            if not calls:
+                violations.append(
+                    f"[quiescent-park-contract] {rel}:{fn.lineno}: {fn_name} has no recognized "
+                    "park call"
+                )
+                continue
+            for call, guarded in calls:
+                iq_expr = _keyword_arg(call, "if_quiescent")
+                if require_literal_true:
+                    if not _is_literal_bool(iq_expr, True):
+                        violations.append(
+                            f"[quiescent-park-contract] {rel}:{call.lineno}: {fn_name} must pass "
+                            "if_quiescent=True"
+                        )
+                else:
+                    if iq_expr is None or _is_literal_bool(iq_expr, False):
+                        violations.append(
+                            f"[quiescent-park-contract] {rel}:{call.lineno}: {fn_name} must pass "
+                            "a non-False if_quiescent expression"
+                        )
+                if not guarded:
+                    violations.append(
+                        f"[quiescent-park-contract] {rel}:{call.lineno}: {fn_name} must wrap its "
+                        "park call in try/except BridgeSessionBusyError"
+                    )
     return violations
 
 

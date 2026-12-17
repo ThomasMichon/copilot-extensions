@@ -56,12 +56,25 @@ def _seed_valid_repo(root: Path) -> None:
         root / DISPATCH_CORE_V2 / "supervisor_rounds.py",
         (
             "from .models import BridgeSessionBusyError\n"
-            "def park_idle(client, sid: str) -> str:\n"
-            "    try:\n"
-            "        client.park_session(sid, dedup_key='k', if_quiescent=True)\n"
-            "    except BridgeSessionBusyError:\n"
-            "        return 'restored'\n"
-            "    return 'parked'\n"
+            "class Mixin:\n"
+            "    @staticmethod\n"
+            "    def _invoke_park_session(park_fn, sid, *, dedup_key, if_quiescent):\n"
+            "        if if_quiescent:\n"
+            "            if True:\n"
+            "                park_fn(sid, dedup_key=dedup_key, if_quiescent=True)\n"
+            "                return\n"
+            "            raise BridgeSessionBusyError('unsupported')\n"
+            "        park_fn(sid, dedup_key=dedup_key)\n"
+            "    def _try_auto_suspend_quiescent(self, park_fn, sid):\n"
+            "        try:\n"
+            "            self._invoke_park_session(park_fn, sid, dedup_key='k', if_quiescent=True)\n"
+            "        except BridgeSessionBusyError:\n"
+            "            return 'restored'\n"
+            "    def _reconcile_suspended_attachment(self, park_fn, sid, reason):\n"
+            "        try:\n"
+            "            self._invoke_park_session(park_fn, sid, dedup_key='k', if_quiescent=(reason == 'idle_turn'))\n"
+            "        except BridgeSessionBusyError:\n"
+            "            return 'restored'\n"
         ),
     )
 
@@ -100,6 +113,16 @@ def test_dispatch_raw_sql_status_update_outside_store_modules_fails(tmp_path: Pa
     assert any("[dispatch-status-owner]" in v and "supervisor.py" in v for v in violations)
 
 
+def test_dispatch_dynamic_sql_update_tasks_outside_store_modules_fails(tmp_path: Path) -> None:
+    _seed_valid_repo(tmp_path)
+    _write(
+        tmp_path / DISPATCH_CORE_V2 / "lane_runner.py",
+        "def sneak(conn, updates, tid):\n    conn.execute(f\"UPDATE tasks SET {', '.join(updates)} WHERE id = ?\", [tid])\n",
+    )
+    violations = check(tmp_path)
+    assert any("[dispatch-status-owner]" in v and "lane_runner.py" in v for v in violations)
+
+
 def test_park_session_with_force_true_or_missing_if_quiescent_fails(tmp_path: Path) -> None:
     _seed_valid_repo(tmp_path)
     _write(
@@ -116,15 +139,78 @@ def test_park_session_with_force_true_or_missing_if_quiescent_fails(tmp_path: Pa
     assert any("[quiescent-park-contract]" in v and "if_quiescent=true" in v for v in violations)
 
 
-def test_supervisor_rounds_missing_if_quiescent_or_busy_error_handler_fails(tmp_path: Path) -> None:
+def test_park_session_split_fstring_force_true_branch_fails(tmp_path: Path) -> None:
     _seed_valid_repo(tmp_path)
     _write(
-        tmp_path / DISPATCH_CORE_V2 / "supervisor_rounds.py",
-        "def park_idle(client, sid: str) -> None:\n    client.park_session(sid, dedup_key='k')\n",
+        tmp_path / DISPATCH_CORE_V2 / "bridge_adapter.py",
+        (
+            "class HttpKeyedBridgeClient:\n"
+            "    def park_session(self, sid: str, *, dedup_key: str, if_quiescent: bool = False) -> None:\n"
+            "        url = f\"/api/v1/sessions/{sid}/stop?{'force=true&reap_host=true&if_quiescent=true' if if_quiescent else 'force=false&reap_host=true'}\"\n"
+            "        return None\n"
+        ),
     )
     violations = check(tmp_path)
-    assert any("[quiescent-park-contract]" in v and "if_quiescent" in v for v in violations)
-    assert any("[quiescent-park-contract]" in v and "BridgeSessionBusyError" in v for v in violations)
+    assert any("[quiescent-park-contract]" in v and "force=true" in v for v in violations)
+
+
+def test_supervisor_rounds_per_path_quiescent_and_busy_error_checks(tmp_path: Path) -> None:
+    _seed_valid_repo(tmp_path)
+    # Path 1: _try_auto_suspend_quiescent passes if_quiescent=False and omits BridgeSessionBusyError handler,
+    # even though _reconcile_suspended_attachment is still valid!
+    _write(
+        tmp_path / DISPATCH_CORE_V2 / "supervisor_rounds.py",
+        (
+            "from .models import BridgeSessionBusyError\n"
+            "class Mixin:\n"
+            "    @staticmethod\n"
+            "    def _invoke_park_session(park_fn, sid, *, dedup_key, if_quiescent):\n"
+            "        if if_quiescent:\n"
+            "            if True:\n"
+            "                park_fn(sid, dedup_key=dedup_key, if_quiescent=True)\n"
+            "                return\n"
+            "            raise BridgeSessionBusyError('unsupported')\n"
+            "        park_fn(sid, dedup_key=dedup_key)\n"
+            "    def _try_auto_suspend_quiescent(self, park_fn, sid):\n"
+            "        self._invoke_park_session(park_fn, sid, dedup_key='k', if_quiescent=False)\n"
+            "    def _reconcile_suspended_attachment(self, park_fn, sid, reason):\n"
+            "        try:\n"
+            "            self._invoke_park_session(park_fn, sid, dedup_key='k', if_quiescent=(reason == 'idle_turn'))\n"
+            "        except BridgeSessionBusyError:\n"
+            "            return 'restored'\n"
+        ),
+    )
+    v1 = check(tmp_path)
+    assert any("_try_auto_suspend_quiescent" in v and "if_quiescent=True" in v for v in v1)
+    assert any("_try_auto_suspend_quiescent" in v and "BridgeSessionBusyError" in v for v in v1)
+
+    # Path 2: _reconcile_suspended_attachment passes if_quiescent=False and drops its try/except,
+    # even though _try_auto_suspend_quiescent is still valid!
+    _write(
+        tmp_path / DISPATCH_CORE_V2 / "supervisor_rounds.py",
+        (
+            "from .models import BridgeSessionBusyError\n"
+            "class Mixin:\n"
+            "    @staticmethod\n"
+            "    def _invoke_park_session(park_fn, sid, *, dedup_key, if_quiescent):\n"
+            "        if if_quiescent:\n"
+            "            if True:\n"
+            "                park_fn(sid, dedup_key=dedup_key, if_quiescent=True)\n"
+            "                return\n"
+            "            raise BridgeSessionBusyError('unsupported')\n"
+            "        park_fn(sid, dedup_key=dedup_key)\n"
+            "    def _try_auto_suspend_quiescent(self, park_fn, sid):\n"
+            "        try:\n"
+            "            self._invoke_park_session(park_fn, sid, dedup_key='k', if_quiescent=True)\n"
+            "        except BridgeSessionBusyError:\n"
+            "            return 'restored'\n"
+            "    def _reconcile_suspended_attachment(self, park_fn, sid, reason):\n"
+            "        self._invoke_park_session(park_fn, sid, dedup_key='k', if_quiescent=False)\n"
+        ),
+    )
+    v2 = check(tmp_path)
+    assert any("_reconcile_suspended_attachment" in v and "if_quiescent" in v for v in v2)
+    assert any("_reconcile_suspended_attachment" in v and "BridgeSessionBusyError" in v for v in v2)
 
 
 def test_retired_legacy_custody_imports_in_core_v2_fail(tmp_path: Path) -> None:

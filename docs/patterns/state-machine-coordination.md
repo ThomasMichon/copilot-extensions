@@ -64,10 +64,10 @@ idempotent contracts rather than shared mutable internals:
      `completed`, `abandoned`, `dead_letter`.
    - **Single-owner status mutation rule:** only the `TaskStoreV2` store layer
      (`store.py`, `store_lifecycle.py`, `store_rounds.py`,
-     `store_attachments.py`, `store_reclaim.py`, `dead_letter_recovery.py`)
-     issues SQL `UPDATE tasks SET ... status = ...`. Supervisors, lane runners,
-     admission checks, and adapters transition task state exclusively through
-     `TaskStoreV2` methods.
+     `store_attachments.py`, `store_reclaim.py`, `dead_letter_recovery.py`,
+     `bridge_sync.py`) issues SQL `UPDATE tasks SET ... status = ...`.
+     Supervisors, lane runners, admission checks, and adapters transition task
+     state exclusively through `TaskStoreV2` methods.
    - **Active-work dedup vs. request idempotency:** active-work deduplication
      on `(repo, dedup_key)` covers `ACTIVE_DEDUP_STATUSES` and releases upon
      terminal completion so recurring tasks reuse keys, kept strictly separate
