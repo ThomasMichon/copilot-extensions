@@ -1,5 +1,5 @@
 {
-  "comment": "Prevent agent-dispatch systemd crash-loop after ZDD coordinator cutover (RestartPreventExitStatus=2, drop Wants= from supervisor unit, reset-failed on --no-restart)",
+  "comment": "Remove Wants=agent-dispatch.service from agent-dispatch-supervisor.service while preserving After= boot ordering so supervisor restarts after graceful ZDD coordinator cutovers do not re-activate a duplicate coordinator",
   "changes": [
     {
       "plugin": "agent-dispatch",
