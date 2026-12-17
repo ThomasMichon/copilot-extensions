@@ -557,7 +557,7 @@ def _split_pipe_stages_with_spans(pipeline: str, base_offset: int) -> list[tuple
 _SAFE_NON_INTERPRETER_DATA_EXES = frozenset({
     "cat", "tee", "gh", "agent-pull-requests", "agent-worktrees",
     "printf", "echo", "head", "tail", "wc", "grep", "rg", "tr", "sort", "uniq",
-    "cut", "paste", "jq", "base64", "sha256sum", "md5sum", "git", "curl", "http",
+    "cut", "paste", "jq", "base64", "sha256sum", "md5sum", "curl", "http",
     "cp", "mv", "diff", "patch", "true", "false", ":",
 })
 _INPUT_REDIR_RE = re.compile(
@@ -704,19 +704,17 @@ def _extract_stage_env(
         if s_start <= heredoc_rel_offset < s_end:
             producer_idx = idx
             break
-    consumers = stages[producer_idx + 1:]
-    if not consumers:
-        # Heredoc is on the final stage of a pipeline (e.g. `foo | GH_REPO=x bash <<'EOF'`).
-        return _extract_single_stage_env(
-            stages[producer_idx][2], shell, scan_budget, inherited,
-            command_groups=command_groups, literal_invocation=literal_invocation,
-        )
+    # Include both the heredoc-owning stage and all downstream stages: if any two stages
+    # disagree on GH_REPO/GH_HOST (e.g. `GH_REPO=other bash <<'EOF' | GH_REPO=owned cat`
+    # or `GH_REPO=owned cat <<'EOF' | GH_REPO=other bash`), leave the selector unresolved
+    # so the guard fails closed rather than trusting the wrong stage's repository.
+    candidate_stages = stages[producer_idx:]
     stage_envs = [
         _extract_single_stage_env(
             c_text, shell, scan_budget, inherited,
             command_groups=command_groups, literal_invocation=literal_invocation,
         )
-        for _cs, _ce, c_text in consumers
+        for _cs, _ce, c_text in candidate_stages
     ]
     if len(stage_envs) == 1:
         return stage_envs[0]

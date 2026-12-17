@@ -196,3 +196,24 @@ def test_sed_exec_mode_and_consuming_stage_repo_env_cannot_bypass_guard() -> Non
     producer_only = "GH_REPO=example/owned cat <<'EOF' | bash\ngh pr close 203\nEOF\n"
     attempts, _ = guard._find_close_attempts(producer_only)
     assert attempts == [{"number": 203, "repo": guard.UNRESOLVED_REPO}]
+
+    # Reverse pipeline direction: executing stage GH_REPO must not be overridden by downstream cat.
+    rev_cmd = (
+        "GH_REPO=example/other bash <<'EOF' | GH_REPO=example/owned cat\n"
+        "gh pr close 203\nEOF\n"
+    )
+    res_rev = guard.decide(
+        {"toolName": "bash", "cwd": "C:/repo", "toolArgs": {"command": rev_cmd}},
+        env={"PR_SUPERSEDE_GUARD_MODE": "deny"},
+        pr_lookup=lambda repo, _num, *_a, **_kw: {
+            "login": "bot" if repo == "example/owned" else "alice",
+            "state": "OPEN",
+        },
+        current_login=lambda *_a, **_kw: "bot",
+    )
+    assert res_rev is not None and res_rev["permissionDecision"] == "deny"
+
+    # Git shell-alias heredoc execution must fail closed (not masked by blanket git allowlist).
+    git_alias = "git -c alias.run='!bash' run <<'EOF'\ngh pr close 203 --repo example/other\nEOF\n"
+    res_git = _decide(git_alias, tool="bash")
+    assert res_git is not None and res_git["permissionDecision"] == "deny"
