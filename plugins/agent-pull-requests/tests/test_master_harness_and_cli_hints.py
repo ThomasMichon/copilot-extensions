@@ -205,6 +205,13 @@ def test_format_credential_diagnostic_handles_stdout_errors_without_echoing_secr
     multi_word = redact_credential_stderr("login failed: password=correct horse battery staple")
     for word in ("correct", "horse", "battery", "staple"):
         assert word not in multi_word
+    for sample, leaked_tok in (
+        ("password=one,two", "two"),
+        ('{"token":["opaqueContainerVal"]}', "opaqueContainerVal"),
+        ("PAT=opaquePatSecret99", "opaquePatSecret99"),
+        ("request to https://opaqueUrlCred@host.example/api failed", "opaqueUrlCred"),
+    ):
+        assert leaked_tok not in redact_credential_stderr(sample)
     partial_echo = redact_credential_stderr(
         "vault error near opaqueFirstLine999",
         known_secret="opaqueFirstLine999\nhelper warning",  # noqa: S106
@@ -696,13 +703,17 @@ def test_vault_name_without_cwd_runs_helper_outside_other_repo_checkout(
 ) -> None:
     import tempfile
 
+    state_home = tmp_path / "apr-state"
     beta_repo = tmp_path / "beta-repo"
     beta_repo.mkdir()
+    monkeypatch.setenv("AGENT_PULL_REQUESTS_HOME", str(state_home))
     helper = tmp_path / "check_cwd.py"
     helper.write_text(
-        "import os, sys\n"
-        "assert not os.path.samefile(os.getcwd(), os.environ['FORBIDDEN_CWD'])\n"
-        "assert not os.path.samefile(os.getcwd(), os.environ['FORBIDDEN_TMP'])\n"
+        "import os, pathlib, sys\n"
+        "cwd = pathlib.Path(os.getcwd()).resolve()\n"
+        "assert not os.path.samefile(cwd, os.environ['FORBIDDEN_CWD'])\n"
+        "assert not os.path.samefile(cwd, os.environ['FORBIDDEN_TMP'])\n"
+        "assert cwd.is_relative_to(pathlib.Path(os.environ['EXPECTED_STATE']).resolve())\n"
         "assert os.environ.get('PYTHONSAFEPATH') == '1'\n"
         "sys.stdout.write('alpha_isolated_tok\\n')\n",
         encoding="utf-8",
@@ -719,6 +730,7 @@ def test_vault_name_without_cwd_runs_helper_outside_other_repo_checkout(
                 "credential_env": {
                     "FORBIDDEN_CWD": str(beta_repo),
                     "FORBIDDEN_TMP": tempfile.gettempdir(),
+                    "EXPECTED_STATE": str(state_home),
                 },
             },
         },
@@ -728,6 +740,27 @@ def test_vault_name_without_cwd_runs_helper_outside_other_repo_checkout(
     client = master_federation.MasterClient(master_federation.load_master_config(cfg_path))
     hdr = client._authorize()
     assert hdr is not None and hdr.endswith("alpha_isolated_tok")
+
+
+def test_explicit_harness_env_fails_closed_against_legacy_config_without_harnesses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    helper = tmp_path / "global_cred.py"
+    helper.write_text("import sys; sys.stdout.write('global_tok\\n')\n", encoding="utf-8")
+    cfg_path = _write_config(tmp_path, {
+        "schema": master_federation.SCHEMA,
+        "version": 1,
+        "url": "https://master.example",
+        "credential_command": [sys.executable, str(helper)],
+    })
+    monkeypatch.setenv(HARNESS_ENV, "alpha")
+    client = master_federation.MasterClient(master_federation.load_master_config(cfg_path))
+    with pytest.raises(master_federation.MasterUnavailableError) as exc_info:
+        client._authorize()
+    assert exc_info.value.code == "master_harness_unknown"
+    with pytest.raises(master_federation.MasterUnavailableError) as exc_repo:
+        client.for_repo("org/alpha")
+    assert exc_repo.value.code == "master_harness_unknown"
 
 
 def test_two_harness_subscribe_then_cancel_targets_owning_harness_not_default(

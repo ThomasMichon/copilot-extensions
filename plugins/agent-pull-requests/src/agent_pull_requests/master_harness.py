@@ -34,13 +34,13 @@ _STDERR_REDACTIONS: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
     (re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{8,}\b"), "[REDACTED_TOKEN]"),
     (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{10,}\b"), "[REDACTED_TOKEN]"),
-    (re.compile(r"(?i)(https?://)([^/\s:@]+):([^/\s@]+)@"), r"\1[REDACTED]@"),
+    (re.compile(r"(?i)(https?://)([^/\s@]+)@"), r"\1[REDACTED]@"),
     (re.compile(r"(?i)\b((?:set-)?cookie)\s*:\s*[^\r\n]+"), r"\1: [REDACTED]"),
     (
         re.compile(
             r"""(?i)(["']?(?:token|secret|password|passwd|api[_-]?key|access[_-]?token"""
-            r"""|refresh[_-]?token|authorization|cookie|credential)["']?\s*[:=]\s*)"""
-            r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^,;}"'&\r\n]+)"""
+            r"""|refresh[_-]?token|authorization|cookie|credential|pat)["']?\s*[:=]\s*)"""
+            r"""(?:\[[^\]]*\]|\{[^}]*\}|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\r\n]+)"""
         ),
         r"\1[REDACTED]",
     ),
@@ -215,14 +215,14 @@ def select_harness(
     error_factory: Callable[[str, str], Exception],
 ) -> HarnessDeclaration | None:
     """Resolve one registered harness by explicit selector, repo, cwd, or default_harness."""
-    if not harnesses:
-        if explicit_harness:
-            raise error_factory(
-                "master_harness_unknown", f"harness {explicit_harness!r} is not configured",
-            )
-        return None
     active_env = os.environ if env is None else env
     requested = (explicit_harness or active_env.get(HARNESS_ENV, "")).strip()
+    if not harnesses:
+        if requested:
+            raise error_factory(
+                "master_harness_unknown", f"harness {requested!r} is not configured",
+            )
+        return None
     if requested:
         chosen = harnesses.get(requested)
         if chosen is None:
@@ -336,8 +336,10 @@ _HARNESS_CLEARED_ENV: tuple[str, ...] = (
 
 
 def _private_isolated_helper_dir() -> Path:
-    """Return an owner-private, repo-free directory for running credential helpers."""
-    base = Path.home() / ".agent-pull-requests" / "credential-cwd"
+    """Return an owner-private, repo-free directory under the configured state root."""
+    from .watch_storage import state_dir
+
+    base = state_dir() / "credential-cwd"
     base.mkdir(parents=True, exist_ok=True)
     if os.name != "nt":
         try:

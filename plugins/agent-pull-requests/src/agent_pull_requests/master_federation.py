@@ -39,13 +39,8 @@ from .dynamic_subscriptions_federation import (
     validate_retire_request,
 )
 from .master_harness import (
-    HarnessDeclaration,
-    format_credential_diagnostic,
-    harness_subprocess_cwd,
-    harness_subprocess_env,
-    merge_harness_config,
-    parse_harnesses,
-    select_harness,
+    HARNESS_ENV, HarnessDeclaration, format_credential_diagnostic, harness_subprocess_cwd,
+    harness_subprocess_env, merge_harness_config, parse_harnesses, select_harness,
 )
 from .repository_contract import PROTOCOL as REPOSITORY_PROTOCOL
 from .watch_contract import PRSnapshot
@@ -496,16 +491,20 @@ class MasterClient:
         self._cached_auth_by_harness: dict[str, tuple[str, float]] = {}
         self._scoped_clients: dict[str, MasterClient] = {}
 
+    def _uses_base_config(self) -> bool:
+        return self.config.active_harness is not None or not (
+            self.config.harnesses or self._harness_override or os.environ.get(HARNESS_ENV, "").strip()
+        )
+
     def _effective_config(self, *, repo: str | None = None) -> MasterConfig:
-        if self.config.active_harness is not None or (not self.config.harnesses and not self._harness_override):
+        if self._uses_base_config():
             return self.config
         return self.config.for_harness(
-            harness=self._harness_override, repo=repo,
-            cwd=self._cwd if self._cwd is not None else Path.cwd(),
+            harness=self._harness_override, repo=repo, cwd=self._cwd or Path.cwd(),
         )
 
     def _client_for_repo(self, repo: str) -> MasterClient:
-        if self.config.active_harness is not None or (not self.config.harnesses and not self._harness_override):
+        if self._uses_base_config():
             return self
         eff = self._effective_config(repo=repo)
         if eff.active_harness is None:
@@ -520,7 +519,6 @@ class MasterClient:
         return cached
 
     def for_repo(self, repo: str) -> MasterClient:
-        """Return the repo-scoped ``MasterClient`` bound to the harness covering ``repo``."""
         return self._client_for_repo(repo)
 
     def _authorize(
