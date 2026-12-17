@@ -75,7 +75,7 @@ def facts(value: object, *, activity: bool = False) -> None:
         or value["updated_at"] is not None and not isinstance(value["updated_at"], str)
     ):
         raise ValueError("invalid normalized review coverage")
-    if value["provider"] not in ("github", "gitea") or value["pr_state"] not in ("open", "closed"):
+    if value["provider"] not in ("github", "gitea", "azure-devops") or value["pr_state"] not in ("open", "closed"):
         raise ValueError("invalid normalized provider or lifecycle")
     if any(type(value[name]) is not bool for name in ("merged", "draft")) or any(
         not isinstance(value[name], str)

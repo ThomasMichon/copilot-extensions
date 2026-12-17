@@ -13,8 +13,9 @@ from ..pr_observation import (
     ApprovalEvent, Discussion, Gate, GateState, Observation, Policy, Vote, fingerprint,
 )
 from ..pr_observation_config import ObservationConfig
-from ..pr_snapshot import PRSnapshot, Review
+from ..pr_snapshot import PRSnapshot
 from .azure_observation_reads import AdoReader, Collection
+from .azure_review_projection import project_ado_reviews
 from .base import ProviderError
 from .observation_credentials import CredentialSource, ObservationCredentialError
 
@@ -467,9 +468,10 @@ def get_snapshot(
             errors.append(str(exc))
     else:
         errors.append(iterations.error)
-    threads = reader.threads() if config.comments or config.approval_after_push else Collection(error="Discussion observation disabled")
-    threads_known = threads.complete
-    if threads.complete:
+    need_threads = config.comments or config.approval_after_push or config.reviews
+    threads = reader.threads() if need_threads else Collection(error="Discussion observation disabled")
+    threads_known = threads.complete and (config.comments or config.approval_after_push)
+    if threads_known:
         try:
             discussions, events = thread_evidence(threads.records, (pr.get("createdBy") or {}).get("id"))
         except ValueError as exc:
@@ -545,9 +547,16 @@ def get_snapshot(
                                     transient=True)
         except ValueError as exc:
             raise ProviderError("ADO final reviewer evidence is unavailable", transient=True) from exc
-    if ((after.get("lastMergeSourceCommit") or {}).get("commitId") != head
-            or (after.get("lastMergeCommit") or {}).get("commitId") != (pr.get("lastMergeCommit") or {}).get("commitId")):
-        raise ProviderError("ADO source or merge candidate moved during observation; retry the complete read",
+    if (
+        str(after.get("status") or "").casefold() != status
+        or after.get("targetRefName") != pr.get("targetRefName")
+        or str((after.get("lastMergeTargetCommit") or {}).get("commitId") or "") != target
+        or (after.get("lastMergeSourceCommit") or {}).get("commitId") != head
+        or (after.get("lastMergeCommit") or {}).get("commitId") != (pr.get("lastMergeCommit") or {}).get("commitId")
+        or after.get("isDraft") != pr.get("isDraft")
+        or str(after.get("mergeStatus") or "").casefold() != merge
+    ):
+        raise ProviderError("ADO source, target, or lifecycle moved during observation; retry the complete read",
                             transient=True)
     result = Observation(
         "azure-devops", repo, number, api_base, head, iteration, posted, votes, events,
@@ -560,16 +569,26 @@ def get_snapshot(
               else "pending" if any(p.stale or p.state in ("queued", "running") for p in required)
               else "success" if policies_known and all(p.state in ("approved", "notapplicable") for p in required)
               else "")
-    reviews = tuple(Review(index + 1, "APPROVED" if vote.vote > 0 else "CHANGES_REQUESTED",
-                           vote.actor_id)
-                    for index, vote in enumerate(sorted((v for v in votes if v.vote),
-                                                       key=lambda v: (v.vote < 0, v.actor_id))))
+    reviews, reviews_complete = project_ado_reviews(
+        votes=votes,
+        votes_known=reviews_known,
+        threads_complete=threads.complete,
+        thread_rows=threads.records,
+        iterations_complete=iterations.complete,
+        iteration_rows=iterations.records,
+        head=head,
+        config_reviews=config.reviews,
+        property_value=property_value,
+        identity=identity,
+        instant=instant,
+    )
     return PRSnapshot(
         pr_state="closed" if status in ("completed", "abandoned") else "open", endpoint=provider.authority_endpoint(api_base),
         merged=status == "completed", head_sha=head,
         base_ref=str(pr.get("targetRefName") or "").removeprefix("refs/heads/"),
         base_sha=target,
-        reviews=reviews, author=identity((pr.get("createdBy") or {}).get("id")),
+        reviews=reviews, reviews_complete=reviews_complete,
+        author=identity((pr.get("createdBy") or {}).get("id")),
         mergeable=False if merge == "conflicts" else True if merge_state == "satisfied" else None,
         checks_state=checks, checks_complete=policies_known, title=str(pr.get("title") or ""),
         draft=pr.get("isDraft") is True,
