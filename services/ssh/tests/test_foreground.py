@@ -167,3 +167,46 @@ print("signal-handoff-retained")
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "signal-handoff-retained"
+
+
+def test_registration_aware_readiness_file_and_cli_probe(tmp_path: Path) -> None:
+    readiness_file = tmp_path / "ssh-readiness.json"
+    assert main(["--check-ready", str(readiness_file)]) == 1
+
+    class FakeConnector:
+        def __init__(self) -> None:
+            self.connected = asyncio.Event()
+            self.checked_ready = False
+            self.checked_after_disconnect = False
+
+        async def run(self, stop: asyncio.Event) -> None:
+            await asyncio.sleep(0.05)
+            assert main(["--check-ready", str(readiness_file)]) == 1
+            self.connected.set()
+            for _ in range(40):
+                if main(["--check-ready", str(readiness_file)]) == 0:
+                    self.checked_ready = True
+                    break
+                await asyncio.sleep(0.02)
+            self.connected.clear()
+            for _ in range(40):
+                if main(["--check-ready", str(readiness_file)]) == 1:
+                    self.checked_after_disconnect = True
+                    break
+                await asyncio.sleep(0.05)
+            stop.set()
+
+    connector = FakeConnector()
+    asyncio.run(
+        hosting.registered_lifetime(
+            connector,
+            None,
+            asyncio.Event(),
+            readiness_file=readiness_file,
+            slot="ssh-main",
+            gateway_origin="https://gateway.example",
+        )
+    )
+    assert connector.checked_ready is True
+    assert connector.checked_after_disconnect is True
+    assert main(["--check-ready", str(readiness_file)]) == 1

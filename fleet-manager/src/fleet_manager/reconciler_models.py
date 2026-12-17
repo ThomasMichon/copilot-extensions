@@ -80,6 +80,20 @@ class LiveKomodoState:
 
 
 @dataclass(frozen=True)
+class LiveGatewayRouteState:
+    """Readback of live Gateway serving route state for drift verification."""
+
+    exists: bool
+    serving_route_id: str | None = None
+    generation: int | None = None
+    workload_id: str | None = None
+    slot: str | None = None
+    path_prefix: str | None = None
+    healthy: bool = True
+    readback_authoritative: bool = True
+
+
+@dataclass(frozen=True)
 class KomodoConvergeRequest:
     """Serialized per-resource Komodo Stack convergence request with distinct candidate identity."""
 
@@ -163,6 +177,14 @@ class GatewayRouteAdapter(Protocol):
         slot: str | None,
         path_prefix: str | None,
     ) -> None: ...
+
+    def inspect_serving_route(
+        self,
+        service_name: str,
+        *,
+        slot: str | None = None,
+        path_prefix: str | None = None,
+    ) -> LiveGatewayRouteState: ...
 
 
 class KomodoConvergenceAdapter(Protocol):
@@ -250,6 +272,7 @@ class LastKnownGood:
     workload_id: str = ""
     deployment_digest: str = ""
     suite_release_sha256: str = ""
+    converge_digest: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -265,6 +288,7 @@ class LastKnownGood:
             "state_schema_version": self.state_schema_version,
             "deployment_digest": self.deployment_digest,
             "suite_release_sha256": self.suite_release_sha256,
+            "converge_digest": self.converge_digest,
         }
 
     @classmethod
@@ -284,6 +308,7 @@ class LastKnownGood:
             workload_id=str(raw.get("workload_id", "")),
             deployment_digest=str(raw.get("deployment_digest", "")),
             suite_release_sha256=str(raw.get("suite_release_sha256", "")),
+            converge_digest=str(raw.get("converge_digest", "")),
         )
 
 
@@ -307,10 +332,12 @@ class CutoverCheckpoint:
     candidate_stack_id: str | None = None
     serving_route_id: str | None = None
     operation_id: str | None = None
+    converge_digest: str = ""
     predecessor_generation: int | None = None
     predecessor_machine: str | None = None
     predecessor_workload_id: str | None = None
     predecessor_stack_id: str | None = None
+    predecessor_route_id: str | None = None
 
     def __post_init__(self) -> None:
         if self.phase not in CUTOVER_PHASES:
@@ -334,10 +361,12 @@ class CutoverCheckpoint:
             "candidate_stack_id": self.candidate_stack_id,
             "serving_route_id": self.serving_route_id,
             "operation_id": self.operation_id,
+            "converge_digest": self.converge_digest,
             "predecessor_generation": self.predecessor_generation,
             "predecessor_machine": self.predecessor_machine,
             "predecessor_workload_id": self.predecessor_workload_id,
             "predecessor_stack_id": self.predecessor_stack_id,
+            "predecessor_route_id": self.predecessor_route_id,
         }
 
     @classmethod
@@ -363,6 +392,7 @@ class CutoverCheckpoint:
                 str(raw["serving_route_id"]) if raw.get("serving_route_id") is not None else None
             ),
             operation_id=str(raw["operation_id"]) if raw.get("operation_id") is not None else None,
+            converge_digest=str(raw.get("converge_digest", "")),
             predecessor_generation=(
                 int(raw["predecessor_generation"])
                 if raw.get("predecessor_generation") is not None
@@ -383,16 +413,55 @@ class CutoverCheckpoint:
                 if raw.get("predecessor_stack_id") is not None
                 else None
             ),
+            predecessor_route_id=(
+                str(raw["predecessor_route_id"])
+                if raw.get("predecessor_route_id") is not None
+                else None
+            ),
+        )
+
+
+@dataclass(frozen=True)
+class PendingRetirement:
+    """Durable record of a predecessor workload awaiting retirement once its host returns."""
+
+    service_name: str
+    machine: str
+    workload_id: str
+    stack_id: str | None = None
+    generation: int | None = None
+    route_id: str | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "service_name": self.service_name,
+            "machine": self.machine,
+            "workload_id": self.workload_id,
+            "stack_id": self.stack_id,
+            "generation": self.generation,
+            "route_id": self.route_id,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any]) -> PendingRetirement:
+        return cls(
+            service_name=str(raw["service_name"]),
+            machine=str(raw["machine"]),
+            workload_id=str(raw["workload_id"]),
+            stack_id=str(raw["stack_id"]) if raw.get("stack_id") is not None else None,
+            generation=int(raw["generation"]) if raw.get("generation") is not None else None,
+            route_id=str(raw["route_id"]) if raw.get("route_id") is not None else None,
         )
 
 
 @dataclass
 class ReconcileState:
-    """Durable controller state preserving last_known_good, active cutovers, and release floor."""
+    """Durable controller state preserving last_known_good, active cutovers, retirements, and release floor."""
 
     last_known_good: dict[str, LastKnownGood] = field(default_factory=dict)
     active_cutovers: dict[str, CutoverCheckpoint] = field(default_factory=dict)
     release_floor: ReleaseFloor | None = None
+    pending_retirements: list[PendingRetirement] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -409,6 +478,7 @@ class ReconcileState:
             "active_cutovers": {
                 name: cp.as_dict() for name, cp in sorted(self.active_cutovers.items())
             },
+            "pending_retirements": [item.as_dict() for item in self.pending_retirements],
         }
 
     def save(self, path: Path) -> None:
@@ -438,18 +508,25 @@ class ReconcileState:
             parsed,
             RECONCILE_STATE_SCHEMA,
             {"release_floor", "last_known_good", "active_cutovers"},
+            {"pending_retirements"},
         )
         assert isinstance(parsed, dict)
         raw_floor = parsed["release_floor"]
         floor = ReleaseFloor.from_dict(raw_floor) if isinstance(raw_floor, Mapping) else None
         raw_lkg = parsed["last_known_good"]
         raw_cutovers = parsed["active_cutovers"]
-        if not isinstance(raw_lkg, Mapping) or not isinstance(raw_cutovers, Mapping):
-            raise PlanError("controller state sections must be mappings")
+        raw_retirements = parsed.get("pending_retirements", [])
+        if (
+            not isinstance(raw_lkg, Mapping)
+            or not isinstance(raw_cutovers, Mapping)
+            or not isinstance(raw_retirements, list)
+        ):
+            raise PlanError("controller state sections have invalid types")
         return cls(
             last_known_good={str(k): LastKnownGood.from_dict(v) for k, v in raw_lkg.items()},
             active_cutovers={str(k): CutoverCheckpoint.from_dict(v) for k, v in raw_cutovers.items()},
             release_floor=floor,
+            pending_retirements=[PendingRetirement.from_dict(item) for item in raw_retirements],
         )
 
 
@@ -624,7 +701,9 @@ __all__ = [
     "KomodoConvergenceAdapter",
     "KomodoTimeoutError",
     "LastKnownGood",
+    "LiveGatewayRouteState",
     "LiveKomodoState",
+    "PendingRetirement",
     "ReadinessCheckResult",
     "ReconcileReport",
     "ReconcileState",

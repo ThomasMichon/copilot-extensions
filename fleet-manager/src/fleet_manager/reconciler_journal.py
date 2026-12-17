@@ -3,14 +3,23 @@
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Mapping
+import time
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, cast
 
 from .node_journal import NodeJournal
 from .operations import OperationIntent, TargetReceipt
 from .planning import PlanError, identifier
-from .reconciler_models import KomodoConvergenceAdapter, LiveKomodoState
+from .reconciler_models import (
+    GatewayRouteAdapter,
+    KomodoConvergenceAdapter,
+    LastKnownGood,
+    LiveKomodoState,
+    ServiceReconcileOutcome,
+)
 
 
 @dataclass(frozen=True)
@@ -123,8 +132,15 @@ def _live_matches_converge_intent(
     expected_dep_digest: str,
     intended_effect: Mapping[str, Any] | None,
 ) -> bool:
-    """Return True ONLY if live Komodo readback proves ALL intended converge attributes match."""
-    if not live.exists or not live.healthy or live.auto_update_enabled:
+    """Return True ONLY if authoritative live Komodo readback proves convergence completed.
+
+    Health is intentionally checked separately in Step C readiness verification so an
+    unhealthy recovered candidate settles convergence and proceeds to teardown/cleanup
+    instead of deadlocking recovery and deletion.
+    """
+    if not live.readback_authoritative or not live.exists or live.auto_update_enabled:
+        return False
+    if not live.stack_id:
         return False
     if live.generation != prior_gen:
         return False
@@ -159,11 +175,13 @@ def recover_prior_operation(
     machine: str,
     service_name: str,
 ) -> RecoveryOutcome:
-    """Inspect NodeJournal for an unsettled prior operation and settle ONLY on definitive proof.
+    """Inspect NodeJournal for an unsettled prior operation and settle ONLY on authoritative proof.
 
-    - Marks ``succeeded`` ONLY when live Komodo readback proves ALL attributes match
-      (operation/intent identity, exact image digest, exact deployment digest, workload identity,
-      ``auto_update=False``, ``healthy=True``).
+    - Marks ``succeeded`` ONLY when authoritative live Komodo readback proves convergence
+      completed with matching operation/intent identity, stack identity, exact image digest,
+      exact deployment digest, workload identity, and ``auto_update=False`` (independent of
+      candidate health so Step C readiness verification or deletion can clean up unhealthy
+      recovered candidates).
     - Marks ``failed`` ONLY when live readback is authoritative, no operation is in flight, AND
       proves the target workload was definitively not mutated / absent.
     - Otherwise keeps the fence ``UNKNOWN`` and refuses retry until live proof resolves it.
@@ -285,3 +303,224 @@ def recover_prior_operation(
         live_state=live,
         intended_effect=intended_effect,
     )
+
+
+@dataclass(frozen=True)
+class LiveObservationVerdict:
+    """Result of verifying current live serving workload + Gateway serving route health."""
+
+    matches: bool
+    authoritative: bool = True
+    reason: str | None = None
+
+
+def observe_live_serving_state(
+    *,
+    lkg: LastKnownGood,
+    expected_image_digest: str,
+    resource: str,
+    gateway: GatewayRouteAdapter,
+    komodo: KomodoConvergenceAdapter,
+) -> LiveObservationVerdict:
+    """Verify current Komodo workload and Gateway serving route match LKG and remain healthy."""
+    live = komodo.inspect_resource(
+        resource,
+        machine=lkg.machine,
+        service_name=lkg.service_name,
+        workload_id=lkg.workload_id or None,
+    )
+    if not live.readback_authoritative:
+        return LiveObservationVerdict(
+            matches=False, authoritative=False, reason="non-authoritative-komodo-observation"
+        )
+    workload_ok = (
+        live.exists
+        and live.healthy
+        and not live.in_progress
+        and not live.auto_update_enabled
+        and live.running_image == lkg.image
+        and (
+            live.running_image_digest is None
+            or live.running_image_digest == expected_image_digest
+        )
+        and (not lkg.workload_id or live.workload_id == lkg.workload_id)
+        and (not lkg.stack_id or live.stack_id == lkg.stack_id)
+        and (live.generation is None or live.generation == lkg.generation)
+        and (
+            not lkg.converge_digest
+            or live.deployment_digest is None
+            or live.deployment_digest == lkg.converge_digest
+        )
+    )
+    if not workload_ok:
+        return LiveObservationVerdict(
+            matches=False, authoritative=True, reason="live-workload-drifted-or-unhealthy"
+        )
+
+    route = gateway.inspect_serving_route(
+        lkg.service_name,
+        slot=lkg.slot,
+        path_prefix=lkg.path_prefix,
+    )
+    if not route.readback_authoritative:
+        return LiveObservationVerdict(
+            matches=False, authoritative=False, reason="non-authoritative-gateway-observation"
+        )
+    route_ok = (
+        route.exists
+        and route.healthy
+        and (
+            lkg.serving_route_id is None
+            or route.serving_route_id == lkg.serving_route_id
+        )
+        and (route.generation is None or route.generation == lkg.generation)
+        and (
+            not lkg.workload_id
+            or route.workload_id is None
+            or route.workload_id == lkg.workload_id
+        )
+        and (lkg.slot is None or route.slot is None or route.slot == lkg.slot)
+        and (
+            lkg.path_prefix is None
+            or route.path_prefix is None
+            or route.path_prefix == lkg.path_prefix
+        )
+    )
+    if not route_ok:
+        return LiveObservationVerdict(
+            matches=False, authoritative=True, reason="live-serving-route-drifted-or-missing"
+        )
+    return LiveObservationVerdict(matches=True, authoritative=True)
+
+
+class LiveObservationCache:
+    """Bounded TTL cache gating live no-op observations with explicit mutation invalidation."""
+
+    def __init__(
+        self,
+        *,
+        ttl_seconds: float = 0.0,
+        max_entries: int = 256,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        self._ttl = max(0.0, float(ttl_seconds))
+        self._max = max(1, int(max_entries))
+        self._clock: Callable[[], float] = clock if clock is not None else time.monotonic
+        self._entries: dict[str, tuple[float, str]] = {}
+
+    def invalidate(self, service_name: str | None = None) -> None:
+        if service_name is None:
+            self._entries.clear()
+        else:
+            self._entries.pop(service_name, None)
+
+    def check_noop(
+        self,
+        *,
+        lkg: LastKnownGood,
+        expected_image_digest: str,
+        resource: str,
+        gateway: GatewayRouteAdapter,
+        komodo: KomodoConvergenceAdapter,
+    ) -> ServiceReconcileOutcome | None:
+        cache_key = (
+            f"{lkg.machine}|{lkg.deployment_digest}|{lkg.workload_id}|"
+            f"{lkg.serving_route_id}|{lkg.converge_digest}"
+        )
+        now = self._clock()
+        if self._ttl > 0.0:
+            cached = self._entries.get(lkg.service_name)
+            if cached is not None and cached[1] == cache_key and now < cached[0]:
+                return ServiceReconcileOutcome(
+                    service_name=lkg.service_name,
+                    machine=lkg.machine,
+                    action="noop",
+                    status="up_to_date",
+                    generation=lkg.generation,
+                    image=lkg.image,
+                    workload_id=lkg.workload_id,
+                    serving_route_id=lkg.serving_route_id,
+                    volumes_preserved=True,
+                    volumes_deleted=False,
+                )
+        verdict = observe_live_serving_state(
+            lkg=lkg,
+            expected_image_digest=expected_image_digest,
+            resource=resource,
+            gateway=gateway,
+            komodo=komodo,
+        )
+        if not verdict.authoritative:
+            self.invalidate(lkg.service_name)
+            return ServiceReconcileOutcome(
+                service_name=lkg.service_name,
+                machine=lkg.machine,
+                action="noop",
+                status="unknown",
+                generation=lkg.generation,
+                image=lkg.image,
+                workload_id=lkg.workload_id,
+                serving_route_id=lkg.serving_route_id,
+                volumes_preserved=True,
+                volumes_deleted=False,
+                reason=verdict.reason,
+            )
+        if verdict.matches:
+            if self._ttl > 0.0:
+                if len(self._entries) >= self._max and lkg.service_name not in self._entries:
+                    self._entries.pop(next(iter(self._entries)))
+                self._entries[lkg.service_name] = (now + self._ttl, cache_key)
+            return ServiceReconcileOutcome(
+                service_name=lkg.service_name,
+                machine=lkg.machine,
+                action="noop",
+                status="up_to_date",
+                generation=lkg.generation,
+                image=lkg.image,
+                workload_id=lkg.workload_id,
+                serving_route_id=lkg.serving_route_id,
+                volumes_preserved=True,
+                volumes_deleted=False,
+            )
+        self.invalidate(lkg.service_name)
+        return None
+
+
+@contextmanager
+def controller_lifecycle_lease(
+    lock_path: Path | None,
+    *,
+    timeout_seconds: float = 0.0,
+) -> Iterator[None]:
+    """Acquire an OS + process-local controller lifecycle lease around a live reconcile pass."""
+    if lock_path is None:
+        yield
+        return
+    from single_instance_lease import (
+        OperationLock,
+        OperationLockedError,
+        OperationOwnershipError,
+    )
+
+    parent = Path(lock_path).parent
+    parent.mkdir(parents=True, exist_ok=True)
+    resolved = parent.resolve(strict=True) / Path(lock_path).name
+    lock = OperationLock(resolved)
+    deadline = time.monotonic() + max(0.0, timeout_seconds)
+    while True:
+        try:
+            lock.acquire()
+            break
+        except OperationLockedError as exc:
+            if timeout_seconds > 0.0 and time.monotonic() < deadline:
+                time.sleep(min(0.01, max(0.0, deadline - time.monotonic())))
+                continue
+            raise PlanError(
+                "controller lifecycle lease is already held by another reconcile engine"
+            ) from exc
+        except OperationOwnershipError as exc:
+            raise PlanError(f"controller lifecycle lease ownership error: {exc}") from exc
+    try:
+        yield
+    finally:
+        lock.release()

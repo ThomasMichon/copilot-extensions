@@ -18,6 +18,8 @@ COPY --from=uv /uv /usr/local/bin/uv
 RUN ! command -v cc && ! command -v gcc
 
 WORKDIR /src
+COPY libs/versioned-runtime libs/versioned-runtime
+COPY libs/installer-engine libs/installer-engine
 COPY libs/agent-procutil libs/agent-procutil
 COPY libs/single-instance-lease libs/single-instance-lease
 COPY libs/zdd libs/zdd
@@ -49,17 +51,15 @@ RUN set -eu; \
 ENV PATH="/opt/venv/bin:${PATH}" \
     HOME=/state \
     PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1 \
-    AGENT_SSH_PORT=8792
+    PYTHONUNBUFFERED=1
 
 USER 65532:65532
 WORKDIR /state
 VOLUME ["/state"]
-EXPOSE 8792
 STOPSIGNAL SIGTERM
 
 HEALTHCHECK --interval=10s --timeout=3s --start-period=10s --retries=3 \
-    CMD ["python", "-I", "-c", "import os,socket; s=socket.create_connection(('127.0.0.1', int(os.environ.get('AGENT_SSH_PORT', '8792'))), timeout=2); s.close()"]
+    CMD ["python", "-I", "-m", "agent_ssh_service", "--check-ready", "/state/ssh-readiness.json"]
 
 ENTRYPOINT ["python", "-I", "-m", "agent_ssh_service"]
-CMD ["--config", "/config/ssh-service.json"]
+CMD ["--config", "/config/ssh-service.json", "--readiness-file", "/state/ssh-readiness.json"]

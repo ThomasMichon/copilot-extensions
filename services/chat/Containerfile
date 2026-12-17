@@ -18,6 +18,8 @@ COPY --from=uv /uv /usr/local/bin/uv
 RUN ! command -v cc && ! command -v gcc
 
 WORKDIR /src
+COPY libs/versioned-runtime libs/versioned-runtime
+COPY libs/installer-engine libs/installer-engine
 COPY libs/agent-procutil libs/agent-procutil
 COPY libs/single-instance-lease libs/single-instance-lease
 COPY libs/endpoint-rendezvous libs/endpoint-rendezvous

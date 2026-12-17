@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .node_journal import NodeJournal
+from .operations import OperationIntent
 from .planning import PlanError, digest
 from .reconciler_approvals import (
     OverrideCompatibilityEvidence,
@@ -25,9 +26,12 @@ from .reconciler_journal import (
 from .reconciler_models import (
     CutoverCheckpoint,
     GatewayRouteAdapter,
+    KomodoConvergeError,
     KomodoConvergenceAdapter,
+    KomodoConvergeRequest,
     KomodoTimeoutError,
     LastKnownGood,
+    PendingRetirement,
     ReconcileState,
     ReleaseFloor,
     ServiceReconcileOutcome,
@@ -308,6 +312,11 @@ def reconcile_deletion(
             observed_targets.setdefault(cp.predecessor_machine, []).append(
                 (cp.predecessor_workload_id, cp.predecessor_stack_id)
             )
+    matching_retirements = [
+        item for item in state.pending_retirements if item.service_name == service_name
+    ]
+    for item in matching_retirements:
+        observed_targets.setdefault(item.machine, []).append((item.workload_id, item.stack_id))
     if not observed_targets and prev_service is not None:
         observed_targets[str(prev_service["placement"]["machine"])] = [(None, None)]
 
@@ -477,6 +486,10 @@ def reconcile_deletion(
 
     state.last_known_good.pop(service_name, None)
     state.active_cutovers.pop(service_name, None)
+    if matching_retirements:
+        state.pending_retirements = [
+            item for item in state.pending_retirements if item.service_name != service_name
+        ]
     persist_state()
     return ServiceReconcileOutcome(
         service_name=service_name,
@@ -498,11 +511,22 @@ def complete_cutover_from_checkpoint(
     komodo: KomodoConvergenceAdapter,
     host_states: Mapping[str, str],
     persist_state: Callable[[], None],
+    verified_release: VerifiedSuiteRelease | None = None,
+    approved_rollback: bool = False,
     resumed_from_phase: str | None = None,
     recovered_from_unknown: bool = False,
 ) -> ServiceReconcileOutcome:
     """Drive cutover deterministically from verified/flipped/drained through committed."""
     current = cp
+
+    def _sync_release_floor_for_activation() -> None:
+        if (
+            verified_release is not None
+            and current.suite_release_sha256 == verified_release.document_sha256
+        ):
+            advance_release_floor(
+                state, verified_release, approved_rollback=approved_rollback
+            )
 
     if current.phase == "verified_candidate":
         serving_route_id = gateway.flip_serving_route(
@@ -516,6 +540,7 @@ def complete_cutover_from_checkpoint(
             **{**current.as_dict(), "phase": "flipped_serving", "serving_route_id": serving_route_id}
         )
         state.active_cutovers[current.service_name] = current
+        _sync_release_floor_for_activation()
         persist_state()
 
     if current.phase == "flipped_serving":
@@ -528,16 +553,32 @@ def complete_cutover_from_checkpoint(
             current.predecessor_workload_id
             and current.predecessor_workload_id != current.candidate_workload_id
             and current.predecessor_machine
-            and host_states.get(current.predecessor_machine) == "reachable"
         ):
-            komodo.stop_service(
-                current.service_name,
+            pending = PendingRetirement(
+                service_name=current.service_name,
                 machine=current.predecessor_machine,
-                resource=physical_resource_id(current.predecessor_machine, current.service_name),
-                preserve_volumes=True,
                 workload_id=current.predecessor_workload_id,
                 stack_id=current.predecessor_stack_id,
+                generation=current.predecessor_generation,
+                route_id=current.predecessor_route_id,
             )
+            if host_states.get(current.predecessor_machine) == "reachable":
+                try:
+                    komodo.stop_service(
+                        current.service_name,
+                        machine=current.predecessor_machine,
+                        resource=physical_resource_id(
+                            current.predecessor_machine, current.service_name
+                        ),
+                        preserve_volumes=True,
+                        workload_id=current.predecessor_workload_id,
+                        stack_id=current.predecessor_stack_id,
+                    )
+                except (KomodoTimeoutError, TimeoutError, KomodoConvergeError):
+                    if pending not in state.pending_retirements:
+                        state.pending_retirements.append(pending)
+            elif pending not in state.pending_retirements:
+                state.pending_retirements.append(pending)
         current = CutoverCheckpoint(**{**current.as_dict(), "phase": "drained_predecessor"})
         state.active_cutovers[current.service_name] = current
         persist_state()
@@ -556,8 +597,10 @@ def complete_cutover_from_checkpoint(
             workload_id=current.candidate_workload_id,
             deployment_digest=current.desired_digest,
             suite_release_sha256=current.suite_release_sha256,
+            converge_digest=current.converge_digest,
         )
         state.active_cutovers.pop(current.service_name, None)
+        _sync_release_floor_for_activation()
         persist_state()
 
     return ServiceReconcileOutcome(
@@ -589,16 +632,155 @@ def teardown_failed_candidate(
     candidate_workload_id: str,
     candidate_route_id: str,
     stack_id: str | None = None,
+    stop_workload: bool = True,
 ) -> None:
     """Stop failed candidate workload (preserving volumes) and remove its candidate route."""
-    komodo.stop_service(
-        service_name,
-        machine=machine,
-        resource=resource,
-        preserve_volumes=True,
-        workload_id=candidate_workload_id,
-        stack_id=stack_id,
-    )
+    if stop_workload:
+        komodo.stop_service(
+            service_name,
+            machine=machine,
+            resource=resource,
+            preserve_volumes=True,
+            workload_id=candidate_workload_id,
+            stack_id=stack_id,
+        )
     gateway.remove_candidate_route(service_name, candidate_route_id=candidate_route_id)
     state.active_cutovers.pop(service_name, None)
     persist_state()
+
+
+def process_pending_retirements(
+    *,
+    state: ReconcileState,
+    komodo: KomodoConvergenceAdapter,
+    host_states: Mapping[str, str],
+    persist_state: Callable[[], None],
+) -> tuple[PendingRetirement, ...]:
+    """Retry deferred predecessor stops once their host returns; clear only on confirmed stop."""
+    completed: list[PendingRetirement] = []
+    remaining: list[PendingRetirement] = []
+    for item in state.pending_retirements:
+        if host_states.get(item.machine) != "reachable":
+            remaining.append(item)
+            continue
+        try:
+            komodo.stop_service(
+                item.service_name,
+                machine=item.machine,
+                resource=physical_resource_id(item.machine, item.service_name),
+                preserve_volumes=True,
+                workload_id=item.workload_id,
+                stack_id=item.stack_id,
+            )
+        except (KomodoTimeoutError, TimeoutError, KomodoConvergeError):
+            remaining.append(item)
+            continue
+        completed.append(item)
+    if completed:
+        state.pending_retirements = remaining
+        persist_state()
+    return tuple(completed)
+
+
+def build_converge_bundle(
+    *,
+    plan: PreflightServicePlan,
+    verified_release: VerifiedSuiteRelease,
+    resource: str,
+    next_gen: int,
+    candidate_workload_id: str,
+    workload_slot: str,
+    candidate_route_id: str,
+    prior_lkg: LastKnownGood | None,
+    authority: str,
+    principal: str,
+    account: str,
+) -> tuple[CutoverCheckpoint, dict[str, Any], OperationIntent, KomodoConvergeRequest]:
+    """Build checkpoint, intended-effect evidence, OperationIntent, and KomodoConvergeRequest."""
+    state_custody: dict[str, Any] = {
+        "mode": "fenced-handoff",
+        "state_mount_path": "/state",
+        "preserve_on_delete": True,
+        "candidate_workload_id": candidate_workload_id,
+        "predecessor_workload_id": (prior_lkg.workload_id or None) if prior_lkg is not None else None,
+        "volumes": [str(v["name"]) for v in plan.volumes],
+    }
+    intended_effect: dict[str, Any] = {
+        "action": "converge",
+        "service_name": plan.service_name,
+        "machine": plan.machine,
+        "resource": resource,
+        "workload_id": candidate_workload_id,
+        "workload_slot": workload_slot,
+        "generation": next_gen,
+        "image": plan.image,
+        "image_digest": plan.image_digest,
+        "release_id": verified_release.release_id,
+        "suite_release_sha256": verified_release.document_sha256,
+        "desired_digest": plan.desired_digest,
+        "config": plan.config,
+        "config_mounts": list(CONFIG_MOUNTS),
+        "volumes": list(plan.volumes),
+        "resources": plan.resources,
+        "state_mount_custody": state_custody,
+        "disable_auto_update": True,
+    }
+    dep_digest = digest(intended_effect)
+    operation_id = f"reconcile-{plan.service_name}-g{next_gen}-{dep_digest[:12]}"
+    checkpoint = CutoverCheckpoint(
+        service_name=plan.service_name,
+        phase="staged_candidate",
+        machine=plan.machine,
+        generation=next_gen,
+        candidate_workload_id=candidate_workload_id,
+        candidate_route_id=candidate_route_id,
+        image=plan.image,
+        slot=plan.slot,
+        path_prefix=plan.path_prefix,
+        state_schema_version=plan.state_schema,
+        compatible_from=plan.compatible_from,
+        desired_digest=plan.desired_digest,
+        suite_release_sha256=verified_release.document_sha256,
+        operation_id=operation_id,
+        converge_digest=dep_digest,
+        predecessor_generation=prior_lkg.generation if prior_lkg is not None else None,
+        predecessor_machine=prior_lkg.machine if prior_lkg is not None else None,
+        predecessor_workload_id=(prior_lkg.workload_id or None) if prior_lkg is not None else None,
+        predecessor_stack_id=prior_lkg.stack_id if prior_lkg is not None else None,
+        predecessor_route_id=prior_lkg.serving_route_id if prior_lkg is not None else None,
+    )
+    intent = intent_from_dict(
+        {
+            "schema": "fleet-manager.operation-intent",
+            "version": 1,
+            "operation": operation_id,
+            "authority": authority,
+            "principal": principal,
+            "account": account,
+            "target": plan.machine,
+            "generation": next_gen,
+            "command": "manager.converge",
+            "parameters": {"deployment": dep_digest},
+        }
+    )
+    converge_req = KomodoConvergeRequest(
+        service_name=plan.service_name,
+        machine=plan.machine,
+        resource=resource,
+        generation=next_gen,
+        image=plan.image,
+        image_digest=plan.image_digest,
+        config=plan.config,
+        volumes=plan.volumes,
+        resources=plan.resources,
+        operation_id=operation_id,
+        deployment_digest=dep_digest,
+        disable_auto_update=True,
+        workload_id=candidate_workload_id,
+        workload_slot=workload_slot,
+        config_mounts=CONFIG_MOUNTS,
+        state_mount_custody=state_custody,
+        readiness_probe=plan.readiness_probe,
+        suite_release_sha256=verified_release.document_sha256,
+    )
+    return checkpoint, intended_effect, intent, converge_req

@@ -13,6 +13,7 @@ from fleet_manager.reconciler import (
     KomodoConvergeRequest,
     KomodoConvergeResult,
     KomodoTimeoutError,
+    LiveGatewayRouteState,
     LiveKomodoState,
     ReadinessCheckResult,
 )
@@ -178,6 +179,8 @@ class FakeGatewayAdapter:
         self.events = events
         self.candidate_routes: dict[str, CandidateRouteSpec] = {}
         self.serving_routes: dict[str, tuple[str, int]] = {}
+        self.serving_route_meta: dict[str, dict[str, Any]] = {}
+        self.serving_route_overrides: dict[str, LiveGatewayRouteState] = {}
         self.removed_candidates: list[tuple[str, str]] = []
         self.unrouted: list[str] = []
         self._counter = 0
@@ -200,7 +203,16 @@ class FakeGatewayAdapter:
         path_prefix: str,
     ) -> str:
         serving_id = f"serving-{service_name}-g{generation}"
+        cand = self.candidate_routes.get(candidate_route_id)
         self.serving_routes[service_name] = (serving_id, generation)
+        self.serving_route_meta[service_name] = {
+            "serving_route_id": serving_id,
+            "generation": generation,
+            "workload_id": cand.workload_id if cand is not None else None,
+            "slot": slot,
+            "path_prefix": path_prefix,
+        }
+        self.serving_route_overrides.pop(service_name, None)
         self.events.append(f"gateway.flip_serving:{service_name}:g{generation}")
         return serving_id
 
@@ -229,7 +241,33 @@ class FakeGatewayAdapter:
     ) -> None:
         self.unrouted.append(service_name)
         self.serving_routes.pop(service_name, None)
+        self.serving_route_meta.pop(service_name, None)
         self.events.append(f"gateway.unroute:{service_name}")
+
+    def inspect_serving_route(
+        self,
+        service_name: str,
+        *,
+        slot: str | None = None,
+        path_prefix: str | None = None,
+    ) -> LiveGatewayRouteState:
+        self.events.append(f"gateway.inspect_serving:{service_name}")
+        if service_name in self.serving_route_overrides:
+            return self.serving_route_overrides[service_name]
+        entry = self.serving_routes.get(service_name)
+        if entry is None:
+            return LiveGatewayRouteState(exists=False, healthy=False)
+        meta = self.serving_route_meta.get(service_name, {})
+        return LiveGatewayRouteState(
+            exists=True,
+            serving_route_id=entry[0],
+            generation=entry[1],
+            workload_id=meta.get("workload_id"),
+            slot=meta.get("slot", slot),
+            path_prefix=meta.get("path_prefix", path_prefix),
+            healthy=True,
+            readback_authoritative=True,
+        )
 
 
 class FakeKomodoAdapter:
@@ -319,6 +357,14 @@ class FakeKomodoAdapter:
         self.events.append(f"komodo.readiness:{service_name}")
         if service_name in self.readiness_overrides:
             return self.readiness_overrides[service_name]
+        for state_entry in self.live_state.values():
+            if state_entry.stack_id == stack_id and not state_entry.healthy:
+                return ReadinessCheckResult(
+                    ready=False,
+                    state_compatible=True,
+                    observed_state_schema=state_entry.state_schema_version or expected_state_schema,
+                    reason="candidate-unhealthy",
+                )
         return ReadinessCheckResult(
             ready=True,
             state_compatible=True,
@@ -351,4 +397,5 @@ def journal_factory(journal_dir: Path) -> Any:
             target=machine,
         )
 
+    cast(Any, _open).journal_dir = journal_dir
     return _open

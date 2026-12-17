@@ -18,16 +18,34 @@ COPY --from=uv /uv /usr/local/bin/uv
 RUN ! command -v cc && ! command -v gcc
 
 WORKDIR /src
+COPY libs/versioned-runtime libs/versioned-runtime
+COPY libs/installer-engine libs/installer-engine
 COPY libs/agent-procutil libs/agent-procutil
+COPY libs/configuration-layers libs/configuration-layers
 COPY libs/single-instance-lease libs/single-instance-lease
 COPY libs/zdd libs/zdd
+COPY fleet-manager fleet-manager
 COPY plugins/agent-index plugins/agent-index
 COPY services/index services/index
 
-RUN uv venv /opt/venv \
+RUN printf '%s\n' \
+        'agent-procutil @ file:///src/libs/agent-procutil' \
+        'agent-configuration-layers @ file:///src/libs/configuration-layers' \
+        'agent-dropin-registry @ file:///src/plugins/agent-index/libs/dropin-registry' \
+        'agent-single-instance-lease @ file:///src/libs/single-instance-lease' \
+        'agent-zdd @ file:///src/libs/zdd' \
+        'fleet-manager[auth] @ file:///src/fleet-manager' \
+        'agent-index[store,server,fleet] @ file:///src/plugins/agent-index' \
+    > /tmp/overrides.txt \
+    && uv venv /opt/venv \
     && uv pip install --no-editable --python /opt/venv/bin/python \
-         /src/libs/agent-procutil /src/libs/single-instance-lease /src/libs/zdd \
-         "/src/plugins/agent-index[store,server,fleet]" "/src/services/index[fleet]"
+         --override /tmp/overrides.txt \
+         /src/libs/agent-procutil /src/libs/configuration-layers \
+         /src/libs/single-instance-lease /src/libs/zdd \
+         /src/plugins/agent-index/libs/dropin-registry \
+         "/src/fleet-manager[auth]" \
+         "/src/plugins/agent-index[store,server,fleet]" "/src/services/index[fleet]" \
+    && rm -f /tmp/overrides.txt
 
 FROM ${PYTHON_BASE}
 ARG SOURCE_COMMIT=unknown

@@ -7,11 +7,18 @@
   "image_name": "ghcr.io/copilot-extensions/agent-ssh-service",
   "containerfile": "services/ssh/Containerfile",
   "context_dir": ".",
-  "default_port": 8792,
-  "health_path": "/healthz",
+  "default_port": null,
+  "health_path": null,
   "readiness_probe": {
-    "type": "tcp",
-    "port": 8792,
+    "type": "exec",
+    "command": [
+      "python",
+      "-I",
+      "-m",
+      "agent_ssh_service",
+      "--check-ready",
+      "/state/ssh-readiness.json"
+    ],
     "auth_required": false,
     "interval_seconds": 10,
     "timeout_seconds": 3,

@@ -19,6 +19,7 @@ from .reconciler_models import (
     KomodoConvergenceAdapter,
     KomodoConvergeRequest,
     KomodoConvergeResult,
+    LiveGatewayRouteState,
     LiveKomodoState,
     ReadinessCheckResult,
     ReconcileState,
@@ -50,6 +51,7 @@ class GatewayControlPlaneAdapter:
         drain_and_fence_predecessor: Callable[..., None],
         remove_candidate_route: Callable[..., None],
         unroute_service: Callable[..., None],
+        inspect_serving_route: Callable[..., LiveGatewayRouteState],
     ) -> None:
         for name, fn in (
             ("stage_candidate_route", stage_candidate_route),
@@ -57,6 +59,7 @@ class GatewayControlPlaneAdapter:
             ("drain_and_fence_predecessor", drain_and_fence_predecessor),
             ("remove_candidate_route", remove_candidate_route),
             ("unroute_service", unroute_service),
+            ("inspect_serving_route", inspect_serving_route),
         ):
             if not callable(fn):
                 raise PlanError(f"GatewayControlPlaneAdapter requires callable {name}")
@@ -65,6 +68,7 @@ class GatewayControlPlaneAdapter:
         self._drain_and_fence_predecessor = drain_and_fence_predecessor
         self._remove_candidate_route = remove_candidate_route
         self._unroute_service = unroute_service
+        self._inspect_serving_route = inspect_serving_route
 
     @classmethod
     def from_owner(cls, owner: GatewayRouteAdapter) -> GatewayControlPlaneAdapter:
@@ -74,6 +78,7 @@ class GatewayControlPlaneAdapter:
             drain_and_fence_predecessor=owner.drain_and_fence_predecessor,
             remove_candidate_route=owner.remove_candidate_route,
             unroute_service=owner.unroute_service,
+            inspect_serving_route=owner.inspect_serving_route,
         )
 
     def stage_candidate_route(self, spec: CandidateRouteSpec) -> str:
@@ -122,6 +127,15 @@ class GatewayControlPlaneAdapter:
         path_prefix: str | None,
     ) -> None:
         self._unroute_service(service_name, slot=slot, path_prefix=path_prefix)
+
+    def inspect_serving_route(
+        self,
+        service_name: str,
+        *,
+        slot: str | None = None,
+        path_prefix: str | None = None,
+    ) -> LiveGatewayRouteState:
+        return self._inspect_serving_route(service_name, slot=slot, path_prefix=path_prefix)
 
 
 class KomodoWorkloadReconcileAdapter:
@@ -252,6 +266,7 @@ def make_journal_factory(
             target=machine,
         )
 
+    cast(Any, _open).journal_dir = root
     return _open
 
 
@@ -362,7 +377,9 @@ def run_cli_reconcile(
     elif state_file is None and args.journal is not None:
         state_file = Path(args.journal) / "controller-state.json"
 
-    loaded_state = ReconcileState.load(state_file) if state_file is not None else None
+    loaded_state = (
+        ReconcileState.load(state_file) if dry_run and state_file is not None else None
+    )
     report = reconcile_fleet(
         candidate_manifest=candidate_doc,
         previous_manifest=previous_doc,

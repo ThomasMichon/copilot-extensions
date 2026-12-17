@@ -306,18 +306,32 @@ def validate_service_contract(raw: object) -> dict[str, Any]:
         raise PlanError("service-contract image_name must be a valid OCI repository name")
     containerfile = _validate_rel_path(entry["containerfile"], "containerfile")
     context_dir = _validate_rel_path(entry["context_dir"], "context_dir")
-    integer(entry["default_port"], "default_port", minimum=1, maximum=65535)
-    default_port = entry["default_port"]
-    assert isinstance(default_port, int) and not isinstance(default_port, bool)
-    health_path = entry["health_path"]
-    if not isinstance(health_path, str) or not _HEALTH_PATH_RE.fullmatch(health_path):
-        raise PlanError("service-contract health_path must be a normalized URL path")
+    default_port_raw = entry["default_port"]
+    default_port: int | None
+    if default_port_raw is None:
+        default_port = None
+    else:
+        integer(default_port_raw, "default_port", minimum=1, maximum=65535)
+        assert isinstance(default_port_raw, int) and not isinstance(default_port_raw, bool)
+        default_port = default_port_raw
+    health_path_raw = entry["health_path"]
+    health_path: str | None
+    if health_path_raw is None:
+        health_path = None
+    elif not isinstance(health_path_raw, str) or not _HEALTH_PATH_RE.fullmatch(health_path_raw):
+        raise PlanError("service-contract health_path must be a normalized URL path or null")
+    else:
+        health_path = health_path_raw
     readiness_probe = _validate_readiness_probe(
         entry["readiness_probe"],
         "readiness_probe",
         default_port=default_port,
         health_path=health_path,
     )
+    if default_port is None and readiness_probe["type"] != "exec":
+        raise PlanError("service-contract with default_port=null requires an exec readiness_probe")
+    if health_path is None and readiness_probe["type"] == "http":
+        raise PlanError("service-contract http readiness_probe requires non-null health_path")
     config_mount = fields(entry["config_mount"], {"path", "read_only"})
     if config_mount["path"] != "/config" or config_mount["read_only"] is not True:
         raise PlanError("service-contract config_mount must be /config read-only")

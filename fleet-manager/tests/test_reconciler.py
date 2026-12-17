@@ -236,11 +236,13 @@ def test_komodo_timeout_leaves_unknown_and_recovers_via_live_readback_before_ret
     komodo = FakeKomodoAdapter(events, journal_dir=tmp_path)
     komodo.timeout_services.add("chat")
 
-    # Pass 1: Komodo times out -> leaves UNKNOWN in NodeJournal, removes candidate route.
+    # Pass 1: Komodo times out -> retains UNKNOWN in NodeJournal, candidate route, AND checkpoint.
+    state_path = tmp_path / "controller-state.json"
     engine_1 = ReconcileEngine(
         gateway=gw,
         komodo=komodo,
         journal_factory=_journal_factory(tmp_path),
+        state_path=state_path,
     )
     report_1 = engine_1.reconcile(
         previous_manifest=prev_manifest,
@@ -252,7 +254,8 @@ def test_komodo_timeout_leaves_unknown_and_recovers_via_live_readback_before_ret
     )
     assert report_1.status == "partial_failure"
     assert report_1.outcomes[0].status == "komodo_timeout"
-    assert len(gw.removed_candidates) == 1
+    assert len(gw.removed_candidates) == 0
+    assert "chat" in engine_1.state.active_cutovers
     assert "chat" not in gw.serving_routes
 
     journal = NodeJournal(
@@ -267,12 +270,13 @@ def test_komodo_timeout_leaves_unknown_and_recovers_via_live_readback_before_ret
     assert unsettled.to_dict()["status"] == "unknown"
 
     # Pass 2: Fresh ReconcileEngine inspects live Komodo state (definitively absent), settles failed,
-    # and advances cleanly to gen 2.
+    # removes the retained stale candidate route, and advances cleanly to gen 2.
     events.clear()
     engine_2 = ReconcileEngine(
         gateway=gw,
         komodo=komodo,
         journal_factory=_journal_factory(tmp_path),
+        state_path=state_path,
     )
     report_2 = engine_2.reconcile(
         previous_manifest=prev_manifest,
@@ -285,9 +289,11 @@ def test_komodo_timeout_leaves_unknown_and_recovers_via_live_readback_before_ret
     assert report_2.status == "converged"
     assert report_2.outcomes[0].recovered_from_unknown is True
     assert report_2.outcomes[0].generation == 2
+    assert len(gw.removed_candidates) == 1
     assert events[0] == "komodo.inspect:chat"
-    assert events[1] == "gateway.stage_candidate:chat:g2"
-    assert events[2] == "komodo.converge:chat:g2"
+    assert events[1].startswith("gateway.remove_candidate:chat:")
+    assert events[2] == "gateway.stage_candidate:chat:g2"
+    assert events[3] == "komodo.converge:chat:g2"
     assert rel_v1["release_id"] == "v2026.12.1"
 
 

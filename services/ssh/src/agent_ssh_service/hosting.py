@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
+from pathlib import Path
 import signal
 import subprocess
+import time
 from types import FrameType
 from collections.abc import Coroutine, Callable
 from typing import Any, Protocol, TYPE_CHECKING, cast
@@ -14,7 +17,7 @@ from typing import Any, Protocol, TYPE_CHECKING, cast
 from fleet_manager.credential_references import load_service_credentials
 from fleet_manager.gateway_service_connector import ServiceConnector
 from fleet_manager.private_state import create_private_file, private_directory, windows_private
-from single_instance_lease import SingleInstance
+from single_instance_lease import SingleInstance, pid_alive
 
 from .config import SSHServiceError, ServiceConfig, absolute, check
 from .gateway import SSHService, _drain
@@ -38,6 +41,117 @@ class RegisteredRelay(Protocol):
 
 
 _LEASE = "agent-ssh-service.lock"
+_READINESS_SCHEMA = "agent-ssh.readiness"
+_READINESS_VERSION = 1
+
+
+def _write_readiness(
+    path: Path, *, slot: str, gateway_origin: str, connected: bool
+) -> None:
+    target = absolute(str(path))
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "schema": _READINESS_SCHEMA,
+        "version": _READINESS_VERSION,
+        "pid": os.getpid(),
+        "slot": slot,
+        "gateway_origin": gateway_origin,
+        "connected": connected,
+        "updated_at": time.time(),
+    }
+    tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(payload, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, target)
+
+
+def check_readiness(path: Path, *, max_age_seconds: float = 30.0) -> bool:
+    """Return True iff the foreground SSH service is live and attached to Gateway."""
+    try:
+        raw = Path(path).read_text(encoding="utf-8")
+        data = json.loads(raw)
+    except (OSError, ValueError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    if (
+        data.get("schema") != _READINESS_SCHEMA
+        or data.get("version") != _READINESS_VERSION
+        or data.get("connected") is not True
+    ):
+        return False
+    pid = data.get("pid")
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    if not pid_alive(pid):
+        return False
+    updated_at = data.get("updated_at")
+    if not isinstance(updated_at, (int, float)) or isinstance(updated_at, bool):
+        return False
+    age = time.time() - float(updated_at)
+    return -5.0 <= age <= max_age_seconds
+
+
+async def _publish_readiness(
+    connector: Any,
+    readiness_file: Path,
+    *,
+    slot: str,
+    gateway_origin: str,
+    stop: asyncio.Event,
+) -> None:
+    connected_event = getattr(connector, "connected", None)
+    _write_readiness(
+        readiness_file, slot=slot, gateway_origin=gateway_origin, connected=False
+    )
+    try:
+        if not isinstance(connected_event, asyncio.Event):
+            await stop.wait()
+            return
+        while not stop.is_set():
+            if not connected_event.is_set():
+                wait_conn = asyncio.create_task(connected_event.wait())
+                wait_stop = asyncio.create_task(stop.wait())
+                try:
+                    await asyncio.wait(
+                        {wait_conn, wait_stop}, return_when=asyncio.FIRST_COMPLETED
+                    )
+                finally:
+                    wait_conn.cancel()
+                    wait_stop.cancel()
+                    await _drain(wait_conn, wait_stop)
+                if stop.is_set():
+                    break
+            _write_readiness(
+                readiness_file, slot=slot, gateway_origin=gateway_origin, connected=True
+            )
+            while connected_event.is_set() and not stop.is_set():
+                try:
+                    await asyncio.wait_for(stop.wait(), 0.5)
+                except asyncio.TimeoutError:
+                    pass
+                if stop.is_set():
+                    break
+                if connected_event.is_set():
+                    _write_readiness(
+                        readiness_file,
+                        slot=slot,
+                        gateway_origin=gateway_origin,
+                        connected=True,
+                    )
+            if not stop.is_set() and not connected_event.is_set():
+                _write_readiness(
+                    readiness_file,
+                    slot=slot,
+                    gateway_origin=gateway_origin,
+                    connected=False,
+                )
+    finally:
+        try:
+            _write_readiness(
+                readiness_file, slot=slot, gateway_origin=gateway_origin, connected=False
+            )
+        except (OSError, SSHServiceError):
+            pass
 
 
 async def _observe_writer(writer: FencedWriter) -> str | None:
@@ -124,10 +238,28 @@ class UnsettledRelay(RuntimeError):
                 continue
 
 
-async def registered_lifetime(connector: RegisteredConnector,
-                              relay: RegisteredRelay | None, stop: asyncio.Event) -> None:
+async def registered_lifetime(
+    connector: RegisteredConnector,
+    relay: RegisteredRelay | None,
+    stop: asyncio.Event,
+    *,
+    readiness_file: Path | None = None,
+    slot: str = "",
+    gateway_origin: str = "",
+) -> None:
     tasks: list[asyncio.Task[None]] = []
+    readiness_task: asyncio.Task[None] | None = None
     try:
+        if readiness_file is not None:
+            readiness_task = asyncio.create_task(
+                _publish_readiness(
+                    connector,
+                    readiness_file,
+                    slot=slot,
+                    gateway_origin=gateway_origin,
+                    stop=stop,
+                )
+            )
         if relay is not None:
             ready = asyncio.Event()
             child = asyncio.create_task(relay.run(stop, ready))
@@ -153,6 +285,8 @@ async def registered_lifetime(connector: RegisteredConnector,
         check(stop.is_set(), "registered-ssh-lifetime-ended")
     finally:
         stop.set()
+        if readiness_task is not None:
+            await _drain(readiness_task)
         results, interrupted = await _drain(*tasks)
         for result in results:
             if isinstance(result, BaseException):
@@ -162,7 +296,8 @@ async def registered_lifetime(connector: RegisteredConnector,
 
 
 async def run(config: ServiceConfig, *, stop: asyncio.Event | None = None,
-              lifecycle: LocalControl | None = None) -> None:
+              lifecycle: LocalControl | None = None,
+              readiness_file: Path | None = None) -> None:
     stop = stop if stop is not None else asyncio.Event()
     if stop.is_set():
         return
@@ -255,7 +390,14 @@ async def run(config: ServiceConfig, *, stop: asyncio.Event | None = None,
                 store=store, service=service, connector=connector,
                 relay=relay, stop=stop, lease=lease,
             )
-        await registered_lifetime(connector, relay, stop)
+        await registered_lifetime(
+            connector,
+            relay,
+            stop,
+            readiness_file=readiness_file,
+            slot=selected["slot"],
+            gateway_origin=selected["gateway_origin"],
+        )
     finally:
         result: list[Any]
         result, interrupted = [], False

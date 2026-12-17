@@ -134,15 +134,31 @@ def test_all_six_committed_service_contracts_and_containerfiles_aligned() -> Non
     assert contracts["services/dispatch"]["contract"]["readiness_probe"]["type"] == "http"
     assert contracts["services/dispatch"]["contract"]["readiness_probe"]["port"] == 8788
 
-    # Gateway and SSH use real runtime TCP listener probes (never mere Python import checks)
+    # Gateway uses a real runtime TCP listener probe; SSH is outbound-registered with an exec probe
     gw_cf = (REPO_ROOT / "fleet-manager/containers/gateway/Containerfile").read_text(encoding="utf-8")
     ssh_cf = (REPO_ROOT / "services/ssh/Containerfile").read_text(encoding="utf-8")
+    chat_cf = (REPO_ROOT / "services/chat/Containerfile").read_text(encoding="utf-8")
+    index_cf = (REPO_ROOT / "services/index/Containerfile").read_text(encoding="utf-8")
     assert "socket.create_connection" in gw_cf
-    assert "socket.create_connection" in ssh_cf
     assert not re.search(r'HEALTHCHECK.*import fleet_manager\.gateway_service_server"', gw_cf, re.DOTALL)
-    assert not re.search(r'HEALTHCHECK.*import agent_ssh_service\.hosting', ssh_cf, re.DOTALL)
     assert contracts["services/gateway"]["contract"]["readiness_probe"]["type"] == "tcp"
-    assert contracts["services/ssh"]["contract"]["readiness_probe"]["type"] == "tcp"
+
+    # SSH registers an outbound Gateway channel (no inbound default_port; exec readiness probe)
+    ssh_contract = contracts["services/ssh"]["contract"]
+    assert ssh_contract["default_port"] is None
+    assert ssh_contract["health_path"] is None
+    assert ssh_contract["readiness_probe"]["type"] == "exec"
+    assert "--check-ready" in ssh_contract["readiness_probe"]["command"]
+    assert "--check-ready" in ssh_cf and "--readiness-file" in ssh_cf
+    assert "AGENT_SSH_PORT" not in ssh_cf and "socket.create_connection" not in ssh_cf
+
+    # Builder stages copy required setup.py build resources from libs/
+    assert "COPY libs/versioned-runtime" in chat_cf
+    assert "COPY libs/installer-engine" in chat_cf
+    assert "COPY libs/versioned-runtime" in index_cf
+    assert "agent-procutil @ file:///src/libs/agent-procutil" in index_cf
+    assert "COPY libs/versioned-runtime" in ssh_cf
+    assert "COPY libs/installer-engine" in ssh_cf
 
 
 def test_service_contract_rejects_root_uid_writable_config_or_missing_probe() -> None:
@@ -173,6 +189,18 @@ def test_service_contract_rejects_root_uid_writable_config_or_missing_probe() ->
     mismatched_probe_path["readiness_probe"]["path"] = "/wrong"
     with pytest.raises(PlanError, match="health_path"):
         validate_service_contract(mismatched_probe_path)
+
+    # default_port=null requires an exec readiness probe (never tcp/http)
+    null_port_tcp = copy.deepcopy(contracts["services/gateway"]["contract"])
+    null_port_tcp["default_port"] = None
+    with pytest.raises(PlanError, match="exec readiness_probe"):
+        validate_service_contract(null_port_tcp)
+
+    # health_path=null is rejected for http readiness probes
+    null_health_http = copy.deepcopy(contracts["services/dispatch"]["contract"])
+    null_health_http["health_path"] = None
+    with pytest.raises(PlanError, match="non-null health_path"):
+        validate_service_contract(null_health_http)
 
 
 def test_signed_suite_release_and_lock_require_exact_sha256_pin() -> None:
