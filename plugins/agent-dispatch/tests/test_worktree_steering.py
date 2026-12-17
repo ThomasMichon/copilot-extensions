@@ -386,10 +386,29 @@ def test_worktree_steer_coordinator_http_client_and_events(tmp_path: Path) -> No
     assert "worktree_steer.withdrawn" in event_types
 
 
+def test_exact_take_does_not_post_to_an_older_coordinator() -> None:
+    calls: list[tuple[str, str]] = []
+
+    def send(request: httpx.Request) -> httpx.Response:
+        calls.append((request.method, request.url.path))
+        return httpx.Response(200, json={"worktree_steering": 1})
+
+    with DispatchClient("http://legacy.test", transport=httpx.MockTransport(send)) as client:
+        with pytest.raises(DispatchUpgradeRequired, match="exact worktree steering take"):
+            client.take_worktree_steer(
+                "wt-original", repo="owner/repo", machine="host",
+                steer_id="wsteer-original", expected_revision="original-revision",
+                request_id="original-invocation",
+            )
+    assert calls == [("GET", "/health")]
+
+
+@pytest.mark.parametrize("exact", [False, True])
 def test_worktree_steer_cli_subcommands_roundtrip(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    exact: bool,
 ) -> None:
     queue = TaskQueue(tmp_path / "tasks.db")
     app = create_app(queue)
@@ -498,6 +517,13 @@ def test_worktree_steer_cli_subcommands_roundtrip(
                 "box-1",
                 "--consumer",
                 "agent-cli",
+                *(
+                    [
+                        "--steer-id", posted["id"],
+                        "--expected-revision", submitted["steering_revision"],
+                        "--request-id", "cli-take-1",
+                    ] if exact else []
+                ),
             ]
         )
         assert rc == 0

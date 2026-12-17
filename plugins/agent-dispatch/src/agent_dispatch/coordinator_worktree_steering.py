@@ -64,6 +64,8 @@ class TakeWorktreeSteerBody(BaseModel):
     machine: str
     consumer: str = ""
     request_id: str | None = None
+    steer_id: str | None = None
+    expected_revision: str | None = None
 
 
 class WithdrawWorktreeSteerBody(BaseModel):
@@ -247,6 +249,8 @@ def register_worktree_steering_routes(
                 machine=body.machine,
                 consumer=body.consumer,
                 request_id=body.request_id,
+                steer_id=body.steer_id,
+                expected_revision=body.expected_revision,
             )
         except TaskError as exc:
             raise _http_error(exc) from exc
