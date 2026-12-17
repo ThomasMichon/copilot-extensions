@@ -717,13 +717,15 @@ def _cmd_serve_restart(args: argparse.Namespace) -> int:
     interpreter -- the update/reattach path: every durable subscription
     survives (see ``_cmd_serve``'s own docstring), so 'restart to pick up
     an update' never orphans a caller that's suspended waiting on a PR."""
+    if_running = bool(getattr(args, "if_running", False))
     if _WATCH_INVOCATION is not None:
         from .watch_entry import ensure
 
-        was_running = ensure(_WATCH_INVOCATION, restart=True)
+        was_running = ensure(_WATCH_INVOCATION, restart=True, if_running=True) if if_running else ensure(_WATCH_INVOCATION, restart=True)
+        restarted = was_running if if_running else True
         if args.json:
-            print(json.dumps({"restarted": True, "was_running": was_running}))
-        else:
+            print(json.dumps({"restarted": restarted, "was_running": was_running}))
+        elif restarted:
             print("agent-pull-requests: watch daemon restarted")
         return 0
     from single_instance_lease import AlreadyRunningError, SingleInstance
@@ -734,7 +736,8 @@ def _cmd_serve_restart(args: argparse.Namespace) -> int:
     from .watch_transition_fresh import bootstrap_fresh_isolated_root
 
     root = state_dir()
-    bootstrap_fresh_isolated_root(root)
+    if not if_running:
+        bootstrap_fresh_isolated_root(root)
     mode = preflight_watch_state(root)
     expected_identity: tuple[int, int] | None = None
     lease: SingleInstance | None
@@ -742,6 +745,9 @@ def _cmd_serve_restart(args: argparse.Namespace) -> int:
         probe = active_lease_probe(root)
         lease, expected_identity = (None, None) if probe is None else probe
         restart_generation = WATCH_MAP_ENGINE_GENERATION
+    elif if_running and not os.path.lexists(root / "agent-pull-requests-watch.lock"):
+        lease = None
+        restart_generation = WATCH_ENGINE_GENERATION
     else:
         lease = SingleInstance(root, service="agent-pull-requests-watch")
         restart_generation = WATCH_ENGINE_GENERATION
@@ -762,6 +768,10 @@ def _cmd_serve_restart(args: argparse.Namespace) -> int:
         else:
             lease.release()
             was_running = False
+    if if_running and not was_running:
+        if args.json:
+            print(json.dumps({"restarted": False, "was_running": False}))
+        return 0
     if was_running and lease is not None:
         stop_result = _watch_request(
             "shutdown", {"repo": "", "number": 0, "restart_engine_generation": restart_generation},
@@ -912,6 +922,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="stop (if running) then start a fresh watch daemon -- the update/reattach path",
     )
     restart.add_argument("--json", action="store_true")
+    restart.add_argument("--if-running", action="store_true", help="restart only when a watch daemon holds its lease")
     restart.set_defaults(handler=_cmd_serve_restart)
 
     version = subparsers.add_parser("version", help="print the agent-pull-requests version and exit")

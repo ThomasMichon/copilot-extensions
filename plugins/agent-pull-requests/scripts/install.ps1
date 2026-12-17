@@ -1049,6 +1049,38 @@ try {
         exit 1
     }
 
+    $hasWatchState = (
+        (Test-Path -LiteralPath (Join-Path $InstallDir 'watch-daemon.lock') -PathType Leaf) -or
+        (Test-Path -LiteralPath (Join-Path $InstallDir 'agent-pull-requests-watch.lock') -PathType Leaf) -or
+        (Test-Path -LiteralPath (Join-Path $InstallDir 'watch-state') -PathType Container)
+    )
+    if ($hasWatchState) {
+        $prevPrHome = $env:AGENT_PULL_REQUESTS_HOME
+        $prevEAP = $ErrorActionPreference
+        try {
+            $env:AGENT_PULL_REQUESTS_HOME = $InstallDir
+            $ErrorActionPreference = 'Continue'
+            $restartOut = (& $LinkPython -m agent_pull_requests restart --if-running --json 2>&1 | Out-String)
+            $restartOk = ($LASTEXITCODE -eq 0)
+            if ($restartOk) {
+                if ($restartOut -like '*"restarted": true*') {
+                    Write-Ok 'Watch daemon restarted onto updated runtime'
+                }
+            } else {
+                Write-Fail 'Watch daemon restart failed after runtime activation'
+                if ($restartOut) { Write-Host $restartOut.Trim() }
+                exit 1
+            }
+        } finally {
+            $ErrorActionPreference = $prevEAP
+            if ($null -eq $prevPrHome) {
+                Remove-Item Env:AGENT_PULL_REQUESTS_HOME -ErrorAction SilentlyContinue
+            } else {
+                $env:AGENT_PULL_REQUESTS_HOME = $prevPrHome
+            }
+        }
+    }
+
     if ($env:PATH -notlike "*$LocalBin*") {
         Write-Step "Add $LocalBin to your PATH"
     } else {

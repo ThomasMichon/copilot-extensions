@@ -15,7 +15,7 @@ from .watch_runtime import WatchInstance, WatchRuntime
 _REPARSE_POINT = 0x400
 
 
-def require_absent(installation: WatchInstallation) -> None:
+def require_absent(installation: WatchInstallation, *, create_lease: bool = True) -> None:
     """Probe native writer availability, not stale rendezvous or holder PID text."""
     from single_instance_lease import SingleInstance
 
@@ -41,6 +41,10 @@ def require_absent(installation: WatchInstallation) -> None:
             return
         if phase != "absent":
             raise PermissionError(f"watch absence probe refuses transition phase ({phase})")
+        if not create_lease and not os.path.lexists(
+            installation.state_root / "agent-pull-requests-watch.lock"
+        ):
+            return
         lease = SingleInstance(installation.state_root, service="agent-pull-requests-watch")
         lease.acquire()
         lease.release()

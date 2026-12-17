@@ -128,6 +128,7 @@ def git(
     auth_acquisition: bool = False,
     input_data: None = None,
     observation_deadline: float | None = None,
+    extra_config: tuple[tuple[str, str], ...] = (),
 ) -> subprocess.CompletedProcess[str]: ...
 
 
@@ -145,6 +146,7 @@ def git(
     auth_acquisition: bool = False,
     input_data: bytes,
     observation_deadline: float | None = None,
+    extra_config: tuple[tuple[str, str], ...] = (),
 ) -> subprocess.CompletedProcess[bytes]: ...
 
 
@@ -162,6 +164,7 @@ def git(
     auth_acquisition: bool = False,
     input_data: bytes | None,
     observation_deadline: float | None = None,
+    extra_config: tuple[tuple[str, str], ...] = (),
 ) -> subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]: ...
 
 
@@ -178,6 +181,7 @@ def git(
     auth_acquisition: bool = False,
     input_data: bytes | None = None,
     observation_deadline: float | None = None,
+    extra_config: tuple[tuple[str, str], ...] = (),
 ) -> subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]:
     """Run a git command with consistent error handling.
 
@@ -206,7 +210,7 @@ def git(
     """
     if observation_deadline is not None and not _windows_observation():
         raise push_timeout.ObservationUnavailable("bounded observation is Windows-only")
-    prefix = ["-c", f"core.hooksPath={_NO_HOOKS_PATH}"] if no_hooks else []
+    prefix = (["-c", f"core.hooksPath={_NO_HOOKS_PATH}"] if no_hooks else []) + [a for k, v in extra_config for a in ("-c", f"{k}={v}")]
     env = (
         repository_identity_env(preserve_credentials=credential_config_scoped())
         if isolated_repository or identity_scoped() else os.environ.copy()
@@ -1480,8 +1484,8 @@ def remove_worktree(anchor: str | Path, worktree_path: str) -> bool:
     if reason := preservation_reason(target):
         raise ValueError(reason)
     result = git(
-        "worktree", "remove", str(target), "--force",
-        cwd=anchor, check=False,
+        "worktree", "remove", str(target), "--force", cwd=anchor, check=False,
+        extra_config=(("core.longpaths", "true"), ("core.fsmonitor", "false")),
     )
     return result.returncode == 0
 
