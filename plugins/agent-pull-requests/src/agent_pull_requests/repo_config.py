@@ -60,7 +60,7 @@ class ResolvedRepoConfig:
     default_branch: str = "main"
     reviewer: str = ""
     review_blocking: bool = False
-    approval_required: bool = False
+    approval_required: bool = True
     automerge_label: str = ""
     hold_labels: tuple[str, ...] = ()
     wip_title_prefixes: tuple[str, ...] = ()
@@ -831,19 +831,26 @@ def resolve_repo_config(
         remote_for_inference, gitea_hosts=gitea_hosts,
     )
 
-    resolved_protocol = (
-        explicit_proto
-        or normalize_protocol(merged_pr.get("provider"))
+    configured_protocol = (
+        normalize_protocol(merged_pr.get("provider"))
         or inferred_proto
         or (checkout_proto if checkout_matches_target else None)
         or "github"
     )
-    resolved_api = _validate_api_base(
-        explicit_api
-        or str(merged_pr.get("api_base") or "").strip()
+    configured_api = _validate_api_base(
+        str(merged_pr.get("api_base") or "").strip()
         or inferred_api
         or (checkout_norm_api if checkout_matches_target else "")
     )
+    resolved_protocol = explicit_proto or configured_protocol
+    resolved_api = _validate_api_base(explicit_api) if explicit_api else configured_api
+    # Never carry configured forge credentials across an explicit protocol or endpoint override.
+    override_mismatches_binding = (
+        (explicit_proto is not None and explicit_proto != configured_protocol)
+        or (bool(explicit_api) and resolved_api != configured_api)
+    )
+    if override_mismatches_binding:
+        source = "inferred"
     default_branch = str(
         machine_repo.get("default_branch")
         or project_cfg.get("default_branch")
@@ -884,19 +891,21 @@ def resolve_repo_config(
         pub_checks = ()
 
     review_blocking = bool(merged_pr.get("review_blocking", False))
-    approval_required = bool(
-        merged_pr["approval_required"]
+    approval_required = (
+        bool(merged_pr["approval_required"])
         if "approval_required" in merged_pr and merged_pr["approval_required"] is not None
-        else review_blocking
+        else True
     )
+    token_command = "" if override_mismatches_binding else str(merged_pr.get("token_command") or "").strip()
+    token_env = "" if override_mismatches_binding else str(merged_pr.get("token_env") or "").strip()
 
     return ResolvedRepoConfig(
         repo=effective_repo,
         protocol=resolved_protocol,
         perspective=resolved_perspective,
         api_base=resolved_api,
-        token_command=str(merged_pr.get("token_command") or "").strip(),
-        token_env=str(merged_pr.get("token_env") or "").strip(),
+        token_command=token_command,
+        token_env=token_env,
         default_branch=default_branch,
         reviewer=str(merged_pr.get("reviewer") or "").strip(),
         review_blocking=review_blocking,

@@ -372,20 +372,63 @@ def update_local_tracked_pr(
             raise ValueError(
                 f"inconsistent PR URL {url!r} (repo {url_repo!r}) for explicit repo {repo!r}"
             )
-        if repo is not None:
-            entry["repo"] = repo
-        elif url_repo is not None:
-            entry["repo"] = url_repo
+        new_repo = repo if repo is not None else url_repo
+        old_number = entry.get("number")
+        old_repo = str(entry.get("repo") or "")
+        old_provider = str(entry.get("provider") or "")
+        old_branch = str(entry.get("branch") or "")
+        old_url = str(entry.get("url") or "")
+        reassigned = (
+            (number is not None and old_number is not None and number != old_number)
+            or bool(new_repo and old_repo and new_repo.casefold() != old_repo.casefold())
+            or bool(provider and old_provider and provider != old_provider)
+        )
+        identity_changed = (
+            (number is not None and number != old_number)
+            or (provider is not None and provider != old_provider)
+            or bool(new_repo and new_repo.casefold() != old_repo.casefold())
+        )
+        ownership_changed = (
+            identity_changed
+            or (branch is not None and branch != old_branch)
+            or (url is not None and url != old_url)
+        )
+        if new_repo is not None:
+            entry["repo"] = new_repo
         if url is not None:
             entry["url"] = url
         if number is not None:
             entry["number"] = number
-        if state is not None:
-            entry["state"] = state
         if provider is not None:
             entry["provider"] = provider
+        if reassigned:
+            # Mirror agent_worktrees.pr_ops._set_pr_locked: clear stale fork/publication fields.
+            for field in (
+                "remote", "head_repo", "head_identity", "head_owner",
+                "base_sha", "head_sha", "patch_id", "opened_at", "closed_at",
+            ):
+                if field in entry:
+                    entry[field] = ""
+            entry["state"] = "open"
+            raw_rev = entry.get("pr_revision")
+            entry["pr_revision"] = (int(raw_rev) if isinstance(raw_rev, int) and not isinstance(raw_rev, bool) else 0) + 1
+        if ownership_changed:
+            for field in ("rewrite_owner", "rewrite_identity"):
+                if field in entry:
+                    entry[field] = ""
+            if not reassigned and entry.get("head_sha"):
+                raw_rev = entry.get("pr_revision")
+                entry["pr_revision"] = (int(raw_rev) if isinstance(raw_rev, int) and not isinstance(raw_rev, bool) else 0) + 1
+        if identity_changed:
+            for field in ("attribution_head", "head_observed_at", "head_observed_api_base"):
+                if field in entry:
+                    entry[field] = ""
         if branch is not None:
             entry["branch"] = branch
+        if state is not None:
+            entry["state"] = state
+        elif not entry.get("state"):
+            entry["state"] = "open"
 
         if target_idx is not None:
             prs[target_idx] = entry
@@ -523,6 +566,9 @@ def git_push_branch(
     if dry_run:
         return {"pushed": False, "dry_run": True, "remote": remote, "branch": branch, "head_sha": push_oid, "argv": argv}
     clean_env = {k: v for k, v in os.environ.items() if k not in _GIT_ISOLATION_DROP}
+    # Set the managed-publication marker after validating the publication branch so linked
+    # worktrees with AGENT_WORKTREES_HOOKS=1 allow standalone pushes while keeping protected-branch checks.
+    clean_env["AGENT_WORKTREES_PR_PUSH"] = "1"
     proc = subprocess.run(  # noqa: S603 - fixed fast-forward git push command with isolated env
         argv,
         capture_output=True,

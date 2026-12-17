@@ -408,7 +408,7 @@ def _check_merge_eligibility(
     if decision == "CHANGES_REQUESTED":
         return False, "blocked by unresolved CHANGES_REQUESTED review", head_sha
     need_approval = (
-        (immediate_merge and (config.review_blocking or config.approval_required))
+        (immediate_merge and config.review_blocking)
         or (consent_mode and (config.approval_required or config.review_blocking))
     )
     if need_approval and decision != "APPROVED":

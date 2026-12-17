@@ -966,6 +966,62 @@ def test_review_round3_sha_gated_checks_human_merge_marker_preservation_and_ghe_
             ),
         )
 
+    # 11. Round 7 guards: omitted approval_required defaults True, protocol/api-base override
+    #     strips configured credentials, and set identity reassignment resets stale fork/SHA fields:
+    (home / ".agent-worktrees" / "config.yaml").write_text(
+        yaml.safe_dump({
+            "pr": {
+                "provider": "gitea",
+                "api_base": "https://forge-a.example.test",
+                "automerge_label": "auto-merge",
+                "token_env": "FORGE_A_TOKEN",
+            }
+        }),
+        encoding="utf-8",
+    )
+    from agent_pull_requests.repo_config import resolve_repo_config
+
+    cfg_default = resolve_repo_config("org/consent", home=home)
+    assert cfg_default.approval_required is True
+    assert cfg_default.token_env == "FORGE_A_TOKEN"  # noqa: S105
+
+    cfg_override = resolve_repo_config(
+        "org/consent", api_base="https://forge-b.example.test", home=home,
+    )
+    assert cfg_override.token_env == ""
+    assert cfg_override.token_command == ""
+
+    rec.write_text(
+        yaml.safe_dump({
+            "worktree_id": "url-wt",
+            "worktree_path": str(wt_url_dir),
+            "prs": [{
+                "repo": "org/a",
+                "number": 10,
+                "state": "open",
+                "remote": "fork-remote",
+                "head_repo": "fork/a",
+                "head_owner": "fork",
+                "head_sha": HEAD_SHA,
+                "rewrite_owner": "old",
+                "attribution_head": HEAD_SHA,
+                "head_observed_at": "2026-12-16T00:00:00Z",
+                "pr_revision": 2,
+            }],
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(wt_url_dir)
+    assert cli.main([
+        "set", "--pr", "10", "--number", "20", "--url", "https://github.com/org/b/pull/20", "--json",
+    ]) == 0
+    capsys.readouterr()
+    reassigned = yaml.safe_load(rec.read_text(encoding="utf-8"))["pr"]
+    assert reassigned["repo"] == "org/b"
+    assert reassigned["remote"] == "" and reassigned["head_repo"] == "" and reassigned["head_sha"] == ""
+    assert reassigned["rewrite_owner"] == "" and reassigned["attribution_head"] == ""
+    assert reassigned["pr_revision"] == 3
+
 
 def test_static_guard_standalone_modules_never_invoke_agent_worktrees_pr_commands() -> None:
     """Static guard: standalone CLI modules must never shell out to agent-worktrees PR subcommands."""
