@@ -157,6 +157,71 @@ def retire(
 
 
 POST_UPDATE_MONITOR_GRACE_S = 15.0
+_MONITOR_READY_TIMEOUT_S = 10.0
+
+
+def _request_action(host: str, port: int, token: str, action: str) -> dict[str, Any]:
+    """Send one authenticated control-surface action and return its ``result`` dict."""
+    envelope = {"version": 1, "token": token, "action": action, "payload": {}}
+    body = json.dumps(envelope, separators=(",", ":")).encode("utf-8") + b"\n"
+    with socket.create_connection((host, port), timeout=_REQUEST_TIMEOUT_S) as sock:
+        sock.settimeout(_REQUEST_TIMEOUT_S)
+        sock.sendall(body)
+        sock.shutdown(socket.SHUT_WR)
+        chunks: list[bytes] = []
+        size = 0
+        while True:
+            chunk = sock.recv(_MAX_RESPONSE)
+            if not chunk:
+                break
+            size += len(chunk)
+            if size > _MAX_RESPONSE:
+                raise ValueError(f"status-monitor {action} response exceeds its bound")
+            chunks.append(chunk)
+            if chunk.endswith(b"\n"):
+                break
+    response = json.loads(b"".join(chunks).decode("utf-8"))
+    result = response.get("result") if isinstance(response, dict) else None
+    if not isinstance(result, dict):
+        raise ValueError(f"status-monitor {action} response missing result")
+    return result
+
+
+def _probe_monitor_ready(root: Path, *, request_health: Request | None = None) -> bool:
+    """Return True when ``root`` publishes a loopback routing endpoint answering ``health``."""
+    from zdd import routing
+
+    try:
+        endpoint = routing.read_active_endpoint(root / ROUTING_DIR)
+        if endpoint is None or endpoint.client_host not in _LOOPBACK:
+            return False
+        token = (root / TOKEN_FILE).read_text(encoding="utf-8").strip()
+        if not token:
+            return False
+        result = (
+            request_health(endpoint.client_host, endpoint.port, token)
+            if request_health is not None
+            else _request_action(endpoint.client_host, endpoint.port, token, "health")
+        )
+    except (OSError, ValueError):
+        return False
+    return isinstance(result, dict) and result.get("status") != "draining"
+
+
+def _wait_for_monitor_ready(
+    root: Path,
+    *,
+    timeout: float = _MONITOR_READY_TIMEOUT_S,
+    probe: Callable[[Path], bool] = _probe_monitor_ready,
+    poll: float = _POLL_S,
+) -> bool:
+    deadline = time.monotonic() + max(0.0, timeout)
+    while True:
+        if probe(root):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(min(poll, max(0.0, deadline - time.monotonic())))
 
 
 def _new_footprint_active_and_unmigrating(home: Path) -> bool:
@@ -171,10 +236,19 @@ def _new_footprint_active_and_unmigrating(home: Path) -> bool:
     return application_footprints.install_footprint(home) == "new"
 
 
-def _ensure_selected_new_monitor(home: Path) -> bool:
-    """Invoke the selected ``new``-footprint ``agent-worktrees status-monitor-restart``."""
-    from . import footprint_migration_services as services
+def _ensure_selected_new_monitor(
+    home: Path,
+    *,
+    ready_timeout: float = _MONITOR_READY_TIMEOUT_S,
+    probe: Callable[[Path], bool] = _probe_monitor_ready,
+    run_restart: Callable[..., subprocess.CompletedProcess[Any]] = subprocess.run,
+) -> bool:
+    """Ensure the selected ``new``-footprint monitor is running and answers authenticated ``health``."""
+    from . import footprint_migration_services as services, footprint_migration_state as states
 
+    new_aw = states.suite_root(home) / "apps" / "agent-worktrees"
+    if probe(new_aw):
+        return True
     launcher, pin_root = services.side_launcher(home, "agent-worktrees", "new")
     if launcher is None or not launcher.is_file():
         return False
@@ -182,7 +256,7 @@ def _ensure_selected_new_monitor(home: Path) -> bool:
         services.scrubbed_environment(), home, "agent-worktrees", "new", pin_root=pin_root,
     )
     try:
-        proc = subprocess.run(
+        proc = run_restart(
             services.launcher_argv(launcher, ["status-monitor-restart"]),
             env=env,
             stdin=subprocess.DEVNULL,
@@ -192,9 +266,11 @@ def _ensure_selected_new_monitor(home: Path) -> bool:
             check=False,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-        return proc.returncode == 0
+        if proc.returncode != 0:
+            return False
     except (OSError, subprocess.SubprocessError):
         return False
+    return _wait_for_monitor_ready(new_aw, timeout=ready_timeout, probe=probe)
 
 
 def reconcile_post_update_legacy_daemons(

@@ -455,3 +455,46 @@ def test_post_update_legacy_daemon_reconciliation_excludes_aliased_roots_and_abo
     assert second["retired_monitors"] == [{"pid": 48001, "method": "shutdown", "exited": True}]
     assert events == ["ensure:False", "ensure:True", "retire:48001"]
 
+
+def test_ensure_selected_new_monitor_requires_ready_health_after_zero_exit_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """status-monitor-restart exiting 0 is not enough if the replacement monitor never becomes healthy."""
+    import subprocess
+
+    from worktree_manager import footprint_migration_services as services
+
+    home = tmp_path / "home"
+    new_aw = home / ".copilot-extensions" / "apps" / "agent-worktrees"
+    launcher = new_aw / "versions" / "1.0.0" / "agent-worktrees.ps1"
+    launcher.parent.mkdir(parents=True)
+    launcher.write_text("# stub\n", encoding="utf-8")
+    monkeypatch.setattr(
+        services, "side_launcher", lambda _h, _app, _side: (launcher, new_aw),
+    )
+
+    restarts: list[list[str]] = []
+
+    def ok_restart(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[bytes]:
+        restarts.append(list(argv))
+        return subprocess.CompletedProcess(argv, 0)
+
+    # 1. Restart exits 0, but replacement monitor never publishes a healthy endpoint -> returns False.
+    assert monitor._ensure_selected_new_monitor(
+        home, ready_timeout=0.0, probe=lambda _root: False, run_restart=ok_restart,
+    ) is False
+    assert len(restarts) == 1
+
+    # 2. Restart exits 0 and monitor becomes healthy on post-spawn probe -> returns True.
+    probes = iter([False, True])
+    assert monitor._ensure_selected_new_monitor(
+        home, ready_timeout=1.0, probe=lambda _root: next(probes, True), run_restart=ok_restart,
+    ) is True
+    assert len(restarts) == 2
+
+    # 3. Monitor already answers healthy -> returns True without spawning another restart.
+    assert monitor._ensure_selected_new_monitor(
+        home, ready_timeout=0.0, probe=lambda _root: True, run_restart=ok_restart,
+    ) is True
+    assert len(restarts) == 2
+
