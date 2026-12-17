@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
@@ -21,6 +22,7 @@ from agent_codespaces import (
     coordination,
     gh_account,
     lifecycle,
+    picker_auth,
     reuse,
     worktrees,
 )
@@ -132,6 +134,10 @@ def test_get_codespace_status_skips_unauthenticated_remapped_org_and_keeps_authe
         return routing
 
     monkeypatch.setattr(gh_account, "account_inventory", read_inventory)
+    monkeypatch.setattr(
+        gh_account, "is_account_confirmed_unauthenticated",
+        lambda acct: acct == "contoso-org",
+    )
     monkeypatch.setattr(account_binding, "bound_account_or_raise", lambda _name: None)
     monkeypatch.setattr(
         account_binding, "bound_accounts_or_raise", lambda: ("contoso-org", "bob"),
@@ -339,6 +345,10 @@ def test_cleanup_stale_prunes_unauthenticated_stale_org_binding_and_deleted_code
     monkeypatch.setattr(account_candidates, "candidates", lambda **_kw: ("alice", "contoso-org"))
     monkeypatch.setattr(gh_account, "account_inventory", lambda: routing)
     monkeypatch.setattr(gh_account, "active_account", lambda **_kw: "alice")
+    monkeypatch.setattr(
+        gh_account, "is_account_confirmed_unauthenticated",
+        lambda acct: acct == "contoso-org",
+    )
 
     def fake_under(login: str | None) -> list[lifecycle.CodespaceInfo]:
         if login == "contoso-org":
@@ -424,3 +434,191 @@ def test_plan_creation_reports_lease_listing_timeout_as_timeout(
     assert decision.codespace is None
     assert "timed out" in decision.reason
     assert "unconfirmed" not in decision.reason
+
+
+def test_is_account_confirmed_unauthenticated_distinguishes_absence_from_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    monkeypatch.setattr(picker_auth, "credential_token", lambda _login: None)
+    monkeypatch.setattr(shutil, "which", lambda _cmd: "gh")
+
+    with patch(
+        "agent_codespaces.gh_account.subprocess.run",
+        return_value=subprocess.CompletedProcess(
+            ["gh"], 1, "", "no oauth token found for github.com account contoso-org\n",
+        ),
+    ):
+        assert gh_account.is_account_confirmed_unauthenticated("contoso-org") is True
+
+    with patch(
+        "agent_codespaces.gh_account.subprocess.run",
+        side_effect=subprocess.TimeoutExpired(["gh"], 5),
+    ):
+        assert gh_account.is_account_confirmed_unauthenticated("bob") is False
+
+    monkeypatch.setattr(picker_auth, "credential_token", lambda _login: "oauth-tok")
+    assert gh_account.is_account_confirmed_unauthenticated("bob") is False
+
+    monkeypatch.setattr(picker_auth, "credential_token", lambda _login: None)
+    monkeypatch.setenv("GH_TOKEN", "ambient-tok")
+    assert gh_account.is_account_confirmed_unauthenticated("bob") is False
+
+
+def test_cleanup_preserves_state_on_unconfirmed_credential_failure_and_malformed_json(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    _redirect_binding_store(monkeypatch, tmp_path)
+    monkeypatch.setattr(lifecycle, "RUNTIME_DIR", tmp_path)
+    ssh_dir = tmp_path / "ssh"
+    ssh_dir.mkdir()
+    bob_cfg = ssh_dir / "cs-bob.config"
+    bob_cfg.write_text("Host cs-bob", encoding="utf-8")
+    account_binding.bind("cs-bob", "bob", "bob/repo")
+    account_binding.bind("cs-alice", "alice", "alice/repo")
+
+    monkeypatch.setattr(account_candidates, "candidates", lambda **_kw: ("alice", "bob"))
+    monkeypatch.setattr(
+        gh_account, "account_inventory",
+        lambda: gh_account.AccountInventory(accounts=("alice",)),
+    )
+    monkeypatch.setattr(gh_account, "active_account", lambda **_kw: "alice")
+    # Token lookup timed out -> NOT confirmed unauthenticated!
+    monkeypatch.setattr(gh_account, "is_account_confirmed_unauthenticated", lambda _acct: False)
+
+    def fake_under(login: str | None) -> list[lifecycle.CodespaceInfo]:
+        if login == "bob":
+            raise RuntimeError(
+                "Selected CodeSpace credential for 'bob' is unavailable; no ambient fallback."
+            )
+        return []
+
+    real_under = lifecycle._list_codespaces_under
+    monkeypatch.setattr(lifecycle, "_list_codespaces_under", fake_under)
+    removed = lifecycle.cleanup_stale()
+    assert removed["ssh_configs"] == []
+    assert bob_cfg.exists()
+    assert account_binding.bound_account("cs-bob") == "bob"
+
+    # Malformed / empty JSON output during cleanup must NOT authorize binding deletion.
+    account_binding.bind("cs-alice", "alice", "alice/repo")
+    monkeypatch.setattr(account_candidates, "candidates", lambda **_kw: ("alice",))
+    monkeypatch.setattr(lifecycle, "_list_codespaces_under", real_under)
+    monkeypatch.setattr(gh_account, "env_for_account", lambda _login: {"GH_TOKEN": "tok"})
+    with patch(
+        "agent_codespaces.lifecycle.subprocess.run",
+        return_value=subprocess.CompletedProcess(["gh"], 0, "{not valid json", ""),
+    ):
+        malformed_removed = lifecycle.cleanup_stale()
+    assert malformed_removed["account_bindings"] == []
+    assert account_binding.bound_account("cs-alice") == "alice"
+
+
+def test_gh_auth_preflight_retains_failed_account_binding_when_another_lists_empty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    status_with_failed_bob = _GH_STATUS_ALICE + """
+  X Failed to log in to github.com account bob (keyring)
+  - The token in keyring is invalid.
+"""
+    bindings = [
+        account_binding.AccountBinding(codespace="cs-bob", account="bob", bound_at=1.0, repo="bob/repo"),
+    ]
+    monkeypatch.setattr(account_binding, "list_bindings", lambda: bindings)
+    monkeypatch.setattr(
+        config_mod, "load_merged_config", lambda **_kw: SimpleNamespace(repos={}),
+    )
+    monkeypatch.setattr(picker_auth, "authorized_configs", lambda: {})
+    monkeypatch.setattr(
+        gh_account, "account_inventory", lambda: gh_account.AccountInventory(accounts=("alice",)),
+    )
+
+    def fake_candidates(
+        *, on_account: Callable[[str | None], None] | None = None, concurrent: bool = False,
+    ) -> tuple[str | None, ...]:
+        for login in ("alice", "bob"):
+            if on_account is not None:
+                on_account(login)
+        return ("alice", "bob")
+
+    monkeypatch.setattr(account_candidates, "candidates", fake_candidates)
+
+    def fake_under(login: str | None) -> list[lifecycle.CodespaceInfo]:
+        if login == "bob":
+            raise RuntimeError("Selected CodeSpace credential for 'bob' is unavailable")
+        return []
+
+    monkeypatch.setattr(lifecycle, "_list_codespaces_under", fake_under)
+    msgs = auth_preflight.gh_auth_preflight(
+        lambda: (1, status_with_failed_bob),
+        lambda login: f"run: gh auth login -h github.com (account {login})",
+    )
+    assert any("bob" in m and "not logged in" in m for m in msgs)
+
+
+def test_gh_auth_preflight_recognizes_provider_backed_bound_account(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bindings = [
+        account_binding.AccountBinding(
+            codespace="cs-oauth", account="oauth-user", bound_at=1.0, repo="org/app",
+        ),
+    ]
+    live_cs = lifecycle.CodespaceInfo(
+        name="cs-oauth", display_name="oauth", repository="org/app",
+        branch="main", state="Available", machine="large", account="oauth-user",
+    )
+    monkeypatch.setattr(account_binding, "list_bindings", lambda: bindings)
+    monkeypatch.setattr(
+        config_mod, "load_merged_config", lambda **_kw: SimpleNamespace(repos={}),
+    )
+    monkeypatch.setattr(
+        picker_auth, "authorized_configs", lambda: {"oauth-user": Path("synthetic-oauth")},
+    )
+    monkeypatch.setattr(gh_account, "account_inventory", lambda: gh_account.AccountInventory())
+    monkeypatch.setattr(lifecycle, "list_codespaces", lambda **_kw: [live_cs])
+
+    msgs = auth_preflight.gh_auth_preflight(
+        lambda: (0, _GH_STATUS_ALICE),
+        lambda login: f"run: gh auth login -h github.com (account {login})",
+    )
+    assert msgs == []
+
+
+def test_picker_auth_probe_excludes_confirmed_unauthenticated_remapped_org(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    routing = gh_account.AccountInventory(
+        accounts=("alice",),
+        owners={"contoso-org": "alice", "bob": "alice"},
+    )
+    reports = SimpleNamespace(active_plugins=SimpleNamespace(), config_d=SimpleNamespace())
+    monkeypatch.setattr(picker_auth, "authorized_configs", lambda: {})
+    monkeypatch.setattr(picker_auth, "credential_token", lambda _login: None)
+    monkeypatch.setattr(
+        account_binding, "bound_accounts_or_raise", lambda: ("contoso-org", "bob"),
+    )
+    monkeypatch.setattr(gh_account, "account_inventory", lambda: routing)
+    monkeypatch.setattr(
+        gh_account, "is_account_confirmed_unauthenticated",
+        lambda acct: acct == "contoso-org",
+    )
+    monkeypatch.setattr(config_mod, "scan_config_providers", lambda **_kw: reports)
+    monkeypatch.setattr(
+        config_mod, "load_merged_config", lambda **_kw: SimpleNamespace(repos={}),
+    )
+    monkeypatch.setattr(gh_account, "active_account", lambda: "alice")
+    monkeypatch.setattr(picker_auth, "status", lambda: (0, _GH_STATUS_ALICE_AND_BOB))
+
+    notified: list[str | None] = []
+    read = account_candidates.read_candidates(on_account=notified.append, concurrent=False)
+    assert read.accounts == ("alice", "bob")
+    assert "contoso-org" not in notified
+
+    probe = picker_auth.probe()
+    assert probe["status"] == "ready"
+    rows = probe["accounts"]
+    assert isinstance(rows, list)
+    probed_accounts = [row["account"] for row in rows]
+    assert probed_accounts == ["alice", "bob"]

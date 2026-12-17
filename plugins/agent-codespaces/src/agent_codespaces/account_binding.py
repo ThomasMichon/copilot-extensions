@@ -227,7 +227,7 @@ def list_bindings(*, strict: bool = False) -> list[AccountBinding]:
 def classify_cleanup_failures(
     failed_accounts: Mapping[str, str],
 ) -> tuple[frozenset[str], dict[str, str]]:
-    """Split listing failures into unauthenticated stale bound-only accounts vs real failures."""
+    """Split listing failures into confirmed-unauthenticated stale bound accounts vs real failures."""
     if not failed_accounts:
         return frozenset(), {}
     from ._peer_launch import ContextRefused
@@ -242,7 +242,8 @@ def classify_cleanup_failures(
     except ContextRefused:
         raise
     except Exception:
-        pass
+        # Routing unavailable: cannot prove any failed account is unmapped/stale.
+        return frozenset(), dict(failed_accounts)
     active = gh_account.active_account()
     if active:
         protected_lower.add(active.casefold())
@@ -250,6 +251,7 @@ def classify_cleanup_failures(
         acct for acct, err in failed_accounts.items()
         if acct and acct not in protected_lower
         and "credential" in err.lower() and "unavailable" in err.lower()
+        and gh_account.is_account_confirmed_unauthenticated(acct)
     )
     non_stale = {
         acct: err for acct, err in failed_accounts.items()

@@ -217,7 +217,8 @@ def _list_codespaces_under(
             f"gh codespace list failed{who}: {result.stderr.strip()}"
         )
 
-    entries = decode_listing(result.stdout, qualified=qualified)  # type: ignore[no-untyped-call]
+    strict_payload = qualified or (_LAST_LIST_PROVENANCE.get() is not None)
+    entries = decode_listing(result.stdout, qualified=strict_payload)  # type: ignore[no-untyped-call]
     codespaces = []
     for e in entries:
         git_status = e.get("gitStatus", {})
@@ -535,6 +536,7 @@ def get_codespace_status_with_account(
                 and inventory is not None
                 and inventory.is_remapped_owner(candidate)
                 and "could not mint an authenticated gh token" in str(exc)
+                and gh_account.is_account_confirmed_unauthenticated(candidate)
             ):
                 log.warning(
                     "Skipping unauthenticated remapped-owner binding '%s' during status scan",
