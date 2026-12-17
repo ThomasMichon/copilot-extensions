@@ -4,9 +4,10 @@ Keeping rootless Podman and ``komodo-periphery`` alive inside a Windows WSL2
 distro across cold reboots without interactive logon requires:
 
 1. A headless Windows Scheduled Task that NEVER launches bare ``wsl.exe`` in a
-   visible console window and ALWAYS routes through the admitted
-   ``fleet_manager.wsl_podman_keeper`` Python entrypoint (via ``pythonw.exe`` +
-   ``agent_procutil.no_window_kwargs`` or ``conhost.exe --headless``).
+   visible console window and ALWAYS invokes ``pythonw.exe`` directly to run the
+   admitted ``fleet_manager.wsl_podman_keeper`` Python entrypoint (preserving
+   nonzero keeper exit codes for Task Scheduler ``RestartOnFailure``, never
+   wrapping in ``conhost.exe --headless`` which masks child exit status).
 2. Daemon instance admission via ``agent_procutil.daemon_instances.admit_daemon_instance``
    before spawning the child ``wsl.exe`` keepalive process, retaining the guard
    for the keeper's full lifetime and terminating the child cleanly on exit.
@@ -50,14 +51,20 @@ _POSIX_USER = re.compile(r"[a-z_][a-z0-9_-]{0,31}\Z")
 _DISTRO_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 _TASK_NAME = re.compile(r"\\?[A-Za-z0-9][A-Za-z0-9_./\\-]{0,127}\Z")
 _MODULE_NAME = re.compile(r"[a-zA-Z_][a-zA-Z0-9_]*(?:\.[a-zA-Z_][a-zA-Z0-9_]*)*\Z")
-_ISO_DURATION = re.compile(r"PT(?:[1-9][0-9]*[HMS]|0S)\Z")
-_ALLOWED_WRAPPERS = frozenset({"pythonw", "conhost-headless"})
+_RESTART_INTERVAL_RE = re.compile(
+    r"P(?:(?P<days>[0-9]+)D)?(?:T(?:(?P<hours>[0-9]+)H)?(?:(?P<minutes>[0-9]+)M)?(?:(?P<seconds>[0-9]+)S)?)?\Z"
+)
+_MIN_RESTART_INTERVAL_SECONDS = 60
+_MAX_RESTART_INTERVAL_SECONDS = 31 * 86_400
+_ALLOWED_WRAPPERS = frozenset({"pythonw"})
 _ALLOWED_TRIGGERS = frozenset({"AtStartup", "AtLogon"})
 _ALLOWED_LOGON_TYPES = frozenset({"S4U", "Password", "InteractiveToken"})
 _COLD_BOOT_LOGON_TYPES = frozenset({"S4U", "Password"})
 _FORBIDDEN_DIRECT_EXECUTABLES = frozenset({
     "wsl.exe",
     "wsl",
+    "conhost.exe",
+    "conhost",
     "cmd.exe",
     "cmd",
     "powershell.exe",
@@ -67,6 +74,34 @@ _FORBIDDEN_DIRECT_EXECUTABLES = frozenset({
     "python.exe",
     "python",
 })
+
+
+def _validate_restart_interval(value: object) -> str:
+    """Validate Task Scheduler RestartOnFailure/Interval (1 minute to 31 days inclusive)."""
+    if type(value) is not str:
+        raise PlanError("WSL keeper restart_interval must be an ISO-8601 duration between 1 minute and 31 days")
+    match = _RESTART_INTERVAL_RE.fullmatch(value)
+    if match is None:
+        raise PlanError("WSL keeper restart_interval must be an ISO-8601 duration between 1 minute and 31 days")
+    days_s, hours_s, mins_s, secs_s = (
+        match.group("days"), match.group("hours"), match.group("minutes"), match.group("seconds"),
+    )
+    if days_s is None and hours_s is None and mins_s is None and secs_s is None:
+        raise PlanError("WSL keeper restart_interval must specify at least one duration unit")
+    if "T" in value and hours_s is None and mins_s is None and secs_s is None:
+        raise PlanError("WSL keeper restart_interval cannot end with an empty 'T' time designator")
+    total_seconds = (
+        int(days_s or 0) * 86_400
+        + int(hours_s or 0) * 3_600
+        + int(mins_s or 0) * 60
+        + int(secs_s or 0)
+    )
+    if total_seconds < _MIN_RESTART_INTERVAL_SECONDS or total_seconds > _MAX_RESTART_INTERVAL_SECONDS:
+        raise PlanError(
+            "WSL keeper restart_interval must be between 1 minute (PT1M) and 31 days (P31D) "
+            "per Windows Task Scheduler schema limits"
+        )
+    return value
 
 
 def _validate_windows_path(path: object, label: str) -> str:
@@ -125,7 +160,10 @@ class WslPodmanKeeperSpec:
                 "AtStartup cold-boot keeper cannot use InteractiveToken; use S4U or Password"
             )
         if self.wrapper_mode not in _ALLOWED_WRAPPERS:
-            raise PlanError("WSL keeper wrapper_mode must be 'pythonw' or 'conhost-headless'")
+            raise PlanError(
+                "WSL keeper wrapper_mode must be 'pythonw' "
+                "(conhost-headless masks nonzero keeper exit codes from Task Scheduler RestartOnFailure)"
+            )
 
         _validate_windows_path(self.wsl_exe_path, "wsl_exe_path")
         if ntpath.basename(self.wsl_exe_path).lower() != "wsl.exe":
@@ -135,26 +173,15 @@ class WslPodmanKeeperSpec:
         if type(self.keeper_module) is not str or not _MODULE_NAME.fullmatch(self.keeper_module):
             raise PlanError("WSL keeper keeper_module must be a valid dotted Python module")
         py_base = ntpath.basename(self.pythonw_path).lower()
-        if self.wrapper_mode == "pythonw":
-            if py_base != "pythonw.exe":
-                raise PlanError("pythonw wrapper_mode requires pythonw.exe (never bare console python/wsl)")
-        else:
-            _validate_windows_path(self.conhost_path, "conhost_path")
-            if ntpath.basename(self.conhost_path).lower() != "conhost.exe":
-                raise PlanError("conhost-headless wrapper_mode requires conhost.exe")
-            if py_base not in ("pythonw.exe", "python.exe"):
-                raise PlanError(
-                    "conhost-headless wrapper_mode requires pythonw.exe or python.exe "
-                    "to route through the admitted keeper entrypoint"
-                )
+        if py_base != "pythonw.exe":
+            raise PlanError("pythonw wrapper_mode requires pythonw.exe (never bare console python/wsl)")
 
         effective_task = self.effective_task_name
         if not _TASK_NAME.fullmatch(effective_task):
             raise PlanError("WSL keeper task_name is invalid")
 
         integer(self.restart_count, "WSL keeper restart_count", minimum=1, maximum=10)
-        if type(self.restart_interval) is not str or not _ISO_DURATION.fullmatch(self.restart_interval):
-            raise PlanError("WSL keeper restart_interval must be an ISO-8601 PT duration")
+        _validate_restart_interval(self.restart_interval)
         if self.execution_time_limit != "PT0S":
             raise PlanError("WSL keeper execution_time_limit must be 'PT0S' for resident survival")
         if (type(self.periphery_unit) is not str
@@ -183,19 +210,14 @@ class WslPodmanKeeperSpec:
 
 
 def _validate_headless_action(executable: str, arguments: list[str]) -> None:
-    """Assert the Scheduled Task action never invokes bare wsl.exe or bypasses keeper admission."""
+    """Assert the Scheduled Task action invokes pythonw.exe directly and preserves keeper exit codes."""
     base = ntpath.basename(executable).lower()
-    if base in _FORBIDDEN_DIRECT_EXECUTABLES:
-        raise PlanError("WSL keeper Scheduled Task must never execute bare wsl.exe or a console shell")
-    if base == "conhost.exe":
-        if len(arguments) < 5 or arguments[0] != "--headless":
-            raise PlanError("conhost.exe wrapper requires '--headless' followed by the keeper entrypoint")
-        wrapped = ntpath.basename(arguments[1]).lower()
-        if wrapped not in ("pythonw.exe", "python.exe") or arguments[2:4] != ["-I", "-m"]:
-            raise PlanError(
-                "conhost.exe --headless must invoke the admitted Python keeper entrypoint (-I -m ...)"
-            )
-    elif base == "pythonw.exe" and (len(arguments) < 3 or arguments[:2] != ["-I", "-m"]):
+    if base in _FORBIDDEN_DIRECT_EXECUTABLES or base != "pythonw.exe":
+        raise PlanError(
+            "WSL keeper Scheduled Task must invoke pythonw.exe directly "
+            "(never bare wsl.exe, console shells, or conhost.exe which masks exit codes)"
+        )
+    if len(arguments) < 3 or arguments[:2] != ["-I", "-m"]:
         raise PlanError("pythonw.exe wrapper must invoke the admitted Python keeper entrypoint (-I -m ...)")
 
 
@@ -221,21 +243,12 @@ def render_keeper_task_spec(spec: WslPodmanKeeperSpec) -> dict[str, Any]:
         "--podman-socket", spec.effective_podman_socket,
         "--periphery-unit", spec.periphery_unit,
     ]
-    if spec.wrapper_mode == "pythonw":
-        executable = spec.pythonw_path
-        arguments = keeper_args
-        spawn_policy = "agent_procutil.no_window_kwargs (GUI pythonw.exe parent + headless child)"
-    else:
-        executable = spec.conhost_path
-        arguments = [
-            "--headless",
-            spec.pythonw_path,
-            *keeper_args,
-        ]
-        spawn_policy = (
-            "conhost.exe --headless -> admitted keeper entrypoint "
-            "(suppressed console subsystem host + daemon_instances admission)"
-        )
+    executable = spec.pythonw_path
+    arguments = keeper_args
+    spawn_policy = (
+        "agent_procutil.no_window_kwargs "
+        "(direct GUI pythonw.exe parent preserves nonzero exit codes for Task Scheduler RestartOnFailure)"
+    )
 
     _validate_headless_action(executable, arguments)
 

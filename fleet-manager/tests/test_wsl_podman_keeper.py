@@ -56,7 +56,7 @@ def _healthy_status(**overrides: Any) -> WslPodmanKeeperStatus:
     return replace(base, **overrides) if overrides else base
 
 
-def test_render_keeper_task_spec_pythonw_and_conhost_headless() -> None:
+def test_render_keeper_task_spec_pythonw_and_rejects_conhost_headless() -> None:
     spec_py = _keeper_spec(wrapper_mode="pythonw", trigger="AtStartup", logon_type="S4U")
     rendered = render_keeper_task_spec(spec_py)
     assert rendered == render_keeper_task_spec(spec_py)
@@ -80,23 +80,14 @@ def test_render_keeper_task_spec_pythonw_and_conhost_headless() -> None:
     assert "pythonw.exe" in xml
     assert f"-I -m {DEFAULT_KEEPER_MODULE}" in xml
 
-    # conhost-headless wrapper mode routes through the admitted keeper entrypoint (never raw wsl.exe)
-    spec_conhost = _keeper_spec(wrapper_mode="conhost-headless")
-    rendered_ch = render_keeper_task_spec(spec_conhost)
-    assert rendered_ch["action"]["executable"].lower().endswith("conhost.exe")
-    assert rendered_ch["action"]["arguments"][0] == "--headless"
-    assert rendered_ch["action"]["arguments"][1].lower().endswith("pythonw.exe")
-    assert rendered_ch["action"]["arguments"][2:5] == ["-I", "-m", DEFAULT_KEEPER_MODULE]
-    assert rendered_ch["action"]["daemon_service"] == KEEPER_DAEMON_SERVICE
+    # conhost-headless is forbidden because conhost masks nonzero keeper exit codes from Task Scheduler
+    with pytest.raises(PlanError, match="conhost-headless masks nonzero"):
+        _keeper_spec(wrapper_mode="conhost-headless")
 
-    # conhost-headless also permits console python.exe (since conhost --headless suppresses console)
-    spec_conhost_py = _keeper_spec(
-        wrapper_mode="conhost-headless",
-        pythonw_path=r"C:\Program Files\Python311\python.exe",
-    )
-    rendered_ch_py = render_keeper_task_spec(spec_conhost_py)
-    assert rendered_ch_py["action"]["arguments"][1].lower().endswith("python.exe")
-    assert rendered_ch_py["action"]["arguments"][2:5] == ["-I", "-m", DEFAULT_KEEPER_MODULE]
+    # Valid restart_interval boundary values (1 minute to 31 days inclusive)
+    for valid_interval in ("PT1M", "PT60S", "PT5M", "PT24H", "P1D", "P31D", "PT744H", "P30DT24H"):
+        spec_valid = _keeper_spec(restart_interval=valid_interval)
+        assert render_keeper_task_spec(spec_valid)["settings"]["restart_interval"] == valid_interval
 
     # AtLogon + InteractiveToken explicitly marked NOT cold-boot capable
     spec_logon = _keeper_spec(trigger="AtLogon", logon_type="InteractiveToken")
@@ -529,11 +520,14 @@ def test_keeper_spec_refuses_bare_console_and_invalid_combinations() -> None:
     with pytest.raises(PlanError, match="pythonw.exe"):
         _keeper_spec(pythonw_path=r"C:\Windows\System32\wsl.exe")
 
-    # conhost-headless refuses bare wsl.exe as executable or wrapped child
-    with pytest.raises(PlanError, match="conhost.exe"):
-        _keeper_spec(wrapper_mode="conhost-headless", conhost_path=r"C:\Windows\System32\wsl.exe")
-    with pytest.raises(PlanError, match="admitted keeper entrypoint"):
-        _keeper_spec(wrapper_mode="conhost-headless", pythonw_path=r"C:\Windows\System32\wsl.exe")
+    # conhost-headless is refused (masks nonzero keeper exit status from RestartOnFailure)
+    with pytest.raises(PlanError, match="pythonw"):
+        _keeper_spec(wrapper_mode="conhost-headless")
+
+    # RestartOnFailure interval must be within Task Scheduler's 1 minute to 31 days range
+    for bad_interval in ("PT0S", "PT1S", "PT59S", "PT745H", "P32D", "P31DT1S", "P", "PT", "P1DT"):
+        with pytest.raises(PlanError, match="restart_interval"):
+            _keeper_spec(restart_interval=bad_interval)
 
     # ExecutionTimeLimit must stay PT0S
     with pytest.raises(PlanError, match="PT0S"):
@@ -546,6 +540,20 @@ def test_keeper_spec_refuses_bare_console_and_invalid_combinations() -> None:
         _keeper_spec(podman_socket="/var/run/docker.sock")
     with pytest.raises(PlanError, match="match wsl_uid"):
         _keeper_spec(podman_socket="/run/user/2000/podman/podman.sock")
+
+
+def test_keeper_propagates_nonzero_child_exit_status(tmp_path: Path) -> None:
+    """Nonzero WSL/systemctl child exit must propagate out of the keeper for Task Scheduler RestartOnFailure."""
+    registry_root = tmp_path / "daemon-registry"
+    exit_code = keeper_mod._admit_and_run_keeper(
+        [sys.executable, "-c", "import sys; sys.exit(42)"],
+        {},
+        registry_root=registry_root,
+    )
+    assert exit_code == 42
+    rows = [row for row in inspect_instances(registry_root) if row["service"] == KEEPER_DAEMON_SERVICE]
+    assert len(rows) == 1
+    assert rows[0]["state"] == "finished"
 
 
 def test_check_mdb_wsl_eligibility_passes_when_all_proofs_are_fresh() -> None:
