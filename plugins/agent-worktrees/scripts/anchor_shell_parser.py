@@ -101,9 +101,9 @@ def _powershell_herestring_bounds(
 
 def posix_strip_heredocs(
     command: str, *, scan_budget: list[int] | None = None,
-) -> tuple[str, list[tuple[str, str, bool, int, int]], bool]:
+) -> tuple[str, list[tuple[int, str, str, bool, int, int]], bool]:
     """Mask POSIX heredoc body payloads out of ``command`` and return extracted blocks."""
-    result: tuple[str, list[tuple[str, str, bool, int, int]], bool] = _strip_posix_heredocs(
+    result: tuple[str, list[tuple[int, str, str, bool, int, int]], bool] = _strip_posix_heredocs(
         command, expr_end=_shell_expression_end, scan_budget=scan_budget,
     )
     return result

@@ -165,18 +165,19 @@ def posix_strip_heredocs(
     *,
     expr_end: Callable[..., int | None],
     scan_budget: list[int] | None = None,
-) -> tuple[str, list[tuple[str, str, bool, int, int]], bool]:
+) -> tuple[str, list[tuple[int, str, str, bool, int, int]], bool]:
     """Mask POSIX heredoc body payloads out of ``command`` and return extracted blocks.
 
-    Each block tuple is ``(header_line, body, is_quoted, fd, header_offset)``.
+    Each block tuple is ``(header_id, header_line, body, is_quoted, fd, header_offset)``.
     """
     out: list[str] = []
-    blocks: list[tuple[str, str, bool, int, int]] = []
+    blocks: list[tuple[int, str, str, bool, int, int]] = []
     pending: list[tuple[str, bool, bool]] = []
     pending_meta: list[tuple[int, int]] = []
     quote: str | None = None
     arith_depth = 0
     line_buf: list[str] = []
+    header_id = 0
     cursor = 0
     unterminated = False
     while cursor < len(command):
@@ -299,6 +300,7 @@ def posix_strip_heredocs(
             header = "".join(line_buf)
             line_buf = []
             if pending:
+                header_id += 1
                 new_cursor, consumed, body_unterm = consume_posix_heredoc_bodies(
                     command, cursor, pending, scan_budget=scan_budget,
                 )
@@ -308,7 +310,7 @@ def posix_strip_heredocs(
                     out.append(command[cursor + 1:new_cursor])
                 else:
                     for (body, is_quoted), (fd, h_off) in zip(consumed, pending_meta, strict=True):
-                        blocks.append((header, body, is_quoted, fd, h_off))
+                        blocks.append((header_id, header, body, is_quoted, fd, h_off))
                 pending = []
                 pending_meta = []
                 cursor = new_cursor
@@ -492,6 +494,123 @@ def split_top_level_pipelines_with_spans(line: str) -> list[tuple[int, int, str]
     return pipelines
 
 
+def _split_pipe_stages_with_spans(pipeline: str, base_offset: int) -> list[tuple[int, int, str]]:
+    """Split a pipeline on top-level single ``|`` into ``(start, end, text)`` spans."""
+    stages: list[tuple[int, int, str]] = []
+    start = 0
+    quote: str | None = None
+    i = 0
+    while i < len(pipeline):
+        ch = pipeline[i]
+        if quote:
+            if ch == "\\" and quote == '"' and i + 1 < len(pipeline):
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < len(pipeline):
+            i += 2
+            continue
+        if ch in {"'", '"'}:
+            quote = ch
+            i += 1
+            continue
+        if ch == "|" and pipeline[i:i + 2] != "||":
+            stages.append((base_offset + start, base_offset + i, pipeline[start:i]))
+            i += 1
+            start = i
+            continue
+        i += 1
+    stages.append((base_offset + start, base_offset + len(pipeline), pipeline[start:]))
+    return stages
+
+
+_INPUT_REDIR_RE = re.compile(
+    r"(?:^|(?<=[\s;|&({}]))(?P<fd>\d+)?(?P<op><<<|<<|<&|<>|<)(?P<dup>\d+|-)?",
+)
+
+
+def _stage_effective_stdin(
+    stage_text: str,
+    stage_start: int,
+    heredocs_by_offset: dict[int, int],
+) -> tuple[int | None, bool]:
+    """Simulate left-to-right input redirections on one simple command stage.
+
+    Returns ``(effective_stdin_heredoc_idx, stdin_explicitly_redirected)``.
+    """
+    fd_source: dict[int, int | None] = {}
+    stdin_redirected = False
+    # Strip quoted literals before matching redirection operators (preserve offsets via spaces).
+    masked = list(stage_text)
+    quote: str | None = None
+    i = 0
+    while i < len(masked):
+        ch = masked[i]
+        if quote:
+            masked[i] = " "
+            if ch == "\\" and quote == '"' and i + 1 < len(masked):
+                masked[i + 1] = " "
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < len(masked):
+            masked[i] = " "
+            masked[i + 1] = " "
+            i += 2
+            continue
+        if ch in {"'", '"'}:
+            quote = ch
+            masked[i] = " "
+            i += 1
+            continue
+        i += 1
+    scan_text = "".join(masked)
+    for m in _INPUT_REDIR_RE.finditer(scan_text):
+        fd = int(m.group("fd")) if m.group("fd") is not None else 0
+        op = m.group("op")
+        op_abs = stage_start + m.start("op")
+        if fd == 0:
+            stdin_redirected = True
+        if op == "<<":
+            fd_source[fd] = heredocs_by_offset.get(op_abs)
+        elif op == "<&":
+            dup = m.group("dup")
+            if dup is not None and dup.isdigit():
+                fd_source[fd] = fd_source.get(int(dup))
+            else:
+                fd_source[fd] = None
+        else:
+            fd_source[fd] = None
+    return fd_source.get(0), stdin_redirected
+
+
+def _stage_shell(
+    stage_text: str,
+    shell: str,
+    scan_budget: list[int],
+    inherited: dict[str, str],
+    *,
+    command_groups: Callable[[str, str], list[str]],
+    literal_invocation: Callable[[str, str, list[int], dict[str, str]], list[str]],
+) -> tuple[str | None, str]:
+    """Return ``(stdin_shell_or_None, first_executable_basename)`` for one pipe stage."""
+    first_exe = ""
+    for group in command_groups(stage_text, shell):
+        tokens = literal_invocation(group, shell, scan_budget, dict(inherited))
+        if tokens and not first_exe:
+            first_exe = os.path.basename(tokens[0]).lower()
+        target = posix_shell_reads_stdin(tokens)
+        if target is not None:
+            return target, first_exe
+    return None, first_exe
+
+
 def process_posix_heredocs(
     command: str,
     shell: str,
@@ -506,69 +625,52 @@ def process_posix_heredocs(
     substitutions: list[bool],
 ) -> str:
     """Strip POSIX heredoc payloads from ``command`` and queue executable expansions/stdin."""
+    _ = shell_segments
     stripped, heredocs, unterminated = posix_strip_heredocs(
         command, expr_end=expr_end, scan_budget=scan_budget,
     )
     if unterminated:
         substitutions[0] = True
-    # Track the latest stdin (fd 0) heredoc per (header_line, pipeline_span) so an earlier
-    # stdin heredoc superseded by a later stdin redirection is not executed.
-    last_stdin_idx: dict[tuple[str, int], int] = {}
-    owner_pipeline: list[tuple[int, str] | None] = []
-    for idx, (header_line, _body, _is_quoted, fd, h_off) in enumerate(heredocs):
-        found: tuple[int, str] | None = None
-        for p_start, p_end, p_text in split_top_level_pipelines_with_spans(header_line):
-            if p_start <= h_off < p_end:
-                found = (p_start, p_text)
-                break
-        owner_pipeline.append(found)
-        if fd == 0 and found is not None:
-            last_stdin_idx[(header_line, found[0])] = idx
-
-    for idx, (header_line, body, is_quoted, fd, _h_off) in enumerate(heredocs):
+    by_header: dict[int, tuple[str, dict[int, int]]] = {}
+    for idx, (hid, header_line, body, is_quoted, _fd, h_off) in enumerate(heredocs):
         if not is_quoted:
             expansions = scan_posix_heredoc_expansions(
                 body, expr_end=expr_end, scan_budget=scan_budget,
             )
             substitutions[0] |= bool(expansions)
             pending.extend((expr, shell, dict(inherited)) for expr in expansions)
-        owned = owner_pipeline[idx]
-        if fd != 0 or owned is None or last_stdin_idx.get((header_line, owned[0])) != idx:
-            continue
-        target_shell = _heredoc_stdin_shell(
-            owned[1], shell, scan_budget, inherited,
-            shell_segments=shell_segments,
-            command_groups=command_groups,
-            literal_invocation=literal_invocation,
-        )
-        if target_shell is not None:
-            substitutions[0] = True
-            pending.append((body, target_shell, dict(inherited)))
+        if hid not in by_header:
+            by_header[hid] = (header_line, {})
+        by_header[hid][1][h_off] = idx
+
+    # For each distinct header occurrence, resolve each pipeline and pipe stage independently.
+    queued: set[tuple[int, str]] = set()
+    for _hid, (header_line, offset_map) in by_header.items():
+        for p_start, _p_end, p_text in split_top_level_pipelines_with_spans(header_line):
+            if "<<" not in p_text:
+                continue
+            stages = _split_pipe_stages_with_spans(p_text, p_start)
+            pipe_carry: int | None = None
+            for s_start, _s_end, s_text in stages:
+                eff_idx, stdin_redir = _stage_effective_stdin(s_text, s_start, offset_map)
+                effective_in = eff_idx if stdin_redir else pipe_carry
+                target_shell, exe = _stage_shell(
+                    s_text, shell, scan_budget, inherited,
+                    command_groups=command_groups, literal_invocation=literal_invocation,
+                )
+                if target_shell is not None and effective_in is not None:
+                    key = (effective_in, target_shell)
+                    if key not in queued:
+                        queued.add(key)
+                        substitutions[0] = True
+                        pending.append((heredocs[effective_in][2], target_shell, dict(inherited)))
+                # Pass stdin heredoc downstream only through stdin-forwarding filters.
+                pipe_carry = (
+                    effective_in
+                    if exe in {"cat", "tee", "sed", "tr", "head", "tail"}
+                    else None
+                )
     return stripped
-
-
-def _heredoc_stdin_shell(
-    pipeline: str,
-    shell: str,
-    scan_budget: list[int],
-    inherited: dict[str, str],
-    *,
-    shell_segments: Callable[[str, str], list[str]],
-    command_groups: Callable[[str, str], list[str]],
-    literal_invocation: Callable[[str, str, list[int], dict[str, str]], list[str]],
-) -> str | None:
-    seen_heredoc = False
-    for seg in shell_segments(pipeline, shell):
-        if "<<" in seg:
-            seen_heredoc = True
-        if not seen_heredoc:
-            continue
-        for group in command_groups(seg, shell):
-            tokens = literal_invocation(group, shell, scan_budget, dict(inherited))
-            target = posix_shell_reads_stdin(tokens)
-            if target is not None:
-                return target
-    return None
 
 
 def requote_shell_tokens(tokens: list[str], shell: str) -> str | None:

@@ -143,3 +143,36 @@ def test_expandable_powershell_herestring_decodes_backtick_escapes() -> None:
     cmd = 'gh pr close @"\n2`03\n"@ --repo example/other'
     res = _decide(cmd, tool="powershell")
     assert res is not None and res["permissionDecision"] == "deny"
+
+
+def test_repeated_headers_pipeline_ownership_and_fd_redirection_order() -> None:
+    # 1. Identical headers on separate lines must not overwrite each other.
+    repeated = (
+        "bash <<'EOF'\ngh pr close 203 --repo example/other\nEOF\n"
+        "bash <<'EOF'\necho ok\nEOF\n"
+    )
+    res_rep = _decide(repeated, tool="bash")
+    assert res_rep is not None and res_rep["permissionDecision"] == "deny"
+
+    # 2. fd 3 redirected to stdin (`3<<'EOF' <&3`) executes the heredoc.
+    fd_dup = "bash 3<<'EOF' <&3\ngh pr close 203 --repo example/other\nEOF\n"
+    res_dup = _decide(fd_dup, tool="bash")
+    assert res_dup is not None and res_dup["permissionDecision"] == "deny"
+
+    # 3. `bash <<'CODE' | cat <<'DATA'` executes CODE, NOT DATA.
+    code_then_data = (
+        "bash <<'CODE' | cat <<'DATA'\n"
+        "gh pr close 203 --repo example/other\nCODE\necho safe\nDATA\n"
+    )
+    res_cd = _decide(code_then_data, tool="bash")
+    assert res_cd is not None and res_cd["permissionDecision"] == "deny"
+
+    safe_code_close_data = (
+        "bash <<'CODE' | cat <<'DATA'\n"
+        "echo safe\nCODE\ngh pr close 203 --repo example/other\nDATA\n"
+    )
+    assert _decide(safe_code_close_data, tool="bash") is None
+
+    # 4. `bash <<'EOF' </dev/null` overrides stdin so heredoc is not executed.
+    overridden = "bash <<'EOF' </dev/null\ngh pr close 203 --repo example/other\nEOF\n"
+    assert _decide(overridden, tool="bash") is None
