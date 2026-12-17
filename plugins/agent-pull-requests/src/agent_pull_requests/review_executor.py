@@ -14,6 +14,9 @@ from .review_feedback import FeedbackUnavailable, ReviewFeedback
 from .review_workspace import _digest, _generation, _record, _revision, _scope
 
 
+_LEGACY_VERDICTS: frozenset[str] = frozenset({"APPROVED", "CHANGES_REQUESTED"})
+
+
 class ReviewCandidateChanged(RuntimeError):
     """Current source/discussion evidence no longer matches selected intent."""
 
@@ -116,12 +119,25 @@ def _expected_discussions(
             expected[thread_id]["lastUpdatedDate"] = actual[thread_id]["lastUpdatedDate"]
         else:
             expected[thread_id].pop("lastUpdatedDate", None)
+    from agent_worktrees.providers import azure_owned_review
+    from agent_worktrees.providers.azure_observation import identity as native_identity, property_value, thread_evidence
+    verdict_votes: dict[str, int] = getattr(
+        azure_owned_review,
+        "ADO_VERDICT_VOTES",
+        {
+            "APPROVED": 10,
+            "APPROVED_WITH_SUGGESTIONS": 5,
+            "NO_VOTE": 0,
+            "WAITING_FOR_AUTHOR": -5,
+            "CHANGES_REQUESTED": -10,
+            "REJECTED": -10,
+        },
+    )
     votes = Counter(
-        {"APPROVED": 10, "CHANGES_REQUESTED": -10}[action["verdict"]]
+        verdict_votes[action["verdict"]]
         for action, state in zip(operation["intent"]["actions"], operation["actions"])
         if action["kind"] == "verdict" and state["state"] == "confirmed"
     )
-    from agent_worktrees.providers.azure_observation import identity as native_identity, property_value, thread_evidence
     raw = {thread.get("id"): thread for thread in raw_discussions}
     for identity, thread in actual.items():
         if identity in expected:
@@ -238,7 +254,6 @@ def execute_review(
         return result
 
     remaining()
-    admitted = store.admit_review(selected, expires_at=expires_at, checkpoint=checkpoint)
     operation_id = selected["operation_id"]
     result: dict[str, Any] = {
         "schema": "agent-pull-requests.review-execution", "version": 1,
@@ -247,6 +262,37 @@ def execute_review(
         "status": "retained", "stage": "admission", "atomic_head_cas": False,
         "entered_writes": 0, "errors": [],
     }
+    if review_intent.uses_expanded_verdicts(selected):
+        adopted, exists = review_intent.expanded_verdicts_state(
+            store, operation_id, scope, expires_at=expires_at, checkpoint=checkpoint,
+        )
+        if not adopted:
+            raise ValueError("expanded review verdicts require explicit storage adoption")
+        if not exists:
+            try:
+                with protected_review_context(context_factory, scope, remaining) as context:
+                    raw_supported = getattr(context, "supported_verdicts", None)
+                    supported_verdicts = (
+                        frozenset(raw_supported)
+                        if isinstance(raw_supported, (frozenset, set, tuple, list))
+                        else _LEGACY_VERDICTS
+                    )
+                    for planned in selected["actions"]:
+                        if planned["kind"] == "verdict" and planned["verdict"] not in supported_verdicts:
+                            raise ReviewContextUnavailable(
+                                f"selected review context does not support verdict {planned['verdict']!r}"
+                            )
+            except PermissionError:
+                raise
+            except (ReviewContextUnavailable, TimeoutError, OSError, ValueError):
+                result["status"], result["errors"] = "unknown", ["selected_owner_or_result_unavailable"]
+                result["actions"] = [
+                    {"id": item["id"], "state": "unattempted", "attempt_id": None, "receipt": None}
+                    for item in selected["actions"]
+                ]
+                result["elapsed_seconds"] = clock() - start
+                return result
+    admitted = store.admit_review(selected, expires_at=expires_at, checkpoint=checkpoint)
     operation = admitted["operation"]
     tracking = None
     if feedback is not None:
@@ -287,6 +333,21 @@ def execute_review(
                 break
             with protected_review_context(context_factory, scope, remaining) as context:
                 result["stage"] = "preflight"
+                raw_supported = getattr(context, "supported_verdicts", None)
+                supported_verdicts = (
+                    frozenset(raw_supported)
+                    if isinstance(raw_supported, (frozenset, set, tuple, list))
+                    else _LEGACY_VERDICTS
+                )
+                for planned, planned_state in zip(selected["actions"], operation["actions"]):
+                    if (
+                        planned["kind"] == "verdict"
+                        and planned_state["state"] != "confirmed"
+                        and planned["verdict"] not in supported_verdicts
+                    ):
+                        raise ReviewContextUnavailable(
+                            f"selected review context does not support verdict {planned['verdict']!r}"
+                        )
                 current = context.read_state()
                 if tracking is not None and tracking.capture is not None and state["state"] != "unknown":
                     tracking.check_target(current)

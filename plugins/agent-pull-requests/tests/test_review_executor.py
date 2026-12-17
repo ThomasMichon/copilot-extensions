@@ -562,6 +562,141 @@ def test_late_native_read_buffer_is_not_readiness_or_effect_confirmation(environ
     assert len(writes(backend)) == int(after_effect) and backend.vote is None
 
 
+@pytest.mark.parametrize(
+    ("verdict", "expected_vote"),
+    [
+        ("APPROVED_WITH_SUGGESTIONS", 5),
+        ("NO_VOTE", 0),
+        ("WAITING_FOR_AUTHOR", -5),
+        ("REJECTED", -10),
+    ],
+)
+def test_native_ado_five_state_verdicts_execute_and_reconcile_vote_thread(
+    environment: Environment, verdict: str, expected_vote: int,
+) -> None:
+    from agent_pull_requests.review_intent import adopt_expanded_verdicts
+
+    store, selected, generation, attachment, backend, _ = environment
+    adopt_expanded_verdicts(store, lifecycle_checkpoint=lambda: None, expires_at=int(time.time()) + 600)
+    backend.emit_vote_thread = True
+    selected["actions"] = [
+        {"id": "verdict", "kind": "verdict", "verdict": verdict},
+        {"id": "finding", "kind": "comment", "body": "Post-vote follow-up note"},
+    ]
+    result = run((store, selected, generation, attachment, backend, environment[5]))
+    assert result["status"] == "complete"
+    assert backend.vote == expected_vote
+    assert all(row["state"] == "confirmed" for row in result["actions"])
+
+
+def test_no_vote_ambiguous_reply_stays_unknown_even_with_vote_thread(
+    environment: Environment,
+) -> None:
+    from agent_pull_requests.review_intent import adopt_expanded_verdicts
+
+    store, selected, generation, attachment, backend, _ = environment
+    adopt_expanded_verdicts(store, lifecycle_checkpoint=lambda: None, expires_at=int(time.time()) + 600)
+    backend.emit_vote_thread = True
+    backend.vote_reply = "missing"
+    selected["actions"] = [
+        {"id": "verdict", "kind": "verdict", "verdict": "NO_VOTE"},
+        {"id": "finding", "kind": "comment", "body": "Must not send after unknown vote"},
+    ]
+    first = run((store, selected, generation, attachment, backend, environment[5]))
+    assert first["status"] == "unknown"
+    assert first["actions"][0]["state"] == "unknown"
+    assert first["actions"][1]["state"] == "unattempted"
+    assert len(writes(backend)) == 1
+    backend.vote_reply = "complete"
+    second = run((store, selected, generation, attachment, backend, environment[5]))
+    assert second["status"] == "unknown"
+    assert second["actions"][0]["state"] == "unknown"
+    assert second["actions"][1]["state"] == "unattempted"
+    assert len(writes(backend)) == 1
+
+
+def test_unadopted_store_refuses_expanded_verdict_without_persisting_or_calling_context(
+    environment: Environment,
+) -> None:
+    store, selected, generation, attachment, backend, _ = environment
+    selected["actions"] = [{"id": "verdict", "kind": "verdict", "verdict": "WAITING_FOR_AUTHOR"}]
+    before = store.path.read_bytes()
+    with pytest.raises(ValueError, match="explicit storage adoption"):
+        run((store, selected, generation, attachment, backend, environment[5]))
+    assert store.path.read_bytes() == before
+    assert backend.calls == []
+
+
+def test_legacy_context_without_supported_verdicts_refuses_before_admission_and_allows_trailing_comment(
+    environment: Environment,
+) -> None:
+    from contextlib import contextmanager
+    from collections.abc import Iterator
+    from agent_pull_requests.review_intent import adopt_expanded_verdicts
+    from agent_worktrees.providers.azure_owned_review import AdoReviewContext
+
+    class LegacyAdoReviewContext(AdoReviewContext):
+        supported_verdicts = None  # type: ignore[assignment]
+
+    store, selected, generation, attachment, backend, _ = environment
+    adopt_expanded_verdicts(store, lifecycle_checkpoint=lambda: None, expires_at=int(time.time()) + 600)
+    selected["actions"] = [
+        {"id": "finding", "kind": "comment", "body": "Must not post on legacy context"},
+        {"id": "verdict", "kind": "verdict", "verdict": "WAITING_FOR_AUTHOR"},
+    ]
+
+    @contextmanager
+    def legacy_factory() -> Iterator[AdoReviewContext]:
+        yield LegacyAdoReviewContext(
+            selected["scope"],
+            request=backend.request,
+            credential_binding=lambda: backend.credential,
+            checkpoint=backend.checkpoint,
+            review_check=backend.review_check,
+        )
+
+    before = store.path.read_bytes()
+    result = execute_review(
+        store, selected, generation, attachment,
+        context_factory=legacy_factory, checkpoint=backend.checkpoint,
+        expires_at=int(time.time()) + 600, budget_seconds=30,
+    )
+    assert result["status"] == "unknown"
+    assert result["entered_writes"] == 0
+    assert result["actions"][0]["state"] == "unattempted"
+    assert result["actions"][1]["state"] == "unattempted"
+    assert store.path.read_bytes() == before
+    assert backend.calls == []
+    assert backend.vote is None
+
+    # If the expanded vote was already confirmed earlier, retrying an unattempted
+    # trailing comment with a legacy context must skip the confirmed vote check.
+    confirmed_selected = copy.deepcopy(selected)
+    confirmed_selected["actions"] = [
+        {"id": "verdict", "kind": "verdict", "verdict": "WAITING_FOR_AUTHOR"},
+        {"id": "finding", "kind": "comment", "body": "Unattempted trailing comment"},
+    ]
+    store.admit_review(confirmed_selected, expires_at=int(time.time()) + 600)
+    begun = store.begin_review_action(
+        confirmed_selected["operation_id"], confirmed_selected["scope"], "verdict",
+        expires_at=int(time.time()) + 600,
+    )
+    store.record_review_receipt(
+        confirmed_selected["operation_id"], confirmed_selected["scope"], "verdict",
+        begun["action"]["attempt_id"],
+        {"origin": "response", "platform_ids": {"reviewer_id": confirmed_selected["scope"]["principal_id"]}, "proof": None},
+        expires_at=int(time.time()) + 600, confirm=True,
+    )
+    resumed = execute_review(
+        store, confirmed_selected, generation, attachment,
+        context_factory=legacy_factory, checkpoint=backend.checkpoint,
+        expires_at=int(time.time()) + 600, budget_seconds=30,
+    )
+    assert resumed["status"] == "complete"
+    assert all(row["state"] == "confirmed" for row in resumed["actions"])
+
+
+
 @pytest.mark.parametrize("ids,retained", [
     ((100, 0), {"thread_id": 100}),
     ((False, 1), {"comment_id": 1}),
