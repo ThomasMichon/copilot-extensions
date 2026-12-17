@@ -290,8 +290,11 @@ def apply_to_spawn_target(
         if target.type == "local" and not target.uses_worktree_owner and target.cwd and target.cwd != ".":
             resolve_local_subdir(target.cwd, norm_subdir)
     if norm_policy is not None:
-        target.plugin_policy = norm_policy
         if norm_policy == "isolated":
+            from .privileged_plugins import relay_agent
+
+            if getattr(target, "elevated", False) or relay_agent(target) is not None:
+                raise ValueError("plugin_policy='isolated' is not supported for privileged relay targets")
             if target.type == "local":
                 target.local_plugin_preparation = True
             _strip_automatic_plugin_args(target)
@@ -299,4 +302,5 @@ def apply_to_spawn_target(
                 target.container = {**target.container, "plugin_policy": "isolated"}
             if isinstance(target.codespace, dict):
                 target.codespace = {**target.codespace, "plugin_policy": "isolated"}
+        target.plugin_policy = norm_policy
     return target

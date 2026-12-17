@@ -106,10 +106,18 @@ def require_child_admission(
         if original is None or original.facts_digest != value["facts_digest"]:
             raise RuntimeCustodyError("Original creation child facts changed")
         report = CreationJournal(db).read_launch(original, value["handoff_id"])
+        expected_cwd = report["handoff"]["workspace"]["path"]
+        session_rows = db.execute_read("SELECT target_json FROM sessions WHERE id=?", (session_id,))
+        if session_rows and session_rows[0]["target_json"]:
+            from .subtree_targeting import effective_session_cwd
+            from .transport import SpawnTarget
+
+            persisted = SpawnTarget.from_json(session_rows[0]["target_json"])
+            expected_cwd = effective_session_cwd(persisted, expected_cwd) or expected_cwd
         if (
             report["handoff"]["admission"] != admission.document()
             or report["handoff"]["consumer"]["session_id"] != session_id
-            or report["handoff"]["workspace"]["path"] != cwd
+            or expected_cwd != cwd
             or report["started_at"] is None or report["result"] is not None
         ):
             raise RuntimeCustodyError("Original creation child launch is not outstanding")

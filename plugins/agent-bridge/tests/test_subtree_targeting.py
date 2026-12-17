@@ -663,3 +663,78 @@ class TestCoreV2SubtreeTargeting:
             await wrapped_load(session_id="acp-1", cwd=str(repo))
         await wrapped_load(session_id="acp-1", cwd=resolved_sub)
         assert loaded_cwds == [resolved_sub]
+
+    def test_require_child_admission_accepts_persisted_subdir_and_rejects_root(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import contextlib
+        from agent_bridge.creation_launch_owner import require_child_admission
+        from agent_bridge.runtime_custody import RuntimeCustodyError
+
+        repo = tmp_path / "repo"
+        sub = repo / "sub" / "app"
+        sub.mkdir(parents=True)
+        resolved_sub = str(sub.resolve())
+        persisted = spawn_target.SpawnTarget(type="local", cwd=str(repo), subdir="sub/app")
+
+        class _FakeDb:
+            def execute_read(self, query: str, _params: tuple[object, ...]) -> list[dict[str, object]]:
+                if "workspace_embodiments" in query:
+                    return [{"key_digest": "k1"}]
+                return [{"target_json": persisted.to_json()}]
+
+        class _FakeAdmission:
+            def document(self) -> dict[str, object]:
+                return {"id": "adm-1"}
+
+        class _FakeJournal:
+            def __init__(self, _db: object) -> None:
+                pass
+
+            def read_launch(self, _orig: object, _hid: str) -> dict[str, object]:
+                return {
+                    "handoff": {
+                        "admission": {"id": "adm-1"},
+                        "consumer": {"session_id": "s1"},
+                        "workspace": {"path": str(repo)},
+                    },
+                    "started_at": 1.0,
+                    "result": None,
+                }
+
+        from collections.abc import Iterator
+
+        @contextlib.contextmanager
+        def _fake_child_db(*_a: object, **_kw: object) -> Iterator[tuple[object, object]]:
+            yield _FakeDb(), _FakeAdmission()
+
+        monkeypatch.setattr("agent_bridge.creation_launch_owner.child_database", _fake_child_db)
+        monkeypatch.setattr(
+            "agent_bridge.creation_launch_owner.original_creation",
+            lambda _row, _kind: type("_Orig", (), {"facts_digest": "f1"})(),
+        )
+        monkeypatch.setattr("agent_bridge.creation_launch_owner.CreationJournal", _FakeJournal)
+
+        value = {
+            "version": 1, "installation": "i", "admission": "a", "producer": "p",
+            "database_identity": "d", "handoff_id": "h1", "session_id": "s1",
+            "argv": ["copilot", "--acp"], "cwd": resolved_sub,
+            "operation": "workspace-creation", "key_digest": "k1", "facts_digest": "f1",
+        }
+        require_child_admission(value, cwd=resolved_sub, session_id="s1", argv=["copilot", "--acp"])
+        with pytest.raises(RuntimeCustodyError):
+            require_child_admission(value, cwd=str(repo), session_id="s1", argv=["copilot", "--acp"])
+
+    def test_privileged_relay_rejects_isolated_policy(self) -> None:
+        elevated_target = spawn_target.SpawnTarget(type="local", cwd="/tmp/wt", elevated=True)
+        with pytest.raises(ValueError, match="privileged relay"):
+            subtree_targeting.apply_to_spawn_target(elevated_target, plugin_policy="isolated")
+
+        relay_target = spawn_target.SpawnTarget(
+            type="command",
+            cwd="/tmp/wt",
+            elevated=True,
+            spawn_command=["agent-bridge", "acp-relay", "--agent", "priv-agent"],
+        )
+        with pytest.raises(ValueError, match="privileged relay"):
+            subtree_targeting.apply_to_spawn_target(relay_target, plugin_policy="isolated")

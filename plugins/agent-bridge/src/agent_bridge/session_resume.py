@@ -24,6 +24,7 @@ from .owned_workspace import (
     can_resume_allocation, prepare_session as prepare_owned_workspace, retains_allocation,
 )
 from .startup_progress import lifecycle_lock, observed, phase
+from .subtree_targeting import effective_session_cwd as _effective_session_cwd
 from .transport import SpawnTarget
 from .turn_admission import require_resume_epoch, teardown_fence
 from .privileged_plugins import CONTEXT_KEY, PrivilegedLaunchRefused, relay_agent, start_client
@@ -516,15 +517,13 @@ class _SessionResumeMixin:
                                 start_client(client, agent_proc.proc, session),
                                 timeout=self._timeouts.session_start,
                             )
+                        base_cwd = _venue_workspace_cwd(session.target) or session.target.cwd or _default_cwd(session.target)
+                        effective_cwd = _effective_session_cwd(session.target, base_cwd) or base_cwd
                         if session.acp_session_id:
                             with phase("native-session-load"):
                                 await asyncio.wait_for(
                                     client.load_session(
-                                        cwd=(
-                                            _venue_workspace_cwd(session.target)
-                                            or session.target.cwd
-                                            or _default_cwd(session.target)
-                                        ),
+                                        cwd=effective_cwd,
                                         session_id=session.acp_session_id,
                                         mcp_servers=session.mcp_servers,
                                     ),
@@ -533,14 +532,7 @@ class _SessionResumeMixin:
                             resumed_acp_id = session.acp_session_id
                         else:
                             resumed_acp_id = await asyncio.wait_for(
-                                client.new_session(
-                                    cwd=(
-                                        _venue_workspace_cwd(session.target)
-                                        or session.target.cwd
-                                        or _default_cwd(session.target)
-                                    ),
-                                    mcp_servers=session.mcp_servers,
-                                ),
+                                client.new_session(cwd=effective_cwd, mcp_servers=session.mcp_servers),
                                 timeout=self._timeouts.session_new,
                             )
 
@@ -744,13 +736,10 @@ class _SessionResumeMixin:
                             start_client(recreate_client, agent_proc.proc, session),
                             timeout=self._timeouts.session_start,
                         )
+                        recreate_base = _venue_workspace_cwd(session.target) or session.target.cwd or _default_cwd(session.target)
                         new_acp = await asyncio.wait_for(
                             recreate_client.new_session(
-                                cwd=(
-                                    _venue_workspace_cwd(session.target)
-                                    or session.target.cwd
-                                    or _default_cwd(session.target)
-                                ),
+                                cwd=_effective_session_cwd(session.target, recreate_base) or recreate_base,
                                 mcp_servers=session.mcp_servers,
                             ),
                             timeout=self._timeouts.session_new,
@@ -955,8 +944,9 @@ class _SessionResumeMixin:
                     )
                     await start_client(client, agent_proc.proc, session)
                     # suppress_replay=False -> the replayed history is captured.
+                    resync_base = _venue_workspace_cwd(session.target) or session.target.cwd or _default_cwd(session.target)
                     await client.load_session(
-                        cwd=session.target.cwd or _default_cwd(session.target),
+                        cwd=_effective_session_cwd(session.target, resync_base) or resync_base,
                         session_id=session.acp_session_id,
                         mcp_servers=session.mcp_servers,
                         suppress_replay=False,
