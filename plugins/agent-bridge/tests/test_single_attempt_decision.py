@@ -10,6 +10,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from agent_bridge import decision_client
 from agent_bridge.decision_client import DecisionRpcError, PersistentDecisionClient
 from agent_bridge.decision_config import DecisionRouterConfig
 from agent_bridge.routes.decisions import router
@@ -29,8 +30,11 @@ def test_single_attempt_http_never_retries_or_falls_back(
     app.state.decision_client = decision
     calls: list[str] = []
 
-    async def refuse(method: str, params: dict[str, Any], *, timeout_s: float) -> dict[str, Any]:
+    async def refuse(
+        method: str, params: dict[str, Any], *, timeout_s: float, admission_deadline: float,
+    ) -> dict[str, Any]:
         assert method == "decisions.ask" and timeout_s <= 2.5
+        assert admission_deadline > 0.0
         calls.append(params["model"])
         raise DecisionRpcError("fixture failure", kind=kind)
 
@@ -97,6 +101,7 @@ async def test_partial_frame_timeout_does_not_reuse_stream_during_cleanup(
 
     with pytest.raises(DecisionRpcError, match="exceeded its deadline"):
         await ask(10)
+    await asyncio.wait_for(cleanup_started.wait(), timeout=0.5)
     assert cleanup_started.is_set() and not client.running
     next_request = asyncio.create_task(ask(800))
     try:
@@ -107,6 +112,38 @@ async def test_partial_frame_timeout_does_not_reuse_stream_during_cleanup(
     assert await next_request == {"fresh": True}
     assert writes == ["dirty", "clean"]
     await client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delay_at", ["lock", "startup"])
+async def test_no_rpc_frame_is_sent_after_deadline(
+    monkeypatch: pytest.MonkeyPatch, delay_at: str,
+) -> None:
+    client = PersistentDecisionClient(DecisionRouterConfig())
+    now = 10.0
+    writes: list[bytes] = []
+    startup_calls = 0
+    monkeypatch.setattr(decision_client, "time", SimpleNamespace(monotonic=lambda: now))
+
+    async def startup() -> Any:
+        nonlocal now, startup_calls
+        startup_calls += 1
+        now = 10.3
+        return SimpleNamespace(
+            stdin=SimpleNamespace(write=writes.append, drain=lambda: asyncio.sleep(0)),
+            stdout=asyncio.StreamReader(),
+        )
+
+    monkeypatch.setattr(client, "_ensure_started_locked", startup)
+    async with client._io_lock:
+        request = asyncio.create_task(client.ask_once(context={}, questions=[], timeout_ms=250))
+        await asyncio.sleep(0)
+        if delay_at == "lock":
+            now = 10.3
+    with pytest.raises(DecisionRpcError, match="exceeded its deadline"):
+        await request
+    assert startup_calls == (delay_at == "startup")
+    assert not writes
 
 
 @pytest.mark.asyncio

@@ -435,7 +435,17 @@ class PersistentDecisionClient:
         params: dict[str, Any],
         *,
         timeout_s: float,
+        admission_deadline: float | None = None,
     ) -> dict[str, Any]:
+        def remaining() -> float:
+            if admission_deadline is None:
+                return timeout_s
+            seconds = admission_deadline - time.monotonic()
+            if seconds <= 0.0:
+                raise DecisionRpcError("Single-attempt decision exceeded its deadline", kind="timeout")
+            return seconds
+
+        remaining()
         proc = await self._ensure_started_locked()
         if proc.stdin is None or proc.stdout is None:
             raise DecisionRpcError("Decision server stdio pipes unavailable", kind="unavailable")
@@ -445,9 +455,10 @@ class PersistentDecisionClient:
             {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}
         ).encode("utf-8")
         frame = f"Content-Length: {len(payload)}\r\n\r\n".encode("ascii") + payload
+        write_budget = remaining()
         try:
             proc.stdin.write(frame)
-            await asyncio.wait_for(proc.stdin.drain(), timeout=min(5.0, timeout_s))
+            await asyncio.wait_for(proc.stdin.drain(), timeout=min(5.0, write_budget))
         except asyncio.CancelledError:
             await self._cleanup_process_locked()
             raise
@@ -457,7 +468,9 @@ class PersistentDecisionClient:
                 f"Failed writing to decision server: {exc}", kind="unavailable"
             ) from exc
 
-        deadline = time.monotonic() + timeout_s
+        deadline = (
+            time.monotonic() + timeout_s if admission_deadline is None else admission_deadline
+        )
         try:
             while True:
                 if time.monotonic() >= deadline:
@@ -548,6 +561,8 @@ class PersistentDecisionClient:
         model: str | None = None, timeout_ms: int,
     ) -> dict[str, Any]:
         """Use exactly one resident RPC attempt, including time spent waiting for its lock."""
+        timeout_s = timeout_ms / 1000
+        deadline = time.monotonic() + timeout_s
         params = {
             "model": model or self._config.primary_model,
             "context": context, "questions": questions, "timeoutMs": timeout_ms,
@@ -556,7 +571,7 @@ class PersistentDecisionClient:
         async def send() -> dict[str, Any]:
             async with self._io_lock:
                 return await self._send_once_locked(
-                    "decisions.ask", params, timeout_s=timeout_ms / 1000,
+                    "decisions.ask", params, timeout_s=timeout_s, admission_deadline=deadline,
                 )
 
         task = asyncio.create_task(send(), name="bridge-single-decision")
@@ -569,8 +584,8 @@ class PersistentDecisionClient:
 
         task.add_done_callback(settled)
         try:
-            done, _ = await asyncio.wait((task,), timeout=(timeout_ms / 1000) + 0.5)
-            if not done:
+            done, _ = await asyncio.wait((task,), timeout=max(0.0, deadline - time.monotonic()))
+            if not done or time.monotonic() >= deadline:
                 raise DecisionRpcError("Single-attempt decision exceeded its deadline", kind="timeout")
             return task.result()
         finally:
