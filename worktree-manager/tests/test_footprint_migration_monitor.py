@@ -498,3 +498,27 @@ def test_ensure_selected_new_monitor_requires_ready_health_after_zero_exit_resta
     ) is True
     assert len(restarts) == 2
 
+    # 4. _probe_monitor_ready requires full serving readiness (matching status_monitor_recovery_contract.serving_ready).
+    _write_monitor_routing(new_aw, 50001, 300)
+    (new_aw / monitor.TOKEN_FILE).write_text("secret-token\n", encoding="utf-8")
+    for non_ready in (
+        {"status": "unavailable", "published": True, "worktrees": {"status": "ready"}, "repositories": {"admitting": True}},
+        {"status": "draining", "published": True, "worktrees": {"status": "ready"}, "repositories": {"admitting": True}},
+        {"status": "ready", "published": False, "worktrees": {"status": "ready"}, "repositories": {"admitting": True}},
+        {"status": "ready", "published": True, "worktrees": {"status": "warming"}, "repositories": {"admitting": True}},
+        {"status": "ready", "published": True, "worktrees": {"status": "ready"}, "repositories": {"admitting": False}},
+    ):
+        assert monitor._probe_monitor_ready(
+            new_aw, request_health=lambda _h, _p, _t, payload=non_ready: payload,
+        ) is False
+
+    ready_payload = {
+        "status": "ready",
+        "published": True,
+        "worktrees": {"status": "ready"},
+        "repositories": {"admitting": True},
+    }
+    assert monitor._probe_monitor_ready(
+        new_aw, request_health=lambda _h, _p, _t: ready_payload,
+    ) is True
+

@@ -187,8 +187,19 @@ def _request_action(host: str, port: int, token: str, action: str) -> dict[str, 
     return result
 
 
+def _health_serving_ready(result: dict[str, Any]) -> bool:
+    """Match ``status_monitor_recovery_contract.serving_ready()``."""
+    roster, repositories = result.get("worktrees"), result.get("repositories")
+    return (
+        result.get("status") == "ready"
+        and result.get("published") is True
+        and isinstance(roster, dict) and roster.get("status") == "ready"
+        and isinstance(repositories, dict) and repositories.get("admitting") is True
+    )
+
+
 def _probe_monitor_ready(root: Path, *, request_health: Request | None = None) -> bool:
-    """Return True when ``root`` publishes a loopback routing endpoint answering ``health``."""
+    """Return True when ``root`` publishes a loopback routing endpoint answering serving-ready ``health``."""
     from zdd import routing
 
     try:
@@ -205,7 +216,7 @@ def _probe_monitor_ready(root: Path, *, request_health: Request | None = None) -
         )
     except (OSError, ValueError):
         return False
-    return isinstance(result, dict) and result.get("status") != "draining"
+    return isinstance(result, dict) and _health_serving_ready(result)
 
 
 def _wait_for_monitor_ready(
