@@ -208,6 +208,7 @@ def test_format_credential_diagnostic_handles_stdout_errors_without_echoing_secr
     for sample, leaked_tok in (
         ("password=one,two", "two"),
         ('{"token":["opaqueContainerVal"]}', "opaqueContainerVal"),
+        ('{"token":[["secret-one"],["secret-two"]]}', "secret-two"),
         ("PAT=opaquePatSecret99", "opaquePatSecret99"),
         ("request to https://opaqueUrlCred@host.example/api failed", "opaqueUrlCred"),
     ):
@@ -438,6 +439,7 @@ def test_harness_subprocess_env_clears_inherited_vault_and_harness_selectors(
         "AGENT_VAULT": "vault-alpha",
         "AGENT_VAULT_CONFIG": str(tmp_path / "alpha-vault.json"),
         "AGENT_VAULT_PINNED_CONTEXT": "alpha-pinned",
+        "AGENT_VAULT_REPO_INDEPENDENT": "1",
         "KPDB": str(tmp_path / "alpha.kdbx"),
         "VAULT_GROUP": "AlphaGroup",
     }
@@ -455,10 +457,16 @@ def test_harness_subprocess_env_clears_inherited_vault_and_harness_selectors(
         "AGENT_VAULT",
         "AGENT_VAULT_CONFIG",
         "AGENT_VAULT_PINNED_CONTEXT",
+        "AGENT_VAULT_REPO_INDEPENDENT",
         "KPDB",
         "VAULT_GROUP",
     ):
         assert cleared not in scoped_env
+    # Name-only vault binding sets repo-independent mode so repo groups cannot override it.
+    name_only = HarnessDeclaration(harness_id="gamma", vault=VaultBinding(name="vault-gamma"))
+    gamma_env = harness_subprocess_env(name_only, base_env=parent_env)
+    assert gamma_env["AGENT_VAULT"] == "vault-gamma"
+    assert gamma_env["AGENT_VAULT_REPO_INDEPENDENT"] == "1"
 
 
 def test_opaque_stdout_credential_echoed_in_stderr_is_stripped_on_nonzero_exit(

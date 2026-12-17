@@ -40,7 +40,7 @@ _STDERR_REDACTIONS: tuple[tuple[re.Pattern[str], str], ...] = (
         re.compile(
             r"""(?i)(["']?(?:token|secret|password|passwd|api[_-]?key|access[_-]?token"""
             r"""|refresh[_-]?token|authorization|cookie|credential|pat)["']?\s*[:=]\s*)"""
-            r"""(?:\[[^\]]*\]|\{[^}]*\}|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\r\n]+)"""
+            r"""[^\r\n]+"""
         ),
         r"\1[REDACTED]",
     ),
@@ -330,6 +330,7 @@ _HARNESS_CLEARED_ENV: tuple[str, ...] = (
     "AGENT_VAULT",
     "AGENT_VAULT_CONFIG",
     "AGENT_VAULT_PINNED_CONTEXT",
+    "AGENT_VAULT_REPO_INDEPENDENT",
     "KPDB",
     "VAULT_GROUP",
 )
@@ -382,6 +383,8 @@ def harness_subprocess_env(
     if harness.vault is not None:
         if harness.vault.name:
             env["AGENT_VAULT"] = harness.vault.name
+            if harness.vault.cwd is None and harness.vault.config_path is None:
+                env["AGENT_VAULT_REPO_INDEPENDENT"] = "1"
         if harness.vault.entry:
             env["AGENT_PULL_REQUESTS_VAULT_ENTRY"] = harness.vault.entry
         if harness.vault.config_path is not None:
