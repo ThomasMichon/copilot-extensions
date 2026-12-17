@@ -123,6 +123,11 @@ def runtime_command(
             "PYTHONUTF8": "1",
         }
     )
+    if plugin == "agent-ssh":
+        for key, value in environment.items():
+            if key.upper() == "AGENT_SSH_DRIVER_DEPENDENCIES_BUDGET_SEC":
+                selected["AGENT_SSH_DRIVER_DEPENDENCIES_BUDGET_SEC"] = value
+                break
     for key in ("PYTHONPATH", "PYTHONHOME", "PYTHONEXECUTABLE", "VIRTUAL_ENV"):
         selected.pop(key, None)
     return [str(python), "-I", "-X", "utf8", "-B", "-m", plugin.replace("-", "_")], selected
