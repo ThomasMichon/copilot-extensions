@@ -189,10 +189,10 @@ class ResultTransport(Protocol):
 
 
 class RemoteObservationMixin:
-    async def bridge_inventory(self: ResultTransport, host: str) -> dict[str, Any]:
+    async def bridge_inventory(self: ResultTransport, host: str, *, timeout: float = 15.0) -> dict[str, Any]:
         from .bridge_fleet_inventory import validate_report
 
-        response = await self._request(host, {"operation": "bridge.inventory"}, timeout=15.0)
+        response = await self._request(host, {"operation": "bridge.inventory"}, timeout=timeout)
         return validate_report(response.get("result"))
 
     async def result_snapshot(
