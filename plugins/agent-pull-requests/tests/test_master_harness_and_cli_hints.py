@@ -281,7 +281,9 @@ def test_fetch_pr_routes_out_of_repo_call_through_repo_bound_harness(
     thread = threading.Thread(target=srv.serve_forever, daemon=True)
     thread.start()
     try:
-        host, port = srv.server_address[:2]
+        raw_host, raw_port = srv.server_address[:2]
+        host = raw_host.decode("ascii") if isinstance(raw_host, bytes) else str(raw_host)
+        port = int(raw_port)
         outside = tmp_path / "outside"
         outside.mkdir()
         helper = tmp_path / "alpha_cred.py"
