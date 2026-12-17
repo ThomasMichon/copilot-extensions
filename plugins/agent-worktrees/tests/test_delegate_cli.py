@@ -363,10 +363,11 @@ def test_run_fleet_json_annotates_delegate_graph(monkeypatch):
             ("ember", "linux", "ember", "bash", False),
         ],
     )
+    by_machine = {host["machine"]: host for host in hosts}
     monkeypatch.setattr(
         list_views_cli,
         "_probe_host",
-        lambda *args, **kwargs: hosts.pop(0),
+        lambda machine_key, *args, **kwargs: by_machine[machine_key],
     )
     monkeypatch.setattr(
         list_views_cli.cfg,
@@ -457,7 +458,11 @@ def test_run_fleet_infers_gone_caller_only_from_current_roster(
             ("ember", "linux", "ember", "bash", False),
         ],
     )
-    monkeypatch.setattr(list_views_cli, "_probe_host", lambda *args, **kwargs: hosts.pop(0))
+    by_machine = {host["machine"]: host for host in hosts}
+    monkeypatch.setattr(
+        list_views_cli, "_probe_host",
+        lambda machine_key, *args, **kwargs: by_machine[machine_key],
+    )
     monkeypatch.setattr(list_views_cli.cfg, "load_config", lambda: _FLEET_CONFIG)
     monkeypatch.setattr(list_views_cli.cfg, "project_name", lambda: "agent-worktrees")
 
