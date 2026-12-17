@@ -436,15 +436,57 @@ def _sync_tree_in_place(src: Path, dst: Path, *, deadline: float | None = None) 
                 _rmtree_with_retry(Path(root_str) / dirname, deadline=deadline)
 
 
-def sync_main_marketplace(
-    resolved: ResolvedSource,
+def _git_tree(checkout: Path, commit: str, *, deadline: float | None = None) -> str:
+    timeout = promoted_footprint._remaining(deadline, cap=30.0)
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+    env.update(GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0")
+    result = subprocess.run(
+        [
+            "git",
+            "--no-replace-objects",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.longpaths=true",
+            "-c",
+            f"core.hooksPath={os.devnull}",
+            "-c",
+            "gc.auto=0",
+            "-C",
+            str(checkout),
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            f"{commit}^{{tree}}",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+        timeout=timeout,
+        check=False,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    if result.returncode:
+        detail = result.stderr.strip() or str(result.returncode)
+        raise RuntimeError(f"git rev-parse tree failed for main-marketplace ({commit[:12]}): {detail}")
+    tree = result.stdout.strip()
+    if not _SHA40.fullmatch(tree):
+        raise ValueError(f"Unexpected tree SHA for main-marketplace ({commit[:12]}): {tree!r}")
+    return tree
+
+
+def _sync_main_marketplace_commit(
+    checkout: Path,
+    commit: str,
+    tree: str,
     *,
     suite_root: Path | None = None,
     deadline: float | None = None,
     lock_timeout: float = 30.0,
 ) -> Path:
-    """Materialize or update ``<suite_root>/main-marketplace`` to ``resolved.commit``."""
-    if not _SHA40.fullmatch(resolved.commit) or not _SHA40.fullmatch(resolved.tree):
+    if not _SHA40.fullmatch(commit) or not _SHA40.fullmatch(tree):
         raise ValueError("main-marketplace sync requires 40-char commit and tree SHAs")
     root = default_suite_root() if suite_root is None else Path(suite_root)
     _ordinary(root)
@@ -453,11 +495,11 @@ def sync_main_marketplace(
     _ordinary(target)
     _ordinary(state_path)
 
-    if _is_current(target, state_path, resolved.commit, resolved.tree):
+    if _is_current(target, state_path, commit, tree):
         return target
 
     provenance = promoted_footprint.validate_promoted_commit(
-        resolved.checkout, resolved.commit, deadline=deadline,
+        checkout, commit, deadline=deadline,
     )
     if provenance.get("kind") != "promoted-commit":
         raise promoted_footprint.PromotedFootprintError(
@@ -469,7 +511,7 @@ def sync_main_marketplace(
     staging = root / f".main-marketplace-staging-{uuid.uuid4().hex}"
     staging.mkdir(parents=True, exist_ok=False)
     try:
-        archive = _git_archive(resolved.checkout, resolved.commit, deadline=deadline)
+        archive = _git_archive(checkout, commit, deadline=deadline)
         _safe_extract_tar(archive, staging)
         if os.path.lexists(staging / ".changefiles"):
             raise promoted_footprint.PromotedFootprintError(
@@ -477,7 +519,7 @@ def sync_main_marketplace(
             )
         promoted_footprint._validate_marketplace_directory(staging, content_root=staging)
         with _exclusive_lock(root / MAIN_MARKETPLACE_LOCK_NAME, timeout=lock_timeout, deadline=deadline):
-            if _is_current(target, state_path, resolved.commit, resolved.tree):
+            if _is_current(target, state_path, commit, tree):
                 return target
             marker_path = target / IN_PROGRESS_MARKER_NAME
             in_place = os.path.lexists(target)
@@ -492,8 +534,8 @@ def sync_main_marketplace(
                 marker_doc = {
                     "schema": MAIN_MARKETPLACE_SCHEMA,
                     "version": MAIN_MARKETPLACE_VERSION,
-                    "commit": resolved.commit,
-                    "tree": resolved.tree,
+                    "commit": commit,
+                    "tree": tree,
                     "started_at": datetime.now(timezone.utc).isoformat(),
                 }
                 _write_atomic(
@@ -505,8 +547,8 @@ def sync_main_marketplace(
             state_doc = {
                 "schema": MAIN_MARKETPLACE_SCHEMA,
                 "version": MAIN_MARKETPLACE_VERSION,
-                "commit": resolved.commit,
-                "tree": resolved.tree,
+                "commit": commit,
+                "tree": tree,
                 "dev_head": dev_head,
                 "path": str(target.resolve()),
                 "updated_at": datetime.now(timezone.utc).isoformat(),
@@ -522,3 +564,43 @@ def sync_main_marketplace(
         if staging.exists():
             shutil.rmtree(staging, ignore_errors=True)
     return target
+
+
+def sync_main_marketplace(
+    resolved: ResolvedSource,
+    *,
+    suite_root: Path | None = None,
+    deadline: float | None = None,
+    lock_timeout: float = 30.0,
+) -> Path:
+    """Materialize or update ``<suite_root>/main-marketplace`` to ``resolved.commit``."""
+    return _sync_main_marketplace_commit(
+        resolved.checkout,
+        resolved.commit,
+        resolved.tree,
+        suite_root=suite_root,
+        deadline=deadline,
+        lock_timeout=lock_timeout,
+    )
+
+
+def sync_main_marketplace_from_checkout(
+    checkout: Path,
+    commit: str,
+    *,
+    suite_root: Path | None = None,
+    deadline: float | None = None,
+    lock_timeout: float = 30.0,
+) -> Path:
+    """Materialize or update ``<suite_root>/main-marketplace`` directly from a promoted checkout commit."""
+    if not _SHA40.fullmatch(commit):
+        raise ValueError("main-marketplace sync requires a 40-char commit SHA")
+    tree = _git_tree(checkout, commit, deadline=deadline)
+    return _sync_main_marketplace_commit(
+        checkout,
+        commit,
+        tree,
+        suite_root=suite_root,
+        deadline=deadline,
+        lock_timeout=lock_timeout,
+    )

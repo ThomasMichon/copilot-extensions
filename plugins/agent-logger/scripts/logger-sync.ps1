@@ -9,6 +9,7 @@ foreach ($_support in @('resolve-runtime.ps1', 'bootstrap-uv.ps1', 'bootstrap-ca
 $env:AGENT_RT_ROOT = $_root
 $AgentRtPy = $null
 . (Join-Path $PSScriptRoot 'resolve-runtime.ps1') -TraceMode read-only
+if ($env:AGENT_RT_ROOT) { $_root = $env:AGENT_RT_ROOT }
 if (-not $AgentRtPy) {
     throw 'Logger sync runtime unavailable; use explicit installation management.'
 }

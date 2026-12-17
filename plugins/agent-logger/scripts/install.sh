@@ -892,6 +892,10 @@ _resolve() {
         AGENT_RT_ROOT="$_root"
         local AGENT_RT_RESOLVE_TRACE_MODE="${1:-ready}"
         . "$_resolver"
+        if [ -n "$AGENT_RT_PY" ]; then
+            export AGENT_RT_ROOT="${AGENT_RT_ROOT:-$_root}"
+            export AGENT_LOGGER_HOME="$AGENT_RT_ROOT"
+        fi
     fi
 }
 _resolve

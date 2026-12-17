@@ -974,7 +974,13 @@ if (-not (Test-Path -LiteralPath `$_resolver -PathType Leaf) -or
 }
 function _Resolve-Py([string]`$TraceMode = 'ready') {
     `$AgentRtPy = `$null
-    if (Test-Path -LiteralPath `$_resolver) { `$env:AGENT_RT_ROOT = `$_root; . `$_resolver -TraceMode `$TraceMode }
+    if (Test-Path -LiteralPath `$_resolver) {
+        `$env:AGENT_RT_ROOT = `$_root
+        . `$_resolver -TraceMode `$TraceMode
+        if (`$AgentRtPy -and `$env:AGENT_RT_ROOT -and ('$commandLiteral' -ceq 'agent-vault')) {
+            `$env:AGENT_VAULT_HOME = `$env:AGENT_RT_ROOT
+        }
+    }
     return `$AgentRtPy
 }
 if ('$commandLiteral' -ceq 'agent-vault') { `$env:AGENT_VAULT_HOME = `$_root }

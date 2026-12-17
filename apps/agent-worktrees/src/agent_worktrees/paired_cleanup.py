@@ -346,6 +346,17 @@ def reap_pair(
             if sibling.status != "finalized":
                 result["reason"] = "companion member not finalized"
                 return result
+            # Without an existing receipt, only a fully extant pair or a
+            # pre-joint-cleanup retired harness with an extant companion can be
+            # admitted; fail closed before acquiring locks when the companion
+            # checkout is already absent.
+            if _absent(sibling.worktree_path):
+                result["reason"] = (
+                    "missing pair checkout requires an existing validated joint-cleanup receipt. "
+                    "Next step: verify the missing checkout is unregistered in Git and its branch is settled, "
+                    f"then retry 'agent-worktrees cleanup --worktree-id {primary.worktree_id} --paired'."
+                )
+                return result
         elif completed_history(primary, sibling):
             from .retirement_safety import retirement_blocker
 

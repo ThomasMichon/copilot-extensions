@@ -22,7 +22,7 @@ POLICY_SWITCHES = (
 POLICY_SOURCES = (
     "anchor_registry.py", "anchor_shell_parser.py", "anchor_write_guard.py",
     "cross_repo_guard.py", "guarded_anchor_map.py", "hook_client.py",
-    "hook_pre_policy.py", "hook_runtime.py", "pr_supersede_guard.py",
+    "hook_pre_policy.py", "hook_runtime.py", "posix_heredoc_parser.py", "pr_supersede_guard.py",
     "registry_root.py", "statelessness_guard.py", "tool_call_forms.py",
 )
 

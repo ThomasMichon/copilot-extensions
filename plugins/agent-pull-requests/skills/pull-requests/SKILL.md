@@ -124,7 +124,7 @@ agent-worktrees finalize --json
 | `agent-worktrees create-pr` / `pr-create` | `agent-pull-requests create` (or `<repo> pull-requests create`) |
 | `agent-worktrees push-changes` *(PR mode)* | `agent-pull-requests push` (or `update --push`) |
 | `agent-worktrees pr-status` | `agent-pull-requests status` |
-| `agent-worktrees pr-watch wait ...` | `agent-pull-requests wait` |
+| `agent-worktrees pr-watch wait ...` | `agent-pull-requests wait` *(pass `--repo <owner/repo> --number <n>`, not positional args; `watch` is only for daemon `subscribe`/`unsubscribe`/`status`/`health`)* |
 | `agent-worktrees pr-watch cursor ...` | `agent-pull-requests cursor` |
 | `agent-worktrees pr-merge` | `agent-pull-requests merge` |
 | `agent-worktrees pr-ready` | `agent-pull-requests ready` |

@@ -165,6 +165,15 @@ class RealFootprints:
                 promoted_footprint.validate_promoted_commit(
                     resolved.checkout, resolved.commit, deadline=deadline,
                 )
+                if (
+                    leased_override is None
+                    and os.environ.get(promoted_footprint.OVERRIDE_DISABLE_ENV) != "1"
+                ):
+                    from . import main_marketplace
+
+                    main_marketplace.sync_main_marketplace(
+                        resolved, suite_root=home / ".copilot-extensions", deadline=deadline,
+                    )
                 return prepare_footprint(
                     tool, resolved, output, deadline=deadline, environment=environment,
                     applications=apps, extras=extras,
@@ -214,6 +223,33 @@ def _output_to(log: Path | None) -> Iterator[None]:
     with log.open("a", encoding="utf-8", errors="replace", newline="\n") as stream, \
             contextlib.redirect_stdout(stream), contextlib.redirect_stderr(stream):
         yield
+
+
+def refresh_promoted_overlays(
+    home: Path,
+    side: str,
+    log: Path,
+    *,
+    timeout: float = SERVICE_TIMEOUT_S,
+) -> dict[str, Any]:
+    """Run ``agent-worktrees refresh-promoted-overlays --json`` on ``side`` after migration."""
+    launcher, pin_root = services.side_launcher(home, "agent-worktrees", side)
+    if launcher is None or not launcher.is_file():
+        return {"status": "skipped", "reason": "launcher-missing", "side": side}
+    env = services.side_environment(
+        services.scrubbed_environment(), home, "agent-worktrees", side, pin_root=pin_root,
+    )
+    code = run_logged(
+        services.launcher_argv(launcher, ("refresh-promoted-overlays", "--json")),
+        env,
+        timeout,
+        log,
+    )
+    return {
+        "status": "ok" if code == 0 else "partial",
+        "exit_code": code,
+        "side": side,
+    }
 
 
 def run_logged(argv: Sequence[str], env: Mapping[str, str], timeout: float, log: Path) -> int:

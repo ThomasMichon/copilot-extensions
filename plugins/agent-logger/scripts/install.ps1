@@ -1874,7 +1874,11 @@ fi
 AGENT_RT_ROOT="$_root"
 AGENT_RT_RESOLVE_TRACE_MODE=ready
 . "$_resolver"
-[ -n "$AGENT_RT_PY" ] && exec "$AGENT_RT_PY" -m agent_logger "$@"
+if [ -n "$AGENT_RT_PY" ]; then
+    export AGENT_RT_ROOT="${AGENT_RT_ROOT:-$_root}"
+    export AGENT_LOGGER_HOME="$AGENT_RT_ROOT"
+    exec "$AGENT_RT_PY" -m agent_logger "$@"
+fi
 _payload="$(cat "$_root/payload-dir" 2>/dev/null)"
 _shim="$_payload/bin/agent-logger"
 _gate="$_payload/scripts/runtime-gate.sh"
@@ -1908,6 +1912,9 @@ function _Resolve-Py([string]$TraceMode = 'ready') {
     $AgentRtPy = $null
     $env:AGENT_RT_ROOT = $_root
     . $_resolver -TraceMode $TraceMode
+    if ($AgentRtPy -and $env:AGENT_RT_ROOT) {
+        $env:AGENT_LOGGER_HOME = $env:AGENT_RT_ROOT
+    }
     return $AgentRtPy
 }
 $_py = _Resolve-Py

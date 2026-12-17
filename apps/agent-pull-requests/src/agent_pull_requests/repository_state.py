@@ -6,8 +6,8 @@ import json
 from typing import Any
 
 from .repository_contract import (
-    MAX_CACHE_BYTES, MAX_EVENTS, MAX_PULLS, MAX_REGISTRATIONS, MAX_TARGETS,
-    RepositoryBackpressure, RepositoryIdentity, normalize_exclude_authors,
+    MAX_CACHE_BYTES, MAX_EVENTS, MAX_PENDING_RECONCILIATIONS, MAX_PULLS, MAX_REGISTRATIONS,
+    MAX_TARGETS, RepositoryBackpressure, RepositoryIdentity, normalize_exclude_authors,
 )
 
 METADATA_RESERVE_BYTES = 1_048_576
@@ -136,13 +136,42 @@ def validate(
             raise ValueError("repository cache capacity exceeded")
     targets: dict[str, str] = {}
     for row in value["repositories"]:
-        _fields(row, "identity inventory pulls")
+        has_pending = isinstance(row, dict) and "pending_reconciliations" in row
+        has_deselected = isinstance(row, dict) and "deselected_reconciliations" in row
+        has_terminal = isinstance(row, dict) and "terminal_reconciliations" in row
+        _fields(
+            row,
+            "identity inventory pulls"
+            + (" pending_reconciliations" if has_pending else "")
+            + (" deselected_reconciliations" if has_deselected else "")
+            + (" terminal_reconciliations" if has_terminal else ""),
+        )
         identity = RepositoryIdentity.parse(row["identity"])
         if identity.namespace != namespace or identity.key in targets:
             raise ValueError("repository namespace mismatch or repeated target")
         targets[identity.key] = identity.provider
         coverage = row["inventory"]
-        _fields(coverage, "outcome observed_at last_complete_at error pages")
+        has_filter_rev = isinstance(coverage, dict) and "filter_revision" in coverage
+        has_history_floor = isinstance(coverage, dict) and "history_floor" in coverage
+        _fields(
+            coverage,
+            "outcome observed_at last_complete_at error pages"
+            + (" filter_revision" if has_filter_rev else "")
+            + (" history_floor" if has_history_floor else ""),
+        )
+        if has_filter_rev:
+            frev = coverage["filter_revision"]
+            if (
+                not isinstance(frev, str)
+                or not frev
+                or len(frev) > 128
+                or any(ord(ch) < 32 for ch in frev)
+            ):
+                raise ValueError("invalid inventory filter_revision")
+        if has_history_floor:
+            _integer(coverage["history_floor"], 1)
+            if coverage["history_floor"] >= value["next_sequence"]:
+                raise ValueError("invalid inventory history_floor")
         if coverage["outcome"] not in ("complete", "partial", "unavailable", "unknown"):
             raise ValueError("invalid inventory coverage")
         for field in ("observed_at", "last_complete_at"):
@@ -155,7 +184,15 @@ def validate(
             raise ValueError("repository current-state bound exceeded")
         numbers: set[int] = set()
         for pull in row["pulls"]:
-            _fields(pull, "number member departed_at observed_at error facts" + (" activity" if activity else ""))
+            has_reconcile = isinstance(pull, dict) and "reconcile_pending" in pull
+            _fields(
+                pull,
+                "number member departed_at observed_at error facts"
+                + (" activity" if activity else "")
+                + (" reconcile_pending" if has_reconcile else ""),
+            )
+            if has_reconcile and pull["reconcile_pending"] is not True:
+                raise ValueError("invalid current-state reconcile_pending")
             _integer(pull["number"], 1)
             if pull["number"] in numbers or type(pull["member"]) is not bool:
                 raise ValueError("invalid current-state membership")
@@ -170,6 +207,89 @@ def validate(
             if activity:
                 from .repository_activity import validate as validate_activity
                 validate_activity(pull["activity"], pull["observed_at"])
+        pending_set: set[int] = set()
+        if has_pending:
+            pending_rows = row["pending_reconciliations"]
+            if (
+                not isinstance(pending_rows, list)
+                or not pending_rows
+                or len(pending_rows) > MAX_PENDING_RECONCILIATIONS
+            ):
+                raise ValueError("invalid repository pending_reconciliations")
+            prev_pending = 0
+            for pending_num in pending_rows:
+                _integer(pending_num, 1)
+                if pending_num <= prev_pending or pending_num in numbers:
+                    raise ValueError("invalid repository pending_reconciliations entry")
+                prev_pending = pending_num
+                pending_set.add(pending_num)
+        deselected_set: set[int] = set()
+        if has_deselected:
+            deselected_rows = row["deselected_reconciliations"]
+            if (
+                not isinstance(deselected_rows, list)
+                or not deselected_rows
+                or len(deselected_rows) > MAX_PENDING_RECONCILIATIONS
+            ):
+                raise ValueError("invalid repository deselected_reconciliations")
+            prev_deselected = 0
+            for item in deselected_rows:
+                item = _fields(item, "number observed_at head_sha base_sha")
+                _integer(item["number"], 1)
+                _integer(item["observed_at"])
+                if (
+                    item["number"] <= prev_deselected
+                    or item["number"] in numbers
+                    or item["number"] in pending_set
+                ):
+                    raise ValueError("invalid repository deselected_reconciliations entry")
+                if (
+                    not isinstance(item["head_sha"], str)
+                    or len(item["head_sha"]) > 256
+                    or (
+                        item["base_sha"] is not None
+                        and (not isinstance(item["base_sha"], str) or len(item["base_sha"]) > 256)
+                    )
+                ):
+                    raise ValueError("invalid repository deselected_reconciliations sha")
+                prev_deselected = item["number"]
+                deselected_set.add(item["number"])
+        if has_terminal:
+            terminal_rows = row["terminal_reconciliations"]
+            if (
+                not isinstance(terminal_rows, list)
+                or not terminal_rows
+                or len(terminal_rows) > MAX_PENDING_RECONCILIATIONS
+            ):
+                raise ValueError("invalid repository terminal_reconciliations")
+            prev_terminal = 0
+            for item in terminal_rows:
+                item = _fields(item, "number observed_at pr_state merged head_sha base_sha")
+                _integer(item["number"], 1)
+                _integer(item["observed_at"])
+                if (
+                    item["number"] <= prev_terminal
+                    or item["number"] in numbers
+                    or item["number"] in pending_set
+                    or item["number"] in deselected_set
+                ):
+                    raise ValueError("invalid repository terminal_reconciliations entry")
+                if (
+                    item["pr_state"] not in ("open", "closed")
+                    or type(item["merged"]) is not bool
+                    or not (item["merged"] is True or item["pr_state"] == "closed")
+                ):
+                    raise ValueError("invalid repository terminal_reconciliations state")
+                if (
+                    not isinstance(item["head_sha"], str)
+                    or len(item["head_sha"]) > 256
+                    or (
+                        item["base_sha"] is not None
+                        and (not isinstance(item["base_sha"], str) or len(item["base_sha"]) > 256)
+                    )
+                ):
+                    raise ValueError("invalid repository terminal_reconciliations sha")
+                prev_terminal = item["number"]
     registrations: set[str] = set()
     for row in value["registrations"]:
         _fields(row, "registration_id request_id consumer target expires_at acknowledged cancelled" + (

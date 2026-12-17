@@ -3346,9 +3346,15 @@ removed from Git's environment, while configured credential helpers and scoped
 authentication configuration remain available; acquisition does not replace
 the user's authentication mechanism.
 First-use cloning pins the `origin` remote name and publishes a validated,
-owned checkout atomically. Failed initialization cleans only its private
-staging directory, leaving a later acquisition able to retry; an unowned
-incumbent is still refused rather than repaired automatically.
+owned checkout atomically. Bulk Git operations (`clone`, `fetch`, `checkout`)
+default to a 600-second per-command cap while metadata operations keep a
+120-second cap; setting `WORKTREE_MANAGER_RUNTIME_SOURCE_GIT_TIMEOUT_SEC` to a
+positive finite duration up to 3,600 seconds overrides the per-command cap,
+always bounded by the caller's overall deadline. Failed initialization cleans
+only its private staging directory (retrying transient Windows sharing locks
+without masking an in-flight acquisition error), leaving a later acquisition
+able to retry; an unowned incumbent is still refused rather than repaired
+automatically.
 Checkout publication retries only explicit Windows access/sharing/lock errors,
 using the existing versioned-runtime attempt/backoff bounds and the original
 deadline. Before retrying, it revalidates the staged owner, origin, clean

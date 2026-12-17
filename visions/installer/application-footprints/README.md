@@ -3,7 +3,7 @@
 - **Subject:** promotion-produced, independently usable application footprints
 - **Scope:** leaf
 - **Status:** Active
-- **Last revised:** 2026-12-14
+- **Last revised:** 2026-12-17
 - **Reality docs:** [`docs/install-contract.md`](../../../docs/install-contract.md) ·
   [`fast application installation`](../../../docs/patterns/fast-application-install-and-cutover.md)
 
@@ -28,6 +28,11 @@ An installed version stands on the exact prepared inputs that produced it.
   from those verified promoted inputs when release assets are unavailable); a
   local promoted-footprint folder carries its locally-produced wheels alongside
   the promoted tree. A promoted footprint is the **only** valid install-source.
+  Even when direct-sourcing from `main`, Copilot plugins are still sourced from
+  a **local promotion footprint** — a Manager-owned local promoted checkout or
+  clean mirror of `main` (without `.git` or `.changefiles`) — through the exact
+  same local-footprint marketplace registration and per-worktree overlay path as
+  a locally-produced promotion.
 - **Machine-local promoted-footprint override:** an uncommitted per-machine
   setting (or explicit bootstrap invocation input) that redirects the suite's
   standing install-source to a local folder holding a valid promoted footprint
@@ -73,9 +78,12 @@ installation contract:
 
 - **Remote promoted ref:** `main`, an ancestor of `main`, or another branch
   that received a promotion snapshot. Bootstrap and update check out that
-  promoted ref and pull its verified pre-built wheels from published releases
+  promoted ref, pull its verified pre-built wheels from published releases
   (preserving governed client-source assembly from those verified promoted
-  inputs when release assets are unavailable).
+  inputs when release assets are unavailable), and materialize a Manager-owned
+  local promoted marketplace tree from that verified `main` commit so Copilot
+  plugins still load from a local promotion footprint rather than a separate
+  global remote-marketplace registration.
 - **Local promoted-footprint folder:** a local directory holding a valid
   promoted footprint — either a checkout of a promoted ref or a directory into
   which the machine owner periodically publishes local promotion snapshots from
@@ -83,6 +91,16 @@ installation contract:
   distinguishable local versions without mutating tracked source version files,
   and emits the wheels alongside the promoted tree so installation consumes
   those local wheels rather than remote release assets.
+
+Both forms share one Copilot plugin registration contract: every managed
+anchor and worktree points `extraKnownMarketplaces.copilot-extensions` in its
+untracked, git-excluded `.github/copilot/settings.local.json` to the active
+local promotion footprint (either the Manager-owned `main` mirror or the
+configured local-promotion/leased folder), and existing worktrees dynamically
+repair that file on launch, sync, bind, onboarding, migration, and update.
+Once all machines are on the new footprint and switched to local registrations,
+the global `copilot-extensions` marketplace registration can be uninstalled and
+live agents restarted cleanly onto the local footprint.
 
 Refreshing a local promoted-footprint folder is the machine owner's separate
 responsibility, decoupled from bootstrap and update; a host may run a
@@ -150,11 +168,28 @@ Repository configuration and worktrees converge on a separate repository
 namespace within the same hierarchy. Application replacement does not require
 moving every existing repository or repurposing marketplace delivery identity.
 
+Single-footprint ownership invariants govern how apps and contributions compose
+on a host:
+
+- **Apps within the same footprint are tracked together** under one cohesive
+  footprint boundary rather than straddling legacy and new application roots.
+- **`*.d/` contributions (such as `registrar.d/`) must have owners within the
+  same footprint:** suite drop-in registries accept only owners belonging to
+  the active suite footprint, never loose sources outside the suite.
+- **Harness-side contributions go through `repos.yaml` registrations** (not
+  loose external `*.d/` drop-ins), keeping repository-level adoption anchored
+  to canonical registry entries.
+
 ## Behaviors
 
 - **Promoted-only install-source:** Remote promoted refs and local
   promoted-footprint folders converge on one promoted-footprint contract;
   raw source footprints are refused before installation.
+- **Unified local plugin sourcing:** Direct `main` sourcing and locally-produced
+  promotions both serve Copilot plugins from a local promotion footprint through
+  the same pure-schema `.github/copilot/settings.local.json` overlay and
+  dynamic existing-worktree repair, rather than relying on a global remote
+  `copilot-extensions` marketplace registration.
 - **Consistent wheel resolution:** Remote promoted refs consume verified
   pre-built wheels from published releases when available (retaining governed
   client-source assembly from verified promoted inputs when release assets are

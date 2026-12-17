@@ -163,10 +163,11 @@ def _master_binding_matches(
     from .dynamic_subscriptions import _normalize_api_base
     from .repo_config import normalize_protocol
 
-    target = client.resolve_target(repo)
+    scoped = client.for_repo(repo) if hasattr(client, "for_repo") else client
+    target = scoped.resolve_target(repo)
     if target is None:
         return False
-    binding = client._binding(target)
+    binding = scoped._binding(target)
     if normalize_protocol(binding.provider) != expected_proto:
         return False
     bound_endpoint = _normalize_api_base(binding.endpoint)

@@ -111,6 +111,7 @@ def population(
     owner_checkpoint: Checkpoint | None = None,
     on_retry_after: Callable[[int], None] | None = None,
     native_groups: bool = False,
+    qualified_support: Document | None = None,
 ) -> Document:
     """Keep immutable input until the actual native reader and cleanup settle."""
     start_checkpoint = checkpoint if start_checkpoint is None else start_checkpoint
@@ -120,7 +121,11 @@ def population(
     budget = OwnedExecutionBudget(deadline - 1, 2)
     start_checkpoint()
     _seconds(budget, qualified=False)
-    support = qualify(binding, checkpoint=start_checkpoint, budget=budget, native_groups=native_groups)
+    support = (
+        qualified_support
+        if qualified_support is not None
+        else qualify(binding, checkpoint=start_checkpoint, budget=budget, native_groups=native_groups)
+    )
     result_version = 3 if native_groups else (2 if getattr(support, "result_version", 1) == 2 else 1)
     max_pages = 20 if native_groups else 4
     identity = cast(RepositoryIdentity, binding.repository_identity)

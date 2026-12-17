@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import threading
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from typing import Any
 
 from fastapi import FastAPI
 from zdd.private_protocol import PrivateIPCError, Refusal
@@ -31,7 +33,7 @@ class CandidateServing:
             raise PrivateIPCError(Refusal.AUTHORITY)
 
         @asynccontextmanager
-        async def unused_lifespan(target: FastAPI):
+        async def unused_lifespan(target: FastAPI) -> AsyncIterator[None]:
             raise PrivateIPCError(Refusal.AUTHORITY)
             yield  # The candidate, not this detached target, owns lifespan.
 
@@ -61,14 +63,14 @@ class CandidateServing:
         self.active = False
         self.prepared = False
 
-    def _route_signature(self) -> tuple:
+    def _route_signature(self) -> tuple[Any, ...]:
         return tuple(
             (route, getattr(route, "path", None), getattr(route, "endpoint", None),
              frozenset(getattr(route, "methods", ()) or ()), getattr(route, "app", None))
             for route in self._target.routes
         )
 
-    def _middleware_signature(self) -> tuple:
+    def _middleware_signature(self) -> tuple[Any, ...]:
         current = self._target.middleware_stack
         layers = []
         for _ in range(16):
@@ -118,7 +120,7 @@ class CandidateServing:
                 self.active
                 and (state.agent_roster_cache is not self._runtime.roster
                      or state.live_event_store is not self._store
-                     or self._app._serving_target is not self._target
+                     or getattr(self._app, "_serving_target", None) is not self._target
                      or state.topology_ready is not True)
             )
             or (
@@ -141,7 +143,13 @@ class CandidateServing:
         state.readiness_error = None
         state.readiness_exception = None
         state.passive = False
-        self._app._serving_target = self._target
+        setattr(self._app, "_serving_target", self._target)
         self.active = True
         state.ready = True
         state.status_runtime.wake.set()
+        cfg = getattr(state, "config", None)
+        fed_cfg = getattr(cfg, "federation", None)
+        if fed_cfg is not None and fed_cfg.is_active:
+            from .federation_spoke_runtime import start_spoke_federation
+
+            start_spoke_federation(self._app)

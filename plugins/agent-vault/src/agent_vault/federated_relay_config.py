@@ -52,6 +52,20 @@ class Selection(TypedDict):
     auth: MachineAuth | AzureAuth
 
 
+RuntimeProfileName = Literal["base", "ssh", "federated-relay", "ssh-federated-relay"]
+RUNTIME_PROFILES: frozenset[str] = frozenset({
+    "base",
+    "ssh",
+    "federated-relay",
+    "ssh-federated-relay",
+})
+
+
+class DeclarativeRuntimePolicy(TypedDict):
+    runtime_profile: RuntimeProfileName
+    windows_scheduled_task: bool
+
+
 def read_reference(path: Path, limit: int = 65536) -> bytes:
     if not path.is_absolute():
         raise ValueError("relay-reference-must-be-absolute")
@@ -193,4 +207,36 @@ def load(root: Path) -> Selection | None:
         "proof_key_file": value["proof_key_file"], "account_policy_file": value["account_policy_file"],
         "grants": normalized_grants,
         "auth": selected_auth,
+    }
+
+
+def resolve_declarative_runtime_policy(repo_config: Path) -> DeclarativeRuntimePolicy:
+    """Resolve declarative runtime_profile and windows_scheduled_task from .agent-vault.json."""
+    target = repo_config / ".agent-vault.json" if repo_config.is_dir() else repo_config
+    if not os.path.lexists(target):
+        return {"runtime_profile": "base", "windows_scheduled_task": False}
+    value = document(target)
+    profile = value.get("runtime_profile", "base")
+    if type(profile) is not str or profile not in RUNTIME_PROFILES:
+        raise ValueError("declarative-runtime-profile-invalid")
+    raw_task = value.get("windows_scheduled_task", False)
+    if type(raw_task) is bool:
+        scheduled_task = raw_task
+    elif raw_task == "enabled":
+        scheduled_task = True
+    elif raw_task in ("absent", "preserve"):
+        scheduled_task = False
+    else:
+        raise ValueError("declarative-windows-scheduled-task-invalid")
+    if profile == "ssh":
+        resolved_profile: RuntimeProfileName = "ssh"
+    elif profile == "federated-relay":
+        resolved_profile = "federated-relay"
+    elif profile == "ssh-federated-relay":
+        resolved_profile = "ssh-federated-relay"
+    else:
+        resolved_profile = "base"
+    return {
+        "runtime_profile": resolved_profile,
+        "windows_scheduled_task": scheduled_task,
     }

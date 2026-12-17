@@ -163,9 +163,12 @@ async def start_request(
         raise
     finally:
         manager._active_acquisitions -= 1
+    from .subtree_targeting import session_isolation_readback
+
     return StartSessionResponse(
         session_id=session.session_id, name=session.name, status=session.status,
         preference_source=source, caller_session_id=session.caller_session_id, creation=creation,
+        **session_isolation_readback(session.target),
     )
 
 

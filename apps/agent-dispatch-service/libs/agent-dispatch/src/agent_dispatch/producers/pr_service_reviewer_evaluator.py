@@ -129,6 +129,16 @@ def _verify_task_identity(
             raise PRServiceUnavailableError("audit_identity_target_repo_mismatch")
 
 
+@dataclass(frozen=True)
+class _AuditPRState:
+    pr_state: str
+    is_merged: bool
+    in_inventory: bool
+    head_sha: str
+    base_sha: str
+    observed_at: int
+
+
 def _audit_pr_state(
     svc: PRServiceClient,
     cfg: Mapping[str, Any],
@@ -136,14 +146,14 @@ def _audit_pr_state(
     *,
     scope: PRServiceScope,
     now: int,
-    cache: dict[int, tuple[dict[str, str], str, bool, str, str, int]],
+    cache: dict[int, tuple[dict[str, str], _AuditPRState]],
     deadline: float | None = None,
-) -> tuple[str, bool, str, str, int]:
+) -> _AuditPRState:
     cached = cache.get(ref.pr_number)
     if cached is not None:
-        audit_identity, pr_state, is_merged, head_sha, base_sha, obs_at = cached
+        audit_identity, state = cached
         _verify_task_identity(audit_identity, ref, scope)
-        return pr_state, is_merged, head_sha, base_sha, obs_at
+        return state
     target = _req_str(cfg, "target")
     reviewer = _req_str(cfg, "reviewer")
     max_age = _opt_int(cfg, "max_age_seconds", default=1800, minimum=1, maximum=86400)
@@ -155,16 +165,92 @@ def _audit_pr_state(
         deadline=deadline,
     )
     audit_identity = validate_identity(doc.get("identity"), scope)
-    validate_inventory(doc.get("inventory"), now=now, max_age_seconds=max_age)
+    # Fail closed on partial/unavailable/stale inventory before inspecting pull state.
+    inventory_doc = doc.get("inventory")
+    inv_observed_at = validate_inventory(inventory_doc, now=now, max_age_seconds=max_age)
+    raw_filter_rev = (
+        inventory_doc.get("filter_revision") if isinstance(inventory_doc, Mapping) else None
+    )
+    has_filtered_inventory = (
+        isinstance(raw_filter_rev, str)
+        and bool(raw_filter_rev.strip())
+        and isinstance(inventory_doc, Mapping)
+        and inventory_doc.get("outcome") == "complete"
+    )
     pull_doc = doc.get("pull")
-    if isinstance(pull_doc, Mapping) and pull_doc.get("outcome") not in (None, "observed"):
+    if isinstance(pull_doc, Mapping) and pull_doc.get("reconcile_pending") is True:
+        raise PRServiceUnavailableError("pr_audit_reconcile_pending")
+    outcome = pull_doc.get("outcome") if isinstance(pull_doc, Mapping) else None
+    if outcome not in (None, "observed", "deselected", "terminal"):
         raise PRServiceUnavailableError("pr_audit_unobserved")
+    if outcome == "terminal":
+        if not isinstance(pull_doc, Mapping) or pull_doc.get("member") is not False:
+            raise PRServiceUnavailableError("pr_audit_unobserved")
+        pr_state, is_merged, head_sha, base_sha, obs_at = validate_audit_pr(
+            pull_doc, now=now, max_age_seconds=max_age,
+        )
+        if not (is_merged or pr_state == "closed"):
+            raise PRServiceUnavailableError("pr_audit_unobserved")
+        state = _AuditPRState(
+            pr_state=pr_state,
+            is_merged=is_merged,
+            in_inventory=False,
+            head_sha=head_sha,
+            base_sha=base_sha,
+            observed_at=obs_at,
+        )
+        cache[ref.pr_number] = (audit_identity, state)
+        _verify_task_identity(audit_identity, ref, scope)
+        return state
+    if outcome == "deselected" and (
+        not has_filtered_inventory
+        or not isinstance(pull_doc, Mapping)
+        or pull_doc.get("member") is not False
+    ):
+        raise PRServiceUnavailableError("pr_audit_unobserved")
+    if (
+        has_filtered_inventory
+        and isinstance(pull_doc, Mapping)
+        and pull_doc.get("member") is False
+    ):
+        pr_state, is_merged, head_sha, base_sha, obs_at = validate_audit_pr(
+            pull_doc, now=now, max_age_seconds=max_age,
+        )
+        if is_merged or pr_state == "closed":
+            state = _AuditPRState(
+                pr_state=pr_state,
+                is_merged=is_merged,
+                in_inventory=False,
+                head_sha=head_sha,
+                base_sha=base_sha,
+                observed_at=obs_at,
+            )
+        else:
+            state = _AuditPRState(
+                pr_state="deselected",
+                is_merged=False,
+                in_inventory=False,
+                head_sha=head_sha,
+                base_sha=base_sha,
+                observed_at=inv_observed_at,
+            )
+        cache[ref.pr_number] = (audit_identity, state)
+        _verify_task_identity(audit_identity, ref, scope)
+        return state
     pr_state, is_merged, head_sha, base_sha, obs_at = validate_audit_pr(
         pull_doc, now=now, max_age_seconds=max_age,
     )
-    cache[ref.pr_number] = (audit_identity, pr_state, is_merged, head_sha, base_sha, obs_at)
+    state = _AuditPRState(
+        pr_state=pr_state,
+        is_merged=is_merged,
+        in_inventory=True,
+        head_sha=head_sha,
+        base_sha=base_sha,
+        observed_at=obs_at,
+    )
+    cache[ref.pr_number] = (audit_identity, state)
     _verify_task_identity(audit_identity, ref, scope)
-    return pr_state, is_merged, head_sha, base_sha, obs_at
+    return state
 
 
 def check_retained_tasks(
@@ -192,7 +278,7 @@ def check_retained_tasks(
         else float(cfg.get("timeout_seconds") or 30.0)
     )
     deadline = monotonic() + eff_budget
-    audit_cache: dict[int, tuple[dict[str, str], str, bool, str, str, int]] = {}
+    audit_cache: dict[int, tuple[dict[str, str], _AuditPRState]] = {}
     observations: dict[str, dict[str, str]] = {}
 
     for item in tasks:
@@ -218,7 +304,7 @@ def check_retained_tasks(
             }
             continue
         try:
-            pr_state, is_merged, head_sha, _base, obs_at = _audit_pr_state(
+            state = _audit_pr_state(
                 svc, cfg, ref, scope=scope, now=now, cache=audit_cache, deadline=deadline,
             )
         except PRServiceUnavailableError as exc:
@@ -229,19 +315,26 @@ def check_retained_tasks(
                 "observation_ref": f"pr-service:{target}:pr:{ref.pr_number}:unknown",
             }
             continue
-        obs_ref = f"pr-service:{target}:pr:{ref.pr_number}:{pr_state}:{obs_at}"
-        if is_merged or pr_state == "closed":
+        obs_ref = f"pr-service:{target}:pr:{ref.pr_number}:{state.pr_state}:{state.observed_at}"
+        if state.is_merged or state.pr_state == "closed":
             observations[task_id] = {
                 "task_id": task_id,
                 "verdict": "obsolete",
-                "reason": f"PR #{ref.pr_number} is {pr_state} ({head_sha[:12]})",
+                "reason": f"PR #{ref.pr_number} is {state.pr_state} ({state.head_sha[:12]})",
+                "observation_ref": obs_ref,
+            }
+        elif not state.in_inventory:
+            observations[task_id] = {
+                "task_id": task_id,
+                "verdict": "obsolete",
+                "reason": f"PR #{ref.pr_number} deselected from complete inventory",
                 "observation_ref": obs_ref,
             }
         else:
             observations[task_id] = {
                 "task_id": task_id,
                 "verdict": "needed",
-                "reason": f"PR #{ref.pr_number} is still open at {head_sha[:12]}",
+                "reason": f"PR #{ref.pr_number} is still open at {state.head_sha[:12]}",
                 "observation_ref": obs_ref,
             }
     return observations
@@ -304,7 +397,7 @@ class PRServiceReviewerEvaluator:
                 if self._pr_client is not None
                 else _client_from_config(self.config, clock=self._clock)
             )
-            pr_state, is_merged, head_sha, base_sha, obs_at = _audit_pr_state(
+            state = _audit_pr_state(
                 svc, self.config, ref, scope=scope, now=now, cache={}, deadline=deadline,
             )
         except PRServiceUnavailableError as exc:
@@ -319,33 +412,43 @@ class PRServiceReviewerEvaluator:
             return [NoOp(reason=f"pr_service_unavailable:{exc.code}")]
 
         if etype == "task.reconsider":
-            obs_ref = f"pr-service:{target}:pr:{ref.pr_number}:{pr_state}:{obs_at}"
-            if is_merged or pr_state == "closed":
+            obs_ref = f"pr-service:{target}:pr:{ref.pr_number}:{state.pr_state}:{state.observed_at}"
+            if state.is_merged or state.pr_state == "closed":
                 return [
-                    RelevanceJudgment("obsolete", f"PR #{ref.pr_number} is {pr_state}", obs_ref)
+                    RelevanceJudgment("obsolete", f"PR #{ref.pr_number} is {state.pr_state}", obs_ref)
+                ]
+            if not state.in_inventory:
+                return [
+                    RelevanceJudgment(
+                        "obsolete",
+                        f"PR #{ref.pr_number} deselected from complete inventory",
+                        obs_ref,
+                    )
                 ]
             return [
                 RelevanceJudgment(
-                    "needed", f"PR #{ref.pr_number} is open at {head_sha[:12]}", obs_ref,
+                    "needed", f"PR #{ref.pr_number} is open at {state.head_sha[:12]}", obs_ref,
                 )
             ]
 
-        if is_merged:
-            return [Confirm(reason=f"PR #{ref.pr_number} merged ({head_sha[:12]})")]
-        if pr_state == "closed":
+        if state.is_merged:
+            return [Confirm(reason=f"PR #{ref.pr_number} merged ({state.head_sha[:12]})")]
+        if state.pr_state == "closed":
             return [Abandon(reason=f"PR #{ref.pr_number} closed without merge")]
+        if not state.in_inventory:
+            return [Abandon(reason=f"PR #{ref.pr_number} deselected from complete inventory")]
         return [
             Reject(
                 reason=(
-                    f"PR #{ref.pr_number} is still open at head {head_sha[:12]}; "
+                    f"PR #{ref.pr_number} is still open at head {state.head_sha[:12]}; "
                     "retain reviewer assignment until merged or closed"
                 ),
                 feedback={
                     "pr_number": ref.pr_number,
                     "pr_state": "open",
-                    "head_sha": head_sha,
-                    "base_sha": base_sha,
-                    "observed_at": obs_at,
+                    "head_sha": state.head_sha,
+                    "base_sha": state.base_sha,
+                    "observed_at": state.observed_at,
                 },
             )
         ]

@@ -6,10 +6,12 @@ import asyncio
 import shutil
 import subprocess
 import sys
+from collections.abc import Awaitable, Callable, Sequence
 
 from agent_procutil import no_window_flags
 
 IS_WINDOWS = sys.platform == "win32"
+_ORIG_SUBPROCESS_RUN = subprocess.run
 
 
 async def _probe_windows(
@@ -81,3 +83,120 @@ def probe_alias(name: str, timeout: int) -> bool:
         check=False,
     )
     return proc.returncode == 0
+
+
+async def _probe_posix_async(name: str, timeout: int) -> bool:
+    """Async POSIX SSH reachability probe with owned child-process cleanup."""
+    process = await asyncio.create_subprocess_exec(
+        "ssh",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        f"ConnectTimeout={timeout}",
+        "-o",
+        "StrictHostKeyChecking=accept-new",
+        name,
+        "exit 0",
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    try:
+        return await process.wait() == 0
+    finally:
+        if process.returncode is None:
+            try:
+                process.terminate()
+            except ProcessLookupError:
+                pass
+            try:
+                await asyncio.wait_for(process.wait(), timeout=2.0)
+            except asyncio.TimeoutError:
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
+                await process.wait()
+
+
+async def _probe_many_async(
+    names: Sequence[str],
+    timeout: int,
+    *,
+    max_workers: int,
+    probe_coro: Callable[[str, int], Awaitable[bool]],
+) -> list[bool]:
+    """Probe aliases concurrently with bounded fan-out and single-pass cancellation.
+
+    Uses ``asyncio.wait()`` rather than ``asyncio.gather()`` so cancelling the
+    parent does not prematurely cancel children and trigger a second cancel
+    while slower siblings are awaiting SSH process-tree cleanup.
+    """
+    if not names:
+        return []
+    semaphore = asyncio.Semaphore(max(1, int(max_workers)))
+
+    async def _run_one(alias: str) -> bool:
+        async with semaphore:
+            return await probe_coro(alias, timeout)
+
+    tasks: list[asyncio.Task[bool]] = [asyncio.create_task(_run_one(name)) for name in names]
+    try:
+        done, _pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
+        for task in done:
+            task.result()
+        return [task.result() for task in tasks]
+    except BaseException:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+
+
+async def _probe_many_windows(
+    names: Sequence[str],
+    timeout: int,
+    *,
+    max_workers: int,
+    config_file: str | None = None,
+) -> list[bool]:
+    """Probe multiple Windows aliases concurrently with bounded fan-out."""
+    return await _probe_many_async(
+        names,
+        timeout,
+        max_workers=max_workers,
+        probe_coro=lambda alias, t: _probe_windows(alias, t, config_file=config_file),
+    )
+
+
+def supports_async_batch() -> bool:
+    """Return True when multi-host probing can use the cancellable asyncio path."""
+    return IS_WINDOWS or subprocess.run is _ORIG_SUBPROCESS_RUN
+
+
+def probe_aliases(
+    names: Sequence[str],
+    timeout: int,
+    *,
+    max_workers: int,
+    config_file: str | None = None,
+) -> list[bool]:
+    """Run bounded parallel SSH probes on one cancellable main-thread event loop."""
+    if IS_WINDOWS:
+        return asyncio.run(
+            _probe_many_windows(
+                names,
+                timeout,
+                max_workers=max_workers,
+                config_file=config_file,
+            )
+        )
+    return asyncio.run(
+        _probe_many_async(
+            names,
+            timeout,
+            max_workers=max_workers,
+            probe_coro=_probe_posix_async,
+        )
+    )

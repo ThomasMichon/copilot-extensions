@@ -11,6 +11,7 @@ import re
 import time
 from typing import Any, cast
 
+from .repository_contract import RepositoryIdentity
 from .repository_subscriptions import (
     RESPONSE_BYTES, RepositoryHistoryGap, RepositoryRequestConflict,
     _event_excluded, _integer, _page, _text,
@@ -94,6 +95,16 @@ class RepositoryStream:
             after = row["acknowledged"] if self.after is None else self.after
             if not row["acknowledged"] <= after <= row["delivered"]:
                 raise RepositoryHistoryGap("original stream delivery position unavailable")
+            target_repo_row = next((
+                item for item in state["repositories"]
+                if RepositoryIdentity.parse(item["identity"]).key == self.key
+            ), None)
+            target_floor = (
+                int(target_repo_row["inventory"].get("history_floor") or 0)
+                if target_repo_row is not None else 0
+            )
+            if target_floor and after < target_floor:
+                raise RepositoryHistoryGap("event history gap; rebaseline from query before resuming")
             status = "cancelled" if row["cancelled"] else (
                 "expired" if row["expires_at"] <= now else "active"
             )

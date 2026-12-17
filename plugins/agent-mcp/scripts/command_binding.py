@@ -585,6 +585,8 @@ def main() -> int:
                 payload_root=source_payload, plugin_id=arguments.plugin_id,
                 legacy_root=arguments.legacy_root, project_root=arguments.project_root or Path.cwd(),
                 environment={**os.environ, "COPILOT_PLUGIN_ROOT": str(source_payload)},
+                **({"installer_payload_root": arguments.payload_root}
+                   if arguments.source_payload_root is not None else {}),
                 **({"mode_arguments": {"source_descriptor": arguments.source_descriptor}}
                    if arguments.source_descriptor is not None else {}),
             )

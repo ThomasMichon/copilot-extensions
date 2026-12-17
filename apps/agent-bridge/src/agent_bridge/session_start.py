@@ -796,11 +796,14 @@ class _SessionStartMixin:
                         # workspace folder (container fleets surface it) so the
                         # agent runs from the repo checkout, not the home default;
                         # else derive a home-dir default.
-                        session_cwd = (
+                        base_cwd = (
                             _venue_workspace_cwd(target)
                             or target.cwd
                             or _default_cwd(target)
                         )
+                        from .subtree_targeting import effective_session_cwd
+
+                        session_cwd = effective_session_cwd(target, base_cwd) or base_cwd
                         step_started = time.monotonic()
                         with acp_call("session/new", cwd=session_cwd, pid=launch_pid):
                             acp_sid = await asyncio.wait_for(

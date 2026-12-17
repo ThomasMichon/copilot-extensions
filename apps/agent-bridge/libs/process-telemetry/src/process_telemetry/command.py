@@ -26,7 +26,7 @@ SOURCES: dict[str, tuple[str, ...]] = {
     "agent-bridge": ("bridge.lifecycle.v1",),
     "agent-dispatch": ("dispatch.lifecycle.v1",),
     "agent-worktrees": ("worktrees.lifecycle.v1", "hook.lifecycle.v1"),
-    "agent-pull-requests": ("pull_requests.lifecycle.v1",),
+    "agent-pull-requests": ("pull_requests.lifecycle.v1", "pull_requests.lifecycle.v2"),
     "agent-codespaces": ("codespaces.lifecycle.v1",),
     "agent-containers": ("containers.lifecycle.v1",),
 }

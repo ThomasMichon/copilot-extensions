@@ -57,6 +57,7 @@ from ..worktree_head import resolve_head
 from ..preference_requests import apply_request_preferences, reused_preference_source
 from ..dispatch_origin import inspect as inspect_dispatch_origin
 from ..persisted_session_views import persisted_session_info as _persisted_session_info
+from ..subtree_targeting import session_isolation_readback as _isolation_readback
 from ..pending_stop import StopUnconfirmedError
 from ._start_refusals import LocalLaunchPreparationError, start_refusal
 from .event_pages import DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT, events_before_page, rows_to_events as _rows_to_events
@@ -428,7 +429,8 @@ def _session_info(s: Session, manager: SessionManager | None = None) -> SessionI
         session_id=s.session_id, name=s.name, agent_name=s.agent_name,
         caller_id=s.caller_id, caller_session_id=getattr(s, "caller_session_id", None),
         acp_session_id=s.acp_session_id, durable_session_id=s.acp_session_id or s.session_id,
-        target_dir=s.target.cwd, target_type=cast(Literal["local", "ssh", "command", "remote-acp"], s.target.type),
+        target_dir=s.target.cwd, **_isolation_readback(s.target),
+        target_type=cast(Literal["local", "ssh", "command", "remote-acp"], s.target.type),
         target_host=s.target.host, project=getattr(s.target, "project", None), worktree_id=s.target.worktree_id,
         dispatch_origin=inspect_dispatch_origin(manager.db.get_session(s.session_id)) if manager else None,
         elevated=s.target.elevated, read_only=False,
@@ -621,6 +623,7 @@ async def _start_session_admitted(req: StartSessionRequest, request: Request) ->
                 preference_source=existing_source,
                 name=existing.name,
                 status=existing.status, caller_session_id=getattr(existing, "caller_session_id", None),
+                **_isolation_readback(existing.target),
             )
 
     # Session-lifecycle head guard (agent-fabric
@@ -758,6 +761,7 @@ async def _start_session_admitted(req: StartSessionRequest, request: Request) ->
         name=session.name,
         status=session.status,
         parity_fault_result=parity_fault_result, caller_session_id=getattr(session, "caller_session_id", None),
+        **_isolation_readback(session.target),
     )
 
 
@@ -804,28 +808,25 @@ async def get_session(session_id: str, request: Request, worktree_writer: bool =
 
 
 @router.get("/{session_id}/transcript")
-async def get_session_transcript(session_id: str, request: Request) -> dict[str, Any]:
-    """Return a bare (non-worktree-scoped) session's rendered transcript.
-
-    Checks agent-bridge's own live ledger first (a solo session can be a
-    live ACP session with no owning agent to shell into); falls through
-    to the registered cold-store provider only when nothing is live -- so
-    a bare-session consumer (Neuron Forge's `/sessions/:sid`) can retire
-    its direct Permanent Record dependency.
-    """
+async def get_session_transcript(
+    session_id: str, request: Request, tail: int | None = Query(default=None, ge=1, le=5000),
+) -> dict[str, Any]:
+    """Return a bare session's rendered transcript (live ledger first, else cold store)."""
     mgr: SessionManager = request.app.state.session_manager
     session = mgr.get_session(session_id)
     if session is not None:
         status, at_rest, _liveness = session.public_state()
-        rows = mgr.db.get_events_range(session.session_id, 0, None)
+        rows = (
+            mgr.db.get_events_before(session.session_id, 2_147_483_647, tail)
+            if tail is not None
+            else mgr.db.get_events_range(session.session_id, 0, None)
+        )
         return {
             "session_id": session.session_id,
             "events": _rows_to_events(rows),
             "meta": {
-                "worktree_id": session.target.worktree_id,
-                "status": status.value,
-                "read_only": False,
-                "at_rest": at_rest,
+                "worktree_id": session.target.worktree_id, "status": status.value,
+                "read_only": False, "at_rest": at_rest,
             },
         }
     cold = await mgr.fetch_cold_store_session(session_id)
@@ -833,12 +834,10 @@ async def get_session_transcript(session_id: str, request: Request) -> dict[str,
         raise HTTPException(status_code=404, detail=f"Session {session_id} not found")
     return {
         "session_id": session_id,
-        "events": list(cold.events),
+        "events": list(cold.events[-tail:] if tail is not None else cold.events),
         "meta": {
-            "worktree_id": cold.worktree_id,
-            "status": cold.status,
-            "read_only": True,
-            "at_rest": True,
+            "worktree_id": cold.worktree_id, "status": cold.status,
+            "read_only": True, "at_rest": True,
         },
     }
 
@@ -904,10 +903,9 @@ async def get_session_status(
 
     q = evaluate_session_quiescence(session, mgr)
     return {
-        "session_id": session.session_id,
-        "name": session.name,
-        "agent_name": session.agent_name,
+        "session_id": session.session_id, "name": session.name, "agent_name": session.agent_name,
         "caller_id": session.caller_id, "caller_session_id": getattr(session, "caller_session_id", None),
+        "target_dir": session.target.cwd, **_isolation_readback(session.target),
         "status": status.value,
         "at_rest": at_rest,
         "turn_count": session.turn_count,

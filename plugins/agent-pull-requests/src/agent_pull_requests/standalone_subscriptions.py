@@ -93,6 +93,9 @@ def _try_master_subscription(
     if client is None:
         return False, None, ""
     try:
+        repo_val = payload.get("repo")
+        if isinstance(repo_val, str) and repo_val.strip() and hasattr(client, "for_repo"):
+            client = client.for_repo(repo_val.strip())
         if not client.supports_dynamic_subscriptions():
             return False, None, ""
         if operation == "ensure":
@@ -478,23 +481,26 @@ def refine_config_from_master(
     from .repo_config import normalize_protocol
 
     client = resolve_client_for_args(args, state_root=state_root)
-    if client is None or config.binding_concrete or getattr(args, "protocol", None) or getattr(args, "api_base", None):
-        return config, client
-    target = client.resolve_target(repo)
+    if client is None:
+        return config, None
+    scoped = client.for_repo(repo) if hasattr(client, "for_repo") else client
+    if config.binding_concrete or getattr(args, "protocol", None) or getattr(args, "api_base", None):
+        return config, scoped
+    target = scoped.resolve_target(repo)
     if target is None:
-        return config, client
+        return config, scoped
     from contextlib import suppress
 
     from .master_federation import MasterUnavailableError
 
     # Prime discovery metadata before caching per-target capabilities so subsequent
-    # supports_dynamic_subscriptions() checks do not clear client._bindings.
+    # supports_dynamic_subscriptions() checks do not clear scoped._bindings.
     with suppress(MasterUnavailableError, ValueError, OSError):
-        client.supports_dynamic_subscriptions()
-    binding = client._binding(target)
+        scoped.supports_dynamic_subscriptions()
+    binding = scoped._binding(target)
     proto = normalize_protocol(binding.provider)
     if proto is None:
-        return config, client
+        return config, scoped
     norm_ep = _normalize_api_base(binding.endpoint)
     if proto == "github" and norm_ep in {"https://github.com", "https://api.github.com"}:
         norm_ep = ""
@@ -506,7 +512,7 @@ def refine_config_from_master(
         binding_concrete=True,
         token_command="" if changed else config.token_command,
         token_env="" if changed else config.token_env,
-    ), client
+    ), scoped
 
 
 def fetch_from_master_if_covered(
@@ -519,6 +525,8 @@ def fetch_from_master_if_covered(
     active = client if client is not None else resolve_client_for_args(args, state_root=state_root)
     if active is None:
         return None
+    if hasattr(active, "for_repo"):
+        active = active.for_repo(repo)
     has_binding = config.binding_concrete or bool(getattr(args, "protocol", None) or getattr(args, "api_base", None))
     if has_binding:
         if not _master_binding_matches(active, repo, config.protocol, config.api_base):

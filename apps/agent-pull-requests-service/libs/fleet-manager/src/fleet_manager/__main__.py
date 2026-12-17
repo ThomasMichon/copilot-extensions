@@ -144,6 +144,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     designer.add_argument("--config", type=Path, required=True)
     designer.add_argument("--inventory", type=Path, required=True)
     designer.add_argument("--catalog", type=Path, help="Explicit additional non-secret contributed templates")
+    compile_cmd = commands.add_parser(
+        "compile-manifest",
+        help="Validate and compile a multi-document fleet manifest to canonical JSON; never mutate hosts",
+    )
+    compile_cmd.add_argument("--manifest", type=Path, required=True)
+    admit_cmd = commands.add_parser(
+        "admit-manifest",
+        help="Evaluate standing-policy admission diff for a fleet manifest; never mutate hosts",
+    )
+    admit_cmd.add_argument("--candidate", type=Path, required=True)
+    admit_cmd.add_argument("--previous", type=Path, help="Previous compiled or raw fleet manifest")
+    admit_cmd.add_argument("--source-revision", required=True)
+    admit_cmd.add_argument("--dirty", action="store_true")
     inspection = commands.add_parser("inspect", help="Inspect explicit release snapshots; never probe or install")
     inspection.add_argument("--release", type=Path, required=True)
     inspection.add_argument("--observation", type=Path, help="Explicit installation observation; absent means unknown")
@@ -610,6 +623,32 @@ def main(argv: Sequence[str] | None = None) -> int:
                             Callable[[Path, object, object, "StagedArtifacts", object], _Snapshot],
                             admit_client_release,
                         )(args.root, state_identity, selection, staged, policy)
+        elif args.command == "compile-manifest":
+            from .manifest_compiler import compile_manifest_file
+
+            result = compile_manifest_file(args.manifest)
+        elif args.command == "admit-manifest":
+            from .admission_policy import evaluate_admission, load_or_compile_manifest
+
+            def _read_raw(path: Path, label: str) -> bytes:
+                try:
+                    with path.open("rb") as stream:
+                        return stream.read(MAX_BYTES + 1)
+                except OSError:
+                    raise PlanError(f"{label} file could not be read") from None
+
+            candidate_doc = load_or_compile_manifest(_read_raw(args.candidate, "candidate"))
+            previous_doc = (
+                load_or_compile_manifest(_read_raw(args.previous, "previous"))
+                if args.previous is not None
+                else None
+            )
+            result = evaluate_admission(
+                previous_doc,
+                candidate_doc,
+                source_revision=args.source_revision,
+                source_dirty=args.dirty,
+            ).as_dict()
         elif args.command == "design":
             from .loadouts import design_loadout
 
@@ -637,8 +676,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"fleet-manager: {exc}", file=sys.stderr)
         return 1
     print(serialized)
-    if args.command in ("doctor", "client-state", "client-generation"):
+    if args.command in ("doctor", "client-state", "client-generation", "compile-manifest"):
         return 0
+    if args.command == "admit-manifest":
+        return 0 if result["status"] == "admitted_standing" else 2
     if args.command == "inspect":
         return 0 if result["status"] in ("installed", "ready") else 2
     return 2 if result["blockers"] else 0

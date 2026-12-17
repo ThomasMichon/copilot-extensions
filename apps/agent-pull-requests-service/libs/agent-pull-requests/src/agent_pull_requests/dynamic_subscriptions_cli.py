@@ -185,10 +185,13 @@ def _cmd_subscribe(
         raw_scope = args.scope or ("pr" if args.number is not None else "repo")
         scope = _validate_scope(raw_scope)
         client = _resolve_master_client(args, root)
-        if client is not None and not resolved.binding_concrete and args.protocol is None and args.api_base is None:
-            from .standalone_subscriptions import refine_config_from_master
+        if client is not None:
+            if not resolved.binding_concrete and args.protocol is None and args.api_base is None:
+                from .standalone_subscriptions import refine_config_from_master
 
-            resolved, client = refine_config_from_master(args, resolved.repo, resolved, state_root=root)
+                resolved, client = refine_config_from_master(args, resolved.repo, resolved, state_root=root)
+            elif hasattr(client, "for_repo"):
+                client = client.for_repo(resolved.repo)
         payload: dict[str, Any] = {
             "scope": scope,
             "repo": resolved.repo,
@@ -341,6 +344,8 @@ def _cmd_list(
     federation_note = ""
     try:
         client = _resolve_master_client(args, root)
+        if client is not None and args.repo and hasattr(client, "for_repo"):
+            client = client.for_repo(args.repo)
         if client is not None:
             if client.supports_dynamic_subscriptions():
                 master_res = _list_all_master_subscriptions(client, payload)
@@ -401,24 +406,41 @@ def _cmd_cancel(
     try:
         client = _resolve_master_client(args, root)
         if client is not None:
-            if client.supports_dynamic_subscriptions():
-                store = DynamicSubscriptionStore(state_root=root, persist=True)
-                local_active = next(
+            store = DynamicSubscriptionStore(state_root=root, persist=True)
+            local_active = next(
+                (
+                    s for s in store.list_subscriptions(include_retired=False)
+                    if s.get("subscription_id") == args.subscription_id
+                    or s.get("master_subscription_id") == args.subscription_id
+                ),
+                None,
+            )
+            local_match = local_active
+            if local_match is None:
+                local_match = next(
                     (
-                        s for s in store.list_subscriptions(include_retired=False)
+                        s for s in store.list_subscriptions(include_retired=True)
                         if s.get("subscription_id") == args.subscription_id
                         or s.get("master_subscription_id") == args.subscription_id
                     ),
                     None,
                 )
+            local_repo = (
+                str(local_match.get("repo") or "").strip()
+                if isinstance(local_match, dict)
+                else ""
+            )
+            if local_repo and hasattr(client, "for_repo"):
+                client = client.for_repo(local_repo)
+            if client.supports_dynamic_subscriptions():
                 local_id = (
-                    str(local_active["subscription_id"])
-                    if isinstance(local_active, dict) and local_active.get("subscription_id")
+                    str(local_match["subscription_id"])
+                    if isinstance(local_match, dict) and local_match.get("subscription_id")
                     else args.subscription_id
                 )
                 recorded_master_id = (
-                    str(local_active.get("master_subscription_id") or "")
-                    if isinstance(local_active, dict)
+                    str(local_match.get("master_subscription_id") or "")
+                    if isinstance(local_match, dict)
                     else ""
                 )
                 # Translate strictly via the recorded local<->master incarnation link, NEVER by
@@ -497,6 +519,8 @@ def _cmd_abandon(
     federation_note = ""
     try:
         client = _resolve_master_client(args, root)
+        if client is not None and args.repo and hasattr(client, "for_repo"):
+            client = client.for_repo(args.repo)
         if client is not None:
             if client.supports_dynamic_subscriptions():
                 master_res = client.retire_subscription(payload)

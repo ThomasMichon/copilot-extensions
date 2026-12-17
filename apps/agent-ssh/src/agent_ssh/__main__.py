@@ -17,9 +17,11 @@ Subcommands:
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable
 import json
 import sys
+import threading
+from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import cast
 
@@ -27,6 +29,7 @@ from . import fragment_registry, host_restore, ssh_profile
 from . import explore as explore_mod
 from . import mesh as mesh_mod
 from . import mesh_refresh as mesh_refresh_mod
+from . import probe as probe_mod
 from .probe import probe_alias
 
 
@@ -108,21 +111,67 @@ def _cmd_emit_profile(args: argparse.Namespace) -> int:
     return 0
 
 
+_VERIFY_MAX_WORKERS = 16
+
+
 def _cmd_verify(args: argparse.Namespace) -> int:
     if not args.names:
         print("agent-ssh verify: at least one host name is required", file=sys.stderr)
         return 2
     report = fragment_registry.FragmentRegistry(args.config_d).refresh()
+    names: list[str] = list(args.names)
+    permitted: list[bool] = [report.permits_probe(name) for name in names]
+    probe_indices = [idx for idx, ok in enumerate(permitted) if ok]
+    probe_results: dict[int, bool] = {}
+    if len(probe_indices) == 1:
+        idx = probe_indices[0]
+        probe_results[idx] = bool(probe_alias(names[idx], args.timeout))
+    elif len(probe_indices) > 1:
+        worker_count = min(len(probe_indices), _VERIFY_MAX_WORKERS)
+        use_async_batch = probe_alias is probe_mod.probe_alias and probe_mod.supports_async_batch()
+        if use_async_batch:
+            ordered = probe_mod.probe_aliases(
+                [names[idx] for idx in probe_indices],
+                args.timeout,
+                max_workers=worker_count,
+            )
+            for idx, reachable in zip(probe_indices, ordered, strict=True):
+                probe_results[idx] = bool(reachable)
+        else:
+            cancel_event = threading.Event()
+
+            def _run_probe(alias: str) -> bool:
+                if cancel_event.is_set():
+                    return False
+                return bool(probe_alias(alias, args.timeout))
+
+            pool = ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="ssh-verify")
+            interrupted = False
+            try:
+                futures: list[tuple[int, Future[bool]]] = [
+                    (idx, pool.submit(_run_probe, names[idx]))
+                    for idx in probe_indices
+                ]
+                for idx, future in futures:
+                    probe_results[idx] = future.result()
+            except BaseException:
+                interrupted = True
+                cancel_event.set()
+                pool.shutdown(wait=False, cancel_futures=True)
+                raise
+            finally:
+                if not interrupted:
+                    pool.shutdown(wait=True)
     rc = 0
-    for name in args.names:
-        if not report.permits_probe(name):
+    for idx, name in enumerate(names):
+        if not permitted[idx]:
             print(
                 f"[FAIL] {name} is not permitted by current managed-profile evidence; "
                 "run `agent-ssh doctor`"
             )
             rc = 1
             continue
-        if probe_alias(name, args.timeout):
+        if probe_results[idx]:
             print(f"[OK]   {name} reachable")
         else:
             print(f"[FAIL] {name} unreachable")

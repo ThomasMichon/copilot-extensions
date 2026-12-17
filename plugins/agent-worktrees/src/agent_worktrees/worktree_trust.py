@@ -86,8 +86,11 @@ def ensure_record_trusted(
 def prepare_for_launch(
     record: tracking.WorktreeRecord, config: Config, *, defer_projections: bool,
 ) -> None:
-    """Admit the existing setup without recomposing its paired plugin settings."""
+    """Admit the existing setup, dynamically repair its promoted overlay, and check tools."""
     ensure_record_trusted(record, config)
-    from . import local_cache_refresh
+    from . import local_cache_refresh, promoted_footprint_overlay
 
     local_cache_refresh.prepare_tool_roster(record.worktree_path, config=config)
+    promoted_footprint_overlay.sync_record_and_pair_overlays(
+        record, config=config, ensure_trust=False,
+    )

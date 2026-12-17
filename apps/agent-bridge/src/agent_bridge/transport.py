@@ -1161,6 +1161,7 @@ def _is_agent_containers_target(target: SpawnTarget) -> bool:
 
 
 _CONTAINERS_POLICY_CONTEXT_ENV = "AGENT_CONTAINERS_EXEC_REPOSITORY_POLICY_CONTEXT"
+_CONTAINERS_EXEC_SUBDIR_ENV = "AGENT_CONTAINERS_EXEC_SUBDIR"
 
 
 def _declares_driver_exec_policy(target: SpawnTarget) -> bool:
@@ -1223,6 +1224,7 @@ async def prepare_command_launch(target: SpawnTarget) -> tuple[list[str], dict[s
     spawn_command = _reresolve_stale_interpreter(list(target.spawn_command))
     copilot_args = list(target.copilot_args)
     env.pop(_CONTAINERS_POLICY_CONTEXT_ENV, None)
+    env.pop(_CONTAINERS_EXEC_SUBDIR_ENV, None)
     if _is_agent_containers_target(target) and _declares_driver_exec_policy(target):
         from .portable_policy import selected_context
         from .venue_plugins import prepare_driver_exec_plugins
@@ -1230,6 +1232,9 @@ async def prepare_command_launch(target: SpawnTarget) -> tuple[list[str], dict[s
         env[_CONTAINERS_POLICY_CONTEXT_ENV] = await asyncio.to_thread(selected_context)
         for directory in await prepare_driver_exec_plugins(target):
             copilot_args.extend(("--plugin-dir", directory))
+    if _is_agent_containers_target(target) and target.subdir:
+        from .subtree_targeting import apply_container_exec_subdir_env
+        apply_container_exec_subdir_env(target, env)
     if _is_agent_containers_target(target) and copilot_args:
         env["AGENT_CONTAINERS_EXEC_COPILOT_ARGS"] = json.dumps(copilot_args)
     args = _wrap_batch_for_windows(spawn_command, env)

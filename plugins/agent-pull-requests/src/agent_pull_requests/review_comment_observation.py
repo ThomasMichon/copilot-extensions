@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import Any
 
 from . import review_intent
 from .generation_cache import GenerationCache
@@ -13,7 +14,7 @@ from .review_workspace import _digest, _scope, _section
 from .watch_replay_store import ReplayStore
 
 
-def contract() -> dict:
+def contract() -> dict[str, Any]:
     """Optional executing-receiver support, not storage adoption or freshness."""
     return {
         "protocol": "agent-pull-requests.comment-observation/v1",
@@ -35,10 +36,10 @@ def supports(value: object) -> bool:
 
 
 def observe_prepared_comment(
-    store: ReplayStore, cache: GenerationCache, operation_id: str, scope: dict,
+    store: ReplayStore, cache: GenerationCache, operation_id: str, scope: dict[str, Any],
     action_id: str, generation_id: str, *, expires_at: int,
     checkpoint: Callable[[], None] | None = None,
-) -> dict:
+) -> dict[str, Any]:
     """Select through the existing owners; no acquisition, write or feedback progress.
 
     The embedding supplies its authenticated scope and existing storage owners,
@@ -83,22 +84,22 @@ def observe_prepared_comment(
 
 @dataclass
 class _Acquired:
-    observation: dict | None = None
-    threads: dict = field(default_factory=dict)
-    comments: dict = field(default_factory=dict)
+    observation: dict[str, Any] | None = None
+    threads: dict[int, dict[str, Any]] = field(default_factory=dict)
+    comments: dict[tuple[int, int], dict[str, Any]] = field(default_factory=dict)
     error: str | None = None
-    object_ids: dict = field(default_factory=dict)
+    object_ids: dict[tuple[int, int], str] = field(default_factory=dict)
 
 
-def _acquired(generation: dict, scope: dict) -> _Acquired:
+def _acquired(generation: dict[str, Any], scope: dict[str, Any]) -> _Acquired:
     """Normalize once for all selected actions in one already-acquired generation."""
     section = generation["sections"]["discussions"]
     if section["data"] is None:
         return _Acquired(error="discussions_unavailable")
     acquired = _Acquired()
     try:
-        for field in ("observed_from", "observed_to"):
-            review_intent.text(section[field], 128)
+        for bound_name in ("observed_from", "observed_to"):
+            review_intent.text(section[bound_name], 128)
         # Valid acquisition bounds survive unusable or duplicate native objects.
         metadata = _section("discussions", {**section, "data": []}, scope)
         acquired.observation = {
@@ -118,9 +119,14 @@ def _acquired(generation: dict, scope: dict) -> _Acquired:
 
 
 def _project(
-    result: dict, selected: dict, version: int, generation: dict | None, *, acquired: _Acquired | None = None,
-) -> dict:
-    def outcome(status: str, reason: str) -> dict:
+    result: dict[str, Any],
+    selected: dict[str, Any],
+    version: int,
+    generation: dict[str, Any] | None,
+    *,
+    acquired: _Acquired | None = None,
+) -> dict[str, Any]:
+    def outcome(status: str, reason: str) -> dict[str, Any]:
         return {**result, "status": status, "reason": reason}
 
     if version != 2 or "preparation" not in selected:
@@ -138,7 +144,7 @@ def _project(
         }
     if acquired.error is not None:
         return outcome("unavailable", acquired.error)
-    if not acquired.observation["complete"]:
+    if acquired.observation is None or not acquired.observation["complete"]:
         return outcome("unavailable", "discussions_incomplete")
     if result["action_state"] != "confirmed":
         return outcome("unavailable", "original_action_not_confirmed")

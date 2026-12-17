@@ -818,9 +818,10 @@ def _cmd_serve_restart(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
+    from .cli_hints import MigratingArgumentParser
     from .native_cli import MergeMethodAction, validate_selector
 
-    parser = argparse.ArgumentParser(
+    parser = MigratingArgumentParser(
         prog="agent-pull-requests",
         description="Provider-neutral pull-request commands for local worktrees and cross-repo targets.",
     )
@@ -829,7 +830,9 @@ def build_parser() -> argparse.ArgumentParser:
         "-p", "--project", default=None,
         help="registered project name (injected by `<repo> pull-requests ...`)",
     )
-    subparsers = parser.add_subparsers(dest="command", required=True)
+    subparsers = parser.add_subparsers(
+        dest="command", required=True, parser_class=MigratingArgumentParser,
+    )
     from . import attention_cli, attribution_cli, master_cli, report_cli, workspace_cli
     cast(Callable[[Any], None], workspace_cli.add_parser)(subparsers)
     cast(Callable[[Any], None], report_cli.add_parser)(subparsers)
@@ -839,49 +842,35 @@ def build_parser() -> argparse.ArgumentParser:
 
     from .worktree_author_parsers import register_core_parsers, register_worktree_author_parsers
     status, create, merge, _wait = register_core_parsers(
-        subparsers,
-        repo_type=_validate_repo_slug,
-        validate_selector=validate_selector,
-        merge_method_action=MergeMethodAction,
-        status_handler=_cmd_status,
-        create_handler=_cmd_create,
-        merge_handler=_cmd_merge,
-        wait_handler=_cmd_wait,
+        subparsers, repo_type=_validate_repo_slug, validate_selector=validate_selector,
+        merge_method_action=MergeMethodAction, status_handler=_cmd_status,
+        create_handler=_cmd_create, merge_handler=_cmd_merge, wait_handler=_cmd_wait,
     )
-
     from .cli_convergence import register_parsers as register_convergence_parsers
     register_convergence_parsers(
-        subparsers,
-        status_parser=status,
-        create_parser=create,
-        merge_parser=merge,
-        list_handler=_cmd_list,
-        checks_handler=_cmd_checks,
+        subparsers, status_parser=status, create_parser=create, merge_parser=merge,
+        list_handler=_cmd_list, checks_handler=_cmd_checks,
     )
-
     from .native_author import add_parsers as add_author_parsers
     add_author_parsers(subparsers, repo_type=_validate_repo_slug, handler=_cmd_native)
     from .native_creation_cancel import add_parser as add_cancellation_parser
     cast(Callable[..., None], add_cancellation_parser)(subparsers, _cmd_native)
     from .native_threads import add_parser as add_threads_parser
-    cast(Callable[..., None], add_threads_parser)(
-        subparsers, repo_type=_validate_repo_slug, handler=_cmd_native,
-    )
+    cast(Callable[..., None], add_threads_parser)(subparsers, repo_type=_validate_repo_slug, handler=_cmd_native)
     from .native_diff import add_parser as add_diff_parser
-    cast(Callable[..., None], add_diff_parser)(
-        subparsers, repo_type=_validate_repo_slug, handler=_cmd_native,
-    )
+    cast(Callable[..., None], add_diff_parser)(subparsers, repo_type=_validate_repo_slug, handler=_cmd_native)
     from .native_associations import add_parser as add_associations_parser
     add_associations_parser(subparsers, handler=_cmd_native)
     register_worktree_author_parsers(
         subparsers, repo_type=_validate_repo_slug, validate_selector=validate_selector,
         simple_handler=_cmd_worktree_simple,
     )
-
     watch = subparsers.add_parser(
         "watch", help="non-blocking subscription against the shared watch daemon"
     )
-    watch_sub = watch.add_subparsers(dest="watch_command", required=True)
+    watch_sub = watch.add_subparsers(
+        dest="watch_command", required=True, parser_class=MigratingArgumentParser,
+    )
 
     from .watch_subscription import add_subscribe_parser
 
@@ -963,11 +952,19 @@ def main(
     cmd_idx = 0
     while cmd_idx < len(raw_tokens) and raw_tokens[cmd_idx].startswith("-"):
         cmd_idx += 2 if raw_tokens[cmd_idx] in ("-p", "--project") else 1
-    if cmd_idx < len(raw_tokens) and raw_tokens[cmd_idx] in ("bar", "rounds"):
-        args, extra_unknown = parser.parse_known_args(raw_tokens)
-        args.passthrough = [*extra_unknown, *list(getattr(args, "passthrough", ()) or ())]
-    else:
-        args = parser.parse_args(argv)
+    try:
+        if cmd_idx < len(raw_tokens) and raw_tokens[cmd_idx] in ("bar", "rounds"):
+            args, extra_unknown = parser.parse_known_args(raw_tokens)
+            args.passthrough = [*extra_unknown, *list(getattr(args, "passthrough", ()) or ())]
+        else:
+            args = parser.parse_args(argv)
+    except SystemExit as exc:
+        if exc.code == 2:
+            from . import consumer_telemetry as _ct
+            from . import rotating_logs as _rl
+            _ct.note_failure_reason("usage_error")
+            _rl.note_cli_detail("argparse usage error (exit 2)")
+        raise
     if args.command == "workspace":
         from .workspace_cli import run as run_workspace
         return cast(Callable[..., int], run_workspace)(args, workspace_host)
@@ -985,14 +982,11 @@ def main(
     from . import consumer_telemetry
     from .watch_invocation import WatchInvocation
     previous = _WATCH_INVOCATION
-    _WATCH_INVOCATION = WatchInvocation.capture(
-        require_selected=not (args.command == "serve" and args.passive_instance),
-    )
+    _WATCH_INVOCATION = WatchInvocation.capture(require_selected=not (args.command == "serve" and args.passive_instance))
     consumer_telemetry.note_validated_invocation(_WATCH_INVOCATION)
     try:
         if getattr(args, "worktrees_command", None) is not None:
             from .worktree_author_parsers import reject_peer_binding_overrides
-
             if (err_rc := reject_peer_binding_overrides(args)) is not None:
                 return err_rc
         return cast(Callable[[argparse.Namespace], int], args.handler)(args)
@@ -1001,6 +995,5 @@ def main(
 
 
 if __name__ == "__main__":
-    from . import consumer_telemetry as _consumer_telemetry
-    from ._process_entry import run as _process_entry
-    raise SystemExit(_consumer_telemetry.instrument(lambda: _process_entry(main))())
+    from ._process_entry import main as _entry_main
+    raise SystemExit(_entry_main())
