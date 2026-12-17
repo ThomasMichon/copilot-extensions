@@ -91,10 +91,10 @@ class WorktreeHistoryIndex:
 
         file_id = (st.st_dev, st.st_ino)
         stat_sig = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
-        if not self._unreadable and stat_sig == self._last_stat:
+        if stat_sig == self._last_stat:
             return
 
-        if file_id != self._file_id or st.st_size < self._offset:
+        if file_id != self._file_id or st.st_size < self._offset or self._unreadable:
             self._reset(unreadable=False)
             self._file_id = file_id
 
@@ -120,7 +120,7 @@ class WorktreeHistoryIndex:
 
         complete = chunk[:last_nl + 1]
         has_partial_tail = last_nl < len(chunk) - 1
-        self._offset += len(complete)
+        parsed_entries: list[tuple[str, dict[str, Any]]] = []
         for raw_bytes in complete.splitlines():
             raw = raw_bytes.decode("utf-8", errors="replace").strip()
             if not raw:
@@ -130,21 +130,26 @@ class WorktreeHistoryIndex:
             except Exception:
                 # A malformed line (e.g. an interrupted invalidation append
                 # concatenated with a retry) makes history safety unproven;
-                # fail closed rather than preserving an older finalized proof.
-                self._latest_by_ref.clear()
-                self._last_stat = None
-                self._unreadable = True
+                # cache unreadable for this stat signature and replay from 0
+                # if the file later changes.
+                self._reset(unreadable=True)
+                self._file_id = file_id
+                self._last_stat = stat_sig
                 return
             if not isinstance(entry, dict):
-                self._latest_by_ref.clear()
-                self._last_stat = None
-                self._unreadable = True
+                self._reset(unreadable=True)
+                self._file_id = file_id
+                self._last_stat = stat_sig
                 return
             if entry.get("kind") != "worktree":
                 continue
             entry_ref = entry.get("ref")
             if not isinstance(entry_ref, str) or not entry_ref:
                 continue
+            parsed_entries.append((entry_ref, entry))
+
+        self._offset += len(complete)
+        for entry_ref, entry in parsed_entries:
             self._latest_by_ref[entry_ref] = (self._order, entry)
             self._order += 1
 

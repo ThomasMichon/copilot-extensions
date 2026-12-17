@@ -906,9 +906,12 @@ def test_history_index_handles_partial_append_read_failure_and_blocks_branch_ove
         ref_corrupt, worktree_id="wt-corrupt-retry", machine="worker-a", project="demo",
     )
     _gone3, safe3 = sweep.make_resolvers(conf)
-    assert safe3(
-        tracking.ResourceClaim(kind="worktree", ref=ref_corrupt, state="active"),
-    ) is None
+    corrupt_claim = tracking.ResourceClaim(kind="worktree", ref=ref_corrupt, state="active")
+    # First and repeated lookups through the SAME index must stay fail-closed
+    # (never clearing _unreadable at EOF to fall back to branch containment).
+    assert safe3(corrupt_claim) is None
+    assert safe3(corrupt_claim) is None
+    assert safe3(corrupt_claim) is None
 
 
 def test_claims_sweep_apply_partial_refusal_with_clean_noop_record_exits_zero(
