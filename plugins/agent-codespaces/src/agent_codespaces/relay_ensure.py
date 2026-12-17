@@ -10,17 +10,21 @@ listening.
 from __future__ import annotations
 
 import asyncio
+import codecs
 import logging
 import os
 import re
+import shlex
 import shutil
+import signal
 import subprocess
+import sys
 import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from agent_procutil import no_window_kwargs
+from agent_procutil import JobHandle, no_window_kwargs, spawn_sync_in_kill_on_close_job
 
 from . import worktrees
 from ._peer_launch import ContextRefused, launch_prefix
@@ -157,11 +161,19 @@ def resolve_relay_port_with_source(config: Any) -> tuple[int | None, str]:
     return None, "none"
 
 
-_SHIM_ROOT_RE = re.compile(
-    r"""(?:^|\n)\s*(?:\$_root|_root)\s*=\s*["']([^"'\r\n]+)["']"""
-    r"""|(?:^|\n)\s*set\s+"?AGENT_BRIDGE_INSTALL_DIR=([^"\r\n]+)"?""",
+_POSIX_ROOT_ASSIGN_RE = re.compile(r"""(?:^|\n)[ \t]*_root=(.+?)(?=\r?\n|$)""")
+_PS_ROOT_ASSIGN_RE = re.compile(r"""(?:^|\n)[ \t]*\$_root[ \t]*=[ \t]*(.+?)(?=\r?\n|$)""")
+_BAT_ROOT_ASSIGN_RE = re.compile(
+    r"""(?:^|\n)[ \t]*set[ \t]+"?AGENT_BRIDGE_INSTALL_DIR=([^"\r\n]+)"?""",
     re.IGNORECASE,
 )
+
+
+class _UnresolvableShimRoot:
+    """Sentinel for a root-pinning shim whose pinned path cannot be verified."""
+
+
+_UNRESOLVABLE_SHIM_ROOT = _UnresolvableShimRoot()
 
 
 def _powershell_bridge_shim() -> str | None:
@@ -179,7 +191,7 @@ def _python_relpath() -> Path:
 
 
 def _launcher_for_root(root: Path) -> list[str] | None:
-    """Resolve the direct Python launcher inside a selected Bridge root, if installed."""
+    """Resolve an isolated direct Python launcher inside a selected Bridge root."""
     rel = _python_relpath()
     try:
         ver = (root / "current-version").read_text(encoding="utf-8-sig").strip()
@@ -188,15 +200,62 @@ def _launcher_for_root(root: Path) -> list[str] | None:
     if ver and "/" not in ver and "\\" not in ver and ver not in {".", ".."}:
         for slot in (root / "versions" / ver / ".venv" / rel, root / "versions" / ver / rel):
             if slot.is_file():
-                return [str(slot), "-m", "agent_bridge"]
+                return [str(slot), "-I", "-m", "agent_bridge"]
     for venv in (root / "venv" / rel, root / ".venv" / rel):
         if venv.is_file():
-            return [str(venv), "-m", "agent_bridge"]
+            return [str(venv), "-I", "-m", "agent_bridge"]
     return None
 
 
-def _shim_pinned_root(binary: str) -> Path | None:
-    """Extract a hardcoded Bridge root from a generated binstub shim, if any."""
+def _decode_posix_root_rhs(rhs: str) -> str | None:
+    """Parse one POSIX ``_root=...`` value (including bash ``printf %q``) without execution."""
+    text = rhs.strip()
+    if not text:
+        return None
+    if text.startswith("$'") and text.endswith("'") and len(text) >= 3:
+        inner = text[2:-1]
+        try:
+            return codecs.decode(inner, "unicode_escape")
+        except Exception:
+            return None
+    try:
+        tokens = shlex.split(text, posix=True)
+    except ValueError:
+        return None
+    return tokens[0] if len(tokens) == 1 else None
+
+
+def _decode_ps_root_rhs(rhs: str) -> str | None:
+    text = rhs.strip()
+    if len(text) >= 2 and text[0] == "'" and text[-1] == "'":
+        return text[1:-1].replace("''", "'")
+    if len(text) >= 2 and text[0] == '"' and text[-1] == '"':
+        return text[1:-1]
+    return None
+
+
+def _expand_literal_root(value: str | None) -> Path | _UnresolvableShimRoot:
+    if not value:
+        return _UNRESOLVABLE_SHIM_ROOT
+    home = str(Path.home())
+    expanded = (
+        value.replace("$HOME", home)
+        .replace("${HOME}", home)
+        .replace("%USERPROFILE%", home)
+        .replace("$env:USERPROFILE", home)
+    )
+    if any(marker in expanded for marker in ("$", "%", "`")):
+        return _UNRESOLVABLE_SHIM_ROOT
+    return _normalize_bridge_root(Path(expanded))
+
+
+def _shim_pinned_root(binary: str) -> Path | _UnresolvableShimRoot | None:
+    """Extract a hardcoded Bridge root from a generated binstub shim, if any.
+
+    Returns ``None`` when the binary is not a root-pinning shim, a ``Path``
+    when the pinned root resolves cleanly, or ``_UNRESOLVABLE_SHIM_ROOT`` when
+    a root assignment is present but cannot be proven to match a target root.
+    """
     try:
         raw = Path(binary).read_bytes()[:8192]
     except OSError:
@@ -204,22 +263,13 @@ def _shim_pinned_root(binary: str) -> Path | None:
     if b"\x00" in raw:
         return None
     text = raw.decode("utf-8", errors="ignore")
-    match = _SHIM_ROOT_RE.search(text)
-    if not match:
-        return None
-    value = (match.group(1) or match.group(2) or "").strip()
-    if not value:
-        return None
-    home = str(Path.home())
-    value = (
-        value.replace("$HOME", home)
-        .replace("${HOME}", home)
-        .replace("%USERPROFILE%", home)
-        .replace("$env:USERPROFILE", home)
-    )
-    if any(marker in value for marker in ("$", "%")):
-        return None
-    return _normalize_bridge_root(Path(value))
+    if (match := _POSIX_ROOT_ASSIGN_RE.search(text)) is not None:
+        return _expand_literal_root(_decode_posix_root_rhs(match.group(1)))
+    if (match := _PS_ROOT_ASSIGN_RE.search(text)) is not None:
+        return _expand_literal_root(_decode_ps_root_rhs(match.group(1)))
+    if (match := _BAT_ROOT_ASSIGN_RE.search(text)) is not None:
+        return _expand_literal_root(match.group(1).strip())
+    return None
 
 
 def _normalize_child_env(selected_root: Path | None) -> dict[str, str]:
@@ -293,8 +343,15 @@ def _bridge_cli_command() -> tuple[list[str], dict[str, str]] | None:
     if not binary:
         return None
     pinned = _shim_pinned_root(binary)
+    if pinned is _UNRESOLVABLE_SHIM_ROOT:
+        log.warning(
+            "Refusing automatic agent-bridge ensure: PATH shim (%s) pins an "
+            "unresolvable Bridge root",
+            binary,
+        )
+        return None
     if (
-        pinned is not None
+        isinstance(pinned, Path)
         and selected_root is not None
         and _path_key(pinned) != _path_key(selected_root)
     ):
@@ -312,6 +369,66 @@ def _ensure_disabled() -> bool:
         os.environ.get("AGENT_BRIDGE_NO_ENSURE") == "1"
         or os.environ.get("AGENT_CODESPACES_NO_BRIDGE_ENSURE") == "1"
     )
+
+
+def _spawn_contained_ensure(
+    argv: list[str], env: dict[str, str],
+) -> tuple[subprocess.Popen[bytes], JobHandle | None]:
+    """Start the ensure CLI inside a kill-on-close process boundary that allows
+    detached daemons to break away while keeping wrapper/child trees contained."""
+    kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "env": env,
+        **no_window_kwargs(),
+    }
+    if os.name != "nt":
+        kwargs["start_new_session"] = True
+    return spawn_sync_in_kill_on_close_job(
+        argv, allow_breakaway=True, **kwargs,
+    )
+
+
+def _settle_ensure_process(
+    proc: subprocess.Popen[bytes], job: JobHandle | None, *, force: bool,
+) -> None:
+    """Terminate (when ``force``) and settle the non-detached ensure process tree."""
+    try:
+        if force:
+            if job is not None:
+                try:
+                    job.terminate_and_wait(2.0)
+                except Exception:
+                    job.close()
+            elif sys.platform != "win32":
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except (ProcessLookupError, PermissionError, OSError):
+                    pass
+                try:
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError, OSError):
+                        pass
+            else:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+    finally:
+        if job is not None:
+            job.close()
 
 
 def ensure_bridge_credential_relay(
@@ -361,36 +478,6 @@ def ensure_bridge_credential_relay(
         time.sleep(min(0.2, remaining))
 
 
-async def _terminate_subprocess(proc: asyncio.subprocess.Process) -> None:
-    if proc.returncode is not None:
-        return
-    try:
-        proc.terminate()
-    except ProcessLookupError:
-        return
-    except OSError:
-        pass
-    try:
-        await asyncio.wait_for(proc.wait(), timeout=2.0)
-        return
-    except (asyncio.TimeoutError, TimeoutError):
-        pass
-    except asyncio.CancelledError:
-        try:
-            proc.kill()
-        except OSError:
-            pass
-        raise
-    try:
-        proc.kill()
-    except OSError:
-        return
-    try:
-        await asyncio.wait_for(proc.wait(), timeout=2.0)
-    except (asyncio.TimeoutError, TimeoutError, OSError):
-        pass
-
-
 async def ensure_bridge_credential_relay_async(
     config: Any,
     *,
@@ -398,7 +485,13 @@ async def ensure_bridge_credential_relay_async(
     poll_after: float = _DEFAULT_ENSURE_POLL,
     listening_fn: Callable[[int], bool] | None = None,
 ) -> tuple[int | None, bool]:
-    """Cancellable async counterpart of :func:`ensure_bridge_credential_relay`."""
+    """Cancellable async counterpart of :func:`ensure_bridge_credential_relay`.
+
+    Contains the non-detached ensure wrapper and its CLI children in a Windows
+    ``KILL_ON_JOB_CLOSE | BREAKAWAY_OK`` Job (or POSIX process group) so
+    cancellation or timeout settles the whole non-detached tree while allowing
+    any already-spawned detached Bridge daemon to survive.
+    """
     from .relay_launch import relay_listening
 
     check_listening = listening_fn or relay_listening
@@ -419,28 +512,41 @@ async def ensure_bridge_credential_relay_async(
     )
     loop = asyncio.get_running_loop()
     deadline = loop.time() + max(0.0, budget)
-    proc: asyncio.subprocess.Process | None = None
+    proc: subprocess.Popen[bytes] | None = None
+    job: JobHandle | None = None
+    wait_task: asyncio.Task[int] | None = None
     try:
         remaining = deadline - loop.time()
         if remaining > 0:
-            proc = await asyncio.create_subprocess_exec(
-                *prefix, "service", "start",
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
-                env=env,
-                **no_window_kwargs(),
-            )
-            await asyncio.wait_for(proc.wait(), timeout=remaining)
+            proc, job = _spawn_contained_ensure([*prefix, "service", "start"], env)
+            wait_task = asyncio.create_task(asyncio.to_thread(proc.wait))
+            await asyncio.wait_for(asyncio.shield(wait_task), timeout=remaining)
+            _settle_ensure_process(proc, job, force=False)
+            proc, job = None, None
     except asyncio.CancelledError:
         if proc is not None:
-            await _terminate_subprocess(proc)
+            _settle_ensure_process(proc, job, force=True)
+            proc, job = None, None
+        if wait_task is not None and not wait_task.done():
+            try:
+                await asyncio.wait_for(wait_task, timeout=2.0)
+            except BaseException:
+                pass
         raise
     except (asyncio.TimeoutError, TimeoutError):
         if proc is not None:
-            await _terminate_subprocess(proc)
+            _settle_ensure_process(proc, job, force=True)
+            proc, job = None, None
+        if wait_task is not None and not wait_task.done():
+            try:
+                await asyncio.wait_for(wait_task, timeout=2.0)
+            except BaseException:
+                pass
     except (OSError, ContextRefused) as exc:
         log.debug("Automatic agent-bridge ensure failed: %s", exc)
+    finally:
+        if proc is not None:
+            _settle_ensure_process(proc, job, force=proc.poll() is None)
 
     poll_deadline = min(deadline, loop.time() + max(0.0, poll_after))
     while True:

@@ -377,9 +377,134 @@ def test_bridge_cli_command_prefers_root_local_interpreter_over_mismatched_path_
     resolved = relay_ensure._bridge_cli_command()
     assert resolved is not None
     prefix, env = resolved
-    assert prefix == [str(slot_py), "-m", "agent_bridge"]
+    assert prefix == [str(slot_py), "-I", "-m", "agent_bridge"]
     assert Path(env["AGENT_BRIDGE_CONFIG_DIR"]) == selected
     assert Path(env["AGENT_BRIDGE_INSTALL_DIR"]) == selected
+
+
+def test_direct_python_launch_isolates_from_checkout_local_agent_bridge_shadow(
+    tmp_path: Path,
+) -> None:
+    """``-I`` prevents a checkout-local ``agent_bridge.py`` in cwd from shadowing."""
+    import sys
+
+    (tmp_path / "agent_bridge.py").write_text(
+        "raise SystemExit(42)\n", encoding="utf-8",
+    )
+    result = subprocess.run(
+        [sys.executable, "-I", "-m", "agent_bridge"],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert result.returncode != 42
+
+
+def test_shim_pinned_root_parses_shell_escaped_install_sh_formats(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    selected = tmp_path / "selected-bridge"
+    selected.mkdir()
+    monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(selected))
+    monkeypatch.delenv("AGENT_BRIDGE_INSTALL_DIR", raising=False)
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+
+    # Unquoted bash printf %q format emitted by install.sh
+    unquoted = bin_dir / "agent-bridge-unquoted"
+    unquoted.write_text("#!/usr/bin/env bash\n_root=/other/install/.agent-bridge\n", encoding="utf-8")
+    monkeypatch.setattr("shutil.which", lambda name: str(unquoted) if name == "agent-bridge" else None)
+    assert relay_ensure._bridge_cli_command() is None
+
+    # Backslash-escaped space format emitted by bash printf %q
+    escaped = bin_dir / "agent-bridge-escaped"
+    escaped.write_text("#!/usr/bin/env bash\n_root=/other/my\\ dir/.agent-bridge\n", encoding="utf-8")
+    monkeypatch.setattr("shutil.which", lambda name: str(escaped) if name == "agent-bridge" else None)
+    assert relay_ensure._bridge_cli_command() is None
+
+    # Unresolvable dynamic root assignment fails closed
+    dynamic = bin_dir / "agent-bridge-dynamic"
+    dynamic.write_text("#!/usr/bin/env bash\n_root=$OTHER_VAR/.agent-bridge\n", encoding="utf-8")
+    monkeypatch.setattr("shutil.which", lambda name: str(dynamic) if name == "agent-bridge" else None)
+    assert relay_ensure._bridge_cli_command() is None
+
+    # Matching unquoted POSIX root is accepted
+    matching = bin_dir / "agent-bridge-matching"
+    matching.write_text(f"#!/usr/bin/env bash\n_root={selected.as_posix()}\n", encoding="utf-8")
+    monkeypatch.setattr("shutil.which", lambda name: str(matching) if name == "agent-bridge" else None)
+    resolved = relay_ensure._bridge_cli_command()
+    assert resolved is not None
+    assert resolved[0] == [str(matching)]
+
+
+def test_ensure_async_cancellation_terminates_wrapper_and_child_tree(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Cancelling async ensure kills both wrapper and its non-detached child."""
+    import os
+    import sys
+    import time
+
+    child_pid_file = tmp_path / "child.pid"
+    wrapper_code = (
+        "import subprocess, sys, time\n"
+        f"p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+        f"open({str(child_pid_file)!r}, 'w', encoding='utf-8').write(str(p.pid))\n"
+        "p.wait()\n"
+    )
+    monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(tmp_path))
+    monkeypatch.delenv("AGENT_BRIDGE_NO_ENSURE", raising=False)
+    monkeypatch.delenv("AGENT_CODESPACES_NO_BRIDGE_ENSURE", raising=False)
+    monkeypatch.setattr(
+        relay_ensure,
+        "_bridge_cli_command",
+        lambda: ([sys.executable, "-c", wrapper_code], dict(os.environ)),
+    )
+
+    async def run_and_cancel() -> None:
+        task = asyncio.create_task(
+            relay_ensure.ensure_bridge_credential_relay_async(
+                _cfg(0), timeout=30.0, poll_after=0.0, listening_fn=lambda _p: False,
+            )
+        )
+        deadline = time.monotonic() + 10.0
+        while not child_pid_file.exists() and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+        assert child_pid_file.exists(), "wrapper never spawned child"
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(run_and_cancel())
+    child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+
+    def _pid_running(pid: int) -> bool:
+        if sys.platform == "win32":
+            import ctypes
+
+            kernel32 = getattr(ctypes, "windll").kernel32
+            handle = kernel32.OpenProcess(0x00100000, False, pid)
+            if not handle:
+                return False
+            try:
+                return bool(kernel32.WaitForSingleObject(handle, 0) == 0x102)
+            finally:
+                kernel32.CloseHandle(handle)
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+
+    deadline = time.monotonic() + 5.0
+    while _pid_running(child_pid) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert not _pid_running(child_pid), f"child pid {child_pid} survived cancellation"
 
 
 def test_bridge_cli_command_refuses_mismatched_path_shim_and_normalizes_elevated_root(

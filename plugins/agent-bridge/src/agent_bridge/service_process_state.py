@@ -115,10 +115,11 @@ def _service_health_on_port(
     import urllib.request
 
     from zdd.routing import format_authority
+    from .client_read_budget import open_response
 
     url = f"http://{format_authority(host, port)}/health"
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as resp:
+        with open_response(urllib.request.Request(url), timeout=timeout) as resp:
             if resp.status != 200:
                 return None
             body = json.loads(resp.read().decode("utf-8"))
@@ -463,9 +464,10 @@ def _reap_stale_active_route(core: Any) -> bool:
     left = remaining()
     budget = min(_REAP_LOCK_TIMEOUT_S, left) if left is not None else _REAP_LOCK_TIMEOUT_S
     deadline = time.monotonic() + max(0.0, budget)
+    poll = min(0.05, max(0.005, budget / 4.0)) if budget > 0 else 0.01
     cutover_lock = CutoverLock(core._INSTALL_DIR)
     try:
-        cutover_lock.acquire(timeout=max(0.0, deadline - time.monotonic()))
+        cutover_lock.acquire(timeout=max(0.0, deadline - time.monotonic()), poll=poll)
     except CutoverLockedError:
         remaining()
         return False
@@ -493,19 +495,22 @@ def _reap_stale_active_route(core: Any) -> bool:
         promoted = healing.get("promoted_port")
         if not isinstance(promoted, int) or isinstance(promoted, bool) or promoted <= 0:
             return False
-        active = routing.read_active_endpoint(core._INSTALL_DIR, verify_listener=False)
-        if active is not None and active.port != promoted:
+        active_before = routing.read_active_endpoint(core._INSTALL_DIR, verify_listener=False)
+        if active_before is None or active_before.port != promoted:
             return False
         health = core._service_health_on_port(promoted)
+        remaining()
         if health is None:
             return False
         if health.get("draining") is True:
             active_now = routing.read_active_endpoint(core._INSTALL_DIR, verify_listener=False)
-            if active_now is not None and active_now.port != promoted:
+            if active_now is None or not core._same_endpoint(active_now, active_before):
                 return False
             if not core._undrain_service_at(promoted):
                 return False
+            remaining()
             health = core._service_health_on_port(promoted)
+            remaining()
             if health is None or health.get("draining") is True:
                 return False
         return bool(core._service_is_running())

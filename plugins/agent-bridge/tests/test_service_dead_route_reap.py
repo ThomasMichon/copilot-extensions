@@ -43,6 +43,11 @@ def test_ensure_daemon_reaps_dead_active_and_promotes_live_previous(
 
     monkeypatch.setattr(routing, "reap_stale_active", fake_reap)
     monkeypatch.setattr(
+        routing,
+        "read_active_endpoint",
+        lambda *_a, **_k: routing.Endpoint(bind="127.0.0.1", port=51001, pid=4001, generation=1),
+    )
+    monkeypatch.setattr(
         m,
         "_service_health_on_port",
         lambda port, **_k: (
@@ -125,6 +130,11 @@ def test_ensure_daemon_undrains_promoted_previous_before_reporting_recovery(
         },
     )
     monkeypatch.setattr(
+        routing,
+        "read_active_endpoint",
+        lambda *_a, **_k: routing.Endpoint(bind="127.0.0.1", port=51002, pid=4002, generation=2),
+    )
+    monkeypatch.setattr(
         m,
         "_service_health_on_port",
         lambda port, **_k: (
@@ -177,6 +187,11 @@ def test_service_start_does_not_accept_still_drained_promoted_previous(
             "dead_port": 51000,
             "promoted_port": 51003,
         },
+    )
+    monkeypatch.setattr(
+        routing,
+        "read_active_endpoint",
+        lambda *_a, **_k: routing.Endpoint(bind="127.0.0.1", port=51003, pid=4003, generation=3),
     )
     monkeypatch.setattr(
         m,
@@ -248,7 +263,6 @@ def test_service_start_reaps_dead_active_before_spawning(
 def test_ensure_daemon_reap_refuses_to_undrain_concurrently_replaced_predecessor(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
-    from types import SimpleNamespace
     from zdd import routing
 
     monkeypatch.delenv("AGENT_BRIDGE_NO_ENSURE", raising=False)
@@ -270,7 +284,9 @@ def test_ensure_daemon_reap_refuses_to_undrain_concurrently_replaced_predecessor
 
     def fake_read_active(*_a: Any, **_k: Any) -> Any:
         reads["n"] += 1
-        return SimpleNamespace(port=51002 if reads["n"] == 1 else 52999)
+        if reads["n"] == 1:
+            return routing.Endpoint(bind="127.0.0.1", port=51002, pid=4002, generation=2)
+        return routing.Endpoint(bind="127.0.0.1", port=52999, pid=4999, generation=9)
 
     monkeypatch.setattr(routing, "read_active_endpoint", fake_read_active)
     monkeypatch.setattr(
@@ -293,6 +309,81 @@ def test_ensure_daemon_reap_refuses_to_undrain_concurrently_replaced_predecessor
     from agent_bridge.service_process_state import _reap_stale_active_route
 
     assert _reap_stale_active_route(m) is False
+
+    # Cleared active.json (None) must also refuse to undrain.
+    reads["n"] = 0
+
+    def fake_read_cleared(*_a: Any, **_k: Any) -> Any:
+        reads["n"] += 1
+        if reads["n"] == 1:
+            return routing.Endpoint(bind="127.0.0.1", port=51002, pid=4002, generation=2)
+        return None
+
+    monkeypatch.setattr(routing, "read_active_endpoint", fake_read_cleared)
+    assert _reap_stale_active_route(m) is False
+
+
+def test_ensure_daemon_reap_bounds_stalled_health_response_by_command_deadline(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    import socket
+    import threading
+    from zdd import routing
+    from zdd.cutover_lock import CutoverLock
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(4)
+    port = srv.getsockname()[1]
+    accepted: list[socket.socket] = []
+
+    def accept_and_stall() -> None:
+        srv.settimeout(2.0)
+        try:
+            conn, _addr = srv.accept()
+            accepted.append(conn)
+            time.sleep(2.0)
+        except OSError:
+            pass
+
+    worker = threading.Thread(target=accept_and_stall, daemon=True)
+    worker.start()
+
+    try:
+        monkeypatch.setattr(m, "_INSTALL_DIR", str(tmp_path))
+        monkeypatch.setattr(
+            routing,
+            "reap_stale_active",
+            lambda *_a, **_k: {
+                "reaped": True,
+                "reason": "promoted previous",
+                "dead_port": 51000,
+                "promoted_port": port,
+            },
+        )
+        monkeypatch.setattr(
+            routing,
+            "read_active_endpoint",
+            lambda *_a, **_k: routing.Endpoint(bind="127.0.0.1", port=port, pid=4010, generation=10),
+        )
+
+        from agent_bridge.service_process_state import _reap_stale_active_route
+
+        started = time.monotonic()
+        with pytest.raises(ReadDeadlineExpired):
+            with command_deadline(0.15):
+                _reap_stale_active_route(m)
+        assert time.monotonic() - started < 1.5
+
+        # CutoverLock must have been released on deadline expiry.
+        verify_lock = CutoverLock(tmp_path)
+        verify_lock.acquire(timeout=0.0)
+        verify_lock.release()
+    finally:
+        for conn in accepted:
+            conn.close()
+        srv.close()
+        worker.join(timeout=2.0)
 
 
 def test_ensure_daemon_reap_skips_when_cutover_lock_is_held(
