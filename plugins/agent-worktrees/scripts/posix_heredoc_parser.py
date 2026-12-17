@@ -592,105 +592,42 @@ def _strip_unquoted_comment(line: str) -> str:
     return line
 
 
-def _stage_effective_fds(
-    stage_text: str,
-    stage_start: int,
-    heredocs_by_offset: dict[int, int],
-) -> tuple[dict[int, int | None], bool]:
-    """Simulate left-to-right input redirections on one simple command stage.
-
-    Returns ``(fd_source_map, stdin_redirected)``.
-    """
-    fd_source: dict[int, int | None] = {}
-    stdin_redirected = False
-    clean_stage = _strip_unquoted_comment(stage_text)
-    masked = list(clean_stage)
-    quote: str | None = None
-    i = 0
-    while i < len(masked):
-        ch = masked[i]
-        if quote:
-            masked[i] = " "
-            if ch == "\\" and quote == '"' and i + 1 < len(masked):
-                masked[i + 1] = " "
-                i += 2
-                continue
-            if ch == quote:
-                quote = None
-            i += 1
-            continue
-        if ch == "\\" and i + 1 < len(masked):
-            masked[i] = " "
-            masked[i + 1] = " "
-            i += 2
-            continue
-        if ch in {"'", '"'}:
-            quote = ch
-            masked[i] = " "
-            i += 1
-            continue
-        i += 1
-    scan_text = "".join(masked)
-    for m in _INPUT_REDIR_RE.finditer(scan_text):
-        fd_raw = m.group("fd")
-        fd_start = m.start("fd") if fd_raw is not None else m.start("op")
-        if fd_raw is not None and fd_start > 0 and not (
-            scan_text[fd_start - 1].isspace() or scan_text[fd_start - 1] in ";|&({}"
-        ):
-            fd = 0
-        else:
-            fd = int(fd_raw) if fd_raw is not None else 0
-        op = m.group("op")
-        op_abs = stage_start + m.start("op")
-        if fd == 0:
-            stdin_redirected = True
-        if op == "<<":
-            fd_source[fd] = heredocs_by_offset.get(op_abs)
-        elif op == "<&":
-            dup = m.group("dup")
-            if dup is not None and dup.isdigit():
-                fd_source[fd] = fd_source.get(int(dup))
-            else:
-                fd_source[fd] = None
-        else:
-            fd_source[fd] = None
-    return fd_source, stdin_redirected
-
-
-_HEAD_TAIL_VALUE_OPTS = frozenset({"-n", "-c", "--lines", "--bytes"})
-_NON_FORWARDING_SINKS = frozenset({"true", "false", ":"})
-
-
-def _filter_reads_stdin(exe: str, tokens: list[str]) -> bool:
-    """Return True iff a filter (e.g. cat/head/tail) reads stdin rather than file operands."""
-    if exe in _NON_FORWARDING_SINKS:
+def _is_plain_data_heredoc_pipeline(
+    pipeline: str,
+    shell: str,
+    scan_budget: list[int],
+    inherited: dict[str, str],
+    *,
+    command_groups: Callable[[str, str], list[str]],
+    literal_invocation: Callable[[str, str, list[int], dict[str, str]], list[str]],
+) -> bool:
+    """Return True iff ``pipeline`` is a single non-piped, no-fd-dup non-interpreter command."""
+    clean = _strip_unquoted_comment(pipeline)
+    if "\\" in clean and re.search(r"\\\r?\n", clean):
         return False
-    if exe not in {"cat", "head", "tail"}:
-        # Fail closed for general filters (`sort`, `grep`, `uniq`, `sed`, `tee`, `tr`, `cut`, ...).
-        return True
-    i = 1
-    after_dd = False
-    has_file = False
-    while i < len(tokens):
-        tok = tokens[i]
-        if not after_dd and tok == "--":
-            after_dd = True
-            i += 1
-            continue
-        if not after_dd and exe in {"head", "tail"} and tok in _HEAD_TAIL_VALUE_OPTS:
-            i += 2
-            continue
-        if not after_dd and tok.startswith("-") and tok != "-":
-            i += 1
-            continue
-        if tok == "-":
-            return True
-        has_file = True
-        i += 1
-    return not has_file
+    # Reject any pipeline stage (`|`) or fd duplication (`<&` / `>&`) — fail closed.
+    if len(_split_pipe_stages_with_spans(clean, 0)) > 1:
+        return False
+    if re.search(r"(?:<&|>&)", clean):
+        return False
+    _word = r"""(?:'[^']*'|"[^"]*"|\\.|[^\s;|&()<>]+)+"""
+    arg_text = re.sub(
+        rf"""(?:(?<=^)|(?<=[\s;|&({{}}]))\d*(?:<<<\s*{_word}|<<-?\s*{_word}|<>\s*{_word}|<\s*{_word})""",
+        " ",
+        clean,
+    )
+    arg_text = re.sub(rf"(?<=\S)<<-?\s*{_word}", " ", arg_text)
+    groups = command_groups(arg_text, shell)
+    if len(groups) != 1:
+        return False
+    tokens = literal_invocation(groups[0], shell, scan_budget, dict(inherited))
+    if not tokens:
+        return False
+    exe = os.path.basename(tokens[0]).lower()
+    return exe in _SAFE_NON_INTERPRETER_DATA_EXES
 
 
-def _stage_invocation(
+def _extract_stage_env(
     stage_text: str,
     shell: str,
     scan_budget: list[int],
@@ -698,62 +635,51 @@ def _stage_invocation(
     *,
     command_groups: Callable[[str, str], list[str]],
     literal_invocation: Callable[[str, str, list[int], dict[str, str]], list[str]],
-) -> tuple[tuple[str, int] | None, list[str], dict[str, str]]:
-    """Return ``((shell, fd)_or_None, tokens, effective_assignments)`` for one pipe stage."""
-    # Strip trailing comments and normalize continuations + compact redirections.
-    cleaned = _strip_unquoted_comment(stage_text)
-    cleaned = re.sub(r"\\\r?\n", "", cleaned)
-    # Remove redirections like `3<<'EOF'`, `<<'EOF'`, `<& 3`, `</dev/null` from argv tokens.
-    _word = r"""(?:'[^']*'|"[^"]*"|\\.|[^\s;|&()<>]+)"""
+) -> dict[str, str]:
+    """Collect effective ``GH_REPO``/``GH_HOST`` env assignments from a heredoc header stage."""
+    clean = re.sub(r"\\\r?\n", "", _strip_unquoted_comment(stage_text))
+    _word = r"""(?:'[^']*'|"[^"]*"|\\.|[^\s;|&()<>]+)+"""
     arg_text = re.sub(
-        rf"""(?:(?<=^)|(?<=[\s;|&({{}}]))\d*(?:<<<\s*{_word}|<<-?\s*{_word}|<&\s*(?:\d+|-)|<>\s*{_word}|<\s*{_word})""",
+        rf"""(?:(?<=^)|(?<=[\s;|&({{}}]))\d*(?:<<<\s*{_word}|<<-?\s*{_word}|<&\s*(?:\d+|-)|>&\s*(?:\d+|-)|<>\s*{_word}|<\s*{_word})""",
         " ",
-        cleaned,
+        clean,
     )
     arg_text = re.sub(rf"(?<=\S)<<-?\s*{_word}", " ", arg_text)
-    all_tokens: list[str] = []
-    assignments = dict(inherited)
+    merged = dict(inherited)
     for group in command_groups(arg_text, shell):
         local_env = dict(inherited)
         tokens = literal_invocation(group, shell, scan_budget, local_env)
-        if tokens:
-            # Capture inline `env KEY=VAL ...` assignments as well.
-            idx = 0
-            while idx < len(tokens) and os.path.basename(tokens[idx]).lower() == "env":
-                idx += 1
-                while idx < len(tokens):
-                    t = tokens[idx]
-                    if t == "--":
-                        idx += 1
-                        break
-                    if t in {"-u", "--unset"} and idx + 1 < len(tokens):
-                        local_env[tokens[idx + 1].upper()] = ""
-                        idx += 2
-                        continue
-                    if t.startswith("--unset="):
-                        local_env[t.split("=", 1)[1].upper()] = ""
-                        idx += 1
-                        continue
-                    if t in {"-i", "--ignore-environment"}:
-                        local_env = {k: "" for k in local_env}
-                        idx += 1
-                        continue
-                    if t.startswith("-"):
-                        idx += 1
-                        continue
-                    if "=" in t and not t.startswith("="):
-                        k, v = t.split("=", 1)
-                        local_env[k] = v
-                        idx += 1
-                        continue
+        idx = 0
+        while idx < len(tokens) and os.path.basename(tokens[idx]).lower() == "env":
+            idx += 1
+            while idx < len(tokens):
+                t = tokens[idx]
+                if t == "--":
+                    idx += 1
                     break
-            if not all_tokens:
-                all_tokens = tokens
-                assignments = local_env
-            target = posix_shell_script_fd(tokens)
-            if target is not None:
-                return target, tokens, local_env
-    return None, all_tokens, assignments
+                if t in {"-u", "--unset"} and idx + 1 < len(tokens):
+                    local_env[tokens[idx + 1].upper()] = ""
+                    idx += 2
+                    continue
+                if t.startswith("--unset="):
+                    local_env[t.split("=", 1)[1].upper()] = ""
+                    idx += 1
+                    continue
+                if t in {"-i", "--ignore-environment"}:
+                    local_env = {k: "" for k in local_env}
+                    idx += 1
+                    continue
+                if t.startswith("-"):
+                    idx += 1
+                    continue
+                if "=" in t and not t.startswith("="):
+                    k, v = t.split("=", 1)
+                    local_env[k] = v
+                    idx += 1
+                    continue
+                break
+        merged.update(local_env)
+    return merged
 
 
 def process_posix_heredocs(
@@ -769,75 +695,47 @@ def process_posix_heredocs(
     pending: list[tuple[str, str, dict[str, str]]],
     substitutions: list[bool],
 ) -> str:
-    """Strip POSIX heredoc payloads from ``command`` and queue executable expansions/stdin."""
+    """Mask provably data-only POSIX heredoc payloads; fail closed for all others."""
     _ = shell_segments
     stripped, heredocs, unterminated = posix_strip_heredocs(
         command, expr_end=expr_end, scan_budget=scan_budget,
     )
     if unterminated:
         substitutions[0] = True
-    by_header: dict[int, tuple[str, dict[int, int]]] = {}
-    for idx, (hid, header_line, body, is_quoted, _fd, h_off) in enumerate(heredocs):
+    for _hid, header_line, body, is_quoted, _fd, h_off in heredocs:
         if not is_quoted:
             expansions = scan_posix_heredoc_expansions(
                 body, expr_end=expr_end, scan_budget=scan_budget,
             )
             substitutions[0] |= bool(expansions)
             pending.extend((expr, shell, dict(inherited)) for expr in expansions)
-        if hid not in by_header:
-            by_header[hid] = (header_line, {})
-        by_header[hid][1][h_off] = idx
-
-    # For each distinct header occurrence, resolve each pipeline and pipe stage independently.
-    queued: set[tuple[int, str]] = set()
-    for _hid, (header_line, offset_map) in by_header.items():
         clean_header = _strip_unquoted_comment(header_line)
         trimmed = clean_header.rstrip()
         trailing_pipe = trimmed.endswith("|") and not trimmed.endswith("||")
-        for p_start, _p_end, p_text in split_top_level_pipelines_with_spans(clean_header):
-            if "<<" not in p_text:
-                continue
-            stages = _split_pipe_stages_with_spans(p_text, p_start)
-            pipe_carry: int | None = None
-            pipe_env: dict[str, str] = dict(inherited)
-            for s_start, _s_end, s_text in stages:
-                fd_map, stdin_redir = _stage_effective_fds(s_text, s_start, offset_map)
-                effective_in = fd_map.get(0) if stdin_redir else pipe_carry
-                target_info, tokens, stage_env = _stage_invocation(
-                    s_text, shell, scan_budget, inherited,
-                    command_groups=command_groups, literal_invocation=literal_invocation,
-                )
-                exe = os.path.basename(tokens[0]).lower() if tokens else ""
-                if target_info is not None:
-                    target_shell, script_fd = target_info
-                    src_idx = effective_in if script_fd == 0 else fd_map.get(script_fd)
-                    if src_idx is not None:
-                        key = (src_idx, target_shell)
-                        if key not in queued:
-                            queued.add(key)
-                            substitutions[0] = True
-                            pending.append((heredocs[src_idx][2], target_shell, dict(stage_env)))
-                elif (
-                    effective_in is not None
-                    and exe not in _SAFE_NON_INTERPRETER_DATA_EXES
-                    and exe not in {"bash", "sh"}
-                ):
-                    # Fail closed for unknown/obfuscated commands (e.g. `eval`).
-                    key = (effective_in, shell)
-                    if key not in queued:
-                        queued.add(key)
-                        substitutions[0] = True
-                        pending.append((heredocs[effective_in][2], shell, dict(stage_env)))
-                pipe_carry = effective_in if _filter_reads_stdin(exe, tokens) else None
-                pipe_env = dict(stage_env)
-            # If the pipeline continues across a newline (`cat <<'EOF' |\n...\nEOF\nbash`),
-            # fail closed by queueing any carried stdin heredoc as shell source.
-            if trailing_pipe and pipe_carry is not None:
-                key = (pipe_carry, shell)
-                if key not in queued:
-                    queued.add(key)
-                    substitutions[0] = True
-                    pending.append((heredocs[pipe_carry][2], shell, dict(pipe_env)))
+        owning_pipeline = ""
+        for p_start, p_end, p_text in split_top_level_pipelines_with_spans(clean_header):
+            if p_start <= h_off < p_end:
+                owning_pipeline = p_text
+                break
+        if (
+            not trailing_pipe
+            and owning_pipeline
+            and _is_plain_data_heredoc_pipeline(
+                owning_pipeline, shell, scan_budget, inherited,
+                command_groups=command_groups, literal_invocation=literal_invocation,
+            )
+        ):
+            # Provably non-piped, non-interpreter data command (e.g. `cat <<'EOF'`,
+            # `gh pr comment --body-file - <<'EOF'`): keep body masked as literal data.
+            continue
+        # Fail closed for all interpreter/piped/fd-dup/ambiguous heredocs: queue body
+        # with the stage's effective environment assignments so no execution vector bypasses.
+        stage_env = _extract_stage_env(
+            owning_pipeline or clean_header, shell, scan_budget, inherited,
+            command_groups=command_groups, literal_invocation=literal_invocation,
+        )
+        substitutions[0] = True
+        pending.append((body, shell, stage_env))
     return stripped
 
 
