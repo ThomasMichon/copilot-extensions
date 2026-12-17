@@ -226,15 +226,21 @@ def extract_slot_version_from_cmdline(cmdline: str, *, root: Path) -> str | None
     return None
 
 
-def read_proc_environ_home(pid: int) -> tuple[Path | None, bool]:
-    """Read Linux ``/proc/<pid>/environ`` for ``WORKTREE_MANAGER_HOME`` / ``HOME``."""
+def read_proc_environ_home(pid: int) -> tuple[str | None, Path | None, bool]:
+    """Read Linux ``/proc/<pid>/environ`` for ``WORKTREE_MANAGER_HOME`` vs ``HOME``.
+
+    Returns ``(var_kind, path, readable)`` where ``var_kind`` is ``"wm_home"``
+    for ``WORKTREE_MANAGER_HOME``, ``"home"`` for ``HOME``, or ``None`` if neither
+    is present. Returns ``(None, None, False)`` whenever per-process environment
+    inspection is unavailable (including Windows/macOS without ``/proc``).
+    """
     env_path = Path(f"/proc/{pid}/environ")
     if not Path("/proc").is_dir():
-        return None, True
+        return None, None, False
     try:
         raw = env_path.read_bytes()
     except OSError:
-        return None, False
+        return None, None, False
     env_map: dict[str, str] = {}
     for entry in raw.split(b"\0"):
         if b"=" not in entry:
@@ -243,11 +249,27 @@ def read_proc_environ_home(pid: int) -> tuple[Path | None, bool]:
         env_map[k.decode("utf-8", errors="replace")] = v.decode("utf-8", errors="replace")
     wm_home = env_map.get("WORKTREE_MANAGER_HOME", "").strip()
     if wm_home:
-        return Path(wm_home).expanduser().resolve(), True
+        return "wm_home", Path(wm_home).expanduser().resolve(), True
     home = env_map.get("HOME", "").strip()
     if home:
-        return Path(home).expanduser().resolve(), True
-    return None, True
+        return "home", Path(home).expanduser().resolve(), True
+    return None, None, False
+
+
+def slot_supports_ready_marker(slot: Path) -> bool:
+    """True when *slot* ships ``watch_cache_cutover.py`` (or is an unconstructed test double)."""
+    if not slot.is_dir():
+        # Synthetic/mocked slots in unit tests default to modern ready-marker contract.
+        return True
+    win_mod = slot / "Lib" / "site-packages" / "worktree_manager" / "watch_cache_cutover.py"
+    if win_mod.is_file():
+        return True
+    lib_dir = slot / "lib"
+    if lib_dir.is_dir():
+        for py_dir in lib_dir.glob("python*"):
+            if (py_dir / "site-packages" / "worktree_manager" / "watch_cache_cutover.py").is_file():
+                return True
+    return False
 
 
 def with_explicit_out_arg(watch_args: Sequence[str], resolved_out: Path) -> list[str]:

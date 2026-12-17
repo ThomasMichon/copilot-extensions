@@ -205,7 +205,7 @@ def test_cutover_watch_caches_after_update_collapses_parent_child_and_validates_
     outcome = watch_cache_cutover.cutover_watch_caches_after_update(
         root=root,
         slot=new_slot,
-        process_lister=lambda: [(60916, cmd, "birth-60916", None), (74360, cmd, "birth-74360", None)],
+        process_lister=lambda: [(60916, cmd, "birth-60916", None, None), (74360, cmd, "birth-74360", None, None)],
         spawner=_spawner,
         terminator=_terminator,
         is_alive_fn=lambda pid: pid in alive,
@@ -260,8 +260,8 @@ def test_cutover_watch_caches_clears_dead_census_candidate_and_refuses_reused_pi
         root=root,
         slot=new_slot,
         process_lister=lambda: [
-            (55555, new_cmd, "dead-birth-55555", None),
-            (74360, old_cmd, "original-birth-74360", None),
+            (55555, new_cmd, "dead-birth-55555", None, None),
+            (74360, old_cmd, "original-birth-74360", None, None),
         ],
         spawner=_spawner,
         terminator=_terminator,
@@ -531,3 +531,91 @@ def test_watch_title_cache_does_not_publish_ready_marker_when_initial_read_fails
     assert calls >= 1
     assert res["ok"] is False
     assert watch_cache_cutover.read_watch_cache_marker(root, stop) is None
+
+
+def test_maybe_cutover_self_supports_rollback_to_pre_marker_slot_and_old_slot_after_advance(tmp_path: Path) -> None:
+    root = tmp_path / ".worktree-manager"
+    old_slot = root / "versions" / "0.17.0-dev1"
+    old_slot.mkdir(parents=True)  # No watch_cache_cutover.py inside -> pre-marker rollback slot.
+    out_file = tmp_path / "title-cache.json"
+    alive: set[int] = {8001}
+    births: dict[int, str] = {8001: "b-8001"}
+
+    def _spawn_legacy(_r: Path, _s: Path, _a: Any) -> int:
+        alive.add(8002)
+        births[8002] = "b-8002"
+        return 8002
+
+    # Rollback from 0.18.2 -> 0.17.0 (pre-marker slot) succeeds without waiting for a marker that 0.17.0 cannot write.
+    res = watch_cache_cutover.maybe_cutover_self(
+        root=root,
+        running_version="0.18.2-dev1",
+        project="demo-project",
+        out_path=out_file,
+        watch_args=["--project", "demo-project", "--out", str(out_file)],
+        version_reader=lambda _r: "0.17.0-dev1",
+        spawner=_spawn_legacy,
+        is_alive_fn=lambda pid: pid in alive,
+        start_time_fn=lambda pid: births.get(pid),
+        ready_timeout_s=0.05,
+        sleep_fn=lambda _s: None,
+        my_pid=8001,
+    )
+    assert res == {
+        "action": "cutover",
+        "from_version": "0.18.2-dev1",
+        "to_version": "0.17.0-dev1",
+        "replacement_pid": 8002,
+    }
+
+
+def test_cutover_watch_caches_preserves_wm_home_vs_home_and_skips_uninspectable_env(tmp_path: Path) -> None:
+    root = tmp_path / ".worktree-manager"
+    wm_override = tmp_path / "custom-wm-cache"
+    wm_override.mkdir()
+    old_launcher = root / "versions" / "0.16.22-dev1" / ".runtime-bootstrap" / "runtime_launcher.py"
+    new_slot = root / "versions" / "0.18.2-dev1"
+    old_cmd = f'python "{old_launcher}" -m worktree_manager terminal watch-cache --project demo-project'
+
+    # 1. Unavailable environment inspection -> incumbent preserved (skipped, never retargeted).
+    uninsp = watch_cache_cutover.cutover_watch_caches_after_update(
+        root=root,
+        slot=new_slot,
+        process_lister=lambda: [(9101, old_cmd, "b-9101", None)],
+        env_reader=lambda _pid: (None, None, False),
+        is_alive_fn=lambda _p: True,
+        start_time_fn=lambda _p: "b-9101",
+    )
+    assert uninsp["outcome"] == "noop"
+    assert uninsp["skipped"][0]["reason"] == "unresolvable-cache-destination"
+
+    # 2. WORKTREE_MANAGER_HOME=/custom-wm-cache -> /custom-wm-cache/terminal-bridge-cache/demo-project.json (NO extra .worktree-manager).
+    expected_wm_out = (wm_override / "terminal-bridge-cache" / "demo-project.json").resolve()
+    key = watch_cache_cutover.watch_cache_key("demo-project", expected_wm_out)
+    forwarded: list[list[str]] = []
+    alive: set[int] = {9101}
+    births: dict[int, str] = {9101: "b-9101"}
+
+    def _spawn(r: Path, slot: Path, args: Any) -> int:
+        forwarded.append(list(args))
+        alive.add(9102)
+        births[9102] = "b-9102"
+        watch_cache_cutover.record_watch_cache_marker(
+            r, key, pid=9102, version=slot.name, watch_args=list(args),
+            out_path=expected_wm_out, start_time="b-9102", ready=True,
+        )
+        return 9102
+
+    migrated = watch_cache_cutover.cutover_watch_caches_after_update(
+        root=root,
+        slot=new_slot,
+        process_lister=lambda: [(9101, old_cmd, "b-9101", None)],
+        env_reader=lambda _pid: ("wm_home", wm_override, True),
+        spawner=_spawn,
+        terminator=lambda pid, b: births.get(pid) == b,
+        is_alive_fn=lambda pid: pid in alive,
+        start_time_fn=lambda pid: births.get(pid),
+        ready_timeout_s=0.5,
+    )
+    assert migrated["outcome"] == "cutover"
+    assert forwarded == [["--project", "demo-project", "--out", str(expected_wm_out)]]

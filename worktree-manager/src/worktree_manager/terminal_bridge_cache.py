@@ -639,9 +639,9 @@ def watch_title_cache(
 
             manager_root = current_slot.parent.parent
             slot_name = current_slot.name
-            startup_selected = current_version(manager_root)
+            explicit_prev = os.environ.pop(watch_cache_cutover.ACTIVATING_FROM_ENV_VAR, "").strip()
             pending_activation_prev: list[str | None] = [
-                startup_selected if startup_selected and startup_selected != slot_name else None
+                explicit_prev if explicit_prev and explicit_prev != slot_name else None
             ]
             watch_args = watch_cache_cutover.build_watch_cache_args(
                 project=project,

@@ -47,9 +47,12 @@ build_watch_cache_args = watch_cache_process.build_watch_cache_args
 parse_watch_cache_cmdline = watch_cache_process.parse_watch_cache_cmdline
 extract_slot_version_from_cmdline = watch_cache_process.extract_slot_version_from_cmdline
 _read_proc_environ_home = watch_cache_process.read_proc_environ_home
+slot_supports_ready_marker = watch_cache_process.slot_supports_ready_marker
 _with_explicit_out_arg = watch_cache_process.with_explicit_out_arg
 _resolve_out_path = watch_cache_process.resolve_out_path
 _list_watch_cache_processes = watch_cache_process.list_watch_cache_processes
+
+ACTIVATING_FROM_ENV_VAR = "WORKTREE_MANAGER_WATCH_CACHE_ACTIVATING_FROM"
 
 
 class WatchCacheCutoverError(RuntimeError):
@@ -223,6 +226,14 @@ def _marker_out_path_for_pid(root: Path, pid: int, birth: str | None) -> Path | 
     return None
 
 
+def _canonical_default_cache_path(project: str, *, var_kind: str, base_dir: Path) -> Path:
+    """Reconstruct ``default_title_cache_path`` without consulting the installer's ``os.environ``."""
+    safe_project = project.strip()
+    if var_kind == "wm_home":
+        return (base_dir.expanduser().resolve() / "terminal-bridge-cache" / f"{safe_project}.json").resolve()
+    return (base_dir.expanduser().resolve() / ".worktree-manager" / "terminal-bridge-cache" / f"{safe_project}.json").resolve()
+
+
 def _resolve_effective_out_path(
     project: str,
     raw_out: Path | None,
@@ -231,8 +242,9 @@ def _resolve_effective_out_path(
     pid: int,
     birth: str | None,
     cwd: Path | None,
-    env_home: Path | None = None,
+    env_home: Path | tuple[str, Path] | None = None,
     env_home_provided: bool = False,
+    env_reader: Callable[[int], tuple[str | None, Path | None, bool]] | None = None,
 ) -> tuple[Path | None, bool]:
     """Resolve the concrete cache file path for a discovered ``watch-cache`` process."""
     from .terminal_bridge_cache import default_title_cache_path
@@ -243,17 +255,17 @@ def _resolve_effective_out_path(
     if recorded is not None:
         return recorded, True
     if env_home_provided:
+        if isinstance(env_home, tuple):
+            kind, path = env_home
+            return _canonical_default_cache_path(project, var_kind=kind, base_dir=path), True
         if env_home is not None:
-            return default_title_cache_path(project, home_dir=env_home).expanduser().resolve(), True
+            return _canonical_default_cache_path(project, var_kind="home", base_dir=env_home), True
         return default_title_cache_path(project).expanduser().resolve(), True
-    proc_home, readable = _read_proc_environ_home(pid)
-    if not readable:
+    reader = env_reader if env_reader is not None else _read_proc_environ_home
+    var_kind, proc_path, readable = reader(pid)
+    if not readable or var_kind is None or proc_path is None:
         return None, False
-    if proc_home is not None:
-        if proc_home.name == ".worktree-manager":
-            return (proc_home / f"title-cache-{project}.json").resolve(), True
-        return default_title_cache_path(project, home_dir=proc_home).expanduser().resolve(), True
-    return default_title_cache_path(project).expanduser().resolve(), True
+    return _canonical_default_cache_path(project, var_kind=var_kind, base_dir=proc_path), True
 
 
 def spawn_watch_cache_slot(
@@ -261,6 +273,7 @@ def spawn_watch_cache_slot(
     root: Path,
     slot: Path,
     watch_args: Sequence[str],
+    activating_from: str | None = None,
 ) -> int | None:
     """Spawn a detached, headless ``terminal watch-cache`` on the constructed target *slot*."""
     from .self_install import _runtime_installer
@@ -281,8 +294,10 @@ def spawn_watch_cache_slot(
     ]
     env = mux_daemon_process.scrub_session_credentials(dict(os.environ))
     env["WORKTREE_MANAGER_ROOT"] = str(resolved_root)
-    for name in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "__PYVENV_LAUNCHER__"):
+    for name in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "__PYVENV_LAUNCHER__", ACTIVATING_FROM_ENV_VAR):
         env.pop(name, None)
+    if activating_from:
+        env[ACTIVATING_FROM_ENV_VAR] = activating_from
     env.update(extra_env)
     handle = spawn_daemon(
         argv,
@@ -336,6 +351,8 @@ def maybe_cutover_self(
     start_time_fn: Callable[[int], str | None] = process_birth_identity,
     ready_waiter: Callable[..., bool] | None = None,
     ready_timeout_s: float = DEFAULT_READY_TIMEOUT_S,
+    slot_supports_ready_fn: Callable[[Path], bool] = slot_supports_ready_marker,
+    sleep_fn: Callable[[float], None] = time.sleep,
     my_pid: int | None = None,
 ) -> dict[str, Any] | None:
     """Check if a newer runtime version is selected (or already active) and hand off cleanly.
@@ -414,20 +431,39 @@ def maybe_cutover_self(
         child_birth = start_time_fn(new_pid)
         if not child_birth:
             raise WatchCacheCutoverError(f"could not capture birth identity for replacement pid {new_pid}")
-        ready = wait_fn(
-            resolved_root,
-            key,
-            expected_pid=new_pid,
-            expected_version=selected,
-            expected_start_time=child_birth,
-            timeout_s=ready_timeout_s,
-            is_alive_fn=is_alive_fn,
-            start_time_fn=start_time_fn,
-        )
-        if not ready:
-            _terminate_pid_if_identity(new_pid, expected_start_time=child_birth, start_time_fn=start_time_fn)
-            raise WatchCacheCutoverError(
-                f"watch-cache replacement pid {new_pid} for {selected} did not publish ready acknowledgement"
+        if slot_supports_ready_fn(target_slot):
+            ready = wait_fn(
+                resolved_root,
+                key,
+                expected_pid=new_pid,
+                expected_version=selected,
+                expected_start_time=child_birth,
+                timeout_s=ready_timeout_s,
+                is_alive_fn=is_alive_fn,
+                start_time_fn=start_time_fn,
+            )
+            if not ready:
+                _terminate_pid_if_identity(new_pid, expected_start_time=child_birth, start_time_fn=start_time_fn)
+                raise WatchCacheCutoverError(
+                    f"watch-cache replacement pid {new_pid} for {selected} did not publish ready acknowledgement"
+                )
+        else:
+            # Compatibility path for rollback to a pre-marker slot: verify the replacement
+            # stays alive with its original birth identity across a short stabilization window.
+            sleep_fn(min(0.25, max(0.01, ready_timeout_s)))
+            if not is_alive_fn(new_pid) or start_time_fn(new_pid) != child_birth:
+                raise WatchCacheCutoverError(
+                    f"legacy watch-cache replacement pid {new_pid} for {selected} exited during startup"
+                )
+            record_watch_cache_marker(
+                resolved_root,
+                key,
+                pid=new_pid,
+                version=selected,
+                watch_args=watch_args,
+                out_path=resolved_out,
+                start_time=child_birth,
+                ready=True,
             )
         return {
             "action": "cutover",
@@ -448,7 +484,7 @@ def cutover_watch_caches_after_update(
         Sequence[
             tuple[int, str]
             | tuple[int, str, str | None, Path | None]
-            | tuple[int, str, str | None, Path | None, Path | None]
+            | tuple[int, str, str | None, Path | None, Path | tuple[str, Path] | None]
         ],
     ] | None = None,
     spawner: Callable[[Path, Path, Sequence[str]], int | None] | None = None,
@@ -457,8 +493,11 @@ def cutover_watch_caches_after_update(
     start_time_fn: Callable[[int], str | None] = process_birth_identity,
     ready_waiter: Callable[..., bool] | None = None,
     ready_timeout_s: float = DEFAULT_READY_TIMEOUT_S,
+    env_reader: Callable[[int], tuple[str | None, Path | None, bool]] | None = None,
 ) -> dict[str, Any]:
     """Restart any running ``watch-cache`` processes pinned to older slots under *root*."""
+    from .self_install import current_version
+
     resolved_root = mux_daemon_process.selected_root(root)
     target_version = slot.name
     if process_lister is None:
@@ -469,10 +508,12 @@ def cutover_watch_caches_after_update(
         if not has_other_slots and not _state_dir(resolved_root).is_dir():
             return {"outcome": "noop", "reason": "no-older-slots", "cutovers": []}
     lister = process_lister if process_lister is not None else _list_watch_cache_processes
+    pre_sel = current_version(resolved_root)
+    activating_from = pre_sel if pre_sel and pre_sel != target_version else None
     spawn_fn = (
         spawner
         if spawner is not None
-        else (lambda r, s, a: spawn_watch_cache_slot(root=r, slot=s, watch_args=a))
+        else (lambda r, s, a: spawn_watch_cache_slot(root=r, slot=s, watch_args=a, activating_from=activating_from))
     )
     term_fn = (
         terminator
@@ -487,7 +528,7 @@ def cutover_watch_caches_after_update(
 
     for entry in lister():
         env_home_provided = False
-        proc_env_home: Path | None = None
+        proc_env_home: Path | tuple[str, Path] | None = None
         if len(entry) == 2:
             pid, cmdline = entry
             proc_birth = start_time_fn(pid)
@@ -515,6 +556,7 @@ def cutover_watch_caches_after_update(
             cwd=proc_cwd,
             env_home=proc_env_home,
             env_home_provided=env_home_provided,
+            env_reader=env_reader,
         )
         if not resolvable or resolved_out is None:
             reason = "unresolvable-relative-out" if raw_out is not None else "unresolvable-cache-destination"
