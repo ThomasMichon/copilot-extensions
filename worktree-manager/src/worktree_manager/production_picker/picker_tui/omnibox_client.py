@@ -17,7 +17,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from worktree_manager.pane_lifecycle import _resolve_local_bridge_endpoint
+from worktree_manager.pane_lifecycle import (
+    _is_absent_or_ordinary_dir,
+    _is_ordinary_dir,
+    _normalize_root_path,
+    _reads_new_footprint_selector,
+    _resolve_local_bridge_endpoint,
+)
 
 OmniboxOutcome = Literal[
     "create-worktree",
@@ -254,6 +260,38 @@ def route_prompt(
     return parse_verdict(parsed)
 
 
+def _format_host_port_url(bind: str, port: int) -> str:
+    """Format an HTTP base URL from a routing-table bind host and port.
+
+    Matches ``zdd.routing.Endpoint.base_url``: wildcard binds map to loopback
+    (``0.0.0.0`` -> ``127.0.0.1``, ``::`` -> ``::1``), specific addresses are
+    preserved, and IPv6 literals are bracketed per RFC 3986.
+    """
+    host = bind.strip()
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    if host in ("", "0.0.0.0"):
+        host = "127.0.0.1"
+    elif host == "::":
+        host = "::1"
+    if ":" in host:
+        return f"http://[{host}]:{port}"
+    return f"http://{host}:{port}"
+
+
+def _url_from_active_node(node: Mapping[str, Any]) -> str:
+    """Extract a normalized HTTP base URL from one ``active.json`` record."""
+    raw_u = node.get("url")
+    if isinstance(raw_u, str) and raw_u.strip():
+        return raw_u.strip().rstrip("/")
+    port = node.get("port")
+    if isinstance(port, int) and not isinstance(port, bool) and 1 <= port <= 65535:
+        raw_bind = node.get("bind")
+        bind = raw_bind if isinstance(raw_bind, str) else ""
+        return _format_host_port_url(bind, port)
+    return ""
+
+
 def _parse_dispatch_endpoint_spec(spec: str) -> str:
     """Parse an agent-dispatch endpoint spec (bare ``host:port``, ``tcp:host:port``, or HTTP URL)."""
     cleaned = spec.strip()
@@ -261,17 +299,58 @@ def _parse_dispatch_endpoint_spec(spec: str) -> str:
         return ""
     if cleaned.startswith(("http://", "https://")):
         return cleaned.rstrip("/")
-    if cleaned.startswith("tcp:"):
-        host_port = cleaned[4:].strip()
-        if ":" in host_port:
-            return f"http://{host_port}".rstrip("/")
-        return ""
-    # Bare TCP host:port published by Endpoint.to_record() (e.g. "127.0.0.1:19848")
-    if ":" in cleaned and "://" not in cleaned and not cleaned.startswith("/"):
-        host, _, port_str = cleaned.rpartition(":")
-        if host and port_str.isdigit() and 1 <= int(port_str) <= 65535:
-            return f"http://{cleaned}".rstrip("/")
+    host_port = cleaned[4:].strip() if cleaned.startswith("tcp:") else cleaned
+    if ":" in host_port and "://" not in host_port and not host_port.startswith("/"):
+        host, _, port_str = host_port.rpartition(":")
+        if host and port_str.isdigit():
+            port = int(port_str)
+            if 1 <= port <= 65535:
+                return _format_host_port_url(host, port)
     return ""
+
+
+def _select_new_footprint_root(home: Path, *parts: str) -> Path | None:
+    """Return ``home/.copilot-extensions/<parts...>`` when the new footprint is active."""
+    context = os.environ.get("COPILOT_EXTENSIONS_CONTEXT", "").strip()
+    agent_home = os.environ.get("AGENT_HOME", "").strip()
+    if context or (
+        agent_home and _normalize_root_path(agent_home) != _normalize_root_path(str(home))
+    ):
+        return None
+    suite = home / ".copilot-extensions"
+    if (
+        not _is_ordinary_dir(suite)
+        or not _reads_new_footprint_selector(suite / "install-footprint")
+        or (suite / "marketplaces").exists()
+        or (suite / "marketplaces").is_symlink()
+    ):
+        return None
+    cursor = suite
+    for part in parts:
+        cursor = cursor / part
+        if not _is_absent_or_ordinary_dir(cursor):
+            return None
+    return cursor
+
+
+def resolve_dispatch_install_dir(config_dir: Path | None = None) -> Path:
+    """Resolve the active local ``agent-dispatch`` install root.
+
+    Honors ``AGENT_DISPATCH_INSTALL_DIR``, then an explicit ``config_dir``,
+    then Manager's selected application footprint
+    (``~/.copilot-extensions/apps/agent-dispatch`` when ``install-footprint``
+    is ``new``), before falling back to ``~/.agent-dispatch``.
+    """
+    env_install = (os.environ.get("AGENT_DISPATCH_INSTALL_DIR") or "").strip()
+    if env_install:
+        return Path(env_install).expanduser()
+    if config_dir is not None:
+        return config_dir
+    home = Path.home()
+    selected = _select_new_footprint_root(home, "apps", "agent-dispatch")
+    if selected is not None:
+        return selected
+    return home / ".agent-dispatch"  # marketplace-isolation: allow legacy-compatibility
 
 
 def resolve_dispatch_endpoint(config_dir: Path | None = None) -> tuple[str, str]:
@@ -281,7 +360,9 @@ def resolve_dispatch_endpoint(config_dir: Path | None = None) -> tuple[str, str]
     importing the sibling plugin:
       1. ``AGENT_DISPATCH_URL`` env override
       2. Active zdd routing table under ``AGENT_DISPATCH_ROUTING_DIR`` (or
-         selected ``AGENT_DISPATCH_INSTALL_DIR`` / ``config_dir``): ``active.json``
+         selected ``AGENT_DISPATCH_INSTALL_DIR`` / ``config_dir`` / active
+         application footprint): ``active.json`` (preserving ``bind`` and
+         mapping wildcards / bracketing IPv6 like ``zdd.routing.Endpoint``)
       3. ``AGENT_DISPATCH_ENDPOINT`` spec (``tcp:host:port``, ``host:port``, or URL)
       4. ``<run_dir>/endpoint.json`` (``AGENT_DISPATCH_RUN_DIR`` or
          ``<install_root>/run``) carrying ``{"transport": "tcp", "endpoint": "127.0.0.1:19848"}``
@@ -290,12 +371,7 @@ def resolve_dispatch_endpoint(config_dir: Path | None = None) -> tuple[str, str]
     env_url = (os.environ.get("AGENT_DISPATCH_URL") or "").strip().rstrip("/")
     env_token = (os.environ.get("AGENT_DISPATCH_TOKEN") or "").strip()
 
-    env_install = (os.environ.get("AGENT_DISPATCH_INSTALL_DIR") or "").strip()
-    install_root = (
-        Path(env_install).expanduser()
-        if env_install
-        else (config_dir if config_dir is not None else (Path.home() / ".agent-dispatch"))
-    )
+    install_root = resolve_dispatch_install_dir(config_dir)
     env_routing = (os.environ.get("AGENT_DISPATCH_ROUTING_DIR") or "").strip()
     routing_root = Path(env_routing).expanduser() if env_routing else install_root
     env_run = (os.environ.get("AGENT_DISPATCH_RUN_DIR") or "").strip()
@@ -309,14 +385,13 @@ def resolve_dispatch_endpoint(config_dir: Path | None = None) -> tuple[str, str]
         try:
             active_doc = json.loads(active_file.read_text(encoding="utf-8"))
             if isinstance(active_doc, Mapping):
-                active_node = active_doc.get("active")
-                if isinstance(active_node, Mapping):
-                    raw_u = active_node.get("url")
-                    port = active_node.get("port")
-                    if isinstance(raw_u, str) and raw_u.strip():
-                        url = raw_u.strip().rstrip("/")
-                    elif isinstance(port, int) and 1 <= port <= 65535:
-                        url = f"http://127.0.0.1:{port}"
+                for key in ("active", "previous"):
+                    node = active_doc.get(key)
+                    if isinstance(node, Mapping):
+                        candidate = _url_from_active_node(node)
+                        if candidate:
+                            url = candidate
+                            break
         except (OSError, ValueError):
             pass
 

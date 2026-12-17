@@ -812,3 +812,232 @@ def test_dispatch_endpoint_discovery_repo_lane_and_review_mode_refusal(
         assert steward_app.result["options"]["seed_prompt"] == "Fleet health summary"
 
     asyncio.run(_run_cancel_and_review())
+
+
+def test_omnibox_footprint_bind_repo_lane_decide_and_draft_generation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from worktree_manager.production_picker import context as picker_context
+    from worktree_manager.production_picker.picker_tui.omnibox_dispatch import (
+        PickerScreenOmniboxMixin,
+        resolve_project_repo_lane,
+    )
+
+    for var in (
+        "AGENT_DISPATCH_URL",
+        "AGENT_DISPATCH_TOKEN",
+        "AGENT_DISPATCH_ENDPOINT",
+        "AGENT_DISPATCH_INSTALL_DIR",
+        "AGENT_DISPATCH_ROUTING_DIR",
+        "AGENT_DISPATCH_RUN_DIR",
+        "COPILOT_EXTENSIONS_CONTEXT",
+        "AGENT_HOME",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    # 1. Without Dispatch env overrides, follow Manager's selected application
+    #    footprint (~/.copilot-extensions/apps/agent-dispatch) before ~/.agent-dispatch.
+    fake_home = tmp_path / "home"
+    legacy_dir = fake_home / ".agent-dispatch"
+    legacy_dir.mkdir(parents=True)
+    (legacy_dir / "active.json").write_text(
+        json.dumps({"active": {"bind": "127.0.0.1", "port": 11111}}), encoding="utf-8"
+    )
+    (legacy_dir / "token").write_text("legacy-tok\n", encoding="utf-8")
+
+    suite_dir = fake_home / ".copilot-extensions"
+    app_dir = suite_dir / "apps" / "agent-dispatch"
+    app_dir.mkdir(parents=True)
+    (suite_dir / "install-footprint").write_text("new\n", encoding="utf-8")
+    (app_dir / "active.json").write_text(
+        json.dumps({"active": {"bind": "127.0.0.2", "port": 19901}}), encoding="utf-8"
+    )
+    (app_dir / "token").write_text("app-tok\n", encoding="utf-8")
+    monkeypatch.setattr(Path, "home", lambda: fake_home)
+
+    url_fp, tok_fp = oc.resolve_dispatch_endpoint()
+    assert url_fp == "http://127.0.0.2:19901"
+    assert tok_fp == "app-tok"
+
+    # Removing install-footprint falls back to legacy ~/.agent-dispatch
+    (suite_dir / "install-footprint").unlink()
+    url_leg, tok_leg = oc.resolve_dispatch_endpoint()
+    assert url_leg == "http://127.0.0.1:11111"
+    assert tok_leg == "legacy-tok"
+
+    # 2. active.json bind normalization matches zdd.routing.Endpoint.base_url
+    bind_cases = [
+        ("127.0.0.2", 19847, "http://127.0.0.2:19847"),
+        ("0.0.0.0", 19847, "http://127.0.0.1:19847"),
+        ("::", 19847, "http://[::1]:19847"),
+        ("::1", 19847, "http://[::1]:19847"),
+        ("fd00::5", 19847, "http://[fd00::5]:19847"),
+    ]
+    for idx, (bind, port, expected) in enumerate(bind_cases):
+        bdir = tmp_path / f"bind-{idx}"
+        bdir.mkdir()
+        (bdir / "active.json").write_text(
+            json.dumps({"active": {"bind": bind, "port": port}}), encoding="utf-8"
+        )
+        got_url, _ = oc.resolve_dispatch_endpoint(config_dir=bdir)
+        assert got_url == expected
+
+    # 3. Canonical repository lane resolution when project name differs from repo lane
+    reg_dir = fake_home / ".agent-worktrees"
+    reg_dir.mkdir(parents=True)
+    (reg_dir / "projects.yaml").write_text(
+        "projects:\n  my-custom-project:\n    repo_name: upstream-slug\n",
+        encoding="utf-8",
+    )
+    (reg_dir / "repos.yaml").write_text(
+        "repos:\n  upstream-slug:\n    remote: git@github.com:AcmeOrg/RealRepo.git\n",
+        encoding="utf-8",
+    )
+    assert resolve_project_repo_lane("my-custom-project", home_dir=fake_home) == (
+        "github.com/AcmeOrg/RealRepo"
+    )
+
+    # End-to-end Queue dispatch resolves canonical lane off-thread using context.project()
+    picker_context.set_project("my-custom-project")
+    try:
+        posted_lanes: list[tuple[str, str, str, int]] = []
+        ui_tid = threading.get_ident()
+
+        class _LanePicker(PickerScreenOmniboxMixin):
+            def __init__(self) -> None:
+                self.notices: list[str] = []
+                self.pending_callbacks: list[tuple[Any, Any]] = []
+
+            def notify(self, msg: str, **_kw: Any) -> None:
+                self.notices.append(msg)
+
+            def _run_bg(self, _label: str, work: Any, done: Any, **_kw: Any) -> None:
+                box: list[Any] = []
+
+                def _runner() -> None:
+                    box.append(work())
+
+                t = threading.Thread(target=_runner)
+                t.start()
+                t.join(timeout=2.0)
+                done(box[0])
+
+        lp = _LanePicker()
+
+        def _capture_lane(
+            prompt_text: str, *, repo: str, dedup_key: str | None = None
+        ) -> dict[str, str]:
+            posted_lanes.append((prompt_text, repo, dedup_key or "", threading.get_ident()))
+            return {"id": "task-lane-1"}
+
+        lp._handle_omnibox_result(
+            OmniboxResult("queue-task", "Run nightly sync", None, None),
+            queue_fn=_capture_lane,
+        )
+        assert len(posted_lanes) == 1
+        assert posted_lanes[0][1] == "github.com/AcmeOrg/RealRepo"
+        assert posted_lanes[0][3] != ui_tid
+    finally:
+        picker_context.reset()
+
+    # 4. _decide returning truthy without exiting (async confirm_before_effect)
+    #    retains _omnibox_last_prompt across create, route, and steward outcomes.
+    class _AsyncDecidePicker(PickerScreenOmniboxMixin):
+        def __init__(self) -> None:
+            self.decisions: list[dict[str, Any]] = []
+            self.data: list[dict[str, Any]] = [
+                {
+                    "raw": {"id": "wt-1", "status": "active", "role": "steward"},
+                    "id4": "wt-1",
+                    "machine": "Local",
+                    "env": "WSL",
+                    "title": "Steward",
+                    "mux_live": False,
+                    "source_kind": "machine-ssh",
+                }
+            ]
+
+            class _Src:
+                def is_local(self, _m: str, _e: str) -> bool:
+                    return True
+
+            self.src = _Src()
+
+        def create_target(self) -> tuple[str, str]:
+            return ("Local", "WSL")
+
+        def _find_internal_worktree(self, wid: str | None) -> tuple[dict[str, Any] | None, str]:
+            for row in self.data:
+                if (row.get("raw") or {}).get("id") == wid:
+                    return row, ""
+            return None, "missing"
+
+        def _resume_decision(self, rec: dict[str, Any], *, seed_prompt: str = "") -> dict[str, Any]:
+            return {"action": "resume", "worktree_id": rec["raw"]["id"], "seed_prompt": seed_prompt}
+
+        def _decide(self, decision: dict[str, Any], *, surface: str = "picker-action") -> bool:
+            self.decisions.append({**decision, "surface": surface})
+            return True
+
+        def notify(self, _msg: str, **_kw: Any) -> None:
+            return None
+
+    adp = _AsyncDecidePicker()
+    adp._handle_omnibox_result(OmniboxResult("create-worktree", "Keep create draft", None, None))
+    assert getattr(adp, "_omnibox_last_prompt", "") == "Keep create draft"
+    adp._handle_omnibox_result(OmniboxResult("route-existing", "Keep route draft", "wt-1", None))
+    assert getattr(adp, "_omnibox_last_prompt", "") == "Keep route draft"
+    adp._handle_omnibox_result(OmniboxResult("steward-answer", "Keep steward draft", None, None))
+    assert getattr(adp, "_omnibox_last_prompt", "") == "Keep steward draft"
+
+    # 5. Monotonic _omnibox_draft_gen prevents stale async Queue callbacks (both
+    #    success and failure) from clobbering a newer draft while still settling
+    #    their own dedup_key slots.
+    class _StagedBgPicker(PickerScreenOmniboxMixin):
+        _omnibox_repo = "github.com/AcmeOrg/RealRepo"
+
+        def __init__(self) -> None:
+            self.jobs: list[tuple[Any, Any]] = []
+            self.notices: list[str] = []
+
+        def notify(self, msg: str, **_kw: Any) -> None:
+            self.notices.append(msg)
+
+        def _run_bg(self, _label: str, work: Any, done: Any, **_kw: Any) -> None:
+            self.jobs.append((work, done))
+
+    sbp = _StagedBgPicker()
+    # Stale success race: Queue A starts, newer Queue B supersedes draft, then A succeeds
+    sbp._handle_omnibox_result(
+        OmniboxResult("queue-task", "Task A", None, None),
+        queue_fn=lambda *_a, **_kw: {"id": "task-a"},
+    )
+    assert len(sbp._omnibox_pending_dedup) == 1  # type: ignore[attr-defined]
+    sbp._handle_omnibox_result(
+        OmniboxResult("queue-task", "Task B", None, None),
+        queue_fn=lambda *_a, **_kw: {"id": "task-b"},
+    )
+    assert getattr(sbp, "_omnibox_last_prompt", "") == "Task B"
+    work_a, done_a = sbp.jobs[0]
+    done_a(work_a())
+    assert ("github.com/AcmeOrg/RealRepo", "Task A") not in sbp._omnibox_pending_dedup  # type: ignore[attr-defined]
+    assert getattr(sbp, "_omnibox_last_prompt", "") == "Task B"
+
+    # Stale failure race: Queue C fails after newer draft D took over -> D preserved, C dedup kept
+    def _fail_c(*_a: Any, **_kw: Any) -> dict[str, Any]:
+        raise TimeoutError("boom")
+
+    sbp._handle_omnibox_result(
+        OmniboxResult("queue-task", "Task C", None, None),
+        queue_fn=_fail_c,
+    )
+    sbp._handle_omnibox_result(
+        OmniboxResult("steward-answer", "Newer Draft D", None, None),
+    )
+    assert getattr(sbp, "_omnibox_last_prompt", "") == "Newer Draft D"
+    work_c, done_c = sbp.jobs[2]
+    done_c(work_c())
+    assert ("github.com/AcmeOrg/RealRepo", "Task C") in sbp._omnibox_pending_dedup  # type: ignore[attr-defined]
+    assert getattr(sbp, "_omnibox_last_prompt", "") == "Newer Draft D"
+
