@@ -41,6 +41,11 @@ if [[ "$queue_aware" == 1 ]]; then
     slot="$root/foundation/versions/$selected"
     _native_foundation_plain "$slot/.runtime-bootstrap/runtime_launcher.py" file
     _native_foundation_plain "$slot/.install-complete.json" file
+    if [[ "${__foundation_type[recovery_authority]:-null}" == string ]]; then
+        # A released record carries additive fields unknown to pre-PR incumbent parsers.
+        exec "$slot/bin/python" -I -B -X utf8 "$plugin/scripts/foundation-linux.py" \
+            --root "$root" --source "$plugin" --source-hash "$digest"
+    fi
     # The retained module owns queue-aware admission, not new source imports.
     exec "$slot/bin/python" -I -S -B -X utf8 "$slot/.runtime-bootstrap/runtime_launcher.py" \
         -m update_driver.foundation_linux --root "$root" --source "$plugin" --source-hash "$digest"

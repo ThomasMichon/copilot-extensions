@@ -65,10 +65,16 @@ class _EngineLaunchOptions(TypedDict, total=False):
     headless: bool
 
 
-def _current_authority(driver: Any, **kwargs: Any) -> Any:
+def _current_authority(driver: Any, *, manual_continuation: bool = False, **kwargs: Any) -> Any:
     inspect = getattr(driver, "current_authority", None)
     if not callable(inspect):
         raise driver.StateError("selected update driver lacks authority support")
+    if (
+        manual_continuation
+        and getattr(driver, "MANUAL_CONTINUATION_CAPABILITY", None)
+        == "update-driver.manual-continuation/v1"
+    ):
+        kwargs["manual_continuation"] = True
     return inspect(**kwargs)
 
 
@@ -650,6 +656,7 @@ def cmd_update_request(rest: list[str]) -> int:
         selected = _current_authority(
             driver,
             context=context.get("COPILOT_EXTENSIONS_CONTEXT", ""), cwd=source_anchor,
+            manual_continuation=not _automatic_arguments(forwarded) and "--auto" not in forwarded,
         )
         if selected.configured and selected.mode == "standalone":
             if "--no-project-controller" not in forwarded:

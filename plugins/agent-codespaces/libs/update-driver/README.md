@@ -156,6 +156,17 @@ creation, not an implicit permission migration or a read-only status side effect
   versions, or bound worker-launch fan-out. The opt-in changes no journal schema.
   Existing unsettled global fences refuse admission with `InterruptedError`;
   a detached caller cannot receive an apparently healthy receipt behind one.
+  Explicit manual requests (`repair=True`) are governed by authoritative
+  runtime replacement: once exclusive execution custody confirms no conflicting
+  writer holds `execution.lock`, manual admission attempts positive restart
+  settlement as an optimization, releases remaining unsettled queue or
+  foundation records with `recovery_authority='operator_repair'` without
+  replaying them or fabricating cleanup proof, and retains unrecoverable
+  corrupt/unsupported unguarded state under `retained-uncertain/` with outcome
+  marked unknown before establishing fresh incoming execution in the same
+  addressed root. Automatic requests (`repair=False`), active live writers,
+  corrupt update-authority-guarded databases and symlinked state files remain
+  strictly refused.
 - `run_explicit(spec, *, runner, root=None)` takes execution custody without
   waiting and runs only its own newly admitted request. An active custodian or
   ordinary pending work is busy; a running row found under acquired custody is
