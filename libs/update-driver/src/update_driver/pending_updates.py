@@ -216,12 +216,23 @@ def _normalized_cell(spec: RequestSpec) -> str:
     return str(receipt)
 
 
+def _is_superseding_eligible(spec: RequestSpec) -> bool:
+    if spec.backend not in {"manager", "engine", "engine-launch-update"}:
+        return False
+    if spec.backend == "engine-launch-update":
+        if "--no-update" in spec.argv or spec.argv[:1] in {
+            ("bootstrap",), ("reconcile",), ("staged",),
+        }:
+            return False
+    return True
+
+
 def prepare_scope_cache(
     spec: RequestSpec, runner: TrustedRunner, *, db_root: Path | None = None,
 ) -> dict[bool, str | None]:
     """Pre-resolve needed default Manager roots before taking the queue write lock."""
     cache: dict[bool, str | None] = {}
-    if spec.backend not in {"manager", "engine", "engine-launch-update"}:
+    if not _is_superseding_eligible(spec):
         return cache
     context = dict(spec.context)
     cell = context.get("COPILOT_EXTENSIONS_CONTEXT", "")
@@ -234,29 +245,26 @@ def prepare_scope_cache(
     if not db_file.is_file():
         return cache
     target_cell = _normalized_cell(spec)
-    try:
-        from .core import _database, _request
+    from .core import _database, _request
 
-        with _database(db_root, create=False) as db:
-            rows = db.execute(
-                """SELECT * FROM requests WHERE state='pending' AND started_at IS NULL
-                AND finished_at IS NULL AND boot_id IS NULL""",
-            ).fetchall()
-        for row in rows:
-            waiter = _request(row, db_root)
-            if waiter.spec.backend not in {"manager", "engine", "engine-launch-update"}:
-                continue
-            if _normalized_cell(waiter.spec) != target_cell:
-                continue
-            waiter_ctx = dict(waiter.spec.context)
-            if not waiter_ctx.get("WORKTREE_MANAGER_ROOT"):
-                _default_manager_scope_path(
-                    cell=waiter_ctx.get("COPILOT_EXTENSIONS_CONTEXT", ""),
-                    default_roots=cache,
-                )
-                break
-    except (OSError, sqlite3.Error, ValueError):
-        pass
+    with _database(db_root, create=False) as db:
+        rows = db.execute(
+            """SELECT * FROM requests WHERE state='pending' AND started_at IS NULL
+            AND finished_at IS NULL AND boot_id IS NULL""",
+        ).fetchall()
+    for row in rows:
+        waiter = _request(row, db_root)
+        if not _is_superseding_eligible(waiter.spec):
+            continue
+        if _normalized_cell(waiter.spec) != target_cell:
+            continue
+        waiter_ctx = dict(waiter.spec.context)
+        if not waiter_ctx.get("WORKTREE_MANAGER_ROOT"):
+            _default_manager_scope_path(
+                cell=waiter_ctx.get("COPILOT_EXTENSIONS_CONTEXT", ""),
+                default_roots=cache,
+            )
+            break
     return cache
 
 
@@ -268,13 +276,8 @@ def _update_scope(
 ) -> tuple[str, ...] | None:
     from .core import InvalidRequestError
 
-    if spec.backend not in {"manager", "engine", "engine-launch-update"}:
+    if not _is_superseding_eligible(spec):
         return None
-    if spec.backend == "engine-launch-update":
-        if "--no-update" in spec.argv or spec.argv[:1] in {
-            ("bootstrap",), ("reconcile",), ("staged",),
-        }:
-            return None
     context = dict(spec.context)
 
     def path(value: str) -> str:
@@ -356,7 +359,9 @@ def peek_next_request(root: Path, request_id: str | None) -> Any:
     """Read the next pending/selected request outside SQLite's write transaction."""
     from .core import _database, _request
 
-    with _database(root, create=True) as db:
+    if not (root / "queue.sqlite3").is_file():
+        return None
+    with _database(root, create=False) as db:
         row = (
             db.execute("SELECT * FROM requests WHERE id=?", (request_id,)).fetchone()
             if request_id is not None else db.execute(

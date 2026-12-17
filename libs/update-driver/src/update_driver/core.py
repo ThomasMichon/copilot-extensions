@@ -458,9 +458,9 @@ def enqueue(
         else:
             _exclusive_custody.assert_owned()
         _assert_foundation_clear(root, include_running=_exclusive_custody is not None)
-        scope_cache = _prepare_scope_cache(spec, runner, db_root=root)
         for attempt in (0, 1):
             try:
+                scope_cache = _prepare_scope_cache(spec, runner, db_root=root)
                 with _database(root, create=True) as db:
                     db.execute("BEGIN IMMEDIATE")
                     if _exclusive_custody is not None and db.execute(
