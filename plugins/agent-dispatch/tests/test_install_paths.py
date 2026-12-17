@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from agent_dispatch import config
 from agent_dispatch import procutil
 from agent_dispatch import telemetry
@@ -11,7 +13,9 @@ from agent_dispatch.registrar_discovery import registrar_dir
 from agent_dispatch.registrar_registry import registrar_dropins_dir
 
 
-def test_scoped_installations_derive_distinct_local_roots(monkeypatch, tmp_path):
+def test_scoped_installations_derive_distinct_local_roots(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
     first = tmp_path / "install-a"
     second = tmp_path / "install-b"
     for name in (
@@ -63,8 +67,8 @@ def test_scoped_installations_derive_distinct_local_roots(monkeypatch, tmp_path)
 
 
 def test_app_footprint_dispatch_ignores_stale_legacy_install_dir_override_under_new_selector(
-    monkeypatch, tmp_path,
-):
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
     from agent_dispatch import install_paths
 
     home = tmp_path / "home"
