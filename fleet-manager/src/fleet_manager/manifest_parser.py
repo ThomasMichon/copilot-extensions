@@ -113,7 +113,7 @@ def _load_yaml_documents(text: str) -> list[dict[str, object]]:
             "PyYAML is required to parse YAML fleet manifests; supply JSON or install PyYAML"
         ) from exc
 
-    class _UniqueKeySafeLoader(yaml_mod.SafeLoader):
+    class _UniqueKeySafeLoader(yaml_mod.SafeLoader):  # type: ignore[misc]
         def compose_node(self, parent: Any, index: Any) -> Any:
             if self.check_event(yaml_mod.AliasEvent):
                 raise PlanError("YAML aliases are not allowed in fleet manifests")

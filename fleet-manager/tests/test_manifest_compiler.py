@@ -523,7 +523,12 @@ spec:
 
 
 def test_pyproject_declares_manifest_yaml_extra_while_keeping_core_stdlib_only() -> None:
-    import tomllib
+    import sys
+
+    if sys.version_info >= (3, 11):
+        import tomllib
+    else:
+        import tomli as tomllib
 
     pyproject_path = Path(__file__).resolve().parents[1] / "pyproject.toml"
     data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
