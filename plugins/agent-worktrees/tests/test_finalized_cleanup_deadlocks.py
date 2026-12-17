@@ -34,6 +34,7 @@ from pr_test_helpers import _git
 from test_local_worktree_authority import local_worktree  # noqa: F401
 
 _creation_anchor_seed = fixture_source._creation_anchor_seed
+_native_list_mux_sessions = sessions._list_mux_sessions
 
 pytestmark = pytest.mark.usefixtures("git_only_mux")
 
@@ -353,6 +354,7 @@ def test_paired_cleanup_handles_combined_class_a_and_b_retired_grandparent(
     "primary-rmtree-only",
     "primary-open-follow-up",
     "primary-held-pair-claim",
+    "primary-missing-pair-claim",
     "primary-live-session",
     "companion-unmerged",
     "companion-dirty",
@@ -380,6 +382,10 @@ def test_paired_cleanup_refuses_legacy_retired_primary_on_safety_violations(
         for c in doc.get("resources") or []:
             if c.get("ref") == parent.pair_ref:
                 c["state"] = "active"
+        parent.yaml_path.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+    elif fault == "primary-missing-pair-claim":
+        doc = yaml.safe_load(parent.yaml_path.read_text(encoding="utf-8"))
+        doc["resources"] = []
         parent.yaml_path.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
     elif fault == "primary-live-session":
         monkeypatch.setattr(
@@ -491,9 +497,10 @@ def test_reap_pair_fast_skips_unfinalized_and_already_retired_without_locks(
 # Windows mux retry/timeout, WinError 5 retry, and Next-step guidance
 # ---------------------------------------------------------------------------
 
-def test_list_psmux_honors_caller_timeout(
+def test_list_mux_sessions_retries_once_on_transient_windows_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import platform
     from agent_remote_driver import mux_inventory, mux_observation
 
     calls: list[float] = []
@@ -509,6 +516,38 @@ def test_list_psmux_honors_caller_timeout(
     counts = psmux_observation.list_session_counts(timeout=5.0)
     assert counts == {"sess-a": 1}
     assert len(calls) == 1 and calls[0] > 1.5
+
+    # First-failure / second-success and persistent-failure in sessions._list_mux_sessions
+    monkeypatch.setattr(platform, "system", lambda: "Windows")
+    outcomes: list[dict[str, int] | None] = [None, {"sess-b": 0}]
+    seen_timeouts: list[float] = []
+
+    def flaky_counts(*, timeout: float = 5.0) -> dict[str, int] | None:
+        seen_timeouts.append(timeout)
+        return outcomes.pop(0) if outcomes else None
+
+    monkeypatch.setattr(psmux_observation, "list_session_counts", flaky_counts)
+    assert _native_list_mux_sessions(timeout=5.0) == {"sess-b": 0}
+    assert len(seen_timeouts) == 2 and seen_timeouts[0] == 5.0
+
+    # Persistent failure returns None after bounded retry.
+    seen_timeouts.clear()
+    assert _native_list_mux_sessions(timeout=5.0) is None
+    assert len(seen_timeouts) == 2
+
+
+def test_session_qualified_owner_ref_guidance_omits_unsupported_recovery_commands(
+    class_a_fixture: SimpleNamespace,
+) -> None:
+    class_a_fixture.data["owner_ref"] = "old-host/example/retired-parent#00000000-0000-4000-8000-000000000042"
+    class_a_fixture.ledger.write_text(yaml.safe_dump(class_a_fixture.data), encoding="utf-8")
+    loaded = tracking.load_record(class_a_fixture.ledger)
+    with pytest.raises(execution_spaces.ExecutionSpaceError) as exc_info:
+        execution_spaces.require_record_mutation(loaded, class_a_fixture.config)
+    msg = str(exc_info.value)
+    assert "Next step:" in msg
+    assert "inspect parent worktree" in msg
+    assert "--recover-retired-owner old-host" not in msg
 
 
 def test_atomic_json_write_retries_transient_windows_permission_error(

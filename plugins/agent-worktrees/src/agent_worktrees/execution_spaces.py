@@ -423,11 +423,20 @@ def require_record_mutation(record: Any, config: Any, *, recover_receiving: bool
                     and retained_checkout.resolve_retired_finalized_owner(owner, config, child=record) is not None
                 )
                 if not (retired_owner_authorized or authorizes_retired_parent(record, config) or retired_finalized_parent):
+                    if owner.session:
+                        guidance = (
+                            f"Next step: inspect parent worktree '{owner.project}/{owner.worktree_id}' "
+                            "(session-qualified owner refs are outside finalize --recover-retired-owner and "
+                            "doctor --repair-orphaned-owner) and confirm it is finalized with its claim settled."
+                        )
+                    else:
+                        guidance = (
+                            f"Next step: run 'agent-worktrees finalize {record.worktree_id} --recover-retired-owner "
+                            f"{record.owner_ref}' (archived parent) or 'agent-worktrees -p {record.repo} doctor "
+                            f"--repair-orphaned-owner {record.worktree_id} --fix' (missing parent)."
+                        )
                     raise ExecutionSpaceError(
-                        "owned local record requires its original receiving allocation or proven local parent. "
-                        f"Next step: run 'agent-worktrees finalize {record.worktree_id} --recover-retired-owner "
-                        f"{record.owner_ref}' (archived parent) or 'agent-worktrees -p {record.repo} doctor "
-                        f"--repair-orphaned-owner {record.worktree_id} --fix' (missing parent)."
+                        f"owned local record requires its original receiving allocation or proven local parent. {guidance}"
                     )
         return
     if reporting:

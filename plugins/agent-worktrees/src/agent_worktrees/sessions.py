@@ -1266,9 +1266,14 @@ def has_mux_session(
 def _list_mux_sessions(*, strict: bool = False, timeout: float = 5) -> dict[str, int] | None:
     """Return client counts, or None when passive listing is unavailable."""
     if platform.system() == "Windows":
+        import time
         from .psmux_observation import list_session_counts
 
-        return list_session_counts(timeout=timeout)
+        deadline = time.monotonic() + timeout
+        counts = list_session_counts(timeout=timeout)
+        if counts is None and (remaining := deadline - time.monotonic()) > 0.2:
+            counts = list_session_counts(timeout=remaining)
+        return counts
     import subprocess
     from agent_procutil import no_window_kwargs
     from .mux_list_result import is_empty_psmux_listing, is_empty_tmux_listing, parse_session_counts

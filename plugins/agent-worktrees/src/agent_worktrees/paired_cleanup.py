@@ -161,8 +161,12 @@ def _legacy_retired_primary(
             claim for claim in primary.resources
             if tracking.parse_claim_ref(claim.ref) == pair_ref
         ]
-        if any(
-            claim.state not in {"released", "abandoned", "at-rest"} or claim.handoff_bundle
+        if len(matching) != 1 or any(
+            claim.kind != "worktree"
+            or claim.metadata_opaque
+            or claim.has_producer
+            or claim.state not in {"released", "abandoned", "at-rest"}
+            or claim.handoff_bundle
             for claim in matching
         ):
             return False
@@ -180,6 +184,16 @@ def _legacy_retired_primary(
     return True
 
 
+def _legacy_probe_snapshot(record: tracking.WorktreeRecord) -> tuple[Any, ...]:
+    return (
+        _subject(record),
+        record.status,
+        record.follow_up,
+        tuple((c.kind, c.ref, c.state, c.handoff_bundle, c.metadata_opaque, c.has_producer) for c in record.resources),
+        _absent(record.worktree_path),
+    )
+
+
 def _prepare_members(
     members: tuple[tracking.WorktreeRecord, tracking.WorktreeRecord],
     paths: tuple[Path, Path], receipt_path: Path, configs: list[cfg.Config],
@@ -187,14 +201,23 @@ def _prepare_members(
     from . import root_chain, worktree_lifecycle
 
     legacy_retired = False
-    with ExitStack() as preparation:
+    with ExitStack() as lifecycle:
         for path in sorted(paths):
-            preparation.enter_context(worktree_lifecycle.guard(path))
-            preparation.enter_context(tracking._RecordLock(path, require_sidecar=True))
-        current = tuple(tracking.load_record(path) for path in paths)
-        if [_subject(member) for member in current] != [_subject(member) for member in members]:
-            raise ValueError("pair identity changed before joint admission")
-        if any(_absent(member.worktree_path) for member in current) and not receipt_path.exists():
+            lifecycle.enter_context(worktree_lifecycle.guard(path))
+        with ExitStack() as snapshot_locks:
+            for path in sorted(paths):
+                snapshot_locks.enter_context(tracking._RecordLock(path, require_sidecar=True))
+            current = tuple(tracking.load_record(path) for path in paths)
+            if [_subject(member) for member in current] != [_subject(member) for member in members]:
+                raise ValueError("pair identity changed before joint admission")
+            needs_legacy_probe = (
+                any(_absent(member.worktree_path) for member in current)
+                and not receipt_path.exists()
+            )
+            probed_snapshots = tuple(_legacy_probe_snapshot(m) for m in current) if needs_legacy_probe else None
+        if needs_legacy_probe:
+            # Perform Git and strict session probes outside the sidecar record locks
+            # while lifecycle/launch/finalization leases remain held.
             if not _legacy_retired_primary(current[0], current[1], configs):
                 raise ValueError(
                     "missing pair checkout requires an existing validated joint-cleanup receipt. "
@@ -202,18 +225,32 @@ def _prepare_members(
                     f"then retry 'agent-worktrees cleanup --worktree-id {current[0].worktree_id} --paired'."
                 )
             legacy_retired = True
-        if any(not member.creation_nonce for member in current):
-            if receipt_path.exists():
-                raise ValueError("retained receipt cannot be rebound to new pair incarnations")
-            for member in current:
-                if member.status != "finalized":
-                    raise ValueError("joint cleanup requires both members finalized before native migration")
-                _inactive(member)
-            for member in current:
-                if not root_chain._ensure_creation_nonce(member, member.repo):
-                    raise ValueError("native pair incarnation migration did not complete")
-            flush: Callable[[Iterable[Path]], None] = checkout_durability.files
-            flush(paths)
+        with ExitStack() as preparation:
+            for path in sorted(paths):
+                preparation.enter_context(tracking._RecordLock(path, require_sidecar=True))
+            current = tuple(tracking.load_record(path) for path in paths)
+            if [_subject(member) for member in current] != [_subject(member) for member in members]:
+                raise ValueError("pair identity changed before joint admission")
+            if probed_snapshots is not None and tuple(_legacy_probe_snapshot(m) for m in current) != probed_snapshots:
+                raise ValueError("pair state changed during legacy retirement verification; retry cleanup")
+            if any(_absent(member.worktree_path) for member in current) and not receipt_path.exists() and not legacy_retired:
+                raise ValueError(
+                    "missing pair checkout requires an existing validated joint-cleanup receipt. "
+                    f"Next step: verify the missing checkout is unregistered in Git and its branch is settled, "
+                    f"then retry 'agent-worktrees cleanup --worktree-id {current[0].worktree_id} --paired'."
+                )
+            if any(not member.creation_nonce for member in current):
+                if receipt_path.exists():
+                    raise ValueError("retained receipt cannot be rebound to new pair incarnations")
+                for member in current:
+                    if member.status != "finalized":
+                        raise ValueError("joint cleanup requires both members finalized before native migration")
+                    _inactive(member)
+                for member in current:
+                    if not root_chain._ensure_creation_nonce(member, member.repo):
+                        raise ValueError("native pair incarnation migration did not complete")
+                flush: Callable[[Iterable[Path]], None] = checkout_durability.files
+                flush(paths)
     return current[0], current[1], legacy_retired
 
 
