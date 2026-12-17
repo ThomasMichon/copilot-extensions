@@ -123,6 +123,7 @@ class FederationSpokeRuntime:
         self.spoke_id = _resolve_spoke_id(config)
         self.epoch = epoch or f"ep-{uuid.uuid4().hex[:12]}"
         self._enforce_active_routing = enforce_active_routing
+        self._observed_active_ownership = False
         self._local_token = (
             local_auth_token
             if local_auth_token is not None
@@ -183,11 +184,26 @@ class FederationSpokeRuntime:
 
                 from .config import config_dir
 
-                data = await asyncio.to_thread(routing.read_table, config_dir())
-                raw = data.get("active") if isinstance(data, dict) else None
-                ep = Endpoint.from_dict(raw) if isinstance(raw, dict) else None
-                if ep is not None and ep.pid is not None and ep.pid != _os.getpid():
-                    return False
+                my_pid = _os.getpid()
+                while not self._stop_event.is_set():
+                    if getattr(state, "shutting_down", False) or getattr(state, "draining", False):
+                        return False
+                    data = await asyncio.to_thread(routing.read_table, config_dir())
+                    raw = data.get("active") if isinstance(data, dict) else None
+                    ep = Endpoint.from_dict(raw) if isinstance(raw, dict) else None
+                    if ep is None or ep.pid is None:
+                        return True
+                    if ep.pid == my_pid:
+                        self._observed_active_ownership = True
+                        return True
+                    if self._observed_active_ownership:
+                        # Previously owned the active slot and have now been superseded.
+                        return False
+                    # Pre-publish startup (e.g. source-build replacement before server.started):
+                    # wait for initial route publication rather than exiting permanently.
+                    with contextlib.suppress(asyncio.TimeoutError):
+                        await asyncio.wait_for(self._stop_event.wait(), timeout=0.5)
+                return False
             except asyncio.CancelledError:
                 raise
             except Exception:

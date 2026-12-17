@@ -507,6 +507,64 @@ async def test_demoted_predecessor_stops_reconnecting_after_generation_handoff(
 
 
 @pytest.mark.asyncio
+async def test_replacement_startup_waits_for_initial_ownership_before_connecting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Before route publication, a replacement daemon waits for ownership rather than exiting."""
+    from zdd import routing as zdd_routing
+
+    app, _ = _make_app()
+    active_pid = {"pid": os.getpid() + 11111}  # Predecessor currently holds active.json
+
+    def _fake_read_table(_cfg_dir: Any) -> dict[str, Any]:
+        return {
+            "active": {
+                "bind": "127.0.0.1",
+                "pid": active_pid["pid"],
+                "port": 9123,
+                "generation": 2 if active_pid["pid"] == os.getpid() else 1,
+            }
+        }
+
+    monkeypatch.setattr(zdd_routing, "read_table", _fake_read_table)
+
+    connect_count = {"n": 0}
+    ws = _InMemoryWs()
+
+    @asynccontextmanager
+    async def _connect(_url: str, _headers: dict[str, str]) -> Any:
+        connect_count["n"] += 1
+        yield ws
+
+    runtime = FederationSpokeRuntime(
+        app,
+        app.state.config.federation,
+        ws_connector=_connect,
+        enforce_active_routing=True,
+        sync_poll_interval_s=60.0,
+        event_poll_interval_s=60.0,
+    )
+    runtime.start()
+    try:
+        # While predecessor still holds active.json, replacement stays alive and does not connect yet
+        await asyncio.sleep(0.1)
+        assert connect_count["n"] == 0
+        assert runtime.client._runner_task is not None
+        assert not runtime.client._runner_task.done()
+
+        # Once complete_source_start() publishes our PID, replacement connects immediately
+        active_pid["pid"] = os.getpid()
+        raw_h = await asyncio.wait_for(ws.to_hub.get(), timeout=3.0)
+        assert isinstance(parse_wire_frame(json.loads(raw_h)), HelloFrame)
+        await ws.to_spoke.put(HelloAckFrame(hub_id="hub-1", hub_epoch="he-1").model_dump_json())
+        assert await runtime.client.wait_connected(timeout=3.0)
+        assert connect_count["n"] == 1
+    finally:
+        ws.close()
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
 async def test_disconnect_after_enqueue_still_replays_ending_session_and_ws_blocks_redirects() -> None:
     """Disconnect after enqueueing ending frames must replay on reconnect; WS must refuse redirects."""
     from websockets.exceptions import InvalidStatus  # type: ignore[import-not-found]
