@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -200,6 +201,25 @@ def _resolve_local_bridge_endpoint(config_dir: Path | None = None) -> tuple[str,
     return f"http://127.0.0.1:{port}", token
 
 
+def _parse_observed_end_timestamp(entry: dict[str, Any] | None) -> float | None:
+    if not isinstance(entry, dict):
+        return None
+    observed_end = entry.get("observed_end")
+    if not isinstance(observed_end, dict):
+        return None
+    raw = observed_end.get("observed_at")
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        iso = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+        parsed = datetime.fromisoformat(iso)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.timestamp()
+    except ValueError:
+        return None
+
+
 def _notify_bridge_pane_exited(
     worktree_id: str,
     exit_code: int | None,
@@ -328,11 +348,15 @@ def admit(
     else:
         raise ValueError("Unsupported pane lifecycle boundary")
     entry: dict[str, Any] | None = None
+    observed_ended_at: float | None = None
     if result.get("applied"):
         try:
             entry = mappings.get_mapping(project, worktree_id, root=root, strict=True)
         except (OSError, ValueError):
             entry = None
+        observed_ended_at = _parse_observed_end_timestamp(entry)
+        if observed_ended_at is None:
+            observed_ended_at = time.time()
         try:
             from .mux_daemon_live import publish_live_observation
 
@@ -360,6 +384,7 @@ def admit(
                     mux_session=mux_session,
                     session_incarnation=session_incarnation,
                     pane_id=pane_id,
+                    pane_ended_at=observed_ended_at,
                 ),
             )
         if runtime is not None and exit_code is not None:

@@ -132,3 +132,66 @@ def test_resolve_local_bridge_config_dir_prefers_migrated_footprint_and_install_
     custom = tmp_path / "custom-install"
     monkeypatch.setenv("AGENT_BRIDGE_INSTALL_DIR", str(custom))
     assert pane_lifecycle._resolve_local_bridge_config_dir() == custom
+
+
+def test_pane_end_uses_observed_end_timestamp_so_successor_during_publish_is_fenced(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """pane_ended_at must come from observed_end.observed_at before publish_live_observation()."""
+    from datetime import datetime
+    import time
+
+    successor_registered_at: list[float] = []
+    observed_ts: list[float] = []
+
+    def _slow_publish(entry: dict[str, Any], *, ensure_monitor: bool, request_deadline_s: float) -> dict[str, Any]:
+        observed_end = entry.get("observed_end")
+        if isinstance(observed_end, dict) and isinstance(observed_end.get("observed_at"), str):
+            raw = observed_end["observed_at"]
+            observed_ts.append(datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp())
+            # Simulate monitor publication delay during which a replacement CLI registers
+            time.sleep(0.05)
+            successor_registered_at.append(time.time())
+        return {"applied": True}
+
+    monkeypatch.setattr(mux_daemon_live, "publish_live_observation", _slow_publish)
+
+    captured: list[dict[str, Any]] = []
+
+    def _fake_notify(worktree_id: str, exit_code: int | None, **kwargs: Any) -> dict[str, Any]:
+        captured.append({"worktree_id": worktree_id, "exit_code": exit_code, **kwargs})
+        return {"applied": True, "status": 200}
+
+    monkeypatch.setattr(pane_lifecycle, "_notify_bridge_pane_exited", _fake_notify)
+
+    started = pane_lifecycle.admit(
+        "start",
+        root=tmp_path,
+        expected_installation=None,
+        project="example",
+        worktree_id="wt-race",
+        mux_session="wt-race",
+        session_incarnation="$2:456",
+        pane_id="%2",
+        worktree_path=str(tmp_path / "wt-race"),
+        mux_bin="tmux",
+    )
+    assert started["result"]["applied"] is True
+    ended = pane_lifecycle.admit(
+        "end",
+        root=tmp_path,
+        expected_installation=started["installation"],
+        project="example",
+        worktree_id="wt-race",
+        mux_session="wt-race",
+        session_incarnation="$2:456",
+        pane_id="%2",
+        exit_code=0,
+    )
+    assert ended["result"]["applied"] is True
+    assert len(captured) == 1
+    assert len(observed_ts) == 1
+    assert len(successor_registered_at) == 1
+    # pane_ended_at matches persisted observed_end.observed_at and strictly precedes the successor
+    assert captured[0]["pane_ended_at"] == pytest.approx(observed_ts[0], abs=1e-6)
+    assert captured[0]["pane_ended_at"] < successor_registered_at[0]
