@@ -1114,6 +1114,33 @@ def test_omnibox_footprint_bind_repo_lane_decide_and_draft_generation(
     assert slot_picker._omnibox_pending_dedup.get(slot_key) == newer_key  # type: ignore[attr-defined]
     assert slot_key not in slot_picker._omnibox_inflight_slots  # type: ignore[attr-defined]
 
+    # 7. A -> B -> A coalescing keeps _omnibox_draft_gen strictly monotonic so B's
+    #    completion (success or failure) never clears or overwrites A's retained draft.
+    for b_outcome in (({"id": "task-b-ok"}, None), (None, "b timed out")):
+        aba_picker = _StagedBgPicker()
+        aba_picker._handle_omnibox_result(
+            OmniboxResult("queue-task", "Prompt A", None, None),
+            queue_fn=_record_and_ok,
+        )
+        aba_picker._handle_omnibox_result(
+            OmniboxResult("queue-task", "Prompt B", None, None),
+            queue_fn=_record_and_ok,
+        )
+        aba_picker._handle_omnibox_result(
+            OmniboxResult("queue-task", "Prompt A", None, None),
+            queue_fn=_record_and_ok,
+        )
+        assert len(aba_picker.jobs) == 2
+        assert getattr(aba_picker, "_omnibox_last_prompt", "") == "Prompt A"
+        # B settles first -> A's retained draft must remain untouched
+        _wb, db = aba_picker.jobs[1]
+        db(b_outcome)
+        assert getattr(aba_picker, "_omnibox_last_prompt", "") == "Prompt A"
+        # A then succeeds -> clears retained draft cleanly
+        _wa, da = aba_picker.jobs[0]
+        da(({"id": "task-a-ok"}, None))
+        assert getattr(aba_picker, "_omnibox_last_prompt", "") == ""
+
 
 def test_omnibox_client_bypasses_configured_http_proxy(
     monkeypatch: pytest.MonkeyPatch,
