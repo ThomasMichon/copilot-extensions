@@ -1147,6 +1147,28 @@ async def test_reused_pgid_refused_cross_project_collision_and_third_passing_buc
     await c.close()
     assert signaled == []
 
+    # 1b. Reused PID while proc.returncode still appears None must NOT receive SIGTERM
+    class UnsetReusedProc:
+        pid = 99991
+        returncode: int | None = None
+
+        def terminate(self) -> None:
+            raise AssertionError("unverified proc.terminate() must not be called on POSIX")
+
+        def kill(self) -> None:
+            raise AssertionError("unverified proc.kill() must not be called on POSIX")
+
+        async def wait(self) -> int:
+            self.returncode = 0
+            return 0
+
+    c_unset = PersistentDecisionClient(DecisionRouterConfig())
+    c_unset._proc = UnsetReusedProc()  # type: ignore[assignment]
+    c_unset._proc_pgid = 99991
+    c_unset._proc_start_time = 1000.0
+    await c_unset.close()
+    assert signaled == []
+
     # 2. Cross-project worktree ID collision fails closed instead of merging
     app = FastAPI()
     app.state.worktree_discovery_cache = SimpleNamespace(

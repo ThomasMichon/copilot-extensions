@@ -16,7 +16,7 @@ from typing import Any
 from agent_procutil import no_window_kwargs
 
 from .decision_config import DecisionRouterConfig
-from .procgroup import safe_killpg, terminate_windows_tree
+from .procgroup import terminate_windows_tree
 from .transport import _wrap_batch_for_windows
 
 log = logging.getLogger("agent-bridge")
@@ -287,28 +287,28 @@ class PersistentDecisionClient:
             if proc is not None:
                 pgid = owned_pgid or 0
                 if proc.returncode is None:
-                    # Leader is still un-reaped: safe to send initial SIGTERM
-                    # directly to the owned process group (kernel cannot reuse
-                    # an un-reaped child's PID/PGID).
                     if sys.platform == "win32":
                         with contextlib.suppress(Exception):
                             await terminate_windows_tree(proc)
-                    elif not (proc.pid and safe_killpg(proc.pid, signal.SIGTERM)):
-                        with contextlib.suppress(ProcessLookupError):
-                            proc.terminate()
+                    elif pgid and leader_start is not None:
+                        # Always use identity-verified signaling on POSIX: asyncio's
+                        # child watcher can reap the leader before updating
+                        # ``proc.returncode``, allowing numeric PID/PGID reuse.
+                        for m_pid, m_start in self._find_owned_pgrp_members(pgid, leader_start):
+                            self._signal_verified_member(m_pid, m_start, signal.SIGTERM)
                     try:
                         await asyncio.wait_for(proc.wait(), timeout=_CLOSE_TIMEOUT_S)
                     except (asyncio.TimeoutError, TimeoutError):
                         if sys.platform == "win32":
                             with contextlib.suppress(Exception):
                                 await terminate_windows_tree(proc)
-                        elif pgid:
+                            with contextlib.suppress(ProcessLookupError):
+                                proc.kill()
+                        elif pgid and leader_start is not None:
                             for m_pid, m_start in self._find_owned_pgrp_members(
                                 pgid, leader_start
                             ):
                                 self._signal_verified_member(m_pid, m_start, signal.SIGKILL)
-                        with contextlib.suppress(ProcessLookupError):
-                            proc.kill()
                         with contextlib.suppress(Exception):
                             await asyncio.wait_for(proc.wait(), timeout=2.0)
 
