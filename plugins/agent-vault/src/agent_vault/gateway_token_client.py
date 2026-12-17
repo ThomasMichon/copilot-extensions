@@ -144,6 +144,32 @@ def _canonical_https_url(value: object, *, label: str) -> str:
     return text
 
 
+def _canonical_forge_repository(value: object) -> str:
+    """Validate repository identically to ``fleet_manager.gateway_contract.ForgeScope``."""
+    if type(value) is not str:
+        raise GatewayTokenClientError("invalid-forge-repository")
+    try:
+        encoded_len = len(value.encode("utf-8"))
+    except UnicodeError as exc:
+        raise GatewayTokenClientError("invalid-forge-repository") from exc
+    if not 0 < encoded_len <= 256 or any(ord(ch) < 32 for ch in value):
+        raise GatewayTokenClientError("invalid-forge-repository")
+    parts = value.split("/")
+    if (
+        len(parts) != 2
+        or not all(part and part == part.strip() and part not in (".", "..") for part in parts)
+        or any(ch in value for ch in "\\?#%")
+    ):
+        raise GatewayTokenClientError("invalid-forge-repository")
+    return value
+
+
+def _canonical_forge_permission(value: object) -> str:
+    if value != "observe":
+        raise GatewayTokenClientError("unsupported-forge-permission")
+    return "observe"
+
+
 def _canonical_path_prefix(value: object) -> str:
     if (
         type(value) is not str
@@ -626,8 +652,8 @@ def fetch_gateway_forge_credential(
         raise GatewayTokenClientError("unsupported-forge-authentication")
     validated_unattested_ttl = _validate_unattested_ttl(provider, unattested_ttl_seconds)
     canonical_api_base = _canonical_https_url(api_base, label="api-base")
-    checked_repository = _printable_token(repository, label="repository")
-    checked_permission = _printable_token(permission, label="permission")
+    checked_repository = _canonical_forge_repository(repository)
+    checked_permission = _canonical_forge_permission(permission)
     checked_binding = _printable_token(binding, label="binding")
     if type(timeout) not in (int, float) or not math.isfinite(timeout) or not 0 < timeout <= 60:
         raise GatewayTokenClientError("invalid-timeout")
@@ -778,7 +804,12 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     )
     parser.add_argument("--api-base", required=True, help="Canonical HTTPS forge API base URL")
     parser.add_argument("--repository", required=True, help="Target repository identifier")
-    parser.add_argument("--permission", default="observe", help="Forge permission label")
+    parser.add_argument(
+        "--permission",
+        default="observe",
+        choices=("observe",),
+        help="Forge permission label (observe)",
+    )
     parser.add_argument(
         "--authentication",
         default="bearer",

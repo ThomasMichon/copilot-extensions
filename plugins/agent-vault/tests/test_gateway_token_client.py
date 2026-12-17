@@ -607,21 +607,36 @@ def test_response_scope_verification_enforces_binding_and_host(tmp_path: Path) -
                     now=now,
                 )
 
-        # Canonical ForgeScope consumer-compatibility check across github, gitea, azure-devops.
+        # Canonical ForgeScope consumer-compatibility check across github, gitea, azure-devops,
+        # including spaced and Unicode Azure DevOps Project/repo names.
         gateway_contract = importlib.import_module("fleet_manager.gateway_contract")
-        for prov, api_base, host, auth_scheme in (
-            ("github", "https://api.github.com", "github.com", "bearer"),
-            ("gitea", "https://gitea.example.test", "gitea.example.test", "bearer"),
+        for prov, api_base, host, repo, auth_scheme in (
+            (
+                "github",
+                "https://api.github.com",
+                "github.com",
+                "example-org/example-repo",
+                "bearer",
+            ),
+            (
+                "gitea",
+                "https://gitea.example.test",
+                "gitea.example.test",
+                "example-org/example-repo",
+                "bearer",
+            ),
             (
                 "azure-devops",
                 "https://example.visualstudio.com/example-project",
                 "example.visualstudio.com",
+                "Example Project/Example Repo",
                 "bearer",
             ),
             (
                 "azure-devops",
                 "https://dev.azure.com/example-org",
                 "dev.azure.com",
+                "Übersicht Project/répô-1",
                 "basic",
             ),
         ):
@@ -643,7 +658,7 @@ def test_response_scope_verification_enforces_binding_and_host(tmp_path: Path) -
                 sources={"example-linux1": CAPABILITY_A},
                 provider=prov,
                 api_base=api_base,
-                repository="example-project/example-repo",
+                repository=repo,
                 authentication=auth_scheme,
                 token_file=str(token_file),
                 resource=EXAMPLE_RESOURCE,
@@ -654,7 +669,61 @@ def test_response_scope_verification_enforces_binding_and_host(tmp_path: Path) -
             scope = gateway_contract.ForgeScope.load(doc["forge"])
             assert scope.provider == prov
             assert scope.api_base == api_base
+            assert scope.repository == repo
+            assert scope.permission == "observe"
             assert scope.authentication == auth_scheme
+
+        # Malformed repository names and non-observe permissions fail BEFORE any HTTP fetch.
+        calls_before = len(_recorded)
+        for bad_repo in (
+            "single-segment",
+            "a/b/c",
+            " leading/repo",
+            "proj/trailing ",
+            "../repo",
+            "proj/.",
+            "proj/repo?x=1",
+            "proj/repo#frag",
+            "proj/repo%20name",
+            "proj\\bad/repo",
+            "proj/repo\nline",
+            "p/" + ("é" * 130),
+        ):
+            with pytest.raises(GatewayTokenClientError, match="invalid-forge-repository"):
+                fetch_gateway_forge_credential(
+                    gateway_origin="https://example-gateway:8787",
+                    gateway_ca=str(ca_pem),
+                    conduit_file=str(conduit_file),
+                    auth_mode="entra-pumped-token",
+                    binding="expected-binding",
+                    sources={"example-linux1": CAPABILITY_A},
+                    provider="azure-devops",
+                    api_base="https://dev.azure.com/example-org",
+                    repository=bad_repo,
+                    token_file=str(token_file),
+                    resource=EXAMPLE_RESOURCE,
+                    tenant=EXAMPLE_TENANT,
+                    now=now,
+                )
+        for bad_perm in ("write", "admin", "read", ""):
+            with pytest.raises(GatewayTokenClientError, match="unsupported-forge-permission"):
+                fetch_gateway_forge_credential(
+                    gateway_origin="https://example-gateway:8787",
+                    gateway_ca=str(ca_pem),
+                    conduit_file=str(conduit_file),
+                    auth_mode="entra-pumped-token",
+                    binding="expected-binding",
+                    sources={"example-linux1": CAPABILITY_A},
+                    provider="github",
+                    api_base="https://api.github.com",
+                    repository="example-org/example-repo",
+                    permission=bad_perm,
+                    token_file=str(token_file),
+                    resource=EXAMPLE_RESOURCE,
+                    tenant=EXAMPLE_TENANT,
+                    now=now,
+                )
+        assert len(_recorded) == calls_before
 
         payload_box[0]["host"] = "other.visualstudio.com"
         with pytest.raises(GatewayTokenClientError, match="host-mismatch"):
