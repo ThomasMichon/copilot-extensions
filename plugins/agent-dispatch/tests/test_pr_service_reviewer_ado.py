@@ -197,3 +197,44 @@ def test_synthesize_pr_service_reviewer_loop_and_task_round_trip_for_ado() -> No
     ):
         tampered = {**fields, "payload_ref": bad_ref}
         assert parse_task_pr_reference(tampered, scope) is None
+
+
+def test_pr_service_client_capabilities_parses_ado_identity_for_pinned_callers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_dispatch.pr_service_client import (
+        REPOSITORY_PROTOCOL,
+        PRServiceClient,
+        PRServiceConnectionConfig,
+    )
+
+    client = PRServiceClient(PRServiceConnectionConfig(url="http://127.0.0.1:18788"))
+    raw_identity = {
+        "namespace": "pr-master",
+        "provider": "azure-devops",
+        "endpoint": ADO_LEGACY_ENDPOINT,
+        "account": "ado-reader",
+        "repo": SPACED_REPO,
+    }
+    monkeypatch.setattr(
+        client,
+        "_http_json",
+        lambda *_a, **_kw: {
+            "protocol": REPOSITORY_PROTOCOL,
+            "namespace": "pr-master",
+            "repository_key": "repo-key-spo",
+            "identity": raw_identity,
+            "subscriptions": {"protocol": "agent-pull-requests.repository-subscriptions/v1"},
+        },
+    )
+    caps = client.capabilities("spo-core")
+    assert caps.identity["provider"] == "azure-devops"
+    assert caps.identity["repo"] == SPACED_REPO
+    pinned = PRServiceScope(
+        expected_provider="azure-devops",
+        expected_endpoint=ADO_LEGACY_ENDPOINT,
+        expected_repo=SPACED_REPO,
+    )
+    assert validate_emitter_identity(caps.identity, pinned, SPACED_LANE)["repo"] == SPACED_REPO
+    with pytest.raises(PRServiceUnavailableError):
+        validate_identity(caps.identity, PRServiceScope())

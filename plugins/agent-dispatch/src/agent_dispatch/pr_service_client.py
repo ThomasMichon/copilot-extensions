@@ -242,7 +242,9 @@ def load_connection_config(
         raise PRServiceUnavailableError("invalid_master_config", str(exc)) from None
 
 
-def validate_identity(raw: object, scope: PRServiceScope) -> dict[str, str]:
+def validate_identity(
+    raw: object, scope: PRServiceScope, *, require_ado_pins: bool = True,
+) -> dict[str, str]:
     """Fail-closed validation of a repository identity document against configured scope."""
     if not isinstance(raw, Mapping):
         raise PRServiceUnavailableError("feed_unavailable_or_scope_changed")
@@ -255,7 +257,7 @@ def validate_identity(raw: object, scope: PRServiceScope) -> dict[str, str]:
         identity[key] = val.strip()
     if identity["provider"] not in SUPPORTED_PROVIDERS:
         raise PRServiceUnavailableError("feed_unavailable_or_scope_changed")
-    if identity["provider"] == "azure-devops" and (
+    if require_ado_pins and identity["provider"] == "azure-devops" and (
         scope.expected_provider != "azure-devops"
         or scope.expected_endpoint is None
         or scope.expected_repo is None
@@ -640,7 +642,7 @@ class PRServiceClient:
             or not isinstance(identity, Mapping)
         ):
             raise PRServiceUnavailableError("pr_service_invalid_capabilities")
-        clean_id = validate_identity(identity, PRServiceScope())
+        clean_id = validate_identity(identity, PRServiceScope(), require_ado_pins=False)
         subs = doc.get("subscriptions")
         subs_supported = (
             isinstance(subs, Mapping)
