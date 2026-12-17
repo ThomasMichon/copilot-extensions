@@ -101,12 +101,17 @@ class OwnerHoldLease:
             else:
                 release_now = False
                 self._held = True
-                self._thread = threading.Thread(
+                thread = threading.Thread(
                     target=self._renew_loop,
                     name=f"owner-hold-renew-{self.tenant}",
                     daemon=True,
                 )
-                self._thread.start()
+                try:
+                    thread.start()
+                except Exception:
+                    self._thread = None
+                    raise
+                self._thread = thread
         if release_now:
             self._release_tenant()
             return False
@@ -162,7 +167,11 @@ class OwnerHoldLease:
             thread = self._thread
             self._thread = None
         self._stop.set()
-        if thread is not None and thread is not threading.current_thread():
+        if (
+            thread is not None
+            and thread.ident is not None
+            and thread is not threading.current_thread()
+        ):
             thread.join(timeout=join_timeout)
         if held:
             self._release_tenant()

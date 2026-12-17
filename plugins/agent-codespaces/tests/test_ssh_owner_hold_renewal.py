@@ -400,3 +400,20 @@ def test_ssh_hold_acquire_failure_falls_back_to_own_relay_without_renewal(
     assert counters["own_relay"] == 1
     assert heartbeat_called is False
     assert release_called is False
+
+
+def test_thread_start_failure_still_releases_hold_on_close(
+    owner_store: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fail_start(self: threading.Thread) -> None:
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(threading.Thread, "start", fail_start)
+    lease = renewal.OwnerHoldLease("cs-thread-fail", "ssh:tf", interval=60.0)
+    with pytest.raises(RuntimeError, match="can't start new thread"):
+        lease.acquire()
+    # Hold was placed before Thread.start() failed; close() must NOT raise on join()
+    # and must release the tenant cleanly.
+    assert owner.get_hold("cs-thread-fail") is not None
+    lease.close()
+    assert owner.get_hold("cs-thread-fail") is None
