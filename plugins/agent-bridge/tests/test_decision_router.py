@@ -1005,15 +1005,19 @@ async def test_posix_cleanup_kills_sigterm_ignoring_descendant_and_candidate_lif
         leader = tmp_path / "leader_with_grandchild.py"
         leader.write_text(
             f"""
-import json, subprocess, sys
-child = subprocess.Popen(
-    [
-        sys.executable,
-        "-c",
-        "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)",
-    ],
+import json, subprocess, sys, time
+from pathlib import Path
+pid_file = Path({str(pid_file)!r})
+grandchild_code = (
+    "import os, signal, time; "
+    "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+    "open(" + repr(str(pid_file)) + ", 'w', encoding='utf-8').write(str(os.getpid())); "
+    "time.sleep(60)"
 )
-open({str(pid_file)!r}, "w", encoding="utf-8").write(str(child.pid))
+subprocess.Popen([sys.executable, "-c", grandchild_code])
+deadline = time.monotonic() + 5.0
+while not pid_file.exists() and time.monotonic() < deadline:
+    time.sleep(0.02)
 hdrs = {{}}
 while True:
     line = sys.stdin.buffer.readline()

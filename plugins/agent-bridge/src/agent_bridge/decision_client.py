@@ -57,6 +57,7 @@ class PersistentDecisionClient:
     def __init__(self, config: DecisionRouterConfig) -> None:
         self._config = config
         self._proc: asyncio.subprocess.Process | None = None
+        self._proc_pgid: int | None = None
         self._stderr_task: asyncio.Task[None] | None = None
         self._stderr_tail: deque[str] = deque(maxlen=32)
         self._io_lock = asyncio.Lock()
@@ -102,6 +103,14 @@ class PersistentDecisionClient:
                 kind="unavailable",
             ) from exc
         self._proc = proc
+        self._proc_pgid = None
+        if sys.platform != "win32" and proc.pid:
+            try:
+                pgid = os.getpgid(proc.pid)
+                if pgid == proc.pid and pgid != os.getpgrp():
+                    self._proc_pgid = pgid
+            except OSError:
+                self._proc_pgid = None
         self._stderr_tail.clear()
         if proc.stderr is not None:
             self._stderr_task = asyncio.create_task(
@@ -150,51 +159,73 @@ class PersistentDecisionClient:
         except PermissionError:
             return True
 
+    @staticmethod
+    def _signal_owned_pgrp(pgid: int, sig: int) -> bool:
+        """Signal a previously verified owned POSIX process group, even after leader reap."""
+        if sys.platform == "win32" or pgid <= 0:
+            return False
+        try:
+            if pgid == os.getpgrp():
+                return False
+            os.killpg(pgid, sig)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return False
+
     async def _cleanup_process_locked(self) -> None:
         proc = self._proc
+        owned_pgid = self._proc_pgid
         stderr_task = self._stderr_task
         self._stderr_task = None
-        if proc is not None:
-            pgid = proc.pid or 0
-            if proc.returncode is None:
-                if sys.platform == "win32":
-                    with contextlib.suppress(Exception):
-                        await terminate_windows_tree(proc)
-                elif not (pgid and safe_killpg(pgid, signal.SIGTERM)):
-                    with contextlib.suppress(ProcessLookupError):
-                        proc.terminate()
-                try:
-                    await asyncio.wait_for(proc.wait(), timeout=_CLOSE_TIMEOUT_S)
-                except (asyncio.TimeoutError, TimeoutError):
+        try:
+            if proc is not None:
+                pgid = owned_pgid or 0
+                if proc.returncode is None:
                     if sys.platform == "win32":
                         with contextlib.suppress(Exception):
                             await terminate_windows_tree(proc)
-                    elif pgid:
-                        safe_killpg(pgid, signal.SIGKILL)
-                    with contextlib.suppress(ProcessLookupError):
-                        proc.kill()
-                    with contextlib.suppress(Exception):
-                        await asyncio.wait_for(proc.wait(), timeout=2.0)
+                    elif not (
+                        (pgid and self._signal_owned_pgrp(pgid, signal.SIGTERM))
+                        or (proc.pid and safe_killpg(proc.pid, signal.SIGTERM))
+                    ):
+                        with contextlib.suppress(ProcessLookupError):
+                            proc.terminate()
+                    try:
+                        await asyncio.wait_for(proc.wait(), timeout=_CLOSE_TIMEOUT_S)
+                    except (asyncio.TimeoutError, TimeoutError):
+                        if sys.platform == "win32":
+                            with contextlib.suppress(Exception):
+                                await terminate_windows_tree(proc)
+                        elif pgid:
+                            self._signal_owned_pgrp(pgid, signal.SIGKILL)
+                        with contextlib.suppress(ProcessLookupError):
+                            proc.kill()
+                        with contextlib.suppress(Exception):
+                            await asyncio.wait_for(proc.wait(), timeout=2.0)
 
-            # Even if the POSIX group leader exited cleanly after SIGTERM,
-            # a descendant that ignores SIGTERM can remain in the process group.
-            # Escalate SIGKILL to the whole process group and settle before
-            # releasing ownership of `_proc`.
-            if sys.platform != "win32" and pgid and self._pgrp_alive(pgid):
-                safe_killpg(pgid, signal.SIGKILL)
-                settle_deadline = time.monotonic() + 2.0
-                while self._pgrp_alive(pgid) and time.monotonic() < settle_deadline:
-                    await asyncio.sleep(0.05)
-                if self._pgrp_alive(pgid):
-                    raise DecisionRpcError(
-                        f"Decision server process group {pgid} did not terminate after SIGKILL",
-                        kind="unavailable",
-                    )
-            self._proc = None
-        if stderr_task is not None:
-            stderr_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await stderr_task
+                # Even if the POSIX group leader exited cleanly after SIGTERM,
+                # a descendant that ignores SIGTERM can remain in the owned
+                # process group. Signal the cached pgid directly (since
+                # os.getpgid(leader) no longer resolves after proc.wait()).
+                if sys.platform != "win32" and pgid and self._pgrp_alive(pgid):
+                    self._signal_owned_pgrp(pgid, signal.SIGKILL)
+                    settle_deadline = time.monotonic() + 2.0
+                    while self._pgrp_alive(pgid) and time.monotonic() < settle_deadline:
+                        await asyncio.sleep(0.05)
+                    if self._pgrp_alive(pgid):
+                        raise DecisionRpcError(
+                            f"Decision server pgrp {pgid} did not terminate after SIGKILL",
+                            kind="unavailable",
+                        )
+                self._proc = None
+                self._proc_pgid = None
+        finally:
+            if stderr_task is not None:
+                stderr_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await stderr_task
 
     async def close(self) -> None:
         """Terminate the resident decision subprocess cleanly on daemon shutdown."""
