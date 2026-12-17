@@ -13,7 +13,6 @@ interactive git/GCM prompts. This is the **public seam** agent-bridge calls
 from __future__ import annotations
 
 import asyncio
-import os
 import json
 import re
 import shlex
@@ -21,7 +20,7 @@ import shutil
 import socket
 import subprocess
 import sys
-from pathlib import Path
+from collections.abc import Callable
 from typing import Any
 
 from agent_procutil import no_window_flags
@@ -148,49 +147,84 @@ def relay_listening(port: int, timeout: float = 0.5) -> bool:
         return False
 
 
+DEFAULT_RELAY_SERVING_TIMEOUT = 30.0
+_RELAY_SERVING_POLL_INTERVAL = 0.5
+_RELAY_SERVING_PROBE_TIMEOUT = 15.0
+
+
 def warn_if_relay_unavailable(
-    relay_port: int,
+    relay_port: int | None,
     codespace_name: str,
     *,
     context: str = "CodeSpace connect",
 ) -> bool:
     """Warn loudly when the host relay is down before an SSH ``-R`` is built."""
-    if relay_listening(relay_port):
+    if relay_port is not None and relay_port > 0 and relay_listening(relay_port):
         return True
+    if relay_port is not None and relay_port > 0:
+        location = f"NOT listening on 127.0.0.1:{relay_port}"
+    else:
+        location = "NOT running (no live relay port published by agent-bridge)"
     print(
-        f"[WARN] Host credential relay is NOT listening on "
-        f"127.0.0.1:{relay_port} -- the SSH -R forward will dead-end and "
-        f"git auth over the relay (ADO push, GitHub push, headless PR/REST) "
-        f"will FAIL on CodeSpace '{codespace_name}' during {context}. The relay "
-        f"is owned by the agent-bridge daemon; start/repair it with "
-        f"`agent-bridge service restart`, then reconnect. (#560)",
+        f"[WARN] Host credential relay is {location} -- the SSH -R forward "
+        f"will dead-end and git auth over the relay (ADO push, GitHub push, "
+        f"headless PR/REST) will FAIL on CodeSpace '{codespace_name}' during "
+        f"{context}. The relay is owned by the agent-bridge daemon; "
+        f"start/repair it with `agent-bridge service restart`, then reconnect. "
+        f"(#560)",
         file=sys.stderr,
     )
     return False
 
 
 async def ssh_relay_serving(
-    manager: Any, codespace_name: str, relay_port: int, *, timeout: float | None = None,
+    manager: Any,
+    codespace_name: str,
+    relay_port: int,
+    *,
+    timeout: float | None = None,
+    poll_interval: float = _RELAY_SERVING_POLL_INTERVAL,
+    port_resolver: Callable[[], int | None] | None = None,
 ) -> bool:
-    """Check the expected far-side listener without requesting credentials."""
+    """Wait up to a bounded budget for the expected far-side relay listener."""
     from ._ssh_retry import exec_with_retry
 
-    budget = timeout if timeout is not None and timeout > 0 else 30.0
-    command = f"bash -l -c {shlex.quote(build_relay_ping_probe_command(relay_port))}"
-    try:
-        result = await asyncio.wait_for(
-            exec_with_retry(
-                manager, codespace_name, command, timeout=budget, attempts=1,
-            ),
-            timeout=budget,
+    budget = (
+        min(float(timeout), DEFAULT_RELAY_SERVING_TIMEOUT)
+        if timeout is not None and timeout > 0
+        else DEFAULT_RELAY_SERVING_TIMEOUT
+    )
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + budget
+    while True:
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            return False
+        resolved = port_resolver() if port_resolver is not None else None
+        active_port = int(resolved) if resolved and resolved > 0 else int(relay_port)
+        command = (
+            f"bash -l -c {shlex.quote(build_relay_ping_probe_command(active_port))}"
         )
-        return (
-            not getattr(result, "timed_out", False)
-            and result.exit_code == 0
-            and (result.stdout or "").strip() == "OK"
-        )
-    except Exception:
-        return False
+        probe_timeout = min(remaining, _RELAY_SERVING_PROBE_TIMEOUT)
+        try:
+            result = await asyncio.wait_for(
+                exec_with_retry(
+                    manager, codespace_name, command, timeout=probe_timeout, attempts=1,
+                ),
+                timeout=probe_timeout,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return False
+        timed_out = bool(getattr(result, "timed_out", False))
+        stdout = (getattr(result, "stdout", None) or "").strip()
+        if not timed_out and result.exit_code == 0:
+            return stdout == "OK"
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            return False
+        await asyncio.sleep(min(max(0.0, poll_interval), remaining))
 
 
 def build_relay_portmap_write(relay_port: int) -> str:
@@ -593,23 +627,15 @@ def _published_live_relay_port() -> int | None:
 
     Mirrors agent-bridge ``relay_state``'s cross-daemon publish
     (``<primary-config-dir>/relay-port``) **without importing ``agent_bridge``** --
-    the standalone agent-codespaces venv does not contain it. Honors
-    ``AGENT_BRIDGE_CONFIG_DIR`` (default ``~/.agent-bridge``) and resolves an
-    ``/elevated`` sub-daemon dir to its primary parent, so an ephemeral/dynamic
-    relay port is discovered even on the standalone path (#540 pt3). Returns
-    ``None`` when the file is absent/unparseable.
+    the standalone agent-codespaces venv does not contain it. Honors explicit
+    ``AGENT_BRIDGE_CONFIG_DIR`` / ``AGENT_BRIDGE_INSTALL_DIR`` overrides (and
+    resolves an ``/elevated`` sub-daemon dir to its primary parent), same-cell
+    ``COPILOT_EXTENSIONS_CONTEXT`` roots, sibling application-footprint roots,
+    and legacy ``~/.agent-bridge``. Returns ``None`` when absent/unparseable.
     """
-    _default_dir = "~/.agent-bridge"  # marketplace-isolation: allow registry
-    base = Path(
-        os.environ.get("AGENT_BRIDGE_CONFIG_DIR", _default_dir)
-    ).expanduser()
-    if base.name == "elevated":
-        base = base.parent
-    try:
-        txt = (base / "relay-port").read_text(encoding="utf-8").strip()
-        return int(txt) if txt else None
-    except (OSError, ValueError):
-        return None
+    from .relay_ensure import published_live_relay_port
+
+    return published_live_relay_port()
 
 
 # Last-resort relay port when neither a live (published) nor a configured port

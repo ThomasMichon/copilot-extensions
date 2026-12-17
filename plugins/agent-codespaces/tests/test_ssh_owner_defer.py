@@ -252,10 +252,14 @@ def test_ssh_preserves_successful_relay_and_explicit_no_relay(
 def test_ssh_refuses_unserved_relay_before_downstream_work(
     monkeypatch, harness, capsys, defer_to_owner, failure,
 ):
+    import agent_codespaces.relay_launch as relay_launch
+
     probes = []
     relay = types.SimpleNamespace(stop=AsyncMock())
     monkeypatch.setattr(owner, "should_defer_to_owner", lambda *a, **k: defer_to_owner)
     monkeypatch.setattr(m, "_start_supervised_relay", AsyncMock(return_value=relay))
+    monkeypatch.setattr(relay_launch, "DEFAULT_RELAY_SERVING_TIMEOUT", 0.05)
+    monkeypatch.setattr(relay_launch, "_RELAY_SERVING_POLL_INTERVAL", 0.01)
 
     async def run(name, command, **kwargs):
         probes.append((name, command, kwargs))
@@ -275,14 +279,62 @@ def test_ssh_refuses_unserved_relay_before_downstream_work(
 
     assert m.main(["ssh", "cs-test", "--remote-cmd", "true", "--timeout", "90"]) == 1
     assert "credential relay" in capsys.readouterr().err.lower()
-    assert len(probes) == 1
+    if failure == "missing":
+        assert len(probes) >= 2
+    else:
+        assert len(probes) == 1
     assert probes[0][0] == "cs-test"
     assert "/dev/tcp/127.0.0.1/3000" in probes[0][1]
-    assert probes[0][2]["timeout"] == 90.0
+    assert 0 < probes[0][2]["timeout"] <= 0.05
     assert harness.manager.disconnected == ["cs-test"]
     assert harness.lock.released
     assert owner.list_holds() == []
     assert relay.stop.await_count == (0 if defer_to_owner else 1)
+
+
+@pytest.mark.parametrize("defer_to_owner", [True, False], ids=["owner", "direct"])
+def test_ssh_retries_transient_relay_probe_until_serving(
+    monkeypatch, harness, defer_to_owner,
+):
+    import agent_codespaces.relay_launch as relay_launch
+
+    attempts = 0
+    relay = types.SimpleNamespace(stop=AsyncMock())
+    monkeypatch.setattr(owner, "should_defer_to_owner", lambda *a, **k: defer_to_owner)
+    monkeypatch.setattr(m, "_start_supervised_relay", AsyncMock(return_value=relay))
+    monkeypatch.setattr(relay_launch, "DEFAULT_RELAY_SERVING_TIMEOUT", 2.0)
+    monkeypatch.setattr(relay_launch, "_RELAY_SERVING_POLL_INTERVAL", 0.01)
+
+    async def run(name, command, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts < 3:
+            return types.SimpleNamespace(exit_code=1, stdout="", stderr="", timed_out=False)
+        return types.SimpleNamespace(exit_code=0, stdout="OK\n", stderr="", timed_out=False)
+
+    monkeypatch.setattr(harness.manager, "exec_command", run)
+
+    assert m._cmd_ssh(_args()) == m._BUSY_EXIT
+    assert attempts == 3
+    assert relay.stop.await_count == (0 if defer_to_owner else 1)
+
+
+def test_ssh_defers_and_adopts_owner_active_relay_port(monkeypatch, harness):
+    """When Connection Owner already serves a CodeSpace on an earlier listen
+    port after agent-bridge restarted on a new ephemeral port, ssh adopts the
+    Owner's active listen port for both the readiness probe and remote env."""
+    probes = []
+    monkeypatch.setattr(owner, "owner_relay_port", lambda name: 51111 if name == "cs-test" else None)
+
+    async def run(name, command, **kwargs):
+        probes.append(command)
+        return types.SimpleNamespace(exit_code=0, stdout="OK\n", stderr="", timed_out=False)
+
+    monkeypatch.setattr(harness.manager, "exec_command", run)
+
+    assert m._cmd_ssh(_args()) == m._BUSY_EXIT
+    assert len(probes) == 1
+    assert "/dev/tcp/127.0.0.1/51111" in probes[0]
 
 
 @pytest.mark.parametrize("defer_to_owner", [True, False], ids=["owner", "direct"])

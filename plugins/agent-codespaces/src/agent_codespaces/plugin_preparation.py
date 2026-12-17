@@ -296,6 +296,10 @@ async def prepare_attached(
                     context="Attached CodeSpace plugin preparation",
                     host_port_resolver=lambda: relay_launch.effective_relay_port(config),
                 )
+            elif (owner_port := connection_owner.owner_relay_port(args.name)) and owner_port != port:
+                prelude, port = relay_launch.build_relay_launch_env(
+                    args.name, relay_port=owner_port,
+                )
             await require_relay_ready(manager, args.name, port)
             if not rejoining:
                 await _provision_relay_helpers(manager, args.name)

@@ -1376,17 +1376,15 @@ def _ssh_session(
     # clobbered by the relay exports.
     relay_token: str | None = None
     if not args.no_relay:
-        # Host TCP is advisory; the far-side protocol gate below controls admission.
-        if not _relay_listening(relay_port):
-            ct.note("credential_relay", "failure", "relay_not_listening")
-            log.warning(
-                "Credential relay not listening on 127.0.0.1:%d before connecting "
-                "to %s -- git auth over the relay will fail (#122)",
-                relay_port, args.name,
-            )
-            relay_launch.warn_if_relay_unavailable(
-                relay_port, args.name, context="CodeSpace connect",
-            )
+        from . import relay_ensure
+
+        relay_port = relay_ensure.prepare_ssh_relay_port(
+            config, args.name, no_relay=False,
+            effective_port_fn=relay_launch.effective_relay_port,
+            listening_fn=_relay_listening,
+            warn_fn=relay_launch.warn_if_relay_unavailable,
+            telemetry_note=ct.note,
+        )
         # Per-codespace relay token: the shared relay gates get-azure-token
         # (it also serves network-reachable containers), so the codespace path
         # must present its own secret for the official azure-auth-helper scope
@@ -1398,15 +1396,16 @@ def _ssh_session(
 
     # Launch prelude: always scrub injected PATs (#160/#77); add the relay
     # exports only when the relay is in use, after the token mint.
-    relay_env = _build_relay_env(
-        relay_port,
-        relay_token,
-        use_relay=not args.no_relay,
-        ado_host=getattr(config.credentials, "ado_host", None),
-        github_account=github_account,
-        feed_token_env=getattr(config.credentials, "feed_token_env", None),
-        identity_env=getattr(config.credentials, "identity_env", None),
-    )
+    def _make_relay_env(port: int) -> str:
+        return _build_relay_env(
+            port, relay_token, use_relay=not args.no_relay,
+            ado_host=getattr(config.credentials, "ado_host", None),
+            github_account=github_account,
+            feed_token_env=getattr(config.credentials, "feed_token_env", None),
+            identity_env=getattr(config.credentials, "identity_env", None),
+        )
+
+    relay_env = _make_relay_env(relay_port)
 
     manager = ConnectionManager()
     relay_forward = None
@@ -1465,7 +1464,7 @@ def _ssh_session(
         )
 
     async def _run() -> int:
-        nonlocal relay_forward
+        nonlocal relay_forward, relay_port, relay_env
 
         # Stage 3 (ssh-to-target): a Shutdown CodeSpace boots on connect, so be
         # patient -- retry to the boot deadline, then fail fast with a clear,
@@ -1515,6 +1514,8 @@ def _ssh_session(
             tracker.started(ConnectStage.TARGET_AUTH_ENV, "credential relay")
             if defer_to_owner:
                 relay_ready = await _owner.await_owner_relay(args.name)
+                if relay_ready and (owner_port := _owner.owner_relay_port(args.name)) and owner_port != relay_port:
+                    relay_port, relay_env = owner_port, _make_relay_env(owner_port)
             else:
                 relay_forward = await _start_supervised_relay(
                     args.name,
