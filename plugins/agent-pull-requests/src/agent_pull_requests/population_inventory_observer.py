@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import os
 from pathlib import Path
 import stat
@@ -21,17 +22,25 @@ from pr_filters.acquisition import (
 )
 
 from . import filtered_native
-from .filtered_state import Checkpoint, Document
-from .repository_contract import MAX_PULLS, RepositoryIdentity
+from .filtered_state import Authority, Checkpoint, Document
+from .repository_contract import MAX_PULLS, RepositoryBackpressure, RepositoryIdentity
 from .repository_native import (
     RepositoryNativeUnavailable,
     RepositoryNativeUnsupported,
     _invoke,
 )
+from .repository_projection import commit_ancestry, normalized
+from .watch_contract import PRSnapshot
+from .watch_replay import ObservationTarget
 from .watch_replay_store import json_object
 
 if TYPE_CHECKING:
-    from .watch_observer import NativeObservationBinding, ReplayObserver
+    from .watch_observer import (
+        NativeObservationBinding,
+        ReplayObserver,
+        TargetKey,
+        _LegacyProjection,
+    )
 
 MAX_POPULATION_FILTER_FILE_BYTES = 65_536
 QUALIFY_CACHE_TTL_SECONDS = 300.0
@@ -365,3 +374,226 @@ def inventory(
         "error": error if outcome != "complete" else "",
         "filter_revision": expression.revision,
     }
+
+
+def drain_pending_reconciliations(
+    owner: ReplayObserver,
+    repositories: _LegacyProjection,
+    *,
+    qualified: set[tuple[str, str]],
+    deferred_scopes: set[str],
+    observed_at: int,
+    publish_inventory: Callable[[], None],
+    totals: Document,
+    budget: int,
+    batch_size: int,
+    expires_at: int,
+    checkpoint: Checkpoint | None,
+) -> tuple[bool, int, set[TargetKey], Document | None]:
+    """Drain bounded pending departures under inventory backpressure, then retry admission."""
+    authority: Authority = {"expires_at": expires_at, "checkpoint": checkpoint}
+    reconcile_pending_fn = getattr(repositories, "reconcile_pending_keys", None)
+    if not callable(reconcile_pending_fn):
+        return False, 0, set(), None
+    reads_used = 0
+    drained_keys: set[TargetKey] = set()
+
+    def _current_pending() -> list[TargetKey]:
+        pending = owner._disk_call(
+            lambda: cast("frozenset[TargetKey]", reconcile_pending_fn(**authority)),
+            **authority,
+        )
+        return sorted(key for key in pending if key[:2] in qualified)
+
+    pending_keys = _current_pending()
+    current_batch = max(1, batch_size)
+    while pending_keys and reads_used < budget:
+        window_limit = min(current_batch, budget - reads_used)
+        selected, rotated, start = owner._select_window(
+            pending_keys,
+            owner._repository_reconcile_cursor,
+            window_limit,
+            owner._deferred_reconcile_resume,
+        )
+        if not selected:
+            break
+        selected_set = set(selected)
+        batch_prepared: dict[TargetKey, Document | None] = {}
+        batch_ancestry: dict[TargetKey, list[str] | None] = {}
+        completed_keys: set[TargetKey] = set()
+        deferred_keys: set[TargetKey] = set()
+        buffered: list[tuple[ObservationTarget, PRSnapshot | None]] = []
+
+        def _prepare(target: ObservationTarget, snapshot: PRSnapshot | None) -> TargetKey:
+            key = (target.account, target.repo, target.number)
+            try:
+                batch_prepared[key] = (
+                    normalized(
+                        snapshot, repositories.identities[key[0]], target.number,
+                        activity=owner.store.repository_activity,
+                    )
+                    if snapshot is not None else None
+                )
+                if snapshot is not None and owner.store.repository_activity:
+                    commits = commit_ancestry(
+                        snapshot, repositories.identities[key[0]], target.number,
+                    )
+                    if commits is not None:
+                        batch_ancestry[key] = commits
+            except (ValueError, TypeError):
+                batch_prepared[key] = None
+                batch_ancestry.pop(key, None)
+            return key
+
+        def _commit_chunk(chunk_keys: list[TargetKey]) -> None:
+            snaps = {k: batch_prepared[k] for k in chunk_keys}
+            anc = {k: batch_ancestry[k] for k in chunk_keys if k in batch_ancestry}
+            owner._disk_call(
+                lambda: repositories.apply_facts(
+                    {}, snaps, observed_at=observed_at,
+                    **({"commit_ancestry": anc} if anc else {}),
+                    **authority,
+                ),
+                **authority,
+            )
+
+        def _flush_reads(reads: list[tuple[ObservationTarget, PRSnapshot | None]]) -> None:
+            keys = list(dict.fromkeys(_prepare(target, snapshot) for target, snapshot in reads))
+            if not keys:
+                return
+            try:
+                _commit_chunk(keys)
+            except RepositoryBackpressure:
+                if len(keys) <= 1:
+                    return
+                for key in keys:
+                    try:
+                        _commit_chunk([key])
+                    except RepositoryBackpressure:
+                        break
+                    completed_keys.add(key)
+                return
+            completed_keys.update(keys)
+
+        def _buffer_read(target: ObservationTarget, snapshot: PRSnapshot | None) -> None:
+            buffered.append((target, snapshot))
+
+        def _buffer_reads(reads: list[tuple[ObservationTarget, PRSnapshot | None]]) -> None:
+            buffered.extend(reads)
+
+        targets = [ObservationTarget(key[0], key[1], key[2], frozenset()) for key in selected]
+        result: Document = {}
+        try:
+            result = owner._consume(
+                targets,
+                cache_keys=selected_set,
+                on_read=_buffer_read,
+                on_read_batch=_buffer_reads,
+                deferred_scopes=deferred_scopes,
+                deferred_keys=deferred_keys,
+                **authority,
+            )
+            if result.get("status") == "observed" and buffered:
+                _flush_reads(buffered)
+        finally:
+            raw_deferred = result.get("deferred_keys") if isinstance(result, dict) else None
+            if isinstance(raw_deferred, (set, frozenset)):
+                deferred_keys.update(raw_deferred)
+            if deferred_scopes:
+                batch_deferred = {"batch:" + scope_id for scope_id in deferred_scopes}
+                for key in selected:
+                    if key not in completed_keys and owner._scope_id(key) in batch_deferred:
+                        deferred_keys.add(key)
+            owner._repository_reconcile_cursor = owner._advance_window(
+                pending_keys, rotated, selected, start,
+                completed_keys, deferred_keys, len(completed_keys),
+                owner._deferred_reconcile_resume,
+            )
+
+        if result.get("status") != "observed":
+            return False, reads_used, drained_keys, result
+        for name in totals:
+            totals[name] += result[name]
+        reads_used += len(completed_keys)
+
+        before_set = set(pending_keys)
+        pending_keys = _current_pending()
+        actually_drained = before_set - set(pending_keys)
+        drained_keys.update(actually_drained)
+
+        if actually_drained:
+            try:
+                publish_inventory()
+                return True, reads_used, drained_keys, None
+            except RepositoryBackpressure:
+                current_batch = min(current_batch * 2, budget)
+        else:
+            break
+
+    return False, reads_used, drained_keys, None
+
+
+def publish_or_drain_inventory(
+    owner: ReplayObserver,
+    repositories: _LegacyProjection,
+    inventories: dict[str, Document],
+    prepared: dict[TargetKey, Document | None],
+    prepared_ancestry: dict[TargetKey, list[str] | None],
+    *,
+    qualified: set[tuple[str, str]],
+    deferred_scopes: set[str],
+    observed_at: int,
+    totals: Document,
+    budget: int,
+    batch_size: int,
+    expires_at: int,
+    checkpoint: Checkpoint | None,
+) -> tuple[int, set[TargetKey], Document | None]:
+    """Commit inventories, draining bounded pending reconciliations if admission backpressures."""
+    authority: Authority = {"expires_at": expires_at, "checkpoint": checkpoint}
+
+    def _publish() -> None:
+        while len(prepared) > budget:
+            chunk = list(prepared)[:budget]
+            batch = {key: prepared[key] for key in chunk}
+            batch_ancestry = {
+                key: prepared_ancestry[key] for key in chunk if key in prepared_ancestry
+            }
+            owner._disk_call(
+                lambda: repositories.apply_facts(
+                    inventories, batch, observed_at=observed_at,
+                    **({"commit_ancestry": batch_ancestry} if batch_ancestry else {}),
+                    **authority,
+                ),
+                **authority,
+            )
+            for key in chunk:
+                prepared.pop(key, None)
+                prepared_ancestry.pop(key, None)
+        owner._disk_call(
+            lambda: repositories.apply_facts(
+                inventories, prepared, observed_at=observed_at,
+                **({"commit_ancestry": prepared_ancestry} if prepared_ancestry else {}),
+                **authority,
+            ),
+            **authority,
+        )
+        prepared.clear()
+        prepared_ancestry.clear()
+
+    try:
+        _publish()
+        return 0, set(), None
+    except RepositoryBackpressure:
+        admitted, recovery_reads, drained_keys, early_result = drain_pending_reconciliations(
+            owner, repositories, qualified=qualified, deferred_scopes=deferred_scopes,
+            observed_at=observed_at, publish_inventory=_publish, totals=totals,
+            budget=budget, batch_size=batch_size, **authority,
+        )
+        if early_result is not None:
+            return recovery_reads, drained_keys, early_result
+        if not admitted:
+            if not drained_keys:
+                raise
+            return recovery_reads, drained_keys, {"status": "observed", **totals}
+        return recovery_reads, drained_keys, None

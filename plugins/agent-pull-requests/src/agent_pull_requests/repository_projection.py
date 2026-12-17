@@ -797,20 +797,17 @@ class RepositoryProjection:
                             ):
                                 _add_pending_reconciliation(row, number)
                         continue
-                    was_pending = number in pending_set
                     if _is_terminal_facts(facts):
                         _remove_pending_reconciliation(row, number)
                         _remove_deselected_reconciliation(row, number)
+                        event_id = _event(state, key, number, "terminal", facts, now)
                         if len(row["pulls"]) >= MAX_PULLS * 2 and not _evict_departed_tombstone(
                             row, known,
                             protected=pending_protected,
                             allow_deselected_open=allow_deselected,
                             prefer_pending_overflow=True,
                         ):
-                            if was_pending or len(row.get("pending_reconciliations", ())) < MAX_PENDING_RECONCILIATIONS:
-                                _add_pending_reconciliation(row, number)
                             continue
-                        event_id = _event(state, key, number, "terminal", facts, now)
                         restored: dict[str, Any] = {
                             "number": number, "member": False, "departed_at": observed_at,
                             "observed_at": observed_at, "error": "", "facts": facts,

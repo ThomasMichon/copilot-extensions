@@ -1883,3 +1883,258 @@ def test_pre_inventory_waiting_read_does_not_clear_reconcile_pending_or_suppress
     assert audit43_c3.get("reconcile_pending") is None
 
 
+def test_inventory_backpressure_drains_full_pending_reconciliation_queue_and_admits_population(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_pull_requests import watch_observer as observation
+    from agent_pull_requests.repository_audit import audit as repository_audit
+    from agent_pull_requests.repository_contract import (
+        MAX_PENDING_RECONCILIATIONS,
+        RepositoryBackpressure,
+    )
+    from agent_pull_requests.repository_state import validate as validate_state
+
+    script, log, control = _make_native_script(tmp_path)
+    expr = _ado_filter()
+    identity, binding = _binding(tmp_path, script, log, control, expr=expr)
+    now = [1_797_418_800.0]
+    mono = [1000.0]
+    monkeypatch.setattr("agent_pull_requests.watch_observer.time.monotonic", lambda: mono[0])
+    monkeypatch.setattr(
+        "agent_pull_requests.population_inventory_observer.time.monotonic", lambda: mono[0],
+    )
+    store = ReplayStore(
+        tmp_path / "store-overflow-recovery",
+        "ns-ado",
+        clock=lambda: now[0],
+        repository_cache=True,
+        repository_continuing=True,
+        repository_activity=True,
+    )
+    store.provision()
+    observer = ReplayObserver(store, bindings=(binding,))
+    assert isinstance(observer.repositories, RepositoryProjection)
+
+    # Fill row["pulls"] (400 rows: 200 active #1001..#1200 + 200 reconcile_pending #801..#1000)
+    # AND fill pending_reconciliations to MAX_PENDING_RECONCILIATIONS (800 entries: #1..#800)
+    # with zero waiting-request reads.
+    for batch_idx in range(6):
+        start = batch_idx * MAX_PULLS + 1
+        nums = list(range(start, start + MAX_PULLS))
+        outcome = "partial" if batch_idx < 2 else "complete"
+        observer.repositories.apply(
+            {
+                identity.key: {
+                    "outcome": outcome,
+                    "numbers": nums,
+                    "pages": 1,
+                    "error": "" if outcome == "complete" else "page_limit",
+                    "filter_revision": expr.revision,
+                }
+            },
+            {(identity.key, identity.repo, n): _snapshot(identity, n) for n in nums},
+            expires_at=int(now[0]) + 600,
+        )
+        now[0] += 5
+
+    state_full = store._review_transaction(
+        lambda d: d["repository_cache"], expires_at=int(now[0]) + 600,
+    )
+    validate_state(state_full, "ns-ado", version=2, activity=True)
+    assert len(state_full["repositories"][0]["pulls"]) == MAX_PULLS * 2
+    assert len(state_full["repositories"][0]["pending_reconciliations"]) == MAX_PENDING_RECONCILIATIONS
+
+    # Confirm direct inventory admission raises RepositoryBackpressure when queue is full.
+    new_six = list(range(2001, 2007))
+    with pytest.raises(RepositoryBackpressure, match="retained repository summary capacity"):
+        observer.repositories.apply(
+            {
+                identity.key: {
+                    "outcome": "complete",
+                    "numbers": new_six,
+                    "pages": 1,
+                    "error": "",
+                    "filter_revision": expr.revision,
+                }
+            },
+            {},
+            expires_at=int(now[0]) + 600,
+        )
+
+    # First check Retry-After cooldown during inventory backpressure: zero snapshot reads
+    # are executed during cooldown and RepositoryBackpressure still propagates cleanly.
+    log.write_text("", encoding="utf-8")
+    now[0] += 10
+    mono[0] += 10.0
+    control.write_text(
+        json.dumps({
+            "outcome": "complete",
+            "retry_after_seconds": 60,
+            "pulls": [_pull_fact(n, "match") for n in new_six],
+            "pr_state": "open",
+            "merged": False,
+        }),
+        encoding="utf-8",
+    )
+    with pytest.raises(RepositoryBackpressure):
+        observer.cycle(expires_at=int(now[0]) + 600)
+    cooldown_calls = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+    assert [c for c in cooldown_calls if c[:2] == ["pr-watch", "snapshot"]] == []
+
+    # After cooldown expires, observer.cycle() drains bounded pending reconciliations under
+    # inventory backpressure, retries admission, and admits new_six without dropping any
+    # unresolved departures (and within the single-cycle _MAX_REPOSITORY_READS read budget).
+    log.write_text("", encoding="utf-8")
+    now[0] += 70
+    mono[0] += 70.0
+    control.write_text(
+        json.dumps({
+            "outcome": "complete",
+            "pulls": [_pull_fact(n, "match") for n in new_six],
+            "pr_state": "open",
+            "merged": False,
+            "snapshot_sequence": {
+                "1": [{"pr_state": "closed", "merged": True}],
+                "2": [{"pr_state": "open", "merged": False}],
+            },
+        }),
+        encoding="utf-8",
+    )
+    res_c1 = observer.cycle(expires_at=int(now[0]) + 600)
+    assert res_c1["status"] == "observed"
+    c1_calls = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+    c1_snaps = [int(c[3]) for c in c1_calls if c[:2] == ["pr-watch", "snapshot"]]
+    assert len(c1_snaps) <= observation._MAX_REPOSITORY_READS
+    assert observer.repositories.members(expires_at=int(now[0]) + 600) == frozenset(
+        (identity.key, identity.repo, n) for n in new_six
+    )
+    state_c1 = store._review_transaction(
+        lambda d: d["repository_cache"], expires_at=int(now[0]) + 600,
+    )
+    validate_state(state_c1, "ns-ado", version=2, activity=True)
+    # Reconciled PR #2 is retained as confirmed deselected, and no unresolved departure was dropped:
+    # every PR in #1..#1200 is either reconciled or still reconcile_pending.
+    assert repository_audit(
+        state_c1, identity, "consumer-1", now=int(now[0]), number=2, activity=True,
+    )["pull"]["outcome"] == "deselected"
+    pending_c1 = observer.repositories.reconcile_pending_keys(expires_at=int(now[0]) + 600)
+    pending_nums_c1 = {k[2] for k in pending_c1}
+    # All newly departed active members (#1001..#1200) remain preserved as reconcile_pending.
+    assert set(range(1001, 1201)) <= pending_nums_c1
+    # All 6 newly admitted PRs already received snapshots within the same cycle's remaining budget.
+    for n in new_six:
+        pull_row = observer.repositories.query(
+            identity.key, number=n, expires_at=int(now[0]) + 600,
+        )["pulls"][0]
+        assert pull_row["facts"] is not None
+
+
+def test_inventory_backpressure_recovers_across_multiple_bounded_cycles_for_terminal_overflow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_pull_requests import watch_observer as observation
+    from agent_pull_requests.repository_contract import MAX_PENDING_RECONCILIATIONS
+    from agent_pull_requests.repository_state import validate as validate_state
+
+    script, log, control = _make_native_script(tmp_path)
+    expr = _ado_filter()
+    identity, binding = _binding(tmp_path, script, log, control, expr=expr)
+    now = [1_797_418_800.0]
+    store = ReplayStore(
+        tmp_path / "store-overflow-multicycle",
+        "ns-ado",
+        clock=lambda: now[0],
+        repository_cache=True,
+        repository_continuing=True,
+        repository_activity=True,
+    )
+    store.provision()
+    observer = ReplayObserver(store, bindings=(binding,))
+    assert isinstance(observer.repositories, RepositoryProjection)
+
+    # 5 batches fill 600 pending + 200 active (#801..#1000) + 200 reconcile_pending (#601..#800);
+    # 6th batch as a partial scan overflows #601..#800 to 800 pending and leaves 400 active members!
+    for batch_idx in range(6):
+        start = batch_idx * MAX_PULLS + 1
+        nums = list(range(start, start + MAX_PULLS))
+        outcome = "partial" if batch_idx in (0, 1, 5) else "complete"
+        observer.repositories.apply(
+            {
+                identity.key: {
+                    "outcome": outcome,
+                    "numbers": nums,
+                    "pages": 1,
+                    "error": "" if outcome == "complete" else "page_limit",
+                    "filter_revision": expr.revision,
+                }
+            },
+            {(identity.key, identity.repo, n): _snapshot(identity, n) for n in nums},
+            expires_at=int(now[0]) + 600,
+        )
+        now[0] += 5
+    state_full = store._review_transaction(
+        lambda d: d["repository_cache"], expires_at=int(now[0]) + 600,
+    )
+    assert len(observer.repositories.members(expires_at=int(now[0]) + 600)) == MAX_PULLS * 2
+    assert len(state_full["repositories"][0]["pending_reconciliations"]) == MAX_PENDING_RECONCILIATIONS
+
+    new_forty = list(range(3001, 3041))
+    control.write_text(
+        json.dumps({
+            "outcome": "complete",
+            "pulls": [_pull_fact(n, "match") for n in new_forty],
+        }),
+        encoding="utf-8",
+    )
+    snaps_read: list[int] = []
+
+    def _fast_snapshot(repo: str, number: int, *_args: Any, **_kwargs: Any) -> PRSnapshot:
+        snaps_read.append(number)
+        if number >= 3001:
+            return _snapshot(identity, number, pr_state="open", merged=False)
+        return _snapshot(identity, number, pr_state="closed", merged=True)
+
+    monkeypatch.setattr(observation, "fetch_snapshot", _fast_snapshot)
+
+    # Cycle 1 drains 32 terminal entries (bounded by _MAX_REPOSITORY_READS) cleanly without raising.
+    now[0] += 10
+    r1 = observer.cycle(expires_at=int(now[0]) + 600)
+    assert r1["status"] == "observed"
+    m1_snaps = list(snaps_read)
+    assert len(m1_snaps) == observation._MAX_REPOSITORY_READS
+    state_c1 = store._review_transaction(
+        lambda d: d["repository_cache"], expires_at=int(now[0]) + 600,
+    )
+    validate_state(state_c1, "ns-ado", version=2, activity=True)
+    assert (
+        len(state_c1["repositories"][0]["pending_reconciliations"])
+        == MAX_PENDING_RECONCILIATIONS - observation._MAX_REPOSITORY_READS
+    )
+    terminal_nums = {
+        ev["number"] for ev in state_c1["events"] if ev["kind"] == "terminal"
+    }
+    assert set(m1_snaps) <= terminal_nums
+
+    # Cycle 2 drains 8 more (total 40 >= len(new_forty)), retries admission, and admits all 40!
+    snaps_read.clear()
+    now[0] += 10
+    r2 = observer.cycle(expires_at=int(now[0]) + 600)
+    assert r2["status"] == "observed"
+    m2_snaps = list(snaps_read)
+    assert len(m2_snaps) <= observation._MAX_REPOSITORY_READS
+    assert observer.repositories.members(expires_at=int(now[0]) + 600) == frozenset(
+        (identity.key, identity.repo, n) for n in new_forty
+    )
+    state_c2 = store._review_transaction(
+        lambda d: d["repository_cache"], expires_at=int(now[0]) + 600,
+    )
+    validate_state(state_c2, "ns-ado", version=2, activity=True)
+    pending_c2 = {
+        k[2] for k in observer.repositories.reconcile_pending_keys(expires_at=int(now[0]) + 600)
+    }
+    # All 400 newly departed old members (#801..#1200) were preserved without dropping any
+    # (except any already reconciled during Cycle 2's remaining post-inventory budget).
+    assert (set(range(801, 1201)) - set(m2_snaps)) <= pending_c2
+
+
+

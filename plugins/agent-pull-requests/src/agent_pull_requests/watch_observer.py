@@ -463,23 +463,19 @@ class ReplayObserver:
             known_pairs=known_pairs,
         )
         seen = set(prepared)
-        while len(prepared) > _MAX_REPOSITORY_READS:
-            batch = {key: prepared.pop(key) for key in list(prepared)[:_MAX_REPOSITORY_READS]}
-            batch_ancestry = {
-                key: prepared_ancestry.pop(key) for key in batch if key in prepared_ancestry
-            }
-            self._disk_call(lambda: repositories.apply_facts(
-                inventories, batch, observed_at=observed_at,
-                **({"commit_ancestry": batch_ancestry} if batch_ancestry else {}),
-                **authority,
-            ), **authority)
-        self._disk_call(lambda: repositories.apply_facts(
-            inventories, prepared, observed_at=observed_at,
-            **({"commit_ancestry": prepared_ancestry} if prepared_ancestry else {}),
-            **authority,
-        ), **authority)
-        prepared.clear()
-        prepared_ancestry.clear()
+        from .population_inventory_observer import publish_or_drain_inventory
+        recovery_reads, drained_keys, early_result = publish_or_drain_inventory(
+            self, repositories, inventories, prepared, prepared_ancestry,
+            qualified=qualified, deferred_scopes=deferred_scopes,
+            observed_at=observed_at, totals=totals,
+            budget=_MAX_REPOSITORY_READS, batch_size=_MAX_READS, **authority,
+        )
+        if early_result is not None:
+            return early_result
+        seen.update(
+            key for key in drained_keys
+            if key[2] not in inventories.get(key[0], {}).get("numbers", ())
+        )
         inventoried = True
         reconcile_pending_fn = getattr(repositories, "reconcile_pending_keys", None)
         pending_reconcile_keys: frozenset[TargetKey] = (
@@ -493,17 +489,18 @@ class ReplayObserver:
             if key not in seen and key not in repository_targets and key[:2] in qualified
         )
         hint_available_keys = keys + retained_hint_keys
-        if hint_available_keys:
+        read_budget = _MAX_REPOSITORY_READS - recovery_reads
+        if hint_available_keys and read_budget > 0:
             current_keys = self._disk_call(lambda: repositories.members(**authority), **authority)
             # Keep the full un-excluded rings so periodic cursors never skip indices across hinted cycles.
             all_members = [key for key in keys if key in current_keys]
             all_reconcile = [key for key in keys if key not in current_keys]
             members, rotated_members, member_start = self._select_window(
-                all_members, self._repository_cursor, _MAX_REPOSITORY_READS,
+                all_members, self._repository_cursor, read_budget,
                 self._deferred_member_resume,
             )
             reconcile, rotated_reconcile, reconcile_start = self._select_window(
-                all_reconcile, self._repository_reconcile_cursor, _MAX_READS,
+                all_reconcile, self._repository_reconcile_cursor, min(_MAX_READS, read_budget),
                 self._deferred_reconcile_resume,
             )
             periodic_pool: list[TargetKey] = []
@@ -514,22 +511,22 @@ class ReplayObserver:
                 if index < len(reconcile):
                     periodic_pool.append(reconcile[index])
             periodic_pool.extend(reconcile[(len(members) + width - 1) // width:])
-            periodic_pool = periodic_pool[:_MAX_REPOSITORY_READS]
+            periodic_pool = periodic_pool[:read_budget]
 
             hinted_keys, claimed_hints, _has_hint_overflow = self._refresh_hints.select_targets(
                 hint_available_keys,
                 periodic_runnable_count=len(periodic_pool),
-                max_total=_MAX_REPOSITORY_READS,
+                max_total=read_budget,
             )
             hinted_set = set(hinted_keys)
-            periodic_budget = max(0, _MAX_REPOSITORY_READS - len(hinted_keys))
+            periodic_budget = max(0, read_budget - len(hinted_keys))
             periodic_prefix = periodic_pool[:periodic_budget]
             periodic_prefix_set = set(periodic_prefix)
             # Also fill any remaining slots freed by overlap between periodic_prefix and hinted_set,
             # while tracking cursor advancement strictly on the contiguous serviced prefix.
             periodic_only: list[TargetKey] = []
             for key in periodic_pool:
-                if len(hinted_keys) + len(periodic_only) >= _MAX_REPOSITORY_READS:
+                if len(hinted_keys) + len(periodic_only) >= read_budget:
                     break
                 if key not in hinted_set:
                     periodic_only.append(key)
