@@ -59,6 +59,9 @@ def create_restored_app(runtime: RestoredRuntime) -> FastAPI:
             app.state.candidate_ready = True
             yield
         finally:
+            from .routes.decisions import close_decision_runtime
+
+            await close_decision_runtime(app)
             status_runtime = getattr(app.state, "status_runtime", None)
             if status_runtime is not None:
                 await status_runtime.close()

@@ -5,9 +5,12 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import queue
 import re
+import threading
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Protocol
 
 from .decision_config import DecisionRouterConfig
@@ -232,12 +235,80 @@ def find_explicit_mentions(
     ]
 
 
+class ShadowLogWriter:
+    """Bounded, non-blocking background JSONL writer with drop-on-full policy."""
+
+    def __init__(self, path: Path, *, max_bytes: int, max_queue: int = 256) -> None:
+        self._path = path
+        self._max_bytes = max_bytes
+        self._queue: queue.Queue[str | None] = queue.Queue(maxsize=max_queue)
+        self._closed = False
+        self._dropped = 0
+        self._thread = threading.Thread(
+            target=self._run,
+            name="bridge-decision-shadow-log",
+            daemon=True,
+        )
+        self._thread.start()
+
+    @property
+    def dropped(self) -> int:
+        return self._dropped
+
+    def submit(self, line: str) -> bool:
+        if self._closed:
+            return False
+        try:
+            self._queue.put_nowait(line)
+            return True
+        except queue.Full:
+            self._dropped += 1
+            return False
+
+    def flush(self, *, timeout_s: float = 2.0) -> None:
+        deadline = time.monotonic() + timeout_s
+        while not self._queue.empty() and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+    def close(self, *, timeout_s: float = 2.0) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._queue.put(None, timeout=0.5)
+        except queue.Full:
+            pass
+        self._thread.join(timeout=timeout_s)
+
+    def _run(self) -> None:
+        while True:
+            item = self._queue.get()
+            if item is None:
+                break
+            try:
+                self._path.parent.mkdir(parents=True, exist_ok=True)
+                if self._path.exists() and self._path.stat().st_size >= self._max_bytes:
+                    rotated = self._path.with_suffix(self._path.suffix + ".1")
+                    self._path.replace(rotated)
+                with self._path.open("a", encoding="utf-8") as handle:
+                    handle.write(item)
+            except OSError:
+                log.debug("Failed writing decision shadow log to %s", self._path, exc_info=True)
+
+
 class PromptRouter:
     """Routes operator prompts over a FleetSnapshot using a 3-tier scaling ladder."""
 
-    def __init__(self, asker: DecisionAsker, config: DecisionRouterConfig) -> None:
+    def __init__(
+        self,
+        asker: DecisionAsker,
+        config: DecisionRouterConfig,
+        *,
+        shadow_writer: ShadowLogWriter | None = None,
+    ) -> None:
         self._asker = asker
         self._config = config
+        self._shadow_writer = shadow_writer
 
     async def route(
         self,
@@ -248,33 +319,96 @@ class PromptRouter:
         model: str | None = None,
     ) -> RouteDecision:
         t0 = time.perf_counter()
-        agents = snapshot.agents[: self._config.wave1_max_worktrees]
-        n = len(agents)
 
-        # Deterministic freshness fail-closed pre-check
-        if snapshot.snapshot_age_s > self._config.snapshot_max_age_s:
+        # Deterministic freshness & completeness fail-closed pre-check
+        if (
+            snapshot.inventory_freshness != "fresh"
+            or not snapshot.inventory_complete
+            or snapshot.snapshot_age_s > self._config.snapshot_max_age_s
+        ):
+            reason = (
+                f"inventory_{snapshot.inventory_freshness}"
+                if snapshot.inventory_freshness != "fresh"
+                else (
+                    "inventory_incomplete"
+                    if not snapshot.inventory_complete
+                    else f"snapshot_stale:{snapshot.snapshot_age_s:.1f}s"
+                )
+            )
             decision = RouteDecision(
                 action="steward-direct",
                 ask_type="steward-direct",
                 omnibox_outcome="steward-answer",
-                gate_reasons=[f"snapshot_stale:{snapshot.snapshot_age_s:.1f}s"],
+                gate_reasons=[reason],
                 tier="precheck",
                 waves=0,
                 latency_ms=(time.perf_counter() - t0) * 1000.0,
                 degraded=True,
             )
-            self._write_shadow_log(prompt, mode, decision)
+            self._emit_shadow_log(prompt, mode, decision)
             return decision
 
+        # Preserve full-fleet explicit mentions before any Wave-1 cap so an
+        # omitted owner is never missed and incomplete coverage never auto-spawns.
+        all_agents = snapshot.agents
+        full_fleet_pinned = find_explicit_mentions(prompt, all_agents)
+        fleet_truncated = len(all_agents) > self._config.wave1_max_worktrees
+        if fleet_truncated:
+            capped_agents: list[WorktreeSnapshotItem] = []
+            seen: set[str] = set()
+            for ag in full_fleet_pinned:
+                if (
+                    ag.worktree_id not in seen
+                    and len(capped_agents) < self._config.wave1_max_worktrees
+                ):
+                    seen.add(ag.worktree_id)
+                    capped_agents.append(ag)
+            for ag in all_agents:
+                if (
+                    ag.worktree_id not in seen
+                    and len(capped_agents) < self._config.wave1_max_worktrees
+                ):
+                    seen.add(ag.worktree_id)
+                    capped_agents.append(ag)
+            agents = capped_agents
+        else:
+            agents = all_agents
+
+        n = len(agents)
         if n <= 8:
             decision = await self._route_tier1_choice(prompt, snapshot, agents, model=model)
         elif n <= 24:
             decision = await self._route_tier2_booleans(prompt, snapshot, agents, model=model)
         else:
-            decision = await self._route_tier3_tournament(prompt, snapshot, agents, model=model)
+            decision = await self._route_tier3_tournament(
+                prompt,
+                snapshot,
+                agents,
+                pinned_override=full_fleet_pinned,
+                model=model,
+            )
+
+        if fleet_truncated and decision.action in ("spawn-new", "queue-task", "route-existing"):
+            pinned_ids = {a.worktree_id for a in full_fleet_pinned}
+            # Allow routing ONLY if the chosen target was explicitly pinned by ID;
+            # never auto-spawn or auto-route based on truncated candidate coverage.
+            if (
+                decision.action != "route-existing"
+                or decision.target_worktree_id not in pinned_ids
+            ):
+                decision.gate_reasons.append(
+                    f"fleet_truncated:{len(all_agents)}>{self._config.wave1_max_worktrees}"
+                )
+                decision.related_worktree_id = (
+                    decision.target_worktree_id or decision.related_worktree_id
+                )
+                decision.target_worktree_id = None
+                decision.target_short_id = None
+                decision.action = "steward-direct"
+                decision.omnibox_outcome = "steward-answer"
 
         decision.latency_ms = (time.perf_counter() - t0) * 1000.0
-        self._write_shadow_log(prompt, mode, decision)
+        self._emit_shadow_log(prompt, mode, decision)
         return decision
 
     async def _route_tier1_choice(
@@ -400,6 +534,7 @@ class PromptRouter:
         snapshot: FleetSnapshot,
         agents: list[WorktreeSnapshotItem],
         *,
+        pinned_override: list[WorktreeSnapshotItem] | None = None,
         model: str | None,
     ) -> RouteDecision:
         n_buckets = min(10, max(2, (len(agents) + 7) // 8))
@@ -478,7 +613,11 @@ class PromptRouter:
             >= th.tau_ambig
         )
         passing_buckets = [b for b, p in bucket_scores[:2] if p >= th.bucket_pass_threshold]
-        pinned = find_explicit_mentions(prompt, agents)
+        pinned = (
+            pinned_override
+            if pinned_override is not None
+            else find_explicit_mentions(prompt, agents)
+        )
 
         if (
             ask_ref
@@ -784,23 +923,14 @@ class PromptRouter:
             waves=waves,
         )
 
-    def _write_shadow_log(self, prompt: str, mode: str, decision: RouteDecision) -> None:
-        path = self._config.resolved_shadow_log_path()
-        if path is None:
+    def _emit_shadow_log(self, prompt: str, mode: str, decision: RouteDecision) -> None:
+        if self._shadow_writer is None:
             return
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            if path.exists() and path.stat().st_size >= self._config.shadow_log_max_bytes:
-                rotated = path.with_suffix(path.suffix + ".1")
-                path.replace(rotated)
-            record = {
-                "ts": time.time(),
-                "mode": mode,
-                "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest()[:16],
-                "prompt_preview": " ".join(prompt.split())[:160],
-                **decision.to_dict(),
-            }
-            with path.open("a", encoding="utf-8") as handle:
-                handle.write(json.dumps(record, separators=(",", ":")) + "\n")
-        except OSError:
-            log.debug("Failed writing decision shadow log to %s", path, exc_info=True)
+        record = {
+            "ts": time.time(),
+            "mode": mode,
+            "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest()[:16],
+            "prompt_preview": " ".join(prompt.split())[:160],
+            **decision.to_dict(),
+        }
+        self._shadow_writer.submit(json.dumps(record, separators=(",", ":")) + "\n")

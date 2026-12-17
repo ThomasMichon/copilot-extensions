@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -13,7 +14,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from agent_bridge.decision_client import PersistentDecisionClient
+from agent_bridge.decision_client import DecisionRpcError, PersistentDecisionClient
 from agent_bridge.decision_config import DecisionRouterConfig, DecisionThresholds
 from agent_bridge.events import EventLog
 from agent_bridge.fleet_snapshot import (
@@ -21,10 +22,12 @@ from agent_bridge.fleet_snapshot import (
     FleetSnapshotProvider,
     WorktreeSnapshotItem,
     extract_turn_excerpts_from_log,
+    load_enrichment_file,
     truncate_head_tail,
 )
-from agent_bridge.prompt_router import PromptRouter, find_explicit_mentions
+from agent_bridge.prompt_router import PromptRouter, ShadowLogWriter, find_explicit_mentions
 from agent_bridge.routes import decisions as decisions_route
+from agent_bridge.routes.worktree_refresh import WorktreeRefreshOwner
 
 
 def _make_agents(count: int) -> list[WorktreeSnapshotItem]:
@@ -60,7 +63,7 @@ def _make_snapshot(count: int, *, age_s: float = 5.0) -> FleetSnapshot:
 class FakeAsker:
     """Deterministic fake DecisionAsker recording every RPC call."""
 
-    def __init__(self, handler: Any) -> None:
+    def __init__(self, handler: Callable[[dict[str, Any]], dict[str, Any]]) -> None:
         self.calls: list[dict[str, Any]] = []
         self._handler = handler
 
@@ -228,7 +231,14 @@ async def test_tier1_choice_routes_cleanly_and_writes_shadow_log(tmp_path: Path)
         }
 
     asker = FakeAsker(handler)
-    decision = await PromptRouter(asker, cfg).route("Continue subsystem-2", snap, mode="shadow")
+    writer = ShadowLogWriter(shadow, max_bytes=1024 * 1024)
+    try:
+        decision = await PromptRouter(asker, cfg, shadow_writer=writer).route(
+            "Continue subsystem-2", snap, mode="shadow"
+        )
+        writer.flush()
+    finally:
+        writer.close()
     assert decision.action == "route-existing"
     assert decision.target_short_id == "a002"
     assert decision.tier == "tier1-choice"
@@ -584,3 +594,154 @@ def test_decisions_routes_fastapi_endpoints_and_degraded_fallback() -> None:
     )
     assert ask_resp.status_code == 503
     assert ask_resp.json()["detail"]["kind"] == "notEnabled"
+
+
+def test_chunked_agent_message_assembly_and_malformed_active_holds(tmp_path: Path) -> None:
+    ev_log = EventLog()
+    ev_log.append("user_message", {"content": "Check build status"})
+    ev_log.append("agent_message", {"text": "Build passed. "})
+    ev_log.append("agent_message", {"text": "Want me to open the PR?"})
+    u, a, age = extract_turn_excerpts_from_log(ev_log)
+    assert u == "Check build status"
+    assert a == "Build passed. Want me to open the PR?"
+    assert age is not None
+
+    for bad_holds in (None, "not-a-list", 42, {"k": "v"}):
+        f = tmp_path / "bad.json"
+        f.write_text(json.dumps({"active_holds": bad_holds}), encoding="utf-8")
+        assert load_enrichment_file(f).active_holds == []
+
+
+@pytest.mark.asyncio
+async def test_production_refresh_owner_and_managed_session_and_truncation_safety() -> None:
+    # Uninitialized WorktreeRefreshOwner must fail closed (never report age=0 fresh)
+    app = FastAPI()
+    refresh = WorktreeRefreshOwner()
+    app.state.worktree_discovery_cache = SimpleNamespace(_cache={}, _refresh=refresh)
+
+    ev_log = EventLog()
+    ev_log.append("user_message", {"content": "Run checks"})
+    ev_log.append("agent_message", {"text": "All green. Merge?"})
+    managed = SimpleNamespace(
+        session_id="s1",
+        target=SimpleNamespace(worktree_id="wt-managed-9999", host="host-b"),
+        status=SimpleNamespace(value="running"),
+        event_log=ev_log,
+    )
+    app.state.session_manager = SimpleNamespace(list_sessions=lambda: [managed])
+
+    snap = FleetSnapshotProvider().build_from_app(app, max_age_s=60.0)
+    assert snap.inventory_freshness == "unavailable"
+    assert snap.inventory_complete is False
+    assert snap.agents[0].worktree_id == "wt-managed-9999"
+    assert snap.agents[0].machine == "host-b"
+    assert snap.agents[0].last_assistant_message == "All green. Merge?"
+
+    cfg = DecisionRouterConfig(shadow_log_path="", wave1_max_worktrees=5)
+    asker = FakeAsker(lambda _: {})
+    dec = await PromptRouter(asker, cfg).route("Run checks", snap)
+    assert dec.action == "steward-direct"
+    assert dec.degraded is True
+    assert len(asker.calls) == 0
+
+    # Truncated fleet blocks silent auto-spawn when fleet > wave1_max_worktrees
+    big_snap = _make_snapshot(8)
+    spawn_asker = FakeAsker(
+        lambda _: {
+            "model": "microsoft-decision-1-1",
+            "answers": [
+                _choice_ans("ask_type", [("spawn-new-agent", 0.90), ("steward-direct", 0.10)]),
+                _choice_ans(
+                    "omnibox_outcome", [("create-worktree", 0.90), ("steward-answer", 0.10)]
+                ),
+                _choice_ans("target_worktree", [("new-worktree", 0.95), ("steward-self", 0.05)]),
+                *_clean_safety_answers(),
+            ],
+        }
+    )
+    trunc_dec = await PromptRouter(spawn_asker, cfg).route("Build brand new module", big_snap)
+    assert trunc_dec.action == "steward-direct"
+    assert any(r.startswith("fleet_truncated:") for r in trunc_dec.gate_reasons)
+
+
+@pytest.mark.asyncio
+async def test_partial_frame_timeout_resets_transport_and_honors_long_retry_after(
+    tmp_path: Path,
+) -> None:
+    fake = tmp_path / "flaky_rpc.py"
+    fake.write_text(
+        """
+import json, sys, time
+mode = sys.argv[1]
+hdrs = {}
+while True:
+    line = sys.stdin.buffer.readline()
+    if not line:
+        sys.exit(0)
+    s = line.decode("ascii").strip()
+    if not s:
+        break
+    k, v = s.split(":", 1)
+    hdrs[k.lower()] = v.strip()
+req = json.loads(sys.stdin.buffer.read(int(hdrs["content-length"])).decode("utf-8"))
+rid = req["id"]
+if mode == "partial":
+    # Send header claiming 500 bytes, then stall so client times out mid-frame.
+    sys.stdout.buffer.write(b"Content-Length: 500\\r\\n\\r\\n{")
+    sys.stdout.buffer.flush()
+    time.sleep(10)
+else:
+    err = {"code": -32603, "message": "rl", "data": {"kind": "rateLimited", "retryAfterMs": 15000}}
+    body = json.dumps({"jsonrpc": "2.0", "id": rid, "error": err}).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {len(body)}\\r\\n\\r\\n".encode("ascii") + body)
+    sys.stdout.buffer.flush()
+""",
+        encoding="utf-8",
+    )
+    # 1. Partial frame timeout must reset child process cleanly
+    c1 = PersistentDecisionClient(
+        DecisionRouterConfig(
+            copilot_command=[sys.executable, str(fake), "partial"],
+            rpc_timeout_s=0.3,
+            max_retries=0,
+        )
+    )
+    with pytest.raises(DecisionRpcError) as exc_info:
+        await c1.call_rpc("models.list", {}, timeout_s=0.3)
+    assert exc_info.value.kind == "timeout"
+    assert not c1.running
+    await c1.close()
+
+    # 2. retryAfterMs > 5s must raise immediately instead of retrying early
+    c2 = PersistentDecisionClient(
+        DecisionRouterConfig(
+            copilot_command=[sys.executable, str(fake), "long_rl"],
+            rpc_timeout_s=3.0,
+            max_retries=2,
+        )
+    )
+    t0 = time.monotonic()
+    with pytest.raises(DecisionRpcError) as rl_exc:
+        await c2.call_rpc("decisions.ask", {})
+    elapsed = time.monotonic() - t0
+    assert rl_exc.value.kind == "rateLimited"
+    assert rl_exc.value.retry_after_ms == 15000
+    assert elapsed < 3.0
+    await c2.close()
+
+
+@pytest.mark.asyncio
+async def test_close_decision_runtime_closes_serving_target(tmp_path: Path) -> None:
+    closed: list[str] = []
+
+    class FakeClient:
+        async def close(self) -> None:
+            closed.append("client")
+
+    outer = FastAPI()
+    inner = FastAPI()
+    inner.state.decision_client = FakeClient()
+    inner.state.decision_shadow_writer = ShadowLogWriter(tmp_path / "s.jsonl", max_bytes=4096)
+    outer._serving_target = inner  # type: ignore[attr-defined]
+    await decisions_route.close_decision_runtime(outer)
+    assert closed == ["client"]

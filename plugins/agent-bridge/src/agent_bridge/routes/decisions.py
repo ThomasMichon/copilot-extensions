@@ -5,13 +5,13 @@ from __future__ import annotations
 import logging
 from typing import Any, Literal
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, FastAPI, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
 from ..decision_client import DecisionRpcError, PersistentDecisionClient
 from ..decision_config import DecisionRouterConfig
 from ..fleet_snapshot import FleetSnapshotProvider
-from ..prompt_router import PromptRouter, RouteDecision
+from ..prompt_router import PromptRouter, RouteDecision, ShadowLogWriter
 
 log = logging.getLogger("agent-bridge")
 
@@ -50,6 +50,43 @@ def get_decision_client(request: Request) -> PersistentDecisionClient:
     return client
 
 
+def get_shadow_writer(request: Request) -> ShadowLogWriter | None:
+    existing = getattr(request.app.state, "decision_shadow_writer", None)
+    if isinstance(existing, ShadowLogWriter):
+        return existing
+    dc = _decision_config(request)
+    path = dc.resolved_shadow_log_path()
+    if path is None:
+        return None
+    writer = ShadowLogWriter(path, max_bytes=dc.shadow_log_max_bytes)
+    request.app.state.decision_shadow_writer = writer
+    return writer
+
+
+async def close_decision_runtime(app: FastAPI) -> None:
+    """Close lazy-started decision client and shadow writer on any app lifespan."""
+    targets = [app]
+    serving_target = getattr(app, "_serving_target", None)
+    if serving_target is not None and serving_target is not app:
+        targets.append(serving_target)
+    for target in targets:
+        state = getattr(target, "state", None)
+        if state is None:
+            continue
+        client = getattr(state, "decision_client", None)
+        if client is not None and hasattr(client, "close"):
+            try:
+                await client.close()
+            except Exception:
+                log.warning("Decision client shutdown failed", exc_info=True)
+        writer = getattr(state, "decision_shadow_writer", None)
+        if isinstance(writer, ShadowLogWriter):
+            try:
+                writer.close()
+            except Exception:
+                log.warning("Decision shadow writer shutdown failed", exc_info=True)
+
+
 def get_snapshot_provider(request: Request) -> FleetSnapshotProvider:
     provider = getattr(request.app.state, "fleet_snapshot_provider", None)
     if isinstance(provider, FleetSnapshotProvider):
@@ -66,8 +103,9 @@ async def get_fleet_snapshot(
     detail: Literal["wave1", "wave2"] = Query(default="wave1"),
 ) -> dict[str, Any]:
     """Return the current programmatic fleet snapshot without invoking an agent."""
+    dc = _decision_config(request)
     provider = get_snapshot_provider(request)
-    snapshot = provider.build_from_app(request.app)
+    snapshot = provider.build_from_app(request.app, max_age_s=dc.snapshot_max_age_s)
     return snapshot.to_dict(detail=detail)
 
 
@@ -79,9 +117,9 @@ async def route_prompt(
     """Classify and route a prompt over the live fleet snapshot (fail-closed)."""
     dc = _decision_config(request)
     provider = get_snapshot_provider(request)
-    snapshot = provider.build_from_app(request.app)
+    snapshot = provider.build_from_app(request.app, max_age_s=dc.snapshot_max_age_s)
     client = get_decision_client(request)
-    router_engine = PromptRouter(client, dc)
+    router_engine = PromptRouter(client, dc, shadow_writer=get_shadow_writer(request))
     try:
         decision = await router_engine.route(
             body.prompt,

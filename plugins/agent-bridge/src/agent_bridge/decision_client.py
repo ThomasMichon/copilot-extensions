@@ -221,30 +221,44 @@ class PersistentDecisionClient:
             ) from exc
 
         deadline = time.monotonic() + timeout_s
-        while True:
-            remaining = max(0.05, deadline - time.monotonic())
-            msg = await self._read_frame_locked(proc.stdout, timeout_s=remaining)
-            if msg.get("id") != req_id:
-                continue
-            if "error" in msg:
-                err = msg["error"] if isinstance(msg["error"], dict) else {}
-                data = err.get("data") if isinstance(err.get("data"), dict) else {}
-                kind = str(data.get("kind") or "unavailable")
-                status_raw = data.get("statusCode")
-                retry_raw = data.get("retryAfterMs")
-                raise DecisionRpcError(
-                    str(err.get("message") or f"Decision RPC error ({kind})"),
-                    kind=kind,
-                    status_code=int(status_raw) if isinstance(status_raw, int) else None,
-                    retry_after_ms=int(retry_raw) if isinstance(retry_raw, int) else None,
-                    data=data,
-                )
-            result = msg.get("result")
-            if not isinstance(result, dict):
-                raise DecisionRpcError(
-                    "Decision RPC returned non-object result", kind="upstreamProtocol"
-                )
-            return result
+        try:
+            while True:
+                remaining = max(0.05, deadline - time.monotonic())
+                msg = await self._read_frame_locked(proc.stdout, timeout_s=remaining)
+                if msg.get("id") != req_id:
+                    continue
+                if "error" in msg:
+                    err_obj = msg["error"]
+                    err: dict[str, Any] = err_obj if isinstance(err_obj, dict) else {}
+                    raw_data = err.get("data")
+                    data: dict[str, Any] = raw_data if isinstance(raw_data, dict) else {}
+                    kind = str(data.get("kind") or "unavailable")
+                    status_raw = data.get("statusCode")
+                    retry_raw = data.get("retryAfterMs")
+                    raise DecisionRpcError(
+                        str(err.get("message") or f"Decision RPC error ({kind})"),
+                        kind=kind,
+                        status_code=int(status_raw) if isinstance(status_raw, int) else None,
+                        retry_after_ms=int(retry_raw) if isinstance(retry_raw, int) else None,
+                        data=data,
+                    )
+                result = msg.get("result")
+                if not isinstance(result, dict):
+                    raise DecisionRpcError(
+                        "Decision RPC returned non-object result", kind="upstreamProtocol"
+                    )
+                return result
+        except (DecisionRpcError, asyncio.CancelledError) as exc:
+            # Any stream read failure, timeout, protocol desync, or cancellation
+            # may leave unread body bytes in stdout; reset the child process so
+            # subsequent requests never inherit corrupted framing state.
+            if isinstance(exc, asyncio.CancelledError) or exc.kind in {
+                "timeout",
+                "unavailable",
+                "upstreamProtocol",
+            }:
+                await self._cleanup_process_locked()
+            raise
 
     async def call_rpc(
         self,
@@ -266,15 +280,17 @@ class PersistentDecisionClient:
                     )
                 except DecisionRpcError as exc:
                     last_exc = exc
-                    if exc.kind == "unavailable":
-                        await self._cleanup_process_locked()
             if last_exc.kind not in _RETRYABLE_KINDS or attempt >= self._config.max_retries:
                 raise last_exc
-            sleep_s = (
-                min(max(last_exc.retry_after_ms / 1000.0, 0.25), _MAX_RETRY_SLEEP_S)
-                if last_exc.retry_after_ms is not None
-                else min(0.5 * (attempt + 1), _MAX_RETRY_SLEEP_S)
-            )
+            if last_exc.retry_after_ms is not None:
+                requested_s = max(last_exc.retry_after_ms / 1000.0, 0.0)
+                if requested_s > _MAX_RETRY_SLEEP_S:
+                    # Honor server retry-after: do not retry early when the
+                    # requested wait exceeds our local interactive budget.
+                    raise last_exc
+                sleep_s = max(requested_s, 0.05)
+            else:
+                sleep_s = min(0.5 * (attempt + 1), _MAX_RETRY_SLEEP_S)
             await asyncio.sleep(sleep_s)
         if last_exc is not None:
             raise last_exc
