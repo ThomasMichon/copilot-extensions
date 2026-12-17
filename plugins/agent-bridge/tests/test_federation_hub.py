@@ -468,7 +468,7 @@ def test_http_hello_invalidates_prior_epoch_rpc_and_paging_translates_before_cur
                 )
                 results.append((r_perm.status_code, r_perm.json()))
                 r_page = client.get(
-                    "/api/v1/sessions/sess-1/events?before=2&limit=10",
+                    "/api/v1/sessions/sess-1/events?before=102&limit=10",
                     headers=caller_hdrs,
                 )
                 results.append((r_page.status_code, r_page.json()))
@@ -490,6 +490,18 @@ def test_http_hello_invalidates_prior_epoch_rpc_and_paging_translates_before_cur
                 200,
                 {"path": "/api/v1/sessions/sess-1/events", "query": {"before": 102, "limit": 10}},
             )
+
+            # Stale continuity_id on initial SSE stream attachment emits cursor_invalidated
+            with client.stream(
+                "GET",
+                "/api/v1/sessions/sess-1/events?after=100&continuity_id=ep-old",
+                headers=caller_hdrs,
+            ) as stale_stream:
+                assert stale_stream.status_code == 200
+                assert stale_stream.headers.get("x-agent-bridge-continuity") == "ep-1"
+                stale_text = "".join(stale_stream.iter_text())
+            assert "event: bridge_control" in stale_text
+            assert "cursor_invalidated" in stale_text
 
             # HTTP hello under ep-2 invalidates ep-1's WS RPC connection immediately
             hello2 = client.post(

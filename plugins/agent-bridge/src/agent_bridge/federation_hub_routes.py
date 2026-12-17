@@ -61,9 +61,11 @@ def _require_caller_auth(request: Request) -> None:
         raise HTTPException(status_code=403, detail="Invalid caller token")
 
 
-def _format_sse(evt: SseEvent) -> str:
+def _format_sse(evt: SseEvent, *, use_spoke_seq: bool = False) -> str:
     payload = json.dumps(evt.data, separators=(",", ":"), default=str)
-    return f"id: {evt.id}\nevent: {evt.event}\ndata: {payload}\n\n"
+    wire_id = evt.data.get("spoke_seq") if use_spoke_seq else None
+    event_id = wire_id if isinstance(wire_id, int) and wire_id > 0 else evt.id
+    return f"id: {event_id}\nevent: {evt.event}\ndata: {payload}\n\n"
 
 
 def _parse_after(request: Request, after: int | None) -> int:
@@ -96,8 +98,24 @@ async def _sse_from_log(
     heartbeat_interval: float = 15.0,
     filter_fn: Callable[[SseEvent], bool] | None = None,
     stop_on_event: str | None = None,
+    use_spoke_seq: bool = False,
+    expected_continuity_id: str | None = None,
+    get_continuity_id: Callable[[], str | None] | None = None,
 ) -> AsyncIterator[str]:
-    cursor = start
+    if expected_continuity_id is not None and get_continuity_id is not None:
+        live_continuity = get_continuity_id()
+        if live_continuity is not None and live_continuity != expected_continuity_id:
+            yield _control_sse(
+                "cursor_invalidated",
+                "federated spoke epoch changed before stream attachment",
+            )
+            return
+
+    # Track internal EventLog ID separately from wire cursor (spoke_seq) when
+    # streaming spoke-authored session/live logs so reconnects use authoritative
+    # spoke sequence numbers while wait_for_events wakes on hub-local IDs.
+    internal_cursor = 0 if use_spoke_seq else start
+    wire_cursor = start
     current_log: EventLog | None = None
     wait_without_log = 0.0
     while not _is_shutting_down(app):
@@ -120,15 +138,22 @@ async def _sse_from_log(
                 "cursor_invalidated",
                 "federated event log replaced after spoke epoch change",
             )
-            cursor = 0
+            internal_cursor = 0
+            wire_cursor = 0
         current_log = event_log
-        events = event_log.get_events(after=cursor)
+        events = event_log.get_events(after=internal_cursor)
         if events:
             for evt in events:
-                cursor = evt.id
+                internal_cursor = evt.id
+                if use_spoke_seq:
+                    seq = evt.data.get("spoke_seq")
+                    if isinstance(seq, int) and seq <= wire_cursor:
+                        continue
+                    if isinstance(seq, int):
+                        wire_cursor = seq
                 if filter_fn is not None and not filter_fn(evt):
                     continue
-                yield _format_sse(evt)
+                yield _format_sse(evt, use_spoke_seq=use_spoke_seq)
                 if stop_on_event is not None and evt.event == stop_on_event:
                     return
             continue
@@ -141,7 +166,7 @@ async def _sse_from_log(
                 woke = True
                 break
             step = min(remaining, 0.5)
-            if await event_log.wait_for_events(after=cursor, timeout=step):
+            if await event_log.wait_for_events(after=internal_cursor, timeout=step):
                 woke = True
                 break
             remaining -= step
@@ -448,22 +473,14 @@ async def get_session(
     return row
 
 
-def _translate_hub_before_cursor(event_log: EventLog | None, hub_before: int) -> int:
-    """Translate a hub SSE event ID into its spoke_seq; pass spoke IDs through."""
-    if event_log is None:
-        return hub_before
-    cached = event_log.get_events(after=0)
-    if not cached:
-        return hub_before
-    for evt in cached:
-        if evt.id == hub_before:
-            spoke_seq = evt.data.get("spoke_seq")
-            if isinstance(spoke_seq, int) and spoke_seq > 0:
-                return spoke_seq
-            return hub_before
-    # Cursor is outside the hub's cached SSE ID range (e.g. an older spoke ID
-    # returned by an earlier backward page) -- forward unchanged.
-    return hub_before
+def _spoke_epoch(store: FederationHubStore, spoke_id: str | None) -> str | None:
+    if not spoke_id:
+        return None
+    for spoke in store.list_spokes():
+        if spoke.get("spoke_id") == spoke_id:
+            epoch = spoke.get("epoch")
+            return epoch if isinstance(epoch, str) else None
+    return None
 
 
 @router.get("/api/v1/sessions/{session_id}/events")
@@ -473,16 +490,18 @@ async def session_events(
     after: int | None = None,
     before: int | None = None,
     limit: int | None = None,
+    continuity_id: str | None = None,
     spoke_id: str | None = None,
 ) -> Response:
     _require_caller_auth(request)
     store = _hub_store(request.app)
+    owner = spoke_id or store.resolve_spoke_for_session(session_id)
     if before is not None:
-        owner = spoke_id or store.resolve_spoke_for_session(session_id)
         if owner is None:
             raise HTTPException(status_code=404, detail="Session not found")
-        event_log = store.get_session_event_log(session_id, spoke_id=owner)
-        query: dict[str, Any] = {"before": _translate_hub_before_cursor(event_log, before)}
+        # Hub SSE event IDs use the spoke's authoritative spoke_seq, so backward
+        # pagination cursors pass directly without mixed-space translation.
+        query: dict[str, Any] = {"before": before}
         if limit is not None:
             query["limit"] = limit
         return await _forward_rpc(
@@ -494,15 +513,22 @@ async def session_events(
     ):
         raise HTTPException(status_code=404, detail="Session not found")
     start = _parse_after(request, after)
+    live_epoch = _spoke_epoch(store, owner)
+    headers = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+    if live_epoch:
+        headers["X-Agent-Bridge-Continuity"] = live_epoch
     return StreamingResponse(
         _sse_from_log(
             request.app,
             lambda: store.get_session_event_log(session_id, spoke_id=spoke_id),
             start,
             is_disconnected=request.is_disconnected,
+            use_spoke_seq=True,
+            expected_continuity_id=continuity_id,
+            get_continuity_id=lambda: _spoke_epoch(store, owner),
         ),
         media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        headers=headers,
     )
 
 
@@ -543,16 +569,22 @@ async def live_session_events(
     session_id: str,
     request: Request,
     after: int | None = None,
+    continuity_id: str | None = None,
     spoke_id: str | None = None,
 ) -> StreamingResponse:
     _require_caller_auth(request)
     store = _hub_store(request.app)
+    owner = spoke_id or store.resolve_spoke_for_live_session(session_id)
     if (
         store.get_live_session(session_id, spoke_id=spoke_id) is None
         and store.get_live_event_log(session_id, spoke_id=spoke_id) is None
     ):
         raise HTTPException(status_code=404, detail="Live session not found")
     start = _parse_after(request, after)
+    live_epoch = _spoke_epoch(store, owner)
+    headers = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+    if live_epoch:
+        headers["X-Agent-Bridge-Continuity"] = live_epoch
     return StreamingResponse(
         _sse_from_log(
             request.app,
@@ -560,9 +592,12 @@ async def live_session_events(
             start,
             is_disconnected=request.is_disconnected,
             stop_on_event="session_ended",
+            use_spoke_seq=True,
+            expected_continuity_id=continuity_id,
+            get_continuity_id=lambda: _spoke_epoch(store, owner),
         ),
         media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        headers=headers,
     )
 
 
