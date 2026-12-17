@@ -555,6 +555,12 @@ class AsyncDaemonLogSink:
         self._thread.join(timeout=timeout_s)
 
 
+_NON_TELEMETRY_CLI_ACTIONS = frozenset({
+    "serve", "stop", "restart", "watch", "version", "master",
+    "subscribe", "subscriptions", "workspace", "report", "attention", "attribution",
+})
+
+
 def instrument_cli(main: Any) -> Any:
     """Wrap a CLI entry point to emit one bounded ``cli.jsonl`` record per run."""
 
@@ -564,8 +570,12 @@ def instrument_cli(main: Any) -> Any:
             return 0 if result is None else (result if type(result) is int else 1)
         from . import consumer_telemetry
 
-        action = consumer_telemetry.classify(sys.argv[1:]) or (
-            sys.argv[1] if len(sys.argv) > 1 else "cli"
+        classified = consumer_telemetry.classify(sys.argv[1:])
+        raw_head = sys.argv[1] if len(sys.argv) > 1 else ""
+        action = (
+            classified
+            if classified is not None
+            else (raw_head if raw_head in _NON_TELEMETRY_CLI_ACTIONS else "cli")
         )
         started = time.monotonic()
         code, interrupted = 1, False

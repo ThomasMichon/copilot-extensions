@@ -320,3 +320,19 @@ def test_async_daemon_log_sink_close_exits_promptly_when_queue_is_saturated(
     finally:
         release.set()
         sink.close(timeout_s=1.0)
+
+
+def test_instrument_cli_never_persists_unrecognized_argv_as_action(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AGENT_PULL_REQUESTS_HOME", str(tmp_path))
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    opaque = "z9kQ4mP7vR2xL8nB3cW6yT1jH5fD0sA"
+    monkeypatch.setattr("sys.argv", ["agent-pull-requests", opaque])
+    rc = rotating_logs.instrument_cli(lambda: 2)()
+    assert rc == 2
+    cli_log = tmp_path / "logs" / "cli.jsonl"
+    raw = cli_log.read_text(encoding="utf-8")
+    assert opaque not in raw
+    rows = [json.loads(line) for line in raw.splitlines()]
+    assert rows[-1]["action"] == "cli"
