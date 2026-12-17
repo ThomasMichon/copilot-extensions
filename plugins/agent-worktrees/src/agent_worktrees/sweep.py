@@ -188,20 +188,32 @@ def gone_of(ref: str) -> bool | None:
     return None if alive is None else (not alive)
 
 
-def safe_of(claim: tracking_claims.ResourceClaim, config: cfg.Config) -> bool | None:
+def safe_of(
+    claim: tracking_claims.ResourceClaim,
+    config: cfg.Config,
+    *,
+    history_index: object = None,
+) -> bool | None:
     """Is the claim's resource **provably safe**? (tri-state, conservative).
 
     Only a ``worktree`` child is provable within agent-worktrees. A ``finalized``
     child is safe (its finalize verified content upstream); an ``orphaned`` child
     (push failed) is unsafe; a gone, non-terminal child is proven safe only when
-    its branch content already landed upstream (:func:`child_branch_merged`).
-    Everything else is ``None`` (spare).
+    its branch content already landed upstream (:func:`child_branch_merged`); an
+    already-pruned child record consults durable local evidence
+    (:func:`sweep_worktree.pruned_child_safe`). Everything else is ``None`` (spare).
     """
     if claim.kind != "worktree":
         return None
     child, judgeable = load_claim_child_record(claim.ref, config)
-    if not judgeable or child is None:
+    if not judgeable:
         return None
+    if child is None:
+        from . import sweep_worktree
+        idx = history_index if isinstance(history_index, sweep_worktree.WorktreeHistoryIndex) else None
+        return sweep_worktree.pruned_child_safe(
+            claim, config, repo_for_project=repo_for_project, history_index=idx,
+        )
     from . import checkout_hydration_catalog
 
     if checkout_hydration_catalog.is_dehydrated(child):
@@ -213,67 +225,34 @@ def safe_of(claim: tracking_claims.ResourceClaim, config: cfg.Config) -> bool | 
     return child_branch_merged(child, claim.ref, config)
 
 
+_DEFAULT_SAFE_OF = safe_of
+
+
 def lease_disposition_of(
     kind: str, ref: str, config: cfg.Config,
 ) -> obligations.Disposition | None:
-    """Best-effort read of a leaseable resource's **mirrored disposition**.
-
-    A leaseable resource (a CodeSpace, a container) carries its obligation
-    disposition on its **cross-machine lease** -- the lease record's diagnostic
-    ``context`` under :data:`obligations.CONTEXT_KEY`, populated by the owning
-    plugin when it settles/releases (agent-codespaces at clean disconnect ->
-    ``at-rest``, at release -> ``released``). The sweep reads it generically
-    (``obligations.from_context``) so it can reclaim a stale obligation whose
-    resource is provably settled -- both the **missed-settle** case (the local
-    ledger never got flipped) and the **cross-machine** case (the box was
-    settled from another machine; this machine's stale local claim reads the
-    shared lease as the source of truth).
-
-    Fully **degrade-safe**: an unconfigured store, an absent lease, a network
-    failure, or any error -> ``None`` (spare; the sweep never abandons on an
-    unreadable mirror). A present lease with no/``active`` disposition normalizes
-    to ``active`` -> also spare.
-
-    ``kind`` in :data:`_EXTERNALLY_DISCOVERABLE_KINDS` (``task``) resolves its
-    lease origin through :mod:`task_claim_registry`'s 4-tier chain instead of
-    the default bound-knowledge-repo-only :func:`lease_config.load_lease_settings`
-    -- see that module's docstring (ThomasMichon/copilot-extensions#2584).
-    """
-    try:
-        from . import lease_store
-        if kind in _EXTERNALLY_DISCOVERABLE_KINDS:
-            from . import task_claim_registry
-            settings = task_claim_registry.load_task_claim_settings()
-        else:
-            from . import lease_config
-            settings = lease_config.load_lease_settings()
-        snapshot = lease_store.GitLeaseStore(settings).inspect(kind, ref)
-    except Exception as exc:  # unconfigured / network / protocol -> spare
-        log.debug("lease disposition read for %s/%s degraded: %s", kind, ref, exc)
-        return None
-    if snapshot is None:
-        return None  # absent lease -> unproven (spare); release tombstones it
-    return obligations.from_context(snapshot.record.context)
+    """Best-effort read of a leaseable resource's **mirrored disposition**."""
+    from . import sweep_lease
+    return sweep_lease.read_lease_disposition(kind, ref, config)
 
 
 def leaseable_settled(
     claim: tracking_claims.ResourceClaim, config: cfg.Config,
 ) -> bool | None:
-    """Is a leaseable claim's resource **provably settled** via its lease mirror?
-
-    Returns ``True`` only when the mirrored disposition is a settled value
-    (``at-rest`` / ``released`` / ``abandoned`` -- the work is off-box-safe and
-    the obligation's liability is discharged); otherwise ``None`` (spare -- an
-    ``active``, absent, or unreadable mirror is never reclaimed on a guess). This
-    single settled/unsettled verdict drives **both** the gone and safe tri-states
-    for a leaseable kind: a settled lease means the resource is safe AND the
-    obligation is no longer a live liability.
-    """
+    """Is a leaseable claim's resource **provably settled** via its lease mirror or provider?"""
     disposition = lease_disposition_of(claim.kind, claim.ref, config)
     if disposition in (obligations.AT_REST, obligations.RELEASED,
                        obligations.ABANDONED):
         return True
+    if claim.kind == "task":
+        from . import sweep_lease
+        if sweep_lease.task_claim_terminal(claim.ref) is True:
+            return True
     return None
+
+
+_DEFAULT_LEASE_DISPOSITION_OF = lease_disposition_of
+_DEFAULT_LEASEABLE_SETTLED = leaseable_settled
 
 
 def _github_pr_view_args(ref: str) -> list[str] | None:
@@ -942,27 +921,45 @@ def make_resolvers(config: cfg.Config) -> tuple[
 ]:
     """Return the ``(gone_of, safe_of)`` pair for :func:`tracking.sweep_abandoned_obligations`.
 
-    Both resolvers now take the **claim** (not just its ref) and are bound to
-    ``config`` -- the gone verdict needs the claim's *kind* to route a leaseable
-    resource to its lease disposition mirror rather than the worktree-liveness
-    resolver. PR merge verdicts are memoized per sweep invocation so checking
-    both gone and safe for the same PR ref issues at most one provider query.
+    Memoizes PR merge verdicts and uses a bounded, cached :class:`LeaseSweepSession`
+    for leaseable/task claims (preserving test monkeypatches on
+    :func:`lease_disposition_of` / :func:`leaseable_settled`).
     """
+    from . import sweep_lease, sweep_worktree
+
     pr_cache: dict[str, bool | None] = {}
+    lease_session = sweep_lease.LeaseSweepSession(config)
+    history_index = sweep_worktree.WorktreeHistoryIndex()
+    use_session = (
+        lease_disposition_of is _DEFAULT_LEASE_DISPOSITION_OF
+        and leaseable_settled is _DEFAULT_LEASEABLE_SETTLED
+    )
+    use_indexed_safe = safe_of is _DEFAULT_SAFE_OF
 
     def _pr_verdict(ref: str) -> bool | None:
         if ref not in pr_cache:
             pr_cache[ref] = _invoke_pr_merged(ref, config)
         return pr_cache[ref]
 
+    def _leaseable_verdict(claim: tracking_claims.ResourceClaim) -> bool | None:
+        if use_session:
+            return lease_session.settled(claim.kind, claim.ref)
+        return leaseable_settled(claim, config)
+
     def _gone(claim: tracking_claims.ResourceClaim) -> bool | None:
         if claim.kind == "pr":
             return _pr_verdict(claim.ref)
+        if claim.kind in _LEASEABLE_KINDS:
+            return _leaseable_verdict(claim)
         return claim_gone(claim, config)
 
     def _safe(claim: tracking_claims.ResourceClaim) -> bool | None:
         if claim.kind == "pr":
             return _pr_verdict(claim.ref)
+        if claim.kind in _LEASEABLE_KINDS:
+            return _leaseable_verdict(claim)
+        if claim.kind == "worktree" and use_indexed_safe:
+            return safe_of(claim, config, history_index=history_index)
         return claim_safe(claim, config)
 
     return (_gone, _safe)
