@@ -319,22 +319,6 @@ def automatic_update_refusal(spec: RequestSpec) -> str | None:
             refusal = _check_manager_policy(root)
             if refusal is not None:
                 return refusal
-            if manager_root and not cell and hasattr(Path, "home"):
-                # If an automatic request inferred the app Manager root while selector=new
-                # and the profile later rolled back to legacy before execution, reconciliation
-                # follows the live selector; also honor the live legacy Manager's opt-out.
-                raw_app = Path.home() / ".copilot-extensions" / "apps" / "worktree-manager"
-                try:
-                    matches_app_default = root == raw_app.resolve()
-                except (OSError, RuntimeError):
-                    matches_app_default = False
-                if matches_app_default:
-                    live_default_fn, _ = _resolve_footprint_helpers()
-                    live_root = live_default_fn(cell="")
-                    if live_root != root:
-                        rollback_refusal = _check_manager_policy(live_root)
-                        if rollback_refusal is not None:
-                            return rollback_refusal
             if not manager_root and not cell and selected_app_footprint:
                 # Bootstrap writes install-footprint=new before staging succeeds. If an unpinned
                 # automatic request runs while the application Manager does not yet have a

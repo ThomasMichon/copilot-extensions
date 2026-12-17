@@ -162,27 +162,24 @@ def _request_context(
             if root is not None and registered is not None and root.resolve() != registered.resolve():
                 raise ValueError("Manager root disagrees with its registration")
             if root is None and registered is None:
-                from update_driver.pending_updates import staged_app_manager_ready
+                if not automatic:
+                    from .reconcile_application_footprint import (
+                        application_runtime_dir,
+                        install_footprint,
+                    )
 
-                from .reconcile_application_footprint import (
-                    application_runtime_dir,
-                    install_footprint,
-                )
-
-                profile_home = Path.home()
-                if not context.get("COPILOT_EXTENSIONS_CONTEXT") and install_footprint(profile_home) == "new":
-                    app_root = application_runtime_dir("worktree-manager", profile_home)
-                    if not automatic or staged_app_manager_ready(app_root):
-                        root = app_root
-                else:
-                    root = profile_home / ".worktree-manager"
+                    profile_home = Path.home()
+                    if not context.get("COPILOT_EXTENSIONS_CONTEXT") and install_footprint(profile_home) == "new":
+                        root = application_runtime_dir("worktree-manager", profile_home)
+                    else:
+                        root = profile_home / ".worktree-manager"
             else:
                 root = root or registered
         if root is not None:
             if not root.is_absolute():
                 raise ValueError("Manager root requires an absolute invocation directory")
             context["WORKTREE_MANAGER_ROOT"] = str(root.resolve())
-    elif infer_manager_root and not context.get("COPILOT_EXTENSIONS_CONTEXT"):
+    elif infer_manager_root and not automatic and not context.get("COPILOT_EXTENSIONS_CONTEXT"):
         return _with_inferred_manager_root(tuple(context.items()))
     return tuple(context.items())
 

@@ -702,20 +702,24 @@ def test_update_driver_request_context_uses_app_footprint_manager_root_on_select
     finally:
         hardlink.unlink()
 
-    # Once app Manager has a valid single-link completed staged slot with an interpreter,
-    # standalone/launch-update requests (infer_manager_root=True) and automatic controller
-    # requests pin WORKTREE_MANAGER_ROOT to app Manager so even a retained worker follows
-    # app Manager's policy over a conflicting legacy opt-out.
+    # Once app Manager has a valid single-link completed staged slot with an interpreter and
+    # platform launchers, profile-following automatic requests stay unpinned (so they always
+    # follow live selector switches, rollbacks, and slot-readiness changes) and honor app
+    # Manager's policy over a conflicting legacy opt-out; manual/explicit targets still pin.
     (expected_app_mgr / "config.toml").write_text("[maintenance]\nautomatic = true\n", encoding="utf-8")
     ctx_standalone = dict(
         update_driver_cli._request_context(controller=False, cwd=tmp_path, infer_manager_root=True, automatic=True)
     )
-    assert Path(ctx_standalone["WORKTREE_MANAGER_ROOT"]).resolve() == expected_app_mgr
+    assert "WORKTREE_MANAGER_ROOT" not in ctx_standalone
     ctx_controller_auto = dict(
         update_driver_cli._request_context(controller=True, cwd=tmp_path, automatic=True)
     )
-    assert Path(ctx_controller_auto["WORKTREE_MANAGER_ROOT"]).resolve() == expected_app_mgr
-    pinned_auto_spec = ud_core.RequestSpec(
+    assert "WORKTREE_MANAGER_ROOT" not in ctx_controller_auto
+    ctx_standalone_manual = dict(
+        update_driver_cli._request_context(controller=False, cwd=tmp_path, infer_manager_root=True, automatic=False)
+    )
+    assert Path(ctx_standalone_manual["WORKTREE_MANAGER_ROOT"]).resolve() == expected_app_mgr
+    profile_auto_spec = ud_core.RequestSpec(
         backend="engine",
         project="sample-project",
         argv=("update", "--auto"),
@@ -723,13 +727,26 @@ def test_update_driver_request_context_uses_app_footprint_manager_root_on_select
         context=tuple(ctx_standalone.items()),
         authority="standalone",
     )
-    assert automatic_updates.automatic_update_refusal(pinned_auto_spec) is None
+    assert automatic_updates.automatic_update_refusal(profile_auto_spec) is None
 
-    # If the profile rolls back from selector=new to legacy while that automatic request is
-    # pending, automatic_update_refusal must recheck the live legacy Manager policy so opt-out holds.
+    # If the profile rolls back from selector=new to legacy while that profile-following
+    # automatic request is pending, automatic_update_refusal honors the live legacy opt-out.
     _set_selector(profile_home, "legacy")
-    rollback_refusal = automatic_updates.automatic_update_refusal(pinned_auto_spec)
+    rollback_refusal = automatic_updates.automatic_update_refusal(profile_auto_spec)
     assert rollback_refusal is not None and "maintenance.automatic is false" in rollback_refusal
+
+    # By contrast, an explicitly targeted app Manager request is NOT blocked by a legacy opt-out
+    # or a malformed selector.
+    _set_selector(profile_home, "corrupt-selector")
+    explicit_auto_spec = ud_core.RequestSpec(
+        backend="engine",
+        project="sample-project",
+        argv=("update", "--auto"),
+        cwd=str(tmp_path),
+        context=(("AGENT_HOME", str(agent_home)), ("WORKTREE_MANAGER_ROOT", str(expected_app_mgr))),
+        authority="standalone",
+    )
+    assert automatic_updates.automatic_update_refusal(explicit_auto_spec) is None
     _set_selector(profile_home, "new")
 
     # Executor-side refusal for unpinned launch-update --auto --no-update --with-reconcile

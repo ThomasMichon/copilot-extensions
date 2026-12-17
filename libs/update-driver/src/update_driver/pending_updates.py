@@ -245,13 +245,20 @@ def prepare_scope_cache(
     if not db_file.is_file():
         return cache
     target_cell = _normalized_cell(spec)
-    from .core import _database, _request
+    from .core import HotJournalRecoveryError, _database, _request
 
-    with _database(db_root, create=False) as db:
-        rows = db.execute(
-            """SELECT * FROM requests WHERE state='pending' AND started_at IS NULL
-            AND finished_at IS NULL AND boot_id IS NULL""",
-        ).fetchall()
+    rows = []
+    for create in (False, True):
+        try:
+            with _database(db_root, create=create) as db:
+                rows = db.execute(
+                    """SELECT * FROM requests WHERE state='pending' AND started_at IS NULL
+                    AND finished_at IS NULL AND boot_id IS NULL""",
+                ).fetchall()
+            break
+        except HotJournalRecoveryError:
+            if create:
+                raise
     for row in rows:
         waiter = _request(row, db_root)
         if not _is_superseding_eligible(waiter.spec):
