@@ -9,7 +9,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from single_instance_lease.operation import OperationLock
 
@@ -126,28 +126,160 @@ def automatic_update_refusal(spec: RequestSpec) -> str | None:
     cell = bool(context.get("COPILOT_EXTENSIONS_CONTEXT", "").strip())
     manager_root = context.get("WORKTREE_MANAGER_ROOT")
     if not cell or manager_root or spec.backend == "manager":
-        try:
-            root = Path(manager_root).expanduser() if manager_root else Path.home() / ".worktree-manager"
-            if not root.is_absolute():
-                if not spec.cwd or not Path(spec.cwd).is_absolute():
-                    return "Manager automatic-maintenance policy requires an absolute request cwd; nothing ran"
-                root = Path(spec.cwd) / root
-                if not root.is_absolute():
-                    return "Manager automatic-maintenance policy root cannot resolve against request cwd; nothing ran"
-            root = root.resolve()
+        def _resolve_footprint_helpers() -> tuple[Any, Any]:
+            try:
+                from update_driver.pending_updates import (
+                    default_manager_root as _dmr,
+                    staged_app_manager_ready as _ready,
+                )
+
+                return _dmr, _ready
+            except ImportError:
+                import os as _os
+                import re as _re
+                import stat as _stat
+
+                _slot_re = _re.compile(r"[0-9][A-Za-z0-9._+-]*")
+
+                def _ordinary(path: Path, expected: Any) -> None:
+                    info = path.lstat()
+                    if not expected(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+                        raise ValueError(f"invalid install footprint selector: {path} must be an ordinary path")
+
+                def _dmr(*, home: Path | None = None, cell: str = "") -> Path:
+                    profile_home = Path.home() if home is None else home
+                    if cell:
+                        return (profile_home / ".worktree-manager").resolve()
+                    sel = profile_home / ".copilot-extensions" / "install-footprint"
+                    try:
+                        _ordinary(sel.parent, _stat.S_ISDIR)
+                        _ordinary(sel, _stat.S_ISREG)
+                        with sel.open("rb") as stream:
+                            if not _stat.S_ISREG(_os.fstat(stream.fileno()).st_mode):
+                                raise ValueError(f"install footprint selector must be a regular file: {sel}")
+                            val = stream.read(9)
+                    except FileNotFoundError:
+                        return (profile_home / ".worktree-manager").resolve()
+                    if val in (b"new", b"new\n", b"new\r\n"):
+                        return (profile_home / ".copilot-extensions" / "apps" / "worktree-manager").resolve()
+                    if val in (b"legacy", b"legacy\n", b"legacy\r\n"):
+                        return (profile_home / ".worktree-manager").resolve()
+                    raise ValueError(f"invalid install footprint selector {sel}: {val!r}")
+
+                def _ready(app_root: Path) -> bool:
+                    try:
+                        current = app_root / "current-version"
+                        _ordinary(app_root.parent, _stat.S_ISDIR)
+                        _ordinary(app_root, _stat.S_ISDIR)
+                        current_info = current.lstat()
+                        if (
+                            not _stat.S_ISREG(current_info.st_mode)
+                            or current_info.st_nlink != 1
+                            or getattr(current_info, "st_file_attributes", 0) & 0x400
+                        ):
+                            return False
+                        with current.open("rb") as stream:
+                            fd_info = _os.fstat(stream.fileno())
+                            if not _stat.S_ISREG(fd_info.st_mode) or fd_info.st_nlink != 1:
+                                return False
+                            raw = stream.read(4097)
+                        if len(raw) > 4096:
+                            return False
+                        slot = raw.decode("utf-8-sig").strip()
+                        if not slot or not _slot_re.fullmatch(slot) or slot.endswith("."):
+                            return False
+                        slot_dir = app_root / "versions" / slot
+                        _ordinary(app_root / "versions", _stat.S_ISDIR)
+                        _ordinary(slot_dir, _stat.S_ISDIR)
+                        complete = slot_dir / ".install-complete.json"
+                        complete_info = complete.lstat()
+                        if (
+                            not _stat.S_ISREG(complete_info.st_mode)
+                            or complete_info.st_nlink != 1
+                            or getattr(complete_info, "st_file_attributes", 0) & 0x400
+                        ):
+                            return False
+                        with complete.open("rb") as stream:
+                            fd_info = _os.fstat(stream.fileno())
+                            if not _stat.S_ISREG(fd_info.st_mode) or fd_info.st_nlink != 1:
+                                return False
+                            marker_bytes = stream.read(65537)
+                        if len(marker_bytes) > 65536:
+                            return False
+
+                        def _unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+                            out: dict[str, Any] = {}
+                            for k, v in pairs:
+                                if k in out:
+                                    raise ValueError(f"duplicate key {k!r}")
+                                out[k] = v
+                            return out
+
+                        marker = json.loads(marker_bytes.decode("utf-8"), object_pairs_hook=_unique_pairs)
+                        allowed = {"version", "completed_at", "pid", "payload_hash"}
+                        required = {"version", "completed_at", "pid"}
+                        if not (
+                            isinstance(marker, dict)
+                            and required.issubset(marker)
+                            and set(marker).issubset(allowed)
+                            and marker.get("version") == slot
+                            and isinstance(marker.get("completed_at"), str)
+                            and bool(marker["completed_at"])
+                            and isinstance(marker.get("pid"), int)
+                            and not isinstance(marker.get("pid"), bool)
+                            and marker["pid"] >= 0
+                            and ("payload_hash" not in marker or isinstance(marker["payload_hash"], str))
+                        ):
+                            return False
+                        uv_lock = slot_dir / "uv.lock"
+                        _ordinary(uv_lock, _stat.S_ISREG)
+                        venv_dir = slot_dir / ".venv"
+                        _ordinary(venv_dir, _stat.S_ISDIR)
+                        pyvenv_cfg = venv_dir / "pyvenv.cfg"
+                        _ordinary(pyvenv_cfg, _stat.S_ISREG)
+                        launchers = (
+                            ("worktree-manager.ps1", "worktree-manager.cmd")
+                            if _os.name == "nt"
+                            else ("worktree-manager.sh",)
+                        )
+                        for launcher_name in launchers:
+                            launcher = slot_dir / launcher_name
+                            _ordinary(launcher, _stat.S_ISREG)
+                            if _os.name != "nt" and not _os.access(launcher, _os.X_OK):
+                                return False
+                        subpaths = (
+                            ("Scripts/python.exe",)
+                            if _os.name == "nt"
+                            else ("bin/python", "Scripts/python.exe")
+                        )
+                        for sub in subpaths:
+                            candidate = venv_dir / sub
+                            if not _os.path.lexists(candidate):
+                                continue
+                            if _os.name == "nt":
+                                if candidate.is_file() and not candidate.is_symlink():
+                                    return True
+                            else:
+                                if candidate.is_file() and _os.access(candidate, _os.X_OK):
+                                    return True
+                        return False
+                    except (OSError, UnicodeError, ValueError):
+                        return False
+
+                return _dmr, _ready
+
+        def _check_manager_policy(target_root: Path) -> str | None:
             if spec.backend in {"engine", "engine-launch-update"} and not (
                 spec.backend == "engine-launch-update" and "--no-update" in spec.argv
             ):
-                refusal = engine_refusal(root)
+                refusal = engine_refusal(target_root)
                 if refusal is not None:
                     return refusal
-            path = root / "config.toml"
-            content = path.read_text(encoding="utf-8")
-        except FileNotFoundError:
-            content = None
-        except (OSError, UnicodeError, RuntimeError) as error:
-            return f"Manager automatic-maintenance policy unavailable: {error}; nothing ran"
-        if content is not None:
+            policy_path = target_root / "config.toml"
+            try:
+                content = policy_path.read_text(encoding="utf-8")
+            except FileNotFoundError:
+                return None
             try:
                 parser = importlib.import_module("tomllib" if sys.version_info >= (3, 11) else "tomli")
                 policy = parser.loads(content).get("maintenance", {})
@@ -160,6 +292,49 @@ def automatic_update_refusal(spec: RequestSpec) -> str | None:
                     return "Manager maintenance.automatic is false; automatic update not run"
             except (ModuleNotFoundError, ValueError) as error:
                 return f"Manager automatic-maintenance policy invalid or unsupported: {error}; nothing ran"
+            return None
+
+        try:
+            ready_fn = None
+            selected_app_footprint = False
+            raw_app_root: Path | None = None
+            if manager_root:
+                root = Path(manager_root).expanduser()
+            else:
+                default_root_fn, ready_fn = _resolve_footprint_helpers()
+                root = default_root_fn(cell="cell" if cell else "")
+                if not cell:
+                    raw_app_root = Path.home() / ".copilot-extensions" / "apps" / "worktree-manager"
+                    try:
+                        selected_app_footprint = root == raw_app_root.resolve()
+                    except (OSError, RuntimeError):
+                        selected_app_footprint = False
+            if not root.is_absolute():
+                if not spec.cwd or not Path(spec.cwd).is_absolute():
+                    return "Manager automatic-maintenance policy requires an absolute request cwd; nothing ran"
+                root = Path(spec.cwd) / root
+                if not root.is_absolute():
+                    return "Manager automatic-maintenance policy root cannot resolve against request cwd; nothing ran"
+            root = root.resolve()
+            refusal = _check_manager_policy(root)
+            if refusal is not None:
+                return refusal
+            if not manager_root and not cell and selected_app_footprint:
+                # Bootstrap writes install-footprint=new before staging succeeds. If an unpinned
+                # automatic request runs while the application Manager does not yet have a
+                # completed staged slot at the original (unresolved) app path, also honor the
+                # legacy Manager's policy so opt-outs are never bypassed mid-migration.
+                # Resolve the legacy path ONLY when the app Manager is not ready, so a broken
+                # retired legacy symlink never blocks a ready app-footprint request.
+                assert ready_fn is not None and raw_app_root is not None
+                if not ready_fn(raw_app_root):
+                    legacy_root = (Path.home() / ".worktree-manager").resolve()
+                    if root != legacy_root:
+                        legacy_refusal = _check_manager_policy(legacy_root)
+                        if legacy_refusal is not None:
+                            return legacy_refusal
+        except (OSError, UnicodeError, RuntimeError, ValueError) as error:
+            return f"Manager automatic-maintenance policy unavailable: {error}; nothing ran"
     if cell or (spec.backend == "engine-launch-update" and "--no-update" in spec.argv):
         return None
     override = spec.killswitch_path

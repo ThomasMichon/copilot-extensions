@@ -198,6 +198,7 @@ class LocalDriverVenueTransport:
         terminate_timeout_s: float = far_side_client.TERMINATE_TIMEOUT_S,
         local_stop_wait_s: float = 5.0,
         prepare_target: SpawnTarget | None = None,
+        driver_exec_target: SpawnTarget | None = None,
         manual_permissions: bool = False,
     ) -> None:
         if not child_argv or not all(isinstance(arg, str) and arg for arg in child_argv):
@@ -221,8 +222,10 @@ class LocalDriverVenueTransport:
         self._terminate_timeout_s = terminate_timeout_s
         self._local_stop_wait_s = local_stop_wait_s
         self._prepare_target = prepare_target
+        self._driver_exec_target = driver_exec_target
         self._manual_permissions = bool(manual_permissions)
         self._prepared_once: tuple[tuple[str, ...], dict[str, str] | None] | None = None
+        self._prepared_internal_env: dict[str, str] | None = None
         self._bundle_lock = asyncio.Lock()
         self._secrets: dict[tuple[str, str], str] = {}
 
@@ -265,7 +268,12 @@ class LocalDriverVenueTransport:
             self._bundle_path = Path(path)
             return self._bundle_path
 
-    def _subprocess_env(self, extra: Mapping[str, str] | None = None) -> dict[str, str]:
+    def _subprocess_env(
+        self,
+        extra: Mapping[str, str] | None = None,
+        *,
+        internal_env: Mapping[str, str] | None = None,
+    ) -> dict[str, str]:
         env = {
             key: value
             for key, value in os.environ.items()
@@ -276,6 +284,9 @@ class LocalDriverVenueTransport:
         for key, value in _validate_env_overrides(extra):
             if key not in _RESERVED_CONTAINER_ENV:
                 env[key] = value
+        if internal_env is not None:
+            for key, value in _validate_env_overrides(internal_env):
+                env[key] = value
         return env
 
     async def _run_bundle(
@@ -285,10 +296,11 @@ class LocalDriverVenueTransport:
         timeout: float,
         input_bytes: bytes | None = None,
         env: Mapping[str, str] | None = None,
+        internal_env: Mapping[str, str] | None = None,
     ) -> tuple[int, str, str]:
         bundle = await self._ensure_bundle()
         argv = [self._python_executable, "-I", "-S", str(bundle), *args]
-        proc_env = self._subprocess_env(env)
+        proc_env = self._subprocess_env(env, internal_env=internal_env)
         stdin_pipe = (
             asyncio.subprocess.PIPE
             if input_bytes is not None
@@ -366,7 +378,22 @@ class LocalDriverVenueTransport:
         env: Mapping[str, str] | None,
     ) -> tuple[tuple[str, ...], dict[str, str] | None]:
         """Resolve local plugin preparation and launch env defaults before ``--launch-v2``."""
+        self._prepared_internal_env = None
         if self._prepare_target is None:
+            if self._driver_exec_target is None:
+                return self._child_argv, (dict(env) if env is not None else None)
+            import json
+            from agent_bridge.venue_plugins import prepare_driver_exec_plugins
+
+            plugin_dirs = await prepare_driver_exec_plugins(self._driver_exec_target)
+            if plugin_dirs:
+                merged_args = [
+                    *self._driver_exec_target.copilot_args,
+                    *(arg for directory in plugin_dirs for arg in ("--plugin-dir", directory)),
+                ]
+                self._prepared_internal_env = {
+                    "AGENT_CONTAINERS_EXEC_COPILOT_ARGS": json.dumps(merged_args),
+                }
             return self._child_argv, (dict(env) if env is not None else None)
         from agent_bridge.acp_permission_posture import preapproved_target
         from agent_bridge.hosting_policy import require_path_hosting
@@ -402,7 +429,7 @@ class LocalDriverVenueTransport:
 
     async def prepare_launch(self) -> None:
         """Validate and prepare local plugin launch inputs before session registration."""
-        if self._prepare_target is None:
+        if self._prepare_target is None and self._driver_exec_target is None:
             return
         from repository_policy import AgentHostingError
 
@@ -434,17 +461,24 @@ class LocalDriverVenueTransport:
             raise ValueError(f"invalid launch arguments: {exc.code}") from None
         _validate_env_overrides(env)
         cached = self._prepared_once
+        cached_internal = self._prepared_internal_env
         self._prepared_once = None
+        self._prepared_internal_env = None
         if cached is not None and env is None:
             child_argv, launch_env = cached
+            internal_env = cached_internal
         else:
             child_argv, launch_env = await self._resolve_launch_inputs(env)
+            internal_env = self._prepared_internal_env
+            self._prepared_internal_env = None
         _validate_env_overrides(launch_env)
+        _validate_env_overrides(internal_env)
 
         rc, out, _err = await self._run_bundle(
             ["--prepare-launch", f"--session={session_id}"],
             timeout=self._prepare_timeout_s,
             env=launch_env,
+            internal_env=internal_env,
         )
         try:
             prepared = far_side_v2.parse_prepare(rc, out, session_id=session_id)
@@ -491,6 +525,7 @@ class LocalDriverVenueTransport:
             timeout=self._launch_timeout_s,
             input_bytes=stdin,
             env=launch_env,
+            internal_env=internal_env,
         )
         boot_id = str(prepared.instance["boot_id"])
         outcome = far_side_v2.parse_launch(rc, out, launch_id=launch_id, boot_id=boot_id)

@@ -219,24 +219,64 @@ def _chdir_verb_for(slug: str, rest: list[str]) -> str | None:
     return None
 
 
+def _sibling_binstub_dirs(slug: str | None = None) -> list[Path]:
+    """Candidate directories holding sibling ``agent-<slug>`` command doors.
+
+    Checks ``inst.local_bin()`` first (preserving test overrides and legacy
+    installations). When running from an application-footprint slot
+    (``<suite>/apps/agent-worktrees``), ``inst.local_bin()`` is Worktrees' own
+    private ``bin/`` directory; sibling applications live under
+    ``<suite>/apps/agent-<slug>/bin`` and the user's shared ``~/.local/bin``
+    door directory.
+    """
+    from . import app_footprint
+
+    dirs: list[Path] = []
+    seen: set[str] = set()
+
+    def _add(path: Path) -> None:
+        key = os.path.normcase(str(path))
+        if key not in seen:
+            seen.add(key)
+            dirs.append(path)
+
+    _add(inst.local_bin())
+    app = app_footprint.current()
+    if app is not None:
+        apps_root = app.suite / "apps"
+        if slug is not None:
+            _add(apps_root / f"agent-{slug}" / "bin")
+        elif apps_root.is_dir():
+            try:
+                for child in sorted(apps_root.iterdir()):
+                    if child.name.startswith("agent-") and child.name != "agent-worktrees":
+                        _add(child / "bin")
+            except OSError:
+                pass
+        _add(cfg._home() / ".local" / "bin")
+    return dirs
+
+
 def _installed_sibling_slugs() -> set[str]:
-    """Discover ``<slug>`` for every installed ``agent-<slug>`` binstub in
-    ~/.local/bin, so the routable set is derived from what's installed rather than
-    hardcoded. Excludes ``agent-worktrees`` itself (which folds back)."""
+    """Discover ``<slug>`` for every installed ``agent-<slug>`` binstub across
+    local and app-footprint command directories, so the routable set is derived
+    from what's installed rather than hardcoded. Excludes ``agent-worktrees``
+    itself (which folds back)."""
     import re as _re
 
     slugs: set[str] = set()
-    try:
-        entries = list(inst.local_bin().iterdir())
-    except OSError:
-        return slugs
-    for p in entries:
-        m = _re.match(
-            r"^agent-([a-z0-9][a-z0-9-]*?)(?:\.(?:ps1|cmd|exe|sh))?$",
-            p.name.lower(),
-        )
-        if m and m.group(1) != "worktrees":
-            slugs.add(m.group(1))
+    for directory in _sibling_binstub_dirs():
+        try:
+            entries = list(directory.iterdir())
+        except OSError:
+            continue
+        for p in entries:
+            m = _re.match(
+                r"^agent-([a-z0-9][a-z0-9-]*?)(?:\.(?:ps1|cmd|exe|sh))?$",
+                p.name.lower(),
+            )
+            if m and m.group(1) != "worktrees":
+                slugs.add(m.group(1))
     return slugs
 
 
@@ -277,11 +317,15 @@ def _canonical_slug(tok: str) -> str | None:
 
 
 def _sibling_binstub(slug: str) -> Path | None:
-    """Locate the ``agent-<slug>`` binstub in ~/.local/bin (it runs in its own
-    venv, so the router shells out to it rather than importing it)."""
-    lb = inst.local_bin()
-    cand = lb / (f"agent-{slug}.ps1" if sys.platform == "win32" else f"agent-{slug}")
-    return cand if cand.exists() else None
+    """Locate the ``agent-<slug>`` binstub across local and app-footprint
+    command directories (it runs in its own venv, so the router shells out to
+    it rather than importing it)."""
+    filename = f"agent-{slug}.ps1" if sys.platform == "win32" else f"agent-{slug}"
+    for directory in _sibling_binstub_dirs(slug):
+        cand = directory / filename
+        if cand.exists():
+            return cand
+    return None
 
 
 def _resolve_project_checkout(project: str) -> Path | None:

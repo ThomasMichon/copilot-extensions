@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Collection
 import json
 import math
 import threading
@@ -176,6 +177,11 @@ class FrozenWorktrees(WorktreeDiscoveryCache):
     def warm_if_stale(self) -> None:
         """A captured cache does not grant a background refresh."""
         self.private_payload()
+
+    def warm_local_if_stale(self, names: Collection[str]) -> asyncio.Task[None] | None:
+        """A captured cache does not grant a local background refresh."""
+        self.private_payload()
+        return None
 
     async def refresh_live(self) -> dict[str, object]:
         raise PrivateIPCError(Refusal.AUTHORITY)

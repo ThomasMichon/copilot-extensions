@@ -94,14 +94,29 @@ def target_repo_for_cli(name: str) -> int:
     return 0
 
 
-def add_related_plugins(
-    spec: dict[str, Any], sources: list[str | dict[str, Any]],
-) -> dict[str, Any]:
-    if sources:
-        if not spec.get("container"):
+def add_related_plugins(spec: dict[str, Any], sources: list[str | dict[str, Any]]) -> dict[str, Any]:
+    if not sources:
+        return spec
+    plugins = [selection_spec(value) for value in sources]
+    venue: dict[str, Any] = raw if isinstance((raw := spec.get("venue")), dict) else {}
+    container = spec.get("container")
+    if isinstance(container, dict) and container:
+        if RESTRICTED_PROFILE in (
+            spec.get("security_profile"), container.get("security_profile"),
+            venue.get("security_profile"), venue.get("effective_security_profile"),
+        ):
             raise RuntimeError("Restricted containers cannot receive host plugin projection")
-        spec["container"]["related_plugins"] = [selection_spec(value) for value in sources]
-    return spec
+        container["related_plugins"] = plugins
+        return spec
+    if (
+        venue.get("transport") == "driver-exec" and not venue.get("dispatch_only")
+        and spec.get("security_profile") == TRUSTED_PROFILE
+        and all(venue.get(k) == TRUSTED_PROFILE for k in ("security_profile", "effective_security_profile"))
+        and all(venue.get(k, TRUSTED_PROFILE) == TRUSTED_PROFILE for k in ("configured_security_profile", "observed_security_profile"))
+    ):
+        venue["related_plugins"] = plugins
+        return spec
+    raise RuntimeError("Restricted containers cannot receive host plugin projection")
 
 
 def host_gh_token() -> str | None:
@@ -835,8 +850,11 @@ class ContainerResolver:
                 # so the venue itself declares the portable receiving policy
                 # and provider command: the bridge's hosting check then needs
                 # no agent-worktrees inside the member (#13366).
+                spec["venue"]["capabilities"]["driver_exec_env_staging"] = True
                 spec["venue"]["portable_receiving_policy"] = {"version": 1}
                 spec["venue"]["provider_command"] = payload_command_argv()
+                if (repo := getattr(info, "repo", None) or fleet.repo):
+                    spec["venue"]["repo"] = repo
         if driver_exec_only and (plan is None or plan.ssh):
             raise RuntimeError("Namespace resolution requires a driver-exec member; SSH was not prepared")
         if not restricted and (plan is None or plan.ssh):

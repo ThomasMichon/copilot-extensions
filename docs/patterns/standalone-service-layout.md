@@ -30,18 +30,38 @@ is a compatibility surface future reorganizations must not silently break.
 
 ## Standard approach
 
-**Reserve `agent-<topic>` for plugins.** A name of the shape `agent-<topic>`
-identifies exactly one thing in this repo: the Copilot plugin at
-`plugins/agent-<topic>/`. No standalone/out-of-plugin package should reuse
-that shape.
+### Four-tier repository layout and consistent domain naming
 
-**New standalone services live at `services/<topic>`.** A bare topic name
-(no `agent-` prefix, no `-service` suffix) under a dedicated top-level
-`services/` directory — e.g. a future standalone twin of `agent-vault` would
-be `services/vault/`, not `agent-vault-service/` or `vault-service/` at the
-repo root. The `services/` root itself already establishes "this is a
-standalone, out-of-plugin service package"; repeating that fact in the leaf
-name is redundant once it has a dedicated home.
+Separate Copilot prose/connectors from runtime implementation source across
+four top-level directories that share one consistent **domain ID** (`dispatch`,
+`pull-requests`, `index`, `chat`, `ssh`, `vault`, `worktrees`, `machines`,
+`fleet`, `gateway`, `worker-pool`) without forcing fictitious pairs where only
+an app or only a container service exists:
+
+| Tier | Path | Naming convention | Owns |
+|---|---|---|---|
+| **Shared libraries** | `libs/<lib>/` | `agent-<lib>` | Reusable Python/TS libraries (`pr-filters`, `credential-relay`, `agent-procutil`, `zdd`). No CLIs, daemons, or plugin prose. |
+| **User-space apps** | `apps/<domain>/` | CLI & pkg: `agent-<domain>` (and `fleet-manager`) | Host-native CLI, local client, and optional host daemon (e.g., `apps/pull-requests` -> `agent-pull-requests`, `apps/dispatch` -> `agent-dispatch`, `apps/vault` -> `agent-vault`). |
+| **Container services** | `services/<domain>/` | Pkg & OCI image: `agent-<domain>-service` | Containerized fleet service (e.g., `services/dispatch`, `services/pull-requests`, `services/index`, `services/chat`, `services/ssh`, `services/gateway`). Ships `Containerfile`, `loadout-template.json`, `service-contract.json`, and `src/agent_<domain>_service/`. |
+| **Copilot plugins** | `plugins/<domain>/` | `agent-<domain>` (or `<domain>`) | **Pure prose and thin scripts only:** `plugin.json`, `skills/`, `agents/`, `rules/`, `hooks.json`, and minimal `PATH`-invoking frontdoor scripts. Zero tool/service Python `src/`, zero `pyproject.toml`, zero venv construction. |
+
+**Reserve `agent-<topic>` for user-facing CLI/plugin names, not nested directory
+stutter.** Inside `apps/` and `services/`, use the bare domain name
+(`apps/pull-requests/`, `services/pull-requests/`) so user-space peer and
+containerized service match 1-to-1 by domain ID.
+
+**Migrate source out of `plugins/` last via a dual-layout updater.** Do not
+rename directories before updating the materializer (`tools/materialize_main.py`)
+and the explicit setup/update driver (`worktree-manager/scripts/update_entry.py`,
+plus standalone `install/<domain>/bootstrap.{sh,ps1}` entrypoints) to resolve
+both legacy `plugins/*/src` and new `apps/<domain>/` + `services/<domain>/`
+layouts. Keep provisioning exclusively in explicit setup/update flows — plugin
+connectors resolve an installed runtime on `PATH` or fail fast with setup
+guidance rather than self-provisioning on hooks or first use (per
+`docs/COMPATIBILITY.md`). Keep distribution names, CLI commands, and Gateway
+route IDs stable across the move, and prove clean install, binstub repair,
+update, and rollback on Windows and Linux without a sibling checkout before
+removing legacy plugin source.
 
 **Decouple the durable public install surface from internal layout.** A
 standalone service's actual content directory is free to move as the repo

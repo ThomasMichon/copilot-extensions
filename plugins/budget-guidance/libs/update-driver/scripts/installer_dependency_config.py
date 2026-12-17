@@ -935,19 +935,14 @@ def _toml_value(value: object, error_type: _Error) -> str:
     if isinstance(value, (datetime, date, time)):
         return value.isoformat()
     if isinstance(value, list):
-        return "[" + ", ".join(_toml_value(item, error_type) for item in cast(list[object], value)) + "]"
+        return "[" + ", ".join(_toml_value(i, error_type) for i in cast(list[object], value)) + "]"
     if isinstance(value, dict):
-        return "{" + ", ".join(
-            json.dumps(key) + " = " + _toml_value(item, error_type)
-            for key, item in cast(dict[str, object], value).items()
-        ) + "}"
+        return "{" + ", ".join(json.dumps(k) + " = " + _toml_value(v, error_type) for k, v in cast(dict[str, object], value).items()) + "}"
     raise error_type("dependency input TOML value cannot be retained")
 
 
 def write_toml(path: Path, data: Mapping[str, object], *, error_type: _Error) -> None:
-    text = "\n".join(
-        json.dumps(key) + " = " + _toml_value(value, error_type) for key, value in data.items()
-    )
+    text = "\n".join(json.dumps(k) + " = " + _toml_value(v, error_type) for k, v in data.items())
     # The private snapshot can contain credential-bearing index settings.
     if path.exists():
         os.chmod(path, 0o600)
@@ -960,33 +955,45 @@ def private_retained_root(parent: Path, *, error_type: _Error, name: str = "inpu
     if not isinstance(name, str) or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", name) is None:
         raise error_type("private dependency-input directory requires one ordinary name")
     root = parent / name
-    if os.name != "nt":
+    if sys.platform != "win32":
         root.mkdir(mode=0o700)
         return root
     import ctypes
-    from ctypes import wintypes
+    from ctypes import wintypes as w
 
     class SecurityAttributes(ctypes.Structure):
-        _fields_ = [("length", wintypes.DWORD), ("descriptor", wintypes.LPVOID), ("inherit", wintypes.BOOL)]
+        _fields_ = [("length", w.DWORD), ("descriptor", w.LPVOID), ("inherit", w.BOOL)]
 
     advapi = cast(_WindowsLibrary, getattr(ctypes, "WinDLL"))("advapi32", use_last_error=True)
     kernel = cast(_WindowsLibrary, getattr(ctypes, "WinDLL"))("kernel32", use_last_error=True)
-    convert = advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW
-    convert.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(wintypes.LPVOID), wintypes.LPVOID]
-    convert.restype = wintypes.BOOL
-    create = kernel.CreateDirectoryW
-    create.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(SecurityAttributes)]
-    create.restype = wintypes.BOOL
-    kernel.LocalFree.argtypes = [wintypes.LPVOID]
-    kernel.LocalFree.restype = wintypes.LPVOID
-    descriptor = wintypes.LPVOID()
-    # Protected, owner-only DACL propagates to both files and directories.
-    if not convert("D:P(A;OICI;FA;;;OW)", 1, ctypes.byref(descriptor), None):
-        raise error_type("private dependency-input permissions could not be constructed")
+    for lib, fn, args, res in (
+        (kernel, "GetCurrentProcess", [], w.HANDLE), (kernel, "CloseHandle", [w.HANDLE], w.BOOL),
+        (kernel, "LocalFree", [w.LPVOID], w.LPVOID), (kernel, "CreateDirectoryW", [w.LPCWSTR, ctypes.POINTER(SecurityAttributes)], w.BOOL),
+        (advapi, "OpenProcessToken", [w.HANDLE, w.DWORD, ctypes.POINTER(w.HANDLE)], w.BOOL),
+        (advapi, "GetTokenInformation", [w.HANDLE, ctypes.c_int, w.LPVOID, w.DWORD, ctypes.POINTER(w.DWORD)], w.BOOL),
+        (advapi, "ConvertSidToStringSidW", [w.LPVOID, ctypes.POINTER(w.LPWSTR)], w.BOOL),
+        (advapi, "ConvertStringSecurityDescriptorToSecurityDescriptorW", [w.LPCWSTR, w.DWORD, ctypes.POINTER(w.LPVOID), w.LPVOID], w.BOOL),
+    ):
+        getattr(lib, fn).argtypes, getattr(lib, fn).restype = args, res
+    token, sid_text, descriptor, needed = w.HANDLE(), w.LPWSTR(), w.LPVOID(), w.DWORD()
+    if not advapi.OpenProcessToken(kernel.GetCurrentProcess(), 8, ctypes.byref(token)):
+        raise error_type("private dependency-input account identity could not be read")
     try:
-        attributes = SecurityAttributes(ctypes.sizeof(SecurityAttributes), descriptor, False)
-        if not create(native_retained_path(root), ctypes.byref(attributes)):
+        advapi.GetTokenInformation(token, 1, None, 0, ctypes.byref(needed))
+        buf = ctypes.create_string_buffer(needed.value)
+        if not needed.value or not advapi.GetTokenInformation(token, 1, buf, needed, ctypes.byref(needed)):
+            raise error_type("private dependency-input account identity could not be read")
+        if not advapi.ConvertSidToStringSidW(ctypes.cast(buf, ctypes.POINTER(w.LPVOID)).contents.value, ctypes.byref(sid_text)):
+            raise error_type("private dependency-input account SID could not be formatted")
+        # Pin Owner + inheritable access to TokenUser (not OW) for S4U compatibility.
+        sddl = f"O:{sid_text.value}D:P(A;OICI;FA;;;{sid_text.value})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+        if not advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, ctypes.byref(descriptor), None):
+            raise error_type("private dependency-input permissions could not be constructed")
+        if not kernel.CreateDirectoryW(native_retained_path(root), ctypes.byref(SecurityAttributes(ctypes.sizeof(SecurityAttributes), descriptor, False))):
             raise error_type("private dependency-input directory could not be created")
     finally:
-        kernel.LocalFree(descriptor)
+        for ptr in (descriptor, ctypes.cast(sid_text, w.LPVOID) if sid_text else None):
+            if ptr:
+                kernel.LocalFree(ptr)
+        kernel.CloseHandle(token)
     return root

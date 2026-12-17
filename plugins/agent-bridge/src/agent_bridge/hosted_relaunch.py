@@ -255,7 +255,9 @@ async def relaunch_hosted(
     await manager._retire_before_owned_spawn(
         session, target, reason="replaced by a hosted relaunch",
     )
-    cwd = session_cwd or _venue_workspace_cwd(target)
+    from .subtree_targeting import effective_session_cwd
+
+    cwd = session_cwd or effective_session_cwd(target, _venue_workspace_cwd(target))
     if prepared.hosted is None:
         result = await manager._connect_via_session_host(
             target, tracker=ConnectTracker(session_id=sid), session_id=sid,

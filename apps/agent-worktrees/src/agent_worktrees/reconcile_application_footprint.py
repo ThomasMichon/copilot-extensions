@@ -223,20 +223,35 @@ def install_footprint(home: Path) -> str:
     """Return the active install-footprint selector (``"legacy"`` or ``"new"``).
 
     Matches ``worktree_manager.application_footprints.install_footprint``: only a
-    missing selector defaults to ``"legacy"``; read errors propagate and unknown
-    selector values raise ``ValueError``.
+    missing selector defaults to ``"legacy"``; non-ordinary paths, read errors,
+    and values other than ``"new"`` or ``"legacy"`` (with optional newline)
+    raise ``ValueError`` / ``OSError``.
     """
     selector = home / ".copilot-extensions" / "install-footprint"
     try:
-        raw = selector.read_text(encoding="utf-8")
+        parent_info = selector.parent.lstat()
+        if not stat.S_ISDIR(parent_info.st_mode) or _is_reparse(parent_info):
+            raise ValueError(
+                f"invalid install footprint selector: {selector.parent} must be an ordinary directory"
+            )
+        file_info = selector.lstat()
+        if not stat.S_ISREG(file_info.st_mode) or _is_reparse(file_info):
+            raise ValueError(
+                f"invalid install footprint selector: {selector} must be an ordinary file"
+            )
+        with selector.open("rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise ValueError(f"install footprint selector must be a regular file: {selector}")
+            raw = stream.read(9)
     except FileNotFoundError:
         return "legacy"
-    value = raw.strip().lower()
-    if value not in {"legacy", "new"}:
-        raise ValueError(
-            f"Unrecognized install-footprint selector value in {selector}: {raw.strip()!r}"
-        )
-    return value
+    if raw in (b"new", b"new\n", b"new\r\n"):
+        return "new"
+    if raw in (b"legacy", b"legacy\n", b"legacy\r\n"):
+        return "legacy"
+    raise ValueError(
+        f"Unrecognized install-footprint selector value in {selector}: {raw!r}"
+    )
 
 
 def is_application_footprint_managed(name: str, home: Path | None = None) -> bool:

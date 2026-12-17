@@ -35,6 +35,9 @@ def add_parser(subparsers: Any, *, repo_type: Callable[[str], str], handler: Any
     parser.add_argument("--number", default=None, type=_positive_number)
     parser.add_argument("--worktrees-command", default=None, type=validate_selector)
     parser.add_argument("--claimant-dir", default=None)
+    from .worktree_author_parsers import add_binding_arguments
+
+    add_binding_arguments(parser)
     parser.add_argument("--json", action="store_true")
     parser.set_defaults(handler=handler)
 

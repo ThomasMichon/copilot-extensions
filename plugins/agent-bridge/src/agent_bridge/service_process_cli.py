@@ -601,6 +601,12 @@ def _await_forwarded_bridge(core: ModuleType) -> bool:
     return False
 
 
+def _reap_stale_active_route(core: ModuleType) -> bool:
+    from .service_process_state import _reap_stale_active_route as _impl
+
+    return _impl(core)
+
+
 def _ensure_daemon() -> bool:
     """Boot the daemon if it is down, so a daemon-touching command self-heals."""
     import time
@@ -615,6 +621,8 @@ def _ensure_daemon() -> bool:
     if core._active_endpoint_is_forward():
         return _await_forwarded_bridge(core)
     if core._reconcile_live_dynamic_daemon():
+        return True
+    if _reap_stale_active_route(core):
         return True
     if core._service_process_is_live() and core._wait_for_service_start():
         return True
@@ -703,6 +711,9 @@ def _service_start(direct: bool = False) -> None:
         return
     if core._reconcile_live_dynamic_daemon():
         print(f"[OK] agent-bridge recovered dynamic route (port {core._service_port()})")
+        return
+    if _reap_stale_active_route(core):
+        print(f"[OK] agent-bridge recovered live route (port {core._service_port()})")
         return
 
     platform_manager: str | None = None

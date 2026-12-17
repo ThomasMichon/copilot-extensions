@@ -505,6 +505,7 @@ _UNPLANNED = object()
 
 def supervisor_plan(
     root: Path, *, profiles_only: bool = False,
+    activation_report: Any = None,
 ) -> SupervisorStartupPlan | ClassicStartupPlan | None:
     """Capture supervisor intent without starting a service or publishing a route."""
     from .supervise_registration_cli import build_profile_parser
@@ -523,7 +524,12 @@ def supervisor_plan(
         primary_content = primary.read_bytes()
         environment = _parse_env_file(primary, strict=True, content=primary_content)
     def modern_declarations() -> DeclarationRead:
-        result = read_supervisor_declarations(RegistrarSources())
+        sources = (
+            RegistrarSources(activation_source=lambda: activation_report)
+            if activation_report is not None
+            else RegistrarSources()
+        )
+        result = read_supervisor_declarations(sources)
         if not result.complete:
             raise RuntimeError("supervisor declaration source is unconfirmed")
         return result
@@ -916,8 +922,22 @@ def command(args: argparse.Namespace) -> int:
         os.environ.update(captured)
         plan = None
         if supervise:
+            shared_activation = None
+            try:
+                from ._registrar_plugin_cache import reconcile_stale_dropins_with_activation
+
+                _reconciled, shared_activation = reconcile_stale_dropins_with_activation()
+            except OSError:
+                pass
             primary_enabled = policy["primary_start_supervisor"]
-            plan = supervisor_plan(root) if primary_enabled else supervisor_plan(root, profiles_only=True)
+            plan_kwargs: dict[str, Any] = (
+                {"activation_report": shared_activation} if shared_activation is not None else {}
+            )
+            plan = (
+                supervisor_plan(root, **plan_kwargs)
+                if primary_enabled
+                else supervisor_plan(root, profiles_only=True, **plan_kwargs)
+            )
         result = 0
         if policy["start_coordinator"]:
             from .coordinator_cli import _cmd_cutover

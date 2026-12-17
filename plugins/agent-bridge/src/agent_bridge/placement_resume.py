@@ -580,6 +580,8 @@ class _ResumePlacementGuard:
 
             if self._v2_launch_uncertain_or_active(exc_type):
                 return False
+            if getattr(self._session, "_pending_teardown", None) is not None:
+                return False
             if self._prior_status == SessionStatus.IDLE and self._session.status == SessionStatus.IDLE:
                 try:
                     self._manager.db.update_session_status(

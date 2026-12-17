@@ -7,6 +7,7 @@ because their native process is alive.
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import logging
 import math
@@ -27,6 +28,7 @@ log = logging.getLogger("agent-dispatch.supervisor-lane")
 PROFILE_ENV = "AGENT_DISPATCH_SUPERVISOR_PROFILE"
 GENERATION_ENV = "AGENT_DISPATCH_SUPERVISOR_PROFILE_GENERATION"
 CAPABILITY = "classic-completed-cycle-v1"
+HANDOFF_GRACE_SECONDS = 10.0
 
 
 def classic_arguments(environment: dict[str, str]) -> list[str]:
@@ -469,26 +471,127 @@ def master_observation(
     return result
 
 
-def require_observed_incumbents(root: Path) -> None:
+def _observed_master_pids(
+    root: Path,
+    *,
+    profile: Path | None = None,
+    target_scope: str | None = None,
+) -> set[int]:
+    """Return PIDs of live master supervisors verified via native status + lease."""
+    from agent_procutil._daemon_instance_identity import identity_state
+    from agent_procutil.daemon_instances import inspect_instances
+    from .companion import process_start_token
+    from .config import run_dir
+    from .single_instance import is_locked, read_holder_pid
+    from .source_start import _path_name
+
+    active_run_dir = run_dir()
+    directories: list[Path] = []
+    seen_dirs: set[Path] = set()
+    for candidate in (active_run_dir, root / "run"):
+        key = _path_name(candidate.absolute())
+        if key not in seen_dirs and candidate.is_dir():
+            seen_dirs.add(key)
+            directories.append(candidate)
+
+    target_profile = _path_name(profile.absolute()) if profile is not None else None
+    target_status_path = (
+        _path_name(runtime_status_path(target_scope, directory=active_run_dir).absolute())
+        if target_scope is not None
+        else None
+    )
+    instances: list[dict[str, str]] | None = None
+    known: set[int] = set()
+    for directory in directories:
+        for path in directory.glob("supervisor-*.status.json"):
+            payload, error = read_status(path)
+            if error or payload is None:
+                continue
+            generation = payload.get("generation")
+            details = payload.get("lane_readiness")
+            if (
+                not isinstance(generation, dict)
+                or not isinstance(details, dict)
+                or details.get("capability") != CAPABILITY
+            ):
+                continue
+            pid = generation.get("pid")
+            start_token = generation.get("start_token")
+            if type(pid) is not int or pid <= 0 or not isinstance(start_token, str) or not start_token:
+                continue
+            lock = path.with_name(path.name.removesuffix(".status.json") + ".lock")
+            if (
+                not is_locked(lock)
+                or read_holder_pid(lock) != pid
+                or process_start_token(pid) != start_token
+            ):
+                continue
+            if instances is None:
+                instances = inspect_instances()
+            native = next(
+                (
+                    row for row in instances
+                    if row.get("pid") == str(pid)
+                    and row.get("state") == "running"
+                    and Path(row.get("runtime_root", "")).absolute() == root.absolute()
+                ),
+                None,
+            )
+            native_birth = native.get("birth") if native is not None else None
+            if (
+                native is not None
+                and isinstance(native_birth, str)
+                and identity_state(pid, native_birth) == "matching"
+            ):
+                if target_profile is not None:
+                    binding = payload.get("profile_binding")
+                    binding_path = binding.get("path") if isinstance(binding, dict) else None
+                    if (
+                        isinstance(binding_path, str)
+                        and Path(binding_path).is_absolute()
+                        and _path_name(Path(binding_path).absolute()) == target_profile
+                        and (target_status_path is None or _path_name(path.absolute()) != target_status_path)
+                    ):
+                        raise RuntimeError(
+                            "incumbent master supervisor already owns this profile on another scope; "
+                            "no duplicate was started and no incumbent or worker was stopped"
+                        )
+                known.add(pid)
+    return known
+
+
+def require_observed_incumbents(
+    root: Path,
+    *,
+    profile: Path | None = None,
+    target_scope: str | None = None,
+    timeout: float | None = None,
+) -> None:
     if os.name != "nt":
         raise RuntimeError(
             "classic incumbent discovery is unavailable on this platform; no duplicate was started"
         )
     from .supervisor_processes import _is_supervisor_runtime, iter_windows_processes
 
-    processes = [row for row in iter_windows_processes() if _is_supervisor_runtime(row, root)]
+    if timeout is not None and "timeout" in inspect.signature(iter_windows_processes).parameters:
+        inventory = iter_windows_processes(timeout=timeout)
+    else:
+        inventory = iter_windows_processes()
+    processes = [row for row in inventory if _is_supervisor_runtime(row, root)]
     if not processes:
         return
-    known = set()
+    known: set[int] = _observed_master_pids(root, profile=profile, target_scope=target_scope)
     for path, payload in _status_records(root, "lane-*.status.json"):
         details = payload.get("lane_readiness", {}) if payload else {}
         if not isinstance(details, dict):
             continue
-        profile = details.get("profile")
-        if isinstance(profile, str) and Path(profile).is_absolute():
-            result = observation(root, Path(profile), [])
+        lane_profile = details.get("profile")
+        if isinstance(lane_profile, str) and Path(lane_profile).is_absolute():
+            result = observation(root, Path(lane_profile), [])
             if result is not None and result.get("native_observed"):
-                known.add(result.get("pid"))
+                observed_pid = result.get("pid")
+                if type(observed_pid) is int:
+                    known.add(observed_pid)
     if any(row.pid not in known for row in processes):
         raise RuntimeError(
             "incumbent supervisor has no supported profile readiness; "
@@ -510,6 +613,7 @@ def ensure(
     from .single_instance import SingleInstance, lock_path_for
     from .config import run_dir
     from .supervise_registration_cli import build_profile_parser
+    from .supervisor_registration import registration_scope, supervisor_lease_scope
 
     require_selected_runtime(root)
     parsed = build_profile_parser().parse_args(arguments)
@@ -520,6 +624,11 @@ def ensure(
         or not math.isfinite(parsed.interval) or parsed.interval <= 0
     ):
         raise ValueError("supervisor readiness requires its configured resident, label-gated role")
+    serve_scope = (
+        supervisor_lease_scope(*registration_scope(parsed))
+        if arguments[1:2] == ["serve"]
+        else None
+    )
     generation = generation or hashlib.sha256(profile.read_bytes()).hexdigest()
     decision = action_decision("supervisor-reconcile", root=root)
     if decision.inhibited or decision.error:
@@ -529,6 +638,7 @@ def ensure(
         raise RuntimeError("classic readiness ensure is already in progress")
     child = None
     master_handoff = False
+    incumbent_grace_deadline: float | None = None
     try:
         deadline = time.monotonic() + timeout
         while True:
@@ -550,14 +660,64 @@ def ensure(
                 return result
             if arguments[1:2] == ["serve"] and result is not None:
                 master_handoff = True
+                incumbent_grace_deadline = None
             if result is None and child is None and not master_handoff:
+                after_grace = False
                 if arguments[1:2] != ["serve"] or os.name == "nt":
-                    require_observed_incumbents(root)
-                environment = dict(os.environ, **{PROFILE_ENV: str(profile), GENERATION_ENV: generation})
-                child = spawn_dispatch_daemon(
-                    [resolve_own_runtime_python(), "-m", "agent_dispatch", *arguments],
-                    log_name="supervise-service.log", env=environment, cwd=root,
-                )
+                    if incumbent_grace_deadline is not None:
+                        now = time.monotonic()
+                        if now < incumbent_grace_deadline:
+                            time.sleep(0.1)
+                            continue
+                        if now >= deadline:
+                            raise RuntimeError("classic completed-cycle readiness remains unconfirmed")
+                        after_grace = True
+                    remaining = max(0.5, deadline - time.monotonic())
+                    census_timeout = (
+                        min(HANDOFF_GRACE_SECONDS, remaining)
+                        if arguments[1:2] == ["serve"] and not after_grace
+                        else min(15.0, remaining)
+                    )
+                    try:
+                        require_observed_incumbents(
+                            root,
+                            profile=profile,
+                            target_scope=serve_scope,
+                            timeout=census_timeout,
+                        )
+                    except RuntimeError as error:
+                        if (
+                            arguments[1:2] == ["serve"]
+                            and incumbent_grace_deadline is None
+                            and "incumbent supervisor has no supported profile readiness" in str(error)
+                        ):
+                            now = time.monotonic()
+                            incumbent_grace_deadline = min(deadline, now + HANDOFF_GRACE_SECONDS)
+                            if now < incumbent_grace_deadline:
+                                time.sleep(0.1)
+                                continue
+                        raise
+                    incumbent_grace_deadline = None
+                    if arguments[1:2] == ["serve"]:
+                        try:
+                            post_census = master_observation(root, arguments, profile, generation)
+                        except RuntimeError as error:
+                            if str(error).endswith(("status-json-invalid", "status-read-unavailable")):
+                                post_census = {"status": "unavailable"}
+                            else:
+                                raise
+                        if post_census is not None:
+                            if post_census["status"] == "ready":
+                                return post_census
+                            master_handoff = True
+                            time.sleep(0.1)
+                            continue
+                if not after_grace or time.monotonic() < deadline:
+                    environment = dict(os.environ, **{PROFILE_ENV: str(profile), GENERATION_ENV: generation})
+                    child = spawn_dispatch_daemon(
+                        [resolve_own_runtime_python(), "-m", "agent_dispatch", *arguments],
+                        log_name="supervise-service.log", env=environment, cwd=root,
+                    )
             if child is not None and child.poll() is not None:
                 raise RuntimeError("classic supervisor exited before a completed cycle")
             if time.monotonic() >= deadline:

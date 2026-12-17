@@ -24,6 +24,7 @@ from .owned_workspace import (
     can_resume_allocation, prepare_session as prepare_owned_workspace, retains_allocation,
 )
 from .startup_progress import lifecycle_lock, observed, phase
+from .subtree_targeting import effective_session_cwd as _effective_session_cwd
 from .transport import SpawnTarget
 from .turn_admission import require_resume_epoch, teardown_fence
 from .privileged_plugins import CONTEXT_KEY, PrivilegedLaunchRefused, relay_agent, start_client
@@ -445,11 +446,13 @@ class _SessionResumeMixin:
                 self._route_acp_event(session, event_type, data)
 
             client: AcpClient | None = None
+            from .acp_diagnostics import settle_pending_resume_teardown
             from .session_host.spawner import RemoteSpawnCleanupPendingError
             from .venue_launch_policy import LaunchRefusedError
 
+            await settle_pending_resume_teardown(session, self._db)
             for attempt in range(1, _MAX_RESUME_ROUNDS + 1):
-                client = None
+                client, agent_proc, parse_errors, succeeded, cleaned = None, None, [], False, False
                 host_result: tuple[AcpClient, str] | None
                 try:
                     session.target = resume_target
@@ -493,6 +496,8 @@ class _SessionResumeMixin:
                     )
                     client = host_result[0] if host_result is not None else None
                     if client is None:
+                        from .acp_diagnostics import capture_acp_parse_errors
+
                         with phase("process-preparation"):
                             await prepare_owned_workspace(session, self._db)
                             await self._retire_before_owned_spawn(session)
@@ -508,41 +513,30 @@ class _SessionResumeMixin:
 
                         if permission_callback or permission_held(self._db, session.target):
                             client.auto_approve = False
-                        # Bound each round so a stalled Copilot ACP launch (the
-                        # "Resuming…"/extension-reload race, #1468) fails fast and
-                        # we re-roll, rather than hanging in STARTING.
-                        with phase("acp-initialize"):
-                            await asyncio.wait_for(
-                                start_client(client, agent_proc.proc, session),
-                                timeout=self._timeouts.session_start,
-                            )
-                        if session.acp_session_id:
-                            with phase("native-session-load"):
+                        with capture_acp_parse_errors() as parse_errors:
+                            with phase("acp-initialize"):
                                 await asyncio.wait_for(
-                                    client.load_session(
-                                        cwd=(
-                                            _venue_workspace_cwd(session.target)
-                                            or session.target.cwd
-                                            or _default_cwd(session.target)
+                                    start_client(client, agent_proc.proc, session),
+                                    timeout=self._timeouts.session_start,
+                                )
+                            base_cwd = _venue_workspace_cwd(session.target) or session.target.cwd or _default_cwd(session.target)
+                            effective_cwd = _effective_session_cwd(session.target, base_cwd) or base_cwd
+                            if session.acp_session_id:
+                                with phase("native-session-load"):
+                                    await asyncio.wait_for(
+                                        client.load_session(
+                                            cwd=effective_cwd,
+                                            session_id=session.acp_session_id,
+                                            mcp_servers=session.mcp_servers,
                                         ),
-                                        session_id=session.acp_session_id,
-                                        mcp_servers=session.mcp_servers,
-                                    ),
+                                        timeout=self._timeouts.session_new,
+                                    )
+                                resumed_acp_id = session.acp_session_id
+                            else:
+                                resumed_acp_id = await asyncio.wait_for(
+                                    client.new_session(cwd=effective_cwd, mcp_servers=session.mcp_servers),
                                     timeout=self._timeouts.session_new,
                                 )
-                            resumed_acp_id = session.acp_session_id
-                        else:
-                            resumed_acp_id = await asyncio.wait_for(
-                                client.new_session(
-                                    cwd=(
-                                        _venue_workspace_cwd(session.target)
-                                        or session.target.cwd
-                                        or _default_cwd(session.target)
-                                    ),
-                                    mcp_servers=session.mcp_servers,
-                                ),
-                                timeout=self._timeouts.session_new,
-                            )
 
                     if load_existing and resumed_acp_id != session.acp_session_id:
                         raise RuntimeError("native resume returned a different conversation identity")
@@ -578,17 +572,13 @@ class _SessionResumeMixin:
                         session_id, session.name, session.pid,
                         attempt, _MAX_RESUME_ROUNDS,
                     )
+                    succeeded = True
                     break  # success -- leave the ladder
                 except asyncio.CancelledError:
                     publish(session, status=SessionStatus.STOPPED)
                     self._db.update_session_status(
                         session_id, SessionStatus.STOPPED.value, time.time(),
                     )
-                    if client is not None and recovery_operation is None:
-                        with contextlib.suppress(Exception):
-                            await client.shutdown()
-                    if recovery_operation is None:
-                        publish(session, client=None)
                     raise
                 except Exception as exc:
                     if isinstance(exc, AgentHostingError):
@@ -624,21 +614,25 @@ class _SessionResumeMixin:
                                 {"message": str(exc)},
                             )
                         raise
-                    # Capture the child's startup stderr tail BEFORE tearing the
-                    # client down, so the retry marker records why it stalled.
-                    stderr_tail = client.stderr_tail() if client else ""
-                    # Many stall exceptions (notably ``asyncio.TimeoutError()``)
-                    # have an empty ``str()`` -- keep the type so markers/logs are
-                    # interpretable.
+                    from .acp_diagnostics import (
+                        capture_closed_connection, teardown_failed_resume_client, unwrap_resume_error,
+                    )
+                    unwrapped = unwrap_resume_error(exc)
+                    if isinstance(unwrapped, ConnectionError):
+                        exc = await capture_closed_connection(
+                            unwrapped, client=client, proc=getattr(agent_proc, "proc", None),
+                            parse_errors=parse_errors, attempts=attempt,
+                        )
+                    stderr_tail = (
+                        exc.stderr_tail if hasattr(exc, "stderr_tail") and exc.stderr_tail
+                        else (client.stderr_tail() if client else "")
+                    )
                     exc_desc = f"{type(exc).__name__}: {exc}".rstrip(": ")
-                    # Stop the wedged child before the next round (the "stop" in
-                    # stop->resume); re-rolls the launch against the SAME ACP
-                    # session, preserving prior-turn context.
                     if acquisition_launch is None and recovery_operation is None:
-                        if client:
-                            with contextlib.suppress(Exception):
-                                await client.shutdown()
-                        publish(session, client=None)
+                        cleaned = True
+                        await teardown_failed_resume_client(
+                            client, session=session, db=self._db, proc=getattr(agent_proc, "proc", None),
+                        )
                     if (
                         cold_outage is not None or acquisition_launch is not None
                         or recovery_operation is not None or allocation_recovery
@@ -648,7 +642,7 @@ class _SessionResumeMixin:
                             session_id, SessionStatus.STOPPED.value, time.time(),
                         )
                         log.error("Original native launch remains fenced for %s: %s", session_id, exc_desc)
-                        raise
+                        raise exc
                     if isinstance(exc, PrivilegedLaunchRefused):
                         publish(session, status=SessionStatus.STOPPED)
                         self._db.update_session_status(
@@ -676,10 +670,7 @@ class _SessionResumeMixin:
                             attempt, _MAX_RESUME_ROUNDS, session_id, exc_desc,
                         )
                         continue
-                    # Ladder exhausted.
                     if not allow_recreate:
-                        # No fresh-session fallback (e.g. an explicit `resume`):
-                        # surface the failure rather than silently drop context.
                         publish(session, status=SessionStatus.STOPPED)
                         self._db.update_session_status(
                             session_id, SessionStatus.STOPPED.value, time.time()
@@ -694,18 +685,20 @@ class _SessionResumeMixin:
                             "Failed to resume session %s after %d attempts: %s",
                             session_id, _MAX_RESUME_ROUNDS, exc_desc,
                         )
-                        raise
-                    # allow_recreate: fall through to the in-place end+create
-                    # (fresh ACP session, prior-turn context dropped) below.
+                        raise exc
                     log.warning(
-                        "Resume ladder exhausted for session %s after %d "
-                        "attempts (%s); falling back to a fresh ACP session "
-                        "(end+create, prior-turn context dropped)",
+                        "Resume ladder exhausted for session %s after %d attempts (%s); recreating",
                         session_id, _MAX_RESUME_ROUNDS, exc_desc,
                     )
                     break
                 finally:
                     session.target = original_target
+                    if not succeeded and not cleaned and acquisition_launch is None and recovery_operation is None:
+                        from .acp_diagnostics import cleanup_interrupted_resume_client
+
+                        await cleanup_interrupted_resume_client(
+                            client, session=session, db=self._db, proc=getattr(agent_proc, "proc", None),
+                        )
 
             # End+create last resort (opt-in, ladder exhausted). The stop->resume
             # rounds above all failed to reattach the persisted ACP session; as a
@@ -744,13 +737,10 @@ class _SessionResumeMixin:
                             start_client(recreate_client, agent_proc.proc, session),
                             timeout=self._timeouts.session_start,
                         )
+                        recreate_base = _venue_workspace_cwd(session.target) or session.target.cwd or _default_cwd(session.target)
                         new_acp = await asyncio.wait_for(
                             recreate_client.new_session(
-                                cwd=(
-                                    _venue_workspace_cwd(session.target)
-                                    or session.target.cwd
-                                    or _default_cwd(session.target)
-                                ),
+                                cwd=_effective_session_cwd(session.target, recreate_base) or recreate_base,
                                 mcp_servers=session.mcp_servers,
                             ),
                             timeout=self._timeouts.session_new,
@@ -955,8 +945,9 @@ class _SessionResumeMixin:
                     )
                     await start_client(client, agent_proc.proc, session)
                     # suppress_replay=False -> the replayed history is captured.
+                    resync_base = _venue_workspace_cwd(session.target) or session.target.cwd or _default_cwd(session.target)
                     await client.load_session(
-                        cwd=session.target.cwd or _default_cwd(session.target),
+                        cwd=_effective_session_cwd(session.target, resync_base) or resync_base,
                         session_id=session.acp_session_id,
                         mcp_servers=session.mcp_servers,
                         suppress_replay=False,

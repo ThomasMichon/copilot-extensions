@@ -5,6 +5,15 @@ invoke_uv_bootstrap_environment() (
     unset VIRTUAL_ENV CONDA_PREFIX PYTHONHOME PYTHONPATH UV_WORKING_DIR UV_WORKING_DIRECTORY
     unset UV_ISOLATED UV_ENV_FILE
     unset UV_PROJECT UV_FROZEN UV_LOCKED UV_NO_SYNC
+    local _uv_var _uv_val
+    for _uv_var in UV_PYTHON_INSTALL_DIR UV_TOOL_DIR UV_CACHE_DIR UV_PYTHON_CACHE_DIR; do
+        if [[ -n "${!_uv_var+x}" ]]; then
+            _uv_val="${!_uv_var}"
+            if [[ -z "${_uv_val//[[:space:]]/}" ]]; then
+                unset "$_uv_var"
+            fi
+        fi
+    done
     exec "$@"
 )
 

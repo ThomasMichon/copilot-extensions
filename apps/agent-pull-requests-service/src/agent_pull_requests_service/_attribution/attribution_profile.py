@@ -225,7 +225,12 @@ def profile_paths(
         except (OSError, RuntimeError):
             pass
         paths.append(directory / "ai-attribution.json")
-    paths.append(home / ".copilot" / "ai-attribution.json")
+    raw_copilot_home = env.get("COPILOT_HOME", "")
+    copilot_home = raw_copilot_home if raw_copilot_home.strip() else ""
+    if copilot_home and not Path(copilot_home).is_absolute():
+        raise ProfileError("Copilot home must be absolute")
+    paths.append((Path(copilot_home) if copilot_home else home / ".copilot") /
+                 "ai-attribution.json")
     platform = env.get("XDG_CONFIG_HOME") or (
         env.get("APPDATA") if os.name == "nt" else None
     )
@@ -235,12 +240,33 @@ def profile_paths(
 
 
 def _safe_file(path: Path) -> bool:
-    for component in (path, *path.parents):
-        if component.is_symlink() or (
-            component.exists() and getattr(component.lstat(), "st_file_attributes", 0) & 1024
+    for component in reversed(path.parents):
+        if component.is_symlink():
+            return False
+        try:
+            metadata = component.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return False
+        if (
+            stat.S_ISLNK(metadata.st_mode)
+            or (getattr(metadata, "st_file_attributes", 0) & 1024)
+            or not stat.S_ISDIR(metadata.st_mode)
         ):
             return False
-    return True
+    if path.is_symlink():
+        return False
+    try:
+        leaf = path.lstat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return not (
+        stat.S_ISLNK(leaf.st_mode)
+        or (getattr(leaf, "st_file_attributes", 0) & 1024)
+    )
 
 
 def load_profile(

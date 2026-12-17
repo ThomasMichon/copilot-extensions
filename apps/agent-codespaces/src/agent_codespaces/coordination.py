@@ -170,15 +170,29 @@ def working_directory(cwd: str | None) -> Iterator[None]:
         _RUN_CWD.reset(token)
 
 
+class LeaseTimeoutError(RuntimeError):
+    """Raised when a strict lease operation exceeds its subprocess timeout."""
+
+
 def _run(
     args: list[str], *, timeout: float = 45.0, cwd: str | None = None,
+    raise_on_timeout: bool = False,
 ) -> subprocess.CompletedProcess[str] | None:
     """Run ``agent-worktrees <args>``; return the process, or None if unrunnable."""
+    from ._peer_launch import ContextRefused
     from . import worktrees
 
     effective_cwd = cwd if cwd is not None else _RUN_CWD.get()
     if worktrees.explicit_context():
-        return worktrees.run(*args, timeout=timeout, cwd=effective_cwd)
+        try:
+            return worktrees.run(*args, timeout=timeout, cwd=effective_cwd)
+        except ContextRefused as exc:
+            if raise_on_timeout and isinstance(exc.__cause__, subprocess.TimeoutExpired):
+                cmd = " ".join(args[:2])
+                raise LeaseTimeoutError(
+                    f"agent-worktrees {cmd} timed out after {timeout:g}s"
+                ) from exc.__cause__
+            raise
     aw = _aw()
     if not aw:
         return None
@@ -189,6 +203,14 @@ def _run(
             cwd=effective_cwd,
             creationflags=_creationflags(),
         )
+    except subprocess.TimeoutExpired as exc:
+        log.debug("agent-worktrees %s timed out after %gs", args[:2], timeout)
+        if raise_on_timeout:
+            cmd = " ".join(args[:2])
+            raise LeaseTimeoutError(
+                f"agent-worktrees {cmd} timed out after {timeout:g}s"
+            ) from exc
+        return None
     except Exception as exc:  # binstub vanished / exec error -> unavailable
         log.debug("agent-worktrees %s failed to run: %s", args[:2], exc)
         return None
@@ -500,18 +522,21 @@ def inspect(key: str, *, origin: str | None = None) -> dict[str, Any] | None:
 
 def list_leases(
     *, kind: str = KIND, origin: str | None = None, strict: bool = False,
+    raise_on_timeout: bool = False,
 ) -> dict[str, L2Lease] | None:
     """Read every cross-machine L2 lease of a kind, keyed by resource key.
 
     Shells ``agent-worktrees lease list --kind <kind>`` and projects each record
     onto an :class:`L2Lease`. Returns a ``{key: L2Lease}`` map (possibly empty
     when no leases exist), or **None** when L2 is unavailable / unreadable -- the
-    degrade-safe signal a caller uses to simply omit the overlay. Never raises.
+    degrade-safe signal a caller uses to simply omit the overlay. When
+    ``raise_on_timeout`` is True, a subprocess timeout raises
+    :class:`LeaseTimeoutError` instead of collapsing into ``None``.
     """
     args = ["lease", "list", "--kind", kind]
     if origin:
         args += ["--origin", origin]
-    proc = _run(args)
+    proc = _run(args, raise_on_timeout=raise_on_timeout)
     if proc is None or proc.returncode != _EXIT_OK:
         return None
     try:

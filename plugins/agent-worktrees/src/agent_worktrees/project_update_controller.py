@@ -429,7 +429,7 @@ def run_project_update(args: argparse.Namespace) -> int | None:
         from .update_driver_cli import _request_context
 
         try:
-            context = _request_context(controller=True, cwd=Path(request.cwd))
+            context = _request_context(controller=True, cwd=Path(request.cwd), automatic=True)
             refusal = automatic_update_refusal(replace(request, context=context))
         except (OSError, ValueError) as error:
             output.err(f"Cannot resolve automatic update policy: {error}")

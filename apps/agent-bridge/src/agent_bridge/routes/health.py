@@ -20,6 +20,8 @@ from ..protocol import (
     NATIVE_SEND_NO_RESUME_CAPABILITY_VERSION,
     PORTABLE_MUX_CAPABILITY,
     READONLY_PLUGIN_CONTROLS_CAPABILITY,
+    SUBTREE_TARGETING_CAPABILITY,
+    SUBTREE_TARGETING_CAPABILITY_VERSION,
     PORTABLE_INBOX_CAPABILITY,
 )
 from ..drain_contract import DRAIN_CONTRACT_VERSION
@@ -106,6 +108,7 @@ async def health(request: Request, probe: str | None = None) -> dict[str, Any]:
             PORTABLE_MUX_CAPABILITY: 1,
             READONLY_PLUGIN_CONTROLS_CAPABILITY: 1,
             PORTABLE_INBOX_CAPABILITY: 1,
+            SUBTREE_TARGETING_CAPABILITY: SUBTREE_TARGETING_CAPABILITY_VERSION,
             "worktree_record_delegation": 1,
             RETAINED_WRITER_CAPABILITY: 1,
             WRITER_INSPECTION_CAPABILITY: 1,
@@ -127,7 +130,7 @@ async def health(request: Request, probe: str | None = None) -> dict[str, Any]:
             "remote_native_result": 1,
             "remote_native_prompt": 1,
             "remote_exact_live_prompt": 1,
-            "worktree_metadata_hydration": 1,
+            "worktree_metadata_hydration": 2,
             WORKTREE_EXACT_RESUME_CAPABILITY: 1,
             managed_stop_state.READ_CAPABILITY: 1,
             **({MANAGED_EXACT_STOP_CAPABILITY: 1} if managed_stop_state.WRITE_VERSION == 1 else {}),

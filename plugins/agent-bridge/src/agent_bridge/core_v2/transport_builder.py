@@ -7,7 +7,7 @@ import os
 import shlex
 import sys
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, cast
 
 from agent_bridge.transport import (
     _CONTAINERS_POLICY_CONTEXT_ENV,
@@ -61,6 +61,8 @@ def supports_core_v2_target(
         return eff_platform.startswith("linux")
     if target.type == "remote-acp" or target.elevated:
         return False
+    if target.subdir is not None or target.plugin_policy is not None:
+        return False
     if target.uses_worktree_owner:
         return False
     if target.type == "ssh" and not target.host:
@@ -70,6 +72,8 @@ def supports_core_v2_target(
         # (_resolve_relay_launch_env + provision_prelude) handled by legacy.
         return False
     if isinstance(target.container, dict) and target.container.get("name"):
+        if target.plugin_policy == "isolated" or target.subdir:
+            return False
         return isinstance(target.container.get("ssh"), dict)
     if target.type == "ssh":
         if target.auth_hooks:
@@ -147,21 +151,46 @@ def acp_session_cwd(metadata: Mapping[str, Any], fallback_cwd: str) -> str:
     ``container`` / ``codespace`` ``workspace_folder``). Prefer that guest path
     for ACP RPCs unless the caller supplied an explicit ``target.cwd``; keep
     ``fallback_cwd`` (the host spawn cwd) for local targets and venues without
-    a declared workspace folder.
+    a declared workspace folder. When ``target.subdir`` is set, apply it on top
+    of the selected checkout root without mutating provider metadata.
     """
     raw_target = metadata.get("target")
     if isinstance(raw_target, Mapping):
+        from agent_bridge.subtree_targeting import (
+            normalize_subdir,
+            resolve_guest_workspace_folder,
+            resolve_local_subdir,
+            resolve_remote_subdir,
+        )
+
+        deserialized = deserialize_spawn_target(raw_target, fallback_cwd)
+        raw_subdir = deserialized.subdir or raw_target.get("subdir")
+        subdir = (
+            normalize_subdir(raw_subdir)
+            if isinstance(raw_subdir, str) and raw_subdir.strip()
+            else None
+        )
         raw_cwd = raw_target.get("cwd")
         explicit_cwd = bool(raw_target.get("explicit_cwd"))
+        is_local = raw_target.get("type") == "local"
         if explicit_cwd and isinstance(raw_cwd, str) and raw_cwd.strip():
-            return raw_cwd.strip()
-        if raw_target.get("type") != "local":
-            for key in ("venue", "container", "codespace"):
-                block = raw_target.get(key)
-                if isinstance(block, Mapping):
-                    ws = block.get("workspace_folder")
-                    if isinstance(ws, str) and ws.strip():
-                        return ws.strip()
+            base = raw_cwd.strip()
+            if subdir:
+                return (
+                    resolve_local_subdir(base, subdir)
+                    if is_local
+                    else (resolve_remote_subdir(base, subdir) or base)
+                )
+            return base
+        if not is_local:
+            ws = resolve_guest_workspace_folder(raw_target)
+            if ws:
+                return (resolve_remote_subdir(ws, subdir) or ws) if subdir else ws
+            if subdir:
+                return resolve_remote_subdir(fallback_cwd, subdir) or fallback_cwd
+        elif subdir:
+            base = raw_cwd.strip() if isinstance(raw_cwd, str) and raw_cwd.strip() else fallback_cwd
+            return resolve_local_subdir(base, subdir)
     return fallback_cwd
 
 
@@ -181,6 +210,12 @@ def build_venue_transport(session_id: str, metadata: Mapping[str, Any]) -> Venue
         )
     merged_env = _merged_env(target, metadata)
     from agent_bridge.portable_policy import selected_context
+    from agent_bridge.subtree_targeting import (
+        resolve_guest_workspace_folder,
+        resolve_local_subdir,
+        resolve_remote_subdir,
+        retarget_guest_shell_argv,
+    )
 
     policy_context = selected_context()
 
@@ -209,11 +244,17 @@ def build_venue_transport(session_id: str, metadata: Mapping[str, Any]) -> Venue
             state_command=state_cmd,
             reverse_forwards=reverse_forwards,
         )
+        container_cwd = target.cwd
+        guest_argv = _remote_guest_argv(target, metadata, provider_meta=target.container)
+        if target.subdir:
+            guest_root = resolve_guest_workspace_folder(target) or target.cwd
+            container_cwd = resolve_remote_subdir(guest_root, target.subdir) or target.cwd
+            guest_argv = retarget_guest_shell_argv(guest_argv, container_cwd)
         return DriverRemoteVenueTransport(
             remote_c,
             venue_id=f"container:{c_name}",
-            child_argv=_remote_guest_argv(target, metadata, provider_meta=target.container),
-            cwd=target.cwd,
+            child_argv=guest_argv,
+            cwd=container_cwd,
             policy_context=policy_context,
             base_env=merged_env or None,
             capabilities=VenueCapabilities(
@@ -232,11 +273,16 @@ def build_venue_transport(session_id: str, metadata: Mapping[str, Any]) -> Venue
             if isinstance(raw_shell, str) and raw_shell.strip()
             else "bash"
         )
+        ssh_cwd = (
+            resolve_remote_subdir(target.cwd, target.subdir) or target.cwd
+            if target.subdir
+            else target.cwd
+        )
         return DriverRemoteVenueTransport(
             remote_ssh,
             venue_id=f"ssh:{target.host}",
             child_argv=_remote_guest_argv(target, metadata),
-            cwd=target.cwd,
+            cwd=ssh_cwd,
             policy_context=policy_context,
             login_shell=login_shell,
             base_env=merged_env or None,
@@ -246,35 +292,9 @@ def build_venue_transport(session_id: str, metadata: Mapping[str, Any]) -> Venue
             ),
         )
 
-    prepare_target: SpawnTarget | None = None
-    if (
-        target.type == "local"
-        and target.local_plugin_preparation
-        and not target.spawn_command
-        and not target.codespace
-        and not target.container
-    ):
-        from dataclasses import replace
+    def _bind_from_metadata(extra_args: list[str] | None = None) -> SpawnTarget:
+        from agent_bridge.venue_plugins import bind_controller_context
 
-        from agent_bridge.caller_session import normalize_caller_session_id
-        from agent_bridge.spawn_target import REQUEST_OVERRIDES_KEY
-        from agent_bridge.venue_plugins import with_controller_origin
-
-        bound = target
-        raw_extra = metadata.get("copilot_args")
-        if isinstance(raw_extra, list) and raw_extra:
-            bound = replace(
-                bound,
-                copilot_args=[*bound.copilot_args, *(str(item) for item in raw_extra)],
-            )
-        existing_venue = bound.venue if isinstance(bound.venue, dict) else {}
-        existing_overrides = existing_venue.get(REQUEST_OVERRIDES_KEY)
-        controller_origin = (
-            existing_overrides if isinstance(existing_overrides, dict) else {}
-        ).get(
-            "controller_worktree_origin",
-            "explicit" if bound.caller_worktree is not None else "affinity",
-        )
         raw_caller_id = metadata.get("caller_id")
         caller_id = (
             str(raw_caller_id) if isinstance(raw_caller_id, str) and raw_caller_id else None
@@ -291,29 +311,49 @@ def build_venue_transport(session_id: str, metadata: Mapping[str, Any]) -> Venue
             if isinstance(raw_caller_session_id, str) and raw_caller_session_id
             else None
         )
-        if caller_id and bound.caller_worktree is None and controller_origin != "explicit":
-            bound = replace(bound, caller_worktree=caller_id)
-        if caller_owner_ref is not None and bound.caller_owner_ref is None:
-            bound = replace(bound, caller_owner_ref=caller_owner_ref)
-        prepare_target = with_controller_origin(
-            bound,
-            str(controller_origin),
-            caller_session_id=normalize_caller_session_id(caller_session_id),
-        )
+        return cast(SpawnTarget, bind_controller_context(
+            target,
+            caller_id=caller_id,
+            caller_owner_ref=caller_owner_ref,
+            caller_session_id=caller_session_id,
+            copilot_args=extra_args,
+        ))
+
+    prepare_target: SpawnTarget | None = None
+    if (
+        target.type == "local"
+        and target.local_plugin_preparation
+        and not target.spawn_command
+        and not target.codespace
+        and not target.container
+    ):
+        prepare_target = _bind_from_metadata(_extra_copilot_args(target, metadata))
     merged_env.pop(_CONTAINERS_POLICY_CONTEXT_ENV, None)
     merged_env.pop(_CONTAINERS_COPILOT_ARGS_ENV, None)
+    driver_exec_target: SpawnTarget | None = None
     if target.spawn_command and _is_agent_containers_target(target):
         extra_args = _extra_copilot_args(target, metadata)
         if extra_args:
             merged_env[_CONTAINERS_COPILOT_ARGS_ENV] = json.dumps(extra_args)
         if _declares_driver_exec_policy(target):
             merged_env[_CONTAINERS_POLICY_CONTEXT_ENV] = policy_context
+            venue = target.venue if isinstance(target.venue, dict) else {}
+            if venue.get("effective_security_profile") is not None or venue.get("related_plugins"):
+                driver_exec_target = _bind_from_metadata(extra_args)
+    local_cwd = (
+        resolve_local_subdir(target.cwd or fallback_cwd, target.subdir)
+        if target.type == "local"
+        and target.subdir
+        and not (target.spawn_command and _is_agent_containers_target(target))
+        else target.cwd
+    )
     return LocalDriverVenueTransport(
         child_argv=_local_child_argv(target, metadata),
         venue_id="local",
-        cwd=target.cwd,
+        cwd=local_cwd,
         policy_context=policy_context,
         base_env=merged_env or None,
         prepare_target=prepare_target,
+        driver_exec_target=driver_exec_target,
         manual_permissions=bool(metadata.get("requires_manual_permission")),
     )

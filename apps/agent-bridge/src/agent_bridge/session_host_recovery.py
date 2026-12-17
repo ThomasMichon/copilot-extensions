@@ -788,15 +788,20 @@ class _SessionHostRecoveryMixin:
                     or container_target.get("workspace_folder")
                     or None
                 )
+                if target.subdir:
+                    from .subtree_targeting import resolve_remote_subdir
+                    remote_cwd = resolve_remote_subdir(remote_cwd, target.subdir)
                 core = _core()
                 from .venue_plugins import prepare_venue_plugins
                 async def prepare_container_child(argv: list[str]) -> list[str]:
                     plugin_dirs = await prepare_venue_plugins(
                         container_target, spawner.transport, cast(str, remote_cwd),
                         remote_env=prepared.get("remote_env"), controller_cwd=controller_cwd,
+                        plugin_policy=target.plugin_policy,
                     )
                     return _container_remote_child_argv(
                         container_target, prepared, plugin_dirs, copilot_args=target.copilot_args,
+                        remote_cwd=remote_cwd if target.subdir else None,
                     )
                 spawner.prepare_child = prepare_container_child
                 tracker = ConnectTracker(
@@ -816,6 +821,7 @@ class _SessionHostRecoveryMixin:
                         prepared,
                         [],
                         copilot_args=target.copilot_args,
+                        remote_cwd=remote_cwd if target.subdir else None,
                     ),
                     remote_cwd=remote_cwd,
                     load_session_id=(
@@ -883,13 +889,16 @@ class _SessionHostRecoveryMixin:
                 active_reap_seconds=self._session_host_active_reap_seconds,
             )
             from .session_host.codespace_transport import resolve_execution_workspace
-            remote_cwd = await resolve_execution_workspace(cs_target, spawner.transport)
-            if target.cwd and remote_cwd != target.cwd:
+            from .subtree_targeting import apply_codespace_subtree
+            base_ws = await resolve_execution_workspace(cs_target, spawner.transport)
+            remote_cwd, acp_command = apply_codespace_subtree(
+                cs_target, base_ws, subdir=target.subdir, plugin_policy=target.plugin_policy,
+            )
+            if target.cwd and base_ws != target.cwd:
                 raise AgentHostingError("CodeSpace recovery changed the retained execution checkout")
             target.codespace = cs_target
-            target.cwd = remote_cwd
-            self._db.update_session_target(session.session_id, target.to_json(), remote_cwd)
-            acp_command = cs_target["acp_command"]
+            target.cwd = base_ws
+            self._db.update_session_target(session.session_id, target.to_json(), base_ws)
             from .venue_plugins import prepare_venue_plugins
             from .session_host.codespace_transport import codespace_child_preparer
             spawner.prepare_child = codespace_child_preparer(
@@ -910,7 +919,7 @@ class _SessionHostRecoveryMixin:
                 mcp_servers=session.mcp_servers,
                 spawner=spawner,
                 remote_child_argv=["bash", "-lc", relay_prelude + acp_command],
-                remote_cwd=cs_target.get("workspace_folder") or None,
+                remote_cwd=remote_cwd,
                 load_session_id=(session.acp_session_id if load_existing else None),
                 model=session.model_override,
                 effort=session.effort_override,

@@ -25,7 +25,7 @@ def _held(message: str) -> AcquisitionRefused:
 
 async def resume(
     request: Any, worktree_id: str, mode: str, *, metadata_only: bool = False,
-    expected_native: str | None = None,
+    expected_native: str | None = None, project: str | None = None,
 ) -> JSONResponse | None:
     """Recover discovered keyed metadata before the generic native-import path."""
     from . import retained_metadata_recovery as metadata
@@ -43,6 +43,11 @@ async def resume(
         "AND json_extract(worktree_json,'$.id')=?",
         (worktree_id,),
     )
+    if project is not None:
+        rows = [
+            row for row in rows
+            if _binding(dict(row))[0].project == project
+        ]
     if not rows:
         return None
     if len(rows) != 1:
@@ -65,13 +70,23 @@ async def resume(
     if mode != "acp":
         raise _held("Missing keyed metadata requires its original ACP recovery owner")
     resolver = request.app.state.resolver
-    owner, entry = await getattr(worktrees, "_find_cached_worktree_entry")(
-        worktree_id, resolver, cache=worktrees.cache_for_app(request.app),
-    )
     scope, _writer = _binding(original)
-    config = resolver.agents.get(owner)
+    if project is not None:
+        cache = worktrees.cache_for_app(request.app).get_all()
+        matched = [
+            (candidate_owner, candidate_entry)
+            for candidate_owner, entries in cache.items()
+            if getattr(resolver.agents.get(candidate_owner), "project", None) == project
+            for candidate_entry in entries if candidate_entry.id == worktree_id
+        ]
+        owner, entry = matched[0] if len(matched) == 1 else (None, None)
+    else:
+        owner, entry = await getattr(worktrees, "_find_cached_worktree_entry")(
+            worktree_id, resolver, cache=worktrees.cache_for_app(request.app),
+        )
+    config = resolver.agents.get(owner) if owner is not None else None
     if (
-        entry is None or config is None or entry.path != scope.worktree_path
+        owner is None or entry is None or config is None or entry.path != scope.worktree_path
         or config.project != scope.project or transport_identity(resolver, owner) != ("local", None)
     ):
         raise _held("The discovered workspace does not match its original keyed owner")

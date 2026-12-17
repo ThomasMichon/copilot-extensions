@@ -31,6 +31,9 @@ def add_parser(subparsers: Any, repo_type: Any, handler: Any) -> None:
         default=None,
         help="absolute path to the tracked claimant worktree when running from an arbitrary directory",
     )
+    from .worktree_author_parsers import add_binding_arguments
+
+    add_binding_arguments(parser)
     parser.add_argument("--dry-run", action="store_true", help="preview source reconciliation; may fetch upstream")
     parser.add_argument("--json", action="store_true")
     parser.set_defaults(handler=handler)

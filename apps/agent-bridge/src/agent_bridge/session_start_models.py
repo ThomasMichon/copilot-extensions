@@ -17,6 +17,8 @@ class StartSessionRequest(PreferenceRequestFields):
     agent: str | None = None
     remote_session_id: str | None = Field(default=None, min_length=1, max_length=1024)
     target_dir: str | None = None
+    subdir: str | None = None
+    plugin_policy: Literal["inherit", "isolated"] | None = None
     topology: str | None = None
     worktree_id: str | None = None  # agent-worktrees worktree ID for session roll
     creation_key: str | None = Field(default=None, min_length=1, max_length=1024)
@@ -51,6 +53,11 @@ class StartSessionRequest(PreferenceRequestFields):
             or self.parity_fault is not None
         ):
             raise ValueError("worktree_writer requires keyed creation into a prepared local worktree")
+        if self.subdir is not None or self.plugin_policy is not None:
+            from . import subtree_targeting
+
+            self.subdir = subtree_targeting.normalize_subdir(self.subdir)
+            self.plugin_policy = subtree_targeting.normalize_plugin_policy(self.plugin_policy)
         return self
 
     caller_id: str | None = None  # caller identity for session affinity

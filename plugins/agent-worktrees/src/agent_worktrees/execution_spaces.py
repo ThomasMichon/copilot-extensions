@@ -18,6 +18,11 @@ class ExecutionSpaceError(RuntimeError):
     """An ownership mutation has no unambiguous local execution-space identity."""
 
 
+class OwnedChildParentUnprovenError(ExecutionSpaceError):
+    """Local linked child record passed platform, relocation, and allocation checks,
+    but its parent worktree could not be proven from the current working directory."""
+
+
 # Serializes ``require_project_record_mutation``'s resolution of a NAMED
 # project's config: ``cfg.load_project_config`` temporarily mutates the
 # process-global active-project state (set, load, restore). Concurrent
@@ -440,7 +445,7 @@ def require_record_mutation(record: Any, config: Any, *, recover_receiving: bool
                             f"{record.owner_ref}' (archived parent) or 'agent-worktrees -p {record.repo} doctor "
                             f"--repair-orphaned-owner {record.worktree_id} --fix' (missing parent)."
                         )
-                    raise ExecutionSpaceError(
+                    raise OwnedChildParentUnprovenError(
                         f"owned local record requires its original receiving allocation or proven local parent. {guidance}"
                     )
         return

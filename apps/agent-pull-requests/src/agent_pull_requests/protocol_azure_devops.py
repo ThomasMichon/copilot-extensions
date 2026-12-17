@@ -268,6 +268,7 @@ class AzureDevOpsProtocolDriver:
             "repo": repo,
             "number": int(pr.get("pullRequestId", number)),
             "title": str(pr.get("title") or ""),
+            "body": str(pr.get("description") or ""),
             "url": self._web_url(config, repo, number),
             "state": state,
             "isDraft": bool(pr.get("isDraft", False)),

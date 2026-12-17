@@ -51,7 +51,9 @@ def validate_context() -> dict[str, object] | None:
         raise ContextRefused("agent-ssh installation context refused") from exc
 
 
-def state_root(cwd: Path, own: Mapping[str, object] | None) -> tuple[Path | None, str]:
+def state_root(
+    cwd: Path, own: Mapping[str, object] | None, *, timeout: float | None = None,
+) -> tuple[Path | None, str]:
     payload = (own.get("payloadRoot") if own else os.environ.get("AGENT_SSH_PAYLOAD_ROOT")) or None
     python = Path(sys.executable)
     if python.name.casefold() == "pythonw.exe":
@@ -66,15 +68,17 @@ def state_root(cwd: Path, own: Mapping[str, object] | None) -> tuple[Path | None
         environment,
         cwd,
         own,
+        timeout=5.0 if timeout is None else timeout,
         append_args=False,
         input_text=request,
+        propagate_timeout=timeout is not None,
     )
 
 
 def _read_state_root(
     argv: list[str], environment: dict[str, str], cwd: Path,
     own: Mapping[str, object] | None, *, timeout: float = 5, append_args: bool = True,
-    input_text: str | None = None,
+    input_text: str | None = None, propagate_timeout: bool = False,
 ) -> tuple[Path | None, str]:
     from agent_procutil.owned_process import OwnedCleanupError
 
@@ -90,6 +94,12 @@ def _read_state_root(
         )
     except OwnedCleanupError:
         raise
+    except subprocess.TimeoutExpired:
+        if propagate_timeout:
+            raise
+        if own is not None:
+            raise ContextRefused("same-cell Worktrees invocation failed")
+        return None, "unavailable"
     except (OSError, RuntimeError, UnicodeError, subprocess.SubprocessError) as exc:
         if own is not None:
             raise ContextRefused("same-cell Worktrees invocation failed") from exc

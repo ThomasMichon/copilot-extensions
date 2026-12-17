@@ -474,11 +474,15 @@ def codespace_child_preparer(
 ) -> Callable[[list[str]], Awaitable[list[str]]]:
     """Share the authenticated checkout/preparation barrier across fresh/recovery."""
     async def prepare_codespace_child(argv: list[str]) -> list[str]:
+        from ..subtree_targeting import resolve_remote_subdir, retarget_acp_command_cwd
+
         await provision_execution_checkout(target, transport, prelude=prelude)
         workspace = target.get("workspace_folder") or ""
+        effective_cwd = resolve_remote_subdir(workspace, target.get("subdir")) or workspace
         validation = (
             f"test -d {shlex.quote(workspace)} && "
-            f"git -C {shlex.quote(workspace)} rev-parse --show-toplevel >/dev/null"
+            f"git -C {shlex.quote(workspace)} rev-parse --show-toplevel >/dev/null && "
+            f"test -d {shlex.quote(effective_cwd)}"
         )
         rc, _output, _error = await transport.run(
             f"bash -lc {shlex.quote(prelude + validation)}", timeout=30,
@@ -486,10 +490,15 @@ def codespace_child_preparer(
         if rc:
             raise RuntimeError("Required execution checkout is missing or invalid after provisioning")
         directories = await prepare_plugins(
-            target, transport, target.get("workspace_folder") or None,
-            prelude=prelude, controller_cwd=controller_cwd,
+            target, transport, effective_cwd or None,
+            prelude=prelude, controller_cwd=controller_cwd, plugin_policy=target.get("plugin_policy"),
         )
-        return ["bash", "-lc", prelude + append_plugin_dirs(target["acp_command"], directories)]
+        cmd = (
+            retarget_acp_command_cwd(target["acp_command"], effective_cwd, workspace_root=workspace)
+            if target.get("subdir")
+            else target["acp_command"]
+        )
+        return ["bash", "-lc", prelude + append_plugin_dirs(cmd, directories)]
     return prepare_codespace_child
 
 

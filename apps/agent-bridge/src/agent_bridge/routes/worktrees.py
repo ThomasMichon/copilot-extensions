@@ -8,6 +8,7 @@ refreshed periodically.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Collection
 import contextvars
 import json
 import logging
@@ -34,6 +35,7 @@ from .worktree_entry import WorktreeEntry as _WorktreeEntry
 from .worktree_entry import observe_worktree_list as _observe_worktree_list
 from .worktree_entry import parse_worktree_list as _parse_worktree_list  # noqa: F401 -- compatibility export
 from .worktree_refresh import (
+    FRESH_SECONDS,
     MAX_CRAWL_CONCURRENCY,
     WORKTREE_TIMEOUT_SENTINEL,
     DiscoveryReadError,
@@ -219,6 +221,26 @@ class WorktreeDiscoveryCache:
         if self._resolver is not None:
             self.render_snapshot()
 
+    def warm_local_if_stale(self, names: Collection[str]) -> asyncio.Task[None] | None:
+        """Start a single-flight local-only background refresh without touching remotes."""
+        resolver = self._resolver
+        if resolver is None or not names:
+            return None
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return None
+        self._sync_sources(resolver)
+        if not self._refresh.needs_local_refresh(names, max_age=FRESH_SECONDS):
+            return None
+        scoped = frozenset(names)
+        return self._refresh.ensure_local(
+            lambda epoch: self._do_crawl(
+                resolver, classify=False, epoch=epoch, only_sources=scoped,
+            ),
+            scope=scoped,
+        )
+
     def _ensure_warm(self) -> asyncio.Task[None] | None:
         resolver = self._resolver
         if resolver is None:
@@ -320,6 +342,7 @@ class WorktreeDiscoveryCache:
     async def _do_crawl(
         self, resolver: AgentResolver | None, *, epoch: int,
         classify: bool = True, fresh: bool = False,
+        only_sources: Collection[str] | None = None,
     ) -> None:
         """Crawl all eligible agents concurrently (the actual work).
 
@@ -345,7 +368,10 @@ class WorktreeDiscoveryCache:
         eligible = [
             (name, cfg) for name, cfg in worktree_sources(resolver).items()
             if cfg.project and cfg.worktree_discovery
+            and (only_sources is None or name in only_sources)
         ]
+        if only_sources is not None and not eligible:
+            return
         inventory_only_names = getattr(resolver, "inventory_sources", None) or {}
         from .worktree_inventory import _CRAWL_SELECTION
 

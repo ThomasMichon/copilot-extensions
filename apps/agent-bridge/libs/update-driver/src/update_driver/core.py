@@ -22,7 +22,12 @@ from single_instance_lease.operation import OperationLock, OperationLockedError
 from . import _invocation, authority, boot, foundation_state
 from ._self_wait import refuse_self_wait as _refuse_self_wait
 from ._directory import create_queue_directory
-from .pending_updates import capture_home as _capture_home, supersede_waiting as _supersede_waiting
+from .pending_updates import (
+    capture_home as _capture_home,
+    peek_next_request as _peek_next_request,
+    prepare_scope_cache as _prepare_scope_cache,
+    supersede_waiting as _supersede_waiting,
+)
 from ._explicit import run_explicit as run_explicit
 from .automatic_updates import automatic_update_refusal as automatic_update_refusal
 
@@ -455,6 +460,7 @@ def enqueue(
         _assert_foundation_clear(root, include_running=_exclusive_custody is not None)
         for attempt in (0, 1):
             try:
+                scope_cache = _prepare_scope_cache(spec, runner, db_root=root)
                 with _database(root, create=True) as db:
                     db.execute("BEGIN IMMEDIATE")
                     if _exclusive_custody is not None and db.execute(
@@ -474,7 +480,7 @@ def enqueue(
                         ).fetchone()
                     if row is None:
                         identifier = uuid.uuid4().hex
-                        _supersede_waiting(db, root, spec, runner, identifier)
+                        _supersede_waiting(db, root, spec, runner, identifier, scope_cache)
                         created = time.time()
                         admitted_boot = None
                         started = None
@@ -496,7 +502,7 @@ def enqueue(
                         row = db.execute("SELECT * FROM requests WHERE id=?", (identifier,)).fetchone()
                     elif row["state"] == "pending":
                         # Coalescing an existing selection also collapses legacy backlog.
-                        _supersede_waiting(db, root, spec, runner, row["id"])
+                        _supersede_waiting(db, root, spec, runner, row["id"], scope_cache)
                     request = _request(row, root)
                     db.commit()
                     return request
@@ -818,28 +824,35 @@ def drain(
         while True:
             lock.assert_owned()
             reconcile(root, lock)
+            peek_request = _peek_next_request(root, _request_id)
+            if peek_request is None:
+                if _request_id is not None:
+                    raise RequestNotFoundError(_request_id)
+                return 0
+            if _request_id is not None and (
+                peek_request.state != "running" or peek_request.boot_id != admission_boot or _custody is None
+            ):
+                raise StateError("request-local execution requires its original admitted custody")
+            auto_refusal = automatic_update_refusal(peek_request.spec)
             with _database(root, create=True) as db:
                 db.execute("BEGIN IMMEDIATE")
                 if _has_fence(db, root):
                     raise InterruptedError("installation queue fenced by unsettled prior transaction")
-                row = (
-                    db.execute("SELECT * FROM requests WHERE id=?", (_request_id,)).fetchone()
-                    if _request_id is not None else db.execute(
-                        "SELECT * FROM requests WHERE state='pending' ORDER BY rowid LIMIT 1",
-                    ).fetchone()
-                )
+                row = db.execute("SELECT * FROM requests WHERE id=?", (peek_request.id,)).fetchone()
                 if row is None:
                     if _request_id is not None:
                         raise RequestNotFoundError(_request_id)
                     db.commit()
-                    return 0
+                    continue
                 request = _request(row, root)
                 if _request_id is not None and (
-                    request.state != "running" or request.boot_id != admission_boot
-                    or _custody is None
+                    request.state != "running" or request.boot_id != admission_boot or _custody is None
                 ):
                     raise StateError("request-local execution requires its original admitted custody")
-                refusal = authority.refusal(root, request.spec, db=db) or automatic_update_refusal(request.spec)
+                if _request_id is None and request.state != "pending":
+                    db.commit()
+                    continue
+                refusal = authority.refusal(root, request.spec, db=db) or auto_refusal
                 if refusal is not None:
                     db.execute(
                         """UPDATE requests SET state='completed',exit_code=3,error=?,

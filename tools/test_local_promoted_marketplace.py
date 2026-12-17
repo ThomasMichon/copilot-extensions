@@ -821,3 +821,348 @@ def test_parse_marketplace_plugins_refuses_overlapping_sources(tmp_path: Path) -
     commit = base_tests._commit(repo, "Overlapping plugin sources")
     with pytest.raises(marketplace.LocalPromotionError, match="overlapping plugin source"):
         marketplace.discover_expected_plugins(repo, commit, deadline=time.monotonic() + 30.0)
+
+
+def test_sddl_explicit_user_access_detects_owner_rights_and_admin_owner() -> None:
+    import _local_promoted_marketplace_publish as _publish
+
+    user_sid = "S-1-5-21-100-200-300-1001"
+    # Legacy OWNER RIGHTS-only protected DACL lacks an explicit TokenUser ACE.
+    assert not _publish._sddl_has_explicit_user_access(
+        f"O:{user_sid}D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)",
+        user_sid, directory=True,
+    )
+    # S4U-created file/dir owned by BUILTIN\Administrators (BA or S-1-5-32-544) must fail check.
+    assert not _publish._sddl_has_explicit_user_access(
+        f"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{user_sid})",
+        user_sid, directory=True,
+    )
+    assert not _publish._sddl_has_explicit_user_access(
+        f"O:S-1-5-32-544D:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;FA;;;{user_sid})",
+        user_sid, directory=False,
+    )
+    # Explicit deny ACE for TokenUser must fail check even when an allow ACE exists.
+    assert not _publish._sddl_has_explicit_user_access(
+        f"O:{user_sid}D:P(D;;FA;;;{user_sid})(A;;FA;;;{user_sid})",
+        user_sid, directory=False,
+    )
+    # Directory allow ACE without OI+CI inheritance flags must fail directory check.
+    assert not _publish._sddl_has_explicit_user_access(
+        f"O:{user_sid}D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{user_sid})",
+        user_sid, directory=True,
+    )
+    # Inherit-only (IO) allow ACE grants no access to the directory itself.
+    assert not _publish._sddl_has_explicit_user_access(
+        f"O:{user_sid}D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICIIO;FA;;;{user_sid})",
+        user_sid, directory=True,
+    )
+    # Read+execute hex mask (0x001200a9) lacks FILE_GENERIC_WRITE and must fail check.
+    assert not _publish._sddl_has_explicit_user_access(
+        f"O:{user_sid}D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x001200a9;;;{user_sid})",
+        user_sid, directory=True,
+    )
+    # Hex mask covering FILE_GENERIC_READ | FILE_GENERIC_WRITE (0x0012019f / 0x001f01ff) passes.
+    assert _publish._sddl_has_explicit_user_access(
+        f"O:{user_sid}D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x0012019f;;;{user_sid})",
+        user_sid, directory=True,
+    )
+    # Canonical explicit TokenUser SDDL (protected and inherited) passes.
+    assert _publish._sddl_has_explicit_user_access(
+        f"O:{user_sid}D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{user_sid})",
+        user_sid, directory=True,
+    )
+    assert _publish._sddl_has_explicit_user_access(
+        f"O:{user_sid}D:AI(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)(A;OICIID;FA;;;{user_sid})",
+        user_sid, directory=True,
+    )
+    assert _publish._sddl_has_explicit_user_access(
+        f"O:{user_sid}D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{user_sid})",
+        user_sid, directory=False,
+    )
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows ACL repair regression test")
+def test_windows_inplace_sync_repairs_legacy_owner_rights_dacl_and_pins_token_user(
+    tmp_path: Path,
+) -> None:
+    import ctypes
+    from ctypes import wintypes
+
+    import _local_promoted_footprint_fs as _fs
+    import _local_promoted_marketplace_publish as _publish
+    from source_preparation_process import procutil_module
+
+    owner_mod = procutil_module("_daemon_instance_owner")
+    user_sid = owner_mod._current_sids(os.getpid())[0]
+
+    src = tmp_path / "src-marketplace"
+    dst = tmp_path / "dst-marketplace"
+    (src / ".github" / "plugin").mkdir(parents=True)
+    (src / "plugins" / "demo" / "skills" / "sub").mkdir(parents=True)
+    catalog_bytes = b'{"name":"demo","plugins":[{"name":"demo","source":"plugins/demo"}]}\n'
+    (src / ".github" / "plugin" / "marketplace.json").write_bytes(catalog_bytes)
+    (src / "plugins" / "demo" / "plugin.json").write_bytes(b'{"name":"demo","version":"1.0.0"}\n')
+    (src / "plugins" / "demo" / "skills" / "sub" / "SKILL.md").write_bytes(b"# Updated skill\n")
+
+    # Seed existing destination with unchanged marketplace.json and legacy OWNER RIGHTS-only DACL.
+    (dst / ".github" / "plugin").mkdir(parents=True)
+    (dst / ".github" / "plugin" / "marketplace.json").write_bytes(catalog_bytes)
+
+    advapi, kernel = owner_mod._apis()
+    advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = wintypes.BOOL
+    advapi.GetSecurityDescriptorDacl.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(wintypes.BOOL),
+        ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.BOOL),
+    ]
+    advapi.GetSecurityDescriptorDacl.restype = wintypes.BOOL
+    advapi.SetNamedSecurityInfoW.argtypes = [
+        wintypes.LPWSTR, ctypes.c_int, wintypes.DWORD,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+    ]
+    advapi.SetNamedSecurityInfoW.restype = wintypes.DWORD
+
+    legacy_sddl = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)"
+    sd = ctypes.c_void_p()
+    assert advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        legacy_sddl, 1, ctypes.byref(sd), None,
+    )
+    try:
+        present, dacl, defaulted = wintypes.BOOL(), ctypes.c_void_p(), wintypes.BOOL()
+        assert advapi.GetSecurityDescriptorDacl(
+            sd, ctypes.byref(present), ctypes.byref(dacl), ctypes.byref(defaulted),
+        )
+        assert present.value
+        assert advapi.SetNamedSecurityInfoW(
+            str(dst), 1, _publish._SDDL_PROTECTED_DACL_INFO, None, None, dacl, None,
+        ) == 0
+    finally:
+        kernel.LocalFree(sd)
+
+    # Confirm preconditions: legacy dst lacks an explicit TokenUser ACE.
+    assert not _publish._sddl_has_explicit_user_access(
+        _publish._read_windows_sddl(dst), user_sid, directory=True,
+    )
+
+    _publish._sync_directory_in_place(src, dst, deadline=time.monotonic() + 30.0)
+
+    # Repaired dst, new nested subdir, unchanged marketplace.json, and new payload files
+    # all pin Owner=TokenUser and carry an explicit TokenUser allow ACE.
+    assert _publish._sddl_has_explicit_user_access(
+        _publish._read_windows_sddl(dst), user_sid, directory=True,
+    )
+    assert _publish._sddl_has_explicit_user_access(
+        _publish._read_windows_sddl(dst / "plugins" / "demo" / "skills" / "sub"),
+        user_sid, directory=True,
+    )
+    for rel in (
+        ".github/plugin/marketplace.json",
+        "plugins/demo/plugin.json",
+        "plugins/demo/skills/sub/SKILL.md",
+    ):
+        written = dst / rel
+        assert _publish._sddl_has_explicit_user_access(
+            _publish._read_windows_sddl(written), user_sid, directory=False,
+        ), f"Expected explicit TokenUser access on {written}"
+        assert written.read_bytes() == (src / rel).read_bytes()
+
+    # Selector temp file also pins Owner=TokenUser + explicit TokenUser allow ACE.
+    selector_tmp = _fs.write_selector_temp(dst, {"schema": "test", "version": 1})
+    try:
+        assert _publish._sddl_has_explicit_user_access(
+            _publish._read_windows_sddl(selector_tmp), user_sid, directory=False,
+        )
+    finally:
+        selector_tmp.unlink(missing_ok=True)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows ACL regression tests")
+def test_windows_same_commit_unchanged_repairs_legacy_dacl_and_rejects_junction_ancestor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ctypes
+    from ctypes import wintypes
+
+    import _local_promoted_marketplace_publish as _publish
+    from source_preparation_process import procutil_module
+
+    owner_mod = procutil_module("_daemon_instance_owner")
+    user_sid = owner_mod._current_sids(os.getpid())[0]
+
+    def _apply_legacy_owner_rights_dacl(path: Path) -> None:
+        advapi, kernel = owner_mod._apis()
+        advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+            wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = wintypes.BOOL
+        advapi.GetSecurityDescriptorDacl.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(wintypes.BOOL),
+            ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.BOOL),
+        ]
+        advapi.GetSecurityDescriptorDacl.restype = wintypes.BOOL
+        advapi.SetNamedSecurityInfoW.argtypes = [
+            wintypes.LPWSTR, ctypes.c_int, wintypes.DWORD,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        advapi.SetNamedSecurityInfoW.restype = wintypes.DWORD
+        sd = ctypes.c_void_p()
+        assert advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)",
+            1, ctypes.byref(sd), None,
+        )
+        try:
+            present, dacl, defaulted = wintypes.BOOL(), ctypes.c_void_p(), wintypes.BOOL()
+            assert advapi.GetSecurityDescriptorDacl(
+                sd, ctypes.byref(present), ctypes.byref(dacl), ctypes.byref(defaulted),
+            )
+            assert present.value
+            assert advapi.SetNamedSecurityInfoW(
+                str(path), 1, _publish._SDDL_PROTECTED_DACL_INFO, None, None, dacl, None,
+            ) == 0
+        finally:
+            kernel.LocalFree(sd)
+
+    # Part A: Same-commit promote_local (action == "unchanged") still repairs BOTH a
+    # legacy top-level marketplace DACL and a legacy protected nested directory even
+    # when the root, marketplace/, and marketplace.json are already healthy.
+    repo, _main_commit, _dev_commit = base_tests._make_repo(tmp_path)
+    dev_commit = _write_full_marketplace(repo)
+    base_tests._install_fake_pipeline(monkeypatch)
+    output = tmp_path / "promoted"
+    first = producer.promote_local(repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
+    assert first["action"] == "promoted"
+
+    market = output / "marketplace"
+    nested = market / "plugins" / "demo-app" / "skills" / "worktree"
+    _apply_legacy_owner_rights_dacl(market)
+    assert not _publish._sddl_has_explicit_user_access(
+        _publish._read_windows_sddl(market), user_sid, directory=True,
+    )
+
+    second = producer.promote_local(repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
+    assert second["action"] == "unchanged"
+    assert _publish._sddl_has_explicit_user_access(
+        _publish._read_windows_sddl(market), user_sid, directory=True,
+    )
+    assert _publish._sddl_has_explicit_user_access(
+        _publish._read_windows_sddl(market / ".github" / "plugin" / "marketplace.json"),
+        user_sid, directory=False,
+    )
+
+    # Now with output, marketplace/, and marketplace.json all healthy AND the completion
+    # receipt present, corrupt ONLY a nested directory with a legacy OWNER RIGHTS-only DACL
+    # and confirm same-commit promotion still detects and repairs the nested descendant.
+    _apply_legacy_owner_rights_dacl(nested)
+    assert not _publish._sddl_has_explicit_user_access(
+        _publish._read_windows_sddl(nested), user_sid, directory=True,
+    )
+    third = producer.promote_local(repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
+    assert third["action"] == "unchanged"
+    assert _publish._sddl_has_explicit_user_access(
+        _publish._read_windows_sddl(nested), user_sid, directory=True,
+    )
+    assert _publish._sddl_has_explicit_user_access(
+        _publish._read_windows_sddl(nested / "SKILL.md"), user_sid, directory=False,
+    )
+
+    # Interruption/retry regression: with a matching receipt present, corrupt BOTH a
+    # nested directory AND its protected payload file, interrupt after the directory
+    # ACL is repaired (before payload file re-publication), and verify the stale receipt
+    # was deleted so the retry completes the payload file repair.
+    payload_file = nested / "SKILL.md"
+    _apply_legacy_owner_rights_dacl(nested)
+    _apply_legacy_owner_rights_dacl(payload_file)
+    assert _publish._win_acl_receipt_path(output).is_file()
+    real_write_atomic = _publish._write_file_atomic
+
+    def interrupt_on_payload(
+        target_path: Path, data: bytes, *, mode: int = 0o600, deadline: float | None = None,
+    ) -> None:
+        if target_path == payload_file:
+            raise RuntimeError("simulated interruption mid-ACL repair")
+        real_write_atomic(target_path, data, mode=mode, deadline=deadline)
+
+    monkeypatch.setattr(_publish, "_write_file_atomic", interrupt_on_payload)
+    with pytest.raises(RuntimeError, match="simulated interruption mid-ACL repair"):
+        producer.promote_local(repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
+    # Directory was repaired before interruption, receipt was invalidated, payload still legacy.
+    assert not _publish._win_acl_receipt_path(output).exists()
+    assert _publish._sddl_has_explicit_user_access(
+        _publish._read_windows_sddl(nested), user_sid, directory=True,
+    )
+    assert not _publish._sddl_has_explicit_user_access(
+        _publish._read_windows_sddl(payload_file), user_sid, directory=False,
+    )
+
+    monkeypatch.setattr(_publish, "_write_file_atomic", real_write_atomic)
+    fourth = producer.promote_local(repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
+    assert fourth["action"] == "unchanged"
+    assert _publish._win_acl_receipt_path(output).is_file()
+    assert _publish._sddl_has_explicit_user_access(
+        _publish._read_windows_sddl(payload_file), user_sid, directory=False,
+    )
+
+    # Part B: Deterministic check that BOTH _write_temp_bytes and write_selector_temp
+    # route Windows file creation through _daemon_instance_owner.open_private (never
+    # plain os.open), so reverting either writer's S4U fix fails deterministically even
+    # on a non-elevated runner where TokenOwner == TokenUser.
+    import _local_promoted_footprint_fs as _fs
+
+    private_calls: list[Path] = []
+    real_open_private = owner_mod.open_private
+    real_os_open = os.open
+
+    def spy_open_private(path: Path, flags: int, mode: int = 0o600) -> int:
+        private_calls.append(Path(path))
+        return int(real_open_private(path, flags, mode))
+
+    def forbid_plain_os_open(path: str | bytes | os.PathLike[str], flags: int, mode: int = 0o777) -> int:
+        if isinstance(path, (str, os.PathLike)) and Path(path).parent == tmp_path:
+            raise AssertionError(f"Expected open_private instead of plain os.open for {path}")
+        return real_os_open(path, flags, mode)
+
+    monkeypatch.setattr(owner_mod, "open_private", spy_open_private)
+    monkeypatch.setattr(os, "open", forbid_plain_os_open)
+    temp_payload = tmp_path / "payload.tmp"
+    _publish._write_temp_bytes(temp_payload, b"payload-bytes", mode=0o600)
+    assert temp_payload in private_calls
+    temp_payload.unlink(missing_ok=True)
+
+    selector_target = tmp_path / "selector-out"
+    selector_target.mkdir()
+    selector_tmp = _fs.write_selector_temp(selector_target, {"schema": "test", "version": 1})
+    try:
+        assert selector_tmp in private_calls
+    finally:
+        selector_tmp.unlink(missing_ok=True)
+    monkeypatch.undo()
+
+    # Part C: Linked/junctioned ancestor inside dst is rejected before mutating external directory ACL.
+    external = tmp_path / "external-tree"
+    (external / "demo").mkdir(parents=True)
+    _apply_legacy_owner_rights_dacl(external / "demo")
+    src = tmp_path / "src-junc"
+    (src / "plugins" / "demo").mkdir(parents=True)
+    (src / "plugins" / "demo" / "plugin.json").write_text('{"name":"demo"}\n', encoding="utf-8")
+    dst = tmp_path / "dst-junc"
+    dst.mkdir()
+    junc = dst / "plugins"
+    subprocess.run(
+        ["cmd.exe", "/c", "mklink", "/J", str(junc), str(external)],
+        check=True, capture_output=True, text=True, creationflags=_CREATION_FLAGS,
+    )
+    try:
+        with pytest.raises(marketplace.LocalPromotionError, match="must not traverse links"):
+            _publish._sync_directory_in_place(src, dst, deadline=time.monotonic() + 30.0)
+        # External directory's legacy DACL must remain untouched because repair refused the junction.
+        assert not _publish._sddl_has_explicit_user_access(
+            _publish._read_windows_sddl(external / "demo"), user_sid, directory=True,
+        )
+    finally:
+        junc.rmdir()
+
+

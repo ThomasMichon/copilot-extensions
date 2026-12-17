@@ -194,6 +194,12 @@ def load_config(*, strict: bool = False) -> ServiceConfig:
                 raise ValueError(
                     "Invalid remote ACP configuration; refusing configuration fallback",
                 ) from None
+            if isinstance(data, dict) and (
+                "federation" in data or "federated_endpoint" in data or "hub" in data
+            ):
+                raise ValueError(
+                    "Invalid federation configuration; refusing configuration fallback",
+                ) from None
             if (
                 not isinstance(data, dict)
                 or ("preference_source" in data and data["preference_source"] != "caller-settings")

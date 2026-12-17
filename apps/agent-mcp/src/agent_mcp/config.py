@@ -29,7 +29,11 @@ import yaml
 from ._predicate import validate_predicate
 from .config_routing import RoutingSpec as RoutingSpec, _deep_merge, _parse_routing
 from .home import default_home_dir
-from .repository_bridges import select_repository_bridge
+from .repository_bridges import (
+    live_marketplace_roots as _live_marketplace_roots,
+    parse_owner_repo,
+    select_repository_bridge,
+)
 from .resilience_config import CatalogCacheSpec, parse_stdio_resilience, validate_stdio_resilience
 
 # Transport kinds (mirror MCP server-launch ``type`` values, plus ``cli`` --
@@ -105,34 +109,6 @@ def _plugin_roots() -> list[Path]:
         return [Path(p).expanduser() for p in raw.split(os.pathsep) if p.strip()]
     home = Path(os.environ.get("COPILOT_HOME", Path.home() / ".copilot"))
     return [home / "installed-plugins"]
-
-
-def _live_marketplace_roots(repository_root: Path | None = None) -> list[Path]:
-    """Return directory marketplace roots declared by the nearest workspace."""
-    workspace = repository_root if repository_root is not None else Path.cwd()
-    for root in (workspace, *workspace.parents):
-        settings = root / ".github" / "copilot" / "settings.json"
-        if not settings.is_file():
-            continue
-        try:
-            data = json.loads(settings.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return []
-        marketplaces = data.get("extraKnownMarketplaces")
-        if not isinstance(marketplaces, dict):
-            return []
-        found: list[Path] = []
-        for entry in marketplaces.values():
-            source = entry.get("source") if isinstance(entry, dict) else None
-            if not isinstance(source, dict) or source.get("source") != "directory":
-                continue
-            raw_path = source.get("path")
-            if not isinstance(raw_path, str) or not raw_path:
-                continue
-            path = Path(raw_path).expanduser()
-            found.append((root / path).resolve() if not path.is_absolute() else path)
-        return found
-    return []
 
 # Machine-local overlays use <home>/overrides/<id>.{yaml,yml,json}.
 # The key is the explicit id or filename stem without its trailing ".mcp".
@@ -347,6 +323,13 @@ class BridgeConfig:
     # vault-sourced secrets into two env vars. Empty for the single-auth form.
     extra_auths: list[AuthSpec] = field(default_factory=list)
     routing: RoutingSpec | None = None
+    # Owning repository identity for repo-originated declarations (None for
+    # machine-hoisted definitions). Enables per-repo adapter duplication and
+    # preserves repository context across shared resident execution.
+    owner_repo: str | None = None
+    owner_repo_root: Path | None = None
+    # Sanitized PATH propagated from the invoking Copilot launch (runtime only).
+    inherited_path: str | None = None
     # Internal execution marker, never accepted from config input.
     routed_target: bool = False
 
@@ -775,7 +758,7 @@ def parse_config(data: dict[str, Any], *, name: str | None = None,
     # plugin-shipped sibling command with no PATH deploy) -- only when loaded from
     # a file (source_path known). ${python} resolves a per-OS interpreter and is
     # path-independent, so it expands even for a bare-dict parse.
-    base_dir = str(source_path.parent) if source_path is not None else None
+    base_dir = str(source_path.resolve().parent) if source_path is not None else None
     server.command = _expand_command_vars(server.command, base_dir)
     for spec in (*auth_specs, *url_secrets.values()):
         spec.command = _expand_command_vars(spec.command, base_dir)
@@ -787,6 +770,7 @@ def parse_config(data: dict[str, Any], *, name: str | None = None,
     )
 
     decorators = _parse_decorators(data.get("decorators"))
+    owner_repo, owner_repo_root = parse_owner_repo(data, source_path)
 
     cfg = BridgeConfig(
         server=server,
@@ -801,6 +785,8 @@ def parse_config(data: dict[str, Any], *, name: str | None = None,
         source_path=source_path,
         decorators=decorators,
         extra_auths=extra_auths,
+        owner_repo=owner_repo,
+        owner_repo_root=owner_repo_root,
     )
     errors = validate_config(cfg)
     if errors:

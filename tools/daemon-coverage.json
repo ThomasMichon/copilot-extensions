@@ -65,6 +65,7 @@
     "w:status_monitor_cli.py::cmd_status_monitor": "agent-worktrees-status-monitor",
     "w:status_updater_cli.py::cmd_status_updater": "agent-worktrees-status-updater",
     "wm:mux_daemon.py::run_daemon_foreground": "worktree-manager-mux",
+    "wm:terminal_bridge_cache.py::run_watch_cache_resident": "worktree-manager-watch-cache",
     "wm:automatic_updates_runtime.py::Worker.run": "worktree-manager-automatic-updates",
     "wm:footprint_migration_detach.py::runner_entry": "worktree-manager-footprint-migrate",
     "fm:gateway_server.py::serve": "fleet-manager-gateway",
@@ -234,6 +235,9 @@
     ],
     "wm:mux_daemon_cutover.py": [
       "wm:mux_daemon.py::run_daemon_foreground"
+    ],
+    "wm:watch_cache_cutover.py": [
+      "wm:terminal_bridge_cache.py::run_watch_cache_resident"
     ],
     "wm:automatic_updates_process.py": [
       "wm:automatic_updates_runtime.py::Worker.run"
@@ -412,6 +416,7 @@
       "wm:mux_daemon.py::MuxDaemonRuntime.start::start_server": 1,
       "wm:mux_daemon_process.py::spawn_detached::spawn_daemon": 1,
       "wm:mux_daemon_cutover.py::spawn_passive::spawn_daemon": 1,
+      "wm:watch_cache_cutover.py::spawn_watch_cache_slot::spawn_daemon": 1,
       "wm:automatic_updates_process.py::spawn_worker::spawn_daemon": 1,
       "wm:footprint_migration_detach.py::spawn_runner::spawn_daemon": 1,
       "wm:automatic_updates_runtime.py::Worker._run::start_server": 1,

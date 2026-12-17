@@ -21,7 +21,9 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from . import harness_state, terminal_bridge, terminal_bridge_sync
+from agent_procutil.daemon_instances import admit_daemon_instance
+
+from . import harness_state, mux_daemon_process, terminal_bridge, terminal_bridge_sync
 
 DEFAULT_CLOSE_COOLDOWN_S = terminal_bridge_sync.DEFAULT_CLOSE_COOLDOWN_S
 _auto_open_mux_signature = terminal_bridge_sync.auto_open_mux_signature
@@ -585,8 +587,12 @@ def watch_title_cache(
     close_cooldown_s: float = DEFAULT_CLOSE_COOLDOWN_S,
     pane_probe_interval_s: float | None = None,
     terminal_caller: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    upgrade_check_interval_s: float = 15.0,
+    upgrade_checker: Callable[[], dict[str, Any] | None] | None = None,
 ) -> dict[str, Any]:
     """Run the reusable single-process title-cache publisher (and optional reactive tab auto-opener)."""
+    from . import runtime_identity, watch_cache_cutover
+
     target = out_path if out_path is not None else default_title_cache_path(project, home_dir=home_dir)
     reader = snapshot_reader if snapshot_reader is not None else terminal_bridge.read_warm_snapshot
     sleeper = sleep_fn if sleep_fn is not None else _bounded_sleep
@@ -596,6 +602,7 @@ def watch_title_cache(
     last_sig: str | None = None
     last_ok = False
     write_failed = False
+    cutover_outcome: dict[str, Any] | None = None
     periodic_interval = max(0.05, float(interval_s))
     reconnect_backoff = min(periodic_interval, 1.0)
     mirror_backoff = min(periodic_interval, 1.0)
@@ -618,6 +625,102 @@ def watch_title_cache(
         if pane_probe_interval_s is not None
         else max(30.0, periodic_interval)
     )
+    upgrade_interval = max(0.05, float(upgrade_check_interval_s))
+    next_upgrade_check_at = 0.0
+    upgrade_backoff = upgrade_interval
+    effective_upgrade_checker: Callable[[], dict[str, Any] | None] | None = upgrade_checker
+    ready_marker_publisher: Callable[[], None] | None = None
+    ready_marker_published = False
+    resolved_out_path = target.expanduser().resolve()
+    auto_open_state_ref: tuple[Path, str] | None = None
+    current_slot = runtime_identity.running_slot() if (not once and max_iterations is None) else None
+    if current_slot is not None:
+        manager_root = current_slot.parent.parent
+        marker_key = watch_cache_cutover.watch_cache_key(project, resolved_out_path)
+        auto_open_state_ref = (manager_root, marker_key)
+        if auto_open:
+            restored_open, restored_closed = watch_cache_cutover.load_auto_open_state(
+                manager_root, marker_key, close_cooldown_s=close_cooldown_s,
+            )
+            last_open_targets.update(restored_open)
+            user_closed_targets.update(restored_closed)
+    if effective_upgrade_checker is None and current_slot is not None:
+        from .self_install import current_version
+
+        manager_root = current_slot.parent.parent
+        slot_name = current_slot.name
+        explicit_prev = os.environ.pop(watch_cache_cutover.ACTIVATING_FROM_ENV_VAR, "").strip()
+        pending_activation_prev: list[str | None] = [
+            explicit_prev if explicit_prev and explicit_prev != slot_name else None
+        ]
+        pending_activation_deadline: float | None = (
+            time.monotonic() + max(0.0, float(watch_cache_cutover.DEFAULT_ACTIVATION_GRACE_S))
+            if pending_activation_prev[0] is not None
+            else None
+        )
+        watch_args = watch_cache_cutover.build_watch_cache_args(
+            project=project,
+            out_path=resolved_out_path,
+            interval_s=interval_s,
+            auto_open=auto_open,
+            include_remote=include_remote,
+            close_cooldown_s=close_cooldown_s,
+        )
+        marker_key = watch_cache_cutover.watch_cache_key(project, resolved_out_path)
+        raw_aw_home = os.environ.get("AGENT_WORKTREES_HOME", "").strip()
+        source_aw_home = (
+            str(runtime_home.expanduser().resolve())
+            if runtime_home is not None
+            else (str(Path(raw_aw_home).expanduser().resolve()) if raw_aw_home else "")
+        )
+
+        def _publish_ready_marker(
+            r: Path = manager_root,
+            k: str = marker_key,
+            v: str = slot_name,
+            a: list[str] = watch_args,
+            out_p: Path = resolved_out_path,
+            aw_home: str = source_aw_home,
+        ) -> None:
+            watch_cache_cutover.record_watch_cache_marker(
+                r,
+                k,
+                pid=os.getpid(),
+                version=v,
+                watch_args=a,
+                out_path=out_p,
+                agent_worktrees_home=aw_home,
+                ready=True,
+            )
+
+        def _default_upgrade_checker(
+            r: Path = manager_root,
+            v: str = slot_name,
+            a: list[str] = watch_args,
+            out_p: Path = resolved_out_path,
+            aw_home: str = source_aw_home,
+            pending_prev: list[str | None] = pending_activation_prev,
+            pending_deadline: float | None = pending_activation_deadline,
+        ) -> dict[str, Any] | None:
+            cur_sel = current_version(r)
+            if cur_sel == v or (
+                pending_deadline is not None and time.monotonic() >= pending_deadline
+            ):
+                pending_prev[0] = None
+            return watch_cache_cutover.maybe_cutover_self(
+                root=r,
+                running_version=v,
+                project=project,
+                out_path=out_p,
+                watch_args=a,
+                agent_worktrees_home=aw_home,
+                pending_activation_prev=pending_prev[0],
+                pending_activation_deadline=pending_deadline,
+            )
+
+        ready_marker_publisher = _publish_ready_marker
+        effective_upgrade_checker = _default_upgrade_checker
+        next_upgrade_check_at = time.monotonic() + upgrade_interval
     feed = _PersistentFeedClient(project, runtime_home=runtime_home)
     mirror_feed: _PersistentFeedClient | None = None
     if include_remote:
@@ -701,6 +804,13 @@ def watch_title_cache(
                             terminal_state=terminal_state,
                             close_cooldown_s=close_cooldown_s,
                         )
+                        if auto_open_state_ref is not None:
+                            watch_cache_cutover.save_auto_open_state(
+                                auto_open_state_ref[0],
+                                auto_open_state_ref[1],
+                                last_open_targets=last_open_targets,
+                                user_closed_targets=user_closed_targets,
+                            )
                         last_auto_open_checked_at = now_mono
                         last_auto_open_mux_sig = mux_sig
                         last_auto_open_title_sig = sig
@@ -712,8 +822,28 @@ def watch_title_cache(
                             sync_next_retry_at = 0.0
             last_ok = read_ok and not write_failed
 
+            if last_ok and not ready_marker_published and ready_marker_publisher is not None:
+                ready_marker_publisher()
+                ready_marker_published = True
+
             if once or (max_iterations is not None and iterations >= max_iterations):
                 break
+
+            if effective_upgrade_checker is not None:
+                now_upg = time.monotonic()
+                if now_upg >= next_upgrade_check_at:
+                    try:
+                        cutover_outcome = effective_upgrade_checker()
+                    except Exception:
+                        cutover_outcome = None
+                        next_upgrade_check_at = now_upg + upgrade_backoff
+                        upgrade_backoff = min(300.0, upgrade_backoff * 2.0)
+                    else:
+                        if cutover_outcome is not None:
+                            last_ok = True
+                            break
+                        upgrade_backoff = upgrade_interval
+                        next_upgrade_check_at = now_upg + upgrade_interval
 
             if not read_ok:
                 feed.close()
@@ -784,9 +914,38 @@ def watch_title_cache(
     }
     if auto_open:
         result["auto_opened"] = auto_opened
+    if cutover_outcome is not None:
+        result["cutover"] = cutover_outcome
     if write_failed:
         result["error"] = {
             "code": "write-failed",
             "message": f"failed to write title cache to {target}",
         }
     return result
+
+
+def run_watch_cache_resident(
+    project: str,
+    *,
+    out_path: Path | None = None,
+    interval_s: float = 5.0,
+    auto_open: bool = False,
+    include_remote: bool = False,
+    close_cooldown_s: float = DEFAULT_CLOSE_COOLDOWN_S,
+) -> dict[str, Any]:
+    """Admitted resident entrypoint for ``worktree-manager terminal watch-cache``."""
+    with admit_daemon_instance(
+        "worktree-manager-watch-cache",
+        source=Path(__file__).resolve(),
+        runtime_root=mux_daemon_process.selected_root(None),
+        purpose="production",
+    ):
+        return watch_title_cache(
+            project,
+            out_path=out_path,
+            interval_s=interval_s,
+            once=False,
+            auto_open=auto_open,
+            include_remote=include_remote,
+            close_cooldown_s=close_cooldown_s,
+        )

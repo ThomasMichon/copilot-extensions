@@ -4,12 +4,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from .creation_custody import CreationJournal, CreationRequest, original_creation
 from .local_host_admission import child_database, context_fields
 from .local_launch_owner import LocalLaunchOwner
-from .models import SessionStatus
+from .session_status import SessionStatus
 from .runtime_custody import RuntimeCustodyError, encode
 
 if TYPE_CHECKING:
@@ -34,9 +34,9 @@ class CreationLaunchOwner(LocalLaunchOwner):
 
     @property
     def worktree_id(self) -> str:
-        return self.read_launch()["handoff"]["workspace"]["id"]
+        return str(self.read_launch()["handoff"]["workspace"]["id"])
 
-    def read_launch(self) -> dict:
+    def read_launch(self) -> dict[str, Any]:
         return CreationJournal(self.frontend.db).read_launch(self.request, self.handoff_id)
 
     def require_custody(self, *, accepted: bool) -> None:
@@ -60,8 +60,10 @@ class CreationLaunchOwner(LocalLaunchOwner):
         )
 
     def child_context(self, child_argv: list[str], cwd: str | None) -> str:
+        from .subtree_targeting import effective_session_cwd
+
         self.require_current()
-        if self._target is None or cwd != self._target.cwd:
+        if self._target is None or cwd is None or cwd != effective_session_cwd(self._target, self._target.cwd):
             raise RuntimeCustodyError("Original creation child workspace changed")
         return encode({
             **context_fields(self, child_argv, cwd), "operation": "workspace-creation",
@@ -86,7 +88,7 @@ class CreationLaunchOwner(LocalLaunchOwner):
 
 
 def require_child_admission(
-    value: dict, *, cwd: str, session_id: str, argv: list[str] | None,
+    value: dict[str, Any], *, cwd: str, session_id: str, argv: list[str] | None,
     parent_pid: int | None = None,
 ) -> None:
     if set(value) != {
@@ -104,10 +106,18 @@ def require_child_admission(
         if original is None or original.facts_digest != value["facts_digest"]:
             raise RuntimeCustodyError("Original creation child facts changed")
         report = CreationJournal(db).read_launch(original, value["handoff_id"])
+        expected_cwd = report["handoff"]["workspace"]["path"]
+        session_rows = db.execute_read("SELECT target_json FROM sessions WHERE id=?", (session_id,))
+        if session_rows and session_rows[0]["target_json"]:
+            from .subtree_targeting import effective_session_cwd
+            from .transport import SpawnTarget
+
+            persisted = SpawnTarget.from_json(session_rows[0]["target_json"])
+            expected_cwd = effective_session_cwd(persisted, expected_cwd) or expected_cwd
         if (
             report["handoff"]["admission"] != admission.document()
             or report["handoff"]["consumer"]["session_id"] != session_id
-            or report["handoff"]["workspace"]["path"] != cwd
+            or expected_cwd != cwd
             or report["started_at"] is None or report["result"] is not None
         ):
             raise RuntimeCustodyError("Original creation child launch is not outstanding")

@@ -453,6 +453,22 @@ async def _activate_provider_target(
                 ) from exc
 
 
+def _is_trusted_driver_exec_venue(venue: Any) -> bool:
+    if not isinstance(venue, dict):
+        return False
+    if (
+        venue.get("transport") != "driver-exec"
+        or venue.get("effective_security_profile") != "trusted"
+        or venue.get("security_profile") != "trusted"
+        or venue.get("dispatch_only")
+    ):
+        return False
+    for key in ("configured_security_profile", "observed_security_profile"):
+        if key in venue and venue.get(key) != "trusted":
+            return False
+    return True
+
+
 async def resolve_namespace_with_plugins(
     owner: AgentResolver, resolver: NamespaceResolver, name: str, *,
     repo: str | None = None, repo_remote: str | None = None,
@@ -474,6 +490,8 @@ async def resolve_namespace_with_plugins(
     )
     await require_target_hosting(target)
     metadata = target.codespace or target.container
+    if metadata is None and _is_trusted_driver_exec_venue(target.venue):
+        metadata = target.venue
     if metadata is not None:
         metadata["related_plugins"] = [
             ref.selection() for ref in extra
