@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 from collections.abc import AsyncIterator, Callable
@@ -97,6 +98,18 @@ def _parse_after(request: Request, after: int | None) -> int:
     return 0
 
 
+def _is_shutting_down(app: Any) -> bool:
+    if getattr(app.state, "shutting_down", False):
+        return True
+    server = getattr(app.state, "uvicorn_server", None)
+    return bool(server is not None and getattr(server, "should_exit", False))
+
+
+def _control_sse(code: str, message: str) -> str:
+    payload = {"code": code, "message": message, "action": "full_reconcile"}
+    return f"event: bridge_control\ndata: {json.dumps(payload, separators=(',', ':'))}\n\n"
+
+
 async def _sse_from_log(
     app: Any,
     get_log: Callable[[], EventLog | None],
@@ -108,8 +121,9 @@ async def _sse_from_log(
     stop_on_event: str | None = None,
 ) -> AsyncIterator[str]:
     cursor = start
+    current_log: EventLog | None = None
     wait_without_log = 0.0
-    while not getattr(app.state, "shutting_down", False):
+    while not _is_shutting_down(app):
         if await is_disconnected():
             return
         event_log = get_log()
@@ -122,6 +136,15 @@ async def _sse_from_log(
                 yield ": heartbeat\n\n"
             continue
         wait_without_log = 0.0
+        if current_log is not None and event_log is not current_log:
+            # Spoke restarted under a new epoch and replaced the EventLog;
+            # notify viewers and reset cursor so replacement events are not skipped.
+            yield _control_sse(
+                "cursor_invalidated",
+                "federated event log replaced after spoke epoch change",
+            )
+            cursor = 0
+        current_log = event_log
         events = event_log.get_events(after=cursor)
         if events:
             for evt in events:
@@ -134,15 +157,18 @@ async def _sse_from_log(
             continue
         remaining = heartbeat_interval
         woke = False
-        while remaining > 0 and not getattr(app.state, "shutting_down", False):
+        while remaining > 0 and not _is_shutting_down(app):
             if await is_disconnected():
                 return
+            if get_log() is not current_log:
+                woke = True
+                break
             step = min(remaining, 0.5)
             if await event_log.wait_for_events(after=cursor, timeout=step):
                 woke = True
                 break
             remaining -= step
-        if not woke and not getattr(app.state, "shutting_down", False):
+        if not woke and not _is_shutting_down(app):
             yield ": heartbeat\n\n"
 
 
@@ -328,6 +354,7 @@ async def spoke_http_hello(spoke_id: str, frame: HelloFrame, request: Request) -
     _require_spoke_auth(request, spoke_id=spoke_id)
     if frame.spoke_id != spoke_id:
         raise HTTPException(status_code=400, detail="spoke_id mismatch")
+    _hub_rpc(request.app).invalidate_stale_epoch(spoke_id, frame.epoch)
     ack = _hub_store(request.app).register_spoke(frame)
     return ack.model_dump(mode="json")
 
@@ -397,13 +424,12 @@ async def spoke_http_commands(
     async def _gen() -> AsyncIterator[str]:
         try:
             yield ": connected\n\n"
-            while not getattr(request.app.state, "shutting_down", False):
+            while not _is_shutting_down(request.app):
                 if await request.is_disconnected():
                     return
                 try:
-                    item = await asyncio.wait_for(queue.get(), timeout=15.0)
+                    item = await asyncio.wait_for(queue.get(), timeout=0.5)
                 except asyncio.TimeoutError:
-                    yield ": heartbeat\n\n"
                     continue
                 if item is None:
                     return
@@ -507,11 +533,24 @@ async def stream_fleet_ws(
     await ws.accept()
     store = _hub_store(ws.app)
     cursor = max(0, after)
+
+    async def _watch_disconnect() -> None:
+        try:
+            while True:
+                message = await ws.receive()
+                if message.get("type") == "websocket.disconnect":
+                    return
+        except WebSocketDisconnect:
+            return
+
+    disconnect_task = asyncio.create_task(_watch_disconnect())
     try:
-        while not getattr(ws.app.state, "shutting_down", False):
+        while not _is_shutting_down(ws.app) and not disconnect_task.done():
             events = store.fleet_event_log.get_events(after=cursor)
             if events:
                 for evt in events:
+                    if disconnect_task.done():
+                        return
                     cursor = evt.id
                     data = evt.data
                     if spoke_id is not None:
@@ -539,9 +578,25 @@ async def stream_fleet_ws(
                         )
                     )
                 continue
-            await store.fleet_event_log.wait_for_events(after=cursor, timeout=0.5)
+            wait_task = asyncio.create_task(
+                store.fleet_event_log.wait_for_events(after=cursor, timeout=0.5)
+            )
+            done, _ = await asyncio.wait(
+                {wait_task, disconnect_task}, return_when=asyncio.FIRST_COMPLETED
+            )
+            if not wait_task.done():
+                wait_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await wait_task
+            if disconnect_task in done:
+                return
     except WebSocketDisconnect:
         pass
+    finally:
+        if not disconnect_task.done():
+            disconnect_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await disconnect_task
 
 
 # -- Standard /api/v1/* caller reads & streams -------------------------------
@@ -606,6 +661,29 @@ async def get_session(
     return row
 
 
+def _translate_hub_before_cursor(event_log: EventLog | None, hub_before: int) -> int:
+    """Translate a hub SSE event ID into the spoke's authoritative spoke_seq cursor."""
+    if event_log is None:
+        return hub_before
+    cached = event_log.get_events(after=0)
+    if not cached:
+        return hub_before
+    for evt in cached:
+        if evt.id == hub_before:
+            spoke_seq = evt.data.get("spoke_seq")
+            if isinstance(spoke_seq, int) and spoke_seq > 0:
+                return spoke_seq
+            return hub_before
+    if hub_before < cached[0].id:
+        first_seq = cached[0].data.get("spoke_seq")
+        if isinstance(first_seq, int) and first_seq > 0:
+            return first_seq
+    last_seq = cached[-1].data.get("spoke_seq")
+    if isinstance(last_seq, int) and last_seq > 0:
+        return last_seq + 1
+    return hub_before
+
+
 @router.get("/api/v1/sessions/{session_id}/events")
 async def session_events(
     session_id: str,
@@ -621,7 +699,8 @@ async def session_events(
         owner = spoke_id or store.resolve_spoke_for_session(session_id)
         if owner is None:
             raise HTTPException(status_code=404, detail="Session not found")
-        query: dict[str, Any] = {"before": before}
+        event_log = store.get_session_event_log(session_id, spoke_id=owner)
+        query: dict[str, Any] = {"before": _translate_hub_before_cursor(event_log, before)}
         if limit is not None:
             query["limit"] = limit
         return await _forward_rpc(
@@ -750,13 +829,15 @@ async def create_session(request: Request, spoke_id: str | None = None) -> Respo
     )
 
 
+@router.post("/api/v1/sessions/{session_id}/permission")
 @router.post("/api/v1/sessions/{session_id}/permissions")
+@router.post("/api/v1/live-sessions/{session_id}/permission")
 @router.post("/api/v1/live-sessions/{session_id}/permissions")
 async def answer_permission(session_id: str, request: Request, spoke_id: str | None = None) -> Response:
     _require_caller_auth(request)
     store = _hub_store(request.app)
     # Load-bearing two-writer safety invariant: never forward permission answers
-    # for represented interactive sessions.
+    # for represented interactive sessions (on either singular or plural paths).
     if request.url.path.startswith("/api/v1/live-sessions/") or store.is_represented_live_session(
         session_id, spoke_id=spoke_id
     ):
@@ -765,11 +846,12 @@ async def answer_permission(session_id: str, request: Request, spoke_id: str | N
     if owner is None:
         raise HTTPException(status_code=404, detail="Session not found")
     body = await _json_body_optional(request)
+    # Forward managed permission answers to the canonical singular spoke route.
     return await _forward_rpc(
         request,
         owner,
         "POST",
-        f"/api/v1/sessions/{session_id}/permissions",
+        f"/api/v1/sessions/{session_id}/permission",
         query=_forward_query(request),
         body=body,
     )

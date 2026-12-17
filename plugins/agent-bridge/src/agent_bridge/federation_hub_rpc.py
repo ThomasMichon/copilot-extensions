@@ -74,6 +74,21 @@ class FederationRpcRouter:
         self._fail_pending_for_spoke(spoke_id, f"Spoke {spoke_id!r} disconnected")
         return True
 
+    def invalidate_stale_epoch(self, spoke_id: str, new_epoch: str) -> bool:
+        """Drop any active RPC link and pending RPCs bound to an older epoch."""
+        current = self._connections.get(spoke_id)
+        if current is None or current.epoch == new_epoch:
+            return False
+        self._connections.pop(spoke_id, None)
+        sse_entry = self._sse_queues.get(spoke_id)
+        if sse_entry is not None and sse_entry[0] != new_epoch:
+            self._sse_queues.pop(spoke_id, None)
+            sse_entry[1].put_nowait(None)
+        self._fail_pending_for_spoke(
+            spoke_id, f"Spoke {spoke_id!r} replaced epoch {current.epoch} with {new_epoch}"
+        )
+        return True
+
     def open_sse_command_channel(
         self, spoke_id: str, epoch: str
     ) -> tuple[SpokeConnection, asyncio.Queue[dict[str, Any] | None]]:
@@ -151,22 +166,33 @@ class FederationRpcRouter:
             timeout_s=effective_timeout,
         )
         loop = asyncio.get_running_loop()
+        deadline = loop.time() + effective_timeout
         fut: asyncio.Future[RpcResponseFrame] = loop.create_future()
         self._pending[rpc_id] = (spoke_id, fut)
         try:
+            send_budget = max(0.0, deadline - loop.time())
             try:
-                await conn.send_frame(frame.model_dump(mode="json"))
+                await asyncio.wait_for(
+                    conn.send_frame(frame.model_dump(mode="json")),
+                    timeout=send_budget,
+                )
+            except asyncio.TimeoutError as exc:
+                self.unregister_connection(spoke_id, connection=conn)
+                raise FederationRpcTimeoutError(spoke_id, rpc_id, effective_timeout) from exc
             except Exception as exc:
                 self.unregister_connection(spoke_id, connection=conn)
                 raise SpokeDisconnectedError(
                     spoke_id, f"Failed to send RPC to spoke {spoke_id!r}: {exc}"
                 ) from exc
+            wait_budget = max(0.0, deadline - loop.time())
             try:
-                return await asyncio.wait_for(fut, timeout=effective_timeout)
+                return await asyncio.wait_for(fut, timeout=wait_budget)
             except asyncio.TimeoutError as exc:
                 raise FederationRpcTimeoutError(spoke_id, rpc_id, effective_timeout) from exc
         finally:
             self._pending.pop(rpc_id, None)
+            if not fut.done():
+                fut.cancel()
 
     def shutdown(self) -> None:
         """Fail all in-flight RPCs and close SSE fallback queues on hub shutdown."""

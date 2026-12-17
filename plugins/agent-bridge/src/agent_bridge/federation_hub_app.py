@@ -99,13 +99,19 @@ def run_hub_server(config: FederationHubConfig, *, log_level: str = "info") -> N
     import uvicorn
 
     app = create_hub_app(config)
-    uvicorn.run(
+    uv_config = uvicorn.Config(
         app,
         host=config.host,
         port=config.port,
         ws="wsproto",
         log_level=log_level,
+        timeout_graceful_shutdown=10,
     )
+    server = uvicorn.Server(uv_config)
+    # Expose server.should_exit so active SSE/WS streams terminate BEFORE
+    # Uvicorn waits for request draining prior to lifespan teardown.
+    app.state.uvicorn_server = server
+    server.run()
 
 
 def _cmd_hub(args: argparse.Namespace) -> None:

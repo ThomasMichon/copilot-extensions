@@ -162,20 +162,20 @@ def test_spoke_ws_snapshot_deltas_live_sse_two_writer_safety_and_shutdown() -> N
             assert resolved["session_id"] == "live-1"
 
             # Two-writer safety: permission answers targeting represented sessions refused (409)
-            refused_live = client.post(
+            # on both canonical singular /permission and plural /permissions routes.
+            for perm_path in (
+                "/api/v1/live-sessions/live-1/permission",
                 "/api/v1/live-sessions/live-1/permissions",
-                headers=caller_hdrs,
-                json={"request_id": "r1", "approved": True},
-            )
-            assert refused_live.status_code == 409
-            assert refused_live.json()["detail"]["reason"] == "represented_permission_readonly"
-
-            refused_sess = client.post(
+                "/api/v1/sessions/live-1/permission",
                 "/api/v1/sessions/live-1/permissions",
-                headers=caller_hdrs,
-                json={"request_id": "r1", "approved": True},
-            )
-            assert refused_sess.status_code == 409
+            ):
+                refused = client.post(
+                    perm_path,
+                    headers=caller_hdrs,
+                    json={"request_id": "r1", "approved": True},
+                )
+                assert refused.status_code == 409
+                assert refused.json()["detail"]["reason"] == "represented_permission_readonly"
 
             # Push a represented permission event (must strip requestId) + immediate session_ended
             ws.send_text(
@@ -401,3 +401,112 @@ def test_hub_cli_parser_and_dockerfile_present() -> None:
     text = dockerfile.read_text(encoding="utf-8")
     assert 'ENTRYPOINT ["agent-bridge", "hub"]' in text
     assert "USER 10001:10001" in text
+    assert "uv sync --no-dev --no-editable" in text
+
+
+@pytest.mark.asyncio
+async def test_rpc_timeout_bounds_stuck_sender() -> None:
+    import asyncio
+
+    from agent_bridge.federation_hub_rpc import FederationRpcRouter, FederationRpcTimeoutError
+
+    rpc = FederationRpcRouter(default_timeout_s=0.1)
+
+    async def _never_finishes(_frame: dict[str, Any]) -> None:
+        await asyncio.sleep(30.0)
+
+    rpc.register_connection("spoke-stuck", "ep-1", _never_finishes)
+    with pytest.raises(FederationRpcTimeoutError):
+        await rpc.dispatch_rpc("spoke-stuck", "POST", "/api/v1/sessions/s1/turns", timeout_s=0.05)
+    assert rpc.has_active_connection("spoke-stuck") is False
+
+
+def test_http_hello_invalidates_prior_epoch_rpc_and_paging_translates_before_cursor() -> None:
+    app = create_hub_app(_make_hub_config(rpc_timeout_s=2.0))
+    caller_hdrs = build_federation_auth_headers("caller-tok-123")
+    spoke_hdrs = build_federation_auth_headers("spoke-a-tok")
+
+    with TestClient(app) as client:
+        with client.websocket_connect("/api/v1/federation/ws", headers=spoke_hdrs) as ws:
+            ws.send_text(HelloFrame(spoke_id="spoke-a", epoch="ep-1").model_dump_json())
+            assert json.loads(ws.receive_text())["type"] == "hello_ack"
+            ws.send_text(
+                SnapshotFrame(
+                    spoke_id="spoke-a",
+                    epoch="ep-1",
+                    sessions=[{"session_id": "sess-1", "status": "idle"}],
+                ).model_dump_json()
+            )
+            # Ingest spoke seq 101 and 102 (assigned hub SSE IDs 1 and 2)
+            ws.send_text(
+                SessionEventFrame(
+                    spoke_id="spoke-a", epoch="ep-1", session_id="sess-1", seq=101, event="agent_message", data={"content": "a"}
+                ).model_dump_json()
+            )
+            ws.send_text(
+                SessionEventFrame(
+                    spoke_id="spoke-a", epoch="ep-1", session_id="sess-1", seq=102, event="agent_message", data={"content": "b"}
+                ).model_dump_json()
+            )
+            ws.send_text(PingFrame(spoke_id="spoke-a").model_dump_json())
+            assert json.loads(ws.receive_text())["type"] == "pong"
+
+            # Verify canonical /permission forwarding + hub->spoke before=2 -> before=102 translation
+            results: list[tuple[int, Any]] = []
+
+            def _run_calls() -> None:
+                r_perm = client.post(
+                    "/api/v1/sessions/sess-1/permission",
+                    headers=caller_hdrs,
+                    json={"request_id": "req-9", "option_id": "allow"},
+                )
+                results.append((r_perm.status_code, r_perm.json()))
+                r_page = client.get(
+                    "/api/v1/sessions/sess-1/events?before=2&limit=10",
+                    headers=caller_hdrs,
+                )
+                results.append((r_page.status_code, r_page.json()))
+
+            t = threading.Thread(target=_run_calls)
+            t.start()
+            for _ in range(2):
+                req = json.loads(ws.receive_text())
+                ws.send_text(
+                    RpcResponseFrame(
+                        rpc_id=req["rpc_id"],
+                        status_code=200,
+                        body={"path": req["path"], "query": req["query"]},
+                    ).model_dump_json()
+                )
+            t.join(timeout=5.0)
+            assert results[0] == (200, {"path": "/api/v1/sessions/sess-1/permission", "query": {}})
+            assert results[1] == (
+                200,
+                {"path": "/api/v1/sessions/sess-1/events", "query": {"before": 102, "limit": 10}},
+            )
+
+            # HTTP hello under ep-2 invalidates ep-1's WS RPC connection immediately
+            hello2 = client.post(
+                "/api/v1/federation/spokes/spoke-a/hello",
+                headers=spoke_hdrs,
+                json=HelloFrame(spoke_id="spoke-a", epoch="ep-2").model_dump(),
+            )
+            assert hello2.status_code == 200
+            snap2 = client.post(
+                "/api/v1/federation/spokes/spoke-a/snapshot",
+                headers=spoke_hdrs,
+                json=SnapshotFrame(
+                    spoke_id="spoke-a",
+                    epoch="ep-2",
+                    sessions=[{"session_id": "sess-2", "status": "idle"}],
+                ).model_dump(),
+            )
+            assert snap2.status_code == 200
+            # No ep-2 command link attached yet -> RPC returns 503 (never routes to old ep-1 WS!)
+            after_ep2 = client.post(
+                "/api/v1/sessions/sess-2/turns",
+                headers=caller_hdrs,
+                json={"prompt": "test"},
+            )
+            assert after_ep2.status_code == 503
+            assert after_ep2.json()["detail"]["reason"] == "spoke_disconnected"
