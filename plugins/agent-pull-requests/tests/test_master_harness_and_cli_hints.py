@@ -108,6 +108,19 @@ def test_per_harness_master_config_selects_by_repo_cwd_and_explicit_env(
         cfg_with_top.for_harness(repo="org/unknown", cwd=outside)
     assert exc_info.value.code == "master_harness_required"
 
+    # 5. Tied cwd matches raise master_harness_ambiguous even with default_harness.
+    tied_cfg = master_federation.MasterConfig(
+        url="https://master.example",
+        default_harness="alpha",
+        harnesses={
+            "alpha": HarnessDeclaration(harness_id="alpha", vault=VaultBinding(cwd=repo_a)),
+            "alpha2": HarnessDeclaration(harness_id="alpha2", vault=VaultBinding(cwd=repo_a)),
+        },
+    )
+    with pytest.raises(master_federation.MasterUnavailableError) as exc_tied:
+        tied_cfg.for_harness(cwd=repo_a)
+    assert exc_tied.value.code == "master_harness_ambiguous"
+
 
 def test_authorize_runs_harness_vault_cwd_and_env_and_preserves_sanitized_stderr(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -211,6 +224,8 @@ def test_format_credential_diagnostic_handles_stdout_errors_without_echoing_secr
         ('{"token":[["secret-one"],["secret-two"]]}', "secret-two"),
         ("PAT=opaquePatSecret99", "opaquePatSecret99"),
         ("request to https://opaqueUrlCred@host.example/api failed", "opaqueUrlCred"),
+        ("cmd failed: --password opaqueSpaceSecret", "opaqueSpaceSecret"),
+        ("CalledProcessError(['helper', '--password', 'opaqueListSecret'])", "opaqueListSecret"),
     ):
         assert leaked_tok not in redact_credential_stderr(sample)
     partial_echo = redact_credential_stderr(
@@ -439,6 +454,7 @@ def test_harness_subprocess_env_clears_inherited_vault_and_harness_selectors(
         "AGENT_VAULT": "vault-alpha",
         "AGENT_VAULT_CONFIG": str(tmp_path / "alpha-vault.json"),
         "AGENT_VAULT_PINNED_CONTEXT": "alpha-pinned",
+        "AGENT_VAULT_PORT": "9999",
         "AGENT_VAULT_REPO_INDEPENDENT": "1",
         "KPDB": str(tmp_path / "alpha.kdbx"),
         "VAULT_GROUP": "AlphaGroup",
@@ -457,6 +473,7 @@ def test_harness_subprocess_env_clears_inherited_vault_and_harness_selectors(
         "AGENT_VAULT",
         "AGENT_VAULT_CONFIG",
         "AGENT_VAULT_PINNED_CONTEXT",
+        "AGENT_VAULT_PORT",
         "AGENT_VAULT_REPO_INDEPENDENT",
         "KPDB",
         "VAULT_GROUP",

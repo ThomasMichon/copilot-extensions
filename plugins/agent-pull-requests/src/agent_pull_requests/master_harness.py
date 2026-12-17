@@ -134,6 +134,13 @@ _STDERR_REDACTIONS: tuple[tuple[re.Pattern[str], str], ...] = (
         ),
         r"\1[REDACTED]",
     ),
+    (
+        re.compile(
+            r"""(?i)(--?(?:password|passwd|token|secret|api[-_]?key|pat|credential)"""
+            r"""["']?(?:\s*,\s*|\s+))[^\r\n]+"""
+        ),
+        r"\1[REDACTED]",
+    ),
 )
 _MAX_STDERR_CHARS = 240
 
@@ -355,6 +362,11 @@ def select_harness(
             top = [decl for length, decl in cwd_matches if length == top_len]
             if len(top) == 1:
                 return top[0]
+            names = ", ".join(sorted(d.harness_id for d in top))
+            raise error_factory(
+                "master_harness_ambiguous",
+                f"multiple harnesses match cwd {resolved_cwd!s} ({names}); set {HARNESS_ENV}",
+            )
     if default_harness:
         chosen = harnesses.get(default_harness)
         if chosen is not None:
@@ -420,6 +432,7 @@ _HARNESS_CLEARED_ENV: tuple[str, ...] = (
     "AGENT_VAULT",
     "AGENT_VAULT_CONFIG",
     "AGENT_VAULT_PINNED_CONTEXT",
+    "AGENT_VAULT_PORT",
     "AGENT_VAULT_REPO_INDEPENDENT",
     "KPDB",
     "VAULT_GROUP",
