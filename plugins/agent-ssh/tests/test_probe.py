@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import subprocess
 import threading
 import time
+from concurrent.futures import Future
 from types import SimpleNamespace
 from typing import Any
 
@@ -171,3 +173,110 @@ def test_verify_bounds_concurrency_to_max_workers(
     assert capsys.readouterr().out.splitlines() == [
         f"[OK]   {name} reachable" for name in names
     ]
+
+
+def test_probe_many_windows_cancellation_cleans_up_active_and_skips_queued(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    started: list[str] = []
+    cleaned_up: list[str] = []
+    both_started = asyncio.Event()
+
+    async def fake_probe_windows(
+        name: str, _timeout: int, *, config_file: str | None = None,
+    ) -> bool:
+        del config_file
+        started.append(name)
+        if len(started) == 2:
+            both_started.set()
+        try:
+            await asyncio.sleep(60)
+            return True
+        finally:
+            cleaned_up.append(name)
+
+    monkeypatch.setattr(probe, "_probe_windows", fake_probe_windows)
+
+    async def _exercise() -> None:
+        task = asyncio.create_task(
+            probe._probe_many_windows(
+                ["win-a", "win-b", "win-c", "win-d"], 8, max_workers=2,
+            )
+        )
+        await asyncio.wait_for(both_started.wait(), timeout=2.0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(_exercise())
+    assert started == ["win-a", "win-b"]
+    assert sorted(cleaned_up) == ["win-a", "win-b"]
+
+
+def test_verify_windows_path_uses_cancellable_event_loop(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _patch_registry(monkeypatch, {"win-a", "win-b"})
+    monkeypatch.setattr(probe, "IS_WINDOWS", True)
+    seen: dict[str, Any] = {}
+
+    def fake_windows_batch(
+        names: list[str], timeout: int, *, max_workers: int,
+    ) -> list[bool]:
+        seen["names"] = list(names)
+        seen["timeout"] = timeout
+        seen["max_workers"] = max_workers
+        return [True, False]
+
+    monkeypatch.setattr(probe, "probe_aliases_windows", fake_windows_batch)
+    rc = ssh_main.main(["verify", "--timeout", "6", "win-a", "blocked", "win-b"])
+    assert rc == 1
+    assert seen == {"names": ["win-a", "win-b"], "timeout": 6, "max_workers": 2}
+    assert capsys.readouterr().out.splitlines() == [
+        "[OK]   win-a reachable",
+        "[FAIL] blocked is not permitted by current managed-profile evidence; "
+        "run `agent-ssh doctor`",
+        "[FAIL] win-b unreachable",
+    ]
+
+
+def test_verify_keyboard_interrupt_cancels_queued_probes_immediately(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    names = ["h0", "h1", "h2", "h3", "h4", "h5"]
+    _patch_registry(monkeypatch, set(names))
+    monkeypatch.setattr(ssh_main, "_VERIFY_MAX_WORKERS", 2)
+    started: list[str] = []
+    lock = threading.Lock()
+    release = threading.Event()
+    two_running = threading.Event()
+
+    def fake_probe(name: str, _timeout: int) -> bool:
+        with lock:
+            started.append(name)
+            if len(started) >= 2:
+                two_running.set()
+        release.wait(timeout=2.0)
+        return True
+
+    monkeypatch.setattr(ssh_main, "probe_alias", fake_probe)
+
+    orig_result = Future.result
+
+    def interrupt_on_wait(self: Future[Any], timeout: float | None = None) -> Any:
+        del timeout
+        assert two_running.wait(timeout=2.0)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(Future, "result", interrupt_on_wait)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            ssh_main.main(["verify", *names])
+    finally:
+        monkeypatch.setattr(Future, "result", orig_result)
+        release.set()
+
+    time.sleep(0.05)
+    assert len(started) == 2
+    assert set(started) == {"h0", "h1"}

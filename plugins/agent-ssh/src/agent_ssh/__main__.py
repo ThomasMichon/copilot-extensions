@@ -19,8 +19,9 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import threading
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import cast
 
@@ -28,6 +29,7 @@ from . import fragment_registry, host_restore, ssh_profile
 from . import explore as explore_mod
 from . import mesh as mesh_mod
 from . import mesh_refresh as mesh_refresh_mod
+from . import probe as probe_mod
 from .probe import probe_alias
 
 
@@ -126,13 +128,39 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         probe_results[idx] = bool(probe_alias(names[idx], args.timeout))
     elif len(probe_indices) > 1:
         worker_count = min(len(probe_indices), _VERIFY_MAX_WORKERS)
-        with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="ssh-verify") as pool:
-            futures = [
-                (idx, pool.submit(probe_alias, names[idx], args.timeout))
-                for idx in probe_indices
-            ]
-            for idx, future in futures:
-                probe_results[idx] = bool(future.result())
+        if probe_mod.IS_WINDOWS and probe_alias is probe_mod.probe_alias:
+            ordered = probe_mod.probe_aliases_windows(
+                [names[idx] for idx in probe_indices],
+                args.timeout,
+                max_workers=worker_count,
+            )
+            for idx, reachable in zip(probe_indices, ordered, strict=True):
+                probe_results[idx] = bool(reachable)
+        else:
+            cancel_event = threading.Event()
+
+            def _run_probe(alias: str) -> bool:
+                if cancel_event.is_set():
+                    return False
+                return bool(probe_alias(alias, args.timeout))
+
+            pool = ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="ssh-verify")
+            interrupted = False
+            try:
+                futures: list[tuple[int, Future[bool]]] = [
+                    (idx, pool.submit(_run_probe, names[idx]))
+                    for idx in probe_indices
+                ]
+                for idx, future in futures:
+                    probe_results[idx] = future.result()
+            except BaseException:
+                interrupted = True
+                cancel_event.set()
+                pool.shutdown(wait=False, cancel_futures=True)
+                raise
+            finally:
+                if not interrupted:
+                    pool.shutdown(wait=True)
     rc = 0
     for idx, name in enumerate(names):
         if not permitted[idx]:
