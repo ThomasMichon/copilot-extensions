@@ -192,18 +192,26 @@ def _repo_cache_key(cwd: str, *, root: str | None = None) -> str:
 
 def _copilot_root(home: Path, *, explicit_home: bool = False) -> Path | None:
     if not explicit_home:
-        override = os.environ.get("COPILOT_HOME", "").strip()
+        raw_override = os.environ.get("COPILOT_HOME", "")
+        override = raw_override if raw_override.strip() else ""
         if override:
             if not os.path.isabs(override):
                 return None
             copilot_root = Path(override)
-            cursor = copilot_root
-            while True:
-                if cursor.exists() and _is_link_or_reparse(cursor):
+            reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 1024)
+            for cursor in (*reversed(copilot_root.parents), copilot_root):
+                try:
+                    metadata = cursor.lstat()
+                except FileNotFoundError:
+                    continue
+                except OSError:
                     return None
-                if cursor.parent == cursor:
-                    break
-                cursor = cursor.parent
+                if (
+                    stat.S_ISLNK(metadata.st_mode)
+                    or (getattr(metadata, "st_file_attributes", 0) & reparse_flag)
+                    or not stat.S_ISDIR(metadata.st_mode)
+                ):
+                    return None
             return copilot_root
     return home / ".copilot"
 

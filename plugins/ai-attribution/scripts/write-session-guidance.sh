@@ -77,7 +77,7 @@ if [[ -n "$session_id" && "$session_id" =~ $SESSION_ID_PATTERN \
         fi
 
         copilot_base="$resolved_home/.copilot"
-        if [[ -n "${COPILOT_HOME:-}" ]]; then
+        if [[ -n "${COPILOT_HOME:-}" && "${COPILOT_HOME}" =~ [^[:space:]] ]]; then
             if [[ "$COPILOT_HOME" != /* ]]; then
                 run_python_fallback "$stdin_text"
                 exit 0

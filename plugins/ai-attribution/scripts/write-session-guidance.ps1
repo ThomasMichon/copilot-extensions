@@ -97,15 +97,13 @@ try {
 
             $copilotBase = Join-Path $resolvedHome '.copilot'
             if ($env:COPILOT_HOME -and $env:COPILOT_HOME.Trim()) {
-                $ch = $env:COPILOT_HOME.Trim()
+                $ch = $env:COPILOT_HOME
                 if ($ch -notmatch '^[A-Za-z]:[\\/]') { throw 'Invalid COPILOT_HOME' }
                 $anc = [IO.Path]::GetFullPath($ch)
                 while ($anc) {
-                    if (Test-Path -LiteralPath $anc) {
-                        $ancItem = Get-Item -LiteralPath $anc -Force -ErrorAction Stop
-                        if ($ancItem.Attributes.HasFlag([System.IO.FileAttributes]::ReparsePoint)) {
-                            throw 'COPILOT_HOME traverses a reparse point'
-                        }
+                    $ancItem = Get-Item -LiteralPath $anc -Force -ErrorAction SilentlyContinue
+                    if ($ancItem -and $ancItem.Attributes.HasFlag([System.IO.FileAttributes]::ReparsePoint)) {
+                        throw 'COPILOT_HOME traverses a reparse point'
                     }
                     $anc = [IO.Path]::GetDirectoryName($anc)
                 }
@@ -135,7 +133,7 @@ try {
                             $context = $data.profile_environment
                             if (
                                 $context.version -ne 2 -or
-                                $context.copilot_home -ne [string]$env:COPILOT_HOME -or
+                                $context.copilot_home -cne [string]$env:COPILOT_HOME -or
                                 $context.home_environment -ne $resolvedHome -or
                                 $context.repo -ne $repoRoot -or
                                 $context.cwd -ne [System.IO.Directory]::GetCurrentDirectory() -or

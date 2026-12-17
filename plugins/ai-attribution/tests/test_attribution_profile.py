@@ -25,11 +25,6 @@ cast(Loader, SPEC.loader).exec_module(profile)
 CONTEXT = {"domain": "forge", "visibility": "public", "activity": "comment"}
 
 
-@pytest.fixture(autouse=True)
-def _clear_copilot_home(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("COPILOT_HOME", raising=False)
-
-
 def parsed(*rules: dict[str, object], **variables: str) -> "Profile":
     return cast("Profile", profile.validate(
         {"version": 1, "variables": variables, "rules": list(rules)}
@@ -332,6 +327,29 @@ def test_relative_copilot_home_is_rejected_without_fallback(tmp_path: Path) -> N
     assert not data["_probes"]
 
 
+def test_nonblank_copilot_home_preserved_verbatim_and_invalid_ancestors_rejected(
+    tmp_path: Path,
+) -> None:
+    spaced = f"{tmp_path / 'cli'} "
+    paths = profile.profile_paths(tmp_path, None, {"COPILOT_HOME": spaced})
+    assert paths[0] == Path(spaced) / "ai-attribution.json"
+
+    regular_file = tmp_path / "not-a-dir"
+    regular_file.write_text("x", encoding="utf-8")
+    data, errors = profile.load_profile(tmp_path, None, {"COPILOT_HOME": str(regular_file)})
+    assert errors == ["profile layer 1 rejected"]
+    assert not data["_inputs"]
+
+    target = tmp_path / "gone-target"
+    target.mkdir()
+    dangling = tmp_path / "dangling-home"
+    directory_link(dangling, target)
+    target.rmdir()
+    data, errors = profile.load_profile(tmp_path, None, {"COPILOT_HOME": str(dangling)})
+    assert errors == ["profile layer 1 rejected"]
+    assert not data["_inputs"]
+
+
 @pytest.mark.parametrize("present", [False, True])
 @pytest.mark.parametrize("unsafe_component", ["home", "file"])
 def test_explicit_copilot_home_rejects_reparse_ancestors_even_when_profile_missing(
@@ -610,6 +628,7 @@ def test_physical_copilot_home_with_legacy_link_and_native_cache(
     for session, context in (
         ("old-context", {**cached["profile_environment"], "version": 1}),
         ("changed-home", {**cached["profile_environment"], "copilot_home": str(home)}),
+        ("case-home", {**cached["profile_environment"], "copilot_home": str(cli_home).swapcase()}),
     ):
         cache.write_text(json.dumps({**cached, "profile_environment": context}), encoding="utf-8")
         result = run(native, {**payload, "sessionId": session}, env)
