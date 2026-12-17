@@ -721,7 +721,7 @@ def _cmd_serve_restart(args: argparse.Namespace) -> int:
     if _WATCH_INVOCATION is not None:
         from .watch_entry import ensure
 
-        was_running = ensure(_WATCH_INVOCATION, restart=True, if_running=if_running)
+        was_running = ensure(_WATCH_INVOCATION, restart=True, if_running=True) if if_running else ensure(_WATCH_INVOCATION, restart=True)
         restarted = was_running if if_running else True
         if args.json:
             print(json.dumps({"restarted": restarted, "was_running": was_running}))
@@ -745,6 +745,9 @@ def _cmd_serve_restart(args: argparse.Namespace) -> int:
         probe = active_lease_probe(root)
         lease, expected_identity = (None, None) if probe is None else probe
         restart_generation = WATCH_MAP_ENGINE_GENERATION
+    elif if_running and not os.path.lexists(root / "agent-pull-requests-watch.lock"):
+        lease = None
+        restart_generation = WATCH_ENGINE_GENERATION
     else:
         lease = SingleInstance(root, service="agent-pull-requests-watch")
         restart_generation = WATCH_ENGINE_GENERATION
@@ -919,10 +922,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="stop (if running) then start a fresh watch daemon -- the update/reattach path",
     )
     restart.add_argument("--json", action="store_true")
-    restart.add_argument(
-        "--if-running", action="store_true",
-        help="restart only when a watch daemon holds its lease; exit 0 without booting when absent",
-    )
+    restart.add_argument("--if-running", action="store_true", help="restart only when a watch daemon holds its lease")
     restart.set_defaults(handler=_cmd_serve_restart)
 
     version = subparsers.add_parser("version", help="print the agent-pull-requests version and exit")

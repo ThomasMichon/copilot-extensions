@@ -178,14 +178,30 @@ def test_restart_if_running_preserves_idle_hosts_and_fails_closed_on_unreachable
     booted: list[bool] = []
     monkeypatch.setattr(cli, "_watch_boot", lambda: booted.append(True))
 
-    # 1. Stale lock metadata with no live lease holder -> exits 0, never boots a daemon.
+    # 1. Fresh root (no lease lock) -> exits 0, never boots, never creates lease lock,
+    #    and leaves the fresh root eligible for isolated v2 bootstrap on next startup!
+    from agent_pull_requests.watch_transition_fresh import bootstrap_fresh_isolated_root
+
+    fresh_root = tmp_path / "fresh-pr-home"
+    fresh_root.mkdir()
+    monkeypatch.setenv("AGENT_PULL_REQUESTS_HOME", str(fresh_root))
+    rc_fresh = cli._cmd_serve_restart(argparse.Namespace(json=True, if_running=True))
+    assert rc_fresh == 0
+    assert json.loads(capsys.readouterr().out) == {"restarted": False, "was_running": False}
+    assert not (fresh_root / "agent-pull-requests-watch.lock").exists()
+    assert booted == []
+    assert bootstrap_fresh_isolated_root(fresh_root) is True
+
+    # 2. Stale lock metadata with no live lease holder -> exits 0, never boots a daemon.
+    monkeypatch.setenv("AGENT_PULL_REQUESTS_HOME", str(root))
     (root / "watch-daemon.lock").write_text(json.dumps({"pid": 999999}), encoding="utf-8")
     rc_idle = cli._cmd_serve_restart(argparse.Namespace(json=True, if_running=True))
     assert rc_idle == 0
     assert json.loads(capsys.readouterr().out) == {"restarted": False, "was_running": False}
+    assert not (root / "agent-pull-requests-watch.lock").exists()
     assert booted == []
 
-    # 2. Live daemon holding the single-instance lease whose shutdown RPC fails -> fails closed (exit 1).
+    # 3. Live daemon holding the single-instance lease whose shutdown RPC fails -> fails closed (exit 1).
     holder = SingleInstance(root, service="agent-pull-requests-watch")
     holder.acquire()
     try:
@@ -218,6 +234,10 @@ def test_governed_restart_if_running_does_not_start_idle_owner(
     state_root.mkdir()
     plugin_root.mkdir()
 
+    class _FakeGuard:
+        def require_owned(self) -> None:
+            return None
+
     class _FakeInstallation:
         def __init__(self) -> None:
             self.run_root = run_root
@@ -226,7 +246,7 @@ def test_governed_restart_if_running_does_not_start_idle_owner(
 
         @contextlib.contextmanager
         def transaction(self, **_kwargs: Any) -> Any:
-            yield object()
+            yield _FakeGuard()
 
     class _FakeInvocation:
         def __init__(self) -> None:
@@ -239,21 +259,20 @@ def test_governed_restart_if_running_does_not_start_idle_owner(
             return _FakeInstallation()
 
     started: list[bool] = []
-    bootstrapped: list[bool] = []
-    monkeypatch.setattr(watch_entry, "preflight_watch_state", lambda *_a, **_kw: "idle")
-    monkeypatch.setattr(watch_entry, "incumbent", lambda *_a, **_kw: None)
     monkeypatch.setattr(watch_entry, "run_target", lambda *_a, **_kw: started.append(True))
-    monkeypatch.setattr(
-        "agent_pull_requests.watch_transition_fresh.bootstrap_fresh_isolated_root",
-        lambda *_a, **_kw: bootstrapped.append(True),
-    )
     monkeypatch.setattr(cli, "_WATCH_INVOCATION", _FakeInvocation())
 
+    # Exercises real incumbent() -> require_absent(..., create_lease=False) on a fresh state_root:
+    # must NOT start an owner and must NOT create agent-pull-requests-watch.lock!
     rc = cli._cmd_serve_restart(argparse.Namespace(json=True, if_running=True))
     assert rc == 0
     assert json.loads(capsys.readouterr().out) == {"restarted": False, "was_running": False}
     assert started == []
-    assert bootstrapped == []
+    assert not (state_root / "agent-pull-requests-watch.lock").exists()
+    # Fresh state_root remains eligible for isolated v2 bootstrap on next normal startup.
+    from agent_pull_requests.watch_transition_fresh import bootstrap_fresh_isolated_root
+
+    assert bootstrap_fresh_isolated_root(state_root) is True
 
 
 

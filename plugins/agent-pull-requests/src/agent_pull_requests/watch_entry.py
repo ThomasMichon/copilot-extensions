@@ -116,6 +116,7 @@ def call(
 
 def incumbent(
     invocation: WatchInvocation, guard: CutoverLock, *, timeout: float,
+    create_lease: bool = True,
 ) -> WatchControlClient | None:
     """Resolve terminal custody under the caller's whole-transaction guard."""
     guard.require_owned()
@@ -125,7 +126,7 @@ def incumbent(
 
         if _regular_bytes(installation.run_root / "active.json") is not None:
             raise PermissionError("watch native route has no attributable owner journal")
-        require_absent(installation)
+        require_absent(installation, create_lease=create_lease)
         return None
     document = read_known_owner(installation, environment={})
     from .watch_withdrawal import finish, read
@@ -212,7 +213,7 @@ def ensure(
                 installation.state_root, installation=installation, guard=guard,
             )
         preflight_watch_state(installation.state_root, installation=installation, guard=guard)
-        owner = incumbent(invocation, guard, timeout=timeout)
+        owner = incumbent(invocation, guard, timeout=timeout, create_lease=not if_running)
         if owner is None and if_running:
             return False
         if owner is not None and not restart and owner.instance.runtime == invocation.runtime:
