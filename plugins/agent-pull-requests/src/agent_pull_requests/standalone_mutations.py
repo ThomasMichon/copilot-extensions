@@ -65,6 +65,7 @@ from .standalone_subscriptions import (
 from .standalone_worktree import (
     current_git_branch,
     git_push_branch,
+    mark_local_tracked_pr_closed,
     resolve_active_tracked_pr_entry,
     update_local_tracked_pr,
 )
@@ -240,25 +241,21 @@ def run_push(args: argparse.Namespace) -> int:
             )
             validate_checkout_push_binding(cwd, tracked_repo, push_config)
         else:
-            # Always validate checkout push binding & publication_checks for any git checkout.
-            try:
-                inferred_repo, _, push_config = resolve_target(
-                    argparse.Namespace(
-                        repo=None,
-                        number=None,
-                        claimant_dir=str(cwd),
-                        project=resolve_project(args),
-                        protocol=None,
-                        perspective="author",
-                        api_base=None,
-                    ),
-                    verb="push",
-                    require_number=False,
-                )
-            except ValueError:
-                inferred_repo, push_config = "", None
-            if inferred_repo and push_config is not None:
-                validate_checkout_push_binding(cwd, inferred_repo, push_config)
+            # Always validate checkout push binding, protected branches, and role policy; fail closed on resolution errors.
+            inferred_repo, _, push_config = resolve_target(
+                argparse.Namespace(
+                    repo=None,
+                    number=None,
+                    claimant_dir=str(cwd),
+                    project=resolve_project(args),
+                    protocol=None,
+                    perspective="author",
+                    api_base=None,
+                ),
+                verb="push",
+                require_number=False,
+            )
+            validate_checkout_push_binding(cwd, inferred_repo, push_config)
         if push_config is not None and push_config.has_roles:
             raise ValueError(
                 f"repository {push_config.repo!r} defines pr.roles overrides; "
@@ -696,6 +693,10 @@ def run_close_or_abandon(
         result.setdefault("number", number)
         retired = retire_for_pr(repo, number, config=config, watch_request=watch_request, state_root=root)
         result["retired_subscriptions"] = retired
+        if mark_local_tracked_pr_closed(
+            resolve_cwd(args), repo=repo, number=number, project=resolve_project(args),
+        ):
+            result["local_tracked_pr_closed"] = True
     except (ValueError, RuntimeError, ProtocolError, OSError) as exc:
         emit_error(str(exc), json_mode=json_mode, repo=getattr(args, "repo", None), number=getattr(args, "number", None))
         return 2 if isinstance(exc, ValueError) else 1

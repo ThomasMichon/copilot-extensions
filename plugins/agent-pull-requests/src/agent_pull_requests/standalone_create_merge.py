@@ -690,6 +690,7 @@ def run_create(
         if explicit_head is None:
             push_info = git_push_branch(
                 head, cwd=cwd, dry_run=False, expected_head=source_head_sha or None,
+                expected_remote_head="" if getattr(args, "new", False) else None,
                 protected_branches=config.protected_branches, default_branch=config.default_branch,
             )
             if getattr(args, "no_open", False):
@@ -767,6 +768,7 @@ def run_create(
                     provider=config.protocol,
                     branch=head,
                     project=project,
+                    upsert=True,
                 )
 
         if worktree_id and journal_claim is not None and pr_url:

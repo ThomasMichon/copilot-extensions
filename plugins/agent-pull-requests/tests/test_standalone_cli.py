@@ -1278,6 +1278,99 @@ def test_round10_roles_protected_push_wait_validation_mergeable_and_cursor_obs(
     assert "pr.roles" in json.loads(capsys.readouterr().out)["error"]
 
 
+def test_round11_new_absent_branch_fail_closed_push_abandon_local_and_set_active_pr(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify create --new absent-branch check, fail-closed push policy, abandon local closure, and set --number active-entry preservation."""
+    driver = _FakeDriver("github")
+    _isolate_env(tmp_path, monkeypatch, {"github": driver})
+    home = tmp_path / "home"
+    (home / ".agent-worktrees").mkdir(parents=True, exist_ok=True)
+    git_bin = shutil.which("git") or "git"
+
+    # 1. Fail-closed push when repository policy resolution fails (no git remote / unresolvable repo):
+    noremote = tmp_path / "no-remote"
+    noremote.mkdir()
+    subprocess.run([git_bin, "init", "-b", "feat/x"], cwd=noremote, check=True, capture_output=True)  # noqa: S603
+    subprocess.run([git_bin, "config", "user.name", "Test"], cwd=noremote, check=True, capture_output=True)  # noqa: S603
+    subprocess.run([git_bin, "config", "user.email", "t@example.test"], cwd=noremote, check=True, capture_output=True)  # noqa: S603
+    (noremote / "a.txt").write_text("x\n", encoding="utf-8")
+    subprocess.run([git_bin, "add", "a.txt"], cwd=noremote, check=True, capture_output=True)  # noqa: S603
+    subprocess.run([git_bin, "commit", "-m", "c"], cwd=noremote, check=True, capture_output=True)  # noqa: S603
+    monkeypatch.chdir(noremote)
+    assert cli.main(["push", "--json"]) == 2
+    assert "cannot resolve repository" in json.loads(capsys.readouterr().out)["error"].lower()
+
+    # 2. create --new passes expected_remote_head="" so existing remote branch is refused before pushing:
+    wt = tmp_path / "wt-r11"
+    wt.mkdir()
+    subprocess.run([git_bin, "init", "-b", "feat/demo"], cwd=wt, check=True, capture_output=True)  # noqa: S603
+    subprocess.run([git_bin, "config", "user.name", "Test"], cwd=wt, check=True, capture_output=True)  # noqa: S603
+    subprocess.run([git_bin, "config", "user.email", "t@example.test"], cwd=wt, check=True, capture_output=True)  # noqa: S603
+    subprocess.run([git_bin, "remote", "add", "origin", "https://github.com/org/app.git"], cwd=wt, check=True, capture_output=True)  # noqa: S603
+    (wt / "a.txt").write_text("x\n", encoding="utf-8")
+    subprocess.run([git_bin, "add", "a.txt"], cwd=wt, check=True, capture_output=True)  # noqa: S603
+    subprocess.run([git_bin, "commit", "-m", "c"], cwd=wt, check=True, capture_output=True)  # noqa: S603
+    seen_expected: list[str | None] = []
+
+    def _check_new_push(branch: str, **kw: Any) -> dict[str, Any]:
+        seen_expected.append(kw.get("expected_remote_head"))
+        raise ValueError(f"remote head mismatch on origin/{branch}: expected <absent>, observed {HEAD_SHA}")
+
+    monkeypatch.setattr(standalone_create_merge, "git_push_branch", _check_new_push)
+    monkeypatch.chdir(wt)
+    assert cli.main(["create", "--repo", "org/app", "--new", "--title", "Dup", "--json"]) == 2
+    assert seen_expected == [""]
+    assert "mismatch" in json.loads(capsys.readouterr().out)["error"].lower()
+
+    # 3. set --number updates active PR in-place (preserving branch, not creating a duplicate):
+    (home / ".agent-worktrees" / "repos.yaml").write_text(
+        yaml.safe_dump({"repos": {"r11proj": {"remote": "https://github.com/org/app.git"}}}),
+        encoding="utf-8",
+    )
+    wt_meta = home / ".r11proj" / "worktrees"
+    wt_meta.mkdir(parents=True)
+    rec = wt_meta / "wt-r11.yaml"
+    rec.write_text(
+        yaml.safe_dump({
+            "worktree_id": "wt-r11",
+            "worktree_path": str(wt),
+            "prs": [{
+                "repo": "org/app",
+                "number": 10,
+                "state": "open",
+                "branch": "feat/demo",
+                "pr_revision": 1,
+            }],
+        }),
+        encoding="utf-8",
+    )
+    assert cli.main([
+        "set", "--number", "20", "--url", "https://github.com/org/app/pull/20", "--json",
+    ]) == 0
+    capsys.readouterr()
+    loaded = yaml.safe_load(rec.read_text(encoding="utf-8"))
+    assert len(loaded["prs"]) == 1
+    assert loaded["prs"][0]["number"] == 20
+    assert loaded["prs"][0]["branch"] == "feat/demo"
+    assert loaded["prs"][0]["pr_revision"] == 2
+
+    # 4. abandon --confirm marks matching local tracked PR closed + stamps closed_at (and never creates untracked records):
+    assert cli.main(["abandon", "--repo", "org/app", "--number", "20", "--confirm", "--reason", "superseded", "--json"]) == 0
+    abandon_out = json.loads(capsys.readouterr().out)
+    assert abandon_out.get("local_tracked_pr_closed") is True
+    loaded_after = yaml.safe_load(rec.read_text(encoding="utf-8"))
+    assert loaded_after["prs"][0]["state"] == "closed"
+    assert loaded_after["prs"][0]["closed_at"]
+    assert loaded_after["prs"][0]["provider_confirmed_terminal"] is True
+
+    # Abandoning an arbitrary untracked PR does NOT append to the local worktree record:
+    assert cli.main(["abandon", "--repo", "org/other", "--number", "999", "--confirm", "--reason", "other", "--json"]) == 0
+    other_out = json.loads(capsys.readouterr().out)
+    assert other_out.get("local_tracked_pr_closed") is not True
+    assert len(yaml.safe_load(rec.read_text(encoding="utf-8"))["prs"]) == 1
+
+
 def test_static_guard_standalone_modules_never_invoke_agent_worktrees_pr_commands() -> None:
     """Static guard: standalone CLI modules must never shell out to agent-worktrees PR subcommands."""
     src_dir = Path(__file__).resolve().parents[1] / "src" / "agent_pull_requests"

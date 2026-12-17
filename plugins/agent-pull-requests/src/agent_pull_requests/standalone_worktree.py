@@ -310,6 +310,7 @@ def update_local_tracked_pr(
     project: str | None = None,
     home: Path | None = None,
     worktrees_home: Path | None = None,
+    upsert: bool = False,
 ) -> dict[str, Any]:
     """Atomically update PR tracking metadata under Worktrees' canonical ``<id>.lock`` sidecar."""
     found = find_local_worktree_record(
@@ -352,7 +353,7 @@ def update_local_tracked_pr(
                     f"no tracked PR in {path.name} matches selector "
                     f"(pr={pr!r}, select_branch={select_branch!r})"
                 )
-        elif number is not None:
+        elif upsert and number is not None:
             for idx, entry in enumerate(prs):
                 if entry.get("number") != number:
                     continue
@@ -470,6 +471,83 @@ def update_local_tracked_pr(
                 pass
             raise
     return {"ok": True, "worktree_record": str(path), "pr": entry}
+
+
+def mark_local_tracked_pr_closed(
+    cwd: Path | None = None,
+    *,
+    repo: str,
+    number: int,
+    project: str | None = None,
+    home: Path | None = None,
+    worktrees_home: Path | None = None,
+) -> bool:
+    """Mark an existing matching local tracked PR entry closed after confirmed remote closure.
+
+    Never creates a worktree record or appends a PR entry for arbitrary untracked targets.
+    """
+    found = find_local_worktree_record(
+        cwd, project=project, home=home, worktrees_home=worktrees_home,
+    )
+    if found is None:
+        return False
+    path, _ = found
+    with _interprocess_lock(path.with_suffix(".lock")):
+        try:
+            loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, yaml.YAMLError):
+            return False
+        if not isinstance(loaded, dict):
+            return False
+        default_repo = str(loaded.get("repo") or "")
+        now_iso = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+        updated = False
+        raw_prs = loaded.get("prs")
+        if isinstance(raw_prs, list):
+            for idx, item in enumerate(raw_prs):
+                if not isinstance(item, dict) or item.get("number") != number:
+                    continue
+                item_repo = str(item.get("repo") or default_repo)
+                if item_repo and item_repo.casefold() != repo.casefold():
+                    continue
+                entry = dict(item)
+                entry["state"] = "closed"
+                if not entry.get("closed_at"):
+                    entry["closed_at"] = now_iso
+                entry["provider_confirmed_terminal"] = True
+                raw_prs[idx] = entry
+                updated = True
+                break
+            if updated:
+                loaded["prs"] = raw_prs
+        single_pr = loaded.get("pr")
+        if isinstance(single_pr, dict) and single_pr.get("number") == number:
+            s_repo = str(single_pr.get("repo") or default_repo)
+            if not s_repo or s_repo.casefold() == repo.casefold():
+                s_entry = dict(single_pr)
+                s_entry["state"] = "closed"
+                if not s_entry.get("closed_at"):
+                    s_entry["closed_at"] = now_iso
+                s_entry["provider_confirmed_terminal"] = True
+                loaded["pr"] = s_entry
+                updated = True
+        if not updated:
+            return False
+        encoded = yaml.safe_dump(loaded, sort_keys=False).encode("utf-8")
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(encoded)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_name, path)
+        except BaseException:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+    return True
 
 
 def current_git_branch(cwd: Path | None = None) -> str:
