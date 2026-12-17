@@ -528,13 +528,9 @@ def _require_selected(layout: tuple[Any, ...]) -> None:
 
 def _same_directory(first: Path, second: Path) -> bool:
     """Plain and ``\\\\?\\`` extended spellings name the same installation root."""
-    # A relative spelling would match through the process CWD; never accept it.
-    if not (first.is_absolute() and second.is_absolute()):
-        return False
-    try:
-        return first.resolve() == second.resolve() or os.path.samefile(first, second)
-    except (OSError, RuntimeError):  # resolve() raises RuntimeError on symlink loops before 3.13
-        return False
+    from .source_serving import same_directory
+
+    return same_directory(first, second)
 
 
 def _installed_slot(*, require_selected: bool = True) -> tuple[Any, ...]:
@@ -670,6 +666,7 @@ def _run_slot_startup(
     if not 0 < health_timeout <= 3600:
         raise ControlError("Source startup requires a bounded positive health timeout")
     _require_selected(layout)
+    runtime_root = source_serving.canonical_runtime_root(Path(layout[2]))
     fixed = Path(sockio.absolute_handle(fixed_socket)) if fixed_socket is not None else source_fixed_socket()
     home = fixed.parent
     home.mkdir(parents=True, exist_ok=True)
@@ -704,14 +701,14 @@ def _run_slot_startup(
             ):
                 return "MCP data listener has an unknown or foreign native owner"
             if qualify_installation and current is not None and routing._pid_alive(current.pid):
-                source_serving.require_installation_owner(fixed, current, Path(layout[2]))
+                source_serving.require_installation_owner(fixed, current, runtime_root)
             return None
 
         refusal = refuse_existing_owner(raw, qualify_installation=False)
         if refusal:
             raise routing.ActivePublicationRefused(refusal)
         reusable = source_serving.ready_owner(
-            fixed, previous, physical_version, runtime_root=Path(layout[2]), deadline=deadline,
+            fixed, previous, physical_version, runtime_root=runtime_root, deadline=deadline,
         )
         _require_selected(layout)
         if reusable is not None:
@@ -765,7 +762,7 @@ def _run_slot_startup(
                     and not reply.get("draining") and reply.get("pid") == process.pid
                     and reply.get("version") == physical_version
                     and reply.get("data_socket") == str(ctx.new_socket_path)
-                    and source_serving.installation_matches(reply, Path(layout[2]))
+                    and source_serving.installation_matches(reply, runtime_root)
                 ):
                     break
                 if process.poll() is not None or time.monotonic() >= deadline:
@@ -795,7 +792,7 @@ def _run_slot_startup(
             serve.flip_data_handle(ctx.new_socket_path, legacy_path=fixed, expected_state=handle)
             return {
                 "ok": True, "pid": process.pid, "version": physical_version,
-                "data_socket": str(ctx.new_socket_path), "runtime_root": str(layout[2]),
+                "data_socket": str(ctx.new_socket_path), "runtime_root": str(runtime_root),
             }
         except BaseException as error:
             if publication_attempted:
