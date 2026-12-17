@@ -224,7 +224,8 @@ class LocalDriverVenueTransport:
         self._prepare_target = prepare_target
         self._driver_exec_target = driver_exec_target
         self._manual_permissions = bool(manual_permissions)
-        self._prepared_once: tuple[tuple[str, ...], dict[str, str] | None, dict[str, str] | None] | None = None
+        self._prepared_once: tuple[tuple[str, ...], dict[str, str] | None] | None = None
+        self._prepared_internal_env: dict[str, str] | None = None
         self._bundle_lock = asyncio.Lock()
         self._secrets: dict[tuple[str, str], str] = {}
 
@@ -375,23 +376,25 @@ class LocalDriverVenueTransport:
     async def _resolve_launch_inputs(
         self,
         env: Mapping[str, str] | None,
-    ) -> tuple[tuple[str, ...], dict[str, str] | None, dict[str, str] | None]:
+    ) -> tuple[tuple[str, ...], dict[str, str] | None]:
         """Resolve local plugin preparation and launch env defaults before ``--launch-v2``."""
+        self._prepared_internal_env = None
         if self._prepare_target is None:
             if self._driver_exec_target is None:
-                return self._child_argv, (dict(env) if env is not None else None), None
+                return self._child_argv, (dict(env) if env is not None else None)
             import json
             from agent_bridge.venue_plugins import prepare_driver_exec_plugins
 
             plugin_dirs = await prepare_driver_exec_plugins(self._driver_exec_target)
-            internal_env: dict[str, str] | None = None
             if plugin_dirs:
                 merged_args = [
                     *self._driver_exec_target.copilot_args,
                     *(arg for directory in plugin_dirs for arg in ("--plugin-dir", directory)),
                 ]
-                internal_env = {"AGENT_CONTAINERS_EXEC_COPILOT_ARGS": json.dumps(merged_args)}
-            return self._child_argv, (dict(env) if env is not None else None), internal_env
+                self._prepared_internal_env = {
+                    "AGENT_CONTAINERS_EXEC_COPILOT_ARGS": json.dumps(merged_args),
+                }
+            return self._child_argv, (dict(env) if env is not None else None)
         from agent_bridge.acp_permission_posture import preapproved_target
         from agent_bridge.hosting_policy import require_path_hosting
         from agent_bridge.local_launch_env import apply_local_launch_env_defaults
@@ -422,7 +425,7 @@ class LocalDriverVenueTransport:
         for key, value in launch_env.items():
             if base_env.get(key) != value:
                 env_overrides[key] = value
-        return resolved_argv, (env_overrides or None), None
+        return resolved_argv, (env_overrides or None)
 
     async def prepare_launch(self) -> None:
         """Validate and prepare local plugin launch inputs before session registration."""
@@ -458,11 +461,16 @@ class LocalDriverVenueTransport:
             raise ValueError(f"invalid launch arguments: {exc.code}") from None
         _validate_env_overrides(env)
         cached = self._prepared_once
+        cached_internal = self._prepared_internal_env
         self._prepared_once = None
+        self._prepared_internal_env = None
         if cached is not None and env is None:
-            child_argv, launch_env, internal_env = cached
+            child_argv, launch_env = cached
+            internal_env = cached_internal
         else:
-            child_argv, launch_env, internal_env = await self._resolve_launch_inputs(env)
+            child_argv, launch_env = await self._resolve_launch_inputs(env)
+            internal_env = self._prepared_internal_env
+            self._prepared_internal_env = None
         _validate_env_overrides(launch_env)
         _validate_env_overrides(internal_env)
 

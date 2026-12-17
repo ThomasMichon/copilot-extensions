@@ -67,11 +67,8 @@ def stage_driver_exec_env(
     launch_env = container_environment(handle, user)
     if forward:
         token = host_gh_token()
-        if not token:
-            raise RuntimeError(
-                "forward_gh_token is enabled but `gh auth token` returned nothing"
-            )
-        launch_env["GH_TOKEN"] = token
+        if token:
+            launch_env["GH_TOKEN"] = token
     return process_auth.stage_env(
         handle, user, launch_env, write_remote_env, config=config, fleet=fleet,
     )

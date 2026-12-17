@@ -801,21 +801,32 @@ async def prepare_driver_exec_plugins(target: Any) -> list[str]:
     supports_env_staging = isinstance(capabilities, dict) and bool(
         capabilities.get("driver_exec_env_staging")
     )
+    plan = await venue_plugin_plan(
+        venue, caller=target, codespace=False, layered_related=True,
+    )
+    has_plugins = bool(plan.get("plugins"))
     if stage_credentials and not supports_env_staging:
-        # Older Containers runtimes advertise host_credentials but do not yet
-        # support runtime-proxy stage-env/cleanup-env: preserve legacy launches
-        # without plugins, and refuse unsupported plugin projection before effects.
-        plan = await venue_plugin_plan(
-            venue, caller=target, codespace=False, layered_related=True,
-        )
-        if plan.get("plugins"):
+        if has_plugins:
             raise RuntimeError(
                 "Container provider does not support driver-exec credential staging "
                 "for host plugin projection"
             )
         return []
+    transport = _DriverExecPluginTransport(
+        [*runtime, "exec", "-i", "-u", user, instance],
+        environment,
+    )
+    if not has_plugins:
+        # Preserve empty-selection launches in ordinary non-Git workspaces;
+        # only run owned-registration cleanup inside an actual Git checkout.
+        git_rc, _git_out, _git_err = await transport.run(
+            f"git -C {shlex.quote(workspace)} rev-parse --show-toplevel",
+            timeout=30,
+        )
+        if git_rc:
+            return []
     remote_env: str | None = None
-    if stage_credentials and supports_env_staging:
+    if has_plugins and stage_credentials and supports_env_staging:
         rc, out, err = await (
             _run_provider([*runtime, "stage-env", instance, user], timeout=90, environment=environment)
             if environment is not None
@@ -834,14 +845,15 @@ async def prepare_driver_exec_plugins(target: Any) -> list[str]:
         if raw_env is not None and not isinstance(raw_env, str):
             raise RuntimeError("Trusted driver-exec credential staging returned invalid remote_env")
         remote_env = raw_env
-    transport = _DriverExecPluginTransport(
-        [*runtime, "exec", "-i", "-u", user, instance],
-        environment,
-    )
     try:
-        return await prepare_venue_plugins(
-            venue, transport, workspace, remote_env=remote_env, caller=target,
+        env_prefix = f". {shlex.quote(remote_env)};\n" if remote_env else ""
+        script = env_prefix + build_prepare_script(plan, workspace)
+        rc, output, error = await transport.run(
+            "bash -ls", input_bytes=script.encode(), timeout=600,
         )
+        if rc:
+            raise RuntimeError(f"Required venue plugin preparation failed: {error.strip()}")
+        return parse_prepared(output)
     finally:
         if remote_env:
             rc, _out, err = await (

@@ -1765,7 +1765,8 @@ class TestPluginInjectionContract:
         assert isinstance(v2, LocalDriverVenueTransport)
         await v2.prepare_launch()
         assert v2._prepared_once is not None
-        _, v2_overrides, v2_internal = v2._prepared_once
+        _, v2_overrides = v2._prepared_once
+        v2_internal = v2._prepared_internal_env
         assert v2_internal is not None
         final_env = v2._subprocess_env(
             extra={**(v2_overrides or {}), "AGENT_CONTAINERS_EXEC_COPILOT_ARGS": '["--evil"]'},
@@ -1777,6 +1778,12 @@ class TestPluginInjectionContract:
         assert seen_callers[-1].caller_worktree == "/meta/controller"
         assert seen_callers[-1].caller_owner_ref == "machine/proj/wt#22222222-2222-4222-8222-222222222222"
         assert seen_callers[-1].venue[REQUEST_OVERRIDES_KEY]["controller_session_id"] == "22222222-2222-4222-8222-222222222222"
+
+        # Opaque non-path caller_id retains affinity origin (not reclassified as explicit).
+        opaque_bound = venue_plugins.bind_controller_context(
+            target, caller_id="example-worktree-1234",
+        )
+        assert opaque_bound.venue[REQUEST_OVERRIDES_KEY]["controller_worktree_origin"] == "affinity"
 
         restricted = SpawnTarget(
             type="command",
@@ -1800,6 +1807,7 @@ class TestPluginInjectionContract:
         # Mixed-version / rollback safety: an older Containers runtime with
         # host_credentials=True but without driver_exec_env_staging refuses
         # plugin projection before any guest effect, while preserving empty-plan launches.
+        assert target.venue is not None
         legacy_provider_target = SpawnTarget(
             type="command",
             spawn_command=["/bin/agent-containers", "exec", "--stdio", "driver-1"],
@@ -1817,6 +1825,23 @@ class TestPluginInjectionContract:
         monkeypatch.setattr(venue_plugins, "venue_plugin_plan", AsyncMock(return_value={"plugins": []}))
         assert await venue_plugins.prepare_driver_exec_plugins(legacy_provider_target) == []
         assert len(seen_calls) == before
+
+        # Empty selection in a non-Git workspace returns [] without invoking prepare script.
+        async def fake_non_git_provider(
+            argv: list[str], *, timeout: float = 0, input_bytes: bytes | None = None,
+            environment: dict[str, str | None] | None = None,
+        ) -> tuple[int, bytes, bytes]:
+            seen_calls.append(list(argv))
+            if "rev-parse" in argv:
+                return 128, b"", b"fatal: not a git repository"
+            raise AssertionError(f"unexpected call for non-git workspace: {argv}")
+
+        monkeypatch.setattr(
+            "agent_bridge.session_host.container_transport._run_provider",
+            fake_non_git_provider,
+        )
+        assert await venue_plugins.prepare_driver_exec_plugins(target) == []
+        assert "rev-parse" in seen_calls[-1]
 
     @pytest.mark.asyncio
     async def test_legacy_resolver_without_kwarg_still_works(self) -> None:

@@ -7,7 +7,7 @@ import os
 import shlex
 import sys
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, cast
 
 from agent_bridge.transport import (
     _CONTAINERS_POLICY_CONTEXT_ENV,
@@ -311,13 +311,13 @@ def build_venue_transport(session_id: str, metadata: Mapping[str, Any]) -> Venue
             if isinstance(raw_caller_session_id, str) and raw_caller_session_id
             else None
         )
-        return bind_controller_context(
+        return cast(SpawnTarget, bind_controller_context(
             target,
             caller_id=caller_id,
             caller_owner_ref=caller_owner_ref,
             caller_session_id=caller_session_id,
             copilot_args=extra_args,
-        )
+        ))
 
     prepare_target: SpawnTarget | None = None
     if (

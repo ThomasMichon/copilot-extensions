@@ -442,6 +442,7 @@ class _SessionStartMixin:
             if (
                 cs_target is not None or container_target is not None or target.local_plugin_preparation
                 or (target.type == "ssh" and target.static_plugin_args is not None) or privileged_relay
+                or (isinstance(target.venue, dict) and target.venue.get("transport") == "driver-exec")
             ):
                 from .venue_plugins import with_controller_origin
                 target = cast(Callable[..., SpawnTarget], with_controller_origin)(
@@ -755,13 +756,9 @@ class _SessionStartMixin:
                 # Process-owned (front-owns-stdio) transport for SSH, elevated,
                 # and container driver-exec targets (#566).
                 await prepare_session(session, self._db)
-                from .venue_plugins import bind_controller_context
-                spawn_target = bind_controller_context(
-                    target, caller_id=caller_id, caller_session_id=session.caller_session_id,
-                )
                 core = _core()
                 agent_proc = await core.spawn(
-                    spawn_target,
+                    target,
                     tracker=tracker,
                     connect_timeout=connect_timeout,
                     session_id=session_id,

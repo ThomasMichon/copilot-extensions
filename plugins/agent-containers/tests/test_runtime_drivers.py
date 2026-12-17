@@ -713,7 +713,8 @@ def test_runtime_proxy_stage_and_cleanup_env_for_trusted_driver_exec(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     from agent_containers import driver_exec_env
-    from agent_containers.external_driver import ExecResult, ExternalDriver
+    from agent_containers.external_driver import ExternalDriver
+    from agent_containers.runtime_drivers import ExecResult
 
     config = _write_config(tmp_path, monkeypatch, forward_gh_token=True, relay_enabled=False, size=1)
     fleet.reconcile_up(config, "example")
@@ -782,6 +783,17 @@ def test_runtime_proxy_stage_and_cleanup_env_for_trusted_driver_exec(
         any(remote_env in str(part) for part in call["argv"])
         for call in exec_calls
     )
+
+    # Missing host gh login must not fail stage-env (matches _launch_container_agent).
+    exec_calls.clear()
+    monkeypatch.setattr(driver_exec_env, "host_gh_token", lambda: None)
+    runtime_drivers.clear_bindings()
+    assert cli.main([
+        "runtime-proxy", "--fleet", "example", "--member", "example-1",
+        "--expected-runtime", binding["execution_runtime"],
+        "stage-env", member_id, "vscode",
+    ]) == 0
+    assert not any("GH_TOKEN" in (call["stdin"] or "") for call in exec_calls)
 
 
 def test_namespace_resolve_refuses_conflict_and_invalid_identity(
