@@ -107,3 +107,41 @@ async def test_partial_frame_timeout_does_not_reuse_stream_during_cleanup(
     assert await next_request == {"fresh": True}
     assert writes == ["dirty", "clean"]
     await client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("close", [False, True])
+async def test_failed_cleanup_keeps_stream_fenced_until_original_process_settles(
+    monkeypatch: pytest.MonkeyPatch, close: bool,
+) -> None:
+    client = PersistentDecisionClient(DecisionRouterConfig())
+    dirty: Any = SimpleNamespace(returncode=None)
+    client._proc = dirty
+    attempts = 0
+    replacement: Any = SimpleNamespace(returncode=None, stderr=None, pid=None)
+
+    async def settle() -> None:
+        nonlocal attempts
+        assert client._proc is dirty
+        attempts += 1
+        if attempts == 1:
+            raise DecisionRpcError("fixture child has not exited")
+        assert dirty.returncode == 0
+        client._proc = None
+
+    async def spawn(*_args: Any, **_kwargs: Any) -> Any:
+        assert attempts == 2 and not close
+        return replacement
+
+    monkeypatch.setattr(client, "_settle_process", settle)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    with pytest.raises(DecisionRpcError, match="fixture child has not exited"):
+        await client._cleanup_process_locked()
+    assert not client.running and client._proc is dirty
+    dirty.returncode = 0
+    if close:
+        await client.close()
+        assert client._proc is None
+    else:
+        assert await client._ensure_started_locked() is replacement
+    assert attempts == 2

@@ -285,8 +285,9 @@ class PersistentDecisionClient:
 
     async def _cleanup_process_locked(self) -> None:
         task = self._cleanup_task
-        if task is None:
+        if task is None or (task.done() and (task.cancelled() or task.exception() is not None)):
             if self._proc is None:
+                self._cleanup_task = None
                 return
             task = asyncio.create_task(self._settle_process(), name="bridge-decision-cleanup")
             # A request cancellation may leave the cleanup awaiting the child.
