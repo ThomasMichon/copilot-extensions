@@ -81,11 +81,19 @@ class RepositoryConfig:
             reminder_options = {"stale_reminders"} if (
                 isinstance(raw, dict) and "stale_reminders" in raw
             ) else set()
-            entry = _fields(raw, names | query_options | reminder_options)
-            if (query_options or reminder_options) and (
-                filtered or any(entry[name] is None for name in query_options | reminder_options)
+            population_options = {"population_filter"} if (
+                isinstance(raw, dict) and "population_filter" in raw
+            ) else set()
+            entry = _fields(raw, names | query_options | reminder_options | population_options)
+            if (query_options or reminder_options or population_options) and (
+                filtered or any(
+                    entry[name] is None
+                    for name in query_options | reminder_options | population_options
+                )
             ):
-                raise ValueError("query profiles and stale reminders require explicit unfiltered protocol selection")
+                raise ValueError(
+                    "query profiles, stale reminders and population filters require explicit unfiltered protocol selection"
+                )
             if "snapshot_batch" in entry:
                 try:
                     from agent_pull_requests.snapshot_batch_native import CHECK_IDENTITY
@@ -109,8 +117,21 @@ class RepositoryConfig:
                     raise ValueError("selected compact inventory core unsupported") from None
             target = identifier(entry["target"])
             identity = RepositoryIdentity.parse(entry["identity"])
-            if not filtered and identity.provider not in ("github", "gitea"):
-                raise ValueError("unselected population driver unsupported")
+            if not filtered:
+                if identity.provider == "azure-devops":
+                    if "population_filter" not in entry:
+                        raise ValueError("unselected population driver unsupported")
+                elif identity.provider in ("github", "gitea"):
+                    if "population_filter" in entry:
+                        raise ValueError("population_filter is supported only for azure-devops")
+                else:
+                    raise ValueError("unselected population driver unsupported")
+            population_filter = None
+            if "population_filter" in entry:
+                if "population_filter" not in inspect.signature(NativeObservationBinding).parameters:
+                    raise ValueError("selected population filter core unsupported")
+                from agent_pull_requests.population_inventory_observer import load_population_filter
+                population_filter = load_population_filter(entry["population_filter"], identity.repo)
             if identity.namespace != namespace:
                 raise ValueError("repository selection namespace differs from host")
             prefix, credential = _argv(entry["prefix"]), _argv(entry["credential_command"])
@@ -121,10 +142,13 @@ class RepositoryConfig:
                 )
                 stale_reminders.append((identity.key, stale_cfg))
             identities.append((target, identity))
+            extra_options: dict[str, Any] = {name: entry[name] for name in query_options}
+            if population_filter is not None:
+                extra_options["population_filter"] = population_filter
             observations.append(NativeObservationBinding(
                 identity.key, identity.repo, prefix[0], prefix, credential,
                 identity, entry["source_config"],
-                **{name: entry[name] for name in query_options},
+                **extra_options,
             ))
         if len({target for target, _ in identities}) != len(identities) or (
             len({identity.key for _, identity in identities}) != len(identities)

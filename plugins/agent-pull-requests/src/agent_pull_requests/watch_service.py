@@ -30,6 +30,7 @@ if TYPE_CHECKING:
     from .attention_read import AttentionReader
     from .filtered_projection import FilteredProjection
     from .report_read import ReportReader
+    from .repository_projection import RepositoryProjection
     from .workspace_operations import WorkspaceOperations
 
 
@@ -408,6 +409,13 @@ class WatchService:
                                     native_groups=self.store.repository_filtered_groups,
                                 )
                                 cast("FilteredProjection", self.observer.repositories).capabilities[binding.account] = support
+                            elif binding.population_filter is not None:
+                                from .population_inventory_observer import qualify as qualify_population_binding
+                                qualify_population_binding(
+                                    binding,
+                                    checkpoint=self._check,
+                                    cache=self.observer._population_qualify_cache,
+                                )
                             else:
                                 from .repository_native import qualify as qualify_legacy
                                 qualify_legacy(binding, checkpoint=self._check)
@@ -419,6 +427,10 @@ class WatchService:
                                     sponsor["definition"],
                                 ),
                             )
+                    else:
+                        cast("RepositoryProjection", self.observer.repositories).reconcile_filter_revisions(
+                            expires_at=self._authority(), checkpoint=self._check,
+                        )
                 for workspace in cast(Mapping[tuple[str, str], "WorkspaceOperations"], self.gateway.workspaces).values():
                     # Attention has its own explicit layout contract; never relabel
                     # those bytes as the older conversation-serving layout.
