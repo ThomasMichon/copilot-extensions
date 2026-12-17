@@ -716,13 +716,15 @@ class FederationHubStore:
                         and ts - candidate.disconnected_at > self.disconnect_evict_s
                     ):
                         self._spokes.pop(spoke_id, None)
-                        self._spoke_locks.pop(spoke_id, None)
                         self._purge_spoke_streams_locked(spoke_id)
                         self._rebuild_indexes_locked()
                         transitioned = True
                 if transitioned:
                     evicted += 1
                     self._emit_fleet("spoke_evicted", {"spoke_id": spoke_id})
+                    with self._lock:
+                        if spoke_id not in self._spokes:
+                            self._spoke_locks.pop(spoke_id, None)
 
         return {"staled": staled, "evicted": evicted}
 
