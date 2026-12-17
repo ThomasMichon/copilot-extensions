@@ -5,6 +5,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $IndexServicePython = $null
+$IndexServiceRoot = $Root
 foreach ($name in @('resolve-runtime.ps1', 'bootstrap-uv.ps1',
         'bootstrap-capture.ps1', 'bootstrap-capture.exe')) {
     if (-not [IO.File]::Exists((Join-Path $PSScriptRoot $name))) {
@@ -19,6 +20,9 @@ try {
     $env:AGENT_RT_ROOT = $Root
     . (Join-Path $PSScriptRoot 'resolve-runtime.ps1') -TraceMode read-only
     $selectedPython = $AgentRtPy
+    if ($selectedPython -and $env:AGENT_RT_ROOT) {
+        $IndexServiceRoot = $env:AGENT_RT_ROOT
+    }
 } finally {
     if ($null -eq $previousRoot) {
         Remove-Item Env:AGENT_RT_ROOT -ErrorAction SilentlyContinue

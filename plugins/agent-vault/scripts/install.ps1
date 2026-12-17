@@ -1479,24 +1479,52 @@ $_serviceArguments += '--native-default-owner'
     $launcherBody = @"
 `$ErrorActionPreference = 'Stop'
 `$env:PYTHONUTF8 = '1'
-`$env:AGENT_VAULT_HOME = '$($InstallDir -replace "'","''")'
-`$env:AGENT_VAULT_RUN_DIR = '$($RunDir -replace "'","''")'
-`$env:AGENT_VAULT_CORE_RUN_DIR = '$((Join-Path $InstallDir 'core') -replace "'","''")'
-`$env:AGENT_VAULT_CACHE_DIR = '$((Join-Path $InstallDir 'cache') -replace "'","''")'
-`$env:AGENT_VAULT_SOCKET = '$($SocketPath -replace "'","''")'
-`$env:AGENT_VAULT_PIPE = '$($PipePath -replace "'","''")'
-`$env:AGENT_VAULT_PID = '$($PidFile -replace "'","''")'
-`$env:AGENT_VAULT_LOG = '$($LogFile -replace "'","''")'
-`$env:AGENT_VAULT_TASK_NAME = '$($TaskName -replace "'","''")'
-`$env:AGENT_VAULT_INSTALLATION_ID = '$($installationId -replace "'","''")'
-`$env:AGENT_VAULT_CONFIG = '$($serviceConfigurationPath -replace "'","''")'
-$portDirective
-Remove-Item Env:AGENT_VAULT_BIND_PORT -ErrorAction SilentlyContinue
 `$_root = '$($InstallDir -replace "'","''")'
 `$_resolver = Join-Path `$_root 'bin\resolve-runtime.ps1'
 `$_py = `$null
-if (Test-Path -LiteralPath `$_resolver) { `$env:AGENT_RT_ROOT = `$_root; . `$_resolver; `$_py = `$AgentRtPy }
-if (-not (`$_py -and (Test-Path -LiteralPath `$_py))) { `$_py = '$($LinkPython -replace "'","''")' }
+`$_appRoot = `$_root
+if (Test-Path -LiteralPath `$_resolver) {
+    `$env:AGENT_RT_ROOT = `$_root
+    . `$_resolver
+    `$_py = `$AgentRtPy
+    if (`$_py -and `$env:AGENT_RT_ROOT) { `$_appRoot = `$env:AGENT_RT_ROOT }
+}
+if (-not (`$_py -and (Test-Path -LiteralPath `$_py))) {
+    `$_py = '$($LinkPython -replace "'","''")'
+    `$_appRoot = `$_root
+}
+`$_redirected = -not [string]::Equals(`$_appRoot.TrimEnd('\', '/'), `$_root.TrimEnd('\', '/'), [StringComparison]::OrdinalIgnoreCase)
+if (`$_redirected) {
+    `$_runDir = Join-Path `$_appRoot 'run'
+    `$_logDir = Join-Path `$_appRoot 'logs'
+    New-Item -ItemType Directory -Force -Path `$_runDir, `$_logDir | Out-Null
+    `$env:AGENT_VAULT_HOME = `$_appRoot
+    `$env:AGENT_VAULT_RUN_DIR = `$_runDir
+    `$env:AGENT_VAULT_CORE_RUN_DIR = Join-Path `$_appRoot 'core'
+    `$env:AGENT_VAULT_CACHE_DIR = Join-Path `$_appRoot 'cache'
+    `$env:AGENT_VAULT_SOCKET = Join-Path `$_runDir 'agent-vault.sock'
+    `$env:AGENT_VAULT_PIPE = '\\.\pipe\agent-vault'
+    `$env:AGENT_VAULT_PID = Join-Path `$_runDir 'agent-vault-service.pid'
+    `$env:AGENT_VAULT_LOG = Join-Path `$_logDir 'agent-vault-service.log'
+    `$env:AGENT_VAULT_CONFIG = Join-Path `$_appRoot 'config.yaml'
+    Remove-Item Env:AGENT_VAULT_INSTALLATION_ID -ErrorAction SilentlyContinue
+    `$_configRoot = `$_appRoot
+} else {
+    `$env:AGENT_VAULT_HOME = '$($InstallDir -replace "'","''")'
+    `$env:AGENT_VAULT_RUN_DIR = '$($RunDir -replace "'","''")'
+    `$env:AGENT_VAULT_CORE_RUN_DIR = '$((Join-Path $InstallDir 'core') -replace "'","''")'
+    `$env:AGENT_VAULT_CACHE_DIR = '$((Join-Path $InstallDir 'cache') -replace "'","''")'
+    `$env:AGENT_VAULT_SOCKET = '$($SocketPath -replace "'","''")'
+    `$env:AGENT_VAULT_PIPE = '$($PipePath -replace "'","''")'
+    `$env:AGENT_VAULT_PID = '$($PidFile -replace "'","''")'
+    `$env:AGENT_VAULT_LOG = '$($LogFile -replace "'","''")'
+    `$env:AGENT_VAULT_CONFIG = '$($serviceConfigurationPath -replace "'","''")'
+    `$env:AGENT_VAULT_INSTALLATION_ID = '$($installationId -replace "'","''")'
+    `$_configRoot = '$($serviceConfigurationRoot -replace "'","''")'
+}
+`$env:AGENT_VAULT_TASK_NAME = '$($TaskName -replace "'","''")'
+$portDirective
+Remove-Item Env:AGENT_VAULT_BIND_PORT -ErrorAction SilentlyContinue
 `$_preparedUv = '$($uv -replace "'","''")'
 if (-not [IO.File]::Exists(`$_preparedUv)) {
     throw 'Vault service requires prepared UV prerequisites; use explicit installation management.'
@@ -1519,7 +1547,7 @@ Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue
 Remove-Item Env:PYTHONHOME -ErrorAction SilentlyContinue
 `$_cacheArguments = @('-B')
 try {
-    `$_selectedCache = & `$_py -I -B -X utf8 -c "import json,sys; from agent_procutil.python_cache import POLICY_VERSION,policy_arguments; print(json.dumps(policy_arguments(sys.argv[1],runtime=sys.executable) if POLICY_VERSION==2 else ['-B']))" `$_root 2>`$null
+    `$_selectedCache = & `$_py -I -B -X utf8 -c "import json,sys; from agent_procutil.python_cache import POLICY_VERSION,policy_arguments; print(json.dumps(policy_arguments(sys.argv[1],runtime=sys.executable) if POLICY_VERSION==2 else ['-B']))" `$_appRoot 2>`$null
     if (`$LASTEXITCODE -eq 0 -and @(`$_selectedCache).Count -eq 1) {
         `$_candidate = ConvertFrom-Json -InputObject ([string]`$_selectedCache)
         if (`$_candidate.Count -eq 2 -and `$_candidate[0] -ceq '-X' -and
@@ -1532,7 +1560,7 @@ try {
 if (`$LASTEXITCODE -ne 0) { throw 'Vault service argument capability could not be read' }
 `$_serviceArguments = @('--foreground', '--persistent')
 if (([string]`$_supportsContext).Trim() -ceq '1') {
-    `$_serviceArguments += @('--configuration-root', '$($serviceConfigurationRoot -replace "'","''")')
+    `$_serviceArguments += @('--configuration-root', `$_configRoot)
 }
 $nativeDefaultDirective
 `$ErrorActionPreference = 'Continue'

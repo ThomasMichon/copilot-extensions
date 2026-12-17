@@ -632,8 +632,9 @@ if [[ -z "$_payload" || ! -f "$_payload/scripts/runtime-gate.sh" ]]; then
                 exit 126
             fi
             if [[ -n "$AGENT_RT_PY" ]]; then
-                export AGENT_CONTAINERS_HOME="$_root"
-                export AGENT_CONTAINERS_STATE_DIR="$_root"
+                _app_root="${AGENT_RT_ROOT:-$_root}"
+                export AGENT_CONTAINERS_HOME="$_app_root"
+                export AGENT_CONTAINERS_STATE_DIR="$_app_root"
                 exec "$AGENT_RT_PY" -m agent_containers "$@"
             fi
         fi
@@ -691,8 +692,9 @@ if (-not $_gate -or -not [IO.File]::Exists($_gate)) {
                 exit 126
             }
             if ($AgentRtPy) {
-                $env:AGENT_CONTAINERS_HOME = $_root
-                $env:AGENT_CONTAINERS_STATE_DIR = $_root
+                $_appRoot = if ($env:AGENT_RT_ROOT) { $env:AGENT_RT_ROOT } else { $_root }
+                $env:AGENT_CONTAINERS_HOME = $_appRoot
+                $env:AGENT_CONTAINERS_STATE_DIR = $_appRoot
                 $_nativeArgs = $args
                 $_argumentMode = Get-Variable PSNativeCommandArgumentPassing -ValueOnly -ErrorAction SilentlyContinue
                 if (-not $_argumentMode -or $_argumentMode -eq 'Legacy') {
