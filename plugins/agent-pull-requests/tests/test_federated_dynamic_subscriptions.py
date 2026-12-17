@@ -402,3 +402,62 @@ def test_federated_round1_fixes_daemon_mirror_identity_cancel_explicit_master_an
         state_root=local_state,
     )
     assert refined.protocol == "github" and refined.api_base == "" and refined.binding_concrete is True
+
+    # Round 5: refine_config_from_master clears credentials when provider/endpoint changes:
+    class _FakeGiteaMasterClient:
+        def resolve_target(self, _repo: str) -> str:
+            return "gt"
+
+        def supports_dynamic_subscriptions(self) -> bool:
+            return False
+
+        def _binding(self, _target: str) -> Any:
+            return SimpleNamespace(provider="gitea", endpoint="https://forge.example.test")
+
+    monkeypatch.setattr(
+        "agent_pull_requests.master_cli.resolve_client_for_args",
+        lambda *_a, **_k: _FakeGiteaMasterClient(),
+    )
+    refined_gt, _ = refine_config_from_master(
+        SimpleNamespace(protocol=None, api_base=None, master_config=None),
+        "owner/gitea-repo",
+        ResolvedRepoConfig(
+            repo="owner/gitea-repo", protocol="github", perspective="author",
+            token_command="gh auth token", token_env="GH_TOKEN", binding_concrete=False,  # noqa: S106
+        ),
+        state_root=local_state,
+    )
+    assert refined_gt.protocol == "gitea" and refined_gt.api_base == "https://forge.example.test"
+    assert refined_gt.token_command == "" and refined_gt.token_env == ""
+
+    # Round 5: CLI list and cancel replacement check follow has_more / next_offset across multiple pages:
+    from agent_pull_requests.dynamic_subscriptions_cli import _list_all_master_subscriptions
+
+    class _PagedClient:
+        def __init__(self) -> None:
+            self.offsets: list[int] = []
+
+        def list_subscriptions(self, payload: dict[str, Any]) -> dict[str, Any]:
+            off = int(payload.get("offset", 0))
+            self.offsets.append(off)
+            if off == 0:
+                return {
+                    "subscriptions": [{"subscription_id": "s1", "scope": "pr", "repo": "org/p", "number": 1, "protocol": "github", "api_base": "", "perspective": "author", "subscriber_id": "a"}],
+                    "active_pr_targets": [{"repo": "org/p", "number": 1, "protocol": "github", "api_base": ""}],
+                    "active_repo_targets": [],
+                    "has_more": True,
+                    "next_offset": 1,
+                }
+            return {
+                "subscriptions": [{"subscription_id": "s2", "scope": "pr", "repo": "org/p", "number": 2, "protocol": "github", "api_base": "", "perspective": "author", "subscriber_id": "a"}],
+                "active_pr_targets": [{"repo": "org/p", "number": 2, "protocol": "github", "api_base": ""}],
+                "active_repo_targets": [],
+                "has_more": False,
+                "next_offset": None,
+            }
+
+    paged = _PagedClient()
+    combined = _list_all_master_subscriptions(paged, {"include_retired": False})
+    assert paged.offsets == [0, 1]
+    assert [s["subscription_id"] for s in combined["subscriptions"]] == ["s1", "s2"]
+    assert len(combined["active_pr_targets"]) == 2

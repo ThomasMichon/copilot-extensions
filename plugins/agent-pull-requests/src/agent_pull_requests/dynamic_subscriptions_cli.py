@@ -250,6 +250,68 @@ def _cmd_subscribe(
     return _emit(result, json_mode=bool(args.json))
 
 
+def _list_all_master_subscriptions(
+    client: Any, base_payload: dict[str, Any],
+) -> dict[str, Any]:
+    """Follow ``has_more`` / ``next_offset`` across all pages from a federated master."""
+    all_subs: list[Any] = []
+    seen_pr: set[tuple[str, int, str, str]] = set()
+    active_pr: list[dict[str, Any]] = []
+    grouped_repo: dict[tuple[str, str, str], dict[str, Any]] = {}
+    offset = 0
+    for _ in range(64):
+        page = client.list_subscriptions({**base_payload, "offset": offset})
+        subs = page.get("subscriptions") or []
+        all_subs.extend(subs)
+        for item in page.get("active_pr_targets") or []:
+            if not isinstance(item, dict):
+                continue
+            key = (
+                str(item.get("repo") or "").casefold(),
+                int(item.get("number") or 0),
+                str(item.get("protocol") or ""),
+                str(item.get("api_base") or ""),
+            )
+            if key not in seen_pr:
+                seen_pr.add(key)
+                active_pr.append(item)
+        for item in page.get("active_repo_targets") or []:
+            if not isinstance(item, dict):
+                continue
+            r_key = (
+                str(item.get("repo") or "").casefold(),
+                str(item.get("protocol") or ""),
+                str(item.get("api_base") or ""),
+            )
+            existing = grouped_repo.get(r_key)
+            if existing is None:
+                grouped_repo[r_key] = {
+                    "repo": item.get("repo"),
+                    "protocol": item.get("protocol"),
+                    "api_base": item.get("api_base"),
+                    "perspectives": list(item.get("perspectives") or []),
+                    "filter_revisions": list(item.get("filter_revisions") or []),
+                    "subscription_ids": list(item.get("subscription_ids") or []),
+                }
+            else:
+                for field in ("perspectives", "filter_revisions", "subscription_ids"):
+                    for val in item.get(field) or []:
+                        if val not in existing[field]:
+                            existing[field].append(val)
+        if not page.get("has_more"):
+            break
+        nxt = page.get("next_offset")
+        if type(nxt) is not int or nxt <= offset:
+            break
+        offset = nxt
+    return {
+        "subscriptions": all_subs,
+        "active_pr_targets": active_pr,
+        "active_repo_targets": list(grouped_repo.values()),
+        "total": len(all_subs),
+    }
+
+
 def _cmd_list(
     args: argparse.Namespace, watch_request: WatchRequest, resolve_root: StateRootResolver,
 ) -> int:
@@ -267,7 +329,7 @@ def _cmd_list(
         client = _resolve_master_client(args, root)
         if client is not None:
             if client.supports_dynamic_subscriptions():
-                master_res = client.list_subscriptions(payload)
+                master_res = _list_all_master_subscriptions(client, payload)
                 return _emit(
                     {"ok": True, "source": "master", "federated": True, **master_res},
                     json_mode=bool(args.json),
@@ -350,15 +412,18 @@ def _cmd_cancel(
                     )
                     if found_item is not None:
                         target_id = _subscription_identity(found_item)
-                        active_same = client.list_subscriptions({
-                            "scope": found_item.get("scope"),
-                            "repo": found_item.get("repo"),
-                            "protocol": found_item.get("protocol"),
-                            "api_base": found_item.get("api_base") or "",
-                            "perspective": found_item.get("perspective"),
-                            "include_retired": False,
-                            "include_targets": False,
-                        })
+                        active_same = _list_all_master_subscriptions(
+                            client,
+                            {
+                                "scope": found_item.get("scope"),
+                                "repo": found_item.get("repo"),
+                                "protocol": found_item.get("protocol"),
+                                "api_base": found_item.get("api_base") or "",
+                                "perspective": found_item.get("perspective"),
+                                "include_retired": False,
+                                "include_targets": False,
+                            },
+                        )
                         has_active_replacement = any(
                             isinstance(s, dict) and _subscription_identity(s) == target_id
                             for s in (active_same.get("subscriptions") or [])

@@ -427,8 +427,14 @@ def refine_config_from_master(
     norm_ep = _normalize_api_base(binding.endpoint)
     if proto == "github" and norm_ep in {"https://github.com", "https://api.github.com"}:
         norm_ep = ""
+    changed = proto != config.protocol or norm_ep != _normalize_api_base(config.api_base)
     return replace(
-        config, protocol=proto, api_base=norm_ep, binding_concrete=True,
+        config,
+        protocol=proto,
+        api_base=norm_ep,
+        binding_concrete=True,
+        token_command="" if changed else config.token_command,
+        token_env="" if changed else config.token_env,
     ), client
 
 
