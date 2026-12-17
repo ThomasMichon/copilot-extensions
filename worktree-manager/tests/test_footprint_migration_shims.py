@@ -1915,6 +1915,74 @@ def test_dispatch_and_index_retained_service_shims_move_interpreter_and_state_ro
     assert (idx_bin / "service-runtime.sh").read_text(encoding="utf-8") == orig_idx_sh
 
 
+def test_bridge_retained_posix_service_shim_moves_interpreter_and_config_roots_with_rollback(
+    tmp_path: Path,
+) -> None:
+    """Retained ~/.agent-bridge/bin/start-agent-bridge forwards both interpreter and install/config/log roots with rollback."""
+    import venv
+
+    home = tmp_path
+    suite = home / ".copilot-extensions"
+    (suite / "install-footprint").parent.mkdir(parents=True, exist_ok=True)
+    (suite / "install-footprint").write_text("new\n", encoding="utf-8")
+
+    bridge_slot = _seed_new_app(home, "agent-bridge", "0.21.0")
+    bridge_bin = home / ".agent-bridge" / "bin"
+    bridge_bin.mkdir(parents=True, exist_ok=True)
+    orig_start = "#!/usr/bin/env bash\necho original-bridge\n"
+    (bridge_bin / "start-agent-bridge").write_text(orig_start, encoding="utf-8")
+
+    assert shims.install(home)["status"] == "installed"
+    assert shims.install(home)["installed"] == 0
+
+    shimmed = (bridge_bin / "start-agent-bridge").read_text(encoding="utf-8")
+    assert shims.SHIM_MARKER in shimmed
+    assert 'export AGENT_BRIDGE_INSTALL_DIR="$new_root"' in shimmed
+    assert 'export AGENT_BRIDGE_CONFIG_DIR="$new_root"' in shimmed
+    assert 'export AGENT_BRIDGE_CONNECT_LOG="$new_root/logs/connect.log"' in shimmed
+    assert 'exec "$py" -I -B -X utf8 -m agent_bridge start "$@"' in shimmed
+
+    if os.name != "nt":
+        venv_dir = bridge_slot / ".venv"
+        shutil.rmtree(venv_dir, ignore_errors=True)
+        venv.create(venv_dir, with_pip=False, symlinks=True)
+        site_dir = next((venv_dir / "lib").glob("python*/site-packages"))
+        pkg = site_dir / "agent_bridge"
+        pkg.mkdir(parents=True, exist_ok=True)
+        (pkg / "__init__.py").write_text("", encoding="utf-8")
+        (pkg / "__main__.py").write_text(
+            "import json, os, sys\n"
+            "print(json.dumps({'argv': sys.argv[1:], "
+            "'install': os.environ.get('AGENT_BRIDGE_INSTALL_DIR'), "
+            "'config': os.environ.get('AGENT_BRIDGE_CONFIG_DIR'), "
+            "'log': os.environ.get('AGENT_BRIDGE_CONNECT_LOG'), "
+            "'cwd': os.getcwd()}))\n",
+            encoding="utf-8",
+        )
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in {"AGENT_BRIDGE_INSTALL_DIR", "AGENT_BRIDGE_CONFIG_DIR", "AGENT_BRIDGE_CONNECT_LOG", "AGENT_RT_ROOT"}
+        }
+        env["HOME"] = home.as_posix()
+        env["USERPROFILE"] = str(home)
+        r = subprocess.run(
+            ["/bin/bash", str(bridge_bin / "start-agent-bridge"), "--port", "7777"],
+            env=env, capture_output=True, text=True, timeout=30, check=False,
+        )
+        assert r.returncode == 0, r.stderr
+        expected = (suite / "apps" / "agent-bridge").as_posix()
+        data = json.loads(r.stdout.strip())
+        assert data["argv"] == ["start", "--port", "7777"]
+        assert data["install"] == expected
+        assert data["config"] == expected
+        assert data["log"] == f"{expected}/logs/connect.log"
+        assert Path(data["cwd"]).resolve() == (suite / "apps" / "agent-bridge").resolve()
+
+    assert shims.remove(home)["status"] == "removed"
+    assert (bridge_bin / "start-agent-bridge").read_text(encoding="utf-8") == orig_start
+
+
 
 
 

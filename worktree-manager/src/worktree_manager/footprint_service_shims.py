@@ -349,6 +349,35 @@ def _index_service_runtime_sh_shim(marker: str) -> str:
     )
 
 
+def _bridge_service_sh_shim(marker: str) -> str:
+    """POSIX shim for retained ``~/.agent-bridge/bin/start-agent-bridge``."""
+    return (
+        "#!/usr/bin/env bash\n"
+        f"# {marker}\n"
+        "set -euo pipefail\n"
+        'profile="${HOME:-${USERPROFILE:-}}"\n'
+        'new_root="$profile/.copilot-extensions/apps/agent-bridge"\n'
+        'export AGENT_BRIDGE_INSTALL_DIR="$new_root"\n'
+        'export AGENT_BRIDGE_CONFIG_DIR="$new_root"\n'
+        'export AGENT_BRIDGE_CONNECT_LOG="$new_root/logs/connect.log"\n'
+        'export AGENT_RT_ROOT="$new_root"\n'
+        'ver="$(tr -d \' \\t\\r\\n\' < "$new_root/current-version")"\n'
+        'slot="$new_root/versions/$ver"\n'
+        'if [ -x "$slot/.venv/bin/python" ]; then\n'
+        '    py="$slot/.venv/bin/python"\n'
+        'elif [ -f "$slot/.venv/Scripts/python.exe" ]; then\n'
+        '    py="$slot/.venv/Scripts/python.exe"\n'
+        "else\n"
+        '    echo "Selected application interpreter not found under $slot" >&2\n'
+        "    exit 126\n"
+        "fi\n"
+        "unset PYTHONHOME PYTHONPATH\n"
+        "export PYTHONUTF8=1\n"
+        'cd -- "$new_root"\n'
+        'exec "$py" -I -B -X utf8 -m agent_bridge start "$@"\n'
+    )
+
+
 def collect_service_targets(
     legacy_bin: Path, app: str, *, marker: str,
 ) -> list[tuple[Path, bytes, bool]]:
@@ -402,4 +431,8 @@ def collect_service_targets(
         sh_dest = legacy_bin / "service-runtime.sh"
         if sh_dest.is_file() and not sh_dest.is_symlink():
             targets.append((sh_dest, _index_service_runtime_sh_shim(marker).encode("utf-8"), True))
+    elif app == "agent-bridge":
+        sh_dest = legacy_bin / "start-agent-bridge"
+        if sh_dest.is_file() and not sh_dest.is_symlink():
+            targets.append((sh_dest, _bridge_service_sh_shim(marker).encode("utf-8"), True))
     return targets

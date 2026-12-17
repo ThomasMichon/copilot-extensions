@@ -1152,7 +1152,6 @@ def test_discovery_includes_worktree_and_knowledge_class_repos_from_repos_yaml(
     singleton_anchor = _init_git_repo(tmp_path / "singleton-anchor")
 
     plat = cfg.detect_platform()
-    plat_key = "linux" if plat == "wsl" else plat
     # None of these repos are listed in projects.yaml — discovery must still include
     # worktree/knowledge classes from repos.yaml while strictly excluding reference/singleton.
     monkeypatch.setattr(installer, "read_projects_registry", lambda strict=False: {"projects": {}})
@@ -1160,10 +1159,10 @@ def test_discovery_includes_worktree_and_knowledge_class_repos_from_repos_yaml(
         repos,
         "list_repos",
         lambda strict=False: [
-            repos.RepoEntry(name="copilot-extensions", repo_class="worktree", paths={plat_key: str(wt_repo_anchor)}),
-            repos.RepoEntry(name="dotfiles", repo_class="knowledge", paths={plat_key: str(knowledge_anchor)}),
-            repos.RepoEntry(name="odsp-web", repo_class="reference", paths={plat_key: str(reference_anchor)}),
-            repos.RepoEntry(name="solo", repo_class="singleton", paths={plat_key: str(singleton_anchor)}),
+            repos.RepoEntry(name="copilot-extensions", repo_class="worktree", paths={plat: str(wt_repo_anchor)}),
+            repos.RepoEntry(name="dotfiles", repo_class="knowledge", paths={plat: str(knowledge_anchor)}),
+            repos.RepoEntry(name="odsp-web", repo_class="reference", paths={plat: str(reference_anchor)}),
+            repos.RepoEntry(name="solo", repo_class="singleton", paths={plat: str(singleton_anchor)}),
         ],
     )
     monkeypatch.setattr(cfg, "tracking_dir", lambda name=None: tmp_path / "empty-tracking")
