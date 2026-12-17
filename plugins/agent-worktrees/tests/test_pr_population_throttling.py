@@ -68,12 +68,19 @@ def _http(
     headers: list[tuple[str, str]] | None = None,
     prefix: str = "",
     eol: str = "\r\n",
-) -> str:
+) -> tuple[str, str]:
     raw_body = body if isinstance(body, str) else json.dumps(body)
     lines = [f"HTTP/1.1 {status} Status"]
     for key, val in headers or ():
         lines.append(f"{key}: {val}")
-    return prefix + eol.join(lines) + (eol * 2) + raw_body
+    return prefix + eol.join(lines) + (eol * 2), raw_body
+
+
+def _reply(argv: list[str], item: tuple[str, str], *, returncode: int = 0, stderr: str = "") -> subprocess.CompletedProcess[str]:
+    hdr, body = item
+    if "--dump-header" in argv:
+        Path(argv[argv.index("--dump-header") + 1]).write_text(hdr, encoding="latin-1")
+    return subprocess.CompletedProcess(argv, returncode, body, stderr)
 
 
 def test_demand_aware_labels_skip_label_requests_when_tags_not_referenced(
@@ -87,7 +94,7 @@ def test_demand_aware_labels_skip_label_requests_when_tags_not_referenced(
 
     def fake_cli(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
         seen_urls.append(argv[argv.index("--url") + 1])
-        return subprocess.CompletedProcess(argv, 0, next(replies), "")
+        return _reply(argv, next(replies))
 
     monkeypatch.setattr(pop, "run_cli", fake_cli)
     calls: list[str] = []
@@ -116,7 +123,7 @@ def test_http_200_retry_after_consumes_page_and_stops_further_requests(
 
     def fake_cli(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
         seen_urls.append(argv[argv.index("--url") + 1])
-        return subprocess.CompletedProcess(argv, 0, next(replies), "")
+        return _reply(argv, next(replies))
 
     monkeypatch.setattr(pop, "run_cli", fake_cli)
     calls: list[str] = []
@@ -150,7 +157,7 @@ def test_http_200_retry_after_on_final_empty_page_still_surfaces_cooldown_and_co
     ])
 
     def fake_cli(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
-        return subprocess.CompletedProcess(argv, 0, next(replies), "")
+        return _reply(argv, next(replies))
 
     monkeypatch.setattr(pop, "run_cli", fake_cli)
     calls: list[str] = []
@@ -172,6 +179,7 @@ def test_http_200_retry_after_on_final_empty_page_still_surfaces_cooldown_and_co
     (503, [], 60),
     (429, [("Retry-After", "not-a-date")], 60),
     (429, [("Retry-After", "200000")], 86400),
+    (429, [("Retry-After", "0" * 10 + "9" * 5000)], 86400),
 ])
 def test_429_and_503_enforce_retry_after_and_stop_immediately(
     monkeypatch: pytest.MonkeyPatch,
@@ -182,7 +190,7 @@ def test_429_and_503_enforce_retry_after_and_stop_immediately(
     replies = iter([_http(status, {"message": "throttled"}, headers=header, eol="\n")])
 
     def fake_cli(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
-        return subprocess.CompletedProcess(argv, 0, next(replies), "")
+        return _reply(argv, next(replies))
 
     monkeypatch.setattr(pop, "run_cli", fake_cli)
     calls: list[str] = []
@@ -203,9 +211,7 @@ def test_retry_after_preserved_on_malformed_body_and_v1_omits_field(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     def fake_cli(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
-        return subprocess.CompletedProcess(
-            argv, 0, _http(200, "not-valid-json", headers=[("Retry-After", "75")]), "",
-        )
+        return _reply(argv, _http(200, "not-valid-json", headers=[("Retry-After", "75")]))
 
     monkeypatch.setattr(pop, "run_cli", fake_cli)
     v2 = pop.population(
@@ -229,12 +235,13 @@ def test_retry_after_preserved_on_malformed_body_and_v1_omits_field(
     assert v1["version"] == 1 and "retry_after_seconds" not in v1
 
 
-def test_curl_transfer_error_still_preserves_retry_after_header(
-    monkeypatch: pytest.MonkeyPatch,
+def test_curl_transfer_error_and_non_utf8_body_still_preserve_retry_after_header(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     def truncated_429(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
-        return subprocess.CompletedProcess(
-            argv, 18, _http(429, '{"truncated', headers=[("Retry-After", "90")]), "partial file",
+        return _reply(
+            argv, _http(429, '{"truncated', headers=[("Retry-After", "90")]),
+            returncode=18, stderr="partial file",
         )
 
     monkeypatch.setattr(pop, "run_cli", truncated_429)
@@ -245,17 +252,31 @@ def test_curl_transfer_error_still_preserves_retry_after_header(
     assert res_429["outcome"] == "unavailable" and res_429["error"] == "rate_limited"
     assert res_429["retry_after_seconds"] == 90
 
-    def truncated_200(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
-        return subprocess.CompletedProcess(
-            argv, 18, _http(200, '{"truncated', headers=[("Retry-After", "55")]), "partial file",
-        )
+    # Real bounded_read_cli path: child writes valid 429 Retry-After to --dump-header
+    # while emitting non-UTF-8 bytes to stdout (causing run_bounded to return empty stdout).
+    from agent_worktrees.providers.base import run_cli as real_run_cli
 
-    monkeypatch.setattr(pop, "run_cli", truncated_200)
-    res_200 = pop.population(
+    helper = tmp_path / "fake_curl.py"
+    helper.write_text(
+        "import sys\n"
+        "from pathlib import Path\n"
+        "hdr = sys.argv[sys.argv.index('--dump-header') + 1]\n"
+        "Path(hdr).write_text('HTTP/1.1 429 Too Many Requests\\r\\nRetry-After: 88\\r\\n\\r\\n', encoding='latin-1')\n"
+        "sys.stdout.buffer.write(b'\\xff\\xfe\\xfd' * 100)\n"
+        "sys.stdout.buffer.flush()\n",
+        encoding="utf-8",
+    )
+
+    def invoke_real_bounded(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return real_run_cli([sys.executable, str(helper), *argv[1:]], **kwargs)
+
+    monkeypatch.setattr(pop, "run_cli", invoke_real_bounded)
+    res_non_utf8 = pop.population(
         "azure-devops", REPO, api_base=ENDPOINT, expression=_expr(),
         credential_source=_cred([]), result_version=2,
     )
-    assert res_200["outcome"] == "unavailable" and res_200["retry_after_seconds"] == 55
+    assert res_non_utf8["outcome"] == "unavailable" and res_non_utf8["error"] == "rate_limited"
+    assert res_non_utf8["retry_after_seconds"] == 88
 
 
 def test_contract_advertises_result_versions_and_cli_accepts_result_version_2(
@@ -278,8 +299,8 @@ def test_contract_advertises_result_versions_and_cli_accepts_result_version_2(
     monkeypatch.setattr(
         pop,
         "run_cli",
-        lambda argv, **_kw: subprocess.CompletedProcess(
-            argv, 0, _http(200, {"count": 0, "value": []}, headers=[("Retry-After", "15")]), "",
+        lambda argv, **_kw: _reply(
+            argv, _http(200, {"count": 0, "value": []}, headers=[("Retry-After", "15")]),
         ),
     )
     rc = pr_population_cli.dispatch([

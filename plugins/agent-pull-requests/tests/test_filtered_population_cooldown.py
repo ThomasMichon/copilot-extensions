@@ -255,3 +255,29 @@ def test_cooldown_bucket_normalizes_default_https_port_and_preserves_path_case()
         ReplayObserver._population_cooldown_bucket(plain)
         != ReplayObserver._population_cooldown_bucket(other_case_path)
     )
+
+
+def test_foreign_api_base_result_does_not_trigger_cooldown_callback(tmp_path: Path) -> None:
+    from agent_pull_requests.repository_native import RepositoryNativeUnavailable
+
+    script, log, control = _make_native_script(tmp_path)
+    foreign_identity = RepositoryIdentity(
+        "test", "azure-devops", "https://dev.azure.com/other-org", "reader-a", "Project/repo-a",
+    )
+    binding = NativeObservationBinding(
+        foreign_identity.key,
+        foreign_identity.repo,
+        sys.executable,
+        (sys.executable, "-I", str(script), str(log), str(control)),
+        (sys.executable, "-I", "cred"),
+        foreign_identity,
+        str(tmp_path / "native.yaml"),
+    )
+    control.write_text(json.dumps({"v2": True, "retry_after_seconds": 600}), encoding="utf-8")
+    expr = Expression.parse({"protocol": PROTOCOL, "where": {"repo": [foreign_identity.repo]}})
+    recorded: list[int] = []
+    with pytest.raises(RepositoryNativeUnavailable):
+        population(
+            binding, expr, root=tmp_path, checkpoint=lambda: None, on_retry_after=recorded.append,
+        )
+    assert recorded == []

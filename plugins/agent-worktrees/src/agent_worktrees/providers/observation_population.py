@@ -8,6 +8,8 @@ import time as time
 from datetime import datetime
 from email.utils import parsedate_to_datetime
 import math
+from pathlib import Path
+import tempfile
 from typing import Any, cast
 from urllib.parse import quote, urlencode, urlsplit
 
@@ -115,9 +117,13 @@ def _parse_retry_after(headers: list[tuple[str, str]], *, now: float) -> int | N
             continue
         seconds: int | None = None
         if text.isascii() and text.isdigit():
-            parsed = int(text)
-            if parsed > 0:
-                seconds = min(MAX_RETRY_AFTER_SECONDS, parsed)
+            stripped = text.lstrip("0")
+            if stripped:
+                seconds = (
+                    MAX_RETRY_AFTER_SECONDS
+                    if len(stripped) > 6
+                    else min(MAX_RETRY_AFTER_SECONDS, int(stripped))
+                )
         else:
             try:
                 dt = parsedate_to_datetime(text)
@@ -132,40 +138,57 @@ def _parse_retry_after(headers: list[tuple[str, str]], *, now: float) -> int | N
     return best
 
 
-def _parse_http_response(raw: str, *, now: float) -> tuple[int, str, int | None]:
-    if not isinstance(raw, str) or len(raw.encode("utf-8")) > MAX_BYTES + MAX_HEADER_BYTES:
-        raise _ReadError("population response capture exceeded")
-    current = raw
+def _parse_http_headers(raw_headers: str, *, now: float) -> tuple[int, int | None]:
+    if not isinstance(raw_headers, str) or len(raw_headers.encode("latin-1", errors="ignore")) > MAX_HEADER_BYTES:
+        raise _ReadError("population header capture exceeded")
+    current = raw_headers
+    final_status: int | None = None
+    final_headers: list[tuple[str, str]] = []
     while current.startswith("HTTP/"):
-        headers_text, separator, body = current.partition("\r\n\r\n")
+        block, separator, rest = current.partition("\r\n\r\n")
         if not separator:
-            headers_text, separator, body = current.partition("\n\n")
-        if not separator or len(headers_text.encode("utf-8")) > MAX_HEADER_BYTES:
-            raise _ReadError("invalid population response headers")
-        lines = headers_text.splitlines()
+            block, separator, rest = current.partition("\n\n")
+        lines = block.splitlines()
         if not lines:
             raise _ReadError("invalid population response status")
         parts = lines[0].split(None, 2)
         if len(parts) < 2 or not parts[1].isascii() or not parts[1].isdigit():
             raise _ReadError("invalid population response status")
         status = int(parts[1])
-        if 100 <= status < 200:
-            current = body
-            continue
-        reason = parts[2].casefold() if len(parts) > 2 else ""
-        if status == 200 and "connection established" in reason and body.startswith("HTTP/"):
-            current = body
-            continue
-        if not 200 <= status <= 599:
+        if not 100 <= status <= 599:
             raise _ReadError("invalid population response status")
+        reason = parts[2].casefold() if len(parts) > 2 else ""
+        if 100 <= status < 200 or (
+            status == 200 and "connection established" in reason and rest.startswith("HTTP/")
+        ):
+            if not separator:
+                raise _ReadError("incomplete intermediate HTTP header block")
+            current = rest
+            continue
         parsed_headers: list[tuple[str, str]] = []
         for header_line in lines[1:]:
             key, colon, value = header_line.partition(":")
             if colon:
                 parsed_headers.append((key.strip(), value.strip()))
-        retry_after = _parse_retry_after(parsed_headers, now=now)
-        return status, body, retry_after
-    raise _ReadError("invalid population HTTP framing")
+        final_status = status
+        final_headers = parsed_headers
+        break
+    if final_status is None or not 200 <= final_status <= 599:
+        raise _ReadError("invalid population HTTP framing")
+    return final_status, _parse_retry_after(final_headers, now=now)
+
+
+def _read_bounded_headers(header_path: Path, *, now: float) -> tuple[int, int | None]:
+    if not header_path.is_file():
+        return 0, None
+    with header_path.open("rb") as stream:
+        raw_bytes = stream.read(MAX_HEADER_BYTES + 1)
+    if not raw_bytes or len(raw_bytes) > MAX_HEADER_BYTES:
+        return 0, None
+    try:
+        return _parse_http_headers(raw_bytes.decode("latin-1"), now=now)
+    except _ReadError:
+        return 0, None
 
 
 def _read(url: str, credentials: ObservationCredentials, deadline: float) -> tuple[object, int | None]:
@@ -175,29 +198,25 @@ def _read(url: str, credentials: ObservationCredentials, deadline: float) -> tup
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise _ReadError("population deadline exhausted")
-    result = run_cli(
-        ["curl", "-q", "--globoff", "--silent", "--show-error", "--include",
-         "--suppress-connect-headers", "--request", "GET",
-         "--proto", "=https", "--max-redirs", "0", "--max-time", str(remaining),
-         "--url", url, "--header", "@-", "--header", "Accept: application/json"],
-        input_text="Authorization: " + authorization + "\n", timeout=remaining,
-        max_stdout_bytes=MAX_BYTES + MAX_HEADER_BYTES, max_stderr_bytes=8192,
-    )
-    if result.returncode or time.monotonic() >= deadline:
-        try:
-            err_status, _, err_retry = _parse_http_response(result.stdout, now=time.time())
-        except _ReadError:
-            err_status, err_retry = 0, None
-        if err_status in (429, 503):
-            raise _RateLimited(err_retry or DEFAULT_RATE_LIMIT_SECONDS)
-        raise _ReadError("population read unavailable", retry_after=err_retry)
-    status, body, retry_after = _parse_http_response(result.stdout, now=time.time())
+    with tempfile.TemporaryDirectory(prefix="pr-pop-hdr-") as tmp_dir:
+        header_path = Path(tmp_dir) / "headers.txt"
+        result = run_cli(
+            ["curl", "-q", "--globoff", "--silent", "--show-error", "--dump-header", str(header_path),
+             "--suppress-connect-headers", "--request", "GET",
+             "--proto", "=https", "--max-redirs", "0", "--max-time", str(remaining),
+             "--url", url, "--header", "@-", "--header", "Accept: application/json"],
+            input_text="Authorization: " + authorization + "\n", timeout=remaining,
+            max_stdout_bytes=MAX_BYTES, max_stderr_bytes=8192,
+        )
+        status, retry_after = _read_bounded_headers(header_path, now=time.time())
     if status in (429, 503):
         raise _RateLimited(retry_after or DEFAULT_RATE_LIMIT_SECONDS)
-    if status != 200 or len(body.encode("utf-8")) > MAX_BYTES:
+    if result.returncode or time.monotonic() >= deadline:
+        raise _ReadError("population read unavailable", retry_after=retry_after)
+    if status != 200 or len(result.stdout.encode("utf-8")) > MAX_BYTES:
         raise _ReadError("population read unavailable", retry_after=retry_after)
     try:
-        value: object = json.loads(body)
+        value: object = json.loads(result.stdout)
         return value, retry_after
     except (ValueError, RecursionError):
         raise _ReadError("population returned invalid bounded JSON", retry_after=retry_after) from None

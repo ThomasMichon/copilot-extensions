@@ -142,8 +142,14 @@ def population(
     expected_fields = _V2_RESULT_FIELDS if result_version == 2 else _V1_RESULT_FIELDS
     try:
         value = json_object(result.stdout.encode())
-        # Record validated transport cooldown before subscriber-interest checks or body failures.
-        if result_version == 2 and not result.returncode:
+        # Record validated transport cooldown only when provider/endpoint match our scope,
+        # before pull-body validation or subscriber-withdrawal checks.
+        if (
+            result_version == 2
+            and not result.returncode
+            and value.get("provider") == identity.provider
+            and value.get("api_base") == identity.endpoint
+        ):
             retry_raw = value.get("retry_after_seconds")
             if (
                 on_retry_after is not None

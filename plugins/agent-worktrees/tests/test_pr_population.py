@@ -95,7 +95,9 @@ def transport(monkeypatch: pytest.MonkeyPatch, replies: Iterable[object]) -> lis
         if isinstance(value, Exception):
             raise value
         raw = json.dumps(value) if not isinstance(value, str) else value
-        return subprocess.CompletedProcess(argv, 0, "HTTP/1.1 200 OK\r\n\r\n" + raw, "")
+        if "--dump-header" in argv:
+            Path(argv[argv.index("--dump-header") + 1]).write_text("HTTP/1.1 200 OK\r\n\r\n", encoding="latin-1")
+        return subprocess.CompletedProcess(argv, 0, raw, "")
 
     monkeypatch.setattr(pop, "run_cli", run)
     return requests
@@ -144,7 +146,7 @@ def test_union_author_reviewer_deduplicates_and_normalizes_all_available_fields(
     scheme = "Bear" + "er "
     assert requests[0][1]["input_text"] == "Authorization: " + scheme + "synthetic-1\n"
     assert requests[-1][1]["input_text"] == "Authorization: " + scheme + "synthetic-5\n"
-    assert all(kwargs["max_stdout_bytes"] == pop.MAX_BYTES + pop.MAX_HEADER_BYTES for _, kwargs in requests)
+    assert all(kwargs["max_stdout_bytes"] == pop.MAX_BYTES for _, kwargs in requests)
     assert all(argv[1] == "-q" and "--location" not in argv for argv, _ in requests)
 
 
@@ -162,7 +164,9 @@ def test_query_rotation_observes_fifth_author_with_only_four_pages(
             author == users[-1] and query.get("$skip") == ["0"]
         ) else []
         value = page([]) if url.path.endswith("/labels") else page(rows)
-        return subprocess.CompletedProcess(argv, 0, "HTTP/1.1 200 OK\r\n\r\n" + json.dumps(value), "")
+        if "--dump-header" in argv:
+            Path(argv[argv.index("--dump-header") + 1]).write_text("HTTP/1.1 200 OK\r\n\r\n", encoding="latin-1")
+        return subprocess.CompletedProcess(argv, 0, json.dumps(value), "")
     monkeypatch.setattr(pop, "run_cli", run)
     selected = expression({"from": {"users": users}})
     first = pop.population("azure-devops", REPO, api_base=ENDPOINT, expression=selected,
@@ -341,10 +345,10 @@ def test_http_loss_keeps_previous_page_without_retry(
 
     def run(argv: list[str], **kwargs: Unpack[RunOptions]) -> subprocess.CompletedProcess[str]:
         requests.append(argv)
-        body = (
-            "HTTP/1.1 200 OK\r\n\r\n" + json.dumps(page([row()]))
-            if len(requests) == 1 else f"HTTP/1.1 {status} Error\r\n\r\n{{}}"
-        )
+        hdr = "HTTP/1.1 200 OK\r\n\r\n" if len(requests) == 1 else f"HTTP/1.1 {status} Error\r\n\r\n"
+        if "--dump-header" in argv:
+            Path(argv[argv.index("--dump-header") + 1]).write_text(hdr, encoding="latin-1")
+        body = json.dumps(page([row()])) if len(requests) == 1 else "{}"
         return subprocess.CompletedProcess(argv, 0, body, "")
 
     monkeypatch.setattr(pop, "run_cli", run)
@@ -567,7 +571,9 @@ def test_query_cover_encodes_scope_and_never_expands_a_conjunction(
 
     def run(argv: list[str], **_kwargs: Unpack[RunOptions]) -> subprocess.CompletedProcess[str]:
         requests.append(argv)
-        return subprocess.CompletedProcess(argv, 0, 'HTTP/1.1 200 OK\r\n\r\n{"count":0,"value":[]}', "")
+        if "--dump-header" in argv:
+            Path(argv[argv.index("--dump-header") + 1]).write_text("HTTP/1.1 200 OK\r\n\r\n", encoding="latin-1")
+        return subprocess.CompletedProcess(argv, 0, '{"count":0,"value":[]}', "")
 
     monkeypatch.setattr(pop, "run_cli", run)
     result = pop.population(
