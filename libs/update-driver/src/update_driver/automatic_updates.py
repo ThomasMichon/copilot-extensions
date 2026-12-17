@@ -297,13 +297,14 @@ def automatic_update_refusal(spec: RequestSpec) -> str | None:
         try:
             ready_fn = None
             selected_app_footprint = False
-            raw_app_root = Path.home() / ".copilot-extensions" / "apps" / "worktree-manager"
+            raw_app_root: Path | None = None
             if manager_root:
                 root = Path(manager_root).expanduser()
             else:
                 default_root_fn, ready_fn = _resolve_footprint_helpers()
                 root = default_root_fn(cell="cell" if cell else "")
                 if not cell:
+                    raw_app_root = Path.home() / ".copilot-extensions" / "apps" / "worktree-manager"
                     try:
                         selected_app_footprint = root == raw_app_root.resolve()
                     except (OSError, RuntimeError):
@@ -325,7 +326,7 @@ def automatic_update_refusal(spec: RequestSpec) -> str | None:
                 # legacy Manager's policy so opt-outs are never bypassed mid-migration.
                 # Resolve the legacy path ONLY when the app Manager is not ready, so a broken
                 # retired legacy symlink never blocks a ready app-footprint request.
-                assert ready_fn is not None
+                assert ready_fn is not None and raw_app_root is not None
                 if not ready_fn(raw_app_root):
                     legacy_root = (Path.home() / ".worktree-manager").resolve()
                     if root != legacy_root:
