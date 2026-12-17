@@ -268,3 +268,81 @@ def test_connection_owner_ensure_reestablishes_when_host_relay_port_drifts(
     assert channel.starts == 2
     assert channel._established_host_port == 52002
     assert co.active_relay_ports() == {"cs-drift": 51001}
+
+
+def test_explicit_context_stays_bound_to_same_cell_bridge_over_listening_legacy(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    monkeypatch.delenv("AGENT_BRIDGE_CONFIG_DIR", raising=False)
+    monkeypatch.delenv("AGENT_BRIDGE_INSTALL_DIR", raising=False)
+    monkeypatch.delenv("AGENT_BRIDGE_NO_ENSURE", raising=False)
+    monkeypatch.delenv("AGENT_CODESPACES_NO_BRIDGE_ENSURE", raising=False)
+
+    legacy_home = tmp_path / "home"
+    legacy_bridge = legacy_home / ".agent-bridge"
+    legacy_bridge.mkdir(parents=True)
+    cell = tmp_path / "cell"
+    cell_bridge = cell / "plugins" / "agent-bridge"
+    cell_bridge.mkdir(parents=True)
+    monkeypatch.setenv("AGENT_HOME", str(legacy_home))
+    monkeypatch.setenv("COPILOT_EXTENSIONS_CONTEXT", str(cell / "receipt.json"))
+    monkeypatch.setattr(
+        "agent_codespaces.worktrees.validate_context",
+        lambda: {"cellRoot": str(cell), "pluginRoot": str(cell / "plugins" / "agent-codespaces")},
+    )
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        sock.listen(1)
+        legacy_port = sock.getsockname()[1]
+        (legacy_bridge / "relay-port").write_text(str(legacy_port), encoding="utf-8")
+
+        # Same-cell Bridge is stopped (no relay-port); must NOT pick up legacy Bridge.
+        assert relay_ensure.bridge_config_dirs() == [cell_bridge]
+        assert relay_ensure.published_live_relay_port() is None
+
+        invoked: list[list[str]] = []
+
+        def fake_run(argv: list[str], **_kwargs: Any) -> Any:
+            invoked.append(list(argv))
+            (cell_bridge / "relay-port").write_text("58123", encoding="utf-8")
+            return types.SimpleNamespace(returncode=0, stdout="[OK]", stderr="")
+
+        monkeypatch.setattr(subprocess, "run", fake_run)
+        port, live = relay_ensure.ensure_bridge_credential_relay(
+            _cfg(0), listening_fn=lambda p: p == 58123,
+        )
+        assert port == 58123
+        assert live is True
+        assert len(invoked) == 1
+        assert invoked[0][-2:] == ["service", "start"]
+
+
+def test_explicit_context_refuses_conflicting_bridge_override_launch(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    cell = tmp_path / "cell"
+    cell_bridge = cell / "plugins" / "agent-bridge"
+    other_bridge = tmp_path / "other-bridge"
+    cell_bridge.mkdir(parents=True)
+    other_bridge.mkdir(parents=True)
+
+    monkeypatch.setenv("COPILOT_EXTENSIONS_CONTEXT", str(cell / "receipt.json"))
+    monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(other_bridge))
+    monkeypatch.delenv("AGENT_BRIDGE_NO_ENSURE", raising=False)
+    monkeypatch.delenv("AGENT_CODESPACES_NO_BRIDGE_ENSURE", raising=False)
+    monkeypatch.setattr(
+        "agent_codespaces.worktrees.validate_context",
+        lambda: {"cellRoot": str(cell), "pluginRoot": str(cell / "plugins" / "agent-codespaces")},
+    )
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("conflicting override must not launch same-cell peer")),
+    )
+
+    assert relay_ensure._bridge_cli_command() is None
+    port, live = relay_ensure.ensure_bridge_credential_relay(
+        _cfg(0), poll_after=0.0, listening_fn=lambda _p: False,
+    )
+    assert (port, live) == (None, False)

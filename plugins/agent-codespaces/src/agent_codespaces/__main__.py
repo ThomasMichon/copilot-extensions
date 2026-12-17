@@ -1589,10 +1589,10 @@ def _ssh_session(
             # git auth.
             if not args.no_relay and receiving_context is None:
                 await _provision_dotfiles(
-                    manager, args.name, config, relay_env=relay_env,
+                    manager, args.name, config, relay_env=relay_env, relay_port=relay_port,
                 )
                 await _provision_harness(
-                    manager, args.name, config, relay_env=relay_env,
+                    manager, args.name, config, relay_env=relay_env, relay_port=relay_port,
                 )
 
             # Repo hooks may create the execution checkout preparation requires.
@@ -2041,7 +2041,8 @@ async def _provision_relay_helpers(manager: ConnectionManager, name: str) -> Non
 
 
 async def _provision_dotfiles(
-    manager: ConnectionManager, name: str, config: CodespacesConfig, *, relay_env: str = "",
+    manager: ConnectionManager, name: str, config: CodespacesConfig,
+    *, relay_env: str = "", relay_port: int | None = None,
 ) -> None:
     """Ensure the configured dotfiles repo is present + current on a CodeSpace.
 
@@ -2062,7 +2063,8 @@ async def _provision_dotfiles(
 
     try:
         command = build_dotfiles_command(
-            config.dotfiles_repo, effective_relay_port(config),
+            config.dotfiles_repo,
+            effective_relay_port(config) if relay_port is None else relay_port,
         )
         if relay_env:
             command = relay_env + command
@@ -2087,7 +2089,8 @@ async def _provision_dotfiles(
 
 
 async def _provision_harness(
-    manager: ConnectionManager, name: str, config: CodespacesConfig, *, relay_env: str = "",
+    manager: ConnectionManager, name: str, config: CodespacesConfig,
+    *, relay_env: str = "", relay_port: int | None = None,
 ) -> None:
     """Ensure the configured control-plane *harness* checkout is present +
     current on a venue at ``/workspaces/<basename(harness_repo)>``.
@@ -2109,7 +2112,8 @@ async def _provision_harness(
 
     try:
         command = build_harness_command(
-            config.harness_repo, effective_relay_port(config),
+            config.harness_repo,
+            effective_relay_port(config) if relay_port is None else relay_port,
         )
         if relay_env:
             command = relay_env + command

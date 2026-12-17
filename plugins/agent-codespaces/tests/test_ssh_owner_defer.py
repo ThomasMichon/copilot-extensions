@@ -356,6 +356,91 @@ def test_ssh_defers_and_adopts_owner_active_relay_port(
 
 
 @pytest.mark.parametrize("defer_to_owner", [True, False], ids=["owner", "direct"])
+def test_ssh_retries_after_per_probe_timeout_until_serving(
+    monkeypatch: pytest.MonkeyPatch, harness: types.SimpleNamespace, defer_to_owner: bool,
+) -> None:
+    import agent_codespaces.relay_launch as relay_launch
+
+    attempts = 0
+    relay = types.SimpleNamespace(stop=AsyncMock())
+    monkeypatch.setattr(owner, "should_defer_to_owner", lambda *a, **k: defer_to_owner)
+    monkeypatch.setattr(m, "_start_supervised_relay", AsyncMock(return_value=relay))
+    monkeypatch.setattr(relay_launch, "DEFAULT_RELAY_SERVING_TIMEOUT", 2.0)
+    monkeypatch.setattr(relay_launch, "_RELAY_SERVING_POLL_INTERVAL", 0.01)
+
+    async def run(name: str, command: str, **kwargs: Any) -> types.SimpleNamespace:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise asyncio.TimeoutError("probe timed out")
+        return types.SimpleNamespace(exit_code=0, stdout="OK\n", stderr="", timed_out=False)
+
+    monkeypatch.setattr(harness.manager, "exec_command", run)
+
+    assert m._cmd_ssh(_args()) == m._BUSY_EXIT
+    assert attempts == 2
+    assert relay.stop.await_count == (0 if defer_to_owner else 1)
+
+
+def test_ssh_provisioning_helpers_use_adopted_owner_relay_port(
+    monkeypatch: pytest.MonkeyPatch, harness: types.SimpleNamespace,
+) -> None:
+    """Adopted Owner remote listen port flows into dotfiles and harness provisioning."""
+    monkeypatch.setattr(
+        m,
+        "load_merged_config",
+        lambda *a, **k: types.SimpleNamespace(
+            credentials=types.SimpleNamespace(
+                ado_host=None, feed_token_env=None, relay_port=3000,
+            ),
+            connection_owner=types.SimpleNamespace(
+                enabled=True, reconcile_interval=15.0,
+            ),
+            dotfiles_repo="example/dotfiles",
+            harness_repo="example/harness",
+        ),
+    )
+    monkeypatch.setattr(owner, "owner_relay_port", lambda name: 51111 if name == "cs-test" else None)
+
+    async def allow_fence(*a: Any, **k: Any) -> bool:
+        return True
+
+    async def noop_async(*a: Any, **k: Any) -> None:
+        return None
+
+    async def no_plugins(*a: Any, **k: Any) -> list[str]:
+        return []
+
+    executed: list[str] = []
+
+    async def run(name: str, command: str, **kwargs: Any) -> types.SimpleNamespace:
+        executed.append(command)
+        if "/dev/tcp/127.0.0.1/" in command:
+            return types.SimpleNamespace(exit_code=0, stdout="OK\n", stderr="", timed_out=False)
+        return types.SimpleNamespace(exit_code=0, stdout="", stderr="", timed_out=False)
+
+    monkeypatch.setattr(harness.manager, "exec_command", run)
+    monkeypatch.setattr(m, "_check_cross_harness_fence", allow_fence)
+    monkeypatch.setattr(m, "_provision_relay_helpers", noop_async)
+    monkeypatch.setattr(m, "_provision_repo_hooks", noop_async)
+    monkeypatch.setattr(m, "_register_codespace_plugins", no_plugins)
+    monkeypatch.setattr(m, "_verify_remote_auth", noop_async)
+    monkeypatch.setattr(m, "_should_warm_auth_cache", lambda *a, **k: False)
+    monkeypatch.setattr(m, "_interactive_ssh", lambda *a, **k: 0)
+
+    args = _args()
+    args.remote_cmd = None  # exercise full (non-diagnostic) provisioning path
+    assert m._cmd_ssh(args) == 0
+
+    dotfiles_cmds = [cmd for cmd in executed if "example/dotfiles" in cmd]
+    harness_cmds = [cmd for cmd in executed if "example/harness" in cmd]
+    assert len(dotfiles_cmds) == 1
+    assert len(harness_cmds) == 1
+    assert "51111" in dotfiles_cmds[0] and "LC_GIT_CREDENTIAL_RELAY=3000" not in dotfiles_cmds[0]
+    assert "51111" in harness_cmds[0] and "LC_GIT_CREDENTIAL_RELAY=3000" not in harness_cmds[0]
+
+
+@pytest.mark.parametrize("defer_to_owner", [True, False], ids=["owner", "direct"])
 def test_ssh_cancelled_protocol_probe_preserves_cleanup(
     monkeypatch: pytest.MonkeyPatch, harness: types.SimpleNamespace, defer_to_owner: bool,
 ) -> None:

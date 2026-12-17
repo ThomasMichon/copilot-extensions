@@ -219,12 +219,15 @@ async def ssh_relay_serving(
             )
         except asyncio.CancelledError:
             raise
+        except (asyncio.TimeoutError, TimeoutError):
+            result = None
         except Exception:
             return False
-        timed_out = bool(getattr(result, "timed_out", False))
-        stdout = (getattr(result, "stdout", None) or "").strip()
-        if not timed_out and result.exit_code == 0:
-            return stdout == "OK"
+        if result is not None:
+            timed_out = bool(getattr(result, "timed_out", False))
+            stdout = (getattr(result, "stdout", None) or "").strip()
+            if not timed_out and result.exit_code == 0:
+                return stdout == "OK"
         remaining = deadline - loop.time()
         if remaining <= 0:
             return False

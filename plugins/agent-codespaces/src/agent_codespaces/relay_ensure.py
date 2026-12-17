@@ -45,15 +45,29 @@ def _normalize_bridge_root(path: Path) -> Path:
     return expanded
 
 
+def _path_key(path: Path) -> str:
+    return os.path.normcase(os.path.abspath(os.fspath(path)))
+
+
 def _dedupe_paths(paths: list[Path]) -> list[Path]:
     seen: set[str] = set()
     unique: list[Path] = []
     for path in paths:
-        key = os.path.normcase(os.path.abspath(os.fspath(path)))
+        key = _path_key(path)
         if key not in seen:
             seen.add(key)
             unique.append(path)
     return unique
+
+
+def _explicit_bridge_override() -> Path | None:
+    cfg_override = os.environ.get("AGENT_BRIDGE_CONFIG_DIR", "").strip()
+    if cfg_override:
+        return _normalize_bridge_root(Path(cfg_override))
+    install_override = os.environ.get("AGENT_BRIDGE_INSTALL_DIR", "").strip()
+    if install_override:
+        return _normalize_bridge_root(Path(install_override))
+    return None
 
 
 def bridge_config_dirs() -> list[Path]:
@@ -61,25 +75,24 @@ def bridge_config_dirs() -> list[Path]:
 
     An explicit ``AGENT_BRIDGE_CONFIG_DIR`` or ``AGENT_BRIDGE_INSTALL_DIR``
     override is honored exclusively so isolated callers and tests never read
-    unrelated state roots. Otherwise checks same-cell context, sibling
-    application-footprint roots, and the legacy ``~/.agent-bridge`` directory.
+    unrelated state roots. Under an explicit installation context without an
+    override, discovery stays strictly bound to the same-cell Bridge root and
+    never falls through to unrelated legacy or sibling footprints.
     """
-    cfg_override = os.environ.get("AGENT_BRIDGE_CONFIG_DIR", "").strip()
-    if cfg_override:
-        return [_normalize_bridge_root(Path(cfg_override))]
-    install_override = os.environ.get("AGENT_BRIDGE_INSTALL_DIR", "").strip()
-    if install_override:
-        return [_normalize_bridge_root(Path(install_override))]
+    override = _explicit_bridge_override()
+    if override is not None:
+        return [override]
 
-    candidates: list[Path] = []
     if worktrees.explicit_context():
         try:
             own = worktrees.validate_context()
         except (ContextRefused, OSError, ValueError):
-            own = None
+            return []
         if own is not None and isinstance(own.get("cellRoot"), str):
-            candidates.append(Path(own["cellRoot"]) / "plugins" / "agent-bridge")
+            return [Path(own["cellRoot"]) / "plugins" / "agent-bridge"]
+        return []
 
+    candidates: list[Path] = []
     runtime = _runtime_dir()
     if (
         runtime.name == "agent-codespaces"
@@ -155,21 +168,31 @@ def _powershell_bridge_shim() -> str | None:
 def _bridge_cli_command() -> tuple[list[str], dict[str, str]] | None:
     """Resolve the selected ``agent-bridge`` CLI prefix and scrubbed environment."""
     env = {k: v for k, v in os.environ.items() if k not in _ENV_SCRUB}
+    override = _explicit_bridge_override()
     if worktrees.explicit_context():
         try:
             own = worktrees.validate_context()
         except (ContextRefused, OSError, ValueError):
             return None
-        if own is not None and isinstance(own.get("cellRoot"), str):
-            peer_root = Path(own["cellRoot"]) / "plugins" / "agent-bridge"
-            if peer_root.exists() or peer_root.is_symlink():
-                prefix = launch_prefix(
-                    "agent-codespaces",
-                    Path(own["pluginRoot"]),
-                    os.environ["COPILOT_EXTENSIONS_CONTEXT"],
-                    "agent-bridge",
-                )
-                return prefix, env
+        if own is None or not isinstance(own.get("cellRoot"), str):
+            return None
+        peer_root = Path(own["cellRoot"]) / "plugins" / "agent-bridge"
+        if override is not None and _path_key(override) != _path_key(peer_root):
+            log.warning(
+                "Refusing automatic agent-bridge ensure: explicit Bridge directory "
+                "override (%s) conflicts with active installation context (%s)",
+                override, peer_root,
+            )
+            return None
+        if peer_root.exists() or peer_root.is_symlink():
+            prefix = launch_prefix(
+                "agent-codespaces",
+                Path(own["pluginRoot"]),
+                os.environ["COPILOT_EXTENSIONS_CONTEXT"],
+                "agent-bridge",
+            )
+            return prefix, env
+        return None
 
     binary = shutil.which("agent-bridge")
     if binary:

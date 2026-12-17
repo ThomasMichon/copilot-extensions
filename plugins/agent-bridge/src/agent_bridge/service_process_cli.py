@@ -601,20 +601,50 @@ def _await_forwarded_bridge(core: ModuleType) -> bool:
     return False
 
 
+_REAP_LOCK_TIMEOUT_S = 5.0
+
+
 def _reap_stale_active_route(core: ModuleType) -> bool:
     """Reap an advertised-but-dead active route before spawning a replacement.
 
-    Promotes a live ``previous`` endpoint when present (returning True once
-    healthy) or clears a dead routing table so subsequent start/wait logic does
-    not keep probing a dead port. Best-effort; never raises.
+    Bounds routing-lock acquisition by the active command deadline, preserves
+    deadline expiry, and undrains a promoted ``previous`` daemon before
+    reporting recovery. Best-effort for non-deadline failures; never raises
+    ordinary IO/routing errors.
     """
+    import time
+    from .client_read_budget import ReadDeadlineExpired, remaining
+
+    left = remaining()
+    budget = min(_REAP_LOCK_TIMEOUT_S, left) if left is not None else _REAP_LOCK_TIMEOUT_S
+    lock_deadline = time.monotonic() + max(0.0, budget)
     try:
         from zdd import routing
 
-        healing = routing.reap_stale_active(core._INSTALL_DIR, service="agent-bridge")
+        healing = routing.reap_stale_active(
+            core._INSTALL_DIR,
+            service="agent-bridge",
+            lock_deadline=lock_deadline,
+        )
+    except ReadDeadlineExpired:
+        raise
     except Exception:
+        remaining()
         return False
-    return bool(healing.get("promoted_port") and core._service_is_running())
+    remaining()
+    promoted = healing.get("promoted_port")
+    if not isinstance(promoted, int) or isinstance(promoted, bool) or promoted <= 0:
+        return False
+    health = core._service_health_on_port(promoted)
+    if health is None:
+        return False
+    if health.get("draining") is True:
+        if not core._undrain_service_at(promoted):
+            return False
+        health = core._service_health_on_port(promoted)
+        if health is None or health.get("draining") is True:
+            return False
+    return bool(core._service_is_running())
 
 
 def _ensure_daemon() -> bool:
