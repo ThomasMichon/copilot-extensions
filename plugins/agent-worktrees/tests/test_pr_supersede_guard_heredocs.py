@@ -213,3 +213,15 @@ def test_unquoted_sub_compact_redirs_continuations_comments_env_and_multiline_pi
         "cat /dev/null <<'EOF' | bash\ngh pr close 203 --repo example/other\nEOF\n",
         tool="bash",
     ) is None
+
+    # 5. `+n` re-enables execution, `head -n 1` / `sort` / `grep` forward stdin,
+    # and `bash /dev/fd/3 3<<'EOF'` reads fd 3 as its script operand.
+    for exec_cmd in (
+        "bash -n +n <<'EOF'\ngh pr close 203 --repo example/other\nEOF\n",
+        "head -n 1 <<'EOF' | bash\ngh pr close 203 --repo example/other\nEOF\n",
+        "sort <<'EOF' | bash\ngh pr close 203 --repo example/other\nEOF\n",
+        "grep close <<'EOF' | bash\ngh pr close 203 --repo example/other\nEOF\n",
+        "bash /dev/fd/3 3<<'EOF'\ngh pr close 203 --repo example/other\nEOF\n",
+    ):
+        res = _decide(exec_cmd, tool="bash")
+        assert res is not None and res["permissionDecision"] == "deny", exec_cmd
