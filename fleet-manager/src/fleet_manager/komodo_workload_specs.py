@@ -284,6 +284,7 @@ class CompanionServiceSpec:
         if _IMAGE.fullmatch(self.image) is None and _DIGEST.fullmatch(self.image) is None:
             raise PlanError("Companion service requires an immutable @sha256 image reference")
         canonical_id = normalize_image_digest(self.image_id, label="Companion image_id")
+        object.__setattr__(self, "image_id", canonical_id)
         if _DIGEST.fullmatch(self.image) and self.image != canonical_id:
             raise PlanError("Companion service digest image must match image_id")
         integer(self.cpu_millis, "companion CPU", minimum=100, maximum=64000)
@@ -302,7 +303,7 @@ class CompanionServiceSpec:
         return {
             "name": self.name,
             "image": self.image,
-            "image_id": normalize_image_digest(self.image_id, label="Companion image_id"),
+            "image_id": self.image_id,
             "cpu_millis": self.cpu_millis,
             "memory_bytes": self.memory_bytes,
             "depends_on": list(self.depends_on),

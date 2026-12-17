@@ -72,33 +72,58 @@ def test_render_bootstrap_ring_quadlets_is_deterministic_and_complete() -> None:
         assert "User=1000:1000" in first[unit_name]
         assert "UserNS=keep-id:uid=1000,gid=1000" in first[unit_name]
 
-    # Gateway unit stays independent of Komodo/Vault relays
+    # Gateway unit matches shipped Dockerfile contract (/config ro, /state rw; no /var/lib/fleet-gateway)
     gw = first["fleet-gateway.container"]
     assert "EnvironmentFile=/var/lib/fleet-bootstrap/env/gateway.env" in gw
+    assert "Volume=/var/lib/fleet-bootstrap/gateway/config:/config:ro,Z" in gw
+    assert "Volume=/var/lib/fleet-bootstrap/gateway/state:/state:Z" in gw
+    assert "/var/lib/fleet-gateway" not in gw
+    assert "/run/tls" not in gw
     assert "ReadOnly=true" in gw
     assert "NoNewPrivileges=true" in gw
     assert "komodo" not in gw.lower()
+
+    # Optional TLS directory mounts read-only at /run/tls
+    gw_with_tls = render_bootstrap_ring_quadlets(
+        _spec(gateway_tls_dir="/var/lib/fleet-bootstrap/gateway/tls")
+    )["fleet-gateway.container"]
+    assert "Volume=/var/lib/fleet-bootstrap/gateway/tls:/run/tls:ro,Z" in gw_with_tls
 
     # Mongo unit has no host PublishPort and mounts secrets via Podman Secret=
     mongo = first["komodo-mongo.container"]
     assert "Network=fleet-bootstrap.network" in mongo
     assert "PublishPort=" not in mongo
+    assert "Volume=/var/lib/fleet-bootstrap/komodo/mongo-data:/data/db:Z" in mongo
     assert "Secret=fleet-komodo-database-password,type=mount,target=/run/secrets/database_password" in mongo
 
-    # Core unit binds strictly to loopback and uses Secret=/EnvironmentFile=
+    # Core unit binds strictly to loopback, uses shared :z for shared keys dir, private :Z for backups
     core = first["komodo-core.container"]
     assert "PublishPort=127.0.0.1:9120:9120" in core
     assert "0.0.0.0" not in core
     assert "EnvironmentFile=/var/lib/fleet-bootstrap/env/core.env" in core
+    assert "Volume=/var/lib/fleet-bootstrap/komodo/keys:/config/keys:z" in core
+    assert "Volume=/var/lib/fleet-bootstrap/komodo/backups:/backups:Z" in core
     assert "Secret=fleet-komodo-jwt-secret,type=mount,target=/run/secrets/jwt_secret" in core
     assert "Environment=KOMODO_JWT_SECRET_FILE=/run/secrets/jwt_secret" in core
 
-    # Periphery points at rootless podman.sock with keep-id UID mapping
+    # Periphery shares keys with :z, mounts podman.sock WITHOUT :Z/:z, and sets SecurityLabelDisable=true
     periphery = first["komodo-periphery.container"]
     assert "Requires=podman.socket" in periphery
-    assert "Volume=/run/user/1000/podman/podman.sock:/var/run/docker.sock:Z" in periphery
+    assert "Volume=/var/lib/fleet-bootstrap/komodo/keys:/config/keys:z" in periphery
+    assert "Volume=/var/lib/fleet-bootstrap/komodo/periphery:/var/lib/fleet-bootstrap/komodo/periphery:Z" in periphery
+    assert "Volume=/run/user/1000/podman/podman.sock:/var/run/docker.sock\n" in periphery
+    assert "podman.sock:/var/run/docker.sock:Z" not in periphery
+    assert "podman.sock:/var/run/docker.sock:z" not in periphery
+    assert "SecurityLabelDisable=true" in periphery
     assert "EnvironmentFile=/var/lib/fleet-bootstrap/env/periphery.env" in periphery
     assert "UserNS=keep-id:uid=1000,gid=1000" in periphery
+
+    # selinux_label="none" omits SELinux relabeling suffixes on both shared and private mounts
+    no_selinux = render_bootstrap_ring_quadlets(_spec(selinux_label="none"))
+    assert "Volume=/var/lib/fleet-bootstrap/komodo/keys:/config/keys\n" in no_selinux["komodo-core.container"]
+    assert "Volume=/var/lib/fleet-bootstrap/gateway/config:/config:ro\n" in no_selinux["fleet-gateway.container"]
+    assert "Volume=/var/lib/fleet-bootstrap/gateway/state:/state\n" in no_selinux["fleet-gateway.container"]
+    assert "SecurityLabelDisable=true" in no_selinux["komodo-periphery.container"]
 
 
 def test_verify_bootstrap_ring_spec_enforces_preconditions() -> None:
@@ -130,6 +155,15 @@ def test_verify_bootstrap_ring_spec_enforces_preconditions() -> None:
     with pytest.raises(PlanError, match="distinct"):
         verify_bootstrap_ring_spec(
             _spec(core_env_file="/var/lib/fleet-bootstrap/env/gateway.env")
+        )
+
+    # Overlapping gateway config/state/tls directories refused
+    with pytest.raises(PlanError, match="disjoint"):
+        verify_bootstrap_ring_spec(
+            _spec(
+                gateway_config_dir="/var/lib/fleet-bootstrap/gateway/state/config",
+                gateway_state_dir="/var/lib/fleet-bootstrap/gateway/state",
+            )
         )
 
 

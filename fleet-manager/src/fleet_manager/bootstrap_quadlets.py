@@ -98,6 +98,9 @@ class BootstrapRingSpec:
     selinux_label: str = "Z"
     secret_prefix: str = "fleet-komodo"
     server_name: str | None = None
+    gateway_config_dir: str | None = None
+    gateway_state_dir: str | None = None
+    gateway_tls_dir: str | None = None
 
     @property
     def effective_podman_socket(self) -> str:
@@ -108,6 +111,18 @@ class BootstrapRingSpec:
     @property
     def effective_server_name(self) -> str:
         return self.server_name if self.server_name is not None else self.controller
+
+    @property
+    def effective_gateway_config_dir(self) -> str:
+        if self.gateway_config_dir is not None:
+            return self.gateway_config_dir
+        return f"{self.state_root}/gateway/config"
+
+    @property
+    def effective_gateway_state_dir(self) -> str:
+        if self.gateway_state_dir is not None:
+            return self.gateway_state_dir
+        return f"{self.state_root}/gateway/state"
 
     @property
     def linger_command(self) -> str:
@@ -151,6 +166,19 @@ def verify_bootstrap_ring_spec(spec: BootstrapRingSpec) -> dict[str, Any]:
         raise PlanError("Bootstrap ring podman_socket UID must match service_uid")
 
     state_root = _validate_abs_posix(spec.state_root, "bootstrap ring state_root")
+    gw_config_dir = _validate_abs_posix(
+        spec.effective_gateway_config_dir, "bootstrap ring gateway_config_dir"
+    )
+    gw_state_dir = _validate_abs_posix(
+        spec.effective_gateway_state_dir, "bootstrap ring gateway_state_dir"
+    )
+    gw_dirs = [gw_config_dir, gw_state_dir]
+    if spec.gateway_tls_dir is not None:
+        gw_dirs.append(_validate_abs_posix(spec.gateway_tls_dir, "bootstrap ring gateway_tls_dir"))
+    for idx, first in enumerate(gw_dirs):
+        for second in gw_dirs[idx + 1:]:
+            if first == second or first.startswith(second + "/") or second.startswith(first + "/"):
+                raise PlanError("Bootstrap ring gateway config, state, and TLS directories must be disjoint")
     env_files = (
         _validate_abs_posix(spec.gateway_env_file, "bootstrap ring gateway_env_file"),
         _validate_abs_posix(spec.core_env_file, "bootstrap ring core_env_file"),
@@ -182,6 +210,9 @@ def verify_bootstrap_ring_spec(spec: BootstrapRingSpec) -> dict[str, Any]:
         "linger_command": spec.linger_command,
         "podman_socket": socket_path,
         "state_root": state_root,
+        "gateway_config_dir": gw_config_dir,
+        "gateway_state_dir": gw_state_dir,
+        "gateway_tls_dir": spec.gateway_tls_dir,
         "network_name": spec.network_name,
         "core_port": spec.core_port,
         "secrets": secrets,
@@ -196,6 +227,10 @@ def _vol(source: str, target: str, *, selinux_label: str, read_only: bool = Fals
         opts.append(selinux_label)
     suffix = ":" + ",".join(opts) if opts else ""
     return f"Volume={source}:{target}{suffix}"
+
+
+def _shared_selinux_label(selinux_label: str) -> str:
+    return "z" if selinux_label in ("Z", "z") else "none"
 
 
 def _assert_no_plaintext_secret_env(unit_name: str, content: str) -> None:
@@ -240,7 +275,17 @@ def _render_network(spec: BootstrapRingSpec) -> str:
 
 
 def _render_gateway(spec: BootstrapRingSpec) -> str:
-    gw_state = f"{spec.state_root}/gateway"
+    gw_config = spec.effective_gateway_config_dir
+    gw_state = spec.effective_gateway_state_dir
+    mounts = [
+        _vol(gw_config, "/config", selinux_label=spec.selinux_label, read_only=True),
+        *(
+            [_vol(spec.gateway_tls_dir, "/run/tls", selinux_label=spec.selinux_label, read_only=True)]
+            if spec.gateway_tls_dir is not None
+            else []
+        ),
+        _vol(gw_state, "/state", selinux_label=spec.selinux_label),
+    ]
     lines = [
         "# Managed by fleet-manager bootstrap-quadlets; do not edit by hand.",
         f"# Domain: {spec.domain}  Controller: {spec.controller}",
@@ -256,7 +301,7 @@ def _render_gateway(spec: BootstrapRingSpec) -> str:
         f"User={spec.service_uid}:{spec.service_gid}",
         f"UserNS=keep-id:uid={spec.service_uid},gid={spec.service_gid}",
         f"EnvironmentFile={spec.gateway_env_file}",
-        _vol(gw_state, "/var/lib/fleet-gateway", selinux_label=spec.selinux_label),
+        *mounts,
         "Network=host",
         "ReadOnly=true",
         "NoNewPrivileges=true",
@@ -350,7 +395,7 @@ def _render_core(spec: BootstrapRingSpec) -> str:
         f"Environment=KOMODO_HOST=http://127.0.0.1:{spec.core_port}",
         "Environment=KOMODO_LOCAL_AUTH=true",
         "Environment=KOMODO_DISABLE_USER_REGISTRATION=true",
-        _vol(keys_dir, "/config/keys", selinux_label=spec.selinux_label),
+        _vol(keys_dir, "/config/keys", selinux_label=_shared_selinux_label(spec.selinux_label)),
         _vol(backups_dir, "/backups", selinux_label=spec.selinux_label),
         "NoNewPrivileges=true",
         "Label=komodo.skip=true",
@@ -396,9 +441,10 @@ def _render_periphery(spec: BootstrapRingSpec) -> str:
         f"Environment=PERIPHERY_ROOT_DIRECTORY={periphery_root}",
         "Environment=PERIPHERY_DISABLE_TERMINALS=true",
         "Environment=PERIPHERY_DISABLE_CONTAINER_TERMINALS=true",
-        _vol(keys_dir, "/config/keys", selinux_label=spec.selinux_label),
+        _vol(keys_dir, "/config/keys", selinux_label=_shared_selinux_label(spec.selinux_label)),
         _vol(periphery_root, periphery_root, selinux_label=spec.selinux_label),
-        _vol(socket_path, "/var/run/docker.sock", selinux_label=spec.selinux_label),
+        _vol(socket_path, "/var/run/docker.sock", selinux_label="none"),
+        "SecurityLabelDisable=true",
         "NoNewPrivileges=true",
         "Label=komodo.skip=true",
         "Label=io.fleet-manager.ring=bootstrap",

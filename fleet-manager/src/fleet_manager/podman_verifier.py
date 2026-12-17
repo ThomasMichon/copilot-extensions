@@ -94,7 +94,7 @@ def verify_podman_container_limits(
 
     if host_config.get("Privileged") is not False:
         raise PlanError("Podman container must not run privileged")
-    if host_config.get("PidMode", "") not in ("", None):
+    if host_config.get("PidMode", "") not in ("", None, "private"):
         raise PlanError("Podman container PidMode must remain isolated")
     if host_config.get("UsernsMode", "") == "host":
         raise PlanError("Podman rootless container cannot disable user namespace isolation")
@@ -238,6 +238,75 @@ def _parse_env(items: object) -> dict[str, str]:
     return result
 
 
+def _is_valid_posix_path_value(value: str) -> bool:
+    if not value or len(value) > 512 or not value.startswith("/"):
+        return False
+    if any(ord(ch) < 32 for ch in value):
+        return False
+    parts = value.split("/")
+    return ".." not in parts and "." not in parts
+
+
+def _is_valid_default_path_env(value: str) -> bool:
+    if not value or len(value) > 4096 or any(ord(ch) < 32 for ch in value):
+        return False
+    entries = value.split(":")
+    return bool(entries) and all(_is_valid_posix_path_value(entry) for entry in entries)
+
+
+def _verify_podman_network(
+    container: Mapping[str, Any],
+    host: Mapping[str, Any],
+    expected_network: str,
+) -> None:
+    network_mode = host.get("NetworkMode")
+    net_settings = container.get("NetworkSettings")
+    attached = net_settings.get("Networks") if isinstance(net_settings, Mapping) else None
+    if network_mode == expected_network:
+        if attached is not None and (
+            not isinstance(attached, Mapping) or set(attached) != {expected_network}
+        ):
+            raise PlanError("Podman current container network attachment differs from selected workload")
+        return
+    if network_mode == "bridge":
+        if not isinstance(attached, Mapping) or set(attached) != {expected_network}:
+            raise PlanError("Podman current container bridge network attachment differs from selected workload")
+        return
+    raise PlanError("Podman current container runtime policy differs from selected workload")
+
+
+def _verify_podman_environment(
+    observed_env: Mapping[str, str],
+    expected_env: Mapping[str, str],
+    *,
+    container_id: str,
+    config_hostname: object,
+) -> None:
+    for key, expected_value in expected_env.items():
+        if observed_env.get(key) != expected_value:
+            raise PlanError("Podman current container command or image configuration changed")
+    extra_keys = set(observed_env) - set(expected_env)
+    allowed_hostnames = {container_id[:12]}
+    if isinstance(config_hostname, str) and config_hostname:
+        allowed_hostnames.add(config_hostname)
+    for key in extra_keys:
+        val = observed_env[key]
+        if key == "container":
+            if val != "podman":
+                raise PlanError("Podman current container command or image configuration changed")
+        elif key == "HOSTNAME":
+            if val not in allowed_hostnames:
+                raise PlanError("Podman current container command or image configuration changed")
+        elif key == "HOME":
+            if not _is_valid_posix_path_value(val):
+                raise PlanError("Podman current container command or image configuration changed")
+        elif key == "PATH":
+            if not _is_valid_default_path_env(val):
+                raise PlanError("Podman current container command or image configuration changed")
+        else:
+            raise PlanError("Podman current container command or image configuration changed")
+
+
 def verify_podman_periphery_readback(
     container: object,
     *,
@@ -314,9 +383,9 @@ def verify_podman_periphery_readback(
     restart_policy = host.get("RestartPolicy")
     if (restart_policy != {"Name": "unless-stopped", "MaximumRetryCount": 0}
             or host.get("CapAdd") not in allowed_caps
-            or host.get("PortBindings") not in (None, {})
-            or host.get("NetworkMode") != expected_project + "_default"):
+            or host.get("PortBindings") not in (None, {})):
         raise PlanError("Podman current container runtime policy differs from selected workload")
+    _verify_podman_network(container, host, expected_project + "_default")
 
     limits = verify_podman_container_limits(
         host,
@@ -338,9 +407,14 @@ def verify_podman_periphery_readback(
     if require_non_root_user and observed_user in ("", "0", "root", "0:0", "root:root"):
         raise PlanError("Podman rootless container requires an explicit non-root user")
 
-    if (_parse_env(config.get("Env") or []) != expected_env
-            or any((config.get(key) or []) != (image_config.get(key) or [])
-                   for key in ("Cmd", "Entrypoint"))
+    _verify_podman_environment(
+        _parse_env(config.get("Env") or []),
+        expected_env,
+        container_id=container_id,
+        config_hostname=config.get("Hostname"),
+    )
+    if (any((config.get(key) or []) != (image_config.get(key) or [])
+            for key in ("Cmd", "Entrypoint"))
             or observed_user != image_config.get("User", "")
             or config.get("Tty") is not trusted_systemd):
         raise PlanError("Podman current container command or image configuration changed")

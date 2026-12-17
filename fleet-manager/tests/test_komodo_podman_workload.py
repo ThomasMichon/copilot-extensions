@@ -275,19 +275,28 @@ def test_verify_podman_container_limits_nanocpus_cpuquota_and_contradictions() -
             expected_memory_bytes=536870912,
         )
 
-    # Privileged, host PidMode, and host UsernsMode refuse
+    # Podman PidMode="private" is isolated and accepted
+    res_private_pid = verify_podman_container_limits(
+        {**base_host, "PidMode": "private", "NanoCpus": 1000_000_000},
+        expected_cpu_millis=1000,
+        expected_memory_bytes=536870912,
+    )
+    assert res_private_pid["effective_cpu_millis"] == 1000
+
+    # Privileged, host/shared PidMode, and host UsernsMode refuse
     with pytest.raises(PlanError, match="privileged"):
         verify_podman_container_limits(
             {**base_host, "Privileged": True, "NanoCpus": 1000_000_000},
             expected_cpu_millis=1000,
             expected_memory_bytes=536870912,
         )
-    with pytest.raises(PlanError, match="PidMode"):
-        verify_podman_container_limits(
-            {**base_host, "PidMode": "host", "NanoCpus": 1000_000_000},
-            expected_cpu_millis=1000,
-            expected_memory_bytes=536870912,
-        )
+    for bad_pid_mode in ("host", "container:other-id", "ns:/proc/1/ns/pid"):
+        with pytest.raises(PlanError, match="PidMode"):
+            verify_podman_container_limits(
+                {**base_host, "PidMode": bad_pid_mode, "NanoCpus": 1000_000_000},
+                expected_cpu_millis=1000,
+                expected_memory_bytes=536870912,
+            )
     with pytest.raises(PlanError, match="user namespace"):
         verify_podman_container_limits(
             {**base_host, "UsernsMode": "host", "NanoCpus": 1000_000_000},
@@ -455,6 +464,175 @@ def test_verify_podman_periphery_readback_selinux_socket_and_non_root_checks() -
                 "/app/config/settings.toml": ("/srv/configs/example-stack/settings.toml", "Z"),
             },
         )
+
+
+def test_podman_compat_api_fixture_bridge_network_private_pid_and_runtime_env() -> None:
+    """Representative Podman 5.x Docker-compat inspect payload passes while drift fails closed."""
+    container_id = "ab12cd34ef56" + "0" * 52
+    image: dict[str, Any] = {
+        "Id": RAW_IMAGE_HEX,
+        "Config": {"Env": ["APP_ROLE=worker"], "User": "1000:1000", "Cmd": ["run"], "Entrypoint": []},
+    }
+    podman_container: dict[str, Any] = {
+        "Id": container_id,
+        "Image": RAW_IMAGE_HEX,
+        "State": {
+            "Running": True,
+            "Status": "running",
+            "Paused": False,
+            "Restarting": False,
+            "Dead": False,
+            "Pid": 55,
+            "StartedAt": "2026-06-01T00:00:00Z",
+        },
+        "Config": {
+            "Hostname": "ab12cd34ef56",
+            "Image": IMAGE,
+            "User": "1000:1000",
+            "Env": [
+                "APP_ROLE=worker",
+                "container=podman",
+                "HOSTNAME=ab12cd34ef56",
+                "HOME=/home/svc-example",
+                "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            ],
+            "Cmd": ["run"],
+            "Entrypoint": [],
+            "Tty": False,
+            "Labels": {
+                "fleet-manager.owner": "owner-ref",
+                "com.docker.compose.project": "example-stack",
+                "com.docker.compose.service": "worker",
+            },
+        },
+        "HostConfig": {
+            "Privileged": False,
+            "RestartPolicy": {"Name": "unless-stopped", "MaximumRetryCount": 0},
+            "Memory": 536870912,
+            "MemorySwap": 536870912,
+            "NanoCpus": 0,
+            "CpuQuota": 100000,
+            "CpuPeriod": 100000,
+            "CapAdd": [],
+            "PidMode": "private",
+            "PortBindings": {},
+            "Tmpfs": {},
+            "NetworkMode": "bridge",
+        },
+        "NetworkSettings": {
+            "Networks": {
+                "example-stack_default": {"NetworkID": "net-1"},
+            },
+        },
+        "Mounts": [
+            {
+                "Type": "volume",
+                "Name": "home-a",
+                "Destination": "/home/vscode",
+                "RW": True,
+                "Source": "/home/svc-example/.local/share/containers/storage/volumes/home-a/_data",
+            },
+        ],
+    }
+    expected_vols = {
+        "/home/vscode": ("home-a", "/home/svc-example/.local/share/containers/storage/volumes/home-a/_data", False),
+    }
+
+    res = verify_podman_periphery_readback(
+        podman_container,
+        image=image,
+        expected_image=IMAGE,
+        expected_image_id=IMAGE_ID,
+        expected_cpu_millis=1000,
+        expected_memory_bytes=536870912,
+        expected_owner="owner-ref",
+        expected_project="example-stack",
+        expected_service="worker",
+        expected_volumes=expected_vols,
+        podman_socket=PODMAN_SOCK,
+    )
+    assert res["effective_cpu_millis"] == 1000
+
+    # NetworkMode="bridge" MUST fail closed when NetworkSettings has extra/wrong/missing networks
+    bad_network_cases: tuple[dict[str, dict[str, Any]] | None, ...] = (
+        None,
+        {},
+        {"foreign_default": {}},
+        {"example-stack_default": {}, "extra_net": {}},
+    )
+    for bad_networks in bad_network_cases:
+        bad_net = deepcopy(podman_container)
+        if bad_networks is None:
+            bad_net.pop("NetworkSettings")
+        else:
+            bad_net["NetworkSettings"] = {"Networks": bad_networks}
+        with pytest.raises(PlanError, match="network attachment"):
+            verify_podman_periphery_readback(
+                bad_net,
+                image=image,
+                expected_image=IMAGE,
+                expected_image_id=IMAGE_ID,
+                expected_cpu_millis=1000,
+                expected_memory_bytes=536870912,
+                expected_owner="owner-ref",
+                expected_project="example-stack",
+                expected_service="worker",
+                expected_volumes=expected_vols,
+                podman_socket=PODMAN_SOCK,
+            )
+
+    # Host / none network modes still refused
+    for bad_mode in ("host", "none"):
+        bad_mode_ctr = deepcopy(podman_container)
+        bad_mode_ctr["HostConfig"]["NetworkMode"] = bad_mode
+        with pytest.raises(PlanError, match="runtime policy"):
+            verify_podman_periphery_readback(
+                bad_mode_ctr,
+                image=image,
+                expected_image=IMAGE,
+                expected_image_id=IMAGE_ID,
+                expected_cpu_millis=1000,
+                expected_memory_bytes=536870912,
+                expected_owner="owner-ref",
+                expected_project="example-stack",
+                expected_service="worker",
+                expected_volumes=expected_vols,
+                podman_socket=PODMAN_SOCK,
+            )
+
+    # Arbitrary extra env var, wrong container value, or mismatched HOSTNAME fail closed
+    for bad_env_entry in ("INJECTED=1", "container=lxc", "HOSTNAME=wronghost123"):
+        bad_env_ctr = deepcopy(podman_container)
+        base_env = [e for e in bad_env_ctr["Config"]["Env"] if not e.startswith(bad_env_entry.split("=")[0] + "=")]
+        base_env.append(bad_env_entry)
+        bad_env_ctr["Config"]["Env"] = base_env
+        with pytest.raises(PlanError, match="image configuration changed"):
+            verify_podman_periphery_readback(
+                bad_env_ctr,
+                image=image,
+                expected_image=IMAGE,
+                expected_image_id=IMAGE_ID,
+                expected_cpu_millis=1000,
+                expected_memory_bytes=536870912,
+                expected_owner="owner-ref",
+                expected_project="example-stack",
+                expected_service="worker",
+                expected_volumes=expected_vols,
+                podman_socket=PODMAN_SOCK,
+            )
+
+
+def test_companion_service_spec_canonicalizes_raw_hex_image_id() -> None:
+    raw_hex = "2" * 64
+    comp = CompanionServiceSpec(
+        name="metrics-relay",
+        image=COMP_IMAGE_A,
+        image_id=raw_hex,
+        cpu_millis=250,
+        memory_bytes=134217728,
+    )
+    assert comp.image_id == "sha256:" + raw_hex
+    assert comp.as_dict()["image_id"] == "sha256:" + raw_hex
 
 
 def test_spec_validation_refuses_interpolation_unsafe_mounts_secrets_and_missing_records() -> None:
