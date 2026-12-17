@@ -661,14 +661,20 @@ def ensure(
                 master_handoff = True
                 incumbent_grace_deadline = None
             if result is None and child is None and not master_handoff:
+                after_grace = False
                 if arguments[1:2] != ["serve"] or os.name == "nt":
-                    if incumbent_grace_deadline is not None and time.monotonic() < incumbent_grace_deadline:
-                        time.sleep(0.1)
-                        continue
+                    if incumbent_grace_deadline is not None:
+                        now = time.monotonic()
+                        if now < incumbent_grace_deadline:
+                            time.sleep(0.1)
+                            continue
+                        if now >= deadline:
+                            raise RuntimeError("classic completed-cycle readiness remains unconfirmed")
+                        after_grace = True
                     remaining = max(0.5, deadline - time.monotonic())
                     census_timeout = (
                         min(HANDOFF_GRACE_SECONDS, remaining)
-                        if arguments[1:2] == ["serve"] and incumbent_grace_deadline is None
+                        if arguments[1:2] == ["serve"] and not after_grace
                         else min(15.0, remaining)
                     )
                     try:
@@ -705,11 +711,12 @@ def ensure(
                             master_handoff = True
                             time.sleep(0.1)
                             continue
-                environment = dict(os.environ, **{PROFILE_ENV: str(profile), GENERATION_ENV: generation})
-                child = spawn_dispatch_daemon(
-                    [resolve_own_runtime_python(), "-m", "agent_dispatch", *arguments],
-                    log_name="supervise-service.log", env=environment, cwd=root,
-                )
+                if not after_grace or time.monotonic() < deadline:
+                    environment = dict(os.environ, **{PROFILE_ENV: str(profile), GENERATION_ENV: generation})
+                    child = spawn_dispatch_daemon(
+                        [resolve_own_runtime_python(), "-m", "agent_dispatch", *arguments],
+                        log_name="supervise-service.log", env=environment, cwd=root,
+                    )
             if child is not None and child.poll() is not None:
                 raise RuntimeError("classic supervisor exited before a completed cycle")
             if time.monotonic() >= deadline:
