@@ -159,16 +159,34 @@ async def decisions_ask(
             timeout_ms=body.timeout_ms,
         )
     except DecisionRpcError as exc:
-        status = (
-            429
-            if exc.kind == "rateLimited"
-            else (400 if exc.kind in ("invalidRequest", "tooLarge") else 503)
+        raise _decision_http_error(exc) from exc
+
+
+@router.post("/api/v1/decisions/ask-once")
+async def decisions_ask_once(
+    body: RawDecisionAskRequest, request: Request,
+) -> dict[str, Any]:
+    """Single attempt with no retry or alternate-model fallback."""
+    if body.timeout_ms is not None and body.timeout_ms > 2500:
+        raise HTTPException(status_code=400, detail="Single-attempt timeout exceeds 2500ms")
+    try:
+        return await get_decision_client(request).ask_once(
+            context=body.context, questions=body.questions, model=body.model,
+            timeout_ms=body.timeout_ms if body.timeout_ms is not None else 2500,
         )
-        raise HTTPException(
-            status_code=status,
-            detail={
-                "kind": exc.kind,
-                "message": str(exc),
-                "retry_after_ms": exc.retry_after_ms,
-            },
-        ) from exc
+    except DecisionRpcError as exc:
+        raise _decision_http_error(exc) from exc
+
+
+def _decision_http_error(exc: DecisionRpcError) -> HTTPException:
+    status = 429 if exc.kind == "rateLimited" else (
+        400 if exc.kind in ("invalidRequest", "tooLarge") else 503
+    )
+    return HTTPException(
+        status_code=status,
+        detail={
+            "kind": exc.kind,
+            "message": str(exc),
+            "retry_after_ms": exc.retry_after_ms,
+        },
+    )

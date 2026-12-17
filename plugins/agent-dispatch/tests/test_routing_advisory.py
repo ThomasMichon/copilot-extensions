@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import argparse
+import json
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -10,6 +13,9 @@ from typing import Any
 import httpx
 import pytest
 
+from agent_dispatch import __main__ as cli
+from agent_dispatch import routing_advisory_cli
+from agent_dispatch.client import DispatchClient
 from agent_dispatch.pool_instances import PoolInstanceDefinition
 from agent_dispatch.queue import TaskQueue
 from agent_dispatch.queue_common import Task
@@ -123,6 +129,36 @@ def test_advisory_snapshot_api_requires_control_authority_and_exact_lane(tmp_pat
         assert queue.get(task.id) == task
 
 
+def test_cli_carries_control_auth_without_autostart_or_failover(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    def resolve(args: argparse.Namespace, *, read_only: bool) -> tuple[str, str]:
+        assert read_only
+        return ("http://coordinator.example", "data")
+
+    def open_client(url: str, **kwargs: Any) -> DispatchClient:
+        def send(req: httpx.Request) -> httpx.Response:
+            assert req.method == "GET"
+            assert req.headers["Authorization"] == CONTROL["Authorization"]
+            return httpx.Response(200, json=_snapshot())
+
+        return DispatchClient(url, transport=httpx.MockTransport(send), **kwargs)
+
+    monkeypatch.setattr(routing_advisory_cli, "_core", lambda: cli)
+    monkeypatch.setattr(cli, "_resolve_client_target", resolve)
+    monkeypatch.setattr(cli, "DispatchClient", open_client)
+    failure = lambda _: pytest.fail("read-only advisory must not start or fail over")  # noqa: E731
+    monkeypatch.setattr(cli, "_ensure_local_coordinator", failure)
+    monkeypatch.setattr(cli, "_should_ssh_failover", failure)
+    monkeypatch.setattr(routing_advisory_cli, "_bridge_ask", lambda _: _response())
+    result = routing_advisory_cli.run_advisory(argparse.Namespace(
+        routing_mode="next", subject_id="charter", model=MODELS[0],
+        repo="example/tools", control_token="control",
+    ))
+    assert result == 0
+    assert json.loads(capsys.readouterr().out)["selected"] == ["original-task-id"]
+
+
 def test_next_candidates_require_accepted_parent_and_exclude_held_work(
     admission: SimpleNamespace,  # noqa: F811 -- pytest fixture
 ) -> None:
@@ -134,11 +170,22 @@ def test_next_candidates_require_accepted_parent_and_exclude_held_work(
     )
     charter = accept(admission)  # type: ignore[no-untyped-call]
     ready = queue.create("Ready", repo=repo, standing_parent_id=charter.id)
+    other = queue.create("Other exclusion", repo=repo, standing_parent_id=charter.id,
+                         excludes=["worktree:other"])
+    queue.create("Explicitly barred", repo=repo, standing_parent_id=charter.id,
+                 excludes=[f"worktree:{admission.workspace.worktree}"])
     held = queue.create("Held", repo=repo, standing_parent_id=charter.id)
     queue.set_hold(held.id, reason="Review prerequisite", actor="operator")
     queue.create("Different worktree", repo=repo, standing_parent_id=charter.id,
                  target_worktree="not-assigned-worktree")
     queue.create("Unrelated work", repo=repo)
     snapshot = read_candidates(queue, "next", charter.id, repo)
-    assert [candidate.ref for candidate in snapshot.candidates] == [(ready.id,)]
+    assert {candidate.ref for candidate in snapshot.candidates} == {(ready.id,), (other.id,)}
     assert queue.get(ready.id) == ready
+    changed = queue.reconcile_standing_charter(
+        charter.title, replace(admission.declaration, materialization_ref="roles/other"),
+        repo=repo, expected_revision=charter.standing_revision,
+    )
+    assert read_candidates(queue, "next", changed.id, repo).unavailable == (
+        "standing_charter_not_available"
+    )

@@ -45,6 +45,8 @@ decision backend, never prompts, payloads, session IDs, or worktree paths;
 use it only in lanes whose metadata is approved for that backend. The
 default model is `microsoft-decision-1-1`, with an explicit
 `--model gpt-6-luna-decisions` alternative and no automatic replay.
+A Bridge without the single-attempt route yields `defer`; the preview never
+falls back to the older retrying route.
 A large, changed, or unreadable candidate set, a refusal, or a low-confidence
 or close result yields `defer`. A suggestion is not an admission receipt;
 the normal claim, placement, start, and recovery fences remain authoritative.

@@ -57,7 +57,7 @@ def _bridge_ask(request: dict[str, Any]) -> object:
         timeout=3.5, trust_env=False, follow_redirects=False,
         headers={"Authorization": build_authorization_header(token)},
     ) as client:
-        response = client.post(f"{url}/api/v1/decisions/ask", json=request)
+        response = client.post(f"{url}/api/v1/decisions/ask-once", json=request)
         response.raise_for_status()
         return response.json()
 
@@ -182,7 +182,9 @@ def recommend(
 def run_advisory(args: argparse.Namespace) -> int:
     core = _core()
     try:
-        with core._client(args, ensure=False, allow_ssh_failover=False, read_only=True) as client:
+        with core._client(
+            args, ensure=False, allow_ssh_failover=False, read_only=True, control_read=True,
+        ) as client:
             def read() -> object:
                 return client._unwrap(client._http.get(
                     f"/routing-advisory/{args.routing_mode}",

@@ -425,6 +425,9 @@ class PersistentDecisionClient:
         try:
             proc.stdin.write(frame)
             await asyncio.wait_for(proc.stdin.drain(), timeout=min(5.0, timeout_s))
+        except asyncio.CancelledError:
+            await self._cleanup_process_locked()
+            raise
         except (OSError, asyncio.TimeoutError, TimeoutError) as exc:
             await self._cleanup_process_locked()
             raise DecisionRpcError(
@@ -516,6 +519,27 @@ class PersistentDecisionClient:
         result = await self.call_rpc("models.list", {})
         models = result.get("decisionModels")
         return [m for m in models if isinstance(m, dict)] if isinstance(models, list) else []
+
+    async def ask_once(
+        self, *, context: dict[str, Any], questions: list[dict[str, Any]],
+        model: str | None = None, timeout_ms: int,
+    ) -> dict[str, Any]:
+        """Use exactly one resident RPC attempt, including time spent waiting for its lock."""
+        params = {
+            "model": model or self._config.primary_model,
+            "context": context, "questions": questions, "timeoutMs": timeout_ms,
+        }
+
+        async def send() -> dict[str, Any]:
+            async with self._io_lock:
+                return await self._send_once_locked(
+                    "decisions.ask", params, timeout_s=timeout_ms / 1000,
+                )
+
+        try:
+            return await asyncio.wait_for(send(), timeout=(timeout_ms / 1000) + 0.5)
+        except (asyncio.TimeoutError, TimeoutError) as exc:
+            raise DecisionRpcError("Single-attempt decision exceeded its deadline", kind="timeout") from exc
 
     async def ask(
         self,

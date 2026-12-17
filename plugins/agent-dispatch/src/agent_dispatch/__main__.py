@@ -321,7 +321,7 @@ def _should_ssh_failover(args: argparse.Namespace) -> str | None:
 
 def _client(
     args: argparse.Namespace, *, ensure: bool = True,
-    allow_ssh_failover: bool = True, read_only: bool = False,
+    allow_ssh_failover: bool = True, read_only: bool = False, control_read: bool = False,
 ) -> DispatchClient:
     from .task_worker_cli import task_worker
 
@@ -361,7 +361,7 @@ def _client(
     use_shared_control = bool(getattr(args, "shared", False)) or authority == "central" or (
         authority == "legacy" and shared_url() is not None and url == shared_url()
     )
-    control = None if read_only else control_token_source(
+    control = None if read_only and not control_read else control_token_source(
         args, shared_control_token if use_shared_control else client_control_token,
         shared=use_shared_control,
     )

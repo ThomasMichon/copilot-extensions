@@ -132,6 +132,7 @@ def _standing_scope(task: Task) -> tuple[str, str] | None:
         or task.awaiting_steer or standing.get("lifecycle") != "active"
         or not isinstance(accepted, dict) or not isinstance(declaration, dict)
         or accepted.get("generation") != task.generation
+        or accepted.get("materialization_ref") != declaration.get("materialization_ref")
         or accepted.get("source_revision") != declaration.get("source_revision")
         or accepted.get("materialization_revision")
         != declaration.get("expected_materialization_revision")
@@ -174,7 +175,8 @@ def _next_snapshot(
     for row in rows:
         task = queue._fetch(conn, row["id"])
         if (
-            task is None or not set(task.requires) <= proven or task.excludes
+            task is None or not set(task.requires) <= proven
+            or _uncertain_or_matching_exclusion(task.excludes, proven)
             or not machine_matches(task.target_machine, machine)
             or task.target_worktree not in (None, worktree)
             or not _finite_available(queue, conn, task, now)
@@ -186,6 +188,24 @@ def _next_snapshot(
         if len(candidates) > MAX_CANDIDATES:
             return snapshot(unavailable="candidate_set_too_large")
     return snapshot(tuple(candidates), None if candidates else "no_available_child")
+
+
+def _uncertain_or_matching_exclusion(exclusions: list[str], scope: set[str]) -> bool:
+    qualified = {token.partition(":")[0] for token in scope}
+    for exclusion in exclusions:
+        dimension, _, value = exclusion.partition(":")
+        if dimension not in qualified or not value:
+            return True
+        if exclusion in scope or (
+            dimension == "machine"
+            and any(
+                token.startswith("machine:")
+                and machine_matches(value, token.partition(":")[2])
+                for token in scope
+            )
+        ):
+            return True
+    return False
 
 
 def read_candidates(
