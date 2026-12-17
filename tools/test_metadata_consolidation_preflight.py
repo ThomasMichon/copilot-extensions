@@ -197,7 +197,13 @@ def test_source_keeps_job_permissions_and_promotion_consumer(
     signal_original.pop("concurrency", None)
     signal_original["run-name"] = (
         "Pull request signal ${{ github.event.before || "
-        "(github.event_name == 'pull_request_review' && github.event.action || '') }}"
+        "(github.event_name == 'pull_request_review' && github.event.action) || "
+        "(github.event_name == 'pull_request' && "
+        "(github.event.action == 'labeled' || github.event.action == 'unlabeled') && 'label') || "
+        "(github.event_name == 'pull_request' && github.event.action == 'edited' && "
+        "github.event.changes != null && github.event.changes.base == null && "
+        "(github.event.changes.title != null || github.event.changes.body != null) && 'metadata') "
+        "|| '' }}"
     )
     assert signal_current == signal_original
     assert metadata_workflows[SIGNAL]["permissions"] == {}
