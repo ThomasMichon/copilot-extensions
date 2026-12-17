@@ -39,6 +39,7 @@ class SpokeConnection:
     epoch: str
     send_frame: Callable[[dict[str, Any]], Awaitable[None]]
     on_drop: Callable[[], None] | None = None
+    on_close: Callable[[], None] | None = None
 
 
 class FederationRpcRouter:
@@ -57,17 +58,27 @@ class FederationRpcRouter:
         send_frame: Callable[[dict[str, Any]], Awaitable[None]],
         *,
         on_drop: Callable[[], None] | None = None,
+        on_close: Callable[[], None] | None = None,
     ) -> SpokeConnection:
         """Bind the active link for *spoke_id*, superseding any older link."""
         conn = SpokeConnection(
-            spoke_id=spoke_id, epoch=epoch, send_frame=send_frame, on_drop=on_drop
+            spoke_id=spoke_id,
+            epoch=epoch,
+            send_frame=send_frame,
+            on_drop=on_drop,
+            on_close=on_close,
         )
         previous = self._connections.get(spoke_id)
         self._connections[spoke_id] = conn
-        if previous is not None and previous.epoch != epoch:
+        if previous is not None:
+            # Settle in-flight RPCs on EVERY replacement (including same-epoch
+            # reconnects) because ingress rejects replies arriving on the
+            # superseded link.
             self._fail_pending_for_spoke(
-                spoke_id, f"Spoke {spoke_id!r} reconnected under a new epoch"
+                spoke_id, f"Spoke {spoke_id!r} replaced its active link"
             )
+            if previous.on_close is not None:
+                previous.on_close()
         return conn
 
     def unregister_connection(self, spoke_id: str, *, connection: SpokeConnection) -> bool:

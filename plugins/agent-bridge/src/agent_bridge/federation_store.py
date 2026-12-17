@@ -944,7 +944,13 @@ class FederationHubStore:
 
     def resolve_spoke_for_session(self, session_id: str) -> str | None:
         with self._lock:
-            return self._session_owner.get(session_id)
+            owner = self._session_owner.get(session_id)
+            if owner is not None:
+                return owner
+            for s_id, sid in reversed(self._session_logs):
+                if sid == session_id:
+                    return s_id
+            return None
 
     def resolve_spoke_for_live_session(self, handle: str) -> str | None:
         """Resolve owning spoke consistently with resolve_live_session()."""
@@ -953,6 +959,10 @@ class FederationHubStore:
             owner = resolved.get("spoke_id")
             if isinstance(owner, str) and owner:
                 return owner
+        with self._lock:
+            for s_id, sid in reversed(self._live_logs):
+                if sid == handle:
+                    return s_id
         return None
 
     def resolve_spoke_for_worktree(self, worktree_id: str) -> str | None:

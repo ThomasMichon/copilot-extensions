@@ -118,20 +118,30 @@ async def spoke_ws_ingress(ws: WebSocket) -> None:
         bound_epoch = epoch
         ws_exiting = False
 
-        async def _close_dropped_ws() -> None:
+        async def _close_ws(code: int, reason: str) -> None:
             with contextlib.suppress(Exception):
-                await ws.close(code=1011, reason="RPC transport dropped")
+                await ws.close(code=code, reason=reason)
+
+        def _on_close() -> None:
+            if not ws_exiting:
+                with contextlib.suppress(RuntimeError):
+                    asyncio.get_running_loop().create_task(
+                        _close_ws(4409, "Superseded spoke connection"),
+                        name=f"close-superseded-spoke-ws-{bound_spoke_id}",
+                    )
 
         def _on_drop() -> None:
             store.mark_disconnected(bound_spoke_id, epoch=bound_epoch)
             if not ws_exiting:
                 with contextlib.suppress(RuntimeError):
                     asyncio.get_running_loop().create_task(
-                        _close_dropped_ws(),
+                        _close_ws(1011, "RPC transport dropped"),
                         name=f"close-dropped-spoke-ws-{bound_spoke_id}",
                     )
 
-        conn = rpc.register_connection(spoke_id, epoch, _send_json, on_drop=_on_drop)
+        conn = rpc.register_connection(
+            spoke_id, epoch, _send_json, on_drop=_on_drop, on_close=_on_close
+        )
         await _send_json(ack.model_dump(mode="json"))
 
         while True:
@@ -233,11 +243,32 @@ async def spoke_http_events(spoke_id: str, request: Request) -> dict[str, Any]:
     return {"ok": True, "ingested": ingested}
 
 
+@ingress_router.post("/api/v1/federation/spokes/{spoke_id}/heartbeat")
+async def spoke_http_heartbeat(
+    spoke_id: str,
+    request: Request,
+    epoch: str | None = Query(default=None),
+) -> dict[str, Any]:
+    _require_spoke_auth(request, spoke_id=spoke_id)
+    body = await _json_body_optional(request)
+    effective_epoch = epoch
+    if effective_epoch is None and isinstance(body, dict):
+        raw_epoch = body.get("epoch")
+        if isinstance(raw_epoch, str) and raw_epoch.strip():
+            effective_epoch = raw_epoch.strip()
+    if not effective_epoch:
+        raise HTTPException(status_code=422, detail="epoch is required")
+    if not _hub_store(request.app).record_heartbeat(spoke_id, epoch=effective_epoch):
+        raise HTTPException(status_code=409, detail="Stale or unregistered spoke epoch")
+    return PongFrame(spoke_id=spoke_id).model_dump(mode="json")
+
+
 @ingress_router.get("/api/v1/federation/spokes/{spoke_id}/commands")
 async def spoke_http_commands(
     spoke_id: str,
     request: Request,
     epoch: str = Query(..., min_length=1),
+    keepalive_s: float = Query(default=15.0, gt=0.0, le=60.0),
 ) -> StreamingResponse:
     _require_spoke_auth(request, spoke_id=spoke_id)
     rpc = _hub_rpc(request.app)
@@ -247,15 +278,22 @@ async def spoke_http_commands(
     conn, queue = rpc.open_sse_command_channel(spoke_id, epoch)
 
     async def _gen() -> AsyncIterator[str]:
+        idle_elapsed = 0.0
         try:
             yield ": connected\n\n"
             while not _is_shutting_down(request.app):
                 if await request.is_disconnected():
                     return
+                step = min(0.5, keepalive_s)
                 try:
-                    item = await asyncio.wait_for(queue.get(), timeout=0.5)
+                    item = await asyncio.wait_for(queue.get(), timeout=step)
                 except asyncio.TimeoutError:
+                    idle_elapsed += step
+                    if idle_elapsed >= keepalive_s:
+                        idle_elapsed = 0.0
+                        yield ": keepalive\n\n"
                     continue
+                idle_elapsed = 0.0
                 if item is None:
                     return
                 rpc_id = item.get("rpc_id")

@@ -61,8 +61,20 @@ def _require_caller_auth(request: Request) -> None:
         raise HTTPException(status_code=403, detail="Invalid caller token")
 
 
-def _format_sse(evt: SseEvent, *, use_spoke_seq: bool = False) -> str:
-    payload = json.dumps(evt.data, separators=(",", ":"), default=str)
+def _format_sse(
+    evt: SseEvent,
+    *,
+    use_spoke_seq: bool = False,
+    continuity_id: str | None = None,
+) -> str:
+    envelope: dict[str, Any] = {
+        "event": evt.event,
+        "data": evt.data,
+        "timestamp": evt.timestamp,
+    }
+    if continuity_id:
+        envelope["continuity_id"] = continuity_id
+    payload = json.dumps(envelope, separators=(",", ":"), default=str)
     wire_id = evt.data.get("spoke_seq") if use_spoke_seq else None
     event_id = wire_id if isinstance(wire_id, int) and wire_id > 0 else evt.id
     return f"id: {event_id}\nevent: {evt.event}\ndata: {payload}\n\n"
@@ -84,8 +96,9 @@ def _is_shutting_down(app: Any) -> bool:
     return bool(server is not None and getattr(server, "should_exit", False))
 
 
-def _control_sse(code: str, message: str) -> str:
-    payload = {"code": code, "message": message, "action": "full_reconcile"}
+def _control_sse(code: str, message: str, **extra: Any) -> str:
+    payload: dict[str, Any] = {"code": code, "message": message, "action": "full_reconcile"}
+    payload.update(extra)
     return f"event: bridge_control\ndata: {json.dumps(payload, separators=(',', ':'))}\n\n"
 
 
@@ -99,6 +112,7 @@ async def _sse_from_log(
     filter_fn: Callable[[SseEvent], bool] | None = None,
     stop_on_event: str | None = None,
     use_spoke_seq: bool = False,
+    signal_gaps: bool = False,
     expected_continuity_id: str | None = None,
     get_continuity_id: Callable[[], str | None] | None = None,
 ) -> AsyncIterator[str]:
@@ -108,6 +122,8 @@ async def _sse_from_log(
             yield _control_sse(
                 "cursor_invalidated",
                 "federated spoke epoch changed before stream attachment",
+                prior_continuity_id=expected_continuity_id,
+                continuity_id=live_continuity,
             )
             return
 
@@ -118,6 +134,7 @@ async def _sse_from_log(
     wire_cursor = start
     current_log: EventLog | None = None
     wait_without_log = 0.0
+    gap_checked = False
     while not _is_shutting_down(app):
         if await is_disconnected():
             return
@@ -137,23 +154,47 @@ async def _sse_from_log(
             yield _control_sse(
                 "cursor_invalidated",
                 "federated event log replaced after spoke epoch change",
+                continuity_id=get_continuity_id() if get_continuity_id is not None else None,
             )
             internal_cursor = 0
             wire_cursor = 0
+            gap_checked = False
         current_log = event_log
         events = event_log.get_events(after=internal_cursor)
         if events:
+            live_cid = get_continuity_id() if get_continuity_id is not None else None
+            if use_spoke_seq and not gap_checked and (wire_cursor > 0 or signal_gaps):
+                first_seq = events[0].data.get("spoke_seq")
+                if isinstance(first_seq, int) and first_seq > wire_cursor + 1:
+                    yield _control_sse(
+                        "replay_gap",
+                        "requested cursor predates bounded hub event cache",
+                        after=wire_cursor,
+                        next_event_id=first_seq,
+                        continuity_id=live_cid,
+                    )
+                    return
+                gap_checked = True
             for evt in events:
                 internal_cursor = evt.id
                 if use_spoke_seq:
                     seq = evt.data.get("spoke_seq")
-                    if isinstance(seq, int) and seq <= wire_cursor:
-                        continue
                     if isinstance(seq, int):
+                        if seq <= wire_cursor:
+                            continue
+                        if (wire_cursor > 0 or signal_gaps) and seq > wire_cursor + 1:
+                            yield _control_sse(
+                                "replay_gap",
+                                "federated event sequence gap detected",
+                                after=wire_cursor,
+                                next_event_id=seq,
+                                continuity_id=live_cid,
+                            )
+                            return
                         wire_cursor = seq
                 if filter_fn is not None and not filter_fn(evt):
                     continue
-                yield _format_sse(evt, use_spoke_seq=use_spoke_seq)
+                yield _format_sse(evt, use_spoke_seq=use_spoke_seq, continuity_id=live_cid)
                 if stop_on_event is not None and evt.event == stop_on_event:
                     return
             continue
@@ -510,6 +551,9 @@ async def session_events(
     before: int | None = None,
     limit: int | None = None,
     continuity_id: str | None = None,
+    caller_id: str | None = None,
+    controlled: bool = False,
+    transient: bool = False,
     spoke_id: str | None = None,
 ) -> Response:
     _require_caller_auth(request)
@@ -523,9 +567,13 @@ async def session_events(
         query: dict[str, Any] = {"before": before}
         if limit is not None:
             query["limit"] = limit
+        if continuity_id is not None:
+            query["continuity_id"] = continuity_id
         return await _forward_rpc(
             request, owner, "GET", f"/api/v1/sessions/{session_id}/events", query=query
         )
+    if controlled and not caller_id:
+        raise HTTPException(status_code=400, detail="controlled stream requires caller_id")
     if (
         owner is None
         or (
@@ -534,7 +582,43 @@ async def session_events(
         )
     ):
         raise HTTPException(status_code=404, detail="Session not found")
-    start = _parse_after(request, after)
+    explicit_last_event_id = request.headers.get("Last-Event-ID", "").strip()
+    effective_continuity = continuity_id
+    if caller_id and not transient and after is None and not explicit_last_event_id:
+        rpc = _hub_rpc(request.app)
+        try:
+            cursor_resp = await rpc.dispatch_rpc(
+                owner,
+                "GET",
+                f"/api/v1/sessions/{session_id}/cursor",
+                query={"caller_id": caller_id},
+            )
+        except SpokeDisconnectedError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail={"reason": "spoke_disconnected", "spoke_id": owner, "detail": str(exc)},
+            ) from exc
+        except FederationRpcTimeoutError as exc:
+            raise HTTPException(
+                status_code=504,
+                detail={"reason": "spoke_rpc_timeout", "spoke_id": owner, "detail": str(exc)},
+            ) from exc
+        if cursor_resp.status_code == 200 and isinstance(cursor_resp.body, dict):
+            acked = cursor_resp.body.get("last_acked_id")
+            if isinstance(acked, int) and acked >= 0:
+                start = acked
+            else:
+                start = 0
+            if effective_continuity is None:
+                c_cid = cursor_resp.body.get("continuity_id")
+                if isinstance(c_cid, str) and c_cid:
+                    effective_continuity = c_cid
+        elif cursor_resp.status_code == 404:
+            start = 0
+        else:
+            return JSONResponse(status_code=cursor_resp.status_code, content=cursor_resp.body)
+    else:
+        start = _parse_after(request, after)
     live_continuity = _session_continuity_id(store, session_id, owner, live=False)
     headers = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
     if live_continuity:
@@ -546,7 +630,8 @@ async def session_events(
             start,
             is_disconnected=request.is_disconnected,
             use_spoke_seq=True,
-            expected_continuity_id=continuity_id,
+            signal_gaps=controlled,
+            expected_continuity_id=effective_continuity,
             get_continuity_id=lambda: _session_continuity_id(
                 store, session_id, owner, live=False
             ),
@@ -713,6 +798,8 @@ async def proxy_session_subroute(
     _require_caller_auth(request)
     normalized = subpath.strip("/")
     if normalized in {"permission", "permissions"}:
+        if request.method != "POST":
+            raise HTTPException(status_code=405, detail="Permission answers require POST")
         return await answer_permission(session_id, request, spoke_id=spoke_id)
     owner = spoke_id or _hub_store(request.app).resolve_spoke_for_session(session_id)
     if owner is None:
@@ -755,6 +842,8 @@ async def proxy_live_session_subroute(
     _require_caller_auth(request)
     normalized = subpath.strip("/")
     if normalized in {"permission", "permissions"}:
+        if request.method != "POST":
+            raise HTTPException(status_code=405, detail="Permission answers require POST")
         raise HTTPException(status_code=409, detail=_READONLY_PERMISSION_DETAIL)
     owner = spoke_id or _hub_store(request.app).resolve_spoke_for_live_session(session_id)
     if owner is None:

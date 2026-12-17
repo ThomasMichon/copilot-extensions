@@ -651,3 +651,123 @@ def test_ws_rpc_send_timeout_closes_transport_and_recovers_on_reconnect() -> Non
             )
             t.join(timeout=5.0)
             assert holder == {"status": 200, "body": {"turn": "ok"}}
+
+
+def test_http_heartbeat_sse_envelope_gap_detection_and_same_epoch_replace() -> None:
+    """Cover HTTP fallback heartbeat, GET /permission 405, continuity_id paging, replay_gap, and same-epoch replace."""
+    app = create_hub_app(_make_hub_config(max_events_per_session=2))
+    caller_hdrs = build_federation_auth_headers("caller-tok-123")
+    spoke_hdrs = build_federation_auth_headers("spoke-a-tok")
+
+    with TestClient(app) as client:
+        # HTTP fallback hello + heartbeat
+        assert (
+            client.post(
+                "/api/v1/federation/spokes/spoke-a/hello",
+                headers=spoke_hdrs,
+                json=HelloFrame(spoke_id="spoke-a", epoch="ep-1").model_dump(),
+            ).status_code
+            == 200
+        )
+        hb_ok = client.post(
+            "/api/v1/federation/spokes/spoke-a/heartbeat",
+            headers=spoke_hdrs,
+            json={"epoch": "ep-1"},
+        )
+        assert hb_ok.status_code == 200
+        assert hb_ok.json()["type"] == "pong"
+        assert (
+            client.post(
+                "/api/v1/federation/spokes/spoke-a/heartbeat",
+                headers=spoke_hdrs,
+                json={"epoch": "ep-stale"},
+            ).status_code
+            == 409
+        )
+
+        # Connect over WS for session events + RPC checks
+        with client.websocket_connect("/api/v1/federation/ws", headers=spoke_hdrs) as ws:
+            ws.send_text(HelloFrame(spoke_id="spoke-a", epoch="ep-1").model_dump_json())
+            assert json.loads(ws.receive_text())["type"] == "hello_ack"
+            ws.send_text(
+                SnapshotFrame(
+                    spoke_id="spoke-a",
+                    epoch="ep-1",
+                    sessions=[{"session_id": "sess-1", "status": "idle", "continuity_id": "log-1"}],
+                ).model_dump_json()
+            )
+            for seq in (101, 102, 103):
+                ws.send_text(
+                    SessionEventFrame(
+                        spoke_id="spoke-a",
+                        epoch="ep-1",
+                        session_id="sess-1",
+                        seq=seq,
+                        event="agent_message",
+                        data={"content": f"m-{seq}"},
+                    ).model_dump_json()
+                )
+            ws.send_text(PingFrame(spoke_id="spoke-a").model_dump_json())
+            assert json.loads(ws.receive_text())["type"] == "pong"
+
+            # GET /permission is rejected with 405 (never turned into a POST mutation)
+            assert (
+                client.get("/api/v1/sessions/sess-1/permission", headers=caller_hdrs).status_code
+                == 405
+            )
+
+            # Cache only holds 102..103 (max_events_per_session=2), so after=100 signals replay_gap
+            with client.stream(
+                "GET",
+                "/api/v1/sessions/sess-1/events?after=100",
+                headers=caller_hdrs,
+            ) as gap_stream:
+                assert gap_stream.status_code == 200
+                gap_text = "".join(gap_stream.iter_text())
+            assert "event: bridge_control" in gap_text
+            assert '"code":"replay_gap"' in gap_text
+
+            # Backward pagination forwards continuity_id verbatim to spoke
+            page_res: dict[str, Any] = {}
+
+            def _fetch_page() -> None:
+                r = client.get(
+                    "/api/v1/sessions/sess-1/events?before=103&limit=5&continuity_id=log-1",
+                    headers=caller_hdrs,
+                )
+                page_res["status"] = r.status_code
+                page_res["body"] = r.json()
+
+            t = threading.Thread(target=_fetch_page)
+            t.start()
+            req = json.loads(ws.receive_text())
+            ws.send_text(
+                RpcResponseFrame(
+                    rpc_id=req["rpc_id"], status_code=200, body={"query": req["query"]}
+                ).model_dump_json()
+            )
+            t.join(timeout=5.0)
+            assert page_res == {
+                "status": 200,
+                "body": {"query": {"before": 103, "limit": 5, "continuity_id": "log-1"}},
+            }
+
+            # Same-epoch WS replacement settles in-flight RPCs instead of timing out
+            rpc_res: dict[str, Any] = {}
+
+            def _in_flight_call() -> None:
+                r = client.post(
+                    "/api/v1/sessions/sess-1/turns",
+                    headers=caller_hdrs,
+                    json={"prompt": "in-flight"},
+                )
+                rpc_res["status"] = r.status_code
+
+            t2 = threading.Thread(target=_in_flight_call)
+            t2.start()
+            _pending_req = json.loads(ws.receive_text())
+            with client.websocket_connect("/api/v1/federation/ws", headers=spoke_hdrs) as ws_rep:
+                ws_rep.send_text(HelloFrame(spoke_id="spoke-a", epoch="ep-1").model_dump_json())
+                assert json.loads(ws_rep.receive_text())["type"] == "hello_ack"
+                t2.join(timeout=5.0)
+                assert rpc_res["status"] == 503
