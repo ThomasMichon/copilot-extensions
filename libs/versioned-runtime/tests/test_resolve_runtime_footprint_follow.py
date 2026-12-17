@@ -150,10 +150,52 @@ def test_resolve_runtime_ps1_follows_new_footprint_and_protects_carriers(tmp_pat
     py, rt = _run_ps1(home, legacy_cs, {"COPILOT_EXTENSIONS_CONTEXT": "C:/cell/install.json"})
     assert Path(py) == legacy_py
 
-    # 5. Protected SSH carrier never redirects even when selector=new.
+    # 5. Protected SSH carriers never redirect even when selector=new (including mixed-case on Windows).
     py, rt = _run_ps1(home, legacy_ssh)
     assert Path(py) == legacy_ssh_py
     assert Path(rt) == legacy_ssh
+
+    mixed_ssh = home / ".Agent-SSH"
+    py_mix, rt_mix = _run_ps1(home, mixed_ssh)
+    assert Path(py_mix).resolve() == legacy_ssh_py.resolve()
+    assert rt_mix.casefold() == str(mixed_ssh).casefold()
+
+    legacy_ssh_svc = home / ".AGENT-SSH-SERVICE"
+    new_ssh_svc = suite / "apps" / "agent-ssh-service"
+    legacy_ssh_svc_py = _seed_slot(legacy_ssh_svc, "0.5.0-dev1", nested_venv=False)
+    _seed_slot(new_ssh_svc, "0.5.1-dev1", nested_venv=True)
+    py_svc, rt_svc = _run_ps1(home, legacy_ssh_svc)
+    assert Path(py_svc).resolve() == legacy_ssh_svc_py.resolve()
+    assert rt_svc.casefold() == str(legacy_ssh_svc).casefold()
+
+    # 6. Caller script root-propagation pattern (runtime-gate.ps1 / logger-sync.ps1):
+    #    after sourcing resolve-runtime.ps1, propagating $env:AGENT_RT_ROOT into $runtimeRoot
+    #    passes the new-footprint root to the child's application-home environment variable.
+    shell = shutil.which("pwsh") or shutil.which("powershell")
+    assert shell is not None
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in {"AGENT_RT_FOLLOW", "COPILOT_EXTENSIONS_CONTEXT", "AGENT_RT_ROOT", "AGENT_CODESPACES_HOME"}
+    }
+    env["USERPROFILE"] = str(home)
+    env["HOME"] = str(home)
+    proc = subprocess.run(
+        [
+            shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
+            (
+                f"$runtimeRoot = '{legacy_cs}'; "
+                "$env:AGENT_RT_ROOT = $runtimeRoot; "
+                f". '{RESOLVER_PS1}' -TraceMode read-only; "
+                "if ($env:AGENT_RT_ROOT) { $runtimeRoot = $env:AGENT_RT_ROOT }; "
+                "$env:AGENT_CODESPACES_HOME = $runtimeRoot; "
+                'Write-Output "PY=$AgentRtPy"; Write-Output "HOME=$env:AGENT_CODESPACES_HOME"'
+            ),
+        ],
+        env=env, capture_output=True, text=True, timeout=30, check=True, creationflags=_CREATE_NO_WINDOW,
+    )
+    assert f"PY={new_py}" in proc.stdout
+    assert f"HOME={new_cs}" in proc.stdout
 
 
 def test_resolve_runtime_sh_follows_new_footprint_and_protects_carriers(tmp_path: Path) -> None:

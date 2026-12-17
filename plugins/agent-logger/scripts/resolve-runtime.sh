@@ -32,8 +32,15 @@ if [ -n "$_rt_root" ] && [ "${AGENT_RT_FOLLOW:-}" != "0" ] && [ -z "${COPILOT_EX
           .*)
             _rt_suite="$_rt_prof/.copilot-extensions"
             if [ -f "$_rt_suite/install-footprint" ] && [ ! -L "$_rt_suite/install-footprint" ]; then
-              _rt_fsel="$(tr -d '\r\n' < "$_rt_suite/install-footprint" 2>/dev/null || true)"
+              _rt_fsel=""
+              IFS= read -r _rt_fsel < "$_rt_suite/install-footprint" 2>/dev/null || true
+              _rt_is_new=0
               if [ "$_rt_fsel" = "new" ]; then
+                _rt_is_new=1
+              elif [ "${#_rt_fsel}" -eq 4 ] && [ "$_rt_fsel" = "new$(printf '\r')" ]; then
+                _rt_is_new=1
+              fi
+              if [ "$_rt_is_new" -eq 1 ]; then
                 _rt_app_cand="$_rt_suite/apps/${_rt_leaf#.}"
                 if [ -f "$_rt_app_cand/current-version" ]; then
                   _rt_root="$_rt_app_cand"

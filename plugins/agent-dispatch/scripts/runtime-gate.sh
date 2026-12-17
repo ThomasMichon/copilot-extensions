@@ -178,6 +178,9 @@ resolve_runtime() {
         printf '[agent-dispatch] runtime resolver failed; update the owning installation.\n' >&2
         dispatch_entry_fail 126
     fi
+    if [[ -n "${AGENT_RT_ROOT:-}" ]]; then
+        RUNTIME_ROOT="$AGENT_RT_ROOT"
+    fi
 }
 launch_runtime() {
     [[ "$LAUNCH_PLAN" == v1 ]] || exec "$@"

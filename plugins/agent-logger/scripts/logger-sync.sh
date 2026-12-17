@@ -17,6 +17,9 @@ if ! . "$root/bin/resolve-runtime.sh"; then
     printf '[agent-logger] sync runtime resolver failed.\n' >&2
     exit 126
 fi
+if [[ -n "${AGENT_RT_ROOT:-}" ]]; then
+    root="$AGENT_RT_ROOT"
+fi
 [[ -n "$AGENT_RT_PY" ]] || {
     printf '[agent-logger] sync runtime unavailable; use explicit installation management.\n' >&2
     exit 126

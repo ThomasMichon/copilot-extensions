@@ -27,7 +27,7 @@ if ($_rtRoot -and $env:AGENT_RT_FOLLOW -ne '0' -and -not $env:COPILOT_EXTENSIONS
     $_rtLeaf = Split-Path -Leaf $_rtRootNorm
     if (
       $_rtParent -and $_rtLeaf -and $_rtLeaf.StartsWith('.') -and
-      $_rtLeaf -cne '.agent-ssh' -and $_rtLeaf -cne '.agent-ssh-service' -and
+      $_rtLeaf -ine '.agent-ssh' -and $_rtLeaf -ine '.agent-ssh-service' -and
       [string]::Equals(
         $_rtParent.TrimEnd('\', '/').Replace('/', '\'),
         $_rtProfNorm.Replace('/', '\'),

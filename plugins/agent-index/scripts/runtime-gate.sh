@@ -555,6 +555,9 @@ _resolve_ready_runtime() {
         export AGENT_RT_ROOT
         # shellcheck source=/dev/null
         . "$RESOLVER"
+        if [ -n "${AGENT_RT_ROOT:-}" ]; then
+            ROOT="$AGENT_RT_ROOT"
+        fi
     fi
     if [ -n "${AGENT_RT_PY:-}" ]; then
         AGENT_RT_PY="$(_admit_runtime_python "$AGENT_RT_PY")" || exit 126
