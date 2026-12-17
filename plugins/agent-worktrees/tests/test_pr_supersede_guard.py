@@ -1334,13 +1334,8 @@ def test_shell_alias_finds_closures_nested_in_substitutions(tool: str) -> None:
         "bash",
     ),
     (
-        "cat <<'EOF' | agent-pull-requests create --title fix --body-file -\n"
-        "Closes #123\n(gh pr close 203 --repo example/other)\nDon't break (foo\nEOF\n",
-        "bash",
-    ),
-    (
-        "agent-pull-requests create --title fix --body \"$(cat <<-'EOF'\n"
-        "\tCloses #123\n\tDon't break (foo\n\tEOF\n)\" --json",
+        'agent-pull-requests create --title "fix" --body "$(cat <<\'EOF\' # note\n'
+        "Closes #123\nFixes gh auth; Don't break (unclosed paren\nEOF\n)\" --json",
         "bash",
     ),
     (
@@ -1371,9 +1366,11 @@ def test_heredocs_here_strings_and_apr_commands_do_not_error(command: str, tool:
     ("cat <<EOF | grep ok\n$(gh pr close 203 --repo example/other)\nEOF\n", "bash"),
     ('$x = @"\n$(gh pr close 203 --repo example/other)\n"@\n', "powershell"),
     (": <<< close\ngh pr close 203 --repo example/other\n", "bash"),
+    ("(( value = 1 << 2 ))\ngh pr close 203 --repo example/other\n", "bash"),
     ("cat <<EOF\nhello\nEO\\\nF\ngh pr close 203 --repo example/other\n", "bash"),
     ("cat <<EOF\n${missing:-$(gh pr close 203 --repo example/other)}\nEOF\n", "bash"),
     ("bash <<'EOF'\ngh pr close 203 --repo example/other\nEOF\n", "bash"),
+    ("cat <<'EOF' | bash\ngh pr close 203 --repo example/other\nEOF\n", "bash"),
 ])
 @pytest.mark.parametrize("mode", ["ask", "deny"])
 def test_expandable_heredoc_and_here_string_substitutions_still_guard_close(
@@ -1387,17 +1384,4 @@ def test_expandable_heredoc_and_here_string_substitutions_still_guard_close(
     )
     assert decision and decision["permissionDecision"] in {"ask", "deny"}
     assert "#203" in decision["permissionDecisionReason"]
-
-
-def test_heredoc_with_inline_comment_on_delimiter_line_does_not_error() -> None:
-    cmd = (
-        'agent-pull-requests create --title "fix" --body "$(cat <<\'EOF\' # note\n'
-        "Don't break (foo close\nEOF\n)\" --json"
-    )
-    payload = _shell(cmd, "bash")
-    assert not guard.needs_observations(payload)
-    assert guard.decide(
-        payload, env={"PR_SUPERSEDE_GUARD_MODE": "deny"},
-        pr_lookup=_lookup("alice", "OPEN"), current_login=_whoami("bot"),
-    ) is None
 

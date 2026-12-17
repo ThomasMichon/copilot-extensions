@@ -92,6 +92,13 @@ _GH_API_PULL = re.compile(
 )
 
 
+_GH_MENTION = re.compile(r"g['\"`\\^]*h", re.IGNORECASE)
+
+
+def _may_be_close(cmd: str) -> bool:
+    return "close" in cmd.lower() and bool(_GH_MENTION.search(cmd))
+
+
 def _truthy_off(v: str | None) -> bool:
     return (v or "").strip().lower() in {"off", "0", "false", "no"}
 
@@ -232,11 +239,8 @@ def _skip_cmd_if(tokens: list[str]) -> None:
 
 def _literals(tool: str) -> str:
     if tool.lower() in {"powershell", "pwsh"}:
-        hs = r"""@'\r?\n(?:[\s\S]*?\r?\n)?'@|@"\r?\n(?:[\s\S]*?\r?\n)?"@"""
-        return hs + r"""|'(?:''|[^'])*'|"(?:`.|[^"`])*"|`."""
-    if tool.lower() == "cmd":
-        return r'"[^"]*"|\^.'
-    return r"""'[^']*'|"(?:\\.|[^"\\])*"|\\."""
+        return r"""@'\r?\n(?:[\s\S]*?\r?\n)?'@|@"\r?\n(?:[\s\S]*?\r?\n)?"@|'(?:''|[^'])*'|"(?:`.|[^"`])*"|`."""
+    return r'"[^"]*"|\^.' if tool.lower() == "cmd" else r"""'[^']*'|"(?:\\.|[^"\\])*"|\\."""
 
 
 def _without_redirections(segment: str, tool: str) -> str:
@@ -418,8 +422,8 @@ def _find_close_attempts(cmd: str, tool: str = "bash") -> tuple[list[CloseAttemp
     ``gh`` repo resolution). The second value is ``incomplete``: other targets may
     be hidden behind substitutions or an unfinished bounded parse.
     """
-    # Match needs_observations(): every detected form spells "close".
-    if "close" not in cmd.lower():
+    # Match needs_observations(): every detected form invokes gh and spells "close".
+    if not _may_be_close(cmd):
         return [], False
     if tool.lower() in _CANONICAL_SHELLS:
         return _find_close_attempts_as(cmd, tool)
@@ -459,28 +463,26 @@ def _scan_close_attempts(
     pending: list[tuple[str, str, dict[str, str]]], attempts: list[CloseAttempt],
     scan_budget: list[int], substitutions: list[bool], overrides: set[str],
 ) -> None:
-    import anchor_shell_parser as _asp
+    from anchor_shell_parser import safe_shell_command_substitutions, shell_segments
 
     while pending:
         command, shell, inherited = pending.pop()
         # A GH_REPO/GH_HOST set elsewhere in the command can redirect later calls.
-        overrides |= (local := _env_overrides(_asp.strip_heredoc_bodies(command, shell), shell))
+        overrides |= (local := _env_overrides(command, shell))
         # A selector inherited from an outer wrapper is unknown once the script changes it.
         changed = {f"GH_{key}" for key in local}
         inherited = {name: ("" if name.upper() in changed else value) for name, value in inherited.items()}
         # Descriptor duplications contain "&"; mask them before command splitting.
         command = re.sub(rf"({_literals(shell)})|(?:(?<!\S)\d+)?[<>]&(?:\d+|-)", lambda match: match[1] if match[1] is not None else " ", command)
-        for segment in _asp.shell_segments(command, shell):
+        for segment in shell_segments(command, shell):
             # A substituted --input body is masked below; keep its closing-state evidence.
             body_hint = bool(_CLOSED_BODY.search(segment))
             spans: list[tuple[int, int]] = []
-            children = _asp.shell_command_substitutions(segment, shell, scan_budget=scan_budget, spans=spans)
+            children = safe_shell_command_substitutions(segment, shell, scan_budget=scan_budget, spans=spans)
             substitutions[0] |= bool(children)
             pending.extend((child, shell, dict(inherited)) for child in children)
             for start, end in reversed(spans):
                 segment = segment[:start] + "__substitution__" + segment[end:]
-            heredoc_bodies: list[str] = []
-            segment = _asp.strip_heredoc_bodies(segment, shell, bodies=heredoc_bodies)
             for group in _command_groups(segment, shell):
                 assignments = dict(inherited)
                 tokens = _literal_invocation(group, shell, scan_budget, assignments)
@@ -500,14 +502,17 @@ def _scan_close_attempts(
                                 end = next((i for i in range(start + 1, len(tokens)) if tokens[i] in {";", "\\;", "+"}), len(tokens))
                                 pending.append((_requote(tokens[start + 1:end], "bash") or "", "bash", dict(assignments)))
                     else:
-                        for index, token in enumerate(tokens[1:-1], 1):
+                        for index, token in enumerate(tokens[1:], 1):
                             option = token.lower()
+                            if index + 1 >= len(tokens):
+                                break
                             if executable in {"bash", "sh"} and (option == "--command" or re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", token)):
                                 pending.append((tokens[index + 1], executable, dict(assignments)))
                                 break
                             elif (executable == "cmd" and option in {"/c", "/k"}) or (
                                 executable in {"powershell", "pwsh"} and option in {"-c", "-command", "--command"}
                             ):
+                                # A single decoded argument is the script itself; rescan it as source.
                                 rest = tokens[index + 1:]
                                 nested = rest[0] if len(rest) == 1 else _requote(rest, executable)
                                 if nested is None:
@@ -515,8 +520,6 @@ def _scan_close_attempts(
                                 else:
                                     pending.append((nested, executable, dict(assignments)))
                                 break
-                        else:
-                            pending.extend((body, executable, dict(assignments)) for body in heredoc_bodies)
                 env_repo, env_host = _env_selection(assignments, overrides, shell)
                 close = _pr_close_attempt(tokens, env_repo, env_host)
                 if close:
@@ -701,7 +704,7 @@ def needs_observations(payload: dict[str, Any]) -> bool:
         return False
     args = _as_args(payload.get("toolArgs") if "toolArgs" in payload else payload.get("tool_input"))
     command = _pick(args, CMD_ARG_KEYS)
-    if not command or "close" not in command.lower():
+    if not command or not _may_be_close(command):
         return False
     try:
         return bool(_find_close_attempts(command, tool)[0])
@@ -880,7 +883,7 @@ def decide(
             str(event.get("toolName") or event.get("tool_name") or ""),
         )
         for event in (events if events is not None else [payload])
-        if (command := _event_command(event)) and "close" in command.lower()
+        if (command := _event_command(event)) and _may_be_close(command)
     ]
     classified: list[tuple[tuple[list[CloseAttempt], bool], str]] = []
     parse_error: ValueError | None = None
