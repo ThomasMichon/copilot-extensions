@@ -920,6 +920,52 @@ def test_review_round3_sha_gated_checks_human_merge_marker_preservation_and_ghe_
             ResolvedRepoConfig(repo="org/app", protocol="github", perspective="author"),
         )
 
+    # 10. Round 6 guards: consent refuses unapproved (when approval_required) and conflicting PRs,
+    #     and standalone push refuses repos with configured pr.publication_checks:
+    (home / ".agent-worktrees" / "config.yaml").write_text(
+        yaml.safe_dump({
+            "pr": {
+                "provider": "github",
+                "automerge_label": "auto-merge",
+                "approval_required": True,
+                "publication_checks": ["self-review"],
+            }
+        }),
+        encoding="utf-8",
+    )
+
+    class _UnapprovedDriver(_FakeDriver):
+        def get_status(self, repo: str, number: int, *, config: Any, token: Any = None) -> dict[str, Any]:
+            base = super().get_status(repo, number, config=config, token=token)
+            base["reviewDecision"] = ""
+            return base
+
+    drivers["github"] = _UnapprovedDriver("github")
+    assert cli.main(["merge", "--repo", "org/consent", "--number", "3", "--consent", "--json"]) == 2
+    assert "approval required" in json.loads(capsys.readouterr().out)["error"]
+
+    class _ConflictDriver(_FakeDriver):
+        def get_status(self, repo: str, number: int, *, config: Any, token: Any = None) -> dict[str, Any]:
+            base = super().get_status(repo, number, config=config, token=token)
+            base["mergeable"] = "CONFLICTING"
+            return base
+
+    drivers["github"] = _ConflictDriver("github")
+    assert cli.main(["merge", "--repo", "org/consent", "--number", "4", "--consent", "--json"]) == 2
+    assert "conflicts" in json.loads(capsys.readouterr().out)["error"]
+
+    with pytest.raises(ValueError, match="publication_checks"):
+        standalone_create_merge.validate_checkout_push_binding(
+            ghe_repo,
+            "org/app",
+            ResolvedRepoConfig(
+                repo="org/app",
+                protocol="github",
+                perspective="author",
+                publication_checks=("self-review",),
+            ),
+        )
+
 
 def test_static_guard_standalone_modules_never_invoke_agent_worktrees_pr_commands() -> None:
     """Static guard: standalone CLI modules must never shell out to agent-worktrees PR subcommands."""

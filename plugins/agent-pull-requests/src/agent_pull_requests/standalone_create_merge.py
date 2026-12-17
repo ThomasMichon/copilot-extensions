@@ -114,7 +114,13 @@ def _effective_push_urls(git_root: Path, remote: str = "origin") -> list[str]:
 
 
 def validate_checkout_push_binding(cwd: Path, repo: str, config: ResolvedRepoConfig) -> None:
-    """Confirm every effective push URL for ``origin`` matches the resolved target repo/protocol/endpoint."""
+    """Confirm every effective push URL for ``origin`` matches target and enforce publication_checks."""
+    if config.publication_checks:
+        raise ValueError(
+            f"repository {repo!r} configures pr.publication_checks "
+            f"({', '.join(config.publication_checks)}), which require Worktrees pre-publication "
+            "verification; pass an explicit --worktrees-command"
+        )
     git_root = _find_git_root(cwd) or cwd
     push_urls = _effective_push_urls(git_root, remote="origin")
     if not push_urls:
@@ -395,11 +401,18 @@ def _check_merge_eligibility(
                 f"target base {base_ref!r} differs from configured default branch {config.default_branch!r}",
                 head_sha,
             )
+    mergeable = str(status.get("mergeable") or "").upper()
+    if mergeable in {"CONFLICTING", "DIRTY"}:
+        return False, f"pull request has merge conflicts ({mergeable})", head_sha
     decision = str(status.get("reviewDecision") or "").upper()
     if decision == "CHANGES_REQUESTED":
         return False, "blocked by unresolved CHANGES_REQUESTED review", head_sha
-    if immediate_merge and config.review_blocking and decision != "APPROVED":
-        return False, f"review approval required before immediate merge (observed: {decision or 'none'})", head_sha
+    need_approval = (
+        (immediate_merge and (config.review_blocking or config.approval_required))
+        or (consent_mode and (config.approval_required or config.review_blocking))
+    )
+    if need_approval and decision != "APPROVED":
+        return False, f"review approval required before merge/consent (observed: {decision or 'none'})", head_sha
     return True, "", head_sha
 
 

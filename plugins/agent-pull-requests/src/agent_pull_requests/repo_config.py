@@ -60,11 +60,13 @@ class ResolvedRepoConfig:
     default_branch: str = "main"
     reviewer: str = ""
     review_blocking: bool = False
+    approval_required: bool = False
     automerge_label: str = ""
     hold_labels: tuple[str, ...] = ()
     wip_title_prefixes: tuple[str, ...] = ()
     merge_actor: str = ""
     required_body_sections: tuple[str, ...] = ()
+    publication_checks: tuple[str, ...] = ()
     source_attribution: bool | str = "codename"
     auto_open: bool = False
     project: str = ""
@@ -861,6 +863,33 @@ def resolve_repo_config(
         raw_attr if isinstance(raw_attr, (bool, str)) else "codename"
     )
 
+    raw_pub_checks = merged_pr.get("publication_checks")
+    pub_checks: tuple[str, ...]
+    if isinstance(raw_pub_checks, dict):
+        pub_checks = tuple(
+            str(k) for k, v in raw_pub_checks.items()
+            if isinstance(k, str) and k and v not in (False, None, "")
+        )
+    elif isinstance(raw_pub_checks, (list, tuple)):
+        pub_checks = tuple(
+            str(item.get("name") or item.get("kind") or "check")
+            if isinstance(item, dict)
+            else str(item)
+            for item in raw_pub_checks
+            if item
+        )
+    elif raw_pub_checks:
+        pub_checks = (str(raw_pub_checks),)
+    else:
+        pub_checks = ()
+
+    review_blocking = bool(merged_pr.get("review_blocking", False))
+    approval_required = bool(
+        merged_pr["approval_required"]
+        if "approval_required" in merged_pr and merged_pr["approval_required"] is not None
+        else review_blocking
+    )
+
     return ResolvedRepoConfig(
         repo=effective_repo,
         protocol=resolved_protocol,
@@ -870,12 +899,14 @@ def resolve_repo_config(
         token_env=str(merged_pr.get("token_env") or "").strip(),
         default_branch=default_branch,
         reviewer=str(merged_pr.get("reviewer") or "").strip(),
-        review_blocking=bool(merged_pr.get("review_blocking", False)),
+        review_blocking=review_blocking,
+        approval_required=approval_required,
         automerge_label=str(merged_pr.get("automerge_label") or "").strip(),
         hold_labels=_as_str_tuple(merged_pr.get("hold_labels")),
         wip_title_prefixes=_as_str_tuple(merged_pr.get("wip_title_prefixes")),
         merge_actor=str(merged_pr.get("merge_actor") or "").strip(),
         required_body_sections=_as_str_tuple(merged_pr.get("required_body_sections")),
+        publication_checks=pub_checks,
         source_attribution=source_attribution,
         auto_open=bool(merged_pr.get("auto_open", False)),
         project=matched_project,

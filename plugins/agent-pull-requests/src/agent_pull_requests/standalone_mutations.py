@@ -225,6 +225,26 @@ def run_push(args: argparse.Namespace) -> int:
                 require_number=False,
             )
             validate_checkout_push_binding(cwd, tracked_repo, target_config)
+        else:
+            # Always validate checkout push binding & publication_checks for any git checkout.
+            try:
+                inferred_repo, _, inferred_config = resolve_target(
+                    argparse.Namespace(
+                        repo=None,
+                        number=None,
+                        claimant_dir=str(cwd),
+                        project=resolve_project(args),
+                        protocol=None,
+                        perspective="author",
+                        api_base=None,
+                    ),
+                    verb="push",
+                    require_number=False,
+                )
+            except ValueError:
+                inferred_repo, inferred_config = "", None
+            if inferred_repo and inferred_config is not None:
+                validate_checkout_push_binding(cwd, inferred_repo, inferred_config)
         if explicit_head:
             branch = explicit_head
         else:
