@@ -106,6 +106,7 @@ recorded, each one truthfully after its own save succeeded" rather than
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -242,6 +243,12 @@ def record_event(
     )
 
 
+def _finalized_marker_path(ref: str) -> Path:
+    """O(1) per-ref marker directory beside the claim-history ledger."""
+    digest = hashlib.sha256(ref.encode("utf-8")).hexdigest()
+    return history_path().parent / "worktree-finalized" / f"{digest}.json"
+
+
 def record_worktree_finalized(
     ref: str,
     *,
@@ -250,8 +257,33 @@ def record_worktree_finalized(
     project: str | None = None,
     session_id: str | None = None,
 ) -> None:
-    """Persist durable local proof that a child worktree completed finalization."""
+    """Persist durable local proof that a child worktree completed finalization.
+
+    Writes the O(1) per-ref invalidation marker BEFORE appending to the
+    append-only ledger so no ``finalized`` entry exists without a marker that
+    reactivation/recreation can check in O(1) without scanning the ledger.
+    """
     if not ref:
+        return
+    marker = _finalized_marker_path(ref)
+    try:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(
+            json.dumps(
+                {
+                    "ref": ref,
+                    "worktree_id": worktree_id,
+                    "machine": machine,
+                    "project": project or "",
+                },
+                ensure_ascii=True,
+            ),
+            encoding="utf-8",
+        )
+    except Exception as exc:
+        global _write_failures
+        _write_failures += 1
+        log.debug("claim_history.record_worktree_finalized(%r) marker write failed: %s", ref, exc)
         return
     _append_entry(
         kind="worktree",
@@ -273,40 +305,16 @@ def invalidate_worktree_finalized(
     project: str | None = None,
     session_id: str | None = None,
 ) -> None:
-    """Durably invalidate prior child-finalization proof before worktree reactivation.
+    """Durably invalidate prior child-finalization proof in O(1) before reuse.
 
-    Raises on read/write failure whenever a history ledger exists and
-    invalidation cannot be confirmed, so reactivation/recreation never admits
-    reuse while leaving a stale ``finalized`` proof intact.
+    Checks only the per-ref marker (never scanning the machine-wide ledger
+    under record locks). Raises on write/unlink failure so reactivation or
+    recreation never admits reuse while leaving a stale ``finalized`` proof.
     """
     if not ref:
         return
-    path = history_path()
-    if not path.exists():
-        return
-    prior: list[dict[str, Any]] = []
-    with open(path, encoding="utf-8", errors="replace") as handle:
-        for raw in handle:
-            raw = raw.strip()
-            if not raw:
-                continue
-            try:
-                entry = json.loads(raw)
-            except Exception:
-                continue
-            if (
-                isinstance(entry, dict)
-                and entry.get("kind") == "worktree"
-                and entry.get("ref") == ref
-            ):
-                prior.append(entry)
-    if not prior:
-        return
-    latest_event = str(prior[-1].get("event") or "").strip().lower()
-    latest_note = str(prior[-1].get("note") or "").strip().lower()
-    if latest_event != "finalized" and not (
-        latest_event == "released" and "finalized" in latest_note
-    ):
+    marker = _finalized_marker_path(ref)
+    if not marker.exists():
         return
     _append_entry(
         kind="worktree",
@@ -319,6 +327,7 @@ def invalidate_worktree_finalized(
         project=project,
         raise_on_error=True,
     )
+    marker.unlink(missing_ok=True)
 
 
 def _ledger_id_sidecar_path() -> Path:

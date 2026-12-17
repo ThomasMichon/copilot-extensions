@@ -285,6 +285,9 @@ class LeaseSweepSession:
             self._unreachable_origins.add(origin_key)
             return None
         self._stores[origin_key] = store
+        if self._lease_budget_remaining() <= 0:
+            self._unreachable_origins.add(origin_key)
+            return None
         return store
 
     def lease_disposition(

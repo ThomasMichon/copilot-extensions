@@ -726,6 +726,91 @@ def test_lease_session_reuses_authenticated_store_and_auth_setup_once_per_sweep(
     assert auth_calls == 1
     assert ls_remote_calls == 1
 
+    # Exhausted lease budget must short-circuit before running auth setup or ls-remote.
+    auth_calls = 0
+    ls_remote_calls = 0
+    expired_session = sweep_lease.LeaseSweepSession(None, lease_budget_seconds=0.0)
+    assert expired_session.lease_disposition("task", "legacy-expired") is None
+    assert auth_calls == 0
+    assert ls_remote_calls == 0
+
+
+def test_history_index_refreshes_on_mid_sweep_invalidation_backwards_clock_and_orphaned_transition(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tdir, conf = _setup_project(tmp_path, monkeypatch)
+    history_file = tmp_path / "claim-history.jsonl"
+    monkeypatch.setattr(claim_history, "history_path", lambda: history_file)
+    monkeypatch.setattr(
+        git_ops, "git",
+        lambda *_a, **_k: subprocess.CompletedProcess([], 1, "", ""),
+    )
+
+    # Seed substantial unrelated PR history to verify creation/invalidation is O(1)
+    # and never opens claim-history.jsonl when no worktree finalization marker exists.
+    unrelated = "\n".join(
+        json.dumps({
+            "ts": "2026-01-01T00:00:00+00:00", "kind": "pr", "ref": f"o/r#{i}",
+            "worktree_id": "wt-u", "machine": "worker-a", "event": "claimed",
+        })
+        for i in range(500)
+    ) + "\n"
+    history_file.write_text(unrelated, encoding="utf-8")
+
+    import builtins
+    real_open = builtins.open
+    ledger_reads = 0
+
+    def _counting_open(file: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal ledger_reads
+        mode = args[0] if args else kwargs.get("mode", "r")
+        if Path(str(file)) == history_file and "r" in str(mode):
+            ledger_reads += 1
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", _counting_open)
+    # Creating a brand-new worktree performs zero reads of claim-history.jsonl.
+    tracking.create_new_record(
+        "wt-fresh-o1", "worktree/wt-fresh-o1", str(tdir.parent / "wt-fresh-o1"),
+        "demo", "worker-a", cfg.detect_platform(), tdir,
+    )
+    assert ledger_reads == 0
+
+    # 1) Same resolver reused across mid-sweep invalidation refreshes incrementally.
+    child_ref = "worker-a/demo/wt-mid-sweep"
+    claim_history.record_worktree_finalized(
+        child_ref, worktree_id="wt-mid-sweep", machine="worker-a", project="demo",
+    )
+    _gone, safe = sweep.make_resolvers(conf)
+    mid_claim = tracking.ResourceClaim(kind="worktree", ref=child_ref, state="active")
+    assert safe(mid_claim) is True
+
+    # Reactivate with a BACKWARD wall-clock timestamp (earlier ts than finalized).
+    with real_open(history_file, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({
+            "ts": "2020-01-01T00:00:00+00:00",
+            "kind": "worktree",
+            "ref": child_ref,
+            "worktree_id": "wt-mid-sweep",
+            "machine": "worker-a",
+            "event": "reactivated",
+            "note": "reactivated",
+        }) + "\n")
+    assert safe(mid_claim) is None
+
+    # 2) Transition finalized -> orphaned invalidates the old finalization proof.
+    orphan_ref = "worker-a/demo/wt-orphaned-after-fin"
+    claim_history.record_worktree_finalized(
+        orphan_ref, worktree_id="wt-orphaned-after-fin", machine="worker-a", project="demo",
+    )
+    orphan_rec = _make_record(tdir, "wt-orphaned-after-fin")
+    orphan_rec.status = "finalized"
+    tracking.update_status(orphan_rec, "orphaned", save=False)
+    (tdir / "wt-orphaned-after-fin.yaml").unlink()
+    assert safe(
+        tracking.ResourceClaim(kind="worktree", ref=orphan_ref, state="active"),
+    ) is None
+
 
 # ── 3. safe_of() for finalized-then-pruned child worktrees ───────────────────
 

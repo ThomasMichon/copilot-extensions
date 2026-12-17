@@ -50,71 +50,95 @@ def _candidate_worktree_refs(
 
 
 class WorktreeHistoryIndex:
-    """Single-pass per-sweep index of ``kind='worktree'`` claim-history entries."""
+    """Incrementally refreshed per-sweep index of ``kind='worktree'`` ledger entries.
+
+    Orders events strictly by monotonic ledger append order (immune to wall-clock
+    adjustments) and detects file growth/replacement via ``stat()`` so mid-sweep
+    reactivations immediately invalidate previously cached finalization proofs
+    without rescanning an unchanged ledger.
+    """
 
     def __init__(self) -> None:
-        self._loaded = False
-        self._latest_by_ref: dict[str, tuple[str, int, dict[str, Any]]] = {}
-        self._patched_cache: dict[str, list[dict[str, Any]]] = {}
+        self._file_id: tuple[int, int] | None = None
+        self._last_stat: tuple[int, int, int, int] | None = None
+        self._offset: int = 0
+        self._order: int = 0
+        self._latest_by_ref: dict[str, tuple[int, dict[str, Any]]] = {}
 
-    def _load_once(self) -> None:
-        if self._loaded:
-            return
-        self._loaded = True
+    def _refresh(self) -> None:
         path = claim_history.history_path()
-        if not path.exists():
-            return
-        order = 0
         try:
-            with open(path, encoding="utf-8", errors="replace") as handle:
-                for raw in handle:
-                    raw = raw.strip()
-                    if not raw:
-                        continue
-                    try:
-                        entry = json.loads(raw)
-                    except Exception:
-                        continue
-                    if not isinstance(entry, dict) or entry.get("kind") != "worktree":
-                        continue
-                    entry_ref = entry.get("ref")
-                    if not isinstance(entry_ref, str) or not entry_ref:
-                        continue
-                    ts = str(entry.get("ts") or "")
-                    prev = self._latest_by_ref.get(entry_ref)
-                    if prev is None or (ts, order) >= (prev[0], prev[1]):
-                        self._latest_by_ref[entry_ref] = (ts, order, entry)
-                    order += 1
+            st = path.stat()
+        except OSError:
+            self._file_id = None
+            self._last_stat = None
+            self._offset = 0
+            self._order = 0
+            self._latest_by_ref.clear()
+            return
+
+        file_id = (st.st_dev, st.st_ino)
+        stat_sig = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+        if stat_sig == self._last_stat:
+            return
+
+        if file_id != self._file_id or st.st_size < self._offset:
+            self._file_id = file_id
+            self._offset = 0
+            self._order = 0
+            self._latest_by_ref.clear()
+
+        try:
+            with open(path, "rb") as handle:
+                handle.seek(self._offset)
+                chunk = handle.read()
+                self._offset = handle.tell()
         except OSError:
             return
+
+        self._last_stat = stat_sig
+        if not chunk:
+            return
+        for raw_bytes in chunk.splitlines():
+            raw = raw_bytes.decode("utf-8", errors="replace").strip()
+            if not raw:
+                continue
+            try:
+                entry = json.loads(raw)
+            except Exception:
+                continue
+            if not isinstance(entry, dict) or entry.get("kind") != "worktree":
+                continue
+            entry_ref = entry.get("ref")
+            if not isinstance(entry_ref, str) or not entry_ref:
+                continue
+            self._latest_by_ref[entry_ref] = (self._order, entry)
+            self._order += 1
 
     def latest_for_candidates(
         self, candidates: tuple[str, ...],
     ) -> dict[str, Any] | None:
         if claim_history.history_for_ref is _DEFAULT_HISTORY_FOR_REF:
-            self._load_once()
-            best: tuple[str, int, dict[str, Any]] | None = None
+            self._refresh()
+            best: tuple[int, dict[str, Any]] | None = None
             for candidate in candidates:
                 found = self._latest_by_ref.get(candidate)
-                if found is not None and (best is None or (found[0], found[1]) >= (best[0], best[1])):
+                if found is not None and (best is None or found[0] > best[0]):
                     best = found
-            return best[2] if best is not None else None
+            return best[1] if best is not None else None
 
         # Fallback when a test monkeypatches claim_history.history_for_ref directly.
-        events: list[tuple[str, int, dict[str, Any]]] = []
+        events: list[tuple[int, dict[str, Any]]] = []
         seen_order = 0
         for candidate in candidates:
-            if candidate not in self._patched_cache:
-                self._patched_cache[candidate] = list(claim_history.history_for_ref(candidate))
-            for entry in self._patched_cache[candidate]:
+            for entry in claim_history.history_for_ref(candidate):
                 if not isinstance(entry, dict) or entry.get("kind") != "worktree":
                     continue
-                events.append((str(entry.get("ts") or ""), seen_order, entry))
+                events.append((seen_order, entry))
                 seen_order += 1
         if not events:
             return None
-        events.sort(key=lambda item: (item[0], item[1]))
-        return events[-1][2]
+        return events[-1][1]
 
 
 def _history_proves_pruned_child_safe(
