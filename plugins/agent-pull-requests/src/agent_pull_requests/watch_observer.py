@@ -521,6 +521,8 @@ class ReplayObserver:
                     )
             except Withdrawn:
                 continue
+            except RepositoryNativeUnsupported:
+                scan = {"outcome": "unavailable", "error": "population_unsupported", "pages": 0, "pulls": []}
             except RepositoryNativeUnavailable:
                 scan = {"outcome": "unavailable", "error": "population_unavailable", "pages": 0, "pulls": []}
             totals["unavailable"] += scan["outcome"] == "unavailable"

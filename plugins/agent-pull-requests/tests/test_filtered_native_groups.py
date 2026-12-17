@@ -327,3 +327,61 @@ def test_gen4_gateway_storage_discriminator_enforcement(tmp_path: Path) -> None:
         assert ok_resp.status == 200
 
     asyncio.run(scenario())
+
+
+def test_running_gen4_observer_handles_provider_rollback_without_stopping_observation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_pull_requests.watch_observer import ReplayObserver
+
+    now = 1_700_000_000
+    store = ReplayStore(
+        tmp_path / "rb", "ns-rb", clock=lambda: now,
+        repository_cache=True, repository_continuing=True,
+        repository_filtered=True, repository_filtered_groups=True,
+    )
+    store.provision()
+    identity = RepositoryIdentity(
+        "ns-rb", "azure-devops", "https://dev.azure.com/example", "ado", "Project/repository",
+    )
+    cfg = tmp_path / "inv.yaml"
+    cfg.write_text("{}", encoding="utf-8")
+    binding = NativeObservationBinding(
+        identity.key, identity.repo, sys.executable,
+        credential_command=(sys.executable,),
+        repository_identity=identity, inventory_config=str(cfg),
+    )
+    observer = ReplayObserver(store, bindings=(binding,))
+    assert isinstance(observer.repositories, FilteredProjection)
+    observer.repositories.capabilities[identity.key] = PROVIDERS_V3_ADO
+    subs = FilteredSubscriptions(observer.repositories)
+    sub = subs.execute(
+        identity.key, "consumer-1", "subscribe",
+        {"request_id": "req-rb", "ttl": 3600, "filter": {"protocol": PROTOCOL, "where": {"assigned": {"groups": [G1]}}}},
+        expires_at=now + 300,
+    )
+    reg_id = sub["subscription"]["registration_id"]
+    demand = observer.repositories.demands(expires_at=now + 300)[identity.key]
+    pr_facts = {
+        "repo": identity.repo, "from": [U2], "assigned": [], "assigned_groups": [G1],
+        "created_at": now - 10, "activity_at": None, "tags": None, "publication": "published",
+    }
+    observer.repositories.apply(
+        identity.key, demand,
+        {"outcome": "complete", "pages": 2, "error": "", "pulls": [{"number": 501, "facts": pr_facts}]},
+        observed_at=now, expires_at=now + 300,
+    )
+
+    def raise_unsupported(*_a: Any, **_k: Any) -> Any:
+        raise RepositoryNativeUnsupported("provider rolled back")
+
+    monkeypatch.setattr("agent_pull_requests.filtered_native.population", raise_unsupported)
+    res = observer.cycle(expires_at=now + 300)
+    assert res["status"] == "observed" and res["unavailable"] == 1
+    q = subs.execute(
+        identity.key, "consumer-1", "query", {"registration_id": reg_id}, expires_at=now + 300,
+    )
+    # Retained membership survives rollback with unavailable/population_unsupported coverage.
+    assert [p["number"] for p in q["baseline"]["pulls"]] == [501]
+    assert q["baseline"]["inventory"]["outcome"] == "unavailable"
+    assert q["baseline"]["inventory"]["error"] == "population_unsupported"
