@@ -149,19 +149,28 @@ class PersistentDecisionClient:
             log.debug("Decision server stderr drain stopped", exc_info=True)
 
     @staticmethod
-    def _read_proc_start_time(pid: int) -> float | None:
-        """Read an immutable process start-time stamp (Linux /proc ticks or psutil)."""
-        if sys.platform == "win32" or pid <= 0:
-            return None
+    def _read_linux_proc_stat(pid: int) -> tuple[str | None, float | None]:
+        """Read ``(state, start_ticks)`` from Linux ``/proc/<pid>/stat``."""
         try:
-            stat_text = open(f"/proc/{pid}/stat", encoding="utf-8").read()
+            with open(f"/proc/{pid}/stat", encoding="utf-8") as fh:
+                stat_text = fh.read()
             rparen = stat_text.rfind(")")
             if rparen != -1:
                 fields = stat_text[rparen + 2 :].split()
                 if len(fields) > 19:
-                    return float(fields[19])
+                    return fields[0], float(fields[19])
         except OSError:
             pass
+        return None, None
+
+    @classmethod
+    def _read_proc_start_time(cls, pid: int) -> float | None:
+        """Read an immutable process start-time stamp (Linux /proc ticks or psutil)."""
+        if sys.platform == "win32" or pid <= 0:
+            return None
+        _, linux_start = cls._read_linux_proc_stat(pid)
+        if linux_start is not None:
+            return linux_start
         try:
             import psutil
 
@@ -180,6 +189,8 @@ class PersistentDecisionClient:
         Refuses and returns ``[]`` if ``pgid`` equals our own group, if no
         baseline ``leader_start`` identity was captured, or if ``pid == pgid``
         currently exists with a DIFFERENT start time (proving PGID reuse).
+        Excludes zombie (``Z``) and dead (``X``/``x``) processes so already-exited
+        unreaped children never cause false teardown timeouts.
         """
         if sys.platform == "win32" or pgid <= 0 or leader_start is None:
             return []
@@ -210,7 +221,9 @@ class PersistentDecisionClient:
                         continue
                 except OSError:
                     continue
-                start = cls._read_proc_start_time(pid)
+                state, start = cls._read_linux_proc_stat(pid)
+                if state in ("Z", "X", "x"):
+                    continue
                 if start is not None and start >= leader_start:
                     members.append((pid, start))
             return members
@@ -218,8 +231,11 @@ class PersistentDecisionClient:
         try:
             import psutil
 
-            for p in psutil.process_iter(["pid", "create_time"]):
+            for p in psutil.process_iter(["pid", "create_time", "status"]):
                 pid = int(p.info["pid"])
+                status = str(p.info.get("status") or "").lower()
+                if status in ("zombie", "dead"):
+                    continue
                 try:
                     if os.getpgid(pid) != pgid:
                         continue

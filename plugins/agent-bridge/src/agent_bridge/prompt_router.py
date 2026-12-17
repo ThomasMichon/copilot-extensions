@@ -241,7 +241,8 @@ class ShadowLogWriter:
     def __init__(self, path: Path, *, max_bytes: int, max_queue: int = 256) -> None:
         self._path = path
         self._max_bytes = max_bytes
-        self._queue: queue.Queue[str | None] = queue.Queue(maxsize=max_queue)
+        self._queue: queue.Queue[str] = queue.Queue(maxsize=max_queue)
+        self._stop_event = threading.Event()
         self._closed = False
         self._dropped = 0
         self._thread = threading.Thread(
@@ -256,7 +257,7 @@ class ShadowLogWriter:
         return self._dropped
 
     def submit(self, line: str) -> bool:
-        if self._closed:
+        if self._closed or self._stop_event.is_set():
             return False
         try:
             self._queue.put_nowait(line)
@@ -267,24 +268,26 @@ class ShadowLogWriter:
 
     def flush(self, *, timeout_s: float = 2.0) -> None:
         deadline = time.monotonic() + timeout_s
-        while not self._queue.empty() and time.monotonic() < deadline:
+        while (
+            not self._queue.empty() or self._queue.unfinished_tasks > 0
+        ) and time.monotonic() < deadline:
             time.sleep(0.01)
 
     def close(self, *, timeout_s: float = 2.0) -> None:
         if self._closed:
             return
         self._closed = True
-        try:
-            self._queue.put(None, timeout=0.5)
-        except queue.Full:
-            pass
+        self._stop_event.set()
         self._thread.join(timeout=timeout_s)
 
     def _run(self) -> None:
         while True:
-            item = self._queue.get()
-            if item is None:
-                break
+            try:
+                item = self._queue.get(timeout=0.05)
+            except queue.Empty:
+                if self._stop_event.is_set():
+                    break
+                continue
             try:
                 self._path.parent.mkdir(parents=True, exist_ok=True)
                 if self._path.exists() and self._path.stat().st_size >= self._max_bytes:
@@ -294,6 +297,10 @@ class ShadowLogWriter:
                     handle.write(item)
             except OSError:
                 log.debug("Failed writing decision shadow log to %s", self._path, exc_info=True)
+            finally:
+                self._queue.task_done()
+            if self._stop_event.is_set() and self._queue.empty():
+                break
 
 
 class PromptRouter:
@@ -870,7 +877,10 @@ class PromptRouter:
 
         # Spawn / queue-task branch with duplicate-spawn guard
         if ask_val == "spawn-new-agent":
-            if ask_p1 < th.tau_ask:
+            if explicit_target_val == "steward-self":
+                reasons.append("contradictory_target:steward-self")
+                action = "steward-direct"
+            elif ask_p1 < th.tau_ask:
                 reasons.append(f"low_ask_confidence:{ask_p1:.2f}")
                 action = "steward-direct"
             elif max_existing_p >= th.duplicate_spawn_guard:

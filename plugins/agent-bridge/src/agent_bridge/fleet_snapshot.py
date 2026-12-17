@@ -444,23 +444,6 @@ class FleetSnapshotProvider:
                     source_freshness.append("unknown")
                     source_complete.append(False)
 
-        # Fail closed on cross-project / cross-spoke worktree ID collisions.
-        if collisions:
-            source_complete.append(False)
-            source_freshness.append("stale")
-
-        # Fail closed when no inventory source exists or any source is incomplete/stale.
-        fresh_rank = {"unavailable": 3, "unknown": 2, "stale": 1, "fresh": 0}
-        if not source_freshness:
-            inventory_freshness = "unavailable"
-            inventory_complete = False
-        else:
-            inventory_freshness = max(
-                source_freshness,
-                key=lambda f: fresh_rank.get(f, 2),
-            )
-            inventory_complete = all(source_complete)
-
         # 3. Enrich with managed ACP sessions (keep newest conversation per worktree)
         session_mgr = getattr(app.state, "session_manager", None)
         if session_mgr is not None and hasattr(session_mgr, "list_sessions"):
@@ -469,10 +452,40 @@ class FleetSnapshotProvider:
                 wid = getattr(target, "worktree_id", None) or getattr(sess, "worktree_id", None)
                 if not wid:
                     continue
-                host = (
-                    getattr(target, "host", None) or getattr(sess, "target_host", None) or "local"
-                )
-                item = self._ensure_item(items_by_id, str(wid), machine=str(host))
+                wid_str = str(wid).strip()
+                if not wid_str or wid_str in collisions:
+                    continue
+                sess_repo = str(
+                    getattr(target, "project", None)
+                    or getattr(target, "repo", None)
+                    or getattr(sess, "project", None)
+                    or getattr(sess, "repo", None)
+                    or ""
+                ).strip()
+                sess_machine = str(
+                    getattr(target, "host", None)
+                    or getattr(target, "machine", None)
+                    or getattr(sess, "target_host", None)
+                    or getattr(sess, "machine", None)
+                    or ""
+                ).strip()
+                sess_spoke = str(
+                    getattr(target, "spoke_id", None) or getattr(sess, "spoke_id", None) or ""
+                ).strip()
+                existing = items_by_id.get(wid_str)
+                if existing is not None and self._has_owner_conflict(
+                    existing,
+                    repo=sess_repo,
+                    machine=sess_machine,
+                    spoke_id=sess_spoke,
+                ):
+                    collisions.append(wid_str)
+                    continue
+                item = self._ensure_item(items_by_id, wid_str, machine=sess_machine)
+                if sess_repo and not item.repo:
+                    item.repo = sess_repo
+                if sess_spoke and not item.spoke_id:
+                    item.spoke_id = sess_spoke
                 st = getattr(sess, "status", None)
                 st_str = str(getattr(st, "value", st) or "").lower()
                 if st_str in ("running", "starting"):
@@ -489,6 +502,7 @@ class FleetSnapshotProvider:
                     self._apply_newer_excerpts(item, u, a, age)
 
         # Select one authoritative live registration per worktree by (registered_at, updated_at)
+        # while verifying qualified owner identity (repo/project, machine, spoke_id).
         live_store = getattr(app.state, "live_event_store", None)
         db = getattr(app.state, "db", None)
         if db is not None and hasattr(db, "list_fresh_live_sessions"):
@@ -496,7 +510,7 @@ class FleetSnapshotProvider:
                 live_rows = db.list_fresh_live_sessions(now=current)
             except Exception:
                 live_rows = []
-            best_live_by_wt: dict[str, tuple[tuple[float, float], Any]] = {}
+            live_by_wt: dict[str, list[tuple[tuple[float, float], Any, str, str, str]]] = {}
             for row in live_rows:
                 wid = (
                     row.get("worktree_id")
@@ -504,6 +518,9 @@ class FleetSnapshotProvider:
                     else getattr(row, "worktree_id", None)
                 )
                 if not wid:
+                    continue
+                wid_str = str(wid).strip()
+                if not wid_str:
                     continue
                 reg_raw = (
                     row.get("registered_at")
@@ -519,26 +536,81 @@ class FleetSnapshotProvider:
                     float(reg_raw) if isinstance(reg_raw, (int, float)) else 0.0,
                     float(upd_raw) if isinstance(upd_raw, (int, float)) else 0.0,
                 )
-                wid_str = str(wid)
-                prev = best_live_by_wt.get(wid_str)
-                if prev is None or order_key > prev[0]:
-                    best_live_by_wt[wid_str] = (order_key, row)
+                row_repo = str(
+                    (
+                        (row.get("repo") or row.get("project"))
+                        if isinstance(row, dict)
+                        else (getattr(row, "repo", None) or getattr(row, "project", None))
+                    )
+                    or ""
+                ).strip()
+                row_machine = str(
+                    (
+                        row.get("machine")
+                        if isinstance(row, dict)
+                        else getattr(row, "machine", None)
+                    )
+                    or ""
+                ).strip()
+                row_spoke = str(
+                    (
+                        row.get("spoke_id")
+                        if isinstance(row, dict)
+                        else getattr(row, "spoke_id", None)
+                    )
+                    or ""
+                ).strip()
+                live_by_wt.setdefault(wid_str, []).append(
+                    (order_key, row, row_repo, row_machine, row_spoke)
+                )
 
-            for wid_str, (_, row) in best_live_by_wt.items():
+            for wid_str, group_rows in live_by_wt.items():
+                if wid_str in collisions:
+                    continue
+                existing = items_by_id.get(wid_str)
+                seen_repo = existing.repo if existing is not None else ""
+                seen_machine = existing.machine if existing is not None else ""
+                seen_spoke = existing.spoke_id if existing is not None else ""
+                conflict = False
+                best_key: tuple[float, float] | None = None
+                best_row: Any = None
+                best_owner: tuple[str, str, str] = ("", "", "")
+                for order_key, row, r_repo, r_machine, r_spoke in group_rows:
+                    if (
+                        (seen_repo and r_repo and seen_repo != r_repo)
+                        or (seen_machine and r_machine and seen_machine != r_machine)
+                        or (seen_spoke and r_spoke and seen_spoke != r_spoke)
+                    ):
+                        conflict = True
+                        break
+                    if r_repo and not seen_repo:
+                        seen_repo = r_repo
+                    if r_machine and not seen_machine:
+                        seen_machine = r_machine
+                    if r_spoke and not seen_spoke:
+                        seen_spoke = r_spoke
+                    if best_key is None or order_key > best_key:
+                        best_key = order_key
+                        best_row = row
+                        best_owner = (r_repo, r_machine, r_spoke)
+                if conflict or best_row is None:
+                    if conflict:
+                        collisions.append(wid_str)
+                    continue
                 live_sid = (
-                    row.get("session_id")
-                    if isinstance(row, dict)
-                    else getattr(row, "session_id", None)
+                    best_row.get("session_id")
+                    if isinstance(best_row, dict)
+                    else getattr(best_row, "session_id", None)
                 )
-                machine_raw = (
-                    row.get("machine") if isinstance(row, dict) else getattr(row, "machine", "")
-                )
-                machine_str = str(machine_raw) if machine_raw is not None else ""
-                item = self._ensure_item(items_by_id, wid_str, machine=machine_str or "local")
+                item = self._ensure_item(items_by_id, wid_str, machine=best_owner[1])
+                if best_owner[0] and not item.repo:
+                    item.repo = best_owner[0]
+                if best_owner[2] and not item.spoke_id:
+                    item.spoke_id = best_owner[2]
                 turn_state = (
-                    row.get("turn_state")
-                    if isinstance(row, dict)
-                    else getattr(row, "turn_state", None)
+                    best_row.get("turn_state")
+                    if isinstance(best_row, dict)
+                    else getattr(best_row, "turn_state", None)
                 )
                 item.state = "running" if turn_state == "running" else "live"
                 if live_store is not None and live_sid and hasattr(live_store, "get"):
@@ -546,6 +618,23 @@ class FleetSnapshotProvider:
                     if isinstance(ev_log, EventLog):
                         u, a, age = extract_turn_excerpts_from_log(ev_log, now=current)
                         self._apply_newer_excerpts(item, u, a, age)
+
+        # Fail closed on cross-project / cross-machine / cross-spoke worktree ID collisions.
+        if collisions:
+            source_complete.append(False)
+            source_freshness.append("stale")
+
+        # Fail closed when no inventory source exists or any source is incomplete/stale.
+        fresh_rank = {"unavailable": 3, "unknown": 2, "stale": 1, "fresh": 0}
+        if not source_freshness:
+            inventory_freshness = "unavailable"
+            inventory_complete = False
+        else:
+            inventory_freshness = max(
+                source_freshness,
+                key=lambda f: fresh_rank.get(f, 2),
+            )
+            inventory_complete = all(source_complete)
 
         # 4. Apply external programmatic enrichments (effort intents, worktree notes)
         for wid, item in items_by_id.items():
@@ -618,6 +707,19 @@ class FleetSnapshotProvider:
         items[worktree_id] = item
         return item
 
+    @staticmethod
+    def _has_owner_conflict(
+        existing: WorktreeSnapshotItem,
+        *,
+        repo: str = "",
+        machine: str = "",
+        spoke_id: str = "",
+    ) -> bool:
+        repo_conflict = bool(existing.repo and repo and existing.repo != repo)
+        spoke_conflict = bool(existing.spoke_id and spoke_id and existing.spoke_id != spoke_id)
+        machine_conflict = bool(existing.machine and machine and existing.machine != machine)
+        return repo_conflict or spoke_conflict or machine_conflict
+
     def _merge_worktree_dict(
         self,
         items: dict[str, WorktreeSnapshotItem],
@@ -633,20 +735,15 @@ class FleetSnapshotProvider:
         incoming_spoke = str(raw.get("spoke_id") or "").strip()
         incoming_machine = str(raw.get("machine") or "").strip()
         existing = items.get(wid)
-        if existing is not None:
-            repo_conflict = bool(
-                existing.repo and incoming_repo and existing.repo != incoming_repo
-            )
-            spoke_conflict = bool(
-                existing.spoke_id and incoming_spoke and existing.spoke_id != incoming_spoke
-            )
-            machine_conflict = bool(
-                existing.machine and incoming_machine and existing.machine != incoming_machine
-            )
-            if repo_conflict or spoke_conflict or machine_conflict:
-                if collisions is not None:
-                    collisions.append(wid)
-                return
+        if existing is not None and self._has_owner_conflict(
+            existing,
+            repo=incoming_repo,
+            machine=incoming_machine,
+            spoke_id=incoming_spoke,
+        ):
+            if collisions is not None:
+                collisions.append(wid)
+            return
         item = self._ensure_item(items, wid, machine=incoming_machine)
         if incoming_repo:
             item.repo = incoming_repo

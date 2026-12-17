@@ -1188,3 +1188,128 @@ async def test_reused_pgid_refused_cross_project_collision_and_third_passing_buc
     dec = await PromptRouter(FakeAsker(handler), cfg).route("Something overlapping", snap)
     assert dec.action == "steward-direct"
     assert any(r.startswith("wave1_buckets_truncated:") for r in dec.gate_reasons)
+
+
+@pytest.mark.asyncio
+async def test_session_owner_collisions_contradictory_spawn_zombie_filter_and_full_shadow_close(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+
+    from agent_bridge import decision_client as dc_mod
+
+    # 1a. Managed-session owner mismatch against cached worktree fails closed
+    app = FastAPI()
+    app.state.worktree_discovery_cache = SimpleNamespace(
+        _cache={
+            "repo-a": [{"id": "wt-own-1111", "repo": "repo-a", "machine": "h1", "title": "A"}]
+        },
+        _refresh=SimpleNamespace(last_completed_at=time.time()),
+    )
+    wrong_log = EventLog()
+    wrong_log.append("agent_message", {"text": "Wrong repo excerpt"})
+    app.state.session_manager = SimpleNamespace(
+        list_sessions=lambda: [
+            SimpleNamespace(
+                session_id="s-wrong",
+                target=SimpleNamespace(
+                    worktree_id="wt-own-1111", project="repo-b", host="h2"
+                ),
+                status=SimpleNamespace(value="running"),
+                event_log=wrong_log,
+            )
+        ]
+    )
+    snap_mgr_coll = FleetSnapshotProvider().build_from_app(app)
+    assert snap_mgr_coll.inventory_complete is False
+    assert snap_mgr_coll.inventory_freshness == "stale"
+    assert snap_mgr_coll.agents[0].last_assistant_message == ""
+
+    # 1b. Conflicting live registrations across repos/machines for same worktree_id fail closed
+    app2 = FastAPI()
+    app2.state.worktree_discovery_cache = SimpleNamespace(
+        _cache={}, _refresh=SimpleNamespace(last_completed_at=time.time())
+    )
+    log_a = EventLog()
+    log_a.append("agent_message", {"text": "Repo A"})
+    log_b = EventLog()
+    log_b.append("agent_message", {"text": "Repo B"})
+    app2.state.live_event_store = {"la": log_a, "lb": log_b}
+    app2.state.db = SimpleNamespace(
+        list_fresh_live_sessions=lambda now=0: [
+            {
+                "session_id": "la",
+                "worktree_id": "wt-dup-2222",
+                "repo": "repo-a",
+                "machine": "h1",
+                "registered_at": 100.0,
+                "updated_at": 100.0,
+                "turn_state": "running",
+            },
+            {
+                "session_id": "lb",
+                "worktree_id": "wt-dup-2222",
+                "repo": "repo-b",
+                "machine": "h2",
+                "registered_at": 200.0,
+                "updated_at": 200.0,
+                "turn_state": "running",
+            },
+        ]
+    )
+    snap_live_coll = FleetSnapshotProvider().build_from_app(app2)
+    assert snap_live_coll.inventory_complete is False
+    assert snap_live_coll.inventory_freshness == "stale"
+    assert snap_live_coll.agents == []
+
+    # 2. Contradictory target_worktree="steward-self" with ask_type="spawn-new-agent" fails closed
+    cfg = DecisionRouterConfig(shadow_log_path="")
+    contra_asker = FakeAsker(
+        lambda _: {
+            "model": "microsoft-decision-1-1",
+            "answers": [
+                _choice_ans("ask_type", [("spawn-new-agent", 0.90), ("steward-direct", 0.10)]),
+                _choice_ans(
+                    "omnibox_outcome", [("create-worktree", 0.90), ("steward-answer", 0.10)]
+                ),
+                _choice_ans("target_worktree", [("steward-self", 0.85), ("new-worktree", 0.15)]),
+                *_clean_safety_answers(),
+            ],
+        }
+    )
+    contra_dec = await PromptRouter(contra_asker, cfg).route(
+        "Something contradictory", _make_snapshot(3)
+    )
+    assert contra_dec.action == "steward-direct"
+    assert "contradictory_target:steward-self" in contra_dec.gate_reasons
+
+    # 3. _find_owned_pgrp_members excludes zombie (Z) and dead (X) states
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(os, "getpgrp", lambda: 1000)
+    monkeypatch.setattr(os.path, "isdir", lambda p: p == "/proc")
+    monkeypatch.setattr(os, "listdir", lambda p: ["5001", "5002", "5003"])
+    monkeypatch.setattr(os, "getpgid", lambda pid: 5000 if pid in (5001, 5002, 5003) else 1000)
+    monkeypatch.setattr(
+        dc_mod.PersistentDecisionClient,
+        "_read_proc_start_time",
+        classmethod(lambda cls, pid: 100.0 if pid == 5000 else None),
+    )
+    fake_stats = {5001: ("Z", 101.0), 5002: ("X", 102.0), 5003: ("S", 103.0)}
+    monkeypatch.setattr(
+        dc_mod.PersistentDecisionClient,
+        "_read_linux_proc_stat",
+        staticmethod(lambda pid: fake_stats.get(pid, (None, None))),
+    )
+    members = dc_mod.PersistentDecisionClient._find_owned_pgrp_members(5000, 100.0)
+    assert members == [(5003, 103.0)]
+
+    # 4. ShadowLogWriter.close() terminates cleanly even when queue is full at close time
+    log_path = tmp_path / "full-shadow.jsonl"
+    writer = ShadowLogWriter(log_path, max_bytes=1024 * 1024, max_queue=2)
+    for idx in range(20):
+        writer.submit(json.dumps({"i": idx}) + "\n")
+    writer.close(timeout_s=2.0)
+    assert not writer._thread.is_alive()
+    assert log_path.exists()
+
