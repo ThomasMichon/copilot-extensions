@@ -27,6 +27,16 @@ def validate_emitter_identity(
     dispatch_repo: str,
 ) -> dict[str, str]:
     identity = validate_identity(raw_identity, scope)
+    if identity["provider"] == "azure-devops":
+        # ADO queue lanes carry Git-remote forms (e.g. /_git/ and %20), so fail closed
+        # unless the emitter scope explicitly pinned provider, endpoint, and Project/repo.
+        if (
+            scope.expected_provider != "azure-devops"
+            or scope.expected_endpoint is None
+            or scope.expected_repo is None
+        ):
+            raise PRServiceUnavailableError("pr_service_identity_mismatch")
+        return identity
     if target_repo_for_identity(identity).casefold() != dispatch_repo.casefold():
         raise PRServiceUnavailableError("pr_service_identity_mismatch")
     return identity

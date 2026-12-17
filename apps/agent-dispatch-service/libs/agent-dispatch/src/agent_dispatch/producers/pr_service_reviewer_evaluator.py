@@ -72,13 +72,16 @@ def parse_task_pr_reference(
     payload_ref = task.get("payload_ref")
     if isinstance(payload_ref, str) and "#" in payload_ref:
         prefix, _, tail = payload_ref.rpartition("#")
+        clean_prefix = prefix.strip()
+        if clean_prefix and target_repo is not None and clean_prefix.casefold() != target_repo.casefold():
+            return None
         if tail.isascii() and tail.isdecimal() and 0 < int(tail) <= 2**63 - 1:
             ref_num = int(tail)
             if pr_number is not None and pr_number != ref_num:
                 return None
             pr_number = ref_num
-            if target_repo is None and prefix.strip():
-                target_repo = prefix.strip()
+            if clean_prefix and target_repo is None:
+                target_repo = clean_prefix
 
     if pr_number is None:
         return None

@@ -8,6 +8,7 @@ from collections.abc import Callable, Collection, Iterable
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from types import MappingProxyType
+from urllib.parse import urlsplit
 
 from .watch_contract import PRSnapshot
 from .watch_provider import command_path, fetch_snapshot
@@ -158,6 +159,8 @@ class ReplayObserver:
         self._deferred_member_resume: dict[str, TargetKey] = {}
         self._deferred_reconcile_resume: dict[str, TargetKey] = {}
         self._query_cursors: dict[str, int] = {}
+        # In-process monotonic cooldown keyed by (provider, canonical_api_base, namespace).
+        self._population_not_before: dict[tuple[str, str, str], float] = {}
         self._cycle = threading.Lock()
 
     def cycle(
@@ -452,7 +455,7 @@ class ReplayObserver:
         return {"status": "observed", **totals}
 
     def _observe_filtered(self, *, expires_at: int, checkpoint: Checkpoint | None) -> Document:
-        from .filtered_native import population
+        from .filtered_native import _POPULATION_IMPL, population
         from .repository_native import RepositoryNativeUnavailable
         deadline = time.monotonic() + max(0, expires_at - self.store.clock())
         authority: Authority = {"expires_at": expires_at, "checkpoint": checkpoint}
@@ -477,6 +480,9 @@ class ReplayObserver:
             if current is None or current["registrations"] != demand["registrations"]:
                 continue
             identity = repositories.identities[key]
+            bucket = self._population_cooldown_bucket(identity)
+            if time.monotonic() < self._population_not_before.get(bucket, 0.0):
+                continue
             binding = self.bindings[(key, identity.repo)]
             observed_at = int(self.store.clock())
             class Withdrawn(Exception):
@@ -496,11 +502,22 @@ class ReplayObserver:
                 offset = self._query_cursors.get(key, 0)
                 def captured() -> None:
                     self._query_cursors[key] = (offset + 1) % 64
-                scan = population(
-                    binding, demand["filter"], root=self.store.root,
-                    checkpoint=interested, start_checkpoint=starting, query_offset=offset,
-                    deadline=deadline, on_capture=captured,
-                )
+                def note_cooldown(seconds: int) -> None:
+                    self._record_population_cooldown(bucket, seconds)
+                if population is _POPULATION_IMPL:
+                    scan = population(
+                        binding, demand["filter"], root=self.store.root,
+                        checkpoint=interested, start_checkpoint=starting, query_offset=offset,
+                        deadline=deadline, on_capture=captured,
+                        owner_checkpoint=check,
+                        on_retry_after=note_cooldown,
+                    )
+                else:
+                    scan = population(
+                        binding, demand["filter"], root=self.store.root,
+                        checkpoint=interested, start_checkpoint=starting, query_offset=offset,
+                        deadline=deadline, on_capture=captured,
+                    )
             except Withdrawn:
                 continue
             except RepositoryNativeUnavailable:
@@ -511,6 +528,19 @@ class ReplayObserver:
             ), **authority)
             totals["observed"] += result["observed"]
         return {"status": "observed", **totals}
+
+    @staticmethod
+    def _population_cooldown_bucket(identity: RepositoryIdentity) -> tuple[str, str, str]:
+        parsed = urlsplit(identity.endpoint)
+        host = (parsed.hostname or "").casefold()
+        port = parsed.port or (443 if parsed.scheme.casefold() == "https" else 80)
+        authority = f"{host}:{port}" if host else identity.endpoint.rstrip("/")
+        canonical_endpoint = f"{parsed.scheme.casefold()}://{authority}{parsed.path.rstrip('/')}"
+        return (identity.provider, canonical_endpoint, identity.namespace)
+
+    def _record_population_cooldown(self, bucket: tuple[str, str, str], seconds: int) -> None:
+        hold_until = time.monotonic() + seconds
+        self._population_not_before[bucket] = max(self._population_not_before.get(bucket, 0.0), hold_until)
 
     def _scope_id(self, key: TargetKey) -> str:
         binding = self.bindings.get(key[:2])

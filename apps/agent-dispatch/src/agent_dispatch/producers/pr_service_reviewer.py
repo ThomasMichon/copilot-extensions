@@ -22,12 +22,14 @@ from urllib.parse import urlsplit
 import httpx
 
 from ..pr_service_client import (
+    SUPPORTED_PROVIDERS,
     PRServiceClient,
     PRServiceHttpError,
     PRServiceScope,
     PRServiceUnavailableError,
     load_connection_config,
     target_repo_for_identity,
+    validate_repo_slug,
     validate_service_url,
 )
 from .pr_service_actions import (
@@ -56,10 +58,31 @@ from .pr_service_subscription import (
 )
 
 _SHA_RE = re.compile(r"^[a-f0-9]{40,64}$")
-_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _CANONICAL_LANE_RE = re.compile(
     r"^[A-Za-z0-9.-]+\.[A-Za-z0-9-]+(?::\d+)?(?:/[A-Za-z0-9_.-]+){2,}$"
 )
+_LANE_HOST_RE = re.compile(r"^[A-Za-z0-9.-]+\.[A-Za-z0-9-]+(?::\d+)?$")
+_ADO_LANE_FORBIDDEN_CHARS = frozenset("#?\\")
+
+
+def _validate_dispatch_lane(lane: str, *, provider: str | None) -> bool:
+    if not lane or len(lane) > 512 or lane.endswith(".git"):
+        return False
+    parts = lane.split("/")
+    if any(part in (".", "..") for part in parts):
+        return False
+    if provider == "azure-devops":
+        if len(parts) < 3 or not _LANE_HOST_RE.fullmatch(parts[0]):
+            return False
+        for seg in parts[1:]:
+            if (
+                not seg
+                or seg != seg.strip()
+                or any(ord(ch) < 32 or ord(ch) == 127 or ch in _ADO_LANE_FORBIDDEN_CHARS for ch in seg)
+            ):
+                return False
+        return True
+    return _CANONICAL_LANE_RE.fullmatch(lane) is not None
 _ACTIVE_STATUSES = frozenset(
     {"proposed", "approved", "queued", "started", "suspended", "submitted"}
 )
@@ -131,8 +154,8 @@ def _validate_common(cfg: object) -> dict[str, Any]:
                 "configure authenticated https:// endpoints in host-local master.json"
             )
     provider = _opt_str(cfg, "provider")
-    if provider is not None and provider not in {"github", "gitea"}:
-        raise ValueError("pr_service_reviewer.provider must be 'github' or 'gitea'")
+    if provider is not None and provider not in SUPPORTED_PROVIDERS:
+        raise ValueError("pr_service_reviewer.provider must be 'github', 'gitea', or 'azure-devops'")
     endpoint = _opt_str(cfg, "endpoint")
     if endpoint is not None:
         parsed = urlsplit(endpoint)
@@ -147,8 +170,12 @@ def _validate_common(cfg: object) -> dict[str, Any]:
         ):
             raise ValueError("pr_service_reviewer.endpoint must be a clean https:// base URL")
     expected_repo = _opt_str(cfg, "expected_repo")
-    if expected_repo is not None and not _REPO_RE.fullmatch(expected_repo):
-        raise ValueError("pr_service_reviewer.expected_repo must be 'owner/repo'")
+    if expected_repo is not None and not validate_repo_slug(expected_repo, provider=provider):
+        raise ValueError("pr_service_reviewer.expected_repo must be 'owner/repo' (or 'Project/repo' for azure-devops)")
+    if provider == "azure-devops" and (endpoint is None or expected_repo is None):
+        raise ValueError(
+            "pr_service_reviewer with provider='azure-devops' requires explicit endpoint and expected_repo"
+        )
     _opt_str(cfg, "account")
     _opt_str(cfg, "namespace")
     _opt_int(cfg, "max_age_seconds", default=1800, minimum=1, maximum=86400)
@@ -168,11 +195,7 @@ def validate_emitter_config(cfg: object) -> dict[str, Any]:
         raise ValueError(f"unknown pr_service_reviewer emitter key(s): {extra}")
     _req_str(data, "task_label")
     lane = _req_str(data, "dispatch_repo")
-    if (
-        not _CANONICAL_LANE_RE.fullmatch(lane)
-        or lane.endswith(".git")
-        or any(part in (".", "..") for part in lane.split("/"))
-    ):
+    if not _validate_dispatch_lane(lane, provider=_opt_str(data, "provider")):
         raise ValueError("pr_service_reviewer.dispatch_repo must be a canonical host/owner/repo lane")
     _opt_str(data, "evaluator_ref")
     for flag in ("steer_retained", "require_subscription"):

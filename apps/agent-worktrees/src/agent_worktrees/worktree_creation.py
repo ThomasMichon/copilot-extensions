@@ -472,6 +472,8 @@ def _create_worktree_core(
     launch_preflight: LaunchPreflight | None = None,
     recovery: bool = False,
     bound_agent: str | None = None,
+    sparse_paths: list[str] | None = None,
+    sparse_mode: str | None = None, sparse_spec: Any = None,
     no_pair: bool = False,
     defer_projections: bool = False,
     pending_seed: str | None = None,
@@ -536,6 +538,8 @@ def _create_worktree_core(
             or creation_key is not None and creation_key != receiving_allocation.key
         ):
             raise ValueError("receiving creation requires its journaled owner and sessionless operation")
+    from . import sparse_checkout
+    resolved_sparse = sparse_spec if sparse_spec is not None else sparse_checkout.resolve_sparse_spec(config.default_repo.anchor, sparse_paths=sparse_paths, sparse_mode=sparse_mode)
     if creation_key is not None:
         from . import creation_replay, creation_requests
 
@@ -551,6 +555,8 @@ def _create_worktree_core(
             "caller_worktree": caller_worktree, "owner_ref": owner_ref,
             "dispatch_attempt": dispatch_attempt, "launch_preflight": launch_preflight,
             "recovery": recovery, "bound_agent": bound_agent,
+            "sparse_paths": list(resolved_sparse.effective_patterns()) if resolved_sparse is not None else None,
+            "sparse_mode": resolved_sparse.mode if resolved_sparse is not None else None,
             "no_pair": no_pair, "pending_seed": pending_seed,
             "defer_projections": defer_projections,
             "pending_seed_id": pending_seed_id, "allocation": allocation,
@@ -570,9 +576,13 @@ def _create_worktree_core(
         facts = creation_requests.allocation_facts(config, **options)
         if seed_facts:
             facts = {**facts, "model_selection": seed_facts}
+        options["sparse_paths"] = None
+        options["sparse_mode"] = None
         return creation_requests.create(
             config, creation_key, facts,
-            lambda reserve: _create_worktree_core(config, **options, creation_intent=reserve),
+            lambda reserve: _create_worktree_core(
+                config, **options, sparse_spec=resolved_sparse, creation_intent=reserve,
+            ),
             validate_record=lambda record: require_record_mutation(record, config),
             validate_replay=lambda record, receipt: creation_replay.require_completed_record(
                 record, config, receipt,
@@ -837,10 +847,8 @@ def _create_worktree_core(
             )
             with step("Creating Git worktree", worktree_id=worktree_id, creation_advisory=True):
                 git_ops.create_worktree(
-                    repo.anchor,
-                    worktree_path,
-                    branch,
-                    prepared.start_point,
+                    repo.anchor, worktree_path, branch, prepared.start_point,
+                    **({"sparse": resolved_sparse} if resolved_sparse is not None else {}),
                 )
 
             record_options: CreationRecordOptions = {}
@@ -849,19 +857,12 @@ def _create_worktree_core(
             if receiving_allocation is not None:
                 record_options["receiving_allocation"] = receiving_allocation
             record = cast(TrackingCreation, tracking).create_new_record(
-                worktree_id=worktree_id,
-                branch=branch,
-                worktree_path=worktree_path,
+                worktree_id=worktree_id, branch=branch, worktree_path=worktree_path,
                 repo=config.repo_name,
                 machine=machine_identity.machine if machine_identity is not None else config.machine,
-                platform_name=plat,
-                tracking_path=tracking_path,
-                kind=kind,
-                owner=owner,
-                interface=interface,
-                origin=origin,
-                codename=new_codename,
-                codename_source=fresh_codename_source,
+                platform_name=plat, tracking_path=tracking_path,
+                kind=kind, owner=owner, interface=interface, origin=origin,
+                codename=new_codename, codename_source=fresh_codename_source,
                 dispatch_attempt=(
                     tracking.DispatchAttempt(
                         task_id=str(dispatch_attempt["task_id"]),
@@ -872,28 +873,14 @@ def _create_worktree_core(
                         creator_machine=machine_identity.execution_machine if machine_identity is not None else config.machine,
                         cohort=cohort,
                     )
-                    if dispatch_attempt is not None
-                    else None
+                    if dispatch_attempt is not None else None
                 ),
-                # #1029: link the new worktree back to the session that spawned it, so a
-                # later resume (esp. a PR/feedback worktree with no sessions of its own)
-                # restores context instead of cold-starting.
-                parent_session=core._creation_parent_session(
-                    parent_session,
-                    inherit_ambient=inherit_parent_session,
-                ),
-                # #2178: for a bridge spawn, record the caller worktree so the Picker can
-                # jump back to it.
-                caller_worktree=caller_worktree or None,
-                # resource-claims: the qualified backward owner link, for a worktree
-                # spun up as another worktree's outbound resource (stamped by `run` /
-                # an explicit --owner-ref). Absent = unclaimed.
-                owner_ref=owner_ref or None,
-                bound_agent=bound_agent or None,
+                # #1029 / #2178 / resource-claims: parent session, caller, and owner links.
+                parent_session=core._creation_parent_session(parent_session, inherit_ambient=inherit_parent_session),
+                caller_worktree=caller_worktree or None, owner_ref=owner_ref or None,
+                bound_agent=bound_agent or None, **sparse_checkout.record_kwargs(resolved_sparse),
                 model_selection=session_model_state.selection_from_cli_args(copilot_args) if copilot_args else None,
-                pending_seed=None,
-                creation_nonce=receiving_nonce,
-                **record_options,
+                pending_seed=None, creation_nonce=receiving_nonce, **record_options,
             )
         finally:
             if owner_guard is not None:

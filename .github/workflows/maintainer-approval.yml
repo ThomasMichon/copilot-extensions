@@ -85,18 +85,27 @@ permissions:
   statuses: write
 
 # Each completed signal (including superseded, cancelled ones) wakes this
-# workflow. A signal's run only selects PRs from its head, its PR numbers and
-# its run-name hint, so queued runs with an identical selection coalesce to the
-# newest, which re-reads every fact. Completed CI runs and scheduled ticks only
-# run `staleHeads()` across open collaborator PRs, so they coalesce together in
-# one catch-up lane rather than stacking one run per CI completion under load.
-# Running jobs are never cancelled, and every other trigger (dispatch, push)
-# keeps its own group.
+# workflow. Non-approval signals (label edits, title/body-only edits, and
+# `edited` reviews) use their own run-ID group so they cannot displace pending
+# actionable signals and skip `resolve` before allocating a runner. A signal's
+# run only selects PRs from its head, its PR numbers and its run-name hint, so
+# queued runs with an identical selection coalesce to the newest, which re-reads
+# every fact. Completed CI runs and scheduled ticks only run `staleHeads()`
+# across open collaborator PRs, so they coalesce together in one catch-up lane
+# rather than stacking one run per CI completion under load. Running jobs are
+# never cancelled, and every other trigger (dispatch, push) keeps its own group.
 concurrency:
   group: >-
     ${{ (github.event_name == 'schedule'
     || (github.event_name == 'workflow_run' && github.event.workflow_run.path == '.github/workflows/ci.yml'))
     && format('{0}-catchup', github.workflow)
+    || github.event_name == 'workflow_run'
+    && github.event.workflow_run.path == '.github/workflows/pr-signal.yml'
+    && (github.event.workflow_run.display_title == 'Pull request signal label'
+        || github.event.workflow_run.display_title == 'Pull request signal metadata'
+        || (github.event.workflow_run.event == 'pull_request_review'
+            && github.event.workflow_run.display_title == 'Pull request signal edited'))
+    && format('{0}-ignored-{1}', github.workflow, github.run_id)
     || github.event_name == 'workflow_run'
     && format('{0}-signal-{1}-{2}-{3}', github.workflow, github.event.workflow_run.head_sha, join(github.event.workflow_run.pull_requests.*.number, ','), github.event.workflow_run.display_title)
     || format('{0}-run-{1}', github.workflow, github.run_id) }}
@@ -105,6 +114,24 @@ concurrency:
 jobs:
   resolve:
     name: resolve-maintainer-approval-heads
+    if: >-
+      github.event_name != 'workflow_run' ||
+      github.event.workflow_run.path == '.github/workflows/ci.yml' ||
+      !(github.event.workflow_run.display_title == 'Pull request signal label' ||
+        github.event.workflow_run.display_title == 'Pull request signal metadata' ||
+        (github.event.workflow_run.event == 'pull_request_review' &&
+         github.event.workflow_run.display_title == 'Pull request signal edited'))
+    concurrency:
+      group: >-
+        ${{ github.event_name == 'workflow_run'
+        && github.event.workflow_run.path == '.github/workflows/pr-signal.yml'
+        && (github.event.workflow_run.display_title == 'Pull request signal '
+            || github.event.workflow_run.display_title == 'Pull request signal'
+            || github.event.workflow_run.display_title == 'Pull request signal submitted'
+            || github.event.workflow_run.display_title == 'Pull request signal dismissed')
+        && format('maintainer-approval-{0}-{1}', github.repository, github.event.workflow_run.head_sha)
+        || format('maintainer-approval-resolve-{0}', github.run_id) }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -118,9 +145,25 @@ jobs:
       - name: Resolve open dev pull request heads from the API
         id: resolve
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        env:
+          INLINE_HEAD: >-
+            ${{ github.event_name == 'workflow_run'
+            && github.event.workflow_run.path == '.github/workflows/pr-signal.yml'
+            && (github.event.workflow_run.display_title == 'Pull request signal '
+                || github.event.workflow_run.display_title == 'Pull request signal'
+                || github.event.workflow_run.display_title == 'Pull request signal submitted'
+                || github.event.workflow_run.display_title == 'Pull request signal dismissed')
+            && github.event.workflow_run.head_sha || '' }}
         with:
           script: |
-            const heads = await require("./.github/actions/maintainer-approval.cjs").resolveHeads({ github, context, core });
+            const approval = require("./.github/actions/maintainer-approval.cjs");
+            const heads = await approval.resolveHeads({ github, context, core });
+            const inlineHead = String(process.env.INLINE_HEAD || "").trim();
+            if (inlineHead && heads.length === 1 && heads[0] === inlineHead) {
+              await approval.publishHead({ github, context, core, headSha: inlineHead });
+              core.setOutput("heads", "[]");
+              return;
+            }
             core.setOutput("heads", JSON.stringify(heads));
 
   evaluate:

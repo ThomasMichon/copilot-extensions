@@ -32,6 +32,8 @@ class CreationOptions(TypedDict):
     launch_preflight: LaunchPreflight | None
     recovery: bool
     bound_agent: str | None
+    sparse_paths: list[str] | None
+    sparse_mode: str | None
     no_pair: bool
     pending_seed: str | None
     defer_projections: bool
@@ -77,6 +79,7 @@ class TrackingCreation(Protocol):
         owner_ref: str | None = None, pair_id: str | None = None, pair_role: str | None = None,
         pair_ref: str | None = None, pair_kind: str | None = None, codename: str | None = None,
         codename_source: str | None = None, bound_agent: str | None = None,
+        sparse_mode: str | None = None, sparse_paths: list[str] | None = None,
         model_selection: Any = None,
         pending_seed: str | None = None, machine_identity: WorktreeMachineIdentity | None = None,
         receiving_allocation: ReceivingAllocation | None = None, creation_nonce: str | None = None,

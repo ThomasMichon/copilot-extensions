@@ -63,7 +63,9 @@ with `checks due --os <os> --plugins <csv>` and run only what is due:
   session/mux/telemetry health, launch/resume and bridge/dispatch failures,
   session-sync freshness.
 - **Tier 3 (slow adaptive, 30m–24h):** HDD/SSD SMART health, legacy-artifact
-  detection/cleanup, `agent-index` and harness/fleet addendums.
+  detection/cleanup, twice-daily `FINAL` worktree bulk cleanup
+  (`final_worktree_bulk_cleanup`, 12h base), `agent-index` and harness/fleet
+  addendums.
 
 Deterministic adaptation rules in `record_check_run`:
 

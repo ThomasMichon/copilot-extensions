@@ -67,6 +67,8 @@ def allocation_facts(config: cfg.Config, **options: Any) -> dict[str, Any]:
         "owner_ref": owner_ref,
         "name": options["name"] if kind == "system" else None,
         "bound_agent": (options["bound_agent"] or "").strip() or None,
+        **({"sparse_mode": options["sparse_mode"]} if options.get("sparse_mode") else {}),
+        **({"sparse_paths": list(options["sparse_paths"])} if options.get("sparse_paths") else {}),
         "no_pair": (
             options["no_pair"] if options.get("receiving_allocation") is not None
             else options["no_pair"] or bool(os.environ.get("AGENT_WORKTREES_NO_PAIR"))
