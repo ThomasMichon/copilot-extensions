@@ -252,6 +252,12 @@ def _cmd_worktree_steer_take(args: argparse.Namespace) -> int:
     machine = _resolve_machine(args)
     if machine is None:
         return 2
+    exact = {}
+    if args.steer_id is not None or args.expected_revision is not None:
+        exact = {"steer_id": args.steer_id, "expected_revision": args.expected_revision}
+        if not all((args.steer_id, args.expected_revision, args.request_id)):
+            print("Exact take requires --steer-id, --expected-revision and --request-id.", file=sys.stderr)
+            return 2
     if getattr(args, "dry_run", False):
         return _emit_dry_run(
             "worktree-steer take",
@@ -261,6 +267,7 @@ def _cmd_worktree_steer_take(args: argparse.Namespace) -> int:
             {
                 "consumer": args.consumer or "",
                 "request_id": args.request_id,
+                **exact,
             },
         )
     with _core()._client(args) as c:
@@ -272,6 +279,7 @@ def _cmd_worktree_steer_take(args: argparse.Namespace) -> int:
                     machine=machine,
                     consumer=args.consumer or "",
                     request_id=args.request_id,
+                    **exact,
                 )
             )
         )
@@ -401,6 +409,8 @@ def register_worktree_steering_subcommands(sub: Any) -> None:
     tk.add_argument("--machine", default="")
     tk.add_argument("--consumer", default="")
     tk.add_argument("--request-id", dest="request_id", help="stable idempotency key for retries")
+    tk.add_argument("--steer-id", help="consume this exact card, not the latest answer")
+    tk.add_argument("--expected-revision", help="original answered card revision for an exact take")
     _add_dry_run_flag(tk)
     tk.set_defaults(func=_cmd_worktree_steer_take)
 

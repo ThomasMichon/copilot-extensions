@@ -126,6 +126,7 @@ def register_status_routes(
             "steering_acceptance": 1,
             "steering_request_context": 1,
             "worktree_steering": 1,
+            "worktree_steering_exact_take": 1,
             "card_draft_cas": 1,
             "card_draft_scope": 1,
             "task_categories": 1,

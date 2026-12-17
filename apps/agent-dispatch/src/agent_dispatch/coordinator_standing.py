@@ -109,6 +109,14 @@ class StandingIdleBody(StandingReserveBody):
     posture: Literal["parked", "active"]
 
 
+class StandingSteeringWakeBody(StandingReserveBody):
+    expected_generation: StrictInt = _Revision
+    owner_session_id: StrictStr = _Text
+    expected_head_revision: StrictInt = _Revision
+    card_id: StrictStr = Field(min_length=1, max_length=128)
+    card_revision: StrictStr = Field(min_length=1, max_length=128)
+
+
 def standing_capability(queue: TaskQueue) -> dict[str, Any]:
     """Advertise standing operations; attachment needs the writer's own standing support."""
     from .assignment_local_standing import LocalStandingRelationshipWriter
@@ -323,3 +331,21 @@ def register_standing_routes(
             f"/tasks/{{task_id}}/standing/{route}", lifecycle_route(action, method),
             methods=["POST"], dependencies=control, name=f"standing_{route.replace('-', '_')}",
         )
+
+    @app.post("/tasks/{task_id}/standing/steering-wake/{wake_action}", dependencies=control)
+    def steering_wake_event(
+        task_id: str, wake_action: Literal["arm", "record"], body: StandingSteeringWakeBody, request: Request,
+    ) -> dict[str, Any]:
+        from .queue_worktree_steering import WorktreeSteerStore
+        from .standing_steering_wake import StandingSteeringEvent, retain_steering_event
+
+        store = getattr(request.app.state, "worktree_steers", None)
+        if not isinstance(store, WorktreeSteerStore):
+            raise HTTPException(503, "worktree steering store is unavailable")
+        event = StandingSteeringEvent(
+            _workspace(body.workspace), body.expected_revision, body.expected_generation,
+            body.owner_session_id, body.expected_head_revision, body.card_id, body.card_revision,
+        )
+        return mutate(f"steering_wake_{wake_action}", lambda: retain_steering_event(
+            queue, store, task_id, event, action=wake_action,
+        ), task_id)

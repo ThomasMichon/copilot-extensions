@@ -17,8 +17,8 @@ class WorktreeSteeringClientMixin:
     def _ws_unwrap(self, resp: Any) -> Any:
         return cast(Any, self)._unwrap(resp)
 
-    def _require_worktree_steering(self) -> None:
-        if getattr(self, "_ws_capability_verified", False):
+    def _require_worktree_steering(self, *, exact_take: bool = False) -> None:
+        if not exact_take and getattr(self, "_ws_capability_verified", False):
             return
         health = cast(dict[str, Any], cast(Any, self).health())
         version = health.get("worktree_steering")
@@ -27,6 +27,10 @@ class WorktreeSteeringClientMixin:
                 "coordinator lacks worktree-level steering support "
                 "(requires health.worktree_steering >= 1); upgrade and restart the coordinator"
             )
+        if exact_take:
+            support = health.get("worktree_steering_exact_take")
+            if type(support) is not int or support != 1:
+                raise DispatchUpgradeRequired("coordinator lacks exact worktree steering take")
         cast(Any, self)._ws_capability_verified = True
 
     def list_worktree_steers(
@@ -197,12 +201,17 @@ class WorktreeSteeringClientMixin:
         machine: str,
         consumer: str = "",
         request_id: str | None = None,
+        steer_id: str | None = None,
+        expected_revision: str | None = None,
     ) -> dict[str, Any]:
-        self._require_worktree_steering()
+        exact = steer_id is not None or expected_revision is not None
+        self._require_worktree_steering(exact_take=exact)
         encoded = urllib.parse.quote(worktree_id, safe="")
         body: dict[str, Any] = {"repo": repo, "machine": machine, "consumer": consumer}
         if request_id is not None:
             body["request_id"] = request_id
+        if exact:
+            body.update(steer_id=steer_id, expected_revision=expected_revision)
         return cast(
             dict[str, Any],
             self._ws_unwrap(
