@@ -369,6 +369,22 @@ def _finite_non_negative(value: object, *, positive: bool = False) -> float | No
     return result
 
 
+def _selection_covers_fleet(selection: object, *, tracking_status: str | None) -> bool:
+    """Return True only when a peer's subscription selection covers this fleet read."""
+    if not isinstance(selection, dict):
+        return False
+    if (
+        selection.get("worktree_id") is not None
+        or selection.get("codename") is not None
+        or selection.get("include_missing") is not False
+    ):
+        return False
+    status_filter = selection.get("status_filter")
+    if status_filter is None:
+        return True
+    return isinstance(status_filter, str) and bool(tracking_status) and status_filter == tracking_status
+
+
 def _mirror_host_row(
     machine_key: str,
     env_name: str,
@@ -380,7 +396,11 @@ def _mirror_host_row(
 ) -> dict[str, Any] | None:
     """Build a fleet host row from one warm, live mirrored peer, or ``None`` to fall back."""
     conn_state = peer.get("conn_state")
-    if conn_state != "live" or peer.get("charter_included") is not True:
+    if (
+        conn_state != "live"
+        or peer.get("charter_included") is not True
+        or not _selection_covers_fleet(peer.get("selection"), tracking_status=tracking_status)
+    ):
         return None
     generation = peer.get("origin_generation")
     revision = peer.get("origin_revision")

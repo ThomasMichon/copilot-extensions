@@ -23,6 +23,15 @@ from agent_worktrees import status_monitor_cutover as control
 from agent_worktrees.fleet_mirror_transport import FleetMirrorRuntime, READ_ACTION
 
 
+_FULL_PRESENT_SELECTION: dict[str, Any] = {
+    "worktree_id": None,
+    "codename": None,
+    "status_filter": None,
+    "platform_filter": "linux",
+    "include_missing": False,
+}
+
+
 def _entry(
     key: str,
     *,
@@ -165,6 +174,7 @@ def test_warm_fleet_mirror_serves_live_peers_without_ssh_including_windows(
                 "last_error": None,
                 "row_count": 2,
                 "charter_included": True,
+                "selection": {**_FULL_PRESENT_SELECTION, "platform_filter": "windows"},
                 "reporting_context": win_ctx,
             },
             {
@@ -178,6 +188,7 @@ def test_warm_fleet_mirror_serves_live_peers_without_ssh_including_windows(
                 "last_error": None,
                 "row_count": 1,
                 "charter_included": True,
+                "selection": _FULL_PRESENT_SELECTION,
             },
             {
                 "origin_env_id": "borealis:linux",
@@ -323,6 +334,7 @@ def test_mirror_malformed_context_or_incomplete_snapshot_falls_back_to_ssh(
                 "last_seen_at": 1700000002.0,
                 "row_count": 0,
                 "charter_included": True,
+                "selection": _FULL_PRESENT_SELECTION,
                 "reporting_context": {"version": 1, "status": "resolved"},
             },
             {
@@ -335,6 +347,7 @@ def test_mirror_malformed_context_or_incomplete_snapshot_falls_back_to_ssh(
                 "last_seen_at": 1700000002.0,
                 "row_count": 2,
                 "charter_included": True,
+                "selection": _FULL_PRESENT_SELECTION,
             },
         ],
         "worktrees": [
@@ -378,6 +391,7 @@ def test_mirror_rows_fail_closed_for_delegate_finalization_and_label_human_outpu
                 "last_seen_at": 1700000301.0,
                 "row_count": 1,
                 "charter_included": True,
+                "selection": _FULL_PRESENT_SELECTION,
                 "reporting_context": {
                     "version": 1, "status": "resolved", "hostname": "ember-host",
                     "machine": "ember", "environment": "linux", "execution_machine": "ember",
@@ -811,3 +825,152 @@ def test_monitor_restart_without_reconciliation_invalidates_retained_liveness(
     assert len(calls) == 1 and calls[0][0][0] == "ssh"
     assert "mirror" not in res["hosts"][0]
     assert [w["id"] for w in res["hosts"][0]["worktrees"]] == ["wt-fresh"]
+
+
+def test_uncovered_baseline_then_marked_delta_stays_uncovered(tmp_path: Path) -> None:
+    """Once a legacy delta or staged snapshot clears ``charter_included``, a
+    subsequent marked delta (even with no upserts) must NOT reassert coverage
+    until a complete charter-covered snapshot replaces the baseline."""
+    runtime = FleetMirrorRuntime(tmp_path / "fleet-mirror.sqlite3")
+    assert runtime.activate(generation="gen-host") is True
+    entries = {"ember": _entry("ember", envs=[("linux", "ember")])}
+    config = _fake_config(tmp_path, machine="observer", platform="wsl")
+
+    # 1. Start with a charter-covered baseline, then clear via unmarked delta.
+    runtime.store.apply_snapshot(
+        "ember:linux",
+        "demo",
+        generation="gen-peer",
+        revision=1,
+        observed_at=1700001000.0,
+        rows=[{"id": "wt-1", "repo": "demo", "status": "active", "charter": {"charter_kind": "standing"}}],
+        expected_count=1,
+        conn_state="live",
+        charter_included=True,
+        selection=_FULL_PRESENT_SELECTION,
+    )
+    runtime.store.apply_delta(
+        "ember:linux",
+        "demo",
+        generation="gen-peer",
+        base_revision=1,
+        revision=2,
+        observed_at=1700001010.0,
+        upserts=[{"id": "wt-1", "repo": "demo", "status": "active"}],
+        expected_count=1,
+    )
+    # 2. A subsequent marked delta with no upserts must keep charter_included=False.
+    runtime.store.apply_delta(
+        "ember:linux",
+        "demo",
+        generation="gen-peer",
+        base_revision=2,
+        revision=3,
+        observed_at=1700001020.0,
+        upserts=[],
+        expected_count=1,
+        charter_included=True,
+        selection=_FULL_PRESENT_SELECTION,
+    )
+    after_marked_delta = runtime.read({"contract_version": 1, "project": "demo"})
+    assert after_marked_delta["peers"][0]["charter_included"] is False
+    assert "selection" not in after_marked_delta["peers"][0]
+    calls: list[tuple[list[str], dict[str, Any]]] = []
+    with patch.object(fleet, "_read_local_fleet_mirror", return_value=after_marked_delta):
+        res = _run_json(
+            ["--json"], entries, config,
+            run_side_effect=_record_calls(calls, stdout='{"worktrees": [{"id": "direct"}]}'),
+            project="demo",
+        )
+    assert len(calls) == 1 and calls[0][0][0] == "ssh"
+    assert "mirror" not in res["hosts"][0]
+
+    # 3. Only a complete charter-covered snapshot restores coverage.
+    runtime.store.apply_snapshot(
+        "ember:linux",
+        "demo",
+        generation="gen-peer",
+        revision=4,
+        observed_at=1700001030.0,
+        rows=[{"id": "wt-1", "repo": "demo", "status": "active", "charter": {"charter_kind": "standing"}}],
+        expected_count=1,
+        conn_state="live",
+        charter_included=True,
+        selection=_FULL_PRESENT_SELECTION,
+    )
+    restored = runtime.read({"contract_version": 1, "project": "demo"})
+    assert restored["peers"][0]["charter_included"] is True
+    assert restored["peers"][0]["selection"] == _FULL_PRESENT_SELECTION
+
+
+def test_filtered_peer_subscription_falls_back_when_fleet_request_exceeds_coverage(
+    tmp_path: Path,
+) -> None:
+    """A peer subscribed with ``status_filter='active'`` serves ``--tracking-status
+    active`` from the mirror, while unfiltered ``fleet --json`` and
+    ``--tracking-status finalized`` fall back to direct SSH probing."""
+    from agent_worktrees.worktrees_runtime import WorktreesRuntime
+
+    peer_runtime = WorktreesRuntime(tmp_path / "peer-filtered.sqlite3")
+    peer_runtime.activate()
+    peer_runtime.publish(
+        "demo",
+        [
+            {"id": "wt-active", "repo": "demo", "status": "active", "platform": "linux", "checkout_present": True},
+            {"id": "wt-done", "repo": "demo", "status": "finalized", "platform": "linux", "checkout_present": True},
+        ],
+        observed_at=1700001100.0,
+    )
+    try:
+        active_feed_req: dict[str, Any] = {
+            "contract_version": 1,
+            "project": "demo",
+            "status_filter": "active",
+            "include_missing": False,
+            "include_charter": True,
+        }
+        tx_frames: list[dict[str, Any]] = []
+        stream = peer_runtime.feed.stream(active_feed_req, lambda: False)
+        try:
+            for frame in stream:
+                tx_frames.append(frame)
+                if frame.get("type") == "done":
+                    break
+        finally:
+            stream.close()
+    finally:
+        peer_runtime.shutdown()
+
+    mirror_runtime = FleetMirrorRuntime(tmp_path / "fleet-mirror.sqlite3")
+    assert mirror_runtime.activate(generation="gen-host") is True
+    mirror_runtime.store.apply_feed_transaction("ember:linux", "demo", tx_frames)
+    mirror_payload = mirror_runtime.read({"contract_version": 1, "project": "demo"})
+    assert mirror_payload["peers"][0]["selection"]["status_filter"] == "active"
+
+    entries = {"ember": _entry("ember", envs=[("linux", "ember")])}
+    config = _fake_config(tmp_path, machine="observer", platform="wsl")
+
+    # Matching filter (--tracking-status active) is served from the warm mirror without SSH.
+    with patch.object(fleet, "_read_local_fleet_mirror", return_value=mirror_payload):
+        active_res = _run_json(
+            ["--json", "--tracking-status", "active"], entries, config,
+            run_side_effect=lambda *_a, **_k: (_ for _ in ()).throw(
+                AssertionError("matching filtered mirror must not spawn SSH")
+            ),
+            project="demo",
+        )
+    assert "mirror" in active_res["hosts"][0]
+    assert [w["id"] for w in active_res["hosts"][0]["worktrees"]] == ["wt-active"]
+
+    # Unfiltered fleet and --tracking-status finalized exceed coverage -> direct SSH fallback.
+    for argv in (["--json"], ["--json", "--tracking-status", "finalized"]):
+        calls: list[tuple[list[str], dict[str, Any]]] = []
+        with patch.object(fleet, "_read_local_fleet_mirror", return_value=mirror_payload):
+            fallback_res = _run_json(
+                argv, entries, config,
+                run_side_effect=_record_calls(calls, stdout='{"worktrees": [{"id": "wt-done", "status": "finalized"}]}'),
+                project="demo",
+            )
+        assert len(calls) == 1 and calls[0][0][0] == "ssh"
+        assert "mirror" not in fallback_res["hosts"][0]
+        assert [w["id"] for w in fallback_res["hosts"][0]["worktrees"]] == ["wt-done"]

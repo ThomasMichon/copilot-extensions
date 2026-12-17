@@ -275,7 +275,8 @@ def stage_snapshot_commit(
                     "last_error = NULL, "
                     "row_count = excluded.row_count, "
                     "reporting_context_json = NULL, "
-                    "charter_included = 0",
+                    "charter_included = 0, "
+                    "selection_json = NULL",
                     (origin_env_id, project, generation, revision, observed_at, seen_at, len(staged)),
                 )
                 conn.execute("DELETE FROM fleet_mirror_stage_row WHERE stage_id = ?", (stage_id,))
@@ -386,4 +387,69 @@ def update_reporting_context(
     if changed:
         store._notify(seq)
     return seq
+
+
+_SELECTION_KEYS = frozenset({
+    "worktree_id", "codename", "status_filter", "platform_filter", "include_missing",
+})
+
+
+def ensure_peer_columns(conn: sqlite3.Connection) -> None:
+    """Idempotently add additive columns to an existing ``fleet_mirror_peer`` table."""
+    cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(fleet_mirror_peer)").fetchall()}
+    for name, ddl in (
+        ("reporting_context_json", "TEXT"),
+        ("charter_included", "INTEGER NOT NULL DEFAULT 0"),
+        ("selection_json", "TEXT"),
+    ):
+        if name not in cols:
+            try:
+                conn.execute(f"ALTER TABLE fleet_mirror_peer ADD COLUMN {name} {ddl}")
+            except sqlite3.OperationalError as exc:
+                if "duplicate column" not in str(exc).lower():
+                    raise
+
+
+def encode_selection(value: object) -> str | None:
+    """Validate and compact-serialize an optional peer subscription ``selection`` mapping."""
+    from .fleet_mirror import FleetMirrorError
+    from .worktrees_projection_index import Selection
+
+    if value is None:
+        return None
+    if not isinstance(value, Mapping) or set(value) != _SELECTION_KEYS:
+        raise FleetMirrorError("selection must contain canonical feed selection keys")
+    include_missing = value.get("include_missing")
+    if type(include_missing) is not bool:
+        raise FleetMirrorError("selection.include_missing must be a boolean")
+    plain: dict[str, Any] = {}
+    for key in ("worktree_id", "codename", "status_filter", "platform_filter"):
+        item = value.get(key)
+        if item is not None and not isinstance(item, str):
+            raise FleetMirrorError(f"selection.{key} must be a string or null")
+        plain[key] = item
+    plain["include_missing"] = include_missing
+    try:
+        Selection(**plain)
+    except ProjectionError as exc:
+        raise FleetMirrorError(str(exc)) from exc
+    return json.dumps(plain, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+
+
+def decode_selection(raw: object) -> dict[str, Any] | None:
+    """Deserialize and validate a persisted ``selection_json`` cell."""
+    from .fleet_mirror import FleetMirrorError
+
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise FleetMirrorError("corrupt selection payload", code="corrupt-mirror")
+    try:
+        parsed = json.loads(raw)
+        encode_selection(parsed)
+    except (ValueError, FleetMirrorError) as exc:
+        raise FleetMirrorError(str(exc), code="corrupt-mirror") from exc
+    assert isinstance(parsed, dict)
+    return parsed
+
 

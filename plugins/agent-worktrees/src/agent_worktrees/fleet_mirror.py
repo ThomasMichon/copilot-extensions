@@ -62,6 +62,7 @@ CREATE TABLE IF NOT EXISTS fleet_mirror_peer (
     row_count INTEGER NOT NULL,
     reporting_context_json TEXT,
     charter_included INTEGER NOT NULL DEFAULT 0,
+    selection_json TEXT,
     PRIMARY KEY (origin_env_id, project)
 );
 CREATE TABLE IF NOT EXISTS fleet_mirror_row (
@@ -250,22 +251,7 @@ class FleetMirrorStore:
         conn.execute("PRAGMA busy_timeout=5000")
         if not self._initialized:
             conn.executescript(_SCHEMA)
-            cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(fleet_mirror_peer)").fetchall()}
-            if "reporting_context_json" not in cols:
-                try:
-                    conn.execute("ALTER TABLE fleet_mirror_peer ADD COLUMN reporting_context_json TEXT")
-                except sqlite3.OperationalError as exc:
-                    if "duplicate column" not in str(exc).lower():
-                        raise
-            if "charter_included" not in cols:
-                try:
-                    conn.execute(
-                        "ALTER TABLE fleet_mirror_peer "
-                        "ADD COLUMN charter_included INTEGER NOT NULL DEFAULT 0"
-                    )
-                except sqlite3.OperationalError as exc:
-                    if "duplicate column" not in str(exc).lower():
-                        raise
+            _staging.ensure_peer_columns(conn)
             conn.execute(
                 "INSERT OR IGNORE INTO fleet_mirror_meta (singleton, schema_version, mirror_seq) "
                 "VALUES (1, ?, 0)",
@@ -442,6 +428,7 @@ class FleetMirrorStore:
         error: str | None = None,
         reporting_context: Mapping[str, Any] | None = None,
         charter_included: bool = False,
+        selection: Mapping[str, Any] | None = None,
     ) -> int:
         """Atomically replace one peer environment's mirrored project roster."""
         origin_env_id = validate_origin_env_id(origin_env_id)
@@ -452,6 +439,7 @@ class FleetMirrorStore:
         clean_conn_state = _validate_conn_state(conn_state)
         clean_error = _validate_error(error)
         encoded_ctx = _staging.encode_reporting_context(reporting_context)
+        encoded_sel = _staging.encode_selection(selection)
         if type(charter_included) is not bool:
             raise FleetMirrorError("charter_included must be a boolean")
         charter_flag = 1 if charter_included else 0
@@ -493,8 +481,8 @@ class FleetMirrorStore:
                         "INSERT INTO fleet_mirror_peer "
                         "(origin_env_id, project, origin_generation, origin_revision, conn_state, "
                         "observed_at, last_seen_at, last_error, row_count, reporting_context_json, "
-                        "charter_included) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                        "charter_included, selection_json) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
                         "ON CONFLICT(origin_env_id, project) DO UPDATE SET "
                         "origin_generation = excluded.origin_generation, "
                         "origin_revision = excluded.origin_revision, "
@@ -504,11 +492,12 @@ class FleetMirrorStore:
                         "last_error = excluded.last_error, "
                         "row_count = excluded.row_count, "
                         "reporting_context_json = excluded.reporting_context_json, "
-                        "charter_included = excluded.charter_included",
+                        "charter_included = excluded.charter_included, "
+                        "selection_json = excluded.selection_json",
                         (
                             origin_env_id, project, generation, revision, clean_conn_state,
                             observed_at, seen_at, clean_error, len(encoded_rows), encoded_ctx,
-                            charter_flag,
+                            charter_flag, encoded_sel,
                         ),
                     )
                     seq = self._bump_seq(conn)
@@ -581,6 +570,7 @@ class FleetMirrorStore:
         error: str | None = None,
         reporting_context: Mapping[str, Any] | None = None,
         charter_included: bool = False,
+        selection: Mapping[str, Any] | None = None,
     ) -> int:
         """Apply a cursor-checked incremental delta to one peer's mirrored roster."""
         origin_env_id = validate_origin_env_id(origin_env_id)
@@ -594,6 +584,7 @@ class FleetMirrorStore:
         clean_conn_state = _validate_conn_state(conn_state)
         clean_error = _validate_error(error)
         encoded_ctx = _staging.encode_reporting_context(reporting_context)
+        encoded_sel = _staging.encode_selection(selection)
         if type(charter_included) is not bool:
             raise FleetMirrorError("charter_included must be a boolean")
         charter_flag = 1 if charter_included else 0
@@ -670,12 +661,14 @@ class FleetMirrorStore:
                         "UPDATE fleet_mirror_peer SET origin_revision = ?, conn_state = ?, "
                         "observed_at = ?, last_seen_at = ?, last_error = ?, row_count = ?, "
                         "reporting_context_json = COALESCE(?, reporting_context_json), "
-                        "charter_included = ? "
+                        "charter_included = CASE WHEN charter_included = 1 AND ? = 1 THEN 1 ELSE 0 END, "
+                        "selection_json = CASE WHEN selection_json IS NOT NULL AND ? IS NOT NULL "
+                        "AND selection_json = ? THEN selection_json ELSE NULL END "
                         "WHERE origin_env_id = ? AND project = ?",
                         (
                             revision, clean_conn_state, observed_at, seen_at,
                             clean_error, row_count, encoded_ctx, charter_flag,
-                            origin_env_id, project,
+                            encoded_sel, encoded_sel, origin_env_id, project,
                         ),
                     )
                     seq = self._bump_seq(conn)
@@ -785,6 +778,12 @@ class FleetMirrorStore:
             if type(raw_charter) is not bool:
                 raise FleetMirrorError("feed header charter_included must be a boolean")
             tx_charter_included = raw_charter
+        tx_selection: Mapping[str, Any] | None = None
+        if "selection" in head_frame:
+            raw_sel = head_frame["selection"]
+            if not isinstance(raw_sel, Mapping):
+                raise FleetMirrorError("feed header selection must be an object")
+            tx_selection = raw_sel
         if kind == "begin":
             if deletes:
                 raise FleetMirrorError("snapshot ('begin') transaction cannot contain delete frames")
@@ -800,6 +799,7 @@ class FleetMirrorStore:
                 error=tx_error,
                 reporting_context=tx_reporting_context,
                 charter_included=tx_charter_included,
+                selection=tx_selection,
             )
         base_cursor = head_frame.get("base_cursor")
         if type(base_cursor) is not int:
@@ -819,6 +819,7 @@ class FleetMirrorStore:
             error=tx_error,
             reporting_context=tx_reporting_context,
             charter_included=tx_charter_included,
+            selection=tx_selection,
         )
 
     def set_connection_state(
@@ -944,7 +945,7 @@ class FleetMirrorStore:
                     peer_rows = conn.execute(
                         "SELECT origin_env_id, project, origin_generation, origin_revision, "
                         "conn_state, observed_at, last_seen_at, last_error, row_count, "
-                        "reporting_context_json, charter_included "
+                        "reporting_context_json, charter_included, selection_json "
                         f"FROM fleet_mirror_peer{where} ORDER BY origin_env_id, project",
                         params,
                     ).fetchall()
@@ -973,6 +974,9 @@ class FleetMirrorStore:
             ctx = _staging.decode_reporting_context(r[9])
             if ctx is not None:
                 entry["reporting_context"] = ctx
+            sel = _staging.decode_selection(r[11])
+            if sel is not None:
+                entry["selection"] = sel
             peers.append(entry)
         worktrees: list[dict[str, Any]] = []
         for origin, proj_name, wid, payload in wt_rows:
