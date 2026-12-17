@@ -938,8 +938,13 @@ def _launch_container_agent(
     portable_policy: bool = False,
 ) -> int:
     """Launch through the trust-profiled transport while holding its lock."""
+    from .exec_subdir import resolve_exec_subdir, retarget_exec_subdir
+
+    workspace_folder = fleet.workspace_folder or config.workspace_folder
+    exec_subdir = resolve_exec_subdir()
     if actual_profile == RESTRICTED_PROFILE:
-        acp_command = hosting_policy.guarded_launch(acp_command, fleet.workspace_folder or config.workspace_folder)
+        acp_command = retarget_exec_subdir(acp_command, workspace_folder, exec_subdir)
+        acp_command = hosting_policy.guarded_launch(acp_command, workspace_folder)
         spawn_cmd = build_restricted_acp_spawn_command(
             container_id or args.name,
             user,
@@ -1033,7 +1038,12 @@ def _launch_container_agent(
         ssh_config = prepare_ssh_config(member, user) if plan.ssh else None
         copilot_auth_env = process_auth.prepare_launch(config, fleet, member, user)
         acp_command = hosting_policy.exec_launch(  # portable: no guest agent-worktrees guard
-            process_auth.wrap_command(acp_command, copilot_auth_env), fleet.workspace_folder or config.workspace_folder,
+            retarget_exec_subdir(
+                process_auth.wrap_command(acp_command, copilot_auth_env),
+                workspace_folder,
+                exec_subdir,
+            ),
+            workspace_folder,
             portable=portable_policy and not plan.ssh,
         )
         remote_command = build_remote_command(acp_command, remote_env)

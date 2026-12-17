@@ -1082,3 +1082,216 @@ class TestCoreV2SubtreeTargeting:
         )
         await venue_plugins.prepare_local_plugins(target, str(sub), {})
         assert json.loads(settings_path.read_text(encoding="utf-8"))["enabledPlugins"]["projected-parent@mp"] is True
+
+    def test_session_isolation_readback_covers_local_container_and_missing_dirs(
+        self, tmp_path: Path,
+    ) -> None:
+        repo = tmp_path / "repo"
+        sub = repo / "sub" / "app"
+        sub.mkdir(parents=True)
+
+        local_iso = spawn_target.SpawnTarget(
+            type="local", cwd=str(repo), subdir="sub/app", plugin_policy="isolated",
+        )
+        assert subtree_targeting.session_isolation_readback(local_iso) == {
+            "subdir": "sub/app",
+            "effective_cwd": str(sub.resolve()),
+            "plugin_policy": "isolated",
+        }
+
+        local_default = spawn_target.SpawnTarget(type="local", cwd=str(repo))
+        assert subtree_targeting.session_isolation_readback(local_default) == {
+            "subdir": None,
+            "effective_cwd": str(repo),
+            "plugin_policy": "inherit",
+        }
+
+        local_missing = spawn_target.SpawnTarget(
+            type="local", cwd=str(repo), subdir="deleted/sub", plugin_policy="isolated",
+        )
+        assert subtree_targeting.session_isolation_readback(local_missing) == {
+            "subdir": "deleted/sub",
+            "effective_cwd": None,
+            "plugin_policy": "isolated",
+        }
+
+        driver_exec = spawn_target.SpawnTarget(
+            type="command",
+            cwd=".",
+            spawn_command=["agent-containers", "exec", "--stdio", "c1"],
+            venue={
+                "provider": "agent-containers",
+                "transport": "driver-exec",
+                "workspace_folder": "/workspaces/repo",
+                "capabilities": {"driver_exec_subdir": True},
+            },
+            subdir="sub/app",
+            plugin_policy="isolated",
+        )
+        assert subtree_targeting.session_isolation_readback(driver_exec) == {
+            "subdir": "sub/app",
+            "effective_cwd": "/workspaces/repo/sub/app",
+            "plugin_policy": "isolated",
+        }
+
+    @pytest.mark.asyncio
+    async def test_session_info_start_response_and_status_expose_isolation_readback(
+        self, tmp_path: Path,
+    ) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, MagicMock, patch
+        from agent_bridge.models import StartSessionResponse
+        from agent_bridge.session_status import SessionStatus
+        from agent_bridge.persisted_session_views import persisted_session_info
+        from agent_bridge.routes.sessions import _session_info, get_session_status
+
+        repo = tmp_path / "repo"
+        sub = repo / "sub" / "app"
+        sub.mkdir(parents=True)
+        target = spawn_target.SpawnTarget(
+            type="local", cwd=str(repo), subdir="sub/app", plugin_policy="isolated",
+        )
+
+        session = SimpleNamespace(
+            session_id="s-iso",
+            name="iso-session",
+            agent_name="local-agent",
+            caller_id="caller-1",
+            caller_session_id="cs-1",
+            acp_session_id="acp-1",
+            target=target,
+            status=SessionStatus.IDLE,
+            pid=1234,
+            turn_count=1,
+            context_size=None,
+            context_used=None,
+            context_pct=None,
+            usage_model=None,
+            last_usage_at=None,
+            created_at=1700000000.0,
+            updated_at=1700000001.0,
+            last_output_at=None,
+            last_heartbeat_at=None,
+            progress={},
+            event_log=None,
+            client=None,
+            public_state=lambda: (SessionStatus.IDLE, False, "active"),
+        )
+        info = _session_info(session)  # type: ignore[arg-type]
+        assert info.subdir == "sub/app"
+        assert info.effective_cwd == str(sub.resolve())
+        assert info.plugin_policy == "isolated"
+
+        start_resp = StartSessionResponse(
+            session_id="s-iso",
+            name="iso-session",
+            status=SessionStatus.IDLE,
+            **subtree_targeting.session_isolation_readback(target),
+        )
+        assert start_resp.subdir == "sub/app"
+        assert start_resp.effective_cwd == str(sub.resolve())
+        assert start_resp.plugin_policy == "isolated"
+
+        persisted = persisted_session_info(
+            {
+                "id": "s-iso",
+                "name": "iso-session",
+                "status": "idle",
+                "target_json": target.to_json(),
+                "created_at": 1700000000.0,
+                "updated_at": 1700000001.0,
+            },
+            daemon_running=True,
+        )
+        assert persisted.subdir == "sub/app"
+        assert persisted.effective_cwd == str(sub.resolve())
+        assert persisted.plugin_policy == "isolated"
+
+        mgr = MagicMock()
+        mgr.get_session.return_value = session
+        mgr.db.get_max_event_id.return_value = 0
+        mgr.db.get_cursor.return_value = 0
+        req = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(session_manager=mgr)))
+        with patch(
+            "agent_bridge.session_inspection.inspect_session",
+            new=AsyncMock(return_value={
+                "liveness": "active",
+                "last_output_at": None,
+                "last_heartbeat_at": None,
+            }),
+        ):
+            payload = await get_session_status("s-iso", req)  # type: ignore[arg-type]
+        assert payload["target_dir"] == str(repo)
+        assert payload["subdir"] == "sub/app"
+        assert payload["effective_cwd"] == str(sub.resolve())
+        assert payload["plugin_policy"] == "isolated"
+
+    @pytest.mark.asyncio
+    async def test_driver_exec_container_subdir_and_isolated_plugin_policy(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from unittest.mock import AsyncMock, patch
+        from agent_bridge import transport
+
+        target = spawn_target.SpawnTarget(
+            type="command",
+            spawn_command=["agent-containers", "exec", "--stdio", "c1"],
+            venue={
+                "provider": "agent-containers",
+                "transport": "driver-exec",
+                "workspace_folder": "/workspaces/repo",
+                "security_profile": "trusted",
+                "effective_security_profile": "trusted",
+                "related_plugins": ["parent-plugin@mp"],
+                "portable_receiving_policy": {"version": 1},
+                "capabilities": {"driver_exec_subdir": True},
+            },
+        )
+        subtree_targeting.apply_to_spawn_target(
+            target, subdir="sub/app", plugin_policy="isolated",
+        )
+        assert target.subdir == "sub/app"
+        assert target.plugin_policy == "isolated"
+        assert await venue_plugins.prepare_driver_exec_plugins(target) == []
+
+        with (
+            patch("agent_bridge.hosting_policy.require_target_hosting", new=AsyncMock()),
+            patch("agent_bridge.portable_policy.selected_context", return_value="ctx"),
+        ):
+            _, env = await transport.prepare_command_launch(target)
+        assert env["AGENT_CONTAINERS_EXEC_SUBDIR"] == "sub/app"
+        assert "AGENT_CONTAINERS_EXEC_COPILOT_ARGS" not in env
+
+        # Ambient env var must not leak when target has no subdir.
+        monkeypatch.setenv("AGENT_CONTAINERS_EXEC_SUBDIR", "stale/sub")
+        plain = spawn_target.SpawnTarget(
+            type="command",
+            spawn_command=["agent-containers", "exec", "--stdio", "c1"],
+            venue={
+                "provider": "agent-containers",
+                "transport": "driver-exec",
+                "workspace_folder": "/workspaces/repo",
+                "capabilities": {"driver_exec_subdir": True},
+            },
+        )
+        with patch("agent_bridge.hosting_policy.require_target_hosting", new=AsyncMock()):
+            _, plain_env = await transport.prepare_command_launch(plain)
+        assert "AGENT_CONTAINERS_EXEC_SUBDIR" not in plain_env
+
+        # Missing capability still fails closed in prepare_command_launch.
+        stale_provider = spawn_target.SpawnTarget(
+            type="command",
+            spawn_command=["agent-containers", "exec", "--stdio", "c1"],
+            venue={
+                "provider": "agent-containers",
+                "transport": "driver-exec",
+                "workspace_folder": "/workspaces/repo",
+                "capabilities": {},
+            },
+            subdir="sub/app",
+        )
+        with (
+            patch("agent_bridge.hosting_policy.require_target_hosting", new=AsyncMock()),
+            pytest.raises(RuntimeError, match="driver_exec_subdir"),
+        ):
+            await transport.prepare_command_launch(stale_provider)

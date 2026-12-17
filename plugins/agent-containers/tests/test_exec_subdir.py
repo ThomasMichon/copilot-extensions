@@ -1,0 +1,72 @@
+"""Tests for validated subdirectory targeting in ``agent-containers exec``."""
+
+from __future__ import annotations
+
+import pytest
+
+from agent_containers import copilot_process_auth as process_auth
+from agent_containers import exec_subdir
+
+
+def test_normalize_exec_subdir_valid_and_empty() -> None:
+    assert exec_subdir.normalize_exec_subdir(None) is None
+    assert exec_subdir.normalize_exec_subdir("") is None
+    assert exec_subdir.normalize_exec_subdir("   ") is None
+    assert exec_subdir.normalize_exec_subdir("apps/demo/") == "apps/demo"
+    assert exec_subdir.normalize_exec_subdir(r"apps\demo") == "apps/demo"
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "/abs/path",
+        r"\rooted",
+        "C:/windows/path",
+        "../escape",
+        "apps/../escape",
+        "apps/./sub",
+        "bad\nline",
+        "bad\x00null",
+    ],
+)
+def test_normalize_exec_subdir_rejects_unsafe(bad: str) -> None:
+    with pytest.raises(ValueError):
+        exec_subdir.normalize_exec_subdir(bad)
+
+
+def test_resolve_exec_subdir_reads_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(exec_subdir.AGENT_CONTAINERS_EXEC_SUBDIR_ENV, raising=False)
+    assert exec_subdir.resolve_exec_subdir() is None
+    monkeypatch.setenv(exec_subdir.AGENT_CONTAINERS_EXEC_SUBDIR_ENV, "packages/app-a/")
+    assert exec_subdir.resolve_exec_subdir() == "packages/app-a"
+
+
+def test_retarget_exec_subdir_replaces_embedded_cd_and_adds_symlink_guard() -> None:
+    base_cmd = "cd /workspaces/repo && copilot --acp"
+    out = exec_subdir.retarget_exec_subdir(base_cmd, "/workspaces/repo", "packages/app-a")
+    assert "_ab_root=$(cd -P -- /workspaces/repo && pwd -P)" in out
+    assert "_ab_sub=$(cd -P -- /workspaces/repo/packages/app-a && pwd -P)" in out
+    assert "cd -- /workspaces/repo/packages/app-a && copilot --acp" in out
+    assert "cd /workspaces/repo &&" not in out
+
+
+def test_retarget_exec_subdir_composes_after_process_auth_wrap_command() -> None:
+    wrapped = process_auth.wrap_command(
+        "cd /workspaces/repo && copilot --acp",
+        "/run/user/1000/auth.env",
+    )
+    out = exec_subdir.retarget_exec_subdir(wrapped, "/workspaces/repo", "packages/app-a")
+    assert out.startswith("unset ")
+    assert "export PATH=" in out
+    assert "cd -- /workspaces/repo/packages/app-a && copilot --acp" in out
+    assert "cd /workspaces/repo &&" not in out
+
+
+def test_retarget_exec_subdir_prepends_when_command_has_no_cd() -> None:
+    out = exec_subdir.retarget_exec_subdir("copilot --acp", "/workspaces/repo", "packages/app-a")
+    assert out.endswith("cd -- /workspaces/repo/packages/app-a && copilot --acp")
+
+
+def test_retarget_exec_subdir_rejects_relative_workspace() -> None:
+    with pytest.raises(ValueError, match="absolute POSIX workspace_folder"):
+        exec_subdir.retarget_exec_subdir("copilot --acp", "relative/ws", "packages/app-a")
