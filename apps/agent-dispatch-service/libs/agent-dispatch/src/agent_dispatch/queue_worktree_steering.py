@@ -231,9 +231,14 @@ def _post_fingerprint(
     return hashlib.sha256(material).hexdigest()
 
 
-def _take_fingerprint(*, consumer: str) -> str:
+def _take_fingerprint(
+    *, consumer: str, steer_id: str | None = None, expected_revision: str | None = None,
+) -> str:
+    request = {"consumer": consumer}
+    if steer_id is not None and expected_revision is not None:
+        request.update(steer_id=steer_id, expected_revision=expected_revision)
     material = json.dumps(
-        {"consumer": consumer},
+        request,
         sort_keys=True,
         separators=(",", ":"),
         allow_nan=False,
@@ -753,6 +758,8 @@ class WorktreeSteerStore:
         machine: str,
         consumer: str = "",
         request_id: str | None = None,
+        steer_id: str | None = None,
+        expected_revision: str | None = None,
         now: float | None = None,
     ) -> dict[str, Any]:
         """Consume the latest answered steering response for ``(repo, machine, worktree_id)``.
@@ -768,7 +775,16 @@ class WorktreeSteerStore:
         clean_req_id = (
             request_id.strip() if isinstance(request_id, str) and request_id.strip() else None
         )
-        take_fp = _take_fingerprint(consumer=cons)
+        exact = steer_id is not None or expected_revision is not None
+        if exact and (
+            not isinstance(steer_id, str) or not 1 <= len(steer_id) <= 128
+            or not isinstance(expected_revision, str) or not 1 <= len(expected_revision) <= 128
+            or clean_req_id is None
+        ):
+            raise TaskError("exact worktree steering take requires card, revision and request identities")
+        take_fp = _take_fingerprint(
+            consumer=cons, steer_id=steer_id, expected_revision=expected_revision,
+        )
         ts = self._now(now)
 
         with self._connect() as conn:
@@ -789,14 +805,23 @@ class WorktreeSteerStore:
                     out["idempotent_replay"] = True
                     return out
 
-            row = conn.execute(
-                "SELECT * FROM worktree_steers "
-                "WHERE repo = ? AND machine = ? AND worktree_id = ? AND status = 'answered' "
-                "ORDER BY answered_at DESC, rowid DESC LIMIT 1",
-                (canon_repo, mach, wid),
-            ).fetchone()
+            if exact:
+                row = conn.execute(
+                    "SELECT * FROM worktree_steers WHERE id = ? AND repo = ? "
+                    "AND machine = ? AND worktree_id = ? AND status = 'answered'",
+                    (steer_id, canon_repo, mach, wid),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT * FROM worktree_steers "
+                    "WHERE repo = ? AND machine = ? AND worktree_id = ? AND status = 'answered' "
+                    "ORDER BY answered_at DESC, rowid DESC LIMIT 1",
+                    (canon_repo, mach, wid),
+                ).fetchone()
             if row is None:
                 raise TaskError(f"no answered steering response for worktree {wid!r}")
+            if exact and row["steering_revision"] != expected_revision:
+                raise TaskError("steering_revision changed; do not consume a different answer")
             new_rev = uuid.uuid4().hex
             conn.execute(
                 "UPDATE worktree_steers "
