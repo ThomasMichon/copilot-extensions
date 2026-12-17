@@ -1588,12 +1588,8 @@ def _ssh_session(
             # connect) and syncs it forward on reconnect. Needs the relay up for
             # git auth.
             if not args.no_relay and receiving_context is None:
-                await _provision_dotfiles(
-                    manager, args.name, config, relay_env=relay_env, relay_port=relay_port,
-                )
-                await _provision_harness(
-                    manager, args.name, config, relay_env=relay_env, relay_port=relay_port,
-                )
+                await _provision_dotfiles(manager, args.name, config, relay_env=relay_env, relay_port=relay_port)
+                await _provision_harness(manager, args.name, config, relay_env=relay_env, relay_port=relay_port)
 
             # Repo hooks may create the execution checkout preparation requires.
             if receiving_context is None:
@@ -2062,10 +2058,7 @@ async def _provision_dotfiles(
     from .relay_launch import effective_relay_port
 
     try:
-        command = build_dotfiles_command(
-            config.dotfiles_repo,
-            effective_relay_port(config) if relay_port is None else relay_port,
-        )
+        command = build_dotfiles_command(config.dotfiles_repo, effective_relay_port(config) if relay_port is None else relay_port)
         if relay_env:
             command = relay_env + command
         # Run under a LOGIN shell: the dotfiles clone authenticates to GitHub via
@@ -2111,10 +2104,7 @@ async def _provision_harness(
     from .relay_launch import effective_relay_port
 
     try:
-        command = build_harness_command(
-            config.harness_repo,
-            effective_relay_port(config) if relay_port is None else relay_port,
-        )
+        command = build_harness_command(config.harness_repo, effective_relay_port(config) if relay_port is None else relay_port)
         if relay_env:
             command = relay_env + command
         # Login shell, same rationale as the dotfiles clone: the harness clone
