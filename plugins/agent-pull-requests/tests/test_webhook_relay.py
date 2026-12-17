@@ -763,11 +763,13 @@ def test_concurrent_close_waits_for_drain_and_non_pr_events_do_not_coalesce() ->
             dispatcher.submit("example", "deployment_status", "dep-2", body)[0].status == "queued"
         )
 
+        def _second_close() -> None:
+            dispatcher.close(timeout=5.0)
+            second_close_done.set()
+
         # Simulate SIGTERM daemon thread + main-thread finally calling close() concurrently.
         t1 = threading.Thread(target=dispatcher.close, kwargs={"timeout": 5.0})
-        t2 = threading.Thread(
-            target=lambda: (dispatcher.close(timeout=5.0), second_close_done.set())
-        )
+        t2 = threading.Thread(target=_second_close)
         t1.start()
         t2.start()
         # Neither close() caller may return while the in-flight dispatch is still blocked.
