@@ -190,6 +190,7 @@ class ReplayObserver:
         self._population_not_before: dict[tuple[str, str, str], float] = {}
         # In-process monotonic ADO cooldown keyed by (provider, canonical_api_base, account).
         self._ado_cooldown_not_before: dict[tuple[str, str, str], float] = {}
+        self._population_qualify_cache: dict[tuple[object, ...], tuple[float, Document]] = {}
         self._refresh_hints = RefreshHintQueue()
         self.last_cycle_hints_completed = 0
         self.last_cycle_needs_hint_followup = False
@@ -371,10 +372,19 @@ class ReplayObserver:
         for binding in self.bindings.values():
             if binding.repository_identity is None:
                 continue
+            if binding.population_filter is not None and self._is_ado_cooled_down(binding):
+                inventories[binding.account] = {
+                    "outcome": "unavailable", "numbers": [], "pages": 0,
+                    "error": "provider_retry_after_cooldown",
+                    "filter_revision": getattr(binding.population_filter, "revision"),
+                }
+                continue
             try:
                 if binding.population_filter is not None:
                     from .population_inventory_observer import qualify as qualify_population_binding
-                    qualify_population_binding(binding, checkpoint=check)
+                    qualify_population_binding(
+                        binding, checkpoint=check, cache=self._population_qualify_cache,
+                    )
                 else:
                     qualify_native(binding, checkpoint=check)
                 qualified.add((binding.account, binding.repo))

@@ -205,7 +205,6 @@ def _evict_departed_tombstone(
             if not pull["member"]
             and pull["number"] not in protected
             and pull["departed_at"] is not None
-            and pull.get("error") != "selection_reentry_unconfirmed"
         ]
     if not candidates:
         return False
@@ -300,7 +299,7 @@ class RepositoryProjection:
         if not self._filtered_inventory_revisions:
             return False
 
-        def reconcile(document: dict[str, Any]) -> bool:
+        def reconcile(document: dict[str, Any], commit: Callable[[], None]) -> bool:
             state = document["repository_cache"]
             now = int(self.store.clock())
             first_new = state["next_sequence"]
@@ -316,10 +315,11 @@ class RepositoryProjection:
                     invalidated = True
             if invalidated:
                 _trim_bytes(state, now, first_new, 2 if self.store.repository_continuing else 1)
+                commit()
             return invalidated
 
         return self.store._review_transaction(
-            reconcile, expires_at=expires_at, checkpoint=checkpoint, persist=True,
+            reconcile, expires_at=expires_at, checkpoint=checkpoint, persist=False, staged=True,
         )
 
     def _transaction(
@@ -348,7 +348,6 @@ class RepositoryProjection:
                         held = _active_review_numbers(document, identity)
                         numbers.update(pull["number"] for pull in previous["pulls"] if (
                             pull["member"]
-                            or pull.get("error") == "selection_reentry_unconfirmed"
                             or pull["number"] in held
                         ))
                     else:

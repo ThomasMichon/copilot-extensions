@@ -796,3 +796,206 @@ def test_filter_revision_change_and_reload_invalidates_stale_complete_coverage(
     assert observer2.repositories.members(expires_at=int(now[0]) + 120) == frozenset({
         (identity.key, identity.repo, 20),
     })
+
+
+def test_filtered_reentry_unconfirmed_nonmember_is_evicted_at_capacity(tmp_path: Path) -> None:
+    now = [int(time.time())]
+    store = ReplayStore(
+        tmp_path / "store-reentry",
+        "ns-ado",
+        clock=lambda: float(now[0]),
+        repository_cache=True,
+        repository_continuing=True,
+        repository_activity=True,
+    )
+    store.provision()
+    identity = RepositoryIdentity("ns-ado", "azure-devops", ENDPOINT, "ado-reader", REPO)
+    expr = _ado_filter()
+    projection = RepositoryProjection(
+        store, (identity,), filtered_inventory_revisions={identity.key: expr.revision},
+    )
+    cap = MAX_PULLS * 2
+    batch1 = list(range(1, MAX_PULLS + 1))
+    projection.apply(
+        {
+            identity.key: {
+                "outcome": "complete", "numbers": batch1, "pages": 1, "error": "",
+                "filter_revision": expr.revision,
+            }
+        },
+        {(identity.key, identity.repo, n): _snapshot(identity, n) for n in batch1},
+        expires_at=now[0] + 600,
+    )
+    # Depart batch1, then re-enter PR #1 with a failed snapshot (leaving selection_reentry_unconfirmed),
+    # then depart PR #1 again on a complete scan while filling all 400 rows.
+    now[0] += 10
+    batch2 = list(range(MAX_PULLS + 1, cap + 1))
+    projection.apply(
+        {
+            identity.key: {
+                "outcome": "complete", "numbers": batch2, "pages": 1, "error": "",
+                "filter_revision": expr.revision,
+            }
+        },
+        {(identity.key, identity.repo, n): _snapshot(identity, n) for n in batch2},
+        expires_at=now[0] + 600,
+    )
+    now[0] += 10
+    projection.apply(
+        {
+            identity.key: {
+                "outcome": "complete", "numbers": [1, *batch2[1:]], "pages": 1, "error": "",
+                "filter_revision": expr.revision,
+            }
+        },
+        {(identity.key, identity.repo, 1): None},
+        expires_at=now[0] + 600,
+    )
+    now[0] += 10
+    projection.apply(
+        {
+            identity.key: {
+                "outcome": "complete", "numbers": batch2, "pages": 1, "error": "",
+                "filter_revision": expr.revision,
+            }
+        },
+        {},
+        expires_at=now[0] + 600,
+    )
+    pull1 = projection.query(identity.key, number=1, expires_at=now[0] + 600)["pulls"][0]
+    assert pull1["member"] is False and pull1["error"] == "selection_reentry_unconfirmed"
+
+    # Evict 200 deselected PRs including PR #1 (selection_reentry_unconfirmed non-member) by admitting 200 new PRs.
+    now[0] += 10
+    batch3 = list(range(cap + 1, cap + MAX_PULLS + 1))
+    projection.apply(
+        {
+            identity.key: {
+                "outcome": "complete", "numbers": batch3, "pages": 1, "error": "",
+                "filter_revision": expr.revision,
+            }
+        },
+        {(identity.key, identity.repo, n): _snapshot(identity, n) for n in batch3},
+        expires_at=now[0] + 600,
+    )
+    assert projection.query(identity.key, number=1, expires_at=now[0] + 600)["pulls"] == []
+    assert [p["number"] for p in projection.query(identity.key, number=cap + 1, expires_at=now[0] + 600)["pulls"]] == [cap + 1]
+
+
+def test_reconcile_filter_revisions_skips_disk_write_when_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_pull_requests import watch_replay_store
+
+    now = [int(time.time())]
+    store = ReplayStore(
+        tmp_path / "store-writes",
+        "ns-ado",
+        clock=lambda: float(now[0]),
+        repository_cache=True,
+        repository_continuing=True,
+        repository_activity=True,
+    )
+    store.provision()
+    identity = RepositoryIdentity("ns-ado", "azure-devops", ENDPOINT, "ado-reader", REPO)
+    expr_a = _ado_filter(user=USER_A, group=GROUP_A)
+    expr_b = _ado_filter(user=USER_B, group=GROUP_A)
+    proj_a = RepositoryProjection(
+        store, (identity,), filtered_inventory_revisions={identity.key: expr_a.revision},
+    )
+    proj_a.apply(
+        {
+            identity.key: {
+                "outcome": "complete", "numbers": [10], "pages": 1, "error": "",
+                "filter_revision": expr_a.revision,
+            }
+        },
+        {(identity.key, identity.repo, 10): _snapshot(identity, 10)},
+        expires_at=now[0] + 600,
+    )
+
+    writes = 0
+    orig_write = watch_replay_store._atomic_write_json
+
+    def counting_write(*args: Any, **kwargs: Any) -> Any:
+        nonlocal writes
+        writes += 1
+        return orig_write(*args, **kwargs)
+
+    monkeypatch.setattr(watch_replay_store, "_atomic_write_json", counting_write)
+
+    # Steady-state poll with unchanged filter_revision -> 0 disk writes!
+    assert proj_a.reconcile_filter_revisions(expires_at=now[0] + 600) is False
+    assert writes == 0
+
+    # Changed filter_revision -> 1 disk write, then 0 writes on subsequent calls!
+    proj_b = RepositoryProjection(
+        store, (identity,), filtered_inventory_revisions={identity.key: expr_b.revision},
+    )
+    assert proj_b.reconcile_filter_revisions(expires_at=now[0] + 600) is True
+    assert writes == 1
+    assert proj_b.reconcile_filter_revisions(expires_at=now[0] + 600) is False
+    assert writes == 1
+
+
+def test_qualification_cache_reuses_contract_and_cooldown_skips_qualification(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    script, log, control = _make_native_script(tmp_path)
+    _identity, binding = _binding(tmp_path, script, log, control)
+    now = [1_797_418_800.0]
+    mono = [1000.0]
+    monkeypatch.setattr("agent_pull_requests.watch_observer.time.monotonic", lambda: mono[0])
+    monkeypatch.setattr(
+        "agent_pull_requests.population_inventory_observer.time.monotonic", lambda: mono[0],
+    )
+    store = ReplayStore(
+        tmp_path / "store-qcache",
+        "ns-ado",
+        clock=lambda: now[0],
+        repository_cache=True,
+        repository_continuing=True,
+        repository_activity=True,
+    )
+    store.provision()
+    observer = ReplayObserver(store, bindings=(binding,))
+
+    def _read_calls() -> list[list[str]]:
+        if not log.exists():
+            return []
+        return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+
+    # Cycle 1 (cold cache): 2 --contract calls + 1 population call (reuses qualified_support!).
+    control.write_text(json.dumps({"outcome": "complete", "pulls": []}), encoding="utf-8")
+    observer.cycle(expires_at=int(now[0]) + 120)
+    c1 = _read_calls()
+    assert len([c for c in c1 if "--contract" in c]) == 2
+    assert len([c for c in c1 if c[:2] == ["pr-watch", "population"] and "--contract" not in c]) == 1
+
+    # Cycle 2 (warm cache, within 300s TTL): 0 new --contract calls + 1 population call (with Retry-After=90)!
+    mono[0] += 10.0
+    now[0] += 10.0
+    control.write_text(
+        json.dumps({"outcome": "complete", "retry_after_seconds": 90, "pulls": []}),
+        encoding="utf-8",
+    )
+    observer.cycle(expires_at=int(now[0]) + 120)
+    c2 = _read_calls()[len(c1):]
+    assert len([c for c in c2 if "--contract" in c]) == 0
+    assert len([c for c in c2 if c[:2] == ["pr-watch", "population"] and "--contract" not in c]) == 1
+
+    # Cycle 3 (inside Retry-After cooldown): 0 subprocesses total (neither qualification nor population)!
+    mono[0] += 20.0
+    now[0] += 20.0
+    observer.cycle(expires_at=int(now[0]) + 120)
+    c3 = _read_calls()[len(c1) + len(c2):]
+    assert c3 == []
+
+    # Cycle 4 (past both 90s cooldown and 300s qualification TTL): re-qualifies once (2 --contract + 1 pop).
+    mono[0] += 400.0
+    now[0] += 400.0
+    control.write_text(json.dumps({"outcome": "complete", "pulls": []}), encoding="utf-8")
+    observer.cycle(expires_at=int(now[0]) + 120)
+    c4 = _read_calls()[len(c1) + len(c2) + len(c3):]
+    assert len([c for c in c4 if "--contract" in c]) == 2
+    assert len([c for c in c4 if c[:2] == ["pr-watch", "population"] and "--contract" not in c]) == 1

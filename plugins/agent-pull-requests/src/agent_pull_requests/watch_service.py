@@ -408,6 +408,13 @@ class WatchService:
                                     native_groups=self.store.repository_filtered_groups,
                                 )
                                 cast("FilteredProjection", self.observer.repositories).capabilities[binding.account] = support
+                            elif binding.population_filter is not None:
+                                from .population_inventory_observer import qualify as qualify_population_binding
+                                qualify_population_binding(
+                                    binding,
+                                    checkpoint=self._check,
+                                    cache=self.observer._population_qualify_cache,
+                                )
                             else:
                                 from .repository_native import qualify as qualify_legacy
                                 qualify_legacy(binding, checkpoint=self._check)

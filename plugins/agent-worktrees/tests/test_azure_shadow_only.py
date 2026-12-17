@@ -201,3 +201,162 @@ def test_azure_devops_provider_and_pr_reviewer_ops_block_before_auth_or_http(
 
     r_res = pr_reviewer_ops.pr_review("wt-1", event="APPROVED", body="shadow verdict")
     assert SHADOW_ONLY_ERROR_CODE in r_res["error"]
+
+
+def test_azure_devops_provider_remaining_mutations_and_rest_backstop_block_in_shadow_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from collections.abc import Callable
+    from agent_worktrees.providers.base import PRScope
+
+    monkeypatch.setenv(SHADOW_ONLY_ENV, "1")
+    provider = AzureDevOpsProvider()
+
+    def forbidden(*_args: Any, **_kwargs: Any) -> Any:
+        pytest.fail("shadow_only must block before auth lookup, HTTP, or az CLI")
+
+    monkeypatch.setattr(provider, "_auth_header", forbidden)
+    monkeypatch.setattr(azure_devops_mod, "run_cli", forbidden)
+
+    scope = PRScope(
+        repo="Project/repository",
+        head="feature",
+        base="main",
+        title="Test PR",
+        body="Body",
+        api_base="https://dev.azure.com/example",
+    )
+    mutations: tuple[Callable[[], Any], ...] = (
+        lambda: provider.create_pull(scope),
+        lambda: provider.publish_source_marker(
+            "Project/repository", 42, "<!-- marker -->", api_base="https://dev.azure.com/example",
+        ),
+        lambda: provider.resolve_threads(
+            "Project/repository", 42, api_base="https://dev.azure.com/example", thread_ids=(7,),
+        ),
+        lambda: provider.request_auto_complete(
+            "Project/repository", 42, api_base="https://dev.azure.com/example",
+        ),
+        lambda: provider.update_pull_metadata(
+            "Project/repository", 42, title="New", api_base="https://dev.azure.com/example",
+        ),
+        lambda: provider.add_publication_labels(
+            "Project/repository", 42, ("lbl",), api_base="https://dev.azure.com/example",
+        ),
+        lambda: provider.resolve_selected_thread(
+            "Project/repository", 42, 7, api_base="https://dev.azure.com/example",
+        ),
+        lambda: provider.reopen_selected_thread(
+            "Project/repository", 42, 7, api_base="https://dev.azure.com/example",
+        ),
+        lambda: provider.ready_pull(
+            "Project/repository", 42, api_base="https://dev.azure.com/example",
+        ),
+        lambda: provider._rest_call(
+            "POST", "https://dev.azure.com/example/_apis/test", "Authorization: Bearer x", "{}",
+        ),
+        lambda: provider._rest_call(
+            "PATCH", "https://dev.azure.com/example/_apis/test", "Authorization: Bearer x", "{}",
+        ),
+        lambda: provider._rest_call(
+            "PUT", "https://dev.azure.com/example/_apis/test", "Authorization: Bearer x", "{}",
+        ),
+    )
+    for fn in mutations:
+        with pytest.raises(ShadowOnlyMutationBlockedError) as exc_info:
+            fn()
+        assert exc_info.value.code == SHADOW_ONLY_ERROR_CODE
+
+    # GET reads through _rest_call remain allowed.
+    class _OkProc:
+        returncode = 0
+        stdout = '{"ok":true}\n200'
+        stderr = ""
+
+    monkeypatch.setattr(azure_devops_mod, "run_cli", lambda *_a, **_kw: _OkProc())
+    status, body = provider._rest_call(
+        "GET", "https://dev.azure.com/example/_apis/test", "Authorization: Bearer x",
+    )
+    assert status == 200 and body == '{"ok":true}'
+
+
+def test_pr_remediation_cli_and_ado_mutator_write_block_in_shadow_only(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import json
+    from types import SimpleNamespace
+    from agent_worktrees import pr_config, pr_read_context, pr_remediation_cli, providers as providers_pkg
+    from agent_worktrees.providers.azure_remediation import AdoMutator
+
+    monkeypatch.setenv(SHADOW_ONLY_ENV, "1")
+    text_file = tmp_path / "reply.txt"
+    text_file.write_text("shadow reply", encoding="utf-8")
+
+    def forbidden(*_args: Any, **_kwargs: Any) -> Any:
+        pytest.fail("shadow_only must block before credential acquisition, remediator, or HTTP")
+
+    monkeypatch.setattr(pr_read_context, "load_read_config", lambda _p=None: SimpleNamespace())
+    monkeypatch.setattr(
+        pr_config,
+        "resolve_repo_config_for_slug",
+        lambda _c, _r: SimpleNamespace(
+            resolved=True,
+            error="",
+            repo_config=SimpleNamespace(
+                pr=SimpleNamespace(provider="azure-devops", api_base="https://dev.azure.com/example"),
+            ),
+        ),
+    )
+    monkeypatch.setattr(providers_pkg, "account_token_for_slug", forbidden)
+
+    rc_reply = pr_remediation_cli.dispatch(
+        [
+            "reply",
+            "Project/repository",
+            "42",
+            "--thread",
+            "7",
+            "--text-file",
+            str(text_file),
+            "--expected-thread",
+            "sha256:" + "a" * 64,
+            "--idempotency-key",
+            "k1",
+            "--json",
+        ],
+        remediator_factory=forbidden,
+    )
+    assert rc_reply == 2
+    reply_doc = json.loads(capsys.readouterr().out)
+    assert SHADOW_ONLY_ERROR_CODE in reply_doc["error"]
+
+    rc_requeue = pr_remediation_cli.dispatch(
+        [
+            "requeue",
+            "Project/repository",
+            "42",
+            "--policy",
+            "10",
+            "--reason",
+            "flaky",
+            "--expected-head",
+            "a" * 40,
+            "--json",
+        ],
+        remediator_factory=forbidden,
+    )
+    assert rc_requeue == 2
+    requeue_doc = json.loads(capsys.readouterr().out)
+    assert SHADOW_ONLY_ERROR_CODE in requeue_doc["error"]
+
+    # Direct AdoMutator._write sink fails closed before opener.open().
+    mutator = AdoMutator.__new__(AdoMutator)
+    mutator.deadline = 999_999_999.0
+    mutator.clock = lambda: 1.0
+    mutator._authorization = "Bearer unused"
+    mutator.opener = SimpleNamespace(open=forbidden)
+    with pytest.raises(ShadowOnlyMutationBlockedError) as w_exc:
+        mutator._write("POST", "https://dev.azure.com/example/_apis/test", {"status": 1})
+    assert w_exc.value.code == SHADOW_ONLY_ERROR_CODE

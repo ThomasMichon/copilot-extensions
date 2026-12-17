@@ -308,24 +308,35 @@ def test_stale_reminder_ado_comments_fail_closed_before_credentials_or_http(
     from agent_pull_requests.watch_provider import decode_snapshot
 
     monkeypatch.setenv(SHADOW_ONLY_ENV, "1")
-    identity = RepositoryIdentity(
+    ado_identity = RepositoryIdentity(
         "ns-stale", "azure-devops", "https://dev.azure.com/example", "ado-reader", "Project/repository",
     )
-    comment_cfg = CommentWriteConfig(
+    gh_identity = RepositoryIdentity(
+        "ns-stale", "github", "https://api.github.com", "gh-reader", "owner/repo",
+    )
+    ado_comment_cfg = CommentWriteConfig(
         enabled=True,
         dry_run=False,
-        credential_command=(sys.executable, "-c", "print('unused')"),
+        credential_command=(sys.executable, "-c", "print('ado-unused')"),
+    )
+    gh_comment_cfg = CommentWriteConfig(
+        enabled=True,
+        dry_run=False,
+        credential_command=(sys.executable, "-c", "print('gh-ok')"),
     )
 
     def forbidden(*_args: Any, **_kwargs: Any) -> Any:
         pytest.fail("shadow_only must block ADO stale-reminder comments before credentials or HTTP")
 
-    client = ForgeCommentClient(comment_cfg, token_provider=forbidden)
+    # Direct ForgeCommentClient.post_comment still fails closed with ShadowOnlyMutationBlockedError.
+    client = ForgeCommentClient(ado_comment_cfg, token_provider=forbidden)
     with pytest.raises(ShadowOnlyMutationBlockedError) as exc_info:
-        client.post_comment(identity, 42, "reminder body", marker="<!-- marker -->")
+        client.post_comment(ado_identity, 42, "reminder body", marker="<!-- marker -->")
     assert exc_info.value.code == SHADOW_ONLY_ERROR_CODE
 
-    # StaleReminderRunner.process_cycle must also fail closed BEFORE creating client / calling list_comments!
+    # StaleReminderRunner.process_cycle skips ADO comment delivery non-abortingly (no ADO client
+    # constructed, zero credential/HTTP calls), still emits the local ADO durable event, AND
+    # continues cleanly to deliver the remaining GitHub candidate!
     now = 1_797_418_800
     store = ReplayStore(
         tmp_path / "stale-store",
@@ -337,59 +348,109 @@ def test_stale_reminder_ado_comments_fail_closed_before_credentials_or_http(
         repository_stale_reminders=True,
     )
     store.provision()
-    projection = RepositoryProjection(store, (identity,))
-    snap = decode_snapshot(
-        {
-            "schema": "agent-worktrees.pr-snapshot",
-            "version": 1,
-            "provider": identity.provider,
-            "api_base": identity.endpoint,
-            "repo": identity.repo,
-            "pr": 42,
-            "pr_state": "open",
-            "merged": False,
-            "head_sha": "a" * 40,
-            "base_ref": "main",
-            "base_sha": "b" * 40,
-            "mergeable": True,
-            "checks_state": "success",
-            "checks_complete": True,
-            "title": "Stale ADO PR",
-            "draft": False,
-            "author": "11111111-1111-1111-1111-111111111111",
-            "reviews": [
-                {
-                    "id": 9,
-                    "state": "CHANGES_REQUESTED",
-                    "user": "22222222-2222-2222-2222-222222222222",
-                    "commit_id": "a" * 40,
-                    "dismissed": False,
-                    "submitted_at": "2026-12-10T00:00:00Z",
-                }
-            ],
-            "reviews_complete": True,
-            "updated_at": "2026-12-10T00:00:00Z",
-        },
-        identity.repo,
-        42,
-    )
+    projection = RepositoryProjection(store, (ado_identity, gh_identity))
+
+    def _stale_snap(ident: RepositoryIdentity, num: int) -> Any:
+        return decode_snapshot(
+            {
+                "schema": "agent-worktrees.pr-snapshot",
+                "version": 1,
+                "provider": ident.provider,
+                "api_base": ident.endpoint,
+                "repo": ident.repo,
+                "pr": num,
+                "pr_state": "open",
+                "merged": False,
+                "head_sha": "a" * 40,
+                "base_ref": "main",
+                "base_sha": "b" * 40,
+                "mergeable": True,
+                "checks_state": "success",
+                "checks_complete": True,
+                "title": f"Stale PR {num}",
+                "draft": False,
+                "author": "11111111-1111-1111-1111-111111111111",
+                "reviews": [
+                    {
+                        "id": 9,
+                        "state": "CHANGES_REQUESTED",
+                        "user": "22222222-2222-2222-2222-222222222222",
+                        "commit_id": "a" * 40,
+                        "dismissed": False,
+                        "submitted_at": "2026-12-10T00:00:00Z",
+                    }
+                ],
+                "reviews_complete": True,
+                "updated_at": "2026-12-10T00:00:00Z",
+            },
+            ident.repo,
+            num,
+        )
+
     projection.apply(
-        {identity.key: {"outcome": "complete", "numbers": [42], "pages": 1, "error": ""}},
-        {(identity.key, identity.repo, 42): snap},
+        {
+            ado_identity.key: {"outcome": "complete", "numbers": [42], "pages": 1, "error": ""},
+            gh_identity.key: {"outcome": "complete", "numbers": [43], "pages": 1, "error": ""},
+        },
+        {
+            (ado_identity.key, ado_identity.repo, 42): _stale_snap(ado_identity, 42),
+            (gh_identity.key, gh_identity.repo, 43): _stale_snap(gh_identity, 43),
+        },
         expires_at=now + 600,
     )
-    target_cfg = StaleReminderTargetConfig(
-        policy=StaleReminderPolicy(
-            thresholds=(("1d", 86400),),
-            not_before=now - 30 * 86400,
-        ),
-        comments=comment_cfg,
-    )
+    policy = StaleReminderPolicy(thresholds=(("1d", 86400),), not_before=now - 30 * 86400)
+    posted_repos: list[str] = []
+
+    class _FakeGHClient(ForgeCommentClient):
+        def list_comments(
+            self,
+            identity: RepositoryIdentity,
+            number: int,
+            *,
+            remaining_budget: Callable[[], float] | None = None,
+        ) -> list[dict[str, Any]]:
+            assert identity.provider == "github"
+            _ = (number, remaining_budget)
+            return []
+
+        def post_comment(
+            self,
+            identity: RepositoryIdentity,
+            number: int,
+            body: str,
+            *,
+            marker: str,
+            remaining_budget: Callable[[], float] | None = None,
+        ) -> dict[str, Any]:
+            assert identity.provider == "github"
+            _ = (number, body, marker, remaining_budget)
+            posted_repos.append(identity.repo)
+            return {"id": 9001, "url": "https://github.com/owner/repo/pull/43#issuecomment-9001"}
+
+    def client_factory(cfg: CommentWriteConfig) -> ForgeCommentClient:
+        if cfg == ado_comment_cfg:
+            pytest.fail("shadow_only must never construct the ADO credential-bearing comment client")
+        return _FakeGHClient(cfg, token_provider=forbidden)
+
     runner = StaleReminderRunner(
         projection,
-        {identity.key: target_cfg},
-        comment_client_factory=forbidden,
+        {
+            ado_identity.key: StaleReminderTargetConfig(policy=policy, comments=ado_comment_cfg),
+            gh_identity.key: StaleReminderTargetConfig(policy=policy, comments=gh_comment_cfg),
+        },
+        comment_client_factory=client_factory,
     )
-    with pytest.raises(ShadowOnlyMutationBlockedError) as runner_exc:
-        runner.process_cycle(expires_at=now + 600)
-    assert runner_exc.value.code == SHADOW_ONLY_ERROR_CODE
+    summary = runner.process_cycle(expires_at=now + 600)
+    assert summary["emitted"] == 2
+    assert summary["posted"] == 1
+    assert summary["failed"] == 0
+    assert posted_repos == ["owner/repo"]
+
+    events = store._review_transaction(lambda d: d["repository_cache"]["events"], expires_at=now + 600)
+    ado_events = [
+        e for e in events
+        if e["kind"] == "stale_reminder_due" and e["target"] == ado_identity.key
+    ]
+    assert len(ado_events) == 1
+    assert ado_events[0]["facts"]["forge_comment_status"] == "disabled"
+    assert SHADOW_ONLY_ERROR_CODE in ado_events[0]["facts"]["forge_comment_error"]

@@ -34,6 +34,8 @@ if TYPE_CHECKING:
     from .watch_observer import NativeObservationBinding, ReplayObserver
 
 MAX_POPULATION_FILTER_FILE_BYTES = 65_536
+QUALIFY_CACHE_TTL_SECONDS = 300.0
+QualifyCache = dict[tuple[object, ...], tuple[float, Document]]
 
 ADO_V3_ACQUISITION: dict[str, Any] = {
     "protocol": ACQUISITION_PROTOCOL_V2,
@@ -135,7 +137,43 @@ def _qualify_explicit_snapshot(binding: NativeObservationBinding, *, checkpoint:
     checkpoint()
 
 
-def qualify(binding: NativeObservationBinding, *, checkpoint: Checkpoint) -> None:
+def _executable_stat_identity(binding: NativeObservationBinding) -> tuple[object, ...]:
+    """Build a stat-based identity for the native executable and any Python script entrypoint."""
+    prefix = binding.prefix or (binding.command,)
+    parts: list[object] = []
+    for idx, arg in enumerate(prefix):
+        if idx > 0 and (not Path(arg).is_absolute() or Path(arg).suffix.lower() != ".py"):
+            continue
+        try:
+            st = Path(arg).stat()
+        except OSError:
+            if idx == 0:
+                parts.append((arg, None))
+            continue
+        if stat.S_ISREG(st.st_mode):
+            parts.append((arg, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns))
+    return tuple(parts)
+
+
+def _qualify_cache_key(
+    binding: NativeObservationBinding, expression: Expression,
+) -> tuple[object, ...]:
+    return (
+        binding.account,
+        binding.repo,
+        expression.revision,
+        binding.prefix or (binding.command,),
+        _executable_stat_identity(binding),
+    )
+
+
+def qualify(
+    binding: NativeObservationBinding,
+    *,
+    checkpoint: Checkpoint,
+    cache: QualifyCache | None = None,
+    ttl_seconds: float = QUALIFY_CACHE_TTL_SECONDS,
+) -> Document:
     """Qualify both v3 native-groups ADO population and explicit-binding ADO snapshots."""
     checkpoint()
     identity = binding.repository_identity
@@ -147,6 +185,13 @@ def qualify(binding: NativeObservationBinding, *, checkpoint: Checkpoint) -> Non
         or not isinstance(expression, Expression)
     ):
         raise ValueError("ADO population_filter observation not selected")
+    cache_key: tuple[object, ...] | None = None
+    now_mono = time.monotonic()
+    if cache is not None and ttl_seconds > 0:
+        cache_key = _qualify_cache_key(binding, expression)
+        cached = cache.get(cache_key)
+        if cached is not None and now_mono < cached[0]:
+            return cached[1]
     support = filtered_native.qualify(binding, checkpoint=checkpoint, native_groups=True)
     try:
         expression.require(support, {identity.repo})
@@ -160,6 +205,9 @@ def qualify(binding: NativeObservationBinding, *, checkpoint: Checkpoint) -> Non
             "configured population_filter resolved to an unfiltered scan [None]"
         )
     _qualify_explicit_snapshot(binding, checkpoint=checkpoint)
+    if cache is not None and cache_key is not None and ttl_seconds > 0:
+        cache[cache_key] = (time.monotonic() + ttl_seconds, support)
+    return support
 
 
 def _is_confirmed_match(value: object) -> bool:
@@ -203,20 +251,46 @@ def inventory(
     def note_cooldown(seconds: int) -> None:
         owner._record_ado_cooldown(identity, seconds)
 
+    cached_support: Document | None = None
+    qualify_cache = getattr(owner, "_population_qualify_cache", None)
+    if isinstance(qualify_cache, dict):
+        cached_entry = qualify_cache.get(_qualify_cache_key(binding, expression))
+        if cached_entry is not None and time.monotonic() < cached_entry[0]:
+            cached_support = cached_entry[1]
+
     try:
-        scan = filtered_native.population(
-            binding,
-            expression,
-            root=owner.store.root,
-            checkpoint=check,
-            start_checkpoint=check,
-            query_offset=offset,
-            deadline=deadline,
-            on_capture=captured,
-            owner_checkpoint=check,
-            on_retry_after=note_cooldown,
-            native_groups=True,
-        )
+        if (
+            cached_support is not None
+            and filtered_native.population is filtered_native._POPULATION_IMPL
+        ):
+            scan = filtered_native.population(
+                binding,
+                expression,
+                root=owner.store.root,
+                checkpoint=check,
+                start_checkpoint=check,
+                query_offset=offset,
+                deadline=deadline,
+                on_capture=captured,
+                owner_checkpoint=check,
+                on_retry_after=note_cooldown,
+                native_groups=True,
+                qualified_support=cached_support,
+            )
+        else:
+            scan = filtered_native.population(
+                binding,
+                expression,
+                root=owner.store.root,
+                checkpoint=check,
+                start_checkpoint=check,
+                query_offset=offset,
+                deadline=deadline,
+                on_capture=captured,
+                owner_checkpoint=check,
+                on_retry_after=note_cooldown,
+                native_groups=True,
+            )
     except RepositoryNativeUnsupported:
         raise
     except RepositoryNativeUnavailable:
