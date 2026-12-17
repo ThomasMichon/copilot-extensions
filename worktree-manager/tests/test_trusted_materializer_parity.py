@@ -464,3 +464,50 @@ def test_uv_editable_parity_ignores_egg_info_in_comparison_and_materialization(
     ):
         assert not (dest / "libs/zdd/src/agent_zdd.egg-info").exists()
         assert not (dest / "libs/zdd/.venv").exists()
+
+
+@pytest.mark.parametrize("implementation", ["canonical", "trusted"])
+def test_ancestor_reparse_point_junction_refused_in_parity(
+    tmp_path: Path, canonical: Any, monkeypatch: pytest.MonkeyPatch, implementation: str,
+) -> None:
+    """Parity guard for Finding #1: a Windows reparse-point/junction ancestor at
+    ``dest/apps`` must be refused identically by canonical ``materialize_main``
+    and ``_trusted_pointer_materializer`` without writing through the junction."""
+    module = canonical if implementation == "canonical" else trusted
+    root = tmp_path / implementation / "repo"
+    _canonical_lib(root, "zdd", version="0.1.0", content="VALUE = 1\n")
+    source_consumer = root / "apps" / "dispatch"
+    source_consumer.mkdir(parents=True)
+    (source_consumer / "pyproject.toml").write_text(
+        '[project]\nname = "agent-dispatch"\nversion = "0.1.0"\n'
+        '[tool.uv.sources]\nagent-zdd = { path = "../../libs/zdd", editable = true }\n',
+        encoding="utf-8",
+    )
+
+    dest = tmp_path / implementation / "dest"
+    dest_apps = dest / "apps"
+    dest_consumer = dest_apps / "dispatch"
+    shutil.copytree(source_consumer, dest_consumer)
+
+    real_lstat = Path.lstat
+
+    class _JunctionStat:
+        def __init__(self, wrapped: Any) -> None:
+            self.st_mode = wrapped.st_mode
+            self.st_file_attributes = 0x400  # FILE_ATTRIBUTE_REPARSE_POINT
+
+    def fake_lstat(self: Path) -> Any:
+        st = real_lstat(self)
+        if self.absolute() == dest_apps.absolute():
+            return _JunctionStat(st)
+        return st
+
+    monkeypatch.setattr(Path, "lstat", fake_lstat)
+    log = module.materialize_uv_editable_ref_into(
+        source_consumer_dir=source_consumer,
+        dest_consumer_dir=dest_consumer,
+        canonical_root=root,
+        dest_root=dest,
+    )
+    assert len(log) == 1 and log[0].startswith("SKIP") and "is a symlink" in log[0], log
+    assert not (dest_consumer / "libs").exists()

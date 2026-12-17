@@ -77,13 +77,21 @@ def _escapes_root(candidate: Path, root: Path) -> bool:
 
 def _is_link_or_reparse_point(path: Path) -> bool:
     """True when ``path`` is a POSIX symlink or Windows junction/reparse point."""
+    if path.is_symlink():
+        return True
     try:
         info = path.lstat()
     except (FileNotFoundError, NotADirectoryError):
         return False
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 123:
+            normalized = Path(os.path.normpath(str(path)))
+            if normalized != path:
+                return _is_link_or_reparse_point(normalized)
+            return False
+        raise
     return (
-        os.path.islink(path)
-        or stat.S_ISLNK(info.st_mode)
+        stat.S_ISLNK(info.st_mode)
         or bool(getattr(info, "st_file_attributes", 0) & 0x400)
     )
 

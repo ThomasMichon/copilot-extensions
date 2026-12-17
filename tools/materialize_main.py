@@ -794,7 +794,7 @@ def _escapes_root(candidate: Path, root: Path) -> bool:
 
 def _find_symlinked_ancestor(path: Path, root: Path) -> Path | None:
     """First symlink or reparse point among ``path`` and its ancestors up to ``root``."""
-    return mie._find_symlinked_ancestor(path, root)
+    return uer._find_symlinked_ancestor(path, root)
 
 
 def _resolve_within(canonical_root: Path, source_rel: str) -> Path | None:

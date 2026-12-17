@@ -42,22 +42,26 @@ from single_instance_lease import OperationLock
 from ._dual_layout_fs import (
     DEFAULT_IGNORE_DIRS,
     DEFAULT_IGNORE_SUFFIXES,
-    LEASE_SCHEMA,
     acquire_stage_lock,
     assert_tree_has_no_links,
     check_ordinary_path,
+    close_slot_lease as _close_slot_lease,
     copy_ordinary_tree,
     hash_ordinary_tree,
     is_link_or_reparse_point,
+    open_slot_lease_locked as _fs_open_slot_lease_locked,
     probe_lease_file,
     remove_ordinary_tree,
     replace_dir_atomic,
+    restore_files as _restore_launcher_targets,
     runtime_operation_lock,
+    snapshot_files as _snapshot_files,
     stage_lock_is_active,
     write_atomic,
 )
 from ._dual_layout_runtime import (
     BuiltRuntime,
+    LAUNCHER_SCRIPT,
     LEASES_DIR,
     PlatformKind,
     SELECTION_MARKER,
@@ -65,6 +69,7 @@ from ._dual_layout_runtime import (
     host_platform as _host_platform,
     read_package_metadata as _read_package_metadata,
     render_domain_binstubs,
+    render_stable_launcher,
     validate_slot_id as _validate_slot_id,
     verify_slot_readiness,
 )
@@ -75,6 +80,7 @@ __all__ = [
     "CURRENT_MARKER",
     "CleanupResult",
     "DualLayoutSource",
+    "LAUNCHER_SCRIPT",
     "LEASES_DIR",
     "LayoutKind",
     "PlatformKind",
@@ -143,6 +149,7 @@ class DualLayoutSource:
     version: str
     install_script: Path | None
     source_digest: str
+    source_root: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -306,6 +313,7 @@ def resolve_domain_source(
                 version=version,
                 install_script=_find_entrypoint(candidate, platform_name=platform_name),
                 source_digest=digest,
+                source_root=source_root,
             )
     return None
 
@@ -479,12 +487,38 @@ def _write_binstubs(
 ) -> tuple[Path, ...]:
     check_ordinary_path(runtime_root)
     check_ordinary_path(bin_dir)
+    launcher_path = runtime_root / LAUNCHER_SCRIPT
+    write_atomic(launcher_path, render_stable_launcher(command).encode("utf-8"))
     written: list[Path] = []
     for name, body in render_domain_binstubs(command, runtime_root, platform_name=platform_name).items():
         target = bin_dir / name
         write_atomic(target, body.encode("utf-8"), executable=(not name.endswith((".cmd", ".ps1"))))
         written.append(target)
     return tuple(written)
+
+
+def _publish_binstubs_and_selection(
+    command: str,
+    runtime_root: Path,
+    bin_dir: Path,
+    *,
+    slot_id: str,
+    rollback_slot: str | None,
+    platform_name: PlatformKind,
+) -> tuple[Path, ...]:
+    """Establish shims and commit ``current-selection``; restore overwritten shims on pre-commit failure."""
+    targets = [
+        runtime_root / LAUNCHER_SCRIPT,
+        *(bin_dir / name for name in render_domain_binstubs(command, runtime_root, platform_name=platform_name)),
+    ]
+    snapshot = _snapshot_files(targets)
+    try:
+        binstubs = _write_binstubs(command, runtime_root, bin_dir, platform_name=platform_name)
+        _commit_selection(runtime_root, slot_id, rollback_slot)
+        return binstubs
+    except BaseException:
+        _restore_launcher_targets(snapshot)
+        raise
 
 
 def repair_domain_binstubs(
@@ -502,28 +536,23 @@ def repair_domain_binstubs(
         return _write_binstubs(command, runtime_root, bin_dir, platform_name=platform_name)
 
 
+def _open_slot_lease_locked(runtime_root: Path, slot_id: str) -> tuple[OperationLock, Path]:
+    _validate_slot_id(slot_id)
+    if not slot_is_complete(runtime_root, slot_id):
+        raise RuntimeError(f"Cannot lease incomplete or absent slot: {slot_id}")
+    return _fs_open_slot_lease_locked(runtime_root, slot_id, leases_dir_name=LEASES_DIR)
+
+
 @contextmanager
 def acquire_slot_lease(runtime_root: Path, slot_id: str) -> Iterator[Path]:
     """Acquire an OS-locked keeper lease on ``slot_id`` coordinated with pruning."""
     _validate_slot_id(slot_id)
     with runtime_operation_lock(runtime_root):
-        if not slot_is_complete(runtime_root, slot_id):
-            raise RuntimeError(f"Cannot lease incomplete or absent slot: {slot_id}")
-        leases_dir = runtime_root / LEASES_DIR
-        check_ordinary_path(leases_dir, root=runtime_root)
-        leases_dir.mkdir(parents=True, exist_ok=True)
-        lease_path = (leases_dir / f"{slot_id}-{os.getpid()}-{uuid.uuid4().hex[:8]}.lease").resolve()
-        write_atomic(
-            lease_path,
-            (json.dumps({"schema": LEASE_SCHEMA, "slot_id": slot_id, "pid": os.getpid()}) + "\n").encode("utf-8"),
-        )
-        lock = OperationLock(lease_path)
-        lock.acquire()
+        lock, lease_path = _open_slot_lease_locked(runtime_root, slot_id)
     try:
         yield lease_path
     finally:
-        lock.release()
-        lease_path.unlink(missing_ok=True)
+        _close_slot_lease(lock, lease_path)
 
 
 def _built_from_receipt(receipt: dict[str, Any]) -> BuiltRuntime:
@@ -533,6 +562,46 @@ def _built_from_receipt(receipt: dict[str, Any]) -> BuiltRuntime:
         runner_relpath=str(receipt["runner_relpath"]),
         import_name=str(receipt["import_name"]),
     )
+
+
+def _find_reusable_slot(
+    runtime_root: Path, base_slot_id: str, source: DualLayoutSource,
+) -> str | None:
+    """Find an existing complete slot matching ``source`` (preferring the active generation)."""
+    selection = read_selection(runtime_root)
+    candidates: list[str] = []
+    if selection.current_slot is not None and (
+        selection.current_slot == base_slot_id
+        or selection.current_slot.startswith(f"{base_slot_id}-g")
+    ):
+        candidates.append(selection.current_slot)
+    if base_slot_id not in candidates:
+        candidates.append(base_slot_id)
+    versions_dir = runtime_root / "versions"
+    if versions_dir.is_dir() and not is_link_or_reparse_point(versions_dir):
+        for entry in sorted(versions_dir.iterdir()):
+            if (
+                entry.name.startswith(f"{base_slot_id}-g")
+                and entry.name not in candidates
+                and _SLOT_ID_RE.fullmatch(entry.name)
+            ):
+                candidates.append(entry.name)
+    for cand in candidates:
+        if slot_matches_source(runtime_root, cand, source):
+            return cand
+    return None
+
+
+def _allocate_fresh_slot_id(versions_dir: Path, base_slot_id: str) -> str:
+    """Allocate a fresh non-colliding slot ID without ever displacing an existing slot directory."""
+    base_path = versions_dir / base_slot_id
+    if not base_path.exists() and not is_link_or_reparse_point(base_path):
+        return base_slot_id
+    while True:
+        candidate = _validate_slot_id(f"{base_slot_id}-g{uuid.uuid4().hex[:8]}")
+        cand_path = versions_dir / candidate
+        if not cand_path.exists() and not is_link_or_reparse_point(cand_path):
+            return candidate
 
 
 def replace_domain_runtime(
@@ -559,57 +628,111 @@ def replace_domain_runtime(
             f"No dual-layout runtime source found for {identifier!r} under {source_root}"
         )
     command = command_name_for_domain(resolved.domain)
-    slot_id = make_slot_id(resolved.version, resolved.layout, resolved.source_digest)
+    base_slot_id = make_slot_id(resolved.version, resolved.layout, resolved.source_digest)
     versions_dir = runtime_root / "versions"
     staging_root = runtime_root / STAGING_DIR
-    slot = versions_dir / slot_id
     builder = build_slot_runtime if runtime_builder is None else runtime_builder
 
-    reusable = False
+    reuse_slot_id: str | None = None
+    reuse_receipt: dict[str, Any] | None = None
+    reuse_lease: tuple[OperationLock, Path] | None = None
     with runtime_operation_lock(runtime_root):
         check_ordinary_path(versions_dir, root=runtime_root)
         check_ordinary_path(staging_root, root=runtime_root)
         versions_dir.mkdir(parents=True, exist_ok=True)
         staging_root.mkdir(parents=True, exist_ok=True)
-        reusable = slot_matches_source(runtime_root, slot_id, resolved)
+        candidate_id = _find_reusable_slot(runtime_root, base_slot_id, resolved)
+        if candidate_id is not None:
+            reuse_receipt = read_slot_receipt(versions_dir / candidate_id)
+            if reuse_receipt is not None:
+                reuse_lease = _open_slot_lease_locked(runtime_root, candidate_id)
+                reuse_slot_id = candidate_id
 
-    if not reusable:
-        stage_name = f"stage-{slot_id}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    published = False
+    slot_id = base_slot_id
+    slot = versions_dir / slot_id
+    previous: str | None = None
+    binstubs: tuple[Path, ...] = ()
+
+    if reuse_slot_id is not None and reuse_receipt is not None and reuse_lease is not None:
+        reuse_lock, reuse_lease_path = reuse_lease
+        try:
+            reuse_ready = False
+            try:
+                verify_slot_readiness(
+                    versions_dir / reuse_slot_id,
+                    built=_built_from_receipt(reuse_receipt),
+                    platform_name=plat,
+                    extra_probe=readiness_check,
+                )
+                reuse_ready = True
+            except Exception:
+                # Failed reuse qualification is a cache miss; stage a fresh repair generation.
+                reuse_ready = False
+            if reuse_ready:
+                with runtime_operation_lock(runtime_root):
+                    if slot_matches_source(runtime_root, reuse_slot_id, resolved):
+                        selection = read_selection(runtime_root)
+                        previous = selection.current_slot
+                        next_rollback = (
+                            previous
+                            if previous is not None and previous != reuse_slot_id and slot_is_complete(runtime_root, previous)
+                            else selection.rollback_slot
+                        )
+                        binstubs = _publish_binstubs_and_selection(
+                            command, runtime_root, bin_dir,
+                            slot_id=reuse_slot_id, rollback_slot=next_rollback, platform_name=plat,
+                        )
+                        slot_id = reuse_slot_id
+                        slot = versions_dir / slot_id
+                        published = True
+        finally:
+            _close_slot_lease(reuse_lock, reuse_lease_path)
+
+    if not published:
+        stage_name = f"stage-{base_slot_id}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
         staging = staging_root / stage_name
         stage_lock = acquire_stage_lock(staging_root, stage_name)
         stage_lock_path = staging_root.resolve() / f"{stage_name}.lock"
         try:
             copy_ordinary_tree(resolved.path, staging)
+            staged_digest = hash_ordinary_tree(
+                staging,
+                ignore_dir_names=DEFAULT_IGNORE_DIRS,
+                ignore_suffixes=DEFAULT_IGNORE_SUFFIXES,
+            )
+            if staged_digest != resolved.source_digest:
+                raise RuntimeError(
+                    f"Staged source drifted from admitted digest for {resolved.domain}: "
+                    f"expected {resolved.source_digest[:12]}, got {staged_digest[:12]}"
+                )
             built = builder(staging, resolved, command, plat)
             verify_slot_readiness(staging, built=built, platform_name=plat, extra_probe=readiness_check)
-            receipt = {
-                "schema": _SLOT_RECEIPT_SCHEMA,
-                "version": 2,
-                "slot_id": slot_id,
-                "domain": resolved.domain,
-                "layout": resolved.layout,
-                "package_name": resolved.package_name,
-                "runtime_version": resolved.version,
-                "source_digest": resolved.source_digest,
-                "python_relpath": built.python_relpath,
-                "entrypoint_relpath": built.entrypoint_relpath,
-                "runner_relpath": built.runner_relpath,
-                "import_name": built.import_name,
-                "source_relpath": resolved.path.relative_to(source_root).as_posix()
-                if resolved.path != source_root else ".",
-            }
-            write_atomic(
-                staging / COMPLETE_MARKER,
-                (json.dumps(receipt, indent=2, sort_keys=True) + "\n").encode("utf-8"),
-            )
             with runtime_operation_lock(runtime_root):
+                slot_id = _allocate_fresh_slot_id(versions_dir, base_slot_id)
+                slot = versions_dir / slot_id
                 check_ordinary_path(slot, root=runtime_root)
-                if slot.exists() and not slot_matches_source(runtime_root, slot_id, resolved):
-                    retired = staging_root / f"incomplete-{slot_id}-{uuid.uuid4().hex[:8]}"
-                    replace_dir_atomic(slot, retired)
-                    remove_ordinary_tree(retired, root=runtime_root)
-                if not slot.exists():
-                    replace_dir_atomic(staging, slot)
+                receipt = {
+                    "schema": _SLOT_RECEIPT_SCHEMA,
+                    "version": 2,
+                    "slot_id": slot_id,
+                    "domain": resolved.domain,
+                    "layout": resolved.layout,
+                    "package_name": resolved.package_name,
+                    "runtime_version": resolved.version,
+                    "source_digest": resolved.source_digest,
+                    "python_relpath": built.python_relpath,
+                    "entrypoint_relpath": built.entrypoint_relpath,
+                    "runner_relpath": built.runner_relpath,
+                    "import_name": built.import_name,
+                    "source_relpath": resolved.path.relative_to(source_root).as_posix()
+                    if resolved.path != source_root else ".",
+                }
+                write_atomic(
+                    staging / COMPLETE_MARKER,
+                    (json.dumps(receipt, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+                )
+                replace_dir_atomic(staging, slot)
                 selection = read_selection(runtime_root)
                 previous = selection.current_slot
                 next_rollback = (
@@ -617,8 +740,10 @@ def replace_domain_runtime(
                     if previous is not None and previous != slot_id and slot_is_complete(runtime_root, previous)
                     else selection.rollback_slot
                 )
-                binstubs = _write_binstubs(command, runtime_root, bin_dir, platform_name=plat)
-                _commit_selection(runtime_root, slot_id, next_rollback)
+                binstubs = _publish_binstubs_and_selection(
+                    command, runtime_root, bin_dir,
+                    slot_id=slot_id, rollback_slot=next_rollback, platform_name=plat,
+                )
         except BaseException:
             if staging.exists():
                 shutil.rmtree(staging, ignore_errors=True)
@@ -626,25 +751,6 @@ def replace_domain_runtime(
         finally:
             stage_lock.release()
             stage_lock_path.unlink(missing_ok=True)
-    else:
-        existing_receipt = read_slot_receipt(slot)
-        if existing_receipt is None:
-            raise RuntimeError(f"Slot receipt disappeared before activation: {slot}")
-        verify_slot_readiness(
-            slot, built=_built_from_receipt(existing_receipt), platform_name=plat, extra_probe=readiness_check,
-        )
-        with runtime_operation_lock(runtime_root):
-            if not slot_matches_source(runtime_root, slot_id, resolved):
-                raise RuntimeError(f"Slot identity changed during readiness verification: {slot_id}")
-            selection = read_selection(runtime_root)
-            previous = selection.current_slot
-            next_rollback = (
-                previous
-                if previous is not None and previous != slot_id and slot_is_complete(runtime_root, previous)
-                else selection.rollback_slot
-            )
-            binstubs = _write_binstubs(command, runtime_root, bin_dir, platform_name=plat)
-            _commit_selection(runtime_root, slot_id, next_rollback)
 
     predecessor_retired = True
     predecessor_warning: str | None = None
@@ -676,8 +782,9 @@ def rollback_domain_runtime(
     *,
     target_slot: str | None = None,
     platform_name: PlatformKind | None = None,
+    readiness_check: Callable[[Path], None] | None = None,
 ) -> RollbackResult:
-    """Atomically roll back selection and binstubs to a prior complete slot."""
+    """Protect candidate with a keeper lease, probe outside lock, revalidate, then commit rollback."""
     plat = _host_platform() if platform_name is None else platform_name
     check_ordinary_path(runtime_root)
     check_ordinary_path(bin_dir)
@@ -686,7 +793,7 @@ def rollback_domain_runtime(
 
     with runtime_operation_lock(runtime_root):
         selection = read_selection(runtime_root)
-        current = selection.current_slot
+        expected_current = selection.current_slot
         candidate = (
             _validate_slot_id(target_slot)
             if target_slot is not None
@@ -698,25 +805,51 @@ def rollback_domain_runtime(
         receipt = read_slot_receipt(slot)
         if receipt is None:
             raise RuntimeError(f"Rollback slot receipt is unavailable: {candidate}")
-        verify_slot_readiness(slot, built=_built_from_receipt(receipt), platform_name=plat)
-        restored_layout = str(receipt.get("layout", "unknown"))
-        restored_version = str(receipt.get("runtime_version", candidate))
-        next_rollback = (
-            current
-            if current is not None and current != candidate and slot_is_complete(runtime_root, current)
-            else selection.rollback_slot
+        lease_lock, lease_path = _open_slot_lease_locked(runtime_root, candidate)
+
+    try:
+        verify_slot_readiness(
+            slot,
+            built=_built_from_receipt(receipt),
+            platform_name=plat,
+            extra_probe=readiness_check,
         )
-        binstubs = _write_binstubs(command, runtime_root, bin_dir, platform_name=plat)
-        _commit_selection(runtime_root, candidate, next_rollback)
-        return RollbackResult(
-            domain=domain,
-            restored_slot=candidate,
-            restored_version=restored_version,
-            restored_layout=restored_layout,
-            previous_slot=current,
-            slot=slot,
-            binstubs=binstubs,
-        )
+        with runtime_operation_lock(runtime_root):
+            latest_selection = read_selection(runtime_root)
+            if latest_selection.current_slot != expected_current:
+                raise RuntimeError(
+                    f"Active selection changed during rollback verification: "
+                    f"expected {expected_current!r}, found {latest_selection.current_slot!r}"
+                )
+            if target_slot is None and latest_selection.rollback_slot != candidate:
+                raise RuntimeError(
+                    f"Rollback target changed during rollback verification: "
+                    f"expected {candidate!r}, found {latest_selection.rollback_slot!r}"
+                )
+            if not slot_is_complete(runtime_root, candidate):
+                raise RuntimeError(f"Rollback candidate is no longer complete: {candidate}")
+            restored_layout = str(receipt.get("layout", "unknown"))
+            restored_version = str(receipt.get("runtime_version", candidate))
+            next_rollback = (
+                expected_current
+                if expected_current is not None and expected_current != candidate and slot_is_complete(runtime_root, expected_current)
+                else latest_selection.rollback_slot
+            )
+            binstubs = _publish_binstubs_and_selection(
+                command, runtime_root, bin_dir,
+                slot_id=candidate, rollback_slot=next_rollback, platform_name=plat,
+            )
+            return RollbackResult(
+                domain=domain,
+                restored_slot=candidate,
+                restored_version=restored_version,
+                restored_layout=restored_layout,
+                previous_slot=expected_current,
+                slot=slot,
+                binstubs=binstubs,
+            )
+    finally:
+        _close_slot_lease(lease_lock, lease_path)
 
 
 def _live_leased_slots(runtime_root: Path) -> set[str]:

@@ -92,13 +92,21 @@ def resolve_canonical_source_relative(
 
 def _is_link_or_reparse_point(path: Path) -> bool:
     """True when ``path`` is a POSIX symlink or Windows junction/reparse point."""
+    if path.is_symlink():
+        return True
     try:
         info = path.lstat()
     except (FileNotFoundError, NotADirectoryError):
         return False
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 123:
+            normalized = Path(os.path.normpath(str(path)))
+            if normalized != path:
+                return _is_link_or_reparse_point(normalized)
+            return False
+        raise
     return (
-        os.path.islink(path)
-        or stat.S_ISLNK(info.st_mode)
+        stat.S_ISLNK(info.st_mode)
         or bool(getattr(info, "st_file_attributes", 0) & 0x400)
     )
 
@@ -467,12 +475,24 @@ def find_uv_editable_refs(
 
 def _find_symlinked_ancestor(path: Path, root: Path) -> Path | None:
     """The first symlink or Windows junction/reparse point among ``path`` and its ancestors up to ``root``."""
-    root_r = root.absolute()
-    current = path.absolute()
+    root_a = root.absolute()
+    if (
+        path.is_absolute() and path.is_relative_to(root_a)
+        and ".." not in path.parts and ".." not in root_a.parts
+    ):
+        current = path
+        while True:
+            if _is_link_or_reparse_point(current):
+                return current
+            if current == root_a or current.parent == current:
+                return None
+            current = current.parent
+    root_r = root.resolve()
+    current = path
     while True:
         if _is_link_or_reparse_point(current):
             return current
-        if current == root_r or current.parent == current:
+        if current.resolve() == root_r or current.parent == current:
             return None
         current = current.parent
 

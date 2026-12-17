@@ -33,13 +33,21 @@ DEFAULT_IGNORE_SUFFIXES: tuple[str, ...] = (".pyc", ".pyo")
 
 def is_link_or_reparse_point(path: Path) -> bool:
     """True when ``path`` is a POSIX symlink or Windows junction/reparse point."""
+    if path.is_symlink():
+        return True
     try:
         info = path.lstat()
-    except FileNotFoundError:
+    except (FileNotFoundError, NotADirectoryError):
         return False
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 123:
+            normalized = Path(os.path.normpath(str(path)))
+            if normalized != path:
+                return is_link_or_reparse_point(normalized)
+            return False
+        raise
     return (
-        os.path.islink(path)
-        or stat.S_ISLNK(info.st_mode)
+        stat.S_ISLNK(info.st_mode)
         or bool(getattr(info, "st_file_attributes", 0) & _REPARSE_POINT_FLAG)
     )
 
@@ -289,6 +297,57 @@ def stage_lock_is_active(staging_root: Path, stage_name: str) -> bool:
     else:
         probe.release()
         return False
+
+
+def open_slot_lease_locked(runtime_root: Path, slot_id: str, *, leases_dir_name: str = ".leases") -> tuple[OperationLock, Path]:
+    """Acquire an OS-locked keeper lease on ``slot_id`` (caller holds ``runtime_operation_lock``)."""
+    import uuid as _uuid
+
+    leases_dir = runtime_root / leases_dir_name
+    check_ordinary_path(leases_dir, root=runtime_root)
+    leases_dir.mkdir(parents=True, exist_ok=True)
+    lease_path = (leases_dir / f"{slot_id}-{os.getpid()}-{_uuid.uuid4().hex[:8]}.lease").resolve()
+    write_atomic(
+        lease_path,
+        (json.dumps({"schema": LEASE_SCHEMA, "slot_id": slot_id, "pid": os.getpid()}) + "\n").encode("utf-8"),
+    )
+    lock = OperationLock(lease_path)
+    lock.acquire()
+    return lock, lease_path
+
+
+def close_slot_lease(lock: OperationLock, lease_path: Path) -> None:
+    """Release and unlink an OS-locked keeper lease."""
+    try:
+        lock.release()
+    finally:
+        lease_path.unlink(missing_ok=True)
+
+
+def snapshot_files(targets: list[Path]) -> list[tuple[Path, bytes | None, int]]:
+    """Capture existing bytes/mode (or ``None`` if absent) for atomic rollback of overwritten shims."""
+    snapshot: list[tuple[Path, bytes | None, int]] = []
+    for target in targets:
+        if target.exists() and not is_link_or_reparse_point(target) and target.is_file():
+            snapshot.append((target, target.read_bytes(), target.stat().st_mode))
+        else:
+            snapshot.append((target, None, 0))
+    return snapshot
+
+
+def restore_files(snapshot: list[tuple[Path, bytes | None, int]]) -> None:
+    """Best-effort restore files captured by ``snapshot_files`` after a pre-commit failure."""
+    for target, old_bytes, old_mode in snapshot:
+        try:
+            if old_bytes is None:
+                target.unlink(missing_ok=True)
+            else:
+                try:
+                    write_atomic(target, old_bytes, executable=bool(old_mode & 0o111))
+                except OSError:
+                    target.write_bytes(old_bytes)
+        except OSError:
+            pass
 
 
 def probe_lease_file(lease_path: Path, *, leases_root: Path) -> tuple[bool, str | None]:
