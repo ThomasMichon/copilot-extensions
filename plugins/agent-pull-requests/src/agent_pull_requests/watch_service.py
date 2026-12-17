@@ -30,6 +30,7 @@ if TYPE_CHECKING:
     from .attention_read import AttentionReader
     from .filtered_projection import FilteredProjection
     from .report_read import ReportReader
+    from .repository_projection import RepositoryProjection
     from .workspace_operations import WorkspaceOperations
 
 
@@ -426,6 +427,10 @@ class WatchService:
                                     sponsor["definition"],
                                 ),
                             )
+                    else:
+                        cast("RepositoryProjection", self.observer.repositories).reconcile_filter_revisions(
+                            expires_at=self._authority(), checkpoint=self._check,
+                        )
                 for workspace in cast(Mapping[tuple[str, str], "WorkspaceOperations"], self.gateway.workspaces).values():
                     # Attention has its own explicit layout contract; never relabel
                     # those bytes as the older conversation-serving layout.
