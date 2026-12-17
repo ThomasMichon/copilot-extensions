@@ -1,0 +1,9 @@
+{
+  "comment": "Prevent agent-dispatch systemd crash-loop after ZDD coordinator cutover (RestartPreventExitStatus=2, drop Wants= from supervisor unit, reset-failed on --no-restart)",
+  "changes": [
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    }
+  ]
+}

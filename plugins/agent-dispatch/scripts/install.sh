@@ -1627,6 +1627,9 @@ EnvironmentFile=-$ENV_FILE
 Environment=PYTHONUTF8=1
 ExecStart=/usr/bin/env AGENT_DISPATCH_COMMAND_MODULE=agent_dispatch /bin/bash "$INSTALL_DIR/bin/runtime-gate.sh" serve
 Restart=on-failure
+# Exit 2 is CoordinatorAlreadyLiveError (a ZDD-cutover coordinator is already
+# serving on this host); retrying 5x cannot succeed and only floods journald.
+RestartPreventExitStatus=2
 RestartSec=5
 WorkingDirectory=$INSTALL_DIR
 
@@ -1639,6 +1642,7 @@ EOF
     # after a graceful cutover already stood the new coordinator up beside the old
     # (Thread B). A `systemctl restart` here would spawn a SECOND coordinator.
     if [[ "${1:-}" == "--no-restart" ]]; then
+        systemctl --user reset-failed "$SYSTEMD_UNIT" 2>/dev/null || true
         _ok "Coordinator unit refreshed ($SYSTEMD_UNIT); not restarted -- the graceful cutover already brought the new coordinator up"
         return 0
     fi
@@ -2021,8 +2025,10 @@ _install_supervisor_unit() {
     cat > "$UNIT_DIR/$unit" << EOF || return $?
 [Unit]
 Description=agent-dispatch -- embody spawn supervisor (labeled queued tasks -> host embody autopilots)
+# Keep After= for boot ordering without Wants=, so restarting the supervisor
+# after a graceful ZDD coordinator cutover does not pull in $SYSTEMD_UNIT and
+# collide with the already-live coordinator (CoordinatorAlreadyLiveError).
 After=network.target $SYSTEMD_UNIT
-Wants=$SYSTEMD_UNIT
 StartLimitIntervalSec=120
 StartLimitBurst=5
 
