@@ -263,3 +263,57 @@ def test_a_refused_termination_leaves_the_live_holder_unretired(
     assert records == [
         {"pid": PID, "method": "terminated", "exited": False, "identityVerified": False},
     ]
+
+
+def test_post_update_legacy_daemon_reconciliation_retires_legacy_monitor_and_surfaces_legacy_bridge(
+    tmp_path: Path,
+) -> None:
+    """Post-update reconciliation retires legacy ~/.agent-worktrees status-monitor without force-stopping legacy agent-bridge."""
+    home = tmp_path / "home"
+    legacy_aw = home / ".agent-worktrees"
+    legacy_bridge = home / ".agent-bridge"
+    new_aw = home / ".copilot-extensions" / "apps" / "agent-worktrees"
+    legacy_aw.mkdir(parents=True)
+    legacy_bridge.mkdir(parents=True)
+    new_aw.mkdir(parents=True)
+
+    legacy_monitor = ProcessInfo(
+        37260, 1,
+        str(legacy_aw / "versions" / "1.47.4-dev1" / "Scripts" / "python.exe"),
+        f'"{legacy_aw / "versions" / "1.47.4-dev1" / "Scripts" / "python.exe"}" -m agent_worktrees status-monitor',
+        started=100,
+    )
+    new_monitor = ProcessInfo(
+        48001, 1,
+        str(new_aw / "versions" / "1.48.20-dev1" / ".venv" / "Scripts" / "python.exe"),
+        f'"{new_aw / "versions" / "1.48.20-dev1" / ".venv" / "Scripts" / "python.exe"}" -m agent_worktrees status-monitor',
+        started=200,
+    )
+    legacy_bridge_proc = ProcessInfo(
+        21972, 1,
+        str(legacy_bridge / "versions" / "0.22.9-dev1" / "Scripts" / "python.exe"),
+        f'"{legacy_bridge / "versions" / "0.22.9-dev1" / "Scripts" / "python.exe"}" -m agent_bridge start',
+        started=150,
+    )
+
+    retired_calls: list[tuple[list[Path], list[int], float]] = []
+
+    def fake_retire(
+        roots: list[Path], holders: list[ProcessInfo], *, grace: float = 15.0,
+    ) -> list[dict[str, Any]]:
+        retired_calls.append((list(roots), [h.pid for h in holders], grace))
+        return [{"pid": h.pid, "method": "shutdown", "exited": True} for h in holders]
+
+    report = monitor.reconcile_post_update_legacy_daemons(
+        home,
+        enumerator=lambda: [legacy_monitor, new_monitor, legacy_bridge_proc],
+        retire_fn=fake_retire,
+    )
+
+    # Only legacy ~/.agent-worktrees status-monitor (37260) is retired; new-footprint monitor (48001) is untouched.
+    assert retired_calls == [([legacy_aw], [37260], monitor.POST_UPDATE_MONITOR_GRACE_S)]
+    assert report["retired_monitors"] == [{"pid": 37260, "method": "shutdown", "exited": True}]
+    assert report["remaining_monitors"] == []
+    # Co-running legacy agent-bridge (21972) is reported for advisory action, never force-killed.
+    assert report["legacy_bridge_pids"] == [21972]
+

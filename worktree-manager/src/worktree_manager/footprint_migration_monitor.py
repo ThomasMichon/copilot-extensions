@@ -152,3 +152,76 @@ def retire(
                     request=request)
         for process in holders
     ]
+
+
+POST_UPDATE_MONITOR_GRACE_S = 15.0
+
+
+def reconcile_post_update_legacy_daemons(
+    home: Path,
+    *,
+    enumerator: processes.Enumerator = processes.enumerate_processes,
+    retire_fn: Callable[..., list[dict[str, Any]]] = retire,
+    grace: float = POST_UPDATE_MONITOR_GRACE_S,
+) -> dict[str, Any]:
+    """Retire session-less legacy status-monitor holders and surface legacy bridge daemons.
+
+    Runs only on ``install-footprint=new`` hosts after an ordinary update:
+    - Any co-running legacy ``~/.agent-worktrees`` ``status-monitor`` hosts no
+      interactive sessions and is retired cleanly via :func:`retire` so it stops
+      competing with the new-footprint monitor and releases legacy venv locks.
+    - Any co-running legacy ``~/.agent-bridge`` daemon is **never** force-killed
+      automatically (it may host live sessions); its PIDs are returned for
+      operator-visible advisory reporting.
+    """
+    from . import footprint_migration_services as services
+
+    legacy_aw = home / ".agent-worktrees"
+    legacy_bridge = home / ".agent-bridge"
+    existing_roots = [root for root in (legacy_aw, legacy_bridge) if root.is_dir()]
+    if not existing_roots:
+        return {"retired_monitors": [], "remaining_monitors": [], "legacy_bridge_pids": []}
+
+    aw_pat = [processes._root_pattern(legacy_aw)]
+    br_pat = [processes._root_pattern(legacy_bridge)]
+    aw_writer = services.state_writers([legacy_aw]) if legacy_aw.is_dir() else (lambda _p: False)
+    br_writer = services.state_writers([legacy_bridge]) if legacy_bridge.is_dir() else (lambda _p: False)
+
+    census = processes.census(
+        existing_roots,
+        writers=services.state_writers(existing_roots),
+        enumerator=enumerator,
+    )
+    legacy_monitors = [
+        proc for proc in census.holders
+        if legacy_aw.is_dir()
+        and services._status_monitor(proc)
+        and (
+            processes._under(proc.exe, aw_pat)
+            or processes._under(proc.cmdline, aw_pat)
+            or aw_writer(proc)
+        )
+    ]
+    legacy_bridges = [
+        proc for proc in census.holders
+        if legacy_bridge.is_dir()
+        and services._bridge_daemon(proc)
+        and (
+            processes._under(proc.exe, br_pat)
+            or processes._under(proc.cmdline, br_pat)
+            or br_writer(proc)
+        )
+    ]
+    retired: list[dict[str, Any]] = []
+    remaining: list[dict[str, Any]] = []
+    if legacy_monitors:
+        for outcome in retire_fn([legacy_aw], legacy_monitors, grace=grace):
+            if outcome.get("exited"):
+                retired.append(outcome)
+            else:
+                remaining.append(outcome)
+    return {
+        "retired_monitors": retired,
+        "remaining_monitors": remaining,
+        "legacy_bridge_pids": sorted({proc.pid for proc in legacy_bridges}),
+    }

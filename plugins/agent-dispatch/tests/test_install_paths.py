@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 from agent_dispatch import config
 from agent_dispatch import procutil
 from agent_dispatch import telemetry
@@ -58,3 +60,42 @@ def test_scoped_installations_derive_distinct_local_roots(monkeypatch, tmp_path)
     assert {
         key for key in first_paths if first_paths[key] != second_paths[key]
     } == set(first_paths)
+
+
+def test_app_footprint_dispatch_ignores_stale_legacy_install_dir_override_under_new_selector(
+    monkeypatch, tmp_path,
+):
+    from agent_dispatch import install_paths
+
+    home = tmp_path / "home"
+    suite = home / ".copilot-extensions"
+    app_root = suite / "apps" / "agent-dispatch"
+    legacy_root = home / ".agent-dispatch"
+    suite.mkdir(parents=True)
+    app_root.mkdir(parents=True)
+
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    monkeypatch.setattr(install_paths, "_running_application_install_dir", lambda: app_root)
+
+    # Without selector=new, an explicit legacy AGENT_DISPATCH_INSTALL_DIR is still honored.
+    monkeypatch.setenv("AGENT_DISPATCH_INSTALL_DIR", str(legacy_root))
+    assert install_paths.install_dir() == legacy_root
+    assert install_paths.sibling_install_dir("agent-worktrees") == home / ".agent-worktrees"
+
+    # With selector=new, a running apps/agent-dispatch slot ignores stale legacy override
+    # and resolves siblings under apps/<sibling> instead of ~/.agent-worktrees.
+    (suite / "install-footprint").write_text("new\n", encoding="utf-8")
+    assert install_paths.install_dir() == app_root
+    assert install_paths.sibling_install_dir("agent-worktrees") == suite / "apps" / "agent-worktrees"
+    assert install_paths.sibling_install_dir("agent-bridge") == suite / "apps" / "agent-bridge"
+
+    # Explicit non-legacy custom override and explicit COPILOT_EXTENSIONS_CONTEXT remain honored.
+    custom = tmp_path / "custom-dispatch"
+    monkeypatch.setenv("AGENT_DISPATCH_INSTALL_DIR", str(custom))
+    assert install_paths.install_dir() == custom
+
+    monkeypatch.setenv("AGENT_DISPATCH_INSTALL_DIR", str(legacy_root))
+    monkeypatch.setenv("COPILOT_EXTENSIONS_CONTEXT", str(tmp_path / "cell" / "install.json"))
+    assert install_paths.install_dir() == legacy_root
+

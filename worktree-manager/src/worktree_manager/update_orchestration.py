@@ -239,7 +239,12 @@ def run_update_steps(
         import os
         from pathlib import Path
 
-        from . import application_footprints, footprint_migration_shims, legacy_runtime_prune
+        from . import (
+            application_footprints,
+            footprint_migration_monitor,
+            footprint_migration_shims,
+            legacy_runtime_prune,
+        )
 
         context_bound = (
             (environment or {}).get("COPILOT_EXTENSIONS_CONTEXT")
@@ -251,6 +256,29 @@ def run_update_steps(
             footprint = application_footprints.install_footprint()
             if footprint == "new":
                 footprint_migration_shims.install(home)
+                try:
+                    legacy_daemons = footprint_migration_monitor.reconcile_post_update_legacy_daemons(home)
+                    retired_monitors = legacy_daemons.get("retired_monitors") or []
+                    if retired_monitors:
+                        pids = ", ".join(str(item["pid"]) for item in retired_monitors)
+                        run.say(f"Retired legacy status-monitor daemon(s) under ~/.agent-worktrees (PID {pids})")
+                    remaining_monitors = legacy_daemons.get("remaining_monitors") or []
+                    if remaining_monitors:
+                        pids = ", ".join(str(item["pid"]) for item in remaining_monitors)
+                        run.say(
+                            f"Legacy status-monitor daemon(s) under ~/.agent-worktrees still running "
+                            f"(PID {pids}); end them manually before pruning legacy runtimes"
+                        )
+                    legacy_bridges = legacy_daemons.get("legacy_bridge_pids") or []
+                    if legacy_bridges:
+                        pids = ", ".join(str(pid) for pid in legacy_bridges)
+                        run.say(
+                            f"Co-running legacy agent-bridge daemon(s) detected under ~/.agent-bridge "
+                            f"(PID {pids}); left running to preserve hosted sessions — stop after draining "
+                            f"live sessions"
+                        )
+                except Exception as error:  # noqa: BLE001 - best-effort legacy daemon reconciliation
+                    run.say(f"Legacy daemon reconciliation skipped: {error}")
             try:
                 pruned = legacy_runtime_prune.prune_disposable_legacy_runtimes(
                     home, selector=footprint,
