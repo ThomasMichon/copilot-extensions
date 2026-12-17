@@ -110,4 +110,8 @@ def next_action(pull: dict[str, Any], *, now: int, max_age_seconds: int) -> dict
         return _result("await_checks", "checks-pending", actor=author, evidence=approved)
     if facts.get("checks_state") != "success":
         return _result("unknown", "checks-state-unknown", actor=author, evidence=approved)
+    if facts.get("provider") == "azure-devops":
+        # ADO checks_state summarizes build/status policies only; it does not prove
+        # minimum-approver, required-group, or comment-resolution gates.
+        return _result("unknown", "ado-policy-gates-unverified", actor=author, evidence=approved)
     return _result("merge_consent", "approved-on-head", actor=author, evidence=approved)
