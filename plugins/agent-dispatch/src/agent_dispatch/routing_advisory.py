@@ -10,9 +10,14 @@ from .admission_holds import inhibited
 from .core_v2.bridge_sync import has_retained_core_v2_resources
 from .queue_common import Task, machine_matches
 from .queue_execution_handoff import closed_execution
-from .queue_pool_placement import pool_assignment, pools_with_capacity, require_historical_exclusivity
+from .queue_pool_placement import (
+    pool_assignment,
+    pools_with_capacity,
+    require_historical_exclusivity,
+)
 from .queue_records import SpawnState, Status, TaskError
 from .queue_task_relationships import latest_relationship
+from .task_execution import require_spawn_intent
 
 if TYPE_CHECKING:
     from .queue import TaskQueue
@@ -55,7 +60,6 @@ def _tags(labels: list[str]) -> tuple[str, ...]:
 def _finite_available(
     queue: TaskQueue, conn: sqlite3.Connection, task: Task, now: float,
 ) -> bool:
-    active = tuple(sorted(SpawnState.ACTIVE))
     if (
         task.kind != "finite" or task.status != Status.QUEUED or task.not_before > now
         or task.hold_reason is not None or task.awaiting_steer or task.source == "ci-repair"
@@ -71,9 +75,12 @@ def _finite_available(
         or has_retained_core_v2_resources(conn, task.id)
         or pool_assignment(conn, task.id, include_released=True) is not None
         or conn.execute(
-            "SELECT 1 FROM spawn_reservations WHERE task_id = ? "
-            f"AND state IN ({','.join('?' for _ in active)}) LIMIT 1",
-            (task.id, *active),
+            "SELECT 1 FROM spawn_reservations WHERE state IN (?, ?, ?, ?) "
+            "AND (task_id = ? OR (exclusive_key = ? AND exclusive_released = 0)) LIMIT 1",
+            (
+                SpawnState.RESERVING, SpawnState.SPAWNED, SpawnState.COLD, SpawnState.RELEASING,
+                task.id, task.exclusive_key,
+            ),
         ).fetchone()
     ):
         return False
@@ -104,6 +111,10 @@ def _pool_snapshot(
         )
 
     if task.origin_ref or not _finite_available(queue, conn, task, now):
+        return snapshot(unavailable="task_not_available")
+    try:
+        require_spawn_intent(conn, task)
+    except TaskError:
         return snapshot(unavailable="task_not_available")
     if not catalog.ready or not catalog.configured_ready:
         return snapshot(unavailable="catalog_not_ready")

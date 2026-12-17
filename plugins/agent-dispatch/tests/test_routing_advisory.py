@@ -20,6 +20,7 @@ from agent_dispatch.pool_instances import PoolInstanceDefinition
 from agent_dispatch.queue import TaskQueue
 from agent_dispatch.queue_common import Task
 from agent_dispatch.queue_pool_accountability import ReservationAccountability
+from agent_dispatch.queue_records import TaskError
 from agent_dispatch.registrar import Filters
 from agent_dispatch.routing_advisory import read_candidates
 from agent_dispatch.routing_advisory_cli import MODELS, recommend
@@ -103,7 +104,9 @@ def test_pool_candidates_reuse_queue_matching_without_placing_or_reserving(
     pools = (
         PoolInstanceDefinition("docs", "test-host", "linux", 0, 1, Filters()),
         *(
-            PoolInstanceDefinition(f"elsewhere-{index}", "different-host", "linux", 0, 1, Filters())
+            PoolInstanceDefinition(
+                f"elsewhere-{index}", "different-host", "linux", 0, 1, Filters(),
+            )
             for index in range(100)
         ),
     )
@@ -139,6 +142,27 @@ def test_advisory_snapshot_api_requires_control_authority_and_exact_lane(tmp_pat
         assert read.status_code == 200
         assert read.json()["unavailable"] == "catalog_not_ready"
         assert queue.get(task.id) == task
+
+
+def test_pool_preview_excludes_tasks_without_worker_allocation_intent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    queue = TaskQueue(tmp_path / "routing.sqlite")
+    task = queue.create(
+        "Coordinate reviewers", repo="example/tools", execution_mode="coordination",
+    )
+    assert isinstance(task, Task)
+    pool = PoolInstanceDefinition("docs", "test-host", "linux", 0, 1, Filters())
+    monkeypatch.setattr(queue, "_pool_catalog_from_conn", lambda *_a, **_kw: SimpleNamespace(
+        revision=7, ready=True, configured_ready=True, definitions=(pool,),
+    ))
+    with pytest.raises(TaskError, match="coordination task cannot allocate"):
+        queue.reserve_spawn(task.id, reserved_by="docs", driver="cli", pool_catalog_revision=7)
+
+    snapshot = read_candidates(queue, "pool", task.id, "example/tools")
+    assert snapshot.unavailable == "task_not_available"
+    assert snapshot.candidates == ()
+    assert queue.get(task.id) == task
 
 
 @pytest.mark.parametrize("malformed_read", [None, 1, 2])
@@ -183,7 +207,8 @@ def test_cli_carries_control_auth_and_defers_malformed_snapshots(
     else:
         assert outcome["selected"] is None
         assert outcome["reason"] == (
-            "candidate_read_unavailable" if malformed_read == 1 else "candidate_recheck_unavailable"
+            "candidate_read_unavailable"
+            if malformed_read == 1 else "candidate_recheck_unavailable"
         )
 
 
@@ -209,6 +234,15 @@ def test_next_candidates_require_accepted_parent_and_exclude_held_work(
     reserved = queue.create("In flight on legacy worker", repo=repo, standing_parent_id=charter.id)
     reservation, created = queue.reserve_spawn(reserved.id, reserved_by="legacy")
     assert created and queue.get(reserved.id).status == "queued"
+    incumbent = queue.create("Other exclusive work", repo=repo, exclusive_key="same-lane")
+    blocked = queue.create(
+        "Child with incumbent", repo=repo,
+        standing_parent_id=charter.id, exclusive_key="same-lane",
+    )
+    occupied, created = queue.reserve_spawn(incumbent.id, reserved_by="legacy")
+    assert created
+    returned, created = queue.reserve_spawn(blocked.id, reserved_by="legacy")
+    assert not created and returned.key == occupied.key
     queue.create("Unrelated work", repo=repo)
     snapshot = read_candidates(queue, "next", charter.id, repo)
     assert {candidate.ref for candidate in snapshot.candidates} == {(ready.id,), (other.id,)}
