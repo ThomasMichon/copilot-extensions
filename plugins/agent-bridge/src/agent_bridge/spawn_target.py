@@ -155,6 +155,8 @@ class SpawnTarget:
     local_plugin_preparation: bool = False
     prepared_plugins: dict[str, Any] | None = None
     plugin_preparation_request: dict[str, Any] | None = None
+    subdir: str | None = None
+    plugin_policy: str | None = None
     # Launch-only: Bridge appended BRIDGE_PREAPPROVAL_ARG for this spawn.  It
     # is never persisted, so each start/resume re-derives the posture.
     bridge_preapproved: bool = field(default=False, compare=False)
@@ -177,12 +179,13 @@ class SpawnTarget:
         return bool(self.native_resume_id and (self.worktree_id or not self.cwd))
 
     def to_json(self) -> str:
-        """Persist preparation provenance inside prior readers' extensible metadata."""
+        """Persist preparation provenance; guard subtree rows against older rollback execution."""
         data = {
             key: value for key, value in asdict(self).items()
             if key not in {
                 "native_resume_id", "static_plugin_args", "local_plugin_preparation",
                 "prepared_plugins", "plugin_preparation_request", "bridge_preapproved",
+                "subdir", "plugin_policy",
             }
             and (
                 key not in {"execution_space_key", "remote_acp", "remote_acp_capabilities"}
@@ -194,14 +197,26 @@ class SpawnTarget:
             data["copilot_args"] = without_bridge_preapproval(self.copilot_args)
             if plugin_args is not None:
                 plugin_args = {**plugin_args, "base": without_bridge_preapproval(plugin_args["base"])}
-        venue = data["venue"] or {}
-        overrides = venue.get(REQUEST_OVERRIDES_KEY, {})
+        venue = dict(data["venue"] or {})
+        overrides = dict(venue.get(REQUEST_OVERRIDES_KEY, {}))
         overrides.pop("plugin_preparation", None)
+        overrides.pop("subtree", None)
         if plugin_args is not None or self.local_plugin_preparation:
             overrides["plugin_preparation"] = {
                 "static_plugin_args": plugin_args,
                 "local_plugin_preparation": self.local_plugin_preparation,
             }
+        if self.subdir is not None or self.plugin_policy is not None:
+            overrides["subtree"] = {
+                "base_type": self.type,
+                **({"subdir": self.subdir} if self.subdir is not None else {}),
+                **({"plugin_policy": self.plugin_policy} if self.plugin_policy is not None else {}),
+            }
+            # Older readers deserialize known SpawnTarget fields without aborting
+            # _restore_rows() or triggering V2 orphan deletion, while refusing
+            # spawn/require_local/resync/resume before any child or plugin effect.
+            data["type"] = "remote-acp"
+            data["remote_acp"] = {"unsupported_contract": "subtree_targeting"}
         if overrides or REQUEST_OVERRIDES_KEY in venue:
             venue[REQUEST_OVERRIDES_KEY] = overrides
             data["venue"] = venue
@@ -210,7 +225,8 @@ class SpawnTarget:
     @classmethod
     def from_json(cls, raw: str) -> SpawnTarget:
         data: dict[str, Any] = json.loads(raw)
-        overrides = (data.get("venue") or {}).get(REQUEST_OVERRIDES_KEY, {})
+        venue = data.get("venue")
+        overrides = (venue or {}).get(REQUEST_OVERRIDES_KEY, {})
         preparation = overrides.get("plugin_preparation")
         if preparation is not None:
             if not isinstance(preparation, dict):
@@ -218,4 +234,14 @@ class SpawnTarget:
             for key in ("static_plugin_args", "local_plugin_preparation"):
                 if key in preparation:
                     data.setdefault(key, preparation[key])
+        subtree = overrides.get("subtree")
+        if isinstance(subtree, dict):
+            for key in ("subdir", "plugin_policy"):
+                if key in subtree:
+                    data.setdefault(key, subtree[key])
+            base_type = subtree.get("base_type")
+            if isinstance(base_type, str) and base_type:
+                data["type"] = base_type
+            if data.get("remote_acp") == {"unsupported_contract": "subtree_targeting"}:
+                data["remote_acp"] = None
         return cls(**data)

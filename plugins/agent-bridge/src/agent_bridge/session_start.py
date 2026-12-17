@@ -555,20 +555,17 @@ class _SessionStartMixin:
                             is not None
                         ),
                     )
-                    remote_cwd = (
-                        prepared.get("workspace_folder")
-                        or container_target.get("workspace_folder")
-                        or None
-                    )
+                    from .subtree_targeting import resolve_guest_workspace_folder, resolve_remote_subdir
+                    remote_cwd = resolve_remote_subdir(prepared.get("workspace_folder") or resolve_guest_workspace_folder(target), target.subdir)
                     if not parity_fault:
                         async def prepare_container_child(argv: list[str]) -> list[str]:
                             plugin_dirs = await prepare_venue_plugins(
                                 container_target, container_spawner.transport, cast(str, remote_cwd),
-                                remote_env=prepared.get("remote_env"), controller_cwd=controller_cwd,
+                                remote_env=prepared.get("remote_env"), controller_cwd=controller_cwd, plugin_policy=target.plugin_policy,
                             )
                             return _container_remote_child_argv(
                                 container_target, prepared, plugin_dirs,
-                                copilot_args=target.copilot_args,
+                                copilot_args=target.copilot_args, remote_cwd=remote_cwd if target.subdir else None,
                             )
                         container_spawner.prepare_child = prepare_container_child
                     client, acp_sid = await self._connect_via_session_host(
@@ -588,7 +585,7 @@ class _SessionStartMixin:
                                 if parity_fault
                                 else None
                             ),
-                            copilot_args=target.copilot_args,
+                            copilot_args=target.copilot_args, remote_cwd=remote_cwd if target.subdir else None,
                         ),
                         remote_cwd=remote_cwd,
                         model=model,
@@ -690,11 +687,12 @@ class _SessionStartMixin:
                     # Resolve intent before provisioning; strict Git validation
                     # runs after relay/authenticated hooks in prepare_child.
                     from .session_host.codespace_transport import resolve_execution_workspace
-                    remote_cwd = await resolve_execution_workspace(cs_target, cs_spawner.transport)
+                    from .subtree_targeting import apply_codespace_subtree
+                    base_ws = await resolve_execution_workspace(cs_target, cs_spawner.transport)
+                    remote_cwd, acp_command = apply_codespace_subtree(cs_target, base_ws, subdir=target.subdir, plugin_policy=target.plugin_policy)
                     target.codespace = cs_target
-                    target.cwd = remote_cwd
-                    self._db.update_session_target(session_id, target.to_json(), remote_cwd)
-                    acp_command = cs_target["acp_command"]
+                    target.cwd = base_ws
+                    self._db.update_session_target(session_id, target.to_json(), base_ws)
                     if not parity_fault:
                         from .session_host.codespace_transport import codespace_child_preparer
                         cs_spawner.prepare_child = cast(

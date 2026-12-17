@@ -421,7 +421,12 @@ class _SessionHostConnectionMixin(
                         from .privileged_plugins import bind_privileged_context
 
                         await bind_privileged_context(client, privileged_session)
-                    session_cwd = session_cwd or remote_cwd or target.cwd or _default_cwd(target)
+                    if session_cwd is None and remote_cwd is None:
+                        from .subtree_targeting import effective_session_cwd
+
+                        session_cwd = effective_session_cwd(target, target.cwd or _default_cwd(target))
+                    else:
+                        session_cwd = session_cwd or remote_cwd or target.cwd or _default_cwd(target)
                     if acquisition_launch is not None:
                         acquisition_launch.attach_transport(client, spawned)
                     if load_session_id:

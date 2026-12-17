@@ -222,10 +222,17 @@ def _container_remote_child_argv(
     *,
     acp_command_override: str | None = None,
     copilot_args: list[str] | None = None,
+    remote_cwd: str | None = None,
 ) -> list[str]:
     """Build the far-side child command from provider env + bridge policy."""
     from .container_preference_launch import container_child_argv
 
+    if remote_cwd and not acp_command_override:
+        from .subtree_targeting import retarget_container_inputs
+
+        container_target, prepared = retarget_container_inputs(
+            container_target, prepared, remote_cwd,
+        )
     return container_child_argv(
         container_target, prepared, plugin_dirs,
         acp_command_override=acp_command_override, copilot_args=copilot_args,

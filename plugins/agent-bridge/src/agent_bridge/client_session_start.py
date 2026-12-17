@@ -86,6 +86,8 @@ class SessionStartClientMixin(_Base):
         agent: str | None = None,
         charter: str | None = None,
         target_dir: str | None = None,
+        subdir: str | None = None,
+        plugin_policy: str | None = None,
         caller_id: str | None = None,
         caller_session_id: str | None = None,
         sender_repo: str | None = None,
@@ -204,7 +206,8 @@ class SessionStartClientMixin(_Base):
         if args := (["--agent", charter, *(copilot_args or [])] if charter else copilot_args):
             body["copilot_args"] = args
         for key, value in (
-            ("target_dir", target_dir), ("caller_id", caller_id), ("sender_repo", sender_repo),
+            ("target_dir", target_dir), ("subdir", subdir), ("plugin_policy", plugin_policy),
+            ("caller_id", caller_id), ("sender_repo", sender_repo),
             ("caller_session_id", gate_caller_session_id(self, caller_session_id)),
             ("caller_owner_ref", caller_owner_ref),
         ):
@@ -248,6 +251,10 @@ class SessionStartClientMixin(_Base):
             from .dispatch_origin import CAPABILITY as ORIGIN_CAPABILITY
 
             capabilities[ORIGIN_CAPABILITY] = 1
+        if subdir is not None or plugin_policy is not None:
+            from .protocol import SUBTREE_TARGETING_CAPABILITY, SUBTREE_TARGETING_CAPABILITY_VERSION
+
+            capabilities[SUBTREE_TARGETING_CAPABILITY] = SUBTREE_TARGETING_CAPABILITY_VERSION
         if anchor_direct or anchor_break_glass is not None:
             from .placement_admission import CAPABILITY as PLACEMENT_CAPABILITY
 
