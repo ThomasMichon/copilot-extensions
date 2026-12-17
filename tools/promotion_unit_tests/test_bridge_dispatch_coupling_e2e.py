@@ -499,6 +499,12 @@ def test_e2e_quiescence_blocks_park_toctou_recovers_and_wake_resumes_real_actor(
         sup.run_cycle(now=181.0)
         recurring = store.create_task(repo="o/r", prompt="round 2", dedup_key="e2e-1", now=190.0)
         assert recurring.created is True
+        sup.run_cycle(now=191.0)
+        rec_row = store.get_task(recurring.task.id)
+        assert rec_row is not None and rec_row.status is Status.STARTED
+        att2 = store.active_attachment(recurring.task.id)
+        assert att2 is not None and att2.bridge_session_id != sid
+        assert adapter.drivers[att2.bridge_session_id].prompts == ["round 2"]
     finally:
         adapter.close()
 
