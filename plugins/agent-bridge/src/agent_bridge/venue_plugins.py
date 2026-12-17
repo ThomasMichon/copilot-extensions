@@ -66,21 +66,30 @@ async def local_plugin_request(
     return await asyncio.to_thread(plan_request)
 
 
-def _prune_local_projected_plugins(workspace: str, environment: Mapping[str, str]) -> None:
+def _prune_local_projected_plugins(
+    workspace: str,
+    environment: Mapping[str, str],
+    *,
+    check_cancelled: Any = lambda: None,
+) -> None:
     """Prune stale projection-owned entries from a reused checkout without touching authored settings."""
     import subprocess
     from agent_procutil import no_window_kwargs
-    from plugin_resolve.execution import execution_environment
+    from plugin_resolve.conventions import SETTINGS_RELS
+    from plugin_resolve.execution import GIT_REPOSITORY_SELECTORS, execution_environment
     from plugin_resolve.registration import (
         _settings_document, atomic_json, checkout_lock, strict_json,
     )
 
+    check_cancelled()
     try:
         ws = Path(workspace).resolve(strict=True)
         if not ws.is_dir():
             return
         merged_env = {**os.environ, **dict(environment)}
         env = execution_environment(merged_env, ws)
+        for selector in GIT_REPOSITORY_SELECTORS:
+            env.pop(selector, None)
         top = subprocess.run(
             ["git", "-C", str(ws), "rev-parse", "--show-toplevel"],
             env=env, check=True, capture_output=True, text=True, **no_window_kwargs(),
@@ -99,6 +108,7 @@ def _prune_local_projected_plugins(workspace: str, environment: Mapping[str, str
         return
     settings_path = repo / ".github" / "copilot" / "settings.local.json"
     with checkout_lock(state_dir):
+        check_cancelled()
         if not receipt_path.is_file() or receipt_path.is_symlink() or settings_path.is_symlink():
             return
         receipt = strict_json(receipt_path)
@@ -107,6 +117,8 @@ def _prune_local_projected_plugins(workspace: str, environment: Mapping[str, str
         marketplaces = data.get("extraKnownMarketplaces")
         prior_plugins = dict(receipt.get("enabledPlugins", {}))
         prior_marketplaces = dict(receipt.get("extraKnownMarketplaces", {}))
+        origins = dict(receipt.get("marketplaceOrigins", {}))
+        origin_active = dict(receipt.get("marketplaceOriginActive", {}))
         changed = False
         if isinstance(plugins, dict):
             for source, value in list(prior_plugins.items()):
@@ -114,16 +126,32 @@ def _prune_local_projected_plugins(workspace: str, environment: Mapping[str, str
                     plugins.pop(source)
                     prior_plugins.pop(source)
                     changed = True
+        needed_marketplaces: set[str] = set()
+        for rel in SETTINGS_RELS:
+            layer = data if rel == (".github", "copilot", "settings.local.json") else _settings_document(repo.joinpath(*rel))
+            for src, enabled in layer.get("enabledPlugins", {}).items():
+                if enabled and "@" in src:
+                    needed_marketplaces.add(src.rsplit("@", 1)[1])
         if isinstance(marketplaces, dict):
             for name, value in list(prior_marketplaces.items()):
-                if name in marketplaces and marketplaces[name] == value:
+                if name not in marketplaces or marketplaces[name] != value:
+                    continue
+                if origin_active.get(name) and name in origins and origins[name] is not None:
+                    marketplaces[name] = origins.pop(name)
+                    origin_active.pop(name, None)
+                    prior_marketplaces.pop(name)
+                    changed = True
+                elif name not in needed_marketplaces:
                     marketplaces.pop(name)
                     prior_marketplaces.pop(name)
                     changed = True
         if not changed:
             return
+        check_cancelled()
         receipt["enabledPlugins"] = prior_plugins
         receipt["extraKnownMarketplaces"] = prior_marketplaces
+        receipt["marketplaceOrigins"] = origins
+        receipt["marketplaceOriginActive"] = origin_active
         atomic_json(receipt_path, receipt)
         atomic_json(settings_path, data)
 
@@ -134,7 +162,32 @@ async def prepare_local_plugins(
 ) -> list[str] | None:
     """Prepare the actual local checkout, retaining no copied local payloads."""
     if getattr(target, "plugin_policy", None) == "isolated":
-        await asyncio.to_thread(_prune_local_projected_plugins, workspace, environment)
+        cancelled = threading.Event()
+
+        def check_isolated_cancelled() -> None:
+            if cancelled.is_set():
+                raise InterruptedError("Isolated plugin cleanup cancelled")
+
+        prune_worker = asyncio.create_task(asyncio.to_thread(
+            _prune_local_projected_plugins, workspace, environment,
+            check_cancelled=check_isolated_cancelled,
+        ))
+        try:
+            await asyncio.shield(prune_worker)
+        except asyncio.CancelledError:
+            cancelled.set()
+            while not prune_worker.done():
+                try:
+                    await asyncio.shield(prune_worker)
+                except asyncio.CancelledError:
+                    continue
+                except InterruptedError:
+                    break
+            try:
+                prune_worker.result()
+            except InterruptedError:
+                pass
+            raise
         if prepared_context is not None:
             prepared_context.clear()
             prepared_context.update({
@@ -477,12 +530,22 @@ async def prepare_venue_plugins(
 ) -> list[str]:
     effective_policy = plugin_policy or target.get("plugin_policy") or getattr(caller, "plugin_policy", None)
     if effective_policy == "isolated":
+        from plugin_resolve.execution import GIT_REPOSITORY_SELECTORS
+
         environment = f". {shlex.quote(remote_env)};\n" if remote_env else ""
         ws_q = shlex.quote(workspace)
+        unset_git = " ".join(f"-u {shlex.quote(k)}" for k in sorted(GIT_REPOSITORY_SELECTORS))
+        base_ws = target.get("workspace_folder")
+        guard_line = ""
+        if isinstance(base_ws, str) and base_ws.strip() and base_ws.strip() != workspace:
+            from .subtree_targeting import remote_subdir_guard_prelude
+
+            guard_line = remote_subdir_guard_prelude(base_ws.strip(), workspace) + "true\n"
         script = (
             f"{environment}{prelude}\n"
-            f"_ab_repo=$(git -C {ws_q} rev-parse --show-toplevel 2>/dev/null || true)\n"
-            f"_ab_git_dir=$(git -C {ws_q} rev-parse --absolute-git-dir 2>/dev/null || true)\n"
+            f"{guard_line}"
+            f"_ab_repo=$(env {unset_git} git -C {ws_q} rev-parse --show-toplevel 2>/dev/null || true)\n"
+            f"_ab_git_dir=$(env {unset_git} git -C {ws_q} rev-parse --absolute-git-dir 2>/dev/null || true)\n"
             'if [ -n "$_ab_repo" ] && [ -n "$_ab_git_dir" ] && [ -f "$_ab_git_dir/copilot-venue-plugins/ownership.json" ]; then\n'
             'python3 - "$_ab_repo" "$_ab_git_dir" <<\'ISOLATED_PRUNE_PY\'\n'
             "import fcntl, json, os, sys\n"
@@ -491,19 +554,34 @@ async def prepare_venue_plugins(
             "state = git_dir / 'copilot-venue-plugins'\n"
             "receipt_p, settings_p = state / 'ownership.json', repo / '.github' / 'copilot' / 'settings.local.json'\n"
             "if receipt_p.is_symlink() or settings_p.is_symlink(): sys.exit(0)\n"
-            "with open(state / 'lock', 'a+') as lf:\n"
+            "with open(state / '.venue-plugins.lock', 'a+b') as lf:\n"
             "    fcntl.flock(lf.fileno(), fcntl.LOCK_EX)\n"
             "    if not receipt_p.is_file() or not settings_p.is_file(): sys.exit(0)\n"
             "    rec = json.loads(receipt_p.read_text('utf-8'))\n"
             "    data = json.loads(settings_p.read_text('utf-8'))\n"
             "    changed = False\n"
-            "    for sec in ('enabledPlugins', 'extraKnownMarketplaces'):\n"
-            "        owned, cur = dict(rec.get(sec, {})), data.get(sec)\n"
-            "        if isinstance(cur, dict):\n"
-            "            for k, v in list(owned.items()):\n"
-            "                if k in cur and cur[k] == v:\n"
-            "                    cur.pop(k); owned.pop(k); changed = True\n"
-            "        rec[sec] = owned\n"
+            "    owned_p, cur_p = dict(rec.get('enabledPlugins', {})), data.get('enabledPlugins')\n"
+            "    if isinstance(cur_p, dict):\n"
+            "        for k, v in list(owned_p.items()):\n"
+            "            if k in cur_p and cur_p[k] == v:\n"
+            "                cur_p.pop(k); owned_p.pop(k); changed = True\n"
+            "    needed = set()\n"
+            "    for rel in (('.github','copilot','settings.json'),('.github','copilot','settings.local.json'),('.claude','settings.json'),('.claude','settings.local.json')):\n"
+            "        p = repo.joinpath(*rel)\n"
+            "        doc = data if rel == ('.github','copilot','settings.local.json') else (json.loads(p.read_text('utf-8')) if p.is_file() else {})\n"
+            "        for src, en in (doc.get('enabledPlugins') or {}).items():\n"
+            "            if en and '@' in src: needed.add(src.rsplit('@', 1)[1])\n"
+            "    owned_m, cur_m = dict(rec.get('extraKnownMarketplaces', {})), data.get('extraKnownMarketplaces')\n"
+            "    origins, active = dict(rec.get('marketplaceOrigins', {})), dict(rec.get('marketplaceOriginActive', {}))\n"
+            "    if isinstance(cur_m, dict):\n"
+            "        for mp, v in list(owned_m.items()):\n"
+            "            if mp not in cur_m or cur_m[mp] != v: continue\n"
+            "            if active.get(mp) and mp in origins and origins[mp] is not None:\n"
+            "                cur_m[mp] = origins.pop(mp); active.pop(mp, None); owned_m.pop(mp); changed = True\n"
+            "            elif mp not in needed:\n"
+            "                cur_m.pop(mp); owned_m.pop(mp); changed = True\n"
+            "    rec['enabledPlugins'], rec['extraKnownMarketplaces'] = owned_p, owned_m\n"
+            "    rec['marketplaceOrigins'], rec['marketplaceOriginActive'] = origins, active\n"
             "    if changed:\n"
             "        for p, obj in ((receipt_p, rec), (settings_p, data)):\n"
             "            tmp = p.with_suffix(p.suffix + '.tmp')\n"

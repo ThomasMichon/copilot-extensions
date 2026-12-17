@@ -134,19 +134,43 @@ def _strip_automatic_plugin_args(target: Any) -> None:
 
 
 _SHELL_WORD = r"""(?:[^'"\\\s;&|<>()]|'[^']*'|"[^"\\]*(?:\\.[^"\\]*)*"|\\.)+"""
-_LEADING_CD_RE = re.compile(
-    rf"^\s*cd\s+(?:--\s+)?{_SHELL_WORD}\s*&&\s*",
+_EMBEDDED_CD_RE = re.compile(
+    rf"(^|[;\n]\s*|&&\s*)cd\s+(?:--\s+)?{_SHELL_WORD}(\s*(?:&&|;)\s*)",
 )
 
 
-def retarget_acp_command_cwd(command: str, target_cwd: str | None) -> str:
-    """Ensure a shell *command* enters *target_cwd* before running its ACP child."""
+def remote_subdir_guard_prelude(workspace_root: str, target_cwd: str) -> str:
+    """Return a POSIX shell guard ensuring canonical *target_cwd* stays within *workspace_root*."""
+    root_q = shlex.quote(workspace_root)
+    sub_q = shlex.quote(target_cwd)
+    return (
+        f"_ab_root=$(cd -P -- {root_q} && pwd -P) && "
+        f"_ab_sub=$(cd -P -- {sub_q} && pwd -P) && "
+        'case "$_ab_sub" in "$_ab_root"/*) ;; *) echo "subdir escapes workspace root" >&2; exit 1 ;; esac && '
+    )
+
+
+def retarget_acp_command_cwd(
+    command: str,
+    target_cwd: str | None,
+    *,
+    workspace_root: str | None = None,
+) -> str:
+    """Ensure a shell *command* enters *target_cwd* (with optional containment guard) before its ACP child."""
     if not target_cwd:
         return command
     quoted = shlex.quote(target_cwd)
-    if _LEADING_CD_RE.match(command):
-        return _LEADING_CD_RE.sub(f"cd {quoted} && ", command, count=1)
-    return f"cd {quoted} && {command}"
+    guard = (
+        remote_subdir_guard_prelude(workspace_root, target_cwd)
+        if workspace_root and workspace_root != target_cwd
+        else ""
+    )
+    replacement_core = f"{guard}cd {quoted} && "
+    matches = list(_EMBEDDED_CD_RE.finditer(command))
+    if matches:
+        last = matches[-1]
+        return command[:last.start()] + last.group(1) + replacement_core + command[last.end():]
+    return f"{replacement_core}{command}"
 
 
 def retarget_container_inputs(
@@ -155,15 +179,21 @@ def retarget_container_inputs(
     remote_cwd: str,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Retarget the prepared or target container ACP command to *remote_cwd*."""
+    ws_root = prepared.get("workspace_folder") or container_target.get("workspace_folder")
+    root_str = str(ws_root) if isinstance(ws_root, str) and ws_root.strip() else None
     if prepared.get("acp_command"):
         prepared = {
             **prepared,
-            "acp_command": retarget_acp_command_cwd(str(prepared["acp_command"]), remote_cwd),
+            "acp_command": retarget_acp_command_cwd(
+                str(prepared["acp_command"]), remote_cwd, workspace_root=root_str,
+            ),
         }
     elif container_target.get("acp_command"):
         container_target = {
             **container_target,
-            "acp_command": retarget_acp_command_cwd(str(container_target["acp_command"]), remote_cwd),
+            "acp_command": retarget_acp_command_cwd(
+                str(container_target["acp_command"]), remote_cwd, workspace_root=root_str,
+            ),
         }
     return container_target, prepared
 
@@ -223,7 +253,7 @@ def apply_codespace_subtree(
         cs_target["subdir"] = subdir
     acp_cmd = str(cs_target.get("acp_command") or "")
     if subdir and acp_cmd:
-        acp_cmd = retarget_acp_command_cwd(acp_cmd, effective_cwd)
+        acp_cmd = retarget_acp_command_cwd(acp_cmd, effective_cwd, workspace_root=base_workspace)
     return effective_cwd, acp_cmd
 
 

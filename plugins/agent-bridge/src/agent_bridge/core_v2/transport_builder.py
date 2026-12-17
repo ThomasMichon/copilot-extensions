@@ -159,7 +159,8 @@ def acp_session_cwd(metadata: Mapping[str, Any], fallback_cwd: str) -> str:
             resolve_remote_subdir,
         )
 
-        raw_subdir = raw_target.get("subdir")
+        deserialized = deserialize_spawn_target(raw_target, fallback_cwd)
+        raw_subdir = deserialized.subdir or raw_target.get("subdir")
         subdir = (
             normalize_subdir(raw_subdir)
             if isinstance(raw_subdir, str) and raw_subdir.strip()

@@ -109,14 +109,18 @@ class TestSpawnTargetSubtreeAndIsolation:
     def test_container_child_argv_retargets_cd_to_remote_cwd(self) -> None:
         from agent_bridge.session_manager import _container_remote_child_argv
 
+        wrapped = "unset GIT_DIR; export PATH=/opt/bin:$PATH; cd /workspaces/repo && copilot --acp"
         argv = _container_remote_child_argv(
-            {"name": "dev-1", "acp_command": "cd /workspaces/repo && copilot --acp"},
+            {"name": "dev-1", "workspace_folder": "/workspaces/repo", "acp_command": wrapped},
             {},
             [],
             remote_cwd="/workspaces/repo/sub/app",
         )
         joined = " ".join(argv)
+        assert "export PATH=/opt/bin:$PATH;" in joined
+        assert "cd /workspaces/repo &&" not in joined
         assert "cd /workspaces/repo/sub/app && copilot --acp" in joined
+        assert "_ab_root=$(cd -P -- /workspaces/repo && pwd -P)" in joined
 
     def test_codespace_subtree_retargets_command_and_propagates_isolated_policy(self) -> None:
         cs = {"name": "cs-1", "acp_command": "cd /workspaces/repo && copilot --acp"}
@@ -124,7 +128,8 @@ class TestSpawnTargetSubtreeAndIsolation:
             cs, "/workspaces/repo", subdir="sub/app", plugin_policy="isolated",
         )
         assert cwd == "/workspaces/repo/sub/app"
-        assert cmd == "cd /workspaces/repo/sub/app && copilot --acp"
+        assert cmd.endswith("cd /workspaces/repo/sub/app && copilot --acp")
+        assert "_ab_root=$(cd -P -- /workspaces/repo && pwd -P)" in cmd
         assert cs["subdir"] == "sub/app"
         assert cs["plugin_policy"] == "isolated"
 
@@ -193,7 +198,7 @@ class TestIsolatedPluginPreparation:
                 return 0, "", ""
 
         dirs = await venue_plugins.prepare_venue_plugins(
-            {"name": "c1", "repo": "example"},
+            {"name": "c1", "repo": "example", "workspace_folder": "/workspaces/repo"},
             _RecordingTransport(),
             "/workspaces/repo/sub/app",
             plugin_policy="isolated",
@@ -201,6 +206,10 @@ class TestIsolatedPluginPreparation:
         assert dirs == []
         assert len(seen_scripts) == 1
         assert "copilot-venue-plugins/ownership.json" in seen_scripts[0]
+        assert ".venue-plugins.lock" in seen_scripts[0]
+        assert "-u GIT_DIR" in seen_scripts[0]
+        assert "_ab_root=$(cd -P -- /workspaces/repo && pwd -P)" in seen_scripts[0]
+        assert "marketplaceOrigins" in seen_scripts[0]
         assert "ISOLATED_PRUNE_PY" in seen_scripts[0]
 
     @pytest.mark.asyncio
@@ -228,13 +237,41 @@ class TestIsolatedPluginPreparation:
                 check=True, capture_output=True, text=True,
             ).stdout.strip(),
         )
+        # Create a decoy repo and pass its GIT_DIR/GIT_WORK_TREE in env to prove
+        # inherited Git selectors never redirect cleanup to another checkout.
+        decoy = tmp_path / "decoy"
+        decoy.mkdir()
+        subprocess.run(["git", "init", str(decoy)], check=True, capture_output=True)
+        decoy_git_dir = Path(
+            subprocess.run(
+                ["git", "-C", str(decoy), "rev-parse", "--absolute-git-dir"],
+                check=True, capture_output=True, text=True,
+            ).stdout.strip(),
+        )
+        decoy_settings = decoy / ".github" / "copilot" / "settings.local.json"
+        decoy_settings.parent.mkdir(parents=True, exist_ok=True)
+        decoy_settings.write_text(json.dumps({"enabledPlugins": {"keep@decoy": True}}), encoding="utf-8")
+        decoy_ownership = decoy_git_dir / "copilot-venue-plugins" / "ownership.json"
+        decoy_ownership.parent.mkdir(parents=True, exist_ok=True)
+        decoy_ownership.write_text(json.dumps({"enabledPlugins": {"keep@decoy": True}}), encoding="utf-8")
+
+        authored_settings = repo / ".github" / "copilot" / "settings.json"
+        authored_settings.parent.mkdir(parents=True, exist_ok=True)
+        authored_settings.write_text(
+            json.dumps({"enabledPlugins": {"child@shared-mp": True}}),
+            encoding="utf-8",
+        )
         settings_path = repo / ".github" / "copilot" / "settings.local.json"
-        settings_path.parent.mkdir(parents=True, exist_ok=True)
         settings_path.write_text(
             json.dumps({
                 "enabledPlugins": {
-                    "projected-parent@mp": True,
+                    "projected-parent@unused-mp": True,
                     "operator-authored@custom": True,
+                },
+                "extraKnownMarketplaces": {
+                    "unused-mp": {"source": {"source": "directory", "path": "/tmp/unused"}},
+                    "shared-mp": {"source": {"source": "directory", "path": "/tmp/shared"}},
+                    "restored-mp": {"source": {"source": "directory", "path": "/tmp/staged"}},
                 },
             }),
             encoding="utf-8",
@@ -242,7 +279,18 @@ class TestIsolatedPluginPreparation:
         ownership_path = git_dir / "copilot-venue-plugins" / "ownership.json"
         ownership_path.parent.mkdir(parents=True, exist_ok=True)
         ownership_path.write_text(
-            json.dumps({"enabledPlugins": {"projected-parent@mp": True}}),
+            json.dumps({
+                "enabledPlugins": {"projected-parent@unused-mp": True},
+                "extraKnownMarketplaces": {
+                    "unused-mp": {"source": {"source": "directory", "path": "/tmp/unused"}},
+                    "shared-mp": {"source": {"source": "directory", "path": "/tmp/shared"}},
+                    "restored-mp": {"source": {"source": "directory", "path": "/tmp/staged"}},
+                },
+                "marketplaceOrigins": {
+                    "restored-mp": {"source": {"source": "github", "repo": "org/original"}},
+                },
+                "marketplaceOriginActive": {"restored-mp": True},
+            }),
             encoding="utf-8",
         )
 
@@ -250,12 +298,20 @@ class TestIsolatedPluginPreparation:
             type="local", cwd=str(repo), subdir="sub/app", plugin_policy="isolated",
         )
         ctx: dict[str, object] = {}
-        result = await venue_plugins.prepare_local_plugins(target, str(sub), {}, prepared_context=ctx)
+        poisoned_env = {"GIT_DIR": str(decoy_git_dir), "GIT_WORK_TREE": str(decoy)}
+        result = await venue_plugins.prepare_local_plugins(target, str(sub), poisoned_env, prepared_context=ctx)
         assert result is None
         assert ctx["applicable"] is False
         updated = json.loads(settings_path.read_text(encoding="utf-8"))
-        assert "projected-parent@mp" not in updated["enabledPlugins"]
+        assert "projected-parent@unused-mp" not in updated["enabledPlugins"]
         assert updated["enabledPlugins"]["operator-authored@custom"] is True
+        assert "unused-mp" not in updated["extraKnownMarketplaces"]
+        assert "shared-mp" in updated["extraKnownMarketplaces"]
+        assert updated["extraKnownMarketplaces"]["restored-mp"] == {
+            "source": {"source": "github", "repo": "org/original"},
+        }
+        # Decoy repo remained completely untouched despite GIT_DIR/GIT_WORK_TREE.
+        assert json.loads(decoy_settings.read_text(encoding="utf-8"))["enabledPlugins"] == {"keep@decoy": True}
 
 
 class TestShellRetargetingAndVenueRefusals:
@@ -446,10 +502,32 @@ class TestCoreV2SubtreeTargeting:
         assert local_tr._prepare_target is None
 
     def test_facade_acp_driver_config_container_create_and_resume_with_subdir(self, tmp_path: Path) -> None:
+        from agent_bridge.core_v2.actor_types import serialize_spawn_target
         from agent_bridge.core_v2.engine import SessionEngine
         from agent_bridge.core_v2.facade import CoreV2SessionFacade
         from agent_bridge.core_v2.session_view import SessionRegistryStore
         from agent_bridge.core_v2.transport_builder import build_venue_transport
+
+        # Use real serialize_spawn_target() so subdir/plugin_policy live inside
+        # venue._agent_bridge_request_overrides.subtree just like live v2 sessions.
+        real_target = spawn_target.SpawnTarget(
+            type="command",
+            cwd="/home/example/.agent-bridge",
+            explicit_cwd=False,
+            subdir="sub/app",
+            plugin_policy="isolated",
+            venue={
+                "provider": "agent-containers",
+                "workspace_folder": "/workspaces/project",
+            },
+            container={
+                "name": "demo-1",
+                "workspace_folder": "/workspaces/project",
+                "ssh": {"host": "127.0.0.1", "port": 2222, "user": "vscode"},
+            },
+        )
+        serialized = serialize_spawn_target(real_target)
+        assert "subdir" not in serialized
 
         reg = SessionRegistryStore(tmp_path / "reg.db")
         reg.upsert(
@@ -457,24 +535,7 @@ class TestCoreV2SubtreeTargeting:
             venue_id="container:demo-1",
             secret_hex="cd" * 32,
             cwd="/home/example/.agent-bridge",
-            metadata={
-                "target": {
-                    "type": "command",
-                    "cwd": None,
-                    "explicit_cwd": False,
-                    "subdir": "sub/app",
-                    "plugin_policy": "isolated",
-                    "venue": {
-                        "provider": "agent-containers",
-                        "transport": "driver-exec",
-                        "workspace_folder": "/workspaces/project",
-                    },
-                    "container": {
-                        "name": "demo-1",
-                        "workspace_folder": "/workspaces/project",
-                    },
-                },
-            },
+            metadata={"target": serialized},
         )
         facade = CoreV2SessionFacade(
             legacy_manager=object(),
