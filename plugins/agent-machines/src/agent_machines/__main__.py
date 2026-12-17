@@ -33,6 +33,7 @@ from typing import Any, cast
 from . import cli_fleet_update
 from . import cli_git_config
 from . import cli_copilot
+from . import cli_maintenance
 from . import discover as _discover
 from . import identity as _identity
 from . import killswitch_cli
@@ -941,6 +942,7 @@ def _build_parser() -> argparse.ArgumentParser:
         current.add_argument("--json", action="store_true", help="emit JSON")
         current.set_defaults(func=func)
     cli_fleet_update.register_parser(sub)
+    cli_maintenance.register_parser(sub)
     killswitch_cli.register_parser(sub)
     pretool_killswitch.register_parser(sub)
     playwright = sub.add_parser("provision-playwright-cli")
