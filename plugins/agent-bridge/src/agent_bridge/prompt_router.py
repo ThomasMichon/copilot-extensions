@@ -612,7 +612,9 @@ class PromptRouter:
             )
             >= th.tau_ambig
         )
-        passing_buckets = [b for b, p in bucket_scores[:2] if p >= th.bucket_pass_threshold]
+        all_passing_buckets = [b for b, p in bucket_scores if p >= th.bucket_pass_threshold]
+        passing_buckets = all_passing_buckets[:2]
+        buckets_truncated = len(all_passing_buckets) > len(passing_buckets)
         pinned = (
             pinned_override
             if pinned_override is not None
@@ -687,7 +689,7 @@ class PromptRouter:
             tier="tier3-2wave-tournament",
             waves=2,
         )
-        if finalists_truncated and decision.action in (
+        if (buckets_truncated or finalists_truncated) and decision.action in (
             "spawn-new",
             "queue-task",
             "route-existing",
@@ -697,9 +699,14 @@ class PromptRouter:
                 decision.action != "route-existing"
                 or decision.target_worktree_id not in pinned_ids
             ):
-                decision.gate_reasons.append(
-                    f"wave2_finalists_truncated:{len(all_selected)}>{len(finalists)}"
-                )
+                if buckets_truncated:
+                    decision.gate_reasons.append(
+                        f"wave1_buckets_truncated:{len(all_passing_buckets)}>{len(passing_buckets)}"
+                    )
+                if finalists_truncated:
+                    decision.gate_reasons.append(
+                        f"wave2_finalists_truncated:{len(all_selected)}>{len(finalists)}"
+                    )
                 decision.related_worktree_id = (
                     decision.target_worktree_id or decision.related_worktree_id
                 )

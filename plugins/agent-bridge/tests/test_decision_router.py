@@ -1080,9 +1080,7 @@ while True:
         tmp_path / "config", tmp_path / "install", Path(__file__).absolute(), False, 0, ()
     )
     runtime = restore_runtime(
-        ServingRuntimeCapture(
-            original_app, origins, include_resolver=True, include_relay=True
-        )
+        ServingRuntimeCapture(original_app, origins, include_resolver=True, include_relay=True)
         .capture()
         .private_payload()
     )
@@ -1101,3 +1099,92 @@ while True:
             tmp_path / "cand-shadow.jsonl", max_bytes=4096
         )
     assert closed_events == ["decision_client_closed"]
+
+
+@pytest.mark.asyncio
+async def test_reused_pgid_refused_cross_project_collision_and_third_passing_bucket(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge import decision_client as dc_mod
+
+    # 1. Reused PGID refusal: leader already exited (returncode=0), and an
+    # unrelated process now holds pid==pgid with a newer start time.
+    signaled: list[tuple[int, int]] = []
+
+    class ExitedProc:
+        pid = 99991
+        returncode = 0
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(
+        dc_mod.PersistentDecisionClient,
+        "_read_proc_start_time",
+        staticmethod(lambda pid: 2000.0 if pid == 99991 else None),
+    )
+    def _record_sig(cls: Any, pid: int, _st: float, sig: int) -> bool:
+        signaled.append((pid, sig))
+        return True
+
+    monkeypatch.setattr(
+        dc_mod.PersistentDecisionClient,
+        "_signal_verified_member",
+        classmethod(_record_sig),
+    )
+    c = PersistentDecisionClient(DecisionRouterConfig())
+    c._proc = ExitedProc()  # type: ignore[assignment]
+    c._proc_pgid = 99991
+    c._proc_start_time = 1000.0
+    await c.close()
+    assert signaled == []
+
+    # 2. Cross-project worktree ID collision fails closed instead of merging
+    app = FastAPI()
+    app.state.worktree_discovery_cache = SimpleNamespace(
+        _cache={
+            "repo-a": [{"id": "shared-wt-1111", "repo": "repo-a", "machine": "h1", "title": "A"}],
+            "repo-b": [{"id": "shared-wt-1111", "repo": "repo-b", "machine": "h2", "title": "B"}],
+        },
+        _refresh=SimpleNamespace(last_completed_at=time.time()),
+    )
+    coll_snap = FleetSnapshotProvider().build_from_app(app)
+    assert coll_snap.inventory_complete is False
+    assert coll_snap.inventory_freshness == "stale"
+    assert coll_snap.agents[0].title == "A"
+
+    # 3. More than two passing Wave-1 buckets blocks automatic spawn-new
+    snap = _make_snapshot(50)
+    cfg = DecisionRouterConfig(shadow_log_path="", wave2_max_finalists=24)
+
+    def handler(call: dict[str, Any]) -> dict[str, Any]:
+        qnames = [q["name"] for q in call["questions"]]
+        if any(n.startswith("bucket_") for n in qnames):
+            b_ans = [
+                {
+                    "name": n,
+                    "kind": "boolean",
+                    "probability": 0.9
+                    if n == "bucket_set-1"
+                    else (0.8 if n == "bucket_set-2" else (0.7 if n == "bucket_set-3" else 0.01)),
+                }
+                for n in qnames
+                if n.startswith("bucket_")
+            ]
+            return {
+                "model": "microsoft-decision-1-1",
+                "answers": [
+                    _choice_ans("ask_type", [("spawn-new-agent", 0.90), ("steward-direct", 0.10)]),
+                    _choice_ans(
+                        "omnibox_outcome", [("create-worktree", 0.90), ("steward-answer", 0.10)]
+                    ),
+                    *_clean_safety_answers(),
+                    *b_ans,
+                ],
+            }
+        return {
+            "model": "microsoft-decision-1-1",
+            "answers": [{"name": n, "kind": "boolean", "probability": 0.02} for n in qnames],
+        }
+
+    dec = await PromptRouter(FakeAsker(handler), cfg).route("Something overlapping", snap)
+    assert dec.action == "steward-direct"
+    assert any(r.startswith("wave1_buckets_truncated:") for r in dec.gate_reasons)

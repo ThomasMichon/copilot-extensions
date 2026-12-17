@@ -75,12 +75,14 @@ async def close_decision_runtime(app: FastAPI) -> None:
             continue
         client = getattr(state, "decision_client", None)
         if client is not None and hasattr(client, "close"):
+            state.decision_client = None
             try:
                 await client.close()
             except Exception:
                 log.warning("Decision client shutdown failed", exc_info=True)
         writer = getattr(state, "decision_shadow_writer", None)
         if isinstance(writer, ShadowLogWriter):
+            state.decision_shadow_writer = None
             try:
                 writer.close()
             except Exception:

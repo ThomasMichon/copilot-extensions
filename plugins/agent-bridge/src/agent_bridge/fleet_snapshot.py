@@ -76,6 +76,7 @@ class WorktreeSnapshotItem:
     short_id: str
     repo: str = ""
     machine: str = ""
+    spoke_id: str = ""
     state: str = "idle"
     title: str = ""
     summary: str = ""
@@ -337,6 +338,7 @@ class FleetSnapshotProvider:
         source = "agent-bridge-local"
         source_freshness: list[str] = []
         source_complete: list[bool] = []
+        collisions: list[str] = []
         snapshot_age = 0.0
 
         # 1. Optional federated hub store (when running in hub mode)
@@ -382,7 +384,7 @@ class FleetSnapshotProvider:
             )
             if hasattr(hub_store, "list_worktrees"):
                 for raw_wt in hub_store.list_worktrees():
-                    self._merge_worktree_dict(items_by_id, raw_wt)
+                    self._merge_worktree_dict(items_by_id, raw_wt, collisions=collisions)
 
         # 2. Local cached worktree discovery (non-blocking warm + conservative metadata)
         wt_cache = getattr(app.state, "worktree_discovery_cache", None)
@@ -399,14 +401,19 @@ class FleetSnapshotProvider:
                     log.debug("Background worktree warm skipped", exc_info=True)
             raw_cache = getattr(wt_cache, "_cache", None)
             if isinstance(raw_cache, dict):
-                for entries in raw_cache.values():
+                for cache_key, entries in raw_cache.items():
                     for entry in entries or []:
                         raw = (
                             entry.model_dump()
                             if hasattr(entry, "model_dump")
                             else (dict(entry) if isinstance(entry, dict) else vars(entry))
                         )
-                        self._merge_worktree_dict(items_by_id, raw)
+                        self._merge_worktree_dict(
+                            items_by_id,
+                            raw,
+                            default_repo=str(cache_key) if cache_key else "",
+                            collisions=collisions,
+                        )
             refresh = getattr(wt_cache, "_refresh", None)
             meta_fn = getattr(refresh, "metadata", None)
             if callable(meta_fn):
@@ -436,6 +443,11 @@ class FleetSnapshotProvider:
                 else:
                     source_freshness.append("unknown")
                     source_complete.append(False)
+
+        # Fail closed on cross-project / cross-spoke worktree ID collisions.
+        if collisions:
+            source_complete.append(False)
+            source_freshness.append("stale")
 
         # Fail closed when no inventory source exists or any source is incomplete/stale.
         fresh_rank = {"unavailable": 3, "unknown": 2, "stale": 1, "fresh": 0}
@@ -610,12 +622,36 @@ class FleetSnapshotProvider:
         self,
         items: dict[str, WorktreeSnapshotItem],
         raw: dict[str, Any],
+        *,
+        default_repo: str = "",
+        collisions: list[str] | None = None,
     ) -> None:
         wid = str(raw.get("id") or raw.get("worktree_id") or "").strip()
         if not wid:
             return
-        item = self._ensure_item(items, wid, machine=str(raw.get("machine") or ""))
-        item.repo = str(raw.get("repo") or raw.get("project") or item.repo)
+        incoming_repo = str(raw.get("repo") or raw.get("project") or default_repo or "").strip()
+        incoming_spoke = str(raw.get("spoke_id") or "").strip()
+        incoming_machine = str(raw.get("machine") or "").strip()
+        existing = items.get(wid)
+        if existing is not None:
+            repo_conflict = bool(
+                existing.repo and incoming_repo and existing.repo != incoming_repo
+            )
+            spoke_conflict = bool(
+                existing.spoke_id and incoming_spoke and existing.spoke_id != incoming_spoke
+            )
+            machine_conflict = bool(
+                existing.machine and incoming_machine and existing.machine != incoming_machine
+            )
+            if repo_conflict or spoke_conflict or machine_conflict:
+                if collisions is not None:
+                    collisions.append(wid)
+                return
+        item = self._ensure_item(items, wid, machine=incoming_machine)
+        if incoming_repo:
+            item.repo = incoming_repo
+        if incoming_spoke:
+            item.spoke_id = incoming_spoke
         item.title = str(raw.get("title") or item.title)
         item.summary = str(raw.get("summary") or item.summary)
         item.recent_activity = str(raw.get("activity") or item.recent_activity)

@@ -100,6 +100,9 @@ def create_restored_app(runtime: RestoredRuntime) -> FastAPI:
             async with candidate_resources(app):
                 yield
         finally:
+            from .routes.decisions import close_decision_runtime
+
+            await close_decision_runtime(app)
             subject = getattr(app.state, "session_manager", None)
             if subject is None:
                 subject = getattr(app.state, "db", None)

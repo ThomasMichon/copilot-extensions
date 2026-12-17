@@ -58,6 +58,7 @@ class PersistentDecisionClient:
         self._config = config
         self._proc: asyncio.subprocess.Process | None = None
         self._proc_pgid: int | None = None
+        self._proc_start_time: float | None = None
         self._stderr_task: asyncio.Task[None] | None = None
         self._stderr_tail: deque[str] = deque(maxlen=32)
         self._io_lock = asyncio.Lock()
@@ -104,13 +105,16 @@ class PersistentDecisionClient:
             ) from exc
         self._proc = proc
         self._proc_pgid = None
+        self._proc_start_time = None
         if sys.platform != "win32" and proc.pid:
             try:
                 pgid = os.getpgid(proc.pid)
                 if pgid == proc.pid and pgid != os.getpgrp():
                     self._proc_pgid = pgid
+                    self._proc_start_time = self._read_proc_start_time(proc.pid)
             except OSError:
                 self._proc_pgid = None
+                self._proc_start_time = None
         self._stderr_tail.clear()
         if proc.stderr is not None:
             self._stderr_task = asyncio.create_task(
@@ -145,51 +149,135 @@ class PersistentDecisionClient:
             log.debug("Decision server stderr drain stopped", exc_info=True)
 
     @staticmethod
-    def _pgrp_alive(pgid: int) -> bool:
-        """Return True if any process in POSIX process group ``pgid`` still exists."""
-        if sys.platform == "win32" or pgid <= 0:
-            return False
+    def _read_proc_start_time(pid: int) -> float | None:
+        """Read an immutable process start-time stamp (Linux /proc ticks or psutil)."""
+        if sys.platform == "win32" or pid <= 0:
+            return None
         try:
-            if pgid == os.getpgrp():
-                return False
-            os.killpg(pgid, 0)
-            return True
-        except ProcessLookupError:
-            return False
-        except PermissionError:
-            return True
+            stat_text = open(f"/proc/{pid}/stat", encoding="utf-8").read()
+            rparen = stat_text.rfind(")")
+            if rparen != -1:
+                fields = stat_text[rparen + 2 :].split()
+                if len(fields) > 19:
+                    return float(fields[19])
+        except OSError:
+            pass
+        try:
+            import psutil
 
-    @staticmethod
-    def _signal_owned_pgrp(pgid: int, sig: int) -> bool:
-        """Signal a previously verified owned POSIX process group, even after leader reap."""
-        if sys.platform == "win32" or pgid <= 0:
-            return False
+            return float(psutil.Process(pid).create_time())
+        except Exception:
+            return None
+
+    @classmethod
+    def _find_owned_pgrp_members(
+        cls,
+        pgid: int,
+        leader_start: float | None,
+    ) -> list[tuple[int, float]]:
+        """Return identity-verified live members of ``pgid`` owned by our spawned leader.
+
+        Refuses and returns ``[]`` if ``pgid`` equals our own group, if no
+        baseline ``leader_start`` identity was captured, or if ``pid == pgid``
+        currently exists with a DIFFERENT start time (proving PGID reuse).
+        """
+        if sys.platform == "win32" or pgid <= 0 or leader_start is None:
+            return []
         try:
             if pgid == os.getpgrp():
-                return False
-            os.killpg(pgid, sig)
-            return True
-        except ProcessLookupError:
+                return []
+        except OSError:
+            return []
+        # If a process currently holds pid == pgid with a different start time,
+        # the numeric PGID has been reused by an unrelated process group.
+        current_leader_start = cls._read_proc_start_time(pgid)
+        if current_leader_start is not None and current_leader_start != leader_start:
+            return []
+
+        members: list[tuple[int, float]] = []
+        proc_dir = "/proc"
+        if os.path.isdir(proc_dir):
+            try:
+                entries = os.listdir(proc_dir)
+            except OSError:
+                entries = []
+            for name in entries:
+                if not name.isdigit():
+                    continue
+                pid = int(name)
+                try:
+                    if os.getpgid(pid) != pgid:
+                        continue
+                except OSError:
+                    continue
+                start = cls._read_proc_start_time(pid)
+                if start is not None and start >= leader_start:
+                    members.append((pid, start))
+            return members
+
+        try:
+            import psutil
+
+            for p in psutil.process_iter(["pid", "create_time"]):
+                pid = int(p.info["pid"])
+                try:
+                    if os.getpgid(pid) != pgid:
+                        continue
+                except OSError:
+                    continue
+                ct = p.info.get("create_time")
+                if isinstance(ct, (int, float)) and float(ct) >= leader_start:
+                    members.append((pid, float(ct)))
+        except Exception:
+            return []
+        return members
+
+    @classmethod
+    def _signal_verified_member(cls, pid: int, expected_start: float, sig: int) -> bool:
+        """Send ``sig`` to ``pid`` only after confirming its start time matches."""
+        if sys.platform == "win32" or pid <= 0:
             return False
-        except PermissionError:
+        pidfd_open = getattr(os, "pidfd_open", None)
+        pidfd_send = getattr(signal, "pidfd_send_signal", None)
+        if callable(pidfd_open) and callable(pidfd_send):
+            fd: int | None = None
+            try:
+                fd = int(pidfd_open(pid, 0))
+                if cls._read_proc_start_time(pid) != expected_start:
+                    return False
+                pidfd_send(fd, sig)
+                return True
+            except OSError:
+                return False
+            finally:
+                if fd is not None:
+                    with contextlib.suppress(OSError):
+                        os.close(fd)
+        if cls._read_proc_start_time(pid) != expected_start:
+            return False
+        try:
+            os.kill(pid, sig)
+            return True
+        except OSError:
             return False
 
     async def _cleanup_process_locked(self) -> None:
         proc = self._proc
         owned_pgid = self._proc_pgid
+        leader_start = self._proc_start_time
         stderr_task = self._stderr_task
         self._stderr_task = None
         try:
             if proc is not None:
                 pgid = owned_pgid or 0
                 if proc.returncode is None:
+                    # Leader is still un-reaped: safe to send initial SIGTERM
+                    # directly to the owned process group (kernel cannot reuse
+                    # an un-reaped child's PID/PGID).
                     if sys.platform == "win32":
                         with contextlib.suppress(Exception):
                             await terminate_windows_tree(proc)
-                    elif not (
-                        (pgid and self._signal_owned_pgrp(pgid, signal.SIGTERM))
-                        or (proc.pid and safe_killpg(proc.pid, signal.SIGTERM))
-                    ):
+                    elif not (proc.pid and safe_killpg(proc.pid, signal.SIGTERM)):
                         with contextlib.suppress(ProcessLookupError):
                             proc.terminate()
                     try:
@@ -199,28 +287,37 @@ class PersistentDecisionClient:
                             with contextlib.suppress(Exception):
                                 await terminate_windows_tree(proc)
                         elif pgid:
-                            self._signal_owned_pgrp(pgid, signal.SIGKILL)
+                            for m_pid, m_start in self._find_owned_pgrp_members(
+                                pgid, leader_start
+                            ):
+                                self._signal_verified_member(m_pid, m_start, signal.SIGKILL)
                         with contextlib.suppress(ProcessLookupError):
                             proc.kill()
                         with contextlib.suppress(Exception):
                             await asyncio.wait_for(proc.wait(), timeout=2.0)
 
-                # Even if the POSIX group leader exited cleanly after SIGTERM,
-                # a descendant that ignores SIGTERM can remain in the owned
-                # process group. Signal the cached pgid directly (since
-                # os.getpgid(leader) no longer resolves after proc.wait()).
-                if sys.platform != "win32" and pgid and self._pgrp_alive(pgid):
-                    self._signal_owned_pgrp(pgid, signal.SIGKILL)
-                    settle_deadline = time.monotonic() + 2.0
-                    while self._pgrp_alive(pgid) and time.monotonic() < settle_deadline:
-                        await asyncio.sleep(0.05)
-                    if self._pgrp_alive(pgid):
-                        raise DecisionRpcError(
-                            f"Decision server pgrp {pgid} did not terminate after SIGKILL",
-                            kind="unavailable",
-                        )
+                # Identity-verified descendant sweep on POSIX: never signal an
+                # unverified numeric PGID (protects against PGID reuse after an
+                # idle child exits and is reaped by asyncio).
+                if sys.platform != "win32" and pgid and leader_start is not None:
+                    members = self._find_owned_pgrp_members(pgid, leader_start)
+                    if members:
+                        for m_pid, m_start in members:
+                            self._signal_verified_member(m_pid, m_start, signal.SIGKILL)
+                        settle_deadline = time.monotonic() + 2.0
+                        while time.monotonic() < settle_deadline:
+                            remaining = self._find_owned_pgrp_members(pgid, leader_start)
+                            if not remaining:
+                                break
+                            await asyncio.sleep(0.05)
+                        if self._find_owned_pgrp_members(pgid, leader_start):
+                            raise DecisionRpcError(
+                                f"Decision server pgrp {pgid} did not terminate after SIGKILL",
+                                kind="unavailable",
+                            )
                 self._proc = None
                 self._proc_pgid = None
+                self._proc_start_time = None
         finally:
             if stderr_task is not None:
                 stderr_task.cancel()
