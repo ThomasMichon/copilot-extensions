@@ -91,10 +91,8 @@ def test_retarget_exec_subdir_ignores_cd_inside_quoted_arguments() -> None:
 def test_retarget_exec_subdir_ignores_cd_inside_subshell_and_command_substitution() -> None:
     subshell_cmd = "cd /workspaces/repo && (cd /tmp && echo prep) && copilot --acp"
     out = exec_subdir.retarget_exec_subdir(subshell_cmd, "/workspaces/repo", "packages/app-a")
-    assert out.endswith(
-        "cd -- /workspaces/repo/packages/app-a && (cd /tmp && echo prep) && copilot --acp"
-    )
-    assert "cd /workspaces/repo &&" not in out
+    assert out.startswith("cd /workspaces/repo && (cd /tmp && echo prep) && ")
+    assert out.endswith("cd -- /workspaces/repo/packages/app-a && copilot --acp")
 
     subst_cmd = "cd /workspaces/repo && copilot --acp --arg $(cd /tmp && pwd)"
     out_subst = exec_subdir.retarget_exec_subdir(subst_cmd, "/workspaces/repo", "packages/app-a")
@@ -103,11 +101,12 @@ def test_retarget_exec_subdir_ignores_cd_inside_subshell_and_command_substitutio
     )
     assert "cd /workspaces/repo &&" not in out_subst
 
+    # Brace group runs in the parent shell and changes cwd to /tmp; retargeting must
+    # restore packages/app-a immediately before launching copilot --acp.
     brace_cmd = "cd /workspaces/repo && { cd /tmp && echo ok; } && copilot --acp"
     out_brace = exec_subdir.retarget_exec_subdir(brace_cmd, "/workspaces/repo", "packages/app-a")
-    assert out_brace.endswith(
-        "cd -- /workspaces/repo/packages/app-a && { cd /tmp && echo ok; } && copilot --acp"
-    )
+    assert out_brace.startswith("cd /workspaces/repo && { cd /tmp && echo ok; } && ")
+    assert out_brace.endswith("cd -- /workspaces/repo/packages/app-a && copilot --acp")
 
 
 def test_require_exec_hosting_admits_effective_subdir_and_denies_nested_checkout(

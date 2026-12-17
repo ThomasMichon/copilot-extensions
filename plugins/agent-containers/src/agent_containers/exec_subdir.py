@@ -90,20 +90,31 @@ def _skip_shell_word(text: str, pos: int) -> int:
     return pos
 
 
-def _find_last_top_level_cd(command: str) -> tuple[int, int] | None:
-    """Return ``(start, end)`` of the last top-level unquoted ``cd [--] <dir> (&&|;)``."""
+def _find_final_command_placement(command: str) -> tuple[int, int]:
+    """Return ``(replace_start, replace_end)`` immediately before the final top-level command.
+
+    If the immediately preceding top-level command is ``cd [--] <dir> (&&|;)``,
+    the returned span covers that ``cd`` (replacing it). Otherwise it returns a
+    zero-width insertion point right before the final top-level command so any
+    earlier brace groups or setup commands cannot leave the final command in
+    the wrong working directory.
+    """
     n = len(command)
     pos = 0
     at_cmd_start = True
     paren_depth = 0
     brace_depth = 0
-    last_span: tuple[int, int] | None = None
+    prev_cd_span: tuple[int, int] | None = None
+    final_cmd_start = 0
     while pos < n:
         while pos < n and command[pos] in " \t":
             pos += 1
         if pos >= n:
             break
         if command[pos] == "(":
+            if paren_depth == 0 and brace_depth == 0 and at_cmd_start:
+                final_cmd_start = pos
+                prev_cd_span = None
             paren_depth += 1
             pos += 1
             at_cmd_start = True
@@ -131,6 +142,9 @@ def _find_last_top_level_cd(command: str) -> tuple[int, int] | None:
         word = command[pos:word_end]
         pos = word_end
         if at_cmd_start and word == "{":
+            if paren_depth == 0 and brace_depth == 0:
+                final_cmd_start = cmd_start
+                prev_cd_span = None
             brace_depth += 1
             at_cmd_start = True
             continue
@@ -139,40 +153,48 @@ def _find_last_top_level_cd(command: str) -> tuple[int, int] | None:
                 brace_depth -= 1
             at_cmd_start = False
             continue
-        if paren_depth == 0 and brace_depth == 0 and at_cmd_start and word == "cd":
-            scan = pos
-            while scan < n and command[scan] in " \t":
-                scan += 1
-            arg_end = _skip_shell_word(command, scan)
-            if command[scan:arg_end] == "--":
-                scan = arg_end
+        if paren_depth == 0 and brace_depth == 0 and at_cmd_start:
+            if word == "cd":
+                scan = pos
                 while scan < n and command[scan] in " \t":
                     scan += 1
                 arg_end = _skip_shell_word(command, scan)
-            if arg_end > scan:
-                sep = arg_end
-                while sep < n and command[sep] in " \t":
-                    sep += 1
-                if command[sep : sep + 2] == "&&":
-                    sep += 2
+                if command[scan:arg_end] == "--":
+                    scan = arg_end
+                    while scan < n and command[scan] in " \t":
+                        scan += 1
+                    arg_end = _skip_shell_word(command, scan)
+                if arg_end > scan:
+                    sep = arg_end
                     while sep < n and command[sep] in " \t":
                         sep += 1
-                    last_span = (cmd_start, sep)
-                    pos = sep
-                    at_cmd_start = True
-                    continue
-                if sep < n and command[sep] == ";":
-                    sep += 1
-                    while sep < n and command[sep] in " \t":
+                    if command[sep : sep + 2] == "&&":
+                        sep += 2
+                        while sep < n and command[sep] in " \t":
+                            sep += 1
+                        prev_cd_span = (cmd_start, sep)
+                        final_cmd_start = sep
+                        pos = sep
+                        at_cmd_start = True
+                        continue
+                    if sep < n and command[sep] == ";":
                         sep += 1
-                    last_span = (cmd_start, sep)
-                    pos = sep
-                    at_cmd_start = True
-                    continue
+                        while sep < n and command[sep] in " \t":
+                            sep += 1
+                        prev_cd_span = (cmd_start, sep)
+                        final_cmd_start = sep
+                        pos = sep
+                        at_cmd_start = True
+                        continue
+            if prev_cd_span is None or prev_cd_span[1] != cmd_start:
+                prev_cd_span = None
+            final_cmd_start = cmd_start
         at_cmd_start = False
         if word_end == cmd_start:
             pos += 1
-    return last_span
+    if prev_cd_span is not None and prev_cd_span[1] == final_cmd_start:
+        return prev_cd_span
+    return (final_cmd_start, final_cmd_start)
 
 
 def normalize_exec_subdir(raw: str | None) -> str | None:
@@ -249,8 +271,5 @@ def retarget_exec_subdir(acp_command: str, workspace_folder: str, subdir: str | 
     target_cwd = resolve_exec_target_cwd(workspace_folder, rel)
     sub_q = shlex.quote(target_cwd)
     guard = f"{subdir_containment_check(workspace_folder, target_cwd)} && cd -- {sub_q} && "
-    span = _find_last_top_level_cd(acp_command)
-    if span is not None:
-        start, end = span
-        return acp_command[:start] + guard + acp_command[end:]
-    return f"{guard}{acp_command}"
+    start, end = _find_final_command_placement(acp_command)
+    return acp_command[:start] + guard + acp_command[end:]
