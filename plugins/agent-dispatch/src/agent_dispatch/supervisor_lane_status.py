@@ -621,16 +621,19 @@ def ensure(
                 incumbent_grace_deadline = None
             if result is None and child is None and not master_handoff:
                 if arguments[1:2] != ["serve"] or os.name == "nt":
+                    if incumbent_grace_deadline is not None and time.monotonic() < incumbent_grace_deadline:
+                        time.sleep(0.1)
+                        continue
                     try:
                         require_observed_incumbents(root)
                     except RuntimeError as error:
                         if (
                             arguments[1:2] == ["serve"]
+                            and incumbent_grace_deadline is None
                             and "incumbent supervisor has no supported profile readiness" in str(error)
                         ):
                             now = time.monotonic()
-                            if incumbent_grace_deadline is None:
-                                incumbent_grace_deadline = min(deadline, now + HANDOFF_GRACE_SECONDS)
+                            incumbent_grace_deadline = min(deadline, now + HANDOFF_GRACE_SECONDS)
                             if now < incumbent_grace_deadline:
                                 time.sleep(0.1)
                                 continue

@@ -166,7 +166,9 @@ def test_ensure_serve_waits_through_master_handoff_without_spawning_duplicate(
         {"status": "ready", "pid": 4242, "native_observed": True},
     ]
     spawned: list[Any] = []
+    census_calls: list[Path] = []
 
+    monkeypatch.setattr(lane, "os", SimpleNamespace(name="nt", environ=os.environ, path=os.path))
     monkeypatch.setattr(lane, "require_selected_runtime", lambda _root: None)
     monkeypatch.setattr(lane, "HANDOFF_GRACE_SECONDS", 5.0)
     monkeypatch.setattr(time, "sleep", lambda _seconds: None)
@@ -182,6 +184,7 @@ def test_ensure_serve_waits_through_master_handoff_without_spawning_duplicate(
     )
 
     def _unobserved(_root: Path) -> None:
+        census_calls.append(_root)
         raise RuntimeError(
             "incumbent supervisor has no supported profile readiness; "
             "no duplicate was started and no incumbent or worker was stopped"
@@ -203,6 +206,7 @@ def test_ensure_serve_waits_through_master_handoff_without_spawning_duplicate(
     assert result["status"] == "ready"
     assert result["pid"] == 4242
     assert spawned == []
+    assert len(census_calls) == 1
 
 
 def test_ensure_serve_fails_closed_after_handoff_grace_expires(
@@ -216,6 +220,7 @@ def test_ensure_serve_fails_closed_after_handoff_grace_expires(
     generation = hashlib.sha256(profile.read_bytes()).hexdigest()
 
     spawned: list[Any] = []
+    monkeypatch.setattr(lane, "os", SimpleNamespace(name="nt", environ=os.environ, path=os.path))
     monkeypatch.setattr(lane, "require_selected_runtime", lambda _root: None)
     monkeypatch.setattr(lane, "HANDOFF_GRACE_SECONDS", 0.02)
     monkeypatch.setattr("agent_dispatch.config.run_dir", lambda: run_directory)
