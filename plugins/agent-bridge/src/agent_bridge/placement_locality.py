@@ -617,9 +617,7 @@ def reconcile_interrupted_v2_reservations(facade: Any) -> int:
             venue = target_obj.get("venue") if isinstance(target_obj, dict) else None
         except Exception:
             continue
-        from .subtree_targeting import is_genuine_core_v2_venue
-
-        if not is_genuine_core_v2_venue(venue):
+        if not (isinstance(venue, dict) and venue.get("_core_v2_owned") is True):
             continue
         inflight = getattr(facade, "__dict__", {}).get("_v2_guarded_start_inflight") or {}
         if inflight.get(sid, 0) > 0:

@@ -613,8 +613,10 @@ class TestCoreV2SubtreeTargeting:
         serialized = serialize_spawn_target(real_target)
         assert "subdir" not in serialized
         assert "plugin_policy" not in serialized
-        assert serialized["venue"]["_core_v2_owned"] is True
+        assert serialized["type"] == "remote-acp"
+        assert "_core_v2_owned" not in serialized["venue"]
         assert serialized["venue"][spawn_target.REQUEST_OVERRIDES_KEY]["subtree"] == {
+            "base_type": "command",
             "subdir": "sub/app",
             "plugin_policy": "isolated",
         }
@@ -804,8 +806,11 @@ class TestCoreV2SubtreeTargeting:
         with pytest.raises(ValueError, match="elevated/privileged relay"):
             subtree_targeting.apply_to_spawn_target(relay_target, plugin_policy="isolated")
 
-    def test_new_writer_old_reader_hydrates_unrelated_and_skips_subtree_on_rollback(self) -> None:
+    @pytest.mark.asyncio
+    async def test_new_writer_old_reader_hydrates_unrelated_and_refuses_subtree_on_rollback(self) -> None:
         from dataclasses import fields
+        from agent_bridge import transport
+        from agent_bridge.core_v2.transport_builder import supports_core_v2_target
         from agent_bridge.local_launch_owner import require_local
         from agent_bridge.runtime_custody import RuntimeCustodyError
 
@@ -826,23 +831,26 @@ class TestCoreV2SubtreeTargeting:
             type="local", cwd="/tmp/wt", subdir="sub/app", plugin_policy="isolated",
         ).to_json()
 
-        # Simulate older daemon _restore_rows() iterating both rows on rollback:
-        # zero TypeError, ordinary row hydrates, subtree row is skipped & refused.
-        hydrated_on_old: list[str] = []
-        for sid, raw in (("ordinary-1", ordinary_raw), ("subtree-1", subtree_raw)):
-            old_target = _old_reader_from_json(raw)
-            if isinstance(old_target.venue, dict) and old_target.venue.get("_core_v2_owned") is True:
-                with pytest.raises(RuntimeCustodyError):
-                    require_local(old_target)
-                continue
-            hydrated_on_old.append(sid)
-        assert hydrated_on_old == ["ordinary-1"]
+        # Older reader deserializes both rows without TypeError (no _restore_rows abort)
+        # and does not trigger _core_v2_owned orphan deletion on rollback, while refusing
+        # spawn/require_local/core_v2 before any launch or plugin-inheritance side effect.
+        assert "_core_v2_owned" not in subtree_raw
+        old_ordinary = _old_reader_from_json(ordinary_raw)
+        assert old_ordinary.type == "local"
+        old_subtree = _old_reader_from_json(subtree_raw)
+        assert old_subtree.type == "remote-acp"
+        assert supports_core_v2_target(old_subtree) is False
+        with pytest.raises(RuntimeCustodyError):
+            require_local(old_subtree)
+        with pytest.raises(ValueError, match="Remote ACP endpoints are connections"):
+            await transport.spawn(old_subtree)
 
-        # New reader restores both cleanly and strips the rollback isolation marker.
+        # New reader restores base type, subdir, and plugin_policy cleanly.
         restored = spawn_target.SpawnTarget.from_json(subtree_raw)
+        assert restored.type == "local"
+        assert restored.remote_acp is None
         assert restored.subdir == "sub/app"
         assert restored.plugin_policy == "isolated"
-        assert (restored.venue or {}).get("_core_v2_owned") is None
         require_local(restored)
 
     def test_remote_subdir_guard_exits_on_missing_root_and_subdir(self, tmp_path: Path) -> None:

@@ -230,14 +230,6 @@ def _is_driver_exec_venue(target: Any) -> bool:
     return isinstance(venue, Mapping) and venue.get("transport") == "driver-exec"
 
 
-def is_genuine_core_v2_venue(venue: Any) -> bool:
-    """Return True only for genuine Core v2 ownership, never legacy subtree rollback markers."""
-    if not isinstance(venue, Mapping) or venue.get("_core_v2_owned") is not True:
-        return False
-    overrides = venue.get("_agent_bridge_request_overrides")
-    return not (isinstance(overrides, Mapping) and isinstance(overrides.get("subtree"), Mapping))
-
-
 def check_reusable_session_boundaries(existing: Any, req: Any) -> str | None:
     """Return a conflict message if *existing* mismatches explicitly requested subtree/policy."""
     existing_target = existing.target

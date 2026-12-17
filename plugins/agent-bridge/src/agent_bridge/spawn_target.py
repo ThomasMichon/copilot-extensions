@@ -179,7 +179,7 @@ class SpawnTarget:
         return bool(self.native_resume_id and (self.worktree_id or not self.cwd))
 
     def to_json(self) -> str:
-        """Persist preparation provenance; isolate subtree rows from older rollback readers."""
+        """Persist preparation provenance; guard subtree rows against older rollback execution."""
         data = {
             key: value for key, value in asdict(self).items()
             if key not in {
@@ -208,13 +208,15 @@ class SpawnTarget:
             }
         if self.subdir is not None or self.plugin_policy is not None:
             overrides["subtree"] = {
+                "base_type": self.type,
                 **({"subdir": self.subdir} if self.subdir is not None else {}),
                 **({"plugin_policy": self.plugin_policy} if self.plugin_policy is not None else {}),
             }
-            # Older legacy daemons skip rows with venue._core_v2_owned=True during
-            # _restore_rows() without aborting unrelated session hydration, and
-            # require_local() rejects extra venue keys; new readers strip this marker.
-            venue["_core_v2_owned"] = True
+            # Older readers deserialize known SpawnTarget fields without aborting
+            # _restore_rows() or triggering V2 orphan deletion, while refusing
+            # spawn/require_local/resync/resume before any child or plugin effect.
+            data["type"] = "remote-acp"
+            data["remote_acp"] = {"unsupported_contract": "subtree_targeting"}
         if overrides or REQUEST_OVERRIDES_KEY in venue:
             venue[REQUEST_OVERRIDES_KEY] = overrides
             data["venue"] = venue
@@ -237,7 +239,9 @@ class SpawnTarget:
             for key in ("subdir", "plugin_policy"):
                 if key in subtree:
                     data.setdefault(key, subtree[key])
-            if isinstance(venue, dict) and venue.get("_core_v2_owned") is True:
-                venue = {k: v for k, v in venue.items() if k != "_core_v2_owned"}
-                data["venue"] = venue
+            base_type = subtree.get("base_type")
+            if isinstance(base_type, str) and base_type:
+                data["type"] = base_type
+            if data.get("remote_acp") == {"unsupported_contract": "subtree_targeting"}:
+                data["remote_acp"] = None
         return cls(**data)
