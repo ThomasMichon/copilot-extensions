@@ -632,83 +632,95 @@ def watch_title_cache(
     ready_marker_publisher: Callable[[], None] | None = None
     ready_marker_published = False
     resolved_out_path = target.expanduser().resolve()
-    if effective_upgrade_checker is None and not once and max_iterations is None:
-        current_slot = runtime_identity.running_slot()
-        if current_slot is not None:
-            from .self_install import current_version
-
-            manager_root = current_slot.parent.parent
-            slot_name = current_slot.name
-            explicit_prev = os.environ.pop(watch_cache_cutover.ACTIVATING_FROM_ENV_VAR, "").strip()
-            pending_activation_prev: list[str | None] = [
-                explicit_prev if explicit_prev and explicit_prev != slot_name else None
-            ]
-            pending_activation_deadline: float | None = (
-                time.monotonic() + max(0.0, float(watch_cache_cutover.DEFAULT_ACTIVATION_GRACE_S))
-                if pending_activation_prev[0] is not None
-                else None
+    auto_open_state_ref: tuple[Path, str] | None = None
+    current_slot = runtime_identity.running_slot() if (not once and max_iterations is None) else None
+    if current_slot is not None:
+        manager_root = current_slot.parent.parent
+        marker_key = watch_cache_cutover.watch_cache_key(project, resolved_out_path)
+        auto_open_state_ref = (manager_root, marker_key)
+        if auto_open:
+            restored_open, restored_closed = watch_cache_cutover.load_auto_open_state(
+                manager_root, marker_key, close_cooldown_s=close_cooldown_s,
             )
-            watch_args = watch_cache_cutover.build_watch_cache_args(
+            last_open_targets.update(restored_open)
+            user_closed_targets.update(restored_closed)
+    if effective_upgrade_checker is None and current_slot is not None:
+        from .self_install import current_version
+
+        manager_root = current_slot.parent.parent
+        slot_name = current_slot.name
+        explicit_prev = os.environ.pop(watch_cache_cutover.ACTIVATING_FROM_ENV_VAR, "").strip()
+        pending_activation_prev: list[str | None] = [
+            explicit_prev if explicit_prev and explicit_prev != slot_name else None
+        ]
+        pending_activation_deadline: float | None = (
+            time.monotonic() + max(0.0, float(watch_cache_cutover.DEFAULT_ACTIVATION_GRACE_S))
+            if pending_activation_prev[0] is not None
+            else None
+        )
+        watch_args = watch_cache_cutover.build_watch_cache_args(
+            project=project,
+            out_path=resolved_out_path,
+            interval_s=interval_s,
+            auto_open=auto_open,
+            include_remote=include_remote,
+            close_cooldown_s=close_cooldown_s,
+        )
+        marker_key = watch_cache_cutover.watch_cache_key(project, resolved_out_path)
+        raw_aw_home = os.environ.get("AGENT_WORKTREES_HOME", "").strip()
+        source_aw_home = (
+            str(runtime_home.expanduser().resolve())
+            if runtime_home is not None
+            else (str(Path(raw_aw_home).expanduser().resolve()) if raw_aw_home else "")
+        )
+
+        def _publish_ready_marker(
+            r: Path = manager_root,
+            k: str = marker_key,
+            v: str = slot_name,
+            a: list[str] = watch_args,
+            out_p: Path = resolved_out_path,
+            aw_home: str = source_aw_home,
+        ) -> None:
+            watch_cache_cutover.record_watch_cache_marker(
+                r,
+                k,
+                pid=os.getpid(),
+                version=v,
+                watch_args=a,
+                out_path=out_p,
+                agent_worktrees_home=aw_home,
+                ready=True,
+            )
+
+        def _default_upgrade_checker(
+            r: Path = manager_root,
+            v: str = slot_name,
+            a: list[str] = watch_args,
+            out_p: Path = resolved_out_path,
+            aw_home: str = source_aw_home,
+            pending_prev: list[str | None] = pending_activation_prev,
+            pending_deadline: float | None = pending_activation_deadline,
+        ) -> dict[str, Any] | None:
+            cur_sel = current_version(r)
+            if cur_sel == v or (
+                pending_deadline is not None and time.monotonic() >= pending_deadline
+            ):
+                pending_prev[0] = None
+            return watch_cache_cutover.maybe_cutover_self(
+                root=r,
+                running_version=v,
                 project=project,
-                out_path=resolved_out_path,
-                interval_s=interval_s,
-                auto_open=auto_open,
-                include_remote=include_remote,
-                close_cooldown_s=close_cooldown_s,
-            )
-            marker_key = watch_cache_cutover.watch_cache_key(project, resolved_out_path)
-            raw_aw_home = os.environ.get("AGENT_WORKTREES_HOME", "").strip()
-            source_aw_home = (
-                str(runtime_home.expanduser().resolve())
-                if runtime_home is not None
-                else (str(Path(raw_aw_home).expanduser().resolve()) if raw_aw_home else "")
+                out_path=out_p,
+                watch_args=a,
+                agent_worktrees_home=aw_home,
+                pending_activation_prev=pending_prev[0],
+                pending_activation_deadline=pending_deadline,
             )
 
-            def _publish_ready_marker(
-                r: Path = manager_root,
-                k: str = marker_key,
-                v: str = slot_name,
-                a: list[str] = watch_args,
-                out_p: Path = resolved_out_path,
-                aw_home: str = source_aw_home,
-            ) -> None:
-                watch_cache_cutover.record_watch_cache_marker(
-                    r,
-                    k,
-                    pid=os.getpid(),
-                    version=v,
-                    watch_args=a,
-                    out_path=out_p,
-                    agent_worktrees_home=aw_home,
-                    ready=True,
-                )
-
-            def _default_upgrade_checker(
-                r: Path = manager_root,
-                v: str = slot_name,
-                a: list[str] = watch_args,
-                out_p: Path = resolved_out_path,
-                pending_prev: list[str | None] = pending_activation_prev,
-                pending_deadline: float | None = pending_activation_deadline,
-            ) -> dict[str, Any] | None:
-                cur_sel = current_version(r)
-                if cur_sel == v or (
-                    pending_deadline is not None and time.monotonic() >= pending_deadline
-                ):
-                    pending_prev[0] = None
-                return watch_cache_cutover.maybe_cutover_self(
-                    root=r,
-                    running_version=v,
-                    project=project,
-                    out_path=out_p,
-                    watch_args=a,
-                    pending_activation_prev=pending_prev[0],
-                    pending_activation_deadline=pending_deadline,
-                )
-
-            ready_marker_publisher = _publish_ready_marker
-            effective_upgrade_checker = _default_upgrade_checker
-            next_upgrade_check_at = time.monotonic() + upgrade_interval
+        ready_marker_publisher = _publish_ready_marker
+        effective_upgrade_checker = _default_upgrade_checker
+        next_upgrade_check_at = time.monotonic() + upgrade_interval
     feed = _PersistentFeedClient(project, runtime_home=runtime_home)
     mirror_feed: _PersistentFeedClient | None = None
     if include_remote:
@@ -792,6 +804,13 @@ def watch_title_cache(
                             terminal_state=terminal_state,
                             close_cooldown_s=close_cooldown_s,
                         )
+                        if auto_open_state_ref is not None:
+                            watch_cache_cutover.save_auto_open_state(
+                                auto_open_state_ref[0],
+                                auto_open_state_ref[1],
+                                last_open_targets=last_open_targets,
+                                user_closed_targets=user_closed_targets,
+                            )
                         last_auto_open_checked_at = now_mono
                         last_auto_open_mux_sig = mux_sig
                         last_auto_open_title_sig = sig

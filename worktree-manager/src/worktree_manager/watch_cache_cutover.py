@@ -81,6 +81,91 @@ def cutover_lock_path(root: Path, key: str) -> Path:
     return _state_dir(root) / f"{key}.cutover.lock"
 
 
+def auto_open_state_path(root: Path, key: str) -> Path:
+    return _state_dir(root) / f"{key}.auto-open.json"
+
+
+def save_auto_open_state(
+    root: Path,
+    key: str,
+    *,
+    last_open_targets: Mapping[tuple[str, str], bool],
+    user_closed_targets: Mapping[tuple[str, str], Any],
+    now_mono: float | None = None,
+    now_wall: float | None = None,
+) -> None:
+    """Persist ``--auto-open`` suppression and open-tab records for upgrade continuity."""
+    path = auto_open_state_path(root, key)
+    mono = time.monotonic() if now_mono is None else float(now_mono)
+    wall = time.time() if now_wall is None else float(now_wall)
+    open_list = [
+        {"origin": origin, "wt_id": wt_id, "is_local": bool(is_local)}
+        for (origin, wt_id), is_local in sorted(last_open_targets.items())
+    ]
+    closed_list: list[dict[str, Any]] = []
+    for (origin, wt_id), raw_rec in sorted(user_closed_targets.items()):
+        if isinstance(raw_rec, tuple) and len(raw_rec) == 2 and isinstance(raw_rec[0], bool):
+            is_local = raw_rec[0]
+            closed_mono = float(raw_rec[1]) if isinstance(raw_rec[1], (int, float)) else None
+        else:
+            is_local = bool(raw_rec)
+            closed_mono = None
+        closed_epoch = (wall - max(0.0, mono - closed_mono)) if closed_mono is not None else None
+        closed_list.append({
+            "origin": origin,
+            "wt_id": wt_id,
+            "is_local": is_local,
+            "closed_at_epoch": closed_epoch,
+        })
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {"version": 1, "saved_at_epoch": wall, "last_open": open_list, "user_closed": closed_list}
+        tmp = path.with_suffix(f".json.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        return
+
+
+def load_auto_open_state(
+    root: Path,
+    key: str,
+    *,
+    close_cooldown_s: float,
+    now_mono: float | None = None,
+    now_wall: float | None = None,
+) -> tuple[dict[tuple[str, str], bool], dict[tuple[str, str], Any]]:
+    """Restore ``--auto-open`` suppression records mapped onto the current monotonic clock."""
+    path = auto_open_state_path(root, key)
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}, {}
+    if not isinstance(raw, dict):
+        return {}, {}
+    mono = time.monotonic() if now_mono is None else float(now_mono)
+    wall = time.time() if now_wall is None else float(now_wall)
+    cooldown = max(0.0, float(close_cooldown_s))
+    last_open: dict[tuple[str, str], bool] = {}
+    for item in raw.get("last_open") or []:
+        if isinstance(item, dict) and isinstance(item.get("origin"), str) and isinstance(item.get("wt_id"), str):
+            last_open[(item["origin"], item["wt_id"])] = bool(item.get("is_local", True))
+    user_closed: dict[tuple[str, str], Any] = {}
+    for item in raw.get("user_closed") or []:
+        if not (isinstance(item, dict) and isinstance(item.get("origin"), str) and isinstance(item.get("wt_id"), str)):
+            continue
+        is_local = bool(item.get("is_local", True))
+        epoch = item.get("closed_at_epoch")
+        if isinstance(epoch, (int, float)):
+            age_s = max(0.0, wall - float(epoch))
+            if cooldown > 0.0 and age_s >= cooldown:
+                continue
+            user_closed[(item["origin"], item["wt_id"])] = (is_local, mono - age_s)
+        else:
+            user_closed[(item["origin"], item["wt_id"])] = is_local
+    return last_open, user_closed
+
+
 def read_watch_cache_marker(root: Path, key: str) -> dict[str, Any] | None:
     path = marker_path(root, key)
     try:
@@ -431,6 +516,7 @@ def maybe_cutover_self(
     project: str,
     out_path: Path | None,
     watch_args: Sequence[str],
+    agent_worktrees_home: str | None = None,
     pending_activation_prev: str | None = None,
     pending_activation_deadline: float | None = None,
     monotonic_fn: Callable[[], float] = time.monotonic,
@@ -479,6 +565,7 @@ def maybe_cutover_self(
         root=resolved_root,
         key=key,
         expected_version=selected,
+        expected_source_home=agent_worktrees_home,
         exclude_pid=self_pid,
         is_alive_fn=is_alive_fn,
         start_time_fn=start_time_fn,
@@ -495,7 +582,11 @@ def maybe_cutover_self(
     spawn_fn = (
         spawner
         if spawner is not None
-        else (lambda r, s, a: spawn_watch_cache_slot(root=r, slot=s, watch_args=a))
+        else (
+            lambda r, s, a: spawn_watch_cache_slot(
+                root=r, slot=s, watch_args=a, agent_worktrees_home=agent_worktrees_home,
+            )
+        )
     )
     wait_fn = ready_waiter if ready_waiter is not None else wait_for_child_ready
 
@@ -505,6 +596,7 @@ def maybe_cutover_self(
             root=resolved_root,
             key=key,
             expected_version=selected,
+            expected_source_home=agent_worktrees_home,
             exclude_pid=self_pid,
             is_alive_fn=is_alive_fn,
             start_time_fn=start_time_fn,
@@ -532,6 +624,7 @@ def maybe_cutover_self(
                 expected_pid=new_pid,
                 expected_version=selected,
                 expected_start_time=child_birth,
+                expected_source_home=agent_worktrees_home,
                 timeout_s=ready_timeout_s,
                 is_alive_fn=is_alive_fn,
                 start_time_fn=start_time_fn,
@@ -556,6 +649,7 @@ def maybe_cutover_self(
                 version=selected,
                 watch_args=watch_args,
                 out_path=resolved_out,
+                agent_worktrees_home=agent_worktrees_home,
                 start_time=child_birth,
                 ready=True,
             )

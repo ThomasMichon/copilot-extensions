@@ -884,6 +884,8 @@ def test_cutover_resolves_relative_wm_home_against_incumbent_cwd_or_skips(tmp_pa
 def test_terminate_pid_if_identity_uses_darwin_kqueue_terminator_on_macos(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from zdd import diagnostics
+
     from worktree_manager import mux_footprint_handoff, watch_cache_process
 
     darwin_calls: list[tuple[int, str | None, float]] = []
@@ -892,10 +894,10 @@ def test_terminate_pid_if_identity_uses_darwin_kqueue_terminator_on_macos(
         darwin_calls.append((pid, birth, exit_timeout))
         return {"killed": True, "identity_verified": True, "exit_confirmed": True, "method": "darwin-kqueue"}
 
-    monkeypatch.setattr(watch_cache_process.sys, "platform", "darwin")
+    monkeypatch.setattr(sys, "platform", "darwin")
     monkeypatch.setattr(mux_footprint_handoff, "_terminate_darwin", _fake_darwin_term)
     monkeypatch.setattr(
-        watch_cache_process.diagnostics,
+        diagnostics,
         "terminate_pid_if_identity",
         lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("should not call pidfd path on darwin")),
     )
@@ -906,3 +908,174 @@ def test_terminate_pid_if_identity_uses_darwin_kqueue_terminator_on_macos(
     )
     assert ok is True
     assert darwin_calls == [(9601, "darwin-birth-9601", 5.0)]
+
+
+def test_self_handoff_passes_captured_absolute_agent_worktrees_home_across_cwd_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = tmp_path / ".worktree-manager"
+    slot_a = root / "versions" / "0.18.1-dev1"
+    slot_b = root / "versions" / "0.18.2-dev1"
+    slot_a.mkdir(parents=True)
+    (slot_b / ".runtime-bootstrap").mkdir(parents=True)
+    (slot_b / ".runtime-bootstrap" / "runtime_launcher.py").write_text("# stub\n", encoding="utf-8")
+    incumbent_cwd = tmp_path / "incumbent-dir"
+    incumbent_cwd.mkdir()
+    out_file = (tmp_path / "titles.json").resolve()
+    expected_aw = (incumbent_cwd / "rel-aw").resolve()
+
+    monkeypatch.chdir(incumbent_cwd)
+    monkeypatch.setenv("AGENT_WORKTREES_HOME", "rel-aw")
+    monkeypatch.setattr("worktree_manager.runtime_identity.running_slot", lambda: slot_a)
+    monkeypatch.setattr("worktree_manager.self_install.current_version", lambda _r: "0.18.2-dev1")
+
+    captured_aw: list[str | None] = []
+    alive: set[int] = {9701}
+    births: dict[int, str] = {9701: "b-9701"}
+    key = watch_cache_cutover.watch_cache_key("demo-project", out_file)
+
+    def _fake_spawn_slot(
+        *,
+        root: Path,
+        slot: Path,
+        watch_args: Any,
+        activating_from: str | None = None,
+        agent_worktrees_home: str | None = None,
+    ) -> int:
+        captured_aw.append(agent_worktrees_home)
+        alive.add(9702)
+        births[9702] = "b-9702"
+        watch_cache_cutover.record_watch_cache_marker(
+            root, key, pid=9702, version=slot.name, watch_args=list(watch_args),
+            out_path=out_file, agent_worktrees_home=agent_worktrees_home, start_time="b-9702", ready=True,
+        )
+        return 9702
+
+    orig_maybe = watch_cache_cutover.maybe_cutover_self
+
+    def _wrapped_maybe(**kwargs: Any) -> dict[str, Any] | None:
+        return orig_maybe(
+            **kwargs,
+            is_alive_fn=lambda pid: pid in alive,
+            start_time_fn=lambda pid: births.get(pid),
+            slot_supports_ready_fn=lambda _s: True,
+            my_pid=9701,
+        )
+
+    monkeypatch.setattr(watch_cache_cutover, "spawn_watch_cache_slot", _fake_spawn_slot)
+    monkeypatch.setattr(watch_cache_cutover, "maybe_cutover_self", _wrapped_maybe)
+
+    import time as _time
+
+    res = terminal_bridge_cache.watch_title_cache(
+        "demo-project",
+        out_path=out_file,
+        interval_s=0.05,
+        snapshot_reader=lambda _p, **_kw: {"ok": True, "entries": []},
+        sleep_fn=lambda _s, _e: _time.sleep(0.06),
+        upgrade_check_interval_s=0.05,
+    )
+    assert captured_aw == [str(expected_aw)]
+    assert res["cutover"]["action"] == "cutover"
+    assert res["cutover"]["replacement_pid"] == 9702
+
+
+def test_auto_open_close_cooldown_persists_across_upgrade_replacement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    root = tmp_path / ".worktree-manager"
+    slot_a = root / "versions" / "0.18.1-dev1"
+    slot_b = root / "versions" / "0.18.2-dev1"
+    slot_a.mkdir(parents=True)
+    slot_b.mkdir(parents=True)
+    out_file = (tmp_path / "titles.json").resolve()
+    snap = {
+        "ok": True,
+        "local_available": True,
+        "mirror_available": True,
+        "entries": [
+            {
+                "worktree_id": "wt-cool-1",
+                "origin_env_id": "local:win",
+                "is_local": True,
+                "status": "active",
+                "state": "active",
+                "mux_live": True,
+                "interface": "copilot-cli",
+                "attach_ready": True,
+                "command": ["echo", "hi"],
+            }
+        ],
+    }
+
+    # Process A (old slot) observes the tab open on tick 1, then closed manually on tick 2 -> enters cooldown.
+    isolated_home = tmp_path / "no-monitor"
+    monkeypatch.setattr("worktree_manager.runtime_identity.running_slot", lambda: slot_a)
+    monkeypatch.setattr("worktree_manager.self_install.current_version", lambda _r: "0.18.1-dev1")
+    open_calls_a: list[dict[str, Any]] = []
+    list_phase = 0
+    ev_a = threading.Event()
+
+    def _term_a(payload: dict[str, Any]) -> dict[str, Any]:
+        nonlocal list_phase
+        if payload.get("op") == "list":
+            list_phase += 1
+            if list_phase == 1:
+                return {"ok": True, "panes": [{"pane_id": 1, "tab_id": 1, "worktree_id": "wt-cool-1", "origin_env_id": "local:win", "user_vars": {"WT_ID": "wt-cool-1"}}]}
+            ev_a.set()
+            return {"ok": True, "panes": []}
+        open_calls_a.append(payload)
+        return {"ok": True, "pane_id": 2}
+
+    import time as _time
+
+    terminal_bridge_cache.watch_title_cache(
+        "demo-project",
+        out_path=out_file,
+        runtime_home=isolated_home,
+        interval_s=0.05,
+        pane_probe_interval_s=0.05,
+        close_cooldown_s=300.0,
+        auto_open=True,
+        stop_event=ev_a,
+        snapshot_reader=lambda _p, **_kw: snap,
+        terminal_caller=_term_a,
+        sleep_fn=lambda _s, _e: _time.sleep(0.06),
+        upgrade_checker=lambda: None,
+    )
+    assert list_phase == 2
+    assert open_calls_a == []
+
+    # Process B (upgraded replacement) starts fresh during the active 300s close cooldown -> MUST NOT reopen wt-cool-1.
+    monkeypatch.setattr("worktree_manager.runtime_identity.running_slot", lambda: slot_b)
+    monkeypatch.setattr("worktree_manager.self_install.current_version", lambda _r: "0.18.2-dev1")
+    open_calls_b: list[dict[str, Any]] = []
+    list_b = 0
+    ev_b = threading.Event()
+
+    def _term_b(payload: dict[str, Any]) -> dict[str, Any]:
+        nonlocal list_b
+        if payload.get("op") == "list":
+            list_b += 1
+            ev_b.set()
+            return {"ok": True, "panes": []}
+        open_calls_b.append(payload)
+        return {"ok": True, "pane_id": 3}
+
+    terminal_bridge_cache.watch_title_cache(
+        "demo-project",
+        out_path=out_file,
+        runtime_home=isolated_home,
+        interval_s=0.05,
+        close_cooldown_s=300.0,
+        auto_open=True,
+        stop_event=ev_b,
+        snapshot_reader=lambda _p, **_kw: snap,
+        terminal_caller=_term_b,
+        sleep_fn=lambda _s, _e: ev_b.set(),
+        upgrade_checker=lambda: None,
+    )
+    assert list_b == 1
+    assert open_calls_b == []
