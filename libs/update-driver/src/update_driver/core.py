@@ -448,20 +448,7 @@ def enqueue(
             if spec.repair:
                 from . import _continuation
 
-                try:
-                    _reconcile_lost_owner(root)
-                except (InterruptedError, UnrecoverableQueueError, HotJournalRecoveryError):
-                    _continuation.continue_manual_state(root, authority_held=True)
-                except StateError:
-                    try:
-                        foundation_state.read(root)
-                    except foundation_state.FoundationStateError:
-                        _continuation.continue_manual_state(root, authority_held=True)
-                    else:
-                        raise
-                else:
-                    if _continuation.needs_manual_continuation(root):
-                        _continuation.continue_manual_state(root, authority_held=True)
+                _continuation.prepare_manual_enqueue(root)
             else:
                 _reconcile_lost_owner(root)
         else:

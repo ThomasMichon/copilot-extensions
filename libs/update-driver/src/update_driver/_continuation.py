@@ -114,15 +114,18 @@ def _continue_queue(
         with core._database(root, writable=True, allow_pristine=True) as db:
             db.execute("BEGIN IMMEDIATE")
             lock.assert_owned()
+            version = db.execute("PRAGMA user_version").fetchone()[0]
             if (
                 not release_fences
                 or (
-                    db.execute("PRAGMA user_version").fetchone()[0] == 0
+                    version == 0
                     and not db.execute("SELECT name FROM sqlite_master").fetchall()
                 )
             ):
                 db.commit()
                 return
+            if version in (2, 3):
+                core._upgrade_schema(db, root, lock)
             requests = tuple(
                 core._request(row, root)
                 for row in db.execute("SELECT * FROM requests WHERE state != 'completed'")
@@ -210,16 +213,32 @@ def needs_manual_continuation(root: Path) -> bool:
         return any(os.path.lexists(root / f"queue.sqlite3{suffix}") for suffix in _QUEUE_SIDECARS)
     try:
         with core._database(root, allow_pristine=True) as db:
-            if (
-                db.execute("PRAGMA user_version").fetchone()[0] == 0
-                and not db.execute("SELECT name FROM sqlite_master").fetchall()
-            ):
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            if version == 0 and not db.execute("SELECT name FROM sqlite_master").fetchall():
                 return False
-            if core._has_fence(db, root):
+            if version in (2, 3) or core._has_fence(db, root):
                 return True
     except (core.UnrecoverableQueueError, core.HotJournalRecoveryError):
         return True
     return False
+
+
+def prepare_manual_enqueue(root: Path) -> None:
+    """Reconcile lost custody or run manual continuation under an already-held authority.lock."""
+    try:
+        core._reconcile_lost_owner(root)
+    except (core.InterruptedError, core.UnrecoverableQueueError, core.HotJournalRecoveryError):
+        continue_manual_state(root, authority_held=True)
+    except core.StateError:
+        try:
+            foundation_state.read(root)
+        except foundation_state.FoundationStateError:
+            continue_manual_state(root, authority_held=True)
+        else:
+            raise
+    else:
+        if needs_manual_continuation(root):
+            continue_manual_state(root, authority_held=True)
 
 
 def continue_manual_state(

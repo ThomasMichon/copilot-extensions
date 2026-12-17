@@ -789,3 +789,42 @@ def test_guarded_hot_journal_rejected_manual_submissions_preserve_both_fences(
     current_foundation = foundation_status(root=root)
     assert current_foundation is not None and not current_foundation.fenced
     assert not (root / continuation.RETAINED_DIRECTORY).exists()
+
+
+@pytest.mark.parametrize("schema", [2, 3])
+@pytest.mark.parametrize("mode", ["enqueue", "run_explicit"])
+def test_malformed_completed_row_in_legacy_schema_is_retained_by_manual_continuation(
+    area: Path, schema: int, mode: str,
+) -> None:
+    root = _legacy_schema_two(area)
+    prior = enqueue(RequestSpec("fixture"), runner=_runner(area), root=root)
+    with closing(sqlite3.connect(root / "queue.sqlite3")) as db, db:
+        if schema == 3:
+            db.execute("ALTER TABLE requests ADD COLUMN settlement_kind TEXT")
+            db.execute("PRAGMA user_version=3")
+        db.execute(
+            "UPDATE requests SET state='completed',exit_code=0,finished_at=2,spec='{}' WHERE id=?",
+            (prior.id,),
+        )
+    before = (root / "queue.sqlite3").read_bytes()
+
+    executed: list[str] = []
+    if mode == "enqueue":
+        admitted = enqueue(
+            RequestSpec("engine", argv=("--force",), cwd=str(area), repair=True),
+            runner=_runner(area), root=root,
+        )
+        assert drain(root=root, executor=lambda tx: _record(executed, tx)) == 0
+        assert executed == [admitted.id]
+        assert status(admitted.id, root=root).state == "completed"
+    else:
+        result = run_explicit(
+            RequestSpec("source-recovery", cwd=str(area), repair=True),
+            runner=_runner(area), root=root, executor=lambda tx: _record(executed, tx),
+        )
+        assert executed == [result.id]
+        assert result.state == "completed" and result.exit_code == 0
+
+    retained = list((root / continuation.RETAINED_DIRECTORY).glob("queue-*"))
+    assert len(retained) == 1
+    assert (retained[0] / "queue.sqlite3").read_bytes() == before
