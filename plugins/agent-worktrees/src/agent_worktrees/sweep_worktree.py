@@ -134,6 +134,70 @@ def anchor_worktrees_sig(anchor: str) -> tuple[Any, ...] | None:
     return tuple(parts)
 
 
+def collect_anchor_head_snapshots(
+    anchor: str,
+) -> tuple[
+    tuple[int, int, int] | None,
+    tuple[tuple[Path, tuple[int, int, int, int] | None], ...],
+] | None:
+    """Collect ``(worktrees_dir_sig, ((head_path, stat_sig), ...))`` OUTSIDE record locks."""
+    git_dir = _resolve_git_common_dir(anchor)
+    if git_dir is None:
+        return None
+    head_paths: list[Path] = [git_dir / "HEAD"]
+    wt_dir = git_dir / "worktrees"
+    wt_dir_sig: tuple[int, int, int] | None = None
+    try:
+        wst = wt_dir.stat()
+        wt_dir_sig = (wst.st_dev, wst.st_ino, wst.st_mtime_ns)
+    except OSError:
+        wt_dir_sig = None
+    if wt_dir_sig is not None:
+        try:
+            with os.scandir(wt_dir) as it:
+                names = sorted(
+                    entry.name for entry in it if entry.is_dir(follow_symlinks=False)
+                )
+            for name in names:
+                head_paths.append(wt_dir / name / "HEAD")
+        except OSError:
+            return None
+    snaps: list[tuple[Path, tuple[int, int, int, int] | None]] = []
+    for hp in head_paths:
+        try:
+            st = hp.stat()
+            snaps.append((hp, (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)))
+        except OSError:
+            snaps.append((hp, None))
+    return (wt_dir_sig, tuple(snaps))
+
+
+def anchor_head_snapshots_unchanged(
+    anchor: str,
+    before: tuple[
+        tuple[int, int, int] | None,
+        tuple[tuple[Path, tuple[int, int, int, int] | None], ...],
+    ] | None,
+) -> bool:
+    """Verify pre-collected HEAD snapshots under lock with ZERO Git or directory walks."""
+    if before is None:
+        return anchor_worktrees_dir_sig(anchor) is None
+    wt_dir_sig_before, head_snaps = before
+    if anchor_worktrees_dir_sig(anchor) != wt_dir_sig_before:
+        return False
+    for hp, sig_before in head_snaps:
+        try:
+            st = hp.stat()
+            cur: tuple[int, int, int, int] | None = (
+                st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns,
+            )
+        except OSError:
+            cur = None
+        if cur != sig_before:
+            return False
+    return True
+
+
 def anchor_worktrees_dir_sig(anchor: str) -> tuple[int, int, int] | None:
     """O(1) single-stat signature of the anchor's ``worktrees`` directory (no scandir)."""
     git_dir = _resolve_git_common_dir(anchor)

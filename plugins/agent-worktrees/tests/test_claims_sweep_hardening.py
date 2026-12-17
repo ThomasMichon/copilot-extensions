@@ -1405,3 +1405,51 @@ def test_linked_checkout_branch_switch_invalidates_census_and_git_dir_env_is_iso
     assert safe(ext_claim) is None
     outside_checkout.rmdir()
     assert safe(ext_claim) is True
+
+
+def test_claims_sweep_apply_spares_pruned_child_when_linked_checkout_switches_branch_before_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
+) -> None:
+    from contextlib import contextmanager
+
+    tdir, conf = _setup_project(tmp_path, monkeypatch)
+    history_file = tmp_path / "claim-history.jsonl"
+    monkeypatch.setattr(claim_history, "history_path", lambda: history_file)
+    monkeypatch.setattr(git_ops, "git", _git_no_branch_clean_worktrees)
+
+    wt_head = tmp_path / ".git" / "worktrees" / "other-wt" / "HEAD"
+    wt_head.parent.mkdir(parents=True)
+    wt_head.write_text("ref: refs/heads/worktree/unrelated\n", encoding="utf-8")
+
+    child_ref = "worker-a/demo/wt-raced-branch"
+    claim_history.record_worktree_finalized(
+        child_ref, worktree_id="wt-raced-branch", machine="worker-a", project="demo",
+    )
+    _make_record(
+        tdir,
+        "wt-parent",
+        resources=[tracking.ResourceClaim(kind="worktree", ref=child_ref, state="active")],
+    )
+    monkeypatch.setattr(claims_sweep_cli, "require_record_mutation", lambda *_a, **_k: None)
+
+    real_lock = tracking._RecordLock
+    switched = False
+
+    @contextmanager
+    def _branch_switching_lock(path: Path, **kwargs: Any) -> Any:
+        nonlocal switched
+        if path.name == "wt-parent.yaml" and not switched:
+            switched = True
+            # Existing linked checkout switches onto the child's branch while
+            # sweep waits for parent lock (mutates nested HEAD, not worktrees dir).
+            wt_head.write_text("ref: refs/heads/worktree/wt-raced-branch\n", encoding="utf-8")
+        with real_lock(path, **kwargs):
+            yield
+
+    monkeypatch.setattr(tracking, "_RecordLock", _branch_switching_lock)
+    rc = claims_cli._claims_sweep(argparse.Namespace(apply=True, json=True))
+    assert rc == 0
+    out = json.loads(capfd.readouterr().out)
+    assert out["count"] == 0
+    parent = tracking.load_record(tdir / "wt-parent.yaml")
+    assert parent.resources[0].state == obligations.ACTIVE

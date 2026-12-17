@@ -197,6 +197,7 @@ def claims_sweep(
         # activity seen at commit time, never from a stale pre-lock read.
         from . import sweep_worktree
         verdicts: dict[tuple[str, str, str], tuple[bool | None, bool | None]] = {}
+        anchor_snaps_before: dict[str, Any] = {}
         worktree_guards: dict[
             tuple[str, str, str],
             tuple[
@@ -204,7 +205,6 @@ def claims_sweep(
                 bool,
                 tuple[int, int, int, int] | None,
                 str | None,
-                tuple[int, int, int] | None,
             ],
         ] = {}
         for claim in rec.resources:
@@ -223,19 +223,20 @@ def claims_sweep(
                 child_existed = bool(child_path is not None and child_path.exists())
                 hist_before = _history_stat_sig()
                 anchor_path = _child_anchor_path(claim.ref, config)
-                # Single O(1) stat on `.git/worktrees` (never scandir under lock).
-                wt_dir_sig_before = (
-                    sweep_worktree.anchor_worktrees_dir_sig(anchor_path)
-                    if anchor_path else None
-                )
+                # Collect HEAD snapshots ONCE per anchor OUTSIDE the record lock.
+                if anchor_path and anchor_path not in anchor_snaps_before:
+                    anchor_snaps_before[anchor_path] = (
+                        sweep_worktree.collect_anchor_head_snapshots(anchor_path)
+                    )
                 verdicts[key] = _judge(claim)
                 worktree_guards[key] = (
-                    child_path, child_existed, hist_before, anchor_path, wt_dir_sig_before,
+                    child_path, child_existed, hist_before, anchor_path,
                 )
             else:
                 verdicts[key] = _judge(claim)
         fresh: dict[tuple[str, str, str], tuple[bool | None, bool | None]] = {}
         validated_worktrees: dict[tuple[str, str, str], tuple[bool | None, bool | None]] = {}
+        anchor_unchanged_cache: dict[str, bool] = {}
 
         def _verdict(claim: tracking_claims.ResourceClaim) -> tuple[bool | None, bool | None]:
             key = _key(claim)
@@ -247,12 +248,10 @@ def claims_sweep(
                     guard = worktree_guards.get(key)
                     checked = verdict
                     if guard is not None:
-                        (
-                            child_path, child_existed, hist_before,
-                            anchor_path, wt_dir_sig_before,
-                        ) = guard
-                        # Revalidate via O(1) targeted stat() only (no Git or scandir
-                        # under the parent lock), memoized once per claim.
+                        child_path, child_existed, hist_before, anchor_path = guard
+                        # Revalidate via pre-collected targeted stat() only (zero Git
+                        # and zero directory walks under the parent lock), memoized
+                        # once per anchor and once per claim.
                         if (
                             not child_existed
                             and child_path is not None
@@ -261,11 +260,16 @@ def claims_sweep(
                             checked = (None, None)
                         elif _history_stat_sig() != hist_before:
                             checked = (None, None)
-                        elif (
-                            anchor_path
-                            and sweep_worktree.anchor_worktrees_dir_sig(anchor_path) != wt_dir_sig_before
-                        ):
-                            checked = (None, None)
+                        elif anchor_path:
+                            if anchor_path not in anchor_unchanged_cache:
+                                anchor_unchanged_cache[anchor_path] = (
+                                    sweep_worktree.anchor_head_snapshots_unchanged(
+                                        anchor_path,
+                                        anchor_snaps_before.get(anchor_path),
+                                    )
+                                )
+                            if not anchor_unchanged_cache[anchor_path]:
+                                checked = (None, None)
                     validated_worktrees[key] = checked
                     return checked
                 return verdict
