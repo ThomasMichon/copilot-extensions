@@ -50,9 +50,11 @@ another declared auto-update system owns repeatable state. The
 `agent-dispatch:agent-dispatch` workflow may own the execution claim. Do not
 invent ad-hoc competing queues or execute arbitrary issue prose as a script.
 
-## Required queue locator
+## Required queue locator (issue-backed lane)
 
-Before listing or creating maintenance work, resolve all five values:
+Before listing or creating **issue-backed** maintenance work (the carrier-backed
+`maintain` lane is governed by its adopted runner contract instead), resolve all
+five values:
 
 1. **Issue provider** supported by the active harness.
 2. **Explicit user/control repository** that owns machine maintenance.
@@ -213,6 +215,8 @@ resolved predicates.
 - If this plugin's runtime is unavailable, do not improvise equivalent direct
   edits. Use the declared alternate auto-update owner or leave the issue
   blocked.
-- If no trusted issue provider, shared/target-authoritative dispatch
-  coordinator, or atomic provider claim is available, inspection and planning
-  may continue, but mutation must not.
+- For the **issue-backed lane**, if no trusted issue provider,
+  shared/target-authoritative dispatch coordinator, or atomic provider claim is
+  available, inspection and planning may continue, but mutation must not. (The
+  carrier-backed `maintain` lane instead relies on its adopted runner's
+  target-local lock, manifest verification, and receipt checks.)

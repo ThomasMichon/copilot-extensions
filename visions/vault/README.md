@@ -166,9 +166,10 @@ rather than retired legacy roots, and scopes commands cleanly by command class:
   from inside a checkout). Multi-repo sweeps resolve each repository's declared
   targets against its own root and group execution by backing vault so each
   distinct store unlocks at most once.
-- **Single-entry and mutating commands** require one unambiguous vault context
-  and fail closed when invoked outside a repository with multiple opted-in
-  repositories unless an explicit project or wrapper selects one.
+- **Single-entry commands** (entry reads and mutations, excluding the aggregate
+  fleet/cache operations above) require one unambiguous vault context and fail
+  closed when invoked outside a repository with multiple opted-in repositories
+  unless an explicit project, wrapper, or vault selector disambiguates it.
 
 ## Behaviors
 

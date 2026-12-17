@@ -82,11 +82,12 @@ synchronized carrier such as OneDrive:
   entrypoint and supporting files, with target machine, platform, elevation
   requirement, optional precondition, and expiry) is written last so half-synced
   bundles are never executed.
-- Running `maintain` on the target machine validates bundle integrity, checks
-  for an existing terminal receipt first (guaranteeing idempotence across sync
-  lag), executes approved tasks, records a write-once outcome receipt (exit
-  status, bounded log, and optional structured result data), and clears the
-  bundle from the pending queue only after receipt confirmation.
+- Running `maintain` on the target machine serializes execution locally,
+  validates bundle integrity, checks for an existing terminal receipt or
+  in-progress/interrupted local state (reconciling unknown outcomes rather than
+  blindly replaying), executes approved tasks, records a write-once outcome
+  receipt (exit status, bounded log, and optional structured result data), and
+  clears the bundle from the pending queue only after receipt confirmation.
 - Authoring agents later inspect receipts to confirm execution, success, or
   failure without manual copy-paste round trips.
 
@@ -104,10 +105,12 @@ interactions are involved.
 
 - **Inert until explicitly invoked:** Synchronized maintenance bundles never
   execute automatically on file arrival or in an unconsented background loop.
-- **Conflict-free replication:** Bundles and receipts are write-once artifacts
-  authored by distinct owners (producer writes bundle; target machine writes
-  receipt and clears pending), preventing sync-conflict duplicates and
-  duplicate execution.
+- **Conflict-free replication & serialized local execution:** Bundles and
+  receipts are write-once artifacts authored by distinct owners (producer writes
+  bundle; target machine writes receipt and clears pending), preventing
+  sync-conflict duplicates; target-local serialization and interrupted-outcome
+  reconciliation prevent concurrent or partial invocations from blindly
+  replaying a repair.
 - **Secrets stay out of the queue:** Queued scripts, supporting files, logs,
   and receipts never store credentials or tokens; tasks requiring credential
   access invoke interactive ceremonies directly on the host.
