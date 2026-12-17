@@ -18,6 +18,8 @@ from agent_procutil.owned_process import OwnedCleanupError
 
 from . import _worktrees, driver, host_restore, mesh
 
+_default_find_module = driver.find_module
+
 def selected_dependencies(
     cwd: Path, machines: Path | None = None, *, deadline: float | None = None,
 ) -> tuple[str, ...]:
@@ -34,11 +36,16 @@ def selected_dependencies(
                     try:
                         external, status = _worktrees.state_root(cwd, own, timeout=lookup_timeout)
                     except subprocess.TimeoutExpired as error:
-                        raise _BudgetExhausted(
-                            "selection",
-                            f"budget-exhausted during selection after {lookup_timeout:g}s: "
-                            "installed SSH runtime selection is preserved; "
-                            "rerun 'agent-ssh driver-dependencies --apply' to complete dependency maintenance",
+                        if time.monotonic() >= deadline:
+                            raise _BudgetExhausted(
+                                "selection",
+                                f"budget-exhausted during selection after {lookup_timeout:g}s: "
+                                "installed SSH runtime selection is preserved; "
+                                "rerun 'agent-ssh driver-dependencies --apply' to complete dependency maintenance",
+                            ) from error
+                        raise driver.DriverError(
+                            "external topology lookup timed out; no empty fleet was assumed. "
+                            "A standalone caller can supply --machines."
                         ) from error
                 else:
                     external, status = _worktrees.state_root(cwd, own)
@@ -68,7 +75,21 @@ def selected_dependencies(
         if selected not in modules:
             if len(modules) >= 256:
                 raise driver.DriverError("selected driver composition exceeds its bound")
-            path = driver.find_module(selected, cwd)
+            try:
+                if deadline is not None and driver.find_module is _default_find_module:
+                    path = _default_find_module(selected, cwd, deadline=deadline)
+                else:
+                    path = driver.find_module(selected, cwd)
+            except subprocess.TimeoutExpired as error:
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise _BudgetExhausted(
+                        "selection",
+                        "budget-exhausted during selection: installed SSH runtime selection is preserved; "
+                        "rerun 'agent-ssh driver-dependencies --apply' to complete dependency maintenance",
+                    ) from error
+                raise driver.DriverError(
+                    f"driver {selected.label} module discovery timed out"
+                ) from error
             modules[selected] = driver.load_module(path, selected)
             _remaining_budget(deadline, "selection")
         module = modules[selected]

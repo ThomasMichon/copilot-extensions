@@ -19,24 +19,32 @@ def main() -> int:
     command, environment = adapter.runtime_command(payload, "agent-ssh", dict(os.environ))
     flags = getattr(subprocess, "CREATE_NO_WINDOW") if os.name == "nt" else 0
     if environment.get("AGENT_SSH_DRIVER_DEPENDENCIES_BUDGET_SEC", "").strip():
-        probe = subprocess.run(
-            [
-                *command[:-2],
-                "-c",
-                "import agent_ssh.driver_dependencies as m; raise SystemExit(0 if hasattr(m, 'BUDGET_ENV') else 78)",
-            ],
-            env=environment, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL, timeout=10, check=False, creationflags=flags,
-        )
-        if probe.returncode != 0:
-            import json
+        import json
 
+        try:
+            probe = subprocess.run(
+                [
+                    *command[:-2],
+                    "-c",
+                    "import agent_ssh.driver_dependencies as m; raise SystemExit(0 if hasattr(m, 'BUDGET_ENV') else 78)",
+                ],
+                env=environment, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, timeout=10, check=False, creationflags=flags,
+            )
+            failed_detail = (
+                None if probe.returncode == 0 else
+                "selected agent-ssh runtime does not support AGENT_SSH_DRIVER_DEPENDENCIES_BUDGET_SEC; "
+                "update agent-ssh or unset the budget override"
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            failed_detail = (
+                f"selected agent-ssh runtime budget-support probe failed: {exc}; "
+                "installed SSH runtime selection is preserved"
+            )
+        if failed_detail is not None:
             print(json.dumps({
                 "schema": "agent-ssh.driver-result", "version": 1, "state": "failed",
-                "detail": (
-                    "selected agent-ssh runtime does not support AGENT_SSH_DRIVER_DEPENDENCIES_BUDGET_SEC; "
-                    "update agent-ssh or unset the budget override"
-                ),
+                "detail": failed_detail,
             }))
             return 1
     return subprocess.call(

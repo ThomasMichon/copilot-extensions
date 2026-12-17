@@ -151,8 +151,9 @@ def test_selected_dependencies_bounds_state_root_lookup_by_deadline(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     observed_timeouts: list[float | None] = []
-    # deadline = 100.25, remaining at lookup = 0.25s (< 5.0s default).
-    monkeypatch.setattr(time, "monotonic", lambda: 100.0)
+    # deadline = 100.25: lookup starts at 100.0 (0.25s remaining), times out at 100.30 (expired).
+    clock = iter((100.0, 100.30))
+    monkeypatch.setattr(time, "monotonic", lambda: next(clock))
     monkeypatch.setattr(_worktrees, "validate_context", lambda: None)
     monkeypatch.setattr(mesh, "find_machines_file", lambda _cwd: None)
 
@@ -169,10 +170,110 @@ def test_selected_dependencies_bounds_state_root_lookup_by_deadline(
     assert observed_timeouts == [0.25]
 
 
+def test_state_root_timeout_with_remaining_budget_continues_to_next_repository(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    root_a = tmp_path / "repo-a"
+    root_b = tmp_path / "repo-b"
+    root_a.mkdir()
+    root_b.mkdir()
+    visited: list[Path] = []
+    now = [0.0]
+
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(_worktrees, "validate_context", lambda: None)
+    monkeypatch.setattr(mesh, "find_machines_file", lambda _cwd: None)
+
+    def _state_root(
+        cwd: Path, own: Any, *, timeout: float | None = None,
+    ) -> tuple[Path | None, str]:
+        visited.append(cwd)
+        if cwd == root_a:
+            now[0] = 5.0
+            raise subprocess.TimeoutExpired(["agent-worktrees", "state-root"], timeout or 5.0)
+        return None, "not-required"
+
+    monkeypatch.setattr(_worktrees, "state_root", _state_root)
+
+    args = argparse.Namespace(
+        project_root=[root_a, root_b],
+        machines=None,
+        apply=False,
+        budget_seconds=60.0,
+        json=True,
+    )
+    rc = driver_dependencies.command(args)
+    assert rc == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert "external topology lookup timed out" in payload["detail"]
+    assert "budget-exhausted" not in payload["detail"]
+    assert root_b in visited
+
+
+def test_git_toplevel_bounds_timeout_by_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    observed_timeouts: list[float] = []
+    clock = iter((50.0, 50.3))
+    monkeypatch.setattr(time, "monotonic", lambda: next(clock))
+
+    def _run(*_args: Any, timeout: float = 10.0, **_kwargs: Any) -> Any:
+        observed_timeouts.append(timeout)
+        raise subprocess.TimeoutExpired(["git"], timeout)
+
+    monkeypatch.setattr(subprocess, "run", _run)
+    with pytest.raises(subprocess.TimeoutExpired):
+        driver._git_toplevel(tmp_path, deadline=50.25)
+    assert observed_timeouts == [0.25]
+
+
+def test_maintain_driver_dependencies_probe_timeout_emits_structured_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    import importlib.util
+
+    script = Path(__file__).resolve().parents[1] / "scripts" / "maintain-driver-dependencies.py"
+    spec = importlib.util.spec_from_file_location("_test_maintain_probe_timeout", script)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    fake_adapter = SimpleNamespace(
+        runtime_command=lambda _payload, _plugin, _env: (
+            ["python", "-I", "-m", "agent_ssh"],
+            {"AGENT_SSH_DRIVER_DEPENDENCIES_BUDGET_SEC": "60"},
+        ),
+    )
+
+    class _FakeLoader:
+        def exec_module(self, _module: Any) -> None:
+            pass
+
+    monkeypatch.setattr(
+        importlib.util,
+        "spec_from_file_location",
+        lambda _name, _path: SimpleNamespace(loader=_FakeLoader()),
+    )
+    monkeypatch.setattr(importlib.util, "module_from_spec", lambda _spec: fake_adapter)
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *_a, **_kw: (_ for _ in ()).throw(subprocess.TimeoutExpired(["python"], 10)),
+    )
+
+    rc = mod.main()
+    assert rc == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["schema"] == "agent-ssh.driver-result"
+    assert payload["state"] == "failed"
+    assert "budget-support probe failed" in payload["detail"]
+
+
 def test_snapshot_runtime_preserves_budget_env_through_receipt_dispatch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import importlib.util
+    from agent_ssh import _peer_launch
 
     script = Path(__file__).resolve().parents[1] / "scripts" / "snapshot_runtime.py"
     spec = importlib.util.spec_from_file_location("_test_snapshot_runtime_budget", script)
@@ -189,6 +290,9 @@ def test_snapshot_runtime_preserves_budget_env_through_receipt_dispatch(
     receipt = root / "install.json"
     receipt.write_text("{}", encoding="utf-8")
     own = {
+        "pluginId": "agent-ssh",
+        "pluginRoot": str(root),
+        "payloadRoot": str(tmp_path / "payload"),
         "installReceipt": str(receipt),
         "versionsRoot": str(root / "versions"),
         "invocationGovernance": "gov-1",
@@ -198,10 +302,10 @@ def test_snapshot_runtime_preserves_budget_env_through_receipt_dispatch(
         _runtime_slot_paths=lambda _own, _name, require_existing=True: (None, slot, None),
         paths_equal=lambda left, right: Path(left).resolve() == Path(right).resolve(),
     )
+    # Exercise the real _peer_launch.peer_environment so any stripping is genuinely tested.
     fake_peer = SimpleNamespace(
         validate_owner=lambda _plugin, _root, _raw: own,
-        # Simulate strict receipt-backed peer_environment stripping the budget env var.
-        peer_environment=lambda _own, _env: {"AGENT_RT_ROOT": str(root)},
+        peer_environment=_peer_launch.peer_environment,
         _active_context=lambda *_args: own,
         _governance=lambda *_args: "gov-1",
     )
