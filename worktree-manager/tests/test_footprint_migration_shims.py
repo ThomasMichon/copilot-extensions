@@ -1700,7 +1700,7 @@ def test_onboarding_overlay_refresh_cli_overrides_inherited_promoted_footprint(
         captured["env"] = dict(kwargs.get("env") or {})
         return SimpleNamespace(returncode=0)
 
-    monkeypatch.setattr(harness_onboarding.subprocess, "run", fake_run)
+    monkeypatch.setattr(subprocess, "run", fake_run)
 
     harness_onboarding._refresh_onboarded_overlays(
         root, local_promoted_folder=folder_b, anchors={"harness": anchor},
