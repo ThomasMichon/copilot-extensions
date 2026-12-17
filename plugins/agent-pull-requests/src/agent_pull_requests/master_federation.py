@@ -694,7 +694,9 @@ class MasterClient:
         )
         rh = payload.get("refresh_hint")
         refresh_hint_supported = (
-            isinstance(rh, dict) and rh.get("protocol") == REFRESH_HINT_PROTOCOL
+            isinstance(rh, dict)
+            and rh.get("supported") is True
+            and rh.get("protocol") == REFRESH_HINT_PROTOCOL
         )
         self._bindings[slug] = _TargetBinding(
             protocol=payload["protocol"],

@@ -75,7 +75,7 @@ def fetch_with_cold_recovery(
             remaining = budget_deadline - monotonic()
             if remaining <= 0:
                 break
-            wait_s = min(delay, remaining)
+            wait_s = min(delay, remaining * 0.5)
             if wait_s > 0:
                 sleep(wait_s)
             if monotonic() >= budget_deadline:
@@ -87,7 +87,9 @@ def fetch_with_cold_recovery(
                 r_code = str(getattr(retry_err, "code", ""))
                 r_retryable = bool(getattr(retry_err, "retryable", False))
                 if r_code not in COLD_RETRYABLE_CODES or not r_retryable:
-                    raise
+                    raise make_error(
+                        r_code, str(getattr(retry_err, "detail", "")), r_retryable, True,
+                    ) from None
         raise make_error(
             str(getattr(last_err, "code", "")),
             str(getattr(last_err, "detail", "")),

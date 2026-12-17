@@ -80,7 +80,17 @@ class _ColdMasterServer:
                         },
                     }
                     if owner.advertise_refresh_hint:
-                        cap["refresh_hint"] = {"protocol": REFRESH_HINT_PROTOCOL, "versions": [1]}
+                        cap["refresh_hint"] = {
+                            "supported": True,
+                            "protocol": REFRESH_HINT_PROTOCOL,
+                            "versions": [1],
+                        }
+                    elif owner.advertise_refresh_hint is False:
+                        cap["refresh_hint"] = {
+                            "supported": False,
+                            "protocol": REFRESH_HINT_PROTOCOL,
+                            "versions": [1],
+                        }
                     self._send(200, cap)
                     return
                 self._send(404, {"error": "not_found"})
@@ -289,10 +299,10 @@ def test_recovery_budget_starts_before_hint_and_stops_after_sleep_exhaustion() -
 
     def _hint(dl: float | None) -> None:
         hint_deadlines.append(dl)
-        fake_now[0] += 3.5  # Slow hint consumes 3.5s of the 4.0s budget.
+        fake_now[0] += 4.0  # Slow hint exhausts the entire 4.0s budget.
 
     def _sleep(sec: float) -> None:
-        fake_now[0] += sec  # Sleeping 0.5s reaches the exact 104.0s budget deadline.
+        fake_now[0] += sec
 
     with pytest.raises(MasterUnavailableError) as exc_info:
         fetch_with_cold_recovery(
@@ -311,8 +321,66 @@ def test_recovery_budget_starts_before_hint_and_stops_after_sleep_exhaustion() -
     assert exc_info.value.retryable is True
     assert exc_info.value.refresh_hint_sent is True
     assert hint_deadlines == [104.0]
-    # Initial query only — no retry starts once sleep exhausts the 4.0s budget.
     assert fetch_deadlines == [None]
+
+
+def test_short_timeout_reserves_query_budget_and_non_cold_retry_preserves_hint_sent() -> None:
+    from agent_pull_requests.master_cold_recovery import fetch_with_cold_recovery
+
+    # 1. With timeout_seconds=0.5 (budget=0.2s), backoff takes <= half so a query still runs.
+    fake_now = [10.0]
+    calls = [0]
+
+    def _short_fetch(_dl: float | None) -> str:
+        calls[0] += 1
+        if calls[0] == 1:
+            raise MasterUnavailableError("master_pr_not_found", "owner/sample#1", retryable=True)
+        return "recovered"
+
+    assert (
+        fetch_with_cold_recovery(
+            fetch_once=_short_fetch,
+            send_hint=lambda _dl: None,
+            refresh_hint_supported=True,
+            retry_delays=(0.5,),
+            timeout_seconds=0.5,
+            monotonic=lambda: fake_now[0],
+            sleep=lambda s: fake_now.__setitem__(0, fake_now[0] + s),
+            error_type=MasterUnavailableError,
+            make_error=lambda c, d, r, s: MasterUnavailableError(
+                c, d, retryable=r, refresh_hint_sent=s,
+            ),
+        )
+        == "recovered"
+    )
+    assert calls[0] == 2
+
+    # 2. Non-cold retry error (e.g. master_unreachable) preserves refresh_hint_sent=True.
+    retry_calls = [0]
+
+    def _non_cold(_dl: float | None) -> str:
+        retry_calls[0] += 1
+        if retry_calls[0] == 1:
+            raise MasterUnavailableError("master_pr_not_found", "owner/sample#1", retryable=True)
+        raise MasterUnavailableError("master_unreachable", "connection reset", retryable=False)
+
+    with pytest.raises(MasterUnavailableError) as exc_info:
+        fetch_with_cold_recovery(
+            fetch_once=_non_cold,
+            send_hint=lambda _dl: None,
+            refresh_hint_supported=True,
+            retry_delays=(0.1,),
+            timeout_seconds=15.0,
+            monotonic=lambda: 10.0,
+            sleep=lambda _s: None,
+            error_type=MasterUnavailableError,
+            make_error=lambda c, d, r, s: MasterUnavailableError(
+                c, d, retryable=r, refresh_hint_sent=s,
+            ),
+        )
+    assert exc_info.value.code == "master_unreachable"
+    assert exc_info.value.retryable is False
+    assert exc_info.value.refresh_hint_sent is True
 
 
 def test_emit_error_surfaces_retryable_and_refresh_hint_sent_in_cli_json(
