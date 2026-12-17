@@ -19,6 +19,11 @@ RETAINED_SCHEMA = "copilot-extensions.retained-uncertain-state"
 _QUEUE_SIDECARS = ("-wal", "-shm", "-journal")
 
 
+def is_manual_request(spec: core.RequestSpec) -> bool:
+    """Explicit manual continuation requires repair=True without an automatic --auto flag."""
+    return spec.repair and "--auto" not in spec.argv
+
+
 def _plain_file(path: Path) -> bool:
     info = path.lstat()
     return stat.S_ISREG(info.st_mode) and not (getattr(info, "st_file_attributes", 0) & 0x400)

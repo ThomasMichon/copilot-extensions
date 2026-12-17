@@ -24,7 +24,10 @@ def run_explicit(
         require_caller_owned_support()
     root = core._root(root)
     spec, runner = core._spec(spec), core._runner(runner)
-    if spec.repair:
+    from . import _continuation
+
+    manual = _continuation.is_manual_request(spec)
+    if manual:
         create_queue_directory(root)
     else:
         with core._database(root, create=True):
@@ -35,9 +38,7 @@ def run_explicit(
     except OperationLockedError as error:
         raise core.StateError("request-local execution is busy; no request admitted") from error
     try:
-        if spec.repair:
-            from . import _continuation
-
+        if manual:
             gate = authority._wait_operation(
                 root / "authority.lock", time.monotonic() + 30, "update authority",
             )

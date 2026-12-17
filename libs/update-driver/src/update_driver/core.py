@@ -434,9 +434,10 @@ def enqueue(
         spec = _spec(replace(spec, killswitch_path=os.path.abspath(path)))
     if type(coalesce_running) is not bool:
         raise InvalidRequestError("active coalescing must be an explicit boolean")
-    if spec.repair and _exclusive_custody is None:
-        from . import _continuation
+    from . import _continuation
 
+    manual = _continuation.is_manual_request(spec)
+    if manual and _exclusive_custody is None:
         if _continuation.needs_pre_authority_retention(root):
             _continuation.continue_manual_state(
                 root, allow_foundation=False, release_fences=False,
@@ -445,9 +446,7 @@ def enqueue(
         spec_json, runner_json = _json(_spec_document(spec)), _json(asdict(runner))
         identity = hashlib.sha256((spec_json + "\n" + runner_json).encode()).hexdigest()
         if _exclusive_custody is None:
-            if spec.repair:
-                from . import _continuation
-
+            if manual:
                 _continuation.prepare_manual_enqueue(root)
             else:
                 _reconcile_lost_owner(root)
@@ -502,10 +501,8 @@ def enqueue(
                     db.commit()
                     return request
             except UnrecoverableQueueError:
-                if not spec.repair or _exclusive_custody is not None or attempt == 1:
+                if not manual or _exclusive_custody is not None or attempt == 1:
                     raise
-                from . import _continuation
-
                 _continuation.continue_manual_state(root, authority_held=True)
         raise AssertionError("unreachable")
 

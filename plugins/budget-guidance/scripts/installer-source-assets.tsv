@@ -320,6 +320,7 @@ copy	libs/update-driver/scripts/daemon_instances.ps1	libs/update-driver/scripts/
 copy	libs/update-driver/scripts/daemon_instances.sh	libs/update-driver/scripts/daemon_instances.sh
 copy	libs/update-driver/scripts/first-use.ps1	libs/update-driver/scripts/first-use.ps1
 copy	libs/update-driver/scripts/first-use.sh	libs/update-driver/scripts/first-use.sh
+copy	libs/update-driver/scripts/foundation-admit.py	libs/update-driver/scripts/foundation-admit.py
 copy	libs/update-driver/scripts/foundation-build.py	libs/update-driver/scripts/foundation-build.py
 copy	libs/update-driver/scripts/foundation-linux.py	libs/update-driver/scripts/foundation-linux.py
 copy	libs/update-driver/scripts/foundation-prerequisites.sh	libs/update-driver/scripts/foundation-prerequisites.sh

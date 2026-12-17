@@ -828,3 +828,127 @@ def test_malformed_completed_row_in_legacy_schema_is_retained_by_manual_continua
     retained = list((root / continuation.RETAINED_DIRECTORY).glob("queue-*"))
     assert len(retained) == 1
     assert (retained[0] / "queue.sqlite3").read_bytes() == before
+
+
+@pytest.mark.parametrize("mode", ["enqueue", "run_explicit"])
+@pytest.mark.parametrize("condition", ["corrupt_queue", "fenced_queue", "fenced_foundation"])
+def test_mixed_auto_and_repair_flags_never_run_manual_continuation(
+    area: Path, monkeypatch: pytest.MonkeyPatch, mode: str, condition: str,
+) -> None:
+    monkeypatch.setattr(boot, "kernel_boot_identity", lambda: BOOT)
+    if condition == "corrupt_queue":
+        root = area / "mixed-corrupt"
+        create_queue_directory(root)
+        (root / "queue.sqlite3").write_bytes(b"corrupt mixed bytes")
+    elif condition == "fenced_queue":
+        root, _ = fenced(area, schema=4, state="interrupted")
+    else:
+        root = area / "mixed-foundation"
+        create_queue_directory(root)
+        with OperationLock(root / "execution.lock") as owned:
+            foundation = foundation_state.begin(root, DIGEST, owned)
+            foundation_state.finish(root, foundation, owned, exit_code=None, error="owner_lost_custody")
+
+    queue_before = (root / "queue.sqlite3").read_bytes() if (root / "queue.sqlite3").exists() else None
+    foundation_before = (
+        (root / foundation_state.FILENAME).read_bytes()
+        if (root / foundation_state.FILENAME).exists() else None
+    )
+    mixed = RequestSpec("engine", ("--auto",), cwd=str(area), repair=True)
+    with pytest.raises((StateError, InterruptedError)):
+        if mode == "enqueue":
+            enqueue(mixed, runner=_runner(area), root=root)
+        else:
+            run_explicit(mixed, runner=_runner(area), root=root, executor=lambda tx: 0)
+    assert not (root / continuation.RETAINED_DIRECTORY).exists()
+    if queue_before is not None:
+        assert (root / "queue.sqlite3").read_bytes() == queue_before
+    if foundation_before is not None:
+        assert (root / foundation_state.FILENAME).read_bytes() == foundation_before
+
+
+def test_release_aware_foundation_admission_replaces_without_incumbent_parser(
+    area: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from update_driver import foundation_inputs
+    from update_driver.participant import Witness
+
+    plugin = Path(__file__).resolve().parents[1]
+    common = area / "source"
+    for directory, (pkg_name, dependencies) in foundation_inputs.PACKAGES.items():
+        pkg_root = common / directory
+        pkg_root.mkdir(parents=True)
+        lines = [
+            "[project]", f"name = {json.dumps(pkg_name)}", 'version = "1.0.0"',
+            "dependencies = " + json.dumps(sorted(dependencies)), "[tool.uv.sources]",
+        ]
+        for dependency in sorted(dependencies):
+            dep = dependency.split(";", 1)[0].strip()
+            target = next(key for key, val in foundation_inputs.PACKAGES.items() if val[0] == dep)
+            lines.append(f'{dep} = {{ path = "../{target}", editable = true }}')
+        (pkg_root / "pyproject.toml").write_text("\n".join(lines), encoding="utf-8")
+        (pkg_root / "source.py").write_text("pass\n", encoding="utf-8")
+    source_plugin = common / "update-driver"
+    (source_plugin / "scripts").mkdir()
+    for support_name in foundation_inputs.SUPPORT:
+        (source_plugin / "scripts" / support_name).write_text("# fixture\n", encoding="utf-8")
+    digest = foundation_inputs.inspect(source_plugin).digest
+
+    root = area / "pre-pr-replace"
+    create_queue_directory(root)
+    # Create a clean queue and a released 14-field foundation record (unknown to pre-PR 12-field parsers).
+    prior_req = enqueue(RequestSpec("engine", cwd=str(area), repair=True), runner=_runner(area), root=root)
+    assert drain(root=root, executor=lambda tx: 0) == 0
+    assert status(prior_req.id, root=root).state == "completed"
+    with OperationLock(root / "execution.lock") as owned:
+        running = foundation_state.begin(root, digest, owned)
+        released = foundation_state.release_for_manual_continuation(root, owned)
+    assert released is not None and not released.fenced and released.recovery_authority == "operator_repair"
+    raw_released = json.loads((root / foundation_state.FILENAME).read_text(encoding="utf-8"))
+    assert len(raw_released) == 14  # pre-PR strict 12-field reader would reject this
+
+    # Release-aware admission from the verified source closure admits replacement and emits clean 12-field running JSON.
+    admit_script = plugin / "scripts" / "foundation-admit.py"
+    with OperationLock(root / "execution.lock"):
+        witness = Witness(root, running.operation_id)
+        try:
+            env = {**os.environ, **witness.environment()}
+            result = subprocess.run(
+                [
+                    sys.executable, "-I", "-B", "-X", "utf8", str(admit_script),
+                    "--root", str(root), "--source-hash", digest, "--source", str(source_plugin),
+                ],
+                env=env, capture_output=True, text=True, timeout=30, **no_window_kwargs(),
+            )
+            assert result.returncode == 0, result.stdout + result.stderr
+            admitted = json.loads(result.stdout)
+            assert admitted["state"] == "running" and admitted["source_hash"] == digest
+            assert "recovery_authority" not in admitted and "released_at" not in admitted
+            on_disk = json.loads((root / foundation_state.FILENAME).read_text(encoding="utf-8"))
+            assert len(on_disk) == 12 and on_disk["state"] == "running"
+        finally:
+            witness.close()
+
+    # Negative control: release-aware admission still refuses an unsettled queue fence.
+    with OperationLock(root / "execution.lock") as owned:
+        foundation_state.release_for_manual_continuation(root, owned)
+    with closing(sqlite3.connect(root / "queue.sqlite3")) as db, db:
+        db.execute(
+            "UPDATE requests SET state='interrupted',exit_code=NULL,error='fence' WHERE id=?",
+            (prior_req.id,),
+        )
+    with OperationLock(root / "execution.lock"):
+        witness = Witness(root, "f" * 32)
+        try:
+            env = {**os.environ, **witness.environment()}
+            refused = subprocess.run(
+                [
+                    sys.executable, "-I", "-B", "-X", "utf8", str(admit_script),
+                    "--root", str(root), "--source-hash", digest, "--source", str(source_plugin),
+                ],
+                env=env, capture_output=True, text=True, timeout=30, **no_window_kwargs(),
+            )
+            assert refused.returncode != 0
+            assert "unsettled queue" in refused.stderr
+        finally:
+            witness.close()
