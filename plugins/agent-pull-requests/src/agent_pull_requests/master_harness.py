@@ -1,0 +1,372 @@
+"""Per-harness master & credential declaration support for ``agent-pull-requests``.
+
+User-level ``~/.agent-pull-requests/master.json`` may declare multiple registered
+harnesses under ``harnesses.<id>``, each carrying its own identity, role, vault
+binding (named vault, config path, canonical cwd), and optional endpoint/command
+overrides — without inventing a global default vault fallback.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+HARNESS_ENV = "AGENT_PULL_REQUESTS_HARNESS"
+_HARNESS_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_ENV_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
+_FORBIDDEN_ENV_TOKENS = (
+    "TOKEN", "SECRET", "PASSWORD", "PASSWD", "AUTHORIZATION", "COOKIE", "PRIVATE_KEY",
+)
+_AUTH_BEARER = "Bear" + "er"
+_AUTH_TOKEN = "Tok" + "en"
+_AUTH_BASIC = "Bas" + "ic"
+_STDERR_REDACTIONS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(
+            rf"(?i)\b(?:{_AUTH_BEARER}|{_AUTH_TOKEN}|{_AUTH_BASIC})\s+[A-Za-z0-9._~+/=-]{{6,}}"
+        ),
+        "[REDACTED_AUTH]",
+    ),
+    (re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{8,}\b"), "[REDACTED_TOKEN]"),
+    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{10,}\b"), "[REDACTED_TOKEN]"),
+    (re.compile(r"(?i)(https?://)([^/\s:@]+):([^/\s@]+)@"), r"\1[REDACTED]@"),
+    (
+        re.compile(
+            r"(?i)\b(token|secret|password|passwd|api[_-]?key|authorization|cookie)\s*([=:])\s*([^\s,;\"'&]+)"
+        ),
+        r"\1\2[REDACTED]",
+    ),
+)
+_MAX_STDERR_CHARS = 240
+
+
+@dataclass(frozen=True)
+class VaultBinding:
+    """Explicit vault configuration bound to one registered harness (never a global default)."""
+
+    name: str = ""
+    entry: str = ""
+    config_path: Path | None = None
+    cwd: Path | None = None
+
+
+@dataclass(frozen=True)
+class HarnessDeclaration:
+    """Registered harness entry carrying identity, role, vault binding, and overrides."""
+
+    harness_id: str
+    identity: str = ""
+    role: str = ""
+    vault: VaultBinding | None = None
+    url: str | None = None
+    credential_command: tuple[str, ...] = ()
+    credential_env: dict[str, str] = field(default_factory=dict)
+    targets: dict[str, str] = field(default_factory=dict)
+    repos: tuple[str, ...] = ()
+    ca_file: Path | None = None
+    max_age_seconds: int | None = None
+    timeout_seconds: float | None = None
+    auto_discover: bool | None = None
+    discovery_ttl_seconds: int | None = None
+    credential_ttl_seconds: int | None = None
+
+
+def _validate_identifier(raw: object, label: str) -> str:
+    if not isinstance(raw, str) or not _HARNESS_ID_RE.fullmatch(raw.strip()):
+        raise ValueError(f"{label} must match {_HARNESS_ID_RE.pattern}")
+    return raw.strip()
+
+
+def _validate_optional_str(raw: object, label: str) -> str:
+    if raw is None:
+        return ""
+    if not isinstance(raw, str) or not raw.strip() or "\0" in raw or len(raw) > 256:
+        raise ValueError(f"{label} must be a non-empty bounded string")
+    return raw.strip()
+
+
+def _validate_vault_binding(
+    raw: object, *, validate_abs_path: Callable[[object, str], Path],
+) -> VaultBinding | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("harness vault must be a JSON object")
+    allowed = {"name", "entry", "config_path", "cwd"}
+    extra = set(raw) - allowed
+    if extra:
+        raise ValueError(f"unknown harness vault fields: {sorted(extra)}")
+    name = _validate_optional_str(raw.get("name"), "vault.name")
+    entry = _validate_optional_str(raw.get("entry"), "vault.entry")
+    cfg = raw.get("config_path")
+    config_path = validate_abs_path(cfg, "vault.config_path") if cfg is not None else None
+    cwd_raw = raw.get("cwd")
+    cwd = validate_abs_path(cwd_raw, "vault.cwd") if cwd_raw is not None else None
+    return VaultBinding(name=name, entry=entry, config_path=config_path, cwd=cwd)
+
+
+def _validate_credential_env(raw: object) -> dict[str, str]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict) or len(raw) > 32:
+        raise ValueError("credential_env must be a bounded object of string key/values")
+    out: dict[str, str] = {}
+    for k, v in raw.items():
+        if not isinstance(k, str) or not _ENV_KEY_RE.fullmatch(k):
+            raise ValueError(f"invalid credential_env variable name: {k!r}")
+        if any(tok in k for tok in _FORBIDDEN_ENV_TOKENS):
+            raise ValueError(f"credential_env must not carry secret-shaped variable {k!r}")
+        if not isinstance(v, str) or "\0" in v or len(v) > 1024:
+            raise ValueError(f"invalid credential_env value for {k!r}")
+        out[k] = v
+    return out
+
+
+def parse_harnesses(
+    raw: object,
+    *,
+    default_url: str,
+    validate_url: Callable[[object], str],
+    validate_abs_path: Callable[[object, str], Path],
+    validate_credential_command: Callable[..., tuple[str, ...]],
+    validate_targets: Callable[[object], dict[str, str]],
+    repo_re: re.Pattern[str],
+) -> dict[str, HarnessDeclaration]:
+    """Validate and parse the optional ``harnesses`` map from ``master.json``."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict) or len(raw) > 64:
+        raise ValueError("harnesses must be a JSON object of registered harness declarations")
+    parsed: dict[str, HarnessDeclaration] = {}
+    allowed = {
+        "identity", "role", "vault", "url", "credential_command", "credential_env",
+        "targets", "repos", "ca_file", "max_age_seconds", "timeout_seconds",
+        "auto_discover", "discovery_ttl_seconds", "credential_ttl_seconds",
+    }
+    for raw_id, body in raw.items():
+        hid = _validate_identifier(raw_id, "harness id")
+        if not isinstance(body, dict):
+            raise ValueError(f"harness {hid!r} must be a JSON object")
+        extra = set(body) - allowed
+        if extra:
+            raise ValueError(f"unknown fields in harness {hid!r}: {sorted(extra)}")
+        url_override = validate_url(body["url"]) if body.get("url") is not None else None
+        effective_url = url_override or default_url
+        cmd_raw = body.get("credential_command")
+        cmd = (
+            validate_credential_command(cmd_raw, url=effective_url)
+            if cmd_raw is not None
+            else ()
+        )
+        repos_raw = body.get("repos")
+        repos_list: list[str] = []
+        if repos_raw is not None:
+            if not isinstance(repos_raw, list) or len(repos_raw) > 128:
+                raise ValueError(f"harness {hid!r} repos must be a list of owner/repo slugs")
+            for item in repos_raw:
+                if not isinstance(item, str) or not repo_re.fullmatch(item):
+                    raise ValueError(f"invalid repo slug {item!r} in harness {hid!r}")
+                repos_list.append(item)
+        ca_raw = body.get("ca_file")
+        ca_file = (
+            validate_abs_path(ca_raw, f"harnesses.{hid}.ca_file")
+            if ca_raw is not None
+            else None
+        )
+        parsed[hid] = HarnessDeclaration(
+            harness_id=hid,
+            identity=_validate_optional_str(body.get("identity"), f"harnesses.{hid}.identity"),
+            role=_validate_optional_str(body.get("role"), f"harnesses.{hid}.role"),
+            vault=_validate_vault_binding(body.get("vault"), validate_abs_path=validate_abs_path),
+            url=url_override,
+            credential_command=cmd,
+            credential_env=_validate_credential_env(body.get("credential_env")),
+            targets=validate_targets(body.get("targets")),
+            repos=tuple(repos_list),
+            ca_file=ca_file,
+            max_age_seconds=body.get("max_age_seconds"),
+            timeout_seconds=(
+                float(body["timeout_seconds"]) if body.get("timeout_seconds") is not None else None
+            ),
+            auto_discover=body.get("auto_discover"),
+            discovery_ttl_seconds=body.get("discovery_ttl_seconds"),
+            credential_ttl_seconds=body.get("credential_ttl_seconds"),
+        )
+    return parsed
+
+
+def select_harness(
+    harnesses: Mapping[str, HarnessDeclaration],
+    *,
+    default_harness: str | None = None,
+    explicit_harness: str | None = None,
+    repo: str | None = None,
+    cwd: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    has_top_level_credential: bool = False,
+    error_factory: Callable[[str, str], Exception],
+) -> HarnessDeclaration | None:
+    """Resolve one registered harness by explicit selector, repo, cwd, or default_harness."""
+    if not harnesses:
+        if explicit_harness:
+            raise error_factory(
+                "master_harness_unknown", f"harness {explicit_harness!r} is not configured",
+            )
+        return None
+    active_env = os.environ if env is None else env
+    requested = (explicit_harness or active_env.get(HARNESS_ENV, "")).strip()
+    if requested:
+        chosen = harnesses.get(requested)
+        if chosen is None:
+            raise error_factory(
+                "master_harness_unknown", f"registered harness {requested!r} not found",
+            )
+        return chosen
+    if repo:
+        repo_key = repo.casefold()
+        matched = [
+            decl for decl in harnesses.values()
+            if repo_key in decl.targets or any(r.casefold() == repo_key for r in decl.repos)
+        ]
+        if len(matched) == 1:
+            return matched[0]
+        if len(matched) > 1:
+            names = ", ".join(sorted(d.harness_id for d in matched))
+            raise error_factory(
+                "master_harness_ambiguous",
+                f"multiple harnesses cover {repo!r} ({names}); set {HARNESS_ENV}",
+            )
+    if cwd is not None:
+        try:
+            resolved_cwd = cwd.resolve()
+        except OSError:
+            resolved_cwd = cwd
+        cwd_matches: list[tuple[int, HarnessDeclaration]] = []
+        for decl in harnesses.values():
+            if decl.vault is None or decl.vault.cwd is None:
+                continue
+            try:
+                base = decl.vault.cwd.resolve()
+            except OSError:
+                base = decl.vault.cwd
+            if resolved_cwd == base or resolved_cwd.is_relative_to(base):
+                cwd_matches.append((len(base.parts), decl))
+        if cwd_matches:
+            cwd_matches.sort(key=lambda pair: pair[0], reverse=True)
+            top_len = cwd_matches[0][0]
+            top = [decl for length, decl in cwd_matches if length == top_len]
+            if len(top) == 1:
+                return top[0]
+    if default_harness:
+        chosen = harnesses.get(default_harness)
+        if chosen is not None:
+            return chosen
+    if has_top_level_credential:
+        return None
+    raise error_factory(
+        "master_harness_required",
+        f"no registered harness matched; set {HARNESS_ENV} or bind repo/cwd in master.json",
+    )
+
+
+def merge_harness_config(
+    config: Any,
+    chosen: HarnessDeclaration,
+    error_factory: Callable[[str, str], Exception],
+) -> dict[str, Any]:
+    """Build merged ``MasterConfig`` kwargs from a base config and a resolved harness."""
+    eff_url = chosen.url or config.url
+    eff_cmd = chosen.credential_command or config.credential_command
+    if eff_url.startswith("https://") and not eff_cmd:
+        raise error_factory(
+            "master_credential_unavailable",
+            f"harness {chosen.harness_id!r} has no credential_command for https master",
+        )
+    return {
+        "url": eff_url,
+        "credential_command": eff_cmd,
+        "max_age_seconds": (
+            chosen.max_age_seconds
+            if chosen.max_age_seconds is not None
+            else config.max_age_seconds
+        ),
+        "timeout_seconds": (
+            chosen.timeout_seconds
+            if chosen.timeout_seconds is not None
+            else config.timeout_seconds
+        ),
+        "ca_file": chosen.ca_file if chosen.ca_file is not None else config.ca_file,
+        "targets": {**config.targets, **chosen.targets},
+        "auto_discover": (
+            chosen.auto_discover if chosen.auto_discover is not None else config.auto_discover
+        ),
+        "discovery_ttl_seconds": (
+            chosen.discovery_ttl_seconds
+            if chosen.discovery_ttl_seconds is not None
+            else config.discovery_ttl_seconds
+        ),
+        "credential_ttl_seconds": (
+            chosen.credential_ttl_seconds
+            if chosen.credential_ttl_seconds is not None
+            else config.credential_ttl_seconds
+        ),
+        "harnesses": config.harnesses,
+        "default_harness": config.default_harness,
+        "active_harness": chosen,
+    }
+
+
+def harness_subprocess_env(
+    harness: HarnessDeclaration | None, base_env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Build subprocess environment with explicit harness identity, role, and vault config."""
+    env = dict(os.environ if base_env is None else base_env)
+    if harness is None:
+        return env
+    env[HARNESS_ENV] = harness.harness_id
+    if harness.identity:
+        env["AGENT_PULL_REQUESTS_HARNESS_IDENTITY"] = harness.identity
+    if harness.role:
+        env["AGENT_PULL_REQUESTS_HARNESS_ROLE"] = harness.role
+    if harness.vault is not None:
+        if harness.vault.name:
+            env["AGENT_VAULT_NAME"] = harness.vault.name
+        if harness.vault.entry:
+            env["AGENT_PULL_REQUESTS_VAULT_ENTRY"] = harness.vault.entry
+        if harness.vault.config_path is not None:
+            env["AGENT_VAULT_CONFIG"] = str(harness.vault.config_path)
+    env.update(harness.credential_env)
+    return env
+
+
+def redact_credential_stderr(stderr: str, *, limit: int = _MAX_STDERR_CHARS) -> str:
+    """Return a bounded, single-line, secret-redacted diagnostic extracted from stderr."""
+    cleaned = " ".join(stderr.replace("\r", "\n").splitlines()).strip()
+    for pattern, replacement in _STDERR_REDACTIONS:
+        cleaned = pattern.sub(replacement, cleaned)
+    if len(cleaned) > limit:
+        return cleaned[: max(0, limit - 3)] + "..."
+    return cleaned
+
+
+def format_credential_diagnostic(
+    *, returncode: int, stderr: str, token: str, harness_id: str = "",
+) -> str:
+    """Build a structured, secret-safe failure message for ``master_credential_unavailable``."""
+    scope = f" (harness={harness_id})" if harness_id else ""
+    if returncode != 0:
+        detail = redact_credential_stderr(stderr)
+        if detail:
+            return f"credential command exited {returncode}{scope}: {detail}"
+        return f"credential command exited {returncode}{scope} with empty stderr"
+    if not token:
+        return f"credential command returned empty output{scope}"
+    if len(token) > 16384:
+        return f"credential output exceeds maximum length{scope}"
+    if not token.isascii() or any(not ch.isprintable() or ch.isspace() for ch in token):
+        return f"credential output contains whitespace or non-ASCII characters{scope}"
+    return f"invalid credential output{scope}"

@@ -818,9 +818,10 @@ def _cmd_serve_restart(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
+    from .cli_hints import MigratingArgumentParser
     from .native_cli import MergeMethodAction, validate_selector
 
-    parser = argparse.ArgumentParser(
+    parser = MigratingArgumentParser(
         prog="agent-pull-requests",
         description="Provider-neutral pull-request commands for local worktrees and cross-repo targets.",
     )
@@ -829,7 +830,9 @@ def build_parser() -> argparse.ArgumentParser:
         "-p", "--project", default=None,
         help="registered project name (injected by `<repo> pull-requests ...`)",
     )
-    subparsers = parser.add_subparsers(dest="command", required=True)
+    subparsers = parser.add_subparsers(
+        dest="command", required=True, parser_class=MigratingArgumentParser,
+    )
     from . import attention_cli, attribution_cli, master_cli, report_cli, workspace_cli
     cast(Callable[[Any], None], workspace_cli.add_parser)(subparsers)
     cast(Callable[[Any], None], report_cli.add_parser)(subparsers)
@@ -839,49 +842,35 @@ def build_parser() -> argparse.ArgumentParser:
 
     from .worktree_author_parsers import register_core_parsers, register_worktree_author_parsers
     status, create, merge, _wait = register_core_parsers(
-        subparsers,
-        repo_type=_validate_repo_slug,
-        validate_selector=validate_selector,
-        merge_method_action=MergeMethodAction,
-        status_handler=_cmd_status,
-        create_handler=_cmd_create,
-        merge_handler=_cmd_merge,
-        wait_handler=_cmd_wait,
+        subparsers, repo_type=_validate_repo_slug, validate_selector=validate_selector,
+        merge_method_action=MergeMethodAction, status_handler=_cmd_status,
+        create_handler=_cmd_create, merge_handler=_cmd_merge, wait_handler=_cmd_wait,
     )
-
     from .cli_convergence import register_parsers as register_convergence_parsers
     register_convergence_parsers(
-        subparsers,
-        status_parser=status,
-        create_parser=create,
-        merge_parser=merge,
-        list_handler=_cmd_list,
-        checks_handler=_cmd_checks,
+        subparsers, status_parser=status, create_parser=create, merge_parser=merge,
+        list_handler=_cmd_list, checks_handler=_cmd_checks,
     )
-
     from .native_author import add_parsers as add_author_parsers
     add_author_parsers(subparsers, repo_type=_validate_repo_slug, handler=_cmd_native)
     from .native_creation_cancel import add_parser as add_cancellation_parser
     cast(Callable[..., None], add_cancellation_parser)(subparsers, _cmd_native)
     from .native_threads import add_parser as add_threads_parser
-    cast(Callable[..., None], add_threads_parser)(
-        subparsers, repo_type=_validate_repo_slug, handler=_cmd_native,
-    )
+    cast(Callable[..., None], add_threads_parser)(subparsers, repo_type=_validate_repo_slug, handler=_cmd_native)
     from .native_diff import add_parser as add_diff_parser
-    cast(Callable[..., None], add_diff_parser)(
-        subparsers, repo_type=_validate_repo_slug, handler=_cmd_native,
-    )
+    cast(Callable[..., None], add_diff_parser)(subparsers, repo_type=_validate_repo_slug, handler=_cmd_native)
     from .native_associations import add_parser as add_associations_parser
     add_associations_parser(subparsers, handler=_cmd_native)
     register_worktree_author_parsers(
         subparsers, repo_type=_validate_repo_slug, validate_selector=validate_selector,
         simple_handler=_cmd_worktree_simple,
     )
-
     watch = subparsers.add_parser(
         "watch", help="non-blocking subscription against the shared watch daemon"
     )
-    watch_sub = watch.add_subparsers(dest="watch_command", required=True)
+    watch_sub = watch.add_subparsers(
+        dest="watch_command", required=True, parser_class=MigratingArgumentParser,
+    )
 
     from .watch_subscription import add_subscribe_parser
 
