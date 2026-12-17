@@ -179,12 +179,21 @@ async def _qualified_request(
     await writer.drain()
     line = await reader.readline()
     try:
-        capable = bool(line) and supports_context(json.loads(line))
+        ping_reply = json.loads(line) if line else None
+        capable = supports_context(ping_reply)
     except (ValueError, TypeError):
+        ping_reply = None
         capable = False
     if not capable:
         raise OSError("resident does not support caller configuration context; use the direct bridge")
     req.setdefault("configuration_context", capture_context(str(req.get("bridge", ""))))
+    if isinstance(ping_reply, dict) and ping_reply.get("caller_path") is True:
+        import os as _os
+        from .path_env import sanitize_inherited_path
+
+        caller_path = sanitize_inherited_path(_os.environ.get("PATH"), workspace_roots=(Path.cwd(),))
+        if caller_path:
+            req.setdefault("caller_path", caller_path)
     return req
 
 

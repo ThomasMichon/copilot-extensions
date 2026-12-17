@@ -103,7 +103,15 @@ class CliTransport(Transport):
         tool that can source its own credential still runs.
         """
         if self._base_env is None:
-            env = dict(os.environ)
+            from ..path_env import build_child_env
+
+            env = build_child_env(
+                os.environ,
+                caller_path=self.cfg.inherited_path,
+                owner_repo=self.cfg.owner_repo,
+                owner_repo_root=self.cfg.owner_repo_root,
+                workspace_roots=(Path.cwd(),),
+            )
             env.update(self.cfg.server.env)
             self._base_env = env
         env = dict(self._base_env)
@@ -200,9 +208,10 @@ class CliTransport(Transport):
             # Unknown, or gated out of scope -> a tool-level error, not protocol.
             return _result(msg, _error_content(
                 f"unknown tool: {name!r} (not advertised on this host)"))
+        child_env = await self._child_env()
         try:
             argv = build_argv(tool, arguments)
-            argv = resolve_spawn(_resolve_sidecar_command(tool, argv))
+            argv = resolve_spawn(_resolve_sidecar_command(tool, argv), path=child_env.get("PATH"))
         except CliToolError as exc:
             return _result(msg, _error_content(f"invalid arguments: {exc}"))
 
@@ -211,7 +220,7 @@ class CliTransport(Transport):
                 *argv,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                env=await self._child_env(),
+                env=child_env,
                 creationflags=no_window_creationflags(),  # Windows: no console window
             )
             out_b, err_b = await proc.communicate()

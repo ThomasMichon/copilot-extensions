@@ -56,21 +56,33 @@ SOURCE_DIGEST_KEY_NAME = "source-digest.key"
 _UNSAFE = re.compile(r"[^A-Za-z0-9._-]+")
 
 
-def server_name_for(cfg: BridgeConfig, override: str | None = None) -> str:
+def server_name_for(
+    cfg: BridgeConfig,
+    override: str | None = None,
+    *,
+    per_repo: bool = False,
+) -> str:
     """Pick the server namespace: an explicit override, the bridge name, else a
-    slug of the upstream URL/command."""
+    slug of the upstream URL/command. When ``per_repo=True`` and ``cfg.owner_repo``
+    is set, prefixes the name with ``<owner_repo>--`` so multiple repositories
+    can materialize same-named bridges without collision."""
     if override:
         return sanitize_stub(override)
+    base: str
     if cfg.name:
-        return sanitize_stub(cfg.name)
-    if cfg.server.url:
+        base = sanitize_stub(cfg.name)
+    elif cfg.server.url:
         host = re.sub(r"^https?://", "", cfg.server.url).split("/")[0]
-        return sanitize_stub(host) or "server"
-    if cfg.server.npm:
-        return sanitize_stub(Path(cfg.server.npm).stem) or "server"
-    if cfg.server.command:
-        return sanitize_stub(Path(cfg.server.command[0]).stem) or "server"
-    return "server"
+        base = sanitize_stub(host) or "server"
+    elif cfg.server.npm:
+        base = sanitize_stub(Path(cfg.server.npm).stem) or "server"
+    elif cfg.server.command:
+        base = sanitize_stub(Path(cfg.server.command[0]).stem) or "server"
+    else:
+        base = "server"
+    if per_repo and cfg.owner_repo:
+        return f"{sanitize_stub(cfg.owner_repo)}--{base}"
+    return base
 
 
 def sanitize_stub(name: str) -> str:
@@ -253,6 +265,7 @@ def bridge_source_digest(cfg: BridgeConfig, *, key: bytes | None = None) -> str:
     """Key-hash effective config plus file-backed CLI declarations/helpers."""
     payload = asdict(cfg)
     payload.pop("source_path", None)
+    payload.pop("inherited_path", None)
     digest = hmac.new(
         key or _source_digest_key(),
         json.dumps(
@@ -296,6 +309,8 @@ def build_manifest(
     bridge_ref: str,
     version: str,
     source_digest: str | None = None,
+    owner_repo: str | None = None,
+    owner_repo_root: str | None = None,
 ) -> dict:
     """The stub->tool map + bridge reference that ``agent-mcp call`` reads."""
     manifest = {
@@ -307,6 +322,10 @@ def build_manifest(
     }
     if source_digest is not None:
         manifest["bridge_source_digest"] = source_digest
+    if owner_repo is not None:
+        manifest["owner_repo"] = owner_repo
+    if owner_repo_root is not None:
+        manifest["owner_repo_root"] = owner_repo_root
     return manifest
 
 

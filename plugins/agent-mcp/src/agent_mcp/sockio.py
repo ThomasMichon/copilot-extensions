@@ -244,6 +244,7 @@ def attach(path: str | Path, bridge: str | Path, *, expected_generation: str | N
     in-process bridge without respawning.
     """
     from .execution_context import request_fields
+    from .path_env import sanitize_inherited_path
     from .request_context import capture_context, supports_context
 
     fields = request_fields(path, bridge)
@@ -266,11 +267,19 @@ def attach(path: str | Path, bridge: str | Path, *, expected_generation: str | N
         sock.sendall((json.dumps(hello) + "\n").encode())
         line = _read_ack_line(sock)
         try:
-            capable = supports_context(json.loads(line))
+            ping_reply = json.loads(line)
+            capable = supports_context(ping_reply)
         except (ValueError, TypeError):
+            ping_reply = None
             capable = False
         if not capable:
             raise OSError("resident does not support caller configuration context; use the direct bridge")
+        if isinstance(ping_reply, dict) and ping_reply.get("caller_path") is True:
+            caller_path = sanitize_inherited_path(
+                os.environ.get("PATH"), workspace_roots=(Path.cwd(),),
+            )
+            if caller_path:
+                req["caller_path"] = caller_path
         sock.sendall((json.dumps(req) + "\n").encode())
         line = _read_ack_line(sock)
     except OSError:

@@ -58,11 +58,20 @@ class StdioTransport(Transport):
         )
 
     async def start(self) -> None:
+        from pathlib import Path
+
         from ..execution_context import inherited_environment
+        from ..path_env import build_child_env
 
         self._closing = False
         self._disconnect_emitted = False
-        env = inherited_environment(self.cfg)
+        env = build_child_env(
+            inherited_environment(self.cfg),
+            caller_path=self.cfg.inherited_path,
+            owner_repo=self.cfg.owner_repo,
+            owner_repo_root=self.cfg.owner_repo_root,
+            workspace_roots=(Path.cwd(),),
+        )
         env.update(self.cfg.server.env)
         env.update(await self.injector.child_env())
 
@@ -75,7 +84,7 @@ class StdioTransport(Transport):
             raise ValueError("stdio transport requires server.command or server.npm")
         # Resolve argv[0] so .cmd/.bat shims (e.g. npx.cmd) spawn on Windows --
         # create_subprocess_exec only auto-appends .exe, not PATHEXT.
-        argv = resolve_argv(argv)
+        argv = resolve_argv(argv, path=env.get("PATH"))
         log.info("spawning upstream MCP: %s", " ".join(argv))
         # ``server.reap: tree`` -- govern the whole spawned tree so a launcher's
         # grandchildren (npx -> node ...) can't leak. On POSIX this needs the

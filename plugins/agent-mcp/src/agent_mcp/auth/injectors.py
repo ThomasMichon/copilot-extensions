@@ -17,6 +17,7 @@ import os
 import shutil
 import sys
 import time
+from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
@@ -24,6 +25,8 @@ from agent_procutil import windowless_daemon_kwargs
 
 from .._exec import no_window_creationflags, resolve_argv
 from ..config import AuthSpec, BridgeConfig
+from ..home import default_home_dir
+from ..path_env import build_child_env
 from ..routing_errors import RoutingError
 from . import base as _base
 from .base import AuthInjector, CompositeInjector, NoneInjector, TokenInjector
@@ -409,13 +412,44 @@ class CommandInjector(TokenInjector):
 
     name = "command"
 
-    def __init__(self, spec: AuthSpec, *, timeout: float = 30.0,
-                 repair_timeout: float = 300.0) -> None:
+    def __init__(
+        self,
+        spec: AuthSpec,
+        *,
+        timeout: float = 30.0,
+        repair_timeout: float = 300.0,
+        owner_repo: str | None = None,
+        owner_repo_root: Path | None = None,
+        inherited_path: str | None = None,
+    ) -> None:
         super().__init__(spec)
         self._timeout = timeout
         # A repair (e.g. reinstalling mint tooling) is inherently slower than a
         # mint, so it gets its own, more generous timeout.
         self._repair_timeout = repair_timeout
+        self._owner_repo = owner_repo
+        self._owner_repo_root = owner_repo_root
+        self._inherited_path = inherited_path
+
+    def _child_env(self) -> dict[str, str]:
+        workspaces: list[Path] = [Path.cwd()]
+        if self._owner_repo_root is not None:
+            workspaces.append(self._owner_repo_root)
+        return build_child_env(
+            os.environ,
+            caller_path=self._inherited_path,
+            owner_repo=self._owner_repo,
+            owner_repo_root=self._owner_repo_root,
+            workspace_roots=workspaces,
+        )
+
+    def _child_cwd(self) -> str | None:
+        if self._owner_repo is not None:
+            if self._owner_repo_root is not None and self._owner_repo_root.is_dir():
+                return str(self._owner_repo_root)
+            return None
+        home = default_home_dir()
+        return str(home) if home.is_dir() else None
 
     def _stdin(self) -> bytes:
         """git-credential request body: ``key=value`` lines + blank terminator."""
@@ -441,7 +475,13 @@ class CommandInjector(TokenInjector):
             return fields.get(self.spec.field_name)
         return _token_from(out)
 
-    async def _run_command(self, argv: list[str]) -> tuple[str | None, bool]:
+    async def _run_command(
+        self,
+        argv: list[str],
+        *,
+        env: dict[str, str] | None = None,
+        cwd: str | None = None,
+    ) -> tuple[str | None, bool]:
         """Run the mint command once. Returns ``(token_or_None, hard_failed)``.
 
         ``hard_failed`` is True only for a *tooling* failure -- timeout, missing
@@ -461,6 +501,8 @@ class CommandInjector(TokenInjector):
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                env=env,
+                cwd=cwd,
                 **windowless_daemon_kwargs(),  # Windows: no console window;
                                                 # POSIX: own process group so a
                                                 # multi-process mint command can
@@ -508,7 +550,12 @@ class CommandInjector(TokenInjector):
             self.last_failure = "auth command returned no token"
         return token, False
 
-    async def _run_repair(self) -> bool:
+    async def _run_repair(
+        self,
+        *,
+        env: dict[str, str] | None = None,
+        cwd: str | None = None,
+    ) -> bool:
         """Run the configured ``auth.repair`` command once; True on a clean exit.
 
         A repair (e.g. reinstalling/refreshing the mint tooling) takes no
@@ -516,7 +563,7 @@ class CommandInjector(TokenInjector):
         under its own generous timeout. Its stdout is discarded; only bounded
         stderr is logged, and only when the repair itself fails.
         """
-        argv = resolve_argv(self.spec.repair)
+        argv = resolve_argv(self.spec.repair, path=env.get("PATH") if env else None)
         log.warning("auth command failed; running repair once: %s", argv[0])
         proc: asyncio.subprocess.Process | None = None
         try:
@@ -525,6 +572,8 @@ class CommandInjector(TokenInjector):
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                env=env,
+                cwd=cwd,
                 **windowless_daemon_kwargs(),  # same tree-reapable launch as the
                                                 # mint command above
             )
@@ -561,10 +610,12 @@ class CommandInjector(TokenInjector):
         argv = self.spec.command
         if not argv:
             return None
-        # Resolve argv[0] so a .cmd/.bat credential binstub (e.g. vault.cmd)
-        # spawns on Windows -- create_subprocess_exec only auto-appends .exe.
-        argv = resolve_argv(argv)
-        token, hard_failed = await self._run_command(argv)
+        # Resolve argv[0] against the sanitized inherited PATH so .cmd/.bat
+        # credential binstubs (e.g. agent-vault.cmd) spawn reliably on Windows.
+        child_env = self._child_env()
+        child_cwd = self._child_cwd()
+        argv = resolve_argv(argv, path=child_env.get("PATH"))
+        token, hard_failed = await self._run_command(argv, env=child_env, cwd=child_cwd)
         if not hard_failed:
             return token
         # Self-heal (opt-in): when the mint command *hard-fails* and a ``repair``
@@ -572,8 +623,8 @@ class CommandInjector(TokenInjector):
         # browser-minting bridge recover from broken tooling (e.g. an out-of-date
         # Playwright that can't drive an updated Edge) instead of just yielding no
         # token. Strictly bounded -- a single repair + single retry, never a loop.
-        if self.spec.repair and await self._run_repair():
-            token, hard_failed = await self._run_command(argv)
+        if self.spec.repair and await self._run_repair(env=child_env, cwd=child_cwd):
+            token, hard_failed = await self._run_command(argv, env=child_env, cwd=child_cwd)
             if not hard_failed:
                 return token
         return None
@@ -591,7 +642,13 @@ def _build_one(spec: AuthSpec, cfg: BridgeConfig) -> AuthInjector:
     if kind == "gh":
         return GhInjector(spec, timeout=cfg.timeout)
     if kind == "command":
-        return CommandInjector(spec, timeout=cfg.timeout)
+        return CommandInjector(
+            spec,
+            timeout=cfg.timeout,
+            owner_repo=cfg.owner_repo,
+            owner_repo_root=cfg.owner_repo_root,
+            inherited_path=cfg.inherited_path,
+        )
     if kind == "git-credential":
         host = urlsplit(cfg.server.url or "").hostname or ""
         return GitCredentialInjector(spec, host=host, timeout=cfg.timeout)

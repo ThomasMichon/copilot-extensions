@@ -50,7 +50,7 @@ def no_window_creationflags() -> int:
 
 
 
-def resolve_argv(argv: Sequence[str]) -> list[str]:
+def resolve_argv(argv: Sequence[str], *, path: str | None = None) -> list[str]:
     """Return ``argv`` with ``argv[0]`` resolved to a full executable path.
 
     Uses :func:`shutil.which` (``PATHEXT``-aware on Windows) so ``.cmd``/``.bat``
@@ -60,7 +60,7 @@ def resolve_argv(argv: Sequence[str]) -> list[str]:
     out = list(argv)
     if not out:
         return out
-    resolved = shutil.which(out[0])
+    resolved = shutil.which(out[0], path=path) if path is not None else shutil.which(out[0])
     if resolved:
         out[0] = resolved
     return out
