@@ -8,6 +8,7 @@ from collections.abc import Callable, Collection, Iterable
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from types import MappingProxyType
+from urllib.parse import urlsplit
 
 from .watch_contract import PRSnapshot
 from .watch_provider import command_path, fetch_snapshot
@@ -530,7 +531,12 @@ class ReplayObserver:
 
     @staticmethod
     def _population_cooldown_bucket(identity: RepositoryIdentity) -> tuple[str, str, str]:
-        return (identity.provider, identity.endpoint.rstrip("/").casefold(), identity.namespace)
+        parsed = urlsplit(identity.endpoint)
+        host = (parsed.hostname or "").casefold()
+        port = parsed.port or (443 if parsed.scheme.casefold() == "https" else 80)
+        authority = f"{host}:{port}" if host else identity.endpoint.rstrip("/")
+        canonical_endpoint = f"{parsed.scheme.casefold()}://{authority}{parsed.path.rstrip('/')}"
+        return (identity.provider, canonical_endpoint, identity.namespace)
 
     def _record_population_cooldown(self, bucket: tuple[str, str, str], seconds: int) -> None:
         hold_until = time.monotonic() + seconds

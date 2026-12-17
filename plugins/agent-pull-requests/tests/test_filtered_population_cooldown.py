@@ -237,3 +237,21 @@ def test_cooldown_applies_across_same_endpoint_repos_even_if_subscriber_withdraw
         if "--contract" not in json.loads(line)
     ]
     assert len(pop_calls_after) == 2 and pop_calls_after[1][2] == second_id.repo
+
+
+def test_cooldown_bucket_normalizes_default_https_port_and_preserves_path_case() -> None:
+    plain = RepositoryIdentity("ns", "azure-devops", "https://dev.azure.com/ExampleOrg", "a", "Project/repo-a")
+    explicit_port = RepositoryIdentity(
+        "ns", "azure-devops", "https://DEV.AZURE.COM:443/ExampleOrg", "b", "Project/repo-b",
+    )
+    other_case_path = RepositoryIdentity(
+        "ns", "azure-devops", "https://dev.azure.com/exampleorg", "c", "Project/repo-c",
+    )
+    assert (
+        ReplayObserver._population_cooldown_bucket(plain)
+        == ReplayObserver._population_cooldown_bucket(explicit_port)
+    )
+    assert (
+        ReplayObserver._population_cooldown_bucket(plain)
+        != ReplayObserver._population_cooldown_bucket(other_case_path)
+    )

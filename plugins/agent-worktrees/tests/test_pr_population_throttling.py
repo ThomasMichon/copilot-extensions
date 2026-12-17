@@ -229,6 +229,35 @@ def test_retry_after_preserved_on_malformed_body_and_v1_omits_field(
     assert v1["version"] == 1 and "retry_after_seconds" not in v1
 
 
+def test_curl_transfer_error_still_preserves_retry_after_header(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def truncated_429(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            argv, 18, _http(429, '{"truncated', headers=[("Retry-After", "90")]), "partial file",
+        )
+
+    monkeypatch.setattr(pop, "run_cli", truncated_429)
+    res_429 = pop.population(
+        "azure-devops", REPO, api_base=ENDPOINT, expression=_expr(),
+        credential_source=_cred([]), result_version=2,
+    )
+    assert res_429["outcome"] == "unavailable" and res_429["error"] == "rate_limited"
+    assert res_429["retry_after_seconds"] == 90
+
+    def truncated_200(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            argv, 18, _http(200, '{"truncated', headers=[("Retry-After", "55")]), "partial file",
+        )
+
+    monkeypatch.setattr(pop, "run_cli", truncated_200)
+    res_200 = pop.population(
+        "azure-devops", REPO, api_base=ENDPOINT, expression=_expr(),
+        credential_source=_cred([]), result_version=2,
+    )
+    assert res_200["outcome"] == "unavailable" and res_200["retry_after_seconds"] == 55
+
+
 def test_contract_advertises_result_versions_and_cli_accepts_result_version_2(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:

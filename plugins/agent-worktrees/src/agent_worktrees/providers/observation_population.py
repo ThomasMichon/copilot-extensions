@@ -184,7 +184,13 @@ def _read(url: str, credentials: ObservationCredentials, deadline: float) -> tup
         max_stdout_bytes=MAX_BYTES + MAX_HEADER_BYTES, max_stderr_bytes=8192,
     )
     if result.returncode or time.monotonic() >= deadline:
-        raise _ReadError("population read unavailable")
+        try:
+            err_status, _, err_retry = _parse_http_response(result.stdout, now=time.time())
+        except _ReadError:
+            err_status, err_retry = 0, None
+        if err_status in (429, 503):
+            raise _RateLimited(err_retry or DEFAULT_RATE_LIMIT_SECONDS)
+        raise _ReadError("population read unavailable", retry_after=err_retry)
     status, body, retry_after = _parse_http_response(result.stdout, now=time.time())
     if status in (429, 503):
         raise _RateLimited(retry_after or DEFAULT_RATE_LIMIT_SECONDS)
