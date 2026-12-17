@@ -729,6 +729,14 @@ def shell_segments(cmd: str, tool: str) -> list[str]:
         ):
             line_comment = True
         elif (
+            posix_escapes
+            and cmd.startswith("$(", index)
+            and (end := _shell_expression_end(cmd, index, "$(", tool)) is not None
+        ):
+            current.append(cmd[index:end])
+            index = end
+            continue
+        elif (
             (
                 lower_tool in {"bash", "sh", "powershell", "pwsh"}
                 and cmd.startswith("$(", index)

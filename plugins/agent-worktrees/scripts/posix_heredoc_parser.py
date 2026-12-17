@@ -527,24 +527,58 @@ def _split_pipe_stages_with_spans(pipeline: str, base_offset: int) -> list[tuple
     return stages
 
 
+_SAFE_NON_INTERPRETER_DATA_EXES = frozenset({
+    "cat", "tee", "gh", "agent-pull-requests", "agent-worktrees",
+    "printf", "echo", "head", "tail", "wc", "grep", "rg", "sed", "tr", "sort", "uniq",
+    "cut", "paste", "jq", "base64", "sha256sum", "md5sum", "git", "curl", "http",
+    "cp", "mv", "diff", "patch", "true", "false", ":",
+})
 _INPUT_REDIR_RE = re.compile(
-    r"(?:^|(?<=[\s;|&({}]))(?P<fd>\d+)?(?P<op><<<|<<|<&|<>|<)(?P<dup>\d+|-)?",
+    r"(?:(?P<fd>\d+))?(?P<op><<<|<<|<&|<>|<)[ \t]*(?P<dup>\d+|-)?",
 )
+
+
+def _strip_unquoted_comment(line: str) -> str:
+    """Strip a trailing unquoted POSIX ``# ...`` comment from ``line``, preserving offsets."""
+    quote: str | None = None
+    i = 0
+    while i < len(line):
+        ch = line[i]
+        if quote:
+            if ch == "\\" and quote == '"' and i + 1 < len(line):
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < len(line):
+            i += 2
+            continue
+        if ch in {"'", '"'}:
+            quote = ch
+            i += 1
+            continue
+        if ch == "#" and (i == 0 or line[i - 1].isspace() or line[i - 1] in ";|&({}"):
+            return line[:i]
+        i += 1
+    return line
 
 
 def _stage_effective_stdin(
     stage_text: str,
     stage_start: int,
     heredocs_by_offset: dict[int, int],
-) -> tuple[int | None, bool]:
+) -> tuple[int | None, bool, bool]:
     """Simulate left-to-right input redirections on one simple command stage.
 
-    Returns ``(effective_stdin_heredoc_idx, stdin_explicitly_redirected)``.
+    Returns ``(effective_stdin_heredoc_idx, stdin_redirected, has_fd_dup)``.
     """
     fd_source: dict[int, int | None] = {}
     stdin_redirected = False
-    # Strip quoted literals before matching redirection operators (preserve offsets via spaces).
-    masked = list(stage_text)
+    has_fd_dup = False
+    clean_stage = _strip_unquoted_comment(stage_text)
+    masked = list(clean_stage)
     quote: str | None = None
     i = 0
     while i < len(masked):
@@ -572,7 +606,14 @@ def _stage_effective_stdin(
         i += 1
     scan_text = "".join(masked)
     for m in _INPUT_REDIR_RE.finditer(scan_text):
-        fd = int(m.group("fd")) if m.group("fd") is not None else 0
+        fd_raw = m.group("fd")
+        fd_start = m.start("fd") if fd_raw is not None else m.start("op")
+        if fd_raw is not None and fd_start > 0 and not (
+            scan_text[fd_start - 1].isspace() or scan_text[fd_start - 1] in ";|&({}"
+        ):
+            fd = 0
+        else:
+            fd = int(fd_raw) if fd_raw is not None else 0
         op = m.group("op")
         op_abs = stage_start + m.start("op")
         if fd == 0:
@@ -580,6 +621,7 @@ def _stage_effective_stdin(
         if op == "<<":
             fd_source[fd] = heredocs_by_offset.get(op_abs)
         elif op == "<&":
+            has_fd_dup = True
             dup = m.group("dup")
             if dup is not None and dup.isdigit():
                 fd_source[fd] = fd_source.get(int(dup))
@@ -587,10 +629,31 @@ def _stage_effective_stdin(
                 fd_source[fd] = None
         else:
             fd_source[fd] = None
-    return fd_source.get(0), stdin_redirected
+    return fd_source.get(0), stdin_redirected, has_fd_dup
 
 
-def _stage_shell(
+def _cat_reads_stdin(tokens: list[str]) -> bool:
+    """Return True iff ``cat``/``head``/``tail`` reads stdin rather than file operands."""
+    i = 1
+    after_dd = False
+    has_file = False
+    while i < len(tokens):
+        tok = tokens[i]
+        if not after_dd and tok == "--":
+            after_dd = True
+            i += 1
+            continue
+        if not after_dd and tok.startswith("-") and tok != "-":
+            i += 1
+            continue
+        if tok == "-":
+            return True
+        has_file = True
+        i += 1
+    return not has_file
+
+
+def _stage_invocation(
     stage_text: str,
     shell: str,
     scan_budget: list[int],
@@ -598,17 +661,62 @@ def _stage_shell(
     *,
     command_groups: Callable[[str, str], list[str]],
     literal_invocation: Callable[[str, str, list[int], dict[str, str]], list[str]],
-) -> tuple[str | None, str]:
-    """Return ``(stdin_shell_or_None, first_executable_basename)`` for one pipe stage."""
-    first_exe = ""
-    for group in command_groups(stage_text, shell):
-        tokens = literal_invocation(group, shell, scan_budget, dict(inherited))
-        if tokens and not first_exe:
-            first_exe = os.path.basename(tokens[0]).lower()
-        target = posix_shell_reads_stdin(tokens)
-        if target is not None:
-            return target, first_exe
-    return None, first_exe
+) -> tuple[str | None, list[str], dict[str, str]]:
+    """Return ``(stdin_shell_or_None, tokens, effective_assignments)`` for one pipe stage."""
+    # Strip trailing comments and normalize continuations + compact redirections.
+    cleaned = _strip_unquoted_comment(stage_text)
+    cleaned = re.sub(r"\\\r?\n", "", cleaned)
+    # Remove redirections like `3<<'EOF'`, `<<'EOF'`, `<& 3`, `</dev/null` from argv tokens.
+    _word = r"""(?:'[^']*'|"[^"]*"|\\.|[^\s;|&()<>]+)"""
+    arg_text = re.sub(
+        rf"""(?:(?<=^)|(?<=[\s;|&({{}}]))\d*(?:<<<\s*{_word}|<<-?\s*{_word}|<&\s*(?:\d+|-)|<>\s*{_word}|<\s*{_word})""",
+        " ",
+        cleaned,
+    )
+    arg_text = re.sub(rf"(?<=\S)<<-?\s*{_word}", " ", arg_text)
+    all_tokens: list[str] = []
+    assignments = dict(inherited)
+    for group in command_groups(arg_text, shell):
+        local_env = dict(inherited)
+        tokens = literal_invocation(group, shell, scan_budget, local_env)
+        if tokens:
+            # Capture inline `env KEY=VAL ...` assignments as well.
+            idx = 0
+            while idx < len(tokens) and os.path.basename(tokens[idx]).lower() == "env":
+                idx += 1
+                while idx < len(tokens):
+                    t = tokens[idx]
+                    if t == "--":
+                        idx += 1
+                        break
+                    if t in {"-u", "--unset"} and idx + 1 < len(tokens):
+                        local_env[tokens[idx + 1].upper()] = ""
+                        idx += 2
+                        continue
+                    if t.startswith("--unset="):
+                        local_env[t.split("=", 1)[1].upper()] = ""
+                        idx += 1
+                        continue
+                    if t in {"-i", "--ignore-environment"}:
+                        local_env = {k: "" for k in local_env}
+                        idx += 1
+                        continue
+                    if t.startswith("-"):
+                        idx += 1
+                        continue
+                    if "=" in t and not t.startswith("="):
+                        k, v = t.split("=", 1)
+                        local_env[k] = v
+                        idx += 1
+                        continue
+                    break
+            if not all_tokens:
+                all_tokens = tokens
+                assignments = local_env
+            target = posix_shell_reads_stdin(tokens)
+            if target is not None:
+                return target, tokens, local_env
+    return None, all_tokens, assignments
 
 
 def process_posix_heredocs(
@@ -626,6 +734,8 @@ def process_posix_heredocs(
 ) -> str:
     """Strip POSIX heredoc payloads from ``command`` and queue executable expansions/stdin."""
     _ = shell_segments
+    # Fold backslash-newline continuations outside quotes on non-heredoc lines first?
+    # Keep raw offsets intact for posix_strip_heredocs, then analyze headers cleanly.
     stripped, heredocs, unterminated = posix_strip_heredocs(
         command, expr_end=expr_end, scan_budget=scan_budget,
     )
@@ -646,30 +756,56 @@ def process_posix_heredocs(
     # For each distinct header occurrence, resolve each pipeline and pipe stage independently.
     queued: set[tuple[int, str]] = set()
     for _hid, (header_line, offset_map) in by_header.items():
-        for p_start, _p_end, p_text in split_top_level_pipelines_with_spans(header_line):
+        clean_header = _strip_unquoted_comment(header_line)
+        trimmed = clean_header.rstrip()
+        trailing_pipe = trimmed.endswith("|") and not trimmed.endswith("||")
+        for p_start, _p_end, p_text in split_top_level_pipelines_with_spans(clean_header):
             if "<<" not in p_text:
                 continue
             stages = _split_pipe_stages_with_spans(p_text, p_start)
             pipe_carry: int | None = None
+            pipe_env: dict[str, str] = dict(inherited)
             for s_start, _s_end, s_text in stages:
-                eff_idx, stdin_redir = _stage_effective_stdin(s_text, s_start, offset_map)
+                eff_idx, stdin_redir, _has_dup = _stage_effective_stdin(
+                    s_text, s_start, offset_map,
+                )
                 effective_in = eff_idx if stdin_redir else pipe_carry
-                target_shell, exe = _stage_shell(
+                target_shell, tokens, stage_env = _stage_invocation(
                     s_text, shell, scan_budget, inherited,
                     command_groups=command_groups, literal_invocation=literal_invocation,
                 )
+                exe = os.path.basename(tokens[0]).lower() if tokens else ""
                 if target_shell is not None and effective_in is not None:
                     key = (effective_in, target_shell)
                     if key not in queued:
                         queued.add(key)
                         substitutions[0] = True
-                        pending.append((heredocs[effective_in][2], target_shell, dict(inherited)))
-                # Pass stdin heredoc downstream only through stdin-forwarding filters.
-                pipe_carry = (
-                    effective_in
-                    if exe in {"cat", "tee", "sed", "tr", "head", "tail"}
-                    else None
+                        pending.append((heredocs[effective_in][2], target_shell, dict(stage_env)))
+                elif (
+                    effective_in is not None
+                    and exe not in _SAFE_NON_INTERPRETER_DATA_EXES
+                    and not (exe in {"bash", "sh"} and target_shell is None)
+                ):
+                    # Fail closed for unknown/obfuscated commands (e.g. `ba\\\nsh` or `eval`).
+                    key = (effective_in, shell)
+                    if key not in queued:
+                        queued.add(key)
+                        substitutions[0] = True
+                        pending.append((heredocs[effective_in][2], shell, dict(stage_env)))
+                forwards = (
+                    (exe in {"cat", "head", "tail"} and _cat_reads_stdin(tokens))
+                    or exe in {"tee", "sed", "tr"}
                 )
+                pipe_carry = effective_in if forwards else None
+                pipe_env = dict(stage_env)
+            # If the pipeline continues across a newline (`cat <<'EOF' |\n...\nEOF\nbash`),
+            # fail closed by queueing any carried stdin heredoc as shell source.
+            if trailing_pipe and pipe_carry is not None:
+                key = (pipe_carry, shell)
+                if key not in queued:
+                    queued.add(key)
+                    substitutions[0] = True
+                    pending.append((heredocs[pipe_carry][2], shell, dict(pipe_env)))
     return stripped
 
 

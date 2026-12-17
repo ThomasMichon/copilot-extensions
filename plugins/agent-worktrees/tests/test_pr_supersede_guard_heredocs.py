@@ -176,3 +176,40 @@ def test_repeated_headers_pipeline_ownership_and_fd_redirection_order() -> None:
     # 4. `bash <<'EOF' </dev/null` overrides stdin so heredoc is not executed.
     overridden = "bash <<'EOF' </dev/null\ngh pr close 203 --repo example/other\nEOF\n"
     assert _decide(overridden, tool="bash") is None
+
+
+def test_unquoted_sub_compact_redirs_continuations_comments_env_and_multiline_pipes() -> None:
+    # 1. Unquoted $(...) containing heredoc with apostrophe before close.
+    unq_sub = (
+        "printf '%s' $(cat <<'EOF'\nDon't close gh\nEOF\n); "
+        "gh pr close 203 --repo example/other"
+    )
+    res1 = _decide(unq_sub, tool="bash")
+    assert res1 is not None and res1["permissionDecision"] == "deny"
+
+    # 2. Compact `bash<<'EOF'` and spaced `3<<'EOF' <& 3`.
+    for cmd in (
+        "bash<<'EOF'\ngh pr close 203 --repo example/other\nEOF\n",
+        "bash 3<<'EOF' <& 3\ngh pr close 203 --repo example/other\nEOF\n",
+        "ba\\\nsh <<'EOF'\ngh pr close 203 --repo example/other\nEOF\n",
+        "bash <<'EOF' # a script\ngh pr close 203 --repo example/other\nEOF\n",
+        "cat <<'EOF' |\ngh pr close 203 --repo example/other\nEOF\nbash\n",
+    ):
+        res = _decide(cmd, tool="bash")
+        assert res is not None and res["permissionDecision"] == "deny", cmd
+
+    # 3. Environment assignments (`GH_REPO` / `GH_HOST`) preserved when scanning heredoc.
+    attempts_repo, _ = guard._find_close_attempts(
+        "env GH_REPO=example/other bash <<'EOF'\ngh pr close 203\nEOF\n",
+    )
+    assert attempts_repo == [{"number": 203, "repo": "example/other"}]
+    attempts_host, _ = guard._find_close_attempts(
+        "env GH_HOST=ghe.example bash <<'EOF'\ngh pr close 203 -R example/other\nEOF\n",
+    )
+    assert attempts_host == [{"number": 203, "repo": "ghe.example/example/other"}]
+
+    # 4. `cat /dev/null <<'EOF' | bash` does NOT forward stdin -> allowed.
+    assert _decide(
+        "cat /dev/null <<'EOF' | bash\ngh pr close 203 --repo example/other\nEOF\n",
+        tool="bash",
+    ) is None
