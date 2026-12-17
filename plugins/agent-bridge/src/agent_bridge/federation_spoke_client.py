@@ -10,7 +10,7 @@ import secrets
 import ssl
 import time
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Coroutine
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 import httpx
@@ -97,6 +97,9 @@ class FederationSpokeClient:
         max_queue_size: int = _OUTBOUND_QUEUE_MAX,
         max_concurrent_rpcs: int = _MAX_CONCURRENT_RPCS,
         rpc_admission_cap: int = _RPC_ADMISSION_CAP,
+        reply_queue_cap: int | None = None,
+        ws_send_timeout_s: float | None = None,
+        command_read_timeout_s: float | None = None,
     ) -> None:
         self.config = config
         self.spoke_id = spoke_id
@@ -109,17 +112,25 @@ class FederationSpokeClient:
         self._max_queue_size = max(16, max_queue_size)
         self._max_rpc_workers = max(1, max_concurrent_rpcs)
         self._rpc_admission_cap = max(1, rpc_admission_cap)
+        self._reply_queue_cap = max(
+            1,
+            reply_queue_cap if reply_queue_cap is not None else max(self._rpc_admission_cap * 2, 16),
+        )
+        self._ws_send_timeout_s = ws_send_timeout_s
+        self._command_read_timeout_s = command_read_timeout_s
 
         self._outbound: asyncio.Queue[dict[str, Any]] = asyncio.Queue(
             maxsize=self._max_queue_size
         )
-        self._rpc_queue: asyncio.Queue[
-            tuple[RpcRequestFrame, str, asyncio.Future[RpcResponseFrame]]
-        ] = asyncio.Queue(maxsize=self._rpc_admission_cap)
-        self._rpc_inflight: dict[str, tuple[str, asyncio.Future[RpcResponseFrame]]] = {}
+        self._rpc_queue: asyncio.Queue[tuple[RpcRequestFrame, str]] = asyncio.Queue(
+            maxsize=self._rpc_admission_cap
+        )
+        self._rpc_inflight: dict[str, str] = {}
         self._rpc_results: OrderedDict[str, tuple[str, RpcResponseFrame]] = OrderedDict()
         self._rpc_workers: list[asyncio.Task[None]] = []
-        self._reply_tasks: set[asyncio.Task[None]] = set()
+        self._active_reply_queue: asyncio.Queue[RpcResponseFrame] | None = None
+        self._active_reply_ids: set[tuple[str, int]] | None = None
+        self._reply_dropped_count: int = 0
 
         self._stop_event = asyncio.Event()
         self._reconnect_event = asyncio.Event()
@@ -151,6 +162,10 @@ class FederationSpokeClient:
     def hub_epoch(self) -> str | None:
         return self._hub_epoch
 
+    @property
+    def reply_dropped_count(self) -> int:
+        return self._reply_dropped_count
+
     def consume_overflow_flag(self) -> bool:
         flag = self._overflowed
         self._overflowed = False
@@ -181,7 +196,7 @@ class FederationSpokeClient:
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await task
-        await self._cancel_reply_tasks()
+        self._clear_active_replies()
         await self._stop_rpc_workers()
 
     async def wait_connected(self, timeout: float = 10.0) -> bool:
@@ -247,30 +262,47 @@ class FederationSpokeClient:
             await asyncio.gather(*workers, return_exceptions=True)
         while not self._rpc_queue.empty():
             try:
-                frame, _fp, fut = self._rpc_queue.get_nowait()
-                if not fut.done():
-                    fut.set_result(
-                        RpcResponseFrame(
-                            rpc_id=frame.rpc_id,
-                            status_code=503,
-                            error="Spoke federation runtime stopping",
-                        )
-                    )
+                self._rpc_queue.get_nowait()
+                self._rpc_queue.task_done()
             except asyncio.QueueEmpty:
                 break
-        for _rpc_id, (_fp, fut) in list(self._rpc_inflight.items()):
-            if not fut.done():
-                fut.cancel()
         self._rpc_inflight.clear()
 
-    async def _cancel_reply_tasks(self) -> None:
-        if not self._reply_tasks:
-            return
-        tasks = list(self._reply_tasks)
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        self._reply_tasks.clear()
+    def _clear_active_replies(self) -> None:
+        reply_q = self._active_reply_queue
+        if reply_q is not None:
+            while not reply_q.empty():
+                try:
+                    reply_q.get_nowait()
+                    reply_q.task_done()
+                except asyncio.QueueEmpty:
+                    break
+        if self._active_reply_ids is not None:
+            self._active_reply_ids.clear()
+        self._active_reply_queue = None
+        self._active_reply_ids = None
+
+    def _enqueue_reply(self, resp: RpcResponseFrame) -> bool:
+        """Enqueue one RPC reply into the active bounded reply queue, coalescing duplicates."""
+        reply_q = self._active_reply_queue
+        reply_ids = self._active_reply_ids
+        if reply_q is None or reply_ids is None:
+            return False
+        key = (resp.rpc_id, resp.status_code)
+        if key in reply_ids:
+            return True
+        try:
+            reply_q.put_nowait(resp)
+        except asyncio.QueueFull:
+            self._reply_dropped_count += 1
+            log.warning(
+                "Federation RPC reply queue saturated (cap=%d); dropping reply for %s",
+                self._reply_queue_cap,
+                resp.rpc_id,
+            )
+            return False
+        reply_ids.add(key)
+        return True
 
     def _cache_rpc_result(self, rpc_id: str, fingerprint: str, response: RpcResponseFrame) -> None:
         self._rpc_results[rpc_id] = (fingerprint, response)
@@ -280,7 +312,7 @@ class FederationSpokeClient:
 
     async def _rpc_worker_loop(self) -> None:
         while not self._stop_event.is_set():
-            frame, fingerprint, fut = await self._rpc_queue.get()
+            frame, fingerprint = await self._rpc_queue.get()
             try:
                 try:
                     resp = await self._rpc_handler(frame)
@@ -300,86 +332,67 @@ class FederationSpokeClient:
                         error=f"Spoke RPC execution failed: {exc}",
                     )
                 self._cache_rpc_result(frame.rpc_id, fingerprint, resp)
-                if not fut.done():
-                    fut.set_result(resp)
+                self._enqueue_reply(resp)
             finally:
                 self._rpc_inflight.pop(frame.rpc_id, None)
                 self._rpc_queue.task_done()
 
-    def _admit_rpc(
-        self,
-        frame: RpcRequestFrame,
-        send_reply: Callable[[RpcResponseFrame], Awaitable[None]],
-    ) -> None:
-        """Admit an inbound RPC with idempotency, coalescing, and bounded backpressure."""
+    def _admit_rpc(self, frame: RpcRequestFrame) -> None:
+        """Admit an inbound RPC with idempotency, coalescing, and bounded reply delivery."""
         fingerprint = _rpc_fingerprint(frame)
-
-        def _send_later(coro: Coroutine[Any, Any, None]) -> None:
-            task: asyncio.Task[None] = asyncio.create_task(
-                coro, name=f"federation-rpc-reply-{frame.rpc_id}"
-            )
-            self._reply_tasks.add(task)
-            task.add_done_callback(self._reply_tasks.discard)
-
-        async def _deliver(resp: RpcResponseFrame) -> None:
-            with contextlib.suppress(Exception, asyncio.CancelledError):
-                await send_reply(resp)
 
         cached = self._rpc_results.get(frame.rpc_id)
         if cached is not None:
             cached_fp, cached_resp = cached
             if cached_fp != fingerprint:
-                conflict = RpcResponseFrame(
-                    rpc_id=frame.rpc_id,
-                    status_code=409,
-                    error="Conflicting reuse of rpc_id with different request payload",
+                self._enqueue_reply(
+                    RpcResponseFrame(
+                        rpc_id=frame.rpc_id,
+                        status_code=409,
+                        error="Conflicting reuse of rpc_id with different request payload",
+                    )
                 )
-                _send_later(_deliver(conflict))
                 return
             self._rpc_results.move_to_end(frame.rpc_id)
-            _send_later(_deliver(cached_resp))
+            self._enqueue_reply(cached_resp)
             return
 
-        inflight = self._rpc_inflight.get(frame.rpc_id)
-        if inflight is not None:
-            inflight_fp, existing_fut = inflight
+        inflight_fp = self._rpc_inflight.get(frame.rpc_id)
+        if inflight_fp is not None:
             if inflight_fp != fingerprint:
-                conflict = RpcResponseFrame(
-                    rpc_id=frame.rpc_id,
-                    status_code=409,
-                    error="Conflicting reuse of in-flight rpc_id with different request payload",
+                self._enqueue_reply(
+                    RpcResponseFrame(
+                        rpc_id=frame.rpc_id,
+                        status_code=409,
+                        error="Conflicting reuse of in-flight rpc_id with different request payload",
+                    )
                 )
-                _send_later(_deliver(conflict))
-                return
-
-            async def _await_existing() -> None:
-                with contextlib.suppress(Exception, asyncio.CancelledError):
-                    resp = await asyncio.shield(existing_fut)
-                    await send_reply(resp)
-
-            _send_later(_await_existing())
+            # Identical duplicate of an in-flight RPC coalesces onto the single worker reply.
             return
 
-        loop = asyncio.get_running_loop()
-        fut: asyncio.Future[RpcResponseFrame] = loop.create_future()
         try:
-            self._rpc_queue.put_nowait((frame, fingerprint, fut))
+            self._rpc_queue.put_nowait((frame, fingerprint))
         except asyncio.QueueFull:
-            overload = RpcResponseFrame(
-                rpc_id=frame.rpc_id,
-                status_code=503,
-                error="Spoke RPC admission queue saturated; retry shortly",
+            self._enqueue_reply(
+                RpcResponseFrame(
+                    rpc_id=frame.rpc_id,
+                    status_code=503,
+                    error="Spoke RPC admission queue saturated; retry shortly",
+                )
             )
-            _send_later(_deliver(overload))
             return
-        self._rpc_inflight[frame.rpc_id] = (fingerprint, fut)
+        self._rpc_inflight[frame.rpc_id] = fingerprint
 
-        async def _await_and_reply() -> None:
-            with contextlib.suppress(Exception, asyncio.CancelledError):
-                resp = await asyncio.shield(fut)
-                await send_reply(resp)
-
-        _send_later(_await_and_reply())
+    async def _drain_http_replies(
+        self, reply_queue: asyncio.Queue[RpcResponseFrame], *, timeout: float = 5.0
+    ) -> None:
+        deadline = time.monotonic() + timeout
+        while not self._stop_event.is_set() and not self._reconnect_event.is_set():
+            if not self._rpc_inflight and reply_queue.empty():
+                return
+            if time.monotonic() >= deadline:
+                return
+            await asyncio.sleep(0.01)
 
     async def _run_loop(self) -> None:
         backoff = self.config.reconnect_min_s
@@ -413,7 +426,7 @@ class FederationSpokeClient:
                 was_connected = self._connected_event.is_set()
                 self._connected_event.clear()
                 self._transport_mode = "disconnected"
-                await self._cancel_reply_tasks()
+                self._clear_active_replies()
                 if was_connected and self._on_disconnected is not None:
                     with contextlib.suppress(Exception):
                         await self._on_disconnected()
@@ -483,7 +496,7 @@ class FederationSpokeClient:
         try:
             self._clear_outbound()
             hello = self._build_hello()
-            await ws.send(hello.model_dump_json())
+            await asyncio.wait_for(ws.send(hello.model_dump_json()), timeout=15.0)
             raw_ack = await asyncio.wait_for(ws.recv(), timeout=15.0)
             ack = parse_wire_frame(json.loads(raw_ack))
             if not isinstance(ack, HelloAckFrame):
@@ -492,23 +505,50 @@ class FederationSpokeClient:
             self._hub_epoch = ack.hub_epoch
             self._transport_mode = "ws"
             self._last_error = None
-            self._connected_event.set()
             if self._on_connected is not None:
                 await self._on_connected(ack)
+            self._connected_event.set()
 
             send_lock = asyncio.Lock()
             last_pong_at = time.monotonic()
             ack_hb = ack.heartbeat_interval_s or self.config.heartbeat_interval_s
             hb_interval = max(1.0, min(self.config.heartbeat_interval_s, ack_hb))
             pong_deadline = max(hb_interval * 3.0, 30.0)
+            send_timeout = (
+                self._ws_send_timeout_s
+                if self._ws_send_timeout_s is not None
+                else max(5.0, min(hb_interval, 15.0))
+            )
+
+            reply_queue: asyncio.Queue[RpcResponseFrame] = asyncio.Queue(
+                maxsize=self._reply_queue_cap
+            )
+            reply_ids: set[tuple[str, int]] = set()
+            self._active_reply_queue = reply_queue
+            self._active_reply_ids = reply_ids
 
             async def _send_json(payload: dict[str, Any]) -> None:
                 raw = json.dumps(payload, separators=(",", ":"), default=str)
-                async with send_lock:
-                    await ws.send(raw)
+                await asyncio.wait_for(send_lock.acquire(), timeout=send_timeout)
+                try:
+                    await asyncio.wait_for(ws.send(raw), timeout=send_timeout)
+                finally:
+                    send_lock.release()
 
             async def _send_rpc_reply(resp: RpcResponseFrame) -> None:
                 await _send_json(resp.model_dump(mode="json"))
+
+            async def _reply_loop() -> None:
+                while not self._stop_event.is_set() and not self._reconnect_event.is_set():
+                    try:
+                        resp = await asyncio.wait_for(reply_queue.get(), timeout=0.5)
+                    except asyncio.TimeoutError:
+                        continue
+                    reply_ids.discard((resp.rpc_id, resp.status_code))
+                    try:
+                        await _send_rpc_reply(resp)
+                    finally:
+                        reply_queue.task_done()
 
             async def _rx_loop() -> None:
                 nonlocal last_pong_at
@@ -527,7 +567,7 @@ class FederationSpokeClient:
                         last_pong_at = time.monotonic()
                         await _send_json(PongFrame(spoke_id=self.spoke_id).model_dump(mode="json"))
                     elif isinstance(frame, RpcRequestFrame):
-                        self._admit_rpc(frame, _send_rpc_reply)
+                        self._admit_rpc(frame)
 
             async def _tx_loop() -> None:
                 while not self._stop_event.is_set() and not self._reconnect_event.is_set():
@@ -553,25 +593,32 @@ class FederationSpokeClient:
             tasks = [
                 asyncio.create_task(_rx_loop(), name=f"fed-ws-rx-{self.spoke_id}"),
                 asyncio.create_task(_tx_loop(), name=f"fed-ws-tx-{self.spoke_id}"),
+                asyncio.create_task(_reply_loop(), name=f"fed-ws-reply-{self.spoke_id}"),
                 asyncio.create_task(_heartbeat_loop(), name=f"fed-ws-hb-{self.spoke_id}"),
             ]
             stop_wait = asyncio.create_task(self._stop_event.wait())
             reconnect_wait = asyncio.create_task(self._reconnect_event.wait())
-            done, pending = await asyncio.wait(
-                [*tasks, stop_wait, reconnect_wait], return_when=asyncio.FIRST_COMPLETED
-            )
-            for t in pending:
-                t.cancel()
-            await asyncio.gather(*pending, return_exceptions=True)
+            all_tasks = [*tasks, stop_wait, reconnect_wait]
+            done: set[asyncio.Task[Any]] = set()
+            try:
+                done, _pending = await asyncio.wait(
+                    all_tasks, return_when=asyncio.FIRST_COMPLETED
+                )
+            finally:
+                for t in all_tasks:
+                    if not t.done():
+                        t.cancel()
+                await asyncio.gather(*all_tasks, return_exceptions=True)
             if reconnect_wait in done and not self._stop_event.is_set():
                 raise _EpochResetRequested()
             for t in done:
-                if t in (stop_wait, reconnect_wait):
+                if t in (stop_wait, reconnect_wait) or t.cancelled():
                     continue
                 task_exc = t.exception()
                 if task_exc is not None:
                     raise task_exc
         finally:
+            self._clear_active_replies()
             with contextlib.suppress(Exception):
                 await ctx.__aexit__(None, None, None)
 
@@ -591,12 +638,24 @@ class FederationSpokeClient:
             self._hub_epoch = ack.hub_epoch
             self._transport_mode = "http_sse"
             self._last_error = None
-            self._connected_event.set()
             if self._on_connected is not None:
                 await self._on_connected(ack)
+            self._connected_event.set()
 
             ack_hb = ack.heartbeat_interval_s or self.config.heartbeat_interval_s
             hb_interval = max(1.0, min(self.config.heartbeat_interval_s, ack_hb))
+            cmd_read_timeout = (
+                self._command_read_timeout_s
+                if self._command_read_timeout_s is not None
+                else max(hb_interval * 3.0, 45.0)
+            )
+
+            reply_queue: asyncio.Queue[RpcResponseFrame] = asyncio.Queue(
+                maxsize=self._reply_queue_cap
+            )
+            reply_ids: set[tuple[str, int]] = set()
+            self._active_reply_queue = reply_queue
+            self._active_reply_ids = reply_ids
 
             async def _send_rpc_reply(resp: RpcResponseFrame) -> None:
                 reply_resp = await client.post(
@@ -604,6 +663,18 @@ class FederationSpokeClient:
                     json=resp.model_dump(mode="json"),
                 )
                 reply_resp.raise_for_status()
+
+            async def _reply_loop() -> None:
+                while not self._stop_event.is_set() and not self._reconnect_event.is_set():
+                    try:
+                        resp = await asyncio.wait_for(reply_queue.get(), timeout=0.5)
+                    except asyncio.TimeoutError:
+                        continue
+                    reply_ids.discard((resp.rpc_id, resp.status_code))
+                    try:
+                        await _send_rpc_reply(resp)
+                    finally:
+                        reply_queue.task_done()
 
             async def _tx_loop() -> None:
                 while not self._stop_event.is_set() and not self._reconnect_event.is_set():
@@ -640,7 +711,9 @@ class FederationSpokeClient:
                     resp.raise_for_status()
 
             async def _commands_loop() -> None:
-                sse_timeout = httpx.Timeout(30.0, connect=10.0, read=None, write=15.0)
+                sse_timeout = httpx.Timeout(
+                    30.0, connect=10.0, read=cmd_read_timeout, write=15.0
+                )
                 async with client.stream(
                     "GET",
                     f"{base_prefix}/commands",
@@ -650,9 +723,18 @@ class FederationSpokeClient:
                     resp.raise_for_status()
                     event_name = ""
                     data_lines: list[str] = []
-                    async for line in resp.aiter_lines():
-                        if self._stop_event.is_set() or self._reconnect_event.is_set():
-                            return
+                    line_iter = resp.aiter_lines().__aiter__()
+                    while not self._stop_event.is_set() and not self._reconnect_event.is_set():
+                        try:
+                            line = await asyncio.wait_for(
+                                line_iter.__anext__(), timeout=cmd_read_timeout
+                            )
+                        except StopAsyncIteration:
+                            break
+                        except asyncio.TimeoutError as exc:
+                            raise TimeoutError(
+                                f"Federation HTTP/SSE command stream timed out after {cmd_read_timeout:.1f}s"
+                            ) from exc
                         if line.startswith("event:"):
                             event_name = line[6:].strip()
                         elif line.startswith("data:"):
@@ -663,31 +745,38 @@ class FederationSpokeClient:
                                     rpc_req = RpcRequestFrame.model_validate_json(
                                         "\n".join(data_lines)
                                     )
-                                    self._admit_rpc(rpc_req, _send_rpc_reply)
+                                    self._admit_rpc(rpc_req)
                                 except ValidationError:
                                     log.debug("Ignoring malformed fallback rpc_request")
                             event_name = ""
                             data_lines = []
-                    if self._reply_tasks and not self._stop_event.is_set():
-                        await asyncio.gather(*list(self._reply_tasks), return_exceptions=True)
+                    if not self._stop_event.is_set():
+                        await self._drain_http_replies(reply_queue)
 
             tasks = [
                 asyncio.create_task(_tx_loop(), name=f"fed-http-tx-{self.spoke_id}"),
+                asyncio.create_task(_reply_loop(), name=f"fed-http-reply-{self.spoke_id}"),
                 asyncio.create_task(_heartbeat_loop(), name=f"fed-http-hb-{self.spoke_id}"),
                 asyncio.create_task(_commands_loop(), name=f"fed-http-cmd-{self.spoke_id}"),
             ]
             stop_wait = asyncio.create_task(self._stop_event.wait())
             reconnect_wait = asyncio.create_task(self._reconnect_event.wait())
-            done, pending = await asyncio.wait(
-                [*tasks, stop_wait, reconnect_wait], return_when=asyncio.FIRST_COMPLETED
-            )
-            for t in pending:
-                t.cancel()
-            await asyncio.gather(*pending, return_exceptions=True)
+            all_tasks = [*tasks, stop_wait, reconnect_wait]
+            done: set[asyncio.Task[Any]] = set()
+            try:
+                done, _pending = await asyncio.wait(
+                    all_tasks, return_when=asyncio.FIRST_COMPLETED
+                )
+            finally:
+                for t in all_tasks:
+                    if not t.done():
+                        t.cancel()
+                await asyncio.gather(*all_tasks, return_exceptions=True)
+                self._clear_active_replies()
             if reconnect_wait in done and not self._stop_event.is_set():
                 raise _EpochResetRequested()
             for t in done:
-                if t in (stop_wait, reconnect_wait):
+                if t in (stop_wait, reconnect_wait) or t.cancelled():
                     continue
                 task_exc = t.exception()
                 if task_exc is not None:

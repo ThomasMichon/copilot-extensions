@@ -146,6 +146,7 @@ class FederationSpokeRuntime:
         self._live_cursors: dict[str, int] = {}
         self._session_continuities: dict[str, str | None] = {}
         self._live_continuities: dict[str, str | None] = {}
+        self._ending_live_sessions: dict[str, dict[str, Any]] = {}
 
         self.client = FederationSpokeClient(
             config,
@@ -202,6 +203,103 @@ class FederationSpokeRuntime:
         """Wake the delta sync loop immediately after a local state change."""
         self._sync_wake.set()
 
+    def _drain_ending_live_session(self, session_id: str, pending: dict[str, Any]) -> bool:
+        """Drain remaining EventLog output for an ending live session before emitting session_ended.
+
+        Returns True when the ending session is completely drained and finalized, or False
+        when backpressure requires another pump tick to preserve strict event order.
+        """
+        ev_log = pending.get("ev_log")
+        if ev_log is None:
+            live_store = getattr(self._app.state, "live_event_store", None)
+            if live_store is not None:
+                ev_log = live_store.get(session_id)
+                pending["ev_log"] = ev_log
+        wt_id = pending.get("worktree_id")
+        if not isinstance(wt_id, str):
+            row = self._prev_live_sessions.get(session_id)
+            row_wt = row.get("worktree_id") if isinstance(row, dict) else None
+            wt_id = row_wt if isinstance(row_wt, str) else None
+            pending["worktree_id"] = wt_id
+
+        already_ended = bool(pending.get("ended_emitted"))
+        log_latest = 0
+        if ev_log is not None:
+            latest_attr = getattr(ev_log, "latest_id", None)
+            if isinstance(latest_attr, int) and latest_attr > 0:
+                log_latest = latest_attr
+            while True:
+                after = self._live_cursors.get(session_id, 0)
+                batch = self._read_bounded_events(ev_log, after)
+                if not batch:
+                    break
+                for evt in batch:
+                    enqueued = self.client.enqueue_frame(
+                        LiveSessionEventFrame(
+                            spoke_id=self.spoke_id,
+                            epoch=self.epoch,
+                            session_id=session_id,
+                            worktree_id=wt_id,
+                            seq=evt.id,
+                            event=evt.event,
+                            data=dict(evt.data),
+                            timestamp=evt.timestamp,
+                        )
+                    )
+                    if not enqueued:
+                        return False
+                    self._live_cursors[session_id] = evt.id
+                    if evt.event == "session_ended":
+                        already_ended = True
+                        pending["ended_emitted"] = True
+
+        if not already_ended:
+            cur_watermark = max(self._live_cursors.get(session_id, 0), log_latest)
+            req_seq = pending.get("seq")
+            terminal_seq = (
+                req_seq
+                if isinstance(req_seq, int) and req_seq > cur_watermark
+                else cur_watermark + 1
+            )
+            payload: dict[str, Any] = {
+                "reason": pending["reason"],
+                "source": pending["source"],
+            }
+            if pending.get("exit_code") is not None:
+                payload["exit_code"] = pending["exit_code"]
+            if wt_id:
+                payload["worktree_id"] = wt_id
+            enqueued = self.client.enqueue_frame(
+                LiveSessionEventFrame(
+                    spoke_id=self.spoke_id,
+                    epoch=self.epoch,
+                    session_id=session_id,
+                    worktree_id=wt_id,
+                    seq=terminal_seq,
+                    event="session_ended",
+                    data=payload,
+                )
+            )
+            if not enqueued:
+                return False
+            self._live_cursors[session_id] = terminal_seq
+            pending["ended_emitted"] = True
+
+        delta_ok = self.client.enqueue_frame(
+            StateDeltaFrame(
+                spoke_id=self.spoke_id,
+                epoch=self.epoch,
+                kind="live_session",
+                action="remove",
+                key=session_id,
+            )
+        )
+        if not delta_ok:
+            return False
+        self._prev_live_sessions.pop(session_id, None)
+        self._ending_live_sessions.pop(session_id, None)
+        return True
+
     def notify_live_session_ended(
         self,
         session_id: str,
@@ -212,42 +310,24 @@ class FederationSpokeRuntime:
         source: str = "live_sessions",
         seq: int | None = None,
     ) -> None:
-        """Immediately push terminal ``session_ended`` event + live_session removal delta."""
+        """Drain pending output, then push terminal ``session_ended`` + live_session removal."""
         if not self.client.connected:
             return
-        next_seq = (
-            seq
-            if isinstance(seq, int) and seq > 0
-            else self._live_cursors.get(session_id, 0) + 1
-        )
-        payload: dict[str, Any] = {"reason": reason, "source": source}
-        if exit_code is not None:
-            payload["exit_code"] = exit_code
-        if worktree_id:
-            payload["worktree_id"] = worktree_id
-        enqueued = self.client.enqueue_frame(
-            LiveSessionEventFrame(
-                spoke_id=self.spoke_id,
-                epoch=self.epoch,
-                session_id=session_id,
-                worktree_id=worktree_id,
-                seq=next_seq,
-                event="session_ended",
-                data=payload,
-            )
-        )
-        if enqueued:
-            self._live_cursors[session_id] = max(self._live_cursors.get(session_id, 0), next_seq)
-        self._prev_live_sessions.pop(session_id, None)
-        self.client.enqueue_frame(
-            StateDeltaFrame(
-                spoke_id=self.spoke_id,
-                epoch=self.epoch,
-                kind="live_session",
-                action="remove",
-                key=session_id,
-            )
-        )
+        live_store = getattr(self._app.state, "live_event_store", None)
+        ev_log = live_store.get(session_id) if live_store is not None else None
+        pending: dict[str, Any] = {
+            "ev_log": ev_log,
+            "worktree_id": worktree_id,
+            "reason": reason,
+            "exit_code": exit_code,
+            "source": source,
+            "seq": seq,
+            "ended_emitted": False,
+        }
+        self._ending_live_sessions[session_id] = pending
+        finished = self._drain_ending_live_session(session_id, pending)
+        if not finished:
+            self._event_wake.set()
         self._sync_wake.set()
 
     def status_summary(self) -> dict[str, Any]:
@@ -357,20 +437,50 @@ class FederationSpokeRuntime:
         Raises ``RuntimeError`` if any required local collection fails to load so
         a transient error never publishes false empty collections / removals.
         """
-        agents_raw = await self._local_get_json("/api/v1/agents")
+        agents_raw = await self._local_get_json(
+            "/api/v1/agents", params={"require_complete": "true"}
+        )
         worktrees_raw = await self._local_get_json("/api/v1/worktrees")
         sessions_raw = await self._local_get_json("/api/v1/sessions")
         live_raw = await self._local_get_json("/api/v1/live-sessions")
 
         if not isinstance(agents_raw, dict) or not isinstance(agents_raw.get("agents"), list):
             raise RuntimeError("Invalid /api/v1/agents snapshot payload")
+        incomplete_ns = agents_raw.get("incomplete_namespaces")
+        if isinstance(incomplete_ns, list) and incomplete_ns:
+            raise RuntimeError(
+                f"Incomplete /api/v1/agents snapshot: incomplete_namespaces={incomplete_ns!r}"
+            )
         agents = [dict(a) for a in agents_raw["agents"] if isinstance(a, dict)]
 
         worktrees: list[dict[str, Any]] = []
         if not isinstance(worktrees_raw, dict):
             raise RuntimeError("Invalid /api/v1/worktrees snapshot payload")
+        top_completeness = worktrees_raw.get("completeness")
+        if top_completeness is not None and top_completeness != "complete":
+            raise RuntimeError(
+                f"Incomplete /api/v1/worktrees snapshot: completeness={top_completeness!r}"
+            )
+        discovery = worktrees_raw.get("discovery")
+        if discovery is not None:
+            if not isinstance(discovery, dict) or discovery.get("completeness") != "complete":
+                raise RuntimeError(
+                    f"Incomplete /api/v1/worktrees discovery: {discovery!r}"
+                )
+            sources = discovery.get("sources")
+            if isinstance(sources, dict):
+                for src_name, src_meta in sources.items():
+                    if (
+                        isinstance(src_meta, dict)
+                        and src_meta.get("completeness") not in (None, "complete")
+                    ):
+                        raise RuntimeError(
+                            f"Incomplete /api/v1/worktrees source {src_name!r}: {src_meta!r}"
+                        )
         groups = worktrees_raw.get("groups")
         if isinstance(groups, dict):
+            if discovery is None:
+                raise RuntimeError("Missing discovery metadata in /api/v1/worktrees snapshot")
             for agent_name, items in groups.items():
                 if not isinstance(items, list):
                     continue
@@ -443,6 +553,7 @@ class FederationSpokeRuntime:
         self._live_cursors = {
             sid: int(seq) for sid, seq in ack.live_cursors.items() if isinstance(seq, int)
         }
+        self._ending_live_sessions.clear()
         await self._push_full_snapshot()
         self._event_wake.set()
 
@@ -598,9 +709,15 @@ class FederationSpokeRuntime:
                 if isinstance(latest, int) and self._session_cursors.get(sid, 0) < latest:
                     more_pending = True
 
+        for sid, pending in list(self._ending_live_sessions.items()):
+            if not self._drain_ending_live_session(sid, pending):
+                more_pending = True
+
         live_store = getattr(self._app.state, "live_event_store", None)
         if live_store is not None:
             for sid, row in list(self._prev_live_sessions.items()):
+                if sid in self._ending_live_sessions:
+                    continue
                 ev_log = live_store.get(sid)
                 if ev_log is None:
                     continue

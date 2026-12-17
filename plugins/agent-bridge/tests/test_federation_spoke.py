@@ -672,3 +672,314 @@ async def test_rpc_idempotency_conflict_timeout_snapshot_abort_and_epoch_rotatio
         for s in sockets:
             s.close()
         await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_partial_http_200_inventory_rejected_without_removing_hub_state() -> None:
+    """Partial HTTP-200 /agents or /worktrees responses must not publish empty removals."""
+    app, _state_data = _make_local_spoke_app(federation_endpoint="https://hub.example.test")
+    agent_flags: dict[str, Any] = {"incomplete": [], "seen_require_complete": None}
+    wt_flags: dict[str, Any] = {"completeness": "complete"}
+
+    # Replace /api/v1/agents and /api/v1/worktrees handlers on a fresh app copy
+    app2 = FastAPI()
+    app2.state.config = app.state.config
+    app2.state.auth_token = app.state.auth_token
+    app2.state.session_manager = app.state.session_manager
+    app2.state.live_event_store = app.state.live_event_store
+
+    @app2.get("/api/v1/agents")
+    async def get_agents(require_complete: bool = False) -> Any:
+        agent_flags["seen_require_complete"] = require_complete
+        return {
+            "agents": [{"name": "alpha"}],
+            "incomplete_namespaces": list(agent_flags["incomplete"]),
+        }
+
+    @app2.get("/api/v1/worktrees")
+    async def get_worktrees() -> Any:
+        return {
+            "groups": {"alpha": [{"id": "wt-1", "path": "/repo/wt-1"}]},
+            "discovery": {"completeness": wt_flags["completeness"]},
+        }
+
+    @app2.get("/api/v1/sessions")
+    async def get_sessions() -> Any:
+        return {"sessions": []}
+
+    @app2.get("/api/v1/live-sessions")
+    async def get_live_sessions() -> Any:
+        return {"live_sessions": []}
+
+    runtime = FederationSpokeRuntime(app2, app2.state.config.federation)
+    try:
+        snap = await runtime.collect_snapshot()
+        assert agent_flags["seen_require_complete"] is True
+        assert len(snap.agents) == 1
+        assert len(snap.worktrees) == 1
+
+        # Partial HTTP-200 agents response is rejected
+        agent_flags["incomplete"] = ["remote-acp"]
+        with pytest.raises(RuntimeError, match="Incomplete /api/v1/agents"):
+            await runtime.collect_snapshot()
+        agent_flags["incomplete"] = []
+
+        # Partial HTTP-200 worktrees response is rejected
+        wt_flags["completeness"] = "incomplete"
+        with pytest.raises(RuntimeError, match="Incomplete /api/v1/worktrees"):
+            await runtime.collect_snapshot()
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_notify_live_session_ended_drains_pending_output_before_session_ended() -> None:
+    """Quick output-then-shutdown must drain final EventLog entries in order before session_ended."""
+    app, state_data = _make_local_spoke_app(federation_endpoint="https://hub.example.test")
+    ws = _InMemoryWs()
+
+    @asynccontextmanager
+    async def _connect(_url: str, _headers: dict[str, str]) -> Any:
+        yield ws
+
+    runtime = FederationSpokeRuntime(
+        app,
+        app.state.config.federation,
+        ws_connector=_connect,
+        sync_poll_interval_s=60.0,
+        event_poll_interval_s=60.0,
+    )
+    runtime.start()
+    try:
+        raw_hello = await asyncio.wait_for(ws.to_hub.get(), timeout=3.0)
+        hello = parse_wire_frame(json.loads(raw_hello))
+        assert isinstance(hello, HelloFrame)
+        await ws.to_spoke.put(
+            HelloAckFrame(hub_id="hub-1", hub_epoch="he-1").model_dump_json()
+        )
+        assert await runtime.client.wait_connected(timeout=3.0)
+        raw_snap = await asyncio.wait_for(ws.to_hub.get(), timeout=3.0)
+        assert isinstance(parse_wire_frame(json.loads(raw_snap)), SnapshotFrame)
+
+        # Append two un-pumped output events, then immediately signal shutdown
+        live_log: EventLog = state_data["live_log"]
+        live_log.append("agent_message", {"content": "penultimate"})
+        live_log.append("agent_message", {"content": "final"})
+        runtime.notify_live_session_ended("live-1", worktree_id="wt-live", reason="cli_exit")
+
+        received: list[Any] = []
+        for _ in range(4):
+            raw = await asyncio.wait_for(ws.to_hub.get(), timeout=3.0)
+            received.append(parse_wire_frame(json.loads(raw)))
+
+        ev_frames = [f for f in received if isinstance(f, LiveSessionEventFrame)]
+        delta_frames = [f for f in received if isinstance(f, StateDeltaFrame)]
+        assert [(f.seq, f.event, f.data.get("content")) for f in ev_frames] == [
+            (1, "agent_message", "penultimate"),
+            (2, "agent_message", "final"),
+            (3, "session_ended", None),
+        ]
+        assert len(delta_frames) == 1
+        assert delta_frames[0].kind == "live_session"
+        assert delta_frames[0].action == "remove"
+        assert delta_frames[0].key == "live-1"
+    finally:
+        ws.close()
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_connected_flag_set_after_snapshot_and_rpc_replies_bounded() -> None:
+    """Connected flips only after on_connected queues snapshot; duplicate/overload replies stay bounded."""
+    app, _state_data = _make_local_spoke_app(federation_endpoint="https://hub.example.test")
+    ws = _InMemoryWs()
+    gate = asyncio.Event()
+    connected_inside_callback: list[bool] = []
+    rpc_gate = asyncio.Event()
+    rpc_exec_count = {"n": 0}
+
+    @asynccontextmanager
+    async def _connect(_url: str, _headers: dict[str, str]) -> Any:
+        yield ws
+
+    from agent_bridge.federation_spoke_client import FederationSpokeClient
+
+    async def _on_connected(_ack: HelloAckFrame) -> None:
+        connected_inside_callback.append(client.connected)
+        await gate.wait()
+        client.enqueue_frame(SnapshotFrame(spoke_id="spoke-test", epoch="ep-1"))
+
+    async def _slow_rpc(req: RpcRequestFrame) -> RpcResponseFrame:
+        rpc_exec_count["n"] += 1
+        await rpc_gate.wait()
+        return RpcResponseFrame(rpc_id=req.rpc_id, status_code=200, body={"ok": True})
+
+    client = FederationSpokeClient(
+        app.state.config.federation,
+        spoke_id="spoke-test",
+        epoch="ep-1",
+        rpc_handler=_slow_rpc,
+        on_connected=_on_connected,
+        ws_connector=_connect,
+        max_concurrent_rpcs=1,
+        rpc_admission_cap=1,
+        reply_queue_cap=2,
+    )
+    client.start()
+    try:
+        raw_hello = await asyncio.wait_for(ws.to_hub.get(), timeout=3.0)
+        hello = parse_wire_frame(json.loads(raw_hello))
+        assert isinstance(hello, HelloFrame)
+        await ws.to_spoke.put(
+            HelloAckFrame(hub_id="hub-1", hub_epoch="he-1").model_dump_json()
+        )
+        # Wait briefly while on_connected is blocked on gate: connected must still be False
+        await asyncio.sleep(0.05)
+        assert connected_inside_callback == [False]
+        assert client.connected is False
+        gate.set()
+        assert await client.wait_connected(timeout=3.0)
+        raw_snap = await asyncio.wait_for(ws.to_hub.get(), timeout=3.0)
+        assert isinstance(parse_wire_frame(json.loads(raw_snap)), SnapshotFrame)
+
+        # Send one in-flight RPC + 5 identical duplicates: must coalesce with single execution & single reply
+        dup_req = RpcRequestFrame(rpc_id="rpc-dup", method="POST", path="/api/v1/sessions/s1/turns")
+        for _ in range(6):
+            await ws.to_spoke.put(dup_req.model_dump_json())
+        await asyncio.sleep(0.05)
+        rpc_gate.set()
+        raw_reply = await asyncio.wait_for(ws.to_hub.get(), timeout=3.0)
+        reply = parse_wire_frame(json.loads(raw_reply))
+        assert isinstance(reply, RpcResponseFrame)
+        assert reply.rpc_id == "rpc-dup"
+        assert reply.status_code == 200
+        assert rpc_exec_count["n"] == 1
+        assert ws.to_hub.empty()
+    finally:
+        ws.close()
+        await client.stop()
+
+
+@pytest.mark.asyncio
+async def test_ws_backpressured_send_times_out_and_reconnects() -> None:
+    """A stalled ws.send() must time out, break the cycle, and reconnect cleanly."""
+    app, _state_data = _make_local_spoke_app(federation_endpoint="https://hub.example.test")
+    connect_calls = {"n": 0}
+    reconnected = asyncio.Event()
+
+    class _StallingWs(_InMemoryWs):
+        def __init__(self, stall_after_hello: bool) -> None:
+            super().__init__()
+            self._stall = stall_after_hello
+            self._sent = 0
+
+        async def send(self, text: str) -> None:
+            self._sent += 1
+            if self._stall and self._sent >= 2:
+                await asyncio.sleep(10.0)
+            await super().send(text)
+
+    ws1 = _StallingWs(stall_after_hello=True)
+    ws2 = _StallingWs(stall_after_hello=False)
+
+    @asynccontextmanager
+    async def _connect(_url: str, _headers: dict[str, str]) -> Any:
+        connect_calls["n"] += 1
+        if connect_calls["n"] == 1:
+            yield ws1
+        else:
+            reconnected.set()
+            yield ws2
+
+    from agent_bridge.federation_spoke_client import FederationSpokeClient
+
+    cfg = app.state.config.federation.model_copy(update={"reconnect_min_s": 0.05, "reconnect_max_s": 0.1})
+    client = FederationSpokeClient(
+        cfg,
+        spoke_id="spoke-test",
+        epoch="ep-1",
+        rpc_handler=lambda req: asyncio.sleep(0, result=RpcResponseFrame(rpc_id=req.rpc_id, status_code=200)),
+        ws_connector=_connect,
+        ws_send_timeout_s=0.1,
+    )
+    client.start()
+    try:
+        raw_h1 = await asyncio.wait_for(ws1.to_hub.get(), timeout=3.0)
+        h1 = parse_wire_frame(json.loads(raw_h1))
+        assert isinstance(h1, HelloFrame)
+        await ws1.to_spoke.put(
+            HelloAckFrame(hub_id="hub-1", hub_epoch="he-1").model_dump_json()
+        )
+        assert await client.wait_connected(timeout=3.0)
+        # Enqueue a frame whose ws.send() stalls; ws_send_timeout_s=0.1 must break the cycle and reconnect
+        client.enqueue_frame(SnapshotFrame(spoke_id="spoke-test", epoch="ep-1"))
+        await asyncio.wait_for(reconnected.wait(), timeout=3.0)
+        assert connect_calls["n"] >= 2
+    finally:
+        ws1.close()
+        ws2.close()
+        await client.stop()
+
+
+@pytest.mark.asyncio
+async def test_http_sse_command_stream_read_timeout_reconnects() -> None:
+    """A silent HTTP/SSE command stream must hit its read deadline and reconnect."""
+    app, _state_data = _make_local_spoke_app(federation_endpoint="https://hub.example.test")
+    hello_count = {"n": 0}
+    reconnected = asyncio.Event()
+
+    class _SilentByteStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> Any:
+            await asyncio.sleep(10.0)
+            yield b": never\n\n"
+
+    class _StreamingHubTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/hello"):
+                hello_count["n"] += 1
+                if hello_count["n"] >= 2:
+                    reconnected.set()
+                body = HelloAckFrame(hub_id="hub-http", hub_epoch="he-1").model_dump_json()
+                return httpx.Response(200, text=body, headers={"content-type": "application/json"})
+            if request.url.path.endswith("/commands"):
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "text/event-stream"},
+                    stream=_SilentByteStream(),
+                )
+            return httpx.Response(200, json={"ok": True})
+
+    @asynccontextmanager
+    async def _fail_ws(_url: str, _headers: dict[str, str]) -> Any:
+        class _UpgradeErr(Exception):
+            status_code = 426
+
+        raise _UpgradeErr("no ws")
+        yield  # pragma: no cover
+
+    def _http_factory(headers: dict[str, str]) -> httpx.AsyncClient:
+        return httpx.AsyncClient(
+            transport=_StreamingHubTransport(),
+            base_url="https://hub.example.test",
+            headers=headers,
+        )
+
+    from agent_bridge.federation_spoke_client import FederationSpokeClient
+
+    cfg = app.state.config.federation.model_copy(update={"reconnect_min_s": 0.05, "reconnect_max_s": 0.1})
+    client = FederationSpokeClient(
+        cfg,
+        spoke_id="spoke-test",
+        epoch="ep-1",
+        rpc_handler=lambda req: asyncio.sleep(0, result=RpcResponseFrame(rpc_id=req.rpc_id, status_code=200)),
+        ws_connector=_fail_ws,
+        http_client_factory=_http_factory,
+        command_read_timeout_s=0.15,
+    )
+    client.start()
+    try:
+        await asyncio.wait_for(reconnected.wait(), timeout=3.0)
+        assert hello_count["n"] >= 2
+    finally:
+        await client.stop()
+
