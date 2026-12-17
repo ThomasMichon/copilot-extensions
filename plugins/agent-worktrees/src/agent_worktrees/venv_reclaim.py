@@ -330,15 +330,31 @@ def expendable_ignored_paths(checkout: str | Path) -> list[Path] | None:
         if tracked.returncode != 0:
             return None
         tracked_paths.extend(item for item in tracked.stdout.split("\0") if item)
+    tracked_set: set[str] = set()
+    tracked_ancestors: set[str] = set()
+    for tp in tracked_paths:
+        tracked_set.add(tp)
+        parent = tp.rpartition("/")[0]
+        while parent and parent not in tracked_ancestors:
+            tracked_ancestors.add(parent)
+            parent = parent.rpartition("/")[0]
+
     safe: list[Path] = []
-    safe_rels: list[str] = []
+    safe_rels: set[str] = set()
     for rel, target in sorted(candidates, key=lambda item: (len(PurePosixPath(item[0]).parts), item[0])):
-        prefix = rel + "/"
-        if any(tp == rel or tp.startswith(prefix) for tp in tracked_paths):
+        if rel in tracked_set or rel in tracked_ancestors:
             continue
-        if any(rel == kept or rel.startswith(kept + "/") for kept in safe_rels):
+        covered = rel in safe_rels
+        if not covered:
+            parent = rel.rpartition("/")[0]
+            while parent:
+                if parent in safe_rels:
+                    covered = True
+                    break
+                parent = parent.rpartition("/")[0]
+        if covered:
             continue
-        safe_rels.append(rel)
+        safe_rels.add(rel)
         safe.append(target)
     return safe
 
@@ -355,6 +371,10 @@ def untracked_and_ignored(checkout: str | Path, name: str) -> bool:
     except Exception:
         return False
     return ignored.returncode == 0
+
+
+def _is_windows_retry_error(exc: OSError) -> bool:
+    return os.name == "nt" and getattr(exc, "winerror", None) in _WIN_RETRY_ERRNOS
 
 
 def _retry_windows_transient(op: Callable[[], object], path: str) -> None:
@@ -382,8 +402,7 @@ def _retry_windows_transient(op: Callable[[], object], path: str) -> None:
                     return
                 except OSError as retry_exc:
                     exc = retry_exc
-            winerr = getattr(exc, "winerror", None)
-            if os.name != "nt" or winerr not in _WIN_RETRY_ERRNOS or time.monotonic() >= deadline:
+            if not _is_windows_retry_error(exc) or time.monotonic() >= deadline:
                 raise
             time.sleep(min(delay, max(0.0, deadline - time.monotonic())))
             delay = min(delay * 2.0, 0.15)
@@ -477,35 +496,6 @@ def predelete_blocker(checkout: str | Path) -> str | None:
                 "a process may still use it. Disposal deferred with the Git root intact"
             )
     return None
-
-
-def remove_checkout_remainder(anchor: str | Path, worktree_path: str | Path, *, prune: bool) -> None:
-    """Finish removing a worktree directory after ``git worktree remove`` ran.
-
-    Assumes ``preservation_reason()`` already cleared before removal started;
-    checks ``preservation_hint()`` (``.effort-agenda``) on every attempt so a
-    partial ``git worktree remove`` that already deleted ``.git`` is never
-    permanently trapped as a missing-Git-root directory.
-    """
-    wt_dir = Path(worktree_path)
-    if not wt_dir.exists():
-        return
-    if reason := checkout_data.preservation_hint(wt_dir):
-        raise ValueError(reason)
-    for attempt in range(4):
-        if reason := checkout_data.preservation_hint(wt_dir):
-            raise ValueError(reason)
-        try:
-            remove_tree(wt_dir)
-        except OSError:
-            pass
-        if not wt_dir.exists():
-            break
-        time.sleep(0.25 * (attempt + 1))
-    if wt_dir.exists():
-        raise ValueError(f"Could not remove worktree directory: {wt_dir}")
-    if prune:
-        git_ops.git("-c", "core.fsmonitor=false", "worktree", "prune", cwd=anchor, check=False)
 
 
 def clear_readonly_and_retry(func: Callable[[str], object], path: str, _exc: object) -> None:

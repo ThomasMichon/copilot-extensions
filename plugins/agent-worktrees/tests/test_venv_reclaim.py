@@ -408,7 +408,10 @@ def test_remove_tree_retries_windows_transient_sharing_violations(
             raise err
         real_unlink(path)
 
-    monkeypatch.setattr("agent_worktrees.venv_reclaim.os.name", "nt")
+    monkeypatch.setattr(
+        venv_reclaim, "_is_windows_retry_error",
+        lambda exc: getattr(exc, "winerror", None) == 32,
+    )
     monkeypatch.setattr("agent_worktrees.venv_reclaim.os.unlink", flaky_unlink)
     monkeypatch.setattr("agent_worktrees.venv_reclaim.time.sleep", lambda _s: None)
     venv_reclaim.remove_tree(target)
