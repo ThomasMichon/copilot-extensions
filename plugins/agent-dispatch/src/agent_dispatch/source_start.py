@@ -916,6 +916,12 @@ def command(args: argparse.Namespace) -> int:
         os.environ.update(captured)
         plan = None
         if supervise:
+            try:
+                from .registrar_registry import reconcile_stale_dropins
+
+                reconcile_stale_dropins()
+            except OSError:
+                pass
             primary_enabled = policy["primary_start_supervisor"]
             plan = supervisor_plan(root) if primary_enabled else supervisor_plan(root, profiles_only=True)
         result = 0

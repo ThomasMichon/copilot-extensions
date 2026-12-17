@@ -8,8 +8,10 @@ by a thread-safe TTL + mtime fingerprint cache.
 
 from __future__ import annotations
 
+import json
 import os
 import stat
+import tempfile
 import threading
 import time
 from collections import defaultdict
@@ -25,6 +27,8 @@ REGISTRAR_REL = "references/agent-dispatch/registrar"
 DEFAULT_CACHE_TTL_S = 30.0
 DISCOVERY_CACHE_TTL_ENV = "AGENT_DISPATCH_DISCOVERY_CACHE_TTL_S"
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+_STALE_ROOT_DETAIL_PREFIX = "manifest plugin_root differs from authoritative live plugin roots "
+_STALE_COMPANION_SCOPE_DETAIL = "plugin companion root has no authoritative activation scopes"
 
 _ENV_KEYS = (
     "HOME",
@@ -36,6 +40,8 @@ _ENV_KEYS = (
     "AGENT_DISPATCH_REGISTRAR_DROPINS_DIR",
     "COPILOT_EXTENSIONS_CONTEXT",
     "COPILOT_EXTENSIONS_INSTALL_CONTEXT",
+    "COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT",
+    "COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT_DISABLE",
 )
 
 T = TypeVar("T")
@@ -89,6 +95,11 @@ def _base_watch_paths(registry_dir: Path) -> list[Path]:
         reg_dir = worktrees_registry_dir()
     paths.append(reg_dir / "repos.yaml")
     paths.append(reg_dir / "projects.yaml")
+    suite_root = Path.home() / ".copilot-extensions"
+    paths.append(suite_root / "install-footprint")
+    paths.append(suite_root / "promoted-footprint-override.json")
+    paths.append(suite_root / "promoted-footprint-lease.json")
+    paths.append(suite_root / "main-marketplace-state.json")
     return paths
 
 
@@ -511,3 +522,230 @@ def retention_rejection(
             detail="active plugin roots are now " + ", ".join(str(r) for r in sorted(live_roots)),
         )
     return None
+
+
+def _is_stale_root_finding(finding: Finding, source: str) -> bool:
+    if finding.owner != source or finding.reason != "identity-mismatch":
+        return False
+    detail = finding.detail or ""
+    return (
+        detail.startswith(_STALE_ROOT_DETAIL_PREFIX)
+        or detail == _STALE_COMPANION_SCOPE_DETAIL
+    )
+
+
+def filter_superseded_stale_dropin_findings(
+    scan_findings: Sequence[Finding],
+    snapshot_decisions: Mapping[str, EntryDecision[Any]],
+    active_entries: Mapping[str, Any],
+) -> tuple[Finding, ...]:
+    """Drop stale-root findings from a single legacy drop-in superseded by live discovery."""
+    live_direct_sources = {
+        candidate.manifest.plugin
+        for key, candidate in active_entries.items()
+        if is_plugin_registrar_entry(key)
+    }
+    if not live_direct_sources or not scan_findings:
+        return tuple(scan_findings)
+
+    stale_dropins_by_source: dict[str, list[str]] = defaultdict(list)
+    non_stale_sources: set[str] = set()
+    for entry_key, decision in snapshot_decisions.items():
+        if decision.status is not EntryStatus.INACTIVE or not decision.findings:
+            if decision.value is not None:
+                non_stale_sources.add(decision.value.manifest.plugin)
+            continue
+        owners = {f.owner for f in decision.findings if f.owner}
+        if len(owners) != 1:
+            non_stale_sources.update(owners)
+            continue
+        source = next(iter(owners))
+        if source not in live_direct_sources:
+            continue
+        if (
+            all(_is_stale_root_finding(f, source) for f in decision.findings)
+            and any((f.detail or "").startswith(_STALE_ROOT_DETAIL_PREFIX) for f in decision.findings)
+        ):
+            stale_dropins_by_source[source].append(entry_key)
+        else:
+            non_stale_sources.add(source)
+
+    superseded_fingerprints: set[str] = set()
+    for source, keys in stale_dropins_by_source.items():
+        if len(keys) != 1 or source in non_stale_sources:
+            continue
+        decision = snapshot_decisions[keys[0]]
+        for finding in decision.findings:
+            superseded_fingerprints.add(finding.fingerprint())
+
+    if not superseded_fingerprints:
+        return tuple(scan_findings)
+    return tuple(
+        finding
+        for finding in scan_findings
+        if finding.fingerprint() not in superseded_fingerprints
+    )
+
+
+def _ordinary_dir(path: Path) -> Path | None:
+    try:
+        info = path.lstat()
+    except OSError:
+        return None
+    if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode) or _is_reparse(info):
+        return None
+    try:
+        return path.resolve(strict=True)
+    except OSError:
+        return None
+
+
+def _ordinary_registrar_subdir(canonical_root: Path, registrar_rel: str) -> Path | None:
+    current = canonical_root
+    for part in Path(registrar_rel).parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            return None
+        current = current / part
+        try:
+            info = current.lstat()
+        except OSError:
+            return None
+        if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode) or _is_reparse(info):
+            return None
+    try:
+        resolved = current.resolve(strict=True)
+        resolved.relative_to(canonical_root)
+    except (OSError, ValueError):
+        return None
+    return resolved
+
+
+def reconcile_stale_registrar_dropins(
+    root: Path,
+    *,
+    activation: ActivationReport,
+    parse_manifest: Callable[..., Any],
+    current_install_dir: Path,
+    normalize_path: Callable[[Path], str],
+    on_mutated: Callable[[], None] | None = None,
+) -> list[dict[str, str]]:
+    """Atomically rewrite single stale ``registrar.d/*.json`` ``plugin_root`` entries to live roots."""
+    if activation.authority is ScanAuthority.INDETERMINATE:
+        return []
+    canonical_dir = _ordinary_dir(root)
+    if canonical_dir is None:
+        return []
+    expected_install = normalize_path(current_install_dir)
+    by_source: dict[str, list[tuple[Path, Any]]] = defaultdict(list)
+    try:
+        children = sorted(canonical_dir.iterdir())
+    except OSError:
+        return []
+    for child in children:
+        if child.suffix != ".json":
+            continue
+        try:
+            info = child.lstat()
+            if not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode) or _is_reparse(info):
+                continue
+            raw = json.loads(child.read_text(encoding="utf-8-sig"))
+            manifest = parse_manifest(raw, source_path=str(child))
+        except (OSError, UnicodeError, ValueError):
+            continue
+        if manifest.dispatch_install_dir is not None:
+            if normalize_path(Path(manifest.dispatch_install_dir).expanduser()) != expected_install:
+                continue
+        by_source[manifest.plugin].append((child, manifest))
+
+    reconciled: list[dict[str, str]] = []
+    for source, items in sorted(by_source.items()):
+        if len(items) != 1:
+            continue
+        path, manifest = items[0]
+        decision = activation.decisions.get(source)
+        if (
+            decision is None
+            or decision.status not in (EntryStatus.ACTIVE, EntryStatus.ACTIVE_WITH_ADVISORY)
+            or decision.value is None
+        ):
+            continue
+        live_roots = {selected.root for selected in decision.value.live_roots}
+        try:
+            recorded_root = Path(manifest.plugin_root).expanduser().resolve(strict=False)
+        except OSError:
+            continue
+        if recorded_root in live_roots:
+            continue
+        primary_root = _ordinary_dir(decision.value.root)
+        if primary_root is None or primary_root not in live_roots:
+            continue
+        if _ordinary_registrar_subdir(primary_root, manifest.registrar) is None:
+            continue
+        doc: dict[str, Any] = {
+            "schema_version": manifest.schema_version,
+            "plugin": manifest.plugin,
+            "plugin_root": str(primary_root),
+            "registrar": manifest.registrar,
+        }
+        if manifest.dispatch_install_dir is not None:
+            doc["dispatch_install_dir"] = manifest.dispatch_install_dir
+        payload = json.dumps(doc, indent=2, sort_keys=True) + "\n"
+        handle, temporary = tempfile.mkstemp(
+            dir=canonical_dir, prefix=f".{path.name}.", suffix=".tmp", text=True,
+        )
+        try:
+            with os.fdopen(handle, "w", encoding="utf-8", newline="\n") as stream:
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, path)
+        finally:
+            try:
+                Path(temporary).unlink()
+            except FileNotFoundError:
+                pass
+        reconciled.append({
+            "entry": str(path),
+            "plugin": source,
+            "previous_root": manifest.plugin_root,
+            "plugin_root": str(primary_root),
+            "action": "reconciled",
+        })
+
+    if reconciled and on_mutated is not None:
+        on_mutated()
+    return reconciled
+
+
+def reconcile_stale_dropins(
+    directory: str | os.PathLike[str] | None = None,
+    *,
+    activation_report: ActivationReport | None = None,
+    activation_source: Callable[[], ActivationReport] | None = None,
+) -> list[dict[str, str]]:
+    """Atomically reconcile stale ``registrar.d/*.json`` ``plugin_root`` entries to live roots."""
+    from plugin_activation import resolve_active_plugins
+
+    from .install_paths import install_dir, normalized_path
+    from .registrar_registry import (
+        clear_registrar_discovery_cache,
+        parse_manifest,
+        registrar_dropins_dir,
+    )
+
+    root = Path(directory) if directory is not None else registrar_dropins_dir()
+    activation = (
+        activation_report
+        if activation_report is not None
+        else (activation_source or resolve_active_plugins)()
+    )
+    return reconcile_stale_registrar_dropins(
+        root,
+        activation=activation,
+        parse_manifest=parse_manifest,
+        current_install_dir=install_dir(),
+        normalize_path=normalized_path,
+        on_mutated=clear_registrar_discovery_cache,
+    )

@@ -216,7 +216,107 @@ def test_live_active_plugin_replaces_stale_legacy_registrar_dropin(
         include_plugins=True,
     )
     assert [d.declaration.name for d in report.declarations] == ["live-companion"]
-    assert not any(f.reason == "duplicate" for f in report.findings)
+    assert report.findings == ()
     registrar_registry.clear_registrar_discovery_cache()
+
+
+def test_stale_companion_dropin_superseded_and_reconciled_on_main_marketplace_switch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_dispatch.pool_source_snapshot import read_supervisor_declarations
+    from agent_dispatch.registrar_discovery import RegistrarSources
+
+    registrar_registry.clear_registrar_discovery_cache()
+    legacy_root = tmp_path / "installed-plugins" / "copilot-extensions" / "agent-ssh"
+    main_mp_root = tmp_path / "main-marketplace" / "plugins" / "agent-ssh"
+    source = "agent-ssh@copilot-extensions"
+
+    for root_dir, ver in ((legacy_root, "0.5.0"), (main_mp_root, "0.5.1")):
+        root_dir.mkdir(parents=True)
+        (root_dir / "plugin.json").write_text(
+            json.dumps({"name": "agent-ssh", "version": ver}), encoding="utf-8",
+        )
+        scripts = root_dir / "scripts"
+        scripts.mkdir(parents=True)
+        (scripts / "dtssh-companion.ps1").write_text("# stub\n", encoding="utf-8")
+        (scripts / "companion-provider.py").write_text("# stub\n", encoding="utf-8")
+        reg = root_dir / "references" / "agent-dispatch" / "registrar"
+        reg.mkdir(parents=True)
+        (reg / "ssh-companion.json").write_text(
+            json.dumps({
+                "name": "agent-ssh-companion",
+                "owner": source,
+                "kind": "plugin-companion",
+                "spec": {
+                    "command": ["scripts/dtssh-companion.ps1", "start"],
+                    "stop_command": ["scripts/dtssh-companion.ps1", "stop"],
+                    "config_provider": ["scripts/companion-provider.py"],
+                    "health_probe": ["scripts/dtssh-companion.ps1", "health"],
+                },
+            }),
+            encoding="utf-8",
+        )
+
+    install_root = tmp_path / "apps" / "agent-dispatch"
+    dropins = install_root / "registrar.d"
+    dropins.mkdir(parents=True)
+    dropin_file = dropins / "agent-ssh-copilot-extensions.json"
+    dropin_file.write_text(
+        json.dumps({
+            "schema_version": 1,
+            "plugin": source,
+            "plugin_root": str(legacy_root.resolve()),
+            "registrar": "references/agent-dispatch/registrar",
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("AGENT_DISPATCH_INSTALL_DIR", str(install_root))
+    monkeypatch.delenv("AGENT_DISPATCH_REGISTRAR_DROPINS_DIR", raising=False)
+    live_activation = _activation(main_mp_root, source=source)
+    monkeypatch.setattr(registrar_registry, "resolve_active_plugins", lambda: live_activation)
+
+    # 1. Even before on-disk reconciliation, read_supervisor_declarations() sees complete=True
+    #    and zero findings because live active-plugin discovery cleanly supersedes the single stale drop-in.
+    read = read_supervisor_declarations(
+        RegistrarSources(base=install_root / "registrar", activation_source=lambda: live_activation)
+    )
+    assert read.complete is True
+    assert [d.name for d in read.declarations] == ["agent-ssh-companion"]
+
+    # 2. Explicit include_plugins=False still flags identity-mismatch until reconciled on disk.
+    strict_before = scan_registrar_registry(dropins, activation_report=live_activation, include_plugins=False)
+    assert any(f.reason == "identity-mismatch" for f in strict_before.findings)
+
+    # 3. reconcile_stale_dropins() atomically rewrites plugin_root on disk to the live authoritative root.
+    reconciled = registrar_registry.reconcile_stale_dropins(activation_report=live_activation)
+    assert len(reconciled) == 1
+    assert reconciled[0]["plugin"] == source
+    assert reconciled[0]["plugin_root"] == str(main_mp_root.resolve())
+    updated_doc = json.loads(dropin_file.read_text(encoding="utf-8"))
+    assert updated_doc["plugin_root"] == str(main_mp_root.resolve())
+    assert updated_doc["registrar"] == "references/agent-dispatch/registrar"
+
+    # 4. After reconciliation, even include_plugins=False (and registrar doctor) reports zero findings.
+    strict_after = scan_registrar_registry(dropins, activation_report=live_activation, include_plugins=False)
+    assert strict_after.findings == ()
+    assert [d.declaration.name for d in strict_after.declarations] == ["agent-ssh-companion"]
+
+    # 5. Duplicate stale drop-ins are NEVER silently suppressed or overwritten.
+    dup_file = dropins / "agent-ssh-duplicate.json"
+    for path in (dropin_file, dup_file):
+        path.write_text(
+            json.dumps({
+                "schema_version": 1,
+                "plugin": source,
+                "plugin_root": str(legacy_root.resolve()),
+                "registrar": "references/agent-dispatch/registrar",
+            }),
+            encoding="utf-8",
+        )
+    assert registrar_registry.reconcile_stale_dropins(activation_report=live_activation) == []
+    dup_report = scan_registrar_registry(activation_report=live_activation, include_plugins=True)
+    assert any(f.reason == "identity-mismatch" for f in dup_report.findings)
+    registrar_registry.clear_registrar_discovery_cache()
+
 
 
