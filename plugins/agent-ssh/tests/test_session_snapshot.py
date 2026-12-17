@@ -217,7 +217,7 @@ def test_legacy_peer_is_explicitly_nonprovisioning(tmp_path, monkeypatch):
     assert adapter.state_root(tmp_path, None) == (tmp_path, "bound")
     assert observed["env"]["AGENT_WORKTREES_NO_SELFPROVISION"] == "1"
     assert observed["argv"][-2:] == ["state-root", "--json"]
-    assert observed["timeout"] == 5
+    assert observed["timeout"] == 10
 
 
 def test_present_same_cell_peer_refusal_never_uses_path(tmp_path, monkeypatch):

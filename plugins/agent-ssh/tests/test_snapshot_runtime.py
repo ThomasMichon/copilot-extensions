@@ -1044,7 +1044,7 @@ def test_explicit_native_owner_and_foreign_context_refusal(
                     "state_root": "bound",
                     "parent": "completed-ssh-runtime",
                     "outer_observer_seconds": 60 if _functional_profile() else 10,
-                    "optional_peer_deadline_seconds": 30 if _functional_profile() else 5,
+                    "optional_peer_deadline_seconds": 30 if _functional_profile() else 10,
                     **_evidence_profile(),
                 }
             )
@@ -1147,7 +1147,7 @@ def _optional_deadline_controls(
         argv: list[str], *, cwd: Path, env: dict[str, str], timeout: float,
         max_stdout_bytes: int, max_stderr_bytes: int, input_text: str | None = None,
     ) -> subprocess.CompletedProcess[str]:
-        assert timeout == 5
+        assert timeout == 10
         try:
             return run_owned(
                 argv, cwd=cwd, env=env, timeout=timeout, max_stdout_bytes=max_stdout_bytes,
@@ -1183,14 +1183,14 @@ def _optional_deadline_controls(
         with patch.object(_worktrees, "run_caller_owned", observed):
             assert _worktrees.state_root(repo, None) == (None, "unavailable")
         elapsed = time.monotonic() - started
-        assert elapsed < 8  # 5s plus owned cleanup, not a new deadline.
+        assert elapsed < 13  # 10s plus owned cleanup, not a new deadline.
         assert pid_file.is_file()
         assert not controls._pid_running(int(pid_file.read_text()))
-        assert expirations == [5] * (len(results) + 1)
+        assert expirations == [10] * (len(results) + 1)
         results.append(
             {
                 "phase": phase, "seconds": round(elapsed, 3),
-                "deadline_seconds": 5, "exception": "TimeoutExpired",
+                "deadline_seconds": 10, "exception": "TimeoutExpired",
                 "descendant_reaped": True,
             }
         )
@@ -1238,7 +1238,7 @@ def test_native_configured_external_state_source_consumer(
                     "topology": "available",
                     "same_session_refreshed": True,
                     "contributor_deadline_seconds": 60 if _functional_profile() else 10,
-                    "optional_peer_deadline_seconds": 30 if _functional_profile() else 5,
+                    "optional_peer_deadline_seconds": 30 if _functional_profile() else 10,
                     "composed_two_second_gate": "unqualified",
                     **_evidence_profile(),
                 }

@@ -1,0 +1,9 @@
+{
+  "comment": "Increase the default Worktrees state-root lookup timeout from five to ten seconds.",
+  "changes": [
+    {
+      "plugin": "agent-ssh",
+      "type": "patch"
+    }
+  ]
+}
