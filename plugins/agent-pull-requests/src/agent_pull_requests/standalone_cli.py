@@ -9,7 +9,7 @@ Gitea, Azure DevOps) — with zero fallback to ``agent-worktrees`` PR commands.
 from __future__ import annotations
 
 import argparse
-import hashlib
+import base64
 import json
 import math
 import os
@@ -191,8 +191,28 @@ def status_from_snapshot(
     }
 
 
+_ALL_TRANSITIONS = frozenset({
+    "approved",
+    "changes_requested",
+    "commented",
+    "conflict",
+    "mergeable",
+    "checks_failed",
+    "checks_succeeded",
+    "checks_passed",
+    "approval_dismissed",
+    "merged",
+    "closed",
+    "pushed",
+    "review_changed",
+    "threads_changed",
+    "updated",
+    "any",
+})
+
+
 def snapshot_cursor(snap: PRSnapshot) -> str:
-    """Compute a deterministic baseline cursor from a ``PRSnapshot``."""
+    """Encode an acknowledged baseline ``PRSnapshot`` into an opaque cursor token."""
     canonical = json.dumps(
         {
             "pr_state": snap.pr_state,
@@ -206,7 +226,45 @@ def snapshot_cursor(snap: PRSnapshot) -> str:
         sort_keys=True,
         separators=(",", ":"),
     ).encode("utf-8")
-    return "cur-" + hashlib.sha256(canonical).hexdigest()[:16]
+    encoded = base64.urlsafe_b64encode(canonical).decode("ascii").rstrip("=")
+    return "cur1." + encoded
+
+
+def decode_cursor(token: str, *, provider: str = "") -> PRSnapshot | None:
+    """Decode a ``cur1.<base64url>`` baseline cursor back into its ``PRSnapshot``."""
+    stripped = token.strip()
+    if not stripped.startswith("cur1."):
+        return None
+    body = stripped[5:]
+    padding = "=" * ((4 - len(body) % 4) % 4)
+    try:
+        raw = base64.urlsafe_b64decode(body + padding)
+        parsed = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    return PRSnapshot(
+        pr_state=str(parsed.get("pr_state") or "open"),
+        merged=bool(parsed.get("merged", False)),
+        head_sha=str(parsed.get("head_sha") or ""),
+        mergeable=str(parsed.get("mergeable") or ""),
+        review_decision=str(parsed.get("review_decision") or ""),
+        checks_state=str(parsed.get("checks_state") or "").lower(),
+        updated_at=str(parsed.get("updated_at") or ""),
+        provider=provider,
+    )
+
+
+def _validate_until_tokens(raw_until: object) -> set[str]:
+    if not raw_until:
+        return set()
+    tokens = {tok.strip().lower() for tok in str(raw_until).split(",") if tok.strip()}
+    unknown = sorted(tokens - _ALL_TRANSITIONS)
+    if unknown:
+        supported = ", ".join(sorted(_ALL_TRANSITIONS))
+        raise ValueError(f"unknown --until transition(s) {unknown}; supported: {supported}")
+    return tokens
 
 
 def _matched_transitions(
@@ -216,27 +274,70 @@ def _matched_transitions(
     *,
     baseline_cursor: str = "",
 ) -> list[str]:
+    """Return transitions that actually occurred relative to ``baseline``."""
     matched: list[str] = []
     cur_cursor = snapshot_cursor(current)
     changed = (baseline_cursor != "" and cur_cursor != baseline_cursor) or (
         baseline is not None and current != baseline
     )
-    if ("merged" in until_tokens or "any" in until_tokens) and current.merged:
+    head_changed = baseline is not None and current.head_sha != baseline.head_sha
+    base_review = baseline.review_decision.upper() if baseline is not None else ""
+    cur_review = current.review_decision.upper()
+    base_checks = baseline.checks_state.lower() if baseline is not None else ""
+    cur_checks = current.checks_state.lower()
+    base_mergeable = baseline.mergeable.upper() if baseline is not None else ""
+    cur_mergeable = current.mergeable.upper()
+
+    if ("merged" in until_tokens or "any" in until_tokens) and current.merged and (
+        baseline is None or not baseline.merged
+    ):
         matched.append("merged")
     if ("closed" in until_tokens or "any" in until_tokens) and (
         current.pr_state == "closed" and not current.merged
-    ):
+    ) and (baseline is None or baseline.pr_state != "closed"):
         matched.append("closed")
-    if "approved" in until_tokens and current.review_decision.upper() == "APPROVED":
-        matched.append("approved")
-    if "changes_requested" in until_tokens and (
-        current.review_decision.upper() == "CHANGES_REQUESTED"
+    if ("pushed" in until_tokens or "any" in until_tokens) and head_changed:
+        matched.append("pushed")
+    if ("approved" in until_tokens or "any" in until_tokens) and cur_review == "APPROVED" and (
+        base_review != "APPROVED" or head_changed
     ):
+        matched.append("approved")
+    if ("changes_requested" in until_tokens or "any" in until_tokens) and (
+        cur_review == "CHANGES_REQUESTED"
+    ) and (base_review != "CHANGES_REQUESTED" or head_changed):
         matched.append("changes_requested")
-    if "checks_passed" in until_tokens and current.checks_state.lower() == "success":
-        matched.append("checks_passed")
-    if "checks_failed" in until_tokens and current.checks_state.lower() in {"failure", "error"}:
+    if ("approval_dismissed" in until_tokens or "any" in until_tokens) and (
+        base_review == "APPROVED" and cur_review != "APPROVED"
+    ):
+        matched.append("approval_dismissed")
+    if ("review_changed" in until_tokens or "any" in until_tokens) and (
+        baseline is not None and cur_review != base_review
+    ):
+        matched.append("review_changed")
+    want_checks_ok = "checks_succeeded" in until_tokens or "checks_passed" in until_tokens or "any" in until_tokens
+    if want_checks_ok and cur_checks == "success" and (base_checks != "success" or head_changed):
+        matched.append("checks_succeeded" if "checks_succeeded" in until_tokens or "any" in until_tokens else "checks_passed")
+    if ("checks_failed" in until_tokens or "any" in until_tokens) and (
+        cur_checks in {"failure", "error"}
+    ) and (base_checks not in {"failure", "error"} or head_changed):
         matched.append("checks_failed")
+    if ("conflict" in until_tokens or "any" in until_tokens) and (
+        cur_mergeable in {"CONFLICTING", "DIRTY"}
+    ) and base_mergeable not in {"CONFLICTING", "DIRTY"}:
+        matched.append("conflict")
+    if ("mergeable" in until_tokens or "any" in until_tokens) and (
+        cur_mergeable == "MERGEABLE"
+    ) and base_mergeable != "MERGEABLE":
+        matched.append("mergeable")
+    if ("commented" in until_tokens or "threads_changed" in until_tokens) and (
+        baseline is not None
+        and current.updated_at != baseline.updated_at
+        and not head_changed
+    ):
+        if "commented" in until_tokens:
+            matched.append("commented")
+        if "threads_changed" in until_tokens:
+            matched.append("threads_changed")
     if "updated" in until_tokens and changed:
         matched.append("updated")
     if "any" in until_tokens and changed and not matched:
@@ -520,16 +621,14 @@ def run_wait(
         enroll_for_read(repo, number, config=config, watch_request=watch_request, state_root=root)
 
         raw_until = getattr(args, "until", None)
-        until_tokens = (
-            {tok.strip().lower() for tok in str(raw_until).split(",") if tok.strip()}
-            if raw_until
-            else set()
-        )
+        until_tokens = _validate_until_tokens(raw_until)
         since_cursor = str(getattr(args, "since", None) or "").strip()
 
         driver = get_protocol_driver(config.protocol)
         deadline = time.monotonic() + timeout
-        baseline_snap: PRSnapshot | None = None
+        baseline_snap: PRSnapshot | None = (
+            decode_cursor(since_cursor, provider=config.protocol) if since_cursor else None
+        )
         baseline_cursor = since_cursor
         last_status: dict[str, Any] | None = None
         last_snap: PRSnapshot | None = None
@@ -663,11 +762,15 @@ def run_diff(
     except (ValueError, RuntimeError, ProtocolError, OSError) as exc:
         emit_error(str(exc), json_mode=json_mode, repo=getattr(args, "repo", None), number=getattr(args, "number", None))
         return 2 if isinstance(exc, ValueError) else 1
+    unsupported = payload.get("supported") is False or bool(payload.get("error"))
     if json_mode:
         print(json.dumps(payload, indent=2, sort_keys=True))
+    elif unsupported:
+        detail = str(payload.get("error") or f"diff acquisition is not supported for {config.protocol}")
+        print(f"agent-pull-requests: {detail}", file=sys.stderr)
     else:
         print(str(payload.get("diff") or ""))
-    return 0
+    return 1 if unsupported else 0
 
 
 def run_threads(
@@ -720,8 +823,8 @@ def run_bar(
         clauses = {
             "open": str(status.get("state") or "").upper() == "OPEN",
             "ready": not bool(status.get("isDraft", False)),
-            "mergeable": str(status.get("mergeable") or "").upper() not in {"CONFLICTING", "DIRTY"},
-            "checks": str(checks.get("state") or "").lower() not in {"failure", "error"},
+            "mergeable": str(status.get("mergeable") or "").upper() == "MERGEABLE",
+            "checks": str(checks.get("state") or "").lower() == "success",
             "review": (
                 not config.review_blocking
                 or str(status.get("reviewDecision") or "").upper() == "APPROVED"
@@ -755,57 +858,27 @@ def run_rounds(
     watch_request: WatchRequest | None = None,
     state_root: Path | None = None,
 ) -> int:
-    json_mode = bool(getattr(args, "json", False))
-    root = resolve_state_root(explicit=state_root)
-    try:
-        repo, number, config = resolve_pr_target(args, verb="rounds")
-        enroll_for_read(repo, number, config=config, watch_request=watch_request, state_root=root)
-        driver = get_protocol_driver(config.protocol)
-        status = driver.get_status(repo, number, config=config)
-        threads_data = driver.get_threads(repo, number, config=config)
-        threads = threads_data.get("threads") or []
-        unresolved = sum(1 for t in threads if isinstance(t, dict) and not t.get("is_resolved"))
-        payload = {
-            "repo": repo,
-            "number": number,
-            "provider": config.protocol,
-            "review_decision": str(status.get("reviewDecision") or ""),
-            "total_threads": len(threads),
-            "unresolved_threads": unresolved,
-        }
-    except (ValueError, RuntimeError, ProtocolError, OSError) as exc:
-        emit_error(str(exc), json_mode=json_mode, repo=getattr(args, "repo", None), number=getattr(args, "number", None))
-        return 2 if isinstance(exc, ValueError) else 1
-    if json_mode:
-        print(json.dumps(payload, indent=2, sort_keys=True))
-    else:
-        print(f"{repo}#{number}: {payload['unresolved_threads']}/{payload['total_threads']} unresolved threads")
-    return 0
+    """Fail closed rather than substituting thread counts for review-round convergence telemetry."""
+    del watch_request, state_root
+    emit_error(
+        "standalone rounds convergence evaluation is not supported without --worktrees-command; "
+        "refusing to report unrelated thread counts as round convergence",
+        json_mode=bool(getattr(args, "json", False)),
+        repo=getattr(args, "repo", None),
+        number=getattr(args, "number", None),
+    )
+    return 2
 
 
 def run_research(args: argparse.Namespace) -> int:
-    json_mode = bool(getattr(args, "json", False))
-    try:
-        repo, _, config = resolve_target(args, verb="research", require_number=False)
-        payload = {
-            "repo": repo,
-            "protocol": config.protocol,
-            "perspective": config.perspective,
-            "api_base": config.api_base,
-            "default_branch": getattr(args, "default_branch", None) or config.default_branch,
-            "reviewer": config.reviewer,
-            "review_blocking": config.review_blocking,
-            "automerge_label": config.automerge_label,
-            "hold_labels": list(config.hold_labels),
-            "merge_actor": config.merge_actor,
-            "source": config.source,
-            "project": config.project,
-        }
-    except (ValueError, RuntimeError, ProtocolError, OSError) as exc:
-        emit_error(str(exc), json_mode=json_mode, repo=getattr(args, "repo", None))
-        return 2 if isinstance(exc, ValueError) else 1
-    print(json.dumps(payload, indent=2, sort_keys=True))
-    return 0
+    """Fail closed rather than presenting static local config defaults as live provider research."""
+    emit_error(
+        "standalone live provider branch-protection research is not supported without --worktrees-command; "
+        "use `agent-pull-requests subscriptions resolve-config` to inspect resolved local PR configuration",
+        json_mode=bool(getattr(args, "json", False)),
+        repo=getattr(args, "repo", None),
+    )
+    return 2
 
 
 def run_author_capabilities(args: argparse.Namespace) -> int:

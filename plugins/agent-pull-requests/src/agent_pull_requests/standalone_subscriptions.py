@@ -214,22 +214,27 @@ def observe_snapshot(
     watch_request: WatchRequest | None = None,
     state_root: Path | None = None,
 ) -> list[dict[str, Any]]:
-    """Record an observed snapshot and auto-retire subscriptions on terminal states."""
+    """Record an observed snapshot and auto-retire subscriptions with accurate terminal state."""
     norm_api = _normalize_api_base(config.api_base)
     root = resolve_state_root(explicit=state_root)
-    if snapshot.merged or snapshot.pr_state == "closed":
-        retired = retire_for_pr(
-            repo, number, config=config, watch_request=watch_request, state_root=root,
-        )
-        store = DynamicSubscriptionStore(state_root=root, persist=True)
-        store.observe_snapshot(
-            repo, number, snapshot, protocol=config.protocol, api_base=norm_api,
-        )
-        return retired
     store = DynamicSubscriptionStore(state_root=root, persist=True)
-    return store.observe_snapshot(
+    # Record snapshot FIRST while entries are active so terminal state ("merged"/"closed")
+    # and last_snapshot are preserved rather than overwritten as "abandoned".
+    retired = store.observe_snapshot(
         repo, number, snapshot, protocol=config.protocol, api_base=norm_api,
     )
+    if (snapshot.merged or snapshot.pr_state == "closed") and watch_request is not None:
+        _try_daemon(
+            watch_request,
+            "retire_subscription",
+            {
+                "repo": repo,
+                "number": number,
+                "protocol": config.protocol,
+                "api_base": norm_api,
+            },
+        )
+    return retired
 
 
 def retire_for_pr(

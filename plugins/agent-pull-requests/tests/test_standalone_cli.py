@@ -370,7 +370,7 @@ def test_wait_cursor_merge_auto_and_all_author_verbs_standalone(
     # Cursor + transition wait (`--until approved`):
     assert cli.main(["cursor", "--repo", "org/app", "--number", "5"]) == 0
     cur = capsys.readouterr().out.strip()
-    assert cur.startswith("cur-")
+    assert cur.startswith("cur1.")
 
     gh.snapshots_queue = [
         PRSnapshot("open", False, HEAD_SHA, "MERGEABLE", "", "pending", "2026-12-16T12:00:00Z", "github"),
@@ -384,13 +384,30 @@ def test_wait_cursor_merge_auto_and_all_author_verbs_standalone(
     assert "approved" in waited["transitions"]
     assert waited["timedOut"] is False
 
+    # Re-arming wait --since <approved-cursor> --until approved must NOT spin immediately when unchanged:
+    approved_cursor = waited["cursor"]
+    gh.snapshots_queue = [
+        PRSnapshot("open", False, HEAD_SHA, "MERGEABLE", "APPROVED", "success", "2026-12-16T12:01:00Z", "github"),
+    ]
+    assert cli.main([
+        "wait", "--repo", "org/app", "--number", "5",
+        "--since", approved_cursor, "--until", "approved", "--interval", "0", "--timeout", "0", "--json",
+    ]) == 3
+    assert json.loads(capsys.readouterr().out)["timedOut"] is True
+
+    # Unknown --until token fails closed with exit 2:
+    assert cli.main([
+        "wait", "--repo", "org/app", "--number", "5", "--until", "bogus_event", "--json",
+    ]) == 2
+    capsys.readouterr()
+
     # `merge --auto` enrolls `pr/author` lifetime subscription while open:
     assert cli.main(["merge", "--repo", "org/app", "--number", "5", "--auto", "--json"]) == 0
     auto_res = json.loads(capsys.readouterr().out)
     assert auto_res["auto"] is True
     assert auto_res["subscription_id"]
 
-    # `ready`, `nudge`, `comment`, `update`, `diff`, `bar`, `rounds`, `research`, `author-capabilities`, `close`:
+    # `ready`, `nudge`, `comment`, `update`, `diff`, `bar`, `author-capabilities`, `close`:
     assert cli.main(["ready", "--repo", "org/app", "--number", "5", "--json"]) == 0
     capsys.readouterr()
     assert cli.main(["nudge", "--repo", "org/app", "--number", "5", "--json"]) == 0
@@ -403,10 +420,12 @@ def test_wait_cursor_merge_auto_and_all_author_verbs_standalone(
     assert json.loads(capsys.readouterr().out)["diff"] == "+line\n"
     assert cli.main(["bar", "--repo", "org/app", "--number", "5", "--json"]) == 1  # 1 unresolved thread
     assert json.loads(capsys.readouterr().out)["unresolved_threads"] == 1
-    assert cli.main(["rounds", "--repo", "org/app", "--number", "5", "--json"]) == 0
-    assert json.loads(capsys.readouterr().out)["total_threads"] == 1
-    assert cli.main(["research", "--repo", "org/app", "--json"]) == 0
-    assert json.loads(capsys.readouterr().out)["protocol"] == "github"
+    assert cli.main(["rounds", "--repo", "org/app", "--number", "5", "--json"]) == 2
+    capsys.readouterr()
+    assert cli.main(["research", "--repo", "org/app", "--json"]) == 2
+    capsys.readouterr()
+    assert cli.main(["complete", "--repo", "org/app", "--json"]) == 2
+    capsys.readouterr()
     assert cli.main(["author-capabilities", "--repo", "org/app", "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["standalone"] is True
 
@@ -503,8 +522,15 @@ def test_local_checkout_create_pushes_branch_and_subscribes_without_worktrees(
     pushed: list[str] = []
 
     def _fake_push(
-        branch: str, *, cwd: Path | None = None, remote: str = "origin", dry_run: bool = False,
+        branch: str,
+        *,
+        cwd: Path | None = None,
+        remote: str = "origin",
+        dry_run: bool = False,
+        expected_head: str | None = None,
+        expected_remote_head: str | None = None,
     ) -> dict[str, Any]:
+        del cwd, dry_run, expected_head, expected_remote_head
         pushed.append(branch)
         return {"pushed": True, "branch": branch, "remote": remote, "head_sha": HEAD_SHA}
 
@@ -519,6 +545,119 @@ def test_local_checkout_create_pushes_branch_and_subscribes_without_worktrees(
     assert out["subscription_perspective"] == "author"
     subs = DynamicSubscriptionStore(state_root=state_root, persist=True).list_subscriptions(repo="org/local")
     assert len(subs) == 1 and subs[0]["scope"] == "pr" and subs[0]["number"] == 42
+
+
+def test_review_round1_guards_holds_consent_label_selectors_and_terminal_snapshot_preservation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Regression coverage for Copilot review findings on CE#16623."""
+    drivers = {"github": _FakeDriver("github"), "gitea": _FakeDriver("gitea"), "azure-devops": _FakeDriver("azure-devops")}
+    state_root = _isolate_env(tmp_path, monkeypatch, drivers)
+    gh = drivers["github"]
+
+    # 1. Unsupported --config, --operation-id, guarded thread flags, and --creation fail closed (exit 2):
+    assert cli.main(["ready", "--repo", "org/app", "--number", "5", "--config", "missing.yaml", "--json"]) == 2
+    capsys.readouterr()
+    assert cli.main(["comment", "--repo", "org/app", "--number", "5", "--body", "hi", "--operation-id", "op1", "--json"]) == 2
+    capsys.readouterr()
+    assert cli.main(["review", "--repo", "org/app", "--number", "5", "--approve", "--operation-id", "op2", "--json"]) == 2
+    capsys.readouterr()
+    assert cli.main(["close", "--repo", "org/app", "--number", "5", "--confirm", "--operation-id", "op3", "--json"]) == 2
+    capsys.readouterr()
+    assert cli.main([
+        "resolve-thread", "--repo", "org/app", "--number", "5", "--thread", "PRRT_1",
+        "--expected-candidate", "sha256:" + "a" * 64, "--json",
+    ]) == 2
+    capsys.readouterr()
+    assert cli.main(["abandon", "--creation", "attempt-1", "--reason", "dup", "--confirm", "--json"]) == 2
+    capsys.readouterr()
+
+    # 2. Label-consent merge passes auto=False + automerge_label on GitHub/Gitea and enforces hold labels:
+    home = tmp_path / "home"
+    (home / ".agent-worktrees").mkdir(parents=True, exist_ok=True)
+    (home / ".agent-worktrees" / "config.yaml").write_text(
+        yaml.safe_dump({
+            "pr": {
+                "provider": "github",
+                "automerge_label": "auto-merge",
+                "hold_labels": ["do-not-merge"],
+            }
+        }),
+        encoding="utf-8",
+    )
+    gh.merged_on_merge = False
+    assert cli.main(["merge", "--repo", "org/app", "--number", "9", "--consent", "--json"]) == 0
+    capsys.readouterr()
+    merge_call = [c for c in gh.calls if c[0] == "merge_pull"][-1][1]
+    assert merge_call["auto"] is False
+    assert merge_call["automerge_label"] == "auto-merge"
+
+    # 3. Terminal wait preserves "merged" retirement state and last_snapshot (not "abandoned"):
+    gh.snapshots_queue = [
+        PRSnapshot("closed", True, HEAD_SHA, "MERGEABLE", "APPROVED", "success", "2026-12-16T12:05:00Z", "github"),
+    ]
+    assert cli.main(["wait", "--repo", "org/app", "--number", "9", "--interval", "0", "--timeout", "1", "--json"]) == 0
+    capsys.readouterr()
+    all_subs = DynamicSubscriptionStore(state_root=state_root, persist=True).list_subscriptions(
+        repo="org/app", include_retired=True,
+    )
+    assert all_subs[0]["state"] == "merged"
+    assert all_subs[0]["last_snapshot"]["merged"] is True
+
+    # 4. Worktree tracking: unmatched `set --pr` fails closed, legacy `pr` block is preserved,
+    #    abandoned PRs do not shadow open PRs, and omitted per-PR repo inherits from record:
+    wt_checkout = tmp_path / "wt-legacy"
+    wt_checkout.mkdir()
+    wt_dir = home / ".agent-worktrees" / "worktrees"
+    wt_dir.mkdir(parents=True, exist_ok=True)
+    legacy_file = wt_dir / "legacy-wt.yaml"
+    legacy_file.write_text(
+        yaml.safe_dump({
+            "worktree_id": "legacy-wt",
+            "worktree_path": str(wt_checkout),
+            "repo": "org/inherited",
+            "pr": {"number": 12, "state": "open", "branch": "feat/leg", "url": "https://example.invalid/12"},
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(wt_checkout)
+    assert cli.main(["set", "--pr", "999", "--state", "merged", "--json"]) == 2
+    capsys.readouterr()
+    assert cli.main(["set", "--state", "merged", "--json"]) == 0
+    capsys.readouterr()
+    reloaded = yaml.safe_load(legacy_file.read_text(encoding="utf-8"))
+    assert reloaded["pr"]["number"] == 12
+    assert reloaded["pr"]["url"] == "https://example.invalid/12"
+    assert reloaded["pr"]["state"] == "merged"
+
+    # Active PR skips abandoned entries:
+    legacy_file.write_text(
+        yaml.safe_dump({
+            "worktree_id": "legacy-wt",
+            "worktree_path": str(wt_checkout),
+            "repo": "org/inherited",
+            "prs": [
+                {"number": 12, "state": "open", "opened_at": "2026-12-16T10:00:00Z"},
+                {"number": 13, "state": "abandoned", "opened_at": "2026-12-16T11:00:00Z"},
+            ],
+        }),
+        encoding="utf-8",
+    )
+    assert cli.main(["status", "--json"]) == 0
+    st = json.loads(capsys.readouterr().out)
+    assert st["repo"] == "org/inherited" and st["number"] == 12
+
+    # 5. Unsupported diff returns nonzero exit code:
+    class _UnsupportedDiffDriver(_FakeDriver):
+        def get_diff(self, repo: str, number: int, *, config: Any, token: Any = None) -> dict[str, Any]:
+            return {"repo": repo, "number": number, "provider": "azure-devops", "supported": False, "error": "no unified diff", "diff": ""}
+
+    drivers["azure-devops"] = _UnsupportedDiffDriver("azure-devops")
+    assert cli.main([
+        "diff", "--repo", "Proj/App", "--number", "3",
+        "--protocol", "azure-devops", "--api-base", "https://dev.azure.com/demo", "--json",
+    ]) == 1
+    assert json.loads(capsys.readouterr().out)["supported"] is False
 
 
 def test_static_guard_standalone_modules_never_invoke_agent_worktrees_pr_commands() -> None:

@@ -20,7 +20,7 @@ from .cli_convergence import (
 )
 from .protocol_base import ProtocolError, normalize_review_event
 from .protocol_drivers import get_protocol_driver
-from .repo_config import ResolvedRepoConfig
+from .repo_config import ResolvedRepoConfig, _read_git_origin_url, parse_remote_slug_and_protocol
 from .standalone_cli import (
     emit_error,
     resolve_cwd,
@@ -33,7 +33,6 @@ from .standalone_cli import (
     run_research,
     run_rounds,
     run_threads,
-    snapshot_from_status,
 )
 from .standalone_create_merge import (
     create_via_driver as create_via_driver,
@@ -55,7 +54,6 @@ from .standalone_subscriptions import (
     enroll_for_author_lifecycle,
     enroll_for_read,
     enroll_for_review_lifecycle,
-    observe_snapshot,
     resolve_state_root,
     retire_for_pr,
 )
@@ -85,6 +83,14 @@ def _verify_expected_head(
     return observed
 
 
+def _reject_unsupported_config(args: argparse.Namespace) -> None:
+    if getattr(args, "config", None) is not None:
+        raise ValueError(
+            f"--config delivered worker policy is not supported on standalone {args.command}; "
+            "pass an explicit --worktrees-command"
+        )
+
+
 def dispatch_standalone_verb(
     args: argparse.Namespace,
     *,
@@ -94,6 +100,16 @@ def dispatch_standalone_verb(
     """Dispatch any standalone author, reviewer, or inspection verb."""
     cmd = str(args.command)
     root = resolve_state_root(explicit=state_root)
+    try:
+        _reject_unsupported_config(args)
+    except ValueError as exc:
+        emit_error(
+            str(exc),
+            json_mode=bool(getattr(args, "json", False)),
+            repo=getattr(args, "repo", None),
+            number=getattr(args, "number", None),
+        )
+        return 2
     if cmd == "diff":
         return run_diff(args, watch_request=watch_request, state_root=root)
     if cmd == "threads":
@@ -136,6 +152,7 @@ def dispatch_standalone_verb(
 def run_push(args: argparse.Namespace) -> int:
     json_mode = bool(getattr(args, "json", False))
     try:
+        _reject_unsupported_config(args)
         if getattr(args, "dry_run", False):
             if not convergence_enabled():
                 raise ValueError("--dry-run is disabled for push")
@@ -143,7 +160,13 @@ def run_push(args: argparse.Namespace) -> int:
             return 0
         cwd = Path(str(args.workspace)).resolve() if getattr(args, "workspace", None) else resolve_cwd(args)
         branch = str(getattr(args, "head", None) or "").strip() or current_git_branch(cwd)
-        result = git_push_branch(branch, cwd=cwd, dry_run=False)
+        result = git_push_branch(
+            branch,
+            cwd=cwd,
+            dry_run=False,
+            expected_head=getattr(args, "expected_head", None),
+            expected_remote_head=getattr(args, "expected_remote_head", None),
+        )
     except (ValueError, RuntimeError, OSError) as exc:
         emit_error(str(exc), json_mode=json_mode, repo=getattr(args, "repo", None))
         return 2 if isinstance(exc, ValueError) else 1
@@ -162,17 +185,14 @@ def run_update(
 ) -> int:
     json_mode = bool(getattr(args, "json", False))
     root = resolve_state_root(explicit=state_root)
+    push_result: dict[str, Any] | None = None
     try:
+        _reject_unsupported_config(args)
         if getattr(args, "dry_run", False):
             if not convergence_enabled():
                 raise ValueError("--dry-run is disabled for update")
             print(json.dumps(build_mutation_dry_run(args).to_dict(), indent=2, sort_keys=True))
             return 0
-
-        push_result: dict[str, Any] | None = None
-        if getattr(args, "push", False):
-            cwd = resolve_cwd(args)
-            push_result = git_push_branch(current_git_branch(cwd), cwd=cwd, dry_run=False)
 
         has_metadata = (
             getattr(args, "title", None) is not None
@@ -180,17 +200,12 @@ def run_update(
             or getattr(args, "body_file", None) is not None
             or bool(getattr(args, "reviewer", None))
         )
-        if not has_metadata:
-            if push_result is None:
-                raise ValueError("update requires at least one of --push, --title, --body, --body-file, or --reviewer")
-            if json_mode:
-                print(json.dumps({"ok": True, "push": push_result}, indent=2, sort_keys=True))
-            else:
-                print(f"pushed {push_result['branch']}")
-            return 0
+        want_push = bool(getattr(args, "push", False))
+        if not has_metadata and not want_push:
+            raise ValueError("update requires at least one of --push, --title, --body, --body-file, or --reviewer")
 
+        # Validate target PR, checkout remote binding, and metadata inputs BEFORE pushing.
         repo, number, config = resolve_pr_target(args, verb="update")
-        driver = get_protocol_driver(config.protocol)
         allow_mentions = bool(getattr(args, "allow_mentions", False))
         raw_title = getattr(args, "title", None)
         title = (
@@ -202,6 +217,28 @@ def run_update(
         if getattr(args, "body", None) is not None or getattr(args, "body_file", None) is not None:
             body = _read_text_input(args, text_attr="body", file_attr="body_file", required=False)
 
+        if want_push:
+            cwd = resolve_cwd(args)
+            origin_url = _read_git_origin_url(cwd)
+            if origin_url:
+                origin_slug, _, _ = parse_remote_slug_and_protocol(origin_url)
+                if origin_slug and origin_slug.casefold() != repo.casefold():
+                    raise ValueError(
+                        f"refusing update --push: checkout origin {origin_slug!r} does not match target PR repo {repo!r}"
+                    )
+            push_result = git_push_branch(current_git_branch(cwd), cwd=cwd, dry_run=False)
+
+        if not has_metadata:
+            if push_result is None:
+                raise RuntimeError("update --push did not produce a push result")
+            out = {"ok": True, "repo": repo, "number": number, "push": push_result}
+            if json_mode:
+                print(json.dumps(out, indent=2, sort_keys=True))
+            else:
+                print(f"pushed {push_result['branch']}")
+            return 0
+
+        driver = get_protocol_driver(config.protocol)
         result: dict[str, Any] = {"ok": True, "repo": repo, "number": number, "provider": config.protocol}
         if title is not None or body is not None:
             updated = driver.update_pull(repo, number, title=title, body=body, config=config)
@@ -216,7 +253,16 @@ def run_update(
             result["push"] = push_result
         enroll_for_read(repo, number, config=config, watch_request=watch_request, state_root=root)
     except (ValueError, RuntimeError, ProtocolError, OSError) as exc:
-        emit_error(str(exc), json_mode=json_mode, repo=getattr(args, "repo", None), number=getattr(args, "number", None))
+        if json_mode and push_result is not None:
+            print(json.dumps({
+                "error": str(exc),
+                "repo": getattr(args, "repo", None),
+                "number": getattr(args, "number", None),
+                "push_applied": True,
+                "push": push_result,
+            }, indent=2, sort_keys=True))
+        else:
+            emit_error(str(exc), json_mode=json_mode, repo=getattr(args, "repo", None), number=getattr(args, "number", None))
         return 2 if isinstance(exc, ValueError) else 1
 
     if json_mode:
@@ -308,6 +354,11 @@ def run_comment(
                 raise ValueError("--dry-run is disabled for comment")
             print(json.dumps(build_mutation_dry_run(args).to_dict(), indent=2, sort_keys=True))
             return 0
+        if getattr(args, "operation_id", None) is not None:
+            raise ValueError(
+                "--operation-id receipt reconciliation requires an explicit --worktrees-command; "
+                "refusing to discard retry identity on standalone comment"
+            )
         body = _read_text_input(args, text_attr="body", file_attr="body_file", required=True)
         repo, number, config = resolve_pr_target(args, verb="comment")
         driver = get_protocol_driver(config.protocol)
@@ -339,6 +390,11 @@ def run_review(
                 raise ValueError("--dry-run is disabled for review")
             print(json.dumps(build_mutation_dry_run(args).to_dict(), indent=2, sort_keys=True))
             return 0
+        if getattr(args, "operation_id", None) is not None:
+            raise ValueError(
+                "--operation-id receipt reconciliation requires an explicit --worktrees-command; "
+                "refusing to discard retry identity on standalone review"
+            )
         raw_event = getattr(args, "event", None)
         if not raw_event:
             raise ValueError(
@@ -390,6 +446,15 @@ def run_thread_resolution(
                 raise ValueError(f"--dry-run is disabled for {args.command}")
             print(json.dumps(build_mutation_dry_run(args).to_dict(), indent=2, sort_keys=True))
             return 0
+        if (
+            getattr(args, "expected_candidate", None) is not None
+            or getattr(args, "expected_thread", None) is not None
+            or getattr(args, "operation_id", None) is not None
+        ):
+            raise ValueError(
+                f"guarded {args.command} (--expected-candidate/--expected-thread/--operation-id) "
+                "requires an explicit --worktrees-command"
+            )
         repo, number, config = resolve_pr_target(args, verb=str(args.command))
         driver = get_protocol_driver(config.protocol)
         result = driver.set_thread_resolved(
@@ -428,6 +493,19 @@ def run_close_or_abandon(
                 raise ValueError(f"--dry-run is disabled for {args.command}")
             print(json.dumps(build_mutation_dry_run(args).to_dict(), indent=2, sort_keys=True))
             return 0
+        if is_abandon and (
+            getattr(args, "creation", None) is not None
+            or getattr(args, "expected_revision", None) is not None
+        ):
+            raise ValueError(
+                "abandon --creation/--expected-revision targets an unpublished local Worktrees attempt "
+                "and requires an explicit --worktrees-command"
+            )
+        if not is_abandon and getattr(args, "operation_id", None) is not None:
+            raise ValueError(
+                "--operation-id receipt reconciliation requires an explicit --worktrees-command; "
+                "refusing to discard retry identity on standalone close"
+            )
         if not getattr(args, "confirm", False):
             raise ValueError(
                 f"{args.command} requires explicit --confirm to close the pull request without merging"
@@ -467,33 +545,23 @@ def run_complete(
     watch_request: WatchRequest | None = None,
     state_root: Path | None = None,
 ) -> int:
+    """Fail closed rather than substituting a read-only PR status check for local source reconciliation."""
+    del watch_request, state_root
     json_mode = bool(getattr(args, "json", False))
-    root = resolve_state_root(explicit=state_root)
-    try:
-        repo, number, config = resolve_pr_target(args, verb="complete")
-        driver = get_protocol_driver(config.protocol)
-        status = driver.get_status(repo, number, config=config)
-        snap = snapshot_from_status(status, provider=config.protocol)
-        retired = observe_snapshot(
-            repo, number, snap, config=config, watch_request=watch_request, state_root=root,
-        )
-        payload = {
-            "ok": snap.merged or snap.pr_state == "closed",
-            "repo": repo,
-            "number": number,
-            "merged": snap.merged,
-            "state": status.get("state"),
-            "dry_run": bool(getattr(args, "dry_run", False)),
-            "retired_subscriptions": retired,
-        }
-    except (ValueError, RuntimeError, ProtocolError, OSError) as exc:
-        emit_error(str(exc), json_mode=json_mode, repo=getattr(args, "repo", None), number=getattr(args, "number", None))
-        return 2 if isinstance(exc, ValueError) else 1
+    msg = (
+        "standalone complete cannot perform local worktree source reconciliation "
+        "(rebase/fast-forward with recovery refs); pass an explicit --worktrees-command"
+    )
     if json_mode:
-        print(json.dumps(payload, indent=2, sort_keys=True))
+        print(json.dumps({
+            "ok": False,
+            "status": "not-attempted",
+            "repo": getattr(args, "repo", None),
+            "error": msg,
+        }, indent=2, sort_keys=True))
     else:
-        print(f"{repo}#{number}: state={payload['state']} merged={payload['merged']}")
-    return 0 if payload["ok"] else 1
+        emit_error(msg, json_mode=False, repo=getattr(args, "repo", None))
+    return 2
 
 
 def run_set(args: argparse.Namespace) -> int:

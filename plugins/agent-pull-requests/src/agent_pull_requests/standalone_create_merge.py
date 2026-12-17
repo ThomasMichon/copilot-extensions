@@ -22,6 +22,7 @@ from .cli_convergence import (
     sanitize_outbound_mentions,
 )
 from .cli_idempotency import IdempotencyLedger, ReconcileResult
+from .dynamic_subscriptions import _normalize_api_base
 from .protocol_base import ProtocolError
 from .protocol_drivers import get_protocol_driver, resolve_driver_and_config
 from .repo_config import ResolvedRepoConfig
@@ -40,9 +41,11 @@ from .standalone_subscriptions import (
 )
 from .standalone_worktree import (
     current_git_branch,
+    current_git_head_sha,
     git_push_branch,
     latest_git_commit_subject,
     resolve_local_worktree_id,
+    update_local_tracked_pr,
 )
 
 
@@ -178,6 +181,54 @@ def create_via_driver(
     )
 
 
+def _resolve_merge_mode(
+    config: ResolvedRepoConfig,
+    *,
+    explicit_now: bool,
+    explicit_auto: bool,
+    explicit_consent: bool,
+) -> tuple[bool, str]:
+    """Resolve ``(auto, automerge_label)`` honoring label-consent vs native auto-merge."""
+    if explicit_auto:
+        return True, ""
+    want_consent = explicit_consent or (bool(config.automerge_label) and not explicit_now)
+    if want_consent:
+        if config.automerge_label and config.protocol in {"github", "gitea"}:
+            # GitHub/Gitea label-consent workflow applies the label with auto=False.
+            return False, config.automerge_label
+        # Azure DevOps (or repos without a consent label) use native auto-complete/auto-merge.
+        return True, ""
+    return False, ""
+
+
+def _check_merge_eligibility(
+    status: dict[str, Any],
+    *,
+    config: ResolvedRepoConfig,
+    immediate_merge: bool,
+) -> tuple[bool, str, str]:
+    """Verify current-head merge eligibility against holds, draft state, and review policy.
+
+    Returns ``(eligible, reason, head_sha)``.
+    """
+    head_sha = str(status.get("headRefOid") or status.get("head_sha") or "")
+    state = str(status.get("state") or "OPEN").upper()
+    if state != "OPEN":
+        return False, f"pull request state is {state}", head_sha
+    if bool(status.get("isDraft", False)):
+        return False, "pull request is still a draft", head_sha
+    raw_labels = status.get("labels")
+    labels = {str(lbl).lower() for lbl in raw_labels if isinstance(lbl, str)} if isinstance(raw_labels, list) else set()
+    active_holds = [lbl for lbl in config.hold_labels if lbl.lower() in labels]
+    if active_holds:
+        return False, f"blocked by hold label(s): {', '.join(active_holds)}", head_sha
+    if immediate_merge and config.review_blocking:
+        decision = str(status.get("reviewDecision") or "").upper()
+        if decision != "APPROVED":
+            return False, f"review approval required before immediate merge (observed: {decision or 'none'})", head_sha
+    return True, "", head_sha
+
+
 def merge_via_driver(
     repo: str,
     number: int,
@@ -200,13 +251,19 @@ def merge_via_driver(
         verb="merge",
         cwd=cwd,
     )
+    eff_auto, eff_label = _resolve_merge_mode(
+        config,
+        explicit_now=not auto and not consent,
+        explicit_auto=auto,
+        explicit_consent=consent,
+    )
     return driver.merge_pull(
         config.repo,
         number,
         method=method,
-        auto=bool(auto or consent),
+        auto=eff_auto,
         delete_branch=delete_branch,
-        automerge_label=config.automerge_label if consent else "",
+        automerge_label=eff_label,
         config=config,
     )
 
@@ -289,11 +346,15 @@ def run_create(
 
         eff_title = raw_title if allow_mentions else sanitize_outbound_mentions(raw_title)
         eff_body = read_text_input(args, text_attr="body", file_attr="body_file", required=False)
+        source_head_sha = current_git_head_sha(cwd) if explicit_head is None else ""
 
-        scope = f"create:{config.protocol}:{repo.casefold()}"
+        norm_api = _normalize_api_base(config.api_base)
+        scope = f"create:{config.protocol}:{norm_api}:{repo.casefold()}"
         fp = IdempotencyLedger.fingerprint({
             "repo": repo,
+            "api_base": norm_api,
             "head": head,
+            "source_head_sha": source_head_sha,
             "base": base,
             "title": eff_title,
             "body": eff_body,
@@ -311,16 +372,8 @@ def run_create(
             print(json.dumps(plan.to_dict(), indent=2, sort_keys=True))
             return 0
 
-        if explicit_head is None:
-            push_info = git_push_branch(head, cwd=cwd, dry_run=False)
-            if getattr(args, "no_open", False):
-                out = {"repo": repo, "pr_opened": False, **push_info}
-                if json_mode:
-                    print(json.dumps(out, indent=2, sort_keys=True))
-                else:
-                    print(f"pushed {head} ({push_info.get('head_sha', '')[:12]}) without opening PR")
-                return 0
-
+        # Resolve idempotency BEFORE pushing local commits so replays never re-push
+        # and conflicting key reuse fails before publishing any commit.
         token = ""
         if ledger is not None:
             token, cached = ledger.acquire_or_wait(
@@ -336,6 +389,18 @@ def run_create(
                     print(json.dumps(cached, indent=2, sort_keys=True))
                 else:
                     print(f"replayed: {cached.get('url', '')}")
+                return 0
+
+        if explicit_head is None:
+            push_info = git_push_branch(
+                head, cwd=cwd, dry_run=False, expected_head=source_head_sha or None,
+            )
+            if getattr(args, "no_open", False):
+                out = {"repo": repo, "pr_opened": False, **push_info}
+                if json_mode:
+                    print(json.dumps(out, indent=2, sort_keys=True))
+                else:
+                    print(f"pushed {head} ({push_info.get('head_sha', '')[:12]}) without opening PR")
                 return 0
 
         try:
@@ -374,6 +439,17 @@ def run_create(
                 result["subscription_scope"] = sub_obj.get("scope")
                 result["subscription_perspective"] = sub_obj.get("perspective")
             record_created_pr_artifact(repo, pr_number, pr_url)
+            if worktree_id and explicit_head is None:
+                update_local_tracked_pr(
+                    cwd,
+                    repo=repo,
+                    url=pr_url or None,
+                    number=pr_number,
+                    state="open",
+                    provider=config.protocol,
+                    branch=head,
+                    project=project,
+                )
 
         if worktree_id and journal_claim is not None and pr_url:
             claim_err = journal_claim(
@@ -423,45 +499,79 @@ def run_merge(
                 raise ValueError("--all cannot be combined with --number")
             repo, _, config = resolve_target(args, verb="merge", require_number=False)
             driver = get_protocol_driver(config.protocol)
-            open_prs = driver.list_pulls(repo, state="open", limit=30, config=config)
+            sweep_limit = 100
+            open_prs = driver.list_pulls(repo, state="open", limit=sweep_limit, config=config)
+            eff_auto, eff_label = _resolve_merge_mode(
+                config,
+                explicit_now=bool(getattr(args, "now", False)),
+                explicit_auto=bool(getattr(args, "auto", False)),
+                explicit_consent=True,
+            )
             decisions: list[dict[str, Any]] = []
             for item in open_prs:
                 num = int(item.get("number") or 0)
                 if num <= 0:
                     continue
+                pr_status = driver.get_status(repo, num, config=config)
+                eligible, reason, head_sha = _check_merge_eligibility(
+                    pr_status, config=config, immediate_merge=not eff_auto and not eff_label,
+                )
+                if not eligible:
+                    decisions.append({"pr": num, "action": "skip", "applied": False, "reason": reason})
+                    continue
                 if is_dry:
-                    decisions.append({"pr": num, "action": "dry-run", "applied": False})
+                    decisions.append({"pr": num, "action": "dry-run", "applied": False, "head_sha": head_sha})
+                    continue
+                res = driver.merge_pull(
+                    repo,
+                    num,
+                    method=str(getattr(args, "method", "squash") or "squash"),
+                    auto=eff_auto,
+                    delete_branch=bool(getattr(args, "delete_branch", False)),
+                    expected_head_sha=head_sha,
+                    automerge_label=eff_label,
+                    config=config,
+                )
+                decisions.append({"pr": num, "applied": True, **res})
+                if res.get("merged"):
+                    retire_for_pr(repo, num, config=config, watch_request=watch_request, state_root=root)
                 else:
-                    res = driver.merge_pull(
-                        repo,
-                        num,
-                        method=str(getattr(args, "method", "squash") or "squash"),
-                        auto=True,
-                        delete_branch=bool(getattr(args, "delete_branch", False)),
-                        automerge_label=config.automerge_label,
-                        config=config,
+                    enroll_for_author_lifecycle(
+                        repo, num, config=config, watch_request=watch_request, state_root=root,
                     )
-                    decisions.append({"pr": num, "applied": True, **res})
-                    if res.get("merged"):
-                        retire_for_pr(repo, num, config=config, watch_request=watch_request, state_root=root)
-            out = {"repo": repo, "apply": not is_dry, "decisions": decisions}
+            out = {
+                "repo": repo,
+                "apply": not is_dry,
+                "limit": sweep_limit,
+                "truncated": len(open_prs) >= sweep_limit,
+                "decisions": decisions,
+            }
             print(json.dumps(out, indent=2, sort_keys=True))
             return 0
 
         repo, number, config = resolve_pr_target(args, verb="merge")
         driver = get_protocol_driver(config.protocol)
         method = str(getattr(args, "method", "squash") or "squash")
-        consent = bool(getattr(args, "consent", False))
-        auto = bool(getattr(args, "auto", False) or (consent and not getattr(args, "now", False)))
+        explicit_now = bool(getattr(args, "now", False))
+        explicit_auto = bool(getattr(args, "auto", False))
+        explicit_consent = bool(getattr(args, "consent", False))
+        eff_auto, eff_label = _resolve_merge_mode(
+            config,
+            explicit_now=explicit_now,
+            explicit_auto=explicit_auto,
+            explicit_consent=explicit_consent,
+        )
         delete_branch = bool(getattr(args, "delete_branch", False))
+        norm_api = _normalize_api_base(config.api_base)
 
-        scope = f"merge:{config.protocol}:{repo.casefold()}:{number}"
+        scope = f"merge:{config.protocol}:{norm_api}:{repo.casefold()}:{number}"
         fp = IdempotencyLedger.fingerprint({
             "repo": repo,
+            "api_base": norm_api,
             "number": number,
             "method": method,
-            "auto": auto,
-            "consent": consent,
+            "auto": eff_auto,
+            "automerge_label": eff_label,
             "delete_branch": delete_branch,
         })
         ledger = IdempotencyLedger() if raw_key else None
@@ -474,6 +584,14 @@ def run_merge(
             print(json.dumps(plan.to_dict(), indent=2, sort_keys=True))
             return 0
 
+        # Policy-aware, current-head eligibility check before mutating.
+        pr_status = driver.get_status(repo, number, config=config)
+        eligible, ineligible_reason, head_sha = _check_merge_eligibility(
+            pr_status, config=config, immediate_merge=not eff_auto and not eff_label,
+        )
+        if not eligible:
+            raise ValueError(f"cannot merge {repo}#{number}: {ineligible_reason}")
+
         token = ""
         if ledger is not None:
             token, cached = ledger.acquire_or_wait(
@@ -481,7 +599,7 @@ def run_merge(
                 raw_key,
                 fp,
                 reconcile_fn=lambda: _reconcile_standalone_merge(
-                    driver, repo, number, method=method, auto=auto, config=config, raw_key=raw_key,
+                    driver, repo, number, method=method, auto=eff_auto, config=config, raw_key=raw_key,
                 ),
             )
             if cached is not None:
@@ -498,9 +616,10 @@ def run_merge(
                 repo,
                 number,
                 method=method,
-                auto=auto,
+                auto=eff_auto,
                 delete_branch=delete_branch,
-                automerge_label=config.automerge_label if consent else "",
+                expected_head_sha=head_sha,
+                automerge_label=eff_label,
                 config=config,
             )
         except Exception as exc:
@@ -511,7 +630,9 @@ def run_merge(
         result.setdefault("repo", repo)
         result.setdefault("number", number)
         result.setdefault("method", method)
-        result.setdefault("auto", auto)
+        result.setdefault("auto", eff_auto)
+        if eff_label:
+            result.setdefault("automerge_label", eff_label)
         result.setdefault(
             "message",
             f"merged {repo}#{number}" if result.get("merged") else f"merge requested for {repo}#{number}",

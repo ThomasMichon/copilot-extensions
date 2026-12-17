@@ -16,13 +16,19 @@ from typing import Any
 import yaml
 from agent_procutil import no_window_kwargs
 
+from .dynamic_subscriptions import _interprocess_lock
 from .repo_config import (
+    _GIT_ISOLATION_DROP,
     _git_output,
     _home_dir,
     _iter_registered_repos,
     _project_config_dir,
+    _read_git_origin_url,
     _resolve_worktrees_root,
+    parse_remote_slug_and_protocol,
 )
+
+_TERMINAL_TRACKING_STATES = frozenset({"merged", "closed", "abandoned", "cancelled", "canceled"})
 
 
 def _norm_path(path: Path) -> str:
@@ -134,6 +140,73 @@ def resolve_local_worktree_id(
     return str(wt_id).strip() if isinstance(wt_id, str) and wt_id.strip() else None
 
 
+def _default_repo_for_record(
+    record: dict[str, Any],
+    *,
+    cwd: Path | None = None,
+    project: str | None = None,
+    home: Path | None = None,
+    worktrees_home: Path | None = None,
+) -> str:
+    """Resolve an inherited ``owner/repo`` slug for tracking entries that omit ``repo``."""
+    raw_repo = record.get("repo")
+    if isinstance(raw_repo, str) and "/" in raw_repo.strip():
+        return raw_repo.strip()
+    proj_name = (
+        str(raw_repo).strip()
+        if isinstance(raw_repo, str) and raw_repo.strip()
+        else (project or "")
+    )
+    eff_home = _home_dir(home)
+    wt_root, _ = _resolve_worktrees_root(eff_home, worktrees_home)
+    if proj_name:
+        for name, meta in _iter_registered_repos(wt_root):
+            if name.casefold() != proj_name.casefold():
+                continue
+            remote = str(meta.get("remote") or meta.get("url") or meta.get("origin") or "")
+            if remote:
+                slug, _, _ = parse_remote_slug_and_protocol(remote)
+                if slug:
+                    return slug
+    wt_path_raw = record.get("worktree_path") or record.get("path")
+    checkout = Path(str(wt_path_raw)) if isinstance(wt_path_raw, str) and wt_path_raw.strip() else cwd
+    if checkout is not None and checkout.is_dir():
+        remote = _read_git_origin_url(checkout)
+        if remote:
+            slug, _, _ = parse_remote_slug_and_protocol(remote)
+            if slug:
+                return slug
+    return ""
+
+
+def _normalized_pr_entries(
+    record: dict[str, Any],
+    *,
+    default_repo: str = "",
+) -> list[dict[str, Any]]:
+    prs: list[dict[str, Any]] = []
+    raw_prs = record.get("prs")
+    if isinstance(raw_prs, list):
+        for item in raw_prs:
+            if isinstance(item, dict):
+                entry = dict(item)
+                if not entry.get("repo") and default_repo:
+                    entry["repo"] = default_repo
+                prs.append(entry)
+    raw_pr = record.get("pr")
+    if isinstance(raw_pr, dict) and raw_pr.get("number"):
+        entry = dict(raw_pr)
+        if not entry.get("repo") and default_repo:
+            entry["repo"] = default_repo
+        if not any(
+            p.get("number") == entry.get("number")
+            and str(p.get("repo") or "").casefold() == str(entry.get("repo") or "").casefold()
+            for p in prs
+        ):
+            prs.append(entry)
+    return prs
+
+
 def list_tracked_prs(
     cwd: Path | None = None,
     *,
@@ -148,21 +221,10 @@ def list_tracked_prs(
     if found is None:
         return []
     _, record = found
-    prs: list[dict[str, Any]] = []
-    raw_prs = record.get("prs")
-    if isinstance(raw_prs, list):
-        for item in raw_prs:
-            if isinstance(item, dict):
-                prs.append(dict(item))
-    raw_pr = record.get("pr")
-    if isinstance(raw_pr, dict) and raw_pr.get("number"):
-        if not any(
-            p.get("number") == raw_pr.get("number")
-            and str(p.get("repo") or "").casefold() == str(raw_pr.get("repo") or "").casefold()
-            for p in prs
-        ):
-            prs.append(dict(raw_pr))
-    return prs
+    default_repo = _default_repo_for_record(
+        record, cwd=cwd, project=project, home=home, worktrees_home=worktrees_home,
+    )
+    return _normalized_pr_entries(record, default_repo=default_repo)
 
 
 def resolve_active_tracked_pr(
@@ -172,15 +234,18 @@ def resolve_active_tracked_pr(
     home: Path | None = None,
     worktrees_home: Path | None = None,
 ) -> tuple[str, int] | None:
-    """Resolve the active tracked ``(repo, number)`` from local worktree metadata."""
+    """Resolve the active tracked ``(repo, number)`` using canonical non-terminal ordering."""
     prs = list_tracked_prs(cwd, project=project, home=home, worktrees_home=worktrees_home)
     if not prs:
         return None
+    indexed = list(enumerate(prs))
     active = [
-        item for item in prs
-        if str(item.get("state") or "open").lower() not in {"merged", "closed"}
+        (idx, item) for idx, item in indexed
+        if str(item.get("state") or "open").strip().lower() not in _TERMINAL_TRACKING_STATES
     ]
-    chosen = active[-1] if active else prs[-1]
+    pool = active if active else indexed
+    # Match tracking.active_pr(): prefer latest opened_at, breaking ties by list position.
+    _, chosen = max(pool, key=lambda pair: (str(pair[1].get("opened_at") or ""), pair[0]))
     repo = chosen.get("repo")
     number = chosen.get("number")
     if isinstance(repo, str) and repo.strip() and type(number) is int and number > 0:
@@ -191,6 +256,7 @@ def resolve_active_tracked_pr(
 def update_local_tracked_pr(
     cwd: Path | None = None,
     *,
+    repo: str | None = None,
     url: str | None = None,
     number: int | None = None,
     state: str | None = None,
@@ -202,7 +268,7 @@ def update_local_tracked_pr(
     home: Path | None = None,
     worktrees_home: Path | None = None,
 ) -> dict[str, Any]:
-    """Atomically update PR tracking metadata on the current worktree YAML record."""
+    """Atomically update PR tracking metadata under the canonical per-record ``.lock`` sidecar."""
     found = find_local_worktree_record(
         cwd, project=project, home=home, worktrees_home=worktrees_home,
     )
@@ -211,18 +277,32 @@ def update_local_tracked_pr(
             "no tracked local worktree record found for this directory; "
             "run from a tracked worktree or pass --claimant-dir"
         )
-    path, record = found
-    prs = [dict(item) for item in record.get("prs", []) if isinstance(item, dict)]
-    target_idx: int | None = None
-    for idx, entry in enumerate(prs):
-        if pr is not None and entry.get("number") == pr:
-            target_idx = idx
-            break
-        if select_branch and str(entry.get("branch") or "") == select_branch:
-            target_idx = idx
-            break
-    if target_idx is None:
-        if number is not None:
+    path, _ = found
+    lock_path = path.with_suffix(path.suffix + ".lock")
+    with _interprocess_lock(lock_path):
+        loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+        if not isinstance(loaded, dict):
+            raise ValueError(f"worktree tracking record {path} is malformed")
+        record: dict[str, Any] = loaded
+        prs = [dict(item) for item in record.get("prs", []) if isinstance(item, dict)]
+        # Seed from legacy single-PR mapping when `prs` list is absent/empty.
+        if not prs and isinstance(record.get("pr"), dict) and record["pr"]:
+            prs = [dict(record["pr"])]
+
+        target_idx: int | None = None
+        if pr is not None or select_branch is not None:
+            for idx, entry in enumerate(prs):
+                pr_ok = pr is None or entry.get("number") == pr
+                br_ok = select_branch is None or str(entry.get("branch") or "") == select_branch
+                if pr_ok and br_ok:
+                    target_idx = idx
+                    break
+            if target_idx is None:
+                raise ValueError(
+                    f"no tracked PR in {path.name} matches selector "
+                    f"(pr={pr!r}, select_branch={select_branch!r})"
+                )
+        elif number is not None:
             for idx, entry in enumerate(prs):
                 if entry.get("number") == number:
                     target_idx = idx
@@ -230,39 +310,41 @@ def update_local_tracked_pr(
         elif prs:
             target_idx = len(prs) - 1
 
-    entry = dict(prs[target_idx]) if target_idx is not None else {}
-    if url is not None:
-        entry["url"] = url
-    if number is not None:
-        entry["number"] = number
-    if state is not None:
-        entry["state"] = state
-    if provider is not None:
-        entry["provider"] = provider
-    if branch is not None:
-        entry["branch"] = branch
+        entry = dict(prs[target_idx]) if target_idx is not None else {}
+        if repo is not None:
+            entry["repo"] = repo
+        if url is not None:
+            entry["url"] = url
+        if number is not None:
+            entry["number"] = number
+        if state is not None:
+            entry["state"] = state
+        if provider is not None:
+            entry["provider"] = provider
+        if branch is not None:
+            entry["branch"] = branch
 
-    if target_idx is not None:
-        prs[target_idx] = entry
-    else:
-        prs.append(entry)
-    record["prs"] = prs
-    record["pr"] = dict(entry)
+        if target_idx is not None:
+            prs[target_idx] = entry
+        else:
+            prs.append(entry)
+        record["prs"] = prs
+        record["pr"] = dict(entry)
 
-    encoded = yaml.safe_dump(record, sort_keys=False).encode("utf-8")
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(encoded)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_name, path)
-    except BaseException:
+        encoded = yaml.safe_dump(record, sort_keys=False).encode("utf-8")
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
         try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(encoded)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_name, path)
+        except BaseException:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
     return {"ok": True, "worktree_record": str(path), "pr": entry}
 
 
@@ -285,25 +367,45 @@ def latest_git_commit_subject(cwd: Path | None = None) -> str:
     return subject.strip() if isinstance(subject, str) else ""
 
 
+def current_git_head_sha(cwd: Path | None = None) -> str:
+    """Return the full HEAD commit SHA in ``cwd`` (isolated from inherited Git selectors)."""
+    root = (cwd or Path.cwd()).resolve()
+    sha = _git_output(root, "rev-parse", "HEAD")
+    return sha.strip() if isinstance(sha, str) else ""
+
+
 def git_push_branch(
     branch: str,
     *,
     cwd: Path | None = None,
     remote: str = "origin",
     dry_run: bool = False,
+    expected_head: str | None = None,
+    expected_remote_head: str | None = None,
 ) -> dict[str, Any]:
-    """Push current HEAD to ``<remote>/<branch>`` directly via Git (no ``agent-worktrees`` call)."""
+    """Push current HEAD to ``<remote>/<branch>`` directly via Git with isolated Git env."""
     root = (cwd or Path.cwd()).resolve()
+    if expected_head:
+        observed_head = current_git_head_sha(root)
+        if not observed_head or observed_head.lower() != expected_head.strip().lower():
+            raise ValueError(
+                f"local HEAD mismatch in {root}: expected {expected_head}, observed {observed_head or '<none>'}"
+            )
     git_bin = shutil.which("git") or "git"
-    argv = [git_bin, "-C", str(root), "push", "-u", remote, f"HEAD:{branch}"]
+    argv = [git_bin, "-C", str(root), "push", "-u"]
+    if expected_remote_head:
+        argv.append(f"--force-with-lease=refs/heads/{branch}:{expected_remote_head.strip()}")
+    argv.extend([remote, f"HEAD:{branch}"])
     if dry_run:
         return {"pushed": False, "dry_run": True, "remote": remote, "branch": branch, "argv": argv}
-    proc = subprocess.run(  # noqa: S603 - fixed git push command with resolved binary
+    clean_env = {k: v for k, v in os.environ.items() if k not in _GIT_ISOLATION_DROP}
+    proc = subprocess.run(  # noqa: S603 - fixed git push command with isolated env
         argv,
         capture_output=True,
         text=True,
         encoding="utf-8",
         errors="replace",
+        env=clean_env,
         check=False,
         timeout=120.0,
         **no_window_kwargs(),
@@ -311,7 +413,7 @@ def git_push_branch(
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout).strip() or f"git push to {remote}/{branch} failed"
         raise RuntimeError(detail)
-    head_sha = (_git_output(root, "rev-parse", "HEAD") or "").strip()
+    head_sha = current_git_head_sha(root)
     return {
         "pushed": True,
         "remote": remote,
