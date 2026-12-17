@@ -276,6 +276,58 @@ def test_gitea_pr_merged_disambiguates_shared_slug_across_authorities(
     ) is None
 
 
+def test_gitea_pr_merged_ignores_unreadable_unrelated_host_ssh_registration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import repos as repos_mod
+
+    github_conf = _gitea_config(api_base="", provider="github")
+    gitea_foreign = cfg.Config(
+        srcroot="/tmp/src",
+        machine="worker-a",
+        platform="linux",
+        repo_name="svc-gitea",
+        repos={
+            "svc-gitea": cfg.RepoConfig(
+                anchor="/tmp/gitea-svc",
+                worktree_root="/tmp/gitea-svc-wt",
+                pr=cfg.PRConfig(
+                    enabled=True,
+                    provider="gitea",
+                    api_base="https://forge.example.test/gitea",
+                    token_env="MIXED_GITEA_TOKEN",
+                ),
+            ),
+        },
+    )
+    monkeypatch.setenv("MIXED_GITEA_TOKEN", "gitea-tok")
+    monkeypatch.setattr(repos_mod, "list_repos", lambda **_k: [
+        repos_mod.RepoEntry(name="broken-gh", remote="git@github.com:team/service.git"),
+        repos_mod.RepoEntry(
+            name="svc-gitea",
+            remote="https://forge.example.test/gitea/team/service.git",
+        ),
+    ])
+
+    def _load(name: str) -> cfg.Config:
+        if name == "broken-gh":
+            raise ValueError("unreadable unrelated github project config")
+        return gitea_foreign
+
+    monkeypatch.setattr(cfg, "load_project_config", _load)
+
+    class _FakeGitea:
+        def get_pull(
+            self, repo: str, number: int, *, api_base: str = "", token: str | None = None,
+        ) -> PullResult:
+            return PullResult(number=number, state="merged", merged=True)
+
+    monkeypatch.setattr(providers, "get_provider", lambda _name: _FakeGitea())
+    assert sweep.pr_merged(
+        "https://forge.example.test/gitea/team/service/pulls/88", github_conf,
+    ) is True
+
+
 def test_gitea_pr_merged_fails_closed_when_owning_config_is_unreadable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -568,6 +568,79 @@ def _is_http_remote(remote: str) -> bool:
     return stripped.startswith(("http://", "https://"))
 
 
+def _ssh_remote_host(remote: str) -> str | None:
+    """Extract the lowercased hostname from an SSH remote (`ssh://...` or `user@host:path`)."""
+    text = (remote or "").strip()
+    if not text or _is_http_remote(text):
+        return None
+    if "://" in text:
+        try:
+            parsed = urlsplit(text)
+        except ValueError:
+            return None
+        if parsed.scheme.lower() not in ("ssh", "git+ssh"):
+            return None
+        return (parsed.hostname or "").lower() or None
+    if ":" not in text:
+        return None
+    host_part = text.split(":", 1)[0].rsplit("@", 1)[-1].strip()
+    if not host_part or "/" in host_part:
+        return None
+    return host_part.lower()
+
+
+def _resolve_authority_related_gitea_binding(
+    active_cfg: cfg.Config,
+    repo_slug: str,
+    scheme: str,
+    host: str,
+    port: int | None,
+    prefix_path: str,
+) -> tuple[cfg.PRConfig | None, bool]:
+    """Find a checkout-free / related Gitea binding matching ``(repo_slug, authority)``.
+
+    Returns ``(binding_or_None, fatal_error)``; refuses multiple definitions at
+    the same authority while ignoring unrelated-host bindings sharing a slug.
+    """
+    from . import pr_related_binding
+
+    try:
+        entries = pr_related_binding.control_plane_pr_map()  # type: ignore[no-untyped-call]
+    except Exception:
+        return (None, True)
+    targets: dict[str, object] = dict(getattr(active_cfg, "repos", None) or {})
+    for name, pr in (getattr(active_cfg, "checkout_free_pr", None) or {}).items():
+        targets[name] = cfg.RepoConfig(anchor="", worktree_root="", default_branch="", pr=pr)
+
+    matches: list[cfg.PRConfig] = []
+    for _name, value in targets.items():
+        pr_obj = getattr(value, "pr", None)
+        if pr_obj is None:
+            continue
+        if (getattr(pr_obj, "repository", "") or "").lower() != repo_slug.lower():
+            continue
+        if _gitea_binding_matches_url(pr_obj, scheme, host, port, prefix_path):
+            matches.append(pr_obj)
+    for name, raw in entries.items():
+        if name in targets or not isinstance(raw, dict):
+            continue
+        try:
+            raw_slug = pr_related_binding.parse_repository(raw.get("repository", ""))
+        except ValueError:
+            return (None, True)
+        if raw_slug.lower() != repo_slug.lower():
+            continue
+        try:
+            pr_obj = cfg._parse_pr(raw)
+        except Exception:
+            return (None, True)
+        if _gitea_binding_matches_url(pr_obj, scheme, host, port, prefix_path):
+            matches.append(pr_obj)
+    if len(matches) > 1:
+        return (None, True)
+    return (matches[0] if matches else None, False)
+
+
 def _load_registered_entry_repo(
     entry_name: str, active_cfg: cfg.Config | None,
 ) -> tuple[cfg.RepoConfig | None, bool]:
@@ -659,9 +732,12 @@ def _gitea_pr_target(
         remote = (getattr(entry, "remote", "") or "").strip()
         if _is_http_remote(remote):
             continue  # HTTP(S) entries already filtered by exact authority above
+        ssh_host = _ssh_remote_host(remote)
+        if ssh_host is not None and ssh_host != host:
+            continue  # SSH registration belongs to a different host
         repo_cfg, fatal = _load_registered_entry_repo(entry.name, active_cfg)
         if fatal:
-            return None  # unreadable owning config -> fail closed
+            return None  # unreadable owning config on matching host -> fail closed
         if repo_cfg is not None and _gitea_binding_matches_url(
             repo_cfg.pr, scheme, host, port, prefix_path,
         ):
@@ -694,19 +770,13 @@ def _gitea_pr_target(
             ):
                 return (repo_slug, number, resolution.repo_config.pr)
         else:
-            try:
-                from .pr_related_binding import resolve_related_binding
-                related_repo, _name, related_error = resolve_related_binding(  # type: ignore[no-untyped-call]
-                    active_cfg, repo_slug,
-                )
-            except Exception:
+            related_binding, related_fatal = _resolve_authority_related_gitea_binding(
+                active_cfg, repo_slug, scheme, host, port, prefix_path,
+            )
+            if related_fatal:
                 return None
-            if related_error:
-                return None
-            if related_repo is not None and _gitea_binding_matches_url(
-                related_repo.pr, scheme, host, port, prefix_path,
-            ):
-                return (repo_slug, number, related_repo.pr)
+            if related_binding is not None:
+                return (repo_slug, number, related_binding)
 
         explicit = getattr(active_cfg, "explicit_pr_target", None)
         if explicit is not None and _gitea_binding_matches_url(
