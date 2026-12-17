@@ -467,18 +467,14 @@ def _url_authority_matches(
     target_port: int | None,
     target_prefix: str,
 ) -> bool:
-    """Compare host (case-insensitive), effective port, and exact case-sensitive prefix."""
-    if parsed_host != target_host:
+    """Compare scheme, lowercased host, normalized effective port, and exact prefix."""
+    if parsed_scheme != target_scheme or parsed_host != target_host:
         return False
-    parsed_default = 443 if parsed_scheme == "https" else 80
-    target_default = 443 if target_scheme == "https" else 80
-    parsed_effective = parsed_port or parsed_default
-    target_effective = target_port or target_default
-    if parsed_effective != target_effective and not (
-        parsed_effective == parsed_default and target_effective == target_default
-    ):
-        return False
-    return prefix_path == target_prefix
+    default_port = 443 if parsed_scheme == "https" else 80
+    return (
+        (parsed_port or default_port) == (target_port or default_port)
+        and prefix_path == target_prefix
+    )
 
 
 def _gitea_binding_matches_url(
@@ -567,16 +563,49 @@ def _remote_matches_gitea_authority(
     )
 
 
+def _is_http_remote(remote: str) -> bool:
+    stripped = (remote or "").strip().lower()
+    return stripped.startswith(("http://", "https://"))
+
+
+def _load_registered_entry_repo(
+    entry_name: str, active_cfg: cfg.Config | None,
+) -> tuple[cfg.RepoConfig | None, bool]:
+    """Load one registered entry's :class:`RepoConfig`.
+
+    Returns ``(repo_config_or_None, fatal_error)``:
+    - ``(repo_cfg, False)`` on clean load;
+    - ``(None, False)`` on ``ProjectNotRegisteredError`` (checkout-free entry);
+    - ``(None, True)`` on unreadable/malformed configuration (caller must fail closed).
+    """
+    if active_cfg is not None and entry_name == getattr(active_cfg, "repo_name", None):
+        try:
+            return (active_cfg.default_repo, False)
+        except Exception:
+            return (None, True)
+    try:
+        foreign = cfg.load_project_config(entry_name)
+    except cfg.ProjectNotRegisteredError:
+        return (None, False)
+    except Exception:
+        return (None, True)
+    resolved = foreign.repos.get(entry_name)
+    if resolved is None:
+        return (None, False)
+    return (resolved, False)
+
+
 def _gitea_pr_target(
     ref: str, config: cfg.Config | None = None,
 ) -> tuple[str, int, cfg.PRConfig] | None:
     """Resolve a configured Gitea ``(repo_slug, number, pr_config)`` for ``ref``.
 
-    Disambiguates registered repositories by exact URL authority (host,
-    effective port, and case-sensitive deployment prefix) before falling back
-    to checkout-free/active-config bindings. Refuses ambiguous matches at the
-    same authority and returns ``None`` for any unconfigured host or non-Gitea
-    binding (conservative spare).
+    Disambiguates registered repositories (both HTTP(S) and SSH remotes) by
+    exact URL authority (scheme, host, effective port, and case-sensitive
+    deployment prefix) before falling back to checkout-free/active-config
+    bindings. Fails closed (``None``) on ambiguous matches at the same
+    authority, on unreadable/malformed owning repository configuration, or on
+    any unconfigured host / non-Gitea binding.
     """
     parts = _gitea_pr_url_parts(ref)
     if parts is None:
@@ -596,43 +625,66 @@ def _gitea_pr_target(
     except Exception:
         entries = []
 
-    authority_matches = [
+    slug_entries = [
         entry for entry in entries
-        if _remote_matches_gitea_authority(
+        if (remote := (getattr(entry, "remote", "") or "").strip())
+        and (slug := git_ops.slug_from_url(remote))
+        and slug.lower() == repo_slug.lower()
+    ]
+    http_authority_matches = [
+        entry for entry in slug_entries
+        if _is_http_remote(getattr(entry, "remote", "") or "")
+        and _remote_matches_gitea_authority(
             getattr(entry, "remote", "") or "",
             scheme, host, port, prefix_path, repo_slug,
         )
     ]
-    if len(authority_matches) > 1:
-        return None  # ambiguous registered repository at the same authority
-    if len(authority_matches) == 1:
-        matched_entry = authority_matches[0]
-        if active_cfg is not None and matched_entry.name == getattr(active_cfg, "repo_name", None):
-            try:
-                active_repo = active_cfg.default_repo
-                if _gitea_binding_matches_url(
-                    active_repo.pr, scheme, host, port, prefix_path,
-                ):
-                    return (repo_slug, number, active_repo.pr)
-            except Exception:
-                pass
-        else:
-            try:
-                foreign = cfg.load_project_config(matched_entry.name)
-                resolved = foreign.repos.get(matched_entry.name)
-                if resolved is not None and _gitea_binding_matches_url(
-                    resolved.pr, scheme, host, port, prefix_path,
-                ):
-                    return (repo_slug, number, resolved.pr)
-            except Exception:
-                pass
+    if len(http_authority_matches) > 1:
+        return None  # ambiguous HTTP(S) registrations at the same authority
+
+    matched_bindings: list[cfg.PRConfig] = []
+    owned_by_registered = False
+    for entry in http_authority_matches:
+        repo_cfg, fatal = _load_registered_entry_repo(entry.name, active_cfg)
+        if fatal:
+            return None  # unreadable owning config -> fail closed
+        if repo_cfg is not None:
+            owned_by_registered = True
+            if _gitea_binding_matches_url(
+                repo_cfg.pr, scheme, host, port, prefix_path,
+            ):
+                matched_bindings.append(repo_cfg.pr)
+
+    for entry in slug_entries:
+        remote = (getattr(entry, "remote", "") or "").strip()
+        if _is_http_remote(remote):
+            continue  # HTTP(S) entries already filtered by exact authority above
+        repo_cfg, fatal = _load_registered_entry_repo(entry.name, active_cfg)
+        if fatal:
+            return None  # unreadable owning config -> fail closed
+        if repo_cfg is not None and _gitea_binding_matches_url(
+            repo_cfg.pr, scheme, host, port, prefix_path,
+        ):
+            matched_bindings.append(repo_cfg.pr)
+
+    if len(matched_bindings) > 1:
+        return None  # ambiguous registered repositories at the same authority
+    if len(matched_bindings) == 1:
+        return (repo_slug, number, matched_bindings[0])
+    if owned_by_registered:
+        return None  # exact-authority registered owner is not a matching Gitea binding
 
     if active_cfg is not None:
-        try:
-            from . import pr_config
-            resolution = pr_config.resolve_repo_config_for_slug(
-                active_cfg, repo_slug, allow_git=False,
-            )
+        if not slug_entries:
+            try:
+                from . import pr_config
+                resolution = pr_config.resolve_repo_config_for_slug(
+                    active_cfg, repo_slug, allow_git=False,
+                )
+            except Exception:
+                return None
+            if resolution.error:
+                return None
             if (
                 resolution.resolved
                 and resolution.repo_config is not None
@@ -641,8 +693,21 @@ def _gitea_pr_target(
                 )
             ):
                 return (repo_slug, number, resolution.repo_config.pr)
-        except Exception:
-            pass
+        else:
+            try:
+                from .pr_related_binding import resolve_related_binding
+                related_repo, _name, related_error = resolve_related_binding(  # type: ignore[no-untyped-call]
+                    active_cfg, repo_slug,
+                )
+            except Exception:
+                return None
+            if related_error:
+                return None
+            if related_repo is not None and _gitea_binding_matches_url(
+                related_repo.pr, scheme, host, port, prefix_path,
+            ):
+                return (repo_slug, number, related_repo.pr)
+
         explicit = getattr(active_cfg, "explicit_pr_target", None)
         if explicit is not None and _gitea_binding_matches_url(
             getattr(explicit, "pr", None), scheme, host, port, prefix_path,

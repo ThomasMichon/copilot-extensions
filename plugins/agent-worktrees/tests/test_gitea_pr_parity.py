@@ -211,10 +211,18 @@ def test_gitea_pr_merged_matches_explicit_default_port_and_rejects_mismatched_po
     assert sweep.pr_merged("https://gitea.example.test/owner/repo/pulls/12", conf) is True
     assert sweep.pr_merged("https://gitea.example.test:443/owner/repo/pulls/12", conf) is True
     assert sweep.pr_merged("https://gitea.example.test:8443/owner/repo/pulls/12", conf) is None
+    # Scheme mismatch (http vs https) must never match even on default ports.
+    assert sweep.pr_merged("http://gitea.example.test/owner/repo/pulls/12", conf) is None
+    assert sweep.pr_merged("http://gitea.example.test:80/owner/repo/pulls/12", conf) is None
 
 
+@pytest.mark.parametrize("gitea_remote", [
+    "https://forge.example.test/gitea/team/service.git",
+    "git@forge.example.test:team/service.git",
+    "ssh://git@forge.example.test:2222/team/service.git",
+])
 def test_gitea_pr_merged_disambiguates_shared_slug_across_authorities(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, gitea_remote: str,
 ) -> None:
     from agent_worktrees import repos as repos_mod
 
@@ -238,10 +246,9 @@ def test_gitea_pr_merged_disambiguates_shared_slug_across_authorities(
         },
     )
     monkeypatch.setenv("DISAMBIG_GITEA_TOKEN", "gitea-tok")
-    # Two registered repos share slug team/service on different hosts.
     monkeypatch.setattr(repos_mod, "list_repos", lambda **_k: [
         repos_mod.RepoEntry(name="svc-gh", remote="https://github.com/team/service.git"),
-        repos_mod.RepoEntry(name="svc-gitea", remote="https://forge.example.test/gitea/team/service.git"),
+        repos_mod.RepoEntry(name="svc-gitea", remote=gitea_remote),
     ])
     monkeypatch.setattr(cfg, "load_project_config", lambda name: gitea_foreign)
 
@@ -255,18 +262,59 @@ def test_gitea_pr_merged_disambiguates_shared_slug_across_authorities(
     assert sweep.pr_merged(
         "https://forge.example.test/gitea/team/service/pulls/88", github_conf,
     ) is True
-    # Wrong deployment prefix case is still rejected.
     assert sweep.pr_merged(
         "https://forge.example.test/Gitea/team/service/pulls/88", github_conf,
     ) is None
 
     # Two registered repos at the SAME authority remain ambiguous and are spared.
     monkeypatch.setattr(repos_mod, "list_repos", lambda **_k: [
-        repos_mod.RepoEntry(name="svc-a", remote="https://forge.example.test/gitea/team/service.git"),
+        repos_mod.RepoEntry(name="svc-a", remote=gitea_remote),
         repos_mod.RepoEntry(name="svc-b", remote="https://forge.example.test/gitea/team/service"),
     ])
     assert sweep.pr_merged(
         "https://forge.example.test/gitea/team/service/pulls/88", github_conf,
+    ) is None
+
+
+def test_gitea_pr_merged_fails_closed_when_owning_config_is_unreadable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import repos as repos_mod
+
+    # Active project happens to share the same Gitea host; unreadable foreign
+    # project config must NOT silently fall back to the active project's token.
+    active_same_host = _gitea_config(api_base="https://forge.example.test/gitea")
+    monkeypatch.setenv("TEST_GITEA_TOKEN", "active-project-token")
+    monkeypatch.setattr(repos_mod, "list_repos", lambda **_k: [
+        repos_mod.RepoEntry(
+            name="broken-foreign",
+            remote="https://forge.example.test/gitea/team/broken.git",
+        ),
+    ])
+
+    def _boom(_name: str) -> cfg.Config:
+        raise ValueError("malformed config yaml")
+
+    monkeypatch.setattr(cfg, "load_project_config", _boom)
+
+    def _forbidden(_name: str) -> Any:
+        raise AssertionError("active project credentials must not be used when owner config fails")
+
+    monkeypatch.setattr(providers, "get_provider", _forbidden)
+    assert sweep.pr_merged(
+        "https://forge.example.test/gitea/team/broken/pulls/5", active_same_host,
+    ) is None
+
+    # Same fail-closed rule when resolve_repo_config_for_slug reports an error.
+    monkeypatch.setattr(repos_mod, "list_repos", lambda **_k: [])
+    monkeypatch.setattr(
+        pr_config, "resolve_repo_config_for_slug",
+        lambda *_a, **_k: pr_config.ForeignRepoResolution(
+            None, "broken-foreign", error="Could not load registered project",
+        ),
+    )
+    assert sweep.pr_merged(
+        "https://forge.example.test/gitea/team/broken/pulls/5", active_same_host,
     ) is None
 
 
