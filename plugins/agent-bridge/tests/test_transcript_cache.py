@@ -159,3 +159,35 @@ def test_worktree_transcript_route_passes_tail_caches_and_falls_back() -> None:
 
     assert r4.status_code == 502
     assert mock_unbounded.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_coalescer_isolates_caller_cancel_and_cancels_on_close() -> None:
+    coalescer = TranscriptReadCoalescer(ttl_seconds=5.0, max_entries=8)
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def _blocking_loader() -> dict[str, Any]:
+        started.set()
+        try:
+            await asyncio.sleep(60.0)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        return {"events": []}
+
+    caller = asyncio.create_task(
+        coalescer.get_or_fetch(("wt-1", "sid-cancel", 10), _blocking_loader, cacheable=True)
+    )
+    await started.wait()
+    caller.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await caller
+    # Cancelling one waiting caller leaves the shielded loader alive for siblings.
+    assert not cancelled.is_set()
+
+    # Shutdown close() cancels and awaits the outstanding loader cleanly.
+    await coalescer.close()
+    assert cancelled.is_set()
+    assert coalescer._inflight == {}
+

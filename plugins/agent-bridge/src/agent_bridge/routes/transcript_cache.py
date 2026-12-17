@@ -39,6 +39,17 @@ class TranscriptReadCoalescer:
             self._cache.pop(oldest, None)
         self._cache[key] = (time.monotonic(), payload)
 
+    async def close(self) -> None:
+        """Cancel and await any outstanding transcript loaders on app shutdown."""
+        tasks = list(self._inflight.values())
+        self._inflight.clear()
+        self._cache.clear()
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
     async def get_or_fetch(
         self,
         key: TranscriptKey,
@@ -77,3 +88,10 @@ def coalescer_for_app(app: FastAPI) -> TranscriptReadCoalescer:
         coalescer = TranscriptReadCoalescer()
         app.state.transcript_coalescer = coalescer
     return coalescer
+
+
+async def close_coalescer_for_app(app: FastAPI) -> None:
+    """Cancel and await any outstanding coalesced transcript loaders on *app*."""
+    coalescer = getattr(app.state, "transcript_coalescer", None)
+    if isinstance(coalescer, TranscriptReadCoalescer):
+        await coalescer.close()
