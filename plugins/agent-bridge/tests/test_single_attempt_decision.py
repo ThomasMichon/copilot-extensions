@@ -50,6 +50,22 @@ def test_single_attempt_http_never_retries_or_falls_back(
     assert len(calls) == 1
 
 
+def test_single_attempt_exposes_its_own_timeout_contract() -> None:
+    app = FastAPI()
+    app.include_router(router)
+    schema = app.openapi()["components"]["schemas"]
+    assert schema["SingleDecisionAskRequest"]["properties"]["timeout_ms"]["maximum"] == 2500
+    payload = {
+        "context": {"kind": "json", "value": {}},
+        "questions": [{"name": "ready", "kind": "boolean"}],
+        "timeout_ms": 2501,
+    }
+    with TestClient(app) as client:
+        response = client.post("/api/v1/decisions/ask-once", json=payload)
+        assert response.status_code == 422
+        assert not hasattr(app.state, "decision_client")
+
+
 @pytest.mark.asyncio
 async def test_partial_frame_timeout_does_not_reuse_stream_during_cleanup(
     monkeypatch: pytest.MonkeyPatch,
