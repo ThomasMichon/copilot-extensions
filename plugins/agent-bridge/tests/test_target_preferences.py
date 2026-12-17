@@ -2,8 +2,10 @@
 
 import asyncio
 import base64
+import contextlib
 import copy
 import json
+import sys
 from collections.abc import Awaitable
 from pathlib import Path
 from types import SimpleNamespace
@@ -234,8 +236,11 @@ def test_golden_unsealed_settings_are_not_accepted_as_authority() -> None:
     asyncio.run(scenario())
 
 
-def test_connection_propagates_host_authority(tmp_path: Path) -> None:
+def test_connection_propagates_host_authority(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_bridge.session_host_connection import _SessionHostConnectionMixin
+
+    monkeypatch.setattr("agent_bridge.session_host_connection.execution_settings",
+                        lambda *_: pytest.fail("remote launch must not read the local profile"))
 
     class HostConnectionHarness(_SessionHostConnectionMixin):
         _db: MagicMock
@@ -277,6 +282,137 @@ def test_connection_propagates_host_authority(tmp_path: Path) -> None:
             assert factory.call_args.kwargs["preference_source"] == "target-settings"
             assert factory.call_args.kwargs["target_preferences"] == receipt
     asyncio.run(scenario())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("selection", ["settings", "override", "failed-readback"])
+async def test_same_user_isolated_non_repo_launch(
+    session_manager: SessionManager, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    selection: str, real_process_table: None,
+) -> None:
+    from agent_procutil._interpreter import physical_executable
+
+    from agent_bridge.session_host import spawner
+
+    caller_home, target_home, target_dir = (tmp_path / name for name in (
+        "caller-profile", "target-profile", "target-directory",
+    ))
+    for path in (caller_home, target_home, target_dir):
+        path.mkdir()
+    (caller_home / "settings.json").write_text('{"model":"saved"}', encoding="utf-8")
+    (target_home / "settings.json").write_text(
+        '{"model":"target","effortLevel":"medium"}', encoding="utf-8",
+    )
+    monkeypatch.setenv("COPILOT_HOME", str(caller_home))
+    monkeypatch.setenv("COPILOT_EXTENSIONS_TEST_CONTAINED", "1")
+    interpreter = physical_executable(getattr(sys, "_base_executable", sys.executable))
+    assert interpreter is not None
+    audit = tmp_path / "acp.jsonl"
+    peer = """
+import json, os, sys
+from pathlib import Path
+
+audit, selection = sys.argv[1:3]
+choices = {"model": ["native", "target", "local", "requested"], "reasoning_effort": ["low", "medium", "high"]}
+current = {"model": "native", "reasoning_effort": "low"}
+
+def options():
+    return [{"id": key, "name": key, "type": "select", "currentValue": current[key],
+             "options": [{"value": value, "name": value} for value in values]}
+            for key, values in choices.items()]
+
+for line in sys.stdin:
+    request = json.loads(line)
+    if "id" not in request:
+        continue
+    method, params = request["method"], request.get("params", {})
+    if method == "initialize":
+        result = {"protocolVersion": 1, "agentCapabilities": {}}
+    elif method == "session/new":
+        with Path(audit).open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps([os.getcwd(), params["cwd"]]) + "\\n")
+        result = {"sessionId": "fixture-acp", "configOptions": options()}
+    elif method == "session/set_config_option":
+        if not (selection == "failed-readback" and params["configId"] == "model"):
+            current[params["configId"]] = params["value"]
+        result = {"configOptions": options()}
+    else:
+        raise AssertionError(method)
+    print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
+"""
+    handles = []
+    launch = spawner.launch_session_host
+
+    def launch_fixture(args: list[str], **kwargs: Any) -> Any:
+        assert args[1:3] == ["--acp", "--stdio"]
+        handle = launch(
+            [interpreter, "-u", "-c", peer, str(audit), selection, *args[1:]],
+            state_dir=tmp_path / "host-state", **kwargs,
+        )
+        handles.append(handle)
+        return handle
+
+    monkeypatch.setattr("agent_bridge.transport._find_copilot", lambda *_a, **_kw: interpreter)
+    monkeypatch.setattr(spawner, "launch_session_host", launch_fixture)
+    app = SimpleNamespace(state=SimpleNamespace(session_manager=session_manager, agent_resolver=None))
+    request = cast(Request, SimpleNamespace(app=app, headers={}))
+    explicit = selection == "override"
+    try:
+        response = await start_session(StartSessionRequest(
+            target_dir=str(target_dir), plugin_policy="isolated",
+            preference_source="target-settings", env={"COPILOT_HOME": str(target_home)},
+            caller_session_id="fixture-caller",
+            caller_owner_ref="fixture-machine/fixture-project/fixture-worktree",
+            copilot_args=["--model=local", "--reasoning-effort=high"] if explicit else None,
+            model="requested" if explicit else None,
+        ), request)
+        session = session_manager.get_session(response.session_id)
+        assert session is not None
+        assert response.caller_session_id == "fixture-caller"
+        assert session.target.caller_owner_ref == "fixture-machine/fixture-project/fixture-worktree"
+        assert session.target.worktree_id is None and session.target.plugin_policy == "isolated"
+        cwd, acp_cwd = json.loads(audit.read_text(encoding="utf-8"))
+        assert Path(cwd) == Path(acp_cwd) == target_dir
+        events = session_manager.db.get_events(response.session_id)
+        application = next(event["data"] for event in events
+                           if event["event_type"] == "preference_application")
+        if selection == "failed-readback":
+            assert response.status == SessionStatus.FAILED
+            assert application["status"] == "error"
+            assert application["failures"][0]["reason"] == "not-confirmed"
+            assert not any(event["event_type"] == "preference_selected" for event in events)
+        else:
+            assert response.status == SessionStatus.IDLE
+            assert application["effective"] == application["requested"] == (
+                {"model": "requested", "reasoning_effort": "high"} if explicit else
+                {"model": "target", "reasoning_effort": "medium"}
+            )
+    finally:
+        for session in session_manager.list_sessions():
+            if session.client is not None:
+                if host := session.client.session_host_client:
+                    with contextlib.suppress(ConnectionError):
+                        await host.terminate()
+                await session.client.shutdown()
+        for handle in handles:
+            await asyncio.to_thread(handle.proc.wait, timeout=10)
+
+
+@pytest.mark.parametrize("status", ["missing", "error"])
+def test_local_start_distinguishes_unconfigured_preferences_from_reader_error(status: str) -> None:
+    value, events = client(
+        target_preferences={"status": status, "values": {}}, local_target_settings=True,
+    )
+    if status == "error":
+        with pytest.raises(PreferenceApplicationError):
+            run(value._apply_model_config(options()))
+    else:
+        run(value._apply_model_config(options()))
+        assert value.confirmed_preferences["model"] == "native"
+    assert not calls(value)
+    assert value._preferences_ready == (status == "missing")
+    application = next(data for kind, data in events if kind == "preference_application")
+    assert application["status"] == ("native-default" if status == "missing" else "error")
 
 
 def test_unequal_caller_target_and_context_capability(monkeypatch: pytest.MonkeyPatch) -> None:

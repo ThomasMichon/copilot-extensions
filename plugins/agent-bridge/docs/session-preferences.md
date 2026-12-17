@@ -33,7 +33,23 @@ The optional request `context` field requires target-settings mode. The
 existing explicit `model`, `effort`, and declared Copilot arguments retain
 their meanings.
 
-## Execution-side receipt and capability boundary
+## Ordinary same-user local launches
+
+A direct local ACP launch in target-settings mode reads `model`, `effortLevel`,
+and `contextTier` from the execution user's Copilot profile, including an
+absolute launch `COPILOT_HOME` override. It uses the resolved child environment
+and arguments, not the caller's worktree or its settings. This also applies
+when a managed caller selects an explicit non-repository directory with isolated
+plugin policy. The local settings read does not require the configured
+executable to provide provenance or a Host attestation.
+
+If the profile is missing or has no model configured, the session can keep its
+native model; any requested model or effort still has to be verified by ACP.
+An unreadable profile is not treated as an unconfigured profile. This path
+does not identify the user or profile of an elevated, remote or opaque
+provider command and does not change launch authorization or workspace custody.
+
+## Cross-venue receipt and capability boundary
 
 The local settings reader handles only `model`, `effortLevel`, and `contextTier`
 from its executing user's `.copilot/settings.json` (including line comments),
@@ -52,8 +68,8 @@ prefix. Legacy clients still read that prefix. New clients validate version,
 shape, size and child binding; a legacy host or invalid receipt is an
 unavailable capability, **never permission to use caller settings**.
 
-Target-default inheritance requires a target-local attestor, not a guessed
-path/name mapping. Unattested configured executables, shell
+Across execution boundaries, target-default inheritance requires a target-local
+attestor, not a guessed path/name mapping. Unattested shell
 commands, `.cmd` wrappers and custom scripts report `unsupported`. Their
 explicit request/profile selections still
 work when ACP verifies them; target-settings inheritance itself is not claimed.
@@ -151,7 +167,8 @@ For a fresh session, precedence per field is:
 2. Declared target arguments/provider model or execution-side launch profile.
 3. Explicit compatibility environment override.
 4. Execution-user settings.
-5. No unrelated default: unresolved model intent prevents a ready session.
+5. A known unconfigured local model can use the native default. Unresolved
+   cross-venue model intent still prevents a ready session.
 
 An execution receipt proving intentional provider selection may use that
 provider's native advertised model. It is not overwritten by a cloud default

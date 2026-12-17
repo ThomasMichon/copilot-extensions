@@ -337,15 +337,27 @@ class AcpPreferencesMixin:
                 self.confirmed_preferences = effective_caller
                 self._emit("preference_selected", dict(effective_caller))
         if target_mode:
+            provider_selected = self.provider_intent or receipt.get("provider_selected")
+            allow_native_default = (
+                self._local_target_settings and not preserving
+                and receipt.get("status") in {"resolved", "missing"} and not provider_selected
+            )
             required_failures = [
                 item for item in fallbacks
                 if item["config"] in {"model", "reasoning_effort"}
             ]
-            if not desired.get("model"):
-                required_failures.append({"config": "model", "reason": "intent-unavailable"})
+            if not desired.get("model") and not allow_native_default:
+                reason = (
+                    "settings-unavailable"
+                    if self._local_target_settings and receipt.get("status") == "error"
+                    else "intent-unavailable"
+                )
+                required_failures.append({"config": "model", "reason": reason})
             if required_failures:
                 status = "error" if any(
-                    item["reason"] in {"rpc-failed", "readback-unavailable", "not-confirmed"}
+                    item["reason"] in {
+                        "rpc-failed", "readback-unavailable", "not-confirmed", "settings-unavailable",
+                    }
                     for item in required_failures
                 ) else "unsupported"
                 self._emit("preference_application", {
@@ -356,7 +368,8 @@ class AcpPreferencesMixin:
                     f"target-settings {status}: required model/effort was not verified"
                 )
             self._emit("preference_application", {
-                "status": "applied", "requested": desired, "effective": effective,
+                "status": "applied" if desired else "native-default",
+                "requested": desired, "effective": effective,
                 "context_failures": [
                     item for item in fallbacks
                     if item["config"] in {"context", "context_tier"}
