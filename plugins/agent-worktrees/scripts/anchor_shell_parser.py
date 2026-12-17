@@ -2,21 +2,33 @@
 
 from __future__ import annotations
 
+import importlib.util
 import re
+import sys
 from collections.abc import Callable
+from pathlib import Path
+from typing import Any
 
-from posix_heredoc_parser import (
-    consume_posix_heredoc_bodies as _consume_posix_heredoc_bodies,
-)
-from posix_heredoc_parser import (
-    parse_posix_heredoc_delim as _parse_posix_heredoc_delim,
-)
-from posix_heredoc_parser import (
-    posix_strip_heredocs as _strip_posix_heredocs,
-)
-from posix_heredoc_parser import (
-    scan_posix_heredoc_expansions as _scan_posix_heredoc_expansions,
-)
+
+def _load_posix_heredoc_parser() -> Any:
+    existing = sys.modules.get("posix_heredoc_parser")
+    if existing is not None:
+        return existing
+    sibling = Path(__file__).resolve().with_name("posix_heredoc_parser.py")
+    spec = importlib.util.spec_from_file_location("posix_heredoc_parser", sibling)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load posix_heredoc_parser from {sibling}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["posix_heredoc_parser"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_php = _load_posix_heredoc_parser()
+_consume_posix_heredoc_bodies = _php.consume_posix_heredoc_bodies
+_parse_posix_heredoc_delim = _php.parse_posix_heredoc_delim
+_strip_posix_heredocs = _php.posix_strip_heredocs
+_scan_posix_heredoc_expansions = _php.scan_posix_heredoc_expansions
 
 GIT_INTRINSIC_NONWRITE_COMMANDS = frozenset({
     "blame", "cat-file", "describe", "diff", "diff-files", "diff-index",
