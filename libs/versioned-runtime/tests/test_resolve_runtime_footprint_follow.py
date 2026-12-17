@@ -230,3 +230,146 @@ def test_resolve_runtime_sh_follows_new_footprint_and_protects_carriers(tmp_path
     py, rt = _run_sh(home, legacy_ssh)
     assert Path(py) == legacy_ssh_py
     assert Path(rt) == legacy_ssh
+
+
+def _extract_codespaces_ps1_launcher(install_root: Path) -> str:
+    install_ps1 = RESOLVER_DIR.parents[1] / "plugins" / "agent-codespaces" / "scripts" / "install.ps1"
+    text = install_ps1.read_text(encoding="utf-8")
+    start_marker = "$ps1Content = @'\n"
+    start = text.find(start_marker)
+    if start == -1:
+        start_marker = "$ps1Content = @'\r\n"
+        start = text.find(start_marker)
+    assert start != -1, "could not locate generated agent-codespaces.ps1 template"
+    body_start = start + len(start_marker)
+    end = text.find("\n'@", body_start)
+    assert end != -1, "could not locate end of generated agent-codespaces.ps1 template"
+    template = text[body_start:end].replace("\r\n", "\n")
+    return template.replace("__RUNTIME_ROOT__", str(install_root).replace("'", "''")) + "\n"
+
+
+def _extract_codespaces_sh_launcher(install_root: Path) -> str:
+    install_sh = RESOLVER_DIR.parents[1] / "plugins" / "agent-codespaces" / "scripts" / "install.sh"
+    text = install_sh.read_text(encoding="utf-8")
+    start_marker = "cat << 'STUB'\n"
+    start = text.find(start_marker)
+    assert start != -1, "could not locate generated agent-codespaces bash template"
+    body_start = start + len(start_marker)
+    end = text.find("\nSTUB\n", body_start)
+    assert end != -1, "could not locate end of generated agent-codespaces bash template"
+    import shlex
+
+    return f"#!/usr/bin/env bash\n_root={shlex.quote(install_root.as_posix())}\n" + text[body_start:end] + "\n"
+
+
+def test_generated_codespaces_launchers_refresh_application_home_on_new_footprint(tmp_path: Path) -> None:
+    """Generated agent-codespaces launchers (install.ps1 & install.sh) update AGENT_CODESPACES_HOME to the redirected root."""
+    import venv
+
+    home = tmp_path
+    suite = home / ".copilot-extensions"
+    suite.mkdir()
+    legacy_cs = home / ".agent-codespaces"
+    new_cs = suite / "apps" / "agent-codespaces"
+    (legacy_cs / "bin").mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(RESOLVER_PS1, legacy_cs / "bin" / "resolve-runtime.ps1")
+    shutil.copyfile(RESOLVER_SH, legacy_cs / "bin" / "resolve-runtime.sh")
+
+    ps1_launcher_text = _extract_codespaces_ps1_launcher(legacy_cs)
+    sh_launcher_text = _extract_codespaces_sh_launcher(legacy_cs)
+    # POSIX launcher must resolve outside command substitution so AGENT_RT_ROOT & AGENT_CODESPACES_HOME survive.
+    assert '_python="$(_resolve_python' not in sh_launcher_text
+    assert 'export AGENT_CODESPACES_HOME="$AGENT_RT_ROOT"' in sh_launcher_text
+    assert "$env:AGENT_CODESPACES_HOME = $env:AGENT_RT_ROOT" in ps1_launcher_text
+
+    # Seed real lightweight venvs for both legacy and new slots with a probe agent_codespaces module.
+    def _seed_probe_slot(root: Path, version: str, *, nested_venv: bool, label: str) -> None:
+        root.mkdir(parents=True, exist_ok=True)
+        (root / "current-version").write_text(f"{version}\n", encoding="utf-8")
+        slot = root / "versions" / version
+        slot.mkdir(parents=True, exist_ok=True)
+        (slot / ".install-complete.json").write_text(
+            json.dumps({"version": version, "completed_at": "2026-12-17T00:00:00Z", "pid": 1}),
+            encoding="utf-8",
+        )
+        env_dir = slot / ".venv" if nested_venv else slot
+        venv.create(env_dir, with_pip=False, symlinks=(os.name != "nt"))
+        site_dir = (
+            env_dir / "Lib" / "site-packages"
+            if os.name == "nt"
+            else next((env_dir / "lib").glob("python*/site-packages"))
+        )
+        pkg = site_dir / "agent_codespaces"
+        pkg.mkdir(parents=True, exist_ok=True)
+        (pkg / "__init__.py").write_text("", encoding="utf-8")
+        (pkg / "__main__.py").write_text(
+            "import json, os, sys\n"
+            f"print(json.dumps({{'slot': {label!r}, 'argv': sys.argv[1:], "
+            "'home': os.environ.get('AGENT_CODESPACES_HOME'), "
+            "'rt': os.environ.get('AGENT_RT_ROOT')}))\n",
+            encoding="utf-8",
+        )
+
+    _seed_probe_slot(legacy_cs, "0.8.18-dev1", nested_venv=False, label="legacy")
+    _seed_probe_slot(new_cs, "0.9.0-dev1", nested_venv=True, label="new")
+
+    base_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in {"AGENT_RT_FOLLOW", "COPILOT_EXTENSIONS_CONTEXT", "AGENT_RT_ROOT", "AGENT_CODESPACES_HOME"}
+    }
+    base_env["HOME"] = str(home) if os.name == "nt" else home.as_posix()
+    base_env["USERPROFILE"] = str(home)
+
+    if sys.platform == "win32" or shutil.which("pwsh"):
+        shell = shutil.which("pwsh") or shutil.which("powershell")
+        assert shell is not None
+        launcher_ps1 = tmp_path / "agent-codespaces.ps1"
+        launcher_ps1.write_text(ps1_launcher_text, encoding="utf-8")
+
+        # Legacy selector -> runs legacy interpreter with legacy AGENT_CODESPACES_HOME.
+        proc_legacy = subprocess.run(
+            [shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(launcher_ps1), "status"],
+            env=base_env, capture_output=True, text=True, timeout=30, check=False, creationflags=_CREATE_NO_WINDOW,
+        )
+        assert proc_legacy.returncode == 0, f"stdout={proc_legacy.stdout!r}\nstderr={proc_legacy.stderr!r}"
+        assert json.loads(proc_legacy.stdout.strip()) == {
+            "slot": "legacy", "argv": ["status"], "home": str(legacy_cs), "rt": str(legacy_cs),
+        }
+
+        # selector=new -> runs new-slot interpreter AND refreshes AGENT_CODESPACES_HOME + AGENT_RT_ROOT.
+        (suite / "install-footprint").write_text("new\n", encoding="utf-8")
+        proc_new = subprocess.run(
+            [shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(launcher_ps1), "status"],
+            env=base_env, capture_output=True, text=True, timeout=30, check=False, creationflags=_CREATE_NO_WINDOW,
+        )
+        assert proc_new.returncode == 0, f"stdout={proc_new.stdout!r}\nstderr={proc_new.stderr!r}"
+        assert json.loads(proc_new.stdout.strip()) == {
+            "slot": "new", "argv": ["status"], "home": str(new_cs), "rt": str(new_cs),
+        }
+        (suite / "install-footprint").unlink()
+
+    if sys.platform != "win32":
+        bash = shutil.which("bash")
+        assert bash is not None
+        launcher_sh = tmp_path / "agent-codespaces"
+        launcher_sh.write_text(sh_launcher_text, encoding="utf-8")
+        launcher_sh.chmod(0o755)
+
+        proc_legacy = subprocess.run(
+            [bash, str(launcher_sh), "status"],
+            env=base_env, capture_output=True, text=True, timeout=30, check=True,
+        )
+        assert json.loads(proc_legacy.stdout.strip()) == {
+            "slot": "legacy", "argv": ["status"], "home": legacy_cs.as_posix(), "rt": legacy_cs.as_posix(),
+        }
+
+        (suite / "install-footprint").write_text("new\n", encoding="utf-8")
+        proc_new = subprocess.run(
+            [bash, str(launcher_sh), "status"],
+            env=base_env, capture_output=True, text=True, timeout=30, check=True,
+        )
+        assert json.loads(proc_new.stdout.strip()) == {
+            "slot": "new", "argv": ["status"], "home": new_cs.as_posix(), "rt": new_cs.as_posix(),
+        }
+
