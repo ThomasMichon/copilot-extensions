@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import json
 from collections import deque
+from collections.abc import Collection
+from pathlib import Path
+from typing import Any
 
 from . import sessions
 
@@ -63,6 +66,57 @@ def _looks_like_offer(text: str) -> bool:
     ):
         return True
     return any(hint in normalized for hint in _OFFER_HINTS)
+
+
+def read_renderable_transcript_tail(
+    events_file: Path,
+    renderable_types: Collection[str],
+    *,
+    tail: int,
+    chunk_size: int = 65536,
+) -> list[dict[str, Any]]:
+    """Read the newest *tail* renderable events from the end of ``events.jsonl``.
+
+    Scans backwards from EOF in fixed-size byte chunks so large session logs
+    only touch the trailing window needed to satisfy *tail* instead of parsing
+    the entire file from byte 0.
+    """
+    limit = max(1, int(tail))
+    step = max(1024, int(chunk_size))
+    collected: list[dict[str, Any]] = []
+    try:
+        with open(events_file, "rb") as f:
+            f.seek(0, 2)
+            pos = f.tell()
+            carry = b""
+            while pos > 0 and len(collected) < limit:
+                read_size = min(step, pos)
+                pos -= read_size
+                f.seek(pos)
+                block = f.read(read_size) + carry
+                lines = block.split(b"\n")
+                if pos > 0:
+                    carry = lines[0]
+                    complete = lines[1:]
+                else:
+                    carry = b""
+                    complete = lines
+                for raw_line in reversed(complete):
+                    text = raw_line.decode("utf-8", errors="replace").strip()
+                    if not text:
+                        continue
+                    try:
+                        ev = json.loads(text)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(ev, dict) and ev.get("type", "") in renderable_types:
+                        collected.append(ev)
+                        if len(collected) >= limit:
+                            break
+    except OSError:
+        return []
+    collected.reverse()
+    return collected
 
 
 def session_message_tail(session_id: str, *, limit: int = 3) -> dict:

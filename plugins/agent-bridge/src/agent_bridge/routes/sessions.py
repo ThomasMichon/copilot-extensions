@@ -804,23 +804,29 @@ async def get_session(session_id: str, request: Request, worktree_writer: bool =
 
 
 @router.get("/{session_id}/transcript")
-async def get_session_transcript(session_id: str, request: Request) -> dict[str, Any]:
+async def get_session_transcript(
+    session_id: str,
+    request: Request,
+    tail: int | None = Query(default=None, ge=1, le=5000),
+) -> dict[str, Any]:
     """Return a bare (non-worktree-scoped) session's rendered transcript.
 
     Checks agent-bridge's own live ledger first (a solo session can be a
     live ACP session with no owning agent to shell into); falls through
-    to the registered cold-store provider only when nothing is live -- so
-    a bare-session consumer (Neuron Forge's `/sessions/:sid`) can retire
-    its direct Permanent Record dependency.
+    to the registered cold-store provider only when nothing is live. When
+    ``tail`` is specified, returns at most the newest ``tail`` events.
     """
     mgr: SessionManager = request.app.state.session_manager
     session = mgr.get_session(session_id)
     if session is not None:
         status, at_rest, _liveness = session.public_state()
         rows = mgr.db.get_events_range(session.session_id, 0, None)
+        events = _rows_to_events(rows)
+        if tail is not None and len(events) > tail:
+            events = events[-tail:]
         return {
             "session_id": session.session_id,
-            "events": _rows_to_events(rows),
+            "events": events,
             "meta": {
                 "worktree_id": session.target.worktree_id,
                 "status": status.value,
@@ -831,9 +837,10 @@ async def get_session_transcript(session_id: str, request: Request) -> dict[str,
     cold = await mgr.fetch_cold_store_session(session_id)
     if cold is None:
         raise HTTPException(status_code=404, detail=f"Session {session_id} not found")
+    events = list(cold.events[-tail:] if tail is not None else cold.events)
     return {
         "session_id": session_id,
-        "events": list(cold.events),
+        "events": events,
         "meta": {
             "worktree_id": cold.worktree_id,
             "status": cold.status,

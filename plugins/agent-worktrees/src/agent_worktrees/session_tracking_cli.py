@@ -248,6 +248,12 @@ def add_parsers(sub) -> None:
     )
     sp.add_argument("session_id", help="Copilot session ID")
     sp.add_argument(
+        "--tail",
+        type=int,
+        default=None,
+        help="Return at most the newest N renderable events (reads from EOF)",
+    )
+    sp.add_argument(
         "--json",
         action="store_true",
         help="Emit JSON (default; accepted for caller compatibility)",
@@ -963,7 +969,10 @@ def cmd_session_transcript(args: argparse.Namespace) -> int:
     transcript" uniformly.
     """
     session_id = args.session_id
-    events = sessions.read_session_transcript(session_id)
+    tail = getattr(args, "tail", None)
+    if tail is not None and tail <= 0:
+        return output._json_error("--tail must be a positive integer")
+    events = sessions.read_session_transcript(session_id, tail=tail)
     output._json_output({"session_id": session_id, "events": events})
     return 0
 
