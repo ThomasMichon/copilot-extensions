@@ -402,16 +402,10 @@ class GiteaProtocolDriver:
         head = pr.get("head") or {}
         base = pr.get("base") or {}
         user = pr.get("user") or {}
-        merged = bool(pr.get("merged", False))
-        raw_state = str(pr.get("state") or "open").upper()
-        state = "MERGED" if merged else raw_state
+        state = "MERGED" if pr.get("merged") else str(pr.get("state") or "open").upper()
         mergeable_raw = pr.get("mergeable")
         mergeable = "" if mergeable_raw is None else ("MERGEABLE" if mergeable_raw else "CONFLICTING")
-        labels = [
-            str(lbl["name"])
-            for lbl in pr.get("labels") or []
-            if isinstance(lbl, dict) and isinstance(lbl.get("name"), str)
-        ]
+        labels = [str(lbl["name"]) for lbl in pr.get("labels") or [] if isinstance(lbl, dict) and isinstance(lbl.get("name"), str)]
         _, is_wip = strip_wip_title(str(pr.get("title") or ""), config.wip_title_prefixes)
         head_repo = head.get("repo") if isinstance(head, dict) else None
         head_full_name = str(head_repo.get("full_name") or "") if isinstance(head_repo, dict) else ""
