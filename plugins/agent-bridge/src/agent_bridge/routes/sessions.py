@@ -57,6 +57,7 @@ from ..worktree_head import resolve_head
 from ..preference_requests import apply_request_preferences, reused_preference_source
 from ..dispatch_origin import inspect as inspect_dispatch_origin
 from ..persisted_session_views import persisted_session_info as _persisted_session_info
+from ..subtree_targeting import session_isolation_readback as _isolation_readback
 from ..pending_stop import StopUnconfirmedError
 from ._start_refusals import LocalLaunchPreparationError, start_refusal
 from .event_pages import DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT, events_before_page, rows_to_events as _rows_to_events
@@ -428,7 +429,8 @@ def _session_info(s: Session, manager: SessionManager | None = None) -> SessionI
         session_id=s.session_id, name=s.name, agent_name=s.agent_name,
         caller_id=s.caller_id, caller_session_id=getattr(s, "caller_session_id", None),
         acp_session_id=s.acp_session_id, durable_session_id=s.acp_session_id or s.session_id,
-        target_dir=s.target.cwd, target_type=cast(Literal["local", "ssh", "command", "remote-acp"], s.target.type),
+        target_dir=s.target.cwd, **_isolation_readback(s.target),
+        target_type=cast(Literal["local", "ssh", "command", "remote-acp"], s.target.type),
         target_host=s.target.host, project=getattr(s.target, "project", None), worktree_id=s.target.worktree_id,
         dispatch_origin=inspect_dispatch_origin(manager.db.get_session(s.session_id)) if manager else None,
         elevated=s.target.elevated, read_only=False,
@@ -621,6 +623,7 @@ async def _start_session_admitted(req: StartSessionRequest, request: Request) ->
                 preference_source=existing_source,
                 name=existing.name,
                 status=existing.status, caller_session_id=getattr(existing, "caller_session_id", None),
+                **_isolation_readback(existing.target),
             )
 
     # Session-lifecycle head guard (agent-fabric
@@ -758,6 +761,7 @@ async def _start_session_admitted(req: StartSessionRequest, request: Request) ->
         name=session.name,
         status=session.status,
         parity_fault_result=parity_fault_result, caller_session_id=getattr(session, "caller_session_id", None),
+        **_isolation_readback(session.target),
     )
 
 
@@ -899,10 +903,9 @@ async def get_session_status(
 
     q = evaluate_session_quiescence(session, mgr)
     return {
-        "session_id": session.session_id,
-        "name": session.name,
-        "agent_name": session.agent_name,
+        "session_id": session.session_id, "name": session.name, "agent_name": session.agent_name,
         "caller_id": session.caller_id, "caller_session_id": getattr(session, "caller_session_id", None),
+        "target_dir": session.target.cwd, **_isolation_readback(session.target),
         "status": status.value,
         "at_rest": at_rest,
         "turn_count": session.turn_count,

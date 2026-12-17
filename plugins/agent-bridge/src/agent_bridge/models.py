@@ -125,6 +125,9 @@ class SessionInfo(BaseModel):
     acp_session_id: str | None = None  # ACP-sourced session id (durable identity)
     durable_session_id: str | None = None  # acp_session_id, or session_id if that's all there is
     target_dir: str | None = None
+    subdir: str | None = None
+    effective_cwd: str | None = None
+    plugin_policy: Literal["inherit", "isolated"] | None = None
     target_type: Literal["local", "ssh", "command", "remote-acp"] = "local"
     target_host: str | None = None
     project: str | None = None  # resolved repo/binstub (agent-worktrees project)
@@ -283,6 +286,9 @@ class StartSessionResponse(PreferencePolicyFields):
     session_id: str
     name: str
     status: SessionStatus
+    subdir: str | None = None
+    effective_cwd: str | None = None
+    plugin_policy: Literal["inherit", "isolated"] | None = None
     caller_session_id: str | None = None  # recorded creating Copilot session (v24+)
     remote_relationship: dict[str, Any] | None = None
     # The responding daemon's HTTP wire-contract version + supported range, so a
