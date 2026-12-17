@@ -113,8 +113,10 @@ if [[ -n "$session_id" && "$session_id" =~ $SESSION_ID_PATTERN \
                         if ! printf '%s' "$data" | jq -e \
                             --arg home "$resolved_home" --arg repo "$repo_root" --arg cwd "$(pwd -P)" \
                             --arg dirs "${COPILOT_CUSTOM_INSTRUCTIONS_DIRS:-}" \
+                            --arg copilot_home "${COPILOT_HOME:-}" \
                             --arg xdg "${XDG_CONFIG_HOME:-}" --arg appdata "${APPDATA:-}" \
-                            '.profile_environment.version == 1
+                            '.profile_environment.version == 2
+                             and .profile_environment.copilot_home == $copilot_home
                              and .profile_environment.home_environment == $home
                              and .profile_environment.repo == $repo
                              and .profile_environment.cwd == $cwd

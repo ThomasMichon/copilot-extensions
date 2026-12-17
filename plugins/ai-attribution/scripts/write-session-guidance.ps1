@@ -134,7 +134,8 @@ try {
                         if ($null -ne $data.profile_environment) {
                             $context = $data.profile_environment
                             if (
-                                $context.version -ne 1 -or
+                                $context.version -ne 2 -or
+                                $context.copilot_home -ne [string]$env:COPILOT_HOME -or
                                 $context.home_environment -ne $resolvedHome -or
                                 $context.repo -ne $repoRoot -or
                                 $context.cwd -ne [System.IO.Directory]::GetCurrentDirectory() -or

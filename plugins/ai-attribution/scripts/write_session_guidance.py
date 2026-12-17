@@ -269,7 +269,8 @@ def _cache_profile(
             profile_inputs=profile["_inputs"], profile_probes=profile["_probes"],
             profile_guidance=guidance, profile_header=header,
             profile_environment={
-                "version": 1, "home": str(home), "repo": repo, "cwd": os.getcwd(),
+                "version": 2, "home": str(home), "repo": repo, "cwd": os.getcwd(),
+                "copilot_home": os.environ.get("COPILOT_HOME", ""),
                 "home_environment": (
                     (os.environ.get("USERPROFILE") or os.environ.get("HOME", ""))
                     if os.name == "nt" else os.environ.get("HOME", "")

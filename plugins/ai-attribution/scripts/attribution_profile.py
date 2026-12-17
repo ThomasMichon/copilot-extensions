@@ -225,7 +225,11 @@ def profile_paths(
         except (OSError, RuntimeError):
             pass
         paths.append(directory / "ai-attribution.json")
-    paths.append(home / ".copilot" / "ai-attribution.json")
+    copilot_home = env.get("COPILOT_HOME", "").strip()
+    if copilot_home and not Path(copilot_home).is_absolute():
+        raise ProfileError("Copilot home must be absolute")
+    paths.append((Path(copilot_home) if copilot_home else home / ".copilot") /
+                 "ai-attribution.json")
     platform = env.get("XDG_CONFIG_HOME") or (
         env.get("APPDATA") if os.name == "nt" else None
     )
