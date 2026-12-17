@@ -445,3 +445,23 @@ def test_build_suite_oci_release_forbids_synthetic_signing_and_zero_base_digests
     assert len(verified.services) == 6
     assert "fleet-manager" in verified.host_apps
     assert verified.services["services/chat"].readiness_probe is not None
+
+
+def test_all_containerfiles_enforce_governed_dependency_cutoff_and_offline_wheel_install() -> None:
+    contracts = discover_service_contracts(REPO_ROOT)
+    assert len(contracts) == 6
+    for ref, entry in sorted(contracts.items()):
+        containerfile = REPO_ROOT / Path(entry["contract"]["containerfile"])
+        text = containerfile.read_text(encoding="utf-8")
+        # Configured feed + 7-day dependency cutoff enforced via canonical installer_dependency_policy
+        assert "ARG PYTHON_INDEX_URL=https://pypi.org/simple/" in text, ref
+        assert 'ARG UV_EXCLUDE_NEWER="7 days"' in text, ref
+        assert "UV_EXCLUDE_NEWER=${UV_EXCLUDE_NEWER}" in text, ref
+        assert "installer_dependency_policy" in text and "prepare_uv_install" in text, ref
+        # Build + compile enforce governed cutoff and generate hashes for external deps
+        assert 'uv build --no-cache --exclude-newer "${CUTOFF}" --wheel --out-dir /wheels' in text, ref
+        assert 'uv pip compile --no-cache --exclude-newer "${CUTOFF}" --generate-hashes' in text, ref
+        assert "--only-binary=:all: --require-hashes" in text, ref
+        # Final venv installation is strictly offline from admitted wheels only
+        assert "uv pip install --offline --no-index --find-links /wheels --only-binary :all:" in text, ref
+        assert "--no-editable" in text, ref

@@ -10,8 +10,10 @@ FROM ${UV_BASE} AS uv
 FROM ${PYTHON_BASE} AS builder
 ARG PYTHON_BASE
 ARG PYTHON_INDEX_URL=https://pypi.org/simple/
+ARG UV_EXCLUDE_NEWER="7 days"
 ENV PIP_INDEX_URL=${PYTHON_INDEX_URL} \
-    UV_DEFAULT_INDEX=${PYTHON_INDEX_URL}
+    UV_DEFAULT_INDEX=${PYTHON_INDEX_URL} \
+    UV_EXCLUDE_NEWER=${UV_EXCLUDE_NEWER}
 
 RUN python -I -c "import os,re; v=os.environ['PYTHON_BASE']; assert re.fullmatch(r'[^@]+@sha256:[0-9a-f]{64}', v) and not v.endswith(':' + '0'*64)"
 COPY --from=uv /uv /usr/local/bin/uv
@@ -23,13 +25,30 @@ COPY libs/versioned-runtime/ libs/versioned-runtime/
 COPY libs/installer-engine/ libs/installer-engine/
 COPY libs/agent-procutil/ libs/agent-procutil/
 
-RUN uv build --no-cache --exclude-newer "7 days" --wheel --out-dir /wheels /src/libs/agent-procutil \
-    && uv build --no-cache --exclude-newer "7 days" --wheel --out-dir /wheels /src/fleet-manager \
-    && uv venv /opt/gateway \
-    && for wheel in /wheels/fleet_manager-*.whl; do \
-         uv pip install --no-cache --exclude-newer "7 days" --python /opt/gateway/bin/python \
-             "${wheel}[service-gateway]" /wheels/agent_procutil-*.whl; \
-       done
+RUN set -eu; \
+    CUTOFF="$(python -I -c "import sys; sys.path.insert(0, '/src/libs/installer-engine'); from installer_dependency_policy import prepare_uv_install; a = prepare_uv_install('/usr/local/bin/uv', ['--no-cache', 'pip']); print(a[a.index('--exclude-newer') + 1])")"; \
+    mkdir -p /wheels; \
+    uv build --no-cache --exclude-newer "${CUTOFF}" --wheel --out-dir /wheels /src/libs/agent-procutil; \
+    uv build --no-cache --exclude-newer "${CUTOFF}" --wheel --out-dir /wheels /src/fleet-manager; \
+    printf '%s\n' \
+        'agent-procutil @ file:///src/libs/agent-procutil' \
+        > /tmp/overrides.txt; \
+    printf '%s\n' '/src/fleet-manager[service-gateway]' \
+        | uv pip compile --no-cache --exclude-newer "${CUTOFF}" --generate-hashes --no-header --no-annotate \
+            --override /tmp/overrides.txt \
+            --no-emit-package agent-procutil \
+            --no-emit-package fleet-manager \
+            - -o /wheels/requirements.lock; \
+    if grep -qE '^[^#[:space:]]' /wheels/requirements.lock; then \
+        python -I -m pip download --no-cache-dir --no-deps --only-binary=:all: --require-hashes \
+            --dest /wheels -r /wheels/requirements.lock; \
+    fi; \
+    uv venv /opt/gateway; \
+    for wheel in /wheels/fleet_manager-*.whl; do \
+        uv pip install --offline --no-index --find-links /wheels --only-binary :all: \
+            --no-cache --no-editable --python /opt/gateway/bin/python "${wheel}[service-gateway]"; \
+    done; \
+    rm -f /tmp/overrides.txt /wheels/requirements.lock
 
 FROM ${PYTHON_BASE}
 ARG SOURCE_COMMIT=unknown

@@ -10,107 +10,49 @@ from .admission_policy import load_or_compile_manifest
 from .node_journal import NodeJournal
 from .planning import PlanError, identifier
 from .reconciler_approvals import (
-    EXPLICIT_APPROVALS_SCHEMA,
-    EXPLICIT_APPROVALS_VERSION,
-    ROLLBACK_APPROVAL_SCHEMA,
-    ROLLBACK_APPROVAL_VERSION,
-    OverrideCompatibilityEvidence,
-    parse_override_compatibility,
-    sign_explicit_approval,
-    sign_rollback_approval,
-    verify_signed_approval,
-    verify_signed_rollback_approval,
+    EXPLICIT_APPROVALS_SCHEMA, EXPLICIT_APPROVALS_VERSION,
+    ROLLBACK_APPROVAL_SCHEMA, ROLLBACK_APPROVAL_VERSION,
+    OverrideCompatibilityEvidence, parse_override_compatibility,
+    sign_explicit_approval, sign_rollback_approval,
+    verify_signed_approval, verify_signed_rollback_approval,
 )
 from .reconciler_journal import (
-    LiveObservationCache,
-    build_terminal_receipt,
-    controller_lifecycle_lease,
-    journal_accept_named_external,
-    journal_begin_external,
-    journal_inspect_named_external,
-    journal_retain_evidence,
-    physical_resource_id,
-    receipt_to_dict,
-    recover_prior_operation,
+    LiveObservationCache, build_terminal_receipt, controller_lifecycle_lease,
+    journal_accept_named_external, journal_begin_external,
+    journal_inspect_named_external, journal_retain_evidence,
+    physical_resource_id, receipt_to_dict, recover_prior_operation,
 )
 from .reconciler_models import (
-    CUTOVER_PHASES,
-    RECONCILE_REPORT_SCHEMA,
-    RECONCILE_REPORT_VERSION,
-    RECONCILE_STATE_SCHEMA,
-    RECONCILE_STATE_VERSION,
-    AdmissionTransitionResult,
-    CandidateRouteSpec,
-    CutoverCheckpoint,
-    GatewayRouteAdapter,
-    HostProbeAdapter,
-    KomodoConvergeError,
-    KomodoConvergenceAdapter,
-    KomodoConvergeRequest,
-    KomodoConvergeResult,
-    KomodoTimeoutError,
-    LastKnownGood,
-    LiveGatewayRouteState,
-    LiveKomodoState,
-    PendingRetirement,
-    ReadinessCheckResult,
-    ReconcileReport,
-    ReconcileState,
-    ReleaseFloor,
-    ServiceReconcileOutcome,
-    admit_manifest_transition,
+    CUTOVER_PHASES, RECONCILE_REPORT_SCHEMA, RECONCILE_REPORT_VERSION,
+    RECONCILE_STATE_SCHEMA, RECONCILE_STATE_VERSION,
+    AdmissionTransitionResult, CandidateRouteSpec, CutoverCheckpoint,
+    GatewayRouteAdapter, HostProbeAdapter, KomodoConvergeError,
+    KomodoConvergenceAdapter, KomodoConvergeRequest, KomodoConvergeResult,
+    KomodoTimeoutError, LastKnownGood, LiveGatewayRouteState, LiveKomodoState,
+    PendingRetirement, ReadinessCheckResult, ReconcileReport, ReconcileState,
+    ReleaseFloor, ServiceReconcileOutcome, admit_manifest_transition,
 )
 from .reconciler_ops import (
-    PreflightServicePlan,
-    advance_release_floor,
-    build_converge_bundle,
-    check_release_floor,
-    complete_cutover_from_checkpoint,
-    next_candidate_identity,
-    preflight_service,
-    process_pending_retirements,
-    reconcile_deletion,
-    teardown_failed_candidate,
-    topological_service_order,
+    PreflightServicePlan, advance_release_floor, build_converge_bundle,
+    check_release_floor, complete_cutover_from_checkpoint, next_candidate_identity,
+    preflight_service, process_pending_retirements, reconcile_deletion,
+    recover_cross_machine_checkpoint, resolve_stale_checkpoint,
+    teardown_failed_candidate, topological_service_order,
 )
 from .suite_release import VerifiedSuiteRelease, resolve_locked_release
 
 __all__ = [
-    "CUTOVER_PHASES",
-    "EXPLICIT_APPROVALS_SCHEMA",
-    "EXPLICIT_APPROVALS_VERSION",
-    "RECONCILE_REPORT_SCHEMA",
-    "RECONCILE_REPORT_VERSION",
-    "RECONCILE_STATE_SCHEMA",
-    "RECONCILE_STATE_VERSION",
-    "ROLLBACK_APPROVAL_SCHEMA",
-    "ROLLBACK_APPROVAL_VERSION",
-    "AdmissionTransitionResult",
-    "CandidateRouteSpec",
-    "CutoverCheckpoint",
-    "GatewayRouteAdapter",
-    "HostProbeAdapter",
-    "KomodoConvergeError",
-    "KomodoConvergenceAdapter",
-    "KomodoConvergeRequest",
-    "KomodoConvergeResult",
-    "KomodoTimeoutError",
-    "LastKnownGood",
-    "LiveGatewayRouteState",
-    "LiveKomodoState",
-    "OverrideCompatibilityEvidence",
-    "PendingRetirement",
-    "ReadinessCheckResult",
-    "ReconcileEngine",
-    "ReconcileReport",
-    "ReconcileState",
-    "ReleaseFloor",
-    "ServiceReconcileOutcome",
-    "admit_manifest_transition",
-    "reconcile_fleet",
-    "sign_explicit_approval",
-    "sign_rollback_approval",
-    "verify_signed_approval",
+    "CUTOVER_PHASES", "EXPLICIT_APPROVALS_SCHEMA", "EXPLICIT_APPROVALS_VERSION",
+    "RECONCILE_REPORT_SCHEMA", "RECONCILE_REPORT_VERSION", "RECONCILE_STATE_SCHEMA",
+    "RECONCILE_STATE_VERSION", "ROLLBACK_APPROVAL_SCHEMA", "ROLLBACK_APPROVAL_VERSION",
+    "AdmissionTransitionResult", "CandidateRouteSpec", "CutoverCheckpoint",
+    "GatewayRouteAdapter", "HostProbeAdapter", "KomodoConvergeError",
+    "KomodoConvergenceAdapter", "KomodoConvergeRequest", "KomodoConvergeResult",
+    "KomodoTimeoutError", "LastKnownGood", "LiveGatewayRouteState", "LiveKomodoState",
+    "OverrideCompatibilityEvidence", "PendingRetirement", "ReadinessCheckResult",
+    "ReconcileEngine", "ReconcileReport", "ReconcileState", "ReleaseFloor",
+    "ServiceReconcileOutcome", "admit_manifest_transition", "reconcile_fleet",
+    "sign_explicit_approval", "sign_rollback_approval", "verify_signed_approval",
     "verify_signed_rollback_approval",
 ]
 
@@ -324,6 +266,28 @@ class ReconcileEngine:
             lkg = self.state.last_known_good.get(service_name)
             active_cp = self.state.active_cutovers.get(service_name)
 
+        # Recover any stale checkpoint on a DIFFERENT machine FIRST before touching destination!
+        cp_prior_gen = 0
+        cp_recovered = False
+        if active_cp is not None and active_cp.machine != machine:
+            cp_prior_gen, cp_recovered, cp_blocker = recover_cross_machine_checkpoint(
+                active_cp,
+                plan_image=plan.image,
+                state=self.state,
+                gateway=gateway,
+                komodo=komodo,
+                journal_factory=journal_factory,
+                host_states=host_states,
+                persist_state=self._persist_state,
+                invalidate_cache=self.invalidate_observation_cache,
+                verified_release=verified_release,
+                approved_rollback=approved_rollback,
+            )
+            if cp_blocker is not None:
+                return cp_blocker
+            lkg = self.state.last_known_good.get(service_name)
+            active_cp = self.state.active_cutovers.get(service_name)
+
         # Gate live no-op on current matching healthy Komodo + Gateway observation & settled journal.
         if (
             active_cp is None
@@ -347,7 +311,7 @@ class ReconcileEngine:
                 if noop_outcome is not None:
                     return noop_outcome
 
-        # Recover any unsettled prior OperationIntent BEFORE staging or retrying.
+        # Recover any unsettled prior OperationIntent on destination BEFORE staging or retrying.
         rec = recover_prior_operation(
             journal, komodo, resource=resource, machine=machine, service_name=service_name
         )
@@ -359,7 +323,7 @@ class ReconcileEngine:
                 status="recovery_pending",
                 generation=rec.prior_generation,
                 image=plan.image,
-                recovered_from_unknown=rec.recovered_from_unknown,
+                recovered_from_unknown=rec.recovered_from_unknown or cp_recovered,
                 reason=rec.blocker,
             )
 
@@ -409,31 +373,29 @@ class ReconcileEngine:
                     recovered_from_unknown=True,
                 )
 
-        # Clean up any stale unflipped candidate checkpoint before staging a new generation.
+        # Clean up any stale unflipped candidate checkpoint (or promote if already serving!).
         if active_cp is not None:
-            recovered_stack = (
-                rec.live_state.stack_id
-                if rec.live_state is not None and rec.live_state.stack_id
-                else active_cp.candidate_stack_id
+            blocker = resolve_stale_checkpoint(
+                active_cp,
+                cp_rec=rec,
+                state=self.state,
+                gateway=gateway,
+                komodo=komodo,
+                host_states=host_states,
+                persist_state=self._persist_state,
+                invalidate_cache=self.invalidate_observation_cache,
+                verified_release=verified_release,
+                approved_rollback=approved_rollback,
             )
-            proved_absent = (
-                rec.settled_status == "failed"
-                and rec.live_state is not None
-                and rec.live_state.readback_authoritative
-                and not rec.live_state.exists
-            )
-            self._teardown_failed_candidate(
-                service_name=service_name,
-                machine=active_cp.machine,
-                resource=physical_resource_id(active_cp.machine, service_name),
-                candidate_workload_id=active_cp.candidate_workload_id,
-                candidate_route_id=active_cp.candidate_route_id,
-                stack_id=recovered_stack,
-                stop_workload=not proved_absent,
-            )
+            if blocker is not None:
+                return blocker
+            cp_prior_gen = max(cp_prior_gen, active_cp.generation)
+            lkg = self.state.last_known_good.get(service_name)
+            active_cp = self.state.active_cutovers.get(service_name)
 
         self.invalidate_observation_cache(service_name)
-        next_gen = max(rec.prior_generation, lkg.generation if lkg is not None else 0) + 1
+        recovered_any = rec.recovered_from_unknown or cp_recovered
+        next_gen = max(rec.prior_generation, lkg.generation if lkg is not None else 0, cp_prior_gen) + 1
         candidate_workload_id, workload_slot = next_candidate_identity(
             service_name, next_gen=next_gen, prior_lkg=lkg
         )
@@ -483,7 +445,7 @@ class ReconcileEngine:
                 image=plan.image,
                 workload_id=candidate_workload_id,
                 candidate_route_id=candidate_route_id,
-                recovered_from_unknown=rec.recovered_from_unknown,
+                recovered_from_unknown=recovered_any,
                 reason="journal-forbids-blind-retry",
             )
         try:
@@ -502,7 +464,7 @@ class ReconcileEngine:
                 image=plan.image,
                 workload_id=candidate_workload_id,
                 candidate_route_id=candidate_route_id,
-                recovered_from_unknown=rec.recovered_from_unknown,
+                recovered_from_unknown=recovered_any,
                 reason="komodo-converge-timeout-left-unknown-for-recovery",
             )
         except (KomodoConvergeError, PlanError) as exc:
@@ -529,7 +491,7 @@ class ReconcileEngine:
                 image=plan.image,
                 workload_id=candidate_workload_id,
                 candidate_route_id=candidate_route_id,
-                recovered_from_unknown=rec.recovered_from_unknown,
+                recovered_from_unknown=recovered_any,
                 reason=str(exc) or "komodo-converge-failed",
             )
 
@@ -557,7 +519,7 @@ class ReconcileEngine:
             host_states=host_states,
             verified_release=verified_release,
             approved_rollback=approved_rollback,
-            recovered_from_unknown=rec.recovered_from_unknown,
+            recovered_from_unknown=recovered_any,
         )
 
     def _verify_and_cutover(
@@ -574,15 +536,30 @@ class ReconcileEngine:
         """Step C readiness/state-schema verification + candidate teardown on failure + Step D."""
         _, komodo, _ = self._require_live_adapters()
         assert cp.candidate_stack_id is not None
-        readiness = komodo.verify_candidate_readiness(
-            cp.service_name,
-            machine=cp.machine,
-            resource=resource,
-            stack_id=cp.candidate_stack_id,
-            expected_image=cp.image,
-            expected_state_schema=cp.state_schema_version,
-            compatible_from=cp.compatible_from,
-        )
+        try:
+            readiness = komodo.verify_candidate_readiness(
+                cp.service_name,
+                machine=cp.machine,
+                resource=resource,
+                stack_id=cp.candidate_stack_id,
+                expected_image=cp.image,
+                expected_state_schema=cp.state_schema_version,
+                compatible_from=cp.compatible_from,
+            )
+        except (KomodoTimeoutError, TimeoutError):
+            return ServiceReconcileOutcome(
+                service_name=cp.service_name,
+                machine=cp.machine,
+                action="converge",
+                status="readiness_timeout",
+                generation=cp.generation,
+                image=cp.image,
+                workload_id=cp.candidate_workload_id,
+                candidate_route_id=cp.candidate_route_id,
+                recovered_from_unknown=recovered_from_unknown,
+                resumed_from_phase=resumed_from_phase,
+                reason="candidate-readiness-timeout-checkpoint-retained",
+            )
         if not readiness.ready or not readiness.state_compatible:
             self._teardown_failed_candidate(
                 service_name=cp.service_name,
@@ -843,7 +820,10 @@ class ReconcileEngine:
                 )
             )
 
-        bad_statuses = {"rolled_back_candidate", "komodo_timeout", "recovery_pending", "refused_blind_retry"}
+        bad_statuses = {
+            "rolled_back_candidate", "komodo_timeout", "readiness_timeout",
+            "gateway_timeout", "recovery_pending", "refused_blind_retry",
+        }
         has_failure = any(item.status in bad_statuses for item in outcomes)
         has_unknown = any(item.status == "unknown" for item in outcomes)
         if dry_run:

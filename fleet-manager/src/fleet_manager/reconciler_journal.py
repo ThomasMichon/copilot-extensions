@@ -15,7 +15,9 @@ from .operations import OperationIntent, TargetReceipt
 from .planning import PlanError, identifier
 from .reconciler_models import (
     GatewayRouteAdapter,
+    KomodoConvergeError,
     KomodoConvergenceAdapter,
+    KomodoTimeoutError,
     LastKnownGood,
     LiveKomodoState,
     ServiceReconcileOutcome,
@@ -32,6 +34,8 @@ class RecoveryOutcome:
     settled_status: str | None = None
     live_state: LiveKomodoState | None = None
     intended_effect: Mapping[str, Any] | None = None
+    unsent_canceled: bool = False
+    settled_delete_targets: tuple[tuple[str | None, str | None], ...] = ()
 
 
 def physical_resource_id(machine: str, service_name: str) -> str:
@@ -167,6 +171,167 @@ def _live_matches_converge_intent(
     return True
 
 
+def _extract_delete_targets(
+    intended_effect: Mapping[str, Any] | None,
+    *,
+    fallback_workload_id: str | None,
+) -> list[tuple[str | None, str | None]]:
+    """Extract deduplicated (workload_id, stack_id) targets from recorded delete evidence."""
+    targets: list[tuple[str | None, str | None]] = []
+    seen: set[tuple[str | None, str | None]] = set()
+    raw_workloads = intended_effect.get("workloads") if intended_effect is not None else None
+    if isinstance(raw_workloads, list) and raw_workloads:
+        for entry in raw_workloads:
+            if not isinstance(entry, Mapping):
+                continue
+            raw_wid = entry.get("workload_id")
+            raw_sid = entry.get("stack_id")
+            wid = str(raw_wid) if isinstance(raw_wid, str) and raw_wid else None
+            sid = str(raw_sid) if isinstance(raw_sid, str) and raw_sid else None
+            key = (wid, sid)
+            if key not in seen:
+                seen.add(key)
+                targets.append(key)
+    if not targets:
+        targets.append((fallback_workload_id, None))
+    return targets
+
+
+def _settle_unsent_accepted(
+    journal: NodeJournal,
+    prior_intent: OperationIntent,
+    *,
+    resource: str,
+    prior_gen: int,
+    was_unknown: bool,
+    intended_effect: Mapping[str, Any] | None,
+) -> RecoveryOutcome:
+    """Atomically cancel a known-unsent accepted intent without converting it to ambiguous UNKNOWN.
+
+    Retains durable ``unsent-cancellation`` evidence BEFORE ``begin_external`` so even a crash
+    between ``begin_external`` and ``reconcile`` proves on restart that no remote call was sent.
+    """
+    if not was_unknown:
+        journal_retain_evidence(
+            journal,
+            prior_intent,
+            name="unsent-cancellation",
+            evidence={"canceled_before_send": True, "generation": prior_gen},
+        )
+        journal_begin_external(journal, prior_intent)
+    refreshed = journal_inspect_named_external(journal, resource=resource)
+    assert refreshed is not None
+    refreshed_dict = receipt_to_dict(refreshed)
+    next_seq = int(refreshed_dict["sequence"]) + 1
+    canceled = build_terminal_receipt(
+        prior_intent,
+        status="failed",
+        sequence=next_seq,
+        result_ref=f"canceled-unsent-g{prior_gen}",
+    )
+    journal.reconcile(prior_intent, canceled)
+    return RecoveryOutcome(
+        prior_generation=prior_gen,
+        recovered_from_unknown=was_unknown,
+        settled_status="failed",
+        live_state=None,
+        intended_effect=intended_effect,
+        unsent_canceled=True,
+    )
+
+
+def _recover_delete_operation(
+    journal: NodeJournal,
+    komodo: KomodoConvergenceAdapter,
+    *,
+    prior_intent: OperationIntent,
+    resource: str,
+    machine: str,
+    service_name: str,
+    prior_gen: int,
+    next_seq: int,
+    intended_effect: Mapping[str, Any] | None,
+    fallback_workload_id: str | None,
+) -> RecoveryOutcome:
+    """Inspect every recorded delete target and resume idempotent stops for still-running ones."""
+    targets = _extract_delete_targets(intended_effect, fallback_workload_id=fallback_workload_id)
+    remaining_running: list[tuple[str | None, str | None]] = []
+    last_live: LiveKomodoState | None = None
+    result_ref: str | None = None
+
+    for wid, sid in targets:
+        live = komodo.inspect_resource(
+            resource,
+            machine=machine,
+            service_name=service_name,
+            workload_id=wid,
+        )
+        last_live = live
+        if live.in_progress:
+            return RecoveryOutcome(
+                prior_generation=prior_gen,
+                recovered_from_unknown=True,
+                blocker="prior-operation-in-progress",
+                live_state=live,
+                intended_effect=intended_effect,
+            )
+        if not live.readback_authoritative:
+            return RecoveryOutcome(
+                prior_generation=prior_gen,
+                recovered_from_unknown=True,
+                blocker="inconclusive-delete-readback-fence-kept-unknown",
+                live_state=live,
+                intended_effect=intended_effect,
+            )
+        if live.exists:
+            remaining_running.append((wid, live.stack_id or sid))
+        elif live.result_ref and result_ref is None:
+            result_ref = live.result_ref
+
+    for wid, sid in remaining_running:
+        try:
+            komodo.stop_service(
+                service_name,
+                machine=machine,
+                resource=resource,
+                preserve_volumes=True,
+                workload_id=wid,
+                stack_id=sid,
+            )
+        except (KomodoTimeoutError, TimeoutError):
+            return RecoveryOutcome(
+                prior_generation=prior_gen,
+                recovered_from_unknown=True,
+                blocker="delete-recovery-stop-timeout-fence-kept-unknown",
+                live_state=last_live,
+                intended_effect=intended_effect,
+            )
+        except KomodoConvergeError:
+            return RecoveryOutcome(
+                prior_generation=prior_gen,
+                recovered_from_unknown=True,
+                blocker="delete-recovery-stop-failed-fence-kept-unknown",
+                live_state=last_live,
+                intended_effect=intended_effect,
+            )
+
+    terminal = build_terminal_receipt(
+        prior_intent,
+        status="succeeded",
+        sequence=next_seq,
+        result_ref=result_ref or f"recovered-delete-g{prior_gen}",
+    )
+    journal.reconcile(prior_intent, terminal)
+    return RecoveryOutcome(
+        prior_generation=prior_gen,
+        recovered_from_unknown=True,
+        settled_status="succeeded",
+        live_state=last_live,
+        intended_effect=intended_effect,
+        settled_delete_targets=tuple(targets),
+    )
+
+
 def recover_prior_operation(
     journal: NodeJournal,
     komodo: KomodoConvergenceAdapter,
@@ -177,11 +342,16 @@ def recover_prior_operation(
 ) -> RecoveryOutcome:
     """Inspect NodeJournal for an unsettled prior operation and settle ONLY on authoritative proof.
 
+    - Known-unsent ``accepted`` intents (crashed before ``begin_external``) are cleanly canceled
+      with durable ``unsent-cancellation`` evidence rather than becoming ambiguous ``UNKNOWN``.
     - Marks ``succeeded`` ONLY when authoritative live Komodo readback proves convergence
       completed with matching operation/intent identity, stack identity, exact image digest,
       exact deployment digest, workload identity, and ``auto_update=False`` (independent of
       candidate health so Step C readiness verification or deletion can clean up unhealthy
       recovered candidates).
+    - For ``delete`` intents, inspects every recorded target in ``workloads`` and resumes
+      idempotent stops for targets proven still running with no delete in flight, retaining
+      ``UNKNOWN`` only for unresolved/in-progress/non-authoritative effects.
     - Marks ``failed`` ONLY when live readback is authoritative, no operation is in flight, AND
       proves the target workload was definitively not mutated / absent.
     - Otherwise keeps the fence ``UNKNOWN`` and refuses retry until live proof resolves it.
@@ -197,24 +367,55 @@ def recover_prior_operation(
 
     prior_intent = read_external_owner_intent(journal, resource=resource)
     receipt_check_intent(prior_receipt, prior_intent)
+    evidence_map = journal_read_evidence(journal, prior_intent)
+    raw_effect = evidence_map.get("intended-effect")
+    intended_effect: Mapping[str, Any] | None = raw_effect if isinstance(raw_effect, Mapping) else None
+
     if status == "accepted":
-        journal_begin_external(journal, prior_intent)
-        refreshed = journal_inspect_named_external(journal, resource=resource)
-        assert refreshed is not None
-        receipt_dict = receipt_to_dict(refreshed)
+        return _settle_unsent_accepted(
+            journal,
+            prior_intent,
+            resource=resource,
+            prior_gen=prior_gen,
+            was_unknown=False,
+            intended_effect=intended_effect,
+        )
+
+    raw_cancel = evidence_map.get("unsent-cancellation")
+    if isinstance(raw_cancel, Mapping) and raw_cancel.get("canceled_before_send") is True:
+        return _settle_unsent_accepted(
+            journal,
+            prior_intent,
+            resource=resource,
+            prior_gen=prior_gen,
+            was_unknown=True,
+            intended_effect=intended_effect,
+        )
 
     intent_dict = intent_to_dict(prior_intent)
     expected_op_id = str(intent_dict["operation"])
     expected_dep_digest = str(intent_dict["parameters"]["deployment"])
-    evidence_map = journal_read_evidence(journal, prior_intent)
-    raw_effect = evidence_map.get("intended-effect")
-    intended_effect: Mapping[str, Any] | None = raw_effect if isinstance(raw_effect, Mapping) else None
     expected_action = str(intended_effect.get("action", "converge")) if intended_effect else "converge"
     expected_workload_id = (
         str(intended_effect["workload_id"])
         if intended_effect and isinstance(intended_effect.get("workload_id"), str)
         else None
     )
+
+    next_seq = int(receipt_dict["sequence"]) + 1
+    if expected_action == "delete":
+        return _recover_delete_operation(
+            journal,
+            komodo,
+            prior_intent=prior_intent,
+            resource=resource,
+            machine=machine,
+            service_name=service_name,
+            prior_gen=prior_gen,
+            next_seq=next_seq,
+            intended_effect=intended_effect,
+            fallback_workload_id=expected_workload_id,
+        )
 
     live = komodo.inspect_resource(
         resource,
@@ -227,31 +428,6 @@ def recover_prior_operation(
             prior_generation=prior_gen,
             recovered_from_unknown=True,
             blocker="prior-operation-in-progress",
-            live_state=live,
-            intended_effect=intended_effect,
-        )
-
-    next_seq = int(receipt_dict["sequence"]) + 1
-    if expected_action == "delete":
-        if live.readback_authoritative and not live.exists:
-            terminal = build_terminal_receipt(
-                prior_intent,
-                status="succeeded",
-                sequence=next_seq,
-                result_ref=live.result_ref or f"recovered-delete-g{prior_gen}",
-            )
-            journal.reconcile(prior_intent, terminal)
-            return RecoveryOutcome(
-                prior_generation=prior_gen,
-                recovered_from_unknown=True,
-                settled_status="succeeded",
-                live_state=live,
-                intended_effect=intended_effect,
-            )
-        return RecoveryOutcome(
-            prior_generation=prior_gen,
-            recovered_from_unknown=True,
-            blocker="inconclusive-delete-readback-fence-kept-unknown",
             live_state=live,
             intended_effect=intended_effect,
         )

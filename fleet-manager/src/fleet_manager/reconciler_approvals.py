@@ -13,8 +13,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .planning import MAX_BYTES, MAX_ITEMS, PlanError, canonical, integer, record
+from .planning import MAX_BYTES, MAX_ITEMS, PlanError, canonical, digest, integer, record
 from .role_bindings import fields, reference
+from .suite_release import VerifiedServiceArtifact, VerifiedSuiteRelease
 
 EXPLICIT_APPROVALS_SCHEMA = "fleet-manager.explicit-approvals"
 EXPLICIT_APPROVALS_VERSION = 1
@@ -441,3 +442,161 @@ def load_git_anchored_manifest(
     if len(show_proc.stdout) > MAX_BYTES:
         raise PlanError("git-anchored manifest exceeds byte limit")
     return show_proc.stdout, commit_sha
+
+
+CONFIG_MOUNTS: tuple[dict[str, Any], ...] = ({"path": "/config", "read_only": True},)
+
+
+@dataclass(frozen=True)
+class PreflightServicePlan:
+    """Validated pre-mutation plan for one desired service deployment."""
+
+    service_name: str
+    service_ref: str
+    machine: str
+    image: str
+    image_digest: str
+    state_schema: int
+    compatible_from: int
+    readiness_probe: dict[str, Any] | None
+    slot: str
+    path_prefix: str
+    vault_grants: tuple[str, ...]
+    volumes: tuple[dict[str, Any], ...]
+    config: dict[str, Any]
+    resources: dict[str, Any]
+    desired_digest: str
+
+
+def topological_service_order(service_deployments: Mapping[str, Mapping[str, Any]]) -> list[str]:
+    ordered: list[str] = []
+    visited: set[str] = set()
+
+    def visit(name: str) -> None:
+        if name in visited:
+            return
+        visited.add(name)
+        for dep in service_deployments[name].get("depends_on", ()):
+            visit(str(dep))
+        ordered.append(name)
+
+    for svc_name in sorted(service_deployments):
+        visit(svc_name)
+    return ordered
+
+
+def vault_grants_for_service(service: Mapping[str, Any]) -> tuple[str, ...]:
+    grants: set[str] = set()
+    secrets = service.get("secrets")
+    if isinstance(secrets, Mapping):
+        for uri in secrets.values():
+            if isinstance(uri, str):
+                grants.add(uri)
+    creds = service.get("credentials")
+    if isinstance(creds, Mapping):
+        for key in ("secretRef", "tokenRef"):
+            val = creds.get(key)
+            if isinstance(val, str):
+                grants.add(val)
+        vault_refs = creds.get("vaultRefs")
+        if isinstance(vault_refs, Mapping):
+            for uri in vault_refs.values():
+                if isinstance(uri, str):
+                    grants.add(uri)
+        scopes = creds.get("scopes")
+        if isinstance(scopes, list):
+            for scope in scopes:
+                if isinstance(scope, str):
+                    grants.add(f"scope:{scope}")
+    return tuple(sorted(grants))
+
+
+def preflight_service(
+    service_name: str,
+    service: Mapping[str, Any],
+    *,
+    verified_release: VerifiedSuiteRelease,
+    override_compat: Mapping[str, OverrideCompatibilityEvidence],
+) -> PreflightServicePlan:
+    """Resolve and validate artifact + digest-bound override compatibility BEFORE any mutation."""
+    service_ref = str(service["service_ref"])
+    machine = str(service["placement"]["machine"])
+    artifact: VerifiedServiceArtifact | None = verified_release.service_for_ref(service_ref)
+    override_image = service.get("image")
+
+    if override_image is not None:
+        image = str(override_image)
+        if "@" not in image:
+            raise PlanError(f"explicit image override for '{service_name}' must be @sha256 pinned")
+        image_digest = image.split("@", 1)[1]
+        if image_digest == "sha256:" + ("0" * 64):
+            raise PlanError(f"explicit image override for '{service_name}' cannot use all-zero digest")
+        if artifact is not None and artifact.image_digest == image_digest:
+            schema_ver = artifact.state_schema_version
+            compat_from = artifact.compatible_from
+            probe = copy.deepcopy(artifact.readiness_probe)
+        else:
+            ev = override_compat.get(image_digest)
+            if ev is None:
+                raise PlanError(
+                    f"explicit image override for '{service_name}' ({image_digest}) requires "
+                    "digest-bound state compatibility evidence matching that exact @sha256 digest"
+                )
+            if ev.service_ref is not None and ev.service_ref != service_ref:
+                raise PlanError(
+                    f"override compatibility service_ref mismatch for '{service_name}'"
+                )
+            schema_ver = ev.state_schema_version
+            compat_from = ev.compatible_from
+            probe = copy.deepcopy(ev.readiness_probe)
+    else:
+        if artifact is None:
+            raise PlanError(f"serviceRef '{service_ref}' is not present in verified suite-release")
+        image = artifact.image
+        image_digest = artifact.image_digest
+        schema_ver = artifact.state_schema_version
+        compat_from = artifact.compatible_from
+        probe = copy.deepcopy(artifact.readiness_probe)
+
+    gw = service.get("gateway")
+    slot = str(gw["slot"]) if isinstance(gw, Mapping) else f"{service_name}-slot"
+    path_prefix = str(gw["path_prefix"]) if isinstance(gw, Mapping) else f"/{service_name}"
+    vault_grants = vault_grants_for_service(service)
+    volumes = tuple(copy.deepcopy(v) for v in service["storage"]["volumes"])
+    config = copy.deepcopy(dict(service.get("config", {})))
+    resources = copy.deepcopy(dict(service["resources"]))
+    desired_payload: dict[str, Any] = {
+        "service_name": service_name,
+        "service_ref": service_ref,
+        "machine": machine,
+        "image": image,
+        "image_digest": image_digest,
+        "suite_release_sha256": verified_release.document_sha256,
+        "state_schema_version": schema_ver,
+        "compatible_from": compat_from,
+        "slot": slot,
+        "path_prefix": path_prefix,
+        "vault_grants": list(vault_grants),
+        "config": config,
+        "config_mounts": list(CONFIG_MOUNTS),
+        "volumes": list(volumes),
+        "resources": resources,
+        "disable_auto_update": True,
+    }
+    return PreflightServicePlan(
+        service_name=service_name,
+        service_ref=service_ref,
+        machine=machine,
+        image=image,
+        image_digest=image_digest,
+        state_schema=schema_ver,
+        compatible_from=compat_from,
+        readiness_probe=probe,
+        slot=slot,
+        path_prefix=path_prefix,
+        vault_grants=vault_grants,
+        volumes=volumes,
+        config=config,
+        resources=resources,
+        desired_digest=digest(desired_payload),
+    )

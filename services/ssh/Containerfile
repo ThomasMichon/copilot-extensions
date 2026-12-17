@@ -10,8 +10,10 @@ FROM ${UV_BASE} AS uv
 FROM ${PYTHON_BASE} AS builder
 ARG PYTHON_BASE
 ARG PYTHON_INDEX_URL=https://pypi.org/simple/
+ARG UV_EXCLUDE_NEWER="7 days"
 ENV PIP_INDEX_URL=${PYTHON_INDEX_URL} \
-    UV_DEFAULT_INDEX=${PYTHON_INDEX_URL}
+    UV_DEFAULT_INDEX=${PYTHON_INDEX_URL} \
+    UV_EXCLUDE_NEWER=${UV_EXCLUDE_NEWER}
 
 RUN python -I -c "import os,re; v=os.environ['PYTHON_BASE']; assert re.fullmatch(r'[^@]+@sha256:[0-9a-f]{64}', v) and not v.endswith(':' + '0'*64)"
 COPY --from=uv /uv /usr/local/bin/uv
@@ -26,10 +28,35 @@ COPY libs/zdd libs/zdd
 COPY fleet-manager fleet-manager
 COPY services/ssh services/ssh
 
-RUN uv venv /opt/venv \
-    && uv pip install --no-editable --python /opt/venv/bin/python \
-         /src/libs/agent-procutil /src/libs/single-instance-lease /src/libs/zdd \
-         "/src/fleet-manager[service-gateway]" /src/services/ssh
+RUN set -eu; \
+    CUTOFF="$(python -I -c "import sys; sys.path.insert(0, '/src/libs/installer-engine'); from installer_dependency_policy import prepare_uv_install; a = prepare_uv_install('/usr/local/bin/uv', ['--no-cache', 'pip']); print(a[a.index('--exclude-newer') + 1])")"; \
+    mkdir -p /wheels; \
+    for pkg in /src/libs/agent-procutil /src/libs/single-instance-lease /src/libs/zdd /src/fleet-manager /src/services/ssh; do \
+        uv build --no-cache --exclude-newer "${CUTOFF}" --wheel --out-dir /wheels "${pkg}"; \
+    done; \
+    printf '%s\n' \
+        'agent-procutil @ file:///src/libs/agent-procutil' \
+        'agent-single-instance-lease @ file:///src/libs/single-instance-lease' \
+        'agent-zdd @ file:///src/libs/zdd' \
+        'fleet-manager[service-gateway] @ file:///src/fleet-manager' \
+        > /tmp/overrides.txt; \
+    printf '%s\n' '/src/services/ssh' \
+        | uv pip compile --no-cache --exclude-newer "${CUTOFF}" --generate-hashes --no-header --no-annotate \
+            --override /tmp/overrides.txt \
+            --no-emit-package agent-procutil \
+            --no-emit-package agent-single-instance-lease \
+            --no-emit-package agent-zdd \
+            --no-emit-package fleet-manager \
+            --no-emit-package agent-ssh-service \
+            - -o /wheels/requirements.lock; \
+    if grep -qE '^[^#[:space:]]' /wheels/requirements.lock; then \
+        python -I -m pip download --no-cache-dir --no-deps --only-binary=:all: --require-hashes \
+            --dest /wheels -r /wheels/requirements.lock; \
+    fi; \
+    uv venv /opt/venv; \
+    uv pip install --offline --no-index --find-links /wheels --only-binary :all: \
+        --no-cache --no-editable --python /opt/venv/bin/python /wheels/agent_ssh_service-*.whl; \
+    rm -f /tmp/overrides.txt /wheels/requirements.lock
 
 FROM ${PYTHON_BASE}
 ARG SOURCE_COMMIT=unknown
