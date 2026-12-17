@@ -1568,6 +1568,74 @@ def test_evicted_pending_departures_after_400_row_partial_scans_preserve_reconci
         with pytest.raises(ValueError, match="deselected_reconciliations"):
             validate_state(corrupted, "ns-ado", version=2, activity=True)
 
+    # A failed refresh hint on a PR already in deselected_reconciliations must invalidate
+    # its stale open summary (moving it to pending_reconciliations when capacity allows,
+    # or dropping the stale summary when pending_reconciliations is full) so audit never
+    # reports confirmed deselection from stale facts.
+    now[0] += 5
+    projection.apply({}, {(identity.key, identity.repo, 3): None}, expires_at=now[0] + 600)
+    state_failed_deselected = store._review_transaction(
+        lambda d: d["repository_cache"], expires_at=now[0] + 600,
+    )
+    validate_state(state_failed_deselected, "ns-ado", version=2, activity=True)
+    assert repository_audit(
+        state_failed_deselected, identity, "consumer-1", now=now[0], number=3, activity=True,
+    )["pull"] == {
+        "number": 3,
+        "outcome": "reconcile_pending",
+        "member": False,
+        "reconcile_pending": True,
+    }
+    assert "deselected_reconciliations" not in state_failed_deselected["repositories"][0]
+
+    # Reconcile PR #3 back to deselected_reconciliations, fill pending_reconciliations to
+    # MAX_PENDING_RECONCILIATIONS, and verify a failed refresh still clears the stale open
+    # summary without raising RepositoryBackpressure (audit returns not_observed -> unknown).
+    now[0] += 5
+    projection.apply(
+        {},
+        {(identity.key, identity.repo, 3): _snapshot(identity, 3, pr_state="open", merged=False)},
+        expires_at=now[0] + 600,
+    )
+    def _fill_pending_queue(doc: dict[str, Any]) -> None:
+        repo_row = doc["repository_cache"]["repositories"][0]
+        pending = list(repo_row.get("pending_reconciliations", ()))
+        next_num = 20_000
+        while len(pending) < MAX_PENDING_RECONCILIATIONS:
+            pending.append(next_num)
+            next_num += 1
+        pending.sort()
+        repo_row["pending_reconciliations"] = pending
+    store._review_transaction(_fill_pending_queue, expires_at=now[0] + 600, persist=True)
+    now[0] += 5
+    projection.apply({}, {(identity.key, identity.repo, 3): None}, expires_at=now[0] + 600)
+    state_full_pending = store._review_transaction(
+        lambda d: d["repository_cache"], expires_at=now[0] + 600,
+    )
+    validate_state(state_full_pending, "ns-ado", version=2, activity=True)
+    assert repository_audit(
+        state_full_pending, identity, "consumer-1", now=now[0], number=3, activity=True,
+    )["pull"] == {"number": 3, "outcome": "not_observed"}
+    assert "deselected_reconciliations" not in state_full_pending["repositories"][0]
+
+    # Restore PR #3 to deselected_reconciliations before testing re-admission cleanup.
+    snap3_native = snap3.native_snapshot
+    assert snap3_native is not None
+    def _trim_pending_queue(doc: dict[str, Any]) -> None:
+        repo_row = doc["repository_cache"]["repositories"][0]
+        repo_row["pending_reconciliations"] = [
+            n for n in repo_row.get("pending_reconciliations", ()) if n < 20_000
+        ]
+        if not repo_row["pending_reconciliations"]:
+            repo_row.pop("pending_reconciliations", None)
+        repo_row["deselected_reconciliations"] = [{
+            "number": 3,
+            "observed_at": now[0],
+            "head_sha": snap3_native["head_sha"],
+            "base_sha": snap3_native["base_sha"],
+        }]
+    store._review_transaction(_trim_pending_queue, expires_at=now[0] + 600, persist=True)
+
     # Re-admitting PR #3 into row["pulls"] clears its stale deselected_reconciliations summary.
     now[0] += 5
     projection.apply(

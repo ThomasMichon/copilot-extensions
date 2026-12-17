@@ -789,6 +789,13 @@ class RepositoryProjection:
                     except (ValueError, TypeError):
                         facts = None
                     if facts is None:
+                        if number not in pending_set:
+                            _remove_deselected_reconciliation(row, number)
+                            if (
+                                len(row.get("pending_reconciliations", ()))
+                                < MAX_PENDING_RECONCILIATIONS
+                            ):
+                                _add_pending_reconciliation(row, number)
                         continue
                     was_pending = number in pending_set
                     if _is_terminal_facts(facts):
