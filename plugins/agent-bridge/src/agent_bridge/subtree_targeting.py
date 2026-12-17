@@ -292,6 +292,8 @@ def apply_to_spawn_target(
     if norm_policy is not None:
         target.plugin_policy = norm_policy
         if norm_policy == "isolated":
+            if target.type == "local":
+                target.local_plugin_preparation = True
             _strip_automatic_plugin_args(target)
             if isinstance(target.container, dict):
                 target.container = {**target.container, "plugin_policy": "isolated"}

@@ -436,9 +436,27 @@ class TestCoreV2SubtreeTargeting:
     ) -> None:
         from agent_bridge.core_v2.driver_transport import DriverRemoteVenueTransport
         from agent_bridge.core_v2.local_driver_transport import LocalDriverVenueTransport
-        from agent_bridge.core_v2.transport_builder import build_venue_transport
+        from agent_bridge.core_v2.transport_builder import (
+            build_venue_transport,
+            supports_core_v2_target,
+        )
 
         monkeypatch.setattr("agent_bridge.portable_policy.selected_context", lambda: "ctx-1")
+
+        # Isolated SSH-backed containers route through legacy preparation so
+        # prepare_venue_plugins() prunes stale projected plugins before launch.
+        isolated_container_target = spawn_target.SpawnTarget(
+            type="command",
+            cwd="/home/example/.agent-bridge",
+            subdir="sub/app",
+            plugin_policy="isolated",
+            container={
+                "name": "demo-1",
+                "workspace_folder": "/workspaces/project",
+                "ssh": {"host": "127.0.0.1", "port": 2222, "user": "vscode"},
+            },
+        )
+        assert supports_core_v2_target(isolated_container_target) is False
 
         plain_meta: dict[str, object] = {
             "cwd": "/home/example/.agent-bridge",
@@ -446,7 +464,6 @@ class TestCoreV2SubtreeTargeting:
                 "type": "command",
                 "cwd": "/home/example/.agent-bridge",
                 "subdir": "sub/app",
-                "plugin_policy": "isolated",
                 "venue": {"workspace_folder": "/workspaces/project"},
                 "container": {
                     "name": "demo-1",
@@ -486,6 +503,12 @@ class TestCoreV2SubtreeTargeting:
         sub = tmp_path / "sub" / "app"
         sub.mkdir(parents=True)
         monkeypatch.setattr("agent_bridge.core_v2.transport_builder.sys.platform", "linux")
+        direct_local = spawn_target.SpawnTarget(
+            type="local", cwd=str(tmp_path), explicit_cwd=True, local_plugin_preparation=False,
+        )
+        subtree_targeting.apply_to_spawn_target(direct_local, subdir="sub/app", plugin_policy="isolated")
+        assert direct_local.local_plugin_preparation is True
+
         local_meta: dict[str, object] = {
             "cwd": str(tmp_path),
             "target": {
@@ -493,13 +516,14 @@ class TestCoreV2SubtreeTargeting:
                 "cwd": str(tmp_path),
                 "subdir": "sub/app",
                 "plugin_policy": "isolated",
-                "local_plugin_preparation": False,
+                "local_plugin_preparation": True,
             },
         }
         local_tr = build_venue_transport("v2-local", local_meta)
         assert isinstance(local_tr, LocalDriverVenueTransport)
         assert local_tr._cwd == str(sub.resolve())
-        assert local_tr._prepare_target is None
+        assert local_tr._prepare_target is not None
+        assert local_tr._prepare_target.plugin_policy == "isolated"
 
     def test_facade_acp_driver_config_container_create_and_resume_with_subdir(self, tmp_path: Path) -> None:
         from agent_bridge.core_v2.actor_types import serialize_spawn_target

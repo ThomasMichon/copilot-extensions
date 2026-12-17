@@ -70,6 +70,8 @@ def supports_core_v2_target(
         # (_resolve_relay_launch_env + provision_prelude) handled by legacy.
         return False
     if isinstance(target.container, dict) and target.container.get("name"):
+        if target.plugin_policy == "isolated":
+            return False
         return isinstance(target.container.get("ssh"), dict)
     if target.type == "ssh":
         if target.auth_hooks:
