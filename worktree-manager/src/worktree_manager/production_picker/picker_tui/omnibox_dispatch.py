@@ -7,6 +7,7 @@ into the strict ratchet.
 
 from __future__ import annotations
 
+import os
 import uuid
 from collections.abc import Callable
 from typing import Any
@@ -35,9 +36,12 @@ def admit_worktree_resume(rec: dict[str, Any]) -> str | None:
 
 
 def _resolve_explicit_steward(picker: Any) -> tuple[dict[str, Any] | None, str]:
-    """Resolve a designated steward worktree by explicit ID/role, never title substring."""
+    """Resolve a designated steward worktree by explicit ID or charter/role metadata."""
     rows = [r for r in (getattr(picker, "data", ()) or ()) if isinstance(r, dict)]
-    explicit_id = getattr(picker, "_omnibox_steward_worktree_id", None)
+    explicit_id = (
+        getattr(picker, "_omnibox_steward_worktree_id", None)
+        or os.environ.get("WORKTREE_MANAGER_STEWARD_WORKTREE_ID")
+    )
     if isinstance(explicit_id, str) and explicit_id.strip():
         target = explicit_id.strip()
         matches = [r for r in rows if str((r.get("raw") or {}).get("id") or "") == target]
@@ -50,8 +54,18 @@ def _resolve_explicit_steward(picker: Any) -> tuple[dict[str, Any] | None, str]:
         raw_obj = row.get("raw")
         raw: dict[str, Any] = raw_obj if isinstance(raw_obj, dict) else {}
         role = str(row.get("role") or raw.get("role") or "").strip().lower()
-        charter = str(row.get("charter") or raw.get("charter") or "").strip().lower()
-        if role == "steward" or charter == "fleet-steward":
+        charter_obj = row.get("charter") if row.get("charter") is not None else raw.get("charter")
+        is_steward_charter = False
+        if isinstance(charter_obj, dict):
+            ck = str(charter_obj.get("charter_kind") or "").strip().lower()
+            eff = str(charter_obj.get("effort_ref") or "").strip().lower()
+            crole = str(charter_obj.get("role") or "").strip().lower()
+            if crole == "steward" or (ck == "standing" and eff in ("fleet-steward", "steward")):
+                is_steward_charter = True
+        elif isinstance(charter_obj, str):
+            if charter_obj.strip().lower() in ("fleet-steward", "steward"):
+                is_steward_charter = True
+        if role == "steward" or is_steward_charter:
             role_matches.append(row)
     if len(role_matches) == 1:
         return role_matches[0], ""

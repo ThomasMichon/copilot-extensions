@@ -255,7 +255,7 @@ def route_prompt(
 
 
 def _parse_dispatch_endpoint_spec(spec: str) -> str:
-    """Parse an agent-dispatch endpoint spec (e.g. ``tcp:127.0.0.1:19848``) to a base URL."""
+    """Parse an agent-dispatch endpoint spec (bare ``host:port``, ``tcp:host:port``, or HTTP URL)."""
     cleaned = spec.strip()
     if not cleaned:
         return ""
@@ -265,6 +265,12 @@ def _parse_dispatch_endpoint_spec(spec: str) -> str:
         host_port = cleaned[4:].strip()
         if ":" in host_port:
             return f"http://{host_port}".rstrip("/")
+        return ""
+    # Bare TCP host:port published by Endpoint.to_record() (e.g. "127.0.0.1:19848")
+    if ":" in cleaned and "://" not in cleaned and not cleaned.startswith("/"):
+        host, _, port_str = cleaned.rpartition(":")
+        if host and port_str.isdigit() and 1 <= int(port_str) <= 65535:
+            return f"http://{cleaned}".rstrip("/")
     return ""
 
 
@@ -276,9 +282,9 @@ def resolve_dispatch_endpoint(config_dir: Path | None = None) -> tuple[str, str]
       1. ``AGENT_DISPATCH_URL`` env override
       2. Active zdd routing table under ``AGENT_DISPATCH_ROUTING_DIR`` (or
          selected ``AGENT_DISPATCH_INSTALL_DIR`` / ``config_dir``): ``active.json``
-      3. ``AGENT_DISPATCH_ENDPOINT`` spec (e.g. ``tcp:127.0.0.1:19848``)
-      4. ``<run_dir>/endpoint.json`` (``AGENT_DISPATCH_RUN_DIR`` or install root)
-         carrying ``{"transport": "tcp", "endpoint": "tcp:host:port"}``
+      3. ``AGENT_DISPATCH_ENDPOINT`` spec (``tcp:host:port``, ``host:port``, or URL)
+      4. ``<run_dir>/endpoint.json`` (``AGENT_DISPATCH_RUN_DIR`` or
+         ``<install_root>/run``) carrying ``{"transport": "tcp", "endpoint": "127.0.0.1:19848"}``
       5. Legacy fallback ``http://127.0.0.1:9847``
     """
     env_url = (os.environ.get("AGENT_DISPATCH_URL") or "").strip().rstrip("/")
@@ -293,7 +299,7 @@ def resolve_dispatch_endpoint(config_dir: Path | None = None) -> tuple[str, str]
     env_routing = (os.environ.get("AGENT_DISPATCH_ROUTING_DIR") or "").strip()
     routing_root = Path(env_routing).expanduser() if env_routing else install_root
     env_run = (os.environ.get("AGENT_DISPATCH_RUN_DIR") or "").strip()
-    run_root = Path(env_run).expanduser() if env_run else install_root
+    run_root = Path(env_run).expanduser() if env_run else (install_root / "run")
 
     url = env_url
     token = env_token

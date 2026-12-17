@@ -623,11 +623,11 @@ def test_dispatch_endpoint_discovery_repo_lane_and_review_mode_refusal(
     assert durl == "http://127.0.0.1:19847"
     assert dtok == "disp-tok"
 
-    # 2. Provider-shaped <run_dir>/endpoint.json (transport/endpoint) + AGENT_DISPATCH_ENDPOINT spec
+    # 2. Provider-shaped <install_root>/run/endpoint.json (bare TCP host:port) + env spec
     ep_dir = tmp_path / "dispatch-ep"
-    ep_dir.mkdir()
-    (ep_dir / "endpoint.json").write_text(
-        json.dumps({"transport": "tcp", "endpoint": "tcp:127.0.0.1:19848"}),
+    (ep_dir / "run").mkdir(parents=True)
+    (ep_dir / "run" / "endpoint.json").write_text(
+        json.dumps({"transport": "tcp", "endpoint": "127.0.0.1:19848"}),
         encoding="utf-8",
     )
     (ep_dir / "token").write_text("file-tok\n", encoding="utf-8")
@@ -775,5 +775,40 @@ def test_dispatch_endpoint_discovery_repo_lane_and_review_mode_refusal(
             await pilot.press("escape")
             await pilot.pause()
         assert bridge_posts == []
+
+        # 6. Production-shaped charter dict & WORKTREE_MANAGER_STEWARD_WORKTREE_ID route Steward
+        monkeypatch.setattr(picker_review, "active", lambda: False)
+        monkeypatch.setattr(picker_review, "refuse", lambda _p: False)
+        steward_app = PickerApp(_RoSource(), live=False, mock_mode=True)
+        async with steward_app.run_test() as pilot:
+            await pilot.pause()
+            spicker = steward_app.query_one(PickerScreen)
+            spicker.data = [
+                {
+                    "raw": {
+                        "id": "steward-wt-6408",
+                        "status": "active",
+                        "title": "Coordinator",
+                        "charter": {
+                            "charter_kind": "standing",
+                            "effort_ref": "fleet-steward",
+                        },
+                    },
+                    "id4": "6408",
+                    "machine": "Local",
+                    "env": "WSL",
+                    "title": "Coordinator",
+                    "mux_live": False,
+                    "source_kind": "machine-ssh",
+                }
+            ]
+            spicker._handle_omnibox_result(
+                OmniboxResult("steward-answer", "Fleet health summary", None, None)
+            )
+            await pilot.pause()
+        assert isinstance(steward_app.result, dict)
+        assert steward_app.result["action"] == "resume"
+        assert steward_app.result["worktree_id"] == "steward-wt-6408"
+        assert steward_app.result["options"]["seed_prompt"] == "Fleet health summary"
 
     asyncio.run(_run_cancel_and_review())
