@@ -328,6 +328,86 @@ def test_gitea_pr_merged_ignores_unreadable_unrelated_host_ssh_registration(
     ) is True
 
 
+def test_gitea_pr_merged_authorizes_split_host_ssh_remote_and_shared_slug_related_bindings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import repos as repos_mod
+
+    github_conf = _gitea_config(api_base="", provider="github")
+    split_host_foreign = cfg.Config(
+        srcroot="/tmp/src",
+        machine="worker-a",
+        platform="linux",
+        repo_name="svc-split",
+        repos={
+            "svc-split": cfg.RepoConfig(
+                anchor="/tmp/split-svc",
+                worktree_root="/tmp/split-svc-wt",
+                pr=cfg.PRConfig(
+                    enabled=True,
+                    provider="gitea",
+                    api_base="https://forge.example.test",
+                    token_env="SPLIT_HOST_GITEA_TOKEN",
+                ),
+            ),
+        },
+    )
+    monkeypatch.setenv("SPLIT_HOST_GITEA_TOKEN", "split-tok")
+    monkeypatch.setattr(repos_mod, "list_repos", lambda **_k: [
+        repos_mod.RepoEntry(name="broken-gh", remote="git@github.com:team/service.git"),
+        repos_mod.RepoEntry(name="svc-split", remote="git@ssh.forge.example.test:team/service.git"),
+    ])
+
+    def _load(name: str) -> cfg.Config:
+        if name == "broken-gh":
+            raise ValueError("unreadable unrelated github project config")
+        return split_host_foreign
+
+    monkeypatch.setattr(cfg, "load_project_config", _load)
+
+    class _FakeGitea:
+        def get_pull(
+            self, repo: str, number: int, *, api_base: str = "", token: str | None = None,
+        ) -> PullResult:
+            return PullResult(number=number, state="merged", merged=True)
+
+    monkeypatch.setattr(providers, "get_provider", lambda _name: _FakeGitea())
+    assert sweep.pr_merged(
+        "https://forge.example.test/team/service/pulls/91", github_conf,
+    ) is True
+
+    # Checkout-free related bindings sharing a slug across GitHub and Gitea
+    # disambiguate cleanly by authority when no remote is registered.
+    monkeypatch.setattr(repos_mod, "list_repos", lambda **_k: [])
+    related_conf = cfg.Config(
+        srcroot="/tmp/src",
+        machine="worker-a",
+        platform="linux",
+        repo_name="demo",
+        repos={
+            "demo": cfg.RepoConfig(
+                anchor="/tmp/src/demo",
+                worktree_root="/tmp/src/worktrees",
+            ),
+        },
+        checkout_free_pr={
+            "gh-rel": cfg.PRConfig(
+                enabled=True, provider="github", repository="team/service",
+            ),
+            "gt-rel": cfg.PRConfig(
+                enabled=True,
+                provider="gitea",
+                api_base="https://forge.example.test",
+                repository="team/service",
+                token_env="SPLIT_HOST_GITEA_TOKEN",
+            ),
+        },
+    )
+    assert sweep.pr_merged(
+        "https://forge.example.test/team/service/pulls/92", related_conf,
+    ) is True
+
+
 def test_gitea_pr_merged_fails_closed_when_owning_config_is_unreadable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

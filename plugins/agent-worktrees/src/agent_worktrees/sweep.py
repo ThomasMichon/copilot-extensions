@@ -733,11 +733,11 @@ def _gitea_pr_target(
         if _is_http_remote(remote):
             continue  # HTTP(S) entries already filtered by exact authority above
         ssh_host = _ssh_remote_host(remote)
-        if ssh_host is not None and ssh_host != host:
-            continue  # SSH registration belongs to a different host
         repo_cfg, fatal = _load_registered_entry_repo(entry.name, active_cfg)
         if fatal:
-            return None  # unreadable owning config on matching host -> fail closed
+            if ssh_host is None or ssh_host == host:
+                return None  # unreadable config on matching/unknown host -> fail closed
+            continue  # unreadable config on an unrelated SSH host must not veto
         if repo_cfg is not None and _gitea_binding_matches_url(
             repo_cfg.pr, scheme, host, port, prefix_path,
         ):
@@ -751,6 +751,14 @@ def _gitea_pr_target(
         return None  # exact-authority registered owner is not a matching Gitea binding
 
     if active_cfg is not None:
+        related_binding, related_fatal = _resolve_authority_related_gitea_binding(
+            active_cfg, repo_slug, scheme, host, port, prefix_path,
+        )
+        if related_fatal:
+            return None
+        if related_binding is not None:
+            return (repo_slug, number, related_binding)
+
         if not slug_entries:
             try:
                 from . import pr_config
@@ -769,14 +777,6 @@ def _gitea_pr_target(
                 )
             ):
                 return (repo_slug, number, resolution.repo_config.pr)
-        else:
-            related_binding, related_fatal = _resolve_authority_related_gitea_binding(
-                active_cfg, repo_slug, scheme, host, port, prefix_path,
-            )
-            if related_fatal:
-                return None
-            if related_binding is not None:
-                return (repo_slug, number, related_binding)
 
         explicit = getattr(active_cfg, "explicit_pr_target", None)
         if explicit is not None and _gitea_binding_matches_url(
