@@ -182,7 +182,7 @@ def test_master_timeout_and_credential_timeout_classify_and_never_leak_argv(
     client2 = master_federation.MasterClient(
         master_federation.MasterConfig(url="http://127.0.0.1:19999"),
     )
-    monkeypatch.setattr(client2, "_opener", lambda: _TimeoutOpener())
+    monkeypatch.setattr(client2, "_opener", lambda *_a: _TimeoutOpener())
     with pytest.raises(master_federation.MasterUnavailableError) as exc_info2:
         client2.health()
     assert exc_info2.value.code == "master_timeout"

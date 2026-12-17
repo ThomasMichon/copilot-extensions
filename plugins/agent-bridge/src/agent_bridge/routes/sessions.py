@@ -804,28 +804,25 @@ async def get_session(session_id: str, request: Request, worktree_writer: bool =
 
 
 @router.get("/{session_id}/transcript")
-async def get_session_transcript(session_id: str, request: Request) -> dict[str, Any]:
-    """Return a bare (non-worktree-scoped) session's rendered transcript.
-
-    Checks agent-bridge's own live ledger first (a solo session can be a
-    live ACP session with no owning agent to shell into); falls through
-    to the registered cold-store provider only when nothing is live -- so
-    a bare-session consumer (Neuron Forge's `/sessions/:sid`) can retire
-    its direct Permanent Record dependency.
-    """
+async def get_session_transcript(
+    session_id: str, request: Request, tail: int | None = Query(default=None, ge=1, le=5000),
+) -> dict[str, Any]:
+    """Return a bare session's rendered transcript (live ledger first, else cold store)."""
     mgr: SessionManager = request.app.state.session_manager
     session = mgr.get_session(session_id)
     if session is not None:
         status, at_rest, _liveness = session.public_state()
-        rows = mgr.db.get_events_range(session.session_id, 0, None)
+        rows = (
+            mgr.db.get_events_before(session.session_id, 2_147_483_647, tail)
+            if tail is not None
+            else mgr.db.get_events_range(session.session_id, 0, None)
+        )
         return {
             "session_id": session.session_id,
             "events": _rows_to_events(rows),
             "meta": {
-                "worktree_id": session.target.worktree_id,
-                "status": status.value,
-                "read_only": False,
-                "at_rest": at_rest,
+                "worktree_id": session.target.worktree_id, "status": status.value,
+                "read_only": False, "at_rest": at_rest,
             },
         }
     cold = await mgr.fetch_cold_store_session(session_id)
@@ -833,12 +830,10 @@ async def get_session_transcript(session_id: str, request: Request) -> dict[str,
         raise HTTPException(status_code=404, detail=f"Session {session_id} not found")
     return {
         "session_id": session_id,
-        "events": list(cold.events),
+        "events": list(cold.events[-tail:] if tail is not None else cold.events),
         "meta": {
-            "worktree_id": cold.worktree_id,
-            "status": cold.status,
-            "read_only": True,
-            "at_rest": True,
+            "worktree_id": cold.worktree_id, "status": cold.status,
+            "read_only": True, "at_rest": True,
         },
     }
 

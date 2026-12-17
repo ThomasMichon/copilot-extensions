@@ -2021,8 +2021,10 @@ _install_supervisor_unit() {
     cat > "$UNIT_DIR/$unit" << EOF || return $?
 [Unit]
 Description=agent-dispatch -- embody spawn supervisor (labeled queued tasks -> host embody autopilots)
+# Keep After= for boot ordering without Wants=, so restarting the supervisor
+# after a graceful ZDD coordinator cutover does not pull in $SYSTEMD_UNIT and
+# collide with the already-live coordinator (CoordinatorAlreadyLiveError).
 After=network.target $SYSTEMD_UNIT
-Wants=$SYSTEMD_UNIT
 StartLimitIntervalSec=120
 StartLimitBurst=5
 

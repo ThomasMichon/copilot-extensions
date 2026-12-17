@@ -818,9 +818,10 @@ def _cmd_serve_restart(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
+    from .cli_hints import MigratingArgumentParser
     from .native_cli import MergeMethodAction, validate_selector
 
-    parser = argparse.ArgumentParser(
+    parser = MigratingArgumentParser(
         prog="agent-pull-requests",
         description="Provider-neutral pull-request commands for local worktrees and cross-repo targets.",
     )
@@ -829,7 +830,9 @@ def build_parser() -> argparse.ArgumentParser:
         "-p", "--project", default=None,
         help="registered project name (injected by `<repo> pull-requests ...`)",
     )
-    subparsers = parser.add_subparsers(dest="command", required=True)
+    subparsers = parser.add_subparsers(
+        dest="command", required=True, parser_class=MigratingArgumentParser,
+    )
     from . import attention_cli, attribution_cli, master_cli, report_cli, workspace_cli
     cast(Callable[[Any], None], workspace_cli.add_parser)(subparsers)
     cast(Callable[[Any], None], report_cli.add_parser)(subparsers)
@@ -862,11 +865,12 @@ def build_parser() -> argparse.ArgumentParser:
         subparsers, repo_type=_validate_repo_slug, validate_selector=validate_selector,
         simple_handler=_cmd_worktree_simple,
     )
-
     watch = subparsers.add_parser(
         "watch", help="non-blocking subscription against the shared watch daemon"
     )
-    watch_sub = watch.add_subparsers(dest="watch_command", required=True)
+    watch_sub = watch.add_subparsers(
+        dest="watch_command", required=True, parser_class=MigratingArgumentParser,
+    )
 
     from .watch_subscription import add_subscribe_parser
 
@@ -978,14 +982,11 @@ def main(
     from . import consumer_telemetry
     from .watch_invocation import WatchInvocation
     previous = _WATCH_INVOCATION
-    _WATCH_INVOCATION = WatchInvocation.capture(
-        require_selected=not (args.command == "serve" and args.passive_instance),
-    )
+    _WATCH_INVOCATION = WatchInvocation.capture(require_selected=not (args.command == "serve" and args.passive_instance))
     consumer_telemetry.note_validated_invocation(_WATCH_INVOCATION)
     try:
         if getattr(args, "worktrees_command", None) is not None:
             from .worktree_author_parsers import reject_peer_binding_overrides
-
             if (err_rc := reject_peer_binding_overrides(args)) is not None:
                 return err_rc
         return cast(Callable[[argparse.Namespace], int], args.handler)(args)

@@ -215,7 +215,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                         await hygiene_task
                     except asyncio.CancelledError:
                         pass
+                    from .routes.transcript_cache import close_coalescer_for_app
+
+                    await close_coalescer_for_app(app)
         finally:
+            from .routes.decisions import close_decision_runtime
+
+            await close_decision_runtime(app)
             try:
                 from .app_agent_roster import stop_agent_roster_cache
 

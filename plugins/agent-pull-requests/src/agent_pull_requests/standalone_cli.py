@@ -647,7 +647,8 @@ def run_status(
                 observe_snapshot(
                     repo, number,
                     snapshot_from_status(status, provider=config.protocol, fallback_checks_state=prior_checks),
-                    config=config, watch_request=watch_request, state_root=root, master_config=m_cfg,
+                    config=config, watch_request=watch_request, state_root=root,
+                    master_config=m_cfg, master_client=master_client,
                 )
     except (ValueError, RuntimeError, ProtocolError, OSError) as exc:
         emit_error(str(exc), json_mode=want_json, repo=getattr(args, "repo", None), number=getattr(args, "number", None), exc=exc)
