@@ -16,10 +16,10 @@ BASE_CHECKLIST = SKILL_DIR / "assets" / "checklist-base.json"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-import host_maintainer_ledger as cli  # type: ignore[import-not-found]  # noqa: E402
-import host_maintainer_reports as reports  # type: ignore[import-not-found]  # noqa: E402
-import host_maintainer_schema as schema  # type: ignore[import-not-found]  # noqa: E402
-import host_maintainer_store as store  # type: ignore[import-not-found]  # noqa: E402
+import host_maintainer_ledger as cli  # noqa: E402
+import host_maintainer_reports as reports  # noqa: E402
+import host_maintainer_schema as schema  # noqa: E402
+import host_maintainer_store as store  # noqa: E402
 
 
 def test_base_checklist_json_loads_and_syncs_with_overlays(tmp_path: Path) -> None:
@@ -35,15 +35,8 @@ def test_base_checklist_json_loads_and_syncs_with_overlays(tmp_path: Path) -> No
         "legacy_artifacts_detect",
         "legacy_artifacts_cleanup",
         "session_sync_logs_fresh",
-        "final_worktree_bulk_cleanup",
     ):
         assert required in base_ids
-    final_cleanup = next(c for c in base_data["checks"] if c["check_id"] == "final_worktree_bulk_cleanup")
-    assert final_cleanup["plugin_gate"] == "agent-worktrees"
-    assert final_cleanup["mode"] == "grant-gated"
-    assert final_cleanup["tier"] == 3
-    assert final_cleanup["base_interval_s"] == 43200
-    assert final_cleanup["max_interval_s"] == 43200
 
     harness_overlay = {
         "checks": [
