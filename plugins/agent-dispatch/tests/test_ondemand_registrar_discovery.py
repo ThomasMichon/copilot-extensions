@@ -319,4 +319,117 @@ def test_stale_companion_dropin_superseded_and_reconciled_on_main_marketplace_sw
     registrar_registry.clear_registrar_discovery_cache()
 
 
+def test_reconcile_skips_concurrently_modified_or_removed_dropins(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registrar_registry.clear_registrar_discovery_cache()
+    legacy_root = tmp_path / "legacy-ssh"
+    live_root = tmp_path / "live-ssh"
+    source = "agent-ssh@copilot-extensions"
+    for r in (legacy_root, live_root):
+        (r / "references" / "agent-dispatch" / "registrar").mkdir(parents=True)
+        (r / "plugin.json").write_text(json.dumps({"name": "agent-ssh", "version": "1.0.0"}), encoding="utf-8")
+
+    install_root = tmp_path / "apps" / "agent-dispatch"
+    dropins = install_root / "registrar.d"
+    dropins.mkdir(parents=True)
+    dropin = dropins / "agent-ssh-copilot-extensions.json"
+    stale_doc = {
+        "schema_version": 1,
+        "plugin": source,
+        "plugin_root": str(legacy_root.resolve()),
+        "registrar": "references/agent-dispatch/registrar",
+    }
+    monkeypatch.setenv("AGENT_DISPATCH_INSTALL_DIR", str(install_root))
+    live_activation = _activation(live_root, source=source)
+
+    # Case 1: Concurrent writer republishes a foreign dispatch_install_dir before commit -> skipped.
+    dropin.write_text(json.dumps(stale_doc), encoding="utf-8")
+    foreign_doc = {**stale_doc, "dispatch_install_dir": str(tmp_path / "other-dispatch")}
+
+    def interleave_foreign(target: Path) -> None:
+        target.write_text(json.dumps(foreign_doc), encoding="utf-8")
+
+    res_foreign = registrar_registry.reconcile_stale_dropins(
+        dropins, activation_report=live_activation, before_commit=interleave_foreign,
+    )
+    assert res_foreign == []
+    assert json.loads(dropin.read_text(encoding="utf-8")) == foreign_doc
+
+    # Case 2: Concurrent writer deletes drop-in before commit -> skipped, never recreated.
+    dropin.write_text(json.dumps(stale_doc), encoding="utf-8")
+    res_removed = registrar_registry.reconcile_stale_dropins(
+        dropins, activation_report=live_activation, before_commit=lambda target: target.unlink(),
+    )
+    assert res_removed == []
+    assert not dropin.exists()
+
+
+def test_reconcile_skips_activation_when_empty_and_shares_activation_with_supervisor_plan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_dispatch import source_start
+    from agent_dispatch._registrar_plugin_cache import reconcile_stale_dropins_with_activation
+
+    registrar_registry.clear_registrar_discovery_cache()
+    install_root = tmp_path / "apps" / "agent-dispatch"
+    install_root.mkdir(parents=True)
+    monkeypatch.setenv("AGENT_DISPATCH_INSTALL_DIR", str(install_root))
+    monkeypatch.delenv("AGENT_DISPATCH_REGISTRAR_DROPINS_DIR", raising=False)
+
+    calls = 0
+
+    def counting_resolver() -> ActivationReport:
+        nonlocal calls
+        calls += 1
+        return ActivationReport(authority=ScanAuthority.COMPLETE, decisions={})
+
+    # 1. Absent registrar.d -> 0 activation calls.
+    reconciled, shared = reconcile_stale_dropins_with_activation(activation_source=counting_resolver)
+    assert reconciled == [] and shared is None and calls == 0
+
+    # 2. Empty registrar.d -> 0 activation calls.
+    dropins = install_root / "registrar.d"
+    dropins.mkdir()
+    reconciled, shared = reconcile_stale_dropins_with_activation(activation_source=counting_resolver)
+    assert reconciled == [] and shared is None and calls == 0
+
+    # 3. Single stale drop-in -> 1 activation call reused by supervisor_plan().
+    legacy_root = tmp_path / "legacy-ssh"
+    live_root = tmp_path / "live-ssh"
+    source = "agent-ssh@copilot-extensions"
+    for r in (legacy_root, live_root):
+        (r / "references" / "agent-dispatch" / "registrar").mkdir(parents=True)
+        (r / "plugin.json").write_text(json.dumps({"name": "agent-ssh", "version": "1.0.0"}), encoding="utf-8")
+        (r / "references" / "agent-dispatch" / "registrar" / "lane.json").write_text(
+            json.dumps({"name": "ssh-lane"}), encoding="utf-8",
+        )
+    (dropins / "agent-ssh-copilot-extensions.json").write_text(
+        json.dumps({
+            "schema_version": 1,
+            "plugin": source,
+            "plugin_root": str(legacy_root.resolve()),
+            "registrar": "references/agent-dispatch/registrar",
+        }),
+        encoding="utf-8",
+    )
+    live_activation = _activation(live_root, source=source)
+
+    def counting_live_resolver() -> ActivationReport:
+        nonlocal calls
+        calls += 1
+        return live_activation
+
+    monkeypatch.setattr(registrar_registry, "resolve_active_plugins", counting_live_resolver)
+    reconciled, shared = reconcile_stale_dropins_with_activation(activation_source=counting_live_resolver)
+    assert len(reconciled) == 1 and shared is live_activation and calls == 1
+
+    # Passing shared activation into supervisor_plan() performs 0 additional resolver calls.
+    (install_root / "supervisor.env").write_text("AGENT_DISPATCH_SUPERVISE_MODE=serve\n", encoding="utf-8")
+    plan = source_start.supervisor_plan(install_root, activation_report=shared)
+    assert plan is not None
+    assert calls == 1
+    registrar_registry.clear_registrar_discovery_cache()
+
+
 

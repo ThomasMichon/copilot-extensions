@@ -622,27 +622,68 @@ def _ordinary_registrar_subdir(canonical_root: Path, registrar_rel: str) -> Path
     return resolved
 
 
-def reconcile_stale_registrar_dropins(
+def _try_write_if_unchanged(
+    canonical_dir: Path,
+    path: Path,
+    expected_bytes: bytes,
+    expected_identity: tuple[int, int],
+    payload: str,
+    *,
+    before_commit: Callable[[Path], None] | None = None,
+) -> bool:
+    """Replace ``path`` only if it still exists as the exact ordinary file we read."""
+    handle, temporary = tempfile.mkstemp(
+        dir=canonical_dir, prefix=f".{path.name}.", suffix=".tmp", text=True,
+    )
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8", newline="\n") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if before_commit is not None:
+            before_commit(path)
+        try:
+            current_info = path.lstat()
+        except FileNotFoundError:
+            return False
+        if (
+            not stat.S_ISREG(current_info.st_mode)
+            or stat.S_ISLNK(current_info.st_mode)
+            or _is_reparse(current_info)
+        ):
+            return False
+        current_identity = (current_info.st_dev, current_info.st_ino)
+        try:
+            current_bytes = path.read_bytes()
+        except FileNotFoundError:
+            return False
+        if current_identity != expected_identity or current_bytes != expected_bytes:
+            return False
+        os.replace(temporary, path)
+        return True
+    finally:
+        try:
+            Path(temporary).unlink()
+        except FileNotFoundError:
+            pass
+
+
+def _collect_eligible_dropins(
     root: Path,
     *,
-    activation: ActivationReport,
     parse_manifest: Callable[..., Any],
     current_install_dir: Path,
     normalize_path: Callable[[Path], str],
-    on_mutated: Callable[[], None] | None = None,
-) -> list[dict[str, str]]:
-    """Atomically rewrite single stale ``registrar.d/*.json`` ``plugin_root`` entries to live roots."""
-    if activation.authority is ScanAuthority.INDETERMINATE:
-        return []
+) -> tuple[Path | None, dict[str, list[tuple[Path, Any, bytes, tuple[int, int]]]]]:
     canonical_dir = _ordinary_dir(root)
     if canonical_dir is None:
-        return []
+        return None, {}
     expected_install = normalize_path(current_install_dir)
-    by_source: dict[str, list[tuple[Path, Any]]] = defaultdict(list)
+    by_source: dict[str, list[tuple[Path, Any, bytes, tuple[int, int]]]] = defaultdict(list)
     try:
         children = sorted(canonical_dir.iterdir())
     except OSError:
-        return []
+        return canonical_dir, {}
     for child in children:
         if child.suffix != ".json":
             continue
@@ -650,21 +691,55 @@ def reconcile_stale_registrar_dropins(
             info = child.lstat()
             if not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode) or _is_reparse(info):
                 continue
-            raw = json.loads(child.read_text(encoding="utf-8-sig"))
+            raw_bytes = child.read_bytes()
+            raw = json.loads(raw_bytes.decode("utf-8-sig"))
             manifest = parse_manifest(raw, source_path=str(child))
         except (OSError, UnicodeError, ValueError):
             continue
         if manifest.dispatch_install_dir is not None:
             if normalize_path(Path(manifest.dispatch_install_dir).expanduser()) != expected_install:
                 continue
-        by_source[manifest.plugin].append((child, manifest))
+        by_source[manifest.plugin].append((child, manifest, raw_bytes, (info.st_dev, info.st_ino)))
+    return canonical_dir, {source: items for source, items in by_source.items() if len(items) == 1}
+
+
+def reconcile_stale_registrar_dropins(
+    root: Path,
+    *,
+    activation: ActivationReport | None = None,
+    activation_source: Callable[[], ActivationReport] | None = None,
+    parse_manifest: Callable[..., Any],
+    current_install_dir: Path,
+    normalize_path: Callable[[Path], str],
+    on_mutated: Callable[[], None] | None = None,
+    before_commit: Callable[[Path], None] | None = None,
+) -> tuple[list[dict[str, str]], ActivationReport | None]:
+    """Atomically rewrite single stale ``registrar.d/*.json`` ``plugin_root`` entries to live roots.
+
+    Returns ``(reconciled, resolved_activation)``. Avoids resolving activation when
+    ``root`` is absent, empty, or contains no single eligible schema-v1 drop-ins, and
+    skips any target removed or modified concurrently before commit.
+    """
+    canonical_dir, eligible = _collect_eligible_dropins(
+        root,
+        parse_manifest=parse_manifest,
+        current_install_dir=current_install_dir,
+        normalize_path=normalize_path,
+    )
+    if canonical_dir is None or not eligible:
+        return [], activation
+    resolved = activation
+    if resolved is None:
+        if activation_source is None:
+            return [], None
+        resolved = activation_source()
+    if resolved.authority is ScanAuthority.INDETERMINATE:
+        return [], resolved
 
     reconciled: list[dict[str, str]] = []
-    for source, items in sorted(by_source.items()):
-        if len(items) != 1:
-            continue
-        path, manifest = items[0]
-        decision = activation.decisions.get(source)
+    for source, items in sorted(eligible.items()):
+        path, manifest, raw_bytes, identity = items[0]
+        decision = resolved.decisions.get(source)
         if (
             decision is None
             or decision.status not in (EntryStatus.ACTIVE, EntryStatus.ACTIVE_WITH_ADVISORY)
@@ -692,20 +767,10 @@ def reconcile_stale_registrar_dropins(
         if manifest.dispatch_install_dir is not None:
             doc["dispatch_install_dir"] = manifest.dispatch_install_dir
         payload = json.dumps(doc, indent=2, sort_keys=True) + "\n"
-        handle, temporary = tempfile.mkstemp(
-            dir=canonical_dir, prefix=f".{path.name}.", suffix=".tmp", text=True,
-        )
-        try:
-            with os.fdopen(handle, "w", encoding="utf-8", newline="\n") as stream:
-                stream.write(payload)
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(temporary, path)
-        finally:
-            try:
-                Path(temporary).unlink()
-            except FileNotFoundError:
-                pass
+        if not _try_write_if_unchanged(
+            canonical_dir, path, raw_bytes, identity, payload, before_commit=before_commit,
+        ):
+            continue
         reconciled.append({
             "entry": str(path),
             "plugin": source,
@@ -716,16 +781,17 @@ def reconcile_stale_registrar_dropins(
 
     if reconciled and on_mutated is not None:
         on_mutated()
-    return reconciled
+    return reconciled, resolved
 
 
-def reconcile_stale_dropins(
+def reconcile_stale_dropins_with_activation(
     directory: str | os.PathLike[str] | None = None,
     *,
     activation_report: ActivationReport | None = None,
     activation_source: Callable[[], ActivationReport] | None = None,
-) -> list[dict[str, str]]:
-    """Atomically reconcile stale ``registrar.d/*.json`` ``plugin_root`` entries to live roots."""
+    before_commit: Callable[[Path], None] | None = None,
+) -> tuple[list[dict[str, str]], ActivationReport | None]:
+    """Reconcile stale drop-ins and return any resolved activation report for reuse."""
     from plugin_activation import resolve_active_plugins
 
     from .install_paths import install_dir, normalized_path
@@ -736,16 +802,30 @@ def reconcile_stale_dropins(
     )
 
     root = Path(directory) if directory is not None else registrar_dropins_dir()
-    activation = (
-        activation_report
-        if activation_report is not None
-        else (activation_source or resolve_active_plugins)()
-    )
     return reconcile_stale_registrar_dropins(
         root,
-        activation=activation,
+        activation=activation_report,
+        activation_source=activation_source or resolve_active_plugins,
         parse_manifest=parse_manifest,
         current_install_dir=install_dir(),
         normalize_path=normalized_path,
         on_mutated=clear_registrar_discovery_cache,
+        before_commit=before_commit,
     )
+
+
+def reconcile_stale_dropins(
+    directory: str | os.PathLike[str] | None = None,
+    *,
+    activation_report: ActivationReport | None = None,
+    activation_source: Callable[[], ActivationReport] | None = None,
+    before_commit: Callable[[Path], None] | None = None,
+) -> list[dict[str, str]]:
+    """Atomically reconcile stale ``registrar.d/*.json`` ``plugin_root`` entries to live roots."""
+    reconciled, _activation = reconcile_stale_dropins_with_activation(
+        directory,
+        activation_report=activation_report,
+        activation_source=activation_source,
+        before_commit=before_commit,
+    )
+    return reconciled
