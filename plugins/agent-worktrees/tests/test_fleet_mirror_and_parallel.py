@@ -164,6 +164,7 @@ def test_warm_fleet_mirror_serves_live_peers_without_ssh_including_windows(
                 "last_seen_at": 1700000105.0,
                 "last_error": None,
                 "row_count": 2,
+                "charter_included": True,
                 "reporting_context": win_ctx,
             },
             {
@@ -176,6 +177,7 @@ def test_warm_fleet_mirror_serves_live_peers_without_ssh_including_windows(
                 "last_seen_at": 1700000202.0,
                 "last_error": None,
                 "row_count": 1,
+                "charter_included": True,
             },
             {
                 "origin_env_id": "borealis:linux",
@@ -320,6 +322,7 @@ def test_mirror_malformed_context_or_incomplete_snapshot_falls_back_to_ssh(
                 "observed_at": 1700000001.0,
                 "last_seen_at": 1700000002.0,
                 "row_count": 0,
+                "charter_included": True,
                 "reporting_context": {"version": 1, "status": "resolved"},
             },
             {
@@ -331,6 +334,7 @@ def test_mirror_malformed_context_or_incomplete_snapshot_falls_back_to_ssh(
                 "observed_at": 1700000001.0,
                 "last_seen_at": 1700000002.0,
                 "row_count": 2,
+                "charter_included": True,
             },
         ],
         "worktrees": [
@@ -373,6 +377,7 @@ def test_mirror_rows_fail_closed_for_delegate_finalization_and_label_human_outpu
                 "observed_at": 1700000300.0,
                 "last_seen_at": 1700000301.0,
                 "row_count": 1,
+                "charter_included": True,
                 "reporting_context": {
                     "version": 1, "status": "resolved", "hostname": "ember-host",
                     "machine": "ember", "environment": "linux", "execution_machine": "ember",
@@ -442,6 +447,7 @@ def test_read_local_fleet_mirror_round_trips_real_control_server(tmp_path: Path)
         rows=[{"id": "wt-1", "repo": "demo", "status": "active"}],
         expected_count=1,
         conn_state="live",
+        charter_included=True,
     )
 
     token = "test-mirror-token"
@@ -472,4 +478,208 @@ def test_read_local_fleet_mirror_round_trips_real_control_server(tmp_path: Path)
     assert len(data["peers"]) == 1
     assert data["peers"][0]["origin_env_id"] == "ember:linux"
     assert data["peers"][0]["conn_state"] == "live"
+    assert data["peers"][0]["charter_included"] is True
     assert [entry["wt"]["id"] for entry in data["worktrees"]] == ["wt-1"]
+
+
+def test_direct_vs_mirrored_fleet_payload_preserves_charter_and_list_annotations(
+    tmp_path: Path,
+) -> None:
+    """Warm-mirrored fleet rows preserve ``charter`` metadata through the
+    subscription feed and mirror store and apply ``list_inventory.annotate_row()``
+    so ``agent_bound`` and ``head_session_id`` match direct ``--refresh`` reads."""
+    import argparse
+
+    from agent_worktrees import list_inventory
+    from agent_worktrees.worktrees_runtime import WorktreesRuntime
+
+    charter = {
+        "charter_kind": "completion",
+        "root_goal": "Ship parallel fleet reads",
+        "delivery_bar": "merged",
+    }
+    reciprocal = {
+        "version": 1,
+        "state": "bound-here",
+        "binding": {
+            "state": "bound-here",
+            "session_id": "sess-1234",
+            "head_revision": 2,
+        },
+    }
+    source_row: dict[str, Any] = {
+        "id": "ember-linux-20261217-010101-abcd",
+        "repo": "demo",
+        "status": "active",
+        "platform": "linux",
+        "checkout_present": True,
+        "charter": charter,
+        "reciprocal_relation": reciprocal,
+    }
+
+    # 1. Produce feed frames from a real WorktreesRuntime with include_charter=True
+    #    and ingest them into a real FleetMirrorRuntime.
+    peer_runtime = WorktreesRuntime(tmp_path / "peer-current.sqlite3")
+    peer_runtime.activate()
+    peer_runtime.publish("demo", [source_row], observed_at=1700000600.0)
+    try:
+        feed_request: dict[str, Any] = {
+            "contract_version": 1,
+            "project": "demo",
+            "include_missing": False,
+            "include_charter": True,
+        }
+        tx_frames: list[dict[str, Any]] = []
+        stream = peer_runtime.feed.stream(feed_request, lambda: False)
+        try:
+            for frame in stream:
+                tx_frames.append(frame)
+                if frame.get("type") == "done":
+                    break
+        finally:
+            stream.close()
+
+        # Also capture the direct read envelope (what `list --json --passive` emits).
+        direct_read = peer_runtime.handle({**feed_request, "passive": True})
+        direct_rows = list_inventory.apply_filters_and_sort(
+            list(direct_read["worktrees"]),
+            argparse.Namespace(),
+        )
+        direct_envelope = {
+            "worktrees": direct_rows,
+            "projection": direct_read["projection"],
+            **(
+                {"reporting_context": direct_read["reporting_context"]}
+                if "reporting_context" in direct_read
+                else {}
+            ),
+        }
+    finally:
+        peer_runtime.shutdown()
+
+    mirror_runtime = FleetMirrorRuntime(tmp_path / "fleet-mirror.sqlite3")
+    assert mirror_runtime.activate(generation="gen-host") is True
+    mirror_runtime.store.apply_feed_transaction("ember:linux", "demo", tx_frames)
+    mirror_payload = mirror_runtime.read({"contract_version": 1, "project": "demo"})
+
+    entries = {"ember": _entry("ember", envs=[("linux", "ember")])}
+    config = _fake_config(tmp_path, machine="observer", platform="wsl")
+
+    def _direct_run(cmd: list[str], **_kwargs: Any) -> SimpleNamespace:
+        return SimpleNamespace(returncode=0, stdout=json.dumps(direct_envelope), stderr="")
+
+    with patch.object(fleet, "_read_local_fleet_mirror", return_value=mirror_payload):
+        mirrored = _run_json(
+            ["--json"], entries, config,
+            run_side_effect=lambda *_a, **_k: (_ for _ in ()).throw(
+                AssertionError("warm mirror must not spawn SSH")
+            ),
+            project="demo",
+        )
+    direct = _run_json(
+        ["--json", "--refresh"], entries, config,
+        run_side_effect=_direct_run,
+        project="demo",
+    )
+
+    mirrored_wt = mirrored["hosts"][0]["worktrees"][0]
+    direct_wt = direct["hosts"][0]["worktrees"][0]
+    assert mirrored_wt["charter"] == charter
+    assert direct_wt["charter"] == charter
+    assert mirrored_wt["agent_bound"] is True
+    assert direct_wt["agent_bound"] is True
+    assert mirrored_wt["head_session_id"] == "sess-1234"
+    assert direct_wt["head_session_id"] == "sess-1234"
+    assert mirrored_wt == direct_wt
+
+
+def test_mirror_peer_without_charter_coverage_falls_back_to_direct_probe(
+    tmp_path: Path,
+) -> None:
+    """A mirrored peer populated by a provider without ``charter_included``
+    coverage falls back to direct SSH probing instead of dropping charters."""
+    entries = {"ember": _entry("ember", envs=[("linux", "ember")])}
+    config = _fake_config(tmp_path, machine="observer", platform="wsl")
+    legacy_mirror: dict[str, Any] = {
+        "ok": True,
+        "contract_version": 1,
+        "mirror_seq": 8,
+        "peers": [
+            {
+                "origin_env_id": "ember:linux",
+                "project": "demo",
+                "origin_generation": "gen-legacy",
+                "origin_revision": 1,
+                "conn_state": "live",
+                "observed_at": 1700000700.0,
+                "last_seen_at": 1700000701.0,
+                "row_count": 1,
+                "charter_included": False,
+            },
+        ],
+        "worktrees": [
+            {"origin_env_id": "ember:linux", "project": "demo", "wt": {"id": "wt-no-charter"}},
+        ],
+    }
+    direct_reply = json.dumps({
+        "worktrees": [{"id": "wt-no-charter", "charter": {"charter_kind": "standing"}}],
+    })
+    calls: list[tuple[list[str], dict[str, Any]]] = []
+    with patch.object(fleet, "_read_local_fleet_mirror", return_value=legacy_mirror):
+        result = _run_json(
+            ["--json"], entries, config,
+            run_side_effect=_record_calls(calls, stdout=direct_reply),
+            project="demo",
+        )
+    assert len(calls) == 1 and calls[0][0][0] == "ssh"
+    assert "mirror" not in result["hosts"][0]
+    assert result["hosts"][0]["worktrees"][0]["charter"] == {"charter_kind": "standing"}
+
+
+def test_feed_client_negotiates_include_charter_capability(tmp_path: Path) -> None:
+    """``worktrees_feed_client._client`` keeps ``include_charter`` when the
+    resident advertises ``worktrees-charter-v1`` and strips it for older
+    residents lacking that capability."""
+    from zdd import routing
+
+    from agent_worktrees import worktrees_feed_client as feed_client
+    from agent_worktrees.worktrees_feed import FEED_CAPABILITY
+    from agent_worktrees.worktrees_runtime_contract import CHARTER_CAPABILITY
+
+    for caps, expected_present in (
+        ([FEED_CAPABILITY, CHARTER_CAPABILITY], True),
+        ([FEED_CAPABILITY], False),
+    ):
+        root = tmp_path / ("with-charter" if expected_present else "legacy")
+        root.mkdir()
+        token = "feed-cap-token"
+        control.control_token_path(root).write_text(token, encoding="utf-8")
+
+        def _handle(
+            _action: str, _payload: dict[str, Any], *, current_caps: list[str] = caps,
+        ) -> dict[str, Any]:
+            return {"status": "ready", "capabilities": current_caps}
+
+        server = control.ControlServer(
+            _handle,
+            port=0,
+            token=token,
+        )
+        server.start()
+        try:
+            routing.publish_active(
+                control.routing_dir(root),
+                bind="127.0.0.1",
+                port=server.port,
+                pid=os.getpid(),
+            )
+            req: dict[str, Any] = {
+                "contract_version": 1,
+                "project": "demo",
+                "include_charter": True,
+            }
+            with patch.object(cfg, "install_dir", return_value=root):
+                feed_client._client(req)
+            assert ("include_charter" in req) is expected_present
+        finally:
+            server.close()

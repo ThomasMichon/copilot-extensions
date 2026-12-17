@@ -380,7 +380,7 @@ def _mirror_host_row(
 ) -> dict[str, Any] | None:
     """Build a fleet host row from one warm, live mirrored peer, or ``None`` to fall back."""
     conn_state = peer.get("conn_state")
-    if conn_state != "live":
+    if conn_state != "live" or peer.get("charter_included") is not True:
         return None
     generation = peer.get("origin_generation")
     revision = peer.get("origin_revision")
@@ -408,10 +408,16 @@ def _mirror_host_row(
         except ValueError:
             return None
         reporting_context = raw_ctx
+    from . import list_inventory
+
     if tracking_status and tracking_status != "all":
-        selected = [dict(wt) for wt in peer_rows if wt.get("status") == tracking_status]
+        selected = [
+            list_inventory.annotate_row(dict(wt))
+            for wt in peer_rows
+            if wt.get("status") == tracking_status
+        ]
     else:
-        selected = [dict(wt) for wt in peer_rows]
+        selected = [list_inventory.annotate_row(dict(wt)) for wt in peer_rows]
     origin_env_id = str(peer.get("origin_env_id") or f"{machine_key}:{env_name}").strip().lower()
     row: dict[str, Any] = {
         "machine": machine_key,

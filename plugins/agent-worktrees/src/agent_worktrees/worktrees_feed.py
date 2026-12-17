@@ -38,6 +38,7 @@ def publication_frames(
         **({"project": result["project"]} if result.get("contract_version") == 2 else {}),
         **({"reporting_context": result["reporting_context"]}
            if "reporting_context" in result else {}),
+        **({"charter_included": True} if result.get("charter_included") is True else {}),
     }
     for row in rows:
         if old.get(row["id"]) != row:
@@ -149,6 +150,8 @@ class WorktreesFeed:
                     yield self._notice(reason, previous)
                     return
                 result = self._owner.handle(payload)
+                if payload.get("include_charter") is True and result.get("ok") is True:
+                    result = {**result, "charter_included": True}
                 if isinstance(result.get("projection"), dict):
                     # A demand read's per-call age would make every poll a change.
                     result["projection"] = {
