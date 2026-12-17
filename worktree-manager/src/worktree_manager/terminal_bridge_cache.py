@@ -631,6 +631,7 @@ def watch_title_cache(
         current_slot = runtime_identity.running_slot()
         if current_slot is not None:
             manager_root = current_slot.parent.parent
+            slot_name = current_slot.name
             watch_args = watch_cache_cutover.build_watch_cache_args(
                 project=project,
                 out_path=out_path,
@@ -643,13 +644,13 @@ def watch_title_cache(
                 manager_root,
                 watch_cache_cutover.watch_cache_key(project, out_path),
                 pid=os.getpid(),
-                version=current_slot.name,
+                version=slot_name,
                 watch_args=watch_args,
             )
 
             def _default_upgrade_checker(
                 r: Path = manager_root,
-                v: str = current_slot.name,
+                v: str = slot_name,
                 a: list[str] = watch_args,
             ) -> dict[str, Any] | None:
                 return watch_cache_cutover.maybe_cutover_self(
