@@ -373,15 +373,38 @@ class NamespaceLaunchPlanner:
         gate_root = Path(os.path.realpath(Path(command[0]).parent)).parent
         add(_stat(gate_root / _FALLBACK_CAPTURE))
         module = self._context_module(scripts / "installation-context")
+        legacy_roots: list[Path] = []
         for check in plan.checks:
             parsed = _parse_check(check)
             if parsed is None:
                 return None
+            if parsed[0] == "status" and "legacy_root" in parsed[1]:
+                legacy_roots.append(Path(parsed[1]["legacy_root"]))
             outcome = _evaluate_check(module, *parsed)
             if outcome is None:
                 return None
             add(check, outcome)
         root = Path(plan.runtime_root)
+        # resolve-runtime.{ps1,sh} can redirect legacy ~/.<app> roots to
+        # ~/.copilot-extensions/apps/<app> when install-footprint == "new" and
+        # the candidate app's current-version exists; include both inputs.
+        profile_text = os.environ.get("HOME") or os.environ.get("USERPROFILE") or ""
+        if profile_text:
+            profile = Path(os.path.normpath(profile_text))
+            suite = profile / ".copilot-extensions"
+            selector = suite / "install-footprint"
+            add(str(selector), _stat(selector, follow=False), _read(selector))
+            apps_dir = suite / "apps"
+            seen_candidates: set[Path] = set()
+            for candidate_root in (root, *legacy_roots):
+                normalized = Path(os.path.normpath(str(candidate_root)))
+                leaf = normalized.name
+                if normalized.parent == profile and leaf.startswith(".") and len(leaf) > 1:
+                    app_root = apps_dir / leaf[1:]
+                    if app_root not in seen_candidates:
+                        seen_candidates.add(app_root)
+                        marker = app_root / "current-version"
+                        add(str(marker), _stat(marker, follow=False), _read(marker))
         version = (_read(root / "current-version") or "").strip()
         slot = root / "versions" / version
         interpreter = Path(plan.argv[0])

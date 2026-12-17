@@ -311,6 +311,7 @@ function Resolve-RuntimePython {
         throw 'Read-only runtime resolver is unavailable; update or repair the owning payload.'
     }
     . $runtimeResolver -TraceMode $TraceMode
+    if ($env:AGENT_RT_ROOT) { $script:runtimeRoot = $env:AGENT_RT_ROOT }
     return $AgentRtPy
 }
 

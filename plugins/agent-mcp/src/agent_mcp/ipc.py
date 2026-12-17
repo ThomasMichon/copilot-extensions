@@ -25,6 +25,7 @@ import asyncio
 import contextlib
 import json
 from pathlib import Path
+from typing import Any, cast
 
 from .request_context import BRIDGE_OPS, capture_context, supports_context
 from .sockio import (
@@ -61,7 +62,7 @@ __all__ = [
 ]
 
 
-async def _join_cleanup(task: asyncio.Task) -> None:
+async def _join_cleanup(task: asyncio.Task[Any]) -> None:
     """Keep stream cleanup owned until terminal, then propagate cancellation."""
     interrupted = False
     while not task.done():
@@ -87,7 +88,9 @@ async def aclose_writer(writer: asyncio.StreamWriter) -> None:
         await writer.wait_closed()
 
 
-async def _connect(socket_path: str | Path, *, limit: int | None = None):
+async def _connect(
+    socket_path: str | Path, *, limit: int | None = None,
+) -> tuple[asyncio.StreamReader, asyncio.StreamWriter, str | None]:
     """Open a client connection to the serve daemon (platform transport).
 
     Returns ``(reader, writer, token)``: the token is ``None`` on AF_UNIX and the
@@ -96,7 +99,8 @@ async def _connect(socket_path: str | Path, *, limit: int | None = None):
     """
     options = {} if limit is None else {"limit": limit}
     if _HAS_AF_UNIX:
-        reader, writer = await asyncio.open_unix_connection(str(socket_path), **options)
+        open_unix = getattr(asyncio, "open_unix_connection")
+        reader, writer = await open_unix(str(socket_path), **options)
         return reader, writer, None
     ep = _read_endpoint(socket_path)
     if ep is None:
@@ -120,9 +124,12 @@ async def _connect(socket_path: str | Path, *, limit: int | None = None):
                 raise
             await asyncio.sleep(delay)
             delay *= 2
+    raise OSError(f"could not connect to serve endpoint for {socket_path}")
 
 
-async def request_via_socket(socket_path: str | Path, request: dict) -> dict | None:
+async def request_via_socket(
+    socket_path: str | Path, request: dict[str, Any],
+) -> dict[str, Any] | None:
     """Send one op ``request`` to the serve daemon; return the parsed response.
 
     Handles the platform transport (AF_UNIX or loopback TCP) and injects the
@@ -136,7 +143,7 @@ async def request_via_socket(socket_path: str | Path, request: dict) -> dict | N
     if application:
         admission = await asyncio.to_thread(incoming.ensure_current, socket_path)
         req.update(await asyncio.to_thread(
-            execution_context.request_fields, socket_path, req.get("bridge"),
+            execution_context.request_fields, socket_path, str(req.get("bridge") or ""),
         ))
         if admission is not None:
             req["generation"] = admission.generation
@@ -156,7 +163,9 @@ async def request_via_socket(socket_path: str | Path, request: dict) -> dict | N
                 raise incoming.OutcomeUnknown("warm call outcome unknown; no cold replay")
             return None
         reply = json.loads(line)
-        return incoming.validate_call_reply(reply) if req.get("op") == "call" else reply
+        if req.get("op") == "call":
+            return cast("dict[str, Any]", incoming.validate_call_reply(reply))  # type: ignore[no-untyped-call]
+        return cast("dict[str, Any] | None", reply)
     except (OSError, ValueError) as exc:
         if sent and req.get("op") == "call":
             raise incoming.OutcomeUnknown("warm call outcome unknown; no cold replay") from exc
@@ -167,29 +176,38 @@ async def request_via_socket(socket_path: str | Path, request: dict) -> dict | N
 
 async def _qualified_request(
     reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
-    token: str | None, request: dict,
-) -> dict:
+    token: str | None, request: dict[str, Any],
+) -> dict[str, Any]:
     req = dict(request)
     if req.get("op") not in BRIDGE_OPS:
         return req
-    hello: dict = {"op": "ping"}
+    hello: dict[str, Any] = {"op": "ping"}
     if token is not None:
         hello["token"] = token
     writer.write((json.dumps(hello) + "\n").encode())
     await writer.drain()
     line = await reader.readline()
     try:
-        capable = bool(line) and supports_context(json.loads(line))
+        ping_reply = json.loads(line) if line else None
+        capable = supports_context(ping_reply)
     except (ValueError, TypeError):
+        ping_reply = None
         capable = False
     if not capable:
         raise OSError("resident does not support caller configuration context; use the direct bridge")
     req.setdefault("configuration_context", capture_context(str(req.get("bridge", ""))))
+    if isinstance(ping_reply, dict) and ping_reply.get("caller_path") is True:
+        import os as _os
+        from .path_env import sanitize_inherited_path
+
+        caller_path = sanitize_inherited_path(_os.environ.get("PATH"), workspace_roots=(Path.cwd(),))
+        if caller_path:
+            req.setdefault("caller_path", caller_path)
     return req
 
 
 async def call_via_socket(socket_path: str | Path, bridge: str, tool: str,
-                          arguments: dict) -> dict:
+                          arguments: dict[str, Any]) -> dict[str, Any]:
     """Send one ``call`` over the serve socket and return the parsed response.
 
     Raises ``OSError`` if the socket can't be reached (caller falls back to the
@@ -201,15 +219,15 @@ async def call_via_socket(socket_path: str | Path, bridge: str, tool: str,
     )
     from .incoming import validate_call_reply
 
-    validate_call_reply(resp)
-    if resp["ok"] is False and resp.get("shared_execution") is False:
+    validated = cast("dict[str, Any]", validate_call_reply(resp))  # type: ignore[no-untyped-call]
+    if validated["ok"] is False and validated.get("shared_execution") is False:
         from .execution_context import SharingUnavailable
 
         raise SharingUnavailable("shared execution refused before effects")
-    return resp
+    return validated
 
 
-async def list_tools_via_socket(socket_path: str | Path, bridge: str) -> dict:
+async def list_tools_via_socket(socket_path: str | Path, bridge: str) -> dict[str, Any]:
     """Send one ``list`` over the serve socket and return the parsed response.
 
     Returns the bridge's tool catalog exactly as a live session would see it
@@ -229,7 +247,9 @@ async def list_tools_via_socket(socket_path: str | Path, bridge: str) -> dict:
     return resp
 
 
-async def open_attached_session(socket_path: str | Path, bridge: str | Path):
+async def open_attached_session(
+    socket_path: str | Path, bridge: str | Path,
+) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
     """Attach a full MCP session on the serve daemon; return ``(reader, writer)``.
 
     Sends the ``attach`` op and verifies the ack; thereafter the caller speaks
@@ -241,9 +261,9 @@ async def open_attached_session(socket_path: str | Path, bridge: str | Path):
     from . import execution_context, incoming
 
     admission = await asyncio.to_thread(incoming.ensure_current, socket_path)
-    fields = await asyncio.to_thread(execution_context.request_fields, socket_path, bridge)
+    fields = await asyncio.to_thread(execution_context.request_fields, socket_path, str(bridge))
     reader, writer, token = await _connect(socket_path)
-    req: dict = {"op": "attach", "bridge": str(bridge)}
+    req: dict[str, Any] = {"op": "attach", "bridge": str(bridge)}
     req.update(fields)
     if admission is not None:
         req.update(generation=admission.generation, runtime_root=admission.root)

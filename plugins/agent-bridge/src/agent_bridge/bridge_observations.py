@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from typing import Any
+
+LOCAL_COLD_WARM_WAIT_SECONDS = 5.0
 
 
 class ArchiveEvidence(dict[str, Any]):
@@ -110,10 +113,38 @@ def normalize_targets(
     return normalized
 
 
-def cached_local_worktrees(request: Any) -> dict[str, Any]:
-    """Never start or join the global cache's remote-source crawl."""
-    from .routes import worktrees
+def _expected_local_sources(resolver: Any) -> set[str]:
     from .routes.worktree_refresh import worktree_sources
+
+    configured = worktree_sources(resolver)
+    expected = {
+        name
+        for name, config in configured.items()
+        if config.project and config.worktree_discovery and not config.host and not config.provider
+    }
+    covered_projects = {
+        configured[name].project for name in expected if configured[name].project
+    }
+    is_loopback = getattr(resolver, "_is_local_loopback_agent", None)
+    if callable(is_loopback):
+        for name, config in configured.items():
+            if (
+                name not in expected
+                and config.project
+                and config.worktree_discovery
+                and config.host
+                and not config.provider
+                and config.project not in covered_projects
+                and is_loopback(config)
+            ):
+                expected.add(name)
+                covered_projects.add(config.project)
+    return expected
+
+
+def cached_local_worktrees(request: Any, *, warm: bool = True) -> dict[str, Any]:
+    """Read local worktree observations and warm local-only sources without touching remotes."""
+    from .routes import worktrees
     from .local_session_catalog import REPOSITORY_INVENTORY_UNAVAILABLE
 
     resolver = getattr(request.app.state, "resolver", None)
@@ -131,14 +162,13 @@ def cached_local_worktrees(request: Any) -> dict[str, Any]:
             },
         }
     cache = worktrees.cache_for_app(request.app)
+    expected = _expected_local_sources(resolver)
+    if warm and expected:
+        warm_local = getattr(cache, "warm_local_if_stale", None)
+        if callable(warm_local):
+            warm_local(expected)
     metadata = cache._refresh.metadata()
     cached = cache.get_all()
-    configured = worktree_sources(resolver)
-    expected = {
-        name
-        for name, config in configured.items()
-        if config.project and config.worktree_discovery and not config.host and not config.provider
-    }
     groups = {
         name: [entry.to_dict() for entry in entries if entry.machine == host]
         for name, entries in cached.items()
@@ -184,3 +214,32 @@ def cached_local_worktrees(request: Any) -> dict[str, Any]:
             else (None if fresh else "local_cache_incomplete"),
         },
     }
+
+
+async def local_worktrees(
+    request: Any, *, cold_wait: float | None = None,
+) -> dict[str, Any]:
+    """Warm local-only worktree sources, waiting briefly only on an uninitialized cold cache."""
+    from .routes import worktrees
+
+    resolver = getattr(request.app.state, "resolver", None)
+    host = local_machine(resolver)
+    if host is None:
+        return cached_local_worktrees(request, warm=False)
+    cache = worktrees.cache_for_app(request.app)
+    expected = _expected_local_sources(resolver)
+    if expected:
+        is_cold = all(
+            (source := cache._refresh.sources.get(name)) is None
+            or (source.updated is None and source.diagnostic is None)
+            for name in expected
+        )
+        warm_local = getattr(cache, "warm_local_if_stale", None)
+        task = warm_local(expected) if callable(warm_local) else None
+        wait_limit = LOCAL_COLD_WARM_WAIT_SECONDS if cold_wait is None else cold_wait
+        if is_cold and isinstance(task, asyncio.Task) and wait_limit > 0:
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=wait_limit)
+            except (TimeoutError, asyncio.TimeoutError, RuntimeError):
+                pass
+    return cached_local_worktrees(request, warm=False)

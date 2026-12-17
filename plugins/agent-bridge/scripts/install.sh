@@ -1451,10 +1451,11 @@ exec {_selection_result}>&- {_selection_log}>&-
 [[ "$python" == "$AGENT_RT_PY" ]] || exit 1
 export PYTHONUTF8=1
 unset PYTHONHOME PYTHONPATH
-export AGENT_BRIDGE_INSTALL_DIR="$root"
-export AGENT_BRIDGE_CONFIG_DIR="$root"
-export AGENT_BRIDGE_CONNECT_LOG="$root/logs/connect.log"
-cd -- "$root"
+app_root="${AGENT_RT_ROOT:-$root}"
+export AGENT_BRIDGE_INSTALL_DIR="$app_root"
+export AGENT_BRIDGE_CONFIG_DIR="$app_root"
+export AGENT_BRIDGE_CONNECT_LOG="$app_root/logs/connect.log"
+cd -- "$app_root"
 exec "$python" -I -B -c '
 import os
 import sys
@@ -1639,9 +1640,10 @@ if [[ -z "$_payload" || ! -f "$_payload/scripts/runtime-gate.sh" ]] ||
                 exit 126
             fi
             if [[ -n "$AGENT_RT_PY" ]]; then
-                export AGENT_BRIDGE_INSTALL_DIR="$_root"
-                export AGENT_BRIDGE_CONFIG_DIR="$_root"
-                export AGENT_BRIDGE_CONNECT_LOG="$_root/logs/connect.log"
+                _app_root="${AGENT_RT_ROOT:-$_root}"
+                export AGENT_BRIDGE_INSTALL_DIR="$_app_root"
+                export AGENT_BRIDGE_CONFIG_DIR="$_app_root"
+                export AGENT_BRIDGE_CONNECT_LOG="$_app_root/logs/connect.log"
                 unset AGENT_BRIDGE_INSTALLATION_ID
                 exec "$AGENT_RT_PY" -m agent_bridge "$@"
             fi

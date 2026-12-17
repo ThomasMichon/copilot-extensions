@@ -36,6 +36,8 @@ from collections.abc import Sequence
 
 from agent_procutil import no_window_flags
 
+_STDLIB_WHICH = shutil.which
+
 
 def no_window_creationflags() -> int:
     """Windows ``creationflags`` to spawn a child with **no console window**.
@@ -50,7 +52,32 @@ def no_window_creationflags() -> int:
 
 
 
-def resolve_argv(argv: Sequence[str]) -> list[str]:
+def _which(name: str, path: str | None = None) -> str | None:
+    if path is None:
+        return shutil.which(name)
+    # On Windows (Python 3.11), shutil.which() implicitly searches CWD for bare
+    # command names even when an explicit sanitized PATH is supplied. Search only
+    # the supplied directories when looking up a bare command on Windows.
+    if os.name == "nt" and not os.path.dirname(name) and shutil.which is _STDLIB_WHICH:
+        exts = [ext.lower() for ext in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(os.pathsep) if ext]
+        lower_name = name.lower()
+        has_ext = any(lower_name.endswith(ext) for ext in exts)
+        for directory in path.split(os.pathsep):
+            if not directory:
+                continue
+            candidates = [name] if has_ext else [f"{name}{ext}" for ext in exts]
+            for cand_name in candidates:
+                candidate = os.path.join(directory, cand_name)
+                if os.path.isfile(candidate):
+                    return candidate
+        return None
+    try:
+        return shutil.which(name, path=path)
+    except TypeError:
+        return shutil.which(name)
+
+
+def resolve_argv(argv: Sequence[str], *, path: str | None = None) -> list[str]:
     """Return ``argv`` with ``argv[0]`` resolved to a full executable path.
 
     Uses :func:`shutil.which` (``PATHEXT``-aware on Windows) so ``.cmd``/``.bat``
@@ -60,7 +87,7 @@ def resolve_argv(argv: Sequence[str]) -> list[str]:
     out = list(argv)
     if not out:
         return out
-    resolved = shutil.which(out[0])
+    resolved = _which(out[0], path=path)
     if resolved:
         out[0] = resolved
     return out
@@ -114,16 +141,16 @@ def resolve_spawn(
     if is_windows is None:
         is_windows = os.name == "nt"
     if not is_windows:
-        return resolve_argv(out)
+        return resolve_argv(out, path=path)
 
     ps1 = _find_ps1_on_path(out[0], path=path)
     if ps1:
-        host = pwsh or shutil.which("pwsh") or shutil.which("powershell")
+        host = pwsh or _which("pwsh", path=path) or _which("powershell", path=path)
         if host:
             return [host, "-NoProfile", "-ExecutionPolicy", "Bypass",
                     "-File", ps1, *out[1:]]
     # Last resort: a .cmd/.exe via PATHEXT (may mangle args -- see module docs).
-    return resolve_argv(out)
+    return resolve_argv(out, path=path)
 
 
 def expand_python_token(argv: list[str]) -> list[str]:

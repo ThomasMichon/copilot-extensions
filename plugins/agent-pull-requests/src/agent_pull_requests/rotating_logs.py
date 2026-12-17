@@ -469,6 +469,19 @@ def log_master_event(
     )
 
 
+def note_master_error(*, code: str, detail: str, message: str) -> None:
+    """Record a master failure reason in telemetry, CLI detail, and rotating master logs."""
+    from . import consumer_telemetry
+
+    consumer_telemetry.note_failure_reason(code)
+    note_cli_detail(message)
+    if (
+        os.environ.get("AGENT_PULL_REQUESTS_HOME", "").strip()
+        or not os.environ.get("PYTEST_CURRENT_TEST")
+    ):
+        log_master_event(event="error", code=code, detail=detail)
+
+
 def log_daemon_event(
     *,
     event: str,

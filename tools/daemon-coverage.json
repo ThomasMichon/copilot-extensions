@@ -74,6 +74,7 @@
     "fm:gateway_service_server.py::start": "fleet-manager-service-gateway",
     "fm:gateway_host_runtime.py::run": "fleet-manager-service-gateway",
     "sc:hosting.py::_run": "agent-chat-service",
+    "b:federation_hub_app.py::run_hub_server": "agent-bridge-hub",
     "sc:hosting.py::HostedChat.__init__": "agent-chat-service",
     "si:__main__.py::_serve": "agent-index",
     "sp:hosting.py::_run_service": "agent-pull-requests-service",
@@ -319,6 +320,12 @@
     "r:services/chat/container/Dockerfile": [
       "sc:hosting.py::_run"
     ],
+    "r:plugins/agent-bridge/Dockerfile.hub": [
+      "b:federation_hub_app.py::run_hub_server"
+    ],
+    "b:federation_hub_app.py": [
+      "b:federation_hub_app.py::run_hub_server"
+    ],
     "r:services/ssh/container/Dockerfile": [
       "ss:__main__.py::_foreground"
     ],
@@ -448,6 +455,7 @@
       "r:services/pr/container/Dockerfile::<script>::CMD": 1,
       "r:services/chat/container/Dockerfile::<script>::ENTRYPOINT": 1,
       "r:services/chat/container/Dockerfile::<script>::CMD": 1,
+      "r:plugins/agent-bridge/Dockerfile.hub::<script>::ENTRYPOINT": 1,
       "sp:http_master.py::HttpMasterServer.serve_forever::serve_forever": 1,
       "sp:http_master.py::run_command::serve_forever": 1
     },
@@ -548,10 +556,12 @@
       "r:worktree-manager/bin/pane-wrapper.ps1::<script>::Start-Process": 1,
       "r:services/pr/container/Dockerfile::<script>::HEALTHCHECK": 1,
       "r:services/chat/container/Dockerfile::<script>::HEALTHCHECK": 1,
+      "r:plugins/agent-bridge/Dockerfile.hub::<script>::HEALTHCHECK": 1,
       "r:plugins/agent-conduct-guidance/skills/requesting-windows-elevation/scripts/elevation-worker.ps1::<script>::Start-Process": 1,
       "t:clean-room/scenarios/plugin-process-hygiene-convergence/fixtures/plugin_process_hygiene_convergence.py::_spawn::Popen": 1
     },
     "caller-contained": {
+      "s:probe.py::_probe_posix_async::create_subprocess_exec": 1,
       "s:windows_command_init.py::main::Popen": 1,
       "l:sync/events_rotate.py::_ProcessTree.popen::Popen": 2,
       "t:dispatch_bridge_ipc_trial.py::main::Popen": 1,

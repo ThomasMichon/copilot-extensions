@@ -377,3 +377,88 @@ def test_sync_main_marketplace_stages_archive_before_acquiring_exclusive_lock(
     assert events == ["archive", "lock_enter", "lock_exit"]
 
 
+def test_sync_main_marketplace_from_checkout_resolves_tree_and_validates(
+    tmp_path: Path,
+) -> None:
+    repo, (c1, t1), (c2, _t2) = _make_promoted_repo(tmp_path)
+    suite_root = tmp_path / "suite"
+
+    target = main_marketplace.sync_main_marketplace_from_checkout(
+        repo, c1, suite_root=suite_root,
+    )
+    assert target == suite_root / "main-marketplace"
+    state = json.loads((suite_root / "main-marketplace-state.json").read_text(encoding="utf-8"))
+    assert state["commit"] == c1
+    assert state["tree"] == t1
+
+    # Updating to c2 through the checkout helper works identically.
+    target2 = main_marketplace.sync_main_marketplace_from_checkout(
+        repo, c2, suite_root=suite_root,
+    )
+    assert target2 == target
+    state2 = json.loads((suite_root / "main-marketplace-state.json").read_text(encoding="utf-8"))
+    assert state2["commit"] == c2
+
+    with pytest.raises(ValueError, match="40-char commit SHA"):
+        main_marketplace.sync_main_marketplace_from_checkout(repo, "not-a-sha", suite_root=suite_root)
+
+
+def test_footprint_migration_receiver_refreshes_promoted_overlays_post_switch(
+    tmp_path: Path,
+) -> None:
+    from worktree_manager import (
+        footprint_migration as migration,
+        footprint_migration_footprints as fm_footprints,
+        footprint_migration_receivers as receivers,
+        footprint_migration_state as states,
+    )
+
+    home = tmp_path / "home"
+    home.mkdir()
+    captured: list[tuple[Path, str, Path]] = []
+
+    def fake_refresher(h: Path, side: str, log: Path) -> dict[str, object]:
+        captured.append((h, side, log))
+        return {"status": "ok", "exit_code": 0, "side": side}
+
+    steps = receivers.ReceiverSteps(
+        runner=lambda *_a: 0,
+        overlay_refresher=fake_refresher,
+    )
+    ctx_fwd = migration.Context(
+        home=home,
+        direction=migration.FORWARD,
+        state=states.StateMap(),
+        migration_id="mig-fwd",
+    )
+    res_fwd = steps.restore_deferred(ctx_fwd, outgoing=False)
+    assert res_fwd["promotedOverlays"] == {"status": "ok", "exit_code": 0, "side": "new"}
+    assert captured[-1][:2] == (home, "new")
+
+    # Backward rollback refreshes overlays on the legacy side to retire main-marketplace overlays.
+    ctx_back = migration.Context(
+        home=home,
+        direction=migration.BACKWARD,
+        state=states.StateMap(),
+        migration_id="mig-back",
+    )
+    res_back = steps.restore_deferred(ctx_back, outgoing=False)
+    assert res_back["promotedOverlays"] == {"status": "ok", "exit_code": 0, "side": "legacy"}
+    assert captured[-1][:2] == (home, "legacy")
+
+    # Partial/failing overlay refresh records diagnostics without failing migration.
+    steps_err = receivers.ReceiverSteps(
+        runner=lambda *_a: 0,
+        overlay_refresher=lambda *_a: (_ for _ in ()).throw(OSError("simulated overlay error")),
+    )
+    res_err = steps_err.restore_deferred(ctx_fwd, outgoing=False)
+    assert res_err["failures"] == []
+    assert res_err["promotedOverlays"]["status"] == "error"
+    assert any("promoted-footprint overlay refresh skipped" in note for note in res_err["notes"])
+
+    # Direct helper skips cleanly when no agent-worktrees launcher is installed on that side.
+    skip = fm_footprints.refresh_promoted_overlays(home, "new", tmp_path / "services.log")
+    assert skip == {"status": "skipped", "reason": "launcher-missing", "side": "new"}
+
+
+

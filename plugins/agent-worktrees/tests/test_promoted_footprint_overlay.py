@@ -707,6 +707,7 @@ def test_discovery_uses_project_scoped_config_and_follows_paired_knowledge_workt
         "read_projects_registry",
         lambda strict=False: {"projects": {"proj-a": {}, "proj-b": {}}},
     )
+    monkeypatch.setattr(repos, "list_repos", lambda strict=False: [])
 
     seen_config_paths: list[tuple[Path | None, str | None]] = []
     machine_by_project = {"proj-a": "machine-a", "proj-b": "machine-b", "knowledge-only": "machine-a"}
@@ -876,6 +877,7 @@ def test_discovery_includes_live_git_worktree_list_checkouts_unindexed_and_detac
         "read_projects_registry",
         lambda strict=False: {"projects": {"demo": {"anchor": str(anchor)}}},
     )
+    monkeypatch.setattr(repos, "list_repos", lambda strict=False: [])
     monkeypatch.setattr(cfg, "load_config", lambda _path=None, *, project=None: cfg.Config(
         machine="local-host", platform=cfg.detect_platform(), srcroot=str(tmp_path), repo_name=project or "demo",
     ))
@@ -1130,3 +1132,371 @@ def test_cli_json_handles_permission_error_during_override_resolution(
     payload = json.loads(capsys.readouterr().out)
     assert payload["ok"] is False
     assert "override file unreadable" in payload["error"]
+
+
+def test_discovery_includes_worktree_and_knowledge_class_repos_from_repos_yaml(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    suite_root = tmp_path / "suite-state"
+    monkeypatch.setattr(pfo, "default_suite_root", lambda: suite_root)
+    footprint = tmp_path / "local-promoted"
+    const_market = _make_constant_promoted_footprint(footprint, commit="f" * 40)
+    _write_override_config(suite_root, footprint)
+
+    wt_repo_anchor = _init_git_repo(tmp_path / "copilot-extensions-anchor")
+    wt_repo_child = tmp_path / "copilot-extensions-wt1"
+    _git(wt_repo_anchor, "worktree", "add", "-b", "worktree/child-1", str(wt_repo_child))
+
+    knowledge_anchor = _init_git_repo(tmp_path / "dotfiles-anchor")
+    reference_anchor = _init_git_repo(tmp_path / "reference-anchor")
+    singleton_anchor = _init_git_repo(tmp_path / "singleton-anchor")
+
+    plat = cfg.detect_platform()
+    # None of these repos are listed in projects.yaml — discovery must still include
+    # worktree/knowledge classes from repos.yaml while strictly excluding reference/singleton.
+    monkeypatch.setattr(installer, "read_projects_registry", lambda strict=False: {"projects": {}})
+    monkeypatch.setattr(
+        repos,
+        "list_repos",
+        lambda strict=False: [
+            repos.RepoEntry(name="copilot-extensions", repo_class="worktree", paths={plat: str(wt_repo_anchor)}),
+            repos.RepoEntry(name="dotfiles", repo_class="knowledge", paths={plat: str(knowledge_anchor)}),
+            repos.RepoEntry(name="odsp-web", repo_class="reference", paths={plat: str(reference_anchor)}),
+            repos.RepoEntry(name="solo", repo_class="singleton", paths={plat: str(singleton_anchor)}),
+        ],
+    )
+    monkeypatch.setattr(cfg, "tracking_dir", lambda name=None: tmp_path / "empty-tracking")
+    monkeypatch.setattr(tracking, "list_records", lambda _path, copy_records=False: [])
+
+    report = pfo.refresh_managed_overlays(
+        anchors=True, worktrees=True, suite_root=suite_root, env={}, ensure_trust=False,
+    )
+    assert report["errors"] == []
+    discovered = {Path(item["checkout"]).resolve() for item in report["results"]}
+    assert discovered == {
+        wt_repo_anchor.resolve(),
+        wt_repo_child.resolve(),
+        knowledge_anchor.resolve(),
+    }
+    assert reference_anchor.resolve() not in discovered
+    assert singleton_anchor.resolve() not in discovered
+    for checkout in (wt_repo_anchor, wt_repo_child, knowledge_anchor):
+        doc = json.loads((checkout / ".github" / "copilot" / "settings.local.json").read_text(encoding="utf-8"))
+        assert doc["extraKnownMarketplaces"]["copilot-extensions"]["source"]["path"] == const_market.as_posix()
+
+
+def test_heals_main_marketplace_and_default_github_entries_while_preserving_custom_forks(
+    tmp_path: Path,
+) -> None:
+    suite_root = tmp_path / "suite-state"
+    footprint = tmp_path / "local-promoted"
+    const_market = _make_constant_promoted_footprint(footprint, commit="a" * 40)
+    _write_override_config(suite_root, footprint)
+
+    # 1. Existing worktree pointing to Manager-owned main-marketplace without a prior ledger
+    #    heals cleanly when switching to a local-promotion override.
+    wt_main = _init_git_repo(tmp_path / "wt-from-main-mp")
+    wt_main_settings = wt_main / ".github" / "copilot" / "settings.local.json"
+    wt_main_settings.parent.mkdir(parents=True)
+    wt_main_settings.write_text(
+        json.dumps({
+            "enabledPlugins": {"efforts@copilot-extensions": True},
+            "extraKnownMarketplaces": {
+                "copilot-extensions": {
+                    "source": {"source": "directory", "path": (suite_root / "main-marketplace").as_posix()}
+                }
+            },
+        }),
+        encoding="utf-8",
+    )
+    res_main = pfo.sync_checkout_overlay(wt_main, suite_root=suite_root, env={}, ensure_trust=False)
+    assert res_main["action"] == "stamped"
+    assert res_main["changed"] is True
+    doc_main = json.loads(wt_main_settings.read_text(encoding="utf-8"))
+    assert doc_main["extraKnownMarketplaces"]["copilot-extensions"]["source"]["path"] == const_market.as_posix()
+    assert doc_main["enabledPlugins"] == {"efforts@copilot-extensions": True}
+
+    # 2. Existing worktree with default upstream GitHub ThomasMichon/copilot-extensions
+    #    heals cleanly to the local promotion footprint.
+    wt_gh = _init_git_repo(tmp_path / "wt-from-github")
+    wt_gh_settings = wt_gh / ".github" / "copilot" / "settings.local.json"
+    wt_gh_settings.parent.mkdir(parents=True)
+    wt_gh_settings.write_text(
+        json.dumps({
+            "extraKnownMarketplaces": {
+                "copilot-extensions": {
+                    "source": {"source": "github", "repo": "ThomasMichon/copilot-extensions"}
+                }
+            },
+        }),
+        encoding="utf-8",
+    )
+    res_gh = pfo.sync_checkout_overlay(wt_gh, suite_root=suite_root, env={}, ensure_trust=False)
+    assert res_gh["action"] == "stamped"
+    assert res_gh["changed"] is True
+    doc_gh = json.loads(wt_gh_settings.read_text(encoding="utf-8"))
+    assert doc_gh["extraKnownMarketplaces"]["copilot-extensions"]["source"]["path"] == const_market.as_posix()
+
+    # 3. Custom GitHub fork remains strictly preserved.
+    wt_fork = _init_git_repo(tmp_path / "wt-custom-fork")
+    wt_fork_settings = wt_fork / ".github" / "copilot" / "settings.local.json"
+    wt_fork_settings.parent.mkdir(parents=True)
+    wt_fork_settings.write_text(
+        json.dumps({
+            "extraKnownMarketplaces": {
+                "copilot-extensions": {
+                    "source": {"source": "github", "repo": "custom-org/copilot-extensions"}
+                }
+            },
+        }),
+        encoding="utf-8",
+    )
+    res_fork = pfo.sync_checkout_overlay(wt_fork, suite_root=suite_root, env={}, ensure_trust=False)
+    assert res_fork["action"] == "preserved_operator_edit"
+    assert res_fork["changed"] is False
+
+
+def test_dynamic_repair_runs_at_launch_and_background_refresh_and_fails_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from agent_worktrees import local_cache_refresh, worktree_trust
+
+    suite_root = tmp_path / "suite-state"
+    monkeypatch.setattr(pfo, "default_suite_root", lambda: suite_root)
+    footprint = tmp_path / "local-promoted"
+    const_market = _make_constant_promoted_footprint(footprint, commit="e" * 40)
+    _write_override_config(suite_root, footprint)
+    monkeypatch.delenv(OVERRIDE_ENV, raising=False)
+    monkeypatch.delenv("COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT_DISABLE", raising=False)
+
+    wt_harness = _init_git_repo(tmp_path / "existing-harness-wt")
+    wt_knowledge = _init_git_repo(tmp_path / "existing-knowledge-wt")
+
+    tracking_root = tmp_path / "tracking"
+    (tracking_root / "dotfiles").mkdir(parents=True)
+    pair_yaml = tracking_root / "dotfiles" / "wt-k.yaml"
+    pair_yaml.write_text("placeholder\n", encoding="utf-8")
+    monkeypatch.setattr(cfg, "tracking_dir", lambda name=None: tracking_root / (name or "demo"))
+    monkeypatch.setattr(cfg, "project_dir", lambda name=None: tmp_path / "projects" / (name or "demo"))
+    test_cfg = cfg.Config(
+        machine="local-host", platform=cfg.detect_platform(), srcroot=str(tmp_path), repo_name="demo",
+    )
+    monkeypatch.setattr(cfg, "load_config", lambda _p=None, *, project=None: cfg.Config(
+        machine="local-host", platform=cfg.detect_platform(), srcroot=str(tmp_path), repo_name=project or "demo",
+    ))
+
+    rec_h = tracking.WorktreeRecord(
+        worktree_id="wt-h",
+        branch="worktree/wt-h",
+        worktree_path=str(wt_harness),
+        repo="demo",
+        machine="local-host",
+        platform=cfg.detect_platform(),
+        status="active",
+        started_at="2026-12-10T00:00:00Z",
+        last_resumed_at="",
+        resume_count=0,
+        title="",
+        completed_at=None,
+        pair_ref=tracking.format_claim_ref("local-host", "dotfiles", "wt-k"),
+        pair_kind="worktree",
+    )
+    rec_k = tracking.WorktreeRecord(
+        worktree_id="wt-k",
+        branch="worktree/wt-k",
+        worktree_path=str(wt_knowledge),
+        repo="dotfiles",
+        machine="local-host",
+        platform=cfg.detect_platform(),
+        status="active",
+        started_at="2026-12-10T00:00:00Z",
+        last_resumed_at="",
+        resume_count=0,
+        title="",
+        completed_at=None,
+    )
+    monkeypatch.setattr(tracking, "load_record", lambda path: rec_k if path == pair_yaml else rec_h)
+    monkeypatch.setattr(worktree_trust, "ensure_record_trusted", lambda _r, _c=None: True)
+    monkeypatch.setattr(local_cache_refresh, "prepare_tool_roster", lambda *_a, **_k: None)
+
+    # 1. worktree_trust.prepare_for_launch dynamically repairs BOTH harness & paired knowledge worktrees.
+    worktree_trust.prepare_for_launch(rec_h, test_cfg, defer_projections=True)
+    for wt in (wt_harness, wt_knowledge):
+        doc = json.loads((wt / ".github" / "copilot" / "settings.local.json").read_text(encoding="utf-8"))
+        assert doc["extraKnownMarketplaces"]["copilot-extensions"]["source"]["path"] == const_market.as_posix()
+
+    # 2. local_cache_refresh.prepare_for_launch dynamically repairs an existing checkout.
+    wt_sync = _init_git_repo(tmp_path / "existing-sync-wt")
+    local_cache_refresh.prepare_for_launch(wt_sync, config=test_cfg)
+    doc_sync = json.loads((wt_sync / ".github" / "copilot" / "settings.local.json").read_text(encoding="utf-8"))
+    assert doc_sync["extraKnownMarketplaces"]["copilot-extensions"]["source"]["path"] == const_market.as_posix()
+
+    # 3. sync_checkout_overlay_best_effort fails open with stderr warning instead of breaking launch.
+    missing = tmp_path / "does-not-exist"
+    err_res = pfo.sync_checkout_overlay_best_effort(missing, suite_root=suite_root, env={})
+    assert err_res["action"] == "error"
+    assert err_res["changed"] is False
+    assert "[promoted-overlay] skipped repair" in capsys.readouterr().err
+
+
+def test_tool_profile_owned_github_entry_preserved_and_subdirectory_normalizes_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import knowledge_overlay as k_overlay, local_cache_refresh
+
+    suite_root = tmp_path / "suite-state"
+    monkeypatch.setattr(pfo, "default_suite_root", lambda: suite_root)
+    footprint = tmp_path / "local-promoted"
+    const_market = _make_constant_promoted_footprint(footprint, commit="c" * 40)
+    _write_override_config(suite_root, footprint)
+    monkeypatch.delenv(OVERRIDE_ENV, raising=False)
+    monkeypatch.delenv("COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT_DISABLE", raising=False)
+
+    # 1. Tool-profile-owned upstream GitHub entry must NOT be healed (avoids tool plugin conflicts
+    #    on consecutive preparations).
+    tool_wt = _init_git_repo(tmp_path / "tool-owned-wt")
+    tool_settings = tool_wt / ".github" / "copilot" / "settings.local.json"
+    tool_settings.parent.mkdir(parents=True)
+    gh_entry = {"source": {"source": "github", "repo": "ThomasMichon/copilot-extensions"}}
+    tool_doc = {
+        "extraKnownMarketplaces": {"copilot-extensions": gh_entry},
+        k_overlay.KEY: {
+            "version": 1,
+            "extraKnownMarketplaces": {"copilot-extensions": gh_entry},
+        },
+    }
+    tool_settings.write_text(json.dumps(tool_doc), encoding="utf-8")
+    for _ in range(2):
+        res = pfo.sync_checkout_overlay(tool_wt, suite_root=suite_root, env={}, ensure_trust=False)
+        assert res["action"] == "preserved_operator_edit"
+        assert res["changed"] is False
+        assert json.loads(tool_settings.read_text(encoding="utf-8")) == tool_doc
+
+    # 2. Subdirectory path passed to local_cache_refresh.prepare_for_launch repairs checkout root,
+    #    never writing src/.github/copilot/settings.local.json.
+    sub_wt = _init_git_repo(tmp_path / "subdir-wt")
+    src_dir = sub_wt / "src" / "nested"
+    src_dir.mkdir(parents=True)
+    monkeypatch.setattr(local_cache_refresh, "prepare_tool_roster", lambda *_a, **_k: None)
+    local_cache_refresh.prepare_for_launch(src_dir)
+    assert not (src_dir / ".github" / "copilot" / "settings.local.json").exists()
+    root_settings = sub_wt / ".github" / "copilot" / "settings.local.json"
+    assert root_settings.is_file()
+    assert json.loads(root_settings.read_text(encoding="utf-8"))["extraKnownMarketplaces"][
+        "copilot-extensions"
+    ]["source"]["path"] == const_market.as_posix()
+
+
+def test_unchanged_sync_fast_path_skips_git_and_ledger_writes_and_worker_marks_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import local_cache_worker
+
+    suite_root = tmp_path / "suite-state"
+    monkeypatch.setattr(pfo, "default_suite_root", lambda: suite_root)
+    footprint = tmp_path / "local-promoted"
+    const_market = _make_constant_promoted_footprint(footprint, commit="b" * 40)
+    _write_override_config(suite_root, footprint)
+    monkeypatch.delenv(OVERRIDE_ENV, raising=False)
+    monkeypatch.delenv("COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT_DISABLE", raising=False)
+
+    # 1. Fast path on already-stamped checkout performs 0 git calls and 0 ledger writes.
+    wt = _init_git_repo(tmp_path / "fast-path-wt")
+    first = pfo.sync_checkout_overlay(wt, suite_root=suite_root, env={}, ensure_trust=False)
+    assert first["action"] == "stamped" and first["changed"] is True
+
+    git_calls = 0
+    ledger_writes = 0
+    real_git = git_ops.git
+    real_commit = pfo._commit_ledger_entry
+
+    def count_git(*args: Any, **kwargs: Any) -> Any:
+        nonlocal git_calls
+        git_calls += 1
+        return real_git(*args, **kwargs)
+
+    def count_commit(*args: Any, **kwargs: Any) -> Any:
+        nonlocal ledger_writes
+        ledger_writes += 1
+        return real_commit(*args, **kwargs)
+
+    monkeypatch.setattr(git_ops, "git", count_git)
+    monkeypatch.setattr(pfo, "_commit_ledger_entry", count_commit)
+    second = pfo.sync_checkout_overlay(wt, suite_root=suite_root, env={}, ensure_trust=False)
+    assert second["action"] == "unchanged" and second["changed"] is False
+    assert git_calls == 0
+    assert ledger_writes == 0
+
+    # 2. Background SessionStart worker marks restart_required=True when overlay changes.
+    from agent_worktrees import guarded_anchors
+
+    monkeypatch.setattr(git_ops, "git", real_git)
+    monkeypatch.setattr(pfo, "_commit_ledger_entry", real_commit)
+    monkeypatch.setattr(guarded_anchors, "prepare", lambda _root: "")
+    worker_wt = _init_git_repo(tmp_path / "worker-wt")
+    meta_dir = local_cache_worker.metadata_directory(worker_wt)
+    assert meta_dir is not None
+    meta_dir.mkdir(parents=True, exist_ok=True)
+    rc = local_cache_worker.run(worker_wt, meta_dir)
+    assert rc == 0
+    state = json.loads((meta_dir / "request.json").read_text(encoding="utf-8"))
+    assert state["phase"] == "done"
+    assert state["result"]["restart_required"] is True
+    doc = json.loads((worker_wt / ".github" / "copilot" / "settings.local.json").read_text(encoding="utf-8"))
+    assert doc["extraKnownMarketplaces"]["copilot-extensions"]["source"]["path"] == const_market.as_posix()
+
+
+def test_non_utf8_git_exclude_falls_back_cleanly_and_checkout_lock_respects_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+
+    suite_root = tmp_path / "suite-state"
+    monkeypatch.setattr(pfo, "default_suite_root", lambda: suite_root)
+    footprint = tmp_path / "local-promoted"
+    _make_constant_promoted_footprint(footprint, commit="f" * 40)
+    _write_override_config(suite_root, footprint)
+    monkeypatch.delenv(OVERRIDE_ENV, raising=False)
+    monkeypatch.delenv("COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT_DISABLE", raising=False)
+
+    # 1. Non-UTF-8 bytes in .git/info/exclude fall back cleanly instead of raising UnicodeDecodeError.
+    wt = _init_git_repo(tmp_path / "non-utf8-exclude-wt")
+    first = pfo.sync_checkout_overlay(wt, suite_root=suite_root, env={}, ensure_trust=False)
+    assert first["action"] == "stamped"
+    exclude_file = wt / ".git" / "info" / "exclude"
+    exclude_file.write_bytes(b"# Windows-1252 comment: caf\xe9\n/.github/copilot/settings.local.json\n")
+    assert pfo._git_exclude_already_present(wt) is False
+    second = pfo.sync_checkout_overlay_best_effort(wt, suite_root=suite_root, env={}, ensure_trust=False)
+    assert second["action"] == "unchanged"
+    assert second["changed"] is False
+
+    # 2. Contention on the checkout overlay transaction lock honors short lock_timeout without stalling 30s.
+    import threading
+
+    settings_path = wt / ".github" / "copilot" / "settings.local.json"
+    lock_target = knowledge_plugins._overlay_lock_target(settings_path)
+    lock_held = threading.Event()
+    release_lock = threading.Event()
+
+    def _hold_lock() -> None:
+        with tracking._RecordLock(lock_target, timeout=5.0, require_sidecar=True):
+            lock_held.set()
+            release_lock.wait(timeout=10.0)
+
+    holder = threading.Thread(target=_hold_lock, daemon=True)
+    holder.start()
+    assert lock_held.wait(timeout=5.0)
+    try:
+        started = time.monotonic()
+        contended = pfo.sync_checkout_overlay_best_effort(
+            wt, suite_root=suite_root, env={}, ensure_trust=False, lock_timeout=0.05,
+        )
+        elapsed = time.monotonic() - started
+    finally:
+        release_lock.set()
+        holder.join(timeout=5.0)
+    assert contended["action"] == "error"
+    assert elapsed < 5.0
+
+
+

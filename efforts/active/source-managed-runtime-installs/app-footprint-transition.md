@@ -91,9 +91,32 @@ than inferring a Vault/SSH dependency from the example.
   wheels emitted alongside it. Keeping that local folder refreshed (e.g.
   periodically promoting a local `dev` checkout and then running update) is the
   machine owner's separate responsibility, decoupled from bootstrap and update.
-  _This amendment defines the target contract only; wiring the bootstrap/update
-  override, local-wheels resolution and atomic folder producer remains open
-  implementation work below._
+- **Unified local plugin sourcing for direct `main` (intent amendment, 2026-12-17).**
+  Even when a `selector=new` host sources directly from `main` rather than a
+  locally-produced promotion, Copilot plugins are still sourced from a local
+  promotion footprint (`~/.copilot-extensions/main-marketplace` — a verified,
+  clean promoted checkout/mirror of `main` without `.git` or `.changefiles`,
+  coordinated via `.main-marketplace.rw.lock` and `main-marketplace-state.json`).
+  `plugin_resolve`, `agent-worktrees`, `agent-bridge`, and `installation-context`
+  consume it through the exact same `PromotedMarketplaceOverride` and
+  pure-schema `.github/copilot/settings.local.json` overlay path as a local
+  promotion override. Existing worktrees repair `.github/copilot/settings.local.json`
+  dynamically on launch/resume, `compose-plugins`, `worktree_sync`,
+  `bind-session`, background `SessionStart`, fresh onboarding, footprint
+  migration, and `worktree-manager update` / `agent-worktrees refresh-promoted-overlays`
+  across every registered project and `worktree`/`knowledge`-class repository.
+  Once all machines are on the new footprint, the fleet cutover sequence is:
+  (1) confirm every machine resolves its local promotion footprint (`main-marketplace`
+  or explicit local-promotion override), (2) sweep/repair `.github/copilot/settings.local.json`
+  across every existing worktree, (3) uninstall global `copilot-extensions`
+  plugins and marketplace registration, and (4) perform a coordinated restart
+  of live agents.
+- **Single-footprint tracking and contribution ownership (intent amendment, 2026-12-17).**
+  (1) Apps within the same footprint are tracked together rather than split
+  across legacy and new roots; (2) `*.d/` contributions (for example
+  `registrar.d/`) must have owners within the same footprint — loose sources
+  outside the suite are not admitted; and (3) harness-side contributions go
+  through `repos.yaml` registrations rather than loose external `*.d/` drop-ins.
 - Main carries wholly-copyable `apps/<app>` directories. Its existing
   Dev-to-Main vendoring/materialization flow copies embedded first-party library
   code into every consuming app's `src`; installation does not chase Dev pointers.

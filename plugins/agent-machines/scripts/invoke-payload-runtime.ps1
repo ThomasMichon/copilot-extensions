@@ -198,6 +198,7 @@ function Resolve-AgentMachinesRuntime {
     $env:AGENT_RT_ROOT = $runtimeRoot
     if ($readOnlyRuntimeEntry) { . $runtimeResolver -TraceMode read-only }
     else { . $runtimeResolver }
+    if ($env:AGENT_RT_ROOT) { $script:runtimeRoot = $env:AGENT_RT_ROOT }
     return $AgentRtPy
 }
 

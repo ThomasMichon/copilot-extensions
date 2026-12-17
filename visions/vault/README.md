@@ -3,7 +3,7 @@
 - **Subject:** Portable credential lifecycle and authentication transaction authority
 - **Scope:** leaf (cross-cutting service)
 - **Status:** Active
-- **Last revised:** 2026-12-16
+- **Last revised:** 2026-12-17
 - **Reality docs:** [agent-vault](../../plugins/agent-vault/README.md),
   [credential relay](../../libs/credential-relay/README.md)
 
@@ -143,6 +143,13 @@ unbounded mirroring or permission to redistribute credentials.
 Disconnected local authority can continue its own authorized work. Work owned
 elsewhere remains visibly unavailable or pending; disconnection does not create
 a competing durable owner or justify serving stale, expired or revoked access.
+
+User-interactive machines host `agent-vault` credential relays that supply
+authenticated provider tokens on the operator's behalf, while non-interactive
+hosts and every fleet container carry a lightweight `agent-vault` Gateway
+client to request short-lived, scope-bound tokens on demand through the
+Gateway. Declarative fleet configuration selects the relay installation profile
+and service lifecycle through the ordinary update pipeline.
 
 ### optional-user-owned-artifact-carrier
 

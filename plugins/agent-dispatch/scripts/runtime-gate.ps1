@@ -147,6 +147,7 @@ function Resolve-Runtime([string]$TraceMode = 'ready') {
     $env:AGENT_RT_ROOT = $runtimeRoot
     if (-not [IO.File]::Exists($resolver)) { return $null }
     . $resolver -TraceMode $TraceMode
+    if ($env:AGENT_RT_ROOT) { $script:runtimeRoot = $env:AGENT_RT_ROOT }
     return $AgentRtPy
 }
 function Invoke-Runtime([string]$Python) {

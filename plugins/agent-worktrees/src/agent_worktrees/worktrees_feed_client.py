@@ -6,6 +6,8 @@ import json
 import socket
 import sys
 import time
+from collections.abc import Generator
+from typing import Any
 
 from . import worktrees_observation_contract as observations
 from . import worktrees_reporting
@@ -13,6 +15,7 @@ from .worktrees_client import READ_TIMEOUT, validate_result
 from .worktrees_feed import BOOTSTRAP_CAPABILITY, FEED_ACTION, FEED_CAPABILITY
 from .worktrees_projection import MAX_COLLECTION_ITEMS, MAX_ROW_BYTES, _identity
 from .worktrees_projection_index import ProjectionUnavailable
+from .worktrees_runtime_contract import CHARTER_CAPABILITY
 
 MAX_FRAME_BYTES = MAX_ROW_BYTES + 16384
 IDLE_TIMEOUT = 5.0
@@ -27,7 +30,7 @@ class FeedFailure(ProjectionUnavailable):
         self.retry = retry
 
 
-def transport(client, payload: dict):
+def transport(client: Any, payload: dict[str, Any]) -> Generator[dict[str, Any], None, None]:
     """The initial/each update barrier has a total deadline, not a trickle lease."""
     deadline = time.monotonic() + client.timeout
     body = json.dumps({
@@ -80,19 +83,19 @@ def transport(client, payload: dict):
 class FeedReceiver:
     """Validate the relay before stdout exposes a commit to downstream consumers."""
 
-    def __init__(self, request: dict) -> None:
+    def __init__(self, request: dict[str, Any]) -> None:
         self.request = request
-        self.current: dict | None = None
-        self._begin: dict | None = None
-        self._rows: dict = {}
-        self._touched: set = set()
-        self._frames: list = []
+        self.current: dict[str, Any] | None = None
+        self._begin: dict[str, Any] | None = None
+        self._rows: dict[str, dict[str, Any]] = {}
+        self._touched: set[str] = set()
+        self._frames: list[dict[str, Any]] = []
         self._order: list[str] = []
         self._ordered: set[str] = set()
-        self._observations: dict = {}
-        self._observed: set = set()
+        self._observations: dict[str, dict[str, Any]] = {}
+        self._observed: set[str] = set()
 
-    def receive(self, frame: dict) -> list[dict] | None:
+    def receive(self, frame: dict[str, Any]) -> list[dict[str, Any]] | None:
         if not isinstance(frame, dict):
             raise ProjectionUnavailable("resident feed emitted a non-object frame")
         kind = frame.get("type")
@@ -157,7 +160,7 @@ class FeedReceiver:
                     raise ProjectionUnavailable("resident feed update is stale or out of order")
                 self._rows = {row["id"]: row for row in self.current["worktrees"]}
             self._begin = frame
-            self._observations = {} if kind == "begin" else {
+            self._observations = {} if (kind == "begin" or self.current is None) else {
                 item["id"]: item for item in self.current.get("observations", [])
             }
             self._observed = set()
@@ -215,6 +218,8 @@ class FeedReceiver:
             if self.request["contract_version"] != observations.VERSION:
                 raise ProjectionUnavailable("unnegotiated observation frame")
             item = frame.get("observation")
+            if not isinstance(item, dict):
+                raise ProjectionUnavailable("resident feed emitted an invalid observation")
             observations.validate_observation(item, self._begin["cursor"])
             wid = item["id"]
             if wid in self._observed or wid not in self._rows:
@@ -255,6 +260,8 @@ class FeedReceiver:
             else:
                 from .worktrees_projection import _encode_row
 
+                if not isinstance(row, dict):
+                    raise ProjectionUnavailable("resident feed emitted an invalid worktree row")
                 _encode_row({k: v for k, v in row.items() if k != "semantic_revision"} if (
                     self.request["contract_version"] == observations.VERSION
                 ) else row)
@@ -302,7 +309,7 @@ class FeedReceiver:
         return frames
 
 
-def _client(request: dict, *, wait: bool = False):
+def _client(request: dict[str, Any], *, wait: bool = False) -> Any:
     from . import status_monitor_cutover as control
     from . import config as cfg
     from .worktrees_client import read_current, resident_endpoint
@@ -355,10 +362,12 @@ def _client(request: dict, *, wait: bool = False):
         raise FeedFailure("resident lacks worktrees-observations-v2", code="incompatible")
     if request.get("bootstrap") and BOOTSTRAP_CAPABILITY not in health.get("capabilities", []):
         request.pop("bootstrap")
+    if request.get("include_charter") and CHARTER_CAPABILITY not in health.get("capabilities", []):
+        request.pop("include_charter")
     return client
 
 
-def relay(request: dict, *, bootstrap: bool = False, wait: bool = False) -> int:
+def relay(request: dict[str, Any], *, bootstrap: bool = False, wait: bool = False) -> int:
     request = dict(request)
     if bootstrap:
         from .worktrees_client import saved_result
