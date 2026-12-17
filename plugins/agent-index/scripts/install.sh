@@ -1332,7 +1332,7 @@ _install_server_venv() {
             return 1
         fi
         if [[ "$have_uv" -eq 1 ]]; then
-            _uv_pip_install --python "$server_venv_python" "$lib_dir" --quiet >/dev/null 2>&1
+            _uv_pip_install --python "$server_venv_python" "$lib_dir" --quiet >/dev/null
         else
             "$server_venv_python" -I "$SCRIPT_DIR/installer_dependency_policy.py" --uv uv -- --python "$server_venv_python" "$lib_dir" >/dev/null 2>&1
         fi || {
@@ -1344,7 +1344,7 @@ _install_server_venv() {
     if declare -F _step >/dev/null 2>&1; then _step 'Server venv: installing [store,server] dependencies'; fi
     local srv_out srv_rc=0
     if [[ "$have_uv" -eq 1 ]]; then
-        srv_out="$(_uv_pip_install --python "$server_venv_python" "${PLUGIN_DIR}[store,server]" 2>&1)" || srv_rc=$?
+        srv_out="$(_uv_pip_install --python "$server_venv_python" "${PLUGIN_DIR}[store,server]")" || srv_rc=$?
     else
         srv_out="$("$server_venv_python" -I "$SCRIPT_DIR/installer_dependency_policy.py" --uv uv -- --python "$server_venv_python" "${PLUGIN_DIR}[store,server]" 2>&1)" || srv_rc=$?
     fi

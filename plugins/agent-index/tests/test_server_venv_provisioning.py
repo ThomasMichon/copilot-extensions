@@ -409,3 +409,130 @@ $ok = Install-ServerVenv -InstallRole 'host' -PythonCmd 'fixture-python'
         "Server venv: installing [store,server] dependencies",
         "Server venv: validating host health",
     ]
+
+
+def test_server_venv_streams_retry_warning_before_next_attempt_posix(tmp_path: Path) -> None:
+    bash = shutil.which("bash")
+    if os.name == "nt" or not bash:
+        pytest.skip("native POSIX bash is unavailable")
+    _ps, sh = _read_scripts()
+    uv_fn = "_uv_pip_install() {" + sh.split(
+        "_uv_pip_install() {", 1
+    )[1].split("\n# Mirror pip's configured index", 1)[0]
+    srv_fn = "_install_server_venv() {" + sh.split(
+        "_install_server_venv() {", 1
+    )[1].split("\n_with_index_advisory_lock()", 1)[0]
+    stderr_log = tmp_path / "live.stderr"
+    events_log = tmp_path / "events.log"
+    attempts_file = tmp_path / "attempts"
+    uv_bin = tmp_path / "uv"
+    uv_bin.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    uv_bin.chmod(0o755)
+    script = f"""
+set -euo pipefail
+export PATH='{tmp_path}':"$PATH"
+UV_COMMAND='{uv_bin}'
+VENV_DIR='{tmp_path / "venv"}'
+PLUGIN_DIR='{tmp_path / "plugin"}'
+_INDEX_METADATA_404_RETRY_DELAYS=(0 0)
+_skip() {{ :; }}; _ok() {{ :; }}; _step() {{ :; }}
+_warn() {{ printf 'WARN: %s\\n' "$*" >&2; }}
+_new_index_venv() {{ return 0; }}
+_resolve_vendored_lib() {{ printf '%s\\n' "$PLUGIN_DIR/libs/$1"; }}
+_test_index_server_venv() {{ return 0; }}
+invoke_uv_pip_install_resilient() {{
+    local spec="${{@: -1}}"
+    if [[ "$spec" != *'[store,server]' ]]; then
+        return 0
+    fi
+    local n=0
+    if [[ -f '{attempts_file}' ]]; then n="$(cat '{attempts_file}')"; fi
+    n=$((n + 1))
+    printf '%s' "$n" > '{attempts_file}'
+    if [[ "$n" -eq 2 ]]; then
+        if grep -q 'transient HTTP 404 on .whl.metadata' '{stderr_log}'; then
+            printf 'warning-observed-before-attempt-2\\n' >> '{events_log}'
+        fi
+        return 0
+    fi
+    printf '%s\\n' 'HTTP status client error (404 Not Found) for url (https://feed.example/lancedb-0.42.1.whl.metadata)' >&2
+    return 2
+}}
+{uv_fn}
+{srv_fn}
+_install_server_venv host 2>'{stderr_log}'
+"""
+    result = subprocess.run(
+        [bash, "-c", script], capture_output=True, text=True, encoding="utf-8", timeout=25, check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "warning-observed-before-attempt-2" in events_log.read_text(encoding="utf-8")
+    assert "transient HTTP 404 on .whl.metadata" in stderr_log.read_text(encoding="utf-8")
+
+
+def test_server_venv_emits_retry_warning_before_next_attempt_powershell(tmp_path: Path) -> None:
+    pwsh = shutil.which("pwsh") or shutil.which("powershell")
+    if not pwsh:
+        pytest.skip("PowerShell is unavailable")
+    ps, _sh = _read_scripts()
+    uv_fn = "function Invoke-IndexUvPipInstall {" + ps.split(
+        "function Invoke-IndexUvPipInstall {", 1
+    )[1].split("\nfunction Test-IndexVenv {", 1)[0]
+    srv_fn = "function Install-ServerVenv {" + ps.split(
+        "function Install-ServerVenv {", 1
+    )[1].split("\nfunction Install-Runtime {", 1)[0]
+    script = f"""
+$ErrorActionPreference = 'Stop'
+$VenvDir = '{tmp_path}'
+$PluginDir = '{tmp_path}'
+$script:UvCommand = 'fixture-uv'
+$script:IndexMetadata404RetryDelays = @(0, 0)
+$script:StoreAttempts = 0
+$script:Warnings = @()
+$script:WarnedBeforeSecondAttempt = $false
+function Write-Step {{ param($Msg) }}
+function Write-Skip {{ param($Msg) }}
+function Write-Ok {{ param($Msg) }}
+function Write-Warn {{ param([string]$Msg) $script:Warnings += $Msg }}
+function Remove-ConsoleTrampolines {{ param($VenvDir) }}
+function New-IndexVenv {{ param($Dir, $Python, $PythonCmd) return $true }}
+function Resolve-VendoredLib {{ param($LibName) return "fixture-lib-$LibName" }}
+function Test-IndexServerVenv {{ param($Dir, $Python) return $true }}
+function Invoke-UvPipInstallResilient {{
+    param([string]$UvCommand, [string[]]$Arguments)
+    if (($Arguments -join ' ') -notmatch '\\[store,server\\]') {{
+        return [pscustomobject]@{{ ExitCode = 0; Output = '' }}
+    }}
+    $script:StoreAttempts++
+    if ($script:StoreAttempts -eq 1) {{
+        return [pscustomobject]@{{
+            ExitCode = 2
+            Output = 'HTTP status client error (404 Not Found) for url (https://feed.example/lancedb-0.42.1.whl.metadata)'
+        }}
+    }}
+    if ($script:Warnings -match 'transient HTTP 404 on \\.whl\\.metadata') {{
+        $script:WarnedBeforeSecondAttempt = $true
+    }}
+    return [pscustomobject]@{{ ExitCode = 0; Output = 'Installed' }}
+}}
+{uv_fn}
+{srv_fn}
+$ok = Install-ServerVenv -InstallRole 'host' -PythonCmd 'fixture-python'
+@{{
+    ok = $ok
+    attempts = $script:StoreAttempts
+    warnedBeforeSecond = $script:WarnedBeforeSecondAttempt
+    warningCount = $script:Warnings.Count
+}} | ConvertTo-Json -Compress
+"""
+    result = subprocess.run(
+        [pwsh, "-NoProfile", "-Command", script],
+        capture_output=True, text=True, encoding="utf-8", timeout=25, check=False,
+        **no_window_kwargs(),
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    outcome = json.loads(result.stdout)
+    assert outcome["ok"] is True
+    assert outcome["attempts"] == 2
+    assert outcome["warnedBeforeSecond"] is True
+    assert outcome["warningCount"] == 1
