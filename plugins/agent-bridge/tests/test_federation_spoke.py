@@ -1,0 +1,500 @@
+"""Tests for the opt-in Spoke federation client and runtime (Slice 1.3)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from contextlib import asynccontextmanager
+from typing import Any
+
+import httpx
+import pytest
+from fastapi import FastAPI, Request
+
+from agent_bridge.events import EventLog
+from agent_bridge.federation_config import FederationSpokeConfig
+from agent_bridge.federation_spoke_runtime import (
+    FederationSpokeRuntime,
+    start_spoke_federation,
+)
+from agent_bridge.federation_wire import (
+    HelloAckFrame,
+    HelloFrame,
+    LiveSessionEventFrame,
+    PongFrame,
+    RpcRequestFrame,
+    RpcResponseFrame,
+    SessionEventFrame,
+    SnapshotFrame,
+    StateDeltaFrame,
+    parse_wire_frame,
+)
+from agent_bridge.models import ServiceConfig
+
+
+class _FakeSession:
+    def __init__(self, session_id: str, *, worktree_id: str | None = None) -> None:
+        self.session_id = session_id
+        self.worktree_id = worktree_id
+        self.event_log = EventLog(session_id=session_id, worktree_id=worktree_id)
+
+
+class _FakeSessionManager:
+    def __init__(self, sessions: list[_FakeSession]) -> None:
+        self._sessions = {s.session_id: s for s in sessions}
+
+    def list_sessions(self) -> list[_FakeSession]:
+        return list(self._sessions.values())
+
+    def get_session(self, session_id: str) -> _FakeSession | None:
+        return self._sessions.get(session_id)
+
+
+class _FakeLiveEventStore:
+    def __init__(self, logs: dict[str, EventLog]) -> None:
+        self._logs = logs
+
+    def get(self, session_id: str) -> EventLog | None:
+        return self._logs.get(session_id)
+
+
+def _make_local_spoke_app(
+    *,
+    token: str = "local-tok",
+    federation_endpoint: str | None = None,
+) -> tuple[FastAPI, dict[str, Any]]:
+    state_data: dict[str, Any] = {
+        "agents": [{"name": "alpha", "project": "p1"}],
+        "worktrees": {"alpha": [{"id": "wt-1", "path": "/repo/wt-1"}]},
+        "sessions": [{"session_id": "sess-1", "worktree_id": "wt-1", "status": "idle"}],
+        "live_sessions": [
+            {"session_id": "live-1", "worktree_id": "wt-live", "status": "alive"}
+        ],
+        "rpc_calls": [],
+    }
+    sess_obj = _FakeSession("sess-1", worktree_id="wt-1")
+    live_log = EventLog(session_id="live-1", worktree_id="wt-live")
+
+    app = FastAPI()
+    cfg = ServiceConfig(
+        federated_endpoint=federation_endpoint,
+        federation=(
+            FederationSpokeConfig(
+                endpoint=federation_endpoint,
+                token="spoke-secret",
+                spoke_id="spoke-test",
+                machine="host-a",
+                environment="linux",
+            )
+            if federation_endpoint
+            else None
+        ),
+    )
+    app.state.config = cfg
+    app.state.auth_token = token
+    app.state.session_manager = _FakeSessionManager([sess_obj])
+    app.state.live_event_store = _FakeLiveEventStore({"live-1": live_log})
+    state_data["session_obj"] = sess_obj
+    state_data["live_log"] = live_log
+
+    def _check_auth(request: Request) -> None:
+        auth = request.headers.get("authorization", "")
+        if auth != "Bear" + "er " + token:
+            raise PermissionError("Unauthorized")
+
+    @app.get("/api/v1/agents")
+    async def get_agents(request: Request) -> Any:
+        _check_auth(request)
+        return {"agents": state_data["agents"]}
+
+    @app.get("/api/v1/worktrees")
+    async def get_worktrees(request: Request) -> Any:
+        _check_auth(request)
+        return {"groups": state_data["worktrees"], "discovery": {"completeness": "complete"}}
+
+    @app.get("/api/v1/sessions")
+    async def get_sessions(request: Request) -> Any:
+        _check_auth(request)
+        return {"sessions": state_data["sessions"]}
+
+    @app.get("/api/v1/live-sessions")
+    async def get_live_sessions(request: Request) -> Any:
+        _check_auth(request)
+        return {"live_sessions": state_data["live_sessions"]}
+
+    @app.post("/api/v1/sessions/{session_id}/turns")
+    async def post_turn(session_id: str, request: Request) -> Any:
+        _check_auth(request)
+        body = await request.json()
+        state_data["rpc_calls"].append(("POST", f"/api/v1/sessions/{session_id}/turns", body))
+        return {"ok": True, "session_id": session_id, "prompt": body.get("prompt")}
+
+    @app.get("/api/v1/sessions/{session_id}/attention")
+    async def get_attention(session_id: str, request: Request) -> Any:
+        _check_auth(request)
+        reasons = request.query_params.getlist("reason")
+        return {"session_id": session_id, "reasons": reasons}
+
+    return app, state_data
+
+
+class _InMemoryWs:
+    """Deterministic in-memory bidirectional WebSocket double for testing FederationSpokeClient."""
+
+    def __init__(self) -> None:
+        self.to_hub: asyncio.Queue[str] = asyncio.Queue()
+        self.to_spoke: asyncio.Queue[str | None] = asyncio.Queue()
+        self.closed = False
+
+    async def send(self, text: str) -> None:
+        if self.closed:
+            raise ConnectionError("closed")
+        await self.to_hub.put(text)
+
+    async def recv(self) -> str:
+        item = await self.to_spoke.get()
+        if item is None:
+            raise ConnectionError("closed by hub")
+        return item
+
+    def close(self) -> None:
+        if not self.closed:
+            self.closed = True
+            self.to_spoke.put_nowait(None)
+
+
+def test_start_spoke_federation_is_noop_when_unconfigured() -> None:
+    app, _ = _make_local_spoke_app(federation_endpoint=None)
+    assert start_spoke_federation(app) is None
+    assert not hasattr(app.state, "federation_spoke")
+
+
+@pytest.mark.asyncio
+async def test_spoke_ws_lifecycle_snapshot_deltas_events_rpc_and_instant_shutdown() -> None:
+    app, state_data = _make_local_spoke_app(
+        federation_endpoint="https://hub.example/agent-bridge-hub"
+    )
+    sess_obj: _FakeSession = state_data["session_obj"]
+    live_log: EventLog = state_data["live_log"]
+    # Append initial events before connect (seq 1..2); hub will ack known_cursors={'sess-1': 1}
+    sess_obj.event_log.append("agent_message", {"content": "old-1"})
+    sess_obj.event_log.append("agent_message", {"content": "catchup-2"})
+    live_log.append("permission_request", {"requestId": "secret-req", "tool": "bash"})
+
+    seen_headers: list[dict[str, str]] = []
+    seen_urls: list[str] = []
+    ws_pair = _InMemoryWs()
+
+    @asynccontextmanager
+    async def _connector(ws_url: str, headers: dict[str, str]) -> Any:
+        seen_urls.append(ws_url)
+        seen_headers.append(headers)
+        yield ws_pair
+
+    cfg = app.state.config.federation
+    assert cfg is not None
+    runtime = FederationSpokeRuntime(
+        app,
+        cfg,
+        epoch="ep-spoke-1",
+        ws_connector=_connector,
+        sync_poll_interval_s=0.1,
+        event_poll_interval_s=0.05,
+    )
+    runtime.start()
+    try:
+        # 1. Spoke sends HelloFrame; hub replies HelloAckFrame with known_cursors={'sess-1': 1}
+        hello = parse_wire_frame(json.loads(await asyncio.wait_for(ws_pair.to_hub.get(), timeout=3.0)))
+        assert isinstance(hello, HelloFrame)
+        assert hello.spoke_id == "spoke-test"
+        assert hello.epoch == "ep-spoke-1"
+        assert seen_urls == ["wss://hub.example/agent-bridge-hub/api/v1/federation/ws"]
+        assert seen_headers[0]["Authorization"] == "Bear" + "er spoke-secret"
+
+        ack = HelloAckFrame(
+            hub_id="hub-1",
+            hub_epoch="hub-ep-1",
+            heartbeat_interval_s=5.0,
+            known_cursors={"sess-1": 1},
+            live_cursors={},
+        )
+        await ws_pair.to_spoke.put(ack.model_dump_json())
+        assert await runtime.client.wait_connected(timeout=3.0)
+
+        # 2. Spoke sends SnapshotFrame + catch-up SessionEventFrame (seq=2 only, skipping seq=1)
+        #    + sanitized LiveSessionEventFrame (requestId stripped, read_only=True).
+        frames: list[Any] = []
+        for _ in range(3):
+            raw = await asyncio.wait_for(ws_pair.to_hub.get(), timeout=3.0)
+            frames.append(parse_wire_frame(json.loads(raw)))
+
+        snaps = [f for f in frames if isinstance(f, SnapshotFrame)]
+        sess_evts = [f for f in frames if isinstance(f, SessionEventFrame)]
+        live_evts = [f for f in frames if isinstance(f, LiveSessionEventFrame)]
+        assert len(snaps) == 1
+        assert snaps[0].agents == [{"name": "alpha", "project": "p1"}]
+        assert snaps[0].worktrees == [{"id": "wt-1", "path": "/repo/wt-1", "agent": "alpha"}]
+        assert len(sess_evts) == 1
+        assert sess_evts[0].seq == 2
+        assert sess_evts[0].data["content"] == "catchup-2"
+        assert len(live_evts) == 1
+        assert "requestId" not in live_evts[0].data
+        assert live_evts[0].data["read_only"] is True
+
+        # 3. Inbound RPC over WS executes against local ASGI app (including repeated query params)
+        await ws_pair.to_spoke.put(
+            RpcRequestFrame(
+                rpc_id="rpc-turn-1",
+                method="POST",
+                path="/api/v1/sessions/sess-1/turns",
+                body={"prompt": "hello hub"},
+            ).model_dump_json()
+        )
+        await ws_pair.to_spoke.put(
+            RpcRequestFrame(
+                rpc_id="rpc-attn-1",
+                method="GET",
+                path="/api/v1/sessions/sess-1/attention",
+                query={"reason": ["permission", "turn_end"]},
+            ).model_dump_json()
+        )
+        # Defense-in-depth: represented live permission RPC is refused with 409 locally
+        await ws_pair.to_spoke.put(
+            RpcRequestFrame(
+                rpc_id="rpc-perm-refused",
+                method="POST",
+                path="/api/v1/live-sessions/live-1/permission",
+                body={"option_id": "allow"},
+            ).model_dump_json()
+        )
+        # Path traversal outside /api/v1/ is refused with 400
+        await ws_pair.to_spoke.put(
+            RpcRequestFrame(
+                rpc_id="rpc-bad-path",
+                method="GET",
+                path="/api/v1/../../etc/passwd",
+            ).model_dump_json()
+        )
+
+        rpc_replies: dict[str, RpcResponseFrame] = {}
+        while len(rpc_replies) < 4:
+            raw = await asyncio.wait_for(ws_pair.to_hub.get(), timeout=3.0)
+            parsed = parse_wire_frame(json.loads(raw))
+            if isinstance(parsed, RpcResponseFrame):
+                rpc_replies[parsed.rpc_id] = parsed
+
+        assert rpc_replies["rpc-turn-1"].status_code == 200
+        assert rpc_replies["rpc-turn-1"].body["prompt"] == "hello hub"
+        assert rpc_replies["rpc-attn-1"].status_code == 200
+        assert rpc_replies["rpc-attn-1"].body["reasons"] == ["permission", "turn_end"]
+        assert rpc_replies["rpc-perm-refused"].status_code == 409
+        assert rpc_replies["rpc-bad-path"].status_code == 400
+
+        # 4. Immediate live session shutdown emits session_ended + live_session remove delta
+        state_data["live_sessions"] = []
+        runtime.notify_live_session_ended(
+            "live-1", worktree_id="wt-live", reason="cli_exit", exit_code=0, source="extension"
+        )
+        shutdown_frames: list[Any] = []
+        while len(shutdown_frames) < 2:
+            raw = await asyncio.wait_for(ws_pair.to_hub.get(), timeout=3.0)
+            parsed = parse_wire_frame(json.loads(raw))
+            if isinstance(parsed, (LiveSessionEventFrame, StateDeltaFrame)):
+                shutdown_frames.append(parsed)
+        assert any(
+            isinstance(f, LiveSessionEventFrame)
+            and f.event == "session_ended"
+            and f.session_id == "live-1"
+            for f in shutdown_frames
+        )
+        assert any(
+            isinstance(f, StateDeltaFrame)
+            and f.kind == "live_session"
+            and f.action == "remove"
+            and f.key == "live-1"
+            for f in shutdown_frames
+        )
+    finally:
+        ws_pair.close()
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_spoke_falls_back_to_http_sse_when_ws_upgrade_rejected() -> None:
+    """When a proxy rejects WS upgrade (HTTP 426), spoke connects via HTTP + SSE fallback."""
+    app, _ = _make_local_spoke_app(federation_endpoint="https://hub.example/agent-bridge-hub")
+    received_http: list[tuple[str, str, Any]] = []
+    rpc_reply_event = asyncio.Event()
+
+    hub_double = FastAPI()
+
+    @hub_double.post("/api/v1/federation/spokes/{spoke_id}/hello")
+    async def http_hello(spoke_id: str, request: Request) -> Any:
+        body = await request.json()
+        received_http.append(("hello", spoke_id, body))
+        return HelloAckFrame(hub_id="hub-http", hub_epoch="hub-ep-h1").model_dump(mode="json")
+
+    @hub_double.post("/api/v1/federation/spokes/{spoke_id}/snapshot")
+    async def http_snapshot(spoke_id: str, request: Request) -> Any:
+        received_http.append(("snapshot", spoke_id, await request.json()))
+        return {"ok": True}
+
+    @hub_double.post("/api/v1/federation/spokes/{spoke_id}/heartbeat")
+    async def http_heartbeat(spoke_id: str, request: Request) -> Any:
+        received_http.append(("heartbeat", spoke_id, await request.json()))
+        return PongFrame(spoke_id=spoke_id).model_dump(mode="json")
+
+    @hub_double.get("/api/v1/federation/spokes/{spoke_id}/commands")
+    async def http_commands(spoke_id: str) -> Any:
+        from fastapi.responses import StreamingResponse
+
+        async def _gen() -> Any:
+            yield ": connected\n\n"
+            req = RpcRequestFrame(
+                rpc_id="rpc-http-1",
+                method="POST",
+                path="/api/v1/sessions/sess-1/turns",
+                body={"prompt": "via-fallback"},
+            )
+            yield f"event: rpc_request\ndata: {req.model_dump_json()}\n\n"
+
+        return StreamingResponse(_gen(), media_type="text/event-stream")
+
+    @hub_double.post("/api/v1/federation/spokes/{spoke_id}/rpc/{rpc_id}")
+    async def http_rpc_reply(spoke_id: str, rpc_id: str, request: Request) -> Any:
+        received_http.append(("rpc_reply", rpc_id, await request.json()))
+        rpc_reply_event.set()
+        return {"ok": True}
+
+    class _UpgradeRejected(Exception):
+        status_code = 426
+
+    @asynccontextmanager
+    async def _failing_ws(_ws_url: str, _headers: dict[str, str]) -> Any:
+        raise _UpgradeRejected("Upgrade Required")
+        yield  # pragma: no cover
+
+    def _http_factory(headers: dict[str, str]) -> httpx.AsyncClient:
+        return httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=hub_double),
+            base_url="http://hub.local",
+            headers=headers,
+        )
+
+    cfg = app.state.config.federation
+    assert cfg is not None
+    runtime = FederationSpokeRuntime(
+        app,
+        cfg,
+        epoch="ep-http-1",
+        ws_connector=_failing_ws,
+        http_client_factory=_http_factory,
+        sync_poll_interval_s=0.5,
+        event_poll_interval_s=0.5,
+    )
+    runtime.start()
+    try:
+        assert await runtime.client.wait_connected(timeout=5.0)
+        assert runtime.client.transport_mode == "http_sse"
+        await asyncio.wait_for(rpc_reply_event.wait(), timeout=5.0)
+        replies = [item for item in received_http if item[0] == "rpc_reply"]
+        assert len(replies) == 1
+        assert replies[0][1] == "rpc-http-1"
+        assert replies[0][2]["status_code"] == 200
+        assert replies[0][2]["body"]["prompt"] == "via-fallback"
+    finally:
+        rpc_reply_event.set()
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_spoke_reconnects_catches_up_cursors_and_emits_state_deltas() -> None:
+    """After a disconnect, spoke reconnects with backoff, replays missed events, and emits state deltas."""
+    app, state_data = _make_local_spoke_app(
+        federation_endpoint="https://hub.example/agent-bridge-hub"
+    )
+    sess_obj: _FakeSession = state_data["session_obj"]
+    sess_obj.event_log.append("agent_message", {"content": "m1"})
+
+    sockets = [_InMemoryWs(), _InMemoryWs()]
+    connect_index = 0
+
+    @asynccontextmanager
+    async def _connector(_ws_url: str, _headers: dict[str, str]) -> Any:
+        nonlocal connect_index
+        ws = sockets[min(connect_index, len(sockets) - 1)]
+        connect_index += 1
+        yield ws
+
+    cfg = FederationSpokeConfig(
+        endpoint="https://hub.example/agent-bridge-hub",
+        token="spoke-secret",
+        spoke_id="spoke-reconnect",
+        reconnect_min_s=0.05,
+        reconnect_max_s=0.1,
+    )
+    runtime = FederationSpokeRuntime(
+        app,
+        cfg,
+        epoch="ep-rec-1",
+        ws_connector=_connector,
+        sync_poll_interval_s=0.05,
+        event_poll_interval_s=0.05,
+    )
+    runtime.start()
+    try:
+        # First connection
+        ws1 = sockets[0]
+        hello1 = parse_wire_frame(json.loads(await asyncio.wait_for(ws1.to_hub.get(), timeout=3.0)))
+        assert isinstance(hello1, HelloFrame)
+        await ws1.to_spoke.put(
+            HelloAckFrame(hub_id="hub-1", hub_epoch="he-1", known_cursors={}).model_dump_json()
+        )
+        assert await runtime.client.wait_connected(timeout=3.0)
+        # Drain snapshot + seq 1
+        seen_seq1 = False
+        for _ in range(5):
+            raw = await asyncio.wait_for(ws1.to_hub.get(), timeout=3.0)
+            f = parse_wire_frame(json.loads(raw))
+            if isinstance(f, SessionEventFrame) and f.seq == 1:
+                seen_seq1 = True
+                break
+        assert seen_seq1
+
+        # Mutate state and verify delta upsert/remove before disconnect
+        state_data["agents"] = [{"name": "beta", "project": "p1"}]
+        runtime.trigger_sync()
+        deltas: list[StateDeltaFrame] = []
+        while len(deltas) < 2:
+            raw = await asyncio.wait_for(ws1.to_hub.get(), timeout=3.0)
+            f = parse_wire_frame(json.loads(raw))
+            if isinstance(f, StateDeltaFrame) and f.kind == "agent":
+                deltas.append(f)
+        assert {d.action: d.key for d in deltas} == {"upsert": "beta", "remove": "alpha"}
+
+        # Drop ws1, append seq 2 while offline, and reconnect on ws2 with known_cursors={'sess-1': 1}
+        ws1.close()
+        sess_obj.event_log.append("agent_message", {"content": "m2-offline"})
+
+        ws2 = sockets[1]
+        hello2 = parse_wire_frame(json.loads(await asyncio.wait_for(ws2.to_hub.get(), timeout=3.0)))
+        assert isinstance(hello2, HelloFrame)
+        await ws2.to_spoke.put(
+            HelloAckFrame(
+                hub_id="hub-1", hub_epoch="he-1", known_cursors={"sess-1": 1}
+            ).model_dump_json()
+        )
+        replayed: list[SessionEventFrame] = []
+        for _ in range(6):
+            raw = await asyncio.wait_for(ws2.to_hub.get(), timeout=3.0)
+            f = parse_wire_frame(json.loads(raw))
+            if isinstance(f, SessionEventFrame):
+                replayed.append(f)
+                if f.seq == 2:
+                    break
+        assert [e.seq for e in replayed] == [2]
+        assert replayed[0].data["content"] == "m2-offline"
+    finally:
+        for s in sockets:
+            s.close()
+        await runtime.stop()

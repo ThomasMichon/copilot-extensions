@@ -207,9 +207,19 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                     _daemon_hygiene_loop(guard.receipt.registry_root),
                     name="bridge-daemon-hygiene",
                 )
+                cfg = getattr(app.state, "config", None)
+                fed_cfg = getattr(cfg, "federation", None)
+                if fed_cfg is not None and fed_cfg.is_active:
+                    from .federation_spoke_runtime import start_spoke_federation
+
+                    start_spoke_federation(app)
                 try:
                     yield
                 finally:
+                    if getattr(app.state, "federation_spoke", None) is not None:
+                        from .federation_spoke_runtime import stop_spoke_federation
+
+                        await stop_spoke_federation(app)
                     hygiene_task.cancel()
                     try:
                         await hygiene_task
