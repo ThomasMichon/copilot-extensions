@@ -152,8 +152,8 @@ def _prune_local_projected_plugins(
         receipt["extraKnownMarketplaces"] = prior_marketplaces
         receipt["marketplaceOrigins"] = origins
         receipt["marketplaceOriginActive"] = origin_active
-        atomic_json(receipt_path, receipt)
         atomic_json(settings_path, data)
+        atomic_json(receipt_path, receipt)
 
 
 async def prepare_local_plugins(
@@ -529,18 +529,18 @@ async def prepare_venue_plugins(
     plugin_policy: str | None = None,
 ) -> list[str]:
     effective_policy = plugin_policy or target.get("plugin_policy") or getattr(caller, "plugin_policy", None)
+    base_ws = target.get("workspace_folder")
+    guard_line = ""
+    if isinstance(base_ws, str) and base_ws.strip() and base_ws.strip() != workspace:
+        from .subtree_targeting import remote_subdir_guard_prelude
+
+        guard_line = remote_subdir_guard_prelude(base_ws.strip(), workspace) + "true\n"
     if effective_policy == "isolated":
         from plugin_resolve.execution import GIT_REPOSITORY_SELECTORS
 
         environment = f". {shlex.quote(remote_env)};\n" if remote_env else ""
         ws_q = shlex.quote(workspace)
         unset_git = " ".join(f"-u {shlex.quote(k)}" for k in sorted(GIT_REPOSITORY_SELECTORS))
-        base_ws = target.get("workspace_folder")
-        guard_line = ""
-        if isinstance(base_ws, str) and base_ws.strip() and base_ws.strip() != workspace:
-            from .subtree_targeting import remote_subdir_guard_prelude
-
-            guard_line = remote_subdir_guard_prelude(base_ws.strip(), workspace) + "true\n"
         script = (
             f"{environment}{prelude}\n"
             f"{guard_line}"
@@ -583,7 +583,7 @@ async def prepare_venue_plugins(
             "    rec['enabledPlugins'], rec['extraKnownMarketplaces'] = owned_p, owned_m\n"
             "    rec['marketplaceOrigins'], rec['marketplaceOriginActive'] = origins, active\n"
             "    if changed:\n"
-            "        for p, obj in ((receipt_p, rec), (settings_p, data)):\n"
+            "        for p, obj in ((settings_p, data), (receipt_p, rec)):\n"
             "            tmp = p.with_suffix(p.suffix + '.tmp')\n"
             "            tmp.write_text(json.dumps(obj, indent=2) + '\\n', 'utf-8')\n"
             "            os.replace(tmp, p)\n"
@@ -602,7 +602,7 @@ async def prepare_venue_plugins(
         codespace=codespace, layered_related=not codespace, plugin_policy=effective_policy,
     )
     environment = f". {shlex.quote(remote_env)};\n" if remote_env else ""
-    script = environment + prelude + "\n" + build_prepare_script(plan, workspace)
+    script = environment + prelude + "\n" + guard_line + build_prepare_script(plan, workspace)
     rc, output, error = await transport.run(
         "bash -ls", input_bytes=script.encode(), timeout=600,
     )

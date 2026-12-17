@@ -493,7 +493,11 @@ def codespace_child_preparer(
             target, transport, workspace or None,
             prelude=prelude, controller_cwd=controller_cwd, plugin_policy=target.get("plugin_policy"),
         )
-        cmd = retarget_acp_command_cwd(target["acp_command"], effective_cwd) if target.get("subdir") else target["acp_command"]
+        cmd = (
+            retarget_acp_command_cwd(target["acp_command"], effective_cwd, workspace_root=workspace)
+            if target.get("subdir")
+            else target["acp_command"]
+        )
         return ["bash", "-lc", prelude + append_plugin_dirs(cmd, directories)]
     return prepare_codespace_child
 

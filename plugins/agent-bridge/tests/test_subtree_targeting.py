@@ -211,6 +211,38 @@ class TestIsolatedPluginPreparation:
         assert "_ab_root=$(cd -P -- /workspaces/repo && pwd -P)" in seen_scripts[0]
         assert "marketplaceOrigins" in seen_scripts[0]
         assert "ISOLATED_PRUNE_PY" in seen_scripts[0]
+        assert "((settings_p, data), (receipt_p, rec))" in seen_scripts[0]
+
+    @pytest.mark.asyncio
+    async def test_prepare_venue_plugins_guards_containment_before_inherited_prep(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        seen_scripts: list[str] = []
+
+        async def _fake_plan(*_args: object, **_kwargs: object) -> dict[str, object]:
+            return {"plugins": [], "marketplaces": {}}
+
+        class _RecordingTransport:
+            boundary = "container"
+
+            async def run(
+                self, command: str, *, input_bytes: bytes = b"", timeout: int = 0,
+            ) -> tuple[int, str, str]:
+                seen_scripts.append(input_bytes.decode("utf-8"))
+                return 0, "__VENUE_PLUGINS__{}", ""
+
+        monkeypatch.setattr(venue_plugins, "venue_plugin_plan", _fake_plan)
+        dirs = await venue_plugins.prepare_venue_plugins(
+            {"name": "c1", "repo": "example", "workspace_folder": "/workspaces/repo"},
+            _RecordingTransport(),
+            "/workspaces/repo/sub/app",
+            plugin_policy="inherit",
+        )
+        assert dirs == []
+        assert len(seen_scripts) == 1
+        guard_pos = seen_scripts[0].find("_ab_root=$(cd -P -- /workspaces/repo && pwd -P)")
+        prep_pos = seen_scripts[0].find("VENUE_PLUGIN_PREPARE")
+        assert 0 <= guard_pos < prep_pos
 
     @pytest.mark.asyncio
     async def test_prepare_local_plugins_skips_when_isolated(self, tmp_path: Path) -> None:
@@ -434,7 +466,6 @@ class TestCoreV2SubtreeTargeting:
     def test_build_venue_transport_applies_subdir_for_ssh_container_and_local(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        from agent_bridge.core_v2.driver_transport import DriverRemoteVenueTransport
         from agent_bridge.core_v2.local_driver_transport import LocalDriverVenueTransport
         from agent_bridge.core_v2.transport_builder import (
             build_venue_transport,
@@ -443,62 +474,32 @@ class TestCoreV2SubtreeTargeting:
 
         monkeypatch.setattr("agent_bridge.portable_policy.selected_context", lambda: "ctx-1")
 
-        # Isolated SSH-backed containers route through legacy preparation so
-        # prepare_venue_plugins() prunes stale projected plugins before launch.
-        isolated_container_target = spawn_target.SpawnTarget(
+        # Subtree or isolated SSH-backed containers route through legacy preparation so
+        # canonical containment checks and plugin cleanup run before launch.
+        for policy in ("isolated", "inherit", None):
+            container_target = spawn_target.SpawnTarget(
+                type="command",
+                cwd="/home/example/.agent-bridge",
+                subdir="sub/app",
+                plugin_policy=policy,
+                container={
+                    "name": "demo-1",
+                    "workspace_folder": "/workspaces/project",
+                    "ssh": {"host": "127.0.0.1", "port": 2222, "user": "vscode"},
+                },
+            )
+            assert supports_core_v2_target(container_target) is False
+
+        plain_container = spawn_target.SpawnTarget(
             type="command",
             cwd="/home/example/.agent-bridge",
-            subdir="sub/app",
-            plugin_policy="isolated",
             container={
                 "name": "demo-1",
                 "workspace_folder": "/workspaces/project",
                 "ssh": {"host": "127.0.0.1", "port": 2222, "user": "vscode"},
             },
         )
-        assert supports_core_v2_target(isolated_container_target) is False
-
-        plain_meta: dict[str, object] = {
-            "cwd": "/home/example/.agent-bridge",
-            "target": {
-                "type": "command",
-                "cwd": "/home/example/.agent-bridge",
-                "subdir": "sub/app",
-                "venue": {"workspace_folder": "/workspaces/project"},
-                "container": {
-                    "name": "demo-1",
-                    "workspace_folder": "/workspaces/project",
-                    "acp_command": "copilot --acp",
-                    "ssh": {"host": "127.0.0.1", "port": 2222, "user": "vscode"},
-                },
-            },
-        }
-        tr = build_venue_transport("v2-c1", plain_meta)
-        assert isinstance(tr, DriverRemoteVenueTransport)
-        assert tr._cwd == "/workspaces/project/sub/app"
-        assert tr._child_argv == ("copilot", "--acp")
-        assert plain_meta["target"]["venue"]["workspace_folder"] == "/workspaces/project"  # type: ignore[index]
-
-        shell_meta: dict[str, object] = {
-            "cwd": "/home/example/.agent-bridge",
-            "target": {
-                "type": "command",
-                "cwd": "/home/example/.agent-bridge",
-                "subdir": "sub/app",
-                "venue": {"workspace_folder": "/workspaces/project"},
-                "container": {
-                    "name": "demo-2",
-                    "workspace_folder": "/workspaces/project",
-                    "acp_command": ["bash", "-lc", "cd /workspaces/project && copilot --acp"],
-                    "ssh": {"host": "127.0.0.1", "port": 2222, "user": "vscode"},
-                },
-            },
-        }
-        shell_tr = build_venue_transport("v2-c2", shell_meta)
-        assert isinstance(shell_tr, DriverRemoteVenueTransport)
-        assert shell_tr._cwd == "/workspaces/project/sub/app"
-        assert shell_tr._child_argv[:2] == ("bash", "-lc")
-        assert "cd /workspaces/project/sub/app && copilot --acp" in shell_tr._child_argv[2]
+        assert supports_core_v2_target(plain_container) is True
 
         sub = tmp_path / "sub" / "app"
         sub.mkdir(parents=True)
