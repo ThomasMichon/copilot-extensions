@@ -973,6 +973,111 @@ def test_lease_session_applies_acquisition_budget_during_settings_and_store_setu
     assert len(observed_deadlines) == 2
 
 
+def test_mixed_version_residents_bypassed_for_reopening_writers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import (
+        locks,
+        resident_recovery,
+        status_monitor_runtime,
+        tracking_claim_write,
+        tracking_disposition_write,
+        tracking_write,
+    )
+
+    assert tracking_write._VERB_VERSIONS["claim_add"] >= 6
+    assert tracking_write._VERB_VERSIONS["status_disposition_write"] >= 4
+
+    tdir, conf = _setup_project(tmp_path, monkeypatch)
+    history_file = tmp_path / "claim-history.jsonl"
+    monkeypatch.setattr(claim_history, "history_path", lambda: history_file)
+    monkeypatch.setattr(
+        git_ops, "git",
+        lambda *_a, **_k: subprocess.CompletedProcess([], 1, "", ""),
+    )
+
+    child_ref = "worker-a/demo/wt-mixed-reopen"
+    rec = _make_record(tdir, "wt-mixed-reopen")
+    rec.status = "finalized"
+    tracking.save_record(rec, tdir / "wt-mixed-reopen.yaml")
+    claim_history.record_worktree_finalized(
+        child_ref, worktree_id="wt-mixed-reopen", machine="worker-a", project="demo",
+    )
+
+    # A pre-change resident advertising claim_add v5 and status_disposition_write v3
+    # MUST NOT receive the request; dispatch falls back to local v6/v4 invalidation.
+    sent_to_legacy: list[str] = []
+
+    def _legacy_receiver(verb: str, _args: dict[str, Any]) -> dict[str, Any]:
+        sent_to_legacy.append(verb)
+        return {"ok": True}
+
+    server = tracking_write.start_server(_legacy_receiver)
+    server.start()
+    try:
+        fields = tracking_write.rendezvous_fields(server)
+        fields["tracking_write_verb_versions"]["claim_add"] = 5
+        fields["tracking_write_verb_versions"]["status_disposition_write"] = 3
+        monkeypatch.setattr(locks, "read_lock", lambda *_a: fields)
+        monkeypatch.setattr(status_monitor_runtime, "_status_monitor_enabled", lambda: False)
+        monkeypatch.setattr(
+            tracking_claim_write, "_apply_claim_add_guard",
+            lambda *_a, **_k: None, raising=False,
+        )
+        res = resident_recovery.dispatch_claim(
+            "claim_add",
+            {
+                "worktree_id": "wt-mixed-reopen",
+                "yaml_path": str(tdir / "wt-mixed-reopen.yaml"),
+                "kind": "pr",
+                "ref": "o/r#99",
+                "note": "reopen",
+                "session_id": "sess-1",
+            },
+        )
+        assert res.get("ok") is True
+        assert sent_to_legacy == []
+
+        # Local v6 writer reopened the record AND invalidated the finalization proof.
+        assert tracking.load_record(tdir / "wt-mixed-reopen.yaml").status == "active"
+        (tdir / "wt-mixed-reopen.yaml").unlink()
+        assert sweep.safe_of(
+            tracking.ResourceClaim(kind="worktree", ref=child_ref, state="active"), conf,
+        ) is None
+
+        # status_disposition_write v3 is likewise bypassed when min_version=4 is required.
+        rec2 = _make_record(tdir, "wt-mixed-disp")
+        rec2.status = "finalized"
+        tracking.save_record(rec2, tdir / "wt-mixed-disp.yaml")
+        disp_ref = "worker-a/demo/wt-mixed-disp"
+        claim_history.record_worktree_finalized(
+            disp_ref, worktree_id="wt-mixed-disp", machine="worker-a", project="demo",
+        )
+        res2 = tracking_write.dispatch(
+            "status_disposition_write",
+            {
+                "worktree_id": "wt-mixed-disp",
+                "yaml_path": str(tdir / "wt-mixed-disp.yaml"),
+                "follow_up": True,
+                "project": "demo",
+            },
+            read_lock_data=lambda: fields,
+            ensure_monitor=None,
+            boot_wait_s=0,
+            min_version=4,
+        )
+        assert res2.get("ok") is True
+        assert sent_to_legacy == []
+        assert tracking.load_record(tdir / "wt-mixed-disp.yaml").status == "active"
+        (tdir / "wt-mixed-disp.yaml").unlink()
+        assert sweep.safe_of(
+            tracking.ResourceClaim(kind="worktree", ref=disp_ref, state="active"), conf,
+        ) is None
+    finally:
+        server.close()
+    _ = tracking_disposition_write
+
+
 # ── 3. safe_of() for finalized-then-pruned child worktrees ───────────────────
 
 def test_safe_of_proves_pruned_child_via_durable_claim_history(

@@ -27,7 +27,7 @@ from . import (
     tracking_claims,
     worktree_identity,
 )
-from . import config as cfg, execution_spaces, state_root as state_root_mod
+from . import config as cfg, execution_spaces, obligations as obligations, state_root as state_root_mod
 from .resident_recovery import dispatch_claim
 
 _dispatch_claim = dispatch_claim
