@@ -36,6 +36,7 @@ from agent_procutil.daemon_instances import DaemonInstanceSpec
 import os
 import sys
 from pathlib import Path
+from typing import Any
 
 from . import sockio
 
@@ -152,7 +153,7 @@ def _spawn_serve_host(handle: str) -> None:
                  contained_fallback=True, display="agent_mcp serve")
 
 
-def _ensure_serve(socket_path: str | None):
+def _ensure_serve(socket_path: str | None) -> Path | str | None:
     """Return a live serve handle, spawning a host on demand; ``None`` on failure.
 
     Idempotent under concurrency: if a host is already advertised it is returned
@@ -208,7 +209,7 @@ def run(bridge: str, socket_path: str | None = None) -> int:
     return 0
 
 
-def _attach_or_spawn(bridge: str, socket_path: str | None):
+def _attach_or_spawn(bridge: str, socket_path: str | None) -> Any:
     """Return a live attached socket, resurrecting a dead host; ``None`` to fall back.
 
     The order of events:
@@ -227,7 +228,7 @@ def _attach_or_spawn(bridge: str, socket_path: str | None):
     handle = sockio.serve_socket_if_available(socket_path)
     if handle is not None:
         try:
-            return incoming.attach(handle, bref)
+            return incoming.attach(handle, bref)  # type: ignore[no-untyped-call]
         except sockio.HostUnreachableError:
             # The advertised host is gone but left its handle behind; reclaim it
             # so _ensure_serve spawns a fresh host below.
@@ -241,7 +242,7 @@ def _attach_or_spawn(bridge: str, socket_path: str | None):
     if handle is None:
         return None
     try:
-        return incoming.attach(handle, bref)
+        return incoming.attach(handle, bref)  # type: ignore[no-untyped-call]
     except OSError:
         return None
 
@@ -252,7 +253,7 @@ def _run_direct(bridge: str) -> int:
     from . import incoming
 
     try:
-        incoming.require_selected()
+        incoming.require_selected()  # type: ignore[no-untyped-call]
     except incoming.AdmissionRefused as exc:
         print(f"agent-mcp: direct execution refused: {exc}", file=sys.stderr)
         return 1
