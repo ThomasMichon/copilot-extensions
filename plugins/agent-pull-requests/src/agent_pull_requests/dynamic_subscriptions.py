@@ -130,7 +130,7 @@ def _validate_filter_intent(raw: object) -> tuple[dict[str, Any], str]:
 
 
 def _snapshot_to_dict(snap: PRSnapshot, *, observed_at: float) -> dict[str, Any]:
-    return {
+    out: dict[str, Any] = {
         "pr_state": snap.pr_state,
         "merged": bool(snap.merged),
         "head_sha": snap.head_sha,
@@ -141,12 +141,15 @@ def _snapshot_to_dict(snap: PRSnapshot, *, observed_at: float) -> dict[str, Any]
         "provider": snap.provider,
         "observed_at": observed_at,
     }
+    if isinstance(snap.observation, dict):
+        out["observation"] = copy.deepcopy(snap.observation)
+    return out
 
 
 def _snapshot_changed(previous: dict[str, Any] | None, current: dict[str, Any]) -> bool:
     if previous is None:
         return True
-    keys = ("pr_state", "merged", "head_sha", "mergeable", "review_decision", "checks_state", "updated_at")
+    keys = ("pr_state", "merged", "head_sha", "mergeable", "review_decision", "checks_state", "updated_at", "observation")
     return any(previous.get(key) != current.get(key) for key in keys)
 
 
@@ -361,7 +364,7 @@ def _interprocess_lock(lock_path: Path, *, timeout: float = 5.0) -> Iterator[Non
                 break
             except OSError:
                 if time.monotonic() >= deadline:
-                    raise TimeoutError(f"dynamic subscription ledger lock timed out: {lock_path}")
+                    raise TimeoutError(f"dynamic subscription ledger lock timed out: {lock_path}") from None
                 time.sleep(0.01)
         yield
     finally:

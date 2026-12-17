@@ -41,7 +41,7 @@ def test_worktree_create_delegates_to_create_pr_with_mention_sanitization_and_pe
 
     monkeypatch.setattr(worktree_author, "run_command", fake_run)
     rc = cli.main([
-        "create", "--title", "Fix ping @alice", "--body", "cc @bob",
+        "create", "--worktrees-command", str(aw), "--title", "Fix ping @alice", "--body", "cc @bob",
         "--draft", "--topic", "auth", "--json",
     ])
     assert rc == 0
@@ -74,12 +74,12 @@ def test_project_flag_and_env_inject_project_into_worktrees_prefix(
         )
 
     monkeypatch.setattr(worktree_author, "run_command", fake_run)
-    assert cli.main(["--project", "my-proj", "status", "--json"]) == 0
+    assert cli.main(["--project", "my-proj", "status", "--worktrees-command", str(aw), "--json"]) == 0
     assert seen[0][:4] == [str(aw), "--project", "my-proj", "pr-status"]
     capsys.readouterr()
 
     monkeypatch.setenv(worktree_author.PROJECT_ENV, "env-proj")
-    assert cli.main(["status", "--all", "--format", "jsonl"]) == 0
+    assert cli.main(["status", "--worktrees-command", str(aw), "--all", "--format", "jsonl"]) == 0
     assert seen[1][:4] == [str(aw), "--project", "env-proj", "pr-status"]
     assert "--all" in seen[1]
     assert json.loads(capsys.readouterr().out.strip())["number"] == 9
@@ -107,7 +107,10 @@ def test_worktree_wait_resolves_active_pr_and_forwards_until_and_since(
         )
 
     monkeypatch.setattr(worktree_author, "run_command", fake_run)
-    rc = cli.main(["wait", "--until", "approved,merged", "--since", "cur-1", "--timeout", "5", "--json"])
+    rc = cli.main([
+        "wait", "--worktrees-command", str(aw), "--until", "approved,merged",
+        "--since", "cur-1", "--timeout", "5", "--json",
+    ])
     assert rc == 124
     assert seen[0][1:] == ["pr-status", "--no-live", "--json"]
     assert seen[1][1:] == [
@@ -148,7 +151,7 @@ def test_worktree_checks_reads_provider_neutral_snapshot_for_active_pr(
         )
 
     monkeypatch.setattr(worktree_author, "run_command", fake_run)
-    rc = cli.main(["checks", "--format", "jsonl"])
+    rc = cli.main(["checks", "--worktrees-command", str(aw), "--format", "jsonl"])
     assert rc == 0
     assert seen[1][1:] == ["pr-watch", "snapshot", "org/gitea-repo", "77", "--json"]
     row = json.loads(capsys.readouterr().out.strip())
@@ -175,15 +178,15 @@ def test_worktree_merge_supports_now_consent_all_and_active_pr_inference(
         return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({"merged": True}), stderr="")
 
     monkeypatch.setattr(worktree_author, "run_command", fake_run)
-    assert cli.main(["merge", "--now", "--json"]) == 0
+    assert cli.main(["merge", "--worktrees-command", str(aw), "--now", "--json"]) == 0
     assert seen[-1][1:] == ["pr-merge", "org/app", "88", "--now", "--json"]
     capsys.readouterr()
 
-    assert cli.main(["merge", "--consent", "--dry-run", "--json"]) == 0
+    assert cli.main(["merge", "--worktrees-command", str(aw), "--consent", "--dry-run", "--json"]) == 0
     assert seen[-1][1:] == ["pr-merge", "org/app", "88", "--dry-run", "--json"]
     capsys.readouterr()
 
-    assert cli.main(["merge", "--all", "--json"]) == 0
+    assert cli.main(["merge", "--worktrees-command", str(aw), "--all", "--json"]) == 0
     assert seen[-1][1:] == ["pr-merge", "--all", "--json"]
 
 
@@ -205,49 +208,49 @@ def test_worktree_push_update_ready_nudge_complete_abandon_and_simple_verbs(
         return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({"ok": True}), stderr="")
 
     monkeypatch.setattr(worktree_author, "run_command", fake_run)
-    assert cli.main(["push", "--json"]) == 0
+    assert cli.main(["push", "--worktrees-command", str(aw), "--json"]) == 0
     assert seen[-1][1:] == ["push-changes", "--json"]
 
-    assert cli.main(["update", "--push", "--json"]) == 0
+    assert cli.main(["update", "--worktrees-command", str(aw), "--push", "--json"]) == 0
     assert seen[-1][1:] == ["push-changes", "--json"]
 
-    assert cli.main(["ready", "--json"]) == 0
+    assert cli.main(["ready", "--worktrees-command", str(aw), "--json"]) == 0
     assert seen[-1][1:] == ["pr-ready", "--json"]
 
-    assert cli.main(["nudge", "--json"]) == 0
+    assert cli.main(["nudge", "--worktrees-command", str(aw), "--json"]) == 0
     assert seen[-1][1:] == ["pr-nudge", "--json"]
 
-    assert cli.main(["complete", "--dry-run", "--json"]) == 0
+    assert cli.main(["complete", "--worktrees-command", str(aw), "--dry-run", "--json"]) == 0
     assert seen[-1][1:] == ["pr-complete", "--dry-run", "--json"]
 
-    assert cli.main(["abandon", "--reason", "superseded", "--confirm", "--json"]) == 0
+    assert cli.main(["abandon", "--worktrees-command", str(aw), "--reason", "superseded", "--confirm", "--json"]) == 0
     assert seen[-1][1:] == ["pr-abandon", "--reason", "superseded", "--confirm", "--json"]
 
-    assert cli.main(["cursor"]) == 0
+    assert cli.main(["cursor", "--worktrees-command", str(aw)]) == 0
     assert seen[-1][1:] == ["pr-watch", "cursor", "org/app", "55"]
 
-    assert cli.main(["diff", "--json"]) == 0
+    assert cli.main(["diff", "--worktrees-command", str(aw), "--json"]) == 0
     assert seen[-1][1:] == ["pr-watch", "diff", "org/app", "55", "--json"]
 
-    assert cli.main(["threads", "--json"]) == 0
+    assert cli.main(["threads", "--worktrees-command", str(aw), "--json"]) == 0
     assert seen[-1][1:] == ["pr-watch", "threads", "org/app", "55", "--json"]
 
-    assert cli.main(["comment", "--body", "hi @reviewer", "--json"]) == 0
+    assert cli.main(["comment", "--worktrees-command", str(aw), "--body", "hi @reviewer", "--json"]) == 0
     assert seen[-1][1:3] == ["pr-comment", "hi `@reviewer`"]
 
-    assert cli.main(["review", "--approve", "--body", "lgtm @author", "--json"]) == 0
+    assert cli.main(["review", "--worktrees-command", str(aw), "--approve", "--body", "lgtm @author", "--json"]) == 0
     assert seen[-1][1:5] == ["pr-review", "--approve", "--body", "lgtm `@author`"]
 
-    assert cli.main(["research", "--repo", "org/app", "--json"]) == 0
+    assert cli.main(["research", "--worktrees-command", str(aw), "--repo", "org/app", "--json"]) == 0
     assert seen[-1][1:] == ["pr-research", "org/app", "--json"]
 
-    assert cli.main(["set", "--url", "https://example.invalid/1", "--number", "1", "--json"]) == 0
+    assert cli.main(["set", "--worktrees-command", str(aw), "--url", "https://example.invalid/1", "--number", "1", "--json"]) == 0
     assert seen[-1][1:] == ["set-pr", "--url", "https://example.invalid/1", "--number", "1", "--json"]
 
-    assert cli.main(["bar", "--json"]) == 0
+    assert cli.main(["bar", "--worktrees-command", str(aw), "--json"]) == 0
     assert seen[-1][1:] == ["pr", "bar", "--json"]
 
-    assert cli.main(["rounds", "--json"]) == 0
+    assert cli.main(["rounds", "--worktrees-command", str(aw), "--json"]) == 0
     assert seen[-1][1:] == ["pr", "rounds", "--json"]
     capsys.readouterr()
 
@@ -294,7 +297,7 @@ def test_update_auto_resolves_worktrees_command_and_active_pr_for_metadata(
     monkeypatch.setattr(native_author, "run_command", fake_native_run)
     monkeypatch.setattr(native_cli, "run_command", fake_native_run)
 
-    rc = cli.main(["update", "--title", "Updated title", "--json"])
+    rc = cli.main(["update", "--worktrees-command", str(aw), "--title", "Updated title", "--json"])
     assert rc == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["ok"] is True
@@ -313,7 +316,7 @@ def test_migration_map_forwards_create_pr_and_pr_watch(
         return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({"ok": True}), stderr="")
 
     monkeypatch.setattr(worktree_author, "run_command", fake_run)
-    assert cli.main(["create-pr", "--title", "Hello", "--json"]) == 0
+    assert cli.main(["create-pr", "--worktrees-command", str(aw), "--title", "Hello", "--json"]) == 0
     assert seen[-1][1] == "create-pr"
     err = capsys.readouterr().err
     assert "[CLI-RELEARN]" in err
@@ -373,7 +376,7 @@ def test_inferred_pr_number_refuses_explicit_mismatched_repo(
         pytest.fail("must refuse mismatched repo before dispatching mutation/read")
 
     monkeypatch.setattr(worktree_author, "run_command", fake_run)
-    rc = cli.main(["merge", "--repo", "org/b", "--now", "--json"])
+    rc = cli.main(["merge", "--worktrees-command", str(aw), "--repo", "org/b", "--now", "--json"])
     assert rc == 2
     assert "org/a" in json.loads(capsys.readouterr().out)["error"]
 
@@ -404,7 +407,7 @@ def test_worktree_mode_refuses_unsupported_or_dropped_protections(
     aw = _fake_aw(tmp_path)
     monkeypatch.setenv(worktree_author.WORKTREES_COMMAND_ENV, str(aw))
     monkeypatch.setattr(worktree_author, "run_command", lambda *_a, **_k: pytest.fail("must refuse"))
-    rc = cli.main(argv)
+    rc = cli.main([argv[0], "--worktrees-command", str(aw), *argv[1:]])
     assert rc == 2
     assert "error" in json.loads(capsys.readouterr().out)
 
@@ -427,7 +430,7 @@ def test_worktree_handlers_propagate_owned_cleanup_error_and_retain_temp_inputs(
 
     monkeypatch.setattr(worktree_author, "run_command", fail_cleanup)
     with pytest.raises(OwnedCleanupError):
-        cli.main(["create", "--title", "Fix", "--body-file", str(body_file), "--json"])
+        cli.main(["create", "--worktrees-command", str(aw), "--title", "Fix", "--body-file", str(body_file), "--json"])
     assert len(captured_body_paths) == 1
     assert captured_body_paths[0].exists()
     captured_body_paths[0].unlink(missing_ok=True)
@@ -470,17 +473,20 @@ def test_project_flag_rewrites_legacy_alias_and_pr_watch_translates_arguments(
         return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({"ok": True}), stderr="")
 
     monkeypatch.setattr(worktree_author, "run_command", fake_run)
-    assert cli.main(["--project", "demo", "create-pr", "--title", "Hi", "--json"]) == 0
+    assert cli.main(["--project", "demo", "create-pr", "--worktrees-command", str(aw), "--title", "Hi", "--json"]) == 0
     assert seen[-1][:4] == [str(aw), "--project", "demo", "create-pr"]
     assert "[CLI-RELEARN]" in capsys.readouterr().err
 
-    assert cli.main(["pr-watch", "wait", "org/repo", "42", "--until", "merged", "--timeout", "5", "--json"]) == 0
+    assert cli.main([
+        "pr-watch", "wait", "org/repo", "42", "--worktrees-command", str(aw),
+        "--until", "merged", "--timeout", "5", "--json",
+    ]) == 0
     assert seen[-1][1:] == [
         "pr-watch", "wait", "org/repo", "42", "--until", "merged", "--interval", "15.0", "--timeout", "5.0", "--json",
     ]
     capsys.readouterr()
 
-    assert cli.main(["pr-watch", "cursor", "org/repo", "42"]) == 0
+    assert cli.main(["pr-watch", "cursor", "org/repo", "42", "--worktrees-command", str(aw)]) == 0
     assert seen[-1][1:] == ["pr-watch", "cursor", "org/repo", "42"]
 
 
@@ -528,7 +534,7 @@ def test_update_push_with_empty_body_emits_one_combined_json_document(
     monkeypatch.setattr(native_author, "run_command", fake_native_run)
     monkeypatch.setattr(native_cli, "run_command", fake_native_run)
 
-    rc = cli.main(["update", "--push", "--body", "", "--json"])
+    rc = cli.main(["update", "--worktrees-command", str(aw), "--push", "--body", "", "--json"])
     assert rc == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["ok"] is True
@@ -541,7 +547,7 @@ def test_complete_partial_guarded_args_refuses_cleanly_and_passthrough_accepts_l
 ) -> None:
     aw = _fake_aw(tmp_path)
     monkeypatch.setenv(worktree_author.WORKTREES_COMMAND_ENV, str(aw))
-    rc = cli.main(["complete", "--repo", "org/repo", "--json"])
+    rc = cli.main(["complete", "--worktrees-command", str(aw), "--repo", "org/repo", "--json"])
     assert rc == 1
     payload = json.loads(capsys.readouterr().out)
     assert payload["status"] == "not-attempted"
@@ -554,10 +560,10 @@ def test_complete_partial_guarded_args_refuses_cleanly_and_passthrough_accepts_l
         return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({"ok": True}), stderr="")
 
     monkeypatch.setattr(worktree_author, "run_command", fake_run)
-    assert cli.main(["rounds", "--max-rounds", "3", "--json"]) == 0
+    assert cli.main(["rounds", "--worktrees-command", str(aw), "--max-rounds", "3", "--json"]) == 0
     assert seen[-1][1:] == ["pr", "rounds", "--max-rounds", "3", "--json"]
 
-    assert cli.main(["bar", "--", "--reviewer", "someone"]) == 0
+    assert cli.main(["bar", "--worktrees-command", str(aw), "--", "--reviewer", "someone"]) == 0
     assert seen[-1][1:] == ["pr", "bar", "--reviewer", "someone"]
 
 
@@ -582,15 +588,15 @@ def test_round3_create_no_open_with_head_config_refusal_ready_abandon_mismatch_a
         pytest.fail(f"must not mutate mismatched repo: {argv}")
 
     monkeypatch.setattr(worktree_author, "run_command", fake_active_a)
-    assert cli.main(["ready", "--repo", "org/b", "--json"]) == 2
+    assert cli.main(["ready", "--worktrees-command", str(aw), "--repo", "org/b", "--json"]) == 2
     assert "org/a" in json.loads(capsys.readouterr().out)["error"]
-    assert cli.main(["abandon", "--repo", "org/b", "--reason", "dup", "--confirm", "--json"]) == 2
+    assert cli.main(["abandon", "--worktrees-command", str(aw), "--repo", "org/b", "--reason", "dup", "--confirm", "--json"]) == 2
     assert "org/a" in json.loads(capsys.readouterr().out)["error"]
 
     monkeypatch.setattr(worktree_author, "run_command", lambda *_a, **_k: pytest.fail("must refuse --config"))
-    assert cli.main(["comment", "--body", "hi", "--config", "policy.yaml", "--json"]) == 2
+    assert cli.main(["comment", "--worktrees-command", str(aw), "--body", "hi", "--config", "policy.yaml", "--json"]) == 2
     assert "--config" in json.loads(capsys.readouterr().out)["error"]
-    assert cli.main(["ready", "--config", "policy.yaml", "--json"]) == 2
+    assert cli.main(["ready", "--worktrees-command", str(aw), "--config", "policy.yaml", "--json"]) == 2
     assert "--config" in json.loads(capsys.readouterr().out)["error"]
 
     seen: list[list[str]] = []
@@ -600,19 +606,19 @@ def test_round3_create_no_open_with_head_config_refusal_ready_abandon_mismatch_a
         return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({"ok": True}), stderr="")
 
     monkeypatch.setattr(worktree_author, "run_command", fake_ok)
-    assert cli.main(["pr-comment", "hello", "--json"]) == 0
+    assert cli.main(["pr-comment", "hello", "--worktrees-command", str(aw), "--json"]) == 0
     assert seen[-1][1:3] == ["pr-comment", "hello"]
     capsys.readouterr()
 
-    assert cli.main(["pr-research", "org/app", "--json"]) == 0
+    assert cli.main(["pr-research", "org/app", "--worktrees-command", str(aw), "--json"]) == 0
     assert seen[-1][1:] == ["pr-research", "org/app", "--json"]
     capsys.readouterr()
 
     monkeypatch.setattr(worktree_author, "run_command", lambda *_a, **_k: pytest.fail("must refuse"))
-    assert cli.main(["update", "--push", "--number", "7", "--json"]) == 2
+    assert cli.main(["update", "--worktrees-command", str(aw), "--push", "--number", "7", "--json"]) == 2
     assert "--number" in json.loads(capsys.readouterr().out)["error"]
-    assert cli.main(["abandon", "--creation", "", "--reason", "dup", "--confirm", "--json"]) == 2
+    assert cli.main(["abandon", "--worktrees-command", str(aw), "--creation", "", "--reason", "dup", "--confirm", "--json"]) == 2
     assert "--creation" in json.loads(capsys.readouterr().out)["error"]
     with pytest.raises(SystemExit) as exc_info:
-        cli.main(["abandon", "--number", "7", "--creation", "abc", "--reason", "dup", "--confirm"])
+        cli.main(["abandon", "--worktrees-command", str(aw), "--number", "7", "--creation", "abc", "--reason", "dup", "--confirm"])
     assert exc_info.value.code == 2

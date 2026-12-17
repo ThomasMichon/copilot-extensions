@@ -17,22 +17,15 @@ from agent_procutil import no_window_kwargs
 from agent_procutil.daemon_instances import DaemonInstanceSpec, daemon_entrypoint
 
 from . import __version__
-from .cli_output import render_status as _untyped_render_status
 from .cli_output import version as _cmd_version
 from .github_contract import validate_repo_slug as _validate_repo_slug
-from .github_peer import STATUS_QUERY as _STATUS_QUERY
 from .github_peer import WATCH_QUERY as _WATCH_QUERY
 from .github_peer import claimant_subprocess_env as _claimant_subprocess_env
 from .github_peer import clean_gh_text as _clean_gh_text
-from .github_peer import create_pr_args as _create_pr_args
-from .github_peer import create_result_from_output as _create_result_from_output
 from .github_peer import graphql_pr_args as _graphql_pr_args
-from .github_peer import merge_pr_args as _merge_pr_args
-from .github_peer import merge_result_from_output as _merge_result_from_output
 from .github_peer import parse_gh_json as _parse_gh_json
 from .github_peer import reject_ambient_auth_diagnostic as _reject_ambient_auth_diagnostic
 from .github_peer import resolve_strict_github_prefix as _resolve_strict_github_prefix
-from .github_peer import status_from_payload as _status_from_payload
 from .github_peer import validate_claimant_dir as _validate_claimant_dir
 from .github_peer import watch_snapshot_from_payload as _watch_snapshot_from_payload
 from .watch_contract import PRSnapshot
@@ -40,9 +33,6 @@ from .watch_contract import PRSnapshot
 if TYPE_CHECKING:
     from .watch_invocation import WatchInvocation
 
-_render_status = cast(Callable[[dict[str, Any]], str], _untyped_render_status)
-
-_WAIT_TERMINAL_STATES = frozenset({"MERGED", "CLOSED"})
 _WATCH_HANDLER_DRAIN_TIMEOUT_S = 5.0
 _WATCH_RESTART_STOP_TIMEOUT_S = 45.0
 _WATCH_INVOCATION: WatchInvocation | None = None
@@ -137,9 +127,36 @@ def _watch_native_snapshot(repo: str, number: int, command: str) -> PRSnapshot:
     return fetch_snapshot(repo, number, command, prefix=_agent_worktrees_prefix())
 
 
+def _state_root() -> Path:
+    from .standalone_subscriptions import resolve_state_root
+
+    return resolve_state_root(_WATCH_INVOCATION)
+
+
+def _best_effort_journal_pr_claim(
+    worktree_id: str, url: str, *, note: str, claimant_dir: Path | None = None,
+) -> str | None:
+    """Journal a PR claim onto ``worktree_id`` when ``agent-worktrees`` is installed.
+
+    Returns a diagnostic string (not ``None``) when ``agent-worktrees`` is absent
+    so standalone callers surface ``claim_warning`` instead of falsely reporting
+    ``claimed_by`` without having written a Worktrees claim.
+    """
+    if _WATCH_INVOCATION is None and shutil.which("agent-worktrees") is None:
+        return "agent-worktrees command not found on PATH"
+    return _journal_pr_claim(worktree_id, url, note=note, claimant_dir=claimant_dir)
+
+
 def _github_status(repo: str, number: int) -> dict[str, Any]:
-    payload = _run_agent_worktrees_gh(repo, _graphql_pr_args(repo, number, _STATUS_QUERY))
-    return _status_from_payload(repo, number, payload)
+    from .standalone_cli import fetch_status_standalone
+
+    return fetch_status_standalone(
+        repo, number, watch_request=_watch_request, state_root=_state_root(),
+    )
+
+
+_DEFAULT_GITHUB_STATUS = _github_status
+_DEFAULT_RUN_AGENT_WORKTREES_GH = _run_agent_worktrees_gh
 
 
 def _peer_prefix_factory() -> Callable[[], list[str]] | None:
@@ -147,78 +164,76 @@ def _peer_prefix_factory() -> Callable[[], list[str]] | None:
 
 
 def _cmd_worktree_simple(args: argparse.Namespace) -> int:
-    from .worktree_author import run_worktree_simple
+    if getattr(args, "worktrees_command", None) is not None:
+        from .worktree_author import run_worktree_simple
 
-    return run_worktree_simple(
-        args, prefix_factory=_peer_prefix_factory(), command_resolver=_agent_worktrees_command,
-    )
+        return run_worktree_simple(
+            args, prefix_factory=_peer_prefix_factory(), command_resolver=_agent_worktrees_command,
+        )
+    from .standalone_mutations import dispatch_standalone_verb
+
+    return dispatch_standalone_verb(args, watch_request=_watch_request, state_root=_state_root())
 
 
 def _cmd_status(args: argparse.Namespace) -> int:
-    from .worktree_author import resolve_project, run_worktree_status
+    if getattr(args, "worktrees_command", None) is not None:
+        if (
+            args.repo is None or args.number is None
+            or any(getattr(args, f, False) for f in ("all", "no_live", "threads", "resolve_threads"))
+        ):
+            from .worktree_author import run_worktree_status
 
-    if (
-        args.repo is None
-        or args.number is None
-        or getattr(args, "all", False)
-        or getattr(args, "no_live", False)
-        or getattr(args, "threads", False)
-        or getattr(args, "resolve_threads", False)
-        or resolve_project(args) is not None
-    ):
-        return run_worktree_status(
-            args, prefix_factory=_peer_prefix_factory(), command_resolver=_agent_worktrees_command,
-        )
-    if args.worktrees_command is not None:
+            return run_worktree_status(
+                args, prefix_factory=_peer_prefix_factory(), command_resolver=_agent_worktrees_command,
+            )
         return _cmd_native(args)
-    raw_fmt = getattr(args, "out_format", None)
-    want_json = bool(args.json or raw_fmt in {"json", "jsonl"})
-    try:
-        from .master_cli import installation_state_root, status_from_args
-        status = status_from_args(args, state_root=installation_state_root(_WATCH_INVOCATION))
-        if status is None:
-            status = _github_status(args.repo, args.number)
-    except (RuntimeError, ValueError, OSError) as exc:
-        if want_json:
-            print(json.dumps({"error": str(exc), "repo": args.repo, "number": args.number}))
-        else:
-            print(f"agent-pull-requests: {exc}", file=sys.stderr)
-        return 1
-    from .cli_convergence import emit_status_formatted
+    from .standalone_cli import run_status
 
-    emit_status_formatted(
-        status, raw_fmt=raw_fmt, json_flag=bool(args.json), render_fn=_render_status
+    override = _github_status if _github_status is not _DEFAULT_GITHUB_STATUS else None
+    return run_status(
+        args, watch_request=_watch_request, state_root=_state_root(), status_override=override,
     )
-    return 0
 
 
 def _cmd_list(args: argparse.Namespace) -> int:
-    from .cli_convergence import run_list
+    if _run_agent_worktrees_gh is not _DEFAULT_RUN_AGENT_WORKTREES_GH:
+        from .cli_convergence import run_list
 
-    return run_list(args, gh_runner=_run_agent_worktrees_gh)
+        return run_list(args, gh_runner=_run_agent_worktrees_gh)
+    from .standalone_cli import run_list as run_standalone_list
+
+    return run_standalone_list(args, watch_request=_watch_request, state_root=_state_root())
 
 
 def _cmd_checks(args: argparse.Namespace) -> int:
-    from .worktree_author import resolve_project, run_worktree_checks
+    if getattr(args, "worktrees_command", None) is not None:
+        from .worktree_author import run_worktree_checks
 
-    if (
-        args.repo is None
-        or args.number is None
-        or getattr(args, "worktrees_command", None) is not None
-        or resolve_project(args) is not None
-    ):
         return run_worktree_checks(
             args, prefix_factory=_peer_prefix_factory(), command_resolver=_agent_worktrees_command,
         )
-    from .cli_convergence import run_checks
+    if _run_agent_worktrees_gh is not _DEFAULT_RUN_AGENT_WORKTREES_GH:
+        from .cli_convergence import run_checks
 
-    return run_checks(args, gh_runner=_run_agent_worktrees_gh)
+        return run_checks(args, gh_runner=_run_agent_worktrees_gh)
+    from .standalone_cli import run_checks as run_standalone_checks
+
+    return run_standalone_checks(args, watch_request=_watch_request, state_root=_state_root())
 
 
 def _cmd_native(args: argparse.Namespace) -> int:
-    from .native_cli import run
+    if getattr(args, "worktrees_command", None) is not None or args.command in (
+        "associations", "cancel-creation",
+    ):
+        from .native_cli import run
 
-    return run(args, prefix_factory=_agent_worktrees_prefix if _WATCH_INVOCATION is not None else None)
+        return run(
+            args,
+            prefix_factory=_agent_worktrees_prefix if _WATCH_INVOCATION is not None else None,
+        )
+    from .standalone_mutations import dispatch_standalone_verb
+
+    return dispatch_standalone_verb(args, watch_request=_watch_request, state_root=_state_root())
 
 
 def _run_agent_worktrees_raw(
@@ -300,151 +315,143 @@ def _journal_pr_claim(
 def _github_create(
     repo: str, head: str, base: str | None, title: str, body: str, draft: bool
 ) -> dict[str, Any]:
-    proc = _run_agent_worktrees_gh_raw(repo, _create_pr_args(repo, head, base, title, body, draft))
-    _reject_ambient_auth_diagnostic(proc.stdout)
-    _reject_ambient_auth_diagnostic(proc.stderr)
-    if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout).strip() or "unknown gh failure"
-        raise RuntimeError(detail)
-    return _create_result_from_output(repo, head, base, title, draft, proc.stdout, proc.stderr)
+    from .standalone_mutations import create_via_driver
+
+    return create_via_driver(repo, head, base, title, body, draft)
+
+
+_DEFAULT_GITHUB_CREATE = _github_create
+_DEFAULT_RESOLVE_CLAIMANT = _resolve_claimant_worktree_id
+_DEFAULT_RUN_WORKTREES_RAW = _run_agent_worktrees_raw
 
 
 def _cmd_create(args: argparse.Namespace) -> int:
-    if args.head is None:
-        from .worktree_author import run_worktree_create
+    if getattr(args, "worktrees_command", None) is not None:
+        if args.head is None:
+            from .worktree_author import run_worktree_create
 
-        return run_worktree_create(
-            args, prefix_factory=_peer_prefix_factory(), command_resolver=_agent_worktrees_command,
-        )
-    if not args.repo or not args.title:
-        msg = "creating a pull request with --head requires both --repo and --title"
-        print(json.dumps({"error": msg}) if args.json else f"agent-pull-requests: {msg}", file=sys.stdout if args.json else sys.stderr)
-        return 2
-    wt_only = [
-        flag for attr, flag in (
-            ("no_open", "--no-open"),
-            ("branch", "--branch"),
-            ("topic", "--topic"),
-            ("new", "--new"),
-            ("no_attribution", "--no-attribution"),
-            ("confirm_fork", "--confirm-fork"),
-        )
-        if getattr(args, attr, False)
-    ]
-    if wt_only:
-        msg = f"{', '.join(wt_only)} cannot be used with --head; omit --head for local worktree creation"
-        print(json.dumps({"error": msg, "repo": args.repo}) if args.json else f"agent-pull-requests: {msg}", file=sys.stdout if args.json else sys.stderr)
-        return 2
-    from .cli_convergence import run_converged_create
+            return run_worktree_create(
+                args, prefix_factory=_peer_prefix_factory(), command_resolver=_agent_worktrees_command,
+            )
+        from .cli_convergence import run_converged_create
 
-    return run_converged_create(
+        return run_converged_create(
+            args,
+            native_runner=_cmd_native,
+            validate_claimant_dir=_validate_claimant_dir,
+            resolve_claimant=_resolve_claimant_worktree_id,
+            claimant_refusal=_CLAIMANT_REFUSAL,
+            github_create=_github_create,
+            journal_claim=_journal_pr_claim,
+        )
+    if args.head is not None and (
+        _github_create is not _DEFAULT_GITHUB_CREATE
+        or _resolve_claimant_worktree_id is not _DEFAULT_RESOLVE_CLAIMANT
+        or _run_agent_worktrees_raw is not _DEFAULT_RUN_WORKTREES_RAW
+    ):
+        if not args.repo or not args.title:
+            msg = "creating a pull request with --head requires both --repo and --title"
+            print(json.dumps({"error": msg}) if args.json else f"agent-pull-requests: {msg}", file=sys.stdout if args.json else sys.stderr)
+            return 2
+        wt_only = [
+            flag for attr, flag in (
+                ("no_open", "--no-open"), ("branch", "--branch"), ("topic", "--topic"),
+                ("new", "--new"), ("no_attribution", "--no-attribution"), ("confirm_fork", "--confirm-fork"),
+            )
+            if getattr(args, attr, False)
+        ]
+        if wt_only:
+            msg = f"{', '.join(wt_only)} cannot be used with --head; omit --head for local worktree creation"
+            print(json.dumps({"error": msg, "repo": args.repo}) if args.json else f"agent-pull-requests: {msg}", file=sys.stdout if args.json else sys.stderr)
+            return 2
+        from .cli_convergence import run_converged_create
+
+        return run_converged_create(
+            args,
+            native_runner=_cmd_native,
+            validate_claimant_dir=_validate_claimant_dir,
+            resolve_claimant=_resolve_claimant_worktree_id,
+            claimant_refusal=_CLAIMANT_REFUSAL,
+            github_create=_github_create,
+            journal_claim=_journal_pr_claim,
+        )
+    from .standalone_create_merge import run_create
+
+    return run_create(
         args,
-        native_runner=_cmd_native,
-        validate_claimant_dir=_validate_claimant_dir,
-        resolve_claimant=_resolve_claimant_worktree_id,
-        claimant_refusal=_CLAIMANT_REFUSAL,
-        github_create=_github_create,
-        journal_claim=_journal_pr_claim,
+        watch_request=_watch_request,
+        state_root=_state_root(),
+        journal_claim=_best_effort_journal_pr_claim,
     )
 
 
 def _github_merge(
     repo: str, number: int, method: str, auto: bool, delete_branch: bool
 ) -> dict[str, Any]:
-    proc = _run_agent_worktrees_gh_raw(
-        repo, _merge_pr_args(repo, number, method, auto, delete_branch),
-    )
-    _reject_ambient_auth_diagnostic(proc.stdout)
-    _reject_ambient_auth_diagnostic(proc.stderr)
-    if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout).strip() or "unknown gh failure"
-        raise RuntimeError(detail)
-    return _merge_result_from_output(repo, number, method, auto, proc.stdout, proc.stderr)
+    from .standalone_mutations import merge_via_driver
+
+    return merge_via_driver(repo, number, method, auto, delete_branch)
+
+
+_DEFAULT_GITHUB_MERGE = _github_merge
 
 
 def _cmd_merge(args: argparse.Namespace) -> int:
-    from .worktree_author import resolve_project, run_worktree_merge
+    if getattr(args, "worktrees_command", None) is not None:
+        if args.repo is None or args.number is None or getattr(args, "all", False):
+            from .worktree_author import run_worktree_merge
 
-    if (
-        args.repo is None
-        or args.number is None
-        or getattr(args, "all", False)
-        or (
-            args.worktrees_command is None
-            and (getattr(args, "now", False) or resolve_project(args) is not None)
-        )
-    ):
-        return run_worktree_merge(
-            args, prefix_factory=_peer_prefix_factory(), command_resolver=_agent_worktrees_command,
-        )
-    from .cli_convergence import run_converged_merge
+            return run_worktree_merge(
+                args, prefix_factory=_peer_prefix_factory(), command_resolver=_agent_worktrees_command,
+            )
+        from .cli_convergence import run_converged_merge
 
-    return run_converged_merge(
+        return run_converged_merge(
+            args,
+            native_runner=_cmd_native,
+            github_merge=_github_merge,
+        )
+    if _github_merge is not _DEFAULT_GITHUB_MERGE and args.repo is not None and args.number is not None:
+        from .cli_convergence import run_converged_merge
+
+        return run_converged_merge(
+            args,
+            native_runner=_cmd_native,
+            github_merge=_github_merge,
+        )
+    from .standalone_mutations import run_merge
+
+    return run_merge(
         args,
-        native_runner=_cmd_native,
-        github_merge=_github_merge,
+        watch_request=_watch_request,
+        state_root=_state_root(),
     )
 
 
 def _cmd_wait(args: argparse.Namespace) -> int:
-    from .worktree_author import resolve_project, run_worktree_wait
+    if getattr(args, "worktrees_command", None) is not None:
+        if (
+            args.repo is None
+            or args.number is None
+            or getattr(args, "until", None) is not None
+            or getattr(args, "since", None) is not None
+        ):
+            from .worktree_author import run_worktree_wait
 
-    if (
-        args.repo is None
-        or args.number is None
-        or getattr(args, "until", None) is not None
-        or getattr(args, "since", None) is not None
-        or resolve_project(args) is not None
-    ):
-        return run_worktree_wait(
-            args, prefix_factory=_peer_prefix_factory(), command_resolver=_agent_worktrees_command,
-        )
-    if args.worktrees_command is not None:
-        return _cmd_native(args)
-    from .master_cli import installation_state_root, resolve_client_for_args, status_from_args
-
-    deadline = time.monotonic() + args.timeout
-    status: dict[str, Any] | None = None
-    timed_out = False
-    try:
-        master_client = resolve_client_for_args(
-            args, state_root=installation_state_root(_WATCH_INVOCATION),
-        )
-    except (RuntimeError, ValueError, OSError) as exc:
-        if args.json:
-            print(json.dumps({"error": str(exc), "repo": args.repo, "number": args.number}))
-        else:
-            print(f"agent-pull-requests: {exc}", file=sys.stderr)
-        return 1
-    while True:
-        try:
-            status = (
-                status_from_args(args, client=master_client)
-                if master_client is not None else None
+            return run_worktree_wait(
+                args, prefix_factory=_peer_prefix_factory(), command_resolver=_agent_worktrees_command,
             )
-            if status is None:
-                status = _github_status(args.repo, args.number)
-        except (RuntimeError, ValueError, OSError) as exc:
-            if args.json:
-                print(json.dumps({"error": str(exc), "repo": args.repo, "number": args.number}))
-            else:
-                print(f"agent-pull-requests: {exc}", file=sys.stderr)
-            return 1
-        if status["state"] in _WAIT_TERMINAL_STATES:
-            break
-        if time.monotonic() >= deadline:
-            timed_out = True
-            break
-        time.sleep(args.interval)
-    assert status is not None
-    if args.json:
-        print(json.dumps({**status, "timedOut": timed_out}, indent=2, sort_keys=True))
-    else:
-        print(_render_status(status))
-        print(f"timed out:       {'yes' if timed_out else 'no'}")
-    if timed_out:
-        return 3
-    return 0 if status["state"] == "MERGED" else 1
+        return _cmd_native(args)
+    from .standalone_cli import run_wait
+
+    override = _github_status if _github_status is not _DEFAULT_GITHUB_STATUS else None
+    return run_wait(
+        args,
+        watch_request=_watch_request,
+        state_root=_state_root(),
+        status_override=override,
+        sleep_fn=time.sleep,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -983,6 +990,11 @@ def main(
     )
     consumer_telemetry.note_validated_invocation(_WATCH_INVOCATION)
     try:
+        if getattr(args, "worktrees_command", None) is not None:
+            from .worktree_author_parsers import reject_peer_binding_overrides
+
+            if (err_rc := reject_peer_binding_overrides(args)) is not None:
+                return err_rc
         return cast(Callable[[argparse.Namespace], int], args.handler)(args)
     finally:
         _WATCH_INVOCATION = previous

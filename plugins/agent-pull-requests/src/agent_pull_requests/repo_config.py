@@ -60,11 +60,19 @@ class ResolvedRepoConfig:
     default_branch: str = "main"
     reviewer: str = ""
     review_blocking: bool = False
+    approval_required: bool = True
     automerge_label: str = ""
     hold_labels: tuple[str, ...] = ()
     wip_title_prefixes: tuple[str, ...] = ()
     merge_actor: str = ""
+    self_approve: bool = False
+    pr_enabled: bool | None = None
+    has_roles: bool = False
+    protected_branches: tuple[str, ...] = ()
+    strategy: str = ""
+    fork_enabled: bool = False
     required_body_sections: tuple[str, ...] = ()
+    publication_checks: tuple[str, ...] = ()
     source_attribution: bool | str = "codename"
     auto_open: bool = False
     project: str = ""
@@ -829,19 +837,26 @@ def resolve_repo_config(
         remote_for_inference, gitea_hosts=gitea_hosts,
     )
 
-    resolved_protocol = (
-        explicit_proto
-        or normalize_protocol(merged_pr.get("provider"))
+    configured_protocol = (
+        normalize_protocol(merged_pr.get("provider"))
         or inferred_proto
         or (checkout_proto if checkout_matches_target else None)
         or "github"
     )
-    resolved_api = _validate_api_base(
-        explicit_api
-        or str(merged_pr.get("api_base") or "").strip()
+    configured_api = _validate_api_base(
+        str(merged_pr.get("api_base") or "").strip()
         or inferred_api
         or (checkout_norm_api if checkout_matches_target else "")
     )
+    resolved_protocol = explicit_proto or configured_protocol
+    resolved_api = _validate_api_base(explicit_api) if explicit_api else configured_api
+    # Never carry configured forge credentials across an explicit protocol or endpoint override.
+    override_mismatches_binding = (
+        (explicit_proto is not None and explicit_proto != configured_protocol)
+        or (bool(explicit_api) and resolved_api != configured_api)
+    )
+    if override_mismatches_binding:
+        source = "inferred"
     default_branch = str(
         machine_repo.get("default_branch")
         or project_cfg.get("default_branch")
@@ -861,21 +876,78 @@ def resolve_repo_config(
         raw_attr if isinstance(raw_attr, (bool, str)) else "codename"
     )
 
+    raw_pub_checks = merged_pr.get("publication_checks")
+    pub_checks: tuple[str, ...]
+    if isinstance(raw_pub_checks, dict):
+        pub_checks = tuple(
+            str(k) for k, v in raw_pub_checks.items()
+            if isinstance(k, str) and k and v not in (False, None, "")
+        )
+    elif isinstance(raw_pub_checks, (list, tuple)):
+        pub_checks = tuple(
+            str(item.get("name") or item.get("kind") or "check")
+            if isinstance(item, dict)
+            else str(item)
+            for item in raw_pub_checks
+            if item
+        )
+    elif raw_pub_checks:
+        pub_checks = (str(raw_pub_checks),)
+    else:
+        pub_checks = ()
+
+    review_blocking = bool(merged_pr.get("review_blocking", False))
+    approval_required = (
+        bool(merged_pr["approval_required"])
+        if "approval_required" in merged_pr and merged_pr["approval_required"] is not None
+        else True
+    )
+    token_command = "" if override_mismatches_binding else str(merged_pr.get("token_command") or "").strip()
+    token_env = "" if override_mismatches_binding else str(merged_pr.get("token_env") or "").strip()
+
+    raw_fork = merged_pr.get("fork")
+    fork_enabled = bool(raw_fork.get("enabled", False)) if isinstance(raw_fork, dict) else bool(raw_fork)
+    strategy = str(merged_pr.get("strategy") or "").strip()
+    pr_enabled: bool | None = (
+        bool(merged_pr.get("enabled", False)) or bool(merged_pr.get("required", False))
+        if ("enabled" in merged_pr or "required" in merged_pr)
+        else None
+    )
+    self_approve = bool(merged_pr.get("self_approve", False))
+    raw_roles = merged_pr.get("roles")
+    has_roles = isinstance(raw_roles, dict) and bool(raw_roles)
+    raw_protected = (
+        machine_repo.get("protected_branches")
+        or project_cfg.get("protected_branches")
+        or inrepo_cfg.get("protected_branches")
+        or global_cfg.get("protected_branches")
+    )
+    parsed_protected = _as_str_tuple(raw_protected)
+    protected_branches = parsed_protected if parsed_protected else ((default_branch,) if default_branch else ())
+
     return ResolvedRepoConfig(
         repo=effective_repo,
         protocol=resolved_protocol,
         perspective=resolved_perspective,
         api_base=resolved_api,
-        token_command=str(merged_pr.get("token_command") or "").strip(),
-        token_env=str(merged_pr.get("token_env") or "").strip(),
+        token_command=token_command,
+        token_env=token_env,
         default_branch=default_branch,
         reviewer=str(merged_pr.get("reviewer") or "").strip(),
-        review_blocking=bool(merged_pr.get("review_blocking", False)),
+        review_blocking=review_blocking,
+        approval_required=approval_required,
         automerge_label=str(merged_pr.get("automerge_label") or "").strip(),
         hold_labels=_as_str_tuple(merged_pr.get("hold_labels")),
         wip_title_prefixes=_as_str_tuple(merged_pr.get("wip_title_prefixes")),
         merge_actor=str(merged_pr.get("merge_actor") or "").strip(),
+        self_approve=self_approve,
+        pr_enabled=pr_enabled,
+        has_roles=has_roles,
+        protected_branches=protected_branches,
+        strategy=strategy,
+        fork_enabled=fork_enabled,
         required_body_sections=_as_str_tuple(merged_pr.get("required_body_sections")),
+        publication_checks=pub_checks,
         source_attribution=source_attribution,
         auto_open=bool(merged_pr.get("auto_open", False)),
         project=matched_project,

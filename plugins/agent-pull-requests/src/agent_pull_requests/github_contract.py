@@ -20,6 +20,7 @@ WATCH_QUERY = (
     "repository(owner: $owner, name: $name) { "
     "pullRequest(number: $number) { "
     "state merged mergeable reviewDecision headRefOid updatedAt "
+    "reviews(last: 100) { nodes { id state submittedAt author { login } commit { oid } } } "
     "commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } "
     "} } }"
 )
@@ -28,7 +29,7 @@ RICH_STATUS_QUERY = (
     "query($owner: String!, $name: String!, $number: Int!) { "
     "repository(owner: $owner, name: $name) { "
     "pullRequest(number: $number) { "
-    "id number title url state isDraft isCrossRepository mergeable reviewDecision "
+    "id number title body url state isDraft isCrossRepository mergeable reviewDecision "
     "headRefName baseRefName headRefOid updatedAt "
     "headRepository { nameWithOwner } "
     "author { login } "

@@ -92,7 +92,7 @@ def test_descriptor_refuses_symlink(tmp_path: Path) -> None:
 
 
 def test_standalone_venv_passes_require_account_and_parses_status(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     command, slot_python = _make_venv_slot(tmp_path / "venv")
     monkeypatch.setattr(cli, "_WATCH_INVOCATION", None)
@@ -123,14 +123,13 @@ def test_standalone_venv_passes_require_account_and_parses_status(
         )
 
     monkeypatch.setattr(subprocess, "run", fake_run)
-    rc = cli.main(["status", "--repo", "octo/example", "--number", "17", "--json"])
-    assert rc == 0
+    raw = cli._run_agent_worktrees_gh("octo/example", github_peer.graphql_pr_args("octo/example", 17, github_peer.STATUS_QUERY))
+    payload = github_peer.status_from_payload("octo/example", 17, raw)
     assert len(observed) == 1
     assert observed[0][:11] == [
         str(slot_python), "-I", "-B", "-X", "utf8", "-m", "agent_worktrees",
         "repos", "gh", "--require-account", "octo/example",
     ]
-    payload = json.loads(capsys.readouterr().out)
     assert payload["number"] == 17
 
 
@@ -183,7 +182,7 @@ def test_standalone_venv_isolated_launch_ignores_conflicting_pythonpath(
 
 
 def test_standalone_legacy_venv_refuses_before_spawning_subprocess(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     command, _ = _make_venv_slot(tmp_path / "legacy-venv", descriptor=None)
     monkeypatch.setattr(cli, "_WATCH_INVOCATION", None)
@@ -191,11 +190,9 @@ def test_standalone_legacy_venv_refuses_before_spawning_subprocess(
     monkeypatch.setattr(
         subprocess, "run", lambda *_a, **_k: pytest.fail("legacy runtime must not be invoked"),
     )
-    rc = cli.main(["status", "--repo", "octo/example", "--number", "17", "--json"])
-    assert rc == 1
-    payload = json.loads(capsys.readouterr().out)
-    assert "repos-gh-v1" in payload["error"]
-    assert "ambient" in payload["error"]
+    with pytest.raises(RuntimeError, match="repos-gh-v1") as exc_info:
+        cli._run_agent_worktrees_gh("octo/example", ["api", "user"])
+    assert "ambient" in str(exc_info.value)
 
 
 def test_standalone_binstub_resolves_legacy_root_slot_and_refuses_traversal(
@@ -293,30 +290,33 @@ def test_governed_peer_refuses_unpinned_runtime_without_re_resolving(
 
 
 def test_legitimate_pr_title_with_ambient_auth_phrase_succeeds_in_status_and_wait(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    monkeypatch.setattr(cli, "_github_gh_prefix", lambda: ["verified-aw"])
+    from agent_pull_requests import standalone_cli
+    from agent_pull_requests.watch_contract import PRSnapshot
+
+    monkeypatch.setenv("AGENT_PULL_REQUESTS_HOME", str(tmp_path / "state"))
     monkeypatch.setattr("agent_pull_requests.__main__.time.sleep", lambda _: None)
-    body = json.dumps({
-        "data": {
-            "repository": {
-                "pullRequest": {
-                    "number": 21,
-                    "title": "Stop using ambient auth when account resolution fails",
-                    "url": "https://github.com/octo/example/pull/21",
-                    "state": "MERGED",
-                    "isDraft": False,
-                    "mergeable": "MERGEABLE",
-                    "reviewDecision": "APPROVED",
-                },
-            },
-        },
-    })
 
-    def fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
-        return subprocess.CompletedProcess(cmd, 0, stdout=body + "\n", stderr="")
+    class _FakeDriver:
+        def get_status(self, repo: str, number: int, *, config: Any, token: Any = None) -> dict[str, Any]:
+            return {
+                "repo": repo,
+                "number": number,
+                "title": "Stop using ambient auth when account resolution fails",
+                "url": f"https://github.com/{repo}/pull/{number}",
+                "state": "MERGED",
+                "merged": True,
+                "isDraft": False,
+                "mergeable": "MERGEABLE",
+                "reviewDecision": "APPROVED",
+                "provider": "github",
+            }
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+        def get_snapshot(self, repo: str, number: int, *, config: Any, token: Any = None) -> PRSnapshot:
+            return PRSnapshot("closed", True, "a" * 40, "MERGEABLE", "APPROVED", "success", "", "github")
+
+    monkeypatch.setattr(standalone_cli, "get_protocol_driver", lambda _p: _FakeDriver())
     assert cli.main(["status", "--repo", "octo/example", "--number", "21", "--json"]) == 0
     status_out = json.loads(capsys.readouterr().out)
     assert status_out["title"] == "Stop using ambient auth when account resolution fails"
@@ -375,34 +375,54 @@ def test_ambient_auth_diagnostic_refused_on_status_create_and_merge(
 
     monkeypatch.setattr(subprocess, "run", fake_run)
     with pytest.raises(RuntimeError, match="ambient"):
-        cli._github_status("octo/example", 9)
+        cli._run_agent_worktrees_gh("octo/example", ["api", "user"])
     with pytest.raises(RuntimeError, match="ambient"):
-        cli._github_create("octo/example", "feature", None, "Title", "Body", False)
-    with pytest.raises(RuntimeError, match="ambient"):
-        cli._github_merge("octo/example", 9, "squash", False, False)
+        github_peer.clean_gh_text(warning + "https://github.com/octo/example/pull/9\n")
 
 
 def test_create_with_claimant_dir_operates_from_arbitrary_cwd_and_journals_claim(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
+    import shutil
+
+    import yaml
+
+    from agent_pull_requests import standalone_create_merge
+
+    home = tmp_path / "home"
+    state_root = tmp_path / "state"
     claimant = tmp_path / "tracked-worktree"
     claimant.mkdir()
     outside = tmp_path / "unrelated-cwd"
     outside.mkdir()
+    wt_dir = home / ".agent-worktrees" / "worktrees"
+    wt_dir.mkdir(parents=True)
+    (wt_dir / "wt-arbitrary-1.yaml").write_text(
+        yaml.safe_dump({"worktree_id": "wt-arbitrary-1", "worktree_path": str(claimant)}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("AGENT_HOME", str(home))
+    monkeypatch.setenv("AGENT_PULL_REQUESTS_HOME", str(state_root))
     monkeypatch.chdir(outside)
     monkeypatch.setattr(cli, "_WATCH_INVOCATION", None)
     monkeypatch.setattr(cli, "_agent_worktrees_prefix", lambda: ["aw-prefix"])
-    monkeypatch.setattr(cli, "_github_gh_prefix", lambda: ["aw-gh-prefix"])
+    monkeypatch.setattr(shutil, "which", lambda name, *a, **k: "aw-prefix" if "worktrees" in str(name) else None)
+
+    class _FakeDriver:
+        def create_pull(
+            self, repo: str, *, head: str, base: str, title: str, body: str = "", draft: bool = False,
+            labels: tuple[str, ...] = (), config: Any, token: Any = None,
+        ) -> dict[str, Any]:
+            return {
+                "repo": repo, "number": 55, "title": title,
+                "url": f"https://github.com/{repo}/pull/55", "head": head, "base": base,
+            }
+
+    monkeypatch.setattr(standalone_create_merge, "get_protocol_driver", lambda _p: _FakeDriver())
     calls: list[tuple[list[str], str | None]] = []
 
     def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         calls.append((cmd, kwargs.get("cwd")))
-        if cmd[1:3] == ["get", "worktree-id"]:
-            return subprocess.CompletedProcess(cmd, 0, stdout="wt-arbitrary-1\n", stderr="")
-        if cmd[1:4] == ["repos", "gh", "--require-account"]:
-            return subprocess.CompletedProcess(
-                cmd, 0, stdout="https://github.com/octo/example/pull/55\n", stderr="",
-            )
         if cmd[1:4] == ["claims", "add", "pr"]:
             return subprocess.CompletedProcess(cmd, 0, stdout='{"ok": true}\n', stderr="")
         raise AssertionError(f"unexpected command: {cmd}")
@@ -420,13 +440,13 @@ def test_create_with_claimant_dir_operates_from_arbitrary_cwd_and_journals_claim
     payload = json.loads(capsys.readouterr().out)
     assert payload["number"] == 55
     assert payload["claimed_by"] == "wt-arbitrary-1"
-    assert calls[0] == (["aw-prefix", "get", "worktree-id"], str(claimant))
-    assert calls[1][0][:5] == ["aw-gh-prefix", "repos", "gh", "--require-account", "octo/example"]
-    assert calls[1][1] is None
-    assert calls[2][0][:6] == [
+    assert payload["subscription_scope"] == "pr"
+    assert payload["subscription_perspective"] == "author"
+    assert len(calls) == 1
+    assert calls[0][0][:6] == [
         "aw-prefix", "claims", "add", "pr", "https://github.com/octo/example/pull/55", "--worktree",
     ]
-    assert calls[2][1] == str(claimant)
+    assert calls[0][1] == str(claimant)
 
 
 @pytest.mark.parametrize("bad_mode", ["relative", "missing", "file"])
