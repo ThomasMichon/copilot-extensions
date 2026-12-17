@@ -16,7 +16,7 @@ from .engine_helpers import C_DIM, C_PULSE_AWAIT, canonical_key
 from .engine_views import WorktreesView
 from .omnibox_client import resolve_dispatch_endpoint
 from .omnibox_dispatch import canonicalize_remote, resolve_project_repo_lane
-from .steering import SubmitErrorScreen
+from .steering import PivotCardScreen, SubmitErrorScreen
 from .worktree_steer_client import (
     WorktreeSteerError,
     WorktreeSteerRecord,
@@ -35,6 +35,14 @@ def match_worktree_steer(
     rec: Mapping[str, Any], steers: list[WorktreeSteerRecord], *, repo: str,
 ) -> WorktreeSteerRecord | None:
     """Match only a repository-qualified worktree with a proven execution slot."""
+    key = _worktree_steer_key(rec, repo)
+    if key is None:
+        return None
+    matches = [steer for steer in steers if steer.status == "awaiting_steer" and steer.key == key]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _worktree_steer_key(rec: Mapping[str, Any], repo: str) -> tuple[str, str, str] | None:
     raw = rec.get("raw")
     if not repo or rec.get("source_kind") != "machine-ssh" or not isinstance(raw, Mapping):
         return None
@@ -45,12 +53,7 @@ def match_worktree_steer(
     wid = raw.get("id")
     if identity is None or not isinstance(wid, str) or not wid:
         return None
-    matches = [
-        steer for steer in steers
-        if steer.status == "awaiting_steer"
-        and steer.key == (repo, identity.execution_machine, wid)
-    ]
-    return matches[0] if len(matches) == 1 else None
+    return repo, identity.execution_machine, wid
 
 
 class SteerWorktreesView(WorktreesView):
@@ -131,13 +134,48 @@ class PickerScreenWorktreeSteerMixin:
         verbs, ext = super()._wt_submenu_verbs(rec)  # type: ignore[misc]
         if "Steer card" not in verbs and self._worktree_steer_for_record(rec) is not None:
             verbs.append("Steer card")
+        if "Review retained steer drafts" not in verbs and self._retained_steer_drafts(rec):
+            verbs.append("Review retained steer drafts")
         return verbs, ext
+
+    def _retained_steer_drafts(
+        self, rec: Mapping[str, Any],
+    ) -> list[tuple[str, dict[str, Any]]]:
+        if not self._worktree_steering_enabled():
+            return []
+        key = _worktree_steer_key(rec, getattr(self, "_worktree_steers_resolved_repo", ""))
+        if key is None:
+            return []
+        current = self._worktree_steer_for_record(rec)
+        return [
+            (card_id, values)
+            for (repo, machine, wid, card_id), values in self._worktree_steer_local_drafts.items()
+            if (repo, machine, wid) == key and (current is None or card_id != current.id)
+        ]
+
+    def _show_retained_steer_drafts(self, rec: Mapping[str, Any]) -> None:
+        drafts = self._retained_steer_drafts(rec)
+        if not drafts:
+            return
+        picker: Any = self
+        picker.app.push_screen(PivotCardScreen("Retained steer drafts", {
+            "status": "Read-only. These responses are not attached to the current card.",
+            "body": "\n\n".join(
+                f"```json\n{json.dumps({'card_id': card_id, 'fields': values}, indent=2)}\n```"
+                for card_id, values in drafts
+            ),
+        }))
 
     def _wt_submenu_dispatch(
         self, rec: Any, result: Any, *, ext: Any = None, workers: Any = None,
     ) -> None:
         if result and result[0] == "Steer card" and not (ext and "Steer card" in ext):
             self.action_open_worktree_steer(rec)
+            return
+        if result and result[0] == "Review retained steer drafts" and not (
+            ext and "Review retained steer drafts" in ext
+        ):
+            self._show_retained_steer_drafts(rec)
             return
         super()._wt_submenu_dispatch(rec, result, ext=ext, workers=workers)  # type: ignore[misc]
 
@@ -221,7 +259,10 @@ class PickerScreenWorktreeSteerMixin:
             before = self._worktree_steers_sig()
 
             def apply() -> None:
-                picker._worktree_steers_resolved_repo, self._worktree_steers = result or ("", [])
+                if result is None:
+                    self._worktree_steers = []
+                else:
+                    picker._worktree_steers_resolved_repo, self._worktree_steers = result
 
             if self._needs_steer:
                 picker._wt_remap(apply)
@@ -360,6 +401,14 @@ class PickerScreenWorktreeSteerMixin:
                     self._push_worktree_steer_screen(
                         updated, conflict_message="Review the updated card before sending. Draft kept.",
                     )
+                    return
+                if picker.screen is picker.app.screen:
+                    picker.app.push_screen(WorktreeSteerScreen(
+                        observed,
+                        initial_values=self._worktree_steer_local_drafts[observed.draft_key],
+                        conflict_message="Original card is no longer current. Draft shown read-only.",
+                        read_only=True,
+                    ))
                     return
             picker.app.push_screen(SubmitErrorScreen(
                 "Worktree steering",

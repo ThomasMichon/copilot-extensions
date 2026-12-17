@@ -7,6 +7,8 @@ import io
 import json
 import urllib.error
 import urllib.request
+from collections.abc import Callable
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -22,6 +24,7 @@ from worktree_manager.production_picker.picker_tui import worktree_steer_screen 
 from worktree_manager.production_picker.picker_tui.engine import (
     PickerApp,
     PickerScreen,
+    PivotCardScreen,
     SubmitErrorScreen,
     WorktreeSteerAction,
     WorktreeSteerRecord,
@@ -599,3 +602,139 @@ def test_match_worktree_steer_prefers_execution_machine_and_ignores_non_awaiting
     assert wsd.match_worktree_steer(row, [other_repo], repo=active_exact.repo) is None
     legacy = {**row, "raw": {"id": "demo-wt-1234", "machine": "hosta-linux"}}
     assert wsd.match_worktree_steer(legacy, [active_exact], repo=active_exact.repo) is None
+
+
+def test_poll_updates_open_card_without_losing_values_or_replaying_stale_snapshot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def run() -> None:
+        row = _fixture_worktree()
+        record = _sample_record(
+            machine="hosta-linux", card={"request_input": [{"name": "note", "type": "text"}]},
+        )
+        from worktree_manager.production_picker.picker_tui import engine
+
+        monkeypatch.setattr(engine, "POLL_SECS", 0)
+        endpoint = ("http://127.0.0.1:9999", "")
+        monkeypatch.setattr(wsd, "resolve_dispatch_endpoint", lambda: endpoint)
+        support = True
+        monkeypatch.setattr(wsd, "check_worktree_steering_supported", lambda **_: support)
+        calls: list[str] = []
+
+        def list_cards(*, repo: str, **_: Any) -> list[WorktreeSteerRecord]:
+            calls.append(repo)
+            return [record]
+
+        monkeypatch.setattr(wsd, "list_worktree_steers", list_cards)
+        app = PickerApp(_FixtureSource([row]), live=False, mock_mode=False)
+        async with app.run_test(size=(110, 36)) as pilot:
+            picker = app.query_one(PickerScreen)
+            jobs: list[tuple[Callable[[], object], Callable[[object], None]]] = []
+            run_bg = picker._run_bg
+
+            def capture(
+                label: str, work: Callable[[], object], done: Callable[[object], None], **kw: Any,
+            ) -> None:
+                if label in ("Worktree steering poll", "Applying steering action"):
+                    jobs.append((work, done))
+                else:
+                    run_bg(label, work, done, **kw)
+
+            monkeypatch.setattr(picker, "_run_bg", capture)
+            monkeypatch.setattr(picker, "_omnibox_project_scope", lambda: (record.repo, "", ()))
+
+            async def poll() -> None:
+                picker._maybe_poll_worktree_steers(force=True)
+                work, done = jobs.pop(0)
+                done(await asyncio.to_thread(work))
+
+            await poll()
+            assert calls == [record.repo]
+            assert picker._worktree_steer_for_record(row) is record
+            picker.action_open_worktree_steer(row)
+            await pilot.pause()
+            modal = app.screen
+            assert isinstance(modal, WorktreeSteerScreen)
+            modal.query_one(Input).value = "keep this during refresh"
+            support = False
+            await poll()
+            assert calls == [record.repo]
+            assert modal.query_one(Input).disabled
+            await pilot.press("ctrl+s")
+            assert not jobs
+            await pilot.press("escape")
+            await pilot.pause()
+            support = True
+            await poll()
+            picker.action_open_worktree_steer(row)
+            await pilot.pause()
+            reopened = app.screen
+            assert isinstance(reopened, WorktreeSteerScreen)
+            assert reopened.query_one(Input).value == "keep this during refresh"
+
+            picker._worktree_steer_submit_fn = lambda *_a, **_kw: replace(record, status="answered")
+            picker._maybe_poll_worktree_steers(force=True)
+            stale_work, stale_done = jobs.pop(0)
+            stale_response = await asyncio.to_thread(stale_work)
+            reopened.action_submit()
+            await pilot.pause()
+            work, done = jobs.pop(0)
+            done(await asyncio.to_thread(work))
+            stale_done(stale_response)
+            assert picker._worktree_steers == []
+            assert not picker._worktree_steer_local_drafts
+
+    asyncio.run(run())
+
+
+def test_superseded_draft_is_readable_but_never_loaded_in_replacement() -> None:
+    async def run() -> None:
+        row = _fixture_worktree()
+        original = _sample_record(
+            machine="hosta-linux", card={"request_input": [{"name": "note", "type": "text"}]},
+        )
+        replacement = replace(original, id="replacement", steering_revision="rev-2")
+        app = PickerApp(_FixtureSource([row]), live=False, mock_mode=False)
+        async with app.run_test(size=(110, 36)) as pilot:
+            picker = app.query_one(PickerScreen)
+            picker._worktree_steers = [original]
+            picker._worktree_steers_resolved_repo = original.repo
+
+            def submit(*_args: Any, **_kwargs: Any) -> WorktreeSteerRecord:
+                raise wsc.WorktreeSteerError("Card superseded", status_code=409)
+
+            picker._worktree_steer_submit_fn = submit
+            picker._worktree_steer_get_fn = lambda *_a, **_kw: replacement
+            picker.action_open_worktree_steer(row)
+            await pilot.pause()
+            screen = app.screen
+            assert isinstance(screen, WorktreeSteerScreen)
+            screen.query_one(Input).value = "response to the original question"
+            screen.action_submit()
+            for _ in range(25):
+                await pilot.pause()
+                if isinstance(app.screen, WorktreeSteerScreen) and app.screen is not screen:
+                    break
+                await asyncio.sleep(0.02)
+            retained = app.screen
+            assert isinstance(retained, WorktreeSteerScreen)
+            assert retained.record.id == original.id
+            assert retained.query_one(Input).disabled
+            assert retained.query_one(Input).value == "response to the original question"
+            await pilot.press("escape")
+            await pilot.pause()
+            picker.action_open_worktree_steer(row)
+            await pilot.pause()
+            fresh = app.screen
+            assert isinstance(fresh, WorktreeSteerScreen)
+            assert fresh.record.id == replacement.id
+            assert fresh.query_one(Input).value == ""
+            await pilot.press("escape")
+            await pilot.pause()
+            picker._wt_submenu_dispatch(row, ("Review retained steer drafts", False, False))
+            await pilot.pause()
+            recovered = app.screen
+            assert isinstance(recovered, PivotCardScreen)
+            assert "response to the original question" in recovered._card["body"]
+
+    asyncio.run(run())

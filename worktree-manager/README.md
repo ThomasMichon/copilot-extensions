@@ -116,6 +116,10 @@ draft kept in the current Picker session. If a card changes or its status
 can't be verified, reopen it before sending. A recorded reply does not by
 itself confirm that the agent woke or consumed it.
 
+After a card is replaced or closes, use **Review retained steer drafts** in
+that worktree's Actions menu to inspect the original response. The Picker
+never copies retained values into a different card.
+
 ## Prepared application installation
 
 To see why a target does or does not need Fleet Manager, run this with
