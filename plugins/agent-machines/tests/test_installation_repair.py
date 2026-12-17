@@ -2378,11 +2378,61 @@ def test_installation_repair_optional_empty_prerequisite_respects_declared_seman
         assert result["status"] == "ready"
         assert not base["attempted"]
         assert not child["blockedBy"]
+        assert base["configurationEmpty"] == "satisfied"
+        assert base["satisfied"] is True
+        assert child["satisfied"] is True
     else:
         assert result["status"] == "incomplete"
         assert not result["requiredSatisfied"]
         assert child["observedBefore"]["state"] == "ready"
         assert child["blockedBy"] == [base["module"]]
+        assert base["configurationEmpty"] == "unsatisfied"
+        assert base["satisfied"] is False
+        assert child["satisfied"] is False
+
+
+def test_outcome_evidence_reports_satisfied_and_configuration_empty(
+    repair_fixture: RepairFixture,
+) -> None:
+    from dataclasses import replace
+    from installer_readiness.model import ConfigurationEmpty
+
+    plan = repair_api.plan_repair(repair_fixture[1], modules=(), home=repair_fixture[0])
+    module = plan.host.report.modules[0]
+    satisfied_mod = replace(module, configuration_empty=ConfigurationEmpty.SATISFIED)
+    unsatisfied_mod = replace(module, configuration_empty=ConfigurationEmpty.UNSATISFIED)
+    empty_obs = repair_api.Observation("configuration-empty", "validated-owner-readiness")
+    ready_obs = repair_api.Observation("ready", "validated-owner-readiness")
+
+    ev_empty_ok = repair_api.Outcome(module=satisfied_mod, before=empty_obs).evidence()
+    assert ev_empty_ok["configurationEmpty"] == "satisfied"
+    assert ev_empty_ok["satisfied"] is True
+
+    ev_empty_bad = repair_api.Outcome(module=unsatisfied_mod, before=empty_obs).evidence()
+    assert ev_empty_bad["configurationEmpty"] == "unsatisfied"
+    assert ev_empty_bad["satisfied"] is False
+
+    ev_ready_ok = repair_api.Outcome(
+        module=unsatisfied_mod, before=ready_obs,
+        installer={"status": "exited", "exitCode": 0},
+    ).evidence()
+    assert ev_ready_ok["satisfied"] is True
+
+    ev_installer_fail = repair_api.Outcome(
+        module=unsatisfied_mod, before=ready_obs,
+        installer={"status": "exited", "exitCode": 1},
+    ).evidence()
+    assert ev_installer_fail["satisfied"] is False
+
+    ev_blocked = repair_api.Outcome(
+        module=unsatisfied_mod, before=ready_obs, blocked_by=("market::pkg/dep",),
+    ).evidence()
+    assert ev_blocked["satisfied"] is False
+
+    ev_restart = repair_api.Outcome(
+        module=unsatisfied_mod, before=ready_obs, restart_required=True,
+    ).evidence()
+    assert ev_restart["satisfied"] is False
 
 
 def test_installation_repair_active_cell_validates_receipts_and_refuses_ordinary_init(

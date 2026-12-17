@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent_worktrees import config, update_runtime
+from agent_worktrees import config, output, update_runtime
 from agent_worktrees.update_runtime_plan import RuntimeUpdateStep
 
 
@@ -63,6 +63,35 @@ def test_standard_current_ssh_update_still_invokes_dependency_maintenance(
     status = update_runtime._execute_runtime_step(step)
     assert (tmp_path / "maintained").read_text(encoding="utf-8") == "explicit-update"
     assert status == expected if expected != "failed" else "maintenance failed" in status
+
+
+def test_optional_incomplete_ssh_dependency_maintenance_warns_without_failing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload = tmp_path / "payload"
+    script = payload / "scripts" / "maintain-driver-dependencies.py"
+    script.parent.mkdir(parents=True)
+    detail = (
+        "checked 1 SSH repository context(s); warning: skipped/incomplete optional module(s): "
+        "example-market::example-provider/opt (ordinary-legacy-ownership-unresolved)"
+    )
+    script.write_text(
+        "import json\n"
+        f"print({json.dumps(json.dumps({'schema': 'agent-ssh.driver-result', 'version': 1, 'state': 'applied', 'detail': detail}))})\n",
+        encoding="utf-8",
+    )
+    warnings: list[str] = []
+    monkeypatch.setattr(output, "warn", warnings.append)
+    step = RuntimeUpdateStep(
+        name="agent-ssh", phase="runtime_reconcile", payload=payload,
+        status="SKIPPED (current)", project_root=tmp_path, environment=dict(os.environ),
+    )
+    assert update_runtime._execute_runtime_step(step) == "SKIPPED (current)"
+    assert any(
+        "example-market::example-provider/opt" in msg
+        and "ordinary-legacy-ownership-unresolved" in msg
+        for msg in warnings
+    )
 
 
 def test_inactive_ssh_inventory_does_not_run_dependency_maintenance(tmp_path: Path) -> None:
