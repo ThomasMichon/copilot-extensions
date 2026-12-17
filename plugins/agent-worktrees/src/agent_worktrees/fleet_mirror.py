@@ -300,6 +300,13 @@ class FleetMirrorStore:
                     )
                     conn.execute("DELETE FROM fleet_mirror_stage_row")
                     conn.execute("DELETE FROM fleet_mirror_stage")
+                    invalidated = conn.execute(
+                        "UPDATE fleet_mirror_peer SET conn_state = 'stale', "
+                        "last_error = COALESCE(last_error, 'monitor restarted') "
+                        "WHERE conn_state = 'live'"
+                    )
+                    if invalidated.rowcount > 0:
+                        self._bump_seq(conn)
                     conn.execute("COMMIT")
                 except BaseException:
                     conn.execute("ROLLBACK")
@@ -573,7 +580,7 @@ class FleetMirrorStore:
         conn_state: str = "live",
         error: str | None = None,
         reporting_context: Mapping[str, Any] | None = None,
-        charter_included: bool | None = None,
+        charter_included: bool = False,
     ) -> int:
         """Apply a cursor-checked incremental delta to one peer's mirrored roster."""
         origin_env_id = validate_origin_env_id(origin_env_id)
@@ -587,9 +594,9 @@ class FleetMirrorStore:
         clean_conn_state = _validate_conn_state(conn_state)
         clean_error = _validate_error(error)
         encoded_ctx = _staging.encode_reporting_context(reporting_context)
-        if charter_included is not None and type(charter_included) is not bool:
+        if type(charter_included) is not bool:
             raise FleetMirrorError("charter_included must be a boolean")
-        charter_flag = None if charter_included is None else (1 if charter_included else 0)
+        charter_flag = 1 if charter_included else 0
         checked_expected = (
             None if expected_count is None else _validate_count(expected_count, name="expected_count")
         )
@@ -663,7 +670,7 @@ class FleetMirrorStore:
                         "UPDATE fleet_mirror_peer SET origin_revision = ?, conn_state = ?, "
                         "observed_at = ?, last_seen_at = ?, last_error = ?, row_count = ?, "
                         "reporting_context_json = COALESCE(?, reporting_context_json), "
-                        "charter_included = COALESCE(?, charter_included) "
+                        "charter_included = ? "
                         "WHERE origin_env_id = ? AND project = ?",
                         (
                             revision, clean_conn_state, observed_at, seen_at,

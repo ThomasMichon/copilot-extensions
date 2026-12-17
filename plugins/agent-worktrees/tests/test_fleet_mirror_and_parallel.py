@@ -683,3 +683,131 @@ def test_feed_client_negotiates_include_charter_capability(tmp_path: Path) -> No
             assert ("include_charter" in req) is expected_present
         finally:
             server.close()
+
+
+def test_unmarked_delta_and_staged_snapshot_clear_charter_coverage(tmp_path: Path) -> None:
+    """An unmarked ``apply_delta`` or staged snapshot replacement clears prior
+    ``charter_included`` coverage so ``fleet`` falls back to direct probing
+    instead of serving charter-less replacement rows."""
+    runtime = FleetMirrorRuntime(tmp_path / "fleet-mirror.sqlite3")
+    assert runtime.activate(generation="gen-host") is True
+    entries = {"ember": _entry("ember", envs=[("linux", "ember")])}
+    config = _fake_config(tmp_path, machine="observer", platform="wsl")
+
+    # 1. Start with a charter-covered live snapshot.
+    runtime.store.apply_snapshot(
+        "ember:linux",
+        "demo",
+        generation="gen-peer",
+        revision=1,
+        observed_at=1700000800.0,
+        rows=[{"id": "wt-1", "repo": "demo", "status": "active", "charter": {"charter_kind": "standing"}}],
+        expected_count=1,
+        conn_state="live",
+        charter_included=True,
+    )
+    covered = runtime.read({"contract_version": 1, "project": "demo"})
+    assert covered["peers"][0]["charter_included"] is True
+
+    # 2. Unmarked legacy delta clears charter coverage -> fleet falls back to SSH.
+    runtime.store.apply_delta(
+        "ember:linux",
+        "demo",
+        generation="gen-peer",
+        base_revision=1,
+        revision=2,
+        observed_at=1700000810.0,
+        upserts=[{"id": "wt-1", "repo": "demo", "status": "active"}],
+        expected_count=1,
+    )
+    after_delta = runtime.read({"contract_version": 1, "project": "demo"})
+    assert after_delta["peers"][0]["charter_included"] is False
+    delta_calls: list[tuple[list[str], dict[str, Any]]] = []
+    with patch.object(fleet, "_read_local_fleet_mirror", return_value=after_delta):
+        res = _run_json(
+            ["--json"], entries, config,
+            run_side_effect=_record_calls(delta_calls, stdout='{"worktrees": [{"id": "direct-1"}]}'),
+            project="demo",
+        )
+    assert len(delta_calls) == 1 and delta_calls[0][0][0] == "ssh"
+    assert "mirror" not in res["hosts"][0]
+
+    # 3. Re-cover with charter snapshot, then replace via staged snapshot -> clears coverage.
+    runtime.store.apply_snapshot(
+        "ember:linux",
+        "demo",
+        generation="gen-peer",
+        revision=3,
+        observed_at=1700000820.0,
+        rows=[{"id": "wt-1", "repo": "demo", "status": "active", "charter": {"charter_kind": "standing"}}],
+        expected_count=1,
+        conn_state="live",
+        charter_included=True,
+    )
+    runtime.store.stage_snapshot_begin(
+        "stage-1",
+        "ember:linux",
+        "demo",
+        generation="gen-peer",
+        revision=4,
+        observed_at=1700000830.0,
+        expected_count=1,
+    )
+    runtime.store.stage_snapshot_chunk(
+        "stage-1", [{"id": "wt-staged", "repo": "demo", "status": "active"}],
+    )
+    runtime.store.stage_snapshot_commit("stage-1")
+    after_stage = runtime.read({"contract_version": 1, "project": "demo"})
+    assert after_stage["peers"][0]["charter_included"] is False
+    stage_calls: list[tuple[list[str], dict[str, Any]]] = []
+    with patch.object(fleet, "_read_local_fleet_mirror", return_value=after_stage):
+        res2 = _run_json(
+            ["--json"], entries, config,
+            run_side_effect=_record_calls(stage_calls, stdout='{"worktrees": [{"id": "direct-2"}]}'),
+            project="demo",
+        )
+    assert len(stage_calls) == 1 and stage_calls[0][0][0] == "ssh"
+    assert "mirror" not in res2["hosts"][0]
+
+
+def test_monitor_restart_without_reconciliation_invalidates_retained_liveness(
+    tmp_path: Path,
+) -> None:
+    """After a monitor crash/restart without peer reconciliation, retained
+    persisted ``live`` states are demoted to ``stale`` on ``activate()`` so
+    ``fleet`` falls back to direct probing instead of serving stale pre-crash rows."""
+    db_path = tmp_path / "fleet-mirror.sqlite3"
+    first_monitor = FleetMirrorRuntime(db_path)
+    assert first_monitor.activate(generation="gen-before-crash") is True
+    first_monitor.store.apply_snapshot(
+        "ember:linux",
+        "demo",
+        generation="gen-peer",
+        revision=1,
+        observed_at=1700000900.0,
+        rows=[{"id": "wt-pre-crash", "repo": "demo", "status": "active"}],
+        expected_count=1,
+        conn_state="live",
+        charter_included=True,
+    )
+    assert first_monitor.read({"contract_version": 1, "project": "demo"})["peers"][0]["conn_state"] == "live"
+
+    # Simulate an unclean crash and fresh replacement resident that has not reconciled peers yet.
+    restarted_monitor = FleetMirrorRuntime(db_path)
+    assert restarted_monitor.activate(generation="gen-after-crash") is True
+    after_restart = restarted_monitor.read({"contract_version": 1, "project": "demo"})
+    assert after_restart["peers"][0]["conn_state"] == "stale"
+    assert [entry["wt"]["id"] for entry in after_restart["worktrees"]] == ["wt-pre-crash"]
+
+    entries = {"ember": _entry("ember", envs=[("linux", "ember")])}
+    config = _fake_config(tmp_path, machine="observer", platform="wsl")
+    calls: list[tuple[list[str], dict[str, Any]]] = []
+    with patch.object(fleet, "_read_local_fleet_mirror", return_value=after_restart):
+        res = _run_json(
+            ["--json"], entries, config,
+            run_side_effect=_record_calls(calls, stdout='{"worktrees": [{"id": "wt-fresh"}]}'),
+            project="demo",
+        )
+    assert len(calls) == 1 and calls[0][0][0] == "ssh"
+    assert "mirror" not in res["hosts"][0]
+    assert [w["id"] for w in res["hosts"][0]["worktrees"]] == ["wt-fresh"]

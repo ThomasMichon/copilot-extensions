@@ -274,7 +274,8 @@ def stage_snapshot_commit(
                     "last_seen_at = excluded.last_seen_at, "
                     "last_error = NULL, "
                     "row_count = excluded.row_count, "
-                    "reporting_context_json = NULL",
+                    "reporting_context_json = NULL, "
+                    "charter_included = 0",
                     (origin_env_id, project, generation, revision, observed_at, seen_at, len(staged)),
                 )
                 conn.execute("DELETE FROM fleet_mirror_stage_row WHERE stage_id = ?", (stage_id,))
