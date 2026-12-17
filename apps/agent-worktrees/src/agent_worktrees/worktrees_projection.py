@@ -44,6 +44,7 @@ status started_at title resume_count
 last_resumed_at codename creation_nonce session_count last_session_id head_session_id head_yielded execution_leg
 execution_leg_live completed_at kind owner interface origin checkout_managed checkout_present
 picker_hidden agent_bound bound_agent dispatch_attempt active_effort charter follow_up paused startup_policy recovery_candidate startup_pending_auth
+sparse_mode sparse_paths
 summary status_note_at activity activity_at caller_worktree controller_revision
 controllers controller_findings reciprocal_relation owner_ref pair_id pair_role
 pair_kind current_profile_assignment state ahead behind dirty current_branch
@@ -76,7 +77,7 @@ current_profile_assignment closure pr fact_provenance mux_last_known claims_asse
 caller_state message_activity
 """.split())
 _ARRAY_FIELDS = frozenset("""
-controllers controller_findings live_session_ids stale_lock_pids claims_links
+controllers controller_findings live_session_ids stale_lock_pids claims_links sparse_paths
 """.split())
 _HISTORY_FIELDS = frozenset({
     "resources", "prs", "profile_assignments", "sessions", "handoffs",
