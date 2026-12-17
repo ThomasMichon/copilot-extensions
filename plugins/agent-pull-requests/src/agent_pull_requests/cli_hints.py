@@ -26,27 +26,44 @@ def _strip_global_options(tokens: Sequence[str]) -> list[str]:
     return out[idx:]
 
 
+def _format_extra_options(tokens: Sequence[str], drop_positionals: Sequence[str]) -> str:
+    """Return safely quoted remaining flags/options after stripping migrated positionals."""
+    import shlex
+
+    remaining = list(drop_positionals)
+    kept: list[str] = []
+    for tok in tokens:
+        if remaining and tok == remaining[0]:
+            remaining.pop(0)
+            continue
+        kept.append(shlex.quote(tok))
+    return (" " + " ".join(kept)) if kept else ""
+
+
 def build_migration_hint(message: str, raw_argv: Sequence[str]) -> str | None:
     """Return a concise migration hint for common legacy CLI mistakes, or None."""
     tokens = _strip_global_options(raw_argv)
     if not tokens:
         return None
     verb = tokens[0]
-    rest = [t for t in tokens[1:] if not t.startswith("-")]
+    tail_tokens = tokens[1:]
+    rest = [t for t in tail_tokens if not t.startswith("-")]
 
     # 1. `watch <number>` or `watch <owner/repo> <number>` -> `wait`
     if verb == "watch" and "invalid choice" in message:
         if len(rest) >= 2 and _REPO_SLUG_RE.fullmatch(rest[0]) and rest[1].isdigit():
+            extra = _format_extra_options(tail_tokens, rest[:2])
             return (
                 "hint: 'watch' manages daemon subscriptions (subscribe, unsubscribe, status, "
                 "health). To wait for PR transitions, use 'wait' instead:\n"
-                f"  agent-pull-requests wait --repo {rest[0]} --number {rest[1]}"
+                f"  agent-pull-requests wait --repo {rest[0]} --number {rest[1]}{extra}"
             )
         if rest and rest[0].isdigit():
+            extra = _format_extra_options(tail_tokens, rest[:1])
             return (
                 "hint: 'watch' manages daemon subscriptions (subscribe, unsubscribe, status, "
                 "health). To wait for PR transitions, use 'wait' instead:\n"
-                f"  agent-pull-requests wait --number {rest[0]}"
+                f"  agent-pull-requests wait --number {rest[0]}{extra}"
             )
         return (
             "hint: 'watch' manages daemon subscriptions (subscribe, unsubscribe, status, health). "
@@ -58,19 +75,22 @@ def build_migration_hint(message: str, raw_argv: Sequence[str]) -> str | None:
         _, _, tail = message.partition("unrecognized arguments:")
         extras = tail.strip().split()
         if len(extras) >= 2 and _REPO_SLUG_RE.fullmatch(extras[0]) and extras[1].isdigit():
+            kept = _format_extra_options(tail_tokens, extras[:2])
             return (
                 "hint: pass explicit --repo and --number flags instead of positional arguments:\n"
-                f"  agent-pull-requests {verb} --repo {extras[0]} --number {extras[1]}"
+                f"  agent-pull-requests {verb} --repo {extras[0]} --number {extras[1]}{kept}"
             )
         if len(extras) == 1 and extras[0].isdigit():
+            kept = _format_extra_options(tail_tokens, extras[:1])
             return (
                 "hint: pass --number instead of a positional PR number:\n"
-                f"  agent-pull-requests {verb} --number {extras[0]}"
+                f"  agent-pull-requests {verb} --number {extras[0]}{kept}"
             )
         if len(extras) == 1 and _REPO_SLUG_RE.fullmatch(extras[0]):
+            kept = _format_extra_options(tail_tokens, extras[:1])
             return (
                 "hint: pass --repo instead of a positional repository slug:\n"
-                f"  agent-pull-requests {verb} --repo {extras[0]}"
+                f"  agent-pull-requests {verb} --repo {extras[0]}{kept}"
             )
     return None
 

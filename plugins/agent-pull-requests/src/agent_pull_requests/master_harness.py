@@ -34,11 +34,14 @@ _STDERR_REDACTIONS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{8,}\b"), "[REDACTED_TOKEN]"),
     (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{10,}\b"), "[REDACTED_TOKEN]"),
     (re.compile(r"(?i)(https?://)([^/\s:@]+):([^/\s@]+)@"), r"\1[REDACTED]@"),
+    (re.compile(r"(?i)\b((?:set-)?cookie)\s*:\s*[^\r\n]+"), r"\1: [REDACTED]"),
     (
         re.compile(
-            r"(?i)\b(token|secret|password|passwd|api[_-]?key|authorization|cookie)\s*([=:])\s*([^\s,;\"'&]+)"
+            r"""(?i)(["']?(?:token|secret|password|passwd|api[_-]?key|access[_-]?token"""
+            r"""|refresh[_-]?token|authorization|cookie|credential)["']?\s*[:=]\s*)"""
+            r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;}"'&]+)"""
         ),
-        r"\1\2[REDACTED]",
+        r"\1[REDACTED]",
     ),
 )
 _MAX_STDERR_CHARS = 240
@@ -265,8 +268,6 @@ def select_harness(
         chosen = harnesses.get(default_harness)
         if chosen is not None:
             return chosen
-    if has_top_level_credential:
-        return None
     raise error_factory(
         "master_harness_required",
         f"no registered harness matched; set {HARNESS_ENV} or bind repo/cwd in master.json",
@@ -334,7 +335,7 @@ def harness_subprocess_env(
         env["AGENT_PULL_REQUESTS_HARNESS_ROLE"] = harness.role
     if harness.vault is not None:
         if harness.vault.name:
-            env["AGENT_VAULT_NAME"] = harness.vault.name
+            env["AGENT_VAULT"] = harness.vault.name
         if harness.vault.entry:
             env["AGENT_PULL_REQUESTS_VAULT_ENTRY"] = harness.vault.entry
         if harness.vault.config_path is not None:

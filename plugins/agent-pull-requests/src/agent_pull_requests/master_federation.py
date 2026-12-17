@@ -493,24 +493,33 @@ class MasterClient:
         self._cached_auth: str | None = None
         self._auth_expires_at: float = 0.0
         self._cached_auth_by_harness: dict[str, tuple[str, float]] = {}
+        self._scoped_clients: dict[str, MasterClient] = {}
 
     def _effective_config(self, *, repo: str | None = None) -> MasterConfig:
-        if not self.config.harnesses and not self._harness_override:
-            return self.config
-        if self.config.active_harness is not None and not repo:
+        if self.config.active_harness is not None or (not self.config.harnesses and not self._harness_override):
             return self.config
         return self.config.for_harness(
-            harness=self._harness_override,
-            repo=repo,
+            harness=self._harness_override, repo=repo,
             cwd=self._cwd if self._cwd is not None else Path.cwd(),
         )
 
+    def _client_for_repo(self, repo: str) -> MasterClient:
+        if self.config.active_harness is not None or (not self.config.harnesses and not self._harness_override):
+            return self
+        eff = self._effective_config(repo=repo)
+        if eff.active_harness is None:
+            return self
+        hid = eff.active_harness.harness_id
+        if (cached := self._scoped_clients.get(hid)) is None:
+            cached = MasterClient(
+                eff, clock=self._clock, monotonic_clock=self._monotonic,
+                credential_runner=self._credential_runner, cwd=self._cwd,
+            )
+            self._scoped_clients[hid] = cached
+        return cached
+
     def _authorize(
-        self,
-        *,
-        force_refresh: bool = False,
-        timeout: float | None = None,
-        repo: str | None = None,
+        self, *, force_refresh: bool = False, timeout: float | None = None, repo: str | None = None,
     ) -> str | None:
         eff = self._effective_config(repo=repo)
         if not eff.credential_command:
@@ -530,11 +539,8 @@ class MasterClient:
                 if self._credential_runner is not None:
                     proc = self._credential_runner(eff.credential_command, budget)
                 else:
-                    sub_cwd = (
-                        str(harness.vault.cwd)
-                        if harness is not None and harness.vault is not None and harness.vault.cwd is not None
-                        else None
-                    )
+                    vault = harness.vault if harness is not None else None
+                    sub_cwd = str(vault.cwd) if vault is not None and vault.cwd is not None else None
                     sub_env = harness_subprocess_env(harness) if harness is not None else None
                     proc = subprocess.run(  # noqa: S603 - explicit validated absolute argv
                         list(eff.credential_command), capture_output=True, text=True,
@@ -542,19 +548,15 @@ class MasterClient:
                         timeout=min(10.0, budget), cwd=sub_cwd, env=sub_env, **no_window_kwargs(),
                     )
             except (OSError, subprocess.SubprocessError) as exc:
-                self._cached_auth = None
-                self._auth_expires_at = 0.0
+                self._cached_auth, self._auth_expires_at = None, 0.0
                 self._cached_auth_by_harness.pop(cache_key, None)
                 raise MasterUnavailableError("master_credential_unavailable", str(exc)) from None
             token = proc.stdout.rstrip("\r\n")
             if (
-                proc.returncode != 0
-                or not 1 <= len(token) <= 16384
-                or not token.isascii()
-                or any(not ch.isprintable() or ch.isspace() for ch in token)
+                proc.returncode != 0 or not 1 <= len(token) <= 16384
+                or not token.isascii() or any(not ch.isprintable() or ch.isspace() for ch in token)
             ):
-                self._cached_auth = None
-                self._auth_expires_at = 0.0
+                self._cached_auth, self._auth_expires_at = None, 0.0
                 self._cached_auth_by_harness.pop(cache_key, None)
                 diag = format_credential_diagnostic(
                     returncode=proc.returncode, stderr=proc.stderr or "",
@@ -618,12 +620,7 @@ class MasterClient:
         return bytes(chunks)
 
     def _exchange(
-        self,
-        method: str,
-        path: str,
-        body: dict[str, Any] | None = None,
-        *,
-        repo: str | None = None,
+        self, method: str, path: str, body: dict[str, Any] | None = None, *, repo: str | None = None,
     ) -> dict[str, Any]:
         eff = self._effective_config(repo=repo)
         deadline = self._monotonic() + eff.timeout_seconds
@@ -656,11 +653,7 @@ class MasterClient:
             except MasterUnavailableError:
                 raise
             except urllib.error.HTTPError as exc:
-                if (
-                    exc.code in (401, 403)
-                    and attempt == 0
-                    and eff.credential_command
-                ):
+                if exc.code in (401, 403) and attempt == 0 and eff.credential_command:
                     self._invalidate_auth(auth_header)
                     continue
                 raise MasterUnavailableError("master_http_error", f"HTTP {exc.code}") from None
@@ -806,6 +799,9 @@ class MasterClient:
         return discovered
 
     def resolve_target(self, repo: str) -> str | None:
+        scoped = self._client_for_repo(repo)
+        if scoped is not self:
+            return scoped.resolve_target(repo)
         key = repo.casefold()
         if key in self.config.targets:
             return self.config.targets[key]
@@ -924,6 +920,9 @@ class MasterClient:
     def fetch_pr(
         self, repo: str, number: int, *, expected_provider: str | None = None,
     ) -> tuple[PRSnapshot, dict[str, Any]]:
+        scoped = self._client_for_repo(repo)
+        if scoped is not self:
+            return scoped.fetch_pr(repo, number, expected_provider=expected_provider)
         target = self.resolve_target(repo)
         if target is None:
             raise MasterUnavailableError("master_target_unconfigured", repo)
@@ -980,13 +979,14 @@ def federated_fetch(
 ) -> Callable[[str, int], PRSnapshot]:
     """Route covered repos exclusively through the upstream master; never silently fall back."""
     def _fetch(repo: str, number: int) -> PRSnapshot:
-        if repo.casefold() in client.config.targets:
-            snapshot, _ = client.fetch_pr(repo, number, expected_provider=expected_provider)
+        scoped = client._client_for_repo(repo)
+        if repo.casefold() in scoped.config.targets:
+            snapshot, _ = scoped.fetch_pr(repo, number, expected_provider=expected_provider)
             return snapshot
-        if client.config.auto_discover:
-            target = client.resolve_target(repo)
+        if scoped.config.auto_discover:
+            target = scoped.resolve_target(repo)
             if target is not None:
-                snapshot, _ = client.fetch_pr(repo, number, expected_provider=expected_provider)
+                snapshot, _ = scoped.fetch_pr(repo, number, expected_provider=expected_provider)
                 return snapshot
         return fallback_fetch(repo, number)
 

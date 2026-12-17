@@ -89,10 +89,20 @@ def test_per_harness_master_config_selects_by_repo_cwd_and_explicit_env(
     assert selected_env.active_harness is not None
     assert selected_env.active_harness.harness_id == "alpha"
 
-    # 4. Out-of-repo cwd with no matching repo and no default_harness fails closed.
+    # 4. Out-of-repo cwd with no matching repo and no default_harness fails closed,
+    # even if a legacy top-level credential_command is also present.
     monkeypatch.delenv(HARNESS_ENV, raising=False)
     with pytest.raises(master_federation.MasterUnavailableError) as exc_info:
         cfg.for_harness(repo="org/unknown", cwd=outside)
+    assert exc_info.value.code == "master_harness_required"
+
+    cfg_with_top = master_federation.MasterConfig(
+        url="https://master.example",
+        credential_command=(str(fake_bin), "--legacy"),
+        harnesses=cfg.harnesses,
+    )
+    with pytest.raises(master_federation.MasterUnavailableError) as exc_info:
+        cfg_with_top.for_harness(repo="org/unknown", cwd=outside)
     assert exc_info.value.code == "master_harness_required"
 
 
@@ -115,7 +125,7 @@ def test_authorize_runs_harness_vault_cwd_and_env_and_preserves_sanitized_stderr
         "assert os.environ['AGENT_PULL_REQUESTS_HARNESS'] == 'alpha'\n"
         "assert os.environ['AGENT_PULL_REQUESTS_HARNESS_IDENTITY'] == 'bot-alpha'\n"
         "assert os.environ['AGENT_PULL_REQUESTS_HARNESS_ROLE'] == 'author'\n"
-        "assert os.environ['AGENT_VAULT_NAME'] == 'vault-alpha'\n"
+        "assert os.environ['AGENT_VAULT'] == 'vault-alpha'\n"
         "sys.stdout.write('tok_valid_12345\\n')\n",
         encoding="utf-8",
     )
@@ -174,8 +184,12 @@ def test_credential_env_rejects_secret_shaped_variable_names(tmp_path: Path) -> 
 
 def test_format_credential_diagnostic_handles_stdout_errors_without_echoing_secret() -> None:
     scheme = "Bear" + "er "
-    redacted = redact_credential_stderr(f"failed with {scheme}gho_LeakedToken1234567890")
-    assert "gho_LeakedToken1234567890" not in redacted
+    redacted = redact_credential_stderr(
+        f'failed with {scheme}gho_LeakedToken1234567890 {{"password":"opaqueValue123"}} '
+        "password='opaqueSingle456' Cookie: a=c1; b=c2"
+    )
+    for leaked in ("gho_LeakedToken1234567890", "opaqueValue123", "opaqueSingle456", "b=c2"):
+        assert leaked not in redacted
     bad_val = "bad value with space"
     msg = format_credential_diagnostic(
         returncode=0, stderr="", token=bad_val, harness_id="alpha",
@@ -184,12 +198,139 @@ def test_format_credential_diagnostic_handles_stdout_errors_without_echoing_secr
     assert bad_val not in msg
 
 
+def test_fetch_pr_routes_out_of_repo_call_through_repo_bound_harness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from agent_pull_requests.repository_contract import PROTOCOL as REPO_PROTO
+
+    seen_auth: list[str] = []
+    now = 1_700_000_000
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def _send(self, code: int, body: dict[str, Any]) -> None:
+            raw = json.dumps(body).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self) -> None:
+            seen_auth.append(self.headers.get("Authorization", ""))
+            if self.path == "/v1/repositories/alpha-target/capabilities":
+                self._send(200, {
+                    "protocol": REPO_PROTO,
+                    "namespace": "ns-a",
+                    "repository_key": "a" * 64,
+                    "target": "alpha-target",
+                    "identity": {
+                        "provider": "github",
+                        "endpoint": "https://api.github.com",
+                        "repo": "org/alpha",
+                    },
+                })
+                return
+            self._send(404, {"error": "not_found"})
+
+        def do_POST(self) -> None:
+            seen_auth.append(self.headers.get("Authorization", ""))
+            self._send(200, {
+                "protocol": REPO_PROTO,
+                "namespace": "ns-a",
+                "repository_key": "a" * 64,
+                "target": "alpha-target",
+                "result": {
+                    "now": now,
+                    "cursor": 1,
+                    "identity": {
+                        "provider": "github",
+                        "endpoint": "https://api.github.com",
+                        "repo": "org/alpha",
+                    },
+                    "inventory": {"outcome": "complete", "observed_at": now},
+                    "pulls": [{
+                        "number": 42,
+                        "observed_at": now - 400,
+                        "error": "",
+                        "facts": {
+                            "provider": "github",
+                            "pr_state": "open",
+                            "merged": False,
+                            "head_sha": "c" * 40,
+                            "base_ref": "dev",
+                            "base_sha": "d" * 40,
+                            "mergeable": True,
+                            "checks_state": "success",
+                            "title": "PR #42",
+                            "draft": False,
+                            "reviews": [],
+                            "reviews_complete": True,
+                            "updated_at": "2026-12-17T10:00:00Z",
+                        },
+                    }],
+                },
+            })
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    try:
+        host, port = srv.server_address[:2]
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        helper = tmp_path / "alpha_cred.py"
+        helper.write_text("import sys; sys.stdout.write('alpha_tok\\n')\n", encoding="utf-8")
+        cfg_path = _write_config(tmp_path, {
+            "schema": master_federation.SCHEMA,
+            "version": 1,
+            "url": f"http://{host}:{port}",
+            "max_age_seconds": 1800,
+            "harnesses": {
+                "alpha": {
+                    "identity": "bot-alpha",
+                    "repos": ["org/alpha"],
+                    "targets": {"org/alpha": "alpha-target"},
+                    "max_age_seconds": 300,
+                    "credential_command": [sys.executable, str(helper)],
+                },
+            },
+        })
+        monkeypatch.delenv(HARNESS_ENV, raising=False)
+        client = master_federation.MasterClient(
+            master_federation.load_master_config(cfg_path),
+            clock=lambda: float(now),
+            cwd=outside,
+        )
+        # Harness alpha sets max_age_seconds=300; PR observed 400s ago must fail closed as stale.
+        with pytest.raises(master_federation.MasterUnavailableError) as exc_info:
+            client.fetch_pr("org/alpha", 42)
+        assert exc_info.value.code == "master_pr_stale"
+        assert any(hdr.endswith("alpha_tok") for hdr in seen_auth)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2.0)
+
+
 @pytest.mark.parametrize(("argv", "expected_fragments"), [
     (["status", "owner/repo", "42"], ["--repo owner/repo", "--number 42"]),
+    (
+        ["merge", "owner/repo", "42", "--dry-run"],
+        ["agent-pull-requests merge --repo owner/repo --number 42 --dry-run"],
+    ),
     (["wait", "owner/repo", "42"], ["agent-pull-requests wait --repo owner/repo --number 42"]),
     (["checks", "42"], ["agent-pull-requests checks --number 42"]),
     (["list", "owner/repo"], ["agent-pull-requests list --repo owner/repo"]),
-    (["watch", "42"], ["use 'wait' instead", "agent-pull-requests wait --number 42"]),
+    (
+        ["watch", "42", "--until", "approved"],
+        ["use 'wait' instead", "agent-pull-requests wait --number 42 --until approved"],
+    ),
     (
         ["watch", "owner/repo", "42"],
         ["use 'wait' instead", "agent-pull-requests wait --repo owner/repo --number 42"],
