@@ -161,6 +161,47 @@ def hash_ordinary_tree(
     return hasher.hexdigest()
 
 
+def hash_source_closure(
+    primary: Path,
+    external_deps: tuple[tuple[str, Path], ...],
+    *,
+    ignore_dir_names: frozenset[str] = DEFAULT_IGNORE_DIRS,
+    ignore_suffixes: tuple[str, ...] = DEFAULT_IGNORE_SUFFIXES,
+) -> str:
+    """Compute a deterministic SHA-256 digest over ``primary`` and its local dependency closure."""
+    primary_digest = hash_ordinary_tree(
+        primary,
+        ignore_dir_names=ignore_dir_names,
+        ignore_suffixes=ignore_suffixes,
+    )
+    if not external_deps:
+        return primary_digest
+    hasher = hashlib.sha256()
+    hasher.update(b"primary\0")
+    hasher.update(primary_digest.encode("ascii"))
+    hasher.update(b"\n")
+    for rel_key, dep_path in sorted(external_deps, key=lambda item: item[0]):
+        check_ordinary_path(dep_path)
+        if dep_path.is_dir():
+            dep_digest = hash_ordinary_tree(
+                dep_path,
+                ignore_dir_names=ignore_dir_names,
+                ignore_suffixes=ignore_suffixes,
+            )
+        elif dep_path.is_file():
+            dep_digest = hashlib.sha256(dep_path.read_bytes()).hexdigest()
+        else:
+            raise ValueError(
+                f"Dual-layout dependency is not an ordinary file or directory: {dep_path}"
+            )
+        hasher.update(b"dep\0")
+        hasher.update(rel_key.encode("utf-8"))
+        hasher.update(b"\0")
+        hasher.update(dep_digest.encode("ascii"))
+        hasher.update(b"\n")
+    return hasher.hexdigest()
+
+
 def copy_ordinary_tree(
     source: Path,
     dest: Path,
@@ -195,16 +236,75 @@ def copy_ordinary_tree(
     shutil.copytree(source, dest, ignore=_ignore, symlinks=False)
 
 
+def _unlink_link_only(link_path: Path) -> None:
+    """Remove a symlink or Windows junction entry itself without following its target."""
+    if link_path.is_symlink():
+        try:
+            link_path.unlink()
+            return
+        except OSError:
+            if os.name == "nt":
+                os.rmdir(link_path)
+                return
+            raise
+    if os.name == "nt":
+        try:
+            os.rmdir(link_path)
+            return
+        except OSError:
+            pass
+    link_path.unlink()
+
+
+def _unlink_ordinary_file(file_path: Path) -> None:
+    try:
+        file_path.unlink()
+    except PermissionError:
+        if os.name == "nt":
+            os.chmod(file_path, stat.S_IWRITE)
+            file_path.unlink()
+            return
+        raise
+
+
 def remove_ordinary_tree(tree: Path, *, root: Path) -> None:
-    """Verify ``tree`` and every descendant contain no links/reparse points, then remove."""
+    """Verify ``root``/ancestors/``tree`` are ordinary, then remove without following descendant links.
+
+    Preserves strict root and ancestor link/reparse-point rejection while safely unlinking
+    builder-owned descendant symlinks (such as Linux ``.venv/lib64 -> lib``) without following them.
+    """
     check_ordinary_path(tree, root=root)
     if not tree.exists():
         return
-    if tree.is_dir():
-        assert_tree_has_no_links(tree, ignore_dir_names=frozenset(), ignore_suffixes=())
-        shutil.rmtree(tree)
-    else:
-        tree.unlink()
+    if not tree.is_dir():
+        _unlink_ordinary_file(tree)
+        return
+    stack: list[tuple[Path, bool]] = [(tree, False)]
+    while stack:
+        current, visited = stack.pop()
+        if visited:
+            try:
+                os.rmdir(current)
+            except PermissionError:
+                if os.name == "nt":
+                    os.chmod(current, stat.S_IWRITE | stat.S_IREAD | stat.S_IEXEC)
+                    os.rmdir(current)
+                else:
+                    raise
+            continue
+        if is_link_or_reparse_point(current):
+            _unlink_link_only(current)
+            continue
+        stack.append((current, True))
+        with os.scandir(current) as entries:
+            for entry in entries:
+                entry_path = Path(entry.path)
+                if is_link_or_reparse_point(entry_path):
+                    _unlink_link_only(entry_path)
+                elif entry.is_dir(follow_symlinks=False):
+                    stack.append((entry_path, False))
+                else:
+                    _unlink_ordinary_file(entry_path)
 
 
 def replace_dir_atomic(src: Path, dst: Path, *, timeout: float = 3.0) -> None:
@@ -325,10 +425,13 @@ def close_slot_lease(lock: OperationLock, lease_path: Path) -> None:
 
 
 def snapshot_files(targets: list[Path]) -> list[tuple[Path, bytes | None, int]]:
-    """Capture existing bytes/mode (or ``None`` if absent) for atomic rollback of overwritten shims."""
+    """Validate targets are ordinary paths, then capture bytes/mode (or ``None`` if absent)."""
     snapshot: list[tuple[Path, bytes | None, int]] = []
     for target in targets:
-        if target.exists() and not is_link_or_reparse_point(target) and target.is_file():
+        check_ordinary_path(target)
+        if target.exists():
+            if not target.is_file():
+                raise ValueError(f"Dual-layout target path is not an ordinary file: {target}")
             snapshot.append((target, target.read_bytes(), target.stat().st_mode))
         else:
             snapshot.append((target, None, 0))
@@ -339,15 +442,66 @@ def restore_files(snapshot: list[tuple[Path, bytes | None, int]]) -> None:
     """Best-effort restore files captured by ``snapshot_files`` after a pre-commit failure."""
     for target, old_bytes, old_mode in snapshot:
         try:
+            if is_link_or_reparse_point(target):
+                continue
+            check_ordinary_path(target)
             if old_bytes is None:
-                target.unlink(missing_ok=True)
+                if target.exists() and not is_link_or_reparse_point(target):
+                    target.unlink(missing_ok=True)
             else:
                 try:
                     write_atomic(target, old_bytes, executable=bool(old_mode & 0o111))
                 except OSError:
-                    target.write_bytes(old_bytes)
-        except OSError:
+                    if not is_link_or_reparse_point(target):
+                        target.write_bytes(old_bytes)
+        except (OSError, ValueError):
             pass
+
+
+def live_leased_slots(
+    runtime_root: Path,
+    *,
+    leases_dir_name: str = ".leases",
+    slot_id_pattern: str = r"[A-Za-z0-9][A-Za-z0-9._+-]*",
+) -> set[str]:
+    """Return slot IDs protected by live leases under ``runtime_root/<leases_dir_name>``."""
+    import re as _re
+
+    leases = runtime_root / leases_dir_name
+    if not leases.exists() and not is_link_or_reparse_point(leases):
+        return set()
+    check_ordinary_path(leases, root=runtime_root)
+    if not leases.is_dir():
+        raise ValueError(f"Leases root is not an ordinary directory: {leases}")
+    slot_re = _re.compile(slot_id_pattern)
+    active: set[str] = set()
+    for entry in sorted(leases.iterdir()):
+        check_ordinary_path(entry, root=leases)
+        if entry.is_file():
+            is_live, slot_id = probe_lease_file(entry, leases_root=leases)
+            if is_live:
+                if slot_id and slot_re.fullmatch(slot_id):
+                    active.add(slot_id)
+                active.add(entry.stem)
+            else:
+                entry.unlink(missing_ok=True)
+        elif entry.is_dir():
+            active.add(entry.name)
+    return active
+
+
+def try_acquire_trash_batch_lock(trash_root: Path, batch_name: str) -> tuple[OperationLock, Path] | None:
+    """Non-blocking exclusive OS lock on a detached cleanup batch directory."""
+    check_ordinary_path(trash_root)
+    trash_root.mkdir(parents=True, exist_ok=True)
+    lock_path = trash_root.resolve() / f"{batch_name}.lock"
+    check_ordinary_path(lock_path, root=trash_root)
+    lock = OperationLock(lock_path)
+    try:
+        lock.acquire()
+    except OperationLockedError:
+        return None
+    return lock, lock_path
 
 
 def probe_lease_file(lease_path: Path, *, leases_root: Path) -> tuple[bool, str | None]:

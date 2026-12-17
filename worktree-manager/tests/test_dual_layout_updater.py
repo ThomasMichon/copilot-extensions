@@ -22,6 +22,7 @@ import pytest
 
 from worktree_manager import (
     _dual_layout_fs,
+    _dual_layout_runtime,
     core_install,
     dual_layout,
     runtime_launchers,
@@ -629,7 +630,7 @@ def test_stable_launcher_locks_selection_and_lease_racing_prune(tmp_path: Path) 
         f"READY = Path({str(ready_file)!r})\nRELEASE = Path({str(release_file)!r})\n"
         "def main() -> int:\n"
         "    READY.write_text('up', encoding='utf-8')\n"
-        "    deadline = time.monotonic() + 20.0\n"
+        "    deadline = time.monotonic() + 120.0\n"
         "    while not RELEASE.exists() and time.monotonic() < deadline:\n"
         "        time.sleep(0.05)\n"
         "    assert Path(__file__).is_file(), 'slot deleted while running'\n"
@@ -809,7 +810,9 @@ def test_repair_never_overwrites_active_incumbent_and_corrupt_reuse_triggers_reb
     assert installed_pkgs, "expected installed agent_dispatch package inside .venv"
     for installed_pkg in installed_pkgs:
         shutil.rmtree(installed_pkg)
-    assert dual_layout.slot_matches_source(runtime_root, r2.slot_id, dual_layout.resolve_domain_source(src, "agent-dispatch"))  # type: ignore[arg-type]
+    resolved_r2 = dual_layout.resolve_domain_source(src, "agent-dispatch")
+    assert resolved_r2 is not None
+    assert dual_layout.slot_matches_source(runtime_root, r2.slot_id, resolved_r2)
 
     r3 = dual_layout.replace_domain_runtime(src, "agent-dispatch", runtime_root, bin_dir)
     assert r3.slot_id != r2.slot_id
@@ -942,3 +945,413 @@ def test_rollback_probes_outside_operation_lock_and_revalidates_selection(tmp_pa
     worker2.join(timeout=30)
     assert len(rollback_err) == 1 and "Active selection changed during rollback verification" in str(rollback_err[0])
     assert dual_layout.read_selection(runtime_root).current_slot == r3.slot_id
+
+
+# ── Review Round 2 regressions (Findings 1–7) ────────────────────────────
+
+
+def _create_dir_link_or_junction(link_path: Path, target_path: Path) -> None:
+    """Create a real OS symlink (or unprivileged Windows directory junction)."""
+    try:
+        os.symlink(str(target_path), str(link_path), target_is_directory=True)
+    except OSError:
+        if os.name != "nt":
+            raise
+        proc = subprocess.run(
+            [os.environ.get("ComSpec", "cmd.exe"), "/d", "/c", "mklink", "/J", str(link_path), str(target_path)],
+            capture_output=True, text=True, check=False,
+        )
+        assert proc.returncode == 0, f"mklink /J failed: {proc.stderr or proc.stdout}"
+
+
+def test_preexisting_symlinked_binstub_rejected_without_unlinking(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Review Finding 1: pre-existing symlinked/reparse binstub MUST be rejected fail-closed
+    before writing or rollback, and MUST survive intact (never unlinked by restore_files)."""
+    runtime_root = tmp_path / "runtime" / ".agent-dispatch"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(parents=True)
+    src = tmp_path / "src"
+    _make_package(src, "apps/dispatch", name="agent-dispatch", version="1.0.0", marker="v1")
+
+    external_target = tmp_path / "external-tool.sh"
+    external_target.write_text("#!/usr/bin/env bash\necho external-owner\n", encoding="utf-8")
+    stub_name = "agent-dispatch.cmd" if os.name == "nt" else "agent-dispatch"
+    binstub = bin_dir / stub_name
+
+    # Try real symlink first; fall back to reparse-point lstat simulation on restricted Windows.
+    used_real_symlink = False
+    try:
+        os.symlink(str(external_target), str(binstub))
+        used_real_symlink = True
+    except OSError:
+        binstub.write_text("PREEXISTING REPARSE STUB", encoding="utf-8")
+        real_lstat = Path.lstat
+
+        class _FakeReparse:
+            def __init__(self, wrapped: Any) -> None:
+                self.st_mode = wrapped.st_mode
+                self.st_file_attributes = 0x400
+
+        def fake_lstat(self: Path) -> Any:
+            st = real_lstat(self)
+            if self.absolute() == binstub.absolute():
+                return _FakeReparse(st)
+            return st
+
+        monkeypatch.setattr(Path, "lstat", fake_lstat)
+
+    with pytest.raises(ValueError, match="links or reparse points"):
+        dual_layout.replace_domain_runtime(src, "agent-dispatch", runtime_root, bin_dir)
+
+    # Pre-existing symlinked/reparse binstub MUST still exist untouched, and selection NOT committed!
+    if used_real_symlink:
+        assert binstub.is_symlink()
+        assert binstub.resolve() == external_target.resolve()
+    else:
+        assert binstub.exists()
+        assert binstub.read_text(encoding="utf-8") == "PREEXISTING REPARSE STUB"
+    assert external_target.read_text(encoding="utf-8").endswith("echo external-owner\n")
+    assert not (runtime_root / dual_layout.SELECTION_MARKER).exists()
+
+    # restore_files itself MUST refuse to unlink any link/reparse point even if invoked directly.
+    _dual_layout_fs.restore_files([(binstub, None, 0)])
+    assert binstub.is_symlink() if used_real_symlink else binstub.exists()
+
+
+def test_build_slot_runtime_routes_through_installer_dependency_policy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Review Finding 2: slot construction MUST route uv pip install through
+    installer_dependency_policy.run_uv_install with admitted roots and preserved resolver config."""
+    repo = tmp_path / "repo"
+    helper = repo / "libs" / "helper-lib"
+    (helper / "src" / "helper_lib").mkdir(parents=True)
+    (helper / "src" / "helper_lib" / "__init__.py").write_text('TAG = "governed"\n', encoding="utf-8")
+    (helper / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["hatchling"]\nbuild-backend = "hatchling.build"\n'
+        '[project]\nname = "helper-lib"\nversion = "0.1.0"\n'
+        '[tool.hatch.build.targets.wheel]\npackages = ["src/helper_lib"]\n',
+        encoding="utf-8",
+    )
+    app = repo / "apps" / "dispatch"
+    (app / "src" / "agent_dispatch").mkdir(parents=True)
+    (app / "src" / "agent_dispatch" / "__init__.py").write_text(
+        "import helper_lib\ndef main() -> int:\n    print(helper_lib.TAG)\n    return 0\n",
+        encoding="utf-8",
+    )
+    (app / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["hatchling"]\nbuild-backend = "hatchling.build"\n'
+        '[project]\nname = "agent-dispatch"\nversion = "1.0.0"\n'
+        'dependencies = ["helper-lib"]\n'
+        '[project.scripts]\nagent-dispatch = "agent_dispatch:main"\n'
+        '[tool.uv.sources]\nhelper-lib = { path = "../../libs/helper-lib", editable = true }\n'
+        '[tool.hatch.build.targets.wheel]\npackages = ["src/agent_dispatch"]\n',
+        encoding="utf-8",
+    )
+
+    real_policy = _dual_layout_runtime._load_installer_dependency_policy()
+    observed_calls: list[dict[str, Any]] = []
+    real_run = real_policy.run_uv_install
+
+    def spy_run_uv_install(uv: str, arguments: list[str], **kwargs: Any) -> Any:
+        observed_calls.append({"uv": uv, "arguments": list(arguments), "kwargs": dict(kwargs)})
+        return real_run(uv, arguments, **kwargs)
+
+    monkeypatch.setattr(real_policy, "run_uv_install", spy_run_uv_install)
+    # Supply a valid operator UV_CONFIG_FILE and verify it is preserved (not ignored by --no-config).
+    op_cfg = tmp_path / "operator-uv.toml"
+    op_cfg.write_text('exclude-newer = "7 days"\n', encoding="utf-8")
+    monkeypatch.setenv("UV_CONFIG_FILE", str(op_cfg))
+
+    runtime_root = tmp_path / "runtime" / ".agent-dispatch"
+    bin_dir = tmp_path / "bin"
+    res = dual_layout.replace_domain_runtime(repo, "agent-dispatch", runtime_root, bin_dir)
+    assert dual_layout.slot_is_complete(runtime_root, res.slot_id)
+    assert len(observed_calls) == 1
+    call = observed_calls[0]
+    assert "--no-config" not in call["arguments"]
+    assert call["kwargs"]["non_editable"] is True
+    assert call["kwargs"]["env"].get("UV_NO_CONFIG") != "1"
+    assert call["kwargs"]["env"].get("UV_CONFIG_FILE") == str(op_cfg)
+    roots = call["kwargs"]["trusted_source_roots"]
+    assert len(roots) == 2
+    assert all(isinstance(r, Path) and r.is_absolute() for r in roots)
+    # Frozen inputs MUST NOT point back to the mutable repo checkout!
+    assert all(not r.is_relative_to(repo.resolve()) for r in roots)
+
+
+def test_legacy_versioned_runtime_receipt_migration_rollback_and_prune(tmp_path: Path) -> None:
+    """Review Finding 3: actual legacy versioned_runtime.mark_complete() receipt MUST be
+    recognized as a valid rollback anchor in BOTH fresh-build and reuse branches, protected
+    from pruning, and cleanly roll-backable."""
+    runtime_root = tmp_path / "runtime" / ".agent-dispatch"
+    bin_dir = tmp_path / "bin"
+
+    # Build a real legacy slot with an authentic versioned_runtime.mark_complete() receipt.
+    legacy_slot_id = "1.0.0"
+    legacy_slot = runtime_root / "versions" / legacy_slot_id
+    v1_src = tmp_path / "legacy-v1-src"
+    _make_package(v1_src, "plugins/agent-dispatch", name="agent-dispatch", version="1.0.0", marker="legacy-vr")
+    # Also add __main__.py so `python -I -m agent_dispatch` works when launched via legacy fallback.
+    (v1_src / "plugins" / "agent-dispatch" / "src" / "agent_dispatch" / "__main__.py").write_text(
+        "from agent_dispatch import main\nraise SystemExit(main())\n",
+        encoding="utf-8",
+    )
+    resolved_v1 = dual_layout.resolve_domain_source(v1_src, "agent-dispatch")
+    assert resolved_v1 is not None
+    _dual_layout_fs.copy_ordinary_tree(resolved_v1.path, legacy_slot)
+    _dual_layout_runtime.build_slot_runtime(legacy_slot, resolved_v1, "agent-dispatch", _dual_layout_runtime.host_platform())
+    # Remove dual-layout runner so this slot is genuinely a legacy versioned_runtime slot!
+    shutil.rmtree(legacy_slot / ".runtime-bootstrap", ignore_errors=True)
+    (legacy_slot / "pyproject.toml").unlink()
+    # Stamp exact versioned_runtime.mark_complete() schema receipt.
+    vr_api = runpy.run_path(str(_SCRIPTS_DIR / "versioned_runtime.py"))
+    legacy_receipt = {
+        "version": legacy_slot_id,
+        "completed_at": "2026-04-01T00:00:00Z",
+        "pid": os.getpid(),
+    }
+    assert vr_api["validate_marker"](legacy_receipt, legacy_slot_id) is not None
+    import json as _json
+    (legacy_slot / dual_layout.COMPLETE_MARKER).write_text(_json.dumps(legacy_receipt), encoding="utf-8")
+    (runtime_root / dual_layout.CURRENT_MARKER).write_text(f"{legacy_slot_id}\n", encoding="utf-8")
+
+    assert dual_layout.slot_is_complete(runtime_root, legacy_slot_id) is True
+
+    # 1. Fresh-build upgrade from legacy slot -> apps/dispatch v2.0.0 captures "1.0.0" as rollback anchor.
+    v2_src = tmp_path / "v2-src"
+    _make_package(v2_src, "apps/dispatch", name="agent-dispatch", version="2.0.0", marker="new-app")
+    res_v2 = dual_layout.replace_domain_runtime(v2_src, "agent-dispatch", runtime_root, bin_dir)
+    assert res_v2.previous_slot == legacy_slot_id
+    sel = dual_layout.read_selection(runtime_root)
+    assert sel.current_slot == res_v2.slot_id
+    assert sel.rollback_slot == legacy_slot_id
+
+    # Prune MUST protect the legacy rollback anchor!
+    cleaned = dual_layout.prune_retired_slots(runtime_root)
+    assert legacy_slot_id in cleaned.retained
+    assert legacy_slot.is_dir()
+
+    # Rollback MUST succeed and restore the legacy slot!
+    rolled = dual_layout.rollback_domain_runtime("agent-dispatch", runtime_root, bin_dir)
+    assert rolled.restored_slot == legacy_slot_id
+    assert rolled.restored_layout == "legacy"
+    assert rolled.restored_version == legacy_slot_id
+    assert dual_layout.read_selection(runtime_root).current_slot == legacy_slot_id
+    proc = _run_host_binstub(bin_dir, "agent-dispatch")
+    assert proc.returncode == 0, proc.stderr
+    assert "legacy-vr:1.0.0" in proc.stdout
+
+    # 2. Reuse publication branch from active legacy slot -> existing v2.0.0 slot MUST also preserve "1.0.0"!
+    res_v2_reused = dual_layout.replace_domain_runtime(v2_src, "agent-dispatch", runtime_root, bin_dir)
+    assert res_v2_reused.slot_id == res_v2.slot_id
+    assert res_v2_reused.previous_slot == legacy_slot_id
+    assert dual_layout.read_selection(runtime_root).rollback_slot == legacy_slot_id
+    cleaned2 = dual_layout.prune_retired_slots(runtime_root)
+    assert legacy_slot_id in cleaned2.retained
+
+
+def test_prune_reclaims_retired_slot_and_stage_with_venv_lib64_symlink(tmp_path: Path) -> None:
+    """Review Finding 4: cleanup MUST reclaim retired slots and abandoned staging dirs
+    containing Linux-style .venv/lib64 -> lib symlinks without following links, while
+    preserving fail-closed root/ancestor link rejection."""
+    runtime_root = tmp_path / "runtime" / ".agent-dispatch"
+    versions_dir = runtime_root / "versions"
+    staging_root = runtime_root / dual_layout.STAGING_DIR
+    external_dir = tmp_path / "external-must-survive"
+    external_dir.mkdir(parents=True)
+    external_sentinel = external_dir / "keep.txt"
+    external_sentinel.write_text("do-not-delete", encoding="utf-8")
+
+    # Create a retired slot and an abandoned stage with .venv/lib64 -> lib and an external link.
+    retired = versions_dir / "0.9.0-retired"
+    abandoned = staging_root / "stage-abandoned-lib64"
+    for target_tree in (retired, abandoned):
+        lib_dir = target_tree / ".venv" / "lib" / "python3.11" / "site-packages"
+        lib_dir.mkdir(parents=True)
+        (lib_dir / "mod.py").write_text("X = 1\n", encoding="utf-8")
+        _create_dir_link_or_junction(target_tree / ".venv" / "lib64", target_tree / ".venv" / "lib")
+        _create_dir_link_or_junction(target_tree / ".venv" / "ext-link", external_dir)
+
+    cleaned = dual_layout.prune_retired_slots(runtime_root)
+    assert "0.9.0-retired" in cleaned.removed
+    assert "stage-abandoned-lib64" in cleaned.removed
+    assert not retired.exists()
+    assert not abandoned.exists()
+    # External target linked from inside retired venv MUST survive untouched!
+    assert external_sentinel.read_text(encoding="utf-8") == "do-not-delete"
+
+    # Root-level link on a slot directory itself MUST STILL fail closed!
+    linked_slot = versions_dir / "0.8.0-linked-root"
+    _create_dir_link_or_junction(linked_slot, external_dir)
+    with pytest.raises(ValueError, match="links or reparse points"):
+        dual_layout.prune_retired_slots(runtime_root)
+    assert external_sentinel.read_text(encoding="utf-8") == "do-not-delete"
+
+
+def test_local_wheel_staging_preserves_pep427_basename(tmp_path: Path) -> None:
+    """Review Finding 5: external local wheels discovered via tool.uv.sources MUST be copied
+    into uniquely named subdirectories preserving their exact PEP 427 basenames."""
+    repo = tmp_path / "repo"
+    whl1 = repo / "vendor" / "demo_wheel-1.2.3-py3-none-any.whl"
+    whl2 = repo / "vendor2" / "other_wheel-0.4.0-py3-none-any.whl"
+    whl1.parent.mkdir(parents=True)
+    whl2.parent.mkdir(parents=True)
+    whl1.write_bytes(b"PK-fake-wheel-1")
+    whl2.write_bytes(b"PK-fake-wheel-2")
+
+    app = repo / "apps" / "dispatch"
+    (app / "src" / "agent_dispatch").mkdir(parents=True)
+    (app / "src" / "agent_dispatch" / "__init__.py").write_text("X = 1\n", encoding="utf-8")
+    (app / "pyproject.toml").write_text(
+        '[project]\nname = "agent-dispatch"\nversion = "1.0.0"\n'
+        '[tool.uv.sources]\n'
+        'demo-wheel = { path = "../../vendor/demo_wheel-1.2.3-py3-none-any.whl" }\n'
+        'other-wheel = { path = "../../vendor2/other_wheel-0.4.0-py3-none-any.whl" }\n',
+        encoding="utf-8",
+    )
+
+    resolved = dual_layout.resolve_domain_source(repo, "agent-dispatch")
+    assert resolved is not None
+    assert len(resolved.local_dependencies) == 2
+
+    # 1. Verify stage_local_dependencies preserves PEP 427 wheel basenames in w0/, w1/.
+    staging_a = tmp_path / "staging-a"
+    _dual_layout_fs.copy_ordinary_tree(app, staging_a)
+    staged = _dual_layout_runtime.stage_local_dependencies(staging_a, resolved.local_dependencies)
+    staged_paths = [path for _, path in staged]
+    assert {p.name for p in staged_paths} == {whl1.name, whl2.name}
+    assert {p.parent.name for p in staged_paths} == {"w0", "w1"}
+    assert all(not p.name.startswith("0-") and not p.name.startswith("1-") for p in staged_paths)
+
+    # 2. Verify _collect_local_install_targets also preserves exact PEP 427 basenames.
+    staging_b = tmp_path / "staging-b"
+    _dual_layout_fs.copy_ordinary_tree(app, staging_b)
+    targets = _dual_layout_runtime._collect_local_install_targets(staging_b, resolved)
+    assert {p.name for p in targets} == {whl1.name, whl2.name}
+    assert {p.parent.name for p in targets} == {"w0", "w1"}
+
+
+def test_sibling_lib_only_update_changes_digest_and_rebuilds_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Review Finding 6: modifying ONLY a sibling libs/* dependency MUST change the admitted
+    source_digest, build a new slot (not reuse stale slot), and reject TOCTOU drift in libs/*."""
+    repo = tmp_path / "repo"
+    helper = repo / "libs" / "helper-lib"
+    (helper / "src" / "helper_lib").mkdir(parents=True)
+    helper_init = helper / "src" / "helper_lib" / "__init__.py"
+    helper_init.write_text('VALUE = "lib-v1"\n', encoding="utf-8")
+    (helper / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["hatchling"]\nbuild-backend = "hatchling.build"\n'
+        '[project]\nname = "helper-lib"\nversion = "0.1.0"\n'
+        '[tool.hatch.build.targets.wheel]\npackages = ["src/helper_lib"]\n',
+        encoding="utf-8",
+    )
+
+    app = repo / "apps" / "dispatch"
+    (app / "src" / "agent_dispatch").mkdir(parents=True)
+    (app / "src" / "agent_dispatch" / "__init__.py").write_text(
+        "import helper_lib\ndef main() -> int:\n    print(helper_lib.VALUE)\n    return 0\n",
+        encoding="utf-8",
+    )
+    (app / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["hatchling"]\nbuild-backend = "hatchling.build"\n'
+        '[project]\nname = "agent-dispatch"\nversion = "1.0.0"\n'
+        'dependencies = ["helper-lib"]\n'
+        '[project.scripts]\nagent-dispatch = "agent_dispatch:main"\n'
+        '[tool.uv.sources]\nhelper-lib = { path = "../../libs/helper-lib", editable = true }\n'
+        '[tool.hatch.build.targets.wheel]\npackages = ["src/agent_dispatch"]\n',
+        encoding="utf-8",
+    )
+
+    runtime_root = tmp_path / "runtime" / ".agent-dispatch"
+    bin_dir = tmp_path / "bin"
+    r1 = dual_layout.replace_domain_runtime(repo, "agent-dispatch", runtime_root, bin_dir)
+    proc1 = _run_host_binstub(bin_dir, "agent-dispatch")
+    assert proc1.returncode == 0 and "lib-v1" in proc1.stdout
+
+    # Modify ONLY the sibling lib (app/dispatch is 100% untouched!).
+    helper_init.write_text('VALUE = "lib-v2"\n', encoding="utf-8")
+    r2 = dual_layout.replace_domain_runtime(repo, "agent-dispatch", runtime_root, bin_dir)
+    assert r2.source_digest != r1.source_digest
+    assert r2.slot_id != r1.slot_id
+    proc2 = _run_host_binstub(bin_dir, "agent-dispatch")
+    assert proc2.returncode == 0 and "lib-v2" in proc2.stdout
+
+    # TOCTOU drift in sibling lib between resolve and staging copy MUST fail closed before build.
+    real_stage_deps = _dual_layout_runtime.stage_local_dependencies
+
+    def mutating_stage_deps(staging_dir: Path, external_deps: Any) -> Any:
+        helper_init.write_text('VALUE = "lib-drifted"\n', encoding="utf-8")
+        return real_stage_deps(staging_dir, external_deps)
+
+    monkeypatch.setattr(dual_layout, "stage_local_dependencies", mutating_stage_deps)
+    helper_init.write_text('VALUE = "lib-v3"\n', encoding="utf-8")
+    with pytest.raises(RuntimeError, match="drifted"):
+        dual_layout.replace_domain_runtime(repo, "agent-dispatch", runtime_root, bin_dir)
+
+
+def test_prune_detaches_under_short_lock_and_deletes_outside_ops_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Review Finding 7: prune_retired_slots MUST atomically detach unprotected targets under
+    the short .runtime-ops.lock and perform recursive venv deletion OUTSIDE .runtime-ops.lock."""
+    runtime_root = tmp_path / "runtime" / ".agent-dispatch"
+    bin_dir = tmp_path / "bin"
+    v1, v2, v3 = tmp_path / "v1", tmp_path / "v2", tmp_path / "v3"
+    _make_package(v1, "apps/dispatch", name="agent-dispatch", version="1.0.0", marker="v1")
+    _make_package(v2, "apps/dispatch", name="agent-dispatch", version="2.0.0", marker="v2")
+    _make_package(v3, "apps/dispatch", name="agent-dispatch", version="3.0.0", marker="v3")
+
+    r1 = dual_layout.replace_domain_runtime(v1, "agent-dispatch", runtime_root, bin_dir)
+    dual_layout.replace_domain_runtime(v2, "agent-dispatch", runtime_root, bin_dir)
+    r3 = dual_layout.replace_domain_runtime(v3, "agent-dispatch", runtime_root, bin_dir)
+
+    delete_entered = threading.Event()
+    delete_release = threading.Event()
+    real_remove = _dual_layout_fs.remove_ordinary_tree
+    paused_once = False
+
+    def slow_remove(tree: Path, *, root: Path) -> None:
+        nonlocal paused_once
+        if not paused_once and r1.slot_id in tree.name:
+            paused_once = True
+            delete_entered.set()
+            assert delete_release.wait(timeout=15), "test did not release slow_remove"
+        real_remove(tree, root=root)
+
+    monkeypatch.setattr(dual_layout, "remove_ordinary_tree", slow_remove)
+    results: list[dual_layout.CleanupResult] = []
+    errors: list[BaseException] = []
+
+    def run_prune() -> None:
+        try:
+            results.append(dual_layout.prune_retired_slots(runtime_root))
+        except BaseException as exc:
+            errors.append(exc)
+
+    worker = threading.Thread(target=run_prune)
+    worker.start()
+    assert delete_entered.wait(timeout=15), "prune did not reach outside-lock deletion"
+
+    # While recursive deletion of r1 is paused:
+    # 1. r1 is ALREADY detached from versions/.
+    assert not (runtime_root / "versions" / r1.slot_id).exists()
+    # 2. .runtime-ops.lock is NOT held (acquires immediately with short timeout).
+    with dual_layout.runtime_operation_lock(runtime_root, timeout=1.0):
+        pass
+    # 3. Lease acquisition AND real binstub launch succeed immediately without blocking!
+    with dual_layout.acquire_slot_lease(runtime_root, r3.slot_id):
+        pass
+    proc = _run_host_binstub(bin_dir, "agent-dispatch")
+    assert proc.returncode == 0 and "v3:3.0.0" in proc.stdout
+
+    delete_release.set()
+    worker.join(timeout=30)
+    assert not errors, errors
+    assert len(results) == 1
+    assert r1.slot_id in results[0].removed
+    assert not (runtime_root / ".cleanup-trash").exists()
