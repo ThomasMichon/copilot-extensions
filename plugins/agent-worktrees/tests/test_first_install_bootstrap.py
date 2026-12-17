@@ -468,7 +468,9 @@ def test_windows_binstub_self_provisions_from_a_direct_install_layout(tmp_path: 
 
 
 @pytest.mark.skipif(os.name != "nt" or _PWSH is None, reason="Windows PowerShell entry")
-@pytest.mark.parametrize("selection", ["manifest", "legacy-pointer", "missing"])
+@pytest.mark.parametrize(
+    "selection", ["manifest", "legacy-pointer", "runtime-bin", "runtime-bin-incomplete", "missing"],
+)
 def test_published_windows_binstub_finds_the_selected_terminal_host(
     tmp_path: Path, selection: str,
 ) -> None:
@@ -517,6 +519,33 @@ def test_published_windows_binstub_finds_the_selected_terminal_host(
         (runtime / "payload-dir").write_text(str(payload("stale snapshot")), encoding="utf-8")
     elif selection == "legacy-pointer":
         (runtime / "payload-dir").write_text(str(payload("stale snapshot")), encoding="utf-8")
+    elif selection == "runtime-bin":
+        absent = tmp_path / "removed-external-payload"
+        (runtime / "deploy-manifest.json").write_text(json.dumps({
+            "schema_version": 3,
+            "source": {"path": absent.as_posix()},
+            "commandBinding": {"payloadRoot": str(absent)},
+        }), encoding="utf-8")
+        (runtime / "scripts").mkdir(parents=True)
+        (runtime / "scripts" / "daemon_instances.ps1").write_text("# stub\n", encoding="utf-8")
+        (runtime / "scripts" / "daemon_instance_runtime.pyz").write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+        (runtime / "bin" / "terminal-launch.ps1").write_text(
+            "function Invoke-WorktreeTerminalLaunch {\n"
+            "    param([string]$Executable, [string[]]$Arguments,\n"
+            "          [string[]]$QueryArguments, [string]$Package)\n"
+            "    [Console]::Out.WriteLine('host=runtime bin package=' + $Package)\n"
+            "    & $Executable @Arguments\n"
+            "}\n",
+            encoding="utf-8",
+        )
+    elif selection == "runtime-bin-incomplete":
+        # Without daemon_instances.ps1 + daemon_instance_runtime.pyz, runtime-bin must not be selected.
+        (runtime / "bin" / "terminal-launch.ps1").write_text(
+            "function Invoke-WorktreeTerminalLaunch {\n"
+            "    throw 'must not select incomplete runtime-bin host'\n"
+            "}\n",
+            encoding="utf-8",
+        )
     module = tmp_path / "agent_worktrees"
     module.mkdir()
     (module / "__init__.py").write_text("", encoding="utf-8")
@@ -542,10 +571,42 @@ def test_published_windows_binstub_finds_the_selected_terminal_host(
     expected = {
         "manifest": ["host=selected payload package=agent_worktrees"],
         "legacy-pointer": ["host=stale snapshot package=agent_worktrees"],
+        "runtime-bin": ["host=runtime bin package=agent_worktrees"],
+        "runtime-bin-incomplete": [],
         "missing": [],
     }[selection]
     assert lines[:-1] == expected
-    assert ("terminal launch host not found" in result.stderr) == (selection == "missing")
+    assert ("terminal launch host not found" in result.stderr) == (
+        selection in {"missing", "runtime-bin-incomplete"}
+    )
+
+
+def test_runtime_install_publication_declares_terminal_launch_host_when_present(tmp_path: Path) -> None:
+    scripts_dir = PLUGIN / "scripts"
+    sys.path.insert(0, str(scripts_dir))
+    try:
+        import runtime_install_publication as pub
+    finally:
+        sys.path.pop(0)
+
+    content = tmp_path / "payload"
+    (content / "scripts").mkdir(parents=True)
+    (content / "bin").mkdir(parents=True)
+    for name in ("resolve-runtime.ps1", "resolve-runtime.sh", "daemon_instances.ps1"):
+        (content / "scripts" / name).write_text("# stub\n", encoding="utf-8")
+    (content / "scripts" / "daemon_instance_runtime.pyz").write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+    (content / "bin" / "terminal-launch.ps1").write_text("# host\n", encoding="utf-8")
+    root = tmp_path / "runtime"
+    copies = pub.declared_copies(content, root, "resolvers", "ps1", True)
+    targets = {Path(item["target"]).resolve() for item in copies}
+    assert (root / "bin" / "terminal-launch.ps1").resolve() in targets
+    assert (root / "scripts" / "daemon_instances.ps1").resolve() in targets
+    assert (root / "scripts" / "daemon_instance_runtime.pyz").resolve() in targets
+
+    profile = json.loads((scripts_dir / "uninstall-profile.json").read_text(encoding="utf-8"))
+    assert "terminal-launch.ps1" in profile["bin_entries"]
+    assert "daemon_instances.ps1" in profile["script_entries"]
+    assert "daemon_instance_runtime.pyz" in profile["script_entries"]
 
 
 def test_direct_posix_payload_entrypoints_are_tracked_executable() -> None:
