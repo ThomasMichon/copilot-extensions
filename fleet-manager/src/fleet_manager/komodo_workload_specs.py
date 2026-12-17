@@ -366,6 +366,15 @@ def _paths_overlap(first: str, second: str) -> bool:
     return first == second or first.startswith(second + "/") or second.startswith(first + "/")
 
 
+def _config_mount_materialization(cm: ConfigMountSpec) -> tuple[str, str]:
+    parsed = decode(cm.materialization_record)
+    if (not isinstance(parsed, dict)
+            or type(parsed.get("real_path")) is not str
+            or type(parsed.get("sha256")) is not str):
+        raise PlanError("Config mount materialization_record sha256 is unavailable")
+    return parsed["real_path"], parsed["sha256"]
+
+
 def validate_service_mounts(
     reserved_targets: tuple[str, ...],
     extra_volumes: tuple[VolumeMountSpec, ...],
@@ -387,26 +396,50 @@ def validate_service_mounts(
             raise PlanError("Service extra volume names must be distinct")
         targets.append(vol.mount_path)
         volume_names.add(vol.name)
+    seen_source_hashes: dict[str, str] = {}
     for cm in config_mounts:
         if type(cm) is not ConfigMountSpec:
             raise PlanError("Service config_mounts entries must be ConfigMountSpec instances")
         if any(_paths_overlap(cm.target_path, existing) for existing in targets):
             raise PlanError("Service mount paths must be distinct and non-overlapping")
+        real_path, file_sha = _config_mount_materialization(cm)
+        for source_key in (cm.source_path, real_path):
+            prior_sha = seen_source_hashes.get(source_key)
+            if prior_sha is not None and prior_sha != file_sha:
+                raise PlanError(
+                    "Shared config mount source paths must declare identical materialization sha256 hashes"
+                )
+            seen_source_hashes[source_key] = file_sha
         targets.append(cm.target_path)
 
 
 def validate_shared_config_mounts(
     service_config_mounts: Mapping[str, tuple[ConfigMountSpec, ...]],
 ) -> None:
-    """Reject private SELinux ':Z' when multiple services share or overlap a config source."""
-    items = list(service_config_mounts.items())
-    for idx, (_svc_a, mounts_a) in enumerate(items):
-        for _svc_b, mounts_b in items[idx + 1:]:
-            for cm_a in mounts_a:
-                for cm_b in mounts_b:
-                    if _paths_overlap(cm_a.source_path, cm_b.source_path) and (
-                        cm_a.selinux_mode == "Z" or cm_b.selinux_mode == "Z"
-                    ):
+    """Reject private SELinux ':Z' and conflicting content hashes on shared config sources."""
+    seen_source_hashes: dict[str, str] = {}
+    entries: list[tuple[str, list[tuple[ConfigMountSpec, str]]]] = []
+    for svc_name, mounts in service_config_mounts.items():
+        svc_entries: list[tuple[ConfigMountSpec, str]] = []
+        for cm in mounts:
+            real_path, file_sha = _config_mount_materialization(cm)
+            for source_key in (cm.source_path, real_path):
+                prior_sha = seen_source_hashes.get(source_key)
+                if prior_sha is not None and prior_sha != file_sha:
+                    raise PlanError(
+                        "Shared config mount source paths must declare identical materialization sha256 hashes"
+                    )
+                seen_source_hashes[source_key] = file_sha
+            svc_entries.append((cm, real_path))
+        entries.append((svc_name, svc_entries))
+    for idx, (_svc_a, mounts_a) in enumerate(entries):
+        for _svc_b, mounts_b in entries[idx + 1:]:
+            for cm_a, real_a in mounts_a:
+                for cm_b, real_b in mounts_b:
+                    if (
+                        _paths_overlap(cm_a.source_path, cm_b.source_path)
+                        or _paths_overlap(real_a, real_b)
+                    ) and (cm_a.selinux_mode == "Z" or cm_b.selinux_mode == "Z"):
                         raise PlanError(
                             "Shared or overlapping config mount sources across services "
                             "require shared selinux_mode 'z' or 'none'"

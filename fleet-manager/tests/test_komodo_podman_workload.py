@@ -1785,3 +1785,253 @@ def test_config_revision_incumbent_validation_and_stale_readback_fail_closed(
         monkeypatch.setattr(backend, "build_podman_containers", keep_stale_container)
         with pytest.raises(PlanError, match="config revision"):
             rig.run()
+
+
+@pytest.mark.parametrize(
+    ("update_kind", "tamper"),
+    [
+        ("primary-config-revision", "foreign-owner"),
+        ("companion-config-revision", "unexpected-storage"),
+        ("companion-image", "foreign-owner"),
+        ("companion-image", "unexpected-service"),
+    ],
+)
+def test_config_or_image_update_refuses_companion_drift_before_any_write(
+    tmp_path: Path, harness: Any, update_kind: str, tamper: str,
+) -> None:
+    backend = _PodmanBackend()
+    with protocol(backend) as endpoint:
+        rig = _new_rig(tmp_path, harness, _new_backend(), endpoint)
+        rig.backend = backend
+
+        old_primary_cfg = ConfigMountSpec(
+            source_path="/srv/configs/example-stack/worker.toml",
+            target_path="/app/config/worker.toml",
+            approved_root=APPROVED_CONFIG_ROOT,
+            materialization_record=config_materialization(
+                "/srv/configs/example-stack/worker.toml", sha256="a" * 64,
+            ),
+            selinux_mode="Z",
+        )
+        old_comp_cfg = ConfigMountSpec(
+            source_path="/srv/configs/example-stack/relay.toml",
+            target_path="/relay/config/relay.toml",
+            approved_root=APPROVED_CONFIG_ROOT,
+            materialization_record=config_materialization(
+                "/srv/configs/example-stack/relay.toml", sha256="c" * 64,
+            ),
+            selinux_mode="Z",
+        )
+        old_comp = CompanionServiceSpec(
+            name="metrics-relay",
+            image=COMP_IMAGE_A,
+            image_id=COMP_IMAGE_A_ID,
+            cpu_millis=500,
+            memory_bytes=268435456,
+            depends_on=("worker",),
+            config_mounts=(old_comp_cfg,),
+        )
+        old_selected = replace(
+            rig.selected,
+            runtime_engine="podman",
+            podman_socket=PODMAN_SOCK,
+            engine_observation=podman_engine_observation(),
+            home_volume=canonical(backend.volumes["home-a"]),
+            workspace_volume=canonical(backend.volumes["workspace-a"]),
+            image_id=RAW_IMAGE_HEX,
+            config_mounts=(old_primary_cfg,),
+            companion_services=(old_comp,),
+        )
+        backend.selected = old_selected
+        backend.stack = {
+            "_id": {"$oid": STACK},
+            "name": "worker-stack",
+            "template": False,
+            "config": old_selected.config(),
+            "info": {},
+        }
+        backend.build_podman_containers(old_selected)
+
+        if tamper == "foreign-owner":
+            backend.containers_by_service["metrics-relay"]["Config"]["Labels"]["fleet-manager.owner"] = "foreign-owner"
+        elif tamper == "unexpected-storage":
+            backend.containers_by_service["metrics-relay"]["Mounts"].append({
+                "Type": "bind",
+                "Destination": "/unexpected/data",
+                "RW": True,
+                "Source": "/srv/foreign/data",
+            })
+        elif tamper == "unexpected-service":
+            backend.containers_by_service["rogue-sidecar"] = deepcopy(
+                backend.containers_by_service["metrics-relay"],
+            )
+
+        if update_kind == "primary-config-revision":
+            new_primary_cfg = replace(
+                old_primary_cfg,
+                materialization_record=config_materialization(
+                    "/srv/configs/example-stack/worker.toml", sha256="b" * 64,
+                ),
+            )
+            new_selected_base = replace(old_selected, config_mounts=(new_primary_cfg,))
+        elif update_kind == "companion-config-revision":
+            new_comp_cfg = replace(
+                old_comp_cfg,
+                materialization_record=config_materialization(
+                    "/srv/configs/example-stack/relay.toml", sha256="d" * 64,
+                ),
+            )
+            new_selected_base = replace(
+                old_selected,
+                companion_services=(replace(old_comp, config_mounts=(new_comp_cfg,)),),
+            )
+        else:
+            new_selected_base = replace(
+                old_selected,
+                companion_services=(
+                    replace(old_comp, image=COMP_IMAGE_B, image_id=COMP_IMAGE_B_ID),
+                ),
+            )
+
+        assert new_selected_base.config() != backend.stack["config"]
+        rig.selected = replace(
+            new_selected_base,
+            stack_id=STACK,
+            previous_config=canonical(backend.stack["config"]),
+            previous_container=native_fingerprint(backend.containers_by_service["worker"]),
+        )
+        rig.admit_selection()
+        with pytest.raises(PlanError):
+            rig.run()
+        assert backend.writes == []
+        assert rig.journal.inspect(rig.request) is None
+
+
+def test_companion_image_update_succeeds_after_incumbent_companion_preflight(
+    tmp_path: Path, harness: Any,
+) -> None:
+    backend = _PodmanBackend()
+    with protocol(backend) as endpoint:
+        rig = _new_rig(tmp_path, harness, _new_backend(), endpoint)
+        rig.backend = backend
+
+        old_comp = CompanionServiceSpec(
+            name="metrics-relay",
+            image=COMP_IMAGE_A,
+            image_id=COMP_IMAGE_A_ID,
+            cpu_millis=500,
+            memory_bytes=268435456,
+            depends_on=("worker",),
+        )
+        old_selected = replace(
+            rig.selected,
+            runtime_engine="podman",
+            podman_socket=PODMAN_SOCK,
+            engine_observation=podman_engine_observation(),
+            home_volume=canonical(backend.volumes["home-a"]),
+            workspace_volume=canonical(backend.volumes["workspace-a"]),
+            image_id=RAW_IMAGE_HEX,
+            companion_services=(old_comp,),
+        )
+        backend.selected = old_selected
+        backend.stack = {
+            "_id": {"$oid": STACK},
+            "name": "worker-stack",
+            "template": False,
+            "config": old_selected.config(),
+            "info": {},
+        }
+        backend.build_podman_containers(old_selected)
+
+        new_comp = replace(old_comp, image=COMP_IMAGE_B, image_id=COMP_IMAGE_B_ID)
+        rig.selected = replace(
+            old_selected,
+            companion_services=(new_comp,),
+            stack_id=STACK,
+            previous_config=canonical(backend.stack["config"]),
+            previous_container=native_fingerprint(backend.containers_by_service["worker"]),
+        )
+        rig.admit_selection()
+        receipt = rig.run()
+        assert receipt.to_dict()["status"] == "succeeded"
+        assert [path for path, _ in backend.writes] == ["/write/UpdateStack", "/execute/DeployStack"]
+        assert backend.containers_by_service["metrics-relay"]["Config"]["Image"] == COMP_IMAGE_B
+
+
+def test_shared_config_source_rejects_conflicting_hashes_and_accepts_identical_hashes(
+    tmp_path: Path, harness: Any,
+) -> None:
+    backend = _new_backend()
+    with protocol(backend) as endpoint:
+        rig = _new_rig(tmp_path, harness, backend, endpoint)
+        shared_source = "/srv/configs/example-stack/shared.toml"
+
+        for selinux_mode in ("z", "none"):
+            primary_cfg = ConfigMountSpec(
+                source_path=shared_source,
+                target_path="/app/config/shared.toml",
+                approved_root=APPROVED_CONFIG_ROOT,
+                materialization_record=config_materialization(shared_source, sha256="a" * 64),
+                selinux_mode=selinux_mode,
+            )
+            conflicting_comp_cfg = ConfigMountSpec(
+                source_path=shared_source,
+                target_path="/sidecar/config/shared.toml",
+                approved_root=APPROVED_CONFIG_ROOT,
+                materialization_record=config_materialization(shared_source, sha256="b" * 64),
+                selinux_mode=selinux_mode,
+            )
+            conflicting_comp = CompanionServiceSpec(
+                name="sidecar-cfg",
+                image=COMP_IMAGE_A,
+                image_id=COMP_IMAGE_A_ID,
+                cpu_millis=250,
+                memory_bytes=134217728,
+                config_mounts=(conflicting_comp_cfg,),
+            )
+            with pytest.raises(PlanError, match="materialization sha256"):
+                replace(
+                    rig.selected,
+                    config_mounts=(primary_cfg,),
+                    companion_services=(conflicting_comp,),
+                )
+
+            matching_comp_cfg = ConfigMountSpec(
+                source_path=shared_source,
+                target_path="/sidecar/config/shared.toml",
+                approved_root=APPROVED_CONFIG_ROOT,
+                materialization_record=config_materialization(shared_source, sha256="a" * 64),
+                selinux_mode=selinux_mode,
+            )
+            matching_comp = replace(conflicting_comp, config_mounts=(matching_comp_cfg,))
+            accepted = replace(
+                rig.selected,
+                config_mounts=(primary_cfg,),
+                companion_services=(matching_comp,),
+            )
+            assert len(accepted.companion_services) == 1
+
+        # Same-service duplicate source_path with conflicting hashes also rejected
+        same_svc_a = ConfigMountSpec(
+            source_path=shared_source,
+            target_path="/app/config/a.toml",
+            approved_root=APPROVED_CONFIG_ROOT,
+            materialization_record=config_materialization(shared_source, sha256="a" * 64),
+            selinux_mode="z",
+        )
+        same_svc_b_conflict = ConfigMountSpec(
+            source_path=shared_source,
+            target_path="/app/config/b.toml",
+            approved_root=APPROVED_CONFIG_ROOT,
+            materialization_record=config_materialization(shared_source, sha256="b" * 64),
+            selinux_mode="z",
+        )
+        with pytest.raises(PlanError, match="materialization sha256"):
+            replace(rig.selected, config_mounts=(same_svc_a, same_svc_b_conflict))
+
+        same_svc_b_match = replace(
+            same_svc_b_conflict,
+            materialization_record=config_materialization(shared_source, sha256="a" * 64),
+        )
+        accepted_same_svc = replace(rig.selected, config_mounts=(same_svc_a, same_svc_b_match))
+        assert len(accepted_same_svc.config_mounts) == 2

@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
+from enum import Enum
 import re
 import time
 from typing import Any, cast
@@ -614,6 +615,25 @@ class KomodoWorkloadOwner:
                         images[comp.name] = await check_image(comp.image, comp.image_id)
                     return images, periphery
 
+                async def inspect_incumbent_image(img_ref: str) -> tuple[dict[str, Any], str]:
+                    inspected = cast(
+                        dict[str, Any],
+                        await call("/read/InspectImage", {"server": server_id, "image": img_ref}),
+                    )
+                    repo_digests = inspected.get("RepoDigests")
+                    digest_list = repo_digests if isinstance(repo_digests, list) else []
+                    if selected.runtime_engine == "podman":
+                        observed_id = normalize_image_digest(inspected.get("Id"))
+                        if img_ref != observed_id and img_ref not in digest_list:
+                            raise PlanError("Komodo incumbent companion image is unavailable on the exact Server")
+                        return inspected, observed_id
+                    observed_id_raw = inspected.get("Id")
+                    if (type(observed_id_raw) is not str
+                            or _DIGEST.fullmatch(observed_id_raw) is None
+                            or img_ref != observed_id_raw and img_ref not in digest_list):
+                        raise PlanError("Komodo incumbent companion image is unavailable on the exact Server")
+                    return inspected, observed_id_raw
+
                 async def stack_read(stack_id: str) -> dict[str, Any]:
                     stack = cast(dict[str, Any], await call("/read/GetStack", {"stack": stack_id}))
                     if (object_id(stack) != stack_id or stack.get("name") != selected.binding.resource
@@ -733,37 +753,68 @@ class KomodoWorkloadOwner:
                                 periphery=periphery, ready=False,
                             )
                             needs_deploy = before["State"]["Running"] is not True
+                        if selected.companion_services or stack["config"] != selected.config():
+                            services = await call("/read/ListStackServices", {"stack": selected.stack_id})
+                            expected_services = {
+                                selected.binding.role,
+                                *(comp.name for comp in selected.companion_services),
+                            }
+                            if (not isinstance(services, list)
+                                    or any(not isinstance(item, dict)
+                                           or item.get("stack_id") != selected.stack_id
+                                           for item in services)):
+                                raise PlanError("Komodo Stack service set differs from admitted workload")
+                            observed_list = [item.get("service") for item in services]
+                            observed_services = set(observed_list)
+                            if (len(observed_list) != len(observed_services)
+                                    or not observed_services <= expected_services):
+                                raise PlanError("Komodo Stack service set differs from admitted workload")
                             if selected.companion_services:
-                                services = await call("/read/ListStackServices", {"stack": selected.stack_id})
-                                expected_services = {
-                                    selected.binding.role,
-                                    *(comp.name for comp in selected.companion_services),
-                                }
-                                if (not isinstance(services, list)
-                                        or any(not isinstance(item, dict)
-                                               or item.get("stack_id") != selected.stack_id
-                                               for item in services)):
-                                    raise PlanError("Komodo Stack service set differs from admitted workload")
-                                observed_list = [item.get("service") for item in services]
-                                observed_services = set(observed_list)
-                                if (len(observed_list) != len(observed_services)
-                                        or not observed_services <= expected_services):
-                                    raise PlanError("Komodo Stack service set differs from admitted workload")
+                                prev_compose = decode(stack["config"]["file_contents"].encode())
+                                prev_services = (
+                                    prev_compose.get("services")
+                                    if isinstance(prev_compose, dict)
+                                    else None
+                                )
+                                if not isinstance(prev_services, dict):
+                                    raise PlanError("Komodo incumbent configuration is unavailable")
                                 for comp in selected.companion_services:
                                     if comp.name not in observed_services:
                                         needs_deploy = True
                                         continue
+                                    prev_svc = prev_services.get(comp.name)
+                                    if not isinstance(prev_svc, dict):
+                                        raise PlanError("Komodo incumbent companion configuration is unavailable")
+                                    prev_image = prev_svc.get("image")
+                                    prev_labels = prev_svc.get("labels")
+                                    if not isinstance(prev_image, str) or not isinstance(prev_labels, dict):
+                                        raise PlanError("Komodo incumbent companion configuration is unavailable")
+                                    prev_config_revision = prev_labels.get(CONFIG_REVISION_LABEL)
+                                    if (prev_config_revision is not None
+                                            and type(prev_config_revision) is not str):
+                                        raise PlanError("Komodo incumbent companion config revision is invalid")
                                     comp_before = cast(
                                         dict[str, Any],
                                         await call("/read/InspectStackContainer", {
                                             "stack": selected.stack_id, "service": comp.name}),
                                     )
+                                    if prev_image == comp.image:
+                                        comp_image = images[comp.name]
+                                        comp_image_id = comp.image_id
+                                    else:
+                                        comp_image, comp_image_id = await inspect_incumbent_image(prev_image)
                                     _verify_companion_container(
-                                        comp_before, selected, comp,
-                                        image=images[comp.name],
-                                        periphery=periphery, ready=False,
+                                        comp_before,
+                                        selected,
+                                        comp,
+                                        image=comp_image,
+                                        expected_image=prev_image,
+                                        expected_image_id=comp_image_id,
+                                        expected_config_revision=prev_config_revision,
+                                        periphery=periphery,
+                                        ready=False,
                                     )
-                                    if comp_before["State"]["Running"] is not True:
+                                    if comp_before["State"].get("Running") is not True:
                                         needs_deploy = True
                     checkpoint()
                 receipt = cast(
@@ -909,6 +960,13 @@ def _verify_update(value: dict[str, Any], stack: str) -> None:
         raise PlanError("Komodo deployment response is not the original Stack operation")
 
 
+class _Unset(Enum):
+    TOKEN = 0
+
+
+_UNSET = _Unset.TOKEN
+
+
 def _verify_companion_container(
     value: dict[str, Any],
     selected: KomodoWorkloadSelection,
@@ -917,15 +975,23 @@ def _verify_companion_container(
     image: dict[str, Any],
     periphery: dict[str, Any] | None = None,
     ready: bool = True,
+    expected_image: str | None = None,
+    expected_image_id: str | None = None,
+    expected_config_revision: str | None | _Unset = _UNSET,
 ) -> None:
+    resolved_config_revision: str | None = (
+        service_config_revision(companion.config_mounts)
+        if isinstance(expected_config_revision, _Unset)
+        else expected_config_revision
+    )
     verify_stack_service_container(
         value,
         runtime_engine=selected.runtime_engine,
         podman_socket=selected.podman_socket,
         service=companion.name,
         image=image,
-        expected_image=companion.image,
-        expected_image_id=companion.image_id,
+        expected_image=companion.image if expected_image is None else expected_image,
+        expected_image_id=companion.image_id if expected_image_id is None else expected_image_id,
         expected_cpu_millis=companion.cpu_millis,
         expected_memory_bytes=companion.memory_bytes,
         expected_owner=selected.resource,
@@ -934,7 +1000,7 @@ def _verify_companion_container(
         expected_config_mounts={
             cm.target_path: (cm.source_path, cm.selinux_mode) for cm in companion.config_mounts
         },
-        expected_config_revision=service_config_revision(companion.config_mounts),
+        expected_config_revision=resolved_config_revision,
         expected_extra_env=dict(companion.environment) if companion.environment else None,
         periphery=periphery,
         trusted_systemd=False,
