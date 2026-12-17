@@ -98,6 +98,9 @@
     "t:clean-room/gateway-role-tunnels/fixture_service.py": [
       "t:clean-room/gateway-role-tunnels/fixture_service.py::serve"
     ],
+    "b:decision_client.py": [
+      "b:app_lifecycle.py::lifespan"
+    ],
     "b:service_process_cli.py": [
       "b:service_start_cli.py::_cmd_start"
     ],
@@ -452,6 +455,7 @@
       "sp:http_master.py::run_command::serve_forever": 1
     },
     "supervised-service-child": {
+      "b:decision_client.py::PersistentDecisionClient._ensure_started_locked::create_subprocess_exec": 1,
       "ss:relay.py::NativeRelay.run::Popen": 1,
       "d:supervisor_registration.py::SubprocessLauncher.launch::spawn_instance": 1,
       "d:companion.py::_launch_gated::Popen": 1,

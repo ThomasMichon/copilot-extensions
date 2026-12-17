@@ -216,6 +216,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                     except asyncio.CancelledError:
                         pass
         finally:
+            decision_client = getattr(app.state, "decision_client", None)
+            if decision_client is not None and hasattr(decision_client, "close"):
+                try:
+                    await decision_client.close()
+                except Exception:
+                    log.warning("Decision client shutdown failed", exc_info=True)
             try:
                 from .app_agent_roster import stop_agent_roster_cache
 

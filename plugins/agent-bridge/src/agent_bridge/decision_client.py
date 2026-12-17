@@ -1,0 +1,337 @@
+"""Persistent headless JSON-RPC client for Copilot Decision Models (`decisions.ask`)."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import logging
+import time
+from collections import deque
+from typing import Any
+
+from agent_procutil import no_window_kwargs
+
+from .decision_config import DecisionRouterConfig
+
+log = logging.getLogger("agent-bridge")
+
+_RETRYABLE_KINDS = frozenset({"rateLimited", "timeout", "unavailable", "overloaded"})
+_FALLBACK_KINDS = frozenset({"noModel", "unavailable", "overloaded", "rateLimited", "timeout"})
+_MAX_RETRY_SLEEP_S = 5.0
+_CLOSE_TIMEOUT_S = 5.0
+
+
+class DecisionRpcError(RuntimeError):
+    """Structured error raised when a `decisions.ask` or `models.list` RPC fails."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        kind: str = "unavailable",
+        status_code: int | None = None,
+        retry_after_ms: int | None = None,
+        data: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.kind = kind
+        self.status_code = status_code
+        self.retry_after_ms = retry_after_ms
+        self.data = data or {}
+
+
+class PersistentDecisionClient:
+    """Async Content-Length framed JSON-RPC 2.0 client over `copilot --headless --stdio`.
+
+    Lazy-starts one resident subprocess per daemon, drains stderr continuously
+    so pipe buffers never stall, serializes RPC exchanges safely, honors
+    `retryAfterMs` backpressure, and falls back across configured models.
+    """
+
+    def __init__(self, config: DecisionRouterConfig) -> None:
+        self._config = config
+        self._proc: asyncio.subprocess.Process | None = None
+        self._stderr_task: asyncio.Task[None] | None = None
+        self._stderr_tail: deque[str] = deque(maxlen=32)
+        self._io_lock = asyncio.Lock()
+        self._next_id = 0
+        self._closed = False
+
+    @property
+    def config(self) -> DecisionRouterConfig:
+        return self._config
+
+    @property
+    def running(self) -> bool:
+        return self._proc is not None and self._proc.returncode is None
+
+    async def _ensure_started_locked(self) -> asyncio.subprocess.Process:
+        if self._closed:
+            raise DecisionRpcError("Decision client is closed", kind="unavailable")
+        if not self._config.enabled:
+            raise DecisionRpcError(
+                "Decision router is disabled by configuration", kind="notEnabled"
+            )
+        if self._proc is not None and self._proc.returncode is None:
+            return self._proc
+        await self._cleanup_process_locked()
+        cmd = self._config.copilot_command
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                cmd[0],
+                *cmd[1:],
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                **no_window_kwargs(),
+            )
+        except OSError as exc:
+            raise DecisionRpcError(
+                f"Failed to spawn headless decision server ({cmd[0]}): {exc}",
+                kind="unavailable",
+            ) from exc
+        self._proc = proc
+        self._stderr_tail.clear()
+        if proc.stderr is not None:
+            self._stderr_task = asyncio.create_task(
+                self._drain_stderr(proc.stderr),
+                name="bridge-decision-stderr-drain",
+            )
+        return proc
+
+    async def _drain_stderr(self, stream: asyncio.StreamReader) -> None:
+        try:
+            while True:
+                line = await stream.readline()
+                if not line:
+                    break
+                text = line.decode("utf-8", errors="replace").rstrip()
+                if text:
+                    self._stderr_tail.append(text[:400])
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.debug("Decision server stderr drain stopped", exc_info=True)
+
+    async def _cleanup_process_locked(self) -> None:
+        proc = self._proc
+        self._proc = None
+        stderr_task = self._stderr_task
+        self._stderr_task = None
+        if proc is not None and proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                proc.terminate()
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=_CLOSE_TIMEOUT_S)
+            except (asyncio.TimeoutError, TimeoutError):
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+        if stderr_task is not None:
+            stderr_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await stderr_task
+
+    async def close(self) -> None:
+        """Terminate the resident decision subprocess cleanly on daemon shutdown."""
+        async with self._io_lock:
+            self._closed = True
+            await self._cleanup_process_locked()
+
+    async def _read_frame_locked(
+        self,
+        stdout: asyncio.StreamReader,
+        *,
+        timeout_s: float,
+    ) -> dict[str, Any]:
+        headers: dict[str, str] = {}
+        deadline = time.monotonic() + timeout_s
+        while True:
+            remaining = max(0.05, deadline - time.monotonic())
+            try:
+                line = await asyncio.wait_for(stdout.readline(), timeout=remaining)
+            except (asyncio.TimeoutError, TimeoutError) as exc:
+                raise DecisionRpcError(
+                    "Decision RPC timed out waiting for headers", kind="timeout"
+                ) from exc
+            if not line:
+                tail = " | ".join(list(self._stderr_tail)[-4:])
+                raise DecisionRpcError(
+                    f"Headless decision server closed stdout unexpectedly ({tail or 'EOF'})",
+                    kind="unavailable",
+                )
+            decoded = line.decode("ascii", errors="replace").strip()
+            if not decoded:
+                break
+            if ":" in decoded:
+                key, val = decoded.split(":", 1)
+                headers[key.strip().lower()] = val.strip()
+        raw_len = headers.get("content-length")
+        if raw_len is None or not raw_len.isdigit():
+            raise DecisionRpcError(
+                "Malformed Content-Length from decision server", kind="upstreamProtocol"
+            )
+        length = int(raw_len)
+        remaining = max(0.05, deadline - time.monotonic())
+        try:
+            body = await asyncio.wait_for(stdout.readexactly(length), timeout=remaining)
+        except (asyncio.TimeoutError, TimeoutError) as exc:
+            raise DecisionRpcError("Decision RPC timed out reading body", kind="timeout") from exc
+        except asyncio.IncompleteReadError as exc:
+            raise DecisionRpcError(
+                "Incomplete JSON-RPC frame from decision server", kind="unavailable"
+            ) from exc
+        try:
+            parsed = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise DecisionRpcError(
+                f"Invalid JSON from decision server: {exc}", kind="upstreamProtocol"
+            ) from exc
+        if not isinstance(parsed, dict):
+            raise DecisionRpcError(
+                "Non-object JSON-RPC message from decision server", kind="upstreamProtocol"
+            )
+        return parsed
+
+    async def _send_once_locked(
+        self,
+        method: str,
+        params: dict[str, Any],
+        *,
+        timeout_s: float,
+    ) -> dict[str, Any]:
+        proc = await self._ensure_started_locked()
+        if proc.stdin is None or proc.stdout is None:
+            raise DecisionRpcError("Decision server stdio pipes unavailable", kind="unavailable")
+        self._next_id += 1
+        req_id = self._next_id
+        payload = json.dumps(
+            {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}
+        ).encode("utf-8")
+        frame = f"Content-Length: {len(payload)}\r\n\r\n".encode("ascii") + payload
+        try:
+            proc.stdin.write(frame)
+            await asyncio.wait_for(proc.stdin.drain(), timeout=min(5.0, timeout_s))
+        except (OSError, asyncio.TimeoutError, TimeoutError) as exc:
+            await self._cleanup_process_locked()
+            raise DecisionRpcError(
+                f"Failed writing to decision server: {exc}", kind="unavailable"
+            ) from exc
+
+        deadline = time.monotonic() + timeout_s
+        while True:
+            remaining = max(0.05, deadline - time.monotonic())
+            msg = await self._read_frame_locked(proc.stdout, timeout_s=remaining)
+            if msg.get("id") != req_id:
+                continue
+            if "error" in msg:
+                err = msg["error"] if isinstance(msg["error"], dict) else {}
+                data = err.get("data") if isinstance(err.get("data"), dict) else {}
+                kind = str(data.get("kind") or "unavailable")
+                status_raw = data.get("statusCode")
+                retry_raw = data.get("retryAfterMs")
+                raise DecisionRpcError(
+                    str(err.get("message") or f"Decision RPC error ({kind})"),
+                    kind=kind,
+                    status_code=int(status_raw) if isinstance(status_raw, int) else None,
+                    retry_after_ms=int(retry_raw) if isinstance(retry_raw, int) else None,
+                    data=data,
+                )
+            result = msg.get("result")
+            if not isinstance(result, dict):
+                raise DecisionRpcError(
+                    "Decision RPC returned non-object result", kind="upstreamProtocol"
+                )
+            return result
+
+    async def call_rpc(
+        self,
+        method: str,
+        params: dict[str, Any],
+        *,
+        timeout_s: float | None = None,
+    ) -> dict[str, Any]:
+        """Execute one JSON-RPC call with bounded backoff on retryable errors."""
+        effective_timeout = timeout_s if timeout_s is not None else self._config.rpc_timeout_s
+        last_exc: DecisionRpcError | None = None
+        for attempt in range(self._config.max_retries + 1):
+            async with self._io_lock:
+                try:
+                    return await self._send_once_locked(
+                        method,
+                        params,
+                        timeout_s=effective_timeout,
+                    )
+                except DecisionRpcError as exc:
+                    last_exc = exc
+                    if exc.kind == "unavailable":
+                        await self._cleanup_process_locked()
+            if last_exc.kind not in _RETRYABLE_KINDS or attempt >= self._config.max_retries:
+                raise last_exc
+            sleep_s = (
+                min(max(last_exc.retry_after_ms / 1000.0, 0.25), _MAX_RETRY_SLEEP_S)
+                if last_exc.retry_after_ms is not None
+                else min(0.5 * (attempt + 1), _MAX_RETRY_SLEEP_S)
+            )
+            await asyncio.sleep(sleep_s)
+        if last_exc is not None:
+            raise last_exc
+        raise DecisionRpcError(f"Decision RPC {method} exhausted retries", kind="unavailable")
+
+    async def list_decision_models(self) -> list[dict[str, Any]]:
+        """Discover available decision models and limits via `models.list`."""
+        result = await self.call_rpc("models.list", {})
+        models = result.get("decisionModels")
+        return [m for m in models if isinstance(m, dict)] if isinstance(models, list) else []
+
+    async def ask(
+        self,
+        *,
+        context: dict[str, Any],
+        questions: list[dict[str, Any]],
+        model: str | None = None,
+        timeout_ms: int | None = None,
+    ) -> dict[str, Any]:
+        """Invoke `decisions.ask`, falling back to `fallback_model` when configured."""
+        effective_timeout_ms = (
+            timeout_ms if timeout_ms is not None else int(self._config.rpc_timeout_s * 1000)
+        )
+        effective_timeout_ms = max(250, min(effective_timeout_ms, 30_000))
+        requested_model = model or self._config.primary_model
+        candidates = [requested_model]
+        if (
+            model is None
+            and self._config.fallback_model
+            and self._config.fallback_model not in candidates
+        ):
+            candidates.append(self._config.fallback_model)
+
+        last_exc: DecisionRpcError | None = None
+        for idx, candidate in enumerate(candidates):
+            params: dict[str, Any] = {
+                "model": candidate,
+                "context": context,
+                "questions": questions,
+                "timeoutMs": effective_timeout_ms,
+            }
+            try:
+                return await self.call_rpc(
+                    "decisions.ask",
+                    params,
+                    timeout_s=(effective_timeout_ms / 1000.0) + 2.0,
+                )
+            except DecisionRpcError as exc:
+                last_exc = exc
+                if exc.kind not in _FALLBACK_KINDS or idx + 1 >= len(candidates):
+                    raise
+                log.warning(
+                    "Decision model %s failed (%s); falling back to %s",
+                    candidate,
+                    exc.kind,
+                    candidates[idx + 1],
+                )
+        if last_exc is not None:
+            raise last_exc
+        raise DecisionRpcError("Decision ask exhausted model candidates", kind="unavailable")

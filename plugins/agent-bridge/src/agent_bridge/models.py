@@ -9,6 +9,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, model_validator
 
 from .acquisition_contract import WorktreeWriterRequirement
+from .decision_config import DecisionRouterConfig
 from .federation_config import FederationHubConfig, FederationSpokeConfig
 
 from .cli_mode_models import (  # noqa: F401 -- re-exported public models
@@ -941,6 +942,10 @@ class ServiceConfig(ExecutionSpaceConfigFields):
     hub: FederationHubConfig | None = Field(
         default=None,
         description="Optional zero-agent federated hub mode configuration.",
+    )
+    decision_router: DecisionRouterConfig = Field(
+        default_factory=DecisionRouterConfig,
+        description="Lazy-started resident decision-model prompt router configuration.",
     )
 
     @model_validator(mode="after")
