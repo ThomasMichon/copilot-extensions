@@ -198,6 +198,7 @@ class LocalDriverVenueTransport:
         terminate_timeout_s: float = far_side_client.TERMINATE_TIMEOUT_S,
         local_stop_wait_s: float = 5.0,
         prepare_target: SpawnTarget | None = None,
+        driver_exec_target: SpawnTarget | None = None,
         manual_permissions: bool = False,
     ) -> None:
         if not child_argv or not all(isinstance(arg, str) and arg for arg in child_argv):
@@ -221,6 +222,7 @@ class LocalDriverVenueTransport:
         self._terminate_timeout_s = terminate_timeout_s
         self._local_stop_wait_s = local_stop_wait_s
         self._prepare_target = prepare_target
+        self._driver_exec_target = driver_exec_target
         self._manual_permissions = bool(manual_permissions)
         self._prepared_once: tuple[tuple[str, ...], dict[str, str] | None] | None = None
         self._bundle_lock = asyncio.Lock()
@@ -367,7 +369,20 @@ class LocalDriverVenueTransport:
     ) -> tuple[tuple[str, ...], dict[str, str] | None]:
         """Resolve local plugin preparation and launch env defaults before ``--launch-v2``."""
         if self._prepare_target is None:
-            return self._child_argv, (dict(env) if env is not None else None)
+            if self._driver_exec_target is None:
+                return self._child_argv, (dict(env) if env is not None else None)
+            import json
+            from agent_bridge.venue_plugins import prepare_driver_exec_plugins
+
+            plugin_dirs = await prepare_driver_exec_plugins(self._driver_exec_target)
+            env_overrides = dict(env) if env is not None else {}
+            if plugin_dirs:
+                merged_args = [
+                    *self._driver_exec_target.copilot_args,
+                    *(arg for directory in plugin_dirs for arg in ("--plugin-dir", directory)),
+                ]
+                env_overrides["AGENT_CONTAINERS_EXEC_COPILOT_ARGS"] = json.dumps(merged_args)
+            return self._child_argv, (env_overrides or None)
         from agent_bridge.acp_permission_posture import preapproved_target
         from agent_bridge.hosting_policy import require_path_hosting
         from agent_bridge.local_launch_env import apply_local_launch_env_defaults
@@ -402,7 +417,7 @@ class LocalDriverVenueTransport:
 
     async def prepare_launch(self) -> None:
         """Validate and prepare local plugin launch inputs before session registration."""
-        if self._prepare_target is None:
+        if self._prepare_target is None and self._driver_exec_target is None:
             return
         from repository_policy import AgentHostingError
 

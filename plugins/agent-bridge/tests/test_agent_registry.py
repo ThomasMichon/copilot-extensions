@@ -1659,6 +1659,107 @@ class TestPluginInjectionContract:
         transport.run.assert_not_awaited()
 
     @pytest.mark.asyncio
+    async def test_driver_exec_launch_stages_related_plugins_into_copilot_args(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import json
+        import sys
+        from unittest.mock import AsyncMock
+
+        from agent_bridge import hosting_policy, portable_policy, transport, venue_plugins
+        from agent_bridge.core_v2.local_driver_transport import LocalDriverVenueTransport
+        from agent_bridge.core_v2.transport_builder import build_venue_transport
+
+        seen_calls: list[list[str]] = []
+
+        async def fake_run_provider(
+            argv: list[str], *, timeout: float = 0, input_bytes: bytes | None = None,
+            environment: dict[str, str | None] | None = None,
+        ) -> tuple[int, bytes, bytes]:
+            seen_calls.append(list(argv))
+            assert input_bytes is not None and b"PREPARE /workspaces/product sample@local" in input_bytes
+            return 0, b'__VENUE_PLUGINS__{"sample@local":"/prepared/sample"}\n', b""
+
+        monkeypatch.setattr(hosting_policy, "require_target_hosting", AsyncMock(return_value=None))
+        monkeypatch.setattr(portable_policy, "selected_context", lambda: "ctx-token")
+        monkeypatch.setattr(
+            "agent_bridge.session_host.container_transport._run_provider",
+            fake_run_provider,
+        )
+        monkeypatch.setattr(
+            venue_plugins,
+            "venue_plugin_plan",
+            AsyncMock(return_value={"plugins": [{"source": "sample@local", "enable": True}]}),
+        )
+        monkeypatch.setattr(
+            venue_plugins,
+            "build_prepare_script",
+            lambda plan, workspace: f"echo PREPARE {workspace} {plan['plugins'][0]['source']}",
+        )
+
+        target = SpawnTarget(
+            type="command",
+            spawn_command=["/bin/agent-containers", "exec", "--stdio", "driver-1"],
+            user="vscode",
+            copilot_args=["--model", "gpt-5"],
+            venue={
+                "provider": "agent-containers",
+                "target_id": "container:driver-1",
+                "fleet": "odsp-cli",
+                "instance_id": "inst-123",
+                "workspace_folder": "/workspaces/product",
+                "transport": "driver-exec",
+                "security_profile": "trusted",
+                "configured_security_profile": "trusted",
+                "observed_security_profile": "trusted",
+                "effective_security_profile": "trusted",
+                "portable_receiving_policy": {"version": 1},
+                "provider_command": ["/bin/agent-containers"],
+                "related_plugins": [{"source": "sample@local", "enable": True}],
+            },
+        )
+        _argv, env = await transport.prepare_command_launch(target)
+        assert json.loads(env["AGENT_CONTAINERS_EXEC_COPILOT_ARGS"]) == [
+            "--model", "gpt-5", "--plugin-dir", "/prepared/sample",
+        ]
+        assert seen_calls[-1] == [
+            "/bin/agent-containers", "runtime-proxy", "--fleet", "odsp-cli",
+            "exec", "-i", "-u", "vscode", "inst-123", "bash", "-ls",
+        ]
+
+        monkeypatch.setattr(sys, "platform", "linux")
+        v2 = build_venue_transport(
+            "sess-1", metadata={"target": json.loads(target.to_json())},
+        )
+        assert isinstance(v2, LocalDriverVenueTransport)
+        await v2.prepare_launch()
+        assert v2._prepared_once is not None
+        _, v2_env = v2._prepared_once
+        assert v2_env is not None
+        assert json.loads(v2_env["AGENT_CONTAINERS_EXEC_COPILOT_ARGS"]) == [
+            "--model", "gpt-5", "--plugin-dir", "/prepared/sample",
+        ]
+
+        restricted = SpawnTarget(
+            type="command",
+            spawn_command=["/bin/agent-containers", "exec", "--stdio", "restricted-1"],
+            user="vscode",
+            venue={
+                "target_id": "container:restricted-1",
+                "instance_id": "inst-999",
+                "workspace_folder": "/workspaces/product",
+                "transport": "driver-exec",
+                "security_profile": "trusted",
+                "effective_security_profile": "restricted",
+                "related_plugins": [{"source": "sample@local", "enable": True}],
+            },
+        )
+        before = len(seen_calls)
+        with pytest.raises(RuntimeError, match="Restricted"):
+            await venue_plugins.prepare_driver_exec_plugins(restricted)
+        assert len(seen_calls) == before
+
+    @pytest.mark.asyncio
     async def test_legacy_resolver_without_kwarg_still_works(self) -> None:
         # _MockResolver.resolve has no extra_plugins kwarg; with empty sourcing
         # (the default) it must resolve fine.

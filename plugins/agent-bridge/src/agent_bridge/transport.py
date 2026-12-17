@@ -1221,22 +1221,17 @@ async def prepare_command_launch(target: SpawnTarget) -> tuple[list[str], dict[s
     env.update({**target.env, **relay_env})
 
     spawn_command = _reresolve_stale_interpreter(list(target.spawn_command))
-    if _is_agent_containers_target(target) and target.copilot_args:
-        # Forwarded via env, not trailing argv: on Windows the wrapper is
-        # often a `.cmd` shim that `_wrap_batch_for_windows` below routes
-        # through `cmd.exe`, which reparses metacharacters in argv but
-        # passes the environment block through untouched -- so this is the
-        # only reparsing-safe channel regardless of which binstub a given
-        # install resolves to. `agent-containers exec`'s own CLI reads this
-        # var (see AGENT_CONTAINERS_EXEC_COPILOT_ARGS in its resolver.py).
-        env["AGENT_CONTAINERS_EXEC_COPILOT_ARGS"] = json.dumps(target.copilot_args)
+    copilot_args = list(target.copilot_args)
     env.pop(_CONTAINERS_POLICY_CONTEXT_ENV, None)
     if _is_agent_containers_target(target) and _declares_driver_exec_policy(target):
-        # A driver-exec member has no Session Host to run the portable
-        # receiver, so its exec wrapper runs it, bound to this installation.
         from .portable_policy import selected_context
+        from .venue_plugins import prepare_driver_exec_plugins
 
         env[_CONTAINERS_POLICY_CONTEXT_ENV] = await asyncio.to_thread(selected_context)
+        for directory in await prepare_driver_exec_plugins(target):
+            copilot_args.extend(("--plugin-dir", directory))
+    if _is_agent_containers_target(target) and copilot_args:
+        env["AGENT_CONTAINERS_EXEC_COPILOT_ARGS"] = json.dumps(copilot_args)
     args = _wrap_batch_for_windows(spawn_command, env)
     log.info("Prepared command agent launch: %s", " ".join(args))
     return args, env

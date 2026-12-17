@@ -651,3 +651,106 @@ async def prepare_venue_plugins(
     if rc:
         raise RuntimeError(f"Required venue plugin preparation failed: {error.strip()}")
     return parse_prepared(output)
+
+
+class _DriverExecPluginTransport:
+    boundary = "container"
+
+    def __init__(
+        self, prefix: list[str], environment: dict[str, str | None] | None,
+    ) -> None:
+        self._prefix = prefix
+        self._environment = environment
+
+    async def run(
+        self, command: str, *, input_bytes: bytes | None = None, timeout: float = 600,
+    ) -> tuple[int, str, str]:
+        from .session_host.container_transport import _run_provider
+
+        if self._environment is not None:
+            rc, out, err = await _run_provider(
+                [*self._prefix, *shlex.split(command)],
+                timeout=timeout,
+                input_bytes=input_bytes,
+                environment=self._environment,
+            )
+        else:
+            rc, out, err = await _run_provider(
+                [*self._prefix, *shlex.split(command)],
+                timeout=timeout,
+                input_bytes=input_bytes,
+            )
+        return rc, out.decode(errors="replace"), err.decode(errors="replace")
+
+
+async def prepare_driver_exec_plugins(target: Any) -> list[str]:
+    """Stage host-selected plugins inside a trusted driver-exec container before launch."""
+    venue = getattr(target, "venue", None)
+    if not isinstance(venue, dict) or venue.get("transport") != "driver-exec":
+        return []
+    if (
+        venue.get("security_profile") == "restricted"
+        or venue.get("effective_security_profile") == "restricted"
+        or venue.get("configured_security_profile") == "restricted"
+        or venue.get("observed_security_profile") == "restricted"
+    ):
+        raise RuntimeError("Restricted venues cannot receive host plugin projection")
+    if not venue.get("related_plugins"):
+        return []
+    if (
+        venue.get("effective_security_profile") != "trusted"
+        or venue.get("security_profile") != "trusted"
+        or venue.get("dispatch_only")
+    ):
+        raise RuntimeError("Restricted venues cannot receive host plugin projection")
+    workspace = venue.get("workspace_folder")
+    user = getattr(target, "user", None)
+    instance = venue.get("instance_id")
+    if (
+        not isinstance(workspace, str) or not workspace.strip()
+        or not isinstance(user, str) or not user.strip()
+        or not isinstance(instance, str) or not instance.strip()
+    ):
+        raise RuntimeError(
+            "Trusted driver-exec plugin staging requires workspace, user, and instance_id"
+        )
+    fleet = venue.get("fleet")
+    name = str(venue.get("target_id") or "").removeprefix("container:")
+    binding = venue.get("runtime_proxy")
+    environment: dict[str, str | None] | None = None
+    if isinstance(binding, dict):
+        provider = binding.get("provider_command")
+        expected_runtime = binding.get("execution_runtime")
+        if (
+            not isinstance(provider, list) or not provider
+            or any(not isinstance(part, str) or not part for part in provider)
+            or not isinstance(expected_runtime, str) or not expected_runtime
+            or not isinstance(fleet, str) or not fleet
+            or not name
+        ):
+            raise RuntimeError("Invalid bound runtime proxy for driver-exec plugin staging")
+        runtime = [
+            *provider, "runtime-proxy", "--fleet", fleet,
+            "--member", name, "--expected-runtime", expected_runtime,
+        ]
+        scope = binding.get("provider_environment")
+        if isinstance(scope, dict):
+            environment = {**scope, "PYTHONPATH": None, "PYTHONHOME": None}
+    else:
+        provider = venue.get("provider_command")
+        if (
+            not isinstance(provider, list) or not provider
+            or any(not isinstance(part, str) or not part for part in provider)
+        ):
+            raise RuntimeError(
+                "Trusted driver-exec venue lacks an attributed runtime proxy for plugin staging"
+            )
+        runtime = [
+            *provider, "runtime-proxy",
+            *(["--fleet", fleet] if isinstance(fleet, str) and fleet else []),
+        ]
+    transport = _DriverExecPluginTransport(
+        [*runtime, "exec", "-i", "-u", user, instance],
+        environment,
+    )
+    return await prepare_venue_plugins(venue, transport, workspace, caller=target)
