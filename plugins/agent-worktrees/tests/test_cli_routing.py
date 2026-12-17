@@ -795,6 +795,42 @@ def test_main_router_actually_threads_project_for_chdir_slug(monkeypatch: pytest
     assert captured == {"slug": slug, "project": "demo", "rest": [verb]}
 
 
+def test_app_footprint_sibling_binstub_discovers_shared_local_bin_and_sibling_app_bin(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """On the application footprint, ``inst.local_bin()`` points at
+    ``<suite>/apps/agent-worktrees/bin``; sibling commands like ``agent-vault``
+    still resolve from ``<suite>/apps/agent-<slug>/bin`` or ``~/.local/bin``."""
+    from agent_worktrees import app_footprint, config as aw_cfg
+
+    home = tmp_path / "home"
+    suite = home / ".copilot-extensions"
+    wt_root = suite / "apps" / "agent-worktrees"
+    wt_bin = wt_root / "bin"
+    shared_bin = home / ".local" / "bin"
+    vault_app_bin = suite / "apps" / "agent-vault" / "bin"
+    for directory in (wt_bin, shared_bin, vault_app_bin):
+        directory.mkdir(parents=True)
+
+    ext = ".ps1" if sys.platform == "win32" else ""
+    shared_vault = shared_bin / f"agent-vault{ext}"
+    shared_vault.write_text("# shared door\n", encoding="utf-8")
+    shared_mcp = shared_bin / f"agent-mcp{ext}"
+    shared_mcp.write_text("# shared mcp\n", encoding="utf-8")
+
+    monkeypatch.setattr(aw_cfg, "_home", lambda: home)
+    monkeypatch.setattr(app_footprint, "current", lambda: app_footprint.Layout(wt_root))
+
+    # Shared ~/.local/bin door resolves when <suite>/apps/agent-vault/bin has no door yet.
+    assert _fdc._sibling_binstub("vault") == shared_vault
+    assert {"vault", "mcp"} <= _fdc._installed_sibling_slugs()
+
+    # Sibling app's own bin/ takes precedence over ~/.local/bin when present.
+    app_vault = vault_app_bin / f"agent-vault{ext}"
+    app_vault.write_text("# app bin\n", encoding="utf-8")
+    assert _fdc._sibling_binstub("vault") == app_vault
+
+
 @pytest.mark.parametrize(
     "arguments",
     [["unlock"], ["which", "--json"], ["unseal", "example", "--in", "relative.sealed"]],

@@ -249,6 +249,10 @@ def command_entries(args: Any) -> list[tuple[str, str]] | None:
 
 def status_command(args: Any) -> int:
     """Augment the native cache owner's status with declared-policy metadata."""
+    from .multi_repo import run_scoped_aggregate, should_use_multi_repo_dispatch
+
+    if should_use_multi_repo_dispatch():
+        return run_scoped_aggregate(args, status_command, include_entries=True)
     plan = command_plan(args)
     if plan is None:
         return 1

@@ -19,9 +19,14 @@ from typing import TYPE_CHECKING, Any, TypeVar
 if TYPE_CHECKING:
     from configuration_layers import LayerOwner
 
-from .invocation import configuration_root as invocation_configuration_root
-from .invocation import CACHE_TARGET_FIELDS, cache_maintenance_owner
-from .invocation import uses_native_default as invocation_uses_native_default
+from .invocation import (
+    CACHE_TARGET_FIELDS,
+    cache_maintenance_owner,
+    configuration_root as invocation_configuration_root,
+    is_repository_independent,
+    uses_native_default as invocation_uses_native_default,
+    vault_override,
+)
 from .configuration_scope import (
     REPO_CONFIG_NAME,
     bind_service_configuration as bind_service_configuration,
@@ -500,11 +505,20 @@ def _legacy_flat_config(data: dict[str, Any]) -> dict[str, Any]:
     return legacy
 
 
+def _bypass_ambient_cwd(cwd: str | None) -> bool:
+    """True when explicit ``--vault`` or repository-independent mode excludes ambient CWD."""
+    if cwd is not None or invocation_configuration_root() is not None:
+        return False
+    return is_repository_independent() or vault_override() is not None
+
+
 def _discover_repo_config(
     cwd: str | None,
     *,
     strict: bool = False,
 ) -> tuple[Path | None, dict[str, Any]]:
+    if _bypass_ambient_cwd(cwd):
+        return None, {}
     selected, native_default = configuration_selection(cwd, strict=strict)
     start = Path(selected or os.getcwd()).resolve()
     if native_default:
@@ -540,6 +554,9 @@ def _pick_vault_name(
     global_data: dict[str, Any],
     ext_data: dict[str, Any] | None = None,
 ) -> tuple[str | None, str]:
+    cli_vault = vault_override()
+    if _nonempty(cli_vault):
+        return str(cli_vault), "cli"
     env_vault = os.environ.get("AGENT_VAULT")
     if _nonempty(env_vault):
         return str(env_vault), "env"
@@ -602,7 +619,14 @@ def resolve_context(
         else _discover_repo_config(cwd)
     )
     repo_base_dir = repo_path.parent if repo_path else None
-    ext_data = _ext_config(cwd)
+    explicit_vault = vault_override()
+    if explicit_vault is not None and strict and explicit_vault not in registry:
+        known = ", ".join(sorted(registry)) or "(none)"
+        raise RuntimeError(
+            f"unknown vault {explicit_vault!r}; configured vaults: {known}"
+        )
+    bypass_cwd = _bypass_ambient_cwd(cwd)
+    ext_data = {} if bypass_cwd else _ext_config(cwd)
     if strict and not isinstance(ext_data, dict):
         raise RuntimeError("extension vault configuration must be an object")
     if strict:
@@ -620,6 +644,8 @@ def resolve_context(
 
     from .configuration import compose_preferences
     from .repo_discovery import (
+        ambiguous_enabled_repos,
+        discover_enabled_repo,
         eligible_discovered_repo,
         has_extension_selection,
         has_native_selection,
@@ -652,33 +678,41 @@ def resolve_context(
             ordinary = recomposed
             repo_data = {**repo_data, **recomposed["values"]}
 
-    try:
-        ordinary = compose_preferences(
-            cwd, repo_data, global_data, ext_data, repository_directory=repo_base_dir, strict=strict,
-        )
-    except RepositoryContextRequired:
-        if _can_use_discovered():
-            discovered = eligible_discovered_repo(
-                cwd, global_data=global_data, strict=strict,
-            )
+    if bypass_cwd:
+        if explicit_vault is None and not has_native_selection(global_data):
+            discovered = discover_enabled_repo(strict=strict)
             if discovered is not None:
-                ordinary = None
                 _apply_discovered(discovered.path, discovered.values)
-            elif has_native_selection(global_data) or has_extension_selection(ext_data):
-                ordinary = None
+            elif ambiguous_enabled_repos():
+                raise RepositoryContextRequired()
+    else:
+        try:
+            ordinary = compose_preferences(
+                cwd, repo_data, global_data, ext_data, repository_directory=repo_base_dir, strict=strict,
+            )
+        except RepositoryContextRequired:
+            if _can_use_discovered():
+                discovered = eligible_discovered_repo(
+                    cwd, global_data=global_data, strict=strict,
+                )
+                if discovered is not None:
+                    ordinary = None
+                    _apply_discovered(discovered.path, discovered.values)
+                elif has_native_selection(global_data) or has_extension_selection(ext_data):
+                    ordinary = None
+                else:
+                    raise
             else:
                 raise
         else:
-            raise
-    else:
-        if ordinary is not None:
-            repo_data = {**repo_data, **ordinary["values"]}
-        elif _can_use_discovered():
-            discovered = eligible_discovered_repo(
-                cwd, global_data=global_data, strict=strict,
-            )
-            if discovered is not None:
-                _apply_discovered(discovered.path, discovered.values)
+            if ordinary is not None:
+                repo_data = {**repo_data, **ordinary["values"]}
+            elif _can_use_discovered():
+                discovered = eligible_discovered_repo(
+                    cwd, global_data=global_data, strict=strict,
+                )
+                if discovered is not None:
+                    _apply_discovered(discovered.path, discovered.values)
 
     vault_name, vault_source = _pick_vault_name(registry, repo_data, global_data, ext_data)
     named_base = registry.get(vault_name or "")
