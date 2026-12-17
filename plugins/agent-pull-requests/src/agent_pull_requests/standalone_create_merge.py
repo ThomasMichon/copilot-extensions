@@ -1,0 +1,541 @@
+"""Standalone ``create`` and ``merge`` CLI verbs for ``agent-pull-requests``.
+
+Executes PR creation and merge/consent operations directly via standalone
+``PRProtocolDriver`` implementations (GitHub/GHE, Gitea, Azure DevOps) with
+idempotency reconciliation, mention sanitization, and automatic dynamic
+subscription lifecycle enrollment/retirement — zero fallback to
+``agent-worktrees`` PR commands.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from .cli_convergence import (
+    build_mutation_dry_run,
+    convergence_enabled,
+    record_created_pr_artifact,
+    sanitize_outbound_mentions,
+)
+from .cli_idempotency import IdempotencyLedger, ReconcileResult
+from .protocol_base import ProtocolError
+from .protocol_drivers import get_protocol_driver, resolve_driver_and_config
+from .repo_config import ResolvedRepoConfig
+from .standalone_cli import (
+    emit_error,
+    resolve_cwd,
+    resolve_pr_target,
+    resolve_project,
+    resolve_target,
+)
+from .standalone_subscriptions import (
+    WatchRequest,
+    enroll_for_author_lifecycle,
+    resolve_state_root,
+    retire_for_pr,
+)
+from .standalone_worktree import (
+    current_git_branch,
+    git_push_branch,
+    latest_git_commit_subject,
+    resolve_local_worktree_id,
+)
+
+
+def read_text_input(
+    args: argparse.Namespace,
+    *,
+    text_attr: str = "body",
+    file_attr: str = "body_file",
+    required: bool = False,
+) -> str:
+    file_path = getattr(args, file_attr, None)
+    if file_path:
+        text = Path(str(file_path)).read_text(encoding="utf-8")
+    else:
+        raw = getattr(args, text_attr, None)
+        text = str(raw) if raw is not None else ""
+    if required and not text.strip():
+        raise ValueError(
+            f"{args.command} requires non-empty --{text_attr.replace('_', '-')} "
+            f"or --{file_attr.replace('_', '-')}"
+        )
+    if getattr(args, "allow_mentions", False):
+        return text
+    return sanitize_outbound_mentions(text)
+
+
+def _reconcile_standalone_create(
+    driver: Any,
+    repo: str,
+    *,
+    head: str,
+    base: str,
+    title: str,
+    config: ResolvedRepoConfig,
+    raw_key: str,
+) -> ReconcileResult:
+    try:
+        pulls = driver.list_pulls(repo, state="open", limit=30, config=config)
+    except Exception as exc:
+        return (
+            "uncertain",
+            f"previous create with --key {raw_key!r} failed reconciliation ({exc}); check PR status",
+        )
+    for item in pulls:
+        item_head = str(item.get("headRefName") or item.get("head_branch") or "")
+        item_base = str(item.get("baseRefName") or item.get("base_branch") or "")
+        item_title = str(item.get("title") or "")
+        if item_head == head and (not base or not item_base or item_base == base) and item_title == title:
+            return (
+                "applied",
+                {
+                    "repo": repo,
+                    "number": int(item.get("number") or 0),
+                    "url": str(item.get("url") or ""),
+                    "title": item_title,
+                    "head": item_head,
+                    "base": item_base,
+                    "created": True,
+                },
+            )
+    return ("not_applied", None)
+
+
+def _reconcile_standalone_merge(
+    driver: Any,
+    repo: str,
+    number: int,
+    *,
+    method: str,
+    auto: bool,
+    config: ResolvedRepoConfig,
+    raw_key: str,
+) -> ReconcileResult:
+    try:
+        status = driver.get_status(repo, number, config=config)
+    except Exception as exc:
+        return (
+            "uncertain",
+            f"previous merge with --key {raw_key!r} failed reconciliation ({exc}); check PR status",
+        )
+    pr_state = str(status.get("state") or "").lower()
+    if bool(status.get("merged")) or pr_state == "merged":
+        return (
+            "applied",
+            {
+                "repo": repo,
+                "number": number,
+                "merged": True,
+                "method": method,
+                "auto": auto,
+                "message": f"reconciled merged PR {repo}#{number}",
+            },
+        )
+    if pr_state == "open" and not auto:
+        return ("not_applied", None)
+    return (
+        "uncertain",
+        f"previous merge with --key {raw_key!r} left {repo}#{number} in state {pr_state!r}",
+    )
+
+
+def create_via_driver(
+    repo: str,
+    head: str,
+    base: str | None,
+    title: str,
+    body: str,
+    draft: bool,
+    *,
+    protocol: str | None = None,
+    api_base: str = "",
+    project: str | None = None,
+    cwd: Path | None = None,
+) -> dict[str, Any]:
+    driver, config = resolve_driver_and_config(
+        repo=repo,
+        protocol=protocol,
+        perspective="author",
+        api_base=api_base,
+        project=project,
+        verb="create",
+        cwd=cwd,
+    )
+    eff_base = base or config.default_branch
+    return driver.create_pull(
+        config.repo,
+        head=head,
+        base=eff_base,
+        title=title,
+        body=body,
+        draft=draft,
+        config=config,
+    )
+
+
+def merge_via_driver(
+    repo: str,
+    number: int,
+    method: str,
+    auto: bool,
+    delete_branch: bool,
+    *,
+    protocol: str | None = None,
+    api_base: str = "",
+    project: str | None = None,
+    cwd: Path | None = None,
+    consent: bool = False,
+) -> dict[str, Any]:
+    driver, config = resolve_driver_and_config(
+        repo=repo,
+        protocol=protocol,
+        perspective="author",
+        api_base=api_base,
+        project=project,
+        verb="merge",
+        cwd=cwd,
+    )
+    return driver.merge_pull(
+        config.repo,
+        number,
+        method=method,
+        auto=bool(auto or consent),
+        delete_branch=delete_branch,
+        automerge_label=config.automerge_label if consent else "",
+        config=config,
+    )
+
+
+def run_create(
+    args: argparse.Namespace,
+    *,
+    watch_request: WatchRequest | None = None,
+    state_root: Path | None = None,
+    journal_claim: Callable[..., str | None] | None = None,
+) -> int:
+    json_mode = bool(getattr(args, "json", False))
+    root = resolve_state_root(explicit=state_root)
+    is_dry = bool(getattr(args, "dry_run", False))
+    raw_key = str(getattr(args, "key", "") or "").strip()
+
+    if is_dry and not convergence_enabled():
+        emit_error("--dry-run on create is disabled by killswitch", json_mode=json_mode, repo=getattr(args, "repo", None))
+        return 2
+    if raw_key and not convergence_enabled():
+        emit_error("--key on create is disabled by killswitch", json_mode=json_mode, repo=getattr(args, "repo", None))
+        return 2
+
+    try:
+        if (
+            getattr(args, "source_workspace", None) is not None
+            or getattr(args, "expected_head", None) is not None
+            or getattr(args, "config", None) is not None
+        ):
+            raise ValueError(
+                "Delegated creation (--source-workspace, --expected-head, --config) requires "
+                "an explicit --worktrees-command"
+            )
+        cwd = resolve_cwd(args)
+        project = resolve_project(args)
+        explicit_claimant_dir = getattr(args, "claimant_dir", None)
+        worktree_id = resolve_local_worktree_id(cwd, project=project)
+        if explicit_claimant_dir is not None and not worktree_id:
+            raise ValueError(
+                f"--claimant-dir {explicit_claimant_dir!r} does not trace to a tracked local worktree"
+            )
+
+        repo, _, config = resolve_target(args, verb="create", require_number=False)
+        driver = get_protocol_driver(config.protocol)
+
+        explicit_head = getattr(args, "head", None)
+        base = getattr(args, "base", None) or config.default_branch
+        allow_mentions = bool(getattr(args, "allow_mentions", False))
+
+        if explicit_head is not None:
+            wt_only = [
+                flag for attr, flag in (
+                    ("no_open", "--no-open"),
+                    ("branch", "--branch"),
+                    ("topic", "--topic"),
+                    ("new", "--new"),
+                    ("no_attribution", "--no-attribution"),
+                    ("confirm_fork", "--confirm-fork"),
+                )
+                if getattr(args, attr, False)
+            ]
+            if wt_only:
+                raise ValueError(
+                    f"{', '.join(wt_only)} cannot be used with --head; omit --head for local checkout create"
+                )
+            head = str(explicit_head).strip()
+            if not head:
+                raise ValueError("--head must be a non-empty branch name")
+            raw_title = str(getattr(args, "title", None) or "").strip()
+            if not raw_title:
+                raise ValueError("creating a pull request with --head requires --title")
+        else:
+            branch_override = getattr(args, "branch", None)
+            head = str(branch_override).strip() if branch_override else current_git_branch(cwd)
+            if head == base:
+                raise ValueError(f"refusing to open a pull request from base branch {base!r} to itself")
+            raw_title = str(getattr(args, "title", None) or "").strip() or latest_git_commit_subject(cwd)
+            if not raw_title:
+                raise ValueError("pull request --title is required when no commit subject is available")
+
+        eff_title = raw_title if allow_mentions else sanitize_outbound_mentions(raw_title)
+        eff_body = read_text_input(args, text_attr="body", file_attr="body_file", required=False)
+
+        scope = f"create:{config.protocol}:{repo.casefold()}"
+        fp = IdempotencyLedger.fingerprint({
+            "repo": repo,
+            "head": head,
+            "base": base,
+            "title": eff_title,
+            "body": eff_body,
+            "draft": bool(getattr(args, "draft", False)),
+        })
+        ledger = IdempotencyLedger() if raw_key else None
+        if is_dry:
+            if ledger is not None:
+                ledger.lookup(scope, raw_key, fp)
+            args.repo = repo
+            args.head = head
+            args.base = base
+            args.title = eff_title
+            plan = build_mutation_dry_run(args)
+            print(json.dumps(plan.to_dict(), indent=2, sort_keys=True))
+            return 0
+
+        if explicit_head is None:
+            push_info = git_push_branch(head, cwd=cwd, dry_run=False)
+            if getattr(args, "no_open", False):
+                out = {"repo": repo, "pr_opened": False, **push_info}
+                if json_mode:
+                    print(json.dumps(out, indent=2, sort_keys=True))
+                else:
+                    print(f"pushed {head} ({push_info.get('head_sha', '')[:12]}) without opening PR")
+                return 0
+
+        token = ""
+        if ledger is not None:
+            token, cached = ledger.acquire_or_wait(
+                scope,
+                raw_key,
+                fp,
+                reconcile_fn=lambda: _reconcile_standalone_create(
+                    driver, repo, head=head, base=base, title=eff_title, config=config, raw_key=raw_key,
+                ),
+            )
+            if cached is not None:
+                if json_mode:
+                    print(json.dumps(cached, indent=2, sort_keys=True))
+                else:
+                    print(f"replayed: {cached.get('url', '')}")
+                return 0
+
+        try:
+            if ledger is not None:
+                ledger.mark_dispatched(scope, raw_key, token)
+            result = driver.create_pull(
+                repo,
+                head=head,
+                base=base,
+                title=eff_title,
+                body=eff_body,
+                draft=bool(getattr(args, "draft", False)),
+                config=config,
+            )
+        except Exception as exc:
+            if ledger is not None:
+                ledger.mark_uncertain(scope, raw_key, token, str(exc))
+            raise
+
+        pr_number = int(result.get("number") or 0)
+        pr_url = str(result.get("url") or "")
+        result.setdefault("repo", repo)
+        result.setdefault("head", head)
+        result.setdefault("base", base)
+        result.setdefault("title", eff_title)
+        result["pr_opened"] = True
+
+        # Automatically subscribe to the created PR for its full author lifetime.
+        if pr_number > 0:
+            sub_res = enroll_for_author_lifecycle(
+                repo, pr_number, config=config, watch_request=watch_request, state_root=root,
+            )
+            sub_obj = sub_res.get("subscription") if isinstance(sub_res, dict) else None
+            if isinstance(sub_obj, dict):
+                result["subscription_id"] = sub_obj.get("subscription_id")
+                result["subscription_scope"] = sub_obj.get("scope")
+                result["subscription_perspective"] = sub_obj.get("perspective")
+            record_created_pr_artifact(repo, pr_number, pr_url)
+
+        if worktree_id and journal_claim is not None and pr_url:
+            claim_err = journal_claim(
+                worktree_id, pr_url, note=f"PR #{pr_number} ({repo})",
+                claimant_dir=cwd if explicit_claimant_dir is not None else None,
+            )
+            result["claimed_by"] = worktree_id if claim_err is None else None
+            if claim_err:
+                result["claim_warning"] = (
+                    f"PR opened, but claiming it onto worktree {worktree_id!r} failed: {claim_err}"
+                )
+
+        if ledger is not None:
+            ledger.complete(scope, raw_key, token, {**result, "created": True})
+    except (ValueError, RuntimeError, ProtocolError, OSError) as exc:
+        emit_error(str(exc), json_mode=json_mode, repo=getattr(args, "repo", None))
+        return 2 if isinstance(exc, ValueError) else 1
+
+    if json_mode:
+        print(json.dumps(result, indent=2, sort_keys=True))
+    else:
+        print(f"created:  {result.get('url', '')}")
+        print(f"repo:     {result.get('repo', repo)}")
+        print(f"number:   #{result.get('number', 0)}")
+        print(f"head/base: {result.get('head', head)} -> {result.get('base', base)}")
+    return 0
+
+
+def run_merge(
+    args: argparse.Namespace,
+    *,
+    watch_request: WatchRequest | None = None,
+    state_root: Path | None = None,
+) -> int:
+    json_mode = bool(getattr(args, "json", False))
+    root = resolve_state_root(explicit=state_root)
+    is_dry = bool(getattr(args, "dry_run", False))
+    raw_key = str(getattr(args, "key", "") or "").strip()
+
+    if raw_key and not convergence_enabled():
+        emit_error("--key on merge is disabled by killswitch", json_mode=json_mode, repo=getattr(args, "repo", None), number=getattr(args, "number", None))
+        return 2
+
+    try:
+        if getattr(args, "all", False):
+            if getattr(args, "number", None) is not None:
+                raise ValueError("--all cannot be combined with --number")
+            repo, _, config = resolve_target(args, verb="merge", require_number=False)
+            driver = get_protocol_driver(config.protocol)
+            open_prs = driver.list_pulls(repo, state="open", limit=30, config=config)
+            decisions: list[dict[str, Any]] = []
+            for item in open_prs:
+                num = int(item.get("number") or 0)
+                if num <= 0:
+                    continue
+                if is_dry:
+                    decisions.append({"pr": num, "action": "dry-run", "applied": False})
+                else:
+                    res = driver.merge_pull(
+                        repo,
+                        num,
+                        method=str(getattr(args, "method", "squash") or "squash"),
+                        auto=True,
+                        delete_branch=bool(getattr(args, "delete_branch", False)),
+                        automerge_label=config.automerge_label,
+                        config=config,
+                    )
+                    decisions.append({"pr": num, "applied": True, **res})
+                    if res.get("merged"):
+                        retire_for_pr(repo, num, config=config, watch_request=watch_request, state_root=root)
+            out = {"repo": repo, "apply": not is_dry, "decisions": decisions}
+            print(json.dumps(out, indent=2, sort_keys=True))
+            return 0
+
+        repo, number, config = resolve_pr_target(args, verb="merge")
+        driver = get_protocol_driver(config.protocol)
+        method = str(getattr(args, "method", "squash") or "squash")
+        consent = bool(getattr(args, "consent", False))
+        auto = bool(getattr(args, "auto", False) or (consent and not getattr(args, "now", False)))
+        delete_branch = bool(getattr(args, "delete_branch", False))
+
+        scope = f"merge:{config.protocol}:{repo.casefold()}:{number}"
+        fp = IdempotencyLedger.fingerprint({
+            "repo": repo,
+            "number": number,
+            "method": method,
+            "auto": auto,
+            "consent": consent,
+            "delete_branch": delete_branch,
+        })
+        ledger = IdempotencyLedger() if raw_key else None
+        if is_dry:
+            if ledger is not None:
+                ledger.lookup(scope, raw_key, fp)
+            args.repo = repo
+            args.number = number
+            plan = build_mutation_dry_run(args)
+            print(json.dumps(plan.to_dict(), indent=2, sort_keys=True))
+            return 0
+
+        token = ""
+        if ledger is not None:
+            token, cached = ledger.acquire_or_wait(
+                scope,
+                raw_key,
+                fp,
+                reconcile_fn=lambda: _reconcile_standalone_merge(
+                    driver, repo, number, method=method, auto=auto, config=config, raw_key=raw_key,
+                ),
+            )
+            if cached is not None:
+                if json_mode:
+                    print(json.dumps(cached, indent=2, sort_keys=True))
+                else:
+                    print(cached.get("message", "replayed"))
+                return 0
+
+        try:
+            if ledger is not None:
+                ledger.mark_dispatched(scope, raw_key, token)
+            result = driver.merge_pull(
+                repo,
+                number,
+                method=method,
+                auto=auto,
+                delete_branch=delete_branch,
+                automerge_label=config.automerge_label if consent else "",
+                config=config,
+            )
+        except Exception as exc:
+            if ledger is not None:
+                ledger.mark_uncertain(scope, raw_key, token, str(exc))
+            raise
+
+        result.setdefault("repo", repo)
+        result.setdefault("number", number)
+        result.setdefault("method", method)
+        result.setdefault("auto", auto)
+        result.setdefault(
+            "message",
+            f"merged {repo}#{number}" if result.get("merged") else f"merge requested for {repo}#{number}",
+        )
+
+        if result.get("merged"):
+            retired = retire_for_pr(repo, number, config=config, watch_request=watch_request, state_root=root)
+            result["retired_subscriptions"] = retired
+        else:
+            sub_res = enroll_for_author_lifecycle(
+                repo, number, config=config, watch_request=watch_request, state_root=root,
+            )
+            sub_obj = sub_res.get("subscription") if isinstance(sub_res, dict) else None
+            if isinstance(sub_obj, dict):
+                result["subscription_id"] = sub_obj.get("subscription_id")
+
+        if ledger is not None:
+            ledger.complete(scope, raw_key, token, result)
+    except (ValueError, RuntimeError, ProtocolError, OSError) as exc:
+        emit_error(str(exc), json_mode=json_mode, repo=getattr(args, "repo", None), number=getattr(args, "number", None))
+        return 2 if isinstance(exc, ValueError) else 1
+
+    if json_mode:
+        print(json.dumps(result, indent=2, sort_keys=True))
+    else:
+        print(str(result.get("message") or f"merged {repo}#{number}"))
+    return 0

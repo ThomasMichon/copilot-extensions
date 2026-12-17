@@ -1,0 +1,298 @@
+"""Automatic dynamic subscription enrollment, cache reads, and retirement for standalone verbs.
+
+Routes through the running ``WatchDaemon`` when reachable so live background
+pollers start/stop immediately, and persists directly to ``DynamicSubscriptionStore``
+on disk when no daemon is currently running (never spawning orphaned daemons on
+one-off invocations and never falling back to ``agent-worktrees``).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from .dynamic_subscriptions import (
+    DEFAULT_PR_MAX_STALENESS_SECONDS,
+    DEFAULT_TEMP_IDLE_TTL_SECONDS,
+    DynamicSubscriptionStore,
+    Scope,
+    _normalize_api_base,
+)
+from .repo_config import Perspective, ResolvedRepoConfig
+from .watch_contract import PRSnapshot
+from .watch_storage import state_dir
+
+WatchRequest = Callable[..., dict[str, Any]]
+
+
+def resolve_state_root(invocation: Any = None, explicit: Path | None = None) -> Path:
+    if explicit is not None:
+        return explicit
+    from .master_cli import installation_state_root
+
+    return installation_state_root(invocation) or state_dir()
+
+
+def _try_daemon(
+    watch_request: WatchRequest | None,
+    kind: str,
+    payload: dict[str, Any],
+) -> dict[str, Any] | None:
+    if watch_request is None:
+        return None
+    try:
+        resp = watch_request(kind, payload, boot_wait_s=0.0, boot=False)
+    except Exception:
+        return None
+    if isinstance(resp, dict) and resp.get("ok") is True and not resp.get("error"):
+        return resp
+    return None
+
+
+def _has_active_pr_subscription(
+    store: DynamicSubscriptionStore,
+    *,
+    repo: str,
+    number: int,
+    config: ResolvedRepoConfig,
+    perspective: Perspective | None = None,
+) -> dict[str, Any] | None:
+    norm_api = _normalize_api_base(config.api_base)
+    subs = store.list_subscriptions(
+        scope="pr",
+        repo=repo,
+        protocol=config.protocol,
+        api_base=norm_api,
+        perspective=perspective,
+        include_retired=False,
+    )
+    for sub in subs:
+        if sub.get("number") == number and sub.get("state") == "active":
+            return sub
+    return None
+
+
+def ensure_subscription_for_verb(
+    *,
+    scope: Scope,
+    repo: str,
+    number: int | None,
+    config: ResolvedRepoConfig,
+    perspective: Perspective | None = None,
+    subscriber_id: str = "",
+    watch_request: WatchRequest | None = None,
+    state_root: Path | None = None,
+) -> dict[str, Any]:
+    """Ensure a dynamic subscription is recorded via WatchDaemon (if up) or local store."""
+    eff_perspective: Perspective = perspective or config.perspective
+    norm_api = _normalize_api_base(config.api_base)
+    root = resolve_state_root(explicit=state_root)
+    payload: dict[str, Any] = {
+        "scope": scope,
+        "repo": repo,
+        "number": number,
+        "protocol": config.protocol,
+        "perspective": eff_perspective,
+        "api_base": norm_api,
+        "subscriber_id": subscriber_id,
+        "idle_ttl_seconds": DEFAULT_TEMP_IDLE_TTL_SECONDS,
+        "max_staleness_seconds": DEFAULT_PR_MAX_STALENESS_SECONDS,
+    }
+    daemon_resp = _try_daemon(watch_request, "ensure_subscription", payload)
+    if daemon_resp is not None:
+        return daemon_resp
+    store = DynamicSubscriptionStore(state_root=root, persist=True)
+    result = store.ensure(
+        scope=scope,
+        repo=repo,
+        protocol=config.protocol,
+        perspective=eff_perspective,
+        number=number,
+        api_base=norm_api,
+        subscriber_id=subscriber_id,
+        idle_ttl_seconds=DEFAULT_TEMP_IDLE_TTL_SECONDS,
+        max_staleness_seconds=DEFAULT_PR_MAX_STALENESS_SECONDS,
+    )
+    return {"ok": True, **result}
+
+
+def enroll_for_read(
+    repo: str,
+    number: int | None,
+    *,
+    config: ResolvedRepoConfig,
+    perspective: Perspective | None = None,
+    watch_request: WatchRequest | None = None,
+    state_root: Path | None = None,
+) -> dict[str, Any]:
+    """Enroll subscription intent for a read/one-off command.
+
+    - Reviewer-perspective single-PR reads enroll a lifetime ``scope="pr"``
+      (``perspective="reviewer"``) subscription until merge/close/abandon.
+    - Other one-off reads (repo-level or PR-level) enroll/refresh a ``scope="temp"``
+      subscription (while preserving any already-active ``scope="pr"`` lifetime subscription).
+    """
+    eff_perspective: Perspective = perspective or config.perspective
+    if number is not None and eff_perspective == "reviewer":
+        return ensure_subscription_for_verb(
+            scope="pr",
+            repo=repo,
+            number=number,
+            config=config,
+            perspective="reviewer",
+            watch_request=watch_request,
+            state_root=state_root,
+        )
+    if number is not None:
+        root = resolve_state_root(explicit=state_root)
+        store = DynamicSubscriptionStore(state_root=root, persist=True)
+        existing_pr = _has_active_pr_subscription(store, repo=repo, number=number, config=config)
+        if existing_pr is not None:
+            return {"ok": True, "created": False, "subscription": existing_pr}
+    return ensure_subscription_for_verb(
+        scope="temp",
+        repo=repo,
+        number=number,
+        config=config,
+        perspective=eff_perspective,
+        watch_request=watch_request,
+        state_root=state_root,
+    )
+
+
+def enroll_for_author_lifecycle(
+    repo: str,
+    number: int,
+    *,
+    config: ResolvedRepoConfig,
+    subscriber_id: str = "",
+    watch_request: WatchRequest | None = None,
+    state_root: Path | None = None,
+) -> dict[str, Any]:
+    """Enroll a single-PR lifetime subscription for author-side operations (create/ready/nudge/auto-merge)."""
+    return ensure_subscription_for_verb(
+        scope="pr",
+        repo=repo,
+        number=number,
+        config=config,
+        perspective="author",
+        subscriber_id=subscriber_id,
+        watch_request=watch_request,
+        state_root=state_root,
+    )
+
+
+def enroll_for_review_lifecycle(
+    repo: str,
+    number: int,
+    *,
+    config: ResolvedRepoConfig,
+    subscriber_id: str = "",
+    watch_request: WatchRequest | None = None,
+    state_root: Path | None = None,
+) -> dict[str, Any]:
+    """Enroll a single-PR lifetime subscription for review-side tasks until merge/close/abandon."""
+    return ensure_subscription_for_verb(
+        scope="pr",
+        repo=repo,
+        number=number,
+        config=config,
+        perspective="reviewer",
+        subscriber_id=subscriber_id,
+        watch_request=watch_request,
+        state_root=state_root,
+    )
+
+
+def observe_snapshot(
+    repo: str,
+    number: int,
+    snapshot: PRSnapshot,
+    *,
+    config: ResolvedRepoConfig,
+    watch_request: WatchRequest | None = None,
+    state_root: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Record an observed snapshot and auto-retire subscriptions on terminal states."""
+    norm_api = _normalize_api_base(config.api_base)
+    root = resolve_state_root(explicit=state_root)
+    if snapshot.merged or snapshot.pr_state == "closed":
+        retired = retire_for_pr(
+            repo, number, config=config, watch_request=watch_request, state_root=root,
+        )
+        store = DynamicSubscriptionStore(state_root=root, persist=True)
+        store.observe_snapshot(
+            repo, number, snapshot, protocol=config.protocol, api_base=norm_api,
+        )
+        return retired
+    store = DynamicSubscriptionStore(state_root=root, persist=True)
+    return store.observe_snapshot(
+        repo, number, snapshot, protocol=config.protocol, api_base=norm_api,
+    )
+
+
+def retire_for_pr(
+    repo: str,
+    number: int,
+    *,
+    config: ResolvedRepoConfig,
+    perspective: Perspective | None = None,
+    watch_request: WatchRequest | None = None,
+    state_root: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Retire active dynamic subscriptions for ``(repo, number)`` on abandon/close/merge."""
+    norm_api = _normalize_api_base(config.api_base)
+    root = resolve_state_root(explicit=state_root)
+    payload: dict[str, Any] = {
+        "repo": repo,
+        "number": number,
+        "protocol": config.protocol,
+        "api_base": norm_api,
+    }
+    if perspective is not None:
+        payload["perspective"] = perspective
+    daemon_resp = _try_daemon(watch_request, "retire_subscription", payload)
+    if daemon_resp is not None:
+        retired = daemon_resp.get("retired")
+        return [item for item in retired if isinstance(item, dict)] if isinstance(retired, list) else []
+    store = DynamicSubscriptionStore(state_root=root, persist=True)
+    return store.abandon_pr(
+        repo, number, protocol=config.protocol, api_base=norm_api, perspective=perspective,
+    )
+
+
+def read_cached_snapshot(
+    repo: str,
+    number: int,
+    *,
+    config: ResolvedRepoConfig,
+    perspective: Perspective | None = None,
+    ensure_temp: bool = True,
+    fetch_on_miss: bool = False,
+    watch_request: WatchRequest | None = None,
+    state_root: Path | None = None,
+) -> dict[str, Any] | None:
+    """Read a cached snapshot from the running WatchDaemon or local subscription store."""
+    norm_api = _normalize_api_base(config.api_base)
+    eff_perspective: Perspective = perspective or config.perspective
+    payload: dict[str, Any] = {
+        "repo": repo,
+        "number": number,
+        "protocol": config.protocol,
+        "api_base": norm_api,
+        "perspective": eff_perspective,
+        "ensure_temp": ensure_temp,
+        "fetch_on_miss": fetch_on_miss,
+    }
+    daemon_resp = _try_daemon(watch_request, "cached_snapshot", payload)
+    if daemon_resp is not None and isinstance(daemon_resp.get("snapshot"), dict):
+        return daemon_resp
+    root = resolve_state_root(explicit=state_root)
+    store = DynamicSubscriptionStore(state_root=root, persist=True)
+    cached = store.cached_snapshot(repo, number, protocol=config.protocol, api_base=norm_api)
+    if cached is not None and isinstance(cached.get("snapshot"), dict):
+        if ensure_temp or cached.get("scope") == "temp":
+            store.touch_temp(repo, number, protocol=config.protocol, api_base=norm_api)
+        return {"ok": True, "hit": True, **cached}
+    return None

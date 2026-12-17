@@ -7,6 +7,27 @@ from collections.abc import Callable
 from typing import Any
 
 
+def add_binding_arguments(parser: argparse.ArgumentParser) -> None:
+    """Add optional standalone protocol/perspective/endpoint overrides to a subcommand parser."""
+    parser.add_argument(
+        "--protocol",
+        choices=("github", "gitea", "azure-devops"),
+        default=None,
+        help="override repository protocol (default: resolved from repo config / remote)",
+    )
+    parser.add_argument(
+        "--perspective",
+        choices=("author", "reviewer"),
+        default=None,
+        help="override subscription perspective (default: resolved from repo config / verb)",
+    )
+    parser.add_argument(
+        "--api-base",
+        default=None,
+        help="override forge API base URL for non-default GHE/Gitea/ADO endpoints",
+    )
+
+
 def register_core_parsers(
     subparsers: Any,
     *,
@@ -82,9 +103,10 @@ def register_core_parsers(
     wait.set_defaults(handler=wait_handler)
 
     for command in (status, create, merge, wait):
+        add_binding_arguments(command)
         command.add_argument(
             "--worktrees-command", type=validate_selector,
-            help="absolute attributable Worktrees command for native configured PR operations",
+            help="explicit absolute Worktrees command for native peer delegation",
         )
     for command in (status, wait):
         command.add_argument("--master-config", default=None, help="master federation JSON path")
@@ -98,7 +120,7 @@ def register_worktree_author_parsers(
     validate_selector: Callable[[str], str],
     simple_handler: Callable[[argparse.Namespace], int],
 ) -> None:
-    """Register additional worktree-author verbs (``abandon``, ``cursor``, ``bar``, ``rounds``, ``research``, ``set``)."""
+    """Register additional PR verbs (``abandon``, ``cursor``, ``bar``, ``rounds``, ``research``, ``set``)."""
     abandon = subparsers.add_parser(
         "abandon",
         help="close a tracked PR without merging (two-step: --reason + explicit --confirm)",
@@ -112,6 +134,7 @@ def register_worktree_author_parsers(
     abandon.add_argument("--confirm", action="store_true", help="confirm closing past the first-call warning")
     abandon.add_argument("--claimant-dir", default=None, help="absolute path to tracked claimant worktree")
     abandon.add_argument("--worktrees-command", default=None, type=validate_selector)
+    add_binding_arguments(abandon)
     abandon.add_argument("--json", action="store_true")
     abandon.set_defaults(handler=simple_handler)
 
@@ -123,6 +146,7 @@ def register_worktree_author_parsers(
     cursor.add_argument("--number", default=None, type=int, help="PR number (default: active worktree PR)")
     cursor.add_argument("--claimant-dir", default=None, help="absolute path to tracked claimant worktree")
     cursor.add_argument("--worktrees-command", default=None, type=validate_selector)
+    add_binding_arguments(cursor)
     cursor.set_defaults(handler=simple_handler)
 
     for name, help_text in (
@@ -130,10 +154,13 @@ def register_worktree_author_parsers(
         ("rounds", "report review/fix loop convergence round N of M"),
     ):
         sub = subparsers.add_parser(name, help=help_text)
+        sub.add_argument("--repo", default=None, type=repo_type)
+        sub.add_argument("--number", default=None, type=int)
         sub.add_argument("--json", action="store_true")
         sub.add_argument("--claimant-dir", default=None)
         sub.add_argument("--worktrees-command", default=None, type=validate_selector)
-        sub.add_argument("passthrough", nargs=argparse.REMAINDER, help="arguments forwarded to worktrees pr " + name)
+        add_binding_arguments(sub)
+        sub.add_argument("passthrough", nargs=argparse.REMAINDER, help="additional arguments for " + name)
         sub.set_defaults(handler=simple_handler)
 
     research = subparsers.add_parser(
@@ -144,6 +171,7 @@ def register_worktree_author_parsers(
     research.add_argument("--default-branch", default=None, help="branch to read protection from")
     research.add_argument("--claimant-dir", default=None)
     research.add_argument("--worktrees-command", default=None, type=validate_selector)
+    add_binding_arguments(research)
     research.add_argument("--json", action="store_true")
     research.set_defaults(handler=simple_handler)
 

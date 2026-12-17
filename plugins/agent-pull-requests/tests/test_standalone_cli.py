@@ -1,0 +1,539 @@
+"""Comprehensive tests for M5.3 standalone CLI verbs, automatic dynamic subscriptions,
+multi-protocol routing, and zero ``agent-worktrees`` PR fallback."""
+
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+
+from agent_pull_requests import __main__ as cli
+from agent_pull_requests import (
+    protocol_drivers,
+    standalone_cli,
+    standalone_create_merge,
+    standalone_mutations,
+    worktree_author,
+)
+from agent_pull_requests.dynamic_subscriptions import DynamicSubscriptionStore
+from agent_pull_requests.watch_contract import PRSnapshot
+
+HEAD_SHA = "a" * 40
+
+
+class _FakeDriver:
+    """In-memory multi-protocol PRProtocolDriver stub recording every call."""
+
+    def __init__(self, protocol: str = "github") -> None:
+        self.protocol = protocol
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+        self.snapshot = PRSnapshot(
+            pr_state="open",
+            merged=False,
+            head_sha=HEAD_SHA,
+            mergeable="MERGEABLE",
+            review_decision="APPROVED",
+            checks_state="success",
+            updated_at="2026-12-16T12:00:00Z",
+            provider=protocol,
+        )
+        self.snapshots_queue: list[PRSnapshot] = []
+        self.merged_on_merge = True
+
+    def get_snapshot(self, repo: str, number: int, *, config: Any, token: Any = None) -> PRSnapshot:
+        self.calls.append(("get_snapshot", {"repo": repo, "number": number, "protocol": config.protocol}))
+        if self.snapshots_queue:
+            return self.snapshots_queue.pop(0)
+        return self.snapshot
+
+    def get_status(self, repo: str, number: int, *, config: Any, token: Any = None) -> dict[str, Any]:
+        self.calls.append(("get_status", {"repo": repo, "number": number, "protocol": config.protocol}))
+        snap = self.snapshot
+        state = "MERGED" if snap.merged else ("CLOSED" if snap.pr_state == "closed" else "OPEN")
+        return {
+            "repo": repo,
+            "number": number,
+            "title": "Standalone PR",
+            "url": f"https://example.invalid/{repo}/pull/{number}",
+            "state": state,
+            "merged": snap.merged,
+            "isDraft": False,
+            "mergeable": snap.mergeable,
+            "reviewDecision": snap.review_decision,
+            "headRefName": "feat/demo",
+            "baseRefName": config.default_branch,
+            "headRefOid": snap.head_sha,
+            "updatedAt": snap.updated_at,
+            "labels": [],
+            "provider": config.protocol,
+            "transport": f"direct-{config.protocol}",
+        }
+
+    def list_pulls(self, repo: str, *, state: str = "open", limit: int = 30, config: Any, token: Any = None) -> list[dict[str, Any]]:
+        self.calls.append(("list_pulls", {"repo": repo, "state": state, "limit": limit, "protocol": config.protocol}))
+        return [
+            {
+                "repo": repo,
+                "number": 11,
+                "title": "Direct driver PR",
+                "url": f"https://example.invalid/{repo}/pull/11",
+                "state": "OPEN",
+                "isDraft": False,
+                "mergeable": "MERGEABLE",
+                "reviewDecision": "APPROVED",
+                "headRefName": "feat/direct",
+                "baseRefName": config.default_branch,
+                "headRefOid": HEAD_SHA,
+                "updatedAt": "2026-12-16T12:00:00Z",
+                "author": "alice",
+                "provider": config.protocol,
+            }
+        ]
+
+    def get_checks(self, repo: str, number: int, *, config: Any, token: Any = None) -> dict[str, Any]:
+        self.calls.append(("get_checks", {"repo": repo, "number": number, "protocol": config.protocol}))
+        return {
+            "repo": repo,
+            "number": number,
+            "head_sha": HEAD_SHA,
+            "state": "success",
+            "checks": [
+                {
+                    "name": "ci/unit",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "url": "https://example.invalid/check/1",
+                    "kind": "check_run",
+                }
+            ],
+            "provider": config.protocol,
+        }
+
+    def get_diff(self, repo: str, number: int, *, config: Any, token: Any = None) -> dict[str, Any]:
+        self.calls.append(("get_diff", {"repo": repo, "number": number, "protocol": config.protocol}))
+        return {"repo": repo, "number": number, "provider": config.protocol, "supported": True, "diff": "+line\n"}
+
+    def get_threads(self, repo: str, number: int, *, config: Any, token: Any = None) -> dict[str, Any]:
+        self.calls.append(("get_threads", {"repo": repo, "number": number, "protocol": config.protocol}))
+        return {
+            "repo": repo,
+            "number": number,
+            "provider": config.protocol,
+            "supported": True,
+            "threads": [{"id": "PRRT_1", "is_resolved": False, "comments": [{"body": "nit"}]}],
+        }
+
+    def create_pull(
+        self, repo: str, *, head: str, base: str, title: str, body: str = "", draft: bool = False,
+        labels: tuple[str, ...] = (), config: Any, token: Any = None,
+    ) -> dict[str, Any]:
+        self.calls.append(("create_pull", {"repo": repo, "head": head, "base": base, "title": title, "body": body, "draft": draft, "protocol": config.protocol}))
+        return {
+            "repo": repo,
+            "number": 42,
+            "title": title,
+            "url": f"https://example.invalid/{repo}/pull/42",
+            "head": head,
+            "base": base,
+            "isDraft": draft,
+            "provider": config.protocol,
+        }
+
+    def update_pull(
+        self, repo: str, number: int, *, title: str | None = None, body: str | None = None,
+        base: str | None = None, config: Any, token: Any = None,
+    ) -> dict[str, Any]:
+        self.calls.append(("update_pull", {"repo": repo, "number": number, "title": title, "body": body}))
+        return {"repo": repo, "number": number, "title": title, "provider": config.protocol}
+
+    def merge_pull(
+        self, repo: str, number: int, *, method: str = "squash", auto: bool = False,
+        delete_branch: bool = True, expected_head_sha: str = "", automerge_label: str = "",
+        bypass_policy: bool = False, bypass_reason: str = "", config: Any, token: Any = None,
+    ) -> dict[str, Any]:
+        self.calls.append(("merge_pull", {"repo": repo, "number": number, "method": method, "auto": auto, "automerge_label": automerge_label}))
+        return {
+            "repo": repo,
+            "number": number,
+            "merged": self.merged_on_merge and not auto,
+            "auto": auto,
+            "method": method,
+            "provider": config.protocol,
+        }
+
+    def close_pull(
+        self, repo: str, number: int, *, comment: str = "", config: Any, token: Any = None,
+    ) -> dict[str, Any]:
+        self.calls.append(("close_pull", {"repo": repo, "number": number, "comment": comment}))
+        return {"repo": repo, "number": number, "state": "closed", "provider": config.protocol}
+
+    def mark_ready(self, repo: str, number: int, *, config: Any, token: Any = None) -> dict[str, Any]:
+        self.calls.append(("mark_ready", {"repo": repo, "number": number}))
+        return {"repo": repo, "number": number, "isDraft": False, "provider": config.protocol}
+
+    def post_comment(self, repo: str, number: int, body: str, *, config: Any, token: Any = None) -> dict[str, Any]:
+        self.calls.append(("post_comment", {"repo": repo, "number": number, "body": body}))
+        return {"repo": repo, "number": number, "id": 901, "body": body, "provider": config.protocol}
+
+    def submit_review(
+        self, repo: str, number: int, *, event: str, body: str = "", commit_sha: str = "",
+        comments: tuple[dict[str, Any], ...] = (), config: Any, token: Any = None,
+    ) -> dict[str, Any]:
+        self.calls.append(("submit_review", {"repo": repo, "number": number, "event": event, "body": body, "commit_sha": commit_sha}))
+        return {"repo": repo, "number": number, "event": event, "provider": config.protocol}
+
+    def set_thread_resolved(
+        self, repo: str, number: int, thread_id: str, *, resolved: bool, config: Any, token: Any = None,
+    ) -> dict[str, Any]:
+        self.calls.append(("set_thread_resolved", {"repo": repo, "number": number, "thread_id": thread_id, "resolved": resolved}))
+        return {"repo": repo, "number": number, "thread_id": thread_id, "is_resolved": resolved, "provider": config.protocol}
+
+    def request_review(
+        self, repo: str, number: int, *, reviewer: str = "", config: Any, token: Any = None,
+    ) -> dict[str, Any]:
+        self.calls.append(("request_review", {"repo": repo, "number": number, "reviewer": reviewer}))
+        return {"repo": repo, "number": number, "reviewer": reviewer, "provider": config.protocol}
+
+
+def _isolate_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, drivers: dict[str, _FakeDriver],
+) -> Path:
+    """Block ALL agent-worktrees lookups/spawns and route protocol drivers to in-memory fakes."""
+    home = tmp_path / "home"
+    state_root = tmp_path / "state"
+    home.mkdir(exist_ok=True)
+    state_root.mkdir(exist_ok=True)
+    monkeypatch.setenv("AGENT_HOME", str(home))
+    monkeypatch.setenv("AGENT_PULL_REQUESTS_HOME", str(state_root))
+    monkeypatch.delenv("AGENT_PULL_REQUESTS_WORKTREES_COMMAND", raising=False)
+    monkeypatch.delenv("AGENT_PULL_REQUESTS_MASTER_CONFIG", raising=False)
+    monkeypatch.delenv("CE_KILLSWITCH", raising=False)
+    monkeypatch.setattr(cli, "_WATCH_INVOCATION", None)
+    monkeypatch.setattr(cli, "_watch_request", lambda *_a, **_k: {"error": "daemon not running"})
+
+    orig_which = shutil.which
+    monkeypatch.setattr(
+        shutil, "which", lambda name, *a, **k: None if "worktrees" in str(name) else orig_which(name, *a, **k),
+    )
+    monkeypatch.setattr(
+        worktree_author, "run_command", lambda *_a, **_k: pytest.fail("must never fall back to worktree_author"),
+    )
+    monkeypatch.setattr(
+        cli, "_run_agent_worktrees_gh_raw", lambda *_a, **_k: pytest.fail("must never fall back to agent-worktrees repos gh"),
+    )
+
+    def _get(proto: str) -> Any:
+        return drivers[proto]
+
+    monkeypatch.setattr(protocol_drivers, "get_protocol_driver", _get)
+    monkeypatch.setattr(standalone_cli, "get_protocol_driver", _get)
+    monkeypatch.setattr(standalone_create_merge, "get_protocol_driver", _get)
+    monkeypatch.setattr(standalone_mutations, "get_protocol_driver", _get)
+    return state_root
+
+
+def test_create_auto_enrolls_author_lifetime_subscription_and_abandon_retires_without_worktrees(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    drivers = {"github": _FakeDriver("github"), "gitea": _FakeDriver("gitea"), "azure-devops": _FakeDriver("azure-devops")}
+    state_root = _isolate_env(tmp_path, monkeypatch, drivers)
+
+    # 1. Create on an arbitrary GitHub repo without agent-worktrees on PATH:
+    rc = cli.main([
+        "create", "--repo", "org/alpha", "--head", "feat/x", "--title", "Add x @alice",
+        "--body", "cc @bob", "--json",
+    ])
+    assert rc == 0
+    created = json.loads(capsys.readouterr().out)
+    assert created["number"] == 42
+    assert created["subscription_scope"] == "pr"
+    assert created["subscription_perspective"] == "author"
+    assert "`@alice`" in drivers["github"].calls[-1][1]["title"]
+    assert "`@bob`" in drivers["github"].calls[-1][1]["body"]
+
+    store = DynamicSubscriptionStore(state_root=state_root, persist=True)
+    subs = store.list_subscriptions(repo="org/alpha")
+    assert len(subs) == 1
+    assert subs[0]["scope"] == "pr"
+    assert subs[0]["perspective"] == "author"
+    assert subs[0]["number"] == 42
+
+    # 2. One-off status/checks reads do NOT downgrade an existing `pr` lifetime subscription to `temp`:
+    assert cli.main(["status", "--repo", "org/alpha", "--number", "42", "--json"]) == 0
+    capsys.readouterr()
+    assert cli.main(["checks", "--repo", "org/alpha", "--number", "42", "--format", "jsonl"]) == 0
+    chk_row = json.loads(capsys.readouterr().out.strip())
+    assert chk_row["name"] == "ci/unit"
+    subs_after_reads = DynamicSubscriptionStore(state_root=state_root, persist=True).list_subscriptions(repo="org/alpha")
+    assert len(subs_after_reads) == 1
+    assert subs_after_reads[0]["scope"] == "pr"
+
+    # 3. Abandon without --confirm refuses with exit code 2 and keeps subscription alive:
+    assert cli.main(["abandon", "--repo", "org/alpha", "--number", "42", "--reason", "superseded", "--json"]) == 2
+    capsys.readouterr()
+    assert len(DynamicSubscriptionStore(state_root=state_root, persist=True).list_subscriptions(repo="org/alpha")) == 1
+
+    # 4. Abandon with --confirm closes via driver AND retires the dynamic subscription:
+    assert cli.main([
+        "abandon", "--repo", "org/alpha", "--number", "42", "--reason", "superseded", "--confirm", "--json",
+    ]) == 0
+    abandoned = json.loads(capsys.readouterr().out)
+    assert abandoned["retired_subscriptions"]
+    assert DynamicSubscriptionStore(state_root=state_root, persist=True).list_subscriptions(repo="org/alpha") == []
+    all_subs = DynamicSubscriptionStore(state_root=state_root, persist=True).list_subscriptions(
+        repo="org/alpha", include_retired=True,
+    )
+    assert all_subs[0]["state"] == "abandoned"
+
+
+def test_one_off_commands_create_temp_subscriptions_and_review_tasks_enroll_reviewer_lifetime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    drivers = {"github": _FakeDriver("github"), "gitea": _FakeDriver("gitea"), "azure-devops": _FakeDriver("azure-devops")}
+    state_root = _isolate_env(tmp_path, monkeypatch, drivers)
+
+    # 1. One-off `list` on arbitrary Gitea repo -> `scope="temp"` whole-repo subscription:
+    assert cli.main([
+        "list", "--repo", "team/service", "--protocol", "gitea",
+        "--api-base", "https://gitea.example.test", "--format", "jsonl",
+    ]) == 0
+    row = json.loads(capsys.readouterr().out.strip())
+    assert row["number"] == 11
+    assert row["head_branch"] == "feat/direct"
+
+    store = DynamicSubscriptionStore(state_root=state_root, persist=True)
+    gitea_subs = store.list_subscriptions(repo="team/service")
+    assert len(gitea_subs) == 1
+    assert gitea_subs[0]["scope"] == "temp"
+    assert gitea_subs[0]["protocol"] == "gitea"
+    assert gitea_subs[0]["api_base"] == "https://gitea.example.test"
+
+    # 2. One-off `status` on arbitrary ADO PR -> `scope="temp"` PR subscription:
+    assert cli.main([
+        "status", "--repo", "Proj/App", "--number", "9", "--protocol", "azure-devops",
+        "--api-base", "https://dev.azure.com/demo-org", "--json",
+    ]) == 0
+    st = json.loads(capsys.readouterr().out)
+    assert st["provider"] == "azure-devops"
+    ado_subs = DynamicSubscriptionStore(state_root=state_root, persist=True).list_subscriptions(repo="Proj/App")
+    assert len(ado_subs) == 1 and ado_subs[0]["scope"] == "temp" and ado_subs[0]["number"] == 9
+
+    # 3. Single-PR review tasks (`threads`, `review`, `resolve-thread`, `reopen-thread`) enroll `scope="pr", perspective="reviewer"`:
+    assert cli.main(["threads", "--repo", "org/review-target", "--number", "7", "--json"]) == 0
+    capsys.readouterr()
+    assert cli.main([
+        "review", "--repo", "org/review-target", "--number", "7", "--approve",
+        "--body", "looks good @author", "--json",
+    ]) == 0
+    rev = json.loads(capsys.readouterr().out)
+    assert rev["subscription_scope"] == "pr"
+    assert rev["subscription_perspective"] == "reviewer"
+    assert "`@author`" in drivers["github"].calls[-1][1]["body"]
+
+    assert cli.main([
+        "resolve-thread", "--repo", "org/review-target", "--number", "7", "--thread", "PRRT_1", "--json",
+    ]) == 0
+    capsys.readouterr()
+    assert cli.main([
+        "reopen-thread", "--repo", "org/review-target", "--number", "7", "--thread", "PRRT_1", "--json",
+    ]) == 0
+    capsys.readouterr()
+
+    rev_subs = DynamicSubscriptionStore(state_root=state_root, persist=True).list_subscriptions(
+        repo="org/review-target", perspective="reviewer",
+    )
+    assert len(rev_subs) == 1
+    assert rev_subs[0]["scope"] == "pr"
+    assert rev_subs[0]["number"] == 7
+
+    # 4. Closing or merging the reviewed PR retires the reviewer subscription:
+    assert cli.main(["merge", "--repo", "org/review-target", "--number", "7", "--json"]) == 0
+    merged = json.loads(capsys.readouterr().out)
+    assert merged["merged"] is True
+    assert merged["retired_subscriptions"]
+    assert DynamicSubscriptionStore(state_root=state_root, persist=True).list_subscriptions(repo="org/review-target") == []
+
+
+def test_wait_cursor_merge_auto_and_all_author_verbs_standalone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    drivers = {"github": _FakeDriver("github"), "gitea": _FakeDriver("gitea"), "azure-devops": _FakeDriver("azure-devops")}
+    state_root = _isolate_env(tmp_path, monkeypatch, drivers)
+    gh = drivers["github"]
+
+    # Cursor + transition wait (`--until approved`):
+    assert cli.main(["cursor", "--repo", "org/app", "--number", "5"]) == 0
+    cur = capsys.readouterr().out.strip()
+    assert cur.startswith("cur-")
+
+    gh.snapshots_queue = [
+        PRSnapshot("open", False, HEAD_SHA, "MERGEABLE", "", "pending", "2026-12-16T12:00:00Z", "github"),
+        PRSnapshot("open", False, HEAD_SHA, "MERGEABLE", "APPROVED", "success", "2026-12-16T12:01:00Z", "github"),
+    ]
+    monkeypatch.setattr("agent_pull_requests.__main__.time.sleep", lambda _s: None)
+    assert cli.main([
+        "wait", "--repo", "org/app", "--number", "5", "--until", "approved", "--interval", "0", "--timeout", "10", "--json",
+    ]) == 0
+    waited = json.loads(capsys.readouterr().out)
+    assert "approved" in waited["transitions"]
+    assert waited["timedOut"] is False
+
+    # `merge --auto` enrolls `pr/author` lifetime subscription while open:
+    assert cli.main(["merge", "--repo", "org/app", "--number", "5", "--auto", "--json"]) == 0
+    auto_res = json.loads(capsys.readouterr().out)
+    assert auto_res["auto"] is True
+    assert auto_res["subscription_id"]
+
+    # `ready`, `nudge`, `comment`, `update`, `diff`, `bar`, `rounds`, `research`, `author-capabilities`, `close`:
+    assert cli.main(["ready", "--repo", "org/app", "--number", "5", "--json"]) == 0
+    capsys.readouterr()
+    assert cli.main(["nudge", "--repo", "org/app", "--number", "5", "--json"]) == 0
+    capsys.readouterr()
+    assert cli.main(["comment", "--repo", "org/app", "--number", "5", "--body", "hi @dev", "--json"]) == 0
+    capsys.readouterr()
+    assert cli.main(["update", "--repo", "org/app", "--number", "5", "--title", "New title", "--reviewer", "octo", "--json"]) == 0
+    capsys.readouterr()
+    assert cli.main(["diff", "--repo", "org/app", "--number", "5", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["diff"] == "+line\n"
+    assert cli.main(["bar", "--repo", "org/app", "--number", "5", "--json"]) == 1  # 1 unresolved thread
+    assert json.loads(capsys.readouterr().out)["unresolved_threads"] == 1
+    assert cli.main(["rounds", "--repo", "org/app", "--number", "5", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["total_threads"] == 1
+    assert cli.main(["research", "--repo", "org/app", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["protocol"] == "github"
+    assert cli.main(["author-capabilities", "--repo", "org/app", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["standalone"] is True
+
+    # `close --confirm` with `--expected-head` fence mismatch refuses, then succeeds with matching SHA:
+    assert cli.main([
+        "close", "--repo", "org/app", "--number", "5", "--expected-head", "b" * 40, "--confirm", "--json",
+    ]) == 2
+    capsys.readouterr()
+    assert cli.main([
+        "close", "--repo", "org/app", "--number", "5", "--expected-head", HEAD_SHA, "--confirm", "--json",
+    ]) == 0
+    closed = json.loads(capsys.readouterr().out)
+    assert closed["state"] == "closed"
+    assert DynamicSubscriptionStore(state_root=state_root, persist=True).list_subscriptions(repo="org/app") == []
+
+
+def test_local_worktree_yaml_resolution_mismatch_guard_and_set_without_worktrees_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    drivers = {"github": _FakeDriver("github"), "gitea": _FakeDriver("gitea"), "azure-devops": _FakeDriver("azure-devops")}
+    _isolate_env(tmp_path, monkeypatch, drivers)
+
+    home = tmp_path / "home"
+    wt_checkout = tmp_path / "wt-alpha"
+    wt_checkout.mkdir()
+    wt_dir = home / ".demo-proj" / "worktrees"
+    wt_dir.mkdir(parents=True)
+    record_path = wt_dir / "swift-gear-1234.yaml"
+    record_path.write_text(
+        yaml.safe_dump({
+            "worktree_id": "swift-gear-1234",
+            "worktree_path": str(wt_checkout),
+            "prs": [{"repo": "org/a", "number": 55, "state": "open", "branch": "feat/a"}],
+        }),
+        encoding="utf-8",
+    )
+    (home / ".agent-worktrees").mkdir(parents=True, exist_ok=True)
+    (home / ".agent-worktrees" / "repos.yaml").write_text(
+        yaml.safe_dump({"repos": {"demo-proj": {"remote": "https://github.com/org/a.git"}}}),
+        encoding="utf-8",
+    )
+
+    monkeypatch.chdir(wt_checkout)
+    # Infers active PR (org/a #55) directly from YAML without calling agent-worktrees:
+    assert cli.main(["status", "--json"]) == 0
+    st = json.loads(capsys.readouterr().out)
+    assert st["repo"] == "org/a" and st["number"] == 55
+
+    # Refuses explicit mismatched --repo when --number is omitted:
+    assert cli.main(["merge", "--repo", "org/b", "--json"]) == 2
+    assert "org/a" in json.loads(capsys.readouterr().out)["error"]
+
+    # `set` updates local YAML atomically without calling agent-worktrees set-pr:
+    assert cli.main(["set", "--number", "55", "--state", "merged", "--json"]) == 0
+    updated = json.loads(capsys.readouterr().out)
+    assert updated["ok"] is True
+    reloaded = yaml.safe_load(record_path.read_text(encoding="utf-8"))
+    assert reloaded["pr"]["state"] == "merged"
+
+    # `status --all` reads local YAML directly:
+    assert cli.main(["status", "--all", "--json"]) == 0
+    all_out = json.loads(capsys.readouterr().out)
+    assert all_out["has_pr"] is True and all_out["prs"][0]["number"] == 55
+
+
+def test_local_checkout_create_pushes_branch_and_subscribes_without_worktrees(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    drivers = {"github": _FakeDriver("github"), "gitea": _FakeDriver("gitea"), "azure-devops": _FakeDriver("azure-devops")}
+    state_root = _isolate_env(tmp_path, monkeypatch, drivers)
+
+    repo_dir = tmp_path / "local-repo"
+    repo_dir.mkdir()
+    git_exe = shutil.which("git")
+    assert git_exe is not None
+    for git_args in (
+        ["init", "-b", "main"],
+        ["config", "user.email", "test@example.invalid"],
+        ["config", "user.name", "Test"],
+        ["remote", "add", "origin", "https://github.com/org/local.git"],
+    ):
+        subprocess.run([git_exe, "-C", str(repo_dir), *git_args], check=True, capture_output=True)  # noqa: S603
+    (repo_dir / "README.md").write_text("hello\n", encoding="utf-8")
+    for git_args in (
+        ["add", "README.md"],
+        ["commit", "-m", "initial"],
+        ["checkout", "-b", "feat/standalone"],
+    ):
+        subprocess.run([git_exe, "-C", str(repo_dir), *git_args], check=True, capture_output=True)  # noqa: S603
+    (repo_dir / "a.txt").write_text("change\n", encoding="utf-8")
+    for git_args in (["add", "a.txt"], ["commit", "-m", "Add standalone change"]):
+        subprocess.run([git_exe, "-C", str(repo_dir), *git_args], check=True, capture_output=True)  # noqa: S603
+
+    pushed: list[str] = []
+
+    def _fake_push(
+        branch: str, *, cwd: Path | None = None, remote: str = "origin", dry_run: bool = False,
+    ) -> dict[str, Any]:
+        pushed.append(branch)
+        return {"pushed": True, "branch": branch, "remote": remote, "head_sha": HEAD_SHA}
+
+    monkeypatch.setattr(standalone_create_merge, "git_push_branch", _fake_push)
+    monkeypatch.chdir(repo_dir)
+    assert cli.main(["create", "--json"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert pushed == ["feat/standalone"]
+    assert out["repo"] == "org/local"
+    assert out["title"] == "Add standalone change"
+    assert out["subscription_scope"] == "pr"
+    assert out["subscription_perspective"] == "author"
+    subs = DynamicSubscriptionStore(state_root=state_root, persist=True).list_subscriptions(repo="org/local")
+    assert len(subs) == 1 and subs[0]["scope"] == "pr" and subs[0]["number"] == 42
+
+
+def test_static_guard_standalone_modules_never_invoke_agent_worktrees_pr_commands() -> None:
+    """Static guard: standalone CLI modules must never shell out to agent-worktrees PR subcommands."""
+    src_dir = Path(__file__).resolve().parents[1] / "src" / "agent_pull_requests"
+    forbidden = re.compile(
+        r"""["'](create-pr|pr-status|pr-merge|pr-watch|pr-ready|pr-nudge|pr-complete|pr-abandon|pr-comment|pr-review|pr-research|set-pr|push-changes)["']"""
+        r"""|"repos",\s*"gh"|agent-worktrees\s+(create-pr|pr-|repos\s+gh|push-changes|set-pr)"""
+    )
+    for name in (
+        "standalone_cli.py",
+        "standalone_create_merge.py",
+        "standalone_mutations.py",
+        "standalone_subscriptions.py",
+        "standalone_worktree.py",
+    ):
+        text = (src_dir / name).read_text(encoding="utf-8")
+        assert not forbidden.search(text), f"{name} must not invoke agent-worktrees PR subcommands"

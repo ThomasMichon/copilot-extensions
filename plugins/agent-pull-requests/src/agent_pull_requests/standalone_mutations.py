@@ -1,0 +1,520 @@
+"""Standalone mutation, review, and lifecycle CLI verbs for ``agent-pull-requests``.
+
+Executes PR updates, pushes, readiness, review requests, comments, reviews,
+thread resolution, closes/abandons, completion, and local tracking updates
+directly via standalone ``PRProtocolDriver`` implementations and automatic
+dynamic subscriptions — zero fallback to ``agent-worktrees`` PR commands.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+from typing import Any
+
+from .cli_convergence import (
+    build_mutation_dry_run,
+    convergence_enabled,
+    sanitize_outbound_mentions,
+)
+from .protocol_base import ProtocolError, normalize_review_event
+from .protocol_drivers import get_protocol_driver
+from .repo_config import ResolvedRepoConfig
+from .standalone_cli import (
+    emit_error,
+    resolve_cwd,
+    resolve_pr_target,
+    resolve_project,
+    run_author_capabilities,
+    run_bar,
+    run_cursor,
+    run_diff,
+    run_research,
+    run_rounds,
+    run_threads,
+    snapshot_from_status,
+)
+from .standalone_create_merge import (
+    create_via_driver as create_via_driver,
+)
+from .standalone_create_merge import (
+    merge_via_driver as merge_via_driver,
+)
+from .standalone_create_merge import (
+    read_text_input as _read_text_input,
+)
+from .standalone_create_merge import (
+    run_create as run_create,
+)
+from .standalone_create_merge import (
+    run_merge as run_merge,
+)
+from .standalone_subscriptions import (
+    WatchRequest,
+    enroll_for_author_lifecycle,
+    enroll_for_read,
+    enroll_for_review_lifecycle,
+    observe_snapshot,
+    resolve_state_root,
+    retire_for_pr,
+)
+from .standalone_worktree import (
+    current_git_branch,
+    git_push_branch,
+    update_local_tracked_pr,
+)
+
+
+def _verify_expected_head(
+    driver: Any,
+    repo: str,
+    number: int,
+    expected_head: str | None,
+    *,
+    config: ResolvedRepoConfig,
+) -> str:
+    if not expected_head:
+        return ""
+    snap = driver.get_snapshot(repo, number, config=config)
+    observed = str(snap.head_sha or "")
+    if observed and observed.lower() != expected_head.strip().lower():
+        raise ValueError(
+            f"head SHA mismatch on {repo}#{number}: expected {expected_head}, observed {observed}"
+        )
+    return observed
+
+
+def dispatch_standalone_verb(
+    args: argparse.Namespace,
+    *,
+    watch_request: WatchRequest | None = None,
+    state_root: Path | None = None,
+) -> int:
+    """Dispatch any standalone author, reviewer, or inspection verb."""
+    cmd = str(args.command)
+    root = resolve_state_root(explicit=state_root)
+    if cmd == "diff":
+        return run_diff(args, watch_request=watch_request, state_root=root)
+    if cmd == "threads":
+        return run_threads(args, watch_request=watch_request, state_root=root)
+    if cmd == "cursor":
+        return run_cursor(args, watch_request=watch_request, state_root=root)
+    if cmd == "bar":
+        return run_bar(args, watch_request=watch_request, state_root=root)
+    if cmd == "rounds":
+        return run_rounds(args, watch_request=watch_request, state_root=root)
+    if cmd == "research":
+        return run_research(args)
+    if cmd == "author-capabilities":
+        return run_author_capabilities(args)
+    if cmd == "push":
+        return run_push(args)
+    if cmd == "update":
+        return run_update(args, watch_request=watch_request, state_root=root)
+    if cmd == "ready":
+        return run_ready(args, watch_request=watch_request, state_root=root)
+    if cmd == "nudge":
+        return run_nudge(args, watch_request=watch_request, state_root=root)
+    if cmd == "comment":
+        return run_comment(args, watch_request=watch_request, state_root=root)
+    if cmd == "review":
+        return run_review(args, watch_request=watch_request, state_root=root)
+    if cmd == "resolve-thread":
+        return run_thread_resolution(args, resolved=True, watch_request=watch_request, state_root=root)
+    if cmd == "reopen-thread":
+        return run_thread_resolution(args, resolved=False, watch_request=watch_request, state_root=root)
+    if cmd in ("close", "abandon"):
+        return run_close_or_abandon(args, watch_request=watch_request, state_root=root)
+    if cmd == "complete":
+        return run_complete(args, watch_request=watch_request, state_root=root)
+    if cmd == "set":
+        return run_set(args)
+    raise ValueError(f"unsupported standalone verb: {cmd}")
+
+
+def run_push(args: argparse.Namespace) -> int:
+    json_mode = bool(getattr(args, "json", False))
+    try:
+        if getattr(args, "dry_run", False):
+            if not convergence_enabled():
+                raise ValueError("--dry-run is disabled for push")
+            print(json.dumps(build_mutation_dry_run(args).to_dict(), indent=2, sort_keys=True))
+            return 0
+        cwd = Path(str(args.workspace)).resolve() if getattr(args, "workspace", None) else resolve_cwd(args)
+        branch = str(getattr(args, "head", None) or "").strip() or current_git_branch(cwd)
+        result = git_push_branch(branch, cwd=cwd, dry_run=False)
+    except (ValueError, RuntimeError, OSError) as exc:
+        emit_error(str(exc), json_mode=json_mode, repo=getattr(args, "repo", None))
+        return 2 if isinstance(exc, ValueError) else 1
+    if json_mode:
+        print(json.dumps(result, indent=2, sort_keys=True))
+    else:
+        print(f"pushed {result['branch']} ({result.get('head_sha', '')[:12]})")
+    return 0
+
+
+def run_update(
+    args: argparse.Namespace,
+    *,
+    watch_request: WatchRequest | None = None,
+    state_root: Path | None = None,
+) -> int:
+    json_mode = bool(getattr(args, "json", False))
+    root = resolve_state_root(explicit=state_root)
+    try:
+        if getattr(args, "dry_run", False):
+            if not convergence_enabled():
+                raise ValueError("--dry-run is disabled for update")
+            print(json.dumps(build_mutation_dry_run(args).to_dict(), indent=2, sort_keys=True))
+            return 0
+
+        push_result: dict[str, Any] | None = None
+        if getattr(args, "push", False):
+            cwd = resolve_cwd(args)
+            push_result = git_push_branch(current_git_branch(cwd), cwd=cwd, dry_run=False)
+
+        has_metadata = (
+            getattr(args, "title", None) is not None
+            or getattr(args, "body", None) is not None
+            or getattr(args, "body_file", None) is not None
+            or bool(getattr(args, "reviewer", None))
+        )
+        if not has_metadata:
+            if push_result is None:
+                raise ValueError("update requires at least one of --push, --title, --body, --body-file, or --reviewer")
+            if json_mode:
+                print(json.dumps({"ok": True, "push": push_result}, indent=2, sort_keys=True))
+            else:
+                print(f"pushed {push_result['branch']}")
+            return 0
+
+        repo, number, config = resolve_pr_target(args, verb="update")
+        driver = get_protocol_driver(config.protocol)
+        allow_mentions = bool(getattr(args, "allow_mentions", False))
+        raw_title = getattr(args, "title", None)
+        title = (
+            (str(raw_title) if allow_mentions else sanitize_outbound_mentions(str(raw_title)))
+            if raw_title is not None
+            else None
+        )
+        body: str | None = None
+        if getattr(args, "body", None) is not None or getattr(args, "body_file", None) is not None:
+            body = _read_text_input(args, text_attr="body", file_attr="body_file", required=False)
+
+        result: dict[str, Any] = {"ok": True, "repo": repo, "number": number, "provider": config.protocol}
+        if title is not None or body is not None:
+            updated = driver.update_pull(repo, number, title=title, body=body, config=config)
+            result.update(updated)
+        reviewers = list(getattr(args, "reviewer", None) or ())
+        if reviewers:
+            requested: list[dict[str, Any]] = []
+            for rev in reviewers:
+                requested.append(driver.request_review(repo, number, reviewer=str(rev), config=config))
+            result["reviewers_requested"] = requested
+        if push_result is not None:
+            result["push"] = push_result
+        enroll_for_read(repo, number, config=config, watch_request=watch_request, state_root=root)
+    except (ValueError, RuntimeError, ProtocolError, OSError) as exc:
+        emit_error(str(exc), json_mode=json_mode, repo=getattr(args, "repo", None), number=getattr(args, "number", None))
+        return 2 if isinstance(exc, ValueError) else 1
+
+    if json_mode:
+        print(json.dumps(result, indent=2, sort_keys=True))
+    else:
+        print(f"updated {repo}#{number}")
+    return 0
+
+
+def run_ready(
+    args: argparse.Namespace,
+    *,
+    watch_request: WatchRequest | None = None,
+    state_root: Path | None = None,
+) -> int:
+    json_mode = bool(getattr(args, "json", False))
+    root = resolve_state_root(explicit=state_root)
+    try:
+        if getattr(args, "dry_run", False):
+            if not convergence_enabled():
+                raise ValueError("--dry-run is disabled for ready")
+            print(json.dumps(build_mutation_dry_run(args).to_dict(), indent=2, sort_keys=True))
+            return 0
+        repo, number, config = resolve_pr_target(args, verb="ready")
+        driver = get_protocol_driver(config.protocol)
+        result = driver.mark_ready(repo, number, config=config)
+        result.setdefault("ok", True)
+        sub_res = enroll_for_author_lifecycle(
+            repo, number, config=config, watch_request=watch_request, state_root=root,
+        )
+        sub_obj = sub_res.get("subscription") if isinstance(sub_res, dict) else None
+        if isinstance(sub_obj, dict):
+            result["subscription_id"] = sub_obj.get("subscription_id")
+    except (ValueError, RuntimeError, ProtocolError, OSError) as exc:
+        emit_error(str(exc), json_mode=json_mode, repo=getattr(args, "repo", None), number=getattr(args, "number", None))
+        return 2 if isinstance(exc, ValueError) else 1
+    if json_mode:
+        print(json.dumps(result, indent=2, sort_keys=True))
+    else:
+        print(f"marked {repo}#{number} ready for review")
+    return 0
+
+
+def run_nudge(
+    args: argparse.Namespace,
+    *,
+    watch_request: WatchRequest | None = None,
+    state_root: Path | None = None,
+) -> int:
+    json_mode = bool(getattr(args, "json", False))
+    root = resolve_state_root(explicit=state_root)
+    try:
+        if getattr(args, "dry_run", False):
+            if not convergence_enabled():
+                raise ValueError("--dry-run is disabled for nudge")
+            print(json.dumps(build_mutation_dry_run(args).to_dict(), indent=2, sort_keys=True))
+            return 0
+        repo, number, config = resolve_pr_target(args, verb="nudge")
+        driver = get_protocol_driver(config.protocol)
+        result = driver.request_review(repo, number, reviewer=config.reviewer, config=config)
+        result.setdefault("ok", True)
+        sub_res = enroll_for_author_lifecycle(
+            repo, number, config=config, watch_request=watch_request, state_root=root,
+        )
+        sub_obj = sub_res.get("subscription") if isinstance(sub_res, dict) else None
+        if isinstance(sub_obj, dict):
+            result["subscription_id"] = sub_obj.get("subscription_id")
+    except (ValueError, RuntimeError, ProtocolError, OSError) as exc:
+        emit_error(str(exc), json_mode=json_mode, repo=getattr(args, "repo", None), number=getattr(args, "number", None))
+        return 2 if isinstance(exc, ValueError) else 1
+    if json_mode:
+        print(json.dumps(result, indent=2, sort_keys=True))
+    else:
+        print(f"requested review on {repo}#{number}")
+    return 0
+
+
+def run_comment(
+    args: argparse.Namespace,
+    *,
+    watch_request: WatchRequest | None = None,
+    state_root: Path | None = None,
+) -> int:
+    json_mode = bool(getattr(args, "json", False))
+    root = resolve_state_root(explicit=state_root)
+    try:
+        if getattr(args, "dry_run", False):
+            if not convergence_enabled():
+                raise ValueError("--dry-run is disabled for comment")
+            print(json.dumps(build_mutation_dry_run(args).to_dict(), indent=2, sort_keys=True))
+            return 0
+        body = _read_text_input(args, text_attr="body", file_attr="body_file", required=True)
+        repo, number, config = resolve_pr_target(args, verb="comment")
+        driver = get_protocol_driver(config.protocol)
+        _verify_expected_head(driver, repo, number, getattr(args, "expected_head", None), config=config)
+        result = driver.post_comment(repo, number, body, config=config)
+        result.setdefault("ok", True)
+        enroll_for_read(repo, number, config=config, watch_request=watch_request, state_root=root)
+    except (ValueError, RuntimeError, ProtocolError, OSError) as exc:
+        emit_error(str(exc), json_mode=json_mode, repo=getattr(args, "repo", None), number=getattr(args, "number", None))
+        return 2 if isinstance(exc, ValueError) else 1
+    if json_mode:
+        print(json.dumps(result, indent=2, sort_keys=True))
+    else:
+        print(f"commented on {repo}#{number}")
+    return 0
+
+
+def run_review(
+    args: argparse.Namespace,
+    *,
+    watch_request: WatchRequest | None = None,
+    state_root: Path | None = None,
+) -> int:
+    json_mode = bool(getattr(args, "json", False))
+    root = resolve_state_root(explicit=state_root)
+    try:
+        if getattr(args, "dry_run", False):
+            if not convergence_enabled():
+                raise ValueError("--dry-run is disabled for review")
+            print(json.dumps(build_mutation_dry_run(args).to_dict(), indent=2, sort_keys=True))
+            return 0
+        raw_event = getattr(args, "event", None)
+        if not raw_event:
+            raise ValueError(
+                "review requires --approve, --request-changes, --comment, or "
+                "--event APPROVED|CHANGES_REQUESTED|COMMENTED"
+            )
+        event = normalize_review_event(str(raw_event))
+        body = _read_text_input(args, text_attr="body", file_attr="body_file", required=False)
+        repo, number, config = resolve_pr_target(args, verb="review")
+        driver = get_protocol_driver(config.protocol)
+        observed_head = _verify_expected_head(
+            driver, repo, number, getattr(args, "expected_head", None), config=config,
+        )
+        result = driver.submit_review(
+            repo, number, event=event, body=body, commit_sha=observed_head, config=config,
+        )
+        result.setdefault("ok", True)
+        # Automatically enroll single-PR reviewer lifetime subscription until merge/close/abandon.
+        sub_res = enroll_for_review_lifecycle(
+            repo, number, config=config, watch_request=watch_request, state_root=root,
+        )
+        sub_obj = sub_res.get("subscription") if isinstance(sub_res, dict) else None
+        if isinstance(sub_obj, dict):
+            result["subscription_id"] = sub_obj.get("subscription_id")
+            result["subscription_scope"] = sub_obj.get("scope")
+            result["subscription_perspective"] = sub_obj.get("perspective")
+    except (ValueError, RuntimeError, ProtocolError, OSError) as exc:
+        emit_error(str(exc), json_mode=json_mode, repo=getattr(args, "repo", None), number=getattr(args, "number", None))
+        return 2 if isinstance(exc, ValueError) else 1
+    if json_mode:
+        print(json.dumps(result, indent=2, sort_keys=True))
+    else:
+        print(f"submitted {event} review on {repo}#{number}")
+    return 0
+
+
+def run_thread_resolution(
+    args: argparse.Namespace,
+    *,
+    resolved: bool,
+    watch_request: WatchRequest | None = None,
+    state_root: Path | None = None,
+) -> int:
+    json_mode = bool(getattr(args, "json", False))
+    root = resolve_state_root(explicit=state_root)
+    try:
+        if getattr(args, "dry_run", False):
+            if not convergence_enabled():
+                raise ValueError(f"--dry-run is disabled for {args.command}")
+            print(json.dumps(build_mutation_dry_run(args).to_dict(), indent=2, sort_keys=True))
+            return 0
+        repo, number, config = resolve_pr_target(args, verb=str(args.command))
+        driver = get_protocol_driver(config.protocol)
+        result = driver.set_thread_resolved(
+            repo, number, str(args.thread), resolved=resolved, config=config,
+        )
+        result.setdefault("ok", True)
+        sub_res = enroll_for_review_lifecycle(
+            repo, number, config=config, watch_request=watch_request, state_root=root,
+        )
+        sub_obj = sub_res.get("subscription") if isinstance(sub_res, dict) else None
+        if isinstance(sub_obj, dict):
+            result["subscription_id"] = sub_obj.get("subscription_id")
+    except (ValueError, RuntimeError, ProtocolError, OSError) as exc:
+        emit_error(str(exc), json_mode=json_mode, repo=getattr(args, "repo", None), number=getattr(args, "number", None))
+        return 2 if isinstance(exc, ValueError) else 1
+    if json_mode:
+        print(json.dumps(result, indent=2, sort_keys=True))
+    else:
+        verb = "resolved" if resolved else "reopened"
+        print(f"{verb} thread {args.thread} on {repo}#{number}")
+    return 0
+
+
+def run_close_or_abandon(
+    args: argparse.Namespace,
+    *,
+    watch_request: WatchRequest | None = None,
+    state_root: Path | None = None,
+) -> int:
+    json_mode = bool(getattr(args, "json", False))
+    root = resolve_state_root(explicit=state_root)
+    is_abandon = str(args.command) == "abandon"
+    try:
+        if getattr(args, "dry_run", False):
+            if not convergence_enabled():
+                raise ValueError(f"--dry-run is disabled for {args.command}")
+            print(json.dumps(build_mutation_dry_run(args).to_dict(), indent=2, sort_keys=True))
+            return 0
+        if not getattr(args, "confirm", False):
+            raise ValueError(
+                f"{args.command} requires explicit --confirm to close the pull request without merging"
+            )
+        repo, number, config = resolve_pr_target(args, verb=str(args.command))
+        driver = get_protocol_driver(config.protocol)
+        _verify_expected_head(driver, repo, number, getattr(args, "expected_head", None), config=config)
+        if is_abandon:
+            raw_reason = str(getattr(args, "reason", "") or "").strip()
+            comment = (
+                raw_reason
+                if getattr(args, "allow_mentions", False)
+                else sanitize_outbound_mentions(raw_reason)
+            )
+        else:
+            comment = _read_text_input(args, text_attr="comment", file_attr="comment_file", required=False)
+
+        result = driver.close_pull(repo, number, comment=comment, config=config)
+        result.setdefault("ok", True)
+        result.setdefault("repo", repo)
+        result.setdefault("number", number)
+        retired = retire_for_pr(repo, number, config=config, watch_request=watch_request, state_root=root)
+        result["retired_subscriptions"] = retired
+    except (ValueError, RuntimeError, ProtocolError, OSError) as exc:
+        emit_error(str(exc), json_mode=json_mode, repo=getattr(args, "repo", None), number=getattr(args, "number", None))
+        return 2 if isinstance(exc, ValueError) else 1
+    if json_mode:
+        print(json.dumps(result, indent=2, sort_keys=True))
+    else:
+        print(f"closed {repo}#{number}")
+    return 0
+
+
+def run_complete(
+    args: argparse.Namespace,
+    *,
+    watch_request: WatchRequest | None = None,
+    state_root: Path | None = None,
+) -> int:
+    json_mode = bool(getattr(args, "json", False))
+    root = resolve_state_root(explicit=state_root)
+    try:
+        repo, number, config = resolve_pr_target(args, verb="complete")
+        driver = get_protocol_driver(config.protocol)
+        status = driver.get_status(repo, number, config=config)
+        snap = snapshot_from_status(status, provider=config.protocol)
+        retired = observe_snapshot(
+            repo, number, snap, config=config, watch_request=watch_request, state_root=root,
+        )
+        payload = {
+            "ok": snap.merged or snap.pr_state == "closed",
+            "repo": repo,
+            "number": number,
+            "merged": snap.merged,
+            "state": status.get("state"),
+            "dry_run": bool(getattr(args, "dry_run", False)),
+            "retired_subscriptions": retired,
+        }
+    except (ValueError, RuntimeError, ProtocolError, OSError) as exc:
+        emit_error(str(exc), json_mode=json_mode, repo=getattr(args, "repo", None), number=getattr(args, "number", None))
+        return 2 if isinstance(exc, ValueError) else 1
+    if json_mode:
+        print(json.dumps(payload, indent=2, sort_keys=True))
+    else:
+        print(f"{repo}#{number}: state={payload['state']} merged={payload['merged']}")
+    return 0 if payload["ok"] else 1
+
+
+def run_set(args: argparse.Namespace) -> int:
+    json_mode = bool(getattr(args, "json", False))
+    try:
+        result = update_local_tracked_pr(
+            resolve_cwd(args),
+            url=getattr(args, "url", None),
+            number=getattr(args, "number", None),
+            state=getattr(args, "state", None),
+            provider=getattr(args, "provider", None),
+            branch=getattr(args, "branch", None),
+            pr=getattr(args, "pr", None),
+            select_branch=getattr(args, "select_branch", None),
+            project=resolve_project(args),
+        )
+    except (ValueError, RuntimeError, OSError) as exc:
+        emit_error(str(exc), json_mode=json_mode)
+        return 2 if isinstance(exc, ValueError) else 1
+    if json_mode:
+        print(json.dumps(result, indent=2, sort_keys=True))
+    else:
+        print(f"updated local worktree PR tracking: {result['worktree_record']}")
+    return 0
