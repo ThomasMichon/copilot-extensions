@@ -100,9 +100,21 @@ def test_composite_cycles_refuse_before_owner_resolution(
     assert "cycle" in result["detail"]
 
 
-@pytest.mark.parametrize("apply,completion", [(False, "ready"), (True, "ready"), (True, "optional-incomplete")])
+@pytest.mark.parametrize(
+    "apply,completion,required_satisfied,expected",
+    [
+        (False, "ready", True, "planned"),
+        (True, "ready", True, "applied"),
+        (True, "optional-incomplete", True, "applied"),
+        (True, "incomplete", False, "failed"),
+        (True, "optional-incomplete", False, "failed"),
+        (True, "ready", False, "failed"),
+    ],
+)
 def test_selected_dependencies_use_bound_owner_refresh(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, apply: bool, completion: str,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    apply: bool, completion: str, required_satisfied: bool, expected: str,
 ) -> None:
     monkeypatch.setattr(dependencies, "selected_dependencies", lambda *_: ("example-provider/runtime",))
     monkeypatch.setattr(dependencies, "repair_command", lambda: (["python", "-m", "agent_machines"], {}))
@@ -115,7 +127,34 @@ def test_selected_dependencies_use_bound_owner_refresh(
         if "-c" in arguments:
             return {"schema": "copilot-extensions.installation-repair", "version": 1, "refresh": 1}
         if "--apply" in arguments:
-            return {"status": completion, "requiredSatisfied": True}
+            return {
+                "status": completion,
+                "requiredSatisfied": required_satisfied,
+                "interrupted": False,
+                "outcomes": [
+                    {
+                        "module": "example-market::example-provider/runtime",
+                        "classification": "required",
+                        "observedBefore": {"state": "ready", "reason": "validated-owner-readiness"},
+                        "observedAfter": {"state": "ready", "reason": "validated-owner-readiness"},
+                        "installer": {"status": "exited", "exitCode": 0},
+                        "blockedBy": [],
+                        "restartRequired": False,
+                    },
+                    {
+                        "module": "example-market::example-provider/optional",
+                        "classification": "optional",
+                        "observedBefore": {
+                            "state": "unknown",
+                            "reason": "ordinary-legacy-ownership-unresolved",
+                        },
+                        "observedAfter": None,
+                        "installer": None,
+                        "blockedBy": [],
+                        "restartRequired": False,
+                    },
+                ],
+            }
         return {
             "schema": "copilot-extensions.installation-repair", "version": 1,
             "available": ["example-market::example-provider/runtime"],
@@ -125,12 +164,66 @@ def test_selected_dependencies_use_bound_owner_refresh(
 
     monkeypatch.setattr(dependencies, "_request", request)
     result = dependencies.maintain(tmp_path, apply=apply)
-    expected = "failed" if apply and completion != "ready" else "applied" if apply else "planned"
     assert result["state"] == expected
     assert any("--apply" in call for call in calls) is apply
     if apply:
         assert calls[-1][-4:] == ["--apply", "--refresh", "--expected-plan-digest", "bound-plan"]
         assert calls[-1][calls[-1].index("--module") + 1] == "example-market::example-provider/runtime"
+    if apply and completion == "optional-incomplete" and required_satisfied:
+        assert "example-market::example-provider/optional" in result["detail"]
+        assert "ordinary-legacy-ownership-unresolved" in result["detail"]
+        assert "example-market::example-provider/runtime" not in result["detail"]
+        err = capsys.readouterr().err
+        assert "example-market::example-provider/optional" in err
+        assert "ordinary-legacy-ownership-unresolved" in err
+
+
+@pytest.mark.parametrize(
+    "returncode,arguments,payload,should_accept",
+    [
+        (2, ["installation-repair", "--apply"], {"status": "optional-incomplete", "requiredSatisfied": True, "interrupted": False}, True),
+        (2, ["installation-repair", "--apply"], {"status": "incomplete", "requiredSatisfied": False, "interrupted": False}, False),
+        (2, ["installation-repair", "--apply"], {"status": "optional-incomplete", "requiredSatisfied": False, "interrupted": False}, False),
+        (2, ["installation-repair", "--apply"], {"status": "optional-incomplete", "requiredSatisfied": True, "interrupted": True}, False),
+        (1, ["installation-repair", "--apply"], {"status": "optional-incomplete", "requiredSatisfied": True, "interrupted": False}, False),
+        (2, ["installation-repair"], {"status": "optional-incomplete", "requiredSatisfied": True, "interrupted": False}, False),
+    ],
+)
+def test_request_accepts_exit_two_only_for_apply_optional_incomplete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    returncode: int, arguments: list[str], payload: dict[str, Any], should_accept: bool,
+) -> None:
+    completed = subprocess.CompletedProcess(
+        args=["python", *arguments], returncode=returncode,
+        stdout=json.dumps(payload), stderr="",
+    )
+    monkeypatch.setattr(_worktrees, "run_caller_owned", lambda *a, **k: completed)
+    if should_accept:
+        assert dependencies._request(["python"], {}, tmp_path, arguments) == payload
+    else:
+        with pytest.raises(driver.DriverError, match="refused dependency maintenance"):
+            dependencies._request(["python"], {}, tmp_path, arguments)
+
+
+def test_command_preserves_optional_incomplete_warning_and_exits_zero(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    warning_detail = (
+        "selected required driver runtime dependencies converged; "
+        "warning: skipped/incomplete optional module(s): "
+        "example-market::example-provider/opt (ordinary-legacy-ownership-unresolved)"
+    )
+    monkeypatch.setattr(
+        dependencies, "_maintain",
+        lambda cwd, **kwargs: (driver.make_result("applied", warning_detail), True),
+    )
+    args = argparse.Namespace(project_root=[tmp_path], machines=None, apply=True, json=True)
+    assert dependencies.command(args) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["state"] == "applied"
+    assert "example-market::example-provider/opt" in payload["detail"]
+    assert "ordinary-legacy-ownership-unresolved" in payload["detail"]
 
 
 def test_no_selected_dependency_never_resolves_or_executes_an_owner(
