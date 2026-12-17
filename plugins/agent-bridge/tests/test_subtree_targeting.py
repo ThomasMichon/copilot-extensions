@@ -212,6 +212,8 @@ class TestIsolatedPluginPreparation:
         assert "marketplaceOrigins" in seen_scripts[0]
         assert "ISOLATED_PRUNE_PY" in seen_scripts[0]
         assert "((settings_p, data), (receipt_p, rec))" in seen_scripts[0]
+        assert "os.O_WRONLY | os.O_CREAT | os.O_EXCL" in seen_scripts[0]
+        assert "uuid.uuid4().hex" in seen_scripts[0]
         assert "state.resolve().is_relative_to(git_dir)" in seen_scripts[0]
         assert "sdir.resolve().is_relative_to(repo)" in seen_scripts[0]
 
@@ -895,3 +897,64 @@ class TestCoreV2SubtreeTargeting:
         target = spawn_target.SpawnTarget(type="local", cwd=str(tmp_path), plugin_policy="isolated")
         with pytest.raises(subprocess.TimeoutExpired):
             await venue_plugins.prepare_local_plugins(target, str(tmp_path), {})
+
+    def test_database_list_reconcile_and_gc_preserve_legacy_subtree_rows(self, tmp_path: Path) -> None:
+        import time
+        from agent_bridge.db import Database
+        from agent_bridge.placement_locality import reconcile_interrupted_v2_reservations
+
+        db = Database(tmp_path / "bridge.db")
+        try:
+            now = time.time()
+            subtree_target = spawn_target.SpawnTarget(
+                type="local", cwd=str(tmp_path), subdir="sub/app", plugin_policy="isolated",
+            )
+            genuine_v2_target = spawn_target.SpawnTarget(
+                type="local", cwd=str(tmp_path), venue={"_core_v2_owned": True},
+            )
+            db.create_session(
+                session_id="sub-starting", name="sub-s", agent_name=None, target_dir=str(tmp_path),
+                target_type="local", status="starting", now=now - 100, target_json=subtree_target.to_json(),
+            )
+            db.create_session(
+                session_id="v2-starting", name="v2-s", agent_name=None, target_dir=str(tmp_path),
+                target_type="local", status="starting", now=now - 100, target_json=genuine_v2_target.to_json(),
+            )
+            db.create_session(
+                session_id="sub-ended", name="sub-e", agent_name=None, target_dir=str(tmp_path),
+                target_type="local", status="ended", now=now - 1000, target_json=subtree_target.to_json(),
+            )
+            db.create_session(
+                session_id="v2-ended", name="v2-e", agent_name=None, target_dir=str(tmp_path),
+                target_type="local", status="ended", now=now - 1000, target_json=genuine_v2_target.to_json(),
+            )
+
+            # 1. list_sessions() returns legacy subtree rows after restart and still hides genuine V2 rows.
+            listed_ids = {row["id"] for row in db.list_sessions()}
+            assert "sub-starting" in listed_ids
+            assert "sub-ended" in listed_ids
+            assert "v2-starting" not in listed_ids
+            assert "v2-ended" not in listed_ids
+
+            # 2. V2 reconciliation deletes orphaned genuine V2 STARTING rows, never legacy subtree rows.
+            class _EmptyRegistry:
+                def get(self, _sid: str) -> None:
+                    return None
+
+            class _FakeFacade:
+                _registry = _EmptyRegistry()
+
+                def _legacy_db(self) -> Database:
+                    return db
+
+            released = reconcile_interrupted_v2_reservations(_FakeFacade())
+            assert released == 1
+            assert db.get_session("sub-starting") is not None
+            assert db.get_session("v2-starting") is None
+
+            # 3. GC cleanup includes expired ended legacy subtree rows and still excludes genuine V2 rows.
+            gc_ids = db.gc_eligible_session_ids(["ended"], cutoff_ts=now - 10)
+            assert "sub-ended" in gc_ids
+            assert "v2-ended" not in gc_ids
+        finally:
+            db.close()

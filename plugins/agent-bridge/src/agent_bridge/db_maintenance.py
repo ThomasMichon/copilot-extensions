@@ -90,7 +90,9 @@ class _MaintenanceMixin:
         except ValueError:
             return False
         venue = parsed.get("venue") if isinstance(parsed, dict) else None
-        return isinstance(venue, dict) and venue.get("_core_v2_owned") is True
+        from .subtree_targeting import is_genuine_core_v2_venue
+
+        return is_genuine_core_v2_venue(venue)
 
     def gc_status_summary(self, statuses: list[str]) -> dict[str, float | int | None]:
         """Summarize the retained population for the configured GC statuses."""

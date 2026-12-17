@@ -562,7 +562,7 @@ async def prepare_venue_plugins(
             f"_ab_git_dir=$(env {unset_git} git -C {ws_q} rev-parse --absolute-git-dir 2>/dev/null || true)\n"
             'if [ -n "$_ab_repo" ] && [ -n "$_ab_git_dir" ] && [ -f "$_ab_git_dir/copilot-venue-plugins/ownership.json" ]; then\n'
             f'python3 - "$_ab_repo" "$_ab_git_dir" {ws_q} <<\'ISOLATED_PRUNE_PY\'\n'
-            "import fcntl, json, os, sys\n"
+            "import fcntl, json, os, sys, uuid\n"
             "from pathlib import Path\n"
             "repo, git_dir, ws = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve(), Path(sys.argv[3]).resolve()\n"
             "state, sdir = git_dir / 'copilot-venue-plugins', repo / '.github' / 'copilot'\n"
@@ -601,9 +601,16 @@ async def prepare_venue_plugins(
             "    rec['marketplaceOrigins'], rec['marketplaceOriginActive'] = origins, active\n"
             "    if changed:\n"
             "        for p, obj in ((settings_p, data), (receipt_p, rec)):\n"
-            "            tmp = p.with_suffix(p.suffix + '.tmp')\n"
-            "            tmp.write_text(json.dumps(obj, indent=2) + '\\n', 'utf-8')\n"
-            "            os.replace(tmp, p)\n"
+            "            tmp = p.parent / f'.{p.name}.{uuid.uuid4().hex}.tmp'\n"
+            "            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)\n"
+            "            try:\n"
+            "                with os.fdopen(fd, 'w', encoding='utf-8') as fh:\n"
+            "                    fh.write(json.dumps(obj, indent=2) + '\\n')\n"
+            "                os.replace(str(tmp), str(p))\n"
+            "            except BaseException:\n"
+            "                try: os.unlink(str(tmp))\n"
+            "                except OSError: pass\n"
+            "                raise\n"
             "ISOLATED_PRUNE_PY\n"
             "fi\n"
         )

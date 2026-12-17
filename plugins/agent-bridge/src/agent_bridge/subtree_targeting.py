@@ -229,6 +229,14 @@ def _is_driver_exec_venue(target: Any) -> bool:
     return isinstance(venue, Mapping) and venue.get("transport") == "driver-exec"
 
 
+def is_genuine_core_v2_venue(venue: Any) -> bool:
+    """Return True only for genuine Core v2 ownership, never legacy subtree rollback markers."""
+    if not isinstance(venue, Mapping) or venue.get("_core_v2_owned") is not True:
+        return False
+    overrides = venue.get("_agent_bridge_request_overrides")
+    return not (isinstance(overrides, Mapping) and isinstance(overrides.get("subtree"), Mapping))
+
+
 def retarget_guest_shell_argv(argv: list[str], target_cwd: str | None) -> list[str]:
     """Retarget a shell-wrapped guest argv (e.g. ``bash -lc 'cd ... && ...'``) to *target_cwd*."""
     if not target_cwd or len(argv) < 3:
