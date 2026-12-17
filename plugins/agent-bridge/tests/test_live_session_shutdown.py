@@ -268,3 +268,46 @@ def test_shutdown_live_session_by_worktree_handle_from_pane_lifecycle(tmp_path: 
         assert notified[0]["source"] == "pane_lifecycle"
         # Remote row with same worktree_id + cwd must remain untouched after local shutdown.
         assert app.state.db.get_live_session("remote-pane-row") is not None
+
+        # Implicit-local pane shutdown must match a local row stored under the OS hostname
+        # even when the resolver advertises a different logical machine key.
+        import socket
+        from types import SimpleNamespace
+
+        os_host = socket.gethostname()
+        app.state.resolver = SimpleNamespace(
+            _local_machine=SimpleNamespace(key="logical-workstation-key"),
+            machines={
+                "logical-workstation-key": SimpleNamespace(key="logical-workstation-key"),
+                "remote-other-host": SimpleNamespace(key="remote-other-host"),
+            },
+        )
+        alias_dir = tmp_path / "proj-alias" / "wt-alias-1"
+        alias_dir.mkdir(parents=True)
+        alias_reg = client.post(
+            "/api/v1/live-sessions",
+            headers=headers,
+            json={
+                "session_id": "live-os-alias",
+                "worktree_id": "wt-alias-1",
+                "cwd": str(alias_dir),
+                "machine": os_host,
+                "pid": 8282,
+                "process_started_at": 1700000200.0,
+            },
+        )
+        assert alias_reg.status_code == 200
+        alias_resp = client.post(
+            "/api/v1/live-sessions/wt-alias-1/shutdown",
+            headers=headers,
+            json={
+                "worktree_id": "wt-alias-1",
+                "worktree_path": str(alias_dir),
+                "exit_code": 0,
+                "reason": "pane_exited",
+                "source": "pane_lifecycle",
+                "pane_ended_at": time.time() + 10.0,
+            },
+        )
+        assert alias_resp.status_code == 200
+        assert alias_resp.json() == {"ok": True, "session_id": "live-os-alias", "ended": True}

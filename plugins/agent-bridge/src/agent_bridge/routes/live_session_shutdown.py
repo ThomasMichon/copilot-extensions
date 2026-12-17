@@ -75,16 +75,24 @@ def _pane_candidate_matches(
     row: dict[str, Any],
     req: ShutdownLiveSessionRequest,
     *,
-    expected_machine: str | None = None,
+    explicit_machine: str | None = None,
+    local_host: str | None = None,
+    foreign_machines: set[str] | frozenset[str] | None = None,
 ) -> bool:
     # Scope pane shutdown to the pane's owning machine so a remaining remote CLI
     # with the same worktree_id and cwd can never be deleted after local deregistration.
-    if expected_machine:
-        row_machine = row.get("machine")
-        if (
-            not isinstance(row_machine, str)
-            or not row_machine.strip()
-            or row_machine.strip().casefold() != expected_machine
+    row_machine = row.get("machine")
+    row_machine_str = row_machine if isinstance(row_machine, str) else None
+    if explicit_machine:
+        if not row_machine_str or row_machine_str.strip().casefold() != explicit_machine:
+            return False
+    elif local_host:
+        from ..placement_locality import is_local_machine_name
+
+        if not is_local_machine_name(
+            row_machine_str,
+            local_host,
+            foreign_machines=foreign_machines,
         ):
             return False
     # Guard against delayed pane exit retiring a replacement session that started later.
@@ -184,12 +192,21 @@ def finish_live_session(
         from ..placement_locality import sync_resolver_locality
 
         local_host = sync_resolver_locality(db, getattr(request.app.state, "resolver", None))
+        foreign_hosts = getattr(db, "_foreign_machine_keys", None)
         raw_machine = pane_req.machine.strip() if isinstance(pane_req.machine, str) else ""
-        expected_machine = (raw_machine or local_host or "").strip().casefold() or None
+        explicit_machine = raw_machine.casefold() if raw_machine else None
         wt_lookup = pane_req.worktree_id or session_id
         rows = db.list_live_sessions(worktree_id=wt_lookup, include_dead=False)
         matched = [
-            r for r in rows if _pane_candidate_matches(r, pane_req, expected_machine=expected_machine)
+            r
+            for r in rows
+            if _pane_candidate_matches(
+                r,
+                pane_req,
+                explicit_machine=explicit_machine,
+                local_host=local_host,
+                foreign_machines=foreign_hosts if isinstance(foreign_hosts, (set, frozenset)) else None,
+            )
         ]
         if len(matched) != 1:
             return {"ok": True, "session_id": session_id, "ended": False}
