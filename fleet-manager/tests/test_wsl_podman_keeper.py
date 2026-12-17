@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
+import time
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -230,7 +232,18 @@ def test_keeper_admits_before_spawn_retains_guard_and_terminates_child_on_exit(
             self.killed = True
             self.alive = False
 
+    class _FakeJob:
+        def close(self) -> None:
+            events.append("job-close")
+
+    def fake_bind_job(proc: Any, *, suspended: bool) -> Any:
+        assert isinstance(proc, _FakeProc)
+        assert suspended is True
+        events.append("job-bind")
+        return _FakeJob()
+
     monkeypatch.setattr(keeper_mod, "admit_daemon_instance", wrapped_admit)
+    monkeypatch.setattr(keeper_mod, "_bind_child_to_kill_on_close_job", fake_bind_job)
     monkeypatch.setattr(subprocess, "Popen", _FakeProc)
 
     with pytest.raises(KeyboardInterrupt, match="stop keeper"):
@@ -243,11 +256,153 @@ def test_keeper_admits_before_spawn_retains_guard_and_terminates_child_on_exit(
             registry_root=registry_root,
         )
 
-    assert events == ["admit", "popen", "wait", "terminate", "terminate-timeout", "kill", "guard-close"]
+    expected_events = (
+        ["admit", "popen", "job-bind", "wait", "terminate", "terminate-timeout", "kill", "job-close", "guard-close"]
+        if sys.platform == "win32"
+        else ["admit", "popen", "wait", "terminate", "terminate-timeout", "kill", "guard-close"]
+    )
+    assert events == expected_events
     rows = inspect_instances(registry_root)
     assert len(rows) == 1
     assert rows[0]["service"] == KEEPER_DAEMON_SERVICE
     assert rows[0]["state"] == "finished"
+
+
+def test_keeper_fails_closed_and_terminates_child_when_windows_job_bind_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry_root = tmp_path / "daemon-registry"
+    events: list[str] = []
+
+    class _FakeProc:
+        def __init__(self, cmd: list[str], **kwargs: Any) -> None:
+            events.append("popen")
+            self.alive = True
+
+        def poll(self) -> int | None:
+            return None if self.alive else 0
+
+        def terminate(self) -> None:
+            events.append("terminate")
+            self.alive = False
+
+        def wait(self, timeout: float | None = None) -> int:
+            self.alive = False
+            return 0
+
+        def kill(self) -> None:
+            events.append("kill")
+            self.alive = False
+
+    def failing_bind(proc: Any, *, suspended: bool) -> Any:
+        events.append("job-bind-fail")
+        raise OSError("AssignProcessToJobObject refused")
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(keeper_mod, "_bind_child_to_kill_on_close_job", failing_bind)
+    monkeypatch.setattr(subprocess, "Popen", _FakeProc)
+
+    with pytest.raises(OSError, match="AssignProcessToJobObject refused"):
+        run_keeper(
+            distro="Ubuntu-24.04",
+            user="svc-example",
+            wsl_exe=r"C:\Windows\System32\wsl.exe",
+            podman_socket="/run/user/1000/podman/podman.sock",
+            periphery_unit="komodo-periphery.service",
+            registry_root=registry_root,
+        )
+
+    assert events == ["popen", "job-bind-fail", "terminate"]
+    rows = inspect_instances(registry_root)
+    assert len(rows) == 1
+    assert rows[0]["state"] == "finished"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows kill-on-close Job Object regression")
+def test_windows_forced_keeper_termination_cleans_up_child_via_job(tmp_path: Path) -> None:
+    """Forcibly terminating the keeper (TerminateProcess) must kill its child via the Job Object."""
+    if sys.platform != "win32":
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    from agent_procutil import no_window_kwargs
+
+    pid_file = tmp_path / "grandchild.pid"
+    tmp_pid_file = tmp_path / "grandchild.pid.tmp"
+    grandchild_script = (
+        "import os, pathlib, time\n"
+        f"tmp = pathlib.Path({str(tmp_pid_file)!r})\n"
+        f"dst = pathlib.Path({str(pid_file)!r})\n"
+        "tmp.write_text(str(os.getpid()), encoding='utf-8')\n"
+        "tmp.replace(dst)\n"
+        "time.sleep(60)\n"
+    )
+    keeper_script = (
+        "import sys\n"
+        "from agent_procutil import no_window_kwargs\n"
+        "from fleet_manager.wsl_podman_keeper import _run_child_keepalive\n"
+        f"_run_child_keepalive([sys.executable, '-c', {grandchild_script!r}], no_window_kwargs())\n"
+    )
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join([p for p in sys.path if p])
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    kernel32.TerminateProcess.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    SYNCHRONIZE = 0x00100000
+    PROCESS_TERMINATE = 0x0001
+    WAIT_OBJECT_0 = 0x00000000
+    WAIT_TIMEOUT = 0x00000102
+
+    keeper_proc = subprocess.Popen(
+        [sys.executable, "-c", keeper_script],
+        env=env,
+        **no_window_kwargs(),
+    )
+    grandchild_handle: int = 0
+    try:
+        deadline = time.monotonic() + 10.0
+        while not pid_file.exists():
+            assert keeper_proc.poll() is None, "keeper exited before grandchild recorded its PID"
+            assert time.monotonic() < deadline, "timed out waiting for grandchild PID file"
+            time.sleep(0.05)
+
+        grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        assert grandchild_pid > 0 and grandchild_pid != keeper_proc.pid
+
+        grandchild_handle = int(
+            kernel32.OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, False, grandchild_pid),
+        )
+        assert grandchild_handle != 0, "expected live grandchild process handle before forced keeper kill"
+        assert kernel32.WaitForSingleObject(wintypes.HANDLE(grandchild_handle), 0) == WAIT_TIMEOUT
+
+        # Forcibly terminate the keeper (TerminateProcess), bypassing signal handlers and finally.
+        keeper_proc.kill()
+        keeper_proc.wait(timeout=5)
+
+        # Kernel closes the keeper's KILL_ON_JOB_CLOSE Job handle, terminating the grandchild immediately.
+        wait_result = kernel32.WaitForSingleObject(wintypes.HANDLE(grandchild_handle), 5000)
+        assert wait_result == WAIT_OBJECT_0, (
+            f"grandchild PID {grandchild_pid} survived forced keeper termination (wait={wait_result:#x})"
+        )
+    finally:
+        if keeper_proc.poll() is None:
+            keeper_proc.kill()
+            keeper_proc.wait(timeout=5)
+        if grandchild_handle:
+            if kernel32.WaitForSingleObject(wintypes.HANDLE(grandchild_handle), 0) == WAIT_TIMEOUT:
+                kernel32.TerminateProcess(wintypes.HANDLE(grandchild_handle), 1)
+                kernel32.WaitForSingleObject(wintypes.HANDLE(grandchild_handle), 5000)
+            kernel32.CloseHandle(wintypes.HANDLE(grandchild_handle))
 
 
 def test_keeper_spec_refuses_bare_console_and_invalid_combinations() -> None:

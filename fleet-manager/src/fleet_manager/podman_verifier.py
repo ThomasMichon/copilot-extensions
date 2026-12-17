@@ -324,6 +324,7 @@ def _verify_podman_environment(
     *,
     container_id: str,
     config_hostname: object,
+    allow_implicit_tty_term: bool = False,
 ) -> None:
     for key, expected_value in expected_env.items():
         if observed_env.get(key) != expected_value:
@@ -345,6 +346,9 @@ def _verify_podman_environment(
                 raise PlanError("Podman current container command or image configuration changed")
         elif key == "PATH":
             if not _is_valid_default_path_env(val):
+                raise PlanError("Podman current container command or image configuration changed")
+        elif key == "TERM":
+            if not allow_implicit_tty_term or val != "xterm":
                 raise PlanError("Podman current container command or image configuration changed")
         else:
             raise PlanError("Podman current container command or image configuration changed")
@@ -470,6 +474,7 @@ def verify_podman_periphery_readback(
         expected_env,
         container_id=container_id,
         config_hostname=config.get("Hostname"),
+        allow_implicit_tty_term=trusted_systemd,
     )
     if (any((config.get(key) or []) != (image_config.get(key) or [])
             for key in ("Cmd", "Entrypoint"))

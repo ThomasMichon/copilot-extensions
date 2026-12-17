@@ -2109,6 +2109,175 @@ def test_parse_stack_services_handles_komodo_nullable_containers_and_rejects_une
         )
 
 
+def test_podman_trusted_systemd_accepts_implicit_tty_term_and_rejects_drift() -> None:
+    """Podman TTY mode injects TERM=xterm when the image lacks TERM; verifier accepts only that exact case."""
+    image_without_term: dict[str, Any] = {
+        "Id": RAW_IMAGE_HEX,
+        "Config": {"Env": ["PATH=/usr/bin"], "User": "", "Cmd": ["/sbin/init"], "Entrypoint": []},
+    }
+    base_container: dict[str, Any] = {
+        "Id": "f" * 64,
+        "Image": RAW_IMAGE_HEX,
+        "State": {
+            "Running": True,
+            "Status": "running",
+            "Paused": False,
+            "Restarting": False,
+            "Dead": False,
+            "Pid": 77,
+            "StartedAt": "2026-06-01T00:00:00Z",
+        },
+        "Config": {
+            "Image": IMAGE,
+            "User": "",
+            "Env": ["PATH=/usr/bin", "container=docker", "TERM=xterm"],
+            "Cmd": ["/sbin/init"],
+            "Entrypoint": [],
+            "Tty": True,
+            "Labels": {
+                "fleet-manager.owner": "owner-ref",
+                "com.docker.compose.project": "example-stack",
+                "com.docker.compose.service": "worker",
+            },
+        },
+        "HostConfig": {
+            "Privileged": False,
+            "RestartPolicy": {"Name": "unless-stopped", "MaximumRetryCount": 0},
+            "Memory": 536870912,
+            "MemorySwap": 536870912,
+            "NanoCpus": 0,
+            "CpuQuota": 100000,
+            "CpuPeriod": 100000,
+            "CapAdd": ["SYS_ADMIN"],
+            "PidMode": "private",
+            "PortBindings": {},
+            "Tmpfs": {
+                "/run": "rw,nosuid,nodev,exec,size=268435456",
+                "/run/lock": "rw,nosuid,nodev,exec,size=67108864",
+            },
+            "NetworkMode": "example-stack_default",
+        },
+        "Mounts": [],
+    }
+
+    # trusted_systemd=True with image lacking TERM accepts Podman's implicit TERM=xterm
+    res = verify_podman_periphery_readback(
+        base_container,
+        image=image_without_term,
+        expected_image=IMAGE,
+        expected_image_id=IMAGE_ID,
+        expected_cpu_millis=1000,
+        expected_memory_bytes=536870912,
+        expected_owner="owner-ref",
+        expected_project="example-stack",
+        expected_service="worker",
+        expected_volumes={},
+        podman_socket=PODMAN_SOCK,
+        trusted_systemd=True,
+    )
+    assert res["runtime_engine"] == "podman"
+
+    # Omitting TERM altogether when image lacks TERM also remains valid
+    no_term_ctr = deepcopy(base_container)
+    no_term_ctr["Config"]["Env"] = ["PATH=/usr/bin", "container=docker"]
+    verify_podman_periphery_readback(
+        no_term_ctr,
+        image=image_without_term,
+        expected_image=IMAGE,
+        expected_image_id=IMAGE_ID,
+        expected_cpu_millis=1000,
+        expected_memory_bytes=536870912,
+        expected_owner="owner-ref",
+        expected_project="example-stack",
+        expected_service="worker",
+        expected_volumes={},
+        podman_socket=PODMAN_SOCK,
+        trusted_systemd=True,
+    )
+
+    # Non-xterm implicit TERM or unrelated extra env vars still fail closed
+    for bad_env in (
+        ["PATH=/usr/bin", "container=docker", "TERM=vt100"],
+        ["PATH=/usr/bin", "container=docker", "TERM=xterm-256color"],
+        ["PATH=/usr/bin", "container=docker", "TERM="],
+        ["PATH=/usr/bin", "container=docker", "TERM=xterm", "INJECTED=1"],
+    ):
+        bad_ctr = deepcopy(base_container)
+        bad_ctr["Config"]["Env"] = bad_env
+        with pytest.raises(PlanError, match="image configuration changed"):
+            verify_podman_periphery_readback(
+                bad_ctr,
+                image=image_without_term,
+                expected_image=IMAGE,
+                expected_image_id=IMAGE_ID,
+                expected_cpu_millis=1000,
+                expected_memory_bytes=536870912,
+                expected_owner="owner-ref",
+                expected_project="example-stack",
+                expected_service="worker",
+                expected_volumes={},
+                podman_socket=PODMAN_SOCK,
+                trusted_systemd=True,
+            )
+
+    # When the image explicitly declares TERM, observed TERM must match that declared value
+    image_with_term = deepcopy(image_without_term)
+    image_with_term["Config"]["Env"] = ["PATH=/usr/bin", "TERM=dumb"]
+    with pytest.raises(PlanError, match="image configuration changed"):
+        verify_podman_periphery_readback(
+            base_container,
+            image=image_with_term,
+            expected_image=IMAGE,
+            expected_image_id=IMAGE_ID,
+            expected_cpu_millis=1000,
+            expected_memory_bytes=536870912,
+            expected_owner="owner-ref",
+            expected_project="example-stack",
+            expected_service="worker",
+            expected_volumes={},
+            podman_socket=PODMAN_SOCK,
+            trusted_systemd=True,
+        )
+    matching_term_ctr = deepcopy(base_container)
+    matching_term_ctr["Config"]["Env"] = ["PATH=/usr/bin", "container=docker", "TERM=dumb"]
+    verify_podman_periphery_readback(
+        matching_term_ctr,
+        image=image_with_term,
+        expected_image=IMAGE,
+        expected_image_id=IMAGE_ID,
+        expected_cpu_millis=1000,
+        expected_memory_bytes=536870912,
+        expected_owner="owner-ref",
+        expected_project="example-stack",
+        expected_service="worker",
+        expected_volumes={},
+        podman_socket=PODMAN_SOCK,
+        trusted_systemd=True,
+    )
+
+    # Non-TTY workloads (trusted_systemd=False) still reject undeclared TERM=xterm
+    non_tty_ctr = deepcopy(base_container)
+    non_tty_ctr["Config"]["Tty"] = False
+    non_tty_ctr["Config"]["Env"] = ["PATH=/usr/bin", "TERM=xterm"]
+    non_tty_ctr["HostConfig"]["CapAdd"] = []
+    non_tty_ctr["HostConfig"]["Tmpfs"] = {}
+    with pytest.raises(PlanError, match="image configuration changed"):
+        verify_podman_periphery_readback(
+            non_tty_ctr,
+            image=image_without_term,
+            expected_image=IMAGE,
+            expected_image_id=IMAGE_ID,
+            expected_cpu_millis=1000,
+            expected_memory_bytes=536870912,
+            expected_owner="owner-ref",
+            expected_project="example-stack",
+            expected_service="worker",
+            expected_volumes={},
+            podman_socket=PODMAN_SOCK,
+            trusted_systemd=False,
+        )
+
+
 def test_podman_trusted_systemd_readback_accepts_podman_5_4_safe_tmpfs_defaults() -> None:
     owner = "f" * 64
     home_mount = podman_volume("home-a")["Mountpoint"]
