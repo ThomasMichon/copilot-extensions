@@ -7,7 +7,7 @@ import json
 import logging
 import math
 import time
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Collection, Coroutine
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
@@ -215,6 +215,7 @@ class WorktreeRefreshOwner:
         self.available = False
         self.initialized = False
         self.last_attempt: float | None = None
+        self._last_local_attempt: float | None = None
         self.last_duration: float | None = None
         self.last_outcome: str | None = None
         self._warm_holder: asyncio.Task[None] | None = None
@@ -266,6 +267,7 @@ class WorktreeRefreshOwner:
         self.available = available
         self.initialized = False
         self.last_attempt = None
+        self._last_local_attempt = None
         self.last_duration = None
         self.last_outcome = None
         return True
@@ -433,6 +435,38 @@ class WorktreeRefreshOwner:
             )
             for name, source in self.sources.items()
         )
+
+    def needs_local_refresh(
+        self, names: Collection[str], *, max_age: float = FRESH_SECONDS,
+    ) -> bool:
+        """Whether any local-only source is cold, failed, or due for proactive refresh."""
+        if not names or self.current_pending or self.closed or not self.available:
+            return False
+        now = time.monotonic()
+        if self._last_local_attempt is not None and now - self._last_local_attempt < RETRY_SECONDS:
+            return False
+        for name in names:
+            source = self.sources.get(name)
+            if source is None or self.source_suppressed(name, now=now):
+                continue
+            if (
+                self.source_probe_due(name, now=now)
+                or source.updated is None
+                or source.diagnostic is not None
+                or (source.valid_until is not None and now >= source.valid_until)
+                or now - source.updated >= max_age
+            ):
+                return True
+        return False
+
+    def ensure_local(
+        self, operation: Callable[[int], Coroutine[Any, Any, None]],
+    ) -> asyncio.Task[None] | None:
+        if self.closed or not self.available:
+            return None
+        if not self.current_pending:
+            self._last_local_attempt = time.monotonic()
+        return self.ensure(operation)
 
     def warm(
         self, operation: Callable[[int], Coroutine[Any, Any, None]],

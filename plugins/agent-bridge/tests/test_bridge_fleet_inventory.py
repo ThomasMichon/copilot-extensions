@@ -132,6 +132,102 @@ async def test_timeout_keeps_other_hosts_without_exceeding_the_read_boundary(
 
 
 @pytest.mark.asyncio
+async def test_seven_hosts_fan_out_concurrently_in_one_wave() -> None:
+    hosts = [f"host-{index}" for index in range(7)]
+    entered: set[str] = set()
+    all_entered = asyncio.Event()
+
+    async def remote(host: str) -> dict[str, Any]:
+        entered.add(host)
+        if len(entered) == len(hosts):
+            all_entered.set()
+        await asyncio.wait_for(all_entered.wait(), timeout=2.0)
+        return report(host)
+
+    request = SimpleNamespace(
+        app=SimpleNamespace(
+            state=SimpleNamespace(
+                resolver=SimpleNamespace(_local_machine=None),
+                remote_operations=SimpleNamespace(bridge_inventory=remote),
+            )
+        )
+    )
+    result = await fleet_inventory(request, hosts)
+    assert result["complete"] is True
+    assert entered == set(hosts)
+    assert len(result["bridges"]) == len(hosts)
+
+
+@pytest.mark.asyncio
+async def test_multihost_unreachable_cooldown_fast_fails_and_recovers_without_blocking_single_host(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge import bridge_fleet_inventory as fleet
+
+    now = 1000.0
+    monkeypatch.setattr(fleet, "time", SimpleNamespace(monotonic=lambda: now))
+    calls: list[str] = []
+    offline_mode = {"fail": True}
+
+    async def remote(host: str) -> dict[str, Any]:
+        calls.append(host)
+        if host == "offline-host" and offline_mode["fail"]:
+            raise RemoteBridgeError(503, "carrier_unavailable", "host unreachable")
+        if host == "old-host":
+            raise RemoteBridgeError(501, "unsupported_operation", "older carrier")
+        return report(host)
+
+    request = SimpleNamespace(
+        app=SimpleNamespace(
+            state=SimpleNamespace(
+                resolver=SimpleNamespace(_local_machine=None),
+                remote_operations=SimpleNamespace(bridge_inventory=remote),
+            )
+        )
+    )
+    # First multi-host sweep probes all hosts and records cooldown only for unreachable errors.
+    first = await fleet_inventory(request, ["host-ok", "offline-host", "old-host"])
+    assert calls == ["host-ok", "offline-host", "old-host"]
+    assert first["sources"]["hosts"]["offline-host"]["reason"] == "carrier_unavailable"
+    assert first["sources"]["hosts"]["old-host"]["reason"] == "unsupported_operation"
+
+    # Inside the initial 30s cooldown, multi-host sweep fast-fails offline-host without probing it,
+    # while non-unreachable errors (old-host) and healthy hosts still probe normally.
+    calls.clear()
+    now += 15.0
+    second = await fleet_inventory(request, ["host-ok", "offline-host", "old-host"])
+    assert calls == ["host-ok", "old-host"]
+    assert second["sources"]["hosts"]["offline-host"] == {
+        "availability": "unavailable",
+        "reason": "carrier_unavailable",
+        "complete": False,
+    }
+    assert len(second["bridges"]) == 1
+
+    # Explicit single-host query bypasses multi-host cooldown and probes live.
+    calls.clear()
+    single = await fleet_inventory(request, ["offline-host"])
+    assert calls == ["offline-host"]
+    assert single["sources"]["hosts"]["offline-host"]["reason"] == "carrier_unavailable"
+
+    # After exponential cooldown (2nd failure -> 60s), a recovery probe runs and clears cooldown.
+    calls.clear()
+    now += 59.0
+    still_cooled = await fleet_inventory(request, ["host-ok", "offline-host"])
+    assert calls == ["host-ok"]
+    assert still_cooled["sources"]["hosts"]["offline-host"]["availability"] == "unavailable"
+
+    calls.clear()
+    offline_mode["fail"] = False
+    now += 1.0
+    recovered = await fleet_inventory(request, ["host-ok", "offline-host"])
+    assert calls == ["host-ok", "offline-host"]
+    assert recovered["complete"] is True
+    assert recovered["sources"]["hosts"]["offline-host"]["availability"] == "available"
+    assert len(recovered["bridges"]) == 2
+
+
+@pytest.mark.asyncio
 async def test_equal_handles_in_different_paths_do_not_merge_across_daemons() -> None:
     async def remote(host: str) -> dict[str, Any]:
         value = report("execution-host")

@@ -368,9 +368,12 @@ async def test_cancelling_declared_fleet_settles_reads_without_starting_queued_h
         owned.append(task)
         return task
 
+    active_limit = fleet.HOST_CONCURRENCY
+    all_hosts = [f"host-{index}" for index in range(active_limit + 1)]
+
     async def remote(host: str) -> dict[str, Any]:
         contacts.append(host)
-        if len(contacts) == 4:
+        if len(contacts) == active_limit:
             started.set()
         try:
             await asyncio.Future()
@@ -384,17 +387,17 @@ async def test_cancelling_declared_fleet_settles_reads_without_starting_queued_h
         remote_operations=SimpleNamespace(bridge_inventory=remote),
     )))
     caller = create_task(fleet._observe_hosts(
-        request, ["host-a", "host-b", "host-c", "host-d", "host-e"], deadline=60,
+        request, all_hosts, deadline=60,
     ))
     try:
         await asyncio.wait_for(started.wait(), timeout=5)
         caller.cancel()
         with pytest.raises(asyncio.CancelledError):
             await caller
-        assert len(owned) == 5
+        assert len(owned) == active_limit + 1
         assert all(task.done() for task in owned)
-        assert contacts == ["host-a", "host-b", "host-c", "host-d"]
-        assert sorted(finalized) == contacts
+        assert contacts == all_hosts[:active_limit]
+        assert sorted(finalized) == sorted(contacts)
     finally:
         caller.cancel()
         for task in owned:
