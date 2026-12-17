@@ -118,6 +118,7 @@ def _is_optional_incomplete(report: dict[str, Any]) -> bool:
 
 def _optional_incomplete_warning(report: dict[str, Any]) -> str:
     entries: list[str] = []
+    unknown_entries: list[str] = []
     outcomes = report.get("outcomes")
     if isinstance(outcomes, list):
         for outcome in outcomes:
@@ -150,6 +151,19 @@ def _optional_incomplete_warning(report: dict[str, Any]) -> str:
             ):
                 continue
             module = str(outcome.get("module") or "unknown-module")
+            if (
+                owner_satisfied is None
+                and obs_state == "configuration-empty"
+                and outcome.get("configurationEmpty") is None
+                and not installer_failed
+                and not blocked_by
+                and not restart_required
+            ):
+                # Older owners omit both satisfied and configurationEmpty; keep
+                # these out of mixed-failure warnings rather than misreporting a
+                # satisfied empty module as skipped/incomplete.
+                unknown_entries.append(f"{module} (configuration-empty; satisfaction policy unknown)")
+                continue
             if isinstance(installer, dict) and installer.get("reason"):
                 reason = str(installer["reason"])
             elif installer_failed and isinstance(installer, dict):
@@ -170,6 +184,8 @@ def _optional_incomplete_warning(report: dict[str, Any]) -> str:
             else:
                 reason = "incomplete"
             entries.append(f"{module} ({reason})")
+    if not entries and unknown_entries:
+        entries = unknown_entries
     if not entries:
         return "optional module(s) incomplete (status: optional-incomplete)"
     prefix = "skipped/incomplete optional module(s): "

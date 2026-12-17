@@ -232,6 +232,46 @@ def test_optional_incomplete_warning_filters_satisfied_configuration_empty_and_k
     assert "market::pkg/opt-not-ready (not-ready: validated-owner-readiness)" in warning
 
 
+def test_legacy_owner_omitting_policy_evidence_does_not_misreport_configuration_empty() -> None:
+    mixed_report = {
+        "status": "optional-incomplete",
+        "requiredSatisfied": True,
+        "interrupted": False,
+        "outcomes": [
+            {
+                "module": "market::pkg/opt-legacy-empty",
+                "classification": "optional",
+                "observedBefore": {"state": "configuration-empty", "reason": "validated-owner-readiness"},
+                "observedAfter": None,
+                "installer": None,
+                "blockedBy": [],
+                "restartRequired": False,
+            },
+            {
+                "module": "market::pkg/opt-legacy-failed",
+                "classification": "optional",
+                "observedBefore": {"state": "unknown", "reason": "ordinary-legacy-ownership-unresolved"},
+                "observedAfter": None,
+                "installer": None,
+                "blockedBy": [],
+                "restartRequired": False,
+            },
+        ],
+    }
+    mixed_warning = dependencies._optional_incomplete_warning(mixed_report)
+    assert "opt-legacy-empty" not in mixed_warning
+    assert "market::pkg/opt-legacy-failed (unknown: ordinary-legacy-ownership-unresolved)" in mixed_warning
+
+    only_empty_report = {
+        "status": "optional-incomplete",
+        "requiredSatisfied": True,
+        "interrupted": False,
+        "outcomes": [mixed_report["outcomes"][0]],
+    }
+    only_empty_warning = dependencies._optional_incomplete_warning(only_empty_report)
+    assert "market::pkg/opt-legacy-empty (configuration-empty; satisfaction policy unknown)" in only_empty_warning
+
+
 def test_oversized_and_multi_context_optional_warnings_stay_bounded(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
