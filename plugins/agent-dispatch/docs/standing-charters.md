@@ -335,6 +335,40 @@ entire full page is standing rows, it refuses as upgrade-required rather than
 hide older finite work indefinitely. `kind` cannot be combined with `q` or
 `sweep`.
 
+## Steering answers as wake events
+
+Control callers can arm the exact pending `suspended_idle` card explicitly
+linked to a standing task using
+`POST /tasks/{id}/standing/steering-wake/arm`. Send the `workspace`,
+`expected_revision`, `expected_generation`, `owner_session_id`,
+`expected_head_revision`, `card_id`, and current `card_revision`. The task must
+have a matching [logical idle posture](#logical-idle-posture). Arming binds the
+card to that park and native participant; it never follows a replacement card
+or a successor.
+
+After an answer is stored, `POST /tasks/{id}/standing/steering-wake/record`
+takes the same fields using the new task and answer revisions. It retains only
+the exact event identity and timestamp, not its answer fields. Only an
+unconsumed answer that requested a wake qualifies; a background card, a
+skipped wake, or a held charter cannot record an event. An exact retry returns
+the already recorded state without another transition, even if the card was
+subsequently consumed.
+
+To consume that original answer without taking a newer one, use
+`agent-dispatch worktree-steer take <worktree> --repo <repo> --machine <host>
+--steer-id <card> --expected-revision <answer-revision>
+--request-id <stable-key>`. Supply all three exact-take flags. The client
+requires `worktree_steering_exact_take: 1` before submitting these fields, and
+does not fall back to a latest-answer take on older coordinators. Unqualified
+takes retain their existing latest-answer behavior.
+
+`recorded` does not mean admitted, delivered or consumed. These routes do not
+invoke Bridge, start a process, send a prompt, or change the cockpit's wake
+receipt. Any future native owner must recheck the standing hold, participant,
+head and unconsumed answer before applying a separately authorized effect.
+Older coordinators have no event routes; callers must not substitute a generic
+finite-task wake.
+
 ## Adoption prerequisites
 
 Merging this source installs and activates nothing. Before an adopter relies on
