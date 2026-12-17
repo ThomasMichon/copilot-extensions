@@ -438,7 +438,9 @@ def enqueue(
         from . import _continuation
 
         if _continuation.needs_pre_authority_retention(root):
-            _continuation.continue_manual_state(root)
+            _continuation.continue_manual_state(
+                root, allow_foundation=False, release_fences=False,
+            )
     with authority.submission(root, spec) as spec:
         spec_json, runner_json = _json(_spec_document(spec)), _json(asdict(runner))
         identity = hashlib.sha256((spec_json + "\n" + runner_json).encode()).hexdigest()

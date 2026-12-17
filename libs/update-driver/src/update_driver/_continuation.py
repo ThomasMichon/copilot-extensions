@@ -91,7 +91,9 @@ def _continue_foundation(root: Path, lock: OperationLock) -> None:
             raise core.StateError(str(error)) from error
 
 
-def _continue_queue(root: Path, lock: OperationLock, *, allow_retention: bool) -> None:
+def _continue_queue(
+    root: Path, lock: OperationLock, *, allow_retention: bool, release_fences: bool = True,
+) -> None:
     queue_path = root / "queue.sqlite3"
     present_sidecars = [
         sidecar for suffix in _QUEUE_SIDECARS
@@ -113,8 +115,11 @@ def _continue_queue(root: Path, lock: OperationLock, *, allow_retention: bool) -
             db.execute("BEGIN IMMEDIATE")
             lock.assert_owned()
             if (
-                db.execute("PRAGMA user_version").fetchone()[0] == 0
-                and not db.execute("SELECT name FROM sqlite_master").fetchall()
+                not release_fences
+                or (
+                    db.execute("PRAGMA user_version").fetchone()[0] == 0
+                    and not db.execute("SELECT name FROM sqlite_master").fetchall()
+                )
             ):
                 db.commit()
                 return
@@ -219,7 +224,7 @@ def needs_manual_continuation(root: Path) -> bool:
 
 def continue_manual_state(
     root: Path, *, custody: OperationLock | None = None, allow_queue_retention: bool = True,
-    authority_held: bool = False, allow_foundation: bool = True,
+    authority_held: bool = False, allow_foundation: bool = True, release_fences: bool = True,
 ) -> None:
     """Preserve prior uncertain state without replay under exclusive custody, then clear fences."""
     root = core._root(root)
@@ -243,7 +248,9 @@ def continue_manual_state(
             )
         if allow_foundation:
             _continue_foundation(root, lock)
-        _continue_queue(root, lock, allow_retention=allow_queue_retention)
+        _continue_queue(
+            root, lock, allow_retention=allow_queue_retention, release_fences=release_fences,
+        )
     finally:
         if gate is not None:
             gate.release()

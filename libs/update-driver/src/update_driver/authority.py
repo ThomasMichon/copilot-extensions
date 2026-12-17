@@ -246,7 +246,9 @@ def current(
             from . import _continuation
 
             if _continuation.needs_pre_authority_retention(root):
-                _continuation.continue_manual_state(root, allow_foundation=False)
+                _continuation.continue_manual_state(
+                    root, allow_foundation=False, release_fences=False,
+                )
         try:
             (root / "queue.sqlite3").lstat()
         except FileNotFoundError:
@@ -273,7 +275,7 @@ def current(
             from . import _continuation
 
             _continuation.continue_manual_state(
-                root, allow_queue_retention=not marker, allow_foundation=False,
+                root, allow_queue_retention=not marker, allow_foundation=False, release_fences=False,
             )
             return current(root=root, context=context, cwd=cwd, manual_continuation=False)
         except core.UnrecoverableQueueError:
@@ -281,7 +283,9 @@ def current(
                 raise
             from . import _continuation
 
-            _continuation.continue_manual_state(root, allow_foundation=False)
+            _continuation.continue_manual_state(
+                root, allow_foundation=False, release_fences=False,
+            )
             return current(root=root, context=context, cwd=cwd, manual_continuation=False)
     except (OSError, AuthorityError) as error:
         raise core.StateError("update authority state is unavailable or invalid") from error

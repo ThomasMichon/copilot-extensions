@@ -43,7 +43,10 @@ def run_explicit(
             )
             try:
                 if _continuation.needs_pre_authority_retention(root):
-                    _continuation.continue_manual_state(root, custody=lock, authority_held=True)
+                    _continuation.continue_manual_state(
+                        root, custody=lock, authority_held=True,
+                        allow_foundation=False, release_fences=False,
+                    )
                 spec = authority.normalize_submission(root, spec)
                 _continuation.continue_manual_state(root, custody=lock, authority_held=True)
                 with core._database(root, create=True):

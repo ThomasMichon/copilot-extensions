@@ -693,3 +693,99 @@ def test_manual_authority_and_enqueue_do_not_scan_completed_history(
     )
     assert admitted.state == "pending"
     assert calls == 1
+
+
+def test_guarded_hot_journal_rejected_manual_submissions_preserve_both_fences(
+    area: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = area / "guarded-hot-journal"
+    create_queue_directory(root)
+    monkeypatch.setattr(boot, "kernel_boot_identity", lambda: BOOT)
+    change_authority(
+        "project", project="demo", root=root, timeout=1, verify_capabilities=lambda _d: True,
+    )
+    prior = enqueue(
+        RequestSpec("engine", project="demo", cwd=str(area), authority="project", repair=True),
+        runner=_runner(area), root=root,
+    )
+    assert drain(root=root, executor=lambda tx: 0) == 0
+    with OperationLock(root / "execution.lock") as owned:
+        foundation = foundation_state.begin(root, DIGEST, owned)
+        foundation_state.finish(root, foundation, owned, exit_code=None, error="owner_lost_custody")
+    db_path = root / "queue.sqlite3"
+    journal_path = root / "queue.sqlite3-journal"
+    with closing(sqlite3.connect(db_path)) as seed_db, seed_db:
+        seed_row = seed_db.execute(
+            "SELECT identity,spec,runner,created_at,started_at,finished_at FROM requests WHERE id=?",
+            (prior.id,),
+        ).fetchone()
+        seed_db.execute(
+            "UPDATE requests SET state='interrupted',exit_code=NULL,error='prior crash' WHERE id=?",
+            (prior.id,),
+        )
+        seed_db.executemany(
+            """INSERT INTO requests(id,identity,spec,runner,state,exit_code,error,created_at,started_at,finished_at)
+            VALUES(?,?,?,?,'completed',0,?,?,?,?)""",
+            [(f"{idx:032x}", seed_row[0], seed_row[1], seed_row[2], "x" * 1024, seed_row[3], seed_row[4], seed_row[5])
+             for idx in range(1, 41)],
+        )
+    writer = sqlite3.connect(db_path, isolation_level=None)
+    try:
+        writer.execute("PRAGMA journal_mode=DELETE")
+        writer.execute("PRAGMA locking_mode=NORMAL")
+        writer.execute("PRAGMA cache_size=1")
+        writer.execute("BEGIN IMMEDIATE")
+        writer.executemany(
+            "UPDATE requests SET error=? WHERE id=?",
+            [("y" * 1024, f"{idx:032x}") for idx in range(1, 41)],
+        )
+        crashed_db = db_path.read_bytes()
+        crashed_journal = journal_path.read_bytes()
+        writer.execute("ROLLBACK")
+    finally:
+        writer.close()
+
+    def restore_crash() -> None:
+        db_path.write_bytes(crashed_db)
+        journal_path.write_bytes(crashed_journal)
+
+    # 1. Manual authority lookup recovers hot journal without releasing either fence.
+    restore_crash()
+    assert core.current_authority(root=root, manual_continuation=True).mode == "project"
+    assert status(prior.id, root=root).unresolved
+    current_foundation = foundation_status(root=root)
+    assert current_foundation is not None and current_foundation.fenced
+
+    # 2. Rejected direct-writer enqueue leaves both fences intact.
+    restore_crash()
+    with pytest.raises(StateError, match="authority"):
+        enqueue(
+            RequestSpec("owning-plugin-provision", cwd=str(area), repair=True),
+            runner=_runner(area), root=root,
+        )
+    assert status(prior.id, root=root).unresolved
+    current_foundation = foundation_status(root=root)
+    assert current_foundation is not None and current_foundation.fenced
+
+    # 3. Rejected direct-writer run_explicit leaves both fences intact.
+    restore_crash()
+    with pytest.raises(StateError, match="authority"):
+        run_explicit(
+            RequestSpec("owning-plugin-provision", cwd=str(area), repair=True),
+            runner=_runner(area), root=root, executor=lambda tx: pytest.fail("unauthorized executed"),
+        )
+    assert status(prior.id, root=root).unresolved
+    current_foundation = foundation_status(root=root)
+    assert current_foundation is not None and current_foundation.fenced
+
+    # 4. Authorized project manual request recovers hot journal and releases both fences cleanly.
+    restore_crash()
+    admitted = enqueue(
+        RequestSpec("engine", project="demo", cwd=str(area), authority="project", repair=True),
+        runner=_runner(area), root=root,
+    )
+    assert admitted.state == "pending"
+    assert not status(prior.id, root=root).unresolved
+    current_foundation = foundation_status(root=root)
+    assert current_foundation is not None and not current_foundation.fenced
+    assert not (root / continuation.RETAINED_DIRECTORY).exists()
