@@ -540,6 +540,30 @@ class WebhookRelayDispatcher:
             )
             return
 
+        # Phase 1b: if shutdown's drain deadline already elapsed while waiting for
+        # credentials, abort before sending so no outbound POST starts post-shutdown.
+        if self._stop.is_set():
+            with self._lock:
+                self._decrement_pending_locked(rule.id)
+                self._release_reservation_locked(
+                    queued.delivery_key,
+                    queued.coalesce_key,
+                    queued.prior_coalesce,
+                    queued.admitted_at,
+                )
+            self._emit_outcome(
+                RelayDeliveryOutcome(
+                    rule_id=rule.id,
+                    target=facts.target,
+                    delivery_id=facts.delivery_id,
+                    ok=False,
+                    http_status=None,
+                    error="shutdown_unsettled",
+                    attempts=0,
+                )
+            )
+            return
+
         # Phase 2: execution-time egress rate-limit gate (never holds lock across I/O).
         if not self._acquire_egress_slot(rule):
             with self._lock:
@@ -640,64 +664,71 @@ class WebhookRelayDispatcher:
                 self._queue.all_tasks_done.wait(timeout=remaining)
         return True
 
-    def close(self, timeout: float = 5.0) -> None:
-        """Close admission, drain accepted work within timeout, and report unsettled items."""
+    def close(self, timeout: float = 5.0) -> bool:
+        """Close admission, drain accepted work within timeout, and return True iff settled."""
+        deadline = time.monotonic() + max(0.1, timeout)
         with self._lock:
-            already_closing = self._closed
-            if not already_closing:
-                self._closed = True
-                workers = list(self._workers)
-        if already_closing:
-            self._shutdown_done.wait(timeout=max(0.1, timeout))
-            return
-        try:
-            deadline = time.monotonic() + max(0.1, timeout)
-            # Drain accepted dispatches before signaling workers to exit so graceful
-            # shutdown never silently discards already-acknowledged 202 work.
-            self.drain(timeout=max(0.0, deadline - time.monotonic()))
-            self._stop.set()
-            unsettled: list[_QueuedDispatch] = []
-            while True:
-                try:
-                    leftover = self._queue.get_nowait()
-                except queue.Empty:
-                    break
-                self._queue.task_done()
-                if leftover is not None:
-                    unsettled.append(leftover)
-            for item in unsettled:
-                with self._lock:
-                    self._decrement_pending_locked(item.rule.id)
-                    self._release_reservation_locked(
-                        item.delivery_key,
-                        item.coalesce_key,
-                        item.prior_coalesce,
-                        item.admitted_at,
-                    )
-                LOG.warning(
-                    "webhook relay rule=%s target=%s delivery=%s unsettled on shutdown",
-                    item.rule.id,
-                    item.facts.target,
-                    item.facts.delivery_id,
-                )
-                self._emit_outcome(
-                    RelayDeliveryOutcome(
-                        rule_id=item.rule.id,
-                        target=item.facts.target,
-                        delivery_id=item.facts.delivery_id,
-                        ok=False,
-                        http_status=None,
-                        error="shutdown_unsettled",
-                        attempts=0,
-                    )
-                )
-            for _ in workers:
-                try:
-                    self._queue.put_nowait(None)
-                except queue.Full:
-                    break
+            first_closer = not self._closed
+            self._closed = True
+            workers = list(self._workers)
+        if not first_closer:
+            remaining = max(0.05, deadline - time.monotonic())
+            if self._shutdown_done.wait(timeout=remaining):
+                return True
             for worker in workers:
-                remaining = max(0.05, deadline - time.monotonic())
-                worker.join(timeout=remaining)
-        finally:
+                worker.join(timeout=max(0.05, deadline - time.monotonic()))
+            settled = all(not worker.is_alive() for worker in workers)
+            if settled:
+                self._shutdown_done.set()
+            return settled
+
+        # Drain accepted dispatches before signaling workers to exit so graceful
+        # shutdown never silently discards already-acknowledged 202 work.
+        self.drain(timeout=max(0.0, deadline - time.monotonic()))
+        self._stop.set()
+        unsettled: list[_QueuedDispatch] = []
+        while True:
+            try:
+                leftover = self._queue.get_nowait()
+            except queue.Empty:
+                break
+            self._queue.task_done()
+            if leftover is not None:
+                unsettled.append(leftover)
+        for item in unsettled:
+            with self._lock:
+                self._decrement_pending_locked(item.rule.id)
+                self._release_reservation_locked(
+                    item.delivery_key,
+                    item.coalesce_key,
+                    item.prior_coalesce,
+                    item.admitted_at,
+                )
+            LOG.warning(
+                "webhook relay rule=%s target=%s delivery=%s unsettled on shutdown",
+                item.rule.id,
+                item.facts.target,
+                item.facts.delivery_id,
+            )
+            self._emit_outcome(
+                RelayDeliveryOutcome(
+                    rule_id=item.rule.id,
+                    target=item.facts.target,
+                    delivery_id=item.facts.delivery_id,
+                    ok=False,
+                    http_status=None,
+                    error="shutdown_unsettled",
+                    attempts=0,
+                )
+            )
+        for _ in workers:
+            try:
+                self._queue.put_nowait(None)
+            except queue.Full:
+                break
+        for worker in workers:
+            worker.join(timeout=max(0.05, deadline - time.monotonic()))
+        settled = all(not worker.is_alive() for worker in workers)
+        if settled:
             self._shutdown_done.set()
+        return settled

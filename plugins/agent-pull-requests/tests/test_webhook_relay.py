@@ -783,6 +783,50 @@ def test_concurrent_close_waits_for_drain_and_non_pr_events_do_not_coalesce() ->
     assert len(outcomes) == 2 and all(o.ok for o in outcomes)
 
 
+def test_shutdown_timeout_blocks_post_and_allows_retry_close() -> None:
+    gate = threading.Event()
+    entered = threading.Event()
+    outcomes: list[RelayDeliveryOutcome] = []
+
+    def stalled_cred(_rule: Any, _timeout: float) -> str:
+        entered.set()
+        gate.wait(timeout=5.0)
+        return "gho_late_token"
+
+    with _MockForgeServer(responses=[204]) as forge:
+        cfg = WebhookRelayConfig.parse(
+            _wrap_config([_base_rule_dict(api_base=forge.url)], max_concurrent=1),
+            require_credential_command=False,
+            allow_loopback_http=True,
+        )
+        dispatcher = WebhookRelayDispatcher(
+            cfg,
+            token_provider=stalled_cred,
+            on_outcome=outcomes.append,
+        )
+        try:
+            assert (
+                dispatcher.submit("example", "pull_request_review", "t-1", _review_payload())[
+                    0
+                ].status
+                == "queued"
+            )
+            assert entered.wait(timeout=5.0)
+            # Timeout expires while credential lookup is still blocked -> returns False.
+            assert dispatcher.close(timeout=0.15) is False
+            gate.set()
+            # Subsequent close() retries settlement and completes cleanly without any POST.
+            assert dispatcher.close(timeout=5.0) is True
+        finally:
+            gate.set()
+            dispatcher.close(timeout=5.0)
+
+    assert forge.requests == []
+    assert len(outcomes) == 1
+    assert outcomes[0].ok is False and outcomes[0].error == "shutdown_unsettled"
+    assert outcomes[0].attempts == 0
+
+
 def test_dispatcher_queue_full_and_dry_run_and_build_request() -> None:
     gate = threading.Event()
     entered = threading.Event()
