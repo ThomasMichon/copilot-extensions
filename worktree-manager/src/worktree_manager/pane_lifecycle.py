@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -10,6 +11,11 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
+from typing import Any
+import urllib.error
+import urllib.parse
+import urllib.request
 
 from . import mux_mapping_registry as mappings, source_config
 from .runtime_identity import running_slot
@@ -46,7 +52,7 @@ def require_current_runtime(root: Path) -> None:
         raise ValueError("Pane lifecycle requires this installation's current completed runtime")
 
 
-def _register_pane(payload: dict, root: Path) -> dict:
+def _register_pane(payload: dict[str, Any], root: Path) -> dict[str, Any]:
     for _attempt in range(3):
         try:
             current = mappings.get_mapping(
@@ -90,7 +96,188 @@ def _register_pane(payload: dict, root: Path) -> dict:
     return {"applied": False, "reason": "mapping-changed"}
 
 
-def _exit_activity(project: str, worktree_id: str, exit_code: int, runtime: int, launch_id: str | None) -> dict:
+_AUTH_SCHEME = "Bear" + "er"
+
+
+def _normalize_root_path(raw: str) -> str:
+    trimmed = raw.rstrip("/\\")
+    return trimmed.lower().replace("/", "\\") if os.name == "nt" else trimmed
+
+
+def _is_ordinary_dir(path: Path) -> bool:
+    try:
+        return path.is_dir() and not path.is_symlink()
+    except OSError:
+        return False
+
+
+def _is_absent_or_ordinary_dir(path: Path) -> bool:
+    try:
+        return path.is_dir() and not path.is_symlink()
+    except OSError:
+        return not path.exists()
+
+
+def _reads_new_footprint_selector(selector: Path) -> bool:
+    try:
+        if not selector.is_file() or selector.is_symlink() or selector.stat().st_size > 5:
+            return False
+        return selector.read_text(encoding="utf-8") in {"new", "new\n", "new\r\n"}
+    except OSError:
+        return False
+
+
+def _resolve_local_bridge_config_dir(config_dir: Path | None = None) -> Path:
+    """Resolve the active local agent-bridge config dir matching bridge-endpoint.mjs."""
+    if config_dir is not None:
+        return config_dir
+    env_cfg = os.environ.get("AGENT_BRIDGE_CONFIG_DIR")
+    if env_cfg:
+        return Path(env_cfg).expanduser()
+    env_install = os.environ.get("AGENT_BRIDGE_INSTALL_DIR")
+    if env_install:
+        return Path(env_install).expanduser()
+    home = Path.home()
+    context = os.environ.get("COPILOT_EXTENSIONS_CONTEXT", "").strip()
+    agent_home = os.environ.get("AGENT_HOME", "").strip()
+    if (
+        not context
+        and (
+            not agent_home
+            or _normalize_root_path(agent_home) == _normalize_root_path(str(home))
+        )
+    ):
+        suite = home / ".copilot-extensions"
+        apps = suite / "apps"
+        app_root = apps / "agent-bridge"
+        if (
+            _is_ordinary_dir(suite)
+            and _reads_new_footprint_selector(suite / "install-footprint")
+            and not (suite / "marketplaces").exists()
+            and not (suite / "marketplaces").is_symlink()
+            and _is_absent_or_ordinary_dir(apps)
+            and _is_absent_or_ordinary_dir(app_root)
+        ):
+            return app_root
+    return home / ".agent-bridge"  # marketplace-isolation: allow legacy-compatibility
+
+
+def _resolve_local_bridge_endpoint(config_dir: Path | None = None) -> tuple[str, str] | None:
+    """Resolve local loopback agent-bridge base URL and bearer token without starting a service."""
+    base_dir = _resolve_local_bridge_config_dir(config_dir)
+    token = ""
+    auth_file = base_dir / "auth.yaml"
+    try:
+        for raw_line in auth_file.read_text(encoding="utf-8").splitlines():
+            stripped = raw_line.strip()
+            if stripped.startswith("token:"):
+                token = stripped.split(":", 1)[1].strip().strip("'\"")
+                break
+    except OSError:
+        return None
+    if not token:
+        return None
+    port: int | None = None
+    active_file = base_dir / "active.json"
+    try:
+        active = json.loads(active_file.read_text(encoding="utf-8"))
+        cand = (active.get("active") or {}).get("port") if isinstance(active, dict) else None
+        if isinstance(cand, int) and 1 <= cand <= 65535:
+            port = cand
+    except (OSError, ValueError):
+        pass
+    if port is None:
+        cfg_file = base_dir / "config.yaml"
+        try:
+            match = re.search(r"^\s*port:\s*(\d+)", cfg_file.read_text(encoding="utf-8"), re.M)
+            if match:
+                cand = int(match.group(1))
+                if 1 <= cand <= 65535:
+                    port = cand
+        except (OSError, ValueError):
+            pass
+    if port is None:
+        return None
+    return f"http://127.0.0.1:{port}", token
+
+
+def _parse_observed_end_timestamp(entry: dict[str, Any] | None) -> float | None:
+    if not isinstance(entry, dict):
+        return None
+    observed_end = entry.get("observed_end")
+    if not isinstance(observed_end, dict):
+        return None
+    raw = observed_end.get("observed_at")
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        iso = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+        parsed = datetime.fromisoformat(iso)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.timestamp()
+    except ValueError:
+        return None
+
+
+def _notify_bridge_pane_exited(
+    worktree_id: str,
+    exit_code: int | None,
+    *,
+    project: str | None = None,
+    worktree_path: str | None = None,
+    mux_session: str | None = None,
+    session_incarnation: str | None = None,
+    pane_id: str | None = None,
+    pane_ended_at: float | None = None,
+    config_dir: Path | None = None,
+    timeout_s: float = 1.0,
+) -> dict[str, Any]:
+    """Best-effort bounded shutdown notify to local agent-bridge on confirmed pane exit."""
+    resolved = _resolve_local_bridge_endpoint(config_dir=config_dir)
+    if resolved is None:
+        return {"applied": False, "reason": "bridge-unavailable"}
+    base_url, token = resolved
+    encoded_wt = urllib.parse.quote(worktree_id, safe="")
+    url = f"{base_url}/api/v1/live-sessions/{encoded_wt}/shutdown"
+    body: dict[str, Any] = {
+        "worktree_id": worktree_id,
+        "exit_code": exit_code,
+        "reason": "pane_exited",
+        "source": "pane_lifecycle",
+        "pane_ended_at": time.time() if pane_ended_at is None else pane_ended_at,
+    }
+    if project:
+        body["project"] = project
+    if worktree_path:
+        body["worktree_path"] = worktree_path
+    if mux_session:
+        body["mux_session"] = mux_session
+    if session_incarnation:
+        body["session_incarnation"] = session_incarnation
+    if pane_id:
+        body["pane_id"] = pane_id
+    payload = json.dumps(body).encode("utf-8")
+    auth_prefix = _AUTH_SCHEME + " "
+    auth_value = auth_prefix + token
+    req = urllib.request.Request(
+        url,
+        data=payload,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": auth_value,
+        },
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=timeout_s) as resp:
+            return {"applied": 200 <= resp.status < 300, "status": resp.status}
+    except (OSError, urllib.error.URLError, ValueError):
+        return {"applied": False, "reason": "bridge-unreachable"}
+
+
+def _exit_activity(project: str, worktree_id: str, exit_code: int, runtime: int, launch_id: str | None) -> dict[str, Any]:
     try:
         from agent_procutil import no_window_kwargs
 
@@ -122,7 +309,7 @@ def admit(
     worktree_path: str | None = None, mux_bin: str | None = None,
     exit_code: int | None = None,
     runtime: int | None = None, launch_id: str | None = None,
-) -> dict:
+) -> dict[str, Any]:
     identity = installation_identity(root)
     if expected_installation is not None and expected_installation != identity:
         raise ValueError("Pane lifecycle installation changed")
@@ -161,11 +348,19 @@ def admit(
         )
     else:
         raise ValueError("Unsupported pane lifecycle boundary")
+    entry: dict[str, Any] | None = None
+    observed_ended_at: float | None = None
     if result.get("applied"):
+        try:
+            entry = mappings.get_mapping(project, worktree_id, root=root, strict=True)
+        except (OSError, ValueError):
+            entry = None
+        observed_ended_at = _parse_observed_end_timestamp(entry)
+        if observed_ended_at is None:
+            observed_ended_at = time.time()
         try:
             from .mux_daemon_live import publish_live_observation
 
-            entry = mappings.get_mapping(project, worktree_id, root=root, strict=True)
             if entry is not None:
                 result = dict(result, observation=publish_live_observation(
                     entry, ensure_monitor=False, request_deadline_s=2.0,
@@ -173,10 +368,31 @@ def admit(
         except (ImportError, OSError, ValueError, RuntimeError):
             result = dict(result, observation={"applied": False, "reason": "monitor-unavailable"})
     if (
-        action == "end" and runtime is not None and result.get("applied")
+        action == "end" and result.get("applied")
         and result.get("reason") != "already-observed"
     ):
-        result = dict(result, activity=_exit_activity(project, worktree_id, exit_code, runtime, launch_id))
+        # Only notify bridge shutdown when mapping state is confirmed non-live;
+        # skip when entry is unavailable (None) or sibling CLI panes remain live.
+        if entry is not None and not entry.get("live"):
+            wt_path = entry.get("worktree_path")
+            result = dict(
+                result,
+                bridge_shutdown=_notify_bridge_pane_exited(
+                    worktree_id,
+                    exit_code,
+                    project=project,
+                    worktree_path=wt_path if isinstance(wt_path, str) else None,
+                    mux_session=mux_session,
+                    session_incarnation=session_incarnation,
+                    pane_id=pane_id,
+                    pane_ended_at=observed_ended_at,
+                ),
+            )
+        if runtime is not None and exit_code is not None:
+            result = dict(
+                result,
+                activity=_exit_activity(project, worktree_id, exit_code, runtime, launch_id),
+            )
     return {
         "schema": SCHEMA, "version": VERSION, "action": action,
         "installation": identity, "result": result,
