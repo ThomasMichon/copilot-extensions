@@ -10,6 +10,7 @@ from agent_dispatch.assignment_local_standing import LocalStandingRelationshipWr
 from agent_dispatch.overrides import StandingAttachmentSelector, set_standing_attachment_deny
 from agent_dispatch.queue import TaskQueue
 from agent_dispatch.queue_common import Task
+from agent_dispatch.standing_idle import StandingIdleFence, set_idle_posture
 from agent_dispatch.standing_recovery_driver import _NativeOwner
 from tests.test_local_standing_admission import grant_recovery
 from tests.test_local_standing_admission import local as local
@@ -99,7 +100,10 @@ def test_idle_posture_is_durable_and_retains_the_exact_pairing(
     assert not any("resume" in command or "stop" in command for command in local.calls)
 
 
-@pytest.mark.parametrize("fault", ["busy", "hold-race", "policy-race", "stale-head", "unknown"])
+@pytest.mark.parametrize(
+    "fault",
+    ["busy", "hold-race", "policy-race", "stale-head", "successor", "unknown"],
+)
 def test_idle_park_fails_closed_without_losing_original_custody(
     local: SimpleNamespace,
     fault: str,
@@ -111,6 +115,13 @@ def test_idle_park_fails_closed_without_losing_original_custody(
     retained = local.queue.task_relationship(paired.id)
     if fault == "stale-head":
         expected["expected_head_revision"] += 1
+    elif fault == "successor":
+        local.head.update(
+            session_id="native-successor",
+            revision=local.head["revision"] + 1,
+            predecessor_session_id=paired.owner_session_id,
+        )
+        local.record_head = local.head["session_id"]
     elif fault == "unknown":
         local.bridge_unavailable = True
 
@@ -126,3 +137,30 @@ def test_idle_park_fails_closed_without_losing_original_custody(
     assert current.standing_charter == paired.standing_charter
     assert local.queue.task_relationship(paired.id) == retained
     assert not local.recovery_calls
+
+
+def test_idle_posture_does_not_change_pooled_connection_timeout(
+    local: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paired: Task = grant_recovery(local)  # type: ignore[no-untyped-call]
+    assert paired.owner_session_id is not None
+    observe_idle(local, monkeypatch)
+    queue: TaskQueue = local.queue
+    with queue._connect() as before:
+        timeout = before.execute("PRAGMA busy_timeout").fetchone()[0]
+    set_idle_posture(
+        queue,
+        paired.id,
+        local.workspace,
+        fence=StandingIdleFence(
+            paired.standing_revision,
+            paired.generation,
+            paired.owner_session_id,
+            local.head["revision"],
+        ),
+        parked=True,
+    )
+    with queue._connect() as after:
+        assert after is before
+        assert after.execute("PRAGMA busy_timeout").fetchone()[0] == timeout

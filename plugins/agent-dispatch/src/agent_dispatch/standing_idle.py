@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -89,9 +90,7 @@ def set_idle_posture(
         owner._source(task)
     except (OSError, ValueError) as exc:
         raise TaskError("standing idle declaration source is unconfirmed") from exc
-    receipt = native.writer.inspect_head(retained["request"], head)
-    if receipt.get("ref") != binding["relationship_ref"]:
-        raise TaskError("standing idle observation no longer matches its accepted relationship")
+    native.writer._inspect_resident(workspace, retained["request"]["request_id"], head)
     observed = native.qualify(retained["native_participant"], automatic=parked)
     if (
         observed.get("target_type") != "local"
@@ -116,7 +115,9 @@ def set_idle_posture(
     )
     try:
         with (
-            queue._connect() as conn,
+            closing(
+                queue._open_connection(factory=sqlite3.Connection, configure_wal=False)
+            ) as conn,
             standing_attachment_admission(
                 overrides_path(),
                 selector,
