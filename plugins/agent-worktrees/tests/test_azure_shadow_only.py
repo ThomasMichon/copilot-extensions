@@ -360,3 +360,32 @@ def test_pr_remediation_cli_and_ado_mutator_write_block_in_shadow_only(
     with pytest.raises(ShadowOnlyMutationBlockedError) as w_exc:
         mutator._write("POST", "https://dev.azure.com/example/_apis/test", {"status": 1})
     assert w_exc.value.code == SHADOW_ONLY_ERROR_CODE
+
+
+def test_shadow_only_error_inherits_permanent_provider_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees.providers.base import ProviderError, PRScope
+
+    monkeypatch.setenv(SHADOW_ONLY_ENV, "1")
+    err = ShadowOnlyMutationBlockedError("create_pull")
+    assert isinstance(err, ProviderError)
+    assert err.transient is False
+    assert err.code == SHADOW_ONLY_ERROR_CODE
+
+    provider = AzureDevOpsProvider()
+    scope = PRScope(
+        repo="Project/repository",
+        head="feature",
+        base="main",
+        title="Test PR",
+        body="Body",
+        api_base="https://dev.azure.com/example",
+    )
+    caught: ProviderError | None = None
+    try:
+        provider.create_pull(scope)
+    except ProviderError as exc:
+        caught = exc
+    assert isinstance(caught, ShadowOnlyMutationBlockedError)
+    assert caught.transient is False

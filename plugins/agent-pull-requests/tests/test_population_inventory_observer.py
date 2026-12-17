@@ -564,8 +564,21 @@ def test_open_nonmember_churn_does_not_exhaust_400_row_cap_and_protects_active_r
     assert [p["number"] for p in projection.query(identity.key, number=1, expires_at=now[0] + 600)["pulls"]] == [1]
     assert projection.query(identity.key, number=2, expires_at=now[0] + 600)["pulls"] == []
     assert [p["number"] for p in projection.query(identity.key, number=450, expires_at=now[0] + 600)["pulls"]] == [450]
-    # plans() does NOT waste snapshot reads on unselected open nonmembers (e.g. #100),
+    # Before post-departure reconciliation, deselected PR #100 is still eligible once;
+    # after one post-departure open snapshot succeeds, plans() stops polling #100
     # while keeping active-review PR #1 eligible.
+    planned_before = projection.plans(
+        {identity.key: {"outcome": "complete", "numbers": [*batch2[50:], *batch3]}},
+        expires_at=now[0] + 600,
+    )
+    assert (identity.key, identity.repo, 1) in planned_before
+    assert (identity.key, identity.repo, 100) in planned_before
+    now[0] += 5
+    projection.apply(
+        {},
+        {(identity.key, identity.repo, 100): _snapshot(identity, 100, pr_state="open")},
+        expires_at=now[0] + 600,
+    )
     planned = projection.plans(
         {identity.key: {"outcome": "complete", "numbers": [*batch2[50:], *batch3]}},
         expires_at=now[0] + 600,
@@ -999,3 +1012,205 @@ def test_qualification_cache_reuses_contract_and_cooldown_skips_qualification(
     c4 = _read_calls()[len(c1) + len(c2) + len(c3):]
     assert len([c for c in c4 if "--contract" in c]) == 2
     assert len([c for c in c4 if c[:2] == ["pr-watch", "population"] and "--contract" not in c]) == 1
+
+
+def test_reconcile_filter_revisions_succeeds_under_protected_full_event_ring(
+    tmp_path: Path,
+) -> None:
+    from agent_pull_requests.repository_contract import MAX_EVENTS
+    from agent_pull_requests.repository_subscriptions import RepositorySubscriptions
+
+    now = [int(time.time())]
+    store = ReplayStore(
+        tmp_path / "store-full-ring",
+        "ns-ado",
+        clock=lambda: float(now[0]),
+        repository_cache=True,
+        repository_continuing=True,
+        repository_activity=True,
+    )
+    store.provision()
+    identity = RepositoryIdentity("ns-ado", "azure-devops", ENDPOINT, "ado-reader", REPO)
+    expr_a = _ado_filter(user=USER_A, group=GROUP_A)
+    expr_b = _ado_filter(user=USER_B, group=GROUP_A)
+    proj_a = RepositoryProjection(
+        store, (identity,), filtered_inventory_revisions={identity.key: expr_a.revision},
+    )
+    proj_a.apply(
+        {
+            identity.key: {
+                "outcome": "complete", "numbers": [10], "pages": 1, "error": "",
+                "filter_revision": expr_a.revision,
+            }
+        },
+        {(identity.key, identity.repo, 10): _snapshot(identity, 10)},
+        expires_at=now[0] + 600,
+    )
+
+    # Register an active unacknowledged subscription protecting sequence >= 1,
+    # then fill the event ring to MAX_EVENTS so any _event() call hits RepositoryBackpressure.
+    subs = RepositorySubscriptions(proj_a)
+    subs.execute(
+        identity.key, "consumer-1", "subscribe",
+        {"request_id": "req-full", "ttl": 3600, "after": 0},
+        expires_at=now[0] + 600,
+    )
+
+    def _fill_ring(doc: dict[str, Any]) -> None:
+        state = doc["repository_cache"]
+        while len(state["events"]) < MAX_EVENTS:
+            seq = state["next_sequence"]
+            state["events"].append({
+                "sequence": seq,
+                "event_id": f"{seq:032x}",
+                "target": identity.key,
+                "number": 10,
+                "kind": "entry",
+                "facts": None,
+            })
+            state["next_sequence"] = seq + 1
+
+    store._review_transaction(_fill_ring, expires_at=now[0] + 600, persist=True)
+
+    # Reload with a new filter_revision: invalidation MUST succeed despite protected full ring!
+    proj_b = RepositoryProjection(
+        store, (identity,), filtered_inventory_revisions={identity.key: expr_b.revision},
+    )
+    assert proj_b.reconcile_filter_revisions(expires_at=now[0] + 600) is True
+    state = store._review_transaction(lambda d: d["repository_cache"], expires_at=now[0] + 600)
+    inv = state["repositories"][0]["inventory"]
+    assert inv["outcome"] == "unavailable"
+    assert inv["error"] == "filter_revision_changed"
+    assert inv["last_complete_at"] is None
+    assert inv["filter_revision"] == expr_b.revision
+    assert proj_b.members(expires_at=now[0] + 600) == frozenset()
+
+
+def test_six_simultaneous_filtered_departures_reconcile_across_cycles_and_cooldown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    script, log, control = _make_native_script(tmp_path)
+    identity, binding = _binding(tmp_path, script, log, control)
+    now = [1_797_418_800.0]
+    mono = [1000.0]
+    monkeypatch.setattr("agent_pull_requests.watch_observer.time.monotonic", lambda: mono[0])
+    monkeypatch.setattr(
+        "agent_pull_requests.population_inventory_observer.time.monotonic", lambda: mono[0],
+    )
+    store = ReplayStore(
+        tmp_path / "store-six-dep",
+        "ns-ado",
+        clock=lambda: now[0],
+        repository_cache=True,
+        repository_continuing=True,
+        repository_activity=True,
+    )
+    store.provision()
+    observer = ReplayObserver(store, bindings=(binding,))
+    assert isinstance(observer.repositories, RepositoryProjection)
+    expr = _ado_filter()
+
+    # Pre-populate 394 already-reconciled deselected open non-members (#1..#394) + 6 active open
+    # members (#501..#506) so the ring is at exact 400-row capacity!
+    old_batch_a = list(range(1, 201))
+    old_batch_b = list(range(201, 395))
+    six = [501, 502, 503, 504, 505, 506]
+    observer.repositories.apply(
+        {
+            identity.key: {
+                "outcome": "complete", "numbers": old_batch_a, "pages": 1, "error": "",
+                "filter_revision": expr.revision,
+            }
+        },
+        {(identity.key, identity.repo, n): _snapshot(identity, n) for n in old_batch_a},
+        expires_at=int(now[0]) + 600,
+    )
+    now[0] += 5
+    observer.repositories.apply(
+        {
+            identity.key: {
+                "outcome": "complete", "numbers": [*old_batch_b, *six], "pages": 1, "error": "",
+                "filter_revision": expr.revision,
+            }
+        },
+        {
+            **{(identity.key, identity.repo, n): _snapshot(identity, n) for n in old_batch_a},
+            **{(identity.key, identity.repo, n): _snapshot(identity, n) for n in [*old_batch_b, *six]},
+        },
+        expires_at=int(now[0]) + 600,
+    )
+    # Depart old_batch_b and confirm their post-departure open snapshots so #1..#394 are all
+    # already-reconciled deselected open non-members while #501..#506 are active members.
+    now[0] += 5
+    observer.repositories.apply(
+        {
+            identity.key: {
+                "outcome": "complete", "numbers": six, "pages": 1, "error": "",
+                "filter_revision": expr.revision,
+            }
+        },
+        {(identity.key, identity.repo, n): _snapshot(identity, n) for n in old_batch_b},
+        expires_at=int(now[0]) + 600,
+    )
+
+    # Cycle 1: Complete scan drops all 6 (#501..#506) simultaneously and admits 6 new PRs (#601..#606).
+    # All 6 newly departed PRs (#501..#506) MUST be protected from eviction (old reconciled #1..#6 evicted),
+    # and _MAX_READS=4 reconciles 4 of them in Cycle 1 (#501..#504), leaving #505..#506 reconcile_pending!
+    now[0] += 10
+    mono[0] += 10.0
+    new_six = [601, 602, 603, 604, 605, 606]
+    control.write_text(
+        json.dumps({
+            "outcome": "complete",
+            "pulls": [_pull_fact(n, "match") for n in new_six],
+            "pr_state": "open",
+            "merged": False,
+        }),
+        encoding="utf-8",
+    )
+    observer.cycle(expires_at=int(now[0]) + 600)
+    # Already-reconciled #1..#6 were evicted, while all 6 newly departed #501..#506 survived!
+    for evicted in range(1, 7):
+        assert observer.repositories.query(identity.key, number=evicted, expires_at=int(now[0]) + 600)["pulls"] == []
+    pending_after_c1 = [
+        n for n in six
+        if observer.repositories.query(identity.key, number=n, expires_at=int(now[0]) + 600)["pulls"][0].get("reconcile_pending") is True
+    ]
+    assert len(pending_after_c1) == 2
+
+    # Cycle 2: ADO cooldown defers reads — remaining 2 departures MUST keep reconcile_pending=True!
+    now[0] += 10
+    mono[0] += 10.0
+    observer._record_ado_cooldown(identity, 60)
+    observer.cycle(expires_at=int(now[0]) + 600)
+    pending_after_c2 = [
+        n for n in six
+        if observer.repositories.query(identity.key, number=n, expires_at=int(now[0]) + 600)["pulls"][0].get("reconcile_pending") is True
+    ]
+    assert pending_after_c2 == pending_after_c1
+
+    # Cycle 3: After cooldown expires, the remaining 2 departed PRs reconcile and confirm merged=True!
+    now[0] += 70
+    mono[0] += 70.0
+    control.write_text(
+        json.dumps({
+            "outcome": "complete",
+            "pulls": [_pull_fact(n, "match") for n in new_six],
+            "pr_state": "closed",
+            "merged": True,
+        }),
+        encoding="utf-8",
+    )
+    observer.cycle(expires_at=int(now[0]) + 600)
+    for n in pending_after_c1:
+        row = observer.repositories.query(identity.key, number=n, expires_at=int(now[0]) + 600)["pulls"][0]
+        assert row["facts"]["merged"] is True
+        assert row.get("reconcile_pending") is None
+
+    # Cycle 4: plans() no longer schedules any of the 6 already-reconciled departures!
+    planned_after = observer.repositories.plans(
+        {identity.key: {"outcome": "complete", "numbers": new_six}},
+        expires_at=int(now[0]) + 600,
+    )
+    for n in six:
+        assert (identity.key, identity.repo, n) not in planned_after

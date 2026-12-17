@@ -199,7 +199,17 @@ def _evict_departed_tombstone(
     ]
     candidates = terminal_candidates
     if not candidates and allow_deselected_open:
-        candidates = [
+        # Prefer already-reconciled deselected open non-members so pending
+        # post-departure reconciliations stay protected until their snapshot succeeds.
+        reconciled_open = [
+            (index, pull["departed_at"], pull["number"])
+            for index, pull in enumerate(row["pulls"])
+            if not pull["member"]
+            and pull["number"] not in protected
+            and pull["departed_at"] is not None
+            and pull.get("reconcile_pending") is not True
+        ]
+        candidates = reconciled_open or [
             (index, pull["departed_at"], pull["number"])
             for index, pull in enumerate(row["pulls"])
             if not pull["member"]
@@ -234,10 +244,25 @@ def _validate_filter_revision(value: object) -> str:
     return value
 
 
+def _try_event(
+    state: dict[str, Any], target: str, number: int | None, kind: str,
+    facts: dict[str, Any] | None, now: int,
+) -> bool:
+    """Append an event when ring capacity allows; return False under protected backpressure."""
+    try:
+        _event(state, target, number, kind, facts, now)
+        return True
+    except RepositoryBackpressure:
+        return False
+
+
 def _invalidate_filter_revision(
     state: dict[str, Any], row: dict[str, Any], key: str, expected_revision: str, now: int,
 ) -> bool:
-    """Invalidate stale complete coverage and member claims after a filter_revision change."""
+    """Invalidate stale complete coverage and member claims after a filter_revision change.
+
+    State invalidation must never be blocked by a full, subscription-protected event ring.
+    """
     inv = row["inventory"]
     if inv.get("filter_revision") == expected_revision:
         return False
@@ -249,10 +274,7 @@ def _invalidate_filter_revision(
     )
     if not has_prior_state:
         return False
-    if (inv["outcome"], inv["error"]) != ("unavailable", "filter_revision_changed"):
-        _event(state, key, None, "coverage", {
-            "outcome": "unavailable", "error": "filter_revision_changed",
-        }, now)
+    prior_outcome, prior_error = inv["outcome"], inv["error"]
     row["inventory"] = {
         "outcome": "unavailable",
         "observed_at": now,
@@ -261,10 +283,15 @@ def _invalidate_filter_revision(
         "pages": 0,
         "filter_revision": expected_revision,
     }
+    if (prior_outcome, prior_error) != ("unavailable", "filter_revision_changed"):
+        _try_event(state, key, None, "coverage", {
+            "outcome": "unavailable", "error": "filter_revision_changed",
+        }, now)
     for pull in row["pulls"]:
         if pull["member"]:
             pull.update(member=False, departed_at=now)
-            _event(state, key, pull["number"], "departure", pull["facts"], now)
+            pull.pop("reconcile_pending", None)
+            _try_event(state, key, pull["number"], "departure", pull["facts"], now)
     return True
 
 
@@ -314,7 +341,15 @@ class RepositoryProjection:
                 if row is not None and _invalidate_filter_revision(state, row, key, expected_rev, now):
                     invalidated = True
             if invalidated:
-                _trim_bytes(state, now, first_new, 2 if self.store.repository_continuing else 1)
+                try:
+                    _trim_bytes(state, now, first_new, 2 if self.store.repository_continuing else 1)
+                except RepositoryBackpressure:
+                    # Drop newly emitted invalidation events if a protected ring is at byte capacity,
+                    # while still persisting the invalidated inventory and cleared memberships.
+                    state["events"] = [
+                        ev for ev in state["events"] if ev["sequence"] < first_new
+                    ]
+                    state["next_sequence"] = first_new
                 commit()
             return invalidated
 
@@ -348,6 +383,7 @@ class RepositoryProjection:
                         held = _active_review_numbers(document, identity)
                         numbers.update(pull["number"] for pull in previous["pulls"] if (
                             pull["member"]
+                            or pull.get("reconcile_pending") is True
                             or pull["number"] in held
                         ))
                     else:
@@ -506,6 +542,7 @@ class RepositoryProjection:
                             commit_shas=valid_commits, initial_candidate_facts=initial_facts,
                         )
                     pull.update(facts=facts, observed_at=observed_at, error="")
+                    pull.pop("reconcile_pending", None)
             _trim_bytes(state, now, first_new, 2 if self.store.repository_continuing else 1)
             return {"status": "projected", "cursor": state["next_sequence"] - 1}
         return self.store._review_transaction(apply, persist=True, **authority)
@@ -551,12 +588,23 @@ class RepositoryProjection:
             for number, pull in known.items():
                 if number not in incoming_numbers and pull["member"]:
                     pull.update(member=False, departed_at=now)
+                    pull_facts = pull.get("facts")
+                    is_terminal = (
+                        isinstance(pull_facts, dict)
+                        and (
+                            pull_facts.get("merged") is True
+                            or pull_facts.get("pr_state") == "closed"
+                        )
+                    )
+                    if allow_deselected_open and not is_terminal:
+                        pull["reconcile_pending"] = True
                     _event(state, key, number, "departure", pull["facts"], now)
         for number in scan["numbers"]:
             if number in known and not known[number]["member"]:
                 known[number].update(
                     member=True, departed_at=None, error="selection_reentry_unconfirmed",
                 )
+                known[number].pop("reconcile_pending", None)
                 _event(state, key, number, "entry", None, now)
         for number in scan["numbers"]:
             if number not in known:

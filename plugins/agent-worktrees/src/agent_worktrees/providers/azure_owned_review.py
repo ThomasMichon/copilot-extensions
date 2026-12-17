@@ -15,6 +15,7 @@ from typing import Any
 from urllib.parse import quote, urlencode
 
 from .azure_observation_reads import AdoReader, MAX_RESPONSE_BYTES
+from .base import ProviderError
 
 Document = dict[str, Any]
 
@@ -31,8 +32,8 @@ ADO_VERDICT_VOTES: dict[str, int] = {
 }
 
 
-class ShadowOnlyMutationBlockedError(RuntimeError):
-    """Fail-closed refusal when shadow_only blocks an outbound ADO mutation."""
+class ShadowOnlyMutationBlockedError(ProviderError):
+    """Fail-closed permanent refusal when shadow_only blocks an outbound ADO mutation."""
 
     def __init__(self, action: str, *, vote: int | None = None) -> None:
         self.code = SHADOW_ONLY_ERROR_CODE
@@ -41,7 +42,8 @@ class ShadowOnlyMutationBlockedError(RuntimeError):
         self.vote = vote
         detail = f" (vote={vote})" if vote is not None else ""
         super().__init__(
-            f"{SHADOW_ONLY_ERROR_CODE}: azure-devops {action}{detail} blocked in shadow_only mode"
+            f"{SHADOW_ONLY_ERROR_CODE}: azure-devops {action}{detail} blocked in shadow_only mode",
+            transient=False,
         )
 
 

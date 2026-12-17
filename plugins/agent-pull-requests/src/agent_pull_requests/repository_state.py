@@ -169,7 +169,15 @@ def validate(
             raise ValueError("repository current-state bound exceeded")
         numbers: set[int] = set()
         for pull in row["pulls"]:
-            _fields(pull, "number member departed_at observed_at error facts" + (" activity" if activity else ""))
+            has_reconcile = isinstance(pull, dict) and "reconcile_pending" in pull
+            _fields(
+                pull,
+                "number member departed_at observed_at error facts"
+                + (" activity" if activity else "")
+                + (" reconcile_pending" if has_reconcile else ""),
+            )
+            if has_reconcile and pull["reconcile_pending"] is not True:
+                raise ValueError("invalid current-state reconcile_pending")
             _integer(pull["number"], 1)
             if pull["number"] in numbers or type(pull["member"]) is not bool:
                 raise ValueError("invalid current-state membership")
