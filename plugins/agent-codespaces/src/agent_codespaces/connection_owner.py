@@ -46,7 +46,7 @@ from pathlib import Path
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, fields
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol, cast
 
 from .config import RUNTIME_DIR, ensure_runtime_dir
 from .owner_identity import beacon_identity, owner_identity_matches, owner_process_identity
@@ -249,11 +249,11 @@ def hold(
     ttl: float = DEFAULT_TTL,
     daemon_port: int | None = None,
     mux_session: str | None = None,
-    mux_endpoint: dict | None = None,
+    mux_endpoint: dict[str, Any] | None = None,
     confirmed: bool = False,
     max_lease: float = DEFAULT_SESSION_MAX_LEASE,
     fresh: bool = False,
-    restore: dict | None = None,
+    restore: dict[str, Any] | None = None,
     reverse_forwards: dict[int, int] | None = None,
     local_forwards: dict[int, int] | None = None,
 ) -> OwnerHold:
@@ -320,7 +320,7 @@ def hold(
         return existing
 
 
-def record_pending_delivery(codespace: str, tenant: str, pending: dict | None) -> None:
+def record_pending_delivery(codespace: str, tenant: str, pending: dict[str, Any] | None) -> None:
     """Journal the owned send independently of its expiring connection tenant."""
     owner_session_records.record_pending_delivery(
         codespace, tenant, pending, owner_file=OWNER_FILE,
@@ -328,10 +328,14 @@ def record_pending_delivery(codespace: str, tenant: str, pending: dict | None) -
     )
 
 
-def get_pending_delivery(codespace: str, tenant: str) -> dict | None:
-    return owner_session_records.get_pending_delivery(
-        codespace, tenant, owner_file=OWNER_FILE,
-        lock=_owner_lock, read_holds=_read_holds, write_holds=_write_holds,
+def get_pending_delivery(codespace: str, tenant: str) -> dict[str, Any] | None:
+    getter: Callable[..., Any] = owner_session_records.get_pending_delivery
+    return cast(
+        "dict[str, Any] | None",
+        getter(
+            codespace, tenant, owner_file=OWNER_FILE,
+            lock=_owner_lock, read_holds=_read_holds, write_holds=_write_holds,
+        ),
     )
 
 
@@ -383,7 +387,10 @@ def release(
         existing = holds.get(codespace)
         if existing is None:
             return None
-        if generation is not None and (existing.sessions.get(tenant) or {}).get("generation") != generation:
+        if (
+            generation is not None
+            and (tenant is None or (existing.sessions.get(tenant) or {}).get("generation") != generation)
+        ):
             return existing
         if tenant is not None:
             existing.tenants.pop(tenant, None)
@@ -865,9 +872,9 @@ class ConnectionOwner:
 def make_supervised_relay_factory(
     config: Any,
     *,
-    gh_env: dict | None = None,
-    relay_cls: type | None = None,
-    config_source_cls: type | None = None,
+    gh_env: dict[str, str] | None = None,
+    relay_cls: type[Any] | None = None,
+    config_source_cls: type[Any] | None = None,
     port_resolver: Callable[[Any], int] | None = None,
 ) -> RelayFactory:
     """Build a :data:`RelayFactory` backed by ``ssh_manager.SupervisedRelayForward``.
@@ -899,10 +906,13 @@ def make_supervised_relay_factory(
     def factory(codespace: str) -> RelayChannel:
         ssh_config = config_source_cls(codespace, gh_env=gh_env).get_ssh_config()
         relay_port = port_resolver(config)
-        return relay_cls(
-            ssh_config,
-            relay_port,
-            host_port_resolver=lambda: port_resolver(config),
+        return cast(
+            RelayChannel,
+            relay_cls(
+                ssh_config,
+                relay_port,
+                host_port_resolver=lambda: port_resolver(config),
+            ),
         )
 
     return factory

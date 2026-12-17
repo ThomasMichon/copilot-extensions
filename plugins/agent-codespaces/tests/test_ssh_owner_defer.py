@@ -20,6 +20,8 @@ from __future__ import annotations
 import argparse
 import asyncio
 import types
+from pathlib import Path
+from typing import Any, cast
 from unittest.mock import AsyncMock
 
 import pytest
@@ -29,7 +31,7 @@ from agent_codespaces import connection_owner as owner
 
 
 @pytest.fixture
-def store(monkeypatch, tmp_path):
+def store(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     monkeypatch.setattr(owner, "OWNER_FILE", tmp_path / "connection-owner.json")
     monkeypatch.setattr(owner, "_LOCK_FILE", tmp_path / "connection-owner.lock")
     monkeypatch.setattr(owner, "LIVE_FILE", tmp_path / "connection-owner.live.json")
@@ -45,15 +47,19 @@ class _FakeConn:
 class _FakeManager:
     def __init__(self) -> None:
         self.disconnected: list[str] = []
-        self.commands: list[tuple[str, str, dict]] = []
+        self.commands: list[tuple[str, str, dict[str, Any]]] = []
 
-    async def ensure_connected(self, name, source, port_forwards):
+    async def ensure_connected(
+        self, name: str, source: Any, port_forwards: Any,
+    ) -> _FakeConn:
         return _FakeConn()
 
-    async def disconnect(self, name):
+    async def disconnect(self, name: str) -> None:
         self.disconnected.append(name)
 
-    async def exec_command(self, name, command, **kwargs):
+    async def exec_command(
+        self, name: str, command: str, **kwargs: Any,
+    ) -> types.SimpleNamespace:
         self.commands.append((name, command, kwargs))
         return types.SimpleNamespace(
             exit_code=0, stdout="OK\n", stderr="", timed_out=False,
@@ -63,22 +69,22 @@ class _FakeManager:
 class _FakeLock:
     busy = False  # per-test toggle
 
-    def __init__(self, target, op=None):
+    def __init__(self, target: str, op: str | None = None) -> None:
         self.target = target
         self.released = False
 
-    def acquire(self, force=False):
+    def acquire(self, force: bool = False) -> None:
         if _FakeLock.busy:
             raise ssh_manager.TargetBusyError(
                 self.target,
-                types.SimpleNamespace(pid=1, op="stdio", age_seconds=1.0),
+                cast(Any, types.SimpleNamespace(pid=1, op="stdio", age_seconds=1.0)),
             )
 
-    def release(self):
+    def release(self) -> None:
         self.released = True
 
 
-def _args(name="cs-test"):
+def _args(name: str = "cs-test") -> argparse.Namespace:
     return argparse.Namespace(
         name=name,
         no_relay=False,
@@ -92,7 +98,7 @@ def _args(name="cs-test"):
 
 
 @pytest.fixture
-def harness(monkeypatch, store):
+def harness(monkeypatch: pytest.MonkeyPatch, store: Path) -> types.SimpleNamespace:
     monkeypatch.setenv("AGENT_CODESPACES_DISABLE_CLAIM", "1")
     monkeypatch.setattr(m, "CodespaceSource", lambda *a, **k: object())
 
@@ -138,20 +144,20 @@ def harness(monkeypatch, store):
         owner, "should_defer_to_owner", lambda *a, **k: not k.get("no_relay", False)
     )
 
-    async def _served(name, **k):
+    async def _served(name: str, **k: Any) -> bool:
         return True
 
     monkeypatch.setattr(owner, "await_owner_relay", _served)
 
     calls = {"relay": 0}
 
-    async def _relay_spy(*a, **k):
+    async def _relay_spy(*a: Any, **k: Any) -> None:
         calls["relay"] += 1
         return None
 
     monkeypatch.setattr(m, "_start_supervised_relay", _relay_spy)
 
-    async def _fence(*a, **k):
+    async def _fence(*a: Any, **k: Any) -> bool:
         return False  # early clean return after the relay decision
 
     monkeypatch.setattr(m, "_check_cross_harness_fence", _fence)
@@ -160,11 +166,13 @@ def harness(monkeypatch, store):
     return types.SimpleNamespace(calls=calls, manager=manager, lock=lock)
 
 
-def test_ssh_defers_and_releases_hold(monkeypatch, harness):
+def test_ssh_defers_and_releases_hold(
+    monkeypatch: pytest.MonkeyPatch, harness: types.SimpleNamespace,
+) -> None:
     released = {"n": 0}
     real_release = owner.release
 
-    def _rel(name, tenant=None, **k):
+    def _rel(name: str, tenant: str | None = None, **k: Any) -> owner.OwnerHold | None:
         released["n"] += 1
         return real_release(name, tenant, **k)
 
@@ -179,7 +187,7 @@ def test_ssh_defers_and_releases_hold(monkeypatch, harness):
     assert owner.list_holds() == []
 
 
-def test_ssh_busy_target_does_not_leak_hold(harness):
+def test_ssh_busy_target_does_not_leak_hold(harness: types.SimpleNamespace) -> None:
     _FakeLock.busy = True
     rc = m._cmd_ssh(_args())
     assert rc == m._BUSY_EXIT
@@ -192,14 +200,18 @@ def test_ssh_busy_target_does_not_leak_hold(harness):
 @pytest.mark.parametrize("defer_to_owner", [True, False], ids=["owner", "direct"])
 @pytest.mark.parametrize("entrypoint", ["command", "cli"])
 def test_ssh_refuses_failed_relay_before_downstream_work(
-    monkeypatch, harness, capsys, defer_to_owner, entrypoint,
-):
+    monkeypatch: pytest.MonkeyPatch,
+    harness: types.SimpleNamespace,
+    capsys: pytest.CaptureFixture[str],
+    defer_to_owner: bool,
+    entrypoint: str,
+) -> None:
     monkeypatch.setattr(owner, "should_defer_to_owner", lambda *a, **k: defer_to_owner)
 
-    async def unavailable(*a, **k):
+    async def unavailable(*a: Any, **k: Any) -> bool:
         return False
 
-    async def downstream(*a, **k):
+    async def downstream(*a: Any, **k: Any) -> bool:
         pytest.fail("failed relay admission reached downstream work")
 
     monkeypatch.setattr(owner, "await_owner_relay", unavailable)
@@ -221,15 +233,15 @@ def test_ssh_refuses_failed_relay_before_downstream_work(
 
 @pytest.mark.parametrize("mode", ["owner", "direct", "no-relay"])
 def test_ssh_preserves_successful_relay_and_explicit_no_relay(
-    monkeypatch, harness, mode,
-):
-    calls = []
+    monkeypatch: pytest.MonkeyPatch, harness: types.SimpleNamespace, mode: str,
+) -> None:
+    calls: list[str] = []
 
     class Relay:
-        async def stop(self):
+        async def stop(self) -> None:
             calls.append("stop")
 
-    async def ready(*a, **k):
+    async def ready(*a: Any, **k: Any) -> Relay:
         calls.append("start")
         return Relay()
 
@@ -250,18 +262,22 @@ def test_ssh_preserves_successful_relay_and_explicit_no_relay(
 @pytest.mark.parametrize("defer_to_owner", [True, False], ids=["owner", "direct"])
 @pytest.mark.parametrize("failure", ["missing", "wrong-service", "transport"])
 def test_ssh_refuses_unserved_relay_before_downstream_work(
-    monkeypatch, harness, capsys, defer_to_owner, failure,
-):
+    monkeypatch: pytest.MonkeyPatch,
+    harness: types.SimpleNamespace,
+    capsys: pytest.CaptureFixture[str],
+    defer_to_owner: bool,
+    failure: str,
+) -> None:
     import agent_codespaces.relay_launch as relay_launch
 
-    probes = []
+    probes: list[tuple[str, str, dict[str, Any]]] = []
     relay = types.SimpleNamespace(stop=AsyncMock())
     monkeypatch.setattr(owner, "should_defer_to_owner", lambda *a, **k: defer_to_owner)
     monkeypatch.setattr(m, "_start_supervised_relay", AsyncMock(return_value=relay))
     monkeypatch.setattr(relay_launch, "DEFAULT_RELAY_SERVING_TIMEOUT", 0.3)
     monkeypatch.setattr(relay_launch, "_RELAY_SERVING_POLL_INTERVAL", 0.01)
 
-    async def run(name, command, **kwargs):
+    async def run(name: str, command: str, **kwargs: Any) -> types.SimpleNamespace:
         probes.append((name, command, kwargs))
         if failure == "transport":
             raise ConnectionError("probe transport unavailable")
@@ -271,7 +287,7 @@ def test_ssh_refuses_unserved_relay_before_downstream_work(
             stderr="", timed_out=False,
         )
 
-    async def downstream(*a, **k):
+    async def downstream(*a: Any, **k: Any) -> bool:
         pytest.fail("unserved relay reached downstream work")
 
     monkeypatch.setattr(harness.manager, "exec_command", run)
@@ -294,8 +310,8 @@ def test_ssh_refuses_unserved_relay_before_downstream_work(
 
 @pytest.mark.parametrize("defer_to_owner", [True, False], ids=["owner", "direct"])
 def test_ssh_retries_transient_relay_probe_until_serving(
-    monkeypatch, harness, defer_to_owner,
-):
+    monkeypatch: pytest.MonkeyPatch, harness: types.SimpleNamespace, defer_to_owner: bool,
+) -> None:
     import agent_codespaces.relay_launch as relay_launch
 
     attempts = 0
@@ -305,7 +321,7 @@ def test_ssh_retries_transient_relay_probe_until_serving(
     monkeypatch.setattr(relay_launch, "DEFAULT_RELAY_SERVING_TIMEOUT", 2.0)
     monkeypatch.setattr(relay_launch, "_RELAY_SERVING_POLL_INTERVAL", 0.01)
 
-    async def run(name, command, **kwargs):
+    async def run(name: str, command: str, **kwargs: Any) -> types.SimpleNamespace:
         nonlocal attempts
         attempts += 1
         if attempts < 3:
@@ -319,14 +335,16 @@ def test_ssh_retries_transient_relay_probe_until_serving(
     assert relay.stop.await_count == (0 if defer_to_owner else 1)
 
 
-def test_ssh_defers_and_adopts_owner_active_relay_port(monkeypatch, harness):
+def test_ssh_defers_and_adopts_owner_active_relay_port(
+    monkeypatch: pytest.MonkeyPatch, harness: types.SimpleNamespace,
+) -> None:
     """When Connection Owner already serves a CodeSpace on an earlier listen
     port after agent-bridge restarted on a new ephemeral port, ssh adopts the
     Owner's active listen port for both the readiness probe and remote env."""
-    probes = []
+    probes: list[str] = []
     monkeypatch.setattr(owner, "owner_relay_port", lambda name: 51111 if name == "cs-test" else None)
 
-    async def run(name, command, **kwargs):
+    async def run(name: str, command: str, **kwargs: Any) -> types.SimpleNamespace:
         probes.append(command)
         return types.SimpleNamespace(exit_code=0, stdout="OK\n", stderr="", timed_out=False)
 
@@ -339,8 +357,8 @@ def test_ssh_defers_and_adopts_owner_active_relay_port(monkeypatch, harness):
 
 @pytest.mark.parametrize("defer_to_owner", [True, False], ids=["owner", "direct"])
 def test_ssh_cancelled_protocol_probe_preserves_cleanup(
-    monkeypatch, harness, defer_to_owner,
-):
+    monkeypatch: pytest.MonkeyPatch, harness: types.SimpleNamespace, defer_to_owner: bool,
+) -> None:
     relay = types.SimpleNamespace(stop=AsyncMock())
     monkeypatch.setattr(owner, "should_defer_to_owner", lambda *a, **k: defer_to_owner)
     monkeypatch.setattr(m, "_start_supervised_relay", AsyncMock(return_value=relay))
@@ -348,7 +366,7 @@ def test_ssh_cancelled_protocol_probe_preserves_cleanup(
         harness.manager, "exec_command", AsyncMock(side_effect=asyncio.CancelledError),
     )
 
-    async def downstream(*a, **k):
+    async def downstream(*a: Any, **k: Any) -> bool:
         pytest.fail("cancelled protocol probe reached downstream work")
 
     monkeypatch.setattr(m, "_check_cross_harness_fence", downstream)

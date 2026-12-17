@@ -56,8 +56,7 @@ def test_published_live_relay_port_discovers_same_cell_and_sibling_app_root(
     (cell_bridge / "relay-port").write_text("55202", encoding="utf-8")
     monkeypatch.setenv("COPILOT_EXTENSIONS_CONTEXT", str(cell / "receipt.json"))
     monkeypatch.setattr(
-        relay_ensure.worktrees,
-        "validate_context",
+        "agent_codespaces.worktrees.validate_context",
         lambda: {"cellRoot": str(cell), "pluginRoot": str(cell / "plugins" / "agent-codespaces")},
     )
     monkeypatch.setattr(relay_launch, "relay_listening", lambda port: port == 55202)
