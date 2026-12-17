@@ -20,7 +20,7 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
-from .planning import PlanError, integer
+from .planning import PlanError, canonical, decode, integer
 
 _HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 _SHA256 = re.compile(r"sha256:[0-9a-f]{64}\Z")
@@ -78,6 +78,46 @@ def verify_rootless_podman_socket(socket_path: object) -> str:
     if not 1000 <= uid < 65534:
         raise PlanError("Podman socket UID must be a non-root user UID")
     return socket_path
+
+
+def verify_podman_engine_observation(
+    raw: object,
+    *,
+    expected_socket: str,
+    expected_server_public_key: str | None = None,
+) -> dict[str, Any]:
+    """Authenticate target-host rootless Podman engine, UID, socket, and Periphery key evidence."""
+    verify_rootless_podman_socket(expected_socket)
+    if type(raw) is not bytes or not raw:
+        raise PlanError("Podman workload requires canonical engine_observation JSON bytes")
+    parsed = decode(raw)
+    if not isinstance(parsed, dict) or canonical(parsed) != raw:
+        raise PlanError("Podman engine_observation must be canonical JSON bytes")
+    required = {"engine", "rootless", "uid", "socket", "server_public_key"}
+    if set(parsed) != required:
+        raise PlanError("Podman engine_observation has missing or unsupported fields")
+    if parsed["engine"] != "podman":
+        raise PlanError("Podman engine_observation must attest engine='podman'")
+    if parsed["rootless"] is not True:
+        raise PlanError("Podman engine_observation must attest rootless=True")
+    uid = parsed["uid"]
+    if type(uid) is not int or not 1000 <= uid < 65534:
+        raise PlanError("Podman engine_observation uid must be a non-root user UID")
+    socket_path = verify_rootless_podman_socket(parsed["socket"])
+    if socket_path != expected_socket or not socket_path.startswith(f"/run/user/{uid}/"):
+        raise PlanError("Podman engine_observation socket or uid differs from selected podman_socket")
+    pub_key = parsed["server_public_key"]
+    if type(pub_key) is not str or not pub_key or any(ord(ch) < 32 for ch in pub_key):
+        raise PlanError("Podman engine_observation server_public_key is invalid")
+    if expected_server_public_key is not None and pub_key != expected_server_public_key:
+        raise PlanError("Podman engine_observation server_public_key differs from live Periphery identity")
+    return {
+        "engine": "podman",
+        "rootless": True,
+        "uid": uid,
+        "socket": socket_path,
+        "server_public_key": pub_key,
+    }
 
 
 def verify_podman_container_limits(
@@ -495,6 +535,7 @@ __all__ = [
     "mount_matches_selinux_mode",
     "normalize_image_digest",
     "verify_podman_container_limits",
+    "verify_podman_engine_observation",
     "verify_podman_image_digest",
     "verify_podman_periphery_readback",
     "verify_podman_volume_identity",

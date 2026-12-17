@@ -22,6 +22,7 @@ from fleet_manager.planning import PlanError, canonical, digest
 from fleet_manager.podman_verifier import (
     normalize_image_digest,
     verify_podman_container_limits,
+    verify_podman_engine_observation,
     verify_podman_image_digest,
     verify_podman_periphery_readback,
     verify_podman_volume_identity,
@@ -58,6 +59,42 @@ def podman_volume(name: str, *, user: str = "svc-example") -> dict[str, Any]:
         "Mountpoint": f"/home/{user}/.local/share/containers/storage/volumes/{name}/_data",
         "Labels": {},
     }
+
+
+def config_materialization(
+    source_path: str,
+    *,
+    approved_root: str = APPROVED_CONFIG_ROOT,
+    real_path: str | None = None,
+    real_approved_root: str | None = None,
+    symlink_free: bool = True,
+    sha256: str = "a" * 64,
+) -> bytes:
+    return canonical({
+        "source_path": source_path,
+        "real_path": source_path if real_path is None else real_path,
+        "approved_root": approved_root,
+        "real_approved_root": approved_root if real_approved_root is None else real_approved_root,
+        "symlink_free": symlink_free,
+        "sha256": sha256,
+    })
+
+
+def podman_engine_observation(
+    *,
+    engine: str = "podman",
+    rootless: bool = True,
+    uid: int = 1000,
+    socket: str = PODMAN_SOCK,
+    server_public_key: str = "existing-physical-server-key",
+) -> bytes:
+    return canonical({
+        "engine": engine,
+        "rootless": rootless,
+        "uid": uid,
+        "socket": socket,
+        "server_public_key": server_public_key,
+    })
 
 
 def _new_backend() -> Any:
@@ -650,13 +687,52 @@ def test_spec_validation_refuses_interpolation_unsafe_mounts_secrets_and_missing
             volume_record=sample_vol_bytes, retention="delete-on-remove",
         )
 
-    # ConfigMountSpec requires approved_root containment and refuses sensitive segments
+    # ConfigMountSpec requires approved_root containment, target-host materialization, and refuses sensitive segments
+    valid_mat = config_materialization("/srv/configs/example-stack/app.toml")
     with pytest.raises(PlanError, match="read-only"):
         ConfigMountSpec(
             source_path="/srv/configs/example-stack/app.toml",
             target_path="/app/app.toml",
             approved_root=APPROVED_CONFIG_ROOT,
+            materialization_record=valid_mat,
             read_only=False,
+        )
+    # Missing / empty materialization_record, symlink_free=False, or symlink escaping approved_root refused
+    with pytest.raises(PlanError, match="materialization_record"):
+        ConfigMountSpec(
+            source_path="/srv/configs/example-stack/app.toml",
+            target_path="/app/app.toml",
+            approved_root=APPROVED_CONFIG_ROOT,
+            materialization_record=b"",
+        )
+    with pytest.raises(PlanError, match="symlink_free"):
+        ConfigMountSpec(
+            source_path="/srv/configs/example-stack/app.toml",
+            target_path="/app/app.toml",
+            approved_root=APPROVED_CONFIG_ROOT,
+            materialization_record=config_materialization(
+                "/srv/configs/example-stack/app.toml", symlink_free=False,
+            ),
+        )
+    with pytest.raises(PlanError, match="secret|escapes|differs"):
+        ConfigMountSpec(
+            source_path="/srv/configs/example-stack/app.toml",
+            target_path="/app/app.toml",
+            approved_root=APPROVED_CONFIG_ROOT,
+            materialization_record=config_materialization(
+                "/srv/configs/example-stack/app.toml",
+                real_path="/home/svc-example/.aws/credentials",
+            ),
+        )
+    with pytest.raises(PlanError, match="escapes|differs"):
+        ConfigMountSpec(
+            source_path="/srv/configs/example-stack/app.toml",
+            target_path="/app/app.toml",
+            approved_root=APPROVED_CONFIG_ROOT,
+            materialization_record=config_materialization(
+                "/srv/configs/example-stack/app.toml",
+                real_path="/srv/other-stack/app.toml",
+            ),
         )
     # Outside or equal to approved_root refused
     with pytest.raises(PlanError, match="strictly inside approved_root"):
@@ -664,12 +740,14 @@ def test_spec_validation_refuses_interpolation_unsafe_mounts_secrets_and_missing
             source_path="/srv/other-stack/app.toml",
             target_path="/app/app.toml",
             approved_root=APPROVED_CONFIG_ROOT,
+            materialization_record=config_materialization("/srv/other-stack/app.toml"),
         )
     with pytest.raises(PlanError, match="strictly inside approved_root"):
         ConfigMountSpec(
             source_path=APPROVED_CONFIG_ROOT,
             target_path="/app/app.toml",
             approved_root=APPROVED_CONFIG_ROOT,
+            materialization_record=config_materialization(APPROVED_CONFIG_ROOT),
         )
     # /run, /run/user, and /var/run forbidden as approved_root or source_path
     for run_root, run_src in (
@@ -683,6 +761,7 @@ def test_spec_validation_refuses_interpolation_unsafe_mounts_secrets_and_missing
                 source_path=run_src,
                 target_path="/app/config.toml",
                 approved_root=run_root,
+                materialization_record=config_materialization(run_src, approved_root=run_root),
             )
 
     for bad_source in (
@@ -705,6 +784,7 @@ def test_spec_validation_refuses_interpolation_unsafe_mounts_secrets_and_missing
                 source_path=bad_source,
                 target_path="/app/config.toml",
                 approved_root=APPROVED_CONFIG_ROOT,
+                materialization_record=config_materialization(bad_source),
             )
 
     # CompanionServiceSpec refuses mutable tag, secret env vars, AND '$' Compose interpolation
@@ -769,6 +849,7 @@ def test_podman_multi_container_extra_volumes_and_config_mounts_end_to_end(
             source_path="/srv/configs/example-stack/app.toml",
             target_path="/app/config/app.toml",
             approved_root=APPROVED_CONFIG_ROOT,
+            materialization_record=config_materialization("/srv/configs/example-stack/app.toml"),
             read_only=True,
             selinux_mode="Z",
         )
@@ -801,6 +882,7 @@ def test_podman_multi_container_extra_volumes_and_config_mounts_end_to_end(
             base_rig.selected,
             runtime_engine="podman",
             podman_socket=PODMAN_SOCK,
+            engine_observation=podman_engine_observation(),
             home_volume=canonical(backend.volumes["home-a"]),
             workspace_volume=canonical(backend.volumes["workspace-a"]),
             image_id=RAW_IMAGE_HEX,
@@ -808,13 +890,25 @@ def test_podman_multi_container_extra_volumes_and_config_mounts_end_to_end(
             config_mounts=(cfg_mount,),
             companion_services=(comp_a, comp_b),
         )
-        # Mutating an extra volume's CreatedAt MUST change deployment_digest
+        # Mutating an extra volume's CreatedAt or a config materialization sha256 MUST change deployment_digest
         mutated_cache = {**backend.volumes["cache-a"], "CreatedAt": "2026-07-01T00:00:00Z"}
         alt_selection = replace(
             base_rig.selected,
             extra_volumes=(replace(extra_vol, volume_record=canonical(mutated_cache)),),
         )
         assert alt_selection.deployment_digest != base_rig.selected.deployment_digest
+        alt_cfg_selection = replace(
+            base_rig.selected,
+            config_mounts=(
+                replace(
+                    cfg_mount,
+                    materialization_record=config_materialization(
+                        "/srv/configs/example-stack/app.toml", sha256="b" * 64,
+                    ),
+                ),
+            ),
+        )
+        assert alt_cfg_selection.deployment_digest != base_rig.selected.deployment_digest
 
         base_rig.admit_selection()
         compose = base_rig.selected.compose()
@@ -851,6 +945,7 @@ def test_extra_volume_drift_refuses_before_any_write(tmp_path: Path, harness: An
             rig.selected,
             runtime_engine="podman",
             podman_socket=PODMAN_SOCK,
+            engine_observation=podman_engine_observation(),
             home_volume=canonical(backend.volumes["home-a"]),
             workspace_volume=canonical(backend.volumes["workspace-a"]),
             image_id=RAW_IMAGE_HEX,
@@ -862,6 +957,39 @@ def test_extra_volume_drift_refuses_before_any_write(tmp_path: Path, harness: An
         with pytest.raises(PlanError, match="persistent volume changed"):
             rig.run()
         assert backend.writes == []
+
+
+def test_podman_engine_observation_validation_and_live_periphery_key_binding() -> None:
+    obs = podman_engine_observation()
+    verified = verify_podman_engine_observation(
+        obs, expected_socket=PODMAN_SOCK, expected_server_public_key="existing-physical-server-key",
+    )
+    assert verified["rootless"] is True
+    assert verified["uid"] == 1000
+
+    # Missing, non-podman, rootful, root UID, mismatched socket/uid, and wrong pubkey fail closed
+    with pytest.raises(PlanError, match="engine_observation"):
+        verify_podman_engine_observation(None, expected_socket=PODMAN_SOCK)
+    with pytest.raises(PlanError, match="engine='podman'"):
+        verify_podman_engine_observation(
+            podman_engine_observation(engine="docker"), expected_socket=PODMAN_SOCK,
+        )
+    with pytest.raises(PlanError, match="rootless=True"):
+        verify_podman_engine_observation(
+            podman_engine_observation(rootless=False), expected_socket=PODMAN_SOCK,
+        )
+    with pytest.raises(PlanError, match="non-root user UID"):
+        verify_podman_engine_observation(
+            podman_engine_observation(uid=0), expected_socket=PODMAN_SOCK,
+        )
+    with pytest.raises(PlanError, match="differs from selected podman_socket"):
+        verify_podman_engine_observation(
+            podman_engine_observation(uid=2000, socket=PODMAN_SOCK), expected_socket=PODMAN_SOCK,
+        )
+    with pytest.raises(PlanError, match="differs from live Periphery identity"):
+        verify_podman_engine_observation(
+            obs, expected_socket=PODMAN_SOCK, expected_server_public_key="rotated-other-key",
+        )
 
 
 @pytest.mark.parametrize("companion_stopped", [False, True])
@@ -884,6 +1012,7 @@ def test_incumbent_checks_all_companion_services_before_skipping_deploy(
             rig.selected,
             runtime_engine="podman",
             podman_socket=PODMAN_SOCK,
+            engine_observation=podman_engine_observation(),
             home_volume=canonical(backend.volumes["home-a"]),
             workspace_volume=canonical(backend.volumes["workspace-a"]),
             image_id=RAW_IMAGE_HEX,
@@ -925,11 +1054,24 @@ def test_companion_dag_cycle_overlapping_mounts_and_socket_refusals(
     with protocol(backend) as endpoint:
         rig = _new_rig(tmp_path, harness, backend, endpoint)
 
-        # Podman selection without podman_socket refused; Docker selection with podman_socket refused
+        # Podman selection without podman_socket or engine_observation refused; Docker refuses both
         with pytest.raises(PlanError, match="podman_socket"):
             replace(rig.selected, runtime_engine="podman", podman_socket=None)
+        with pytest.raises(PlanError, match="engine_observation"):
+            replace(
+                rig.selected,
+                runtime_engine="podman",
+                podman_socket=PODMAN_SOCK,
+                engine_observation=None,
+            )
         with pytest.raises(PlanError, match="Docker workload cannot supply"):
             replace(rig.selected, runtime_engine="docker", podman_socket=PODMAN_SOCK)
+        with pytest.raises(PlanError, match="Docker workload cannot supply"):
+            replace(
+                rig.selected,
+                runtime_engine="docker",
+                engine_observation=podman_engine_observation(),
+            )
 
         # Cycle: sidecar-a -> sidecar-b -> sidecar-a
         cyc_a = CompanionServiceSpec(
@@ -970,6 +1112,7 @@ def test_companion_dag_cycle_overlapping_mounts_and_socket_refusals(
                 rig.selected,
                 extra_volumes=(VolumeMountSpec(name="extra-a", mount_path="/workspaces/sub", volume_record=extra_rec),),
             )
+        app_mat = config_materialization("/srv/configs/example-stack/app.toml")
         with pytest.raises(PlanError, match="non-overlapping"):
             replace(
                 rig.selected,
@@ -979,6 +1122,7 @@ def test_companion_dag_cycle_overlapping_mounts_and_socket_refusals(
                         source_path="/srv/configs/example-stack/app.toml",
                         target_path="/app/config/app.toml",
                         approved_root=APPROVED_CONFIG_ROOT,
+                        materialization_record=app_mat,
                     ),
                 ),
             )
@@ -1006,6 +1150,7 @@ def test_companion_dag_cycle_overlapping_mounts_and_socket_refusals(
                             source_path="/srv/configs/example-stack/app.toml",
                             target_path=reserved_target,
                             approved_root=APPROVED_CONFIG_ROOT,
+                            materialization_record=app_mat,
                         ),
                     ),
                 )
@@ -1018,6 +1163,7 @@ def test_companion_dag_cycle_overlapping_mounts_and_socket_refusals(
                     source_path="/srv/configs/example-stack/app.toml",
                     target_path="/run/app/app.toml",
                     approved_root=APPROVED_CONFIG_ROOT,
+                    materialization_record=app_mat,
                 ),
             ),
         )
@@ -1028,12 +1174,14 @@ def test_companion_dag_cycle_overlapping_mounts_and_socket_refusals(
             source_path="/srv/configs/example-stack/shared",
             target_path="/app/shared",
             approved_root=APPROVED_CONFIG_ROOT,
+            materialization_record=config_materialization("/srv/configs/example-stack/shared"),
             selinux_mode="Z",
         )
         companion_overlap_cfg = ConfigMountSpec(
             source_path="/srv/configs/example-stack/shared/app.toml",
             target_path="/sidecar/app.toml",
             approved_root=APPROVED_CONFIG_ROOT,
+            materialization_record=config_materialization("/srv/configs/example-stack/shared/app.toml"),
             selinux_mode="z",
         )
         comp_sharing = CompanionServiceSpec(

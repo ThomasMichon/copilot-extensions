@@ -8,7 +8,11 @@ from dataclasses import dataclass
 from typing import Any
 
 from .planning import PlanError, canonical, decode, digest, integer
-from .podman_verifier import mount_matches_selinux_mode, normalize_image_digest
+from .podman_verifier import (
+    mount_matches_selinux_mode,
+    normalize_image_digest,
+    verify_podman_periphery_readback,
+)
 
 MAX_EXTRA_VOLUMES = 16
 MAX_CONFIG_MOUNTS = 32
@@ -211,6 +215,51 @@ class VolumeMountSpec:
         }
 
 
+def _check_config_source_path(candidate: str, label: str) -> None:
+    if candidate == "/" or _matches_prefix(candidate, _FORBIDDEN_SOURCE_PREFIXES):
+        raise PlanError(f"Config mount {label} targets a forbidden host root or system path")
+    parts = [part for part in candidate.split("/") if part]
+    if parts and parts[0] == "home" and len(parts) <= 2:
+        raise PlanError(f"Config mount {label} cannot bind an entire home directory")
+    if _contains_secret_path(candidate):
+        raise PlanError("Config mount refuses .env, secret, key, credential, or socket paths")
+
+
+def _validate_config_materialization(raw: object, *, source: str, root: str) -> dict[str, Any]:
+    if type(raw) is not bytes or not raw:
+        raise PlanError("Config mount requires canonical target-host materialization_record JSON bytes")
+    parsed = decode(raw)
+    if not isinstance(parsed, dict) or canonical(parsed) != raw:
+        raise PlanError("Config mount materialization_record must be canonical JSON bytes")
+    required = {
+        "source_path",
+        "real_path",
+        "approved_root",
+        "real_approved_root",
+        "symlink_free",
+        "sha256",
+    }
+    if set(parsed) != required:
+        raise PlanError("Config mount materialization_record has missing or unsupported fields")
+    if parsed["symlink_free"] is not True:
+        raise PlanError("Config mount materialization_record must attest symlink_free=True")
+    file_sha = parsed["sha256"]
+    if type(file_sha) is not str or not re.fullmatch(r"[0-9a-f]{64}", file_sha):
+        raise PlanError("Config mount materialization_record sha256 must be a 64-hex digest")
+    real_root = _validate_posix_path(parsed["real_approved_root"], "Config mount real_approved_root")
+    real_path = _validate_posix_path(parsed["real_path"], "Config mount real_path")
+    _check_config_source_path(real_root, "real_approved_root")
+    _check_config_source_path(real_path, "real_path")
+    if not real_path.startswith(real_root + "/"):
+        raise PlanError("Config mount real_path escapes real_approved_root")
+    if (parsed["source_path"] != source
+            or parsed["approved_root"] != root
+            or real_root != root
+            or real_path != source):
+        raise PlanError("Config mount materialization_record real_path differs from symlink-free source_path")
+    return parsed
+
+
 @dataclass(frozen=True)
 class ConfigMountSpec:
     """Read-only bind mount for rendered non-secret configuration inside an approved root."""
@@ -218,6 +267,7 @@ class ConfigMountSpec:
     source_path: str
     target_path: str
     approved_root: str
+    materialization_record: bytes
     read_only: bool = True
     selinux_mode: str = "Z"
 
@@ -229,20 +279,15 @@ class ConfigMountSpec:
             raise PlanError("Config mount must be strictly read-only")
         if self.selinux_mode not in _ALLOWED_SELINUX:
             raise PlanError("Config mount selinux_mode must be 'Z', 'z', or 'none'")
-        for candidate, label in ((root, "approved_root"), (source, "source_path")):
-            if candidate == "/" or _matches_prefix(candidate, _FORBIDDEN_SOURCE_PREFIXES):
-                raise PlanError(f"Config mount {label} targets a forbidden host root or system path")
-            parts = [part for part in candidate.split("/") if part]
-            if parts and parts[0] == "home" and len(parts) <= 2:
-                raise PlanError(f"Config mount {label} cannot bind an entire home directory")
+        _check_config_source_path(root, "approved_root")
+        _check_config_source_path(source, "source_path")
         if not source.startswith(root + "/"):
             raise PlanError("Config mount source_path must be strictly inside approved_root")
         if target == "/" or _matches_prefix(target, _FORBIDDEN_TARGET_PREFIXES):
             raise PlanError("Config mount target_path targets a forbidden container system path")
-        if (_contains_secret_path(root)
-                or _contains_secret_path(source)
-                or _contains_secret_path(target)):
+        if _contains_secret_path(target):
             raise PlanError("Config mount refuses .env, secret, key, credential, or socket paths")
+        _validate_config_materialization(self.materialization_record, source=source, root=root)
 
     def compose_entry(self) -> dict[str, Any]:
         bind_opts: dict[str, Any] = {"create_host_path": False}
@@ -263,6 +308,7 @@ class ConfigMountSpec:
             "approved_root": self.approved_root,
             "read_only": self.read_only,
             "selinux_mode": self.selinux_mode,
+            "materialization_record_sha256": digest(decode(self.materialization_record)),
         }
 
 
@@ -555,6 +601,67 @@ def verify_docker_service_container(
         raise PlanError("Komodo current workload config mounts are incomplete")
 
 
+def verify_stack_service_container(
+    value: dict[str, Any],
+    *,
+    runtime_engine: str,
+    podman_socket: str | None,
+    service: str,
+    image: dict[str, Any],
+    expected_image: str,
+    expected_image_id: str,
+    expected_cpu_millis: int,
+    expected_memory_bytes: int,
+    expected_owner: str,
+    expected_project: str,
+    expected_volumes: dict[str, tuple[str, str, bool]],
+    expected_config_mounts: dict[str, tuple[str, str]],
+    expected_extra_env: dict[str, str] | None = None,
+    periphery: dict[str, Any] | None = None,
+    trusted_systemd: bool = False,
+    ready: bool = True,
+) -> None:
+    """Dispatch single-service readback verification to Podman or Docker verifier."""
+    if runtime_engine == "podman":
+        if podman_socket is None:
+            raise PlanError("Komodo Podman workload requires explicit rootless podman_socket evidence")
+        verify_podman_periphery_readback(
+            value,
+            image=image,
+            expected_image=expected_image,
+            expected_image_id=expected_image_id,
+            expected_cpu_millis=expected_cpu_millis,
+            expected_memory_bytes=expected_memory_bytes,
+            expected_owner=expected_owner,
+            expected_project=expected_project,
+            expected_service=service,
+            expected_volumes=expected_volumes,
+            podman_socket=podman_socket,
+            expected_config_mounts=expected_config_mounts,
+            expected_extra_env=expected_extra_env,
+            periphery=periphery,
+            trusted_systemd=trusted_systemd,
+            ready=ready,
+        )
+        return
+    verify_docker_service_container(
+        value,
+        image=image,
+        expected_image=expected_image,
+        expected_image_id=expected_image_id,
+        expected_cpu_millis=expected_cpu_millis,
+        expected_memory_bytes=expected_memory_bytes,
+        expected_owner=expected_owner,
+        expected_project=expected_project,
+        expected_service=service,
+        expected_volumes=expected_volumes,
+        expected_config_mounts=expected_config_mounts,
+        expected_extra_env=expected_extra_env,
+        trusted_systemd=trusted_systemd,
+        ready=ready,
+    )
+
+
 __all__ = [
     "MAX_COMPANION_SERVICES",
     "MAX_CONFIG_MOUNTS",
@@ -569,4 +676,5 @@ __all__ = [
     "validate_service_mounts",
     "validate_shared_config_mounts",
     "verify_docker_service_container",
+    "verify_stack_service_container",
 ]

@@ -24,14 +24,14 @@ from .komodo_workload_specs import (
     validate_companion_dag,
     validate_service_mounts,
     validate_shared_config_mounts,
-    verify_docker_service_container,
+    verify_stack_service_container,
 )
 from .node_journal import NodeJournal
 from .operations import OperationIntent, TargetReceipt
 from .planning import PlanError, canonical, decode, digest, identifier, integer
 from .podman_verifier import (
     normalize_image_digest,
-    verify_podman_periphery_readback,
+    verify_podman_engine_observation,
     verify_podman_volume_identity,
     verify_rootless_podman_socket,
 )
@@ -113,6 +113,7 @@ class KomodoWorkloadSelection:
     seconds: int = 30
     runtime_engine: str = "docker"
     podman_socket: str | None = None
+    engine_observation: bytes | None = None
     extra_volumes: tuple[VolumeMountSpec, ...] = ()
     config_mounts: tuple[ConfigMountSpec, ...] = ()
     companion_services: tuple[CompanionServiceSpec, ...] = ()
@@ -132,8 +133,10 @@ class KomodoWorkloadSelection:
             if self.podman_socket is None:
                 raise PlanError("Komodo Podman workload requires explicit rootless podman_socket evidence")
             verify_rootless_podman_socket(self.podman_socket)
-        elif self.podman_socket is not None:
-            raise PlanError("Komodo Docker workload cannot supply a podman_socket")
+            if self.engine_observation is None:
+                raise PlanError("Komodo Podman workload requires canonical engine_observation evidence")
+        elif self.podman_socket is not None or self.engine_observation is not None:
+            raise PlanError("Komodo Docker workload cannot supply Podman socket or engine observation")
         for value in (self.fleet, self.installation, self.policy_revision,
                       self.controller, self.custody_ref):
             identifier(value, "Komodo workload owner reference")
@@ -164,7 +167,14 @@ class KomodoWorkloadSelection:
                 or (endpoint.scheme == "http" and endpoint.hostname not in ("127.0.0.1", "::1"))):
             raise PlanError("Komodo requires selected TLS or authenticated loopback publication")
         server = self._record(self.server)
-        server_identity(server)
+        srv_ident = server_identity(server)
+        if self.runtime_engine == "podman":
+            assert self.podman_socket is not None
+            verify_podman_engine_observation(
+                self.engine_observation,
+                expected_socket=self.podman_socket,
+                expected_server_public_key=str(srv_ident["public_key"]),
+            )
         vol_check = _podman_volume_identity if self.runtime_engine == "podman" else volume_identity
         volumes = [vol_check(self._record(raw)) for raw in
                    (self.home_volume, self.workspace_volume)]
@@ -354,6 +364,9 @@ class KomodoWorkloadSelection:
             payload.update(
                 runtime_engine=self.runtime_engine,
                 podman_socket=self.podman_socket,
+                engine_observation_sha256=(
+                    None if self.engine_observation is None else digest(decode(self.engine_observation))
+                ),
                 extra_volumes=[vol.as_dict() for vol in self.extra_volumes],
                 extra_volume_identities=extra_identities,
                 config_mounts=[cm.as_dict() for cm in self.config_mounts],
@@ -524,6 +537,13 @@ class KomodoWorkloadOwner:
                             or periphery.get("docker_connected") is not True
                             or periphery.get("public_key") != server["info"]["public_key"]):
                         raise PlanError("Komodo current Periphery identity differs from selection")
+                    if selected.runtime_engine == "podman":
+                        assert selected.podman_socket is not None
+                        verify_podman_engine_observation(
+                            selected.engine_observation,
+                            expected_socket=selected.podman_socket,
+                            expected_server_public_key=str(periphery["public_key"]),
+                        )
                     vol_check = (
                         _podman_volume_identity
                         if selected.runtime_engine == "podman"
@@ -863,63 +883,6 @@ def _verify_update(value: dict[str, Any], stack: str) -> None:
         raise PlanError("Komodo deployment response is not the original Stack operation")
 
 
-def _verify_service_container(
-    value: dict[str, Any],
-    selected: KomodoWorkloadSelection,
-    *,
-    service: str,
-    image: dict[str, Any],
-    expected_image: str,
-    expected_image_id: str,
-    expected_cpu_millis: int,
-    expected_memory_bytes: int,
-    expected_volumes: dict[str, tuple[str, str, bool]],
-    expected_config_mounts: dict[str, tuple[str, str]],
-    expected_extra_env: dict[str, str] | None = None,
-    periphery: dict[str, Any] | None = None,
-    trusted_systemd: bool = False,
-    ready: bool = True,
-) -> None:
-    if selected.runtime_engine == "podman":
-        if selected.podman_socket is None:
-            raise PlanError("Komodo Podman workload requires explicit rootless podman_socket evidence")
-        verify_podman_periphery_readback(
-            value,
-            image=image,
-            expected_image=expected_image,
-            expected_image_id=expected_image_id,
-            expected_cpu_millis=expected_cpu_millis,
-            expected_memory_bytes=expected_memory_bytes,
-            expected_owner=selected.resource,
-            expected_project=selected.binding.resource,
-            expected_service=service,
-            expected_volumes=expected_volumes,
-            podman_socket=selected.podman_socket,
-            expected_config_mounts=expected_config_mounts,
-            expected_extra_env=expected_extra_env,
-            periphery=periphery,
-            trusted_systemd=trusted_systemd,
-            ready=ready,
-        )
-        return
-    verify_docker_service_container(
-        value,
-        image=image,
-        expected_image=expected_image,
-        expected_image_id=expected_image_id,
-        expected_cpu_millis=expected_cpu_millis,
-        expected_memory_bytes=expected_memory_bytes,
-        expected_owner=selected.resource,
-        expected_project=selected.binding.resource,
-        expected_service=service,
-        expected_volumes=expected_volumes,
-        expected_config_mounts=expected_config_mounts,
-        expected_extra_env=expected_extra_env,
-        trusted_systemd=trusted_systemd,
-        ready=ready,
-    )
-
-
 def _verify_companion_container(
     value: dict[str, Any],
     selected: KomodoWorkloadSelection,
@@ -929,15 +892,18 @@ def _verify_companion_container(
     periphery: dict[str, Any] | None = None,
     ready: bool = True,
 ) -> None:
-    _verify_service_container(
+    verify_stack_service_container(
         value,
-        selected,
+        runtime_engine=selected.runtime_engine,
+        podman_socket=selected.podman_socket,
         service=companion.name,
         image=image,
         expected_image=companion.image,
         expected_image_id=companion.image_id,
         expected_cpu_millis=companion.cpu_millis,
         expected_memory_bytes=companion.memory_bytes,
+        expected_owner=selected.resource,
+        expected_project=selected.binding.resource,
         expected_volumes=expected_volume_map((), companion.volumes),
         expected_config_mounts={
             cm.target_path: (cm.source_path, cm.selinux_mode) for cm in companion.config_mounts
@@ -957,15 +923,18 @@ def _verify_container(
     periphery: dict[str, Any] | None = None,
     ready: bool = True,
 ) -> None:
-    _verify_service_container(
+    verify_stack_service_container(
         value,
-        selected,
+        runtime_engine=selected.runtime_engine,
+        podman_socket=selected.podman_socket,
         service=selected.binding.role,
         image=image,
         expected_image=selected.image,
         expected_image_id=selected.image_id,
         expected_cpu_millis=selected.cpu_millis,
         expected_memory_bytes=selected.memory_bytes,
+        expected_owner=selected.resource,
+        expected_project=selected.binding.resource,
         expected_volumes=expected_volume_map(
             (("/home/vscode", selected.home_volume), ("/workspaces", selected.workspace_volume)),
             selected.extra_volumes,
