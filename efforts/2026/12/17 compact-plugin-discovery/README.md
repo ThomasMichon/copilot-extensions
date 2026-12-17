@@ -8,8 +8,8 @@
 - **Repo:** copilot-extensions
 - **Branch(es):** reviewed changes targeting `dev`
 - **Created:** 2026-12-17
-- **Status:** Active
-- **Vision:** [Harness guidance](../../../visions/harness-guidance/README.md#concise-context-kernel)
+- **Status:** Done
+- **Vision:** [Harness guidance](../../../../visions/harness-guidance/README.md#concise-context-kernel)
 - **Umbrella issue:** [#16730](https://github.com/ThomasMichon/copilot-extensions/issues/16730)
 
 ## Guiding Intent
@@ -31,8 +31,8 @@ One contributor, serial PRs. No consumer changes or installer rollout.
 
 ## Context
 
-The marketplace has 25 entries and 42 rules (69,897 source bytes including
-frontmatter); four entries have no rules. Many command pointers describe
+The baseline had 25 entries and 42 rules (69,897 source bytes including
+frontmatter); four entries had no rules. Many command pointers described
 file loading instead of purpose. The baseline is source size, not billed
 tokens. Keep independent adoption and stable rule IDs.
 
@@ -52,7 +52,7 @@ actual skill or extension for a plugin without a public CLI.
 
 - [x] Verify each plugin independently against its shipped command or capability surface, including related repos, machines, Bridge and Dispatch.
 - [x] Compare rule bytes against baseline, validate rule syntax and discovery, and check exact-session pointers and existing behavior contracts.
-- [ ] Check install contract and changefiles; verify review, required CI and merge.
+- [x] Check install contract and changefiles; verify review, required CI and merge.
 
 ## Proposal
 
@@ -62,5 +62,6 @@ settings or deployment. Revert the implementation through review if needed.
 
 ## Journal
 
+- [2026-12-17: Review and completion](journal/2026/12.17%20completion.md)
 - [2026-12-17: Discovery delivery](journal/2026/12.17%20discovery.md)
 - [2026-12-17: Baseline and boundaries](journal/2026/12.17%20baseline.md)
