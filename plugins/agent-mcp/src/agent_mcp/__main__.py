@@ -560,7 +560,11 @@ def _cmd_materialize(args: argparse.Namespace) -> int:
         print("agent-mcp materialize: upstream advertised no tools", file=sys.stderr)
         return 1
 
-    server = _materialize.server_name_for(cfg, args.server_name)
+    server = _materialize.server_name_for(
+        cfg,
+        args.server_name,
+        per_repo=bool(cfg.owner_repo) and not args.server_name,
+    )
     dest = Path(args.dest).expanduser() if args.dest else _materialize.default_dest()
     server_dir = dest / server
     bridge_ref = (
@@ -570,6 +574,8 @@ def _cmd_materialize(args: argparse.Namespace) -> int:
         server_dir, plan, server=server, bridge_ref=bridge_ref,
         version=__version__, windows=args.windows,
         source_digest=_materialize.bridge_source_digest(cfg),
+        owner_repo=cfg.owner_repo,
+        owner_repo_root=str(cfg.owner_repo_root) if cfg.owner_repo_root else None,
     )
     if not args.quiet:
         print(f"materialized {len(plan)} tool(s) -> {server_dir}")
