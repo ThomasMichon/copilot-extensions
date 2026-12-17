@@ -460,19 +460,14 @@ class LeaseSweepSession:
                 verdict = True if status == "terminal" else None
         elif _is_bare_uuid(cleaned):
             # Legacy bare-UUID task claim (e.g. context-handoff tasks).
-            primary = self._probe_task_namespace("dispatch-task", cleaned)
-            primary_class = self._classify_provider_status(primary)
-            if primary_class == "terminal":
-                verdict = True
-            elif primary_class == "non-terminal":
-                verdict = None
-            else:
-                # When default dispatch-task is unavailable or requires explicit
-                # authority, require EVERY explicit authority (local AND central)
-                # to be registered and to confirm either terminal state or
-                # confirmed absence (never unavailable/unknown/non-terminal).
-                providers_map = self._discover_providers()
-                if all(ns in providers_map for ns in _EXPLICIT_TASK_NAMESPACES):
+            # When any explicit authority provider is registered, reconcile BOTH
+            # explicit authorities (local AND central) rather than trusting an
+            # unqualified default response that may hide a live task at the
+            # other authority.
+            providers_map = self._discover_providers()
+            explicit_present = [ns for ns in _EXPLICIT_TASK_NAMESPACES if ns in providers_map]
+            if explicit_present:
+                if len(explicit_present) == len(_EXPLICIT_TASK_NAMESPACES):
                     classes = [
                         self._classify_provider_status(
                             self._probe_task_namespace(ns, cleaned),
@@ -485,6 +480,10 @@ class LeaseSweepSession:
                         and all(cls in ("terminal", "absent") for cls in classes)
                     ):
                         verdict = True
+            elif "dispatch-task" in providers_map:
+                primary = self._probe_task_namespace("dispatch-task", cleaned)
+                if self._classify_provider_status(primary) == "terminal":
+                    verdict = True
 
         self._task_terminal_cache[cleaned] = verdict
         return verdict

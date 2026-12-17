@@ -364,11 +364,16 @@ def test_task_provider_terminal_settles_only_confirmed_completed_or_abandoned(
     uuid_missing = "550e8400-e29b-41d4-a716-446655440005"
 
     responses: dict[str, dict[str, Any]] = {
-        f"dispatch-task:{uuid_done}": {"available": True, "exists": True, "state": "completed"},
-        f"dispatch-task:{uuid_abandoned}": {"available": True, "exists": True, "state": "abandoned"},
-        f"dispatch-task:{uuid_active}": {"available": True, "exists": True, "state": "started"},
-        f"dispatch-task:{uuid_queued}": {"available": True, "exists": True, "state": "queued"},
-        f"dispatch-task:{uuid_missing}": {"available": True, "exists": False},
+        f"dispatch-local-task:{uuid_done}": {"available": True, "exists": True, "state": "completed"},
+        f"dispatch-central-task:{uuid_done}": {"available": True, "exists": False},
+        f"dispatch-local-task:{uuid_abandoned}": {"available": True, "exists": True, "state": "abandoned"},
+        f"dispatch-central-task:{uuid_abandoned}": {"available": True, "exists": False},
+        f"dispatch-local-task:{uuid_active}": {"available": True, "exists": True, "state": "started"},
+        f"dispatch-central-task:{uuid_active}": {"available": True, "exists": False},
+        f"dispatch-local-task:{uuid_queued}": {"available": True, "exists": True, "state": "queued"},
+        f"dispatch-central-task:{uuid_queued}": {"available": True, "exists": False},
+        f"dispatch-local-task:{uuid_missing}": {"available": True, "exists": False},
+        f"dispatch-central-task:{uuid_missing}": {"available": True, "exists": False},
         "dispatch-local-task:t-done": {"available": True, "exists": True, "state": "completed"},
         "dispatch-central-task:t-running": {"available": True, "exists": True, "state": "claimed"},
     }
@@ -1302,3 +1307,79 @@ def test_history_proven_child_spares_surviving_checkout_and_reuses_census_and_in
     assert sweep.safe_of(
         tracking.ResourceClaim(kind="worktree", ref=stale_ref, state="active"), conf,
     ) is None
+
+
+def test_bare_uuid_reconciles_both_explicit_authorities_even_when_default_returns_completed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    uuid_legacy = "550e8400-e29b-41d4-a716-446655440777"
+    responses: dict[str, dict[str, Any]] = {
+        # Legacy default provider says completed, but central still has it queued -> MUST SPARE!
+        f"dispatch-task:{uuid_legacy}": {"available": True, "exists": True, "state": "completed"},
+        f"dispatch-local-task:{uuid_legacy}": {"available": True, "exists": True, "state": "completed"},
+        f"dispatch-central-task:{uuid_legacy}": {"available": True, "exists": True, "state": "queued"},
+    }
+    monkeypatch.setattr(
+        claim_providers, "discover_claim_providers",
+        lambda *_a, **_k: (
+            {
+                "dispatch-task": object(),
+                "dispatch-local-task": object(),
+                "dispatch-central-task": object(),
+            },
+            [],
+        ),
+    )
+    monkeypatch.setattr(
+        claim_providers, "resolve_claim_status",
+        lambda ref, **_k: responses[ref],
+    )
+    assert sweep_lease.LeaseSweepSession(None).task_provider_terminal(uuid_legacy) is None
+
+
+def test_linked_checkout_branch_switch_invalidates_census_and_git_dir_env_is_isolated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import git_repository_environment
+
+    _tdir, conf = _setup_project(tmp_path, monkeypatch)
+    history_file = tmp_path / "claim-history.jsonl"
+    monkeypatch.setattr(claim_history, "history_path", lambda: history_file)
+
+    # Create a fake anchor .git/worktrees/other-wt/HEAD (outside worktree_root).
+    wt_head = tmp_path / ".git" / "worktrees" / "other-wt" / "HEAD"
+    wt_head.parent.mkdir(parents=True)
+    wt_head.write_text("ref: refs/heads/worktree/unrelated\n", encoding="utf-8")
+
+    # Track whether git_ops.git ran inside repository_identity_scope().
+    scoped_flags: list[bool] = []
+    current_branch = {"name": "refs/heads/worktree/unrelated"}
+
+    def _git_spy(*args: Any, **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        scoped_flags.append(git_repository_environment._identity_scoped.get())
+        if args[:2] == ("worktree", "list"):
+            return subprocess.CompletedProcess(
+                list(args), 0,
+                f"worktree /external/other-wt\nbranch {current_branch['name']}\n",
+                "",
+            )
+        return subprocess.CompletedProcess(list(args), 1, "", "")
+
+    monkeypatch.setattr(git_ops, "git", _git_spy)
+    monkeypatch.setenv("GIT_DIR", "/some/unrelated/repo/.git")
+    monkeypatch.setenv("GIT_WORK_TREE", "/some/unrelated/repo")
+
+    ref_a = "worker-a/demo/wt-switched"
+    claim_history.record_worktree_finalized(
+        ref_a, worktree_id="wt-switched", machine="worker-a", project="demo",
+    )
+    _gone, safe = sweep.make_resolvers(conf)
+    claim_a = tracking.ResourceClaim(kind="worktree", ref=ref_a, state="active")
+    assert safe(claim_a) is True
+    assert scoped_flags and all(scoped_flags)
+
+    # Simulate an existing linked checkout outside worktree_root switching its
+    # HEAD onto worktree/wt-switched (mutating nested HEAD, NOT worktrees dir mtime).
+    current_branch["name"] = "refs/heads/worktree/wt-switched"
+    wt_head.write_text("ref: refs/heads/worktree/wt-switched\n", encoding="utf-8")
+    assert safe(claim_a) is None

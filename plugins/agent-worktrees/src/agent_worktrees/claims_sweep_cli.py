@@ -52,6 +52,16 @@ def _local_child_yaml_path(ref: str, config: cfg.Config) -> Path | None:
     return cfg.tracking_dir() / f"{parsed.worktree_id}.yaml"
 
 
+def _child_anchor_path(ref: str, config: cfg.Config) -> str | None:
+    parsed = tracking_claims.parse_claim_ref(ref)
+    if parsed is None:
+        return None
+    repo = sweep_mod.repo_for_project(parsed.project, config)
+    if repo is None:
+        return None
+    return str(repo.anchor) if repo.anchor else None
+
+
 def _record_flipped_history(
     rec: tracking.WorktreeRecord,
     flipped: list[tracking_claims.ResourceClaim],
@@ -185,10 +195,17 @@ def claims_sweep(
         # Pre-lock verdicts apply only to the claim state they judged; a
         # session lease is local, so it is re-judged against the record and
         # activity seen at commit time, never from a stale pre-lock read.
+        from . import sweep_worktree
         verdicts: dict[tuple[str, str, str], tuple[bool | None, bool | None]] = {}
         worktree_guards: dict[
             tuple[str, str, str],
-            tuple[Path | None, bool, tuple[int, int, int, int] | None],
+            tuple[
+                Path | None,
+                bool,
+                tuple[int, int, int, int] | None,
+                str | None,
+                tuple[Any, ...] | None,
+            ],
         ] = {}
         for claim in rec.resources:
             if (
@@ -205,8 +222,15 @@ def claims_sweep(
                 child_path = _local_child_yaml_path(claim.ref, config)
                 child_existed = bool(child_path is not None and child_path.exists())
                 hist_before = _history_stat_sig()
+                anchor_path = _child_anchor_path(claim.ref, config)
+                wt_sig_before = (
+                    sweep_worktree.anchor_worktrees_sig(anchor_path)
+                    if anchor_path else None
+                )
                 verdicts[key] = _judge(claim)
-                worktree_guards[key] = (child_path, child_existed, hist_before)
+                worktree_guards[key] = (
+                    child_path, child_existed, hist_before, anchor_path, wt_sig_before,
+                )
             else:
                 verdicts[key] = _judge(claim)
         fresh: dict[tuple[str, str, str], tuple[bool | None, bool | None]] = {}
@@ -218,9 +242,13 @@ def claims_sweep(
                 if apply and claim.kind == "worktree" and verdict == (True, True):
                     guard = worktree_guards.get(key)
                     if guard is not None:
-                        child_path, child_existed, hist_before = guard
+                        (
+                            child_path, child_existed, hist_before,
+                            anchor_path, wt_sig_before,
+                        ) = guard
                         # Revalidate via stat() only (no Git under the parent lock):
-                        # spare if a pruned child was recreated or the history ledger changed.
+                        # spare if a pruned child was recreated, history changed,
+                        # or any linked checkout's HEAD/worktree assignment moved.
                         if (
                             not child_existed
                             and child_path is not None
@@ -228,6 +256,11 @@ def claims_sweep(
                         ):
                             return (None, None)
                         if _history_stat_sig() != hist_before:
+                            return (None, None)
+                        if (
+                            anchor_path
+                            and sweep_worktree.anchor_worktrees_sig(anchor_path) != wt_sig_before
+                        ):
                             return (None, None)
                 return verdict
             if key not in fresh:

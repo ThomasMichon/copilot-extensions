@@ -16,11 +16,19 @@ Anything that cannot be positively proven returns ``None`` (fail closed).
 from __future__ import annotations
 
 import json
+import os
 import time
 from pathlib import Path
 from typing import Any
 
-from . import claim_history, config as cfg, git_acquisition_budget, git_ops, tracking_claims
+from . import (
+    claim_history,
+    config as cfg,
+    git_acquisition_budget,
+    git_ops,
+    git_repository_environment,
+    tracking_claims,
+)
 
 _UNSAFE_HISTORY_NOTE_TOKENS = ("abandon", "orphan", "fail", "cancel", "error")
 _DEFAULT_HISTORY_FOR_REF = claim_history.history_for_ref
@@ -52,6 +60,80 @@ def _candidate_worktree_refs(
     return tuple(candidates)
 
 
+def _resolve_git_common_dir(anchor: str) -> Path | None:
+    anchor_path = Path(anchor)
+    dot_git = anchor_path / ".git"
+    if dot_git.is_dir():
+        return dot_git
+    if dot_git.is_file():
+        try:
+            text = dot_git.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            return None
+        if text.startswith("gitdir:"):
+            raw = text[7:].strip()
+            git_dir = Path(raw)
+            if not git_dir.is_absolute():
+                git_dir = (anchor_path / git_dir).resolve()
+            commondir = git_dir / "commondir"
+            if commondir.is_file():
+                try:
+                    rel = commondir.read_text(encoding="utf-8", errors="replace").strip()
+                    if rel:
+                        common = Path(rel)
+                        return common if common.is_absolute() else (git_dir / common).resolve()
+                except OSError:
+                    return None
+            return git_dir
+    if (anchor_path / "HEAD").is_file() and (anchor_path / "objects").is_dir():
+        return anchor_path
+    return None
+
+
+def anchor_worktrees_sig(anchor: str) -> tuple[Any, ...] | None:
+    """Stat-only signature of the anchor's HEAD, ``worktrees`` dir, and nested worktree HEADs.
+
+    Captures linked worktree additions/removals AND branch switches on existing
+    linked checkouts (which mutate ``worktrees/<name>/HEAD`` without changing
+    the parent ``worktrees`` directory mtime) with zero Git subprocesses.
+    """
+    git_dir = _resolve_git_common_dir(anchor)
+    if git_dir is None:
+        return None
+    parts: list[Any] = []
+    head_file = git_dir / "HEAD"
+    try:
+        hst = head_file.stat()
+        parts.append(("HEAD", hst.st_dev, hst.st_ino, hst.st_size, hst.st_mtime_ns))
+    except OSError:
+        parts.append(("HEAD", None))
+    wt_dir = git_dir / "worktrees"
+    try:
+        wst = wt_dir.stat()
+        parts.append(("worktrees", wst.st_dev, wst.st_ino, wst.st_mtime_ns))
+    except OSError:
+        return tuple(parts)
+    nested: list[tuple[Any, ...]] = []
+    try:
+        with os.scandir(wt_dir) as it:
+            for entry in it:
+                if not entry.is_dir(follow_symlinks=False):
+                    continue
+                nhead = Path(entry.path) / "HEAD"
+                try:
+                    nst = nhead.stat()
+                    nested.append((
+                        entry.name, nst.st_dev, nst.st_ino, nst.st_size, nst.st_mtime_ns,
+                    ))
+                except OSError:
+                    nested.append((entry.name, None))
+    except OSError:
+        return None
+    nested.sort()
+    parts.extend(nested)
+    return tuple(parts)
+
+
 class WorktreeHistoryIndex:
     """Incrementally refreshed per-sweep index of ``kind='worktree'`` ledger entries.
 
@@ -68,35 +150,29 @@ class WorktreeHistoryIndex:
         self._order: int = 0
         self._latest_by_ref: dict[str, tuple[int, dict[str, Any]]] = {}
         self._unreadable: bool = False
-        # anchor_str -> (worktrees_dir_stat_sig, set[branch_ref] | None)
+        # anchor_str -> (worktrees_and_heads_stat_sig, set[branch_ref] | None)
         self._anchor_census: dict[
-            str, tuple[tuple[int, int, int] | None, set[str] | None],
+            str, tuple[tuple[Any, ...] | None, set[str] | None],
         ] = {}
-
-    @staticmethod
-    def _anchor_worktrees_sig(anchor: str) -> tuple[int, int, int] | None:
-        anchor_path = Path(anchor)
-        for candidate in (anchor_path / ".git" / "worktrees", anchor_path / "worktrees"):
-            try:
-                st = candidate.stat()
-                return (st.st_dev, st.st_ino, st.st_mtime_ns)
-            except OSError:
-                continue
-        return None
 
     def active_branches_for_anchor(self, anchor: str) -> set[str] | None:
         """Bounded, per-sweep cached ``git worktree list --porcelain`` branch set.
 
         Returns ``None`` on error/timeout (caller fails closed). Revalidates
-        against ``.git/worktrees`` stat mtime so mid-sweep creations invalidate.
+        against ``HEAD`` + ``.git/worktrees/*/HEAD`` stat signatures so both new
+        checkouts and branch switches invalidate immediately, and isolates the
+        Git subprocess from inherited ``GIT_DIR`` / ``GIT_WORK_TREE``.
         """
-        sig = self._anchor_worktrees_sig(anchor)
+        sig = anchor_worktrees_sig(anchor)
         cached = self._anchor_census.get(anchor)
         if cached is not None and cached[0] == sig:
             return cached[1]
         try:
-            with git_acquisition_budget.acquisition_budget(
-                time.monotonic() + _CENSUS_BUDGET_SECONDS,
+            with (
+                git_repository_environment.repository_identity_scope(),
+                git_acquisition_budget.acquisition_budget(
+                    time.monotonic() + _CENSUS_BUDGET_SECONDS,
+                ),
             ):
                 listed = git_ops.git(
                     "worktree", "list", "--porcelain",
@@ -311,23 +387,24 @@ def _branch_proves_pruned_child_safe(
     branch = f"refs/heads/worktree/{worktree_id}"
     upstream = f"{repo.remote}/{repo.default_branch}"
     try:
-        # Check cheap branch existence first before running any worktree census.
-        verify = git_ops.git(
-            "rev-parse", "--verify", "--quiet", branch,
-            cwd=repo.anchor, check=False,
-        )
-        if verify.returncode != 0:
-            return None
-        if _checkout_survives_for_pruned_child(
-            worktree_id, branch, repo, history_index=history_index,
-        ):
-            return None
-        from . import finalize as _finalize
+        with git_repository_environment.repository_identity_scope():
+            # Check cheap branch existence first before running any worktree census.
+            verify = git_ops.git(
+                "rev-parse", "--verify", "--quiet", branch,
+                cwd=repo.anchor, check=False,
+            )
+            if verify.returncode != 0:
+                return None
+            if _checkout_survives_for_pruned_child(
+                worktree_id, branch, repo, history_index=history_index,
+            ):
+                return None
+            from . import finalize as _finalize
 
-        if _finalize._is_content_on_upstream(  # type: ignore[attr-defined]
-            branch, upstream, cwd=repo.anchor,
-        ):
-            return True
+            if _finalize._is_content_on_upstream(  # type: ignore[attr-defined]
+                branch, upstream, cwd=repo.anchor,
+            ):
+                return True
     except Exception:
         return None
     return None
