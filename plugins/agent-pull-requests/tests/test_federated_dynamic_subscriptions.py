@@ -1,0 +1,248 @@
+"""Tests for federated vs standalone dynamic subscription parity (M5.4).
+
+Verifies that when ``master.json`` is configured, local ``agent-pull-requests``
+verbs and ``subscribe`` / ``subscriptions`` CLI commands push ``temp``, ``pr``
+(Author/Reviewer lifetime), and whole-repo ``repo`` filter-intent subscriptions
+upstream to the federated gateway; and when unconfigured (or ``--local-only``),
+they run identically standalone with zero network traffic.
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from agent_pull_requests import __main__ as cli
+from agent_pull_requests.dynamic_subscriptions import DynamicSubscriptionStore
+from agent_pull_requests.dynamic_subscriptions_federation import (
+    DYNAMIC_SUBSCRIPTIONS_PROTOCOL,
+    capability_advertisement,
+    validate_ensure_request,
+    validate_list_request,
+    validate_retire_request,
+)
+from agent_pull_requests.master_federation import SCHEMA as MASTER_SCHEMA
+from agent_pull_requests.repo_config import ResolvedRepoConfig
+from agent_pull_requests.repository_contract import PROTOCOL as REPOSITORY_PROTOCOL
+from agent_pull_requests.standalone_subscriptions import (
+    enroll_for_author_lifecycle,
+    enroll_for_read,
+    enroll_for_review_lifecycle,
+    observe_snapshot,
+    retire_for_pr,
+)
+from agent_pull_requests.watch_contract import PRSnapshot
+
+
+class _FakeFederatedMaster:
+    """Minimal loopback master implementing /v1/repositories and /v1/subscriptions."""
+
+    def __init__(self, state_root: Path, *, advertise_subscriptions: bool = True) -> None:
+        self.namespace = "test-fed-ns"
+        self.advertise_subscriptions = advertise_subscriptions
+        self.store = DynamicSubscriptionStore(state_root=state_root, persist=True)
+        self.requests: list[tuple[str, str]] = []
+        owner = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, _fmt: str, *_args: Any) -> None:
+                return
+
+            def _send(self, status: int, body: dict[str, Any]) -> None:
+                raw = json.dumps(body).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self) -> None:
+                owner.requests.append(("GET", self.path))
+                if self.path == "/v1/repositories":
+                    payload: dict[str, Any] = {
+                        "protocol": REPOSITORY_PROTOCOL,
+                        "namespace": owner.namespace,
+                        "repositories": [],
+                    }
+                    if owner.advertise_subscriptions:
+                        payload["dynamic_subscriptions"] = capability_advertisement()
+                    self._send(200, payload)
+                    return
+                self._send(404, {"error": "not_found"})
+
+            def do_POST(self) -> None:
+                owner.requests.append(("POST", self.path))
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                if not owner.advertise_subscriptions:
+                    self._send(404, {"error": "dynamic_subscriptions_unsupported"})
+                    return
+                if body.get("protocol") != DYNAMIC_SUBSCRIPTIONS_PROTOCOL or body.get("namespace") != owner.namespace:
+                    self._send(409, {"error": "subscription_binding_mismatch"})
+                    return
+                req = body["request"]
+                if self.path == "/v1/subscriptions/ensure":
+                    v = validate_ensure_request(req)
+                    res = owner.store.ensure(
+                        scope=v["scope"], repo=v["repo"], protocol=v["protocol"],
+                        perspective=v["perspective"], number=v["number"],
+                        api_base=v["api_base"], subscriber_id=v["subscriber_id"],
+                        filter_intent=v.get("filter_intent"),
+                        idle_ttl_seconds=v["idle_ttl_seconds"],
+                        max_staleness_seconds=v["max_staleness_seconds"],
+                        ttl_seconds=v["ttl_seconds"],
+                    )
+                    self._send(200, {"protocol": DYNAMIC_SUBSCRIPTIONS_PROTOCOL, "namespace": owner.namespace, "result": res})
+                    return
+                if self.path == "/v1/subscriptions/retire":
+                    v = validate_retire_request(req)
+                    if "subscription_id" in v:
+                        cancelled = owner.store.cancel(v["subscription_id"])
+                        retired = [cancelled] if cancelled is not None else []
+                    else:
+                        retired = owner.store.abandon_pr(
+                            v["repo"], v["number"],
+                            protocol=v.get("protocol"), api_base=v.get("api_base"), perspective=v.get("perspective"),
+                        )
+                    self._send(200, {"protocol": DYNAMIC_SUBSCRIPTIONS_PROTOCOL, "namespace": owner.namespace, "result": {"retired": retired, "retired_count": len(retired)}})
+                    return
+                if self.path == "/v1/subscriptions/list":
+                    v = validate_list_request(req)
+                    subs = owner.store.list_subscriptions(
+                        scope=v.get("scope"), perspective=v.get("perspective"),
+                        repo=v.get("repo"), protocol=v.get("protocol"),
+                        api_base=v.get("api_base"), include_retired=bool(v.get("include_retired", False)),
+                    )
+                    self._send(200, {
+                        "protocol": DYNAMIC_SUBSCRIPTIONS_PROTOCOL,
+                        "namespace": owner.namespace,
+                        "result": {
+                            "subscriptions": subs,
+                            "active_pr_targets": [
+                                {"repo": r, "number": n, "protocol": p, "api_base": a}
+                                for r, n, p, a in owner.store.active_pr_targets()
+                            ],
+                            "active_repo_targets": owner.store.active_repo_targets(),
+                        },
+                    })
+                    return
+                self._send(404, {"error": "not_found"})
+
+        self._httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self._httpd.server_port}"
+
+    def __enter__(self) -> _FakeFederatedMaster:
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self._httpd.shutdown()
+        self._httpd.server_close()
+        self._thread.join(timeout=5)
+
+
+def _write_master_json(state_root: Path, url: str) -> Path:
+    state_root.mkdir(parents=True, exist_ok=True)
+    path = state_root / "master.json"
+    path.write_text(
+        json.dumps({"schema": MASTER_SCHEMA, "version": 1, "url": url}),
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_federated_cli_and_standalone_verbs_push_intent_upstream_and_run_standalone_without_master(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    home = tmp_path / "home"
+    local_state = tmp_path / "local-state"
+    master_state = tmp_path / "master-state"
+    home.mkdir()
+    local_state.mkdir()
+    monkeypatch.setenv("AGENT_HOME", str(home))
+    monkeypatch.setenv("AGENT_PULL_REQUESTS_HOME", str(local_state))
+    monkeypatch.delenv("AGENT_PULL_REQUESTS_MASTER_CONFIG", raising=False)
+    monkeypatch.setattr(cli, "_WATCH_INVOCATION", None)
+    monkeypatch.setattr(cli, "_watch_request", lambda *_a, **_k: {"error": "daemon down"})
+
+    cfg = ResolvedRepoConfig(repo="org/app", protocol="github", perspective="author")
+
+    # 1. Standalone (NO master.json): verbs enroll & retire purely locally without federation fields:
+    r_local = enroll_for_author_lifecycle("org/app", 10, config=cfg, state_root=local_state)
+    assert r_local["ok"] is True
+    assert "federated" not in r_local
+    retire_for_pr("org/app", 10, config=cfg, state_root=local_state)
+
+    # 2. Federated (master.json pointing to loopback master with dynamic_subscriptions):
+    with _FakeFederatedMaster(master_state, advertise_subscriptions=True) as master:
+        _write_master_json(local_state, master.url)
+
+        # Standalone verbs automatically push temp, pr/author, pr/reviewer, and terminal retire upstream:
+        r_temp = enroll_for_read("arbitrary/repo", None, config=ResolvedRepoConfig(repo="arbitrary/repo", protocol="github", perspective="author"), state_root=local_state)
+        assert r_temp["federated"] is True
+        r_author = enroll_for_author_lifecycle("org/app", 21, config=cfg, state_root=local_state)
+        assert r_author["federated"] is True
+        r_review = enroll_for_review_lifecycle("org/app", 22, config=cfg, state_root=local_state)
+        assert r_review["federated"] is True
+        assert len(master.store.list_subscriptions()) == 3
+
+        # Terminal snapshot observed locally retires the PR on BOTH local and upstream master:
+        observe_snapshot(
+            "org/app", 21,
+            PRSnapshot(pr_state="closed", merged=True, head_sha="a" * 40, provider="github"),
+            config=cfg, state_root=local_state,
+        )
+        assert len(master.store.list_subscriptions(scope="pr", repo="org/app")) == 1
+        retire_for_pr("org/app", 22, config=cfg, state_root=local_state)
+        assert len(master.store.list_subscriptions(scope="pr", repo="org/app")) == 0
+
+        # CLI `subscribe` with whole-repo filter intent routes to upstream master:
+        assert cli.main([
+            "subscribe",
+            "--repo", "org/app",
+            "--scope", "repo",
+            "--perspective", "reviewer",
+            "--subscriber-id", "subproc-emitter",
+            "--filter", '{"protocol":"agent-pull-requests.filters/v1","where":{"from":{"users":["alice"]}}}',
+            "--json",
+        ]) == 0
+        sub_out = json.loads(capsys.readouterr().out)
+        assert sub_out["source"] == "master" and sub_out["federated"] is True
+        master_sub_id = sub_out["subscription"]["subscription_id"]
+
+        # CLI `subscriptions list` reads authoritative subscriptions from upstream master:
+        assert cli.main(["subscriptions", "list", "--scope", "repo", "--json"]) == 0
+        list_out = json.loads(capsys.readouterr().out)
+        assert list_out["source"] == "master"
+        assert len(list_out["subscriptions"]) == 1
+        assert list_out["subscriptions"][0]["subscriber_id"] == "subproc-emitter"
+
+        # CLI `subscriptions cancel` cancels upstream subscription:
+        assert cli.main(["subscriptions", "cancel", master_sub_id, "--json"]) == 0
+        cancel_out = json.loads(capsys.readouterr().out)
+        assert cancel_out["ok"] is True and cancel_out["source"] == "master"
+        assert len(master.store.list_subscriptions(scope="repo")) == 0
+
+        # `--local-only` bypasses master completely:
+        before_reqs = len(master.requests)
+        assert cli.main(["subscribe", "--repo", "org/local-only", "--number", "3", "--local-only", "--json"]) == 0
+        capsys.readouterr()
+        assert len(master.requests) == before_reqs
+
+    # 3. Older read-only master (does NOT advertise dynamic_subscriptions) falls back cleanly to local:
+    with _FakeFederatedMaster(tmp_path / "legacy-master", advertise_subscriptions=False) as legacy:
+        _write_master_json(local_state, legacy.url)
+        assert cli.main(["subscriptions", "list", "--json"]) == 0
+        legacy_out = json.loads(capsys.readouterr().out)
+        assert legacy_out["ok"] is True
+        assert legacy_out["federated"] is False
+        assert "does not advertise" in legacy_out["federation_note"]

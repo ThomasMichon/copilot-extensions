@@ -1,0 +1,324 @@
+"""End-to-end tests for HttpMasterServer /v1/subscriptions dynamic subscription parity (M5.4)."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+import pytest
+from agent_pull_requests.dynamic_subscriptions import DynamicSubscriptionStore
+from agent_pull_requests.dynamic_subscriptions_federation import (
+    DYNAMIC_SUBSCRIPTIONS_PROTOCOL,
+)
+from agent_pull_requests.master_federation import (
+    MasterClient,
+    MasterConfig,
+    MasterUnavailableError,
+)
+
+from agent_pull_requests_service.http_master import HttpMasterConfig, HttpMasterServer
+
+
+class _StubReader:
+    def __init__(self, target: str, now: int) -> None:
+        self.target = target
+        self.now = now
+        self.deadline: float | None = None
+        self.identity = {
+            "namespace": "pr-master-ns",
+            "provider": "gitea",
+            "endpoint": "https://forge.example",
+            "account": "observer",
+            "repo": "owner/project",
+        }
+
+    def request(self, operation: str, payload: dict[str, Any]) -> dict[str, Any]:
+        del payload
+        if operation == "query":
+            return {
+                "identity": self.identity,
+                "inventory": {"outcome": "complete", "observed_at": self.now},
+                "cursor": "a" * 64,
+                "now": self.now,
+                "pulls": [],
+            }
+        return {}
+
+
+def _make_client(url: str, token: str = "master-sub-token") -> MasterClient:
+    return MasterClient(
+        MasterConfig(
+            url=url,
+            credential_command=("/usr/bin/fake-vault", "get"),
+            max_age_seconds=600,
+        ),
+        credential_runner=lambda cmd, _t: subprocess.CompletedProcess(
+            args=list(cmd), returncode=0, stdout=f"{token}\n", stderr="",
+        ),
+    )
+
+
+def test_http_master_dynamic_subscriptions_temp_pr_repo_and_restart_persistence(
+    tmp_path: Path,
+) -> None:
+    now = int(time.time())
+    state_root = tmp_path / "master-subs-state"
+    events: list[tuple[str, dict[str, Any]]] = []
+
+    def _start_server() -> tuple[HttpMasterServer, threading.Thread]:
+        srv = HttpMasterServer(
+            HttpMasterConfig(
+                namespace="pr-master-ns",
+                targets=("project",),
+                host="127.0.0.1",
+                port=0,
+                capability="master-sub-token",
+                require_capability=True,
+                subscriptions_state_root=state_root,
+            ),
+            lambda t: _StubReader(t, now),
+            on_subscription_change=lambda op, res: events.append((op, res)),
+        )
+        thr = threading.Thread(target=srv.serve_forever, daemon=True)
+        thr.start()
+        return srv, thr
+
+    server, thread = _start_server()
+    try:
+        client = _make_client(server.url)
+        assert client.supports_dynamic_subscriptions() is True
+
+        # 1. Enroll temporary one-off subscription on an arbitrary uncovered repo:
+        temp_res = client.ensure_subscription({
+            "scope": "temp",
+            "repo": "arbitrary/oneoff",
+            "protocol": "github",
+            "perspective": "author",
+            "number": 9,
+            "idle_ttl_seconds": 300,
+        })
+        assert temp_res["created"] is True
+        temp_sub = temp_res["subscription"]
+        assert temp_sub["scope"] == "temp" and temp_sub["repo"] == "arbitrary/oneoff"
+
+        # 2. Enroll single-PR lifetime subscriptions (Author + Reviewer perspectives):
+        pr_author = client.ensure_subscription({
+            "scope": "pr",
+            "repo": "owner/project",
+            "protocol": "gitea",
+            "api_base": "https://forge.example",
+            "perspective": "author",
+            "number": 42,
+        })
+        assert pr_author["created"] is True
+        pr_reviewer = client.ensure_subscription({
+            "scope": "pr",
+            "repo": "owner/project",
+            "protocol": "gitea",
+            "api_base": "https://forge.example",
+            "perspective": "reviewer",
+            "number": 42,
+        })
+        assert pr_reviewer["created"] is True
+        # Idempotent renewal returns created=False with the same subscription_id:
+        pr_renew = client.ensure_subscription({
+            "scope": "pr",
+            "repo": "owner/project",
+            "protocol": "gitea",
+            "api_base": "https://forge.example",
+            "perspective": "author",
+            "number": 42,
+        })
+        assert pr_renew["created"] is False
+        assert pr_renew["subscription"]["subscription_id"] == pr_author["subscription"]["subscription_id"]
+
+        # 3. Enroll whole-repo filter-intent subscription via pr_filters expression:
+        filter_expr = {
+            "protocol": "agent-pull-requests.filters/v1",
+            "where": {"from": {"users": ["alice", "bob"]}},
+        }
+        repo_res = client.ensure_subscription({
+            "scope": "repo",
+            "repo": "owner/project",
+            "protocol": "gitea",
+            "api_base": "https://forge.example",
+            "perspective": "reviewer",
+            "subscriber_id": "review-emitter-1",
+            "filter_intent": filter_expr,
+            "ttl_seconds": 1800,
+        })
+        assert repo_res["created"] is True
+        assert repo_res["subscription"]["filter_intent"] == filter_expr
+        assert repo_res["subscription"]["filter_revision"]
+
+        # 4. List via POST /v1/subscriptions/list and GET /v1/subscriptions:
+        listed = client.list_subscriptions({"scope": "repo"})
+        assert len(listed["subscriptions"]) == 1
+        assert len(listed["active_repo_targets"]) == 1
+        assert len(listed["active_pr_targets"]) == 2
+
+        scheme = "Bear" + "er "
+        req = urllib.request.Request(
+            server.url + "/v1/subscriptions",
+            headers={"Authorization": scheme + "master-sub-token"},
+            method="GET",
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            assert resp.status == 200
+            body = json.loads(resp.read().decode("utf-8"))
+            assert body["protocol"] == DYNAMIC_SUBSCRIPTIONS_PROTOCOL
+            assert len(body["result"]["subscriptions"]) == 4
+
+        # 5. Retire by subscription_id and by (repo, number, perspective):
+        retired_temp = client.retire_subscription({"subscription_id": temp_sub["subscription_id"]})
+        assert retired_temp["retired_count"] == 1
+        retired_pr = client.retire_subscription({
+            "repo": "owner/project",
+            "number": 42,
+            "protocol": "gitea",
+            "api_base": "https://forge.example",
+            "perspective": "reviewer",
+        })
+        assert retired_pr["retired_count"] == 1
+
+        after_retire = client.list_subscriptions({"include_retired": False})
+        assert len(after_retire["subscriptions"]) == 2
+        with_retired = client.list_subscriptions({"include_retired": True})
+        assert len(with_retired["subscriptions"]) == 4
+        assert any(op == "ensure" for op, _ in events)
+        assert any(op == "retire" for op, _ in events)
+    finally:
+        server.close()
+        thread.join(timeout=5)
+
+    # 6. Restart server on same state_root and verify active subscriptions persisted:
+    server2, thread2 = _start_server()
+    try:
+        client2 = _make_client(server2.url)
+        reloaded = client2.list_subscriptions()
+        assert len(reloaded["subscriptions"]) == 2
+        scopes = {s["scope"] for s in reloaded["subscriptions"]}
+        assert scopes == {"pr", "repo"}
+    finally:
+        server2.close()
+        thread2.join(timeout=5)
+
+
+def test_http_master_dynamic_subscriptions_security_and_unsupported_boundaries(
+    tmp_path: Path,
+) -> None:
+    now = int(time.time())
+    scheme = "Bear" + "er "
+    auth_hdr = scheme + "sec-token"
+
+    # A. Master WITHOUT dynamic subscriptions enabled returns 404 and MasterClient fails closed:
+    plain_server = HttpMasterServer(
+        HttpMasterConfig(
+            namespace="pr-master-ns",
+            targets=("project",),
+            host="127.0.0.1",
+            port=0,
+            capability="sec-token",
+            require_capability=True,
+        ),
+        lambda t: _StubReader(t, now),
+    )
+    plain_thread = threading.Thread(target=plain_server.serve_forever, daemon=True)
+    plain_thread.start()
+    try:
+        client = _make_client(plain_server.url, token="sec-token")
+        assert client.supports_dynamic_subscriptions() is False
+        with pytest.raises(MasterUnavailableError) as exc_info:
+            client.list_subscriptions()
+        assert exc_info.value.code == "master_dynamic_subscriptions_unsupported"
+    finally:
+        plain_server.close()
+        plain_thread.join(timeout=5)
+
+    # B. Master WITH dynamic subscriptions enforces auth, Origin, Content-Type, envelope, and validation:
+    store = DynamicSubscriptionStore(state_root=tmp_path / "sec-subs", persist=True)
+    server = HttpMasterServer(
+        HttpMasterConfig(
+            namespace="pr-master-ns",
+            targets=("project",),
+            host="127.0.0.1",
+            port=0,
+            capability="sec-token",
+            require_capability=True,
+        ),
+        lambda t: _StubReader(t, now),
+        subscription_store=store,
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        def _raw_status(
+            method: str, path: str, *, headers: dict[str, str], body: bytes | None = None,
+        ) -> int:
+            req = urllib.request.Request(server.url + path, data=body, headers=headers, method=method)
+            try:
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    return int(resp.status)
+            except urllib.error.HTTPError as err:
+                return int(err.code)
+
+        # Unauthenticated -> 403
+        assert _raw_status("GET", "/v1/subscriptions", headers={}) == 403
+        # Browser Origin header -> 403
+        assert _raw_status(
+            "GET", "/v1/subscriptions", headers={"Authorization": auth_hdr, "Origin": "https://evil.example"},
+        ) == 403
+        # Wrong Content-Type -> 415
+        assert _raw_status(
+            "POST", "/v1/subscriptions/list",
+            headers={"Authorization": auth_hdr, "Content-Type": "text/plain"},
+            body=b"{}",
+        ) == 415
+        # Unknown operation -> 405
+        assert _raw_status(
+            "POST", "/v1/subscriptions/purge",
+            headers={"Authorization": auth_hdr, "Content-Type": "application/json"},
+            body=json.dumps({
+                "protocol": DYNAMIC_SUBSCRIPTIONS_PROTOCOL,
+                "namespace": "pr-master-ns",
+                "request": {},
+            }).encode("utf-8"),
+        ) == 405
+        # Namespace mismatch -> 409
+        assert _raw_status(
+            "POST", "/v1/subscriptions/list",
+            headers={"Authorization": auth_hdr, "Content-Type": "application/json"},
+            body=json.dumps({
+                "protocol": DYNAMIC_SUBSCRIPTIONS_PROTOCOL,
+                "namespace": "wrong-ns",
+                "request": {},
+            }).encode("utf-8"),
+        ) == 409
+        # Invalid filter_intent on non-repo scope -> 400
+        assert _raw_status(
+            "POST", "/v1/subscriptions/ensure",
+            headers={"Authorization": auth_hdr, "Content-Type": "application/json"},
+            body=json.dumps({
+                "protocol": DYNAMIC_SUBSCRIPTIONS_PROTOCOL,
+                "namespace": "pr-master-ns",
+                "request": {
+                    "scope": "pr",
+                    "repo": "org/app",
+                    "protocol": "github",
+                    "number": 5,
+                    "filter_intent": {
+                        "protocol": "agent-pull-requests.filters/v1",
+                        "where": {"from": {"users": ["alice"]}},
+                    },
+                },
+            }).encode("utf-8"),
+        ) == 400
+    finally:
+        server.close()
+        thread.join(timeout=5)

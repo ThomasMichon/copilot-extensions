@@ -50,6 +50,40 @@ def _try_daemon(
     return None
 
 
+def _try_master_subscription(
+    operation: str,
+    payload: dict[str, Any],
+    *,
+    state_root: Path,
+    master_config: str | Path | None = None,
+) -> tuple[bool, dict[str, Any] | None, str]:
+    """Push dynamic subscription intent upstream when a federated master is configured.
+
+    Returns ``(federated, master_result, error_detail)``. When no ``master.json`` is
+    configured, returns ``(False, None, "")`` with zero network I/O so standalone
+    behavior is completely unchanged.
+    """
+    from .master_cli import resolve_client
+    from .master_federation import MasterUnavailableError
+
+    try:
+        client = resolve_client(explicit=master_config, state_root=state_root)
+    except (ValueError, OSError) as exc:
+        return False, None, str(exc)
+    if client is None:
+        return False, None, ""
+    try:
+        if not client.supports_dynamic_subscriptions():
+            return False, None, ""
+        if operation == "ensure":
+            return True, client.ensure_subscription(payload), ""
+        if operation == "retire":
+            return True, client.retire_subscription(payload), ""
+    except (MasterUnavailableError, ValueError, OSError) as exc:
+        return False, None, str(exc)
+    return False, None, ""
+
+
 def _has_active_pr_subscription(
     store: DynamicSubscriptionStore,
     *,
@@ -101,20 +135,29 @@ def ensure_subscription_for_verb(
     }
     daemon_resp = _try_daemon(watch_request, "ensure_subscription", payload)
     if daemon_resp is not None:
-        return daemon_resp
-    store = DynamicSubscriptionStore(state_root=root, persist=True)
-    result = store.ensure(
-        scope=scope,
-        repo=repo,
-        protocol=config.protocol,
-        perspective=eff_perspective,
-        number=number,
-        api_base=norm_api,
-        subscriber_id=subscriber_id,
-        idle_ttl_seconds=DEFAULT_TEMP_IDLE_TTL_SECONDS,
-        max_staleness_seconds=DEFAULT_PR_MAX_STALENESS_SECONDS,
-    )
-    return {"ok": True, **result}
+        local_resp = dict(daemon_resp)
+    else:
+        store = DynamicSubscriptionStore(state_root=root, persist=True)
+        result = store.ensure(
+            scope=scope,
+            repo=repo,
+            protocol=config.protocol,
+            perspective=eff_perspective,
+            number=number,
+            api_base=norm_api,
+            subscriber_id=subscriber_id,
+            idle_ttl_seconds=DEFAULT_TEMP_IDLE_TTL_SECONDS,
+            max_staleness_seconds=DEFAULT_PR_MAX_STALENESS_SECONDS,
+        )
+        local_resp = {"ok": True, **result}
+    federated, master_res, fed_err = _try_master_subscription("ensure", payload, state_root=root)
+    if federated and master_res is not None:
+        local_resp["federated"] = True
+        local_resp["master_subscription"] = master_res.get("subscription")
+    elif fed_err:
+        local_resp["federated"] = False
+        local_resp["federation_error"] = fed_err
+    return local_resp
 
 
 def enroll_for_read(
@@ -223,17 +266,16 @@ def observe_snapshot(
     retired = store.observe_snapshot(
         repo, number, snapshot, protocol=config.protocol, api_base=norm_api,
     )
-    if (snapshot.merged or snapshot.pr_state == "closed") and watch_request is not None:
-        _try_daemon(
-            watch_request,
-            "retire_subscription",
-            {
-                "repo": repo,
-                "number": number,
-                "protocol": config.protocol,
-                "api_base": norm_api,
-            },
-        )
+    if snapshot.merged or snapshot.pr_state == "closed":
+        retire_payload: dict[str, Any] = {
+            "repo": repo,
+            "number": number,
+            "protocol": config.protocol,
+            "api_base": norm_api,
+        }
+        _try_master_subscription("retire", retire_payload, state_root=root)
+        if watch_request is not None:
+            _try_daemon(watch_request, "retire_subscription", retire_payload)
     return retired
 
 
@@ -257,6 +299,7 @@ def retire_for_pr(
     }
     if perspective is not None:
         payload["perspective"] = perspective
+    _try_master_subscription("retire", payload, state_root=root)
     daemon_resp = _try_daemon(watch_request, "retire_subscription", payload)
     if daemon_resp is not None:
         retired = daemon_resp.get("retired")

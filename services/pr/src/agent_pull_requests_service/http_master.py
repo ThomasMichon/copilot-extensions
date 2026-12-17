@@ -28,7 +28,12 @@ from typing import Any, Protocol
 from urllib.parse import urlsplit
 
 from agent_procutil.daemon_instances import daemon_entrypoint
+from agent_pull_requests.dynamic_subscriptions import DynamicSubscriptionStore
 
+from .http_master_subscriptions import (
+    MasterSubscriptionsHandler,
+    SubscriptionChangeCallback,
+)
 from .local_client import PROTOCOL as REPOSITORY_PROTOCOL
 from .local_client import LocalClient, LocalRefreshHintUnsupported, LocalWebhookUnsupported
 from .webhook_verify import (
@@ -158,6 +163,7 @@ class HttpMasterConfig:
     max_concurrency: int = 4
     read_deadline_seconds: float = DEFAULT_READ_DEADLINE_SECONDS
     webhook_secret: str | None = None
+    subscriptions_state_root: Path | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.namespace, str) or not 1 <= len(self.namespace) <= 128:
@@ -188,6 +194,13 @@ class HttpMasterConfig:
             raise ValueError("invalid master auth header name")
         if type(self.max_concurrency) is not int or not 1 <= self.max_concurrency <= 32:
             raise ValueError("invalid master max_concurrency")
+        if self.subscriptions_state_root is not None:
+            if (
+                not isinstance(self.subscriptions_state_root, Path)
+                or not self.subscriptions_state_root.is_absolute()
+                or ".." in self.subscriptions_state_root.parts
+            ):
+                raise ValueError("subscriptions_state_root must be a canonical absolute path")
 
 
 def _derive_capabilities(
@@ -328,9 +341,24 @@ class HttpMasterServer:
         self,
         config: HttpMasterConfig,
         reader_factory: Callable[[str], MasterReader],
+        *,
+        subscription_store: DynamicSubscriptionStore | None = None,
+        on_subscription_change: SubscriptionChangeCallback | None = None,
     ) -> None:
         self.config = config
         self._reader_factory = reader_factory
+        effective_store = subscription_store
+        if effective_store is None and config.subscriptions_state_root is not None:
+            effective_store = DynamicSubscriptionStore(
+                state_root=config.subscriptions_state_root, persist=True,
+            )
+        self._subscriptions: MasterSubscriptionsHandler | None = (
+            MasterSubscriptionsHandler(
+                config.namespace, effective_store, on_change=on_subscription_change,
+            )
+            if effective_store is not None
+            else None
+        )
         self._slots = threading.BoundedSemaphore(config.max_concurrency)
         self._stopping = threading.Event()
         self._httpd = _BoundedHTTPServer(
@@ -389,11 +417,14 @@ class HttpMasterServer:
                     for item in raw_repos
                     if isinstance(item, dict) and item.get("target") in allowed
                 ]
-                return {
+                out: dict[str, Any] = {
                     "protocol": REPOSITORY_PROTOCOL,
                     "namespace": self.config.namespace,
                     "repositories": filtered,
                 }
+                if self._subscriptions is not None:
+                    out["dynamic_subscriptions"] = self._subscriptions.capability()
+                return out
         repos: list[dict[str, Any]] = []
         for target in self.config.targets:
             reader = self._reader_factory(target)
@@ -425,11 +456,14 @@ class HttpMasterServer:
                     "known_members": member_count,
                 }
             )
-        return {
+        out_fallback: dict[str, Any] = {
             "protocol": REPOSITORY_PROTOCOL,
             "namespace": self.config.namespace,
             "repositories": repos,
         }
+        if self._subscriptions is not None:
+            out_fallback["dynamic_subscriptions"] = self._subscriptions.capability()
+        return out_fallback
 
     def _make_handler(self) -> type[BaseHTTPRequestHandler]:
         owner = self
@@ -473,6 +507,13 @@ class HttpMasterServer:
                         self._send_json(200, owner._list_repositories())
                     except (OSError, ValueError, TypeError, KeyError, AttributeError):
                         self._send_json(503, {"error": "pr_master_read_unavailable"})
+                    return
+                if path == "/v1/subscriptions":
+                    if owner._subscriptions is None:
+                        self._send_json(404, {"error": "dynamic_subscriptions_unsupported"})
+                        return
+                    status, payload = owner._subscriptions.handle_get_list()
+                    self._send_json(status, payload)
                     return
                 parts = [p for p in path.split("/") if p]
                 if (
@@ -587,6 +628,47 @@ class HttpMasterServer:
                     return
                 if not owner._authorized(self.headers):
                     self._send_json(403, {"error": "pr_master_not_authorized"})
+                    return
+                if len(parts) == 3 and parts[:2] == ["v1", "subscriptions"]:
+                    if owner._subscriptions is None:
+                        self._send_json(404, {"error": "dynamic_subscriptions_unsupported"})
+                        return
+                    ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+                    if ctype != "application/json":
+                        self._send_json(415, {"error": "subscription_json_required"})
+                        return
+                    try:
+                        raw_len = int(self.headers.get("Content-Length", "-1"))
+                    except ValueError:
+                        self._send_json(400, {"error": "invalid_subscription_request"})
+                        return
+                    if raw_len < 0:
+                        self._send_json(400, {"error": "invalid_subscription_request"})
+                        return
+                    if raw_len > MAX_REQUEST_BYTES:
+                        self._send_json(413, {"error": "subscription_request_limit"})
+                        return
+                    deadline = time.monotonic() + owner.config.read_deadline_seconds
+                    body_deadline = min(deadline, time.monotonic() + 5.0)
+                    if isinstance(self.rfile, _DeadlineReader):
+                        self.rfile.deadline = body_deadline
+                    else:
+                        self.connection.settimeout(min(5.0, owner.config.read_deadline_seconds))
+                    try:
+                        raw_body = self.rfile.read(raw_len)
+                    except TimeoutError:
+                        self._send_json(408, {"error": "request_timeout"})
+                        return
+                    if len(raw_body) != raw_len:
+                        self._send_json(400, {"error": "invalid_subscription_request"})
+                        return
+                    try:
+                        sub_body = json.loads(raw_body.decode("utf-8"))
+                    except (UnicodeDecodeError, ValueError):
+                        self._send_json(400, {"error": "invalid_subscription_request"})
+                        return
+                    status, payload = owner._subscriptions.handle_post(parts[2], sub_body)
+                    self._send_json(status, payload)
                     return
                 if len(parts) != 4 or parts[:2] != ["v1", "repositories"]:
                     self._send_json(404, {"error": "not_found"})
@@ -779,6 +861,12 @@ def add_command(commands: Any) -> None:
     wh = parser.add_mutually_exclusive_group()
     wh.add_argument("--webhook-secret-file", type=Path)
     wh.add_argument("--webhook-secret-command-arg", action="append", default=[])
+    parser.add_argument(
+        "--subscriptions-state-root",
+        type=Path,
+        default=None,
+        help="Optional absolute directory enabling /v1/subscriptions dynamic subscription persistence",
+    )
 
 
 @daemon_entrypoint(
@@ -805,6 +893,7 @@ def run_command(args: argparse.Namespace) -> int:
         require_capability=require_capability,
         auth_header=args.auth_header,
         webhook_secret=webhook_secret,
+        subscriptions_state_root=args.subscriptions_state_root,
     )
     server = HttpMasterServer(
         config,

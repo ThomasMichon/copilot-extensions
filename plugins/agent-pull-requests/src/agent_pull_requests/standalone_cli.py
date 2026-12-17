@@ -462,31 +462,27 @@ def normalize_check_rows(repo: str, number: int, payload: dict[str, Any]) -> lis
 
 
 def _fetch_from_master_if_covered(
-    args: argparse.Namespace,
-    repo: str,
-    number: int,
-    config: ResolvedRepoConfig,
-    *,
-    state_root: Path,
+    args: argparse.Namespace, repo: str, number: int, config: ResolvedRepoConfig,
+    *, state_root: Path, client: Any = None,
 ) -> tuple[PRSnapshot, dict[str, Any]] | None:
     from .master_cli import _master_binding_matches, resolve_client_for_args
 
-    client = resolve_client_for_args(args, state_root=state_root)
-    if client is None:
+    active = client if client is not None else resolve_client_for_args(args, state_root=state_root)
+    if active is None:
         return None
-    if not _master_binding_matches(client, repo, config.protocol, config.api_base):
+    has_binding = bool(getattr(args, "protocol", None) or getattr(args, "api_base", None)) or config.source != "inferred"
+    if has_binding:
+        if not _master_binding_matches(active, repo, config.protocol, config.api_base):
+            return None
+        return active.fetch_pr(repo, number, expected_provider=config.protocol)
+    if not active.covers(repo):
         return None
-    return client.fetch_pr(repo, number, expected_provider=config.protocol)
+    return active.fetch_pr(repo, number, expected_provider=None)
 
 
 def _cached_checks_state(
-    repo: str,
-    number: int,
-    *,
-    expected_head_sha: str,
-    config: ResolvedRepoConfig,
-    watch_request: WatchRequest | None,
-    state_root: Path,
+    repo: str, number: int, *, expected_head_sha: str, config: ResolvedRepoConfig,
+    watch_request: WatchRequest | None, state_root: Path,
 ) -> str:
     """Reuse cached ``checks_state`` ONLY when the cached head SHA matches ``expected_head_sha``."""
     target_sha = expected_head_sha.strip().lower()
@@ -746,6 +742,9 @@ def run_wait(
             raise ValueError(f"--until 'votes_changed' is unsupported for {config.protocol} (use approvals_changed or review_changed)")
         since_cursor = str(getattr(args, "since", None) or "").strip()
 
+        from .master_cli import resolve_client_for_args
+
+        master_client = resolve_client_for_args(args, state_root=root)
         driver = get_protocol_driver(config.protocol)
         deadline = time.monotonic() + timeout
         baseline_snap: PRSnapshot | None = (
@@ -758,7 +757,7 @@ def run_wait(
         timed_out = False
 
         while True:
-            master_result = _fetch_from_master_if_covered(args, repo, number, config, state_root=root)
+            master_result = _fetch_from_master_if_covered(args, repo, number, config, state_root=root, client=master_client) if master_client is not None else None
             if master_result is not None:
                 snap, status = master_result
                 if "commented" in until_tokens:

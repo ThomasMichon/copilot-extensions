@@ -51,7 +51,8 @@ def add_dynamic_subscription_parsers(
         default=DEFAULT_PR_MAX_STALENESS_SECONDS,
         help="single-PR max staleness age without update before retirement (seconds)",
     )
-    sub.add_argument("--local-only", action="store_true", help="persist directly to local store without booting daemon")
+    sub.add_argument("--local-only", action="store_true", help="persist directly to local store without booting daemon or pushing to federated master")
+    sub.add_argument("--master-config", default=None, help="optional path to master.json federation config")
     sub.add_argument("--json", action="store_true")
     sub.set_defaults(handler=lambda args: _cmd_subscribe(args, watch_request, resolve_root))
 
@@ -67,12 +68,14 @@ def add_dynamic_subscription_parsers(
     ls.add_argument("--repo", default=None)
     ls.add_argument("--include-retired", action="store_true")
     ls.add_argument("--local-only", action="store_true")
+    ls.add_argument("--master-config", default=None)
     ls.add_argument("--json", action="store_true")
     ls.set_defaults(handler=lambda args: _cmd_list(args, watch_request, resolve_root))
 
     cancel = manage_sub.add_parser("cancel", help="cancel a dynamic subscription by ID")
     cancel.add_argument("subscription_id")
     cancel.add_argument("--local-only", action="store_true")
+    cancel.add_argument("--master-config", default=None)
     cancel.add_argument("--json", action="store_true")
     cancel.set_defaults(handler=lambda args: _cmd_cancel(args, watch_request, resolve_root))
 
@@ -83,6 +86,7 @@ def add_dynamic_subscription_parsers(
     abandon.add_argument("--protocol", choices=("github", "gitea", "azure-devops"), default=None)
     abandon.add_argument("--api-base", default=None)
     abandon.add_argument("--local-only", action="store_true")
+    abandon.add_argument("--master-config", default=None)
     abandon.add_argument("--json", action="store_true")
     abandon.set_defaults(handler=lambda args: _cmd_abandon(args, watch_request, resolve_root))
 
@@ -107,10 +111,21 @@ def _emit(payload: dict[str, Any], *, json_mode: bool) -> int:
     return 0 if ok else 1
 
 
+def _resolve_master_client(args: argparse.Namespace, state_root: Path) -> Any:
+    if bool(getattr(args, "local_only", False)):
+        return None
+    from .master_cli import resolve_client
+
+    return resolve_client(explicit=getattr(args, "master_config", None), state_root=state_root)
+
+
 def _cmd_subscribe(
     args: argparse.Namespace, watch_request: WatchRequest, resolve_root: StateRootResolver,
 ) -> int:
+    from .master_federation import MasterUnavailableError
+
     try:
+        root = resolve_root()
         resolved = resolve_repo_config(
             args.repo,
             project=getattr(args, "project", None),
@@ -139,9 +154,33 @@ def _cmd_subscribe(
             "idle_ttl_seconds": args.idle_ttl,
             "max_staleness_seconds": args.max_staleness,
         }
+        client = _resolve_master_client(args, root)
+        federation_note = ""
+        if client is not None:
+            if client.supports_dynamic_subscriptions():
+                master_res = client.ensure_subscription(payload)
+                store = DynamicSubscriptionStore(state_root=root, persist=True)
+                store.ensure(
+                    scope=scope,
+                    repo=resolved.repo,
+                    protocol=resolved.protocol,
+                    perspective=resolved.perspective,
+                    number=args.number,
+                    api_base=resolved.api_base,
+                    subscriber_id=args.subscriber_id,
+                    filter_intent=filter_intent,
+                    idle_ttl_seconds=args.idle_ttl,
+                    max_staleness_seconds=args.max_staleness,
+                    ttl_seconds=args.ttl,
+                )
+                return _emit(
+                    {"ok": True, "source": "master", "federated": True, **master_res},
+                    json_mode=bool(args.json),
+                )
+            federation_note = "upstream master does not advertise dynamic_subscriptions"
         if args.local_only:
-            store = DynamicSubscriptionStore(state_root=resolve_root(), persist=True)
-            result = {
+            store = DynamicSubscriptionStore(state_root=root, persist=True)
+            result: dict[str, Any] = {
                 "ok": True,
                 **store.ensure(
                     scope=scope,
@@ -159,7 +198,9 @@ def _cmd_subscribe(
             }
         else:
             result = watch_request("ensure_subscription", payload)
-    except (ValueError, RuntimeError, OSError) as exc:
+        if federation_note:
+            result = {**result, "federated": False, "federation_note": federation_note}
+    except (MasterUnavailableError, ValueError, RuntimeError, OSError) as exc:
         result = {"ok": False, "error": str(exc)}
     return _emit(result, json_mode=bool(args.json))
 
@@ -167,14 +208,30 @@ def _cmd_subscribe(
 def _cmd_list(
     args: argparse.Namespace, watch_request: WatchRequest, resolve_root: StateRootResolver,
 ) -> int:
+    from .master_federation import MasterUnavailableError
+
     payload: dict[str, Any] = {
         "scope": args.scope,
         "perspective": args.perspective,
         "repo": args.repo,
         "include_retired": bool(args.include_retired),
     }
+    root = resolve_root()
+    federation_note = ""
+    try:
+        client = _resolve_master_client(args, root)
+        if client is not None:
+            if client.supports_dynamic_subscriptions():
+                master_res = client.list_subscriptions(payload)
+                return _emit(
+                    {"ok": True, "source": "master", "federated": True, **master_res},
+                    json_mode=bool(args.json),
+                )
+            federation_note = "upstream master does not advertise dynamic_subscriptions"
+    except (MasterUnavailableError, ValueError, OSError) as exc:
+        return _emit({"ok": False, "error": str(exc)}, json_mode=bool(args.json))
     if args.local_only:
-        store = DynamicSubscriptionStore(state_root=resolve_root(), persist=True)
+        store = DynamicSubscriptionStore(state_root=root, persist=True)
         result: dict[str, Any] = {
             "ok": True,
             "subscriptions": store.list_subscriptions(
@@ -192,7 +249,7 @@ def _cmd_list(
     else:
         result = watch_request("list_subscriptions", payload, boot_wait_s=0.0, boot=False)
         if result.get("error"):
-            store = DynamicSubscriptionStore(state_root=resolve_root(), persist=True)
+            store = DynamicSubscriptionStore(state_root=root, persist=True)
             result = {
                 "ok": True,
                 "source": "disk",
@@ -208,14 +265,40 @@ def _cmd_list(
                 ],
                 "active_repo_targets": store.active_repo_targets(),
             }
+    if federation_note:
+        result = {**result, "federated": False, "federation_note": federation_note}
     return _emit(result, json_mode=bool(args.json))
 
 
 def _cmd_cancel(
     args: argparse.Namespace, watch_request: WatchRequest, resolve_root: StateRootResolver,
 ) -> int:
+    from .master_federation import MasterUnavailableError
+
+    root = resolve_root()
+    federation_note = ""
+    try:
+        client = _resolve_master_client(args, root)
+        if client is not None:
+            if client.supports_dynamic_subscriptions():
+                master_res = client.retire_subscription({"subscription_id": args.subscription_id})
+                retired = master_res.get("retired") or []
+                store = DynamicSubscriptionStore(state_root=root, persist=True)
+                store.cancel(args.subscription_id)
+                return _emit(
+                    {
+                        "ok": bool(retired),
+                        "source": "master",
+                        "federated": True,
+                        "retired": retired,
+                    },
+                    json_mode=bool(args.json),
+                )
+            federation_note = "upstream master does not advertise dynamic_subscriptions"
+    except (MasterUnavailableError, ValueError, OSError) as exc:
+        return _emit({"ok": False, "error": str(exc)}, json_mode=bool(args.json))
     if args.local_only:
-        store = DynamicSubscriptionStore(state_root=resolve_root(), persist=True)
+        store = DynamicSubscriptionStore(state_root=root, persist=True)
         cancelled = store.cancel(args.subscription_id)
         result: dict[str, Any] = {
             "ok": cancelled is not None,
@@ -229,18 +312,22 @@ def _cmd_cancel(
             boot=False,
         )
         if result.get("error"):
-            store = DynamicSubscriptionStore(state_root=resolve_root(), persist=True)
+            store = DynamicSubscriptionStore(state_root=root, persist=True)
             cancelled = store.cancel(args.subscription_id)
             result = {
                 "ok": cancelled is not None,
                 "retired": [cancelled] if cancelled is not None else [],
             }
+    if federation_note:
+        result = {**result, "federated": False, "federation_note": federation_note}
     return _emit(result, json_mode=bool(args.json))
 
 
 def _cmd_abandon(
     args: argparse.Namespace, watch_request: WatchRequest, resolve_root: StateRootResolver,
 ) -> int:
+    from .master_federation import MasterUnavailableError
+
     payload: dict[str, Any] = {
         "repo": args.repo,
         "number": args.number,
@@ -248,8 +335,33 @@ def _cmd_abandon(
         "protocol": args.protocol,
         "api_base": args.api_base,
     }
+    root = resolve_root()
+    federation_note = ""
+    try:
+        client = _resolve_master_client(args, root)
+        if client is not None:
+            if client.supports_dynamic_subscriptions():
+                master_res = client.retire_subscription(payload)
+                retired = master_res.get("retired") or []
+                store = DynamicSubscriptionStore(state_root=root, persist=True)
+                store.abandon_pr(
+                    args.repo, args.number,
+                    protocol=args.protocol, api_base=args.api_base, perspective=args.perspective,
+                )
+                return _emit(
+                    {
+                        "ok": bool(retired),
+                        "source": "master",
+                        "federated": True,
+                        "retired": retired,
+                    },
+                    json_mode=bool(args.json),
+                )
+            federation_note = "upstream master does not advertise dynamic_subscriptions"
+    except (MasterUnavailableError, ValueError, OSError) as exc:
+        return _emit({"ok": False, "error": str(exc)}, json_mode=bool(args.json))
     if args.local_only:
-        store = DynamicSubscriptionStore(state_root=resolve_root(), persist=True)
+        store = DynamicSubscriptionStore(state_root=root, persist=True)
         retired = store.abandon_pr(
             args.repo, args.number,
             protocol=args.protocol, api_base=args.api_base, perspective=args.perspective,
@@ -258,12 +370,14 @@ def _cmd_abandon(
     else:
         result = watch_request("retire_subscription", payload, boot_wait_s=0.0, boot=False)
         if result.get("error"):
-            store = DynamicSubscriptionStore(state_root=resolve_root(), persist=True)
+            store = DynamicSubscriptionStore(state_root=root, persist=True)
             retired = store.abandon_pr(
                 args.repo, args.number,
                 protocol=args.protocol, api_base=args.api_base, perspective=args.perspective,
             )
             result = {"ok": bool(retired), "retired": retired}
+    if federation_note:
+        result = {**result, "federated": False, "federation_note": federation_note}
     return _emit(result, json_mode=bool(args.json))
 
 
