@@ -1,33 +1,9 @@
 ---
-description: 'Track cross-repository debugging in the owning repository'
+description: 'Trace upstream sources and distinguish release from rollout'
 alwaysApply: true
 ---
 
-# Cross-repo debug tracking fallback
-
-**Fallback policy `[owner: copilot-extensions-maintainer]`:** Before
-concluding an `agent-*`, `context-handoff`, or other `copilot-extensions`
-plugin's source is undocumented or filing an upstream bug against it, resolve
-its actual checked-out location first (for example
-`agent-worktrees related resolve <repo>`) -- an installed runtime under
-`~/.agent-*` is never the only copy, and assuming otherwise produces a
-false documentation-gap report. When a local symptom traces to an upstream
-`ThomasMichon/copilot-extensions` issue or PR (or the reverse), preserve
-public-public traceability with cross-links in both directions only when both
-trackers and artifacts are public. A private downstream tracker may link to
-public upstream work, but public upstream artifacts must never receive private
-links, IDs or context. Keep the private symptom/rationale downstream and make
-the public report self-contained. Invoke the
-`agent-worktrees:working-cross-repo` skill for the complete resolution and
-cross-linking flow. A merge to `dev` does not make the change live: the release
-pipeline must first promote it to `main`, then an authorized local
-`<repo> update` installs that promoted release. Updating immediately after a
-`dev` merge cannot install a change that has not been promoted.
-Manual instruction sync is not required after a merge or update: plugin
-rules load from the installed payload and exact-session guidance is
-recomputed at session start. Before promotion, report merged/pending release.
-After promotion but before local rollout, report released/pending rollout.
-Neither state means live or deployed. Payload/runtime updates still require explicit rollout
-authorization and the target's required safety/permission gates; do not
-create a parallel scheduler or silently claim that a merge updated a running
-system.
+[owner: copilot-extensions-maintainer] Use `working-cross-repo` and `agent-worktrees related resolve <repo>` where available. Verify source before reporting gaps.
+Use cross-links in both directions only when both trackers and artifacts are public. A private downstream tracker may link to public upstream work; public upstream artifacts must never receive private links, IDs or context. Keep the private symptom/rationale downstream and the public report self-contained.
+A merge to `dev` does not make the change live: promote it to `main`, then `<repo> update` installs that promoted release with explicit rollout authorization and required gates. Manual instruction sync is not required; plugin rules load from the installed payload.
+Before promotion, report merged/pending release. After promotion but before local rollout, report released/pending rollout. Neither state means live or deployed.

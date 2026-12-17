@@ -52,6 +52,15 @@ absence is acceptable.
 
 ## House conventions
 
+Each marketplace plugin needs a short, always-on discovery line that works
+when enabled alone. Reuse an existing rule ID where possible. Name the
+expected PATH command(s) in backticks and their purpose, or a shipped skill
+for a plugin without a CLI. Distinguish optional installations from available
+commands. Discovery implies neither an installed runtime nor permission.
+Use `--help` and task-time skills for procedures; retain applicable session
+bindings and immediate safety boundaries. The suite's rule-source budget
+is 30 KiB including frontmatter, counted as UTF-8 with LF line endings.
+
 These keep rules parseable by the repository's lightweight frontmatter
 validator and consistent with other always-on text:
 
