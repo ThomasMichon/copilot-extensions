@@ -115,6 +115,8 @@ def test_shutdown_live_session_by_worktree_handle_from_pane_lifecycle(tmp_path: 
         import subprocess
         import sys
 
+        import psutil
+
         from agent_bridge.placement_locality import sync_resolver_locality
 
         def _dead_pid() -> int:
@@ -124,6 +126,7 @@ def test_shutdown_live_session_by_worktree_handle_from_pane_lifecycle(tmp_path: 
 
         dead_pid_1 = _dead_pid()
         dead_pid_2 = _dead_pid()
+        live_proc_start = float(psutil.Process(os.getpid()).create_time())
 
         app.state.federation_spoke = _FakeSpoke()
         local_machine = sync_resolver_locality(app.state.db, getattr(app.state, "resolver", None))
@@ -171,7 +174,7 @@ def test_shutdown_live_session_by_worktree_handle_from_pane_lifecycle(tmp_path: 
                 "cwd": str(wt_dir),
                 "machine": local_machine,
                 "pid": os.getpid(),
-                "process_started_at": 1700000050.0,
+                "process_started_at": live_proc_start,
             },
         )
         assert unrelated_reg.status_code == 200
@@ -357,3 +360,54 @@ def test_shutdown_live_session_by_worktree_handle_from_pane_lifecycle(tmp_path: 
         )
         assert alias_resp.status_code == 200
         assert alias_resp.json() == {"ok": True, "session_id": "live-os-alias", "ended": True}
+
+        # Windows branch regression: when db_core.local_pid_alive returns None (Windows),
+        # _is_local_process_exited must still reap an exited CLI via psutil while leaving
+        # a live unrelated CLI untouched.
+        from unittest.mock import patch
+
+        win_dir = tmp_path / "proj-win" / "wt-win-1"
+        win_dir.mkdir(parents=True)
+        win_dead_pid = _dead_pid()
+        win_reg = client.post(
+            "/api/v1/live-sessions",
+            headers=headers,
+            json={
+                "session_id": "live-win-crashed",
+                "worktree_id": "wt-win-1",
+                "cwd": str(win_dir),
+                "machine": os_host,
+                "pid": win_dead_pid,
+                "process_started_at": 1700000300.0,
+            },
+        )
+        assert win_reg.status_code == 200
+        win_live_reg = client.post(
+            "/api/v1/live-sessions",
+            headers=headers,
+            json={
+                "session_id": "live-win-running",
+                "worktree_id": "wt-win-1",
+                "cwd": str(win_dir),
+                "machine": os_host,
+                "pid": os.getpid(),
+                "process_started_at": live_proc_start,
+            },
+        )
+        assert win_live_reg.status_code == 200
+        with patch("agent_bridge.db_core.local_pid_alive", return_value=None):
+            win_resp = client.post(
+                "/api/v1/live-sessions/wt-win-1/shutdown",
+                headers=headers,
+                json={
+                    "worktree_id": "wt-win-1",
+                    "worktree_path": str(win_dir),
+                    "exit_code": 1,
+                    "reason": "pane_exited",
+                    "source": "pane_lifecycle",
+                    "pane_ended_at": time.time() + 10.0,
+                },
+            )
+        assert win_resp.status_code == 200
+        assert win_resp.json() == {"ok": True, "session_id": "live-win-crashed", "ended": True}
+        assert app.state.db.get_live_session("live-win-running") is not None

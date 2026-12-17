@@ -71,6 +71,47 @@ def _parse_venue(raw: Any) -> dict[str, Any]:
     return {}
 
 
+def _is_local_process_exited(pid: int, process_started_at: float | None) -> bool:
+    """Return True only when the local OS process identified by (pid, process_started_at) has exited.
+
+    Works on both POSIX and Windows (where ``db_core.local_pid_alive`` returns ``None``),
+    and treats PID reuse (start-time mismatch) as exited while leaving live or
+    access-denied processes untouched.
+    """
+    from ..db_core import local_pid_alive
+    from ..db_live_session_aliases import PROCESS_START_TOLERANCE_SECONDS
+
+    posix_alive = local_pid_alive(pid)
+    if posix_alive is False:
+        return True
+    try:
+        import psutil
+
+        proc = psutil.Process(pid)
+        try:
+            if proc.status() == psutil.STATUS_ZOMBIE:
+                return True
+        except (psutil.NoSuchProcess, psutil.ZombieProcess):
+            return True
+        except psutil.AccessDenied:
+            return False
+        if process_started_at is not None:
+            try:
+                actual_start = float(proc.create_time())
+                if abs(actual_start - process_started_at) >= PROCESS_START_TOLERANCE_SECONDS:
+                    return True
+            except (psutil.NoSuchProcess, psutil.ZombieProcess):
+                return True
+            except (psutil.AccessDenied, OSError, ValueError):
+                return False
+        return False
+    except Exception as exc:
+        # Handle psutil.NoSuchProcess / ZombieProcess without hard-importing psutil at module load.
+        if exc.__class__.__name__ in {"NoSuchProcess", "ZombieProcess"}:
+            return True
+        return False
+
+
 def _pane_candidate_matches(
     row: dict[str, Any],
     req: ShutdownLiveSessionRequest,
@@ -135,10 +176,10 @@ def _pane_candidate_matches(
     # unassociated candidate unless its local process has provably exited so a still-running
     # unrelated CLI in the same worktree is never touched after the exiting pane deregisters.
     if not pane_associated:
-        from ..db_core import local_pid_alive
-
         row_pid = row.get("pid")
-        if not isinstance(row_pid, int) or local_pid_alive(row_pid) is not False:
+        raw_started = row.get("process_started_at")
+        row_started = float(raw_started) if isinstance(raw_started, (int, float)) else None
+        if not isinstance(row_pid, int) or not _is_local_process_exited(row_pid, row_started):
             return False
     return True
 
