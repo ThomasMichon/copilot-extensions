@@ -36,6 +36,7 @@ from .mux_file_lock import _try_lock_file_once, _unlock_file
 logger = logging.getLogger(__name__)
 
 DEFAULT_UPGRADE_CHECK_INTERVAL_S = 15.0
+DEFAULT_ACTIVATION_GRACE_S = 60.0
 DEFAULT_READY_TIMEOUT_S = 5.0
 DEFAULT_READY_POLL_S = 0.1
 _WATCH_CACHE_STATE_DIRNAME = "watch-cache"
@@ -345,6 +346,8 @@ def maybe_cutover_self(
     out_path: Path | None,
     watch_args: Sequence[str],
     pending_activation_prev: str | None = None,
+    pending_activation_deadline: float | None = None,
+    monotonic_fn: Callable[[], float] = time.monotonic,
     version_reader: Callable[[Path], str | None] | None = None,
     spawner: Callable[[Path, Path, Sequence[str]], int | None] | None = None,
     is_alive_fn: Callable[[int], bool] = pid_is_alive,
@@ -372,11 +375,16 @@ def maybe_cutover_self(
     selected = read_ver(resolved_root)
 
     # Never yield or hand off when this process already matches the selected version,
-    # or while an in-flight pre-publication activation has not yet advanced the selector
-    # past the previous version we were launched to replace.
+    # or during a bounded pre-publication activation grace window before the selector
+    # advances past the previous version we were launched to replace.
     if not selected or selected == running_version:
         return None
-    if pending_activation_prev is not None and selected == pending_activation_prev:
+    if (
+        pending_activation_prev is not None
+        and selected == pending_activation_prev
+        and pending_activation_deadline is not None
+        and monotonic_fn() < pending_activation_deadline
+    ):
         return None
 
     # Yield immediately if a verified ready replacement on the selected version already superseded us.

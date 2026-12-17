@@ -261,14 +261,16 @@ def slot_supports_ready_marker(slot: Path) -> bool:
     if not slot.is_dir():
         # Synthetic/mocked slots in unit tests default to modern ready-marker contract.
         return True
-    win_mod = slot / "Lib" / "site-packages" / "worktree_manager" / "watch_cache_cutover.py"
-    if win_mod.is_file():
-        return True
-    lib_dir = slot / "lib"
-    if lib_dir.is_dir():
-        for py_dir in lib_dir.glob("python*"):
-            if (py_dir / "site-packages" / "worktree_manager" / "watch_cache_cutover.py").is_file():
-                return True
+    for env_root in (slot / ".venv", slot):
+        if not env_root.is_dir():
+            continue
+        if (env_root / "Lib" / "site-packages" / "worktree_manager" / "watch_cache_cutover.py").is_file():
+            return True
+        lib_dir = env_root / "lib"
+        if lib_dir.is_dir():
+            for py_dir in lib_dir.glob("python*"):
+                if (py_dir / "site-packages" / "worktree_manager" / "watch_cache_cutover.py").is_file():
+                    return True
     return False
 
 

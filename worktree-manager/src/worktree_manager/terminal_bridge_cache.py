@@ -643,6 +643,11 @@ def watch_title_cache(
             pending_activation_prev: list[str | None] = [
                 explicit_prev if explicit_prev and explicit_prev != slot_name else None
             ]
+            pending_activation_deadline: float | None = (
+                time.monotonic() + max(0.0, float(watch_cache_cutover.DEFAULT_ACTIVATION_GRACE_S))
+                if pending_activation_prev[0] is not None
+                else None
+            )
             watch_args = watch_cache_cutover.build_watch_cache_args(
                 project=project,
                 out_path=resolved_out_path,
@@ -676,9 +681,12 @@ def watch_title_cache(
                 a: list[str] = watch_args,
                 out_p: Path = resolved_out_path,
                 pending_prev: list[str | None] = pending_activation_prev,
+                pending_deadline: float | None = pending_activation_deadline,
             ) -> dict[str, Any] | None:
                 cur_sel = current_version(r)
-                if cur_sel == v:
+                if cur_sel == v or (
+                    pending_deadline is not None and time.monotonic() >= pending_deadline
+                ):
                     pending_prev[0] = None
                 return watch_cache_cutover.maybe_cutover_self(
                     root=r,
@@ -687,6 +695,7 @@ def watch_title_cache(
                     out_path=out_p,
                     watch_args=a,
                     pending_activation_prev=pending_prev[0],
+                    pending_activation_deadline=pending_deadline,
                 )
 
             ready_marker_publisher = _publish_ready_marker

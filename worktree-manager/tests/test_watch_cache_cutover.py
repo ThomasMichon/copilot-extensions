@@ -408,7 +408,9 @@ def test_maybe_cutover_self_ignores_older_marker_when_current_and_holds_during_p
         )
         is None
     )
-    # Pre-publication activation: replacement 0.18.2 must NOT bounce back to 0.18.1 while selector is still 0.18.1.
+    # Pre-publication activation: replacement 0.18.2 must NOT bounce back to 0.18.1 while within the
+    # bounded activation grace window, but MUST migrate back once that grace window expires (e.g. if
+    # activation rolled back to 0.18.1 before the first periodic check).
     assert (
         watch_cache_cutover.maybe_cutover_self(
             root=root,
@@ -417,6 +419,8 @@ def test_maybe_cutover_self_ignores_older_marker_when_current_and_holds_during_p
             out_path=out_file,
             watch_args=["--project", "demo-project", "--out", str(out_file)],
             pending_activation_prev="0.18.1-dev1",
+            pending_activation_deadline=100.0,
+            monotonic_fn=lambda: 50.0,
             version_reader=lambda _r: "0.18.1-dev1",
             is_alive_fn=lambda pid: pid == 4001,
             start_time_fn=lambda pid: "birth-4001" if pid == 4001 else None,
@@ -424,6 +428,26 @@ def test_maybe_cutover_self_ignores_older_marker_when_current_and_holds_during_p
         )
         is None
     )
+    after_grace = watch_cache_cutover.maybe_cutover_self(
+        root=root,
+        running_version="0.18.2-dev1",
+        project="demo-project",
+        out_path=out_file,
+        watch_args=["--project", "demo-project", "--out", str(out_file)],
+        pending_activation_prev="0.18.1-dev1",
+        pending_activation_deadline=100.0,
+        monotonic_fn=lambda: 100.0,
+        version_reader=lambda _r: "0.18.1-dev1",
+        is_alive_fn=lambda pid: pid == 4001,
+        start_time_fn=lambda pid: "birth-4001" if pid == 4001 else None,
+        my_pid=4002,
+    )
+    assert after_grace == {
+        "action": "superseded",
+        "from_version": "0.18.2-dev1",
+        "to_version": "0.18.1-dev1",
+        "replacement_pid": 4001,
+    }
 
 
 def test_cutover_watch_caches_preserves_incumbent_for_live_unready_census_and_custom_home(tmp_path: Path) -> None:
@@ -619,3 +643,90 @@ def test_cutover_watch_caches_preserves_wm_home_vs_home_and_skips_uninspectable_
     )
     assert migrated["outcome"] == "cutover"
     assert forwarded == [["--project", "demo-project", "--out", str(expected_wm_out)]]
+
+
+def test_slot_supports_ready_marker_detects_nested_venv_and_enforces_ready_ack(tmp_path: Path) -> None:
+    root = tmp_path / ".worktree-manager"
+
+    # Nested Windows .venv application slot -> modern ready-marker contract.
+    win_nested = root / "versions" / "0.19.0-win"
+    win_mod = win_nested / ".venv" / "Lib" / "site-packages" / "worktree_manager" / "watch_cache_cutover.py"
+    win_mod.parent.mkdir(parents=True)
+    win_mod.write_text("# ready\n", encoding="utf-8")
+    assert watch_cache_cutover.slot_supports_ready_marker(win_nested) is True
+
+    # Nested POSIX .venv application slot -> modern ready-marker contract.
+    posix_nested = root / "versions" / "0.19.0-posix"
+    posix_mod = posix_nested / ".venv" / "lib" / "python3.12" / "site-packages" / "worktree_manager" / "watch_cache_cutover.py"
+    posix_mod.parent.mkdir(parents=True)
+    posix_mod.write_text("# ready\n", encoding="utf-8")
+    assert watch_cache_cutover.slot_supports_ready_marker(posix_nested) is True
+
+    # Legacy nested .venv slot without watch_cache_cutover.py -> legacy compatibility path.
+    legacy_nested = root / "versions" / "0.16.0-legacy"
+    (legacy_nested / ".venv" / "Lib" / "site-packages" / "worktree_manager").mkdir(parents=True)
+    assert watch_cache_cutover.slot_supports_ready_marker(legacy_nested) is False
+
+    # End-to-end: maybe_cutover_self against a nested .venv modern slot MUST require ready ack
+    # (must NOT take the legacy path when the child fails to publish a ready marker).
+    alive: set[int] = {9201, 9202}
+    births: dict[int, str] = {9201: "b-9201", 9202: "b-9202"}
+    with pytest.raises(watch_cache_cutover.WatchCacheCutoverError, match="ready acknowledgement"):
+        watch_cache_cutover.maybe_cutover_self(
+            root=root,
+            running_version="0.18.1-dev1",
+            project="demo-project",
+            out_path=None,
+            watch_args=["--project", "demo-project"],
+            version_reader=lambda _r: "0.19.0-win",
+            spawner=lambda _r, _s, _a: 9202,
+            is_alive_fn=lambda pid: pid in alive,
+            start_time_fn=lambda pid: births.get(pid),
+            ready_timeout_s=0.05,
+            my_pid=9201,
+        )
+
+
+def test_watch_title_cache_clears_pending_activation_on_rollback_before_first_poll(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = tmp_path / ".worktree-manager"
+    slot_b = root / "versions" / "0.18.2-dev1"
+    slot_b.mkdir(parents=True)
+    slot_a = root / "versions" / "0.18.1-dev1"
+    slot_a.mkdir(parents=True)
+    out_file = tmp_path / "title-cache.json"
+
+    # Activation spawned B from A, then rolled back to A before B's first periodic upgrade poll.
+    monkeypatch.setenv(watch_cache_cutover.ACTIVATING_FROM_ENV_VAR, "0.18.1-dev1")
+    monkeypatch.setattr(watch_cache_cutover, "DEFAULT_ACTIVATION_GRACE_S", 0.0)
+    monkeypatch.setattr("worktree_manager.runtime_identity.running_slot", lambda: slot_b)
+    monkeypatch.setattr("worktree_manager.self_install.current_version", lambda _r: "0.18.1-dev1")
+
+    seen_calls: list[dict[str, Any]] = []
+
+    def _fake_cutover(**kwargs: Any) -> dict[str, Any] | None:
+        seen_calls.append(kwargs)
+        assert kwargs["pending_activation_prev"] is None
+        return {
+            "action": "cutover",
+            "from_version": "0.18.2-dev1",
+            "to_version": "0.18.1-dev1",
+            "replacement_pid": 9301,
+        }
+
+    monkeypatch.setattr(watch_cache_cutover, "maybe_cutover_self", _fake_cutover)
+
+    import time as _time
+
+    res = terminal_bridge_cache.watch_title_cache(
+        "demo-project",
+        out_path=out_file,
+        interval_s=0.05,
+        snapshot_reader=lambda _p, **_kw: {"ok": True, "entries": []},
+        sleep_fn=lambda _s, _e: _time.sleep(0.06),
+        upgrade_check_interval_s=0.05,
+    )
+    assert len(seen_calls) == 1
+    assert res["cutover"]["to_version"] == "0.18.1-dev1"
+    assert res["cutover"]["replacement_pid"] == 9301
