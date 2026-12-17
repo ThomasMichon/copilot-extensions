@@ -1049,24 +1049,27 @@ try {
         exit 1
     }
 
-    $watchLock = Join-Path $InstallDir 'watch-daemon.lock'
-    if (Test-Path -LiteralPath $watchLock -PathType Leaf) {
+    $hasWatchState = (
+        (Test-Path -LiteralPath (Join-Path $InstallDir 'watch-daemon.lock') -PathType Leaf) -or
+        (Test-Path -LiteralPath (Join-Path $InstallDir 'agent-pull-requests-watch.lock') -PathType Leaf) -or
+        (Test-Path -LiteralPath (Join-Path $InstallDir 'watch-state') -PathType Container)
+    )
+    if ($hasWatchState) {
         $prevPrHome = $env:AGENT_PULL_REQUESTS_HOME
         $prevEAP = $ErrorActionPreference
         try {
             $env:AGENT_PULL_REQUESTS_HOME = $InstallDir
             $ErrorActionPreference = 'Continue'
-            & $LinkPython -m agent_pull_requests watch health --json *> $null
-            $watchAlive = ($LASTEXITCODE -eq 0)
-            if ($watchAlive) {
-                & $LinkPython -m agent_pull_requests restart *> $null
-                $restartOk = ($LASTEXITCODE -eq 0)
-                if ($restartOk) {
+            $restartOut = (& $LinkPython -m agent_pull_requests restart --if-running --json 2>&1 | Out-String)
+            $restartOk = ($LASTEXITCODE -eq 0)
+            if ($restartOk) {
+                if ($restartOut -like '*"restarted": true*') {
                     Write-Ok 'Watch daemon restarted onto updated runtime'
-                } else {
-                    Write-Fail 'Watch daemon restart failed after runtime activation'
-                    exit 1
                 }
+            } else {
+                Write-Fail 'Watch daemon restart failed after runtime activation'
+                if ($restartOut) { Write-Host $restartOut.Trim() }
+                exit 1
             }
         } finally {
             $ErrorActionPreference = $prevEAP

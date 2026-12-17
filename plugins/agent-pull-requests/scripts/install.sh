@@ -764,14 +764,14 @@ else
     exit 1
 fi
 
-if [[ -f "$INSTALL_DIR/watch-daemon.lock" ]]; then
-    if AGENT_PULL_REQUESTS_HOME="$INSTALL_DIR" "$LINK_PYTHON" -m agent_pull_requests watch health --json >/dev/null 2>&1; then
-        if AGENT_PULL_REQUESTS_HOME="$INSTALL_DIR" "$LINK_PYTHON" -m agent_pull_requests restart >/dev/null; then
+if [[ -f "$INSTALL_DIR/watch-daemon.lock" || -f "$INSTALL_DIR/agent-pull-requests-watch.lock" || -d "$INSTALL_DIR/watch-state" ]]; then
+    if restart_out="$(AGENT_PULL_REQUESTS_HOME="$INSTALL_DIR" "$LINK_PYTHON" -m agent_pull_requests restart --if-running --json)"; then
+        if [[ "$restart_out" == *'"restarted": true'* ]]; then
             _ok 'Watch daemon restarted onto updated runtime'
-        else
-            _fail 'Watch daemon restart failed after runtime activation'
-            exit 1
         fi
+    else
+        _fail 'Watch daemon restart failed after runtime activation'
+        exit 1
     fi
 fi
 

@@ -734,7 +734,9 @@ def _cmd_serve_restart(args: argparse.Namespace) -> int:
     from .watch_transition_fresh import bootstrap_fresh_isolated_root
 
     root = state_dir()
-    bootstrap_fresh_isolated_root(root)
+    if_running = bool(getattr(args, "if_running", False))
+    if not if_running:
+        bootstrap_fresh_isolated_root(root)
     mode = preflight_watch_state(root)
     expected_identity: tuple[int, int] | None = None
     lease: SingleInstance | None
@@ -762,6 +764,10 @@ def _cmd_serve_restart(args: argparse.Namespace) -> int:
         else:
             lease.release()
             was_running = False
+    if if_running and not was_running:
+        if args.json:
+            print(json.dumps({"restarted": False, "was_running": False}))
+        return 0
     if was_running and lease is not None:
         stop_result = _watch_request(
             "shutdown", {"repo": "", "number": 0, "restart_engine_generation": restart_generation},
@@ -912,6 +918,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="stop (if running) then start a fresh watch daemon -- the update/reattach path",
     )
     restart.add_argument("--json", action="store_true")
+    restart.add_argument(
+        "--if-running", action="store_true",
+        help="restart only when a watch daemon holds its lease; exit 0 without booting when absent",
+    )
     restart.set_defaults(handler=_cmd_serve_restart)
 
     version = subparsers.add_parser("version", help="print the agent-pull-requests version and exit")

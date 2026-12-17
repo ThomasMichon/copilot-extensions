@@ -97,7 +97,7 @@ def test_detect_version_drift_grace_exemptions_and_home_scoping(tmp_path: Path) 
         (111, f"pwsh.exe -NoProfile -NoLogo -File {user_home}/.worktree-manager/versions/0.12.3-dev1/payload/bin/pane-launch.ps1"),
         # Live session-host driver bundles (.pyz) spawned by agent-bridge must stay exempt.
         (112, f"{user_home}/.agent-bridge/versions/0.19.0-dev1/bin/python -I -S {user_home}/.cache/agent-bridge/driver-bundles/session-host-a69e7f229cd088f3.pyz"),
-        (113, f"{user_home}/.agent-bridge/versions/0.19.0-dev1/Scripts/python.exe -I -S C:\\Users\\demo\\AppData\\Local\\agent-bridge\\driver-bundles\\session-host-09c2deb0668d5f7c.pyz"),
+        (113, f"{user_home}/.agent-bridge/versions/0.19.0-dev1/Scripts/python.exe -I -S 'C:\\Users\\demo\\AppData\\Local\\agent-bridge\\driver-bundles\\session-host-09c2deb0668d5f7c.pyz'"),
         # Non-session-host .pyz under agent-bridge MUST still be flagged as stale!
         (114, f"{user_home}/.agent-bridge/versions/0.19.0-dev1/bin/python -I -S {user_home}/.cache/agent-bridge/driver-bundles/other-tool-1234abcd.pyz"),
         # Shared-host process belonging to a DIFFERENT home directory -> MUST be ignored!
