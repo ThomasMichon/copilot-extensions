@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import shlex
 import asyncio
 import threading
@@ -65,12 +66,74 @@ async def local_plugin_request(
     return await asyncio.to_thread(plan_request)
 
 
+def _prune_local_projected_plugins(workspace: str, environment: Mapping[str, str]) -> None:
+    """Prune stale projection-owned entries from a reused checkout without touching authored settings."""
+    import subprocess
+    from plugin_resolve.execution import execution_environment
+    from plugin_resolve.registration import (
+        _settings_document, atomic_json, checkout_lock, strict_json,
+    )
+
+    try:
+        ws = Path(workspace).resolve(strict=True)
+        if not ws.is_dir():
+            return
+        merged_env = {**os.environ, **dict(environment)}
+        env = execution_environment(merged_env, ws)
+        top = subprocess.run(
+            ["git", "-C", str(ws), "rev-parse", "--show-toplevel"],
+            env=env, check=True, capture_output=True, text=True,
+        )
+        repo = Path(top.stdout.strip()).resolve(strict=True)
+        gd = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "--absolute-git-dir"],
+            env=env, check=True, capture_output=True, text=True,
+        )
+        git_dir = Path(gd.stdout.strip()).resolve(strict=True)
+    except (OSError, subprocess.CalledProcessError):
+        return
+    state_dir = git_dir / "copilot-venue-plugins"
+    receipt_path = state_dir / "ownership.json"
+    if not receipt_path.is_file() or receipt_path.is_symlink():
+        return
+    settings_path = repo / ".github" / "copilot" / "settings.local.json"
+    with checkout_lock(state_dir):
+        if not receipt_path.is_file() or receipt_path.is_symlink() or settings_path.is_symlink():
+            return
+        receipt = strict_json(receipt_path)
+        data = _settings_document(settings_path)
+        plugins = data.get("enabledPlugins")
+        marketplaces = data.get("extraKnownMarketplaces")
+        prior_plugins = dict(receipt.get("enabledPlugins", {}))
+        prior_marketplaces = dict(receipt.get("extraKnownMarketplaces", {}))
+        changed = False
+        if isinstance(plugins, dict):
+            for source, value in list(prior_plugins.items()):
+                if source in plugins and plugins[source] == value:
+                    plugins.pop(source)
+                    prior_plugins.pop(source)
+                    changed = True
+        if isinstance(marketplaces, dict):
+            for name, value in list(prior_marketplaces.items()):
+                if name in marketplaces and marketplaces[name] == value:
+                    marketplaces.pop(name)
+                    prior_marketplaces.pop(name)
+                    changed = True
+        if not changed:
+            return
+        receipt["enabledPlugins"] = prior_plugins
+        receipt["extraKnownMarketplaces"] = prior_marketplaces
+        atomic_json(receipt_path, receipt)
+        atomic_json(settings_path, data)
+
+
 async def prepare_local_plugins(
     target: Any, workspace: str, environment: dict[str, str], *,
     prepared_context: dict[str, Any] | None = None,
 ) -> list[str] | None:
     """Prepare the actual local checkout, retaining no copied local payloads."""
     if getattr(target, "plugin_policy", None) == "isolated":
+        await asyncio.to_thread(_prune_local_projected_plugins, workspace, environment)
         if prepared_context is not None:
             prepared_context.clear()
             prepared_context.update({
@@ -413,6 +476,46 @@ async def prepare_venue_plugins(
 ) -> list[str]:
     effective_policy = plugin_policy or target.get("plugin_policy") or getattr(caller, "plugin_policy", None)
     if effective_policy == "isolated":
+        environment = f". {shlex.quote(remote_env)};\n" if remote_env else ""
+        ws_q = shlex.quote(workspace)
+        script = (
+            f"{environment}{prelude}\n"
+            f"_ab_repo=$(git -C {ws_q} rev-parse --show-toplevel 2>/dev/null || true)\n"
+            f"_ab_git_dir=$(git -C {ws_q} rev-parse --absolute-git-dir 2>/dev/null || true)\n"
+            'if [ -n "$_ab_repo" ] && [ -n "$_ab_git_dir" ] && [ -f "$_ab_git_dir/copilot-venue-plugins/ownership.json" ]; then\n'
+            'python3 - "$_ab_repo" "$_ab_git_dir" <<\'ISOLATED_PRUNE_PY\'\n'
+            "import fcntl, json, os, sys\n"
+            "from pathlib import Path\n"
+            "repo, git_dir = Path(sys.argv[1]), Path(sys.argv[2])\n"
+            "state = git_dir / 'copilot-venue-plugins'\n"
+            "receipt_p, settings_p = state / 'ownership.json', repo / '.github' / 'copilot' / 'settings.local.json'\n"
+            "if receipt_p.is_symlink() or settings_p.is_symlink(): sys.exit(0)\n"
+            "with open(state / 'lock', 'a+') as lf:\n"
+            "    fcntl.flock(lf.fileno(), fcntl.LOCK_EX)\n"
+            "    if not receipt_p.is_file() or not settings_p.is_file(): sys.exit(0)\n"
+            "    rec = json.loads(receipt_p.read_text('utf-8'))\n"
+            "    data = json.loads(settings_p.read_text('utf-8'))\n"
+            "    changed = False\n"
+            "    for sec in ('enabledPlugins', 'extraKnownMarketplaces'):\n"
+            "        owned, cur = dict(rec.get(sec, {})), data.get(sec)\n"
+            "        if isinstance(cur, dict):\n"
+            "            for k, v in list(owned.items()):\n"
+            "                if k in cur and cur[k] == v:\n"
+            "                    cur.pop(k); owned.pop(k); changed = True\n"
+            "        rec[sec] = owned\n"
+            "    if changed:\n"
+            "        for p, obj in ((receipt_p, rec), (settings_p, data)):\n"
+            "            tmp = p.with_suffix(p.suffix + '.tmp')\n"
+            "            tmp.write_text(json.dumps(obj, indent=2) + '\\n', 'utf-8')\n"
+            "            os.replace(tmp, p)\n"
+            "ISOLATED_PRUNE_PY\n"
+            "fi\n"
+        )
+        rc, _output, error = await transport.run(
+            "bash -ls", input_bytes=script.encode(), timeout=180,
+        )
+        if rc:
+            raise RuntimeError(f"Isolated venue plugin cleanup failed: {error.strip()}")
         return []
     codespace = getattr(transport, "boundary", None) == "codespace"
     plan = await venue_plugin_plan(

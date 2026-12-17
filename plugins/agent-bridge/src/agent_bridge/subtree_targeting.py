@@ -5,6 +5,7 @@ from __future__ import annotations
 import posixpath
 import re
 import shlex
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
 
@@ -132,8 +133,9 @@ def _strip_automatic_plugin_args(target: Any) -> None:
         target.static_plugin_args = {"base": base, "automatic": []}
 
 
+_SHELL_WORD = r"""(?:[^'"\\\s;&|<>()]|'[^']*'|"[^"\\]*(?:\\.[^"\\]*)*"|\\.)+"""
 _LEADING_CD_RE = re.compile(
-    r"""^\s*cd\s+(?:'[^']*'|"[^"]*"|\S+)\s*&&\s*""",
+    rf"^\s*cd\s+(?:--\s+)?{_SHELL_WORD}\s*&&\s*",
 )
 
 
@@ -171,14 +173,29 @@ def resolve_guest_workspace_folder(target_or_mapping: Any) -> str | None:
     for key in ("venue", "container", "codespace"):
         block = (
             target_or_mapping.get(key)
-            if isinstance(target_or_mapping, dict) or hasattr(target_or_mapping, "get")
+            if isinstance(target_or_mapping, Mapping)
             else getattr(target_or_mapping, key, None)
         )
-        if isinstance(block, dict) or hasattr(block, "get"):
+        if isinstance(block, Mapping):
             ws = block.get("workspace_folder")
             if isinstance(ws, str) and ws.strip():
                 return ws.strip()
     return None
+
+
+def effective_session_cwd(target: Any, base_cwd: str | None) -> str | None:
+    """Apply ``target.subdir`` to *base_cwd* for ACP RPCs without mutating *target*."""
+    subdir = getattr(target, "subdir", None)
+    if not subdir or not base_cwd:
+        return base_cwd
+    if getattr(target, "type", None) == "local":
+        return resolve_local_subdir(base_cwd, subdir)
+    return resolve_remote_subdir(base_cwd, subdir) or base_cwd
+
+
+def _is_driver_exec_venue(target: Any) -> bool:
+    venue = getattr(target, "venue", None)
+    return isinstance(venue, Mapping) and venue.get("transport") == "driver-exec"
 
 
 def retarget_guest_shell_argv(argv: list[str], target_cwd: str | None) -> list[str]:
@@ -228,14 +245,23 @@ def apply_to_spawn_target(
     """Apply validated sub-tree targeting and plugin isolation to *target*."""
     norm_subdir = normalize_subdir(subdir)
     norm_policy = normalize_plugin_policy(plugin_policy)
+    if target.type == "remote-acp" and (norm_subdir is not None or norm_policy is not None):
+        raise ValueError("subdir and plugin_policy are not supported for remote-acp targets")
     if norm_subdir is not None:
+        has_container = isinstance(target.container, Mapping) and bool(target.container.get("name"))
+        has_codespace = isinstance(target.codespace, Mapping) and bool(target.codespace.get("name"))
+        if target.type == "ssh":
+            raise ValueError("subdir is not supported for SSH targets")
+        if _is_driver_exec_venue(target) and not has_container:
+            raise ValueError("subdir is not supported for driver-exec container targets")
+        if target.type != "local" and not has_container and not has_codespace:
+            raise ValueError(f"subdir is not supported for target type '{target.type}'")
         target.subdir = norm_subdir
         if target.type == "local" and not target.uses_worktree_owner and target.cwd and target.cwd != ".":
             resolve_local_subdir(target.cwd, norm_subdir)
     if norm_policy is not None:
         target.plugin_policy = norm_policy
         if norm_policy == "isolated":
-            target.local_plugin_preparation = False
             _strip_automatic_plugin_args(target)
             if isinstance(target.container, dict):
                 target.container = {**target.container, "plugin_policy": "isolated"}

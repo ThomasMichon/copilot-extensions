@@ -350,7 +350,7 @@ def build_venue_transport(session_id: str, metadata: Mapping[str, Any]) -> Venue
         if _declares_driver_exec_policy(target):
             merged_env[_CONTAINERS_POLICY_CONTEXT_ENV] = policy_context
     local_cwd = (
-        resolve_local_subdir(target.cwd, target.subdir)
+        resolve_local_subdir(target.cwd or fallback_cwd, target.subdir)
         if target.type == "local"
         and target.subdir
         and not (target.spawn_command and _is_agent_containers_target(target))

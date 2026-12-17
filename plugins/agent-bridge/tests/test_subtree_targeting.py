@@ -67,7 +67,9 @@ class TestSpawnTargetSubtreeAndIsolation:
         assert Path(subtree_targeting.resolve_local_subdir(target.cwd, target.subdir or "")) == sub.resolve()
         assert target.subdir == "sub/app"
         assert target.plugin_policy == "isolated"
-        assert target.local_plugin_preparation is False
+        # local_plugin_preparation remains enabled so prepare_local_plugins prunes stale
+        # projection-owned entries on reused checkouts while skipping parent related.yaml.
+        assert target.local_plugin_preparation is True
         assert target.copilot_args == ["--allow-all", "--model", "fast"]
         assert target.static_plugin_args == {"base": ["--allow-all"], "automatic": []}
 
@@ -179,18 +181,27 @@ class TestIsolatedPluginPreparation:
         assert plan == {"plugins": []}
 
     @pytest.mark.asyncio
-    async def test_prepare_venue_plugins_skips_transport_when_isolated(self) -> None:
-        class _FailTransport:
-            async def run(self, *_args: object, **_kwargs: object) -> tuple[int, str, str]:
-                raise AssertionError("transport should not run for isolated plugin policy")
+    async def test_prepare_venue_plugins_prunes_reused_remote_checkout_when_isolated(self) -> None:
+        seen_scripts: list[str] = []
+
+        class _RecordingTransport:
+            async def run(
+                self, command: str, *, input_bytes: bytes = b"", timeout: int = 0,
+            ) -> tuple[int, str, str]:
+                assert command == "bash -ls"
+                seen_scripts.append(input_bytes.decode("utf-8"))
+                return 0, "", ""
 
         dirs = await venue_plugins.prepare_venue_plugins(
             {"name": "c1", "repo": "example"},
-            _FailTransport(),
+            _RecordingTransport(),
             "/workspaces/repo/sub/app",
             plugin_policy="isolated",
         )
         assert dirs == []
+        assert len(seen_scripts) == 1
+        assert "copilot-venue-plugins/ownership.json" in seen_scripts[0]
+        assert "ISOLATED_PRUNE_PY" in seen_scripts[0]
 
     @pytest.mark.asyncio
     async def test_prepare_local_plugins_skips_when_isolated(self, tmp_path: Path) -> None:
@@ -200,6 +211,103 @@ class TestIsolatedPluginPreparation:
         assert result is None
         assert ctx["applicable"] is False
         assert ctx["plugins"] == []
+
+    @pytest.mark.asyncio
+    async def test_prepare_local_plugins_prunes_stale_projected_plugins_on_reused_checkout(
+        self, tmp_path: Path,
+    ) -> None:
+        import subprocess
+
+        repo = tmp_path / "repo"
+        sub = repo / "sub" / "app"
+        sub.mkdir(parents=True)
+        subprocess.run(["git", "init", str(repo)], check=True, capture_output=True)
+        git_dir = Path(
+            subprocess.run(
+                ["git", "-C", str(repo), "rev-parse", "--absolute-git-dir"],
+                check=True, capture_output=True, text=True,
+            ).stdout.strip(),
+        )
+        settings_path = repo / ".github" / "copilot" / "settings.local.json"
+        settings_path.parent.mkdir(parents=True, exist_ok=True)
+        settings_path.write_text(
+            json.dumps({
+                "enabledPlugins": {
+                    "projected-parent@mp": True,
+                    "operator-authored@custom": True,
+                },
+            }),
+            encoding="utf-8",
+        )
+        ownership_path = git_dir / "copilot-venue-plugins" / "ownership.json"
+        ownership_path.parent.mkdir(parents=True, exist_ok=True)
+        ownership_path.write_text(
+            json.dumps({"enabledPlugins": {"projected-parent@mp": True}}),
+            encoding="utf-8",
+        )
+
+        target = spawn_target.SpawnTarget(
+            type="local", cwd=str(repo), subdir="sub/app", plugin_policy="isolated",
+        )
+        ctx: dict[str, object] = {}
+        result = await venue_plugins.prepare_local_plugins(target, str(sub), {}, prepared_context=ctx)
+        assert result is None
+        assert ctx["applicable"] is False
+        updated = json.loads(settings_path.read_text(encoding="utf-8"))
+        assert "projected-parent@mp" not in updated["enabledPlugins"]
+        assert updated["enabledPlugins"]["operator-authored@custom"] is True
+
+
+class TestShellRetargetingAndVenueRefusals:
+    def test_retarget_acp_command_handles_double_dash_and_adjacent_quoted_words(self) -> None:
+        import shlex
+
+        cmd_dd = "cd -- /workspaces/repo && copilot --acp"
+        assert subtree_targeting.retarget_acp_command_cwd(cmd_dd, "/workspaces/repo/sub/app") == (
+            "cd /workspaces/repo/sub/app && copilot --acp"
+        )
+        apostrophe_root = shlex.quote("/workspaces/repo's tree")
+        cmd_adj = f"cd {apostrophe_root} && copilot --acp"
+        retargeted = subtree_targeting.retarget_acp_command_cwd(cmd_adj, "/workspaces/repo's tree/sub/app")
+        assert retargeted.count("cd ") == 1
+        assert retargeted.endswith("&& copilot --acp")
+
+    def test_unsupported_venues_rejected_before_launch(self) -> None:
+        from agent_bridge import remote_acp_sessions
+        from agent_bridge.session_start_models import StartSessionRequest
+
+        assert remote_acp_sessions.has_local_launch_options(StartSessionRequest(subdir="sub/app")) is True
+        assert remote_acp_sessions.has_local_launch_options(StartSessionRequest(plugin_policy="isolated")) is True
+
+        remote_target = spawn_target.SpawnTarget(type="remote-acp", cwd="/")
+        with pytest.raises(ValueError, match="remote-acp"):
+            subtree_targeting.apply_to_spawn_target(remote_target, subdir="sub/app")
+        with pytest.raises(ValueError, match="remote-acp"):
+            subtree_targeting.apply_to_spawn_target(remote_target, plugin_policy="isolated")
+
+        ssh_target = spawn_target.SpawnTarget(type="ssh", host="box-1", cwd="/home/user/repo")
+        with pytest.raises(ValueError, match="SSH"):
+            subtree_targeting.apply_to_spawn_target(ssh_target, subdir="sub/app")
+
+        driver_exec_target = spawn_target.SpawnTarget(
+            type="command",
+            cwd="/tmp",
+            spawn_command=["/opt/bin/agent-containers", "exec", "--stdio", "demo-1"],
+            venue={"provider": "agent-containers", "transport": "driver-exec", "workspace_folder": "/workspaces/repo"},
+        )
+        with pytest.raises(ValueError, match="driver-exec"):
+            subtree_targeting.apply_to_spawn_target(driver_exec_target, subdir="sub/app")
+
+    def test_effective_session_cwd_keeps_base_target_cwd_separate_for_local_new_and_load(
+        self, tmp_path: Path,
+    ) -> None:
+        repo = tmp_path / "repo"
+        sub = repo / "sub" / "app"
+        sub.mkdir(parents=True)
+        target = spawn_target.SpawnTarget(type="local", cwd=str(repo), subdir="sub/app")
+        resolved = subtree_targeting.effective_session_cwd(target, target.cwd)
+        assert resolved == str(sub.resolve())
+        assert target.cwd == str(repo)
 
 
 class TestCliArgs:

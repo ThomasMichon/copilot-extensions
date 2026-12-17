@@ -36,6 +36,7 @@ def has_local_launch_options(request: StartSessionRequest) -> bool:
         request.copilot_args, request.env, request.mcp_servers,
         request.model, request.effort, request.parity_fault,
         request.anchor_direct, request.anchor_break_glass,
+        request.subdir, request.plugin_policy,
     ))
 
 
