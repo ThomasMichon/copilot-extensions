@@ -69,6 +69,7 @@ async def local_plugin_request(
 def _prune_local_projected_plugins(workspace: str, environment: Mapping[str, str]) -> None:
     """Prune stale projection-owned entries from a reused checkout without touching authored settings."""
     import subprocess
+    from agent_procutil import no_window_kwargs
     from plugin_resolve.execution import execution_environment
     from plugin_resolve.registration import (
         _settings_document, atomic_json, checkout_lock, strict_json,
@@ -82,12 +83,12 @@ def _prune_local_projected_plugins(workspace: str, environment: Mapping[str, str
         env = execution_environment(merged_env, ws)
         top = subprocess.run(
             ["git", "-C", str(ws), "rev-parse", "--show-toplevel"],
-            env=env, check=True, capture_output=True, text=True,
+            env=env, check=True, capture_output=True, text=True, **no_window_kwargs(),
         )
         repo = Path(top.stdout.strip()).resolve(strict=True)
         gd = subprocess.run(
             ["git", "-C", str(repo), "rev-parse", "--absolute-git-dir"],
-            env=env, check=True, capture_output=True, text=True,
+            env=env, check=True, capture_output=True, text=True, **no_window_kwargs(),
         )
         git_dir = Path(gd.stdout.strip()).resolve(strict=True)
     except (OSError, subprocess.CalledProcessError):
