@@ -497,7 +497,7 @@ def test_bulk_candidate_pair_ids_skips_historically_absent_pairs_but_keeps_extan
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Bulk --clean --paired skips pre-receipt finalized pairs absent on both sides without skipping orphaned -k siblings."""
-    from agent_worktrees import paired_cleanup_bulk
+    from agent_worktrees import paired_cleanup_bulk, paired_cleanup_state
 
     harness_tdir = tmp_path / "repos" / "harness-repo" / "worktrees"
     knowledge_tdir = tmp_path / "repos" / "knowledge-repo" / "worktrees"
@@ -574,14 +574,14 @@ def test_bulk_candidate_pair_ids_skips_historically_absent_pairs_but_keeps_extan
     _write_pair("wt-bad-sib-yaml", primary_exists=False, sibling_exists=False)
     (knowledge_tdir / "wt-bad-sib-yaml-k.yaml").write_text("::: [unclosed yaml\n", encoding="utf-8")
 
-    real_absent = paired_cleanup_bulk.paired_cleanup_state.absent
+    real_absent = paired_cleanup_state.absent
 
     def _flaky_absent(path: str) -> bool:
         if "wt-unreadable-path" in path:
             raise PermissionError("access denied probing historical checkout")
-        return real_absent(path)
+        return bool(real_absent(path))
 
-    monkeypatch.setattr(paired_cleanup_bulk.paired_cleanup_state, "absent", _flaky_absent)
+    monkeypatch.setattr(paired_cleanup_state, "absent", _flaky_absent)
     monkeypatch.setattr("agent_worktrees.config.tracking_dir", lambda: harness_tdir)
     monkeypatch.setattr(
         "agent_worktrees.config.project_dir",
