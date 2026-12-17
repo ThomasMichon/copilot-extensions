@@ -177,7 +177,9 @@ def test_cutover_watch_caches_after_update_collapses_parent_child_and_validates_
         f'python.exe -I -S -B -X utf8 "{old_launcher}" '
         "-m worktree_manager terminal watch-cache --project demo-project --auto-open --include-remote"
     )
-    key = watch_cache_cutover.watch_cache_key("demo-project", None)
+    key = watch_cache_cutover.watch_cache_key(
+        "demo-project", terminal_bridge_cache.default_title_cache_path("demo-project").resolve(),
+    )
     spawned: list[tuple[Path, Path, list[str]]] = []
     terminated: list[tuple[int, str | None]] = []
     alive: set[int] = {60916, 74360}
@@ -213,7 +215,10 @@ def test_cutover_watch_caches_after_update_collapses_parent_child_and_validates_
     assert outcome["outcome"] == "cutover"
     assert len(spawned) == 1
     assert spawned[0][1] == new_slot
-    assert spawned[0][2] == ["--project", "demo-project", "--auto-open", "--include-remote"]
+    expected_default_out = str(terminal_bridge_cache.default_title_cache_path("demo-project").resolve())
+    assert spawned[0][2] == [
+        "--project", "demo-project", "--auto-open", "--include-remote", "--out", expected_default_out,
+    ]
     assert sorted(terminated) == [(60916, "birth-60916"), (74360, "birth-74360")]
 
 
@@ -224,7 +229,9 @@ def test_cutover_watch_caches_clears_dead_census_candidate_and_refuses_reused_pi
     new_slot = root / "versions" / "0.18.2-dev1"
     old_cmd = f'python "{old_launcher}" -m worktree_manager terminal watch-cache --project demo-project'
     new_cmd = f'python "{new_launcher}" -m worktree_manager terminal watch-cache --project demo-project'
-    key = watch_cache_cutover.watch_cache_key("demo-project", None)
+    key = watch_cache_cutover.watch_cache_key(
+        "demo-project", terminal_bridge_cache.default_title_cache_path("demo-project").resolve(),
+    )
 
     # Dead census candidate (55555) exited after enumeration; must spawn a fresh replacement instead of
     # skipping spawn and killing the incumbent. Also simulate PID reuse on old PID 74360.
@@ -374,3 +381,153 @@ def test_watch_title_cache_backs_off_on_cutover_error_and_exits_on_cutover(tmp_p
     assert res["ok"] is True
     assert res["cutover"]["action"] == "cutover"
     assert res["cutover"]["replacement_pid"] == 9999
+
+
+def test_maybe_cutover_self_ignores_older_marker_when_current_and_holds_during_pending_activation(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / ".worktree-manager"
+    out_file = tmp_path / "title-cache.json"
+    key = watch_cache_cutover.watch_cache_key("demo-project", out_file)
+    # A live older-version marker must NOT cause the currently selected watcher to exit.
+    watch_cache_cutover.record_watch_cache_marker(
+        root, key, pid=4001, version="0.18.1-dev1", watch_args=["--project", "demo-project"],
+        out_path=out_file, start_time="birth-4001", ready=True,
+    )
+    assert (
+        watch_cache_cutover.maybe_cutover_self(
+            root=root,
+            running_version="0.18.2-dev1",
+            project="demo-project",
+            out_path=out_file,
+            watch_args=["--project", "demo-project", "--out", str(out_file)],
+            version_reader=lambda _r: "0.18.2-dev1",
+            is_alive_fn=lambda pid: pid == 4001,
+            start_time_fn=lambda pid: "birth-4001" if pid == 4001 else None,
+            my_pid=4002,
+        )
+        is None
+    )
+    # Pre-publication activation: replacement 0.18.2 must NOT bounce back to 0.18.1 while selector is still 0.18.1.
+    assert (
+        watch_cache_cutover.maybe_cutover_self(
+            root=root,
+            running_version="0.18.2-dev1",
+            project="demo-project",
+            out_path=out_file,
+            watch_args=["--project", "demo-project", "--out", str(out_file)],
+            pending_activation_prev="0.18.1-dev1",
+            version_reader=lambda _r: "0.18.1-dev1",
+            is_alive_fn=lambda pid: pid == 4001,
+            start_time_fn=lambda pid: "birth-4001" if pid == 4001 else None,
+            my_pid=4002,
+        )
+        is None
+    )
+
+
+def test_cutover_watch_caches_preserves_incumbent_for_live_unready_census_and_custom_home(tmp_path: Path) -> None:
+    root = tmp_path / ".worktree-manager"
+    custom_home = tmp_path / "custom-home"
+    custom_home.mkdir()
+    old_launcher = root / "versions" / "0.16.22-dev1" / ".runtime-bootstrap" / "runtime_launcher.py"
+    new_launcher = root / "versions" / "0.18.2-dev1" / ".runtime-bootstrap" / "runtime_launcher.py"
+    new_slot = root / "versions" / "0.18.2-dev1"
+    old_cmd = f'python "{old_launcher}" -m worktree_manager terminal watch-cache --project demo-project'
+    new_cmd = f'python "{new_launcher}" -m worktree_manager terminal watch-cache --project demo-project'
+
+    # 1. Live but unready census replacement -> incumbent preserved, no duplicate spawn.
+    terminated: list[int] = []
+    spawned: list[list[str]] = []
+    alive: set[int] = {5001, 5002}
+    births: dict[int, str] = {5001: "b-5001", 5002: "b-5002"}
+
+    def _rec_term(pid: int, _b: str | None) -> bool:
+        terminated.append(pid)
+        return True
+
+    def _rec_spawn(_r: Path, _s: Path, args: Any) -> int:
+        spawned.append(list(args))
+        return 5003
+
+    unready = watch_cache_cutover.cutover_watch_caches_after_update(
+        root=root,
+        slot=new_slot,
+        process_lister=lambda: [
+            (5002, new_cmd, "b-5002", None, custom_home),
+            (5001, old_cmd, "b-5001", None, custom_home),
+        ],
+        spawner=_rec_spawn,
+        terminator=_rec_term,
+        is_alive_fn=lambda pid: pid in alive,
+        start_time_fn=lambda pid: births.get(pid),
+        ready_timeout_s=0.05,
+    )
+    assert unready["outcome"] == "partial"
+    assert unready["cutovers"][0]["reason"] == "census-replacement-unready"
+    assert terminated == []
+    assert spawned == []
+
+    # 2. Custom WORKTREE_MANAGER_HOME destination is forwarded explicitly via --out.
+    expected_out = terminal_bridge_cache.default_title_cache_path("demo-project", home_dir=custom_home).resolve()
+    key = watch_cache_cutover.watch_cache_key("demo-project", expected_out)
+
+    def _spawn_custom(r: Path, slot: Path, args: Any) -> int:
+        spawned.append(list(args))
+        alive.add(5003)
+        births[5003] = "b-5003"
+        watch_cache_cutover.record_watch_cache_marker(
+            r, key, pid=5003, version=slot.name, watch_args=list(args),
+            out_path=expected_out, start_time="b-5003", ready=True,
+        )
+        return 5003
+
+    migrated = watch_cache_cutover.cutover_watch_caches_after_update(
+        root=root,
+        slot=new_slot,
+        process_lister=lambda: [(5001, old_cmd, "b-5001", None, custom_home)],
+        spawner=_spawn_custom,
+        terminator=_rec_term,
+        is_alive_fn=lambda pid: pid in alive,
+        start_time_fn=lambda pid: births.get(pid),
+        ready_timeout_s=0.5,
+    )
+    assert migrated["outcome"] == "cutover"
+    assert spawned == [["--project", "demo-project", "--out", str(expected_out)]]
+    assert terminated == [5001]
+
+
+def test_watch_title_cache_does_not_publish_ready_marker_when_initial_read_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = tmp_path / ".worktree-manager"
+    slot = root / "versions" / "0.18.2-dev1"
+    slot.mkdir(parents=True)
+    out_file = tmp_path / "title-cache.json"
+    monkeypatch.setattr("worktree_manager.runtime_identity.running_slot", lambda: slot)
+    monkeypatch.setattr("worktree_manager.self_install.current_version", lambda _r: "0.18.2-dev1")
+    stop = watch_cache_cutover.watch_cache_key("demo-project", out_file.resolve())
+    calls = 0
+
+    def _failing_reader(_p: str, **_kw: Any) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        return {"ok": False, "entries": []}
+
+    import threading
+    ev = threading.Event()
+
+    def _sleep(_s: float, _e: Any) -> None:
+        ev.set()
+
+    res = terminal_bridge_cache.watch_title_cache(
+        "demo-project",
+        out_path=out_file,
+        interval_s=0.05,
+        stop_event=ev,
+        snapshot_reader=_failing_reader,
+        sleep_fn=_sleep,
+    )
+    assert calls >= 1
+    assert res["ok"] is False
+    assert watch_cache_cutover.read_watch_cache_marker(root, stop) is None

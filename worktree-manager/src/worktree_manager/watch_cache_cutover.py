@@ -18,36 +18,38 @@ daemon never stays pinned to an older installed version after an upgrade:
 
 from __future__ import annotations
 
-import ctypes
 import hashlib
 import json
 import logging
 import os
-import shlex
-import subprocess
-import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from agent_procutil import no_window_kwargs, spawn_daemon
+from agent_procutil import spawn_daemon
 from agent_procutil.daemon_instances import DaemonInstanceSpec
-from zdd import diagnostics
 
-from . import mux_daemon_process
+from . import mux_daemon_process, watch_cache_process
 from .mux_file_lock import _try_lock_file_once, _unlock_file
 
 logger = logging.getLogger(__name__)
-
-_WIN_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-_WIN_STILL_ACTIVE = 259
-_WIN_ERROR_INVALID_PARAMETER = 87
 
 DEFAULT_UPGRADE_CHECK_INTERVAL_S = 15.0
 DEFAULT_READY_TIMEOUT_S = 5.0
 DEFAULT_READY_POLL_S = 0.1
 _WATCH_CACHE_STATE_DIRNAME = "watch-cache"
+
+pid_is_alive = watch_cache_process.pid_is_alive
+process_birth_identity = watch_cache_process.process_birth_identity
+_terminate_pid_if_identity = watch_cache_process.terminate_pid_if_identity
+build_watch_cache_args = watch_cache_process.build_watch_cache_args
+parse_watch_cache_cmdline = watch_cache_process.parse_watch_cache_cmdline
+extract_slot_version_from_cmdline = watch_cache_process.extract_slot_version_from_cmdline
+_read_proc_environ_home = watch_cache_process.read_proc_environ_home
+_with_explicit_out_arg = watch_cache_process.with_explicit_out_arg
+_resolve_out_path = watch_cache_process.resolve_out_path
+_list_watch_cache_processes = watch_cache_process.list_watch_cache_processes
 
 
 class WatchCacheCutoverError(RuntimeError):
@@ -74,70 +76,6 @@ def cutover_lock_path(root: Path, key: str) -> Path:
     return _state_dir(root) / f"{key}.cutover.lock"
 
 
-def pid_is_alive(pid: int) -> bool:
-    """Cross-platform best-effort liveness check (no subprocesses, no console windows)."""
-    if type(pid) is not int or pid <= 0:
-        return False
-    if sys.platform == "win32":
-        try:
-            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            handle = kernel32.OpenProcess(_WIN_PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
-            if not handle:
-                return ctypes.get_last_error() != _WIN_ERROR_INVALID_PARAMETER
-            try:
-                exit_code = ctypes.c_ulong(0)
-                if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
-                    return bool(exit_code.value == _WIN_STILL_ACTIVE)
-                return True
-            finally:
-                kernel32.CloseHandle(handle)
-        except Exception:
-            return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
-
-
-def process_birth_identity(pid: int) -> str | None:
-    """Return an OS process-birth token for *pid*, or ``None`` if unavailable."""
-    if type(pid) is not int or pid <= 0:
-        return None
-    try:
-        birth = diagnostics.process_start_time(pid)
-    except Exception:  # noqa: BLE001
-        return None
-    return str(birth) if isinstance(birth, str) and birth.strip() else None
-
-
-def _terminate_pid_if_identity(
-    pid: int,
-    *,
-    expected_start_time: str | None,
-    start_time_fn: Callable[[int], str | None] = process_birth_identity,
-) -> bool:
-    """Terminate *pid* only when its live OS birth identity matches *expected_start_time*."""
-    if type(pid) is not int or pid <= 0 or pid == os.getpid():
-        return False
-    if not expected_start_time or not expected_start_time.strip():
-        return False
-    live_birth = start_time_fn(pid)
-    if live_birth is None or live_birth != expected_start_time:
-        return False
-    try:
-        result = diagnostics.terminate_pid_if_identity(pid, expected_start_time, exit_timeout=5.0)
-    except Exception:  # noqa: BLE001
-        return False
-    return all(
-        result.get(key) is True for key in ("killed", "identity_verified", "exit_confirmed")
-    )
-
-
 def read_watch_cache_marker(root: Path, key: str) -> dict[str, Any] | None:
     path = marker_path(root, key)
     try:
@@ -154,6 +92,7 @@ def record_watch_cache_marker(
     pid: int,
     version: str,
     watch_args: Sequence[str],
+    out_path: Path | None = None,
     start_time: str | None = None,
     ready: bool = True,
 ) -> None:
@@ -164,7 +103,7 @@ def record_watch_cache_marker(
         return
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {
+        payload: dict[str, Any] = {
             "pid": int(pid),
             "start_time": str(birth),
             "version": str(version),
@@ -174,6 +113,8 @@ def record_watch_cache_marker(
             "args": list(watch_args),
             "recorded_at": time.time(),
         }
+        if out_path is not None:
+            payload["out_path"] = str(out_path.expanduser().resolve())
         tmp = path.with_suffix(f".json.{os.getpid()}.tmp")
         tmp.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
         os.replace(tmp, path)
@@ -262,235 +203,57 @@ def wait_for_child_ready(
         sleep_fn(min(step, remaining))
 
 
-def build_watch_cache_args(
-    *,
-    project: str,
-    out_path: Path | None = None,
-    interval_s: float = 5.0,
-    auto_open: bool = False,
-    include_remote: bool = False,
-    close_cooldown_s: float = 300.0,
-) -> list[str]:
-    """Build normalized CLI arguments after ``terminal watch-cache``."""
-    argv: list[str] = ["--project", project]
-    if out_path is not None:
-        argv.extend(["--out", str(out_path)])
-    if interval_s != 5.0:
-        argv.extend(["--interval", f"{interval_s:g}"])
-    if auto_open:
-        argv.append("--auto-open")
-    if include_remote:
-        argv.append("--include-remote")
-    if close_cooldown_s != 300.0:
-        argv.extend(["--close-cooldown", f"{close_cooldown_s:g}"])
-    return argv
-
-
-def _strip_quotes(token: str) -> str:
-    if len(token) >= 2 and token[0] == token[-1] and token[0] in {'"', "'"}:
-        return token[1:-1]
-    return token
-
-
-def parse_watch_cache_cmdline(cmdline: str) -> tuple[str, Path | None, list[str]] | None:
-    """Extract ``(project, out_path, watch_args)`` from a resident ``watch-cache`` command line.
-
-    Returns ``None`` for non-matching processes, one-shot ``--once`` invocations,
-    or malformed/incomplete commands missing ``--project``.
-    """
-    if not cmdline or "watch-cache" not in cmdline or "worktree_manager" not in cmdline:
+def _marker_out_path_for_pid(root: Path, pid: int, birth: str | None) -> Path | None:
+    """Look up an explicit recorded ``out_path`` from any marker owned by ``(pid, birth)``."""
+    sdir = _state_dir(root)
+    if not sdir.is_dir():
         return None
-    try:
-        tokens = [_strip_quotes(t) for t in shlex.split(cmdline, posix=(os.name != "nt"))]
-    except ValueError:
-        return None
-    idx = -1
-    for i in range(len(tokens) - 1):
-        if tokens[i] == "terminal" and tokens[i + 1] == "watch-cache":
-            idx = i + 2
-            break
-    if idx < 0:
-        return None
-    tail = tokens[idx:]
-    project: str | None = None
-    out_path: Path | None = None
-    interval_s = 5.0
-    auto_open = False
-    include_remote = False
-    close_cooldown_s = 300.0
-    i = 0
-    while i < len(tail):
-        tok = tail[i]
-        if tok == "--once":
-            return None
-        if tok in {"--auto-open"}:
-            auto_open = True
-            i += 1
-        elif tok in {"--include-remote"}:
-            include_remote = True
-            i += 1
-        elif tok in {"--json"}:
-            i += 1
-        elif tok == "--project" and i + 1 < len(tail):
-            project = tail[i + 1].strip()
-            i += 2
-        elif tok.startswith("--project="):
-            project = tok.split("=", 1)[1].strip()
-            i += 1
-        elif tok == "--out" and i + 1 < len(tail):
-            out_path = Path(tail[i + 1]).expanduser()
-            i += 2
-        elif tok.startswith("--out="):
-            out_path = Path(tok.split("=", 1)[1]).expanduser()
-            i += 1
-        elif tok == "--interval" and i + 1 < len(tail):
-            try:
-                interval_s = float(tail[i + 1])
-            except ValueError:
-                return None
-            i += 2
-        elif tok.startswith("--interval="):
-            try:
-                interval_s = float(tok.split("=", 1)[1])
-            except ValueError:
-                return None
-            i += 1
-        elif tok == "--close-cooldown" and i + 1 < len(tail):
-            try:
-                close_cooldown_s = float(tail[i + 1])
-            except ValueError:
-                return None
-            i += 2
-        elif tok.startswith("--close-cooldown="):
-            try:
-                close_cooldown_s = float(tok.split("=", 1)[1])
-            except ValueError:
-                return None
-            i += 1
-        else:
-            # Skip unknown option conservatively only if it's a known flag-with-value we don't forward;
-            # reject unrecognised flags so we never drop required caller semantics silently.
-            return None
-    if not project:
-        return None
-    args = build_watch_cache_args(
-        project=project,
-        out_path=out_path,
-        interval_s=interval_s,
-        auto_open=auto_open,
-        include_remote=include_remote,
-        close_cooldown_s=close_cooldown_s,
-    )
-    return project, out_path, args
-
-
-def extract_slot_version_from_cmdline(cmdline: str, *, root: Path) -> str | None:
-    """Return the version directory name under ``root/versions/`` referenced by *cmdline*, or ``None``."""
-    versions_dir = (root.expanduser().resolve() / "versions")
-    versions_norm = os.path.normcase(os.path.abspath(str(versions_dir)))
-    if not versions_norm.endswith(os.sep):
-        versions_norm += os.sep
-    try:
-        tokens = [_strip_quotes(t) for t in shlex.split(cmdline, posix=(os.name != "nt"))]
-    except ValueError:
-        tokens = cmdline.split()
-    for raw_tok in tokens:
-        cleaned = raw_tok
-        if cleaned.startswith("\\\\?\\"):
-            cleaned = cleaned[4:]
-        if not cleaned:
+    for candidate in sdir.glob("*.json"):
+        try:
+            data = json.loads(candidate.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
             continue
-        norm_tok = os.path.normcase(cleaned.replace("/", os.sep))
-        if norm_tok.startswith(versions_norm):
-            remainder = cleaned[len(versions_norm):]
-            ver = remainder.split(os.sep, 1)[0].split("/", 1)[0].strip()
-            if ver:
-                return ver
+        if not isinstance(data, dict) or data.get("pid") != pid:
+            continue
+        if birth is not None and data.get("start_time") != birth:
+            continue
+        recorded = data.get("out_path")
+        if isinstance(recorded, str) and recorded.strip():
+            return Path(recorded).expanduser().resolve()
     return None
 
 
-def _resolve_out_path(out_path: Path | None, *, cwd: Path | None) -> tuple[Path | None, bool]:
-    """Resolve *out_path* to an absolute path using *cwd*; returns ``(path, resolvable)``."""
-    if out_path is None:
-        return None, True
-    expanded = out_path.expanduser()
-    if expanded.is_absolute():
-        return expanded.resolve(), True
-    if cwd is None:
+def _resolve_effective_out_path(
+    project: str,
+    raw_out: Path | None,
+    *,
+    root: Path,
+    pid: int,
+    birth: str | None,
+    cwd: Path | None,
+    env_home: Path | None = None,
+    env_home_provided: bool = False,
+) -> tuple[Path | None, bool]:
+    """Resolve the concrete cache file path for a discovered ``watch-cache`` process."""
+    from .terminal_bridge_cache import default_title_cache_path
+
+    if raw_out is not None:
+        return _resolve_out_path(raw_out, cwd=cwd)
+    recorded = _marker_out_path_for_pid(root, pid, birth)
+    if recorded is not None:
+        return recorded, True
+    if env_home_provided:
+        if env_home is not None:
+            return default_title_cache_path(project, home_dir=env_home).expanduser().resolve(), True
+        return default_title_cache_path(project).expanduser().resolve(), True
+    proc_home, readable = _read_proc_environ_home(pid)
+    if not readable:
         return None, False
-    return (cwd / expanded).resolve(), True
-
-
-def _list_watch_cache_processes() -> list[tuple[int, str, str | None, Path | None]]:
-    """Return ``(pid, cmdline, start_time, cwd)`` tuples for live ``watch-cache`` processes."""
-    results: list[tuple[int, str, str | None, Path | None]] = []
-    if sys.platform == "win32":
-        script = (
-            "Get-CimInstance Win32_Process | "
-            "Where-Object { $_.CommandLine -and $_.CommandLine -like '*worktree_manager*' "
-            "-and $_.CommandLine -like '*watch-cache*' } | "
-            "ForEach-Object { @{ pid = [int]$_.ProcessId; cmd = [string]$_.CommandLine } } | "
-            "ConvertTo-Json -Compress"
-        )
-        try:
-            proc = subprocess.run(  # noqa: S603
-                ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
-                capture_output=True, text=True, timeout=15, check=False, **no_window_kwargs(),
-            )
-        except (OSError, subprocess.SubprocessError):
-            return []
-        raw = (proc.stdout or "").strip()
-        if not raw:
-            return []
-        try:
-            parsed = json.loads(raw)
-        except ValueError:
-            return []
-        items = [parsed] if isinstance(parsed, dict) else (parsed if isinstance(parsed, list) else [])
-        for item in items:
-            if isinstance(item, dict) and type(item.get("pid")) is int and isinstance(item.get("cmd"), str):
-                pid = item["pid"]
-                results.append((pid, item["cmd"], process_birth_identity(pid), None))
-        return results
-
-    proc_root = Path("/proc")
-    if proc_root.is_dir():
-        for entry in proc_root.iterdir():
-            if not entry.name.isdigit():
-                continue
-            try:
-                raw_bytes = (entry / "cmdline").read_bytes()
-            except OSError:
-                continue
-            parts = [p.decode("utf-8", errors="replace") for p in raw_bytes.split(b"\0") if p]
-            if not parts:
-                continue
-            cmdline = " ".join(shlex.quote(p) for p in parts)
-            if "worktree_manager" in cmdline and "watch-cache" in cmdline:
-                pid = int(entry.name)
-                try:
-                    proc_cwd: Path | None = (entry / "cwd").resolve(strict=True)
-                except OSError:
-                    proc_cwd = None
-                results.append((pid, cmdline, process_birth_identity(pid), proc_cwd))
-        return results
-
-    try:
-        proc = subprocess.run(  # noqa: S603
-            ["ps", "-eo", "pid=,args="],
-            capture_output=True, text=True, timeout=10, check=False, **no_window_kwargs(),
-        )
-    except (OSError, subprocess.SubprocessError):
-        return []
-    for line in (proc.stdout or "").splitlines():
-        stripped = line.strip()
-        if not stripped or "worktree_manager" not in stripped or "watch-cache" not in stripped:
-            continue
-        pid_s, _, cmd = stripped.partition(" ")
-        if pid_s.isdigit() and cmd.strip():
-            pid = int(pid_s)
-            results.append((pid, cmd.strip(), process_birth_identity(pid), None))
-    return results
+    if proc_home is not None:
+        if proc_home.name == ".worktree-manager":
+            return (proc_home / f"title-cache-{project}.json").resolve(), True
+        return default_title_cache_path(project, home_dir=proc_home).expanduser().resolve(), True
+    return default_title_cache_path(project).expanduser().resolve(), True
 
 
 def spawn_watch_cache_slot(
@@ -566,6 +329,7 @@ def maybe_cutover_self(
     project: str,
     out_path: Path | None,
     watch_args: Sequence[str],
+    pending_activation_prev: str | None = None,
     version_reader: Callable[[Path], str | None] | None = None,
     spawner: Callable[[Path, Path, Sequence[str]], int | None] | None = None,
     is_alive_fn: Callable[[int], bool] = pid_is_alive,
@@ -590,26 +354,31 @@ def maybe_cutover_self(
     read_ver = version_reader if version_reader is not None else current_version
     selected = read_ver(resolved_root)
 
+    # Never yield or hand off when this process already matches the selected version,
+    # or while an in-flight pre-publication activation has not yet advanced the selector
+    # past the previous version we were launched to replace.
+    if not selected or selected == running_version:
+        return None
+    if pending_activation_prev is not None and selected == pending_activation_prev:
+        return None
+
     # Yield immediately if a verified ready replacement on the selected version already superseded us.
     live_owner = _marker_is_live_owner(
         read_watch_cache_marker(resolved_root, key),
         root=resolved_root,
         key=key,
-        expected_version=selected if selected and selected != running_version else None,
+        expected_version=selected,
         exclude_pid=self_pid,
         is_alive_fn=is_alive_fn,
         start_time_fn=start_time_fn,
     )
-    if live_owner is not None and live_owner[1] != running_version:
+    if live_owner is not None:
         return {
             "action": "superseded",
             "from_version": running_version,
             "to_version": live_owner[1],
             "replacement_pid": live_owner[0],
         }
-
-    if not selected or selected == running_version:
-        return None
 
     target_slot = resolved_root / "versions" / selected
     spawn_fn = (
@@ -674,7 +443,14 @@ def cutover_watch_caches_after_update(
     *,
     root: Path,
     slot: Path,
-    process_lister: Callable[[], Sequence[tuple[int, str] | tuple[int, str, str | None, Path | None]]] | None = None,
+    process_lister: Callable[
+        [],
+        Sequence[
+            tuple[int, str]
+            | tuple[int, str, str | None, Path | None]
+            | tuple[int, str, str | None, Path | None, Path | None]
+        ],
+    ] | None = None,
     spawner: Callable[[Path, Path, Sequence[str]], int | None] | None = None,
     terminator: Callable[[int, str | None], bool] | None = None,
     is_alive_fn: Callable[[int], bool] = pid_is_alive,
@@ -710,12 +486,17 @@ def cutover_watch_caches_after_update(
     skipped_unresolvable: list[dict[str, Any]] = []
 
     for entry in lister():
+        env_home_provided = False
+        proc_env_home: Path | None = None
         if len(entry) == 2:
             pid, cmdline = entry
             proc_birth = start_time_fn(pid)
             proc_cwd: Path | None = None
-        else:
+        elif len(entry) == 4:
             pid, cmdline, proc_birth, proc_cwd = entry
+        else:
+            pid, cmdline, proc_birth, proc_cwd, proc_env_home = entry
+            env_home_provided = True
         if pid == os.getpid():
             continue
         proc_ver = extract_slot_version_from_cmdline(cmdline, root=resolved_root)
@@ -725,23 +506,21 @@ def cutover_watch_caches_after_update(
         if parsed is None:
             continue
         project, raw_out, raw_args = parsed
-        resolved_out, resolvable = _resolve_out_path(raw_out, cwd=proc_cwd)
-        if not resolvable:
-            skipped_unresolvable.append({"pid": pid, "project": project, "reason": "unresolvable-relative-out"})
+        resolved_out, resolvable = _resolve_effective_out_path(
+            project,
+            raw_out,
+            root=resolved_root,
+            pid=pid,
+            birth=proc_birth,
+            cwd=proc_cwd,
+            env_home=proc_env_home,
+            env_home_provided=env_home_provided,
+        )
+        if not resolvable or resolved_out is None:
+            reason = "unresolvable-relative-out" if raw_out is not None else "unresolvable-cache-destination"
+            skipped_unresolvable.append({"pid": pid, "project": project, "reason": reason})
             continue
-        if resolved_out is not None and raw_out is not None and resolved_out != raw_out:
-            # Replace the relative --out argument with its resolved absolute path.
-            watch_args: list[str] = []
-            idx = 0
-            while idx < len(raw_args):
-                if raw_args[idx] == "--out" and idx + 1 < len(raw_args):
-                    watch_args.extend(["--out", str(resolved_out)])
-                    idx += 2
-                else:
-                    watch_args.append(raw_args[idx])
-                    idx += 1
-        else:
-            watch_args = list(raw_args)
+        watch_args = _with_explicit_out_arg(raw_args, resolved_out)
         key = watch_cache_key(project, resolved_out)
         if proc_ver == target_version:
             live_on_target[key] = (pid, proc_birth)
@@ -778,7 +557,24 @@ def cutover_watch_caches_after_update(
             if census is not None:
                 c_pid, c_birth = census
                 if c_birth and is_alive_fn(c_pid) and start_time_fn(c_pid) == c_birth:
-                    replacement_pid = c_pid
+                    if wait_fn(
+                        resolved_root,
+                        k,
+                        expected_pid=c_pid,
+                        expected_version=target_version,
+                        expected_start_time=c_birth,
+                        timeout_s=ready_timeout_s,
+                        is_alive_fn=is_alive_fn,
+                        start_time_fn=start_time_fn,
+                    ):
+                        replacement_pid = c_pid
+                    elif is_alive_fn(c_pid) and start_time_fn(c_pid) == c_birth:
+                        return {
+                            "project": g["project"],
+                            "action": "error",
+                            "reason": "census-replacement-unready",
+                            "retired_pids": [],
+                        }
             if replacement_pid is None:
                 owner = _marker_is_live_owner(
                     read_watch_cache_marker(resolved_root, k),

@@ -21,7 +21,9 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from . import harness_state, terminal_bridge, terminal_bridge_sync
+from agent_procutil.daemon_instances import admit_daemon_instance
+
+from . import harness_state, mux_daemon_process, terminal_bridge, terminal_bridge_sync
 
 DEFAULT_CLOSE_COOLDOWN_S = terminal_bridge_sync.DEFAULT_CLOSE_COOLDOWN_S
 _auto_open_mux_signature = terminal_bridge_sync.auto_open_mux_signature
@@ -629,12 +631,18 @@ def watch_title_cache(
     effective_upgrade_checker: Callable[[], dict[str, Any] | None] | None = upgrade_checker
     ready_marker_publisher: Callable[[], None] | None = None
     ready_marker_published = False
-    resolved_out_path = out_path.expanduser().resolve() if out_path is not None else None
+    resolved_out_path = target.expanduser().resolve()
     if effective_upgrade_checker is None and not once and max_iterations is None:
         current_slot = runtime_identity.running_slot()
         if current_slot is not None:
+            from .self_install import current_version
+
             manager_root = current_slot.parent.parent
             slot_name = current_slot.name
+            startup_selected = current_version(manager_root)
+            pending_activation_prev: list[str | None] = [
+                startup_selected if startup_selected and startup_selected != slot_name else None
+            ]
             watch_args = watch_cache_cutover.build_watch_cache_args(
                 project=project,
                 out_path=resolved_out_path,
@@ -650,6 +658,7 @@ def watch_title_cache(
                 k: str = marker_key,
                 v: str = slot_name,
                 a: list[str] = watch_args,
+                out_p: Path = resolved_out_path,
             ) -> None:
                 watch_cache_cutover.record_watch_cache_marker(
                     r,
@@ -657,6 +666,7 @@ def watch_title_cache(
                     pid=os.getpid(),
                     version=v,
                     watch_args=a,
+                    out_path=out_p,
                     ready=True,
                 )
 
@@ -664,14 +674,19 @@ def watch_title_cache(
                 r: Path = manager_root,
                 v: str = slot_name,
                 a: list[str] = watch_args,
-                out_p: Path | None = resolved_out_path,
+                out_p: Path = resolved_out_path,
+                pending_prev: list[str | None] = pending_activation_prev,
             ) -> dict[str, Any] | None:
+                cur_sel = current_version(r)
+                if cur_sel == v:
+                    pending_prev[0] = None
                 return watch_cache_cutover.maybe_cutover_self(
                     root=r,
                     running_version=v,
                     project=project,
                     out_path=out_p,
                     watch_args=a,
+                    pending_activation_prev=pending_prev[0],
                 )
 
             ready_marker_publisher = _publish_ready_marker
@@ -771,7 +786,7 @@ def watch_title_cache(
                             sync_next_retry_at = 0.0
             last_ok = read_ok and not write_failed
 
-            if not ready_marker_published and ready_marker_publisher is not None:
+            if last_ok and not ready_marker_published and ready_marker_publisher is not None:
                 ready_marker_publisher()
                 ready_marker_published = True
 
@@ -871,3 +886,30 @@ def watch_title_cache(
             "message": f"failed to write title cache to {target}",
         }
     return result
+
+
+def run_watch_cache_resident(
+    project: str,
+    *,
+    out_path: Path | None = None,
+    interval_s: float = 5.0,
+    auto_open: bool = False,
+    include_remote: bool = False,
+    close_cooldown_s: float = DEFAULT_CLOSE_COOLDOWN_S,
+) -> dict[str, Any]:
+    """Admitted resident entrypoint for ``worktree-manager terminal watch-cache``."""
+    with admit_daemon_instance(
+        "worktree-manager-watch-cache",
+        source=Path(__file__).resolve(),
+        runtime_root=mux_daemon_process.selected_root(None),
+        purpose="production",
+    ):
+        return watch_title_cache(
+            project,
+            out_path=out_path,
+            interval_s=interval_s,
+            once=False,
+            auto_open=auto_open,
+            include_remote=include_remote,
+            close_cooldown_s=close_cooldown_s,
+        )
