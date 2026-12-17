@@ -1539,6 +1539,7 @@ def test_goal_driven_builtin_identity_resolves():
 
 
 def test_backlog_triager_builtin_identity_resolves():
+    from agent_dispatch.registrar_recipes import GLOBAL_RECIPES
     from agent_dispatch.worker_identities import load_worker_identity
 
     identity = load_worker_identity("backlog-triager")
@@ -1546,6 +1547,11 @@ def test_backlog_triager_builtin_identity_resolves():
     assert identity.name == "backlog-triager"
     assert "legitimate bug" in identity.rules
     assert "efforts/active/<slug>/README.md" in identity.rules
+    assert "fix-ready" in identity.rules
+    assert "scope creep" in identity.rules
+    recipe_prompt = GLOBAL_RECIPES["backlog-triager"]["task_contract"]["prompt"]
+    assert "fix-ready brief" in recipe_prompt
+    assert "already-promoted" in recipe_prompt
 
 
 def test_issue_reproducer_builtin_identity_resolves():
