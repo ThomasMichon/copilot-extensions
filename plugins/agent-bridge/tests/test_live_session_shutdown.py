@@ -111,7 +111,43 @@ def test_shutdown_live_session_by_worktree_handle_from_pane_lifecycle(tmp_path: 
     other_dir.mkdir(parents=True)
 
     with TestClient(app) as client:
+        from agent_bridge.placement_locality import sync_resolver_locality
+
         app.state.federation_spoke = _FakeSpoke()
+        local_machine = sync_resolver_locality(app.state.db, getattr(app.state, "resolver", None))
+
+        # Register a remote CLI row with the exact same worktree_id and cwd (no mux venue).
+        # Even after the local CLI deregisters, a local pane-exit notification must NEVER delete it.
+        remote_reg = client.post(
+            "/api/v1/live-sessions",
+            headers=headers,
+            json={
+                "session_id": "remote-pane-row",
+                "worktree_id": "wt-pane-9",
+                "cwd": str(wt_dir),
+                "machine": "remote-other-host",
+                "pid": 6262,
+                "process_started_at": 1700000100.0,
+            },
+        )
+        assert remote_reg.status_code == 200
+        remote_only = client.post(
+            "/api/v1/live-sessions/wt-pane-9/shutdown",
+            headers=headers,
+            json={
+                "worktree_id": "wt-pane-9",
+                "worktree_path": str(wt_dir),
+                "exit_code": 0,
+                "reason": "pane_exited",
+                "source": "pane_lifecycle",
+                "pane_ended_at": time.time() + 10.0,
+            },
+        )
+        assert remote_only.status_code == 200
+        assert remote_only.json()["ended"] is False
+        assert app.state.db.get_live_session("remote-pane-row") is not None
+
+        # Register a local session (same worktree_id + cwd + local machine) and test guards.
         reg = client.post(
             "/api/v1/live-sessions",
             headers=headers,
@@ -119,26 +155,40 @@ def test_shutdown_live_session_by_worktree_handle_from_pane_lifecycle(tmp_path: 
                 "session_id": "live-pane-1",
                 "worktree_id": "wt-pane-9",
                 "cwd": str(wt_dir),
-                "machine": "host-a",
+                "machine": local_machine,
                 "pid": 5151,
                 "process_started_at": 1700000100.0,
-                "venue": {
-                    "kind": "ssh",
-                    "target": "host-a",
-                    "mux_session_name": "wt-pane-9-real",
-                },
             },
         )
         assert reg.status_code == 200
 
-        # Different canonical mux_session_name must NOT touch the registered session.
-        wrong_mux = client.post(
-            "/api/v1/live-sessions/wt-pane-9/shutdown",
+        # A remote-venue registration on a different canonical mux_session_name is also rejected.
+        venue_reg = client.post(
+            "/api/v1/live-sessions",
             headers=headers,
             json={
-                "worktree_id": "wt-pane-9",
+                "session_id": "venue-pane-1",
+                "worktree_id": "wt-venue-9",
+                "cwd": str(wt_dir),
+                "machine": "remote-venue-host",
+                "pid": 7171,
+                "process_started_at": 1700000100.0,
+                "venue": {
+                    "kind": "ssh",
+                    "target": "remote-venue-host",
+                    "mux_session_name": "wt-venue-9-real",
+                },
+            },
+        )
+        assert venue_reg.status_code == 200
+        wrong_mux = client.post(
+            "/api/v1/live-sessions/wt-venue-9/shutdown",
+            headers=headers,
+            json={
+                "worktree_id": "wt-venue-9",
+                "machine": "remote-venue-host",
                 "worktree_path": str(wt_dir),
-                "mux_session": "wt-pane-9-other",
+                "mux_session": "wt-venue-9-other",
                 "exit_code": 0,
                 "reason": "pane_exited",
                 "source": "pane_lifecycle",
@@ -216,3 +266,5 @@ def test_shutdown_live_session_by_worktree_handle_from_pane_lifecycle(tmp_path: 
         assert notified[0]["session_id"] == "live-pane-1"
         assert notified[0]["exit_code"] == 130
         assert notified[0]["source"] == "pane_lifecycle"
+        # Remote row with same worktree_id + cwd must remain untouched after local shutdown.
+        assert app.state.db.get_live_session("remote-pane-row") is not None

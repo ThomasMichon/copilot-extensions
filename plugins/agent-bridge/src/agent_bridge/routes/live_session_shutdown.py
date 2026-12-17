@@ -26,6 +26,7 @@ class ShutdownLiveSessionRequest(BaseModel):
     source: str = "extension"
     worktree_id: str | None = None
     project: str | None = None
+    machine: str | None = None
     worktree_path: str | None = None
     mux_session: str | None = None
     session_incarnation: str | None = None
@@ -70,7 +71,22 @@ def _parse_venue(raw: Any) -> dict[str, Any]:
     return {}
 
 
-def _pane_candidate_matches(row: dict[str, Any], req: ShutdownLiveSessionRequest) -> bool:
+def _pane_candidate_matches(
+    row: dict[str, Any],
+    req: ShutdownLiveSessionRequest,
+    *,
+    expected_machine: str | None = None,
+) -> bool:
+    # Scope pane shutdown to the pane's owning machine so a remaining remote CLI
+    # with the same worktree_id and cwd can never be deleted after local deregistration.
+    if expected_machine:
+        row_machine = row.get("machine")
+        if (
+            not isinstance(row_machine, str)
+            or not row_machine.strip()
+            or row_machine.strip().casefold() != expected_machine
+        ):
+            return False
     # Guard against delayed pane exit retiring a replacement session that started later.
     if req.pane_ended_at is not None:
         reg_at = row.get("registered_at")
@@ -81,6 +97,9 @@ def _pane_candidate_matches(row: dict[str, Any], req: ShutdownLiveSessionRequest
         return False
     # Guard against mux incarnation / pane mismatch when venue carries mux fields.
     venue = _parse_venue(row.get("venue"))
+    # Local pane notifications without an explicit remote machine never target remote-venue rows.
+    if not req.machine and isinstance(venue.get("kind"), str) and venue["kind"].strip():
+        return False
     if req.mux_session:
         v_mux = (
             venue.get("mux_session_name")
@@ -162,9 +181,16 @@ def finish_live_session(
             or pane_req.pane_id
         ):
             return {"ok": True, "session_id": session_id, "ended": False}
+        from ..placement_locality import sync_resolver_locality
+
+        local_host = sync_resolver_locality(db, getattr(request.app.state, "resolver", None))
+        raw_machine = pane_req.machine.strip() if isinstance(pane_req.machine, str) else ""
+        expected_machine = (raw_machine or local_host or "").strip().casefold() or None
         wt_lookup = pane_req.worktree_id or session_id
         rows = db.list_live_sessions(worktree_id=wt_lookup, include_dead=False)
-        matched = [r for r in rows if _pane_candidate_matches(r, pane_req)]
+        matched = [
+            r for r in rows if _pane_candidate_matches(r, pane_req, expected_machine=expected_machine)
+        ]
         if len(matched) != 1:
             return {"ok": True, "session_id": session_id, "ended": False}
         row = matched[0]
