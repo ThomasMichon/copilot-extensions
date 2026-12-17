@@ -444,6 +444,26 @@ def pin_and_verify_private_directory_acl(path: Path) -> None:
     ):
         raise ctypes.WinError(ctypes.get_last_error())
     canonical_sid = sid
+
+    def _read_sddl(target: str) -> str:
+        observed_sd, observed_text = w.LPVOID(), w.LPWSTR()
+        read_err = advapi.GetNamedSecurityInfoW(
+            target, 1, 0x5, None, None, None, None, ctypes.byref(observed_sd),
+        )
+        if read_err:
+            raise ctypes.WinError(read_err)
+        try:
+            if not advapi.ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                observed_sd, 1, 0x5, ctypes.byref(observed_text), None,
+            ):
+                raise ctypes.WinError(ctypes.get_last_error())
+            try:
+                return observed_text.value or ""
+            finally:
+                kernel.LocalFree(ctypes.cast(observed_text, w.LPVOID))
+        finally:
+            kernel.LocalFree(observed_sd)
+
     try:
         expected_owner_text = w.LPWSTR()
         if advapi.ConvertSecurityDescriptorToStringSecurityDescriptorW(
@@ -465,36 +485,45 @@ def pin_and_verify_private_directory_acl(path: Path) -> None:
             descriptor, ctypes.byref(dacl_present), ctypes.byref(dacl), ctypes.byref(dacl_defaulted),
         ) or not dacl_present.value:
             raise ctypes.WinError(ctypes.get_last_error())
-        err = advapi.SetNamedSecurityInfoW(native, 1, 0x80000005, owner_sid, None, dacl, None)
-        if err == 5:
-            err = advapi.SetNamedSecurityInfoW(native, 1, 0x80000004, None, None, dacl, None)
+
+        def _pin_and_verify(target: str) -> None:
+            err = advapi.SetNamedSecurityInfoW(target, 1, 0x80000005, owner_sid, None, dacl, None)
+            if err == 5:
+                err = advapi.SetNamedSecurityInfoW(target, 1, 0x80000004, None, None, dacl, None)
+                if err:
+                    raise ctypes.WinError(err)
+                err = advapi.SetNamedSecurityInfoW(target, 1, 0x00000001, owner_sid, None, None, None)
             if err:
                 raise ctypes.WinError(err)
-            err = advapi.SetNamedSecurityInfoW(native, 1, 0x00000001, owner_sid, None, None, None)
-        if err:
-            raise ctypes.WinError(err)
+            sddl = _read_sddl(target)
+            if (
+                not sddl.startswith(f"O:{canonical_sid}D:P")
+                or f"(A;OICI;FA;;;{canonical_sid})" not in sddl
+                or ";;;OW)" in sddl
+            ):
+                raise PermissionError(f"Private directory ACL verification failed for {target}: {sddl}")
+
+        _pin_and_verify(native)
+        # Walk non-linked descendant directories so any protected child DACL
+        # (e.g. mkdir(mode=0o700)) that blocked parent propagation is repaired too.
+        for current_root, dirnames, _filenames in os.walk(native, followlinks=False):
+            ordinary_dirs: list[str] = []
+            for dirname in dirnames:
+                child = os.path.join(current_root, dirname)
+                info = os.lstat(child)
+                if (
+                    stat.S_ISLNK(info.st_mode)
+                    or getattr(info, "st_file_attributes", 0) & 0x400
+                ):
+                    continue
+                ordinary_dirs.append(dirname)
+                child_sddl = _read_sddl(child)
+                if (
+                    "D:P" in child_sddl
+                    or ";;;OW)" in child_sddl
+                    or f";;;{canonical_sid})" not in child_sddl
+                ):
+                    _pin_and_verify(child)
+            dirnames[:] = ordinary_dirs
     finally:
         kernel.LocalFree(descriptor)
-
-    observed_sd, observed_text = w.LPVOID(), w.LPWSTR()
-    err = advapi.GetNamedSecurityInfoW(native, 1, 0x5, None, None, None, None, ctypes.byref(observed_sd))
-    if err:
-        raise ctypes.WinError(err)
-    try:
-        if not advapi.ConvertSecurityDescriptorToStringSecurityDescriptorW(
-            observed_sd, 1, 0x5, ctypes.byref(observed_text), None,
-        ):
-            raise ctypes.WinError(ctypes.get_last_error())
-        try:
-            sddl = observed_text.value or ""
-        finally:
-            kernel.LocalFree(ctypes.cast(observed_text, w.LPVOID))
-    finally:
-        kernel.LocalFree(observed_sd)
-
-    if (
-        not sddl.startswith(f"O:{canonical_sid}D:P")
-        or f"(A;OICI;FA;;;{canonical_sid})" not in sddl
-        or ";;;OW)" in sddl
-    ):
-        raise PermissionError(f"Private directory ACL verification failed for {path}: {sddl}")

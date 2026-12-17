@@ -13,10 +13,11 @@ from agent_procutil._daemon_instance_owner import mkdir_private
 
 def write_host_state(path: Path, payload: dict[str, Any]) -> bool:
     mkdir_private(path.parent, parents=True, exist_ok=True)
-    if sys.platform != "win32":
+    if os.name != "nt":
         path.parent.chmod(0o700)
         stat = path.parent.stat()
-        if stat.st_uid != os.geteuid() or stat.st_mode & 0o777 != 0o700:
+        geteuid = getattr(os, "geteuid")
+        if stat.st_uid != geteuid() or stat.st_mode & 0o777 != 0o700:
             raise PermissionError(
                 f"unsafe Session Host catalogue directory: {path.parent}"
             )

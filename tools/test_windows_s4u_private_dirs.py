@@ -287,11 +287,17 @@ def test_windows_publish_prepared_snapshot_repairs_raw_temp_dir_acl(tmp_path: Pa
         candidate = Path(raw_temp) / "candidate"
         (candidate / "nested").mkdir(parents=True)
         (candidate / "nested" / "data.txt").write_text("ok\n", encoding="utf-8")
+        # Also include a nested protected mkdir(mode=0o700) descendant so we prove
+        # protected child DACLs that block parent propagation are repaired too.
+        protected_child = candidate / "nested" / "protected-sub"
+        protected_child.mkdir(mode=0o700)
+        (protected_child / "secret.txt").write_text("protected\n", encoding="utf-8")
         vrt_construction.publish_prepared_snapshot(
             candidate, snapshot, runtime=vrt, verify=lambda _path: None,
         )
 
     _assert_explicit_token_user_tree(snapshot, user_sid)
+    _assert_explicit_token_user_dir(snapshot / "nested" / "protected-sub", user_sid)
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows S4U ACL regression test")
