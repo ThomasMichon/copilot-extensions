@@ -2186,8 +2186,16 @@ def test_podman_trusted_systemd_accepts_implicit_tty_term_and_rejects_drift() ->
     }
 
     # trusted_systemd=True with image lacking TERM accepts Podman's implicit TERM=xterm
+    # and Podman 5.4's systemd-generated container_uuid=<first 32 chars of container ID>
+    systemd_ctr = deepcopy(base_container)
+    systemd_ctr["Config"]["Env"] = [
+        "PATH=/usr/bin",
+        "container=docker",
+        "TERM=xterm",
+        f"container_uuid={base_container['Id'][:32]}",
+    ]
     res = verify_podman_periphery_readback(
-        base_container,
+        systemd_ctr,
         image=image_without_term,
         expected_image=IMAGE,
         expected_image_id=IMAGE_ID,
@@ -2201,6 +2209,30 @@ def test_podman_trusted_systemd_accepts_implicit_tty_term_and_rejects_drift() ->
         trusted_systemd=True,
     )
     assert res["runtime_engine"] == "podman"
+
+    # Mismatched container_uuid or container_uuid on non-systemd workloads fails closed
+    bad_uuid_ctr = deepcopy(systemd_ctr)
+    bad_uuid_ctr["Config"]["Env"] = [
+        "PATH=/usr/bin",
+        "container=docker",
+        "TERM=xterm",
+        "container_uuid=" + ("0" * 32),
+    ]
+    with pytest.raises(PlanError, match="image configuration changed"):
+        verify_podman_periphery_readback(
+            bad_uuid_ctr,
+            image=image_without_term,
+            expected_image=IMAGE,
+            expected_image_id=IMAGE_ID,
+            expected_cpu_millis=1000,
+            expected_memory_bytes=536870912,
+            expected_owner="owner-ref",
+            expected_project="example-stack",
+            expected_service="worker",
+            expected_volumes={},
+            podman_socket=PODMAN_SOCK,
+            trusted_systemd=True,
+        )
 
     # Omitting TERM altogether when image lacks TERM also remains valid
     no_term_ctr = deepcopy(base_container)

@@ -350,6 +350,9 @@ def _verify_podman_environment(
         elif key == "TERM":
             if not allow_implicit_tty_term or val != "xterm":
                 raise PlanError("Podman current container command or image configuration changed")
+        elif key == "container_uuid":
+            if not allow_implicit_tty_term or val != container_id[:32]:
+                raise PlanError("Podman current container command or image configuration changed")
         else:
             raise PlanError("Podman current container command or image configuration changed")
 
