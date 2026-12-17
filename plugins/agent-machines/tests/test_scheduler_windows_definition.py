@@ -639,3 +639,101 @@ def test_selector_like_home_is_not_a_machine_argument() -> None:
     assert retirement.windows_definition_owned(
         "self", self_update_tasks, snapshot, "sweep", home=home, expected_user=r"EXAMPLE\User",
     )
+
+
+@pytest.mark.parametrize("kind", ["self", "fleet"])
+@pytest.mark.parametrize(
+    ("user_id", "observed_computer", "expected"),
+    [
+        ("User", "EXAMPLE", True),
+        ("user", "example", True),
+        ("USER", "EXAMPLE", True),
+        ("User", "WORKSTATION", False),
+        ("User", None, False),
+        ("AnotherUser", "EXAMPLE", False),
+        (" User ", "EXAMPLE", False),
+        ("user@example.com", "EXAMPLE", False),
+        ("S-1-5-21-1-2-3-1001", "EXAMPLE", False),
+        ("S-1-5-18", "EXAMPLE", False),
+        (r"OTHER\User", "EXAMPLE", False),
+    ],
+)
+def test_unqualified_local_principal_matches_verified_local_authority_only(
+    kind: str, user_id: str, observed_computer: str | None, expected: bool,
+) -> None:
+    evidence = payload(kind, "sweep")
+    evidence["user_id"] = user_id
+    if observed_computer is not None:
+        evidence["observed_computer"] = observed_computer
+    assert owned(kind, "sweep", evidence) is expected
+
+
+def test_unqualified_local_account_starting_with_s_hyphen_is_accepted_and_domain_collision_rejected() -> None:
+    evidence = payload("self", "sweep")
+    evidence["user_id"] = "s-build"
+    evidence["observed_computer"] = "WORKSTATION"
+    snapshot = retirement.windows_task_snapshot(
+        SimpleNamespace, SELF_TIERS["sweep"].task_name, evidence,
+    )
+    assert retirement.windows_definition_owned(
+        "self", self_update_tasks, snapshot, "sweep",
+        home=HOME, expected_user=r"WORKSTATION\s-build",
+    ) is True
+    assert retirement.windows_definition_owned(
+        "self", self_update_tasks, snapshot, "sweep",
+        home=HOME, expected_user=r"CORP\s-build",
+    ) is False
+
+
+@pytest.mark.parametrize(("kind", "tier"), [("self", "sweep"), ("fleet", "sweep"), ("self", "watchdog")])
+@pytest.mark.parametrize(
+    ("suffix", "expected"),
+    [
+        ("-08:00", True),
+        ("+05:30", True),
+        ("+00:00", True),
+        (".0000000-07:00", True),
+        ("Z", False),
+        ("+14:30", False),
+        ("-15:00", False),
+        ("+08:60", False),
+    ],
+)
+def test_start_boundary_accepts_windows_local_numeric_offset_only(
+    kind: str, tier: str, suffix: str, expected: bool,
+) -> None:
+    evidence = payload(kind, tier)
+    evidence["start_boundary"] = evidence["start_boundary"] + suffix
+    assert owned(kind, tier, evidence) is expected
+
+
+@pytest.mark.parametrize("policy_logon", ["interactive", "s4u"])
+@pytest.mark.parametrize("task_logon", ["Interactive", "S4U"])
+def test_self_update_task_definition_matches_unqualified_user_and_offset_across_logon_modes(
+    tmp_path: Path, policy_logon: str, task_logon: str,
+) -> None:
+    from agent_machines.windows_task_policy import write_windows_task_policy
+
+    if policy_logon == "s4u":
+        write_windows_task_policy("s4u", tmp_path / ".copilot-extensions" / "windows-task-policy.json")
+    evidence = payload("self", "sweep", home=tmp_path, machine="example-node")
+    evidence.update(
+        user_id="User",
+        observed_computer="EXAMPLE",
+        logon_type=task_logon,
+        start_boundary="2026-12-07T03:00:00-08:00",
+    )
+    snapshot = retirement.windows_task_snapshot(
+        self_update_tasks.ScheduledTaskSnapshot,
+        SELF_TIERS["sweep"].task_name,
+        evidence,
+    )
+    snapshot.observed_user = r"EXAMPLE\User"
+    assert retirement.windows_definition_owned(
+        "self", self_update_tasks, snapshot, "sweep",
+        home=tmp_path, machine="example-node", expected_user=snapshot.observed_user,
+    ) is True
+    expected_match = (task_logon.casefold() == policy_logon.casefold())
+    assert self_update_tasks.task_definition_matches(
+        snapshot, "sweep", home=tmp_path, machine="example-node",
+    ) is expected_match

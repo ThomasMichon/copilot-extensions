@@ -309,5 +309,8 @@ if ($presence.present) {{
   }}
 }}
 $observation['observed_user'] = $currentUser
+if (-not [string]::IsNullOrWhiteSpace($env:COMPUTERNAME)) {{
+  $observation['observed_computer'] = $env:COMPUTERNAME
+}}
 $observation | ConvertTo-Json -Compress
 """.strip()

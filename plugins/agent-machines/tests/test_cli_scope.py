@@ -142,6 +142,105 @@ def test_reconcile_all_projects_is_explicit(monkeypatch: pytest.MonkeyPatch) -> 
     assert scope == "all-projects"
 
 
+def test_reconcile_all_projects_succeeds_without_cwd_repository_context(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from configuration_context import RepositoryContextRequired
+    from agent_machines import configuration
+
+    package = RequirementPackage(name="example", schema_version=4, manage={})
+    monkeypatch.setattr(
+        cli,
+        "_collect_all_packages",
+        lambda machine, accepted_machines=None: [package],
+    )
+    monkeypatch.setattr(
+        configuration,
+        "owner_report",
+        lambda _root: (_ for _ in ()).throw(RepositoryContextRequired()),
+    )
+
+    packages, scope = cli._collect_reconcile_packages(_args(all_projects=True), "box")
+
+    assert packages == [package]
+    assert packages[0].ordinary_defaults is None
+    assert scope == "all-projects"
+
+
+def test_reconcile_all_projects_still_fails_closed_on_other_configuration_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from configuration_layers import ConfigurationError
+    from agent_machines import configuration
+
+    package = RequirementPackage(name="example", schema_version=4, manage={})
+    monkeypatch.setattr(
+        cli,
+        "_collect_all_packages",
+        lambda machine, accepted_machines=None: [package],
+    )
+    monkeypatch.setattr(
+        configuration,
+        "owner_report",
+        lambda _root: (_ for _ in ()).throw(ConfigurationError("owner refused context")),
+    )
+
+    with pytest.raises(ConfigurationError, match="owner refused context"):
+        cli._collect_reconcile_packages(_args(all_projects=True), "box")
+
+
+def test_reconcile_explicit_repo_queries_owner_report_for_selected_repo_root(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from agent_machines import configuration
+
+    seen_roots: list[Path] = []
+    package = RequirementPackage(name="example", schema_version=4, manage={})
+    monkeypatch.setattr(
+        cli._discover,
+        "resolve_registered_repo",
+        lambda _name: ("canonical", tmp_path),
+    )
+    monkeypatch.setattr(
+        cli._discover,
+        "packages_in_repo",
+        lambda path, name, machine, **kwargs: [package],
+    )
+    def _record_owner_report(root: Path) -> None:
+        seen_roots.append(root)
+
+    monkeypatch.setattr(configuration, "owner_report", _record_owner_report)
+
+    packages, scope = cli._collect_reconcile_packages(_args(repo="canonical"), "box")
+
+    assert packages == [package]
+    assert scope == "repo:canonical"
+    assert seen_roots == [tmp_path]
+
+
+def test_reconcile_standalone_repo_succeeds_when_owner_reports_no_adopted_context(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from configuration_context import RepositoryContextRequired
+    from agent_machines import configuration
+
+    package = RequirementPackage(name="example", schema_version=4, manage={})
+    monkeypatch.setattr(cli._layout, "resolve_cwd_repo", lambda: ("current", tmp_path, tmp_path))
+    monkeypatch.setattr(cli._discover, "project_scope_repos", lambda *a, **k: None)
+    monkeypatch.setattr(cli._discover, "packages_in_repo", lambda *a, **k: [package])
+    monkeypatch.setattr(
+        configuration,
+        "owner_report",
+        lambda _root: (_ for _ in ()).throw(RepositoryContextRequired()),
+    )
+
+    packages, scope = cli._collect_reconcile_packages(_args(), "box")
+
+    assert packages == [package]
+    assert packages[0].ordinary_defaults is None
+    assert scope == "repo:current"
+
+
 def test_reconcile_accepts_registered_repo(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     package = RequirementPackage(name="example", schema_version=4, manage={})
     monkeypatch.setattr(

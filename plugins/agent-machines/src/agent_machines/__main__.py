@@ -147,11 +147,12 @@ def _collect_reconcile_packages(
     from .configuration import prepare_defaults
 
     packages, scope = _collect_native_reconcile_packages(args, machine, accepted_machines)
-    prepare = cast(
-        Callable[[list[RequirementPackage], str, tuple[str, ...] | None], list[RequirementPackage]],
-        prepare_defaults,
+    selector = getattr(args, "repo", None)
+    repo_root = (
+        (_discover.resolve_registered_repo(selector) or (None, Path(selector).expanduser()))[1]
+        if selector and scope.startswith("repo:") else None
     )
-    return prepare(packages, machine, accepted_machines), scope
+    return prepare_defaults(packages, machine, accepted_machines, repository_root=repo_root), scope
 
 
 def _resolve_machine_identity(args: argparse.Namespace) -> _identity.MachineIdentity:
