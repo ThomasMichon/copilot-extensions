@@ -505,3 +505,74 @@ async def test_demoted_predecessor_stops_reconnecting_after_generation_handoff(
         ws1.close()
         await runtime.stop()
 
+
+@pytest.mark.asyncio
+async def test_disconnect_after_enqueue_still_replays_ending_session_and_ws_blocks_redirects() -> None:
+    """Disconnect after enqueueing ending frames must replay on reconnect; WS must refuse redirects."""
+    from websockets.exceptions import InvalidStatus  # type: ignore[import-not-found]
+    from websockets.http11 import Response  # type: ignore[import-not-found]
+
+    live_log = EventLog(session_id="live-1", worktree_id="wt-live")
+    app, data = _make_app(live_logs={"live-1": live_log})
+
+    # 1. Verify _open_ws_context uses _NoRedirectConnect and refuses 302 cross-origin redirect
+    bare_client = FederationSpokeClient(
+        app.state.config.federation,
+        spoke_id="spoke-lifecycle",
+        epoch="ep-1",
+        rpc_handler=lambda req: asyncio.sleep(0, result=RpcResponseFrame(rpc_id=req.rpc_id, status_code=200)),
+    )
+    ws_ctx = bare_client._open_ws_context("wss://hub.example.test/api/v1/federation/ws", {"Authorization": "Bear" + "er tok"})
+    redirect_exc = InvalidStatus(Response(302, "Found", {"Location": "wss://evil.example.net/steal"}))
+    assert ws_ctx.process_redirect(redirect_exc) is redirect_exc
+
+    # 2. Verify disconnect AFTER enqueueing ending frames still replays on reconnect
+    ws2 = _InMemoryWs()
+
+    @asynccontextmanager
+    async def _connect(_url: str, _headers: dict[str, str]) -> Any:
+        yield ws2
+
+    runtime = FederationSpokeRuntime(
+        app,
+        app.state.config.federation,
+        ws_connector=_connect,
+        sync_poll_interval_s=60.0,
+        event_poll_interval_s=0.05,
+    )
+    # Simulate connected cycle 1 where notify_live_session_ended enqueues into _outbound,
+    # then the link drops BEFORE _tx_loop transmits and local state/log is gone.
+    runtime.client._connected_event.set()
+    live_log.append("agent_message", {"content": "unsent-final"})
+    data["live_sessions"] = []
+    runtime.notify_live_session_ended("live-1", worktree_id="wt-live", reason="cli_exit")
+    assert "live-1" in runtime._ending_live_sessions
+    app.state.live_event_store._logs.clear()
+    runtime.client._connected_event.clear()
+
+    # Now start cycle 2: _run_ws_cycle clears _outbound, reconnects with empty hub live_cursors,
+    # and must replay unsent-final + session_ended + removal delta.
+    runtime.start()
+    try:
+        raw_h2 = await asyncio.wait_for(ws2.to_hub.get(), timeout=3.0)
+        assert isinstance(parse_wire_frame(json.loads(raw_h2)), HelloFrame)
+        await ws2.to_spoke.put(
+            HelloAckFrame(hub_id="hub-1", hub_epoch="he-1", live_cursors={}).model_dump_json()
+        )
+        assert await runtime.client.wait_connected(timeout=3.0)
+
+        frames: list[Any] = []
+        for _ in range(4):
+            raw = await asyncio.wait_for(ws2.to_hub.get(), timeout=3.0)
+            frames.append(parse_wire_frame(json.loads(raw)))
+
+        ev_frames = [f for f in frames if isinstance(f, LiveSessionEventFrame)]
+        assert [(f.seq, f.event, f.data.get("content")) for f in ev_frames] == [
+            (1, "agent_message", "unsent-final"),
+            (2, "session_ended", None),
+        ]
+    finally:
+        ws2.close()
+        await runtime.stop()
+
+

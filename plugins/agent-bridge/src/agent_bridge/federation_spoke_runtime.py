@@ -334,7 +334,9 @@ class FederationSpokeRuntime:
         if not delta_ok:
             return False
         self._prev_live_sessions.pop(session_id, None)
-        self._ending_live_sessions.pop(session_id, None)
+        # Retain ending session metadata/log until delivery is confirmed via reconnect
+        # cursor reconciliation (or bounded eviction) so a drop after enqueue still replays.
+        pending["enqueued_all"] = True
         return True
 
     def notify_live_session_ended(
@@ -367,6 +369,7 @@ class FederationSpokeRuntime:
             "seq": seq,
             "terminal_seq": None,
             "ended_emitted": False,
+            "enqueued_all": False,
         }
         if len(self._ending_live_sessions) >= 256 and session_id not in self._ending_live_sessions:
             oldest = next(iter(self._ending_live_sessions))
@@ -621,6 +624,7 @@ class FederationSpokeRuntime:
                 self._ending_live_sessions.pop(sid, None)
             else:
                 pending["ended_emitted"] = False
+                pending["enqueued_all"] = False
         await self._push_full_snapshot()
         self._event_wake.set()
 
@@ -783,6 +787,8 @@ class FederationSpokeRuntime:
                     more_pending = True
 
         for sid, pending in list(self._ending_live_sessions.items()):
+            if pending.get("enqueued_all"):
+                continue
             if not self._drain_ending_live_session(sid, pending):
                 more_pending = True
 

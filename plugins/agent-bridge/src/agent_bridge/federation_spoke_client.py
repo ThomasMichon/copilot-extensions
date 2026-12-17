@@ -495,7 +495,7 @@ class FederationSpokeClient:
     def _open_ws_context(self, ws_url: str, headers: dict[str, str]) -> Any:
         if self._ws_connector is not None:
             return self._ws_connector(ws_url, headers)
-        import websockets  # type: ignore[import-not-found]
+        from .remote_acp_ws import _NoRedirectConnect
 
         connect_kwargs: dict[str, Any] = {
             "additional_headers": headers,
@@ -509,7 +509,7 @@ class FederationSpokeClient:
             ssl_ctx = _make_unverified_ssl_context(ws_url)
             if ssl_ctx is not None:
                 connect_kwargs["ssl"] = ssl_ctx
-        return websockets.connect(ws_url, **connect_kwargs)
+        return _NoRedirectConnect(ws_url, **connect_kwargs)
 
     def _make_http_client(self, headers: dict[str, str]) -> httpx.AsyncClient:
         if self._http_client_factory is not None:
@@ -518,6 +518,7 @@ class FederationSpokeClient:
             base_url=self.config.http_base_url(),
             headers=headers,
             verify=self.config.verify_tls,
+            follow_redirects=False,
             timeout=httpx.Timeout(30.0, connect=10.0, read=30.0, write=15.0),
         )
 
