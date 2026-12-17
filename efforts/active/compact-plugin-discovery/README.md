@@ -62,4 +62,4 @@ settings or deployment. Revert the implementation through review if needed.
 
 ## Journal
 
-- 2026-12-17: Recorded the baseline and boundaries before implementation.
+- [2026-12-17: Baseline and boundaries](journal/2026/12.17%20baseline.md)
