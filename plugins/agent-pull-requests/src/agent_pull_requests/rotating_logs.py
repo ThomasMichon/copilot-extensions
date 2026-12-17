@@ -536,13 +536,22 @@ class AsyncDaemonLogSink:
             )
 
     def close(self, *, timeout_s: float = 0.5) -> None:
-        from contextlib import suppress
+        import queue
 
         if self._closed:
             return
         self._closed = True
-        with suppress(Exception):
-            self._queue.put_nowait(None)
+        # Guarantee shutdown sentinel insertion even when saturated by dropping optional
+        # queued diagnostics rather than leaving the writer thread blocked in get().
+        for _ in range(self._queue.maxsize + 4):
+            try:
+                self._queue.put_nowait(None)
+                break
+            except queue.Full:
+                try:
+                    self._queue.get_nowait()
+                except queue.Empty:
+                    pass
         self._thread.join(timeout=timeout_s)
 
 

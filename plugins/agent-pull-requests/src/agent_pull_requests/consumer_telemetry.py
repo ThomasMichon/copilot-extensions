@@ -26,6 +26,8 @@ from typing import Any
 
 SOURCE = "agent-pull-requests"
 SOURCE_SCHEMA = "pull_requests.lifecycle.v1"
+SOURCE_SCHEMA_V2 = "pull_requests.lifecycle.v2"
+SCHEMA_OPT_IN_ENV = "AGENT_PULL_REQUESTS_TELEMETRY_SCHEMA"
 PEER_TELEMETRY_OWNED_ENV = "AGENT_WORKTREES_INTERNAL_PR_TELEMETRY_OWNED"
 
 _UNSET = object()
@@ -34,8 +36,8 @@ _instrumented_run: ContextVar[bool] = ContextVar("apr_telemetry_instrumented", d
 _admitted_owner_cache: ContextVar[Any] = ContextVar("apr_telemetry_owner", default=_UNSET)
 _recorded_failure_reason: ContextVar[str | None] = ContextVar("apr_telemetry_failure_reason", default=None)
 
-#: Closed failure-reason enum matching ``process_telemetry.stage_projection.PR_REASONS``.
-FAILURE_REASONS: frozenset[str] = frozenset({
+#: Legacy v1 closed failure-reason enum matching ``stage_projection.PR_REASONS``.
+LEGACY_V1_FAILURE_REASONS: frozenset[str] = frozenset({
     "interrupted",
     "other",
     "auth_failed",
@@ -46,15 +48,29 @@ FAILURE_REASONS: frozenset[str] = frozenset({
     "gate_refused",
     "nothing_to_publish",
     "unavailable",
-    "master_credential_unavailable",
-    "master_inventory_incomplete",
-    "master_pr_facts_unavailable",
-    "snapshot_unavailable",
-    "master_timeout",
-    "master_identity_mismatch",
-    "provider_error",
-    "usage_error",
 })
+
+#: Mapping from expanded v2 failure reasons to legacy v1 receiver-compatible reasons.
+_V2_TO_V1_REASON: dict[str, str] = {
+    "master_credential_unavailable": "unavailable",
+    "master_inventory_incomplete": "unavailable",
+    "master_pr_facts_unavailable": "unavailable",
+    "snapshot_unavailable": "unavailable",
+    "master_timeout": "unavailable",
+    "master_identity_mismatch": "unavailable",
+    "provider_error": "other",
+    "usage_error": "other",
+}
+
+#: Expanded v2 closed failure-reason enum matching ``stage_projection.PR_REASONS_V2``.
+FAILURE_REASONS: frozenset[str] = LEGACY_V1_FAILURE_REASONS | frozenset(_V2_TO_V1_REASON)
+
+
+def active_source_schema() -> str:
+    """Return ``pull_requests.lifecycle.v2`` only when explicitly opted in; else v1."""
+    if os.environ.get(SCHEMA_OPT_IN_ENV, "").strip() == SOURCE_SCHEMA_V2:
+        return SOURCE_SCHEMA_V2
+    return SOURCE_SCHEMA
 
 _SUBSTRING_REASON_RULES: tuple[tuple[str, str], ...] = (
     ("master_credential_unavailable", "master_credential_unavailable"),
@@ -328,7 +344,7 @@ def _resolve_owner() -> Any:
         policy_dir = _resolve_policy_dir()
         if policy_dir is not None:
             candidate = FiniteOwner.from_directory(
-                policy_dir, source=SOURCE, source_schema=SOURCE_SCHEMA,
+                policy_dir, source=SOURCE, source_schema=active_source_schema(),
             )
             if not candidate.legacy and candidate.refusal is None:
                 started = candidate.start()
@@ -562,14 +578,20 @@ def record(
     interrupted: bool,
     duration_ms: int,
     failure_reason: str | None = None,
+    source_schema: str | None = None,
 ) -> dict[str, Any]:
-    """Build the one closed ``pull_requests.lifecycle.v1`` record for a finished run."""
+    """Build the one closed ``pull_requests.lifecycle.v1``/``v2`` record for a finished run."""
+    target_schema = source_schema if source_schema is not None else active_source_schema()
     if interrupted or code == 130:
         outcome, reason = "failure", "interrupted"
     elif code == 0:
         outcome, reason = "success", "none"
     else:
         mapped = failure_reason if failure_reason in FAILURE_REASONS else "other"
+        if target_schema != SOURCE_SCHEMA_V2:
+            mapped = _V2_TO_V1_REASON.get(mapped, mapped)
+            if mapped not in LEGACY_V1_FAILURE_REASONS:
+                mapped = "other"
         outcome, reason = "failure", mapped
     return {
         "kind": "pr",

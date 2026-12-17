@@ -273,7 +273,9 @@ def test_watch_daemon_rotates_boot_trace_and_logs_poll_errors(
         state_root=tmp_path,
     )
     try:
-        assert (logs_dir / "boot-trace.jsonl.1").exists()
+        backup = logs_dir / "boot-trace.jsonl.1"
+        assert backup.exists()
+        assert backup.stat().st_size <= rotating_logs.DEFAULT_MAX_BYTES
         rotating_logs.log_daemon_event(
             event="poll_error",
             key="owner/repo#7",
@@ -288,3 +290,33 @@ def test_watch_daemon_rotates_boot_trace_and_logs_poll_errors(
         assert rows[-1]["code"] == "snapshot_unavailable"
     finally:
         daemon.close()
+
+
+def test_async_daemon_log_sink_close_exits_promptly_when_queue_is_saturated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    started = threading.Event()
+    release = threading.Event()
+
+    def _slow_write(**_kwargs: Any) -> bool:
+        started.set()
+        release.wait(timeout=2.0)
+        return True
+
+    monkeypatch.setattr(rotating_logs, "log_daemon_event", _slow_write)
+    sink = rotating_logs.AsyncDaemonLogSink(state_root=tmp_path, max_queued=2)
+    try:
+        assert sink.offer(event="e0") is True
+        assert started.wait(timeout=2.0)
+        # Fill the bounded queue completely while the worker is blocked in _slow_write.
+        assert sink.offer(event="e1") is True
+        assert sink.offer(event="e2") is True
+        assert sink.offer(event="e3") is False
+        release.set()
+        sink.close(timeout_s=2.0)
+        assert not sink._thread.is_alive()
+    finally:
+        release.set()
+        sink.close(timeout_s=1.0)
