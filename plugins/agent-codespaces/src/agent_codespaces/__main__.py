@@ -3001,10 +3001,13 @@ def _require_codespace_scope(op: str, *, environment: dict[str, Any] | None = No
 
 def _cmd_doctor(*, json_output: bool = False) -> int:
     """Check gh auth, relay credential readiness, and provider hygiene."""
-    auth_findings = _gh_auth_preflight()
-    from .auth_preflight import emit_github_credential_doctor, run_github_credential_doctor_checks
+    from .auth_preflight import (
+        doctor_scope_cache, emit_github_credential_doctor, run_github_credential_doctor_checks,
+    )
 
-    github_credentials = run_github_credential_doctor_checks()
+    with doctor_scope_cache():
+        auth_findings = _gh_auth_preflight()
+        github_credentials = run_github_credential_doctor_checks()
     # Summary entry (back-compat): the first failing account's result, else the first.
     github_credential = next((c for c in github_credentials if not c.ok), github_credentials[0])
     provider_reports = scan_config_providers()

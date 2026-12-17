@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+from dropin_registry import ScanAuthority, ScanSnapshot
 
 from agent_codespaces import (
     __main__ as cli,
@@ -19,9 +21,10 @@ from agent_codespaces import (
     coordination,
     gh_account,
     lifecycle,
-    picker_auth,
     reuse,
+    worktrees,
 )
+from agent_codespaces._peer_launch import ContextRefused
 
 _REAL_LIST_LEASES = coordination.list_leases
 
@@ -31,12 +34,31 @@ _GH_STATUS_ALICE = """github.com
   - Token scopes: 'codespace', 'gist', 'read:org', 'repo'
 """
 
+_GH_STATUS_ALICE_AND_BOB = _GH_STATUS_ALICE + """
+  x Logged in to github.com account bob (keyring)
+  - Active account: false
+  - Token scopes: 'codespace', 'gist', 'repo'
+"""
+
 
 def _redirect_binding_store(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr(account_binding, "BINDINGS_FILE", tmp_path / "account-bindings.json")
     monkeypatch.setattr(account_binding, "RUNTIME_DIR", tmp_path)
     monkeypatch.setattr(account_binding, "_LOCK_FILE", tmp_path / "account-bindings.lock")
     monkeypatch.setattr(account_binding, "ensure_runtime_dir", lambda: None)
+
+
+def _clean_provider_reports() -> config_mod.ConfigProviderReports:
+    return config_mod.ConfigProviderReports(
+        active_plugins=config_mod.ConfigDropinRegistryReport(
+            snapshot=ScanSnapshot(registry="plugin-manifests", authority=ScanAuthority.COMPLETE),
+            active_entries={},
+        ),
+        config_d=config_mod.ConfigDropinRegistryReport(
+            snapshot=ScanSnapshot(registry="config.d", authority=ScanAuthority.COMPLETE),
+            active_entries={},
+        ),
+    )
 
 
 def test_account_inventory_identifies_remapped_org_owner() -> None:
@@ -51,40 +73,18 @@ def test_account_inventory_identifies_remapped_org_owner() -> None:
 
 
 @pytest.mark.parametrize("concurrent", [False, True])
-def test_read_candidates_excludes_remapped_org_binding(
-    monkeypatch: pytest.MonkeyPatch, concurrent: bool,
-) -> None:
-    routing = gh_account.AccountInventory(
-        accounts=("alice",),
-        owners={"contoso-org": "alice"},
-    )
-    reports = SimpleNamespace(active_plugins=SimpleNamespace(), config_d=SimpleNamespace())
-    monkeypatch.setattr(picker_auth, "authorized_configs", lambda: {})
-    monkeypatch.setattr(account_binding, "bound_accounts_or_raise", lambda: ("contoso-org", "bob"))
-    monkeypatch.setattr(gh_account, "account_inventory", lambda: routing)
-    monkeypatch.setattr(config_mod, "scan_config_providers", lambda **_kw: reports)
-    monkeypatch.setattr(
-        config_mod, "load_merged_config",
-        lambda **_kw: SimpleNamespace(repos={}),
-    )
-    monkeypatch.setattr(gh_account, "active_account", lambda: "alice")
-
-    result = account_candidates.read_candidates(concurrent=concurrent)
-    assert result.accounts == ("alice", "bob")
-    assert result.bound_accounts == ("contoso-org", "bob")
-
-
-@pytest.mark.parametrize("concurrent", [False, True])
 def test_list_codespaces_returns_empty_when_valid_account_succeeds_and_stale_fails(
     monkeypatch: pytest.MonkeyPatch, concurrent: bool,
 ) -> None:
-    monkeypatch.setattr(
-        account_candidates, "candidates",
-        lambda *, on_account=None, concurrent=False: (
-            (on_account("alice") if on_account else None),
-            (on_account("stale-org") if on_account else None),
-        ) and ("alice", "stale-org"),
-    )
+    def fake_candidates(
+        *, on_account: Callable[[str | None], None] | None = None, concurrent: bool = False,
+    ) -> tuple[str | None, ...]:
+        for login in ("alice", "stale-org"):
+            if on_account is not None:
+                on_account(login)
+        return ("alice", "stale-org")
+
+    monkeypatch.setattr(account_candidates, "candidates", fake_candidates)
 
     def fake_under(login: str | None) -> list[lifecycle.CodespaceInfo]:
         if login == "stale-org":
@@ -101,12 +101,14 @@ def test_list_codespaces_returns_empty_when_valid_account_succeeds_and_stale_fai
 def test_list_codespaces_still_raises_when_all_candidates_fail(
     monkeypatch: pytest.MonkeyPatch, concurrent: bool,
 ) -> None:
-    monkeypatch.setattr(
-        account_candidates, "candidates",
-        lambda *, on_account=None, concurrent=False: (
-            (on_account("alice") if on_account else None),
-        ) and ("alice",),
-    )
+    def fake_candidates(
+        *, on_account: Callable[[str | None], None] | None = None, concurrent: bool = False,
+    ) -> tuple[str | None, ...]:
+        if on_account is not None:
+            on_account("alice")
+        return ("alice",)
+
+    monkeypatch.setattr(account_candidates, "candidates", fake_candidates)
 
     def fail_under(_login: str | None) -> list[lifecycle.CodespaceInfo]:
         raise RuntimeError("gh codespace list failed: network down")
@@ -116,17 +118,24 @@ def test_list_codespaces_still_raises_when_all_candidates_fail(
         lifecycle.list_codespaces(concurrent=concurrent)
 
 
-def test_get_codespace_status_ignores_remapped_org_in_bound_accounts_fallback(
+def test_get_codespace_status_skips_unauthenticated_remapped_org_and_keeps_authenticated_owner(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     routing = gh_account.AccountInventory(
         accounts=("alice",),
-        owners={"contoso-org": "alice"},
+        owners={"contoso-org": "alice", "bob": "alice"},
     )
-    monkeypatch.setattr(gh_account, "account_inventory", lambda: routing)
-    monkeypatch.setattr(gh_account, "mapped_accounts", lambda: routing.accounts)
+    inv_calls = {"n": 0}
+
+    def read_inventory() -> gh_account.AccountInventory:
+        inv_calls["n"] += 1
+        return routing
+
+    monkeypatch.setattr(gh_account, "account_inventory", read_inventory)
     monkeypatch.setattr(account_binding, "bound_account_or_raise", lambda _name: None)
-    monkeypatch.setattr(account_binding, "bound_accounts_or_raise", lambda: ("contoso-org",))
+    monkeypatch.setattr(
+        account_binding, "bound_accounts_or_raise", lambda: ("contoso-org", "bob"),
+    )
 
     probed: list[str | None] = []
 
@@ -135,13 +144,49 @@ def test_get_codespace_status_ignores_remapped_org_in_bound_accounts_fallback(
     ) -> tuple[bool, str | None]:
         probed.append(account)
         if account == "contoso-org":
-            raise AssertionError("must not probe remapped org owner")
-        return (True, "Available") if account == "alice" else (False, None)
+            raise RuntimeError(
+                "could not mint an authenticated gh token for account contoso-org "
+                "-- refusing to fall back to ambient auth for this strict lookup"
+            )
+        if account == "bob":
+            return True, "Available"
+        return False, None
 
     monkeypatch.setattr(lifecycle, "_get_codespace_status_under", fake_status)
-    exists, state, resolved = lifecycle.get_codespace_status_with_account("cs-other")
-    assert (exists, state, resolved) == (True, "Available", "alice")
-    assert probed == ["alice"]
+    exists, state, resolved = lifecycle.get_codespace_status_with_account("cs-bob")
+    assert (exists, state, resolved) == (True, "Available", "bob")
+    assert probed == ["alice", "contoso-org", "bob"]
+    assert inv_calls["n"] == 1
+
+
+def test_gh_auth_preflight_keeps_authenticated_binding_even_if_owner_is_remapped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    routing = gh_account.AccountInventory(
+        accounts=("alice",),
+        owners={"bob": "alice"},
+    )
+    live_cs = lifecycle.CodespaceInfo(
+        name="cs-shared-name", display_name="dup", repository="bob/repo",
+        branch="main", state="Available", machine="large", account="alice",
+    )
+    bindings = [
+        account_binding.AccountBinding(
+            codespace="cs-shared-name", account="bob", bound_at=1.0, repo="bob/repo",
+        ),
+    ]
+    monkeypatch.setattr(account_binding, "list_bindings", lambda: bindings)
+    monkeypatch.setattr(
+        config_mod, "load_merged_config", lambda **_kw: SimpleNamespace(repos={}),
+    )
+    monkeypatch.setattr(gh_account, "account_inventory", lambda: routing)
+    monkeypatch.setattr(lifecycle, "list_codespaces", lambda **_kw: [live_cs])
+
+    msgs = auth_preflight.gh_auth_preflight(
+        lambda: (0, _GH_STATUS_ALICE_AND_BOB),
+        lambda login: f"run: gh auth login -h github.com (account {login})",
+    )
+    assert msgs == []
 
 
 def test_gh_auth_preflight_reports_remapped_org_binding_without_asking_to_login_as_org(
@@ -175,21 +220,13 @@ def test_gh_auth_preflight_reports_remapped_org_binding_without_asking_to_login_
     assert "agent-codespaces cleanup" in msgs[0]
     assert "gh auth login" not in msgs[0]
 
-    accounts, uses_ambient = auth_preflight.codespace_scope_accounts(live_only=True)
-    assert accounts == ("alice",)
-    assert uses_ambient is False
 
-
-def test_gh_auth_preflight_reports_live_owner_mismatch_and_unauthenticated_binding(
-    monkeypatch: pytest.MonkeyPatch,
+def test_doctor_shares_classified_scope_offline_so_gcm_skips_stale_binding(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    live_cs = lifecycle.CodespaceInfo(
-        name="cs-live", display_name="cs-live", repository="other-org/app",
-        branch="main", state="Available", machine="large", account="alice",
-    )
     bindings = [
         account_binding.AccountBinding(
-            codespace="cs-live", account="other-org", bound_at=1.0, repo="other-org/app",
+            codespace="cs-offline", account="unmapped-org", bound_at=1.0, repo="unmapped-org/app",
         ),
     ]
     monkeypatch.setattr(account_binding, "list_bindings", lambda: bindings)
@@ -197,89 +234,135 @@ def test_gh_auth_preflight_reports_live_owner_mismatch_and_unauthenticated_bindi
         config_mod, "load_merged_config", lambda **_kw: SimpleNamespace(repos={}),
     )
     monkeypatch.setattr(gh_account, "account_inventory", lambda: gh_account.AccountInventory())
-    monkeypatch.setattr(lifecycle, "list_codespaces", lambda **_kw: [live_cs])
-
-    msgs = auth_preflight.gh_auth_preflight(
-        lambda: (0, _GH_STATUS_ALICE),
-        lambda login: f"run: gh auth login -h github.com (account {login})",
-    )
-    assert len(msgs) == 1
-    assert "stale account binding" in msgs[0]
-    assert "instead of live owner 'alice'" in msgs[0]
-    assert "agent-codespaces cleanup" in msgs[0]
-    assert "gh auth login" not in msgs[0]
-
-    # When listing fails (live=None), an unauthenticated bound-only account is still
-    # reported as a stale binding rather than suggesting `gh auth login`.
+    monkeypatch.setattr(gh_account, "active_account", lambda **_kw: "alice")
     monkeypatch.setattr(
         lifecycle, "list_codespaces",
         lambda **_kw: (_ for _ in ()).throw(RuntimeError("offline")),
     )
-    monkeypatch.setattr(gh_account, "active_account", lambda **_kw: "alice")
-    offline_msgs = auth_preflight.gh_auth_preflight(
-        lambda: (0, _GH_STATUS_ALICE),
-        lambda login: f"run: gh auth login -h github.com (account {login})",
+    monkeypatch.setattr(cli, "_gh_auth_status", lambda **_kw: (0, _GH_STATUS_ALICE))
+    monkeypatch.setattr(cli, "scan_config_providers", _clean_provider_reports)
+
+    gcm_checked: list[str | None] = []
+
+    def fake_gcm(account: str | None = None) -> auth_preflight.GithubCredentialPreflight:
+        gcm_checked.append(account)
+        return auth_preflight.GithubCredentialPreflight(ok=True, source="git-credential", account=account)
+
+    monkeypatch.setattr(auth_preflight, "run_github_credential_preflight", fake_gcm)
+
+    rc = cli._cmd_doctor()
+    assert rc == 1  # stale binding finding reported
+    err = capsys.readouterr().err
+    assert "stale account binding" in err
+    assert "agent-codespaces cleanup" in err
+    assert "gh auth login" not in err
+    assert gcm_checked == ["alice"]
+    assert "unmapped-org" not in gcm_checked
+
+
+def test_cleanup_stale_preserves_bindings_and_files_when_one_account_fails_and_another_is_empty(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    _redirect_binding_store(monkeypatch, tmp_path)
+    monkeypatch.setattr(lifecycle, "RUNTIME_DIR", tmp_path)
+    ssh_dir = tmp_path / "ssh"
+    ssh_dir.mkdir()
+    bob_cfg = ssh_dir / "cs-bob.config"
+    bob_cfg.write_text("Host cs-bob", encoding="utf-8")
+    account_binding.bind("cs-bob", "bob", "bob/repo")
+    account_binding.bind("cs-alice-gone", "alice", "alice/repo")
+
+    monkeypatch.setattr(account_candidates, "candidates", lambda **_kw: ("alice", "bob"))
+    monkeypatch.setattr(
+        gh_account, "account_inventory",
+        lambda: gh_account.AccountInventory(accounts=("alice", "bob")),
     )
-    assert any("stale account binding" in m and "agent-codespaces cleanup" in m for m in offline_msgs)
-    assert not any("gh auth login" in m for m in offline_msgs)
+    monkeypatch.setattr(gh_account, "active_account", lambda **_kw: "alice")
+
+    def fake_under(login: str | None) -> list[lifecycle.CodespaceInfo]:
+        if login == "bob":
+            raise RuntimeError("gh codespace list failed (account bob): HTTP 503")
+        return []
+
+    monkeypatch.setattr(lifecycle, "_list_codespaces_under", fake_under)
+
+    removed = lifecycle.cleanup_stale()
+    assert removed["ssh_configs"] == []
+    assert bob_cfg.exists()
+    assert account_binding.bound_account("cs-bob") == "bob"
+    # Alice's own listing succeeded completely (< 50), so her absent binding is pruned.
+    assert removed["account_bindings"] == ["cs-alice-gone (alice)"]
+    assert account_binding.bound_account("cs-alice-gone") is None
 
 
-def test_cleanup_stale_prunes_stale_and_remapped_account_bindings(
+def test_cleanup_stale_preserves_same_named_codespace_and_post_snapshot_bindings(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    _redirect_binding_store(monkeypatch, tmp_path)
+    monkeypatch.setattr(lifecycle, "RUNTIME_DIR", tmp_path)
+    account_binding.bind("cs-dup", "bob", "bob/repo")
+    monkeypatch.setattr(account_candidates, "candidates", lambda **_kw: ("alice", "bob"))
+
+    def fake_under(login: str | None) -> list[lifecycle.CodespaceInfo]:
+        if login == "alice":
+            # Simulate a concurrent bind created after cleanup snapshotted bindings.
+            account_binding.bind("cs-new-concurrent", "alice", "alice/new")
+            return [lifecycle.CodespaceInfo(
+                name="cs-dup", display_name="dup", repository="alice/repo",
+                branch="main", state="Available", machine="large", account="alice",
+            )]
+        return [lifecycle.CodespaceInfo(
+            name="cs-dup", display_name="dup", repository="bob/repo",
+            branch="main", state="Available", machine="large", account="bob",
+        )]
+
+    monkeypatch.setattr(lifecycle, "_list_codespaces_under", fake_under)
+    removed = lifecycle.cleanup_stale()
+    assert removed["account_bindings"] == []
+    assert account_binding.bound_account("cs-dup") == "bob"
+    assert account_binding.bound_account("cs-new-concurrent") == "alice"
+
+
+def test_cleanup_stale_prunes_unauthenticated_stale_org_binding_and_deleted_codespace(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str],
 ) -> None:
     _redirect_binding_store(monkeypatch, tmp_path)
     monkeypatch.setattr(lifecycle, "RUNTIME_DIR", tmp_path)
     account_binding.bind("cs-live-ok", "alice", "contoso-org/app")
-    account_binding.bind("cs-live-org", "contoso-org", "contoso-org/app")
-    account_binding.bind("cs-deleted", "bob", "other/repo")
+    account_binding.bind("cs-org-stale", "contoso-org", "contoso-org/app")
+    account_binding.bind("cs-deleted", "alice", "contoso-org/app")
 
     routing = gh_account.AccountInventory(
         accounts=("alice",),
         owners={"contoso-org": "alice"},
     )
-    live = [
-        lifecycle.CodespaceInfo(
+    monkeypatch.setattr(account_candidates, "candidates", lambda **_kw: ("alice", "contoso-org"))
+    monkeypatch.setattr(gh_account, "account_inventory", lambda: routing)
+    monkeypatch.setattr(gh_account, "active_account", lambda **_kw: "alice")
+
+    def fake_under(login: str | None) -> list[lifecycle.CodespaceInfo]:
+        if login == "contoso-org":
+            raise RuntimeError(
+                "Selected CodeSpace credential for 'contoso-org' is unavailable; no ambient fallback."
+            )
+        return [lifecycle.CodespaceInfo(
             name="cs-live-ok", display_name="ok", repository="contoso-org/app",
             branch="main", state="Available", machine="large", account="alice",
-        ),
-        lifecycle.CodespaceInfo(
-            name="cs-live-org", display_name="org", repository="contoso-org/app",
-            branch="main", state="Available", machine="large", account="alice",
-        ),
-    ]
-    monkeypatch.setattr(lifecycle, "list_codespaces", lambda: live)
-    monkeypatch.setattr(gh_account, "account_inventory", lambda: routing)
+        )]
+
+    monkeypatch.setattr(lifecycle, "_list_codespaces_under", fake_under)
 
     dry = lifecycle.cleanup_stale(dry_run=True)
-    assert sorted(dry["account_bindings"]) == ["cs-deleted (bob)", "cs-live-org (contoso-org)"]
-    assert account_binding.bound_account("cs-live-org") == "contoso-org"
-    assert account_binding.bound_account("cs-deleted") == "bob"
+    assert sorted(dry["account_bindings"]) == ["cs-deleted (alice)", "cs-org-stale (contoso-org)"]
+    assert account_binding.bound_account("cs-org-stale") == "contoso-org"
 
-    rc = cli.main(["cleanup"])
-    assert rc == 0
+    assert cli.main(["cleanup"]) == 0
     out = capsys.readouterr().out
     assert "Stale account bindings (2):" in out
-    assert "cs-live-org (contoso-org)" in out
+    assert "cs-org-stale (contoso-org)" in out
     assert account_binding.bound_account("cs-live-ok") == "alice"
-    assert account_binding.bound_account("cs-live-org") is None
+    assert account_binding.bound_account("cs-org-stale") is None
     assert account_binding.bound_account("cs-deleted") is None
-
-
-def test_prune_stale_bindings_preserves_unlisted_on_incomplete_page_but_drops_remapped_org(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
-) -> None:
-    _redirect_binding_store(monkeypatch, tmp_path)
-    account_binding.bind("cs-page2-valid", "alice", "contoso-org/app")
-    account_binding.bind("cs-page2-org", "contoso-org", "contoso-org/app")
-
-    removed = account_binding.prune_stale_bindings(
-        {},
-        complete_listing=False,
-        is_remapped_owner=lambda acct: acct == "contoso-org",
-    )
-    assert removed == ["cs-page2-org (contoso-org)"]
-    assert account_binding.bound_account("cs-page2-valid") == "alice"
-    assert account_binding.bound_account("cs-page2-org") is None
 
 
 def test_list_leases_raises_timeout_error_only_when_opted_in(
@@ -294,6 +377,30 @@ def test_list_leases_raises_timeout_error_only_when_opted_in(
         assert coordination.list_leases(strict=True) is None
         with pytest.raises(coordination.LeaseTimeoutError, match="timed out after 45s"):
             coordination.list_leases(strict=True, raise_on_timeout=True)
+
+
+def test_list_leases_translates_explicit_context_timeout_and_preserves_refusal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(coordination, "list_leases", _REAL_LIST_LEASES)
+    monkeypatch.setattr(worktrees, "explicit_context", lambda: True)
+
+    def timeout_run(*_args: str, **_kw: object) -> subprocess.CompletedProcess[str] | None:
+        cause = subprocess.TimeoutExpired(["agent-worktrees", "lease", "list"], 45.0)
+        raise ContextRefused("Same-cell worktrees invocation failed: timed out") from cause
+
+    monkeypatch.setattr(worktrees, "run", timeout_run)
+    with pytest.raises(ContextRefused):
+        coordination.list_leases(strict=True, raise_on_timeout=False)
+    with pytest.raises(coordination.LeaseTimeoutError, match="timed out after 45s"):
+        coordination.list_leases(strict=True, raise_on_timeout=True)
+
+    def genuine_refusal(*_args: str, **_kw: object) -> subprocess.CompletedProcess[str] | None:
+        raise ContextRefused("Receipt mismatch")
+
+    monkeypatch.setattr(worktrees, "run", genuine_refusal)
+    with pytest.raises(ContextRefused, match="Receipt mismatch"):
+        coordination.list_leases(strict=True, raise_on_timeout=True)
 
 
 def test_plan_creation_reports_lease_listing_timeout_as_timeout(

@@ -12,7 +12,7 @@ import json
 import logging
 import os
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from typing import Any
@@ -224,33 +224,76 @@ def list_bindings(*, strict: bool = False) -> list[AccountBinding]:
         raise
 
 
+def classify_cleanup_failures(
+    failed_accounts: Mapping[str, str],
+) -> tuple[frozenset[str], dict[str, str]]:
+    """Split listing failures into unauthenticated stale bound-only accounts vs real failures."""
+    if not failed_accounts:
+        return frozenset(), {}
+    from ._peer_launch import ContextRefused
+    from . import gh_account
+
+    protected_lower: set[str] = set()
+    try:
+        inv = gh_account.account_inventory()
+        protected_lower.update(a.casefold() for a in inv.accounts if a)
+        if inv.default_account:
+            protected_lower.add(inv.default_account.casefold())
+    except ContextRefused:
+        raise
+    except Exception:
+        pass
+    active = gh_account.active_account()
+    if active:
+        protected_lower.add(active.casefold())
+    unauth_stale = frozenset(
+        acct for acct, err in failed_accounts.items()
+        if acct and acct not in protected_lower
+        and "credential" in err.lower() and "unavailable" in err.lower()
+    )
+    non_stale = {
+        acct: err for acct, err in failed_accounts.items()
+        if acct not in unauth_stale
+    }
+    return unauth_stale, non_stale
+
+
 def prune_stale_bindings(
-    live_accounts_by_codespace: Mapping[str, str],
+    live_accounts_by_codespace: Mapping[str, frozenset[str] | set[str]],
     *,
-    complete_listing: bool = True,
-    is_remapped_owner: Callable[[str], bool] | None = None,
+    complete_accounts: frozenset[str] = frozenset(),
+    unauthenticated_stale_accounts: frozenset[str] = frozenset(),
+    expected_records: Mapping[str, AccountBinding] | None = None,
     dry_run: bool = False,
 ) -> list[str]:
-    """Remove bindings that are stale, owner-mismatched, or remapped owners.
+    """Remove persisted bindings proven absent or unauthenticated-stale.
 
-    Returns ``["<codespace> (<account>)", ...]`` for each removed (or would-be
-    removed) entry. When ``complete_listing`` is False (e.g. 50-item listing
-    cap), absent CodeSpaces are preserved while provably stale live-owner
-    mismatches and remapped owner/org bindings are still pruned.
+    ``live_accounts_by_codespace`` maps casefolded account login (``""`` for
+    ambient) to the set of live CodeSpace names observed under *that* account.
+    A binding is pruned only when:
+    - its own account is in ``complete_accounts`` (a successful, non-truncated
+      listing for that exact account) and its CodeSpace is absent from that
+      account's live set; OR
+    - its account is in ``unauthenticated_stale_accounts`` (proven to have no
+      usable credential and not a mapped/configured login).
+
+    When ``expected_records`` is provided (snapshotted before network listing),
+    only records unchanged since the snapshot are removed so concurrent binds
+    created or updated during listing are never deleted.
     """
     removed: list[str] = []
     with _binding_lock():
         records = _read()
         stale_names: list[str] = []
         for name, rec in records.items():
-            if is_remapped_owner and rec.account and is_remapped_owner(rec.account):
+            if expected_records is not None and expected_records.get(name) != rec:
+                continue
+            acct_key = rec.account.casefold()
+            if acct_key in unauthenticated_stale_accounts:
                 stale_names.append(name)
-            elif name in live_accounts_by_codespace:
-                live_account = live_accounts_by_codespace[name]
-                if live_account and rec.account and live_account.casefold() != rec.account.casefold():
+            elif acct_key in complete_accounts:
+                if name not in live_accounts_by_codespace.get(acct_key, ()):
                     stale_names.append(name)
-            elif complete_listing:
-                stale_names.append(name)
         for name in stale_names:
             rec = records[name]
             removed.append(f"{name} ({rec.account})")
@@ -260,6 +303,38 @@ def prune_stale_bindings(
             _write(records)
             log.info("Pruned %d stale CodeSpace account binding(s)", len(stale_names))
     return removed
+
+
+def prune_bindings_from_listing(
+    live: list[Any],
+    *,
+    live_by_account: Mapping[str, frozenset[str] | set[str]] | None,
+    complete_accounts: frozenset[str] | None,
+    unauthenticated_stale_accounts: frozenset[str],
+    expected_records: Mapping[str, AccountBinding],
+    dry_run: bool = False,
+) -> list[str]:
+    """Prune stale bindings from either full provenance or a mocked live list."""
+    if live_by_account is not None and complete_accounts is not None:
+        live_map: Mapping[str, frozenset[str] | set[str]] = live_by_account
+        complete_accts = complete_accounts
+    else:
+        grouped: dict[str, set[str]] = {}
+        for cs in live:
+            grouped.setdefault((getattr(cs, "account", "") or "").casefold(), set()).add(cs.name)
+        live_map = grouped
+        complete_accts = (
+            frozenset(grouped)
+            | frozenset(b.account.casefold() for b in expected_records.values() if b.account)
+            if len(live) < 50 else frozenset()
+        )
+    return prune_stale_bindings(
+        live_map,
+        complete_accounts=complete_accts,
+        unauthenticated_stale_accounts=unauthenticated_stale_accounts,
+        expected_records=expected_records,
+        dry_run=dry_run,
+    )
 
 
 def bound_accounts() -> tuple[str, ...]:

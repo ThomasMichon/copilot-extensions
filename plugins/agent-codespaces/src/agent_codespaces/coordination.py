@@ -179,11 +179,20 @@ def _run(
     raise_on_timeout: bool = False,
 ) -> subprocess.CompletedProcess[str] | None:
     """Run ``agent-worktrees <args>``; return the process, or None if unrunnable."""
+    from ._peer_launch import ContextRefused
     from . import worktrees
 
     effective_cwd = cwd if cwd is not None else _RUN_CWD.get()
     if worktrees.explicit_context():
-        return worktrees.run(*args, timeout=timeout, cwd=effective_cwd)
+        try:
+            return worktrees.run(*args, timeout=timeout, cwd=effective_cwd)
+        except ContextRefused as exc:
+            if raise_on_timeout and isinstance(exc.__cause__, subprocess.TimeoutExpired):
+                cmd = " ".join(args[:2])
+                raise LeaseTimeoutError(
+                    f"agent-worktrees {cmd} timed out after {timeout:g}s"
+                ) from exc.__cause__
+            raise
     aw = _aw()
     if not aw:
         return None
