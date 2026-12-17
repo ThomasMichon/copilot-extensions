@@ -126,8 +126,13 @@ try {
     if ($AdmissionRuntimeRoot -and $prior) {
         throw 'Product runtime admission is only supported before the first retained foundation.'
     }
+    $priorReleased = $false
     if ($prior) {
         $value = $prior | ConvertFrom-Json
+        $priorReleased = (
+            $null -ne $value.PSObject.Properties['recovery_authority'] -and
+            $value.recovery_authority -ceq 'operator_repair'
+        )
         if ($value.state -eq 'completed' -and $value.source_hash -ceq $SourceHash) {
             $version = 'foundation-' + $SourceHash
             $target = Join-Path $Root 'foundation'
@@ -191,10 +196,19 @@ try {
         $witnessSettled = $false
         try {
             $env:UPDATE_DRIVER_WITNESS = $witness.Environment()
-            $code = Invoke-FoundationChild -Executable $python -Arguments @(
-                '-I', '-S', '-B', '-X', 'utf8', $launcher, '-m', 'update_driver.foundation_admission',
-                '--root', $Root, '--source-hash', $SourceHash
-            ) -Log $admissionLog -Timeout 30000
+            $admitArgs = if ($priorReleased) {
+                @(
+                    '-I', '-B', '-X', 'utf8', (Join-Path $plugin 'scripts\foundation-admit.py'),
+                    '--root', $Root, '--source-hash', $SourceHash, '--source', $plugin
+                )
+            } else {
+                @(
+                    '-I', '-S', '-B', '-X', 'utf8', $launcher, '-m', 'update_driver.foundation_admission',
+                    '--root', $Root, '--source-hash', $SourceHash
+                )
+            }
+            $code = Invoke-FoundationChild -Executable $python -Arguments $admitArgs `
+                -Log $admissionLog -Timeout 30000
         } finally {
             Remove-Item Env:UPDATE_DRIVER_WITNESS -ErrorAction SilentlyContinue
             $witness.Dispose()

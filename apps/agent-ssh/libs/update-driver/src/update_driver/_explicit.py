@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from pathlib import Path
+import time
 from typing import Callable
 
 from single_instance_lease.operation import OperationLock, OperationLockedError
 
-from . import core
+from . import authority, core
+from ._directory import create_queue_directory
 
 
 def run_explicit(
@@ -21,14 +23,37 @@ def run_explicit(
 
         require_caller_owned_support()
     root = core._root(root)
-    with core._database(root, create=True):
-        pass
+    spec, runner = core._spec(spec), core._runner(runner)
+    from . import _continuation
+
+    manual = _continuation.is_manual_request(spec)
+    if manual:
+        create_queue_directory(root)
+    else:
+        with core._database(root, create=True):
+            pass
     lock = OperationLock(root / "execution.lock")
     try:
         lock.acquire()
     except OperationLockedError as error:
         raise core.StateError("request-local execution is busy; no request admitted") from error
     try:
+        if manual:
+            gate = authority._wait_operation(
+                root / "authority.lock", time.monotonic() + 30, "update authority",
+            )
+            try:
+                if _continuation.needs_pre_authority_retention(root):
+                    _continuation.continue_manual_state(
+                        root, custody=lock, authority_held=True,
+                        allow_foundation=False, release_fences=False,
+                    )
+                spec = authority.normalize_submission(root, spec)
+                _continuation.continue_manual_state(root, custody=lock, authority_held=True)
+                with core._database(root, create=True):
+                    pass
+            finally:
+                gate.release()
         core._assert_foundation_clear(root, include_running=True)
         with core._database(root, writable=True) as db:
             db.execute("BEGIN IMMEDIATE")
