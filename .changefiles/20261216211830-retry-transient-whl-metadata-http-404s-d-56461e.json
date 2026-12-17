@@ -1,0 +1,9 @@
+{
+  "comment": "Retry transient .whl.metadata HTTP 404s during uv resolution and declare 900s installer deadline with server-venv progress steps",
+  "changes": [
+    {
+      "plugin": "agent-index",
+      "type": "patch"
+    }
+  ]
+}

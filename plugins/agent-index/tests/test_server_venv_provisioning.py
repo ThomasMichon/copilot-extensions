@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -211,3 +212,200 @@ $ok = Install-ServerVenv -InstallRole '{role}' -PythonCmd 'fixture-python'
     outcome = json.loads(result.stdout)
     assert outcome["ok"] is expected
     assert len(outcome["libraries"]) == library_count
+
+
+def test_agent_index_declares_fitting_installer_deadline_across_manifest_and_scripts() -> None:
+    manifest = json.loads((PLUGIN / "plugin.json").read_text(encoding="utf-8"))
+    declared = manifest["installerDeadlineSeconds"]
+    assert declared == 900
+    ps, sh = _read_scripts()
+    assert f"AGENT_INDEX_INSTALL_DEADLINE_SEC = '{declared}'" in ps
+    assert "$script:InstallerWatchdogDefaultApplied = $true" in ps
+    assert f"AGENT_INDEX_INSTALL_DEADLINE_SEC={declared}" in sh
+    assert "COPILOT_PLUGIN_INSTALL_DEADLINE_SEC" in ps and "COPILOT_PLUGIN_INSTALL_DEADLINE_SEC" in sh
+
+
+@pytest.mark.parametrize(
+    "case,expected_exit,expected_attempts,expected_warnings",
+    [
+        ("transient-recovers", 0, 3, 2),
+        ("transient-exhausted", 2, 4, 3),
+        ("non-metadata-404", 2, 1, 0),
+        ("non-404-error", 2, 1, 0),
+    ],
+)
+def test_powershell_uv_pip_install_retries_transient_wheel_metadata_404_and_fails_fast_otherwise(
+    case: str, expected_exit: int, expected_attempts: int, expected_warnings: int,
+) -> None:
+    pwsh = shutil.which("pwsh") or shutil.which("powershell")
+    if not pwsh:
+        pytest.skip("PowerShell is unavailable")
+    ps, _sh = _read_scripts()
+    fn = "function Invoke-IndexUvPipInstall {" + ps.split(
+        "function Invoke-IndexUvPipInstall {", 1
+    )[1].split("\nfunction Test-IndexVenv {", 1)[0]
+    script = f"""
+$ErrorActionPreference = 'Stop'
+$case = '{case}'
+$script:UvCommand = 'fixture-uv'
+$script:IndexMetadata404RetryDelays = @(0, 0, 0)
+$script:Attempts = 0
+$script:Warnings = @()
+function Write-Warn {{ param([string]$Msg) $script:Warnings += $Msg }}
+function Invoke-UvPipInstallResilient {{
+    param([string]$UvCommand, [string[]]$Arguments)
+    $script:Attempts++
+    if ($case -eq 'transient-recovers') {{
+        if ($script:Attempts -lt 3) {{
+            return [pscustomobject]@{{
+                ExitCode = 2
+                Output = 'Failed to fetch: https://feed.example/lancedb-0.42.1-cp311-abi3-win_amd64.whl.metadata`nCaused by: HTTP status client error (404 Not Found) for url (https://feed.example/lancedb-0.42.1-cp311-abi3-win_amd64.whl.metadata)'
+            }}
+        }}
+        return [pscustomobject]@{{ ExitCode = 0; Output = 'Installed lancedb' }}
+    }}
+    if ($case -eq 'transient-exhausted') {{
+        return [pscustomobject]@{{
+            ExitCode = 2
+            Output = 'HTTP status client error (404 Not Found) for url (https://feed.example/pyarrow-18.0.0.whl.metadata)'
+        }}
+    }}
+    if ($case -eq 'non-metadata-404') {{
+        return [pscustomobject]@{{
+            ExitCode = 2
+            Output = 'HTTP status client error (404 Not Found) for url (https://feed.example/simple/nonexistent-pkg/)'
+        }}
+    }}
+    return [pscustomobject]@{{
+        ExitCode = 2
+        Output = 'HTTP status server error (500 Internal Server Error) for url (https://feed.example/lancedb-0.42.1.whl.metadata)'
+    }}
+}}
+{fn}
+$null = Invoke-IndexUvPipInstall --python fixture-python 'fixture[store,server]'
+@{{ exitCode = $LASTEXITCODE; attempts = $script:Attempts; warnings = $script:Warnings.Count }} | ConvertTo-Json -Compress
+"""
+    result = subprocess.run(
+        [pwsh, "-NoProfile", "-Command", script],
+        capture_output=True, text=True, encoding="utf-8", timeout=25, check=False,
+        **no_window_kwargs(),
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    outcome = json.loads(result.stdout)
+    assert outcome["exitCode"] == expected_exit
+    assert outcome["attempts"] == expected_attempts
+    assert outcome["warnings"] == expected_warnings
+
+
+@pytest.mark.parametrize(
+    "case,expected_exit,expected_attempts,expected_warnings",
+    [
+        ("transient-recovers", 0, 3, 2),
+        ("transient-exhausted", 2, 4, 3),
+        ("non-metadata-404", 2, 1, 0),
+        ("non-404-error", 2, 1, 0),
+    ],
+)
+def test_posix_uv_pip_install_retries_transient_wheel_metadata_404_and_fails_fast_otherwise(
+    tmp_path: Path, case: str, expected_exit: int, expected_attempts: int, expected_warnings: int,
+) -> None:
+    bash = shutil.which("bash")
+    if os.name == "nt" or not bash:
+        pytest.skip("native POSIX bash is unavailable")
+    _ps, sh = _read_scripts()
+    fn = "_uv_pip_install() {" + sh.split(
+        "_uv_pip_install() {", 1
+    )[1].split("\n# Mirror pip's configured index", 1)[0]
+    attempts_file = tmp_path / "attempts"
+    warnings_file = tmp_path / "warnings"
+    script = f"""
+set -uo pipefail
+UV_COMMAND=fixture-uv
+_INDEX_METADATA_404_RETRY_DELAYS=(0 0 0)
+ATTEMPTS_FILE='{attempts_file}'
+WARNINGS_FILE='{warnings_file}'
+CASE='{case}'
+_warn() {{ printf '%s\\n' "$*" >> "$WARNINGS_FILE"; }}
+invoke_uv_pip_install_resilient() {{
+    local n=0
+    if [[ -f "$ATTEMPTS_FILE" ]]; then n="$(cat "$ATTEMPTS_FILE")"; fi
+    n=$((n + 1))
+    printf '%s' "$n" > "$ATTEMPTS_FILE"
+    case "$CASE" in
+        transient-recovers)
+            if [[ "$n" -lt 3 ]]; then
+                printf '%s\\n' 'HTTP status client error (404 Not Found) for url (https://feed.example/lancedb-0.42.1.whl.metadata)' >&2
+                return 2
+            fi
+            printf '%s\\n' 'Installed lancedb'
+            return 0
+            ;;
+        transient-exhausted)
+            printf '%s\\n' 'HTTP status client error (404 Not Found) for url (https://feed.example/pyarrow-18.0.0.whl.metadata)' >&2
+            return 2
+            ;;
+        non-metadata-404)
+            printf '%s\\n' 'HTTP status client error (404 Not Found) for url (https://feed.example/simple/nonexistent-pkg/)' >&2
+            return 2
+            ;;
+        *)
+            printf '%s\\n' 'HTTP status server error (500 Internal Server Error) for url (https://feed.example/lancedb-0.42.1.whl.metadata)' >&2
+            return 2
+            ;;
+    esac
+}}
+{fn}
+rc=0
+_uv_pip_install --python fixture-python 'fixture[store,server]' >/dev/null 2>&1 || rc=$?
+exit "$rc"
+"""
+    result = subprocess.run(
+        [bash, "-c", script], capture_output=True, text=True, encoding="utf-8", timeout=25, check=False,
+    )
+    assert result.returncode == expected_exit
+    assert int(attempts_file.read_text(encoding="utf-8")) == expected_attempts
+    warnings = warnings_file.read_text(encoding="utf-8").splitlines() if warnings_file.exists() else []
+    assert len(warnings) == expected_warnings
+
+
+def test_server_venv_emits_phase_progress_steps(tmp_path: Path) -> None:
+    pwsh = shutil.which("pwsh") or shutil.which("powershell")
+    if not pwsh:
+        pytest.skip("PowerShell is unavailable")
+    ps, _sh = _read_scripts()
+    fn = "function Install-ServerVenv {" + ps.split(
+        "function Install-ServerVenv {", 1
+    )[1].split("\nfunction Install-Runtime {", 1)[0]
+    script = f"""
+$ErrorActionPreference = 'Stop'
+$VenvDir = '{tmp_path}'
+$PluginDir = '{tmp_path}'
+$script:UvCommand = 'fixture-uv'
+$script:Steps = @()
+function Write-Step {{ param([string]$Msg) $script:Steps += $Msg }}
+function Write-Skip {{ param($Msg) }}
+function Write-Warn {{ param($Msg) }}
+function Write-Ok {{ param($Msg) }}
+function Remove-ConsoleTrampolines {{ param($VenvDir) }}
+function New-IndexVenv {{ param($Dir, $Python, $PythonCmd) return $true }}
+function Resolve-VendoredLib {{ param($LibName) return "fixture-lib-$LibName" }}
+function Invoke-IndexUvPipInstall {{ $global:LASTEXITCODE = 0 }}
+function Test-IndexServerVenv {{ param($Dir, $Python) return $true }}
+{fn}
+$ok = Install-ServerVenv -InstallRole 'host' -PythonCmd 'fixture-python'
+@{{ ok = $ok; steps = @($script:Steps) }} | ConvertTo-Json -Compress
+"""
+    result = subprocess.run(
+        [pwsh, "-NoProfile", "-Command", script],
+        capture_output=True, text=True, encoding="utf-8", timeout=25, check=False,
+        **no_window_kwargs(),
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    outcome = json.loads(result.stdout)
+    assert outcome["ok"] is True
+    assert outcome["steps"] == [
+        "Server venv: preparing virtual environment",
+        "Server venv: installing vendored libraries",
+        "Server venv: installing [store,server] dependencies",
+        "Server venv: validating host health",
+    ]

@@ -303,6 +303,12 @@ $skipSelfStage = $Action -in @(
     'slot-cutover'
 )
 
+# agent-index provisions a host server venv (lancedb/pyarrow/numpy/fastapi), so
+# the shared 480s watchdog default can expire during cold wheel builds. Keep any
+# explicit operator override authoritative; supply 900s only as default.
+$script:InstallerWatchdogDefaultApplied = $false
+if (-not $env:AGENT_INDEX_INSTALL_DEADLINE_SEC -and -not $env:COPILOT_PLUGIN_INSTALL_DEADLINE_SEC) { $env:AGENT_INDEX_INSTALL_DEADLINE_SEC = '900'; $script:InstallerWatchdogDefaultApplied = $true }
+
 if (-not $skipSelfStage) {
 # === install-contract:v4 self-stage -- keep byte-identical across plugins ===
 # dotfiles #935: a plugin installer reads its own payload (src/, libs/,
@@ -1457,7 +1463,22 @@ exit /b %ERRORLEVEL%
 
 function Invoke-IndexUvPipInstall {
     if (-not $script:UvCommand) { throw 'No validated uv executable is available for package installation' }
+    $delayVar = Get-Variable -Name IndexMetadata404RetryDelays -Scope Script -ErrorAction SilentlyContinue
+    $delays = if ($null -ne $delayVar -and $null -ne $delayVar.Value) { @($delayVar.Value) } else { @(5, 15, 30) }
     $result = Invoke-UvPipInstallResilient -UvCommand $script:UvCommand -Arguments $args
+    for ($attempt = 0; $attempt -lt $delays.Count; $attempt++) {
+        if ($result.ExitCode -eq 0) { break }
+        $text = ($result.Output | Out-String)
+        $isMetadata404 = ($text -match '(?i)\.whl\.metadata(?![A-Za-z0-9_])') -and (
+            $text -match '(?i)(?:HTTP\s+status(?:\s+client\s+error)?\s*\(?\s*404\b|HTTP\s+404\b|\b404\s+(?:Not\s+Found|Client\s+Error)\b|\bstatus(?:\s+code)?[:=]?\s*404\b)'
+        )
+        if (-not $isMetadata404) { break }
+        $delay = [int]$delays[$attempt]
+        $warnMsg = "uv resolution hit a transient HTTP 404 on .whl.metadata (feed ingestion lag) -- retrying in ${delay}s (attempt $($attempt + 1)/$($delays.Count))"
+        if (Get-Command Write-Warn -ErrorAction SilentlyContinue) { Write-Warn $warnMsg } else { [Console]::Error.WriteLine($warnMsg) }
+        if ($delay -gt 0) { Start-Sleep -Seconds $delay }
+        $result = Invoke-UvPipInstallResilient -UvCommand $script:UvCommand -Arguments $args
+    }
     $global:LASTEXITCODE = $result.ExitCode
     return $result.Output
 }
@@ -1571,6 +1592,7 @@ function Install-ServerVenv {
     $prevEAP = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
+    if (Get-Command Write-Step -ErrorAction SilentlyContinue) { Write-Step 'Server venv: preparing virtual environment' }
     try {
     if (-not (New-IndexVenv -Dir $serverVenvDir -Python $serverVenvPython -PythonCmd $PythonCmd)) {
             Write-Warn "Server venv creation failed -- $serverVenvPython not found"
@@ -1581,6 +1603,7 @@ function Install-ServerVenv {
         return $false
     }
 
+    if (Get-Command Write-Step -ErrorAction SilentlyContinue) { Write-Step 'Server venv: installing vendored libraries' }
     foreach ($libName in @('zdd', 'agent-procutil', 'dropin-registry')) {
         $libDir = Resolve-VendoredLib -LibName $libName
         if (-not $libDir) {
@@ -1599,6 +1622,7 @@ function Install-ServerVenv {
     }
     Remove-ConsoleTrampolines -VenvDir $serverVenvDir
 
+    if (Get-Command Write-Step -ErrorAction SilentlyContinue) { Write-Step 'Server venv: installing [store,server] dependencies' }
     $serverPkgSpec = "$PluginDir[store,server]"
     if ($script:UvCommand) {
         $srvOut = Invoke-IndexUvPipInstall --python $serverVenvPython $serverPkgSpec | Out-String
@@ -1611,6 +1635,7 @@ function Install-ServerVenv {
         return $false
     }
     Remove-ConsoleTrampolines -VenvDir $serverVenvDir
+    if (Get-Command Write-Step -ErrorAction SilentlyContinue) { Write-Step 'Server venv: validating host health' }
     if (-not (Test-IndexServerVenv -Dir $serverVenvDir -Python $serverVenvPython)) {
         Write-Warn 'Server venv failed complete host health validation'
         return $false
