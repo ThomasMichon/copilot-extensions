@@ -169,12 +169,14 @@ class _FakeTransport:
     live_regs: list[Any] = field(default_factory=list)
     launch_count: int = 0
     stop_count: int = 0
+    list_calls: int = 0
     capabilities: Any = field(default_factory=lambda: _mod("agent_bridge.core_v2.transports").VenueCapabilities())
 
     async def is_target_awake(self) -> bool | None:
         return self.awake
 
     async def list_registrations(self, session_id: str) -> list[Any]:
+        self.list_calls += 1
         return [r for r in self.live_regs if r.session_id == session_id]
 
     async def open_tunnel(self, reg: Any) -> Any:
@@ -395,8 +397,14 @@ def test_session_actor_disconnect_rediscovers_registration_and_preserves_nowake_
         res = await actor.submit("after-reconnect", dedup_key="post-1")
         assert res["prompt"] == "after-reconnect"
 
-        # Passive reattach against a stopped CodeSpace (awake=False) must never wake or launch.
-        cs_transport = _FakeTransport(venue_id="codespace:asleep", awake=False)
+        # Passive reattach against a stopped CodeSpace (awake=False, allow_wake_on_reconcile=False)
+        # must skip registration discovery entirely and never wake or launch the target.
+        transports_mod = _mod("agent_bridge.core_v2.transports")
+        cs_transport = _FakeTransport(
+            venue_id="codespace:asleep",
+            awake=False,
+            capabilities=transports_mod.VenueCapabilities(allow_wake_on_reconcile=False),
+        )
         cs_actor = engine.register_session(
             session_id="s-cs",
             transport=cs_transport,
@@ -404,7 +412,9 @@ def test_session_actor_disconnect_rediscovers_registration_and_preserves_nowake_
             initial_state=SessionState.DISCONNECTED,
         )
         assert await cs_actor.try_reattach(passive=True) is None
+        assert cs_transport.list_calls == 0
         assert cs_transport.launch_count == 0
+        assert cs_actor.snapshot().state is SessionState.DISCONNECTED
         await engine.shutdown()
 
     _run(scenario())
