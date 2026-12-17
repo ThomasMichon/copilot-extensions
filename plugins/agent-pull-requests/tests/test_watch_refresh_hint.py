@@ -350,8 +350,9 @@ def test_replay_observer_refresh_hint_refreshes_retained_terminal_pr_and_suppres
     assert row_10["facts"]["title"] == "Post-close edited title"
     assert row_10["member"] is False
 
-    # Failed/unavailable snapshot for a retained terminal PR retains the hint for later retry
-    # WITHOUT triggering an immediate failure-driven early follow-up wake.
+    # Failed/unavailable snapshot for a retained terminal PR retains the hint for later retry,
+    # rotates it to the tail (so healthy overflow hints are not head-of-line blocked), and does
+    # NOT trigger an immediate failure-driven early follow-up wake.
     observer.enqueue_refresh_hint(identity.key, 10)
     monkeypatch.setattr(
         "agent_pull_requests.watch_observer.fetch_snapshot",
@@ -360,6 +361,14 @@ def test_replay_observer_refresh_hint_refreshes_retained_terminal_pr_and_suppres
     observer.cycle(expires_at=now + 600)
     assert observer.has_pending_refresh_hints() is True
     assert observer.last_cycle_needs_hint_followup is False
+
+    # Verify defer_to_tail rotates a failed prefix behind a healthy overflow hint.
+    q = RefreshHintQueue()
+    for n in range(1, 34):
+        q.enqueue("repo-a", n)
+    for n in range(1, 33):
+        q.defer_to_tail("repo-a", n)
+    assert next(iter(q.snapshot())) == ("repo-a", 33)
 
     # Backpressure during a hinted cycle must NOT leave last_cycle_needs_hint_followup True.
     observer.enqueue_refresh_hint(identity.key, 10)

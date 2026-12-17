@@ -89,6 +89,15 @@ class RefreshHintQueue:
             self._pending[entry] = current
             return False
 
+    def defer_to_tail(self, repository_key: str, number: int) -> None:
+        """Rotate a failed hint to the tail while preserving its generation."""
+        entry: HintKey = (repository_key, number)
+        with self._lock:
+            current = self._pending.get(entry)
+            if current is not None:
+                del self._pending[entry]
+                self._pending[entry] = current
+
     def prune_unknown(
         self,
         pre_inventory_snapshot: Mapping[HintKey, int],

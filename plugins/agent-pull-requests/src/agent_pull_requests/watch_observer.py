@@ -324,6 +324,7 @@ class ReplayObserver:
                     continue
                 if prepared.get(key) is None:
                     failed_hint_pairs.add(pair)
+                    self._refresh_hints.defer_to_tail(key[0], key[2])
                     continue
                 if self._refresh_hints.complete(key[0], key[2], pre_gen):
                     self.last_cycle_hints_completed += 1
@@ -515,6 +516,7 @@ class ReplayObserver:
                         if claimed_gen is not None:
                             if prepared.get(key) is None:
                                 failed_hint_pairs.add(pair)
+                                self._refresh_hints.defer_to_tail(key[0], key[2])
                             elif self._refresh_hints.complete(key[0], key[2], claimed_gen):
                                 self.last_cycle_hints_completed += 1
 
