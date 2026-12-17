@@ -233,20 +233,21 @@ def test_optional_incomplete_warning_filters_satisfied_configuration_empty_and_k
 
 
 def test_legacy_owner_omitting_policy_evidence_does_not_misreport_configuration_empty() -> None:
-    mixed_report = {
+    legacy_empty_outcome: dict[str, Any] = {
+        "module": "market::pkg/opt-legacy-empty",
+        "classification": "optional",
+        "observedBefore": {"state": "configuration-empty", "reason": "validated-owner-readiness"},
+        "observedAfter": None,
+        "installer": None,
+        "blockedBy": [],
+        "restartRequired": False,
+    }
+    mixed_report: dict[str, Any] = {
         "status": "optional-incomplete",
         "requiredSatisfied": True,
         "interrupted": False,
         "outcomes": [
-            {
-                "module": "market::pkg/opt-legacy-empty",
-                "classification": "optional",
-                "observedBefore": {"state": "configuration-empty", "reason": "validated-owner-readiness"},
-                "observedAfter": None,
-                "installer": None,
-                "blockedBy": [],
-                "restartRequired": False,
-            },
+            legacy_empty_outcome,
             {
                 "module": "market::pkg/opt-legacy-failed",
                 "classification": "optional",
@@ -262,11 +263,11 @@ def test_legacy_owner_omitting_policy_evidence_does_not_misreport_configuration_
     assert "opt-legacy-empty" not in mixed_warning
     assert "market::pkg/opt-legacy-failed (unknown: ordinary-legacy-ownership-unresolved)" in mixed_warning
 
-    only_empty_report = {
+    only_empty_report: dict[str, Any] = {
         "status": "optional-incomplete",
         "requiredSatisfied": True,
         "interrupted": False,
-        "outcomes": [mixed_report["outcomes"][0]],
+        "outcomes": [legacy_empty_outcome],
     }
     only_empty_warning = dependencies._optional_incomplete_warning(only_empty_report)
     assert "market::pkg/opt-legacy-empty (configuration-empty; satisfaction policy unknown)" in only_empty_warning
