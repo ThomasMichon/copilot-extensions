@@ -1718,10 +1718,32 @@ def validate_and_finalize(
             print("Removing worktree...")
             if venv_blocker := venv_reclaim.predelete_blocker(worktree_path):
                 raise ValueError(venv_blocker)
-            if not git_ops.remove_worktree(anchor, worktree_path):
+            removed_via_git = git_ops.remove_worktree(anchor, worktree_path)
+            if not removed_via_git:
                 output.warn("Could not remove worktree via git -- forcing directory removal.")
-            if reason := preservation_reason(worktree_path):
-                raise ValueError(reason)
+            wt_dir = Path(worktree_path)
+            if wt_dir.exists():
+                from .checkout_data import preservation_hint
+
+                if reason := preservation_hint(wt_dir):
+                    raise ValueError(reason)
+                for attempt in range(4):
+                    if reason := preservation_hint(wt_dir):
+                        raise ValueError(reason)
+                    try:
+                        venv_reclaim.remove_tree(wt_dir)
+                    except OSError:
+                        pass
+                    if not wt_dir.exists():
+                        break
+                    time.sleep(0.25 * (attempt + 1))
+                if wt_dir.exists():
+                    raise ValueError(f"Could not remove worktree directory: {wt_dir}")
+                if not removed_via_git:
+                    git_ops.git(
+                        "-c", "core.fsmonitor=false", "worktree", "prune",
+                        cwd=anchor, check=False,
+                    )
 
             if local_only and branch == repo.default_branch:
                 output.info(f"Preserving declared local default branch {branch}.")

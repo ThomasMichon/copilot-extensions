@@ -362,3 +362,97 @@ def test_cleanup_stops_before_git_remove_when_effort_agenda_appears_late(
     failures, warnings = _reap(reapable, tmp_path)
     assert failures == 1 and ".effort-agenda" in warnings[0]
     assert agenda.exists() and (env / "pyvenv.cfg").exists() and (checkout / ".git").exists()
+
+
+def test_predelete_removes_nested_git_repo_and_ignored_siblings_beside_tracked_file(
+    tmp_path: Path,
+) -> None:
+    repo = _repo(tmp_path / "repo", ignore=".test-runs/\n.venv/\n")
+    nested = repo / ".test-runs" / "subrepo"
+    pack = nested / ".git" / "objects" / "pack" / "pack-abc.idx"
+    pack.parent.mkdir(parents=True)
+    pack.write_bytes(b"packdata")
+    os.chmod(pack, stat.S_IREAD)
+    (nested / "file.txt").write_text("nested", encoding="utf-8")
+
+    # Force-add one tracked file inside .venv/ alongside untracked ignored siblings.
+    venv_dir = repo / ".venv"
+    venv_dir.mkdir()
+    (venv_dir / "keep.txt").write_text("keep", encoding="utf-8")
+    _commit(repo, ".venv/keep.txt")
+    (venv_dir / "Scripts").mkdir()
+    (venv_dir / "Scripts" / "python.exe").write_bytes(b"py")
+
+    assert venv_reclaim.predelete_blocker(repo) is None
+    assert not (repo / ".test-runs").exists()
+    assert (venv_dir / "keep.txt").exists()
+    assert not (venv_dir / "Scripts").exists()
+
+
+def test_remove_tree_retries_windows_transient_sharing_violations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = tmp_path / "transient-venv"
+    target.mkdir()
+    victim = target / "mod.pyd"
+    victim.write_bytes(b"x")
+
+    attempts = {"unlink": 0}
+    real_unlink = os.unlink
+
+    def flaky_unlink(path: str) -> None:
+        if path.endswith("mod.pyd") and attempts["unlink"] < 2:
+            attempts["unlink"] += 1
+            err = PermissionError("sharing violation")
+            setattr(err, "winerror", 32)
+            raise err
+        real_unlink(path)
+
+    monkeypatch.setattr("agent_worktrees.venv_reclaim.os.name", "nt")
+    monkeypatch.setattr("agent_worktrees.venv_reclaim.os.unlink", flaky_unlink)
+    monkeypatch.setattr("agent_worktrees.venv_reclaim.time.sleep", lambda _s: None)
+    venv_reclaim.remove_tree(target)
+    assert attempts["unlink"] == 2
+    assert not target.exists()
+
+
+def test_cleanup_fallback_completes_when_git_worktree_remove_deletes_git_root_partway(
+    reapable: tracking.WorktreeRecord, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    checkout = Path(reapable.worktree_path)
+    leftover = checkout / "leftover" / "stale.bin"
+    leftover.parent.mkdir(parents=True)
+    leftover.write_bytes(b"leftover")
+
+    def partial_git_remove(_anchor: str, path: str, *_a: Any, **_kw: Any) -> bool:
+        # Simulate git worktree remove deleting .git before failing on a leftover file.
+        venv_reclaim.remove_tree(Path(path) / ".git")
+        return False
+
+    pruned: list[tuple[Any, ...]] = []
+
+    def spy_git(*args: Any, **kwargs: Any) -> Any:
+        pruned.append(args)
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(git_ops, "remove_worktree", partial_git_remove)
+    monkeypatch.setattr(git_ops, "local_branch_exists", lambda *_a, **_kw: False)
+    monkeypatch.setattr("agent_worktrees.cleanup_reap.permissions.merge_permissions", lambda *_a, **_kw: None)
+    monkeypatch.setattr("agent_worktrees.cleanup_reap.permissions.remove_trusted_folder", lambda *_a, **_kw: None)
+    monkeypatch.setattr("agent_worktrees.cleanup_reap.tracking.retire_record", lambda *_a, **_kw: True)
+    monkeypatch.setattr("agent_worktrees.cleanup_reap.disposition_history.remove", lambda *_a, **_kw: None)
+    monkeypatch.setattr("agent_worktrees.cleanup_reap.handoff_trace.remove_trace", lambda *_a, **_kw: None)
+    monkeypatch.setattr("agent_worktrees.cleanup_reap.activity.log_event", lambda *_a, **_kw: None)
+    real_git = git_ops.git
+
+    def dispatch_git(*args: Any, **kwargs: Any) -> Any:
+        if "prune" in args:
+            return spy_git(*args, **kwargs)
+        return real_git(*args, **kwargs)
+
+    monkeypatch.setattr(git_ops, "git", dispatch_git)
+    failures, warnings = _reap(reapable, tmp_path)
+    assert failures == 0, warnings
+    assert not checkout.exists()
+    assert any("worktree" in call and "prune" in call for call in pruned)
+

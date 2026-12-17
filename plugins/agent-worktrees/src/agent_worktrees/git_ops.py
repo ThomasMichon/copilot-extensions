@@ -1484,6 +1484,7 @@ def remove_worktree(anchor: str | Path, worktree_path: str) -> bool:
     if reason := preservation_reason(target):
         raise ValueError(reason)
     result = git(
+        "-c", "core.longpaths=true", "-c", "core.fsmonitor=false",
         "worktree", "remove", str(target), "--force",
         cwd=anchor, check=False,
     )

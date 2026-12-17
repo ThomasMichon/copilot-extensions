@@ -9,7 +9,7 @@ from collections.abc import Callable
 
 from . import activity, config as cfg, disposition_history, git_ops, handoff_trace
 from . import permissions, procs, tracking, venv_reclaim
-from .checkout_data import preservation_reason
+from .checkout_data import preservation_hint, preservation_reason
 from .retirement_safety import retirement_blocker, same_pair
 
 
@@ -125,14 +125,18 @@ def _reap_locked(
         # Test venvs go first so a locked or deep venv defers with .git intact.
         if venv_blocker := venv_reclaim.predelete_blocker(rec.worktree_path):
             return 1, [f"Cannot retire {rec.worktree_id}: {venv_blocker}. Cleanup deferred."]
-        if not git_ops.remove_worktree(repo.anchor, rec.worktree_path):
+        removed_via_git = git_ops.remove_worktree(repo.anchor, rec.worktree_path)
+        if not removed_via_git:
             warnings.append("Could not remove worktree via git -- forcing directory removal.")
-        if reason := preservation_reason(rec.worktree_path):
-            return 1, [f"Cannot remove {rec.worktree_id}: {reason}"]
         wt_dir = Path(rec.worktree_path)
         if wt_dir.exists():
+            # preservation_reason() already cleared before git worktree remove; git may have
+            # deleted .git partway before failing, so check preservation_hint() (.effort-agenda)
+            # instead of rejecting a partially-removed directory for missing .git.
+            if reason := preservation_hint(wt_dir):
+                return 1, [f"Cannot remove {rec.worktree_id}: {reason}"]
             for attempt in range(4):
-                if reason := preservation_reason(wt_dir):
+                if reason := preservation_hint(wt_dir):
                     return 1, [f"Cannot remove {rec.worktree_id}: {reason}"]
                 if before_remove is not None:
                     before_remove()
@@ -143,6 +147,11 @@ def _reap_locked(
             if wt_dir.exists():
                 warnings.append(f"Directory still present: {wt_dir}")
                 failures += 1
+            elif not removed_via_git:
+                git_ops.git(
+                    "-c", "core.fsmonitor=false", "worktree", "prune",
+                    cwd=repo.anchor, check=False,
+                )
 
     if rec.branch and rec.branch != repo.default_branch and git_ops.local_branch_exists(rec.branch, cwd=repo.anchor):
         if not git_ops.delete_branch(rec.branch, cwd=repo.anchor, force=True):
