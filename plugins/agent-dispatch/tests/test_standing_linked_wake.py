@@ -37,7 +37,7 @@ def test_linked_work_record_is_durable_and_does_not_claim_or_retarget(
     queue: TaskQueue = local.queue
     child = queue.create(
         "Review queued change", repo=parked.repo, standing_parent_id=parked.id,
-        prompt="Private task details",
+        prompt="Private task details", target_repo="example/target",
     )
     other = queue.create("Other ready child", repo=parked.repo, standing_parent_id=parked.id)
     assert isinstance(child, Task) and isinstance(other, Task)
@@ -68,7 +68,9 @@ def test_linked_work_record_is_durable_and_does_not_claim_or_retarget(
     assert not local.recovery_calls
 
 
-@pytest.mark.parametrize("case", ["unlinked", "stale", "held", "wrong-target", "exclusive"])
+@pytest.mark.parametrize(
+    "case", ["unlinked", "stale", "held", "wrong-target", "exclusive", "pending-conclusion"],
+)
 def test_linked_work_record_refuses_ineligible_child(
     local: SimpleNamespace, parked: Task, case: str,
 ) -> None:
@@ -85,6 +87,16 @@ def test_linked_work_record_refuses_ineligible_child(
         queue.set_hold(child.id, reason="Await review", actor="operator")
         refreshed = queue.get(child.id)
         assert refreshed is not None
+        child = refreshed
+    if case == "pending-conclusion":
+        reservation, created = queue.reserve_spawn(child.id, reserved_by="legacy")
+        assert created
+        queue.fail_spawn(reservation.key, conclusion_state="pending")
+        pending = queue.get_reservation(reservation.key)
+        assert pending is not None and not pending.native_release_pending
+        assert pending.state == "failed" and pending.conclusion_state == "pending"
+        refreshed = queue.get(child.id)
+        assert refreshed is not None and refreshed.status == "queued"
         child = refreshed
     body = request(local, parked, child)
     if case == "stale":

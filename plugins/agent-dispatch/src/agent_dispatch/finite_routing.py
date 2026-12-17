@@ -36,11 +36,11 @@ def finite_available(
         or has_retained_core_v2_resources(conn, task.id)
         or pool_assignment(conn, task.id, include_released=True) is not None
         or conn.execute(
-            "SELECT 1 FROM spawn_reservations WHERE state IN (?, ?, ?, ?) "
-            "AND (task_id = ? OR (exclusive_key = ? AND exclusive_released = 0)) LIMIT 1",
+            "SELECT 1 FROM spawn_reservations WHERE task_id = ? "
+            "AND (state IN (?, ?, ?, ?) OR conclusion_state = 'pending') LIMIT 1",
             (
+                task.id,
                 SpawnState.RESERVING, SpawnState.SPAWNED, SpawnState.COLD, SpawnState.RELEASING,
-                task.id, task.exclusive_key,
             ),
         ).fetchone()
     ):
@@ -83,6 +83,5 @@ def linked_child_available(
         set(child.requires) <= proven
         and machine_matches(child.target_machine, machine)
         and child.target_worktree in (None, worktree)
-        and child.target_repo in (None, parent.repo)
         and finite_available(queue, conn, child, now)
     )
