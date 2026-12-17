@@ -657,6 +657,12 @@ def watch_title_cache(
                 close_cooldown_s=close_cooldown_s,
             )
             marker_key = watch_cache_cutover.watch_cache_key(project, resolved_out_path)
+            raw_aw_home = os.environ.get("AGENT_WORKTREES_HOME", "").strip()
+            source_aw_home = (
+                str(runtime_home.expanduser().resolve())
+                if runtime_home is not None
+                else (str(Path(raw_aw_home).expanduser().resolve()) if raw_aw_home else "")
+            )
 
             def _publish_ready_marker(
                 r: Path = manager_root,
@@ -664,6 +670,7 @@ def watch_title_cache(
                 v: str = slot_name,
                 a: list[str] = watch_args,
                 out_p: Path = resolved_out_path,
+                aw_home: str = source_aw_home,
             ) -> None:
                 watch_cache_cutover.record_watch_cache_marker(
                     r,
@@ -672,6 +679,7 @@ def watch_title_cache(
                     version=v,
                     watch_args=a,
                     out_path=out_p,
+                    agent_worktrees_home=aw_home,
                     ready=True,
                 )
 

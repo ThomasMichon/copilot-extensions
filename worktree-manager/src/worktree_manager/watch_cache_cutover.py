@@ -47,6 +47,7 @@ _terminate_pid_if_identity = watch_cache_process.terminate_pid_if_identity
 build_watch_cache_args = watch_cache_process.build_watch_cache_args
 parse_watch_cache_cmdline = watch_cache_process.parse_watch_cache_cmdline
 extract_slot_version_from_cmdline = watch_cache_process.extract_slot_version_from_cmdline
+_read_proc_environ = watch_cache_process.read_proc_environ
 _read_proc_environ_home = watch_cache_process.read_proc_environ_home
 slot_supports_ready_marker = watch_cache_process.slot_supports_ready_marker
 _with_explicit_out_arg = watch_cache_process.with_explicit_out_arg
@@ -97,6 +98,7 @@ def record_watch_cache_marker(
     version: str,
     watch_args: Sequence[str],
     out_path: Path | None = None,
+    agent_worktrees_home: str | None = None,
     start_time: str | None = None,
     ready: bool = True,
 ) -> None:
@@ -119,6 +121,8 @@ def record_watch_cache_marker(
         }
         if out_path is not None:
             payload["out_path"] = str(out_path.expanduser().resolve())
+        if agent_worktrees_home is not None:
+            payload["agent_worktrees_home"] = str(agent_worktrees_home)
         tmp = path.with_suffix(f".json.{os.getpid()}.tmp")
         tmp.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
         os.replace(tmp, path)
@@ -132,6 +136,7 @@ def _marker_is_live_owner(
     root: Path,
     key: str,
     expected_version: str | None = None,
+    expected_source_home: str | None = None,
     exclude_pid: int | None = None,
     is_alive_fn: Callable[[int], bool] = pid_is_alive,
     start_time_fn: Callable[[int], str | None] = process_birth_identity,
@@ -161,6 +166,10 @@ def _marker_is_live_owner(
         return None
     if expected_version is not None and version != expected_version:
         return None
+    if expected_source_home is not None:
+        recorded_source = marker.get("agent_worktrees_home")
+        if not isinstance(recorded_source, str) or recorded_source != expected_source_home:
+            return None
     if not is_alive_fn(pid):
         return None
     live_birth = start_time_fn(pid)
@@ -176,6 +185,7 @@ def wait_for_child_ready(
     expected_pid: int,
     expected_version: str,
     expected_start_time: str,
+    expected_source_home: str | None = None,
     timeout_s: float = DEFAULT_READY_TIMEOUT_S,
     poll_s: float = DEFAULT_READY_POLL_S,
     is_alive_fn: Callable[[int], bool] = pid_is_alive,
@@ -196,6 +206,7 @@ def wait_for_child_ready(
             root=root,
             key=key,
             expected_version=expected_version,
+            expected_source_home=expected_source_home,
             is_alive_fn=is_alive_fn,
             start_time_fn=start_time_fn,
         )
@@ -207,11 +218,11 @@ def wait_for_child_ready(
         sleep_fn(min(step, remaining))
 
 
-def _marker_out_path_for_pid(root: Path, pid: int, birth: str | None) -> Path | None:
-    """Look up an explicit recorded ``out_path`` from any marker owned by ``(pid, birth)``."""
+def _marker_binding_for_pid(root: Path, pid: int, birth: str | None) -> tuple[Path | None, str | None]:
+    """Look up recorded ``(out_path, agent_worktrees_home)`` from any marker owned by ``(pid, birth)``."""
     sdir = _state_dir(root)
     if not sdir.is_dir():
-        return None
+        return None, None
     for candidate in sdir.glob("*.json"):
         try:
             data = json.loads(candidate.read_text(encoding="utf-8"))
@@ -221,21 +232,33 @@ def _marker_out_path_for_pid(root: Path, pid: int, birth: str | None) -> Path | 
             continue
         if birth is not None and data.get("start_time") != birth:
             continue
-        recorded = data.get("out_path")
-        if isinstance(recorded, str) and recorded.strip():
-            return Path(recorded).expanduser().resolve()
-    return None
+        recorded_out = data.get("out_path")
+        out_p = Path(recorded_out).expanduser().resolve() if isinstance(recorded_out, str) and recorded_out.strip() else None
+        recorded_aw = data.get("agent_worktrees_home")
+        aw_home = recorded_aw if isinstance(recorded_aw, str) else None
+        return out_p, aw_home
+    return None, None
+
+
+def _resolve_env_path(raw: Path | str, *, cwd: Path | None) -> tuple[Path | None, bool]:
+    """Resolve an environment-supplied path using the incumbent's *cwd* when relative."""
+    expanded = Path(raw).expanduser()
+    if expanded.is_absolute():
+        return expanded.resolve(), True
+    if cwd is None:
+        return None, False
+    return (cwd / expanded).resolve(), True
 
 
 def _canonical_default_cache_path(project: str, *, var_kind: str, base_dir: Path) -> Path:
     """Reconstruct ``default_title_cache_path`` without consulting the installer's ``os.environ``."""
     safe_project = project.strip()
     if var_kind == "wm_home":
-        return (base_dir.expanduser().resolve() / "terminal-bridge-cache" / f"{safe_project}.json").resolve()
-    return (base_dir.expanduser().resolve() / ".worktree-manager" / "terminal-bridge-cache" / f"{safe_project}.json").resolve()
+        return (base_dir / "terminal-bridge-cache" / f"{safe_project}.json").resolve()
+    return (base_dir / ".worktree-manager" / "terminal-bridge-cache" / f"{safe_project}.json").resolve()
 
 
-def _resolve_effective_out_path(
+def _resolve_incumbent_bindings(
     project: str,
     raw_out: Path | None,
     *,
@@ -243,30 +266,87 @@ def _resolve_effective_out_path(
     pid: int,
     birth: str | None,
     cwd: Path | None,
-    env_home: Path | tuple[str, Path] | None = None,
-    env_home_provided: bool = False,
-    env_reader: Callable[[int], tuple[str | None, Path | None, bool]] | None = None,
-) -> tuple[Path | None, bool]:
-    """Resolve the concrete cache file path for a discovered ``watch-cache`` process."""
+    env_override: Mapping[str, Any] | Path | tuple[str, Path] | None = None,
+    env_override_provided: bool = False,
+    env_reader: Callable[[int], Mapping[str, Any] | None] | None = None,
+) -> tuple[Path | None, str | None, str | None]:
+    """Resolve ``(out_path, agent_worktrees_home, skip_reason)`` for a discovered watcher.
+
+    Fails closed (returns a non-None ``skip_reason``) whenever the cache destination
+    or snapshot source binding cannot be reconstructed faithfully without borrowing
+    the installer's environment or working directory.
+    """
     from .terminal_bridge_cache import default_title_cache_path
 
+    marker_out, marker_aw = _marker_binding_for_pid(root, pid, birth)
+    env_loaded = False
+    env_info: Mapping[str, Any] | None = None
+
+    def _get_env() -> Mapping[str, Any] | None:
+        nonlocal env_loaded, env_info
+        if env_loaded:
+            return env_info
+        env_loaded = True
+        if env_override_provided:
+            if isinstance(env_override, Mapping):
+                env_info = env_override
+            elif isinstance(env_override, tuple):
+                kind, path = env_override
+                env_info = {"home_kind": kind, "home_path": path, "agent_worktrees_home": ""}
+            elif env_override is not None:
+                env_info = {"home_kind": "home", "home_path": env_override, "agent_worktrees_home": ""}
+            else:
+                env_info = {
+                    "home_kind": "default",
+                    "home_path": default_title_cache_path(project).expanduser().resolve(),
+                    "agent_worktrees_home": "",
+                }
+            return env_info
+        reader = env_reader if env_reader is not None else _read_proc_environ
+        env_info = reader(pid)
+        return env_info
+
+    # 1. Resolve output cache destination.
+    resolved_out: Path | None
     if raw_out is not None:
-        return _resolve_out_path(raw_out, cwd=cwd)
-    recorded = _marker_out_path_for_pid(root, pid, birth)
-    if recorded is not None:
-        return recorded, True
-    if env_home_provided:
-        if isinstance(env_home, tuple):
-            kind, path = env_home
-            return _canonical_default_cache_path(project, var_kind=kind, base_dir=path), True
-        if env_home is not None:
-            return _canonical_default_cache_path(project, var_kind="home", base_dir=env_home), True
-        return default_title_cache_path(project).expanduser().resolve(), True
-    reader = env_reader if env_reader is not None else _read_proc_environ_home
-    var_kind, proc_path, readable = reader(pid)
-    if not readable or var_kind is None or proc_path is None:
-        return None, False
-    return _canonical_default_cache_path(project, var_kind=var_kind, base_dir=proc_path), True
+        resolved_out, ok_out = _resolve_out_path(raw_out, cwd=cwd)
+        if not ok_out or resolved_out is None:
+            return None, None, "unresolvable-relative-out"
+    elif marker_out is not None:
+        resolved_out = marker_out
+    else:
+        info = _get_env()
+        if info is None:
+            return None, None, "unresolvable-cache-destination"
+        home_kind = info.get("home_kind")
+        home_path = info.get("home_path")
+        if home_kind == "default" and isinstance(home_path, Path):
+            resolved_out = home_path
+        elif home_kind in {"wm_home", "home"} and home_path is not None:
+            base_dir, ok_base = _resolve_env_path(home_path, cwd=cwd)
+            if not ok_base or base_dir is None:
+                return None, None, "unresolvable-cache-destination"
+            resolved_out = _canonical_default_cache_path(project, var_kind=str(home_kind), base_dir=base_dir)
+        else:
+            return None, None, "unresolvable-cache-destination"
+
+    # 2. Resolve snapshot source binding (AGENT_WORKTREES_HOME override or explicit default "").
+    if marker_aw is not None:
+        resolved_aw = marker_aw
+    else:
+        info = _get_env()
+        if info is None or not isinstance(info.get("agent_worktrees_home"), str):
+            return None, None, "unresolvable-source-binding"
+        raw_aw = info["agent_worktrees_home"].strip()
+        if not raw_aw:
+            resolved_aw = ""
+        else:
+            aw_path, ok_aw = _resolve_env_path(raw_aw, cwd=cwd)
+            if not ok_aw or aw_path is None:
+                return None, None, "unresolvable-source-binding"
+            resolved_aw = str(aw_path)
+
+    return resolved_out, resolved_aw, None
 
 
 def spawn_watch_cache_slot(
@@ -275,6 +355,7 @@ def spawn_watch_cache_slot(
     slot: Path,
     watch_args: Sequence[str],
     activating_from: str | None = None,
+    agent_worktrees_home: str | None = None,
 ) -> int | None:
     """Spawn a detached, headless ``terminal watch-cache`` on the constructed target *slot*."""
     from .self_install import _runtime_installer
@@ -299,6 +380,11 @@ def spawn_watch_cache_slot(
         env.pop(name, None)
     if activating_from:
         env[ACTIVATING_FROM_ENV_VAR] = activating_from
+    if agent_worktrees_home is not None:
+        if agent_worktrees_home:
+            env["AGENT_WORKTREES_HOME"] = agent_worktrees_home
+        else:
+            env.pop("AGENT_WORKTREES_HOME", None)
     env.update(extra_env)
     handle = spawn_daemon(
         argv,
@@ -492,16 +578,16 @@ def cutover_watch_caches_after_update(
         Sequence[
             tuple[int, str]
             | tuple[int, str, str | None, Path | None]
-            | tuple[int, str, str | None, Path | None, Path | tuple[str, Path] | None]
+            | tuple[int, str, str | None, Path | None, Mapping[str, Any] | Path | tuple[str, Path] | None]
         ],
     ] | None = None,
-    spawner: Callable[[Path, Path, Sequence[str]], int | None] | None = None,
+    spawner: Callable[..., int | None] | None = None,
     terminator: Callable[[int, str | None], bool] | None = None,
     is_alive_fn: Callable[[int], bool] = pid_is_alive,
     start_time_fn: Callable[[int], str | None] = process_birth_identity,
     ready_waiter: Callable[..., bool] | None = None,
     ready_timeout_s: float = DEFAULT_READY_TIMEOUT_S,
-    env_reader: Callable[[int], tuple[str | None, Path | None, bool]] | None = None,
+    env_reader: Callable[[int], Mapping[str, Any] | None] | None = None,
 ) -> dict[str, Any]:
     """Restart any running ``watch-cache`` processes pinned to older slots under *root*."""
     from .self_install import current_version
@@ -518,11 +604,17 @@ def cutover_watch_caches_after_update(
     lister = process_lister if process_lister is not None else _list_watch_cache_processes
     pre_sel = current_version(resolved_root)
     activating_from = pre_sel if pre_sel and pre_sel != target_version else None
-    spawn_fn = (
-        spawner
-        if spawner is not None
-        else (lambda r, s, a: spawn_watch_cache_slot(root=r, slot=s, watch_args=a, activating_from=activating_from))
-    )
+
+    def _spawn_with_source(r: Path, s: Path, a: Sequence[str], aw_home: str) -> int | None:
+        if spawner is None:
+            return spawn_watch_cache_slot(
+                root=r, slot=s, watch_args=a, activating_from=activating_from, agent_worktrees_home=aw_home,
+            )
+        try:
+            return spawner(r, s, a, aw_home)
+        except TypeError:
+            return spawner(r, s, a)
+
     term_fn = (
         terminator
         if terminator is not None
@@ -531,12 +623,12 @@ def cutover_watch_caches_after_update(
     wait_fn = ready_waiter if ready_waiter is not None else wait_for_child_ready
 
     stale_groups: dict[str, dict[str, Any]] = {}
-    live_on_target: dict[str, tuple[int, str | None]] = {}
+    live_on_target: dict[str, tuple[int, str | None, str]] = {}
     skipped_unresolvable: list[dict[str, Any]] = []
 
     for entry in lister():
-        env_home_provided = False
-        proc_env_home: Path | tuple[str, Path] | None = None
+        env_override_provided = False
+        proc_env_override: Mapping[str, Any] | Path | tuple[str, Path] | None = None
         if len(entry) == 2:
             pid, cmdline = entry
             proc_birth = start_time_fn(pid)
@@ -544,8 +636,8 @@ def cutover_watch_caches_after_update(
         elif len(entry) == 4:
             pid, cmdline, proc_birth, proc_cwd = entry
         else:
-            pid, cmdline, proc_birth, proc_cwd, proc_env_home = entry
-            env_home_provided = True
+            pid, cmdline, proc_birth, proc_cwd, proc_env_override = entry
+            env_override_provided = True
         if pid == os.getpid():
             continue
         proc_ver = extract_slot_version_from_cmdline(cmdline, root=resolved_root)
@@ -555,31 +647,35 @@ def cutover_watch_caches_after_update(
         if parsed is None:
             continue
         project, raw_out, raw_args = parsed
-        resolved_out, resolvable = _resolve_effective_out_path(
+        resolved_out, resolved_aw, skip_reason = _resolve_incumbent_bindings(
             project,
             raw_out,
             root=resolved_root,
             pid=pid,
             birth=proc_birth,
             cwd=proc_cwd,
-            env_home=proc_env_home,
-            env_home_provided=env_home_provided,
+            env_override=proc_env_override,
+            env_override_provided=env_override_provided,
             env_reader=env_reader,
         )
-        if not resolvable or resolved_out is None:
-            reason = "unresolvable-relative-out" if raw_out is not None else "unresolvable-cache-destination"
-            skipped_unresolvable.append({"pid": pid, "project": project, "reason": reason})
+        if skip_reason is not None or resolved_out is None or resolved_aw is None:
+            skipped_unresolvable.append({"pid": pid, "project": project, "reason": skip_reason or "unresolvable"})
             continue
         watch_args = _with_explicit_out_arg(raw_args, resolved_out)
         key = watch_cache_key(project, resolved_out)
         if proc_ver == target_version:
-            live_on_target[key] = (pid, proc_birth)
+            live_on_target[key] = (pid, proc_birth, resolved_aw)
+            continue
+        existing = stale_groups.get(key)
+        if existing is not None and existing["agent_worktrees_home"] != resolved_aw:
+            skipped_unresolvable.append({"pid": pid, "project": project, "reason": "conflicting-source-binding"})
             continue
         grp = stale_groups.setdefault(
             key,
             {
                 "project": project,
                 "out_path": resolved_out,
+                "agent_worktrees_home": resolved_aw,
                 "watch_args": watch_args,
                 "stale_procs": [],
                 "from_versions": set(),
@@ -602,17 +698,19 @@ def cutover_watch_caches_after_update(
             k: str = key,
             g: Mapping[str, Any] = grp,
         ) -> dict[str, Any]:
+            expected_aw = str(g["agent_worktrees_home"])
             replacement_pid: int | None = None
             census = live_on_target.get(k)
             if census is not None:
-                c_pid, c_birth = census
-                if c_birth and is_alive_fn(c_pid) and start_time_fn(c_pid) == c_birth:
+                c_pid, c_birth, c_aw = census
+                if c_aw == expected_aw and c_birth and is_alive_fn(c_pid) and start_time_fn(c_pid) == c_birth:
                     if wait_fn(
                         resolved_root,
                         k,
                         expected_pid=c_pid,
                         expected_version=target_version,
                         expected_start_time=c_birth,
+                        expected_source_home=expected_aw,
                         timeout_s=ready_timeout_s,
                         is_alive_fn=is_alive_fn,
                         start_time_fn=start_time_fn,
@@ -631,6 +729,7 @@ def cutover_watch_caches_after_update(
                     root=resolved_root,
                     key=k,
                     expected_version=target_version,
+                    expected_source_home=expected_aw,
                     is_alive_fn=is_alive_fn,
                     start_time_fn=start_time_fn,
                 )
@@ -639,7 +738,7 @@ def cutover_watch_caches_after_update(
             spawned = False
             if replacement_pid is None:
                 try:
-                    candidate_pid = spawn_fn(resolved_root, slot, g["watch_args"])
+                    candidate_pid = _spawn_with_source(resolved_root, slot, g["watch_args"], expected_aw)
                 except Exception as exc:  # noqa: BLE001
                     return {
                         "project": g["project"],
@@ -668,6 +767,7 @@ def cutover_watch_caches_after_update(
                     expected_pid=candidate_pid,
                     expected_version=target_version,
                     expected_start_time=child_birth,
+                    expected_source_home=expected_aw,
                     timeout_s=ready_timeout_s,
                     is_alive_fn=is_alive_fn,
                     start_time_fn=start_time_fn,

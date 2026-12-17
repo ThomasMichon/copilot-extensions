@@ -10,6 +10,7 @@ import subprocess
 import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
+from typing import Any
 
 from agent_procutil import no_window_kwargs
 from zdd import diagnostics
@@ -75,7 +76,12 @@ def terminate_pid_if_identity(
     if live_birth is None or live_birth != expected_start_time:
         return False
     try:
-        result = diagnostics.terminate_pid_if_identity(pid, expected_start_time, exit_timeout=5.0)
+        if sys.platform == "darwin":
+            from . import mux_footprint_handoff
+
+            result = mux_footprint_handoff._terminate_darwin(pid, expected_start_time, exit_timeout=5.0)
+        else:
+            result = diagnostics.terminate_pid_if_identity(pid, expected_start_time, exit_timeout=5.0)
     except Exception:  # noqa: BLE001
         return False
     return all(
@@ -226,21 +232,22 @@ def extract_slot_version_from_cmdline(cmdline: str, *, root: Path) -> str | None
     return None
 
 
-def read_proc_environ_home(pid: int) -> tuple[str | None, Path | None, bool]:
-    """Read Linux ``/proc/<pid>/environ`` for ``WORKTREE_MANAGER_HOME`` vs ``HOME``.
+def read_proc_environ(pid: int) -> dict[str, Any] | None:
+    """Read Linux ``/proc/<pid>/environ`` for cache destination and source bindings.
 
-    Returns ``(var_kind, path, readable)`` where ``var_kind`` is ``"wm_home"``
-    for ``WORKTREE_MANAGER_HOME``, ``"home"`` for ``HOME``, or ``None`` if neither
-    is present. Returns ``(None, None, False)`` whenever per-process environment
-    inspection is unavailable (including Windows/macOS without ``/proc``).
+    Returns a dict with ``home_kind`` (``"wm_home"`` | ``"home"`` | ``None``),
+    unresolved ``home_path`` (``Path | None`` — intentionally not resolved against
+    the caller's CWD), and raw ``agent_worktrees_home`` (``str``, ``""`` when unset).
+    Returns ``None`` whenever per-process environment inspection is unavailable
+    (including Windows/macOS without ``/proc``).
     """
     env_path = Path(f"/proc/{pid}/environ")
     if not Path("/proc").is_dir():
-        return None, None, False
+        return None
     try:
         raw = env_path.read_bytes()
     except OSError:
-        return None, None, False
+        return None
     env_map: dict[str, str] = {}
     for entry in raw.split(b"\0"):
         if b"=" not in entry:
@@ -248,12 +255,29 @@ def read_proc_environ_home(pid: int) -> tuple[str | None, Path | None, bool]:
         k, _, v = entry.partition(b"=")
         env_map[k.decode("utf-8", errors="replace")] = v.decode("utf-8", errors="replace")
     wm_home = env_map.get("WORKTREE_MANAGER_HOME", "").strip()
-    if wm_home:
-        return "wm_home", Path(wm_home).expanduser().resolve(), True
     home = env_map.get("HOME", "").strip()
-    if home:
-        return "home", Path(home).expanduser().resolve(), True
-    return None, None, False
+    if wm_home:
+        home_kind: str | None = "wm_home"
+        home_path: Path | None = Path(wm_home).expanduser()
+    elif home:
+        home_kind = "home"
+        home_path = Path(home).expanduser()
+    else:
+        home_kind = None
+        home_path = None
+    return {
+        "home_kind": home_kind,
+        "home_path": home_path,
+        "agent_worktrees_home": env_map.get("AGENT_WORKTREES_HOME", "").strip(),
+    }
+
+
+def read_proc_environ_home(pid: int) -> tuple[str | None, Path | None, bool]:
+    """Compatibility wrapper returning ``(home_kind, unresolved_home_path, readable)``."""
+    info = read_proc_environ(pid)
+    if info is None:
+        return None, None, False
+    return info["home_kind"], info["home_path"], True
 
 
 def slot_supports_ready_marker(slot: Path) -> bool:

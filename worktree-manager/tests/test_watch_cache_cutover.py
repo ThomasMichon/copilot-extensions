@@ -185,13 +185,13 @@ def test_cutover_watch_caches_after_update_collapses_parent_child_and_validates_
     alive: set[int] = {60916, 74360}
     births: dict[int, str] = {60916: "birth-60916", 74360: "birth-74360"}
 
-    def _spawner(r: Path, slot: Path, args: Any) -> int:
+    def _spawner(r: Path, slot: Path, args: Any, aw_home: str = "") -> int:
         spawned.append((r, slot, list(args)))
         alive.add(88001)
         births[88001] = "birth-88001"
         watch_cache_cutover.record_watch_cache_marker(
             r, key, pid=88001, version=slot.name, watch_args=list(args),
-            start_time="birth-88001", ready=True,
+            agent_worktrees_home=aw_home, start_time="birth-88001", ready=True,
         )
         return 88001
 
@@ -240,13 +240,13 @@ def test_cutover_watch_caches_clears_dead_census_candidate_and_refuses_reused_pi
     spawned: list[int] = []
     terminated: list[int] = []
 
-    def _spawner(r: Path, slot: Path, args: Any) -> int:
+    def _spawner(r: Path, slot: Path, args: Any, aw_home: str = "") -> int:
         alive.add(88002)
         births[88002] = "birth-88002"
         spawned.append(88002)
         watch_cache_cutover.record_watch_cache_marker(
             r, key, pid=88002, version=slot.name, watch_args=list(args),
-            start_time="birth-88002", ready=True,
+            agent_worktrees_home=aw_home, start_time="birth-88002", ready=True,
         )
         return 88002
 
@@ -309,13 +309,13 @@ def test_cutover_watch_caches_resolves_relative_out_or_skips_when_cwd_unknown(tm
     alive: set[int] = {7001}
     births: dict[int, str] = {7001: "b-7001"}
 
-    def _spawner(r: Path, slot: Path, args: Any) -> int:
+    def _spawner(r: Path, slot: Path, args: Any, aw_home: str = "") -> int:
         forwarded_args.append(list(args))
         alive.add(7002)
         births[7002] = "b-7002"
         watch_cache_cutover.record_watch_cache_marker(
             r, key, pid=7002, version=slot.name, watch_args=list(args),
-            start_time="b-7002", ready=True,
+            agent_worktrees_home=aw_home, start_time="b-7002", ready=True,
         )
         return 7002
 
@@ -323,6 +323,7 @@ def test_cutover_watch_caches_resolves_relative_out_or_skips_when_cwd_unknown(tm
         root=root,
         slot=new_slot,
         process_lister=lambda: [(7001, cmd, "b-7001", incumbent_cwd)],
+        env_reader=lambda _pid: {"home_kind": "home", "home_path": tmp_path, "agent_worktrees_home": ""},
         spawner=_spawner,
         terminator=lambda pid, b: births.get(pid) == b,
         is_alive_fn=lambda pid: pid in alive,
@@ -496,13 +497,13 @@ def test_cutover_watch_caches_preserves_incumbent_for_live_unready_census_and_cu
     expected_out = terminal_bridge_cache.default_title_cache_path("demo-project", home_dir=custom_home).resolve()
     key = watch_cache_cutover.watch_cache_key("demo-project", expected_out)
 
-    def _spawn_custom(r: Path, slot: Path, args: Any) -> int:
+    def _spawn_custom(r: Path, slot: Path, args: Any, aw_home: str = "") -> int:
         spawned.append(list(args))
         alive.add(5003)
         births[5003] = "b-5003"
         watch_cache_cutover.record_watch_cache_marker(
             r, key, pid=5003, version=slot.name, watch_args=list(args),
-            out_path=expected_out, start_time="b-5003", ready=True,
+            out_path=expected_out, agent_worktrees_home=aw_home, start_time="b-5003", ready=True,
         )
         return 5003
 
@@ -606,7 +607,7 @@ def test_cutover_watch_caches_preserves_wm_home_vs_home_and_skips_uninspectable_
         root=root,
         slot=new_slot,
         process_lister=lambda: [(9101, old_cmd, "b-9101", None)],
-        env_reader=lambda _pid: (None, None, False),
+        env_reader=lambda _pid: None,
         is_alive_fn=lambda _p: True,
         start_time_fn=lambda _p: "b-9101",
     )
@@ -620,13 +621,13 @@ def test_cutover_watch_caches_preserves_wm_home_vs_home_and_skips_uninspectable_
     alive: set[int] = {9101}
     births: dict[int, str] = {9101: "b-9101"}
 
-    def _spawn(r: Path, slot: Path, args: Any) -> int:
+    def _spawn(r: Path, slot: Path, args: Any, aw_home: str = "") -> int:
         forwarded.append(list(args))
         alive.add(9102)
         births[9102] = "b-9102"
         watch_cache_cutover.record_watch_cache_marker(
             r, key, pid=9102, version=slot.name, watch_args=list(args),
-            out_path=expected_wm_out, start_time="b-9102", ready=True,
+            out_path=expected_wm_out, agent_worktrees_home=aw_home, start_time="b-9102", ready=True,
         )
         return 9102
 
@@ -634,7 +635,7 @@ def test_cutover_watch_caches_preserves_wm_home_vs_home_and_skips_uninspectable_
         root=root,
         slot=new_slot,
         process_lister=lambda: [(9101, old_cmd, "b-9101", None)],
-        env_reader=lambda _pid: ("wm_home", wm_override, True),
+        env_reader=lambda _pid: {"home_kind": "wm_home", "home_path": wm_override, "agent_worktrees_home": ""},
         spawner=_spawn,
         terminator=lambda pid, b: births.get(pid) == b,
         is_alive_fn=lambda pid: pid in alive,
@@ -730,3 +731,178 @@ def test_watch_title_cache_clears_pending_activation_on_rollback_before_first_po
     assert len(seen_calls) == 1
     assert res["cutover"]["to_version"] == "0.18.1-dev1"
     assert res["cutover"]["replacement_pid"] == 9301
+
+
+def test_cutover_preserves_incumbent_agent_worktrees_home_and_skips_unrecoverable_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = tmp_path / ".worktree-manager"
+    incumbent_aw = (tmp_path / "incumbent-aw").resolve()
+    installer_aw = (tmp_path / "installer-aw").resolve()
+    out_file = (tmp_path / "titles.json").resolve()
+    old_launcher = root / "versions" / "0.16.22-dev1" / ".runtime-bootstrap" / "runtime_launcher.py"
+    new_slot = root / "versions" / "0.18.2-dev1"
+    old_cmd = f'python "{old_launcher}" -m worktree_manager terminal watch-cache --project demo-project --out "{out_file}"'
+    key = watch_cache_cutover.watch_cache_key("demo-project", out_file)
+
+    # 1. Unrecoverable source binding (no marker, env inspection unavailable) -> incumbent preserved.
+    unrec = watch_cache_cutover.cutover_watch_caches_after_update(
+        root=root,
+        slot=new_slot,
+        process_lister=lambda: [(9401, old_cmd, "b-9401", None)],
+        env_reader=lambda _pid: None,
+        is_alive_fn=lambda _p: True,
+        start_time_fn=lambda _p: "b-9401",
+    )
+    assert unrec["outcome"] == "noop"
+    assert unrec["skipped"][0]["reason"] == "unresolvable-source-binding"
+
+    # 2. Differing AGENT_WORKTREES_HOME: incumbent has incumbent_aw while installer has installer_aw.
+    monkeypatch.setenv("AGENT_WORKTREES_HOME", str(installer_aw))
+    seen_sources: list[str] = []
+    alive: set[int] = {9401}
+    births: dict[int, str] = {9401: "b-9401"}
+
+    def _spawn(r: Path, slot: Path, args: Any, aw_home: str) -> int:
+        seen_sources.append(aw_home)
+        alive.add(9402)
+        births[9402] = "b-9402"
+        watch_cache_cutover.record_watch_cache_marker(
+            r, key, pid=9402, version=slot.name, watch_args=list(args),
+            out_path=out_file, agent_worktrees_home=aw_home, start_time="b-9402", ready=True,
+        )
+        return 9402
+
+    migrated = watch_cache_cutover.cutover_watch_caches_after_update(
+        root=root,
+        slot=new_slot,
+        process_lister=lambda: [(9401, old_cmd, "b-9401", None)],
+        env_reader=lambda _pid: {
+            "home_kind": "home",
+            "home_path": tmp_path,
+            "agent_worktrees_home": str(incumbent_aw),
+        },
+        spawner=_spawn,
+        terminator=lambda pid, b: births.get(pid) == b,
+        is_alive_fn=lambda pid: pid in alive,
+        start_time_fn=lambda pid: births.get(pid),
+        ready_timeout_s=0.5,
+    )
+    assert migrated["outcome"] == "cutover"
+    assert seen_sources == [str(incumbent_aw)]
+
+    # 3. Verify spawn_watch_cache_slot explicitly sets incumbent override or clears installer override.
+    captured_envs: list[dict[str, str]] = []
+    (new_slot / ".runtime-bootstrap").mkdir(parents=True, exist_ok=True)
+    (new_slot / ".runtime-bootstrap" / "runtime_launcher.py").write_text("# stub\n", encoding="utf-8")
+
+    class _FakeRuntime:
+        def slot_python(self, _r: Path, _v: str) -> Path:
+            return Path(sys.executable)
+
+        def is_complete(self, _r: Path, _v: str) -> bool:
+            return True
+
+    class _FakeInstaller:
+        runtime = _FakeRuntime()
+
+    class _FakeHandle:
+        pid = 9499
+
+        def poll(self) -> None:
+            return None
+
+    def _fake_spawn_daemon(_argv: Any, **kw: Any) -> _FakeHandle:
+        captured_envs.append(dict(kw["env"]))
+        return _FakeHandle()
+
+    monkeypatch.setattr("worktree_manager.self_install._runtime_installer", lambda: _FakeInstaller())
+    monkeypatch.setattr(watch_cache_cutover, "spawn_daemon", _fake_spawn_daemon)
+    watch_cache_cutover.spawn_watch_cache_slot(
+        root=root, slot=new_slot, watch_args=["--project", "demo-project"], agent_worktrees_home=str(incumbent_aw),
+    )
+    watch_cache_cutover.spawn_watch_cache_slot(
+        root=root, slot=new_slot, watch_args=["--project", "demo-project"], agent_worktrees_home="",
+    )
+    assert captured_envs[0].get("AGENT_WORKTREES_HOME") == str(incumbent_aw)
+    assert "AGENT_WORKTREES_HOME" not in captured_envs[1]
+
+
+def test_cutover_resolves_relative_wm_home_against_incumbent_cwd_or_skips(tmp_path: Path) -> None:
+    root = tmp_path / ".worktree-manager"
+    incumbent_cwd = tmp_path / "incumbent-workdir"
+    incumbent_cwd.mkdir()
+    old_launcher = root / "versions" / "0.16.22-dev1" / ".runtime-bootstrap" / "runtime_launcher.py"
+    new_slot = root / "versions" / "0.18.2-dev1"
+    old_cmd = f'python "{old_launcher}" -m worktree_manager terminal watch-cache --project demo-project'
+    rel_env = {"home_kind": "wm_home", "home_path": Path("cache"), "agent_worktrees_home": ""}
+
+    # 1. Missing incumbent CWD -> skipped, never resolved against helper's CWD.
+    skipped = watch_cache_cutover.cutover_watch_caches_after_update(
+        root=root,
+        slot=new_slot,
+        process_lister=lambda: [(9501, old_cmd, "b-9501", None)],
+        env_reader=lambda _pid: rel_env,
+        is_alive_fn=lambda _p: True,
+        start_time_fn=lambda _p: "b-9501",
+    )
+    assert skipped["outcome"] == "noop"
+    assert skipped["skipped"][0]["reason"] == "unresolvable-cache-destination"
+
+    # 2. Known incumbent CWD -> resolves relative WORKTREE_MANAGER_HOME against incumbent CWD.
+    expected_out = (incumbent_cwd / "cache" / "terminal-bridge-cache" / "demo-project.json").resolve()
+    key = watch_cache_cutover.watch_cache_key("demo-project", expected_out)
+    forwarded: list[list[str]] = []
+    alive: set[int] = {9501}
+    births: dict[int, str] = {9501: "b-9501"}
+
+    def _spawn(r: Path, slot: Path, args: Any, aw_home: str) -> int:
+        forwarded.append(list(args))
+        alive.add(9502)
+        births[9502] = "b-9502"
+        watch_cache_cutover.record_watch_cache_marker(
+            r, key, pid=9502, version=slot.name, watch_args=list(args),
+            out_path=expected_out, agent_worktrees_home=aw_home, start_time="b-9502", ready=True,
+        )
+        return 9502
+
+    migrated = watch_cache_cutover.cutover_watch_caches_after_update(
+        root=root,
+        slot=new_slot,
+        process_lister=lambda: [(9501, old_cmd, "b-9501", incumbent_cwd)],
+        env_reader=lambda _pid: rel_env,
+        spawner=_spawn,
+        terminator=lambda pid, b: births.get(pid) == b,
+        is_alive_fn=lambda pid: pid in alive,
+        start_time_fn=lambda pid: births.get(pid),
+        ready_timeout_s=0.5,
+    )
+    assert migrated["outcome"] == "cutover"
+    assert forwarded == [["--project", "demo-project", "--out", str(expected_out)]]
+
+
+def test_terminate_pid_if_identity_uses_darwin_kqueue_terminator_on_macos(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from worktree_manager import mux_footprint_handoff, watch_cache_process
+
+    darwin_calls: list[tuple[int, str | None, float]] = []
+
+    def _fake_darwin_term(pid: int, birth: str | None, *, exit_timeout: float) -> dict[str, Any]:
+        darwin_calls.append((pid, birth, exit_timeout))
+        return {"killed": True, "identity_verified": True, "exit_confirmed": True, "method": "darwin-kqueue"}
+
+    monkeypatch.setattr(watch_cache_process.sys, "platform", "darwin")
+    monkeypatch.setattr(mux_footprint_handoff, "_terminate_darwin", _fake_darwin_term)
+    monkeypatch.setattr(
+        watch_cache_process.diagnostics,
+        "terminate_pid_if_identity",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("should not call pidfd path on darwin")),
+    )
+    ok = watch_cache_process.terminate_pid_if_identity(
+        9601,
+        expected_start_time="darwin-birth-9601",
+        start_time_fn=lambda _p: "darwin-birth-9601",
+    )
+    assert ok is True
+    assert darwin_calls == [(9601, "darwin-birth-9601", 5.0)]
