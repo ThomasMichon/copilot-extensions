@@ -142,7 +142,9 @@ async def _probe_many_async(
 
     tasks: list[asyncio.Task[bool]] = [asyncio.create_task(_run_one(name)) for name in names]
     try:
-        await asyncio.wait(tasks, return_when=asyncio.ALL_COMPLETED)
+        done, _pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
+        for task in done:
+            task.result()
         return [task.result() for task in tasks]
     except BaseException:
         for task in tasks:

@@ -263,6 +263,8 @@ def test_verify_cli_process_sigint_terminates_active_probes_and_exits_promptly(
 ) -> None:
     """Sending SIGINT directly to the POSIX ``agent-ssh verify`` PID terminates
     active child SSH processes, skips queued hosts, and exits promptly."""
+    if sys.platform == "win32":
+        return
     config_d = tmp_path / "config.d"
     config_d.mkdir()
     pid_dir = tmp_path / "pids"
@@ -296,6 +298,7 @@ def test_verify_cli_process_sigint_terminates_active_probes_and_exits_promptly(
         stderr=subprocess.DEVNULL,
         start_new_session=True,
     )
+    pgid = os.getpgid(proc.pid)
     try:
         deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline and len(list(pid_dir.glob("*.pid"))) < 2:
@@ -311,8 +314,47 @@ def test_verify_cli_process_sigint_terminates_active_probes_and_exits_promptly(
                 os.kill(child_pid, 0)
     finally:
         if proc.poll() is None:
-            proc.kill()
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
             proc.wait(timeout=5.0)
+        for pid_file in pid_dir.glob("*.pid"):
+            try:
+                child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+                if os.getpgid(child_pid) == pgid:
+                    os.kill(child_pid, signal.SIGKILL)
+            except (OSError, ValueError):
+                pass
+
+
+def test_probe_many_async_cancels_blocked_sibling_on_first_exception() -> None:
+    """When one probe raises, ``_probe_many_async`` cancels and joins blocked
+    siblings immediately instead of waiting for them to finish."""
+    sibling_started = asyncio.Event()
+    sibling_cleaned = False
+
+    async def probe_coro(name: str, _timeout: int) -> bool:
+        nonlocal sibling_cleaned
+        if name == "blocked":
+            sibling_started.set()
+            try:
+                await asyncio.sleep(60)
+                return True
+            finally:
+                sibling_cleaned = True
+        await asyncio.wait_for(sibling_started.wait(), timeout=2.0)
+        raise RuntimeError("probe boom")
+
+    started = time.monotonic()
+    with pytest.raises(RuntimeError, match="probe boom"):
+        asyncio.run(
+            probe._probe_many_async(
+                ["blocked", "failing"], 8, max_workers=2, probe_coro=probe_coro,
+            )
+        )
+    assert time.monotonic() - started < 2.0
+    assert sibling_cleaned is True
 
 
 def test_verify_keyboard_interrupt_cancels_queued_probes_immediately(
