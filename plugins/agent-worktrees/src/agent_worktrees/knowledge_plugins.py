@@ -52,13 +52,13 @@ class KnowledgePair:
 
 
 @contextmanager
-def _overlay_transaction(path: Path) -> Iterator[None]:
+def _overlay_transaction(path: Path, *, timeout: float = 30.0) -> Iterator[None]:
     """Serialize one complete overlay read/modify/write across processes."""
     lock_target = _overlay_lock_target(path)
     try:
         with tracking._RecordLock(
             lock_target,
-            timeout=30.0,
+            timeout=timeout,
             require_sidecar=True,
         ):
             yield
