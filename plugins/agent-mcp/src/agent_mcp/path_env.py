@@ -107,12 +107,16 @@ def _is_broadly_writable(entry: Path, writable_roots: Sequence[str]) -> bool:
         if _is_under(entry_str, root):
             return True
     if sys.platform != "win32":
-        try:
-            mode = entry.stat().st_mode
-        except OSError:
-            return False
-        if bool(mode & stat.S_IWOTH):
-            return True
+        for ancestor in (entry, *entry.parents):
+            try:
+                mode = ancestor.stat().st_mode
+            except OSError:
+                break
+            if bool(mode & stat.S_IWOTH):
+                # Reject world-writable directories and any directory under a
+                # non-sticky world-writable ancestor (whose children can be replaced).
+                if ancestor == entry or not bool(mode & stat.S_ISVTX):
+                    return True
     return False
 
 
