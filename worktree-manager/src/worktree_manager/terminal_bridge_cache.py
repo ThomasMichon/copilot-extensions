@@ -585,8 +585,12 @@ def watch_title_cache(
     close_cooldown_s: float = DEFAULT_CLOSE_COOLDOWN_S,
     pane_probe_interval_s: float | None = None,
     terminal_caller: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    upgrade_check_interval_s: float = 15.0,
+    upgrade_checker: Callable[[], dict[str, Any] | None] | None = None,
 ) -> dict[str, Any]:
     """Run the reusable single-process title-cache publisher (and optional reactive tab auto-opener)."""
+    from . import runtime_identity, watch_cache_cutover
+
     target = out_path if out_path is not None else default_title_cache_path(project, home_dir=home_dir)
     reader = snapshot_reader if snapshot_reader is not None else terminal_bridge.read_warm_snapshot
     sleeper = sleep_fn if sleep_fn is not None else _bounded_sleep
@@ -596,6 +600,7 @@ def watch_title_cache(
     last_sig: str | None = None
     last_ok = False
     write_failed = False
+    cutover_outcome: dict[str, Any] | None = None
     periodic_interval = max(0.05, float(interval_s))
     reconnect_backoff = min(periodic_interval, 1.0)
     mirror_backoff = min(periodic_interval, 1.0)
@@ -618,6 +623,45 @@ def watch_title_cache(
         if pane_probe_interval_s is not None
         else max(30.0, periodic_interval)
     )
+    upgrade_interval = max(0.05, float(upgrade_check_interval_s))
+    next_upgrade_check_at = 0.0
+    upgrade_backoff = upgrade_interval
+    effective_upgrade_checker: Callable[[], dict[str, Any] | None] | None = upgrade_checker
+    if effective_upgrade_checker is None and not once and max_iterations is None:
+        current_slot = runtime_identity.running_slot()
+        if current_slot is not None:
+            manager_root = current_slot.parent.parent
+            watch_args = watch_cache_cutover.build_watch_cache_args(
+                project=project,
+                out_path=out_path,
+                interval_s=interval_s,
+                auto_open=auto_open,
+                include_remote=include_remote,
+                close_cooldown_s=close_cooldown_s,
+            )
+            watch_cache_cutover.record_watch_cache_marker(
+                manager_root,
+                watch_cache_cutover.watch_cache_key(project, out_path),
+                pid=os.getpid(),
+                version=current_slot.name,
+                watch_args=watch_args,
+            )
+
+            def _default_upgrade_checker(
+                r: Path = manager_root,
+                v: str = current_slot.name,
+                a: list[str] = watch_args,
+            ) -> dict[str, Any] | None:
+                return watch_cache_cutover.maybe_cutover_self(
+                    root=r,
+                    running_version=v,
+                    project=project,
+                    out_path=out_path,
+                    watch_args=a,
+                )
+
+            effective_upgrade_checker = _default_upgrade_checker
+            next_upgrade_check_at = time.monotonic() + upgrade_interval
     feed = _PersistentFeedClient(project, runtime_home=runtime_home)
     mirror_feed: _PersistentFeedClient | None = None
     if include_remote:
@@ -715,6 +759,22 @@ def watch_title_cache(
             if once or (max_iterations is not None and iterations >= max_iterations):
                 break
 
+            if effective_upgrade_checker is not None:
+                now_upg = time.monotonic()
+                if now_upg >= next_upgrade_check_at:
+                    try:
+                        cutover_outcome = effective_upgrade_checker()
+                    except Exception:
+                        cutover_outcome = None
+                        next_upgrade_check_at = now_upg + upgrade_backoff
+                        upgrade_backoff = min(300.0, upgrade_backoff * 2.0)
+                    else:
+                        if cutover_outcome is not None:
+                            last_ok = True
+                            break
+                        upgrade_backoff = upgrade_interval
+                        next_upgrade_check_at = now_upg + upgrade_interval
+
             if not read_ok:
                 feed.close()
                 if mirror_feed is not None:
@@ -784,6 +844,8 @@ def watch_title_cache(
     }
     if auto_open:
         result["auto_opened"] = auto_opened
+    if cutover_outcome is not None:
+        result["cutover"] = cutover_outcome
     if write_failed:
         result["error"] = {
             "code": "write-failed",
