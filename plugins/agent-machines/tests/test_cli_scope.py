@@ -206,11 +206,10 @@ def test_reconcile_explicit_repo_queries_owner_report_for_selected_repo_root(
         "packages_in_repo",
         lambda path, name, machine, **kwargs: [package],
     )
-    monkeypatch.setattr(
-        configuration,
-        "owner_report",
-        lambda root: (seen_roots.append(root), None)[1],
-    )
+    def _record_owner_report(root: Path) -> None:
+        seen_roots.append(root)
+
+    monkeypatch.setattr(configuration, "owner_report", _record_owner_report)
 
     packages, scope = cli._collect_reconcile_packages(_args(repo="canonical"), "box")
 
