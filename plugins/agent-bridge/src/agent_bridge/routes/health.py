@@ -130,7 +130,7 @@ async def health(request: Request, probe: str | None = None) -> dict[str, Any]:
             "remote_native_result": 1,
             "remote_native_prompt": 1,
             "remote_exact_live_prompt": 1,
-            "worktree_metadata_hydration": 1,
+            "worktree_metadata_hydration": 2,
             WORKTREE_EXACT_RESUME_CAPABILITY: 1,
             managed_stop_state.READ_CAPABILITY: 1,
             **({MANAGED_EXACT_STOP_CAPABILITY: 1} if managed_stop_state.WRITE_VERSION == 1 else {}),

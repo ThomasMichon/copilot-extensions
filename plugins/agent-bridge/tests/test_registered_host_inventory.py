@@ -259,3 +259,245 @@ def test_core_private_endpoint_requires_same_live_identity_and_valid_capability(
         assert source["availability"] == "available"
     else:
         assert endpoints == [] and source["availability"] == "unavailable"
+
+
+@pytest.mark.parametrize("host_state", ["control_unavailable", "native_starting"])
+def test_headed_live_states_report_available_and_preserve_identity(
+    host: Any, host_state: str,
+) -> None:
+    record, state, path, _ = host
+    record["service"] = "agent-driver-headed-backend"
+    record["observation_session_host_state_path"] = str(path)
+    state.update(state=host_state, session_id="headed-native", mode="headed")
+    path.write_text(json.dumps(state), encoding="utf-8")
+
+    targets, source = inventory.registered_hosts()
+    assert source == {"availability": "available", "reason": None}
+    assert len(targets) == 1
+    assert targets[0]["handle"] == "headed-native"
+    assert targets[0]["registration"]["cwd"] == str(path.parent)
+    if hasattr(inventory, "registered_host_endpoints"):
+        endpoints, endpoint_source = inventory.registered_host_endpoints()
+        assert endpoints == []
+        assert endpoint_source == {"availability": "available", "reason": None}
+
+
+@pytest.mark.parametrize("matching_ticks", [True, False])
+def test_v2_session_host_observes_v2_registration_hint(
+    host: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, matching_ticks: bool,
+) -> None:
+    record, _, path, _ = host
+    path.unlink()
+    record["source_member"] = "agent_remote_driver/session_host/launch_v2_host.py"
+    hint_dir = tmp_path / "v2" / "v2-session"
+    hint_dir.mkdir(parents=True)
+    hint = hint_dir / ("a" * 32 + ".json")
+    hint.write_text(json.dumps({
+        "contract": "copilot-driver.host-registration",
+        "version": 2,
+        "session_id": "v2-session",
+        "launch_id": "a" * 32,
+        "port": 4321,
+        "host_pid": 123,
+        "host_start_ticks": 987654,
+        "host_sid": 123,
+        "boot_id": "fixture-boot",
+    }), encoding="utf-8")
+    monkeypatch.setattr(inventory, "process_start_time", lambda _pid: "987654" if matching_ticks else "111111")
+    import agent_remote_driver.session_host.registered_inventory as core_inv
+
+    monkeypatch.setattr(core_inv, "_v2_registration_files", lambda: [hint])
+    targets, source = inventory.registered_hosts()
+    if matching_ticks:
+        assert source == {"availability": "available", "reason": None}
+        assert len(targets) == 1
+        assert targets[0]["handle"] == "v2-session"
+        assert targets[0]["registration"]["session_id"] == "v2-session"
+    else:
+        assert source["availability"] == "unavailable"
+        assert targets[0]["registration"]["session_id"] is None
+
+
+def test_v2_hint_cache_avoids_rereading_unchanged_hints_across_repeated_reads(
+    host: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    import agent_remote_driver.session_host.registered_inventory as core_inv
+
+    record, _, path, _ = host
+    path.unlink()
+    record["source_member"] = "agent_remote_driver/session_host/launch_v2_host.py"
+    v2_root = tmp_path / "v2-cache-root"
+    hint_dir = v2_root / "v2-session"
+    hint_dir.mkdir(parents=True)
+    hint = hint_dir / ("b" * 32 + ".json")
+    hint.write_text(json.dumps({
+        "contract": "copilot-driver.host-registration",
+        "version": 2,
+        "session_id": "v2-session",
+        "launch_id": "b" * 32,
+        "port": 4321,
+        "host_pid": 123,
+        "host_start_ticks": 987654,
+        "host_sid": 123,
+        "boot_id": "fixture-boot",
+    }), encoding="utf-8")
+    core_inv._V2_HINTS.clear()
+    monkeypatch.setattr(inventory, "process_start_time", lambda _pid: "987654")
+    monkeypatch.setattr(core_inv, "_v2_registration_files", lambda: core_inv._V2_HINTS.list_files(v2_root))
+
+    open_calls = 0
+    real_open = Path.open
+
+    def counting_open(self: Path, *args: Any, **kwargs: Any) -> Any:
+        nonlocal open_calls
+        if self == hint:
+            open_calls += 1
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", counting_open)
+    for _ in range(3):
+        targets, source = inventory.registered_hosts()
+        assert source == {"availability": "available", "reason": None}
+        assert [t["handle"] for t in targets] == ["v2-session"]
+    assert open_calls == 1
+
+
+def test_obsolete_or_malformed_v2_hints_do_not_poison_valid_live_host_observation(
+    host: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    import agent_remote_driver.session_host.registered_inventory as core_inv
+
+    record, _, path, _ = host
+    path.unlink()
+    record["source_member"] = "agent_remote_driver/session_host/launch_v2_host.py"
+    v2_root = tmp_path / "v2-mixed"
+    bad_dir = v2_root / "stale-session"
+    good_dir = v2_root / "live-session"
+    bad_dir.mkdir(parents=True)
+    good_dir.mkdir(parents=True)
+    (bad_dir / ("0" * 32 + ".json")).write_text("{corrupt", encoding="utf-8")
+    (bad_dir / ("1" * 32 + ".json")).write_text(json.dumps({
+        "contract": "copilot-driver.host-registration",
+        "version": 2,
+        "session_id": "obsolete-session",
+        "launch_id": "1" * 32,
+        "port": 4320,
+        "host_pid": 123,
+        "host_start_ticks": 111111,
+    }), encoding="utf-8")
+    (good_dir / ("2" * 32 + ".json")).write_text(json.dumps({
+        "contract": "copilot-driver.host-registration",
+        "version": 2,
+        "session_id": "live-v2-session",
+        "launch_id": "2" * 32,
+        "port": 4321,
+        "host_pid": 123,
+        "host_start_ticks": 987654,
+    }), encoding="utf-8")
+    core_inv._V2_HINTS.clear()
+    monkeypatch.setattr(inventory, "process_start_time", lambda _pid: "987654")
+    monkeypatch.setattr(core_inv, "_v2_registration_files", lambda: core_inv._V2_HINTS.list_files(v2_root))
+
+    targets, source = inventory.registered_hosts()
+    assert source == {"availability": "available", "reason": None}
+    assert len(targets) == 1
+    assert targets[0]["handle"] == "live-v2-session"
+
+
+def test_v2_stale_earlier_boot_hint_first_is_rejected_for_current_boot_host(
+    host: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    import agent_remote_driver.session_host.registered_inventory as core_inv
+
+    record, _, path, _ = host
+    path.unlink()
+    record["source_member"] = "agent_remote_driver/session_host/launch_v2_host.py"
+    record["birth"] = "linux:current-boot:4026531836:987654"
+    stale_hint = tmp_path / "00-stale.json"
+    current_hint = tmp_path / "99-current.json"
+    stale_hint.write_text(json.dumps({
+        "contract": "copilot-driver.host-registration",
+        "version": 2,
+        "session_id": "stale-old-boot",
+        "launch_id": "a" * 32,
+        "port": 4320,
+        "host_pid": 123,
+        "host_start_ticks": 987654,
+        "boot_id": "previous-boot",
+    }), encoding="utf-8")
+    current_hint.write_text(json.dumps({
+        "contract": "copilot-driver.host-registration",
+        "version": 2,
+        "session_id": "current-boot-session",
+        "launch_id": "b" * 32,
+        "port": 4321,
+        "host_pid": 123,
+        "host_start_ticks": 987654,
+        "boot_id": "current-boot",
+    }), encoding="utf-8")
+    core_inv._V2_HINTS.clear()
+    monkeypatch.setattr(inventory, "process_start_time", lambda _pid: "987654")
+    monkeypatch.setattr(core_inv, "_v2_registration_files", lambda: [stale_hint, current_hint])
+
+    targets, source = inventory.registered_hosts()
+    assert source == {"availability": "available", "reason": None}
+    assert [t["handle"] for t in targets] == ["current-boot-session"]
+
+    # Locator path also rejects a stale-boot v2 hint.
+    record["observation_session_host_state_path"] = str(stale_hint)
+    targets_loc, source_loc = inventory.registered_hosts()
+    assert source_loc["availability"] == "unavailable"
+    assert targets_loc[0]["registration"]["session_id"] is None
+
+
+def test_v2_warm_reads_skip_historical_directory_scans_beyond_cache_capacity(
+    host: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    import agent_remote_driver.session_host.registered_inventory as core_inv
+
+    record, _, path, _ = host
+    path.unlink()
+    record["source_member"] = "agent_remote_driver/session_host/launch_v2_host.py"
+    v2_root = tmp_path / "v2-many"
+    # Create more historical session dirs than cache capacity to verify no thrashing.
+    for index in range(10):
+        old_dir = v2_root / f"historical-{index:02d}"
+        old_dir.mkdir(parents=True)
+        (old_dir / (f"{index:032x}.json")).write_text("{}", encoding="utf-8")
+    live_dir = v2_root / "live-host"
+    live_dir.mkdir(parents=True)
+    (live_dir / ("f" * 32 + ".json")).write_text(json.dumps({
+        "contract": "copilot-driver.host-registration",
+        "version": 2,
+        "session_id": "live-indexed-v2",
+        "launch_id": "f" * 32,
+        "port": 4321,
+        "host_pid": 123,
+        "host_start_ticks": 987654,
+        "boot_id": "fixture-boot",
+    }), encoding="utf-8")
+
+    small_cache = core_inv._V2HintCache(max_entries=4)
+    monkeypatch.setattr(core_inv, "_V2_HINTS", small_cache)
+    monkeypatch.setattr(inventory, "process_start_time", lambda _pid: "987654")
+    scan_calls = 0
+
+    def counting_files() -> list[Path]:
+        nonlocal scan_calls
+        scan_calls += 1
+        return small_cache.list_files(v2_root)
+
+    monkeypatch.setattr(core_inv, "_v2_registration_files", counting_files)
+
+    # First cold read scans once and indexes the live PID.
+    targets, source = inventory.registered_hosts()
+    assert source == {"availability": "available", "reason": None}
+    assert [t["handle"] for t in targets] == ["live-indexed-v2"]
+    assert scan_calls == 1
+
+    # Warm repeated reads hit the live-PID index directly with ZERO directory scans.
+    for _ in range(5):
+        targets, source = inventory.registered_hosts()
+        assert source == {"availability": "available", "reason": None}
+        assert [t["handle"] for t in targets] == ["live-indexed-v2"]
+    assert scan_calls == 1
