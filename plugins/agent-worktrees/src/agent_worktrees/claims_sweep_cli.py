@@ -155,6 +155,7 @@ def claims_sweep(
 
     reclaimed: list[dict[str, str]] = []
     skipped: list[dict[str, str]] = []
+    checked_ok = 0
     tdir: Path = cfg.tracking_dir()
     cohort = list(records) if records is not None else tracking.list_records(tdir)
 
@@ -228,11 +229,14 @@ def claims_sweep(
                         "worktree_id": rec.worktree_id,
                         "reason": child_refusal_reason,
                     })
+                else:
+                    checked_ok += 1
         else:
             before = [(c, c.state) for c in rec.resources]
             flipped = _sweep_record_claims(rec, gone_of=_gone, safe_of=_safe)
             for claim_obj, prev_state in before:
                 claim_obj.state = prev_state
+            checked_ok += 1
 
         for c in flipped:
             reclaimed.append({"owner": rec.worktree_id, "kind": c.kind, "ref": c.ref})
@@ -246,7 +250,7 @@ def claims_sweep(
                 ref=r["ref"],
             )
 
-    all_refused = bool(skipped and not reclaimed)
+    all_refused = bool(skipped and checked_ok == 0 and not reclaimed)
     if getattr(args, "json", False):
         payload: dict[str, Any] = {
             "applied": apply,

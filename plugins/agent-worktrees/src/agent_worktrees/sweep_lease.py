@@ -23,7 +23,14 @@ from typing import Any
 
 from agent_procutil import no_window_kwargs
 
-from . import claim_providers, config as cfg, git_ops, lease_store as _lease_store_mod, obligations
+from . import (
+    claim_providers,
+    config as cfg,
+    git_acquisition_budget,
+    git_ops,
+    lease_store as _lease_store_mod,
+    obligations,
+)
 
 _REAL_GIT_LEASE_STORE = _lease_store_mod.GitLeaseStore
 
@@ -223,13 +230,18 @@ class LeaseSweepSession:
         if tier in self._settings_loaded:
             return self._settings_cache.get(tier)
         self._settings_loaded.add(tier)
+        deadline = self._lease_deadline()
+        if deadline - time.monotonic() <= 0:
+            self._settings_cache[tier] = None
+            return None
         try:
-            if tier == "task":
-                from . import task_claim_registry
-                settings = task_claim_registry.load_task_claim_settings()
-            else:
-                from . import lease_config
-                settings = lease_config.load_lease_settings()
+            with git_acquisition_budget.acquisition_budget(deadline):
+                if tier == "task":
+                    from . import task_claim_registry
+                    settings = task_claim_registry.load_task_claim_settings()
+                else:
+                    from . import lease_config
+                    settings = lease_config.load_lease_settings()
         except Exception as exc:
             log.debug("lease settings resolution for tier %s degraded: %s", tier, exc)
             self._settings_cache[tier] = None
@@ -274,12 +286,14 @@ class LeaseSweepSession:
     def _get_store(self, settings: Any, origin_key: tuple[str, str]) -> Any | None:
         if origin_key in self._stores:
             return self._stores[origin_key]
-        if self._lease_budget_remaining() <= 0:
+        deadline = self._lease_deadline()
+        if deadline - time.monotonic() <= 0:
             self._unreachable_origins.add(origin_key)
             return None
         from . import lease_store
         try:
-            store = lease_store.GitLeaseStore(settings)
+            with git_acquisition_budget.acquisition_budget(deadline):
+                store = lease_store.GitLeaseStore(settings)
         except (lease_store.GitError, OSError, subprocess.TimeoutExpired) as exc:
             log.debug("lease store setup for %s degraded: %s", origin_key[0], exc)
             self._unreachable_origins.add(origin_key)

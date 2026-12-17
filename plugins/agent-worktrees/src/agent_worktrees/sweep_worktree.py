@@ -128,8 +128,19 @@ class WorktreeHistoryIndex:
             try:
                 entry = json.loads(raw)
             except Exception:
-                continue
-            if not isinstance(entry, dict) or entry.get("kind") != "worktree":
+                # A malformed line (e.g. an interrupted invalidation append
+                # concatenated with a retry) makes history safety unproven;
+                # fail closed rather than preserving an older finalized proof.
+                self._latest_by_ref.clear()
+                self._last_stat = None
+                self._unreadable = True
+                return
+            if not isinstance(entry, dict):
+                self._latest_by_ref.clear()
+                self._last_stat = None
+                self._unreadable = True
+                return
+            if entry.get("kind") != "worktree":
                 continue
             entry_ref = entry.get("ref")
             if not isinstance(entry_ref, str) or not entry_ref:

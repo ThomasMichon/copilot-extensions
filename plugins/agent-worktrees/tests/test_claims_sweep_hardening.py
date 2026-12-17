@@ -889,6 +889,86 @@ def test_history_index_handles_partial_append_read_failure_and_blocks_branch_ove
     _gone2, safe2 = sweep.make_resolvers(conf)
     assert safe2(readfail_claim) is None
 
+    # 4) Interrupted invalidation append concatenated with a retry produces a
+    # malformed combined line; WorktreeHistoryIndex must fail closed (never
+    # preserve the older finalized proof).
+    ref_corrupt = "worker-a/demo/wt-corrupt-retry"
+    corrupt_history = tmp_path / "claim-history-corrupt.jsonl"
+    monkeypatch.setattr(claim_history, "history_path", lambda: corrupt_history)
+    claim_history.record_worktree_finalized(
+        ref_corrupt, worktree_id="wt-corrupt-retry", machine="worker-a", project="demo",
+    )
+    # Simulate an interrupted append leaving a partial JSON fragment without '\n',
+    # followed by a retry appending the reactivated entry onto that same line.
+    with open(corrupt_history, "a", encoding="utf-8") as fh:
+        fh.write('{"kind": "worktree", "event": "reac')
+    claim_history.invalidate_worktree_finalized(
+        ref_corrupt, worktree_id="wt-corrupt-retry", machine="worker-a", project="demo",
+    )
+    _gone3, safe3 = sweep.make_resolvers(conf)
+    assert safe3(
+        tracking.ResourceClaim(kind="worktree", ref=ref_corrupt, state="active"),
+    ) is None
+
+
+def test_claims_sweep_apply_partial_refusal_with_clean_noop_record_exits_zero(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
+) -> None:
+    tdir, _conf = _setup_project(tmp_path, monkeypatch)
+    _make_record(tdir, "wt-a-refused", resources=[])
+    _make_record(tdir, "wt-b-clean-noop", resources=[])
+
+    def _gate(rec: tracking.WorktreeRecord, _config: cfg.Config) -> None:
+        if rec.worktree_id == "wt-a-refused":
+            raise execution_spaces.ExecutionSpaceError(
+                "record belongs to a different execution space/platform",
+            )
+
+    monkeypatch.setattr(claims_sweep_cli, "require_record_mutation", _gate)
+    monkeypatch.setattr(
+        sweep, "make_resolvers",
+        lambda _cfg: (lambda _c: None, lambda _c: None),
+    )
+    rc = claims_cli._claims_sweep(argparse.Namespace(apply=True, json=True))
+    assert rc == 0
+    out = json.loads(capfd.readouterr().out)
+    assert out["count"] == 0
+    assert out["skipped_count"] == 1
+    assert "error" not in out
+
+
+def test_lease_session_applies_acquisition_budget_during_settings_and_store_setup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import git_acquisition_budget
+
+    observed_deadlines: list[float | None] = []
+    fake_settings = lease_config.LeaseSettings(
+        origin="https://store.example.test/leases.git",
+        auth_remote="origin",
+        auth_cwd="/tmp/repo",
+    )
+
+    def _load_settings() -> lease_config.LeaseSettings:
+        observed_deadlines.append(git_acquisition_budget.remaining_timeout(None))
+        return fake_settings
+
+    def _auth_args(remote: str, *, cwd: Any) -> list[str]:
+        observed_deadlines.append(git_acquisition_budget.remaining_timeout(None))
+        raise TimeoutError("worktree source preparation exceeded its fetch deadline")
+
+    monkeypatch.setattr(task_claim_registry, "load_task_claim_settings", _load_settings)
+    monkeypatch.setattr(git_ops, "_auth_config_args", _auth_args)
+
+    session = sweep_lease.LeaseSweepSession(None, lease_budget_seconds=3.0)
+    assert session.lease_disposition("task", "t-1") is None
+    # Both settings load and GitLeaseStore auth setup observed the bounded budget.
+    assert len(observed_deadlines) == 2
+    assert all(rem is not None and 0 < rem <= 3.5 for rem in observed_deadlines)
+    # Subsequent claims short-circuit without re-running timed-out auth setup.
+    assert session.lease_disposition("task", "t-2") is None
+    assert len(observed_deadlines) == 2
+
 
 # ── 3. safe_of() for finalized-then-pruned child worktrees ───────────────────
 
