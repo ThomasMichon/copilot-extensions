@@ -124,6 +124,93 @@ def test_recovery_commands_refuses_incomparable_ownership_sets(
         lifecycle._recovery_commands(binding._rules(), primitive, arguments)
 
 
+def test_recovery_commands_falls_through_broken_incumbent_inventory_to_valid_installer_payload(
+    tmp_path: Path,
+) -> None:
+    """An unreadable/broken incumbent inventory must not block recovery via valid installer_payload_root."""
+    binding = _load(ROOT / "libs/payload-invocation/command_binding.py", "_test_cmd_binding_broken_inc")
+    lifecycle = _load(ROOT / "libs/payload-invocation/command_lifecycle.py", "_test_cmd_lifecycle_broken_inc")
+    commands = _load(ROOT / "libs/installer-engine/installer_engine_commands.py", "_test_ie_cmds_broken_inc")
+
+    home = tmp_path / "home"
+    local_bin = home / ".local" / "bin"
+    local_bin.mkdir(parents=True)
+    legacy_root = home / ".agent-bridge"
+    legacy_root.mkdir(parents=True)
+
+    # Broken incumbent source_payload: has installer_engine_uninstall.py, but corrupt/raises on import.
+    source_payload = home / ".copilot" / "installed-plugins" / "copilot-extensions" / "agent-bridge"
+    (source_payload / "scripts").mkdir(parents=True)
+    (source_payload / "scripts" / "installer_engine_uninstall.py").write_text(
+        "raise ImportError('missing legacy footprint dependency')\n", encoding="utf-8",
+    )
+    installer_payload = ROOT / "plugins" / "agent-bridge"
+
+    templates = commands._templates(
+        installer_payload, legacy_root, "agent-bridge", publisher_root=source_payload, home=home,
+    )
+    stub = local_bin / "agent-bridge"
+    stub.write_text(templates["agent-bridge"][0], encoding="utf-8")
+
+    primitive = binding._load_primitive(installer_payload)
+    arguments: dict[str, Any] = {
+        "payload_root": source_payload,
+        "installer_payload_root": installer_payload,
+        "plugin_id": "agent-bridge",
+        "legacy_root": legacy_root,
+        "project_root": home,
+        "environment": {"HOME": str(home), "USERPROFILE": str(home)},
+    }
+
+    # Falls through broken incumbent inventory and succeeds via installer_payload_root.
+    lifecycle._recovery_commands(binding._rules(), primitive, arguments)
+
+    # Still refuses unrecognized foreign global command even when incumbent fails to load.
+    stub.write_text("#!/usr/bin/env bash\necho foreign-after-broken-incumbent\n", encoding="utf-8")
+    with pytest.raises(binding.CommandOwnershipConflict, match="Unrecognized global commands"):
+        lifecycle._recovery_commands(binding._rules(), primitive, arguments)
+
+
+def test_command_binding_main_forwards_distinct_payload_and_source_roots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CLI main() must forward both --payload-root (installer) and --source-payload-root (incumbent) to lifecycle."""
+    installer_payload = ROOT / "plugins" / "agent-bridge"
+    source_payload = tmp_path / "incumbent" / "agent-bridge"
+    source_payload.mkdir(parents=True)
+    legacy_root = tmp_path / ".agent-bridge"
+    legacy_root.mkdir()
+
+    binding = _load(installer_payload / "scripts" / "command_binding.py", "_test_cmd_binding_cli_fwd")
+    captured: dict[str, Any] = {}
+
+    class _FakeLifecycle:
+        def run_lifecycle(self, _rules: Any, _primitive: Any, command: Any, **kwargs: Any) -> int:
+            captured["command"] = command
+            captured.update(kwargs)
+            return 0
+
+    monkeypatch.setattr(binding, "_load_primitive", lambda _root: object())
+    monkeypatch.setattr(binding, "_load_lifecycle", lambda: _FakeLifecycle())
+    monkeypatch.setattr(
+        sys, "argv", [
+            "command_binding.py",
+            "--payload-root", str(installer_payload),
+            "--source-payload-root", str(source_payload),
+            "--plugin-id", "agent-bridge",
+            "--legacy-root", str(legacy_root),
+            "--project-root", str(tmp_path),
+            "--run-lifecycle",
+            "--", "true",
+        ],
+    )
+
+    assert binding.main() == 0
+    assert captured["payload_root"] == source_payload
+    assert captured["installer_payload_root"] == installer_payload
+    assert captured["payload_root"] != captured["installer_payload_root"]
+
+
 @pytest.mark.parametrize(
     ("plugin", "stub_name", "fixture_name"),
     [

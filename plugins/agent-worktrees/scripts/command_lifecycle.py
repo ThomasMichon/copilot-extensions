@@ -208,16 +208,16 @@ def _recovery_commands(binding: Any, primitive: Any, arguments: dict[str, Any]) 
             break
         if not os.path.lexists(candidate_payload / "scripts" / "installer_engine_uninstall.py"):
             continue
-        inv = (
-            primary_inventory
-            if candidate_payload == primary_payload
-            else _load_recovery_inventory(binding, candidate_payload)
-        )
-        decl = candidate_payload / "scripts" / "uninstall-profile.json"
-        prof = inv.profile_for(
-            candidate_payload, plugin_id, decl if os.path.lexists(decl) else None,
-        )
         try:
+            inv = (
+                primary_inventory
+                if candidate_payload == primary_payload
+                else _load_recovery_inventory(binding, candidate_payload)
+            )
+            decl = candidate_payload / "scripts" / "uninstall-profile.json"
+            prof = inv.profile_for(
+                candidate_payload, plugin_id, decl if os.path.lexists(decl) else None,
+            )
             _, matched = inv._local_bindings(
                 candidate_payload, legacy_root, prof, home=home, deployment=candidate_deployment,
             )
