@@ -1,0 +1,9 @@
+{
+  "comment": "Add bounded rotating JSONL logs and expand consumer_telemetry failure-reason enum (#16691, #16692)",
+  "changes": [
+    {
+      "plugin": "agent-pull-requests",
+      "type": "minor"
+    }
+  ]
+}

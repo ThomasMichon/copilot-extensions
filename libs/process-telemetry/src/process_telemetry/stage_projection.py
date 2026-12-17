@@ -62,6 +62,10 @@ PULL_REQUESTS_ACTIONS = PR_ACTIONS | {
 PR_REASONS = _COMMON_REASONS | {
     "auth_failed", "provider_rejected", "conflict", "checks_pending",
     "review_required", "gate_refused", "nothing_to_publish", "unavailable",
+    "master_credential_unavailable", "master_inventory_incomplete",
+    "master_pr_facts_unavailable", "snapshot_unavailable",
+    "master_timeout", "master_identity_mismatch",
+    "provider_error", "usage_error",
 }
 LABEL_RESULTS = frozenset({
     "applied", "already_present", "repaired", "not_requested", "unsupported", "failed",

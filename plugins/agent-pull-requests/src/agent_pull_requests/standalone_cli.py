@@ -80,6 +80,10 @@ def emit_error(
     repo: str | None = None,
     number: int | None = None,
 ) -> None:
+    from . import consumer_telemetry, rotating_logs
+
+    consumer_telemetry.note_failure_reason(message)
+    rotating_logs.note_cli_detail(message)
     if json_mode:
         payload: dict[str, object] = {"error": message}
         if repo:

@@ -171,6 +171,21 @@ def test_pull_requests_schema_registered_and_projects_closed_actions() -> None:
             "kind": "stage", "stage": "claim", "outcome": "success", "reason": "none",
         }))
 
+    for reason in (
+        "master_credential_unavailable", "master_inventory_incomplete",
+        "master_pr_facts_unavailable", "snapshot_unavailable",
+        "master_timeout", "master_identity_mismatch",
+        "provider_error", "usage_error",
+    ):
+        projected = project(offered({
+            "kind": "pr", "action": "status", "outcome": "failure",
+            "reason": reason, "duration_ms": 42, "detail": "private stderr",
+        }))
+        assert projected == {
+            "kind": "pr", "action": "status", "outcome": "failure",
+            "reason": reason, "duration_ms": 42,
+        }
+
 
 def test_buffered_sink_immediate_offer_after_start_has_zero_contention() -> None:
     import threading

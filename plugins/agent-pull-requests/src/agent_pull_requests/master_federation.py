@@ -61,6 +61,15 @@ class MasterUnavailableError(RuntimeError):
         self.code = code
         self.detail = detail
         super().__init__(f"{code}: {detail}" if detail else code)
+        from . import consumer_telemetry, rotating_logs
+
+        consumer_telemetry.note_failure_reason(code)
+        rotating_logs.note_cli_detail(str(self))
+        if (
+            os.environ.get("AGENT_PULL_REQUESTS_HOME", "").strip()
+            or not os.environ.get("PYTEST_CURRENT_TEST")
+        ):
+            rotating_logs.log_master_event(event="error", code=code, detail=detail)
 
 
 def _validate_url(raw: object) -> str:

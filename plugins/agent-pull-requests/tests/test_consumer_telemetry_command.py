@@ -721,3 +721,55 @@ def test_contract_metadata_matches_process_telemetry_capability() -> None:
     path = Path(consumer_telemetry.__file__).parent / "metadata" / "consumer-telemetry-contract.json"
     data = json.loads(path.read_text(encoding="utf-8"))
     assert data == capability(["pull_requests.lifecycle.v1"])
+
+
+@pytest.mark.parametrize(("raw", "expected"), [
+    ("master_credential_unavailable: vault missing", "master_credential_unavailable"),
+    ("master_inventory_incomplete: unavailable", "master_inventory_incomplete"),
+    ("master_pr_facts_unavailable", "master_pr_facts_unavailable"),
+    ("master_pr_observation_error: snapshot_unavailable", "snapshot_unavailable"),
+    ("snapshot_unavailable", "snapshot_unavailable"),
+    ("master_timeout: deadline expired", "master_timeout"),
+    ("master_identity_mismatch: provider mismatch", "master_identity_mismatch"),
+    ("provider_error: 502 bad gateway", "provider_error"),
+    ("unrecognized arguments: owner/repo 42", "usage_error"),
+    ("something completely unexpected", "other"),
+])
+def test_classify_failure_reason_maps_closed_enum_values(raw: str, expected: str) -> None:
+    assert consumer_telemetry.classify_failure_reason(raw) == expected
+
+
+def test_admitted_command_emits_specific_failure_reasons_content_free(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_pull_requests import master_federation
+
+    root = _admit(tmp_path, monkeypatch)
+
+    def _fail_cred() -> int:
+        try:
+            raise master_federation.MasterUnavailableError(
+                "master_credential_unavailable", "owner/secret-repo token=gho_SecretValue12345",
+            )
+        except master_federation.MasterUnavailableError:
+            return 1
+
+    def _fail_inventory() -> int:
+        consumer_telemetry.note_failure_reason("master_inventory_incomplete: unavailable")
+        return 1
+
+    assert _run(monkeypatch, ["status", "--repo", "owner/secret-repo", "--number", "7"], _fail_cred) == 1
+    assert _run(monkeypatch, ["wait", "--repo", "owner/secret-repo", "--number", "7"], _fail_inventory) == 1
+
+    records = _readback(root)
+    if sys.platform.startswith("linux") or sys.platform == "win32":
+        assert [(r["event"]["action"], r["event"]["reason"]) for r in records] == [
+            ("status", "master_credential_unavailable"),
+            ("wait", "master_inventory_incomplete"),
+        ]
+        serialized = json.dumps(records)
+        assert "secret-repo" not in serialized
+        assert "gho_SecretValue12345" not in serialized
+    else:
+        assert records == []
+

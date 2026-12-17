@@ -25,6 +25,7 @@ from typing import Any
 
 from work_coalescing_singleton import CoalescingServer
 
+from . import rotating_logs
 from .dynamic_subscriptions import DynamicSubscriptionStore
 from .dynamic_subscriptions_daemon import (
     BoundFetch,
@@ -189,6 +190,7 @@ class WatchDaemon:
             before_notify=self._before_notify,
         )
         if persist and active:
+            rotating_logs.rotate_boot_trace(state_root=self._state_root)
             try:
                 self._reattach_from_disk()
             except BaseException:
@@ -869,10 +871,12 @@ class WatchDaemon:
                     else:
                         snap = self._fetch(key.repo, key.number)
                     self._observation_errors.pop(str(key), None)
-                except Exception:
+                except Exception as exc:
                     snap = None
                     if key.worktrees_command:
                         self._observation_errors[str(key)] = "native_snapshot_unavailable"
+                    if self._persist_enabled:
+                        rotating_logs.log_daemon_event(event="poll_error", key=str(key), code=getattr(exc, "code", "") or type(exc).__name__, detail=str(exc), state_root=self._state_root)
                 if self._shutdown_event.is_set():
                     break
                 if snap is not None and key.protocol and not key.worktrees_command:
@@ -880,8 +884,10 @@ class WatchDaemon:
                         self._dynamic.observe_snapshot(
                             key.repo, key.number, snap, protocol=key.protocol, api_base=key.api_base,
                         )
-                    except (OSError, PermissionError):
+                    except (OSError, PermissionError) as exc:
                         self._persistence_error = "dynamic_state_write_failed"
+                        if self._persist_enabled:
+                            rotating_logs.log_daemon_event(event="persistence_error", key=str(key), code="dynamic_state_write_failed", detail=str(exc), state_root=self._state_root)
                 try:
                     with self._persist_lock:
                         before = self._registry.revision()

@@ -32,6 +32,56 @@ _UNSET = object()
 _validated_state_root: ContextVar[Any] = ContextVar("apr_telemetry_state_root", default=_UNSET)
 _instrumented_run: ContextVar[bool] = ContextVar("apr_telemetry_instrumented", default=False)
 _admitted_owner_cache: ContextVar[Any] = ContextVar("apr_telemetry_owner", default=_UNSET)
+_recorded_failure_reason: ContextVar[str | None] = ContextVar("apr_telemetry_failure_reason", default=None)
+
+#: Closed failure-reason enum matching ``process_telemetry.stage_projection.PR_REASONS``.
+FAILURE_REASONS: frozenset[str] = frozenset({
+    "interrupted",
+    "other",
+    "auth_failed",
+    "provider_rejected",
+    "conflict",
+    "checks_pending",
+    "review_required",
+    "gate_refused",
+    "nothing_to_publish",
+    "unavailable",
+    "master_credential_unavailable",
+    "master_inventory_incomplete",
+    "master_pr_facts_unavailable",
+    "snapshot_unavailable",
+    "master_timeout",
+    "master_identity_mismatch",
+    "provider_error",
+    "usage_error",
+})
+
+_SUBSTRING_REASON_RULES: tuple[tuple[str, str], ...] = (
+    ("master_credential_unavailable", "master_credential_unavailable"),
+    ("master_inventory_incomplete", "master_inventory_incomplete"),
+    ("master_pr_facts_unavailable", "master_pr_facts_unavailable"),
+    ("snapshot_unavailable", "snapshot_unavailable"),
+    ("master_pr_observation_error", "snapshot_unavailable"),
+    ("master_timeout", "master_timeout"),
+    ("master_identity_mismatch", "master_identity_mismatch"),
+    ("master_unreachable", "unavailable"),
+    ("master_http_error", "unavailable"),
+    ("master_response_invalid", "unavailable"),
+    ("master_response_too_large", "unavailable"),
+    ("master_pr_not_found", "unavailable"),
+    ("master_target_unconfigured", "unavailable"),
+    ("master_target_ambiguous", "unavailable"),
+    ("provider_rejected", "provider_rejected"),
+    ("provider_error", "provider_error"),
+    ("auth_failed", "auth_failed"),
+    ("unrecognized arguments", "usage_error"),
+    ("invalid choice", "usage_error"),
+    ("following arguments are required", "usage_error"),
+    ("checks_pending", "checks_pending"),
+    ("review_required", "review_required"),
+    ("gate_refused", "gate_refused"),
+    ("nothing_to_publish", "nothing_to_publish"),
+)
 
 #: Canonical observed author-side verbs -> closed ``action`` enum value.
 _VERBS: dict[str, str] = {
@@ -448,8 +498,68 @@ def _exit_code(value: Any) -> int:
     return 1
 
 
+def classify_failure_reason(
+    code_or_detail: str | None = None,
+    *,
+    exc: BaseException | None = None,
+    exit_code: int | None = None,
+) -> str:
+    """Map an error code, message, or exception to a closed ``PR_REASONS`` value."""
+    candidates: list[str] = []
+    if code_or_detail:
+        candidates.append(str(code_or_detail))
+    if exc is not None:
+        exc_code = getattr(exc, "code", None)
+        if isinstance(exc_code, str) and exc_code:
+            candidates.append(exc_code)
+        candidates.append(str(exc))
+        if isinstance(exc, TimeoutError):
+            return "master_timeout"
+        exc_name = type(exc).__name__
+        if exc_name == "TimeoutExpired":
+            return "master_timeout"
+        if exc_name == "ProtocolError":
+            return "provider_error"
+    for raw in candidates:
+        token = raw.strip().lower()
+        if not token:
+            continue
+        first = token.split(":", 1)[0].strip()
+        if first in FAILURE_REASONS:
+            return first
+        for needle, mapped in _SUBSTRING_REASON_RULES:
+            if needle in token:
+                return mapped
+    if exit_code == 130:
+        return "interrupted"
+    return "other"
+
+
+def note_failure_reason(
+    code_or_detail: str | None = None,
+    *,
+    exc: BaseException | None = None,
+) -> str:
+    """Record a closed failure reason for the active instrumented CLI invocation."""
+    reason = classify_failure_reason(code_or_detail, exc=exc)
+    current = _recorded_failure_reason.get()
+    if current is None or (current == "other" and reason != "other"):
+        _recorded_failure_reason.set(reason)
+    return reason
+
+
+def current_failure_reason() -> str | None:
+    """Return the closed failure reason recorded for the active invocation, if any."""
+    return _recorded_failure_reason.get()
+
+
 def record(
-    action: str, *, code: int, interrupted: bool, duration_ms: int,
+    action: str,
+    *,
+    code: int,
+    interrupted: bool,
+    duration_ms: int,
+    failure_reason: str | None = None,
 ) -> dict[str, Any]:
     """Build the one closed ``pull_requests.lifecycle.v1`` record for a finished run."""
     if interrupted or code == 130:
@@ -457,7 +567,8 @@ def record(
     elif code == 0:
         outcome, reason = "success", "none"
     else:
-        outcome, reason = "failure", "other"
+        mapped = failure_reason if failure_reason in FAILURE_REASONS else "other"
+        outcome, reason = "failure", mapped
     return {
         "kind": "pr",
         "action": action,
@@ -494,9 +605,11 @@ def instrument(main: Callable[[], int]) -> Callable[[], int]:
             return main()
         started = time.monotonic()
         code, interrupted = 1, False
+        caught_exc: BaseException | None = None
         state_tok = _validated_state_root.set(_UNSET)
         inst_tok = _instrumented_run.set(True)
         owner_tok = _admitted_owner_cache.set(_UNSET)
+        reason_tok = _recorded_failure_reason.set(None)
         try:
             result = main()
             code = _exit_code(result)
@@ -507,13 +620,21 @@ def instrument(main: Callable[[], int]) -> Callable[[], int]:
         except KeyboardInterrupt:
             interrupted = True
             raise
+        except BaseException as exc:
+            caught_exc = exc
+            raise
         finally:
             try:
+                duration_ms = int((time.monotonic() - started) * 1000)
+                failure_reason = _recorded_failure_reason.get()
+                if failure_reason is None and caught_exc is not None:
+                    failure_reason = classify_failure_reason(exc=caught_exc)
                 _offer(record(
                     action,
                     code=code,
                     interrupted=interrupted,
-                    duration_ms=int((time.monotonic() - started) * 1000),
+                    duration_ms=duration_ms,
+                    failure_reason=failure_reason,
                 ))
             except BaseException:
                 # Delivery never replaces the command's own result or exception.
@@ -522,5 +643,6 @@ def instrument(main: Callable[[], int]) -> Callable[[], int]:
                 _validated_state_root.reset(state_tok)
                 _instrumented_run.reset(inst_tok)
                 _admitted_owner_cache.reset(owner_tok)
+                _recorded_failure_reason.reset(reason_tok)
 
     return run
