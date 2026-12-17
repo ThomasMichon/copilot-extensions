@@ -212,6 +212,8 @@ class TestIsolatedPluginPreparation:
         assert "marketplaceOrigins" in seen_scripts[0]
         assert "ISOLATED_PRUNE_PY" in seen_scripts[0]
         assert "((settings_p, data), (receipt_p, rec))" in seen_scripts[0]
+        assert "state.resolve().is_relative_to(git_dir)" in seen_scripts[0]
+        assert "sdir.resolve().is_relative_to(repo)" in seen_scripts[0]
 
     @pytest.mark.asyncio
     async def test_prepare_venue_plugins_guards_containment_before_inherited_prep(
@@ -581,3 +583,83 @@ class TestCoreV2SubtreeTargeting:
         persisted = reg.get("v2-container-sub")
         assert persisted is not None
         assert persisted.metadata["target"]["venue"]["workspace_folder"] == "/workspaces/project"
+
+    @pytest.mark.asyncio
+    async def test_creation_and_retained_recovery_owners_accept_effective_subtree_cwd(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from agent_bridge.acquisition_contract import AcquisitionRefused
+        from agent_bridge.creation_launch_owner import CreationLaunchOwner
+        from agent_bridge.retained_session_recovery import RetainedRecovery
+        from agent_bridge.runtime_custody import RuntimeCustodyError
+
+        repo = tmp_path / "repo"
+        sub = repo / "sub" / "app"
+        sub.mkdir(parents=True)
+        resolved_sub = str(sub.resolve())
+        target = spawn_target.SpawnTarget(type="local", cwd=str(repo), subdir="sub/app")
+
+        # CreationLaunchOwner.child_context must accept resolved_sub and reject root.
+        c_owner = CreationLaunchOwner.__new__(CreationLaunchOwner)
+        c_owner._target = target
+        monkeypatch.setattr(
+            c_owner, "request", type("_Req", (), {"key_digest": "k", "facts_digest": "f"})(), raising=False,
+        )
+        monkeypatch.setattr(c_owner, "require_current", lambda *_a, **_kw: None)
+        monkeypatch.setattr(
+            "agent_bridge.creation_launch_owner.context_fields",
+            lambda _self, argv, cwd: {"argv": argv, "cwd": cwd},
+        )
+        monkeypatch.setattr(
+            "agent_bridge.creation_launch_owner.encode",
+            lambda payload: json.dumps(payload),
+        )
+        encoded = c_owner.child_context(["copilot", "--acp"], resolved_sub)
+        assert json.loads(encoded)["cwd"] == resolved_sub
+        with pytest.raises(RuntimeCustodyError):
+            c_owner.child_context(["copilot", "--acp"], str(repo))
+
+        # LocalLaunchOwner.native_method must accept resolved_sub and reject root.
+        reported: list[str] = []
+        l_owner = CreationLaunchOwner.__new__(CreationLaunchOwner)
+        l_owner._target = target
+        l_owner._native_started = False
+        l_owner.native_session_id = None
+        monkeypatch.setattr(l_owner, "require_current", lambda *_a, **_kw: None)
+        monkeypatch.setattr(l_owner, "_require_transport", lambda _client: None)
+        monkeypatch.setattr(l_owner, "read_launch", lambda: {"started_at": 1.0})
+        monkeypatch.setattr(l_owner, "report_launch", lambda native_sid: reported.append(native_sid))
+
+        called_cwds: list[str] = []
+
+        async def _fake_new(**kwargs: object) -> object:
+            called_cwds.append(str(kwargs["cwd"]))
+            return type("_Res", (), {"session_id": "acp-1"})()
+
+        wrapped_new = l_owner.native_method(object(), "new", _fake_new)  # type: ignore[arg-type]
+        with pytest.raises(RuntimeCustodyError):
+            await wrapped_new(cwd=str(repo))
+        await wrapped_new(cwd=resolved_sub)
+        assert called_cwds == [resolved_sub]
+        assert reported == ["acp-1"]
+
+        # RetainedRecovery.native_method must accept resolved_sub and reject root.
+        r_owner = RetainedRecovery.__new__(RetainedRecovery)
+        monkeypatch.setattr(r_owner, "session", type("_Sess", (), {"target": target})(), raising=False)
+        r_owner.native_rpc_started = False
+        monkeypatch.setattr(r_owner, "require_native", lambda _client, _sid: None)
+        monkeypatch.setattr("agent_bridge.retained_load_acceptance.prepare", lambda *_a, **_kw: {})
+        monkeypatch.setattr("agent_bridge.retained_load_acceptance.record", lambda *_a, **_kw: None)
+        monkeypatch.setattr("agent_bridge.retained_load_configuration.intent", lambda *_a, **_kw: None)
+        monkeypatch.setattr("agent_bridge.retained_load_configuration.response", lambda *_a, **_kw: None)
+        loaded_cwds: list[str] = []
+
+        async def _fake_load(**kwargs: object) -> object:
+            loaded_cwds.append(str(kwargs["cwd"]))
+            return {"ok": True}
+
+        wrapped_load = r_owner.native_method(object(), "acp-1", _fake_load)
+        with pytest.raises(AcquisitionRefused):
+            await wrapped_load(session_id="acp-1", cwd=str(repo))
+        await wrapped_load(session_id="acp-1", cwd=resolved_sub)
+        assert loaded_cwds == [resolved_sub]

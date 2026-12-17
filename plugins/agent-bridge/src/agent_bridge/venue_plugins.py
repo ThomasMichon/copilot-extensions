@@ -103,13 +103,22 @@ def _prune_local_projected_plugins(
     except (OSError, subprocess.CalledProcessError):
         return
     state_dir = git_dir / "copilot-venue-plugins"
+    settings_dir = repo / ".github" / "copilot"
+    if not state_dir.resolve().is_relative_to(git_dir) or not settings_dir.resolve().is_relative_to(repo):
+        return
     receipt_path = state_dir / "ownership.json"
     if not receipt_path.is_file() or receipt_path.is_symlink():
         return
-    settings_path = repo / ".github" / "copilot" / "settings.local.json"
+    settings_path = settings_dir / "settings.local.json"
     with checkout_lock(state_dir):
         check_cancelled()
-        if not receipt_path.is_file() or receipt_path.is_symlink() or settings_path.is_symlink():
+        if (
+            not state_dir.resolve().is_relative_to(git_dir)
+            or not settings_dir.resolve().is_relative_to(repo)
+            or not receipt_path.is_file()
+            or receipt_path.is_symlink()
+            or settings_path.is_symlink()
+        ):
             return
         receipt = strict_json(receipt_path)
         data = _settings_document(settings_path)
@@ -550,13 +559,15 @@ async def prepare_venue_plugins(
             'python3 - "$_ab_repo" "$_ab_git_dir" <<\'ISOLATED_PRUNE_PY\'\n'
             "import fcntl, json, os, sys\n"
             "from pathlib import Path\n"
-            "repo, git_dir = Path(sys.argv[1]), Path(sys.argv[2])\n"
-            "state = git_dir / 'copilot-venue-plugins'\n"
-            "receipt_p, settings_p = state / 'ownership.json', repo / '.github' / 'copilot' / 'settings.local.json'\n"
+            "repo, git_dir = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()\n"
+            "state, sdir = git_dir / 'copilot-venue-plugins', repo / '.github' / 'copilot'\n"
+            "receipt_p, settings_p = state / 'ownership.json', sdir / 'settings.local.json'\n"
+            "if not state.resolve().is_relative_to(git_dir) or not sdir.resolve().is_relative_to(repo): sys.exit(0)\n"
             "if receipt_p.is_symlink() or settings_p.is_symlink(): sys.exit(0)\n"
             "with open(state / '.venue-plugins.lock', 'a+b') as lf:\n"
             "    fcntl.flock(lf.fileno(), fcntl.LOCK_EX)\n"
-            "    if not receipt_p.is_file() or not settings_p.is_file(): sys.exit(0)\n"
+            "    if not state.resolve().is_relative_to(git_dir) or not sdir.resolve().is_relative_to(repo): sys.exit(0)\n"
+            "    if not receipt_p.is_file() or not settings_p.is_file() or receipt_p.is_symlink() or settings_p.is_symlink(): sys.exit(0)\n"
             "    rec = json.loads(receipt_p.read_text('utf-8'))\n"
             "    data = json.loads(settings_p.read_text('utf-8'))\n"
             "    changed = False\n"
