@@ -46,14 +46,20 @@ from pathlib import Path
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, fields
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol, cast
 
 from .config import RUNTIME_DIR, ensure_runtime_dir
 from .owner_identity import beacon_identity, owner_identity_matches, owner_process_identity
 from .owner_ports import sanitize_port as _sanitize_port
 from .owner_ports import clear_session_forwards, sanitize_hold_forwards, set_hold_forwards
 from .owner_startup import DEFAULT_OWNER_STARTUP_TIMEOUT, spawn_owner_process, wait_for_owner_startup
-from .owner_liveness import OwnerLiveness, _LIVE_STALE_FLOOR as _LIVE_STALE_FLOOR
+from .owner_liveness import (
+    OwnerLiveness,
+    _LIVE_STALE_FLOOR as _LIVE_STALE_FLOOR,
+    active_relay_ports_of as _active_relay_ports_of,
+    channel_host_port_drifted as _channel_host_port_drifted,
+    sanitize_relay_ports as _sanitize_relay_ports,
+)
 from . import owner_session_records
 from .owner_session_records import DEFAULT_TTL as DEFAULT_TTL, OwnerHold as OwnerHold
 from . import __version__ as _PROCESS_VERSION
@@ -243,11 +249,11 @@ def hold(
     ttl: float = DEFAULT_TTL,
     daemon_port: int | None = None,
     mux_session: str | None = None,
-    mux_endpoint: dict | None = None,
+    mux_endpoint: dict[str, Any] | None = None,
     confirmed: bool = False,
     max_lease: float = DEFAULT_SESSION_MAX_LEASE,
     fresh: bool = False,
-    restore: dict | None = None,
+    restore: dict[str, Any] | None = None,
     reverse_forwards: dict[int, int] | None = None,
     local_forwards: dict[int, int] | None = None,
 ) -> OwnerHold:
@@ -314,7 +320,7 @@ def hold(
         return existing
 
 
-def record_pending_delivery(codespace: str, tenant: str, pending: dict | None) -> None:
+def record_pending_delivery(codespace: str, tenant: str, pending: dict[str, Any] | None) -> None:
     """Journal the owned send independently of its expiring connection tenant."""
     owner_session_records.record_pending_delivery(
         codespace, tenant, pending, owner_file=OWNER_FILE,
@@ -322,11 +328,12 @@ def record_pending_delivery(codespace: str, tenant: str, pending: dict | None) -
     )
 
 
-def get_pending_delivery(codespace: str, tenant: str) -> dict | None:
-    return owner_session_records.get_pending_delivery(
+def get_pending_delivery(codespace: str, tenant: str) -> dict[str, Any] | None:
+    getter: Callable[..., Any] = owner_session_records.get_pending_delivery
+    return cast("dict[str, Any] | None", getter(
         codespace, tenant, owner_file=OWNER_FILE,
         lock=_owner_lock, read_holds=_read_holds, write_holds=_write_holds,
-    )
+    ))
 
 
 def heartbeat(
@@ -377,7 +384,10 @@ def release(
         existing = holds.get(codespace)
         if existing is None:
             return None
-        if generation is not None and (existing.sessions.get(tenant) or {}).get("generation") != generation:
+        if (
+            generation is not None
+            and (tenant is None or (existing.sessions.get(tenant) or {}).get("generation") != generation)
+        ):
             return existing
         if tenant is not None:
             existing.tenants.pop(tenant, None)
@@ -421,6 +431,7 @@ def _write_liveness(
     active: Iterable[str] | None = None,
     bridge_forwards: Iterable[str] | None = None,
     *,
+    active_relay_ports: dict[str, int] | None = None,
     state: str = "active",
 ) -> None:
     """Refresh the daemon liveness beacon (best-effort; never raises).
@@ -439,6 +450,7 @@ def _write_liveness(
             "heartbeat_at": time.time(),
             "interval": float(interval),
             "active": sorted(active or ()) if state == "active" else [],
+            "active_relay_ports": _sanitize_relay_ports(active_relay_ports) if state == "active" else {},
             "bridge_forwards": sorted(bridge_forwards or ()) if state == "active" else [],
             "heals": ["bridge-serving", "single-owner"],  # what this Owner repairs itself
             "owner_control_version": 1,
@@ -477,6 +489,7 @@ def read_liveness() -> OwnerLiveness | None:
     active_raw = raw.get("active")
     if not isinstance(active_raw, list):
         active_raw = []
+    relay_ports = _sanitize_relay_ports(raw.get("active_relay_ports"))
     bridge_raw = raw.get("bridge_forwards")
     if not isinstance(bridge_raw, list):
         bridge_raw = []
@@ -489,6 +502,7 @@ def read_liveness() -> OwnerLiveness | None:
             process_started_at=float(raw.get("process_started_at", 0.0)),
             process_identity=beacon_identity(raw),
             active=tuple(str(cs) for cs in active_raw if isinstance(cs, str)),
+            active_relay_ports=relay_ports,
             bridge_forwards=tuple(str(cs) for cs in bridge_raw if isinstance(cs, str)),
             version=raw["version"] if isinstance(raw.get("version"), str) else "",
             owner_control_version=(
@@ -604,6 +618,17 @@ def owner_serves_relay(codespace: str, now: float | None = None) -> bool:
     return bool(codespace) and codespace in owner_active_codespaces(now)
 
 
+def owner_relay_port(codespace: str, now: float | None = None) -> int | None:
+    """Remote listen port the live Owner is serving for ``codespace``, or ``None``."""
+    if not codespace:
+        return None
+    live = _live_snapshot(now)
+    if not live or live.state != "active":
+        return None
+    port = live.active_relay_ports.get(codespace)
+    return port if isinstance(port, int) and 1 <= port <= 65535 else None
+
+
 def claim_owner_singleton(interval: float) -> bool:
     """Atomically become the machine's only Connection Owner daemon.
 
@@ -693,6 +718,7 @@ class RelayChannel(Protocol):
 # Build a (not-yet-started) relay channel for a CodeSpace by name.
 RelayFactory = Callable[[str], RelayChannel]
 
+
 class ConnectionOwner:
     """Reconciles live credential-relay channels against the registry.
 
@@ -728,6 +754,10 @@ class ConnectionOwner:
         """CodeSpaces with a currently-live relay channel under this Owner."""
         return {cs for cs, channel in self._channels.items() if channel.is_alive}
 
+    def active_relay_ports(self) -> dict[str, int]:
+        """CodeSpace -> remote listen port for each currently-live relay channel."""
+        return _active_relay_ports_of(self._channels)
+
     def active_daemon_forwards(self) -> dict[str, int]:
         """CodeSpace -> listen port of each currently-live daemon forward."""
         return self._sessions.active() if self._sessions else {}
@@ -751,6 +781,14 @@ class ConnectionOwner:
             channel = await build_owner_channel(
                 self._factory, codespace, retain=lambda ch: self._channels.__setitem__(codespace, ch),
             )
+        if channel.is_alive and _channel_host_port_drifted(channel):
+            from .owner_beacon import stop_owner_channel
+
+            log.info(
+                "Connection Owner: host relay port changed for %s; re-establishing forward",
+                codespace,
+            )
+            await stop_owner_channel(channel)
         if not channel.is_alive:
             try:
                 await channel.start()
@@ -831,9 +869,9 @@ class ConnectionOwner:
 def make_supervised_relay_factory(
     config: Any,
     *,
-    gh_env: dict | None = None,
-    relay_cls: type | None = None,
-    config_source_cls: type | None = None,
+    gh_env: dict[str, str] | None = None,
+    relay_cls: type[Any] | None = None,
+    config_source_cls: type[Any] | None = None,
     port_resolver: Callable[[Any], int] | None = None,
 ) -> RelayFactory:
     """Build a :data:`RelayFactory` backed by ``ssh_manager.SupervisedRelayForward``.
@@ -865,11 +903,9 @@ def make_supervised_relay_factory(
     def factory(codespace: str) -> RelayChannel:
         ssh_config = config_source_cls(codespace, gh_env=gh_env).get_ssh_config()
         relay_port = port_resolver(config)
-        return relay_cls(
-            ssh_config,
-            relay_port,
-            host_port_resolver=lambda: port_resolver(config),
-        )
+        return cast(RelayChannel, relay_cls(
+            ssh_config, relay_port, host_port_resolver=lambda: port_resolver(config),
+        ))
 
     return factory
 
