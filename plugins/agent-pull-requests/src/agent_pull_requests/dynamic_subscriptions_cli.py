@@ -331,15 +331,23 @@ def _cmd_cancel(
                 recovered: list[Any] = list(retired)
                 if not recovered:
                     # Retry recovery after lost master response or partial local cleanup:
-                    # locate the already-retired descriptor on master to cancel any lingering local mirror.
+                    # locate the already-retired descriptor on master, but skip local identity
+                    # cancellation if a newer replacement incarnation with the same identity is
+                    # currently active upstream.
                     listed = client.list_subscriptions({"include_retired": True})
-                    for item in listed.get("subscriptions") or []:
+                    all_subs = [i for i in (listed.get("subscriptions") or []) if isinstance(i, dict)]
+                    active_keys = {
+                        _subscription_identity(item)
+                        for item in all_subs
+                        if item.get("state") == "active"
+                    }
+                    for item in all_subs:
                         if (
-                            isinstance(item, dict)
-                            and item.get("subscription_id") == args.subscription_id
+                            item.get("subscription_id") == args.subscription_id
                             and item.get("state") != "active"
                         ):
-                            recovered.append(item)
+                            if _subscription_identity(item) not in active_keys:
+                                recovered.append(item)
                             break
                 local_retired = _retire_matching_local(root, watch_request, recovered, args.subscription_id)
                 return _emit(

@@ -424,8 +424,11 @@ def refine_config_from_master(
     proto = normalize_protocol(binding.provider)
     if proto is None:
         return config, client
+    norm_ep = _normalize_api_base(binding.endpoint)
+    if proto == "github" and norm_ep in {"https://github.com", "https://api.github.com"}:
+        norm_ep = ""
     return replace(
-        config, protocol=proto, api_base=_normalize_api_base(binding.endpoint), binding_concrete=True,
+        config, protocol=proto, api_base=norm_ep, binding_concrete=True,
     ), client
 
 

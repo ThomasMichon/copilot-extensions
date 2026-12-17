@@ -439,9 +439,7 @@ class DynamicSubscriptionStore:
         return self._state_root / f"{STATE_FILENAME}.lock"
 
     @contextmanager
-    def _transaction(self) -> Iterator[None]:
-        """Serialize in-process and cross-process mutations with reload and rollback on failure."""
-        lock_path = self._lock_path() if self._persist else None
+    def _acquire_store_lock(self) -> Iterator[None]:
         deadline = getattr(_LOCK_DEADLINE, "value", None)
         if deadline is not None:
             remaining = float(deadline) - time.monotonic()
@@ -450,6 +448,15 @@ class DynamicSubscriptionStore:
         else:
             self._lock.acquire()
         try:
+            yield
+        finally:
+            self._lock.release()
+
+    @contextmanager
+    def _transaction(self) -> Iterator[None]:
+        """Serialize in-process and cross-process mutations with reload and rollback on failure."""
+        lock_path = self._lock_path() if self._persist else None
+        with self._acquire_store_lock():
             if lock_path is not None:
                 with _interprocess_lock(lock_path):
                     self._load_locked()
@@ -466,8 +473,6 @@ class DynamicSubscriptionStore:
                 except BaseException:
                     self._subscriptions = rollback
                     raise
-        finally:
-            self._lock.release()
 
     def reload(self) -> None:
         """Reload persisted state from disk (used on governed ownership transfer)."""
@@ -861,7 +866,7 @@ class DynamicSubscriptionStore:
         ts = time.time() if now is None else float(now)
         repo_cf = repo.casefold() if repo else None
         norm_api = _normalize_api_base(api_base) if api_base is not None else None
-        with self._lock:
+        with self._acquire_store_lock():
             out: list[dict[str, Any]] = []
             for sub in sorted(self._subscriptions.values(), key=lambda s: s.created_at):
                 active = sub.is_active_at(ts)
@@ -888,7 +893,7 @@ class DynamicSubscriptionStore:
         ts = time.time() if now is None else float(now)
         seen: set[tuple[str, int, str, str]] = set()
         out: list[tuple[str, int, Protocol, str]] = []
-        with self._lock:
+        with self._acquire_store_lock():
             for sub in self._subscriptions.values():
                 if not sub.is_active_at(ts) or sub.number is None:
                     continue
@@ -903,7 +908,7 @@ class DynamicSubscriptionStore:
         """Read-only deduplicated active whole-repo demand grouped by provider binding."""
         ts = time.time() if now is None else float(now)
         grouped: dict[tuple[str, str, str], dict[str, Any]] = {}
-        with self._lock:
+        with self._acquire_store_lock():
             for sub in self._subscriptions.values():
                 if not sub.is_active_at(ts):
                     continue

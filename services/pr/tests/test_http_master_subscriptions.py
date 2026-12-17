@@ -392,6 +392,23 @@ def test_http_master_dynamic_subscriptions_enforces_deadline_on_busy_ledger_and_
             assert elapsed < 1.5
         finally:
             server._subscriptions._lock.release()
+
+        # 3. Holding store._lock directly (read-lock contention) also returns 503 within read_deadline_seconds:
+        assert store._lock.acquire(timeout=1.0)
+        try:
+            t2 = time.monotonic()
+            get_req2 = urllib.request.Request(
+                server.url + "/v1/subscriptions",
+                headers={"Authorization": auth_hdr},
+                method="GET",
+            )
+            with pytest.raises(urllib.error.HTTPError) as err_info2:
+                urllib.request.urlopen(get_req2, timeout=5)
+            elapsed2 = time.monotonic() - t2
+            assert err_info2.value.code == 503
+            assert elapsed2 < 1.5
+        finally:
+            store._lock.release()
     finally:
         cb_release.set()
         server.close()

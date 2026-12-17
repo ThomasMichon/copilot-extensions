@@ -359,3 +359,44 @@ def test_federated_round1_fixes_daemon_mirror_identity_cancel_explicit_master_an
         rec_out = json.loads(capsys.readouterr().out)
         assert rec_out["ok"] is True
         assert len(local_store.list_subscriptions(repo="org/retry-cancel", include_retired=False)) == 0
+
+        # Round 3: re-subscribing (incarnation B) with the same selectors protects B's local mirror
+        # when retrying cancellation of retired incarnation A:
+        assert cli.main([
+            "subscribe", "--repo", "org/retry-cancel", "--number", "88",
+            "--scope", "pr", "--perspective", "author",
+            "--master-config", str(retry_cfg), "--json",
+        ]) == 0
+        capsys.readouterr()
+        assert len(local_store.list_subscriptions(repo="org/retry-cancel", include_retired=False)) == 1
+        assert cli.main([
+            "subscriptions", "cancel", retry_id, "--master-config", str(retry_cfg), "--json",
+        ]) == 1
+        capsys.readouterr()
+        assert len(local_store.list_subscriptions(repo="org/retry-cancel", include_retired=False)) == 1
+
+    # Round 3: refine_config_from_master normalizes public GitHub https://api.github.com alias to "":
+    from types import SimpleNamespace
+    from agent_pull_requests.standalone_subscriptions import refine_config_from_master
+
+    class _FakePublicGithubClient:
+        def resolve_target(self, _repo: str) -> str:
+            return "pub"
+
+        def supports_dynamic_subscriptions(self) -> bool:
+            return False
+
+        def _binding(self, _target: str) -> Any:
+            return SimpleNamespace(provider="github", endpoint="https://api.github.com")
+
+    monkeypatch.setattr(
+        "agent_pull_requests.master_cli.resolve_client_for_args",
+        lambda *_a, **_k: _FakePublicGithubClient(),
+    )
+    refined, _ = refine_config_from_master(
+        SimpleNamespace(protocol=None, api_base=None, master_config=None),
+        "owner/public-repo",
+        ResolvedRepoConfig(repo="owner/public-repo", protocol="github", perspective="author", binding_concrete=False),
+        state_root=local_state,
+    )
+    assert refined.protocol == "github" and refined.api_base == "" and refined.binding_concrete is True
