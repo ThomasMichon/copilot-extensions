@@ -254,48 +254,82 @@ def route_prompt(
     return parse_verdict(parsed)
 
 
+def _parse_dispatch_endpoint_spec(spec: str) -> str:
+    """Parse an agent-dispatch endpoint spec (e.g. ``tcp:127.0.0.1:19848``) to a base URL."""
+    cleaned = spec.strip()
+    if not cleaned:
+        return ""
+    if cleaned.startswith(("http://", "https://")):
+        return cleaned.rstrip("/")
+    if cleaned.startswith("tcp:"):
+        host_port = cleaned[4:].strip()
+        if ":" in host_port:
+            return f"http://{host_port}".rstrip("/")
+    return ""
+
+
 def resolve_dispatch_endpoint(config_dir: Path | None = None) -> tuple[str, str]:
-    """Resolve ``(dispatch_url, bearer_token)`` via env, active.json, or endpoint.json.
+    """Resolve ``(dispatch_url, bearer_token)`` honoring selected install/routing/run dirs.
 
     Mirrors ``agent_dispatch.config.client_url()`` discovery order without
     importing the sibling plugin:
       1. ``AGENT_DISPATCH_URL`` env override
-      2. Active zdd routing table (``active.json`` -> ``active.port``)
-      3. ``AGENT_DISPATCH_ENDPOINT`` / ``endpoint.json`` rendezvous file
-      4. Legacy fallback ``http://127.0.0.1:9847``
+      2. Active zdd routing table under ``AGENT_DISPATCH_ROUTING_DIR`` (or
+         selected ``AGENT_DISPATCH_INSTALL_DIR`` / ``config_dir``): ``active.json``
+      3. ``AGENT_DISPATCH_ENDPOINT`` spec (e.g. ``tcp:127.0.0.1:19848``)
+      4. ``<run_dir>/endpoint.json`` (``AGENT_DISPATCH_RUN_DIR`` or install root)
+         carrying ``{"transport": "tcp", "endpoint": "tcp:host:port"}``
+      5. Legacy fallback ``http://127.0.0.1:9847``
     """
     env_url = (os.environ.get("AGENT_DISPATCH_URL") or "").strip().rstrip("/")
     env_token = (os.environ.get("AGENT_DISPATCH_TOKEN") or "").strip()
 
-    base_dir = config_dir or (Path.home() / ".agent-dispatch")
+    env_install = (os.environ.get("AGENT_DISPATCH_INSTALL_DIR") or "").strip()
+    install_root = (
+        Path(env_install).expanduser()
+        if env_install
+        else (config_dir if config_dir is not None else (Path.home() / ".agent-dispatch"))
+    )
+    env_routing = (os.environ.get("AGENT_DISPATCH_ROUTING_DIR") or "").strip()
+    routing_root = Path(env_routing).expanduser() if env_routing else install_root
+    env_run = (os.environ.get("AGENT_DISPATCH_RUN_DIR") or "").strip()
+    run_root = Path(env_run).expanduser() if env_run else install_root
+
     url = env_url
     token = env_token
 
     if not url:
-        active_file = base_dir / "active.json"
+        active_file = routing_root / "active.json"
         try:
             active_doc = json.loads(active_file.read_text(encoding="utf-8"))
             if isinstance(active_doc, Mapping):
                 active_node = active_doc.get("active")
-                port = active_node.get("port") if isinstance(active_node, Mapping) else None
-                if isinstance(port, int) and 1 <= port <= 65535:
-                    url = f"http://127.0.0.1:{port}"
+                if isinstance(active_node, Mapping):
+                    raw_u = active_node.get("url")
+                    port = active_node.get("port")
+                    if isinstance(raw_u, str) and raw_u.strip():
+                        url = raw_u.strip().rstrip("/")
+                    elif isinstance(port, int) and 1 <= port <= 65535:
+                        url = f"http://127.0.0.1:{port}"
         except (OSError, ValueError):
             pass
 
     if not url:
-        ep_env = (os.environ.get("AGENT_DISPATCH_ENDPOINT") or "").strip()
-        ep_file = Path(ep_env) if ep_env else (base_dir / "endpoint.json")
+        ep_spec = (os.environ.get("AGENT_DISPATCH_ENDPOINT") or "").strip()
+        if ep_spec:
+            url = _parse_dispatch_endpoint_spec(ep_spec)
+
+    if not url:
+        ep_file = run_root / "endpoint.json"
         try:
             ep_doc = json.loads(ep_file.read_text(encoding="utf-8"))
             if isinstance(ep_doc, Mapping):
-                raw_url = ep_doc.get("url")
-                port = ep_doc.get("port")
-                host = str(ep_doc.get("host") or "127.0.0.1")
-                if isinstance(raw_url, str) and raw_url.strip():
-                    url = raw_url.strip().rstrip("/")
-                elif isinstance(port, int) and 1 <= port <= 65535:
-                    url = f"http://{host}:{port}"
+                transport = str(ep_doc.get("transport") or "").strip().lower()
+                endpoint_val = ep_doc.get("endpoint")
+                if transport == "tcp" and isinstance(endpoint_val, str):
+                    url = _parse_dispatch_endpoint_spec(endpoint_val)
+                elif not transport and isinstance(endpoint_val, str):
+                    url = _parse_dispatch_endpoint_spec(endpoint_val)
         except (OSError, ValueError):
             pass
 
@@ -304,7 +338,7 @@ def resolve_dispatch_endpoint(config_dir: Path | None = None) -> tuple[str, str]
 
     if not token:
         for fname in ("token", "auth.yaml"):
-            fpath = base_dir / fname
+            fpath = install_root / fname
             try:
                 text = fpath.read_text(encoding="utf-8")
             except OSError:

@@ -512,16 +512,35 @@ def test_omnibox_invalidation_disambig_guard_offline_route_coalescing_and_picker
                 },
             ]
 
-            # Admission checks refuse read-only and stopped managed-child rows
-            picker._handle_omnibox_result(
-                OmniboxResult("route-existing", "Hi", "ro-wt-7777", None)
+            # Admission checks refuse read-only, stopped managed-child, and live mux_live rows
+            # while retaining _omnibox_last_prompt for reopening Ctrl+P
+            picker.data.append(
+                {
+                    "raw": {"id": "live-wt-6666", "status": "active", "title": "Fix steward tests"},
+                    "id4": "6666",
+                    "machine": "Local",
+                    "env": "WSL",
+                    "title": "Fix steward tests",
+                    "mux_live": True,
+                    "source_kind": "machine-ssh",
+                }
             )
             picker._handle_omnibox_result(
-                OmniboxResult("route-existing", "Hi", "child-wt-8888", None)
+                OmniboxResult("route-existing", "Draft RO", "ro-wt-7777", None)
             )
+            assert getattr(picker, "_omnibox_last_prompt", "") == "Draft RO"
+            picker._handle_omnibox_result(
+                OmniboxResult("route-existing", "Draft Child", "child-wt-8888", None)
+            )
+            assert getattr(picker, "_omnibox_last_prompt", "") == "Draft Child"
+            picker._handle_omnibox_result(
+                OmniboxResult("route-existing", "Draft Live", "live-wt-6666", None)
+            )
+            assert getattr(picker, "_omnibox_last_prompt", "") == "Draft Live"
             assert app_ops.result is None
 
-            # Steward without loaded steward retains prompt and does NOT exit
+            # Steward NEVER selects an ordinary worktree titled "Fix steward tests"
+            # without explicit role/identity; retains prompt and does NOT exit
             picker._handle_omnibox_result(
                 OmniboxResult("steward-answer", "What is the fleet status?", None, None)
             )
@@ -581,28 +600,47 @@ def test_dispatch_endpoint_discovery_repo_lane_and_review_mode_refusal(
     monkeypatch.delenv("AGENT_DISPATCH_URL", raising=False)
     monkeypatch.delenv("AGENT_DISPATCH_TOKEN", raising=False)
     monkeypatch.delenv("AGENT_DISPATCH_ENDPOINT", raising=False)
+    monkeypatch.delenv("AGENT_DISPATCH_INSTALL_DIR", raising=False)
+    monkeypatch.delenv("AGENT_DISPATCH_ROUTING_DIR", raising=False)
+    monkeypatch.delenv("AGENT_DISPATCH_RUN_DIR", raising=False)
 
-    # 1. Dispatch active.json (active.port) + auth.yaml discovery
-    disp_dir = tmp_path / "dispatch-active"
-    disp_dir.mkdir()
-    (disp_dir / "active.json").write_text(
+    # 1. Selected install/routing dir takes precedence over legacy dir
+    legacy_dir = tmp_path / "legacy-dispatch"
+    legacy_dir.mkdir()
+    (legacy_dir / "active.json").write_text(
+        json.dumps({"active": {"port": 11111}}), encoding="utf-8"
+    )
+    (legacy_dir / "auth.yaml").write_text("token: 'legacy-tok'\n", encoding="utf-8")
+
+    selected_dir = tmp_path / "selected-dispatch"
+    selected_dir.mkdir()
+    (selected_dir / "active.json").write_text(
         json.dumps({"active": {"port": 19847}}), encoding="utf-8"
     )
-    (disp_dir / "auth.yaml").write_text("token: 'disp-tok'\n", encoding="utf-8")
-    durl, dtok = oc.resolve_dispatch_endpoint(config_dir=disp_dir)
+    (selected_dir / "auth.yaml").write_text("token: 'disp-tok'\n", encoding="utf-8")
+    monkeypatch.setenv("AGENT_DISPATCH_INSTALL_DIR", str(selected_dir))
+    durl, dtok = oc.resolve_dispatch_endpoint(config_dir=legacy_dir)
     assert durl == "http://127.0.0.1:19847"
     assert dtok == "disp-tok"
 
-    # 2. Dispatch endpoint.json fallback
+    # 2. Provider-shaped <run_dir>/endpoint.json (transport/endpoint) + AGENT_DISPATCH_ENDPOINT spec
     ep_dir = tmp_path / "dispatch-ep"
     ep_dir.mkdir()
     (ep_dir / "endpoint.json").write_text(
-        json.dumps({"host": "127.0.0.1", "port": 19848}), encoding="utf-8"
+        json.dumps({"transport": "tcp", "endpoint": "tcp:127.0.0.1:19848"}),
+        encoding="utf-8",
     )
     (ep_dir / "token").write_text("file-tok\n", encoding="utf-8")
-    durl2, dtok2 = oc.resolve_dispatch_endpoint(config_dir=ep_dir)
+    monkeypatch.setenv("AGENT_DISPATCH_INSTALL_DIR", str(ep_dir))
+    durl2, dtok2 = oc.resolve_dispatch_endpoint()
     assert durl2 == "http://127.0.0.1:19848"
     assert dtok2 == "file-tok"
+
+    monkeypatch.setenv("AGENT_DISPATCH_ENDPOINT", "tcp:127.0.0.1:19850")
+    durl3, _ = oc.resolve_dispatch_endpoint()
+    assert durl3 == "http://127.0.0.1:19850"
+    monkeypatch.delenv("AGENT_DISPATCH_ENDPOINT", raising=False)
+    monkeypatch.delenv("AGENT_DISPATCH_INSTALL_DIR", raising=False)
 
     # 3. queue_dispatch_task rejects missing repo lane and sends repo + dedup_key
     with pytest.raises(ValueError, match="repo"):
@@ -660,3 +698,82 @@ def test_dispatch_endpoint_discovery_repo_lane_and_review_mode_refusal(
     )
     assert called == []
     assert len(notices) == 1
+
+    # 5. Focused Cancel button + Enter cancels (does NOT submit) even with confirmable verdict,
+    #    and read-only review mode keeps OmniboxScreen offline without calling live bridge.
+    async def _run_cancel_and_review() -> None:
+        modal = OmniboxScreen(route_fn=lambda _p: _sample_verdict())
+        host = _Host(modal)
+        async with host.run_test() as pilot:
+            modal.query_one("#omnibox-prompt", Input).value = "Do not submit"
+            await pilot.press("enter")
+            for _ in range(30):
+                if modal._verdict is not None:
+                    break
+                await asyncio.sleep(0.02)
+            await pilot.pause()
+            assert modal.query_one("#omnibox-confirm-btn", Button).disabled is False
+            modal.query_one("#omnibox-cancel-btn", Button).focus()
+            await pilot.pause()
+            await pilot.press("enter")
+            await pilot.pause()
+        assert host.result is None
+
+        # Read-only review mode in PickerApp forces offline classification (no live bridge POST)
+        bridge_posts: list[str] = []
+        monkeypatch.setattr(
+            urllib.request,
+            "urlopen",
+            lambda req, **_kw: bridge_posts.append(str(req.full_url)),
+        )
+        monkeypatch.setattr(picker_review, "active", lambda: True)
+        from types import SimpleNamespace
+
+        monkeypatch.setattr(
+            picker_review, "current", lambda: SimpleNamespace(candidate="cand-1")
+        )
+
+        class _RoSource:
+            LOCAL = ("Local", "WSL")
+            LOCAL_LABEL = "Local"
+
+            def machines(self) -> list[tuple[str, str]]:
+                return [("Local", "WSL")]
+
+            def load(self) -> list[dict[str, Any]]:
+                return []
+
+            def bucket(
+                self, rows: list[dict[str, Any]]
+            ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+                return (rows, [], [])
+
+            def for_machine(
+                self, rows: list[dict[str, Any]], _m: str, _e: str
+            ) -> list[dict[str, Any]]:
+                return rows
+
+            def is_local(self, _m: str, _e: str) -> bool:
+                return True
+
+        ro_app = PickerApp(_RoSource(), live=False, mock_mode=True)
+        async with ro_app.run_test() as pilot:
+            await pilot.pause()
+            await pilot.press("ctrl+p")
+            await pilot.pause()
+            assert isinstance(ro_app.screen, OmniboxScreen)
+            ro_app.screen.query_one("#omnibox-prompt", Input).value = "Review probe"
+            await pilot.press("enter")
+            for _ in range(30):
+                if isinstance(ro_app.screen, OmniboxScreen) and ro_app.screen._verdict is not None:
+                    break
+                await asyncio.sleep(0.02)
+            await pilot.pause()
+            assert isinstance(ro_app.screen, OmniboxScreen)
+            assert ro_app.screen._verdict is not None
+            assert "read_only_review_mode" in ro_app.screen._verdict.gate_reasons
+            await pilot.press("escape")
+            await pilot.pause()
+        assert bridge_posts == []
+
+    asyncio.run(_run_cancel_and_review())

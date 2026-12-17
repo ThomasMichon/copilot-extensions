@@ -206,7 +206,11 @@ class OmniboxScreen(ModalScreen[OmniboxResult | None]):  # type: ignore[misc]
                         btn.focus()
                     event.stop()
                     return
-            if key == "enter" and not isinstance(focused, Select) and self._can_confirm():
+            if (
+                key == "enter"
+                and not isinstance(focused, (Select, Button))
+                and self._can_confirm()
+            ):
                 self._confirm()
                 event.stop()
                 return

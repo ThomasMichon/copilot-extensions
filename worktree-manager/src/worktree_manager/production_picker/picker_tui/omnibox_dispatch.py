@@ -12,19 +12,52 @@ from collections.abc import Callable
 from typing import Any
 
 from ... import picker_review
-from .omnibox_client import OmniboxResult, queue_dispatch_task
+from .omnibox_client import OmniboxResult, degraded_verdict, queue_dispatch_task
 from .omnibox_screen import OmniboxScreen
 
 QueueFn = Callable[..., dict[str, Any]]
 
 
 def admit_worktree_resume(rec: dict[str, Any]) -> str | None:
-    """Apply the same resume admission gates as ``_resume_embodied_worktree_cli``."""
+    """Apply admission gates for seeded cold-session Resume delivery.
+
+    Seeded Resume only supports cold ``machine-ssh`` worktrees (never
+    provider-backed read-only rows, sessionless managed children, or already
+    live ``mux_live`` sessions).
+    """
     if rec.get("source_kind") != "machine-ssh":
         return "provider-backed worktrees are read-only"
     if rec.get("managed_child") and not rec.get("mux_live"):
         return "workspace has no session here; navigate to its controller or Refresh"
+    if rec.get("mux_live"):
+        return "target worktree already has a live session; open it directly instead of cold Resume"
     return None
+
+
+def _resolve_explicit_steward(picker: Any) -> tuple[dict[str, Any] | None, str]:
+    """Resolve a designated steward worktree by explicit ID/role, never title substring."""
+    rows = [r for r in (getattr(picker, "data", ()) or ()) if isinstance(r, dict)]
+    explicit_id = getattr(picker, "_omnibox_steward_worktree_id", None)
+    if isinstance(explicit_id, str) and explicit_id.strip():
+        target = explicit_id.strip()
+        matches = [r for r in rows if str((r.get("raw") or {}).get("id") or "") == target]
+        if len(matches) == 1:
+            return matches[0], ""
+        return None, f"designated steward worktree {target!r} is not loaded"
+
+    role_matches = []
+    for row in rows:
+        raw_obj = row.get("raw")
+        raw: dict[str, Any] = raw_obj if isinstance(raw_obj, dict) else {}
+        role = str(row.get("role") or raw.get("role") or "").strip().lower()
+        charter = str(row.get("charter") or raw.get("charter") or "").strip().lower()
+        if role == "steward" or charter == "fleet-steward":
+            role_matches.append(row)
+    if len(role_matches) == 1:
+        return role_matches[0], ""
+    if len(role_matches) > 1:
+        return None, "multiple steward worktrees are loaded; select one explicitly"
+    return None, "no steward worktree with explicit role/identity is loaded"
 
 
 class PickerScreenOmniboxMixin:
@@ -66,6 +99,9 @@ class PickerScreenOmniboxMixin:
         picker: Any = self
         outcome = result.outcome
         prompt = result.prompt
+        # Retain confirmed prompt up front so any refused route/steward/queue
+        # preserves the draft when Ctrl+P is reopened; cleared on success.
+        picker._omnibox_last_prompt = prompt
 
         if outcome == "create-worktree":
             tm, te = picker.create_target()
@@ -80,7 +116,8 @@ class PickerScreenOmniboxMixin:
                 decision["is_local"] = picker.src.is_local(tm, te)
             except RuntimeError as exc:
                 decision.update(deferred=True, reason=str(exc))
-            picker._decide(decision, surface="omnibox")
+            if picker._decide(decision, surface="omnibox") is not False:
+                picker._omnibox_last_prompt = ""
             return
 
         if outcome == "route-existing":
@@ -97,7 +134,8 @@ class PickerScreenOmniboxMixin:
                 picker.notify(f"Omnibox route refused: {refusal}", severity="error")
                 return
             resume_decision = picker._resume_decision(rec, seed_prompt=prompt)
-            picker._decide(resume_decision, surface="omnibox")
+            if picker._decide(resume_decision, surface="omnibox") is not False:
+                picker._omnibox_last_prompt = ""
             return
 
         if outcome == "queue-task":
@@ -151,29 +189,21 @@ class PickerScreenOmniboxMixin:
             picker._run_bg("Queue dispatch task", _work, _done, quiet=True)
             return
 
-        # Outcome 3: steward-answer — route only to an admitted loaded steward
-        # worktree; never exit with an unsupported launcher action.
-        steward_rec: dict[str, Any] | None = None
-        for row in getattr(picker, "data", ()) or ():
-            if not isinstance(row, dict):
-                continue
-            title = str(row.get("title") or "").lower()
-            if "steward" in title:
-                steward_rec = row
-                break
+        # Outcome 3: steward-answer — resolve only by explicit identity/role
+        # (never title substring); retain prompt cleanly when unavailable.
+        steward_rec, steward_err = _resolve_explicit_steward(picker)
         if steward_rec is not None:
             refusal = admit_worktree_resume(steward_rec)
             if refusal is not None:
-                picker._omnibox_last_prompt = prompt
                 picker.notify(f"Steward route refused: {refusal}", severity="error")
                 return
             steward_decision = picker._resume_decision(steward_rec, seed_prompt=prompt)
-            picker._decide(steward_decision, surface="omnibox")
+            if picker._decide(steward_decision, surface="omnibox") is not False:
+                picker._omnibox_last_prompt = ""
             return
 
-        picker._omnibox_last_prompt = prompt
         picker.notify(
-            "No steward worktree loaded — prompt retained; press Ctrl+P to route or queue.",
+            f"Steward unavailable ({steward_err}) — prompt retained; press Ctrl+P to adjust.",
             severity="warning",
         )
 
@@ -182,6 +212,8 @@ class PickerScreenOmniboxMixin:
         if isinstance(picker.app.screen, OmniboxScreen):
             return
         route_fn = getattr(picker, "_omnibox_route_fn", None)
+        if route_fn is None and picker_review.active():
+            route_fn = lambda _p: degraded_verdict("read_only_review_mode")  # noqa: E731
         queue_fn = getattr(picker, "_omnibox_queue_fn", None)
         last_prompt = str(getattr(picker, "_omnibox_last_prompt", "") or "")
         picker.app.push_screen(
