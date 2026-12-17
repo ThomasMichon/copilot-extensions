@@ -861,7 +861,7 @@ def _cmd_ui(args: argparse.Namespace) -> None:
 
 def register_service_start_commands(sub: argparse._SubParsersAction[Any]) -> None:
     from .diagnostic_logs import register_log_commands
-    from .federation_hub_app import register_hub_command
+    from .federation_hub_cli import register_hub_command
 
     register_log_commands(sub)
     register_hub_command(sub)

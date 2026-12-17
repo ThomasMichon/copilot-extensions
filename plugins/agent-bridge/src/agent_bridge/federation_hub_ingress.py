@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 from collections.abc import AsyncIterator
@@ -115,9 +116,20 @@ async def spoke_ws_ingress(ws: WebSocket) -> None:
         ack = store.register_spoke(hello_frame)
         bound_spoke_id = spoke_id
         bound_epoch = epoch
+        ws_exiting = False
+
+        async def _close_dropped_ws() -> None:
+            with contextlib.suppress(Exception):
+                await ws.close(code=1011, reason="RPC transport dropped")
 
         def _on_drop() -> None:
             store.mark_disconnected(bound_spoke_id, epoch=bound_epoch)
+            if not ws_exiting:
+                with contextlib.suppress(RuntimeError):
+                    asyncio.get_running_loop().create_task(
+                        _close_dropped_ws(),
+                        name=f"close-dropped-spoke-ws-{bound_spoke_id}",
+                    )
 
         conn = rpc.register_connection(spoke_id, epoch, _send_json, on_drop=_on_drop)
         await _send_json(ack.model_dump(mode="json"))
@@ -156,6 +168,7 @@ async def spoke_ws_ingress(ws: WebSocket) -> None:
     except Exception:
         log.warning("Spoke WS error for %s", spoke_id, exc_info=True)
     finally:
+        ws_exiting = True
         if spoke_id is not None and conn is not None:
             if rpc.unregister_connection(spoke_id, connection=conn):
                 store.mark_disconnected(spoke_id, epoch=epoch)

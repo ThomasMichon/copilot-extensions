@@ -102,6 +102,8 @@ class FederationRpcRouter:
         self._fail_pending_for_spoke(
             spoke_id, f"Spoke {spoke_id!r} replaced epoch {current.epoch} with {new_epoch}"
         )
+        if current.on_drop is not None:
+            current.on_drop()
         return True
 
     def open_sse_command_channel(

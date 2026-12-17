@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import threading
 from pathlib import Path
@@ -528,3 +529,125 @@ def test_http_hello_invalidates_prior_epoch_rpc_and_paging_translates_before_cur
             )
             assert after_ep2.status_code == 503
             assert after_ep2.json()["detail"]["reason"] == "spoke_disconnected"
+
+
+def test_fast_read_cli_parsers_avoid_importing_hub_server_modules(tmp_path: Path) -> None:
+    """Fast-read status/version parsers must not eagerly import federation hub or FastAPI."""
+    import os
+    import subprocess
+    import sys
+
+    cfg_dir = tmp_path / "bridge-cfg"
+    cfg_dir.mkdir()
+    (cfg_dir / "config.yaml").write_text("port: 9280\nbind: 127.0.0.1\n", encoding="utf-8")
+    (cfg_dir / "auth.yaml").write_text("token: test-tok\n", encoding="utf-8")
+
+    probe = (
+        "import json, sys\n"
+        "import agent_bridge.__main__ as m\n"
+        "for verb in ('status', 'version'):\n"
+        "    parser = m._build_fast_read_parser(verb)\n"
+        "    parser.parse_args([verb])\n"
+        "forbidden = [\n"
+        "    mod for mod in (\n"
+        "        'fastapi', 'starlette', 'uvicorn', 'pydantic',\n"
+        "        'agent_bridge.federation_hub_app',\n"
+        "        'agent_bridge.federation_hub_routes',\n"
+        "        'agent_bridge.federation_hub_ingress',\n"
+        "        'agent_bridge.federation_store',\n"
+        "    ) if mod in sys.modules\n"
+        "]\n"
+        "print(json.dumps({'forbidden': forbidden}))\n"
+    )
+    env = {
+        **os.environ,
+        "AGENT_BRIDGE_CONFIG_DIR": str(cfg_dir),
+        "AGENT_BRIDGE_NO_ROUTING_TABLE": "1",
+    }
+    completed = subprocess.run(
+        [sys.executable, "-X", "utf8", "-c", probe],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+    )
+    assert json.loads(completed.stdout)["forbidden"] == []
+
+
+def test_ws_rpc_send_timeout_closes_transport_and_recovers_on_reconnect() -> None:
+    """A WS send timeout closes that exact socket so the spoke reconnects and RPC recovers."""
+    app = create_hub_app(_make_hub_config(rpc_timeout_s=0.15))
+    caller_hdrs = build_federation_auth_headers("caller-tok-123")
+    spoke_hdrs = build_federation_auth_headers("spoke-a-tok")
+
+    with TestClient(app) as client:
+        with client.websocket_connect("/api/v1/federation/ws", headers=spoke_hdrs) as ws1:
+            ws1.send_text(HelloFrame(spoke_id="spoke-a", epoch="ep-1").model_dump_json())
+            assert json.loads(ws1.receive_text())["type"] == "hello_ack"
+            ws1.send_text(
+                SnapshotFrame(
+                    spoke_id="spoke-a",
+                    epoch="ep-1",
+                    sessions=[{"session_id": "sess-1", "status": "idle"}],
+                ).model_dump_json()
+            )
+            ws1.send_text(PingFrame(spoke_id="spoke-a").model_dump_json())
+            assert json.loads(ws1.receive_text())["type"] == "pong"
+
+            # Simulate a wedged/backpressured WS send on the active connection.
+            conn = app.state.hub_rpc._connections["spoke-a"]
+
+            async def _stalled_send(_payload: dict[str, Any]) -> None:
+                await asyncio.sleep(60.0)
+
+            conn.send_frame = _stalled_send
+
+            timed_out = client.post(
+                "/api/v1/sessions/sess-1/turns",
+                headers=caller_hdrs,
+                json={"prompt": "stalled"},
+            )
+            assert timed_out.status_code == 504
+
+            # The hub must actively close the timed-out WS rather than leaving it open.
+            with pytest.raises(WebSocketDisconnect):
+                ws1.receive_text()
+
+        # Reconnect over WS and verify interactive RPC recovers cleanly.
+        with client.websocket_connect("/api/v1/federation/ws", headers=spoke_hdrs) as ws2:
+            ws2.send_text(HelloFrame(spoke_id="spoke-a", epoch="ep-2").model_dump_json())
+            assert json.loads(ws2.receive_text())["type"] == "hello_ack"
+            ws2.send_text(
+                SnapshotFrame(
+                    spoke_id="spoke-a",
+                    epoch="ep-2",
+                    sessions=[{"session_id": "sess-1", "status": "idle"}],
+                ).model_dump_json()
+            )
+            ws2.send_text(PingFrame(spoke_id="spoke-a").model_dump_json())
+            assert json.loads(ws2.receive_text())["type"] == "pong"
+
+            holder: dict[str, Any] = {}
+
+            def _call() -> None:
+                r = client.post(
+                    "/api/v1/sessions/sess-1/turns",
+                    headers=caller_hdrs,
+                    json={"prompt": "recovered"},
+                )
+                holder["status"] = r.status_code
+                holder["body"] = r.json()
+
+            t = threading.Thread(target=_call)
+            t.start()
+            req = json.loads(ws2.receive_text())
+            ws2.send_text(
+                RpcResponseFrame(
+                    rpc_id=req["rpc_id"],
+                    status_code=200,
+                    body={"turn": "ok"},
+                ).model_dump_json()
+            )
+            t.join(timeout=5.0)
+            assert holder == {"status": 200, "body": {"turn": "ok"}}
