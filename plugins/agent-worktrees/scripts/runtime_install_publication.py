@@ -73,6 +73,7 @@ def declared_copies(
 
     for name in ("resolve-runtime.ps1", "resolve-runtime.sh"):
         add(content / "scripts" / name, root / "bin" / name, shell == "sh", required=True)
+    add(content / "bin" / "terminal-launch.ps1", root / "bin" / "terminal-launch.ps1", False)
     if scope == "wrappers":
         for name in HOOKS:
             source = (content / "src/agent_worktrees" if name == "native_source_context.py"

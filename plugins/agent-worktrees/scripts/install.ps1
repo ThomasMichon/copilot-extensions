@@ -3630,6 +3630,11 @@ function Deploy-RuntimeResolvers {
         Publish-RuntimeFile $src $dst
         Write-ServiceOk "Runtime resolver: $resolver"
     }
+    $terminalHostSrc = Join-Path $PluginDir 'bin\terminal-launch.ps1'
+    if (Test-Path -LiteralPath $terminalHostSrc -PathType Leaf) {
+        Publish-RuntimeFile $terminalHostSrc (Join-Path $BinDir 'terminal-launch.ps1')
+        Write-ServiceOk 'Runtime terminal host: terminal-launch.ps1'
+    }
     return $true
 }
 

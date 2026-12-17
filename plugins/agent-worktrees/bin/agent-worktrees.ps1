@@ -75,6 +75,8 @@ function Get-AwTerminalHost {
         $hostScript = Join-Path $payload 'bin\terminal-launch.ps1'
         if (Test-Path -LiteralPath $hostScript -PathType Leaf) { return $hostScript }
     }
+    $runtimeHost = Join-Path $_root 'bin\terminal-launch.ps1'
+    if (Test-Path -LiteralPath $runtimeHost -PathType Leaf) { return $runtimeHost }
     return $null
 }
 function Test-AwInteractiveConsole {

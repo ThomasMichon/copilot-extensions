@@ -2775,6 +2775,10 @@ deploy_runtime_resolvers() {
         _publish_runtime_file "$src" "$BIN_DIR/$resolver" || return 1
         ok "Runtime resolver: $resolver"
     done
+    if [[ -f "$PLUGIN_DIR/bin/terminal-launch.ps1" ]]; then
+        _publish_runtime_file "$PLUGIN_DIR/bin/terminal-launch.ps1" "$BIN_DIR/terminal-launch.ps1" 0 || return 1
+        ok "Runtime terminal host: terminal-launch.ps1"
+    fi
 }
 
 deploy_wrappers() {
