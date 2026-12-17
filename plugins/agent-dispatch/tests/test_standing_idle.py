@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 
 from agent_dispatch.assignment_local_standing import LocalStandingRelationshipWriter
+from agent_dispatch.overrides import StandingAttachmentSelector, set_standing_attachment_deny
 from agent_dispatch.queue import TaskQueue
 from agent_dispatch.queue_common import Task
 from agent_dispatch.standing_recovery_driver import _NativeOwner
@@ -39,10 +40,21 @@ def observe_idle(
         response = qualify(owner, participant, automatic=automatic)
         if fault == "hold-race":
             fixture.queue.set_hold(fixture.task.id, reason="operator hold", actor="operator")
+        elif fault == "policy-race":
+            declaration = fixture.declaration
+            set_standing_attachment_deny(
+                fixture.config.overrides_path,
+                StandingAttachmentSelector(
+                    declaration.namespace,
+                    declaration.charter_key,
+                    declaration.lane_key,
+                ),
+                reason="operator hold",
+            )
         return {
             **response,
             "status": "idle",
-            "at_rest": True,
+            "at_rest": False,
             "quiescent": fault != "busy",
             "stopping": False,
             "target_type": "local",
@@ -87,7 +99,7 @@ def test_idle_posture_is_durable_and_retains_the_exact_pairing(
     assert not any("resume" in command or "stop" in command for command in local.calls)
 
 
-@pytest.mark.parametrize("fault", ["busy", "hold-race", "stale-head", "unknown"])
+@pytest.mark.parametrize("fault", ["busy", "hold-race", "policy-race", "stale-head", "unknown"])
 def test_idle_park_fails_closed_without_losing_original_custody(
     local: SimpleNamespace,
     fault: str,
@@ -107,6 +119,8 @@ def test_idle_park_fails_closed_without_losing_original_custody(
             f"/tasks/{paired.id}/standing/idle-posture", json=expected, headers=CONTROL
         )
         assert response.status_code == 409, response.text
+        if fault == "policy-race":
+            assert "denied locally" in response.text
     current = local.queue.get(paired.id)
     assert current.standing_revision == paired.standing_revision
     assert current.standing_charter == paired.standing_charter
