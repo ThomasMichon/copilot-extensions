@@ -523,3 +523,105 @@ def test_http_master_returns_503_on_relay_saturation_and_preserves_partial_dedup
             thread.join(timeout=5)
 
     assert len(receiver.received) == 4
+
+
+def test_http_master_close_reports_unsettled_relay_and_handles_concurrent_shutdown() -> None:
+    secret = "wh-close-secret-123"
+    reader = _StubReader("example")
+    gate = threading.Event()
+    entered = threading.Event()
+
+    def slow_token(_rule: Any, _timeout: float) -> str:
+        entered.set()
+        gate.wait(timeout=5.0)
+        return "gho_close_tok"
+
+    with _MockGitHubReceiver() as receiver:
+        relay_cfg = WebhookRelayConfig.parse(
+            {
+                "schema": WEBHOOK_RELAY_SCHEMA,
+                "version": 1,
+                "max_concurrent_dispatches": 1,
+                "rules": [
+                    {
+                        "id": "r-close",
+                        "target": "example",
+                        "match": {
+                            "event": "pull_request_review",
+                            "repository": "octocat/example",
+                        },
+                        "dispatch": {
+                            "provider": "github",
+                            "kind": "repository_dispatch",
+                            "repository": "octocat/example",
+                            "api_base": receiver.url,
+                            "event_type": "close-test",
+                            "cooldown_seconds": 0.0,
+                        },
+                    }
+                ],
+            },
+            require_credential_command=False,
+            allow_loopback_http=True,
+        )
+        server = HttpMasterServer(
+            HttpMasterConfig(
+                namespace="pr-master-ns",
+                targets=("example",),
+                host="127.0.0.1",
+                port=0,
+                require_capability=False,
+                webhook_secret=secret,
+                webhook_relay_config=relay_cfg,
+            ),
+            lambda _t: reader,
+        )
+        assert server._webhook_relay is not None
+        server._webhook_relay._token_provider = slow_token
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            body = json.dumps(
+                {
+                    "action": "submitted",
+                    "pull_request": {"number": 9},
+                    "repository": {"full_name": "octocat/example"},
+                }
+            ).encode()
+            req = urllib.request.Request(
+                server.url + "/v1/webhooks/example",
+                data=body,
+                method="POST",
+                headers={
+                    "Content-Type": "application/json",
+                    "X-GitHub-Event": "pull_request_review",
+                    "X-GitHub-Delivery": "close-1",
+                    "X-Hub-Signature-256": f"sha256={_hmac_hex(secret, body)}",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                assert resp.status == 202
+            assert entered.wait(timeout=5.0)
+
+            # Bounded close() returns False when worker outlives shutdown timeout.
+            assert server.close(relay_timeout=0.15) is False
+
+            # Concurrent retry close() after worker unblocks settles cleanly (True).
+            gate.set()
+            results: list[bool] = []
+
+            def _sig_close() -> None:
+                results.append(server.close(relay_timeout=5.0))
+
+            sig_thread = threading.Thread(target=_sig_close)
+            sig_thread.start()
+            main_settled = server.close(relay_timeout=5.0)
+            sig_thread.join(timeout=5.0)
+            assert main_settled is True
+            assert results == [True]
+        finally:
+            gate.set()
+            server.close(relay_timeout=5.0)
+            thread.join(timeout=5)
+
+    assert receiver.received == []

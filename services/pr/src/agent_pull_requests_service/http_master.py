@@ -831,12 +831,30 @@ class HttpMasterServer:
     def serve_forever(self) -> None:
         self._httpd.serve_forever()
 
-    def close(self) -> None:
+    def close(self, *, relay_timeout: float | None = None) -> bool:
         self._stopping.set()
         self._httpd.shutdown()
         self._httpd.server_close()
         if self._owns_webhook_relay and self._webhook_relay is not None:
-            self._webhook_relay.close()
+            if relay_timeout is not None:
+                effective_timeout = relay_timeout
+            elif self.config.webhook_relay_config is not None:
+                max_rule = max(
+                    (r.dispatch.timeout_seconds for r in self.config.webhook_relay_config.rules),
+                    default=5.0,
+                )
+                effective_timeout = max(5.0, max_rule + 5.0)
+            else:
+                effective_timeout = 5.0
+            settled = bool(self._webhook_relay.close(timeout=effective_timeout))
+            if not settled:
+                print(
+                    "agent-pull-requests-service: serve-master webhook relay did not "
+                    "settle before shutdown timeout",
+                    file=sys.stderr,
+                )
+            return settled
+        return True
 
 
 COMMAND = "serve-master"
@@ -916,8 +934,9 @@ def run_command(args: argparse.Namespace) -> int:
 
     signal.signal(signal.SIGINT, _shutdown)
     signal.signal(signal.SIGTERM, _shutdown)
+    settled = True
     try:
         server.serve_forever()
     finally:
-        server.close()
-    return 0
+        settled = server.close()
+    return 0 if settled else 1
