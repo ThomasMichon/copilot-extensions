@@ -158,6 +158,7 @@ def _append_entry(
     session_id: str | None = None,
     note: str = "",
     project: str | None = None,
+    extra: dict[str, object] | None = None,
     raise_on_error: bool = False,
 ) -> None:
     if session_id is None:
@@ -176,6 +177,8 @@ def _append_entry(
         }
         if note:
             entry["note"] = note
+        if extra:
+            entry.update(extra)
         resolved_project = project or current_project_name()
         if resolved_project:
             entry["project"] = resolved_project
@@ -256,12 +259,17 @@ def record_worktree_finalized(
     machine: str,
     project: str | None = None,
     session_id: str | None = None,
+    worktree_path: str | None = None,
+    branch: str | None = None,
 ) -> None:
     """Persist durable local proof that a child worktree completed finalization.
 
     Writes the O(1) per-ref invalidation marker BEFORE appending to the
     append-only ledger so no ``finalized`` entry exists without a marker that
     reactivation/recreation can check in O(1) without scanning the ledger.
+    Includes the child's actual ``worktree_path`` and ``branch`` so the sweep
+    can verify checkout absence even if the checkout lived outside
+    ``worktree_root`` or used a non-canonical/detached branch.
     """
     if not ref:
         return
@@ -275,6 +283,8 @@ def record_worktree_finalized(
                     "worktree_id": worktree_id,
                     "machine": machine,
                     "project": project or "",
+                    "worktree_path": worktree_path or "",
+                    "branch": branch or "",
                 },
                 ensure_ascii=True,
             ),
@@ -285,6 +295,11 @@ def record_worktree_finalized(
         _write_failures += 1
         log.debug("claim_history.record_worktree_finalized(%r) marker write failed: %s", ref, exc)
         return
+    extra: dict[str, object] = {}
+    if worktree_path:
+        extra["worktree_path"] = worktree_path
+    if branch:
+        extra["branch"] = branch
     _append_entry(
         kind="worktree",
         ref=ref,
@@ -294,6 +309,7 @@ def record_worktree_finalized(
         session_id=session_id,
         note="finalized",
         project=project,
+        extra=extra or None,
     )
 
 

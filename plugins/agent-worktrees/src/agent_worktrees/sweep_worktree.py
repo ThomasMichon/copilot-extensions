@@ -134,6 +134,18 @@ def anchor_worktrees_sig(anchor: str) -> tuple[Any, ...] | None:
     return tuple(parts)
 
 
+def anchor_worktrees_dir_sig(anchor: str) -> tuple[int, int, int] | None:
+    """O(1) single-stat signature of the anchor's ``worktrees`` directory (no scandir)."""
+    git_dir = _resolve_git_common_dir(anchor)
+    if git_dir is None:
+        return None
+    try:
+        st = (git_dir / "worktrees").stat()
+        return (st.st_dev, st.st_ino, st.st_mtime_ns)
+    except OSError:
+        return None
+
+
 class WorktreeHistoryIndex:
     """Incrementally refreshed per-sweep index of ``kind='worktree'`` ledger entries.
 
@@ -150,13 +162,13 @@ class WorktreeHistoryIndex:
         self._order: int = 0
         self._latest_by_ref: dict[str, tuple[int, dict[str, Any]]] = {}
         self._unreadable: bool = False
-        # anchor_str -> (worktrees_and_heads_stat_sig, set[branch_ref] | None)
+        # anchor_str -> (worktrees_and_heads_stat_sig, (branches, paths) | None)
         self._anchor_census: dict[
-            str, tuple[tuple[Any, ...] | None, set[str] | None],
+            str, tuple[tuple[Any, ...] | None, tuple[set[str], set[str]] | None],
         ] = {}
 
-    def active_branches_for_anchor(self, anchor: str) -> set[str] | None:
-        """Bounded, per-sweep cached ``git worktree list --porcelain`` branch set.
+    def anchor_census(self, anchor: str) -> tuple[set[str], set[str]] | None:
+        """Bounded, per-sweep cached ``git worktree list --porcelain`` ``(branches, paths)``.
 
         Returns ``None`` on error/timeout (caller fails closed). Revalidates
         against ``HEAD`` + ``.git/worktrees/*/HEAD`` stat signatures so both new
@@ -185,12 +197,21 @@ class WorktreeHistoryIndex:
             self._anchor_census[anchor] = (sig, None)
             return None
         branches: set[str] = set()
+        paths: set[str] = set()
         for line in listed.stdout.splitlines():
             stripped = line.strip()
             if stripped.startswith("branch "):
                 branches.add(stripped[7:].strip())
-        self._anchor_census[anchor] = (sig, branches)
-        return branches
+            elif stripped.startswith("worktree "):
+                raw_wt = stripped[9:].strip()
+                if raw_wt:
+                    try:
+                        paths.add(str(Path(raw_wt).resolve()))
+                    except OSError:
+                        paths.add(raw_wt)
+        result = (branches, paths)
+        self._anchor_census[anchor] = (sig, result)
+        return result
 
     def _reset(self, *, unreadable: bool = False) -> None:
         self._file_id = None
@@ -316,40 +337,39 @@ class WorktreeHistoryIndex:
         return events[-1][1]
 
 
-def _history_proves_pruned_child_safe(
+def _history_entry_for_pruned_child(
     ref: str,
     config: cfg.Config | None = None,
     *,
     history_index: WorktreeHistoryIndex | None = None,
-) -> bool | None:
-    """Tri-state durable-history verdict for a pruned child worktree.
+) -> tuple[bool | None, dict[str, Any] | None]:
+    """Tri-state durable-history verdict plus the winning entry for a pruned child.
 
-    - ``True``: latest ``kind='worktree'`` event positively proves finalization.
-    - ``False``: explicit non-finalized lifecycle history exists (e.g.
-      ``reactivated`` / ``claimed`` / ``abandoned`` / ``orphaned``) OR the
-      history ledger is currently unreadable/incomplete; caller must fail
+    - ``(True, entry)``: latest ``kind='worktree'`` event positively proves finalization.
+    - ``(False, entry_or_None)``: explicit non-finalized lifecycle history exists
+      OR the history ledger is currently unreadable/incomplete; caller must fail
       closed without falling back to branch containment.
-    - ``None``: no ``kind='worktree'`` lifecycle history exists for ``ref``
+    - ``(None, None)``: no ``kind='worktree'`` lifecycle history exists for ``ref``
       (caller may consult local upstream branch containment).
     """
     candidates = _candidate_worktree_refs(ref, config)
     if not candidates:
-        return None
+        return (None, None)
     index = history_index if history_index is not None else WorktreeHistoryIndex()
     latest = index.latest_for_candidates(candidates)
     if index.unreadable:
-        return False
+        return (False, None)
     if latest is None:
-        return None
+        return (None, None)
     event = str(latest.get("event") or "").strip().lower()
     note = str(latest.get("note") or "").strip().lower()
     if any(token in note for token in _UNSAFE_HISTORY_NOTE_TOKENS):
-        return False
+        return (False, latest)
     if event == "finalized":
-        return True
+        return (True, latest)
     if event == "released" and "finalized" in note:
-        return True
-    return False
+        return (True, latest)
+    return (False, latest)
 
 
 def _checkout_survives_for_pruned_child(
@@ -358,21 +378,41 @@ def _checkout_survives_for_pruned_child(
     repo: cfg.RepoConfig,
     *,
     history_index: WorktreeHistoryIndex | None = None,
+    recorded_worktree_path: str = "",
+    recorded_branch: str = "",
 ) -> bool:
     """True (fail closed) if a checkout directory or linked git worktree still exists."""
+    candidate_paths: list[Path] = []
     worktree_root = getattr(repo, "worktree_root", "") or ""
     if worktree_root:
-        candidate = Path(worktree_root) / worktree_id
+        candidate_paths.append(Path(worktree_root) / worktree_id)
+    if recorded_worktree_path:
+        candidate_paths.append(Path(recorded_worktree_path))
+    for candidate in candidate_paths:
         try:
             if candidate.exists() or candidate.is_symlink():
                 return True
         except OSError:
             return True
     index = history_index if history_index is not None else WorktreeHistoryIndex()
-    branches = index.active_branches_for_anchor(str(repo.anchor))
-    if branches is None:
+    census = index.anchor_census(str(repo.anchor))
+    if census is None:
         return True  # census unavailable -> fail closed
-    return branch in branches
+    branches, active_paths = census
+    checked_branches = {branch}
+    if recorded_branch:
+        norm = recorded_branch if recorded_branch.startswith("refs/") else f"refs/heads/{recorded_branch}"
+        checked_branches.add(norm)
+    if any(b in branches for b in checked_branches):
+        return True
+    for candidate in candidate_paths:
+        try:
+            resolved = str(candidate.resolve())
+        except OSError:
+            return True
+        if resolved in active_paths or str(candidate) in active_paths:
+            return True
+    return False
 
 
 def _branch_proves_pruned_child_safe(
@@ -427,14 +467,27 @@ def pruned_child_safe(
     index = history_index if history_index is not None else WorktreeHistoryIndex()
     branch = f"refs/heads/worktree/{parsed.worktree_id}"
 
-    verdict = _history_proves_pruned_child_safe(
+    verdict, entry = _history_entry_for_pruned_child(
         claim.ref, config, history_index=index,
     )
     if verdict is True:
-        # Even with finalized history, never clear the parent claim if a
-        # retained/dirty checkout for that child still survives on disk.
+        recorded_path = (
+            str(entry.get("worktree_path") or "").strip()
+            if isinstance(entry, dict) else ""
+        )
+        recorded_branch = (
+            str(entry.get("branch") or "").strip()
+            if isinstance(entry, dict) else ""
+        )
+        # Verify absence of the child's actual checkout (including checkouts
+        # outside worktree_root or on renamed/detached branches).
         if _checkout_survives_for_pruned_child(
-            parsed.worktree_id, branch, repo, history_index=index,
+            parsed.worktree_id,
+            branch,
+            repo,
+            history_index=index,
+            recorded_worktree_path=recorded_path,
+            recorded_branch=recorded_branch,
         ):
             return None
         return True

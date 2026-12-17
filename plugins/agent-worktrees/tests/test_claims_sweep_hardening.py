@@ -1335,6 +1335,10 @@ def test_bare_uuid_reconciles_both_explicit_authorities_even_when_default_return
         lambda ref, **_k: responses[ref],
     )
     assert sweep_lease.LeaseSweepSession(None).task_provider_terminal(uuid_legacy) is None
+    # Legacy prefixed `dispatch-task:<uuid>` MUST also reconcile both explicit authorities.
+    assert sweep_lease.LeaseSweepSession(None).task_provider_terminal(
+        f"dispatch-task:{uuid_legacy}",
+    ) is None
 
 
 def test_linked_checkout_branch_switch_invalidates_census_and_git_dir_env_is_isolated(
@@ -1383,3 +1387,21 @@ def test_linked_checkout_branch_switch_invalidates_census_and_git_dir_env_is_iso
     current_branch["name"] = "refs/heads/worktree/wt-switched"
     wt_head.write_text("ref: refs/heads/worktree/wt-switched\n", encoding="utf-8")
     assert safe(claim_a) is None
+
+    # Outside-root retained checkout on a renamed/detached branch recorded with
+    # finalization evidence MUST be spared while that checkout directory exists.
+    outside_checkout = tmp_path / "external-checkouts" / "custom-dir"
+    outside_checkout.mkdir(parents=True)
+    ref_ext = "worker-a/demo/wt-outside-detached"
+    claim_history.record_worktree_finalized(
+        ref_ext,
+        worktree_id="wt-outside-detached",
+        machine="worker-a",
+        project="demo",
+        worktree_path=str(outside_checkout),
+        branch="feature/renamed-branch",
+    )
+    ext_claim = tracking.ResourceClaim(kind="worktree", ref=ref_ext, state="active")
+    assert safe(ext_claim) is None
+    outside_checkout.rmdir()
+    assert safe(ext_claim) is True

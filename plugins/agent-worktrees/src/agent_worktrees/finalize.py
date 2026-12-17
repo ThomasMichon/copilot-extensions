@@ -1799,7 +1799,7 @@ def validate_and_finalize(
             released = tracking_claims.release_all_resources(record, save=False)
             tracking.update_status(record, "finalized")
             from . import claim_history as _finalized_history
-            _finalized_history.record_worktree_finalized(tracking.format_claim_ref(record.execution_machine, record.repo, worktree_id), worktree_id=worktree_id, machine=record.execution_machine, project=record.repo)
+            _finalized_history.record_worktree_finalized(tracking.format_claim_ref(record.execution_machine, record.repo, worktree_id), worktree_id=worktree_id, machine=record.execution_machine, project=record.repo, worktree_path=str(worktree_path), branch=str(branch or ""))
             # Warn about (never auto-release) any real CodeSpace claim(s) this worktree still holds
             # in agent-codespaces' own lease store -- distinct from (and a necessary complement to)
             # the bookkeeping-only ledger release just above, which only clears THIS repo's own

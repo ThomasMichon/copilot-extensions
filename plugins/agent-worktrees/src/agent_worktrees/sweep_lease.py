@@ -441,6 +441,39 @@ class LeaseSweepSession:
             return "terminal"
         return "non-terminal"
 
+    def _reconcile_unqualified_task(self, task_id: str) -> bool | None:
+        """Reconcile an unqualified task id (bare UUID or legacy ``dispatch-task:``).
+
+        Whenever explicit authority providers (``dispatch-local-task`` /
+        ``dispatch-central-task``) are registered, require BOTH explicit
+        authorities to confirm terminal state or confirmed absence rather than
+        trusting an unqualified default response that can hide a live task at
+        the other authority.
+        """
+        providers_map = self._discover_providers()
+        explicit_present = [ns for ns in _EXPLICIT_TASK_NAMESPACES if ns in providers_map]
+        if explicit_present:
+            if len(explicit_present) != len(_EXPLICIT_TASK_NAMESPACES):
+                return None
+            classes = [
+                self._classify_provider_status(
+                    self._probe_task_namespace(ns, task_id),
+                )
+                for ns in _EXPLICIT_TASK_NAMESPACES
+            ]
+            if (
+                len(classes) == len(_EXPLICIT_TASK_NAMESPACES)
+                and "terminal" in classes
+                and all(cls in ("terminal", "absent") for cls in classes)
+            ):
+                return True
+            return None
+        if "dispatch-task" in providers_map:
+            primary = self._probe_task_namespace("dispatch-task", task_id)
+            if self._classify_provider_status(primary) == "terminal":
+                return True
+        return None
+
     def task_provider_terminal(self, ref: str) -> bool | None:
         """Definitively confirm terminal ``completed``/``abandoned`` task state."""
         cleaned = (ref or "").strip()
@@ -453,37 +486,15 @@ class LeaseSweepSession:
         split = claim_providers.split_namespaced_ref(cleaned)
         if split is not None:
             namespace, task_id = split
-            if namespace in _DISPATCH_TASK_NAMESPACES:
+            if namespace in _EXPLICIT_TASK_NAMESPACES:
                 status = self._classify_provider_status(
                     self._probe_task_namespace(namespace, task_id),
                 )
                 verdict = True if status == "terminal" else None
+            elif namespace == "dispatch-task":
+                verdict = self._reconcile_unqualified_task(task_id)
         elif _is_bare_uuid(cleaned):
-            # Legacy bare-UUID task claim (e.g. context-handoff tasks).
-            # When any explicit authority provider is registered, reconcile BOTH
-            # explicit authorities (local AND central) rather than trusting an
-            # unqualified default response that may hide a live task at the
-            # other authority.
-            providers_map = self._discover_providers()
-            explicit_present = [ns for ns in _EXPLICIT_TASK_NAMESPACES if ns in providers_map]
-            if explicit_present:
-                if len(explicit_present) == len(_EXPLICIT_TASK_NAMESPACES):
-                    classes = [
-                        self._classify_provider_status(
-                            self._probe_task_namespace(ns, cleaned),
-                        )
-                        for ns in _EXPLICIT_TASK_NAMESPACES
-                    ]
-                    if (
-                        len(classes) == len(_EXPLICIT_TASK_NAMESPACES)
-                        and "terminal" in classes
-                        and all(cls in ("terminal", "absent") for cls in classes)
-                    ):
-                        verdict = True
-            elif "dispatch-task" in providers_map:
-                primary = self._probe_task_namespace("dispatch-task", cleaned)
-                if self._classify_provider_status(primary) == "terminal":
-                    verdict = True
+            verdict = self._reconcile_unqualified_task(cleaned)
 
         self._task_terminal_cache[cleaned] = verdict
         return verdict

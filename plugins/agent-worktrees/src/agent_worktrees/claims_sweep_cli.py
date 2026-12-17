@@ -204,7 +204,7 @@ def claims_sweep(
                 bool,
                 tuple[int, int, int, int] | None,
                 str | None,
-                tuple[Any, ...] | None,
+                tuple[int, int, int] | None,
             ],
         ] = {}
         for claim in rec.resources:
@@ -223,45 +223,51 @@ def claims_sweep(
                 child_existed = bool(child_path is not None and child_path.exists())
                 hist_before = _history_stat_sig()
                 anchor_path = _child_anchor_path(claim.ref, config)
-                wt_sig_before = (
-                    sweep_worktree.anchor_worktrees_sig(anchor_path)
+                # Single O(1) stat on `.git/worktrees` (never scandir under lock).
+                wt_dir_sig_before = (
+                    sweep_worktree.anchor_worktrees_dir_sig(anchor_path)
                     if anchor_path else None
                 )
                 verdicts[key] = _judge(claim)
                 worktree_guards[key] = (
-                    child_path, child_existed, hist_before, anchor_path, wt_sig_before,
+                    child_path, child_existed, hist_before, anchor_path, wt_dir_sig_before,
                 )
             else:
                 verdicts[key] = _judge(claim)
         fresh: dict[tuple[str, str, str], tuple[bool | None, bool | None]] = {}
+        validated_worktrees: dict[tuple[str, str, str], tuple[bool | None, bool | None]] = {}
 
         def _verdict(claim: tracking_claims.ResourceClaim) -> tuple[bool | None, bool | None]:
             key = _key(claim)
             if claim.kind != "session":
                 verdict = verdicts.get(key, (None, None))
                 if apply and claim.kind == "worktree" and verdict == (True, True):
+                    if key in validated_worktrees:
+                        return validated_worktrees[key]
                     guard = worktree_guards.get(key)
+                    checked = verdict
                     if guard is not None:
                         (
                             child_path, child_existed, hist_before,
-                            anchor_path, wt_sig_before,
+                            anchor_path, wt_dir_sig_before,
                         ) = guard
-                        # Revalidate via stat() only (no Git under the parent lock):
-                        # spare if a pruned child was recreated, history changed,
-                        # or any linked checkout's HEAD/worktree assignment moved.
+                        # Revalidate via O(1) targeted stat() only (no Git or scandir
+                        # under the parent lock), memoized once per claim.
                         if (
                             not child_existed
                             and child_path is not None
                             and child_path.exists()
                         ):
-                            return (None, None)
-                        if _history_stat_sig() != hist_before:
-                            return (None, None)
-                        if (
+                            checked = (None, None)
+                        elif _history_stat_sig() != hist_before:
+                            checked = (None, None)
+                        elif (
                             anchor_path
-                            and sweep_worktree.anchor_worktrees_sig(anchor_path) != wt_sig_before
+                            and sweep_worktree.anchor_worktrees_dir_sig(anchor_path) != wt_dir_sig_before
                         ):
-                            return (None, None)
+                            checked = (None, None)
+                    validated_worktrees[key] = checked
+                    return checked
                 return verdict
             if key not in fresh:
                 fresh[key] = _judge(claim)
