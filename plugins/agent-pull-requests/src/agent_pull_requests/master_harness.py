@@ -321,6 +321,19 @@ def merge_harness_config(
     }
 
 
+_HARNESS_CLEARED_ENV: tuple[str, ...] = (
+    HARNESS_ENV,
+    "AGENT_PULL_REQUESTS_HARNESS_IDENTITY",
+    "AGENT_PULL_REQUESTS_HARNESS_ROLE",
+    "AGENT_PULL_REQUESTS_VAULT_ENTRY",
+    "AGENT_VAULT",
+    "AGENT_VAULT_CONFIG",
+    "AGENT_VAULT_PINNED_CONTEXT",
+    "KPDB",
+    "VAULT_GROUP",
+)
+
+
 def harness_subprocess_env(
     harness: HarnessDeclaration | None, base_env: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
@@ -328,6 +341,10 @@ def harness_subprocess_env(
     env = dict(os.environ if base_env is None else base_env)
     if harness is None:
         return env
+    # Clear inherited harness/vault selectors so another harness's pinned context,
+    # explicit vault name, or KPDB path cannot override the selected harness.
+    for key in _HARNESS_CLEARED_ENV:
+        env.pop(key, None)
     env[HARNESS_ENV] = harness.harness_id
     if harness.identity:
         env["AGENT_PULL_REQUESTS_HARNESS_IDENTITY"] = harness.identity
@@ -344,9 +361,17 @@ def harness_subprocess_env(
     return env
 
 
-def redact_credential_stderr(stderr: str, *, limit: int = _MAX_STDERR_CHARS) -> str:
+def redact_credential_stderr(
+    stderr: str, *, limit: int = _MAX_STDERR_CHARS, known_secret: str = "",
+) -> str:
     """Return a bounded, single-line, secret-redacted diagnostic extracted from stderr."""
     cleaned = " ".join(stderr.replace("\r", "\n").splitlines()).strip()
+    secret = known_secret.strip()
+    if secret:
+        cleaned = cleaned.replace(secret, "[REDACTED_TOKEN]")
+        collapsed = " ".join(secret.replace("\r", "\n").splitlines()).strip()
+        if collapsed and collapsed != secret:
+            cleaned = cleaned.replace(collapsed, "[REDACTED_TOKEN]")
     for pattern, replacement in _STDERR_REDACTIONS:
         cleaned = pattern.sub(replacement, cleaned)
     if len(cleaned) > limit:
@@ -360,7 +385,7 @@ def format_credential_diagnostic(
     """Build a structured, secret-safe failure message for ``master_credential_unavailable``."""
     scope = f" (harness={harness_id})" if harness_id else ""
     if returncode != 0:
-        detail = redact_credential_stderr(stderr)
+        detail = redact_credential_stderr(stderr, known_secret=token)
         if detail:
             return f"credential command exited {returncode}{scope}: {detail}"
         return f"credential command exited {returncode}{scope} with empty stderr"

@@ -518,6 +518,10 @@ class MasterClient:
             self._scoped_clients[hid] = cached
         return cached
 
+    def for_repo(self, repo: str) -> MasterClient:
+        """Return the repo-scoped ``MasterClient`` bound to the harness covering ``repo``."""
+        return self._client_for_repo(repo)
+
     def _authorize(
         self, *, force_refresh: bool = False, timeout: float | None = None, repo: str | None = None,
     ) -> str | None:

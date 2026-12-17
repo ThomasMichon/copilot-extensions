@@ -9,11 +9,14 @@ from typing import Any
 
 import pytest
 
-from agent_pull_requests import cli_hints, master_federation
+from agent_pull_requests import cli_hints, master_federation, standalone_cli
 from agent_pull_requests.__main__ import build_parser
 from agent_pull_requests.master_harness import (
     HARNESS_ENV,
+    HarnessDeclaration,
+    VaultBinding,
     format_credential_diagnostic,
+    harness_subprocess_env,
     redact_credential_stderr,
 )
 
@@ -320,27 +323,61 @@ def test_fetch_pr_routes_out_of_repo_call_through_repo_bound_harness(
         thread.join(timeout=2.0)
 
 
-@pytest.mark.parametrize(("argv", "expected_fragments"), [
-    (["status", "owner/repo", "42"], ["--repo owner/repo", "--number 42"]),
+@pytest.mark.parametrize(("argv", "expected_fragments", "forbidden_fragments"), [
+    (["status", "owner/repo", "42"], ["--repo owner/repo", "--number 42"], []),
     (
         ["merge", "owner/repo", "42", "--dry-run"],
         ["agent-pull-requests merge --repo owner/repo --number 42 --dry-run"],
+        [],
     ),
-    (["wait", "owner/repo", "42"], ["agent-pull-requests wait --repo owner/repo --number 42"]),
-    (["checks", "42"], ["agent-pull-requests checks --number 42"]),
-    (["list", "owner/repo"], ["agent-pull-requests list --repo owner/repo"]),
+    (["wait", "owner/repo", "42"], ["agent-pull-requests wait --repo owner/repo --number 42"], []),
+    (["checks", "42"], ["agent-pull-requests checks --number 42"], []),
+    (["list", "owner/repo"], ["agent-pull-requests list --repo owner/repo"], []),
     (
         ["watch", "42", "--until", "approved"],
         ["use 'wait' instead", "agent-pull-requests wait --number 42 --until approved"],
+        [],
     ),
     (
         ["watch", "owner/repo", "42"],
         ["use 'wait' instead", "agent-pull-requests wait --repo owner/repo --number 42"],
+        [],
+    ),
+    (
+        ["-p", "project-a", "merge", "42", "--now"],
+        ["agent-pull-requests -p project-a merge --number 42 --now"],
+        [],
+    ),
+    (
+        ["--project", "project-a", "merge", "42", "--now"],
+        ["agent-pull-requests --project project-a merge --number 42 --now"],
+        [],
+    ),
+    (
+        ["--project=project-a", "watch", "42", "--until", "approved"],
+        ["agent-pull-requests --project=project-a wait --number 42 --until approved"],
+        [],
+    ),
+    (
+        ["watch", "--repo", "owner/repo", "42"],
+        ["agent-pull-requests wait --number 42 --repo owner/repo"],
+        ["--repo owner/repo --number 42 --repo"],
+    ),
+    (
+        ["watch", "--timeout", "60", "42"],
+        ["agent-pull-requests wait --number 42 --timeout 60"],
+        ["--number 60"],
+    ),
+    (
+        ["wait", "--timeout", "42", "42"],
+        ["agent-pull-requests wait --number 42 --timeout 42"],
+        [],
     ),
 ])
 def test_cli_migration_hints_on_legacy_positional_and_watch_mistakes(
     argv: list[str],
     expected_fragments: list[str],
+    forbidden_fragments: list[str],
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -352,4 +389,280 @@ def test_cli_migration_hints_on_legacy_positional_and_watch_mistakes(
     stderr = capsys.readouterr().err
     for fragment in expected_fragments:
         assert fragment in stderr
+    for forbidden in forbidden_fragments:
+        assert forbidden not in stderr
     assert cli_hints.build_migration_hint("invalid choice: '42'", ["watch", "42"]) is not None
+
+
+def test_harness_subprocess_env_clears_inherited_vault_and_harness_selectors(
+    tmp_path: Path,
+) -> None:
+    repo_b = tmp_path / "repo-b"
+    repo_b.mkdir()
+    parent_env = {
+        "PATH": "/usr/bin",
+        HARNESS_ENV: "alpha",
+        "AGENT_PULL_REQUESTS_HARNESS_IDENTITY": "bot-alpha",
+        "AGENT_PULL_REQUESTS_HARNESS_ROLE": "author",
+        "AGENT_PULL_REQUESTS_VAULT_ENTRY": "Alpha/Entry",
+        "AGENT_VAULT": "vault-alpha",
+        "AGENT_VAULT_CONFIG": str(tmp_path / "alpha-vault.json"),
+        "AGENT_VAULT_PINNED_CONTEXT": "alpha-pinned",
+        "KPDB": str(tmp_path / "alpha.kdbx"),
+        "VAULT_GROUP": "AlphaGroup",
+    }
+    beta = HarnessDeclaration(
+        harness_id="beta",
+        vault=VaultBinding(cwd=repo_b),
+    )
+    scoped_env = harness_subprocess_env(beta, base_env=parent_env)
+    assert scoped_env["PATH"] == "/usr/bin"
+    assert scoped_env[HARNESS_ENV] == "beta"
+    for cleared in (
+        "AGENT_PULL_REQUESTS_HARNESS_IDENTITY",
+        "AGENT_PULL_REQUESTS_HARNESS_ROLE",
+        "AGENT_PULL_REQUESTS_VAULT_ENTRY",
+        "AGENT_VAULT",
+        "AGENT_VAULT_CONFIG",
+        "AGENT_VAULT_PINNED_CONTEXT",
+        "KPDB",
+        "VAULT_GROUP",
+    ):
+        assert cleared not in scoped_env
+
+
+def test_opaque_stdout_credential_echoed_in_stderr_is_stripped_on_nonzero_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    opaque = "z9kQ4mP7vR2xL8nB3cW6yT1jH5fD0sA"
+    helper = tmp_path / "echo_opaque.py"
+    helper.write_text(
+        f"import sys\nsys.stdout.write({opaque!r} + '\\n')\n"
+        f"sys.stderr.write('vault error near ' + {opaque!r} + ' after retry\\n')\n"
+        "sys.exit(2)\n",
+        encoding="utf-8",
+    )
+    cfg_path = _write_config(tmp_path, {
+        "schema": master_federation.SCHEMA,
+        "version": 1,
+        "url": "https://master.example",
+        "default_harness": "alpha",
+        "harnesses": {
+            "alpha": {"credential_command": [sys.executable, str(helper)]},
+        },
+    })
+    monkeypatch.delenv(HARNESS_ENV, raising=False)
+    client = master_federation.MasterClient(master_federation.load_master_config(cfg_path))
+    with pytest.raises(master_federation.MasterUnavailableError) as exc_info:
+        client._authorize()
+    assert exc_info.value.code == "master_credential_unavailable"
+    assert opaque not in exc_info.value.detail
+    assert "[REDACTED_TOKEN]" in exc_info.value.detail
+
+
+def test_cli_status_keeps_binding_and_subscriptions_on_repo_scoped_harness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from agent_pull_requests.dynamic_subscriptions_federation import (
+        DYNAMIC_SUBSCRIPTIONS_PROTOCOL as sub_proto,
+    )
+    from agent_pull_requests.dynamic_subscriptions_federation import capability_advertisement
+    from agent_pull_requests.repository_contract import PROTOCOL as REPO_PROTO
+
+    now = 1_700_000_000
+    alpha_hits: list[tuple[str, str]] = []
+    beta_hits: list[tuple[str, str]] = []
+
+    def _make_handler(
+        hits: list[tuple[str, str]], target: str, repo: str, ns: str,
+    ) -> type[BaseHTTPRequestHandler]:
+        class _Handler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+            def _send(self, code: int, body: dict[str, Any]) -> None:
+                raw = json.dumps(body).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self) -> None:
+                hits.append((self.path, self.headers.get("Authorization", "")))
+                if self.path == "/v1/repositories":
+                    self._send(200, {
+                        "protocol": REPO_PROTO,
+                        "namespace": ns,
+                        "dynamic_subscriptions": capability_advertisement(),
+                        "repositories": [{
+                            "target": target,
+                            "identity": {
+                                "provider": "github",
+                                "endpoint": "https://api.github.com",
+                                "repo": repo,
+                            },
+                        }],
+                    })
+                    return
+                if self.path == f"/v1/repositories/{target}/capabilities":
+                    self._send(200, {
+                        "protocol": REPO_PROTO,
+                        "namespace": ns,
+                        "repository_key": "a" * 64,
+                        "target": target,
+                        "identity": {
+                            "provider": "github",
+                            "endpoint": "https://api.github.com",
+                            "repo": repo,
+                        },
+                    })
+                    return
+                self._send(404, {"error": "not_found"})
+
+            def do_POST(self) -> None:
+                hits.append((self.path, self.headers.get("Authorization", "")))
+                length = int(self.headers.get("Content-Length", "0"))
+                if length:
+                    self.rfile.read(length)
+                if self.path == "/v1/subscriptions/ensure":
+                    self._send(200, {
+                        "protocol": sub_proto,
+                        "namespace": ns,
+                        "result": {
+                            "created": True,
+                            "subscription": {"subscription_id": "sub-alpha-1"},
+                        },
+                    })
+                    return
+                if self.path == "/v1/subscriptions/observe":
+                    self._send(200, {
+                        "protocol": sub_proto,
+                        "namespace": ns,
+                        "result": {"retired": []},
+                    })
+                    return
+                if self.path == f"/v1/repositories/{target}/query":
+                    self._send(200, {
+                        "protocol": REPO_PROTO,
+                        "namespace": ns,
+                        "repository_key": "a" * 64,
+                        "target": target,
+                        "result": {
+                            "now": now,
+                            "cursor": 1,
+                            "identity": {
+                                "provider": "github",
+                                "endpoint": "https://api.github.com",
+                                "repo": repo,
+                            },
+                            "inventory": {"outcome": "complete", "observed_at": now},
+                            "pulls": [{
+                                "number": 42,
+                                "observed_at": now - 5,
+                                "error": "",
+                                "facts": {
+                                    "provider": "github",
+                                    "pr_state": "open",
+                                    "merged": False,
+                                    "head_sha": "c" * 40,
+                                    "base_ref": "dev",
+                                    "base_sha": "d" * 40,
+                                    "mergeable": True,
+                                    "checks_state": "success",
+                                    "title": "PR #42",
+                                    "draft": False,
+                                    "reviews": [],
+                                    "reviews_complete": True,
+                                    "updated_at": "2026-12-17T10:00:00Z",
+                                },
+                            }],
+                        },
+                    })
+                    return
+                self._send(404, {"error": "not_found"})
+
+        return _Handler
+
+    srv_a = ThreadingHTTPServer(
+        ("127.0.0.1", 0), _make_handler(alpha_hits, "alpha-target", "org/alpha", "ns-a"),
+    )
+    srv_b = ThreadingHTTPServer(
+        ("127.0.0.1", 0), _make_handler(beta_hits, "beta-target", "org/beta", "ns-b"),
+    )
+    t_a = threading.Thread(target=srv_a.serve_forever, daemon=True)
+    t_b = threading.Thread(target=srv_b.serve_forever, daemon=True)
+    t_a.start()
+    t_b.start()
+    try:
+        raw_host_a, port_a = srv_a.server_address[:2]
+        raw_host_b, port_b = srv_b.server_address[:2]
+        host_a = raw_host_a.decode("ascii") if isinstance(raw_host_a, bytes) else str(raw_host_a)
+        host_b = raw_host_b.decode("ascii") if isinstance(raw_host_b, bytes) else str(raw_host_b)
+        url_a = f"http://{host_a}:{int(port_a)}"
+        url_b = f"http://{host_b}:{int(port_b)}"
+        cred_a = tmp_path / "cred_a.py"
+        cred_b = tmp_path / "cred_b.py"
+        cred_a.write_text("import sys; sys.stdout.write('tok_alpha_only\\n')\n", encoding="utf-8")
+        cred_b.write_text("import sys; sys.stdout.write('tok_beta_only\\n')\n", encoding="utf-8")
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        monkeypatch.chdir(outside)
+        monkeypatch.delenv(HARNESS_ENV, raising=False)
+        monkeypatch.setattr("time.time", lambda: float(now))
+
+        # Test BOTH (a) no default_harness and (b) a different default_harness ("beta").
+        for idx, default_h in enumerate((None, "beta")):
+            alpha_hits.clear()
+            beta_hits.clear()
+            payload: dict[str, Any] = {
+                "schema": master_federation.SCHEMA,
+                "version": 1,
+                "url": url_b,
+                "harnesses": {
+                    "alpha": {
+                        "url": url_a,
+                        "repos": ["org/alpha"],
+                        "targets": {"org/alpha": "alpha-target"},
+                        "credential_command": [sys.executable, str(cred_a)],
+                    },
+                    "beta": {
+                        "url": url_b,
+                        "repos": ["org/beta"],
+                        "targets": {"org/beta": "beta-target"},
+                        "credential_command": [sys.executable, str(cred_b)],
+                    },
+                },
+            }
+            if default_h is not None:
+                payload["default_harness"] = default_h
+            cfg_path = tmp_path / f"master_{idx}.json"
+            cfg_path.write_text(json.dumps(payload), encoding="utf-8")
+            state_dir = tmp_path / f"state_{idx}"
+            state_dir.mkdir()
+            parser = build_parser()
+            args = parser.parse_args([
+                "status", "--repo", "org/alpha", "--number", "42",
+                "--master-config", str(cfg_path), "--json",
+            ])
+            rc = standalone_cli.run_status(args, state_root=state_dir)
+            assert rc == 0, capsys.readouterr()
+            out = json.loads(capsys.readouterr().out)
+            assert out["number"] == 42
+            assert beta_hits == []
+            paths = {p for p, _ in alpha_hits}
+            assert "/v1/repositories/alpha-target/capabilities" in paths
+            assert "/v1/repositories/alpha-target/query" in paths
+            assert "/v1/subscriptions/ensure" in paths
+            assert "/v1/subscriptions/observe" in paths
+            assert all(hdr.endswith("tok_alpha_only") for _, hdr in alpha_hits)
+    finally:
+        srv_a.shutdown()
+        srv_a.server_close()
+        srv_b.shutdown()
+        srv_b.server_close()
+        t_a.join(timeout=2.0)
+        t_b.join(timeout=2.0)

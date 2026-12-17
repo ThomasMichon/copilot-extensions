@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import argparse
 import re
+import shlex
 import sys
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from typing import NoReturn
 
 _REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
@@ -13,84 +14,181 @@ _PR_TARGET_VERBS = frozenset({
     "status", "wait", "checks", "merge", "diff", "threads", "cursor",
     "comment", "review", "ready", "nudge", "abandon", "list",
 })
+_GLOBAL_VALUE_OPTIONS = frozenset({"-p", "--project"})
+_VALUE_OPTIONS = frozenset({
+    "-p", "--project", "--repo", "--number", "--timeout", "--interval", "--until", "--since",
+    "--format", "--state", "--limit", "--claimant-dir", "--worktrees-command",
+    "--master-config", "--protocol", "--perspective", "--api-base", "--method", "--body",
+    "--body-file", "--comment", "--comment-file", "--title", "--head", "--base",
+    "--expected-head", "--expected-remote-head", "--expected-branch", "--expected-candidate",
+    "--expected-thread", "--operation-id", "--event", "--thread", "--config", "--workspace",
+    "--reviewer", "--work-item", "--publication-origin", "--publication-label", "--key",
+    "--reason", "--subscriber-id", "--registration-id", "--author", "--filter", "--scope",
+    "--ttl", "--idle-ttl", "--max-staleness", "--cwd", "--dir", "--target", "--provider",
+})
 
 
-def _strip_global_options(tokens: Sequence[str]) -> list[str]:
+def _split_global_options(tokens: Sequence[str]) -> tuple[list[str], list[str]]:
+    """Split leading global CLI options (e.g. ``-p``/``--project``) from the subcommand argv."""
     out = list(tokens)
+    prefix: list[str] = []
     idx = 0
-    while idx < len(out) and out[idx].startswith("-"):
-        if out[idx] in ("-p", "--project"):
+    while idx < len(out) and out[idx].startswith("-") and out[idx] != "--":
+        tok = out[idx]
+        opt_name, has_eq, _ = tok.partition("=")
+        prefix.append(tok)
+        if not has_eq and opt_name in _GLOBAL_VALUE_OPTIONS and idx + 1 < len(out):
+            prefix.append(out[idx + 1])
             idx += 2
             continue
         idx += 1
-    return out[idx:]
+    return prefix, out[idx:]
 
 
-def _format_extra_options(tokens: Sequence[str], drop_positionals: Sequence[str]) -> str:
-    """Return safely quoted remaining flags/options after stripping migrated positionals."""
-    import shlex
+def _format_cmd_prefix(global_prefix: Sequence[str]) -> str:
+    if not global_prefix:
+        return "agent-pull-requests"
+    return "agent-pull-requests " + " ".join(shlex.quote(tok) for tok in global_prefix)
 
-    remaining = list(drop_positionals)
-    kept: list[str] = []
-    for tok in tokens:
-        if remaining and tok == remaining[0]:
-            remaining.pop(0)
+
+def _extract_positionals(
+    tokens: Sequence[str], value_options: Collection[str],
+) -> tuple[list[tuple[int, str]], set[str]]:
+    """Return ``(positionals_with_indices, seen_option_names)`` respecting option arity."""
+    positionals: list[tuple[int, str]] = []
+    seen_options: set[str] = set()
+    idx = 0
+    after_double_dash = False
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if after_double_dash:
+            positionals.append((idx, tok))
+            idx += 1
             continue
-        kept.append(shlex.quote(tok))
+        if tok == "--":
+            after_double_dash = True
+            idx += 1
+            continue
+        if tok.startswith("-") and tok != "-":
+            opt_name, has_eq, _ = tok.partition("=")
+            seen_options.add(opt_name)
+            if not has_eq and opt_name in value_options and idx + 1 < len(tokens):
+                idx += 2
+                continue
+            idx += 1
+            continue
+        positionals.append((idx, tok))
+        idx += 1
+    return positionals, seen_options
+
+
+def _format_extra_options(tokens: Sequence[str], drop_indices: Collection[int]) -> str:
+    """Return safely quoted remaining flags/option-value pairs after dropping migrated indices."""
+    drop_set = set(drop_indices)
+    kept = [shlex.quote(tok) for idx, tok in enumerate(tokens) if idx not in drop_set]
     return (" " + " ".join(kept)) if kept else ""
 
 
-def build_migration_hint(message: str, raw_argv: Sequence[str]) -> str | None:
+def _parser_value_options(parser: argparse.ArgumentParser | None) -> frozenset[str]:
+    if parser is None:
+        return _VALUE_OPTIONS
+    extra = {
+        opt
+        for opt, action in getattr(parser, "_option_string_actions", {}).items()
+        if getattr(action, "nargs", None) != 0
+    }
+    return _VALUE_OPTIONS | extra
+
+
+def build_migration_hint(
+    message: str,
+    raw_argv: Sequence[str],
+    *,
+    parser: argparse.ArgumentParser | None = None,
+) -> str | None:
     """Return a concise migration hint for common legacy CLI mistakes, or None."""
-    tokens = _strip_global_options(raw_argv)
+    global_prefix, tokens = _split_global_options(raw_argv)
     if not tokens:
         return None
+    cmd_prefix = _format_cmd_prefix(global_prefix)
     verb = tokens[0]
     tail_tokens = tokens[1:]
-    rest = [t for t in tail_tokens if not t.startswith("-")]
+    value_options = _parser_value_options(parser)
+    positionals, seen_options = _extract_positionals(tail_tokens, value_options)
 
     # 1. `watch <number>` or `watch <owner/repo> <number>` -> `wait`
     if verb == "watch" and "invalid choice" in message:
-        if len(rest) >= 2 and _REPO_SLUG_RE.fullmatch(rest[0]) and rest[1].isdigit():
-            extra = _format_extra_options(tail_tokens, rest[:2])
+        if (
+            len(positionals) >= 2
+            and _REPO_SLUG_RE.fullmatch(positionals[0][1])
+            and positionals[1][1].isdigit()
+            and "--repo" not in seen_options
+            and "--number" not in seen_options
+        ):
+            repo_arg, num_arg = positionals[0][1], positionals[1][1]
+            extra = _format_extra_options(tail_tokens, (positionals[0][0], positionals[1][0]))
             return (
                 "hint: 'watch' manages daemon subscriptions (subscribe, unsubscribe, status, "
                 "health). To wait for PR transitions, use 'wait' instead:\n"
-                f"  agent-pull-requests wait --repo {rest[0]} --number {rest[1]}{extra}"
+                f"  {cmd_prefix} wait --repo {repo_arg} --number {num_arg}{extra}"
             )
-        if rest and rest[0].isdigit():
-            extra = _format_extra_options(tail_tokens, rest[:1])
+        if positionals and positionals[0][1].isdigit() and "--number" not in seen_options:
+            extra = _format_extra_options(tail_tokens, (positionals[0][0],))
             return (
                 "hint: 'watch' manages daemon subscriptions (subscribe, unsubscribe, status, "
                 "health). To wait for PR transitions, use 'wait' instead:\n"
-                f"  agent-pull-requests wait --number {rest[0]}{extra}"
+                f"  {cmd_prefix} wait --number {positionals[0][1]}{extra}"
+            )
+        if (
+            positionals
+            and _REPO_SLUG_RE.fullmatch(positionals[0][1])
+            and "--repo" not in seen_options
+        ):
+            extra = _format_extra_options(tail_tokens, (positionals[0][0],))
+            return (
+                "hint: 'watch' manages daemon subscriptions (subscribe, unsubscribe, status, "
+                "health). To wait for PR transitions, use 'wait' instead:\n"
+                f"  {cmd_prefix} wait --repo {positionals[0][1]}{extra}"
             )
         return (
             "hint: 'watch' manages daemon subscriptions (subscribe, unsubscribe, status, health). "
-            "Use 'agent-pull-requests wait' to block on PR transitions."
+            f"Use '{cmd_prefix} wait' to block on PR transitions."
         )
 
     # 2. Legacy positional `<owner/repo> <number>` or `<number>` on PR verbs
     if verb in _PR_TARGET_VERBS and "unrecognized arguments" in message:
-        _, _, tail = message.partition("unrecognized arguments:")
-        extras = tail.strip().split()
-        if len(extras) >= 2 and _REPO_SLUG_RE.fullmatch(extras[0]) and extras[1].isdigit():
-            kept = _format_extra_options(tail_tokens, extras[:2])
+        if (
+            len(positionals) >= 2
+            and _REPO_SLUG_RE.fullmatch(positionals[0][1])
+            and positionals[1][1].isdigit()
+            and "--repo" not in seen_options
+            and "--number" not in seen_options
+        ):
+            repo_arg, num_arg = positionals[0][1], positionals[1][1]
+            kept = _format_extra_options(tail_tokens, (positionals[0][0], positionals[1][0]))
             return (
                 "hint: pass explicit --repo and --number flags instead of positional arguments:\n"
-                f"  agent-pull-requests {verb} --repo {extras[0]} --number {extras[1]}{kept}"
+                f"  {cmd_prefix} {verb} --repo {repo_arg} --number {num_arg}{kept}"
             )
-        if len(extras) == 1 and extras[0].isdigit():
-            kept = _format_extra_options(tail_tokens, extras[:1])
+        if (
+            len(positionals) == 1
+            and positionals[0][1].isdigit()
+            and "--number" not in seen_options
+        ):
+            kept = _format_extra_options(tail_tokens, (positionals[0][0],))
             return (
                 "hint: pass --number instead of a positional PR number:\n"
-                f"  agent-pull-requests {verb} --number {extras[0]}{kept}"
+                f"  {cmd_prefix} {verb} --number {positionals[0][1]}{kept}"
             )
-        if len(extras) == 1 and _REPO_SLUG_RE.fullmatch(extras[0]):
-            kept = _format_extra_options(tail_tokens, extras[:1])
+        if (
+            len(positionals) == 1
+            and _REPO_SLUG_RE.fullmatch(positionals[0][1])
+            and "--repo" not in seen_options
+        ):
+            kept = _format_extra_options(tail_tokens, (positionals[0][0],))
             return (
                 "hint: pass --repo instead of a positional repository slug:\n"
-                f"  agent-pull-requests {verb} --repo {extras[0]}{kept}"
+                f"  {cmd_prefix} {verb} --repo {positionals[0][1]}{kept}"
             )
     return None
 
@@ -109,5 +207,5 @@ class MigratingArgumentParser(argparse.ArgumentParser):
 
     def _format_error_with_hint(self, message: str) -> str:
         base = f"{self.prog}: error: {message}\n"
-        hint = build_migration_hint(message, sys.argv[1:])
+        hint = build_migration_hint(message, sys.argv[1:], parser=self)
         return f"{base}{hint}\n" if hint else base

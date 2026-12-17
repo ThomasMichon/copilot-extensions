@@ -185,10 +185,13 @@ def _cmd_subscribe(
         raw_scope = args.scope or ("pr" if args.number is not None else "repo")
         scope = _validate_scope(raw_scope)
         client = _resolve_master_client(args, root)
-        if client is not None and not resolved.binding_concrete and args.protocol is None and args.api_base is None:
-            from .standalone_subscriptions import refine_config_from_master
+        if client is not None:
+            if not resolved.binding_concrete and args.protocol is None and args.api_base is None:
+                from .standalone_subscriptions import refine_config_from_master
 
-            resolved, client = refine_config_from_master(args, resolved.repo, resolved, state_root=root)
+                resolved, client = refine_config_from_master(args, resolved.repo, resolved, state_root=root)
+            elif hasattr(client, "for_repo"):
+                client = client.for_repo(resolved.repo)
         payload: dict[str, Any] = {
             "scope": scope,
             "repo": resolved.repo,
@@ -341,6 +344,8 @@ def _cmd_list(
     federation_note = ""
     try:
         client = _resolve_master_client(args, root)
+        if client is not None and args.repo and hasattr(client, "for_repo"):
+            client = client.for_repo(args.repo)
         if client is not None:
             if client.supports_dynamic_subscriptions():
                 master_res = _list_all_master_subscriptions(client, payload)
@@ -497,6 +502,8 @@ def _cmd_abandon(
     federation_note = ""
     try:
         client = _resolve_master_client(args, root)
+        if client is not None and args.repo and hasattr(client, "for_repo"):
+            client = client.for_repo(args.repo)
         if client is not None:
             if client.supports_dynamic_subscriptions():
                 master_res = client.retire_subscription(payload)
