@@ -617,7 +617,7 @@ cat > "$TMP" << EOF
   "deployed_by": "$(hostname)-$(uname -s | tr '[:upper:]' '[:lower:]')",
   "source": {
     "kind": "$KIND",
-    "path": "$PLUGIN_DIR",
+    "path": "${COPILOT_PLUGIN_STAGED_FROM:-$PLUGIN_DIR}",
     "repo": "copilot-extensions",
     "plugin": "agent-containers",
     "version": "$VER",
