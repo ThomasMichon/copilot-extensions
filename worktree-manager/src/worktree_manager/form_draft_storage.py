@@ -61,10 +61,14 @@ def _windows_flush_directory(path: Path) -> None:
 
 
 def _posix_move_directory(source: Path, destination: Path) -> None:
+    if sys.platform == "win32":
+        raise OSError(errno.ENOTSUP, "Exclusive directory publication is unavailable", str(destination))
     import ctypes
 
     library = ctypes.CDLL(None, use_errno=True)
     paths = (os.fsencode(source), os.fsencode(destination))
+    move: Any
+    arguments: tuple[Any, ...]
     try:
         if sys.platform == "darwin":
             move = library.renamex_np
