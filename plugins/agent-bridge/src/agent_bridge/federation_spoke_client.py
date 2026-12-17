@@ -387,12 +387,32 @@ class FederationSpokeClient:
         self, reply_queue: asyncio.Queue[RpcResponseFrame], *, timeout: float = 5.0
     ) -> None:
         deadline = time.monotonic() + timeout
-        while not self._stop_event.is_set() and not self._reconnect_event.is_set():
-            if not self._rpc_inflight and reply_queue.empty():
-                return
+        while (
+            self._rpc_inflight
+            and not self._stop_event.is_set()
+            and not self._reconnect_event.is_set()
+        ):
             if time.monotonic() >= deadline:
                 return
             await asyncio.sleep(0.01)
+        if self._stop_event.is_set() or self._reconnect_event.is_set():
+            return
+        remaining = max(0.0, deadline - time.monotonic())
+        if remaining <= 0.0:
+            return
+        join_task = asyncio.create_task(reply_queue.join())
+        stop_wait = asyncio.create_task(self._stop_event.wait())
+        reconnect_wait = asyncio.create_task(self._reconnect_event.wait())
+        wait_tasks = [join_task, stop_wait, reconnect_wait]
+        try:
+            await asyncio.wait(
+                wait_tasks, timeout=remaining, return_when=asyncio.FIRST_COMPLETED
+            )
+        finally:
+            for t in wait_tasks:
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(*wait_tasks, return_exceptions=True)
 
     async def _run_loop(self) -> None:
         backoff = self.config.reconnect_min_s

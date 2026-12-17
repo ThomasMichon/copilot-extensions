@@ -207,8 +207,10 @@ class FederationSpokeRuntime:
         """Drain remaining EventLog output for an ending live session before emitting session_ended.
 
         Returns True when the ending session is completely drained and finalized, or False
-        when backpressure requires another pump tick to preserve strict event order.
+        when disconnected or backpressured so a subsequent tick preserves strict event order.
         """
+        if not self.client.connected:
+            return False
         ev_log = pending.get("ev_log")
         if ev_log is None:
             live_store = getattr(self._app.state, "live_event_store", None)
@@ -252,10 +254,11 @@ class FederationSpokeRuntime:
                     if evt.event == "session_ended":
                         already_ended = True
                         pending["ended_emitted"] = True
+                        pending["terminal_seq"] = evt.id
 
         if not already_ended:
             cur_watermark = max(self._live_cursors.get(session_id, 0), log_latest)
-            req_seq = pending.get("seq")
+            req_seq = pending.get("terminal_seq") or pending.get("seq")
             terminal_seq = (
                 req_seq
                 if isinstance(req_seq, int) and req_seq > cur_watermark
@@ -284,6 +287,7 @@ class FederationSpokeRuntime:
                 return False
             self._live_cursors[session_id] = terminal_seq
             pending["ended_emitted"] = True
+            pending["terminal_seq"] = terminal_seq
 
         delta_ok = self.client.enqueue_frame(
             StateDeltaFrame(
@@ -310,11 +314,17 @@ class FederationSpokeRuntime:
         source: str = "live_sessions",
         seq: int | None = None,
     ) -> None:
-        """Drain pending output, then push terminal ``session_ended`` + live_session removal."""
-        if not self.client.connected:
-            return
+        """Retain ending log across outages, drain pending output, then push session_ended."""
         live_store = getattr(self._app.state, "live_event_store", None)
         ev_log = live_store.get(session_id) if live_store is not None else None
+        existing = self._ending_live_sessions.get(session_id)
+        if ev_log is None and isinstance(existing, dict):
+            ev_log = existing.get("ev_log")
+        if worktree_id is None:
+            row = self._prev_live_sessions.get(session_id)
+            row_wt = row.get("worktree_id") if isinstance(row, dict) else None
+            if isinstance(row_wt, str):
+                worktree_id = row_wt
         pending: dict[str, Any] = {
             "ev_log": ev_log,
             "worktree_id": worktree_id,
@@ -322,9 +332,15 @@ class FederationSpokeRuntime:
             "exit_code": exit_code,
             "source": source,
             "seq": seq,
+            "terminal_seq": None,
             "ended_emitted": False,
         }
+        if len(self._ending_live_sessions) >= 256 and session_id not in self._ending_live_sessions:
+            oldest = next(iter(self._ending_live_sessions))
+            self._ending_live_sessions.pop(oldest, None)
         self._ending_live_sessions[session_id] = pending
+        if not self.client.connected:
+            return
         finished = self._drain_ending_live_session(session_id, pending)
         if not finished:
             self._event_wake.set()
@@ -553,7 +569,15 @@ class FederationSpokeRuntime:
         self._live_cursors = {
             sid: int(seq) for sid, seq in ack.live_cursors.items() if isinstance(seq, int)
         }
-        self._ending_live_sessions.clear()
+        # Reconcile retained ending live sessions against the hub's known cursors
+        # rather than discarding them so outage/interrupted drains replay cleanly.
+        for sid, pending in list(self._ending_live_sessions.items()):
+            hub_cursor = self._live_cursors.get(sid, 0)
+            recorded_terminal = pending.get("terminal_seq")
+            if isinstance(recorded_terminal, int) and hub_cursor >= recorded_terminal:
+                self._ending_live_sessions.pop(sid, None)
+            else:
+                pending["ended_emitted"] = False
         await self._push_full_snapshot()
         self._event_wake.set()
 
@@ -673,11 +697,17 @@ class FederationSpokeRuntime:
 
         mgr = getattr(self._app.state, "session_manager", None)
         if mgr is not None:
-            for session in mgr.list_sessions():
-                ev_log = getattr(session, "event_log", None)
+            iter_logs = getattr(mgr, "iter_event_logs", None)
+            if callable(iter_logs):
+                session_log_pairs: list[tuple[str, Any]] = list(iter_logs())
+            else:
+                session_log_pairs = [
+                    (session.session_id, getattr(session, "event_log", None))
+                    for session in mgr.list_sessions()
+                ]
+            for sid, ev_log in session_log_pairs:
                 if ev_log is None:
                     continue
-                sid = session.session_id
                 cid = getattr(ev_log, "continuity_id", None)
                 prev_cid = self._session_continuities.get(sid)
                 if prev_cid is not None and cid is not None and prev_cid != cid:
@@ -773,16 +803,22 @@ class FederationSpokeRuntime:
                 await asyncio.wait_for(self._event_wake.wait(), timeout=wait_s)
 
 
-def start_spoke_federation(app: FastAPI) -> FederationSpokeRuntime | None:
+def start_spoke_federation(
+    app: FastAPI, *, allow_promoted: bool = False
+) -> FederationSpokeRuntime | None:
     """Start the opt-in spoke federation runtime when configured; no-op when unset."""
     existing = getattr(app.state, "federation_spoke", None)
     if isinstance(existing, FederationSpokeRuntime):
         return existing
+    from .elevated import is_subdaemon
+
+    if is_subdaemon():
+        return None
     cfg = getattr(app.state, "config", None)
     fed_cfg = getattr(cfg, "federation", None)
     if fed_cfg is None or not fed_cfg.is_active:
         return None
-    if getattr(app.state, "passive", False):
+    if getattr(app.state, "passive", False) and not allow_promoted:
         return None
     runtime = FederationSpokeRuntime(app, fed_cfg)
     app.state.federation_spoke = runtime
