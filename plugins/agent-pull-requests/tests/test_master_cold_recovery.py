@@ -5,11 +5,13 @@ from __future__ import annotations
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 
 import pytest
 
 from agent_pull_requests.master_federation import (
+    SCHEMA,
     MasterClient,
     MasterConfig,
     MasterUnavailableError,
@@ -383,21 +385,66 @@ def test_short_timeout_reserves_query_budget_and_non_cold_retry_preserves_hint_s
     assert exc_info.value.refresh_hint_sent is True
 
 
-def test_emit_error_surfaces_retryable_and_refresh_hint_sent_in_cli_json(
+def test_cli_status_and_wait_json_surface_exhausted_recovery_diagnostics(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    from agent_pull_requests.standalone_cli import emit_error
+    from agent_pull_requests import standalone_cli
+    from agent_pull_requests.__main__ import build_parser
 
+    server = _ColdMasterServer(advertise_refresh_hint=True)
+    incomplete_resp: dict[str, Any] = {
+        "now": server.now,
+        "cursor": 1,
+        "identity": {
+            "provider": "github",
+            "endpoint": "https://api.github.com",
+            "repo": server.repo,
+        },
+        "inventory": {"outcome": "incomplete", "observed_at": server.now},
+        "pulls": [],
+    }
+    server.query_responses = [dict(incomplete_resp) for _ in range(10)]
     try:
-        raise MasterUnavailableError(
-            "master_inventory_incomplete", "unavailable", retryable=True, refresh_hint_sent=True,
+        cfg_path = tmp_path / "master.json"
+        cfg_path.write_text(
+            json.dumps({
+                "schema": SCHEMA,
+                "version": 1,
+                "url": server.url,
+                "targets": {"owner/sample": server.target},
+            }),
+            encoding="utf-8",
         )
-    except MasterUnavailableError as exc:
-        emit_error(str(exc), json_mode=True, repo="owner/sample", number=99)
+        state_dir = tmp_path / "state"
+        state_dir.mkdir()
+        monkeypatch.setattr("time.time", lambda: float(server.now))
+        monkeypatch.setattr("time.sleep", lambda _s: None)
+        parser = build_parser()
 
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["error"] == "master_inventory_incomplete: unavailable"
-    assert payload["retryable"] is True
-    assert payload["refresh_hint_sent"] is True
-    assert payload["repo"] == "owner/sample"
-    assert payload["number"] == 99
+        status_args = parser.parse_args([
+            "status", "--repo", "owner/sample", "--number", "99",
+            "--master-config", str(cfg_path), "--json",
+        ])
+        assert standalone_cli.run_status(status_args, state_root=state_dir) == 1
+        status_err = json.loads(capsys.readouterr().out)
+        assert "master_inventory_incomplete" in status_err["error"]
+        assert status_err["retryable"] is True
+        assert status_err["refresh_hint_sent"] is True
+        assert status_err["repo"] == "owner/sample"
+        assert status_err["number"] == 99
+
+        wait_args = parser.parse_args([
+            "wait", "--repo", "owner/sample", "--number", "99",
+            "--master-config", str(cfg_path), "--timeout", "1", "--interval", "0", "--json",
+        ])
+        assert standalone_cli.run_wait(wait_args, state_root=state_dir) == 1
+        wait_err = json.loads(capsys.readouterr().out)
+        assert "master_inventory_incomplete" in wait_err["error"]
+        assert wait_err["retryable"] is True
+        assert wait_err["refresh_hint_sent"] is True
+        assert wait_err["repo"] == "owner/sample"
+        assert wait_err["number"] == 99
+    finally:
+        server.close()

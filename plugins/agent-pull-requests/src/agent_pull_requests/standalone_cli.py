@@ -74,11 +74,8 @@ def resolve_cwd(args: argparse.Namespace) -> Path:
 
 
 def emit_error(
-    message: str,
-    *,
-    json_mode: bool,
-    repo: str | None = None,
-    number: int | None = None,
+    message: str, *, json_mode: bool, repo: str | None = None,
+    number: int | None = None, exc: BaseException | None = None,
 ) -> None:
     if json_mode:
         payload: dict[str, object] = {"error": message}
@@ -86,13 +83,11 @@ def emit_error(
             payload["repo"] = repo
         if number is not None:
             payload["number"] = number
-        active_exc = sys.exc_info()[1]
+        active_exc = exc if exc is not None else sys.exc_info()[1]
         if active_exc is not None and hasattr(active_exc, "retryable"):
             payload["retryable"] = bool(getattr(active_exc, "retryable", False))
             if hasattr(active_exc, "refresh_hint_sent"):
-                payload["refresh_hint_sent"] = bool(
-                    getattr(active_exc, "refresh_hint_sent", False),
-                )
+                payload["refresh_hint_sent"] = bool(getattr(active_exc, "refresh_hint_sent", False))
         print(json.dumps(payload))
     else:
         print(f"agent-pull-requests: {message}", file=sys.stderr)
@@ -651,7 +646,7 @@ def run_status(
                     config=config, watch_request=watch_request, state_root=root, master_config=m_cfg,
                 )
     except (ValueError, RuntimeError, ProtocolError, OSError) as exc:
-        emit_error(str(exc), json_mode=want_json, repo=getattr(args, "repo", None), number=getattr(args, "number", None))
+        emit_error(str(exc), json_mode=want_json, repo=getattr(args, "repo", None), number=getattr(args, "number", None), exc=exc)
         return 2 if isinstance(exc, ValueError) else 1
 
     emit_status_formatted(
@@ -840,7 +835,7 @@ def run_wait(
                 break
             sleep_fn(min(interval, remaining))
     except (ValueError, RuntimeError, ProtocolError, OSError) as exc:
-        emit_error(str(exc), json_mode=json_mode, repo=getattr(args, "repo", None), number=getattr(args, "number", None))
+        emit_error(str(exc), json_mode=json_mode, repo=getattr(args, "repo", None), number=getattr(args, "number", None), exc=exc)
         return 2 if isinstance(exc, ValueError) else 1
 
     if last_status is None or last_snap is None:
