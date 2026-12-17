@@ -210,7 +210,16 @@ class RepositorySubscriptions:
                     if creation_cutoff is not None:
                         check_creation()
                     after = state["next_sequence"] - 1 if request["after"] is None else request["after"]
-                    floor = state["events"][0]["sequence"] - 1 if state["events"] else state["next_sequence"] - 1
+                    target_repo_row = next((
+                        item for item in state["repositories"]
+                        if RepositoryIdentity.parse(item["identity"]).key == key
+                    ), None)
+                    target_floor = (
+                        int(target_repo_row["inventory"].get("history_floor") or 0)
+                        if target_repo_row is not None else 0
+                    )
+                    global_floor = state["events"][0]["sequence"] - 1 if state["events"] else state["next_sequence"] - 1
+                    floor = max(global_floor, target_floor)
                     if after < floor:
                         raise RepositoryHistoryGap("query a new baseline before a new subscription")
                     if after >= state["next_sequence"]:
@@ -271,6 +280,16 @@ class RepositorySubscriptions:
                     limit = _integer(payload.get("limit", 16), 1, 16)
                     if not row["acknowledged"] <= after <= row["delivered"]:
                         raise ValueError("event cursor must retain the admitted delivery position")
+                    target_repo_row = next((
+                        item for item in state["repositories"]
+                        if RepositoryIdentity.parse(item["identity"]).key == key
+                    ), None)
+                    target_floor = (
+                        int(target_repo_row["inventory"].get("history_floor") or 0)
+                        if target_repo_row is not None else 0
+                    )
+                    if target_floor and after < target_floor:
+                        raise RepositoryHistoryGap("event history gap; rebaseline from query before resuming")
                     raw_excluded = row["request"].get("exclude_authors")
                     excluded_set = frozenset(raw_excluded) if isinstance(raw_excluded, list) else frozenset()
                     events = [event for event in state["events"] if (
@@ -295,9 +314,17 @@ class RepositorySubscriptions:
                     if row["acknowledged_event"] == event_id:
                         result = {"status": "acknowledged", "event_id": event_id}
                     else:
+                        target_repo_row = next((
+                            item for item in state["repositories"]
+                            if RepositoryIdentity.parse(item["identity"]).key == key
+                        ), None)
+                        target_floor = (
+                            int(target_repo_row["inventory"].get("history_floor") or 0)
+                            if target_repo_row is not None else 0
+                        )
                         event = next((event for event in state["events"]
                                       if event["event_id"] == event_id and event["target"] == key), None)
-                        if event is None:
+                        if event is None or (target_floor and event["sequence"] <= target_floor):
                             raise RepositoryHistoryGap("original event no longer retained")
                         if event["sequence"] > row["delivered"]:
                             raise ValueError("event was not admitted for delivery")

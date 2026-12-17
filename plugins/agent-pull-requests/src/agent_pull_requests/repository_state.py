@@ -143,10 +143,12 @@ def validate(
         targets[identity.key] = identity.provider
         coverage = row["inventory"]
         has_filter_rev = isinstance(coverage, dict) and "filter_revision" in coverage
+        has_history_floor = isinstance(coverage, dict) and "history_floor" in coverage
         _fields(
             coverage,
             "outcome observed_at last_complete_at error pages"
-            + (" filter_revision" if has_filter_rev else ""),
+            + (" filter_revision" if has_filter_rev else "")
+            + (" history_floor" if has_history_floor else ""),
         )
         if has_filter_rev:
             frev = coverage["filter_revision"]
@@ -157,6 +159,10 @@ def validate(
                 or any(ord(ch) < 32 for ch in frev)
             ):
                 raise ValueError("invalid inventory filter_revision")
+        if has_history_floor:
+            _integer(coverage["history_floor"], 1)
+            if coverage["history_floor"] >= value["next_sequence"]:
+                raise ValueError("invalid inventory history_floor")
         if coverage["outcome"] not in ("complete", "partial", "unavailable", "unknown"):
             raise ValueError("invalid inventory coverage")
         for field in ("observed_at", "last_complete_at"):

@@ -256,12 +256,21 @@ def _try_event(
         return False
 
 
+def _mark_history_gap(state: dict[str, Any], row: dict[str, Any]) -> None:
+    """Advance sequence past all existing subscriptions so they rebaseline via query."""
+    gap_seq = state["next_sequence"]
+    state["next_sequence"] = gap_seq + 1
+    row["inventory"]["history_floor"] = gap_seq
+
+
 def _invalidate_filter_revision(
     state: dict[str, Any], row: dict[str, Any], key: str, expected_revision: str, now: int,
 ) -> bool:
     """Invalidate stale complete coverage and member claims after a filter_revision change.
 
     State invalidation must never be blocked by a full, subscription-protected event ring.
+    If any invalidation event cannot be appended, advance ``history_floor`` so affected
+    subscribers receive ``repository_history_gap`` and rebaseline from fresh query state.
     """
     inv = row["inventory"]
     if inv.get("filter_revision") == expected_revision:
@@ -275,6 +284,7 @@ def _invalidate_filter_revision(
     if not has_prior_state:
         return False
     prior_outcome, prior_error = inv["outcome"], inv["error"]
+    prior_floor = inv.get("history_floor")
     row["inventory"] = {
         "outcome": "unavailable",
         "observed_at": now,
@@ -283,15 +293,22 @@ def _invalidate_filter_revision(
         "pages": 0,
         "filter_revision": expected_revision,
     }
+    if prior_floor is not None:
+        row["inventory"]["history_floor"] = prior_floor
+    dropped = False
     if (prior_outcome, prior_error) != ("unavailable", "filter_revision_changed"):
-        _try_event(state, key, None, "coverage", {
+        if not _try_event(state, key, None, "coverage", {
             "outcome": "unavailable", "error": "filter_revision_changed",
-        }, now)
+        }, now):
+            dropped = True
     for pull in row["pulls"]:
         if pull["member"]:
             pull.update(member=False, departed_at=now)
             pull.pop("reconcile_pending", None)
-            _try_event(state, key, pull["number"], "departure", pull["facts"], now)
+            if not _try_event(state, key, pull["number"], "departure", pull["facts"], now):
+                dropped = True
+    if dropped:
+        _mark_history_gap(state, row)
     return True
 
 
@@ -330,7 +347,7 @@ class RepositoryProjection:
             state = document["repository_cache"]
             now = int(self.store.clock())
             first_new = state["next_sequence"]
-            invalidated = False
+            invalidated_rows: list[dict[str, Any]] = []
             for key, expected_rev in self._filtered_inventory_revisions.items():
                 if key not in self.identities:
                     continue
@@ -339,19 +356,21 @@ class RepositoryProjection:
                     if RepositoryIdentity.parse(r["identity"]).key == key
                 ), None)
                 if row is not None and _invalidate_filter_revision(state, row, key, expected_rev, now):
-                    invalidated = True
-            if invalidated:
+                    invalidated_rows.append(row)
+            if invalidated_rows:
                 try:
                     _trim_bytes(state, now, first_new, 2 if self.store.repository_continuing else 1)
                 except RepositoryBackpressure:
                     # Drop newly emitted invalidation events if a protected ring is at byte capacity,
-                    # while still persisting the invalidated inventory and cleared memberships.
+                    # persist invalidated state, and mark history_floor so subscribers rebaseline.
                     state["events"] = [
                         ev for ev in state["events"] if ev["sequence"] < first_new
                     ]
                     state["next_sequence"] = first_new
+                    for inv_row in invalidated_rows:
+                        _mark_history_gap(state, inv_row)
                 commit()
-            return invalidated
+            return bool(invalidated_rows)
 
         return self.store._review_transaction(
             reconcile, expires_at=expires_at, checkpoint=checkpoint, persist=False, staged=True,
@@ -571,6 +590,9 @@ class RepositoryProjection:
         }
         if active_rev is not None:
             coverage["filter_revision"] = active_rev
+        prior_floor = row["inventory"].get("history_floor")
+        if prior_floor is not None:
+            coverage["history_floor"] = prior_floor
         if (coverage["outcome"], coverage["error"]) != (
             row["inventory"]["outcome"], row["inventory"]["error"],
         ):

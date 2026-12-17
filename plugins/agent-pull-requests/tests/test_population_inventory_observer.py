@@ -1017,8 +1017,12 @@ def test_qualification_cache_reuses_contract_and_cooldown_skips_qualification(
 def test_reconcile_filter_revisions_succeeds_under_protected_full_event_ring(
     tmp_path: Path,
 ) -> None:
+    from agent_pull_requests.repository_audit import audit as repository_audit
     from agent_pull_requests.repository_contract import MAX_EVENTS
-    from agent_pull_requests.repository_subscriptions import RepositorySubscriptions
+    from agent_pull_requests.repository_subscriptions import (
+        RepositoryHistoryGap,
+        RepositorySubscriptions,
+    )
 
     now = [int(time.time())]
     store = ReplayStore(
@@ -1050,11 +1054,18 @@ def test_reconcile_filter_revisions_succeeds_under_protected_full_event_ring(
     # Register an active unacknowledged subscription protecting sequence >= 1,
     # then fill the event ring to MAX_EVENTS so any _event() call hits RepositoryBackpressure.
     subs = RepositorySubscriptions(proj_a)
-    subs.execute(
+    sub_reply = subs.execute(
         identity.key, "consumer-1", "subscribe",
         {"request_id": "req-full", "ttl": 3600, "after": 0},
         expires_at=now[0] + 600,
     )
+    reg_id = sub_reply["subscription"]["registration_id"]
+    delivered = subs.execute(
+        identity.key, "consumer-1", "events",
+        {"registration_id": reg_id, "limit": 1},
+        expires_at=now[0] + 600,
+    )
+    first_event_id = delivered["events"][0]["event_id"]
 
     def _fill_ring(doc: dict[str, Any]) -> None:
         state = doc["repository_cache"]
@@ -1072,7 +1083,8 @@ def test_reconcile_filter_revisions_succeeds_under_protected_full_event_ring(
 
     store._review_transaction(_fill_ring, expires_at=now[0] + 600, persist=True)
 
-    # Reload with a new filter_revision: invalidation MUST succeed despite protected full ring!
+    # Reload with a new filter_revision: invalidation MUST succeed despite protected full ring,
+    # AND force affected subscribers to rebaseline via RepositoryHistoryGap!
     proj_b = RepositoryProjection(
         store, (identity,), filtered_inventory_revisions={identity.key: expr_b.revision},
     )
@@ -1083,7 +1095,36 @@ def test_reconcile_filter_revisions_succeeds_under_protected_full_event_ring(
     assert inv["error"] == "filter_revision_changed"
     assert inv["last_complete_at"] is None
     assert inv["filter_revision"] == expr_b.revision
+    assert isinstance(inv.get("history_floor"), int)
     assert proj_b.members(expires_at=now[0] + 600) == frozenset()
+
+    # Affected subscriber gets RepositoryHistoryGap on both events and acknowledge, and audit reports gap=True!
+    subs_b = RepositorySubscriptions(proj_b)
+    with pytest.raises(RepositoryHistoryGap):
+        subs_b.execute(
+            identity.key, "consumer-1", "events",
+            {"registration_id": reg_id},
+            expires_at=now[0] + 600,
+        )
+    with pytest.raises(RepositoryHistoryGap):
+        subs_b.execute(
+            identity.key, "consumer-1", "acknowledge",
+            {"registration_id": reg_id, "event_id": first_event_id},
+            expires_at=now[0] + 600,
+        )
+    audit_doc = repository_audit(
+        state, identity, "consumer-1", now=now[0], activity=True,
+    )
+    assert audit_doc["registrations"][0]["gap"] is True
+
+    # Rebaselining via query() returns a fresh cursor >= history_floor that succeeds on subscribe!
+    fresh_query = proj_b.query(identity.key, expires_at=now[0] + 600)
+    rebased = subs_b.execute(
+        identity.key, "consumer-1", "subscribe",
+        {"request_id": "req-rebased", "ttl": 3600, "after": fresh_query["cursor"]},
+        expires_at=now[0] + 600,
+    )
+    assert rebased["status"] == "active"
 
 
 def test_six_simultaneous_filtered_departures_reconcile_across_cycles_and_cooldown(
@@ -1177,6 +1218,12 @@ def test_six_simultaneous_filtered_departures_reconcile_across_cycles_and_cooldo
         if observer.repositories.query(identity.key, number=n, expires_at=int(now[0]) + 600)["pulls"][0].get("reconcile_pending") is True
     ]
     assert len(pending_after_c1) == 2
+    from agent_pull_requests.repository_audit import audit as repository_audit
+    state_c1 = store._review_transaction(lambda d: d["repository_cache"], expires_at=int(now[0]) + 600)
+    audit_pending = repository_audit(
+        state_c1, identity, "consumer-1", now=int(now[0]), number=pending_after_c1[0], activity=True,
+    )
+    assert audit_pending["pull"]["reconcile_pending"] is True
 
     # Cycle 2: ADO cooldown defers reads — remaining 2 departures MUST keep reconcile_pending=True!
     now[0] += 10

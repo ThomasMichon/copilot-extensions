@@ -447,6 +447,113 @@ def test_evaluator_never_deselects_unfiltered_github_or_gitea_repositories(
     assert isinstance(sub_open[0], Reject)
 
 
+def test_evaluator_keeps_reconcile_pending_departure_unknown_until_reconciled() -> None:
+    from agent_dispatch.producers.evaluator import Abandon, NoOp
+    from agent_dispatch.producers.pr_service_reviewer_evaluator import (
+        PRServiceReviewerEvaluator,
+        check_retained_tasks,
+    )
+    from agent_dispatch.relevance_evaluation import RelevanceJudgment
+
+    now = 1_700_000_060
+    cfg: dict[str, Any] = {
+        "target": "spo-core",
+        "reviewer": REVIEWER_UUID,
+        "provider": "azure-devops",
+        "endpoint": ADO_LEGACY_ENDPOINT,
+        "expected_repo": SPACED_REPO,
+    }
+    base_doc: dict[str, Any] = {
+        "identity": {
+            "namespace": "pr-master",
+            "provider": "azure-devops",
+            "endpoint": ADO_LEGACY_ENDPOINT,
+            "account": "ado-reader",
+            "repo": SPACED_REPO,
+        },
+        "inventory": {
+            "outcome": "complete",
+            "observed_at": now - 10,
+            "error": "",
+            "filter_revision": "f" * 64,
+        },
+    }
+    task = {
+        "task_id": "t-ado-pending",
+        "payload_ref": f"exampleorg.visualstudio.com/{SPACED_REPO}#4242",
+        "payload_inline": (
+            '{"reviewer_loop":{"pr_number":4242,"repo":"SharePoint Online/SPO.Core",'
+            '"provider":"azure-devops","endpoint":"https://exampleorg.visualstudio.com",'
+            '"target_repo":"exampleorg.visualstudio.com/SharePoint Online/SPO.Core"}}'
+        ),
+    }
+
+    # While reconcile_pending=True, departed PR MUST stay unknown / NoOp (never Abandon!).
+    pending_doc = {
+        **base_doc,
+        "pull": {
+            "outcome": "observed",
+            "number": 4242,
+            "member": False,
+            "reconcile_pending": True,
+            "observed_at": now - 20,
+            "error": "",
+            "facts": {
+                "pr_state": "open",
+                "merged": False,
+                "head_sha": "a" * 40,
+                "base_sha": "b" * 40,
+            },
+        },
+    }
+    pending_client = _FakeAuditClient(pending_doc)
+    retained_pending = check_retained_tasks(
+        cfg, [{"snapshot": task}], clock=lambda: float(now), pr_client=pending_client,  # type: ignore[arg-type]
+    )
+    assert retained_pending["t-ado-pending"]["verdict"] == "unknown"
+    assert "pr_audit_reconcile_pending" in retained_pending["t-ado-pending"]["reason"]
+
+    ev_pending = PRServiceReviewerEvaluator(
+        cfg, clock=lambda: float(now), pr_client=pending_client,  # type: ignore[arg-type]
+    )
+    rec_pending = ev_pending.evaluate({"type": "task.reconsider", "task": task})
+    assert isinstance(rec_pending[0], RelevanceJudgment) and rec_pending[0].verdict == "unknown"
+    sub_pending = ev_pending.evaluate({"type": "task.submitted", "task": task})
+    assert isinstance(sub_pending[0], NoOp)
+
+    # Once post-departure snapshot confirms open and clears reconcile_pending, settle as deselected.
+    reconciled_doc = {
+        **base_doc,
+        "pull": {
+            "outcome": "observed",
+            "number": 4242,
+            "member": False,
+            "reconcile_pending": False,
+            "observed_at": now - 5,
+            "error": "",
+            "facts": {
+                "pr_state": "open",
+                "merged": False,
+                "head_sha": "a" * 40,
+                "base_sha": "b" * 40,
+            },
+        },
+    }
+    reconciled_client = _FakeAuditClient(reconciled_doc)
+    retained_done = check_retained_tasks(
+        cfg, [{"snapshot": task}], clock=lambda: float(now), pr_client=reconciled_client,  # type: ignore[arg-type]
+    )
+    assert retained_done["t-ado-pending"]["verdict"] == "obsolete"
+    assert "deselected" in retained_done["t-ado-pending"]["reason"]
+
+    ev_done = PRServiceReviewerEvaluator(
+        cfg, clock=lambda: float(now), pr_client=reconciled_client,  # type: ignore[arg-type]
+    )
+    sub_done = ev_done.evaluate({"type": "task.submitted", "task": task})
+    assert isinstance(sub_done[0], Abandon)
+    assert "deselected" in (sub_done[0].reason or "")
+
+
 
 def test_pr_service_client_capabilities_parses_ado_identity_for_pinned_callers(
     monkeypatch: pytest.MonkeyPatch,

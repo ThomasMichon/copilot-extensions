@@ -201,6 +201,8 @@ def _audit_pr_state(
         and isinstance(pull_doc, Mapping)
         and pull_doc.get("member") is False
     ):
+        if pull_doc.get("reconcile_pending") is True:
+            raise PRServiceUnavailableError("pr_audit_reconcile_pending")
         facts = pull_doc.get("facts")
         head_sha = str(facts.get("head_sha") or "") if isinstance(facts, Mapping) else ""
         base_sha = str(facts.get("base_sha") or "") if isinstance(facts, Mapping) else ""
