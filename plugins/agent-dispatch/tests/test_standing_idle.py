@@ -1,0 +1,114 @@
+"""The coordinator parks an accepted standing pairing without touching a process."""
+
+from dataclasses import asdict
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from agent_dispatch.assignment_local_standing import LocalStandingRelationshipWriter
+from agent_dispatch.queue import TaskQueue
+from agent_dispatch.queue_common import Task
+from agent_dispatch.standing_recovery_driver import _NativeOwner
+from tests.test_local_standing_admission import grant_recovery
+from tests.test_local_standing_admission import local as local
+from tests.test_standing_admission import admission as admission
+from tests.test_standing_admission import materialization as materialization
+from tests.test_standing_charter_exposure import CONTROL, DATA, app
+
+
+def request(task: Task, fixture: SimpleNamespace, posture: str = "parked") -> dict[str, Any]:
+    return {
+        "posture": posture,
+        "workspace": asdict(fixture.workspace),
+        "expected_revision": task.standing_revision,
+        "expected_generation": task.generation,
+        "owner_session_id": task.owner_session_id,
+        "expected_head_revision": fixture.head["revision"],
+    }
+
+
+def observe_idle(
+    fixture: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, fault: str = ""
+) -> None:
+    qualify = _NativeOwner.qualify
+
+    def observe(
+        owner: _NativeOwner, participant: dict[str, Any], *, automatic: bool
+    ) -> dict[str, Any]:
+        response = qualify(owner, participant, automatic=automatic)
+        if fault == "hold-race":
+            fixture.queue.set_hold(fixture.task.id, reason="operator hold", actor="operator")
+        return {
+            **response,
+            "status": "idle",
+            "at_rest": True,
+            "quiescent": fault != "busy",
+            "stopping": False,
+            "target_type": "local",
+            "pid": 42,
+        }
+
+    monkeypatch.setattr(_NativeOwner, "qualify", observe)
+
+
+def test_idle_posture_is_durable_and_retains_the_exact_pairing(
+    local: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paired: Task = grant_recovery(local)  # type: ignore[no-untyped-call]
+    retained = local.queue.task_relationship(paired.id)
+    observe_idle(local, monkeypatch)
+    path = f"/tasks/{paired.id}/standing/idle-posture"
+    with app(local.queue) as api:
+        assert api.put(path, json=request(paired, local), headers=DATA).status_code == 403
+        response = api.put(path, json=request(paired, local), headers=CONTROL)
+        assert response.status_code == 200, response.text
+        assert api.put(path, json=request(paired, local), headers=CONTROL).status_code == 409
+
+    restarted = TaskQueue(local.queue.db_path)
+    restarted._standing_relationship_writer = LocalStandingRelationshipWriter(restarted)
+    parked = restarted.get(paired.id)
+    assert parked is not None and parked.standing_charter is not None
+    binding = parked.standing_charter["idle_park"]["binding"]
+    assert binding["owner_session_id"] == paired.owner_session_id
+    assert parked.status == paired.status
+    assert (parked.owner, parked.owner_session_id, parked.generation) == (
+        paired.owner,
+        paired.owner_session_id,
+        paired.generation,
+    )
+    assert restarted.task_relationship(paired.id) == retained
+    with app(restarted) as api:
+        response = api.put(path, json=request(parked, local, "active"), headers=CONTROL)
+        assert response.status_code == 200, response.text
+        assert "idle_park" not in response.json()["standing_charter"]
+    assert restarted.standing_recovery_authority(paired.id)["attempts"] == 0
+    assert not any("resume" in command or "stop" in command for command in local.calls)
+
+
+@pytest.mark.parametrize("fault", ["busy", "hold-race", "stale-head", "unknown"])
+def test_idle_park_fails_closed_without_losing_original_custody(
+    local: SimpleNamespace,
+    fault: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paired: Task = grant_recovery(local)  # type: ignore[no-untyped-call]
+    observe_idle(local, monkeypatch, fault)
+    expected = request(paired, local)
+    retained = local.queue.task_relationship(paired.id)
+    if fault == "stale-head":
+        expected["expected_head_revision"] += 1
+    elif fault == "unknown":
+        local.bridge_unavailable = True
+
+    with app(local.queue) as api:
+        response = api.put(
+            f"/tasks/{paired.id}/standing/idle-posture", json=expected, headers=CONTROL
+        )
+        assert response.status_code == 409, response.text
+    current = local.queue.get(paired.id)
+    assert current.standing_revision == paired.standing_revision
+    assert current.standing_charter == paired.standing_charter
+    assert local.queue.task_relationship(paired.id) == retained
+    assert not local.recovery_calls
