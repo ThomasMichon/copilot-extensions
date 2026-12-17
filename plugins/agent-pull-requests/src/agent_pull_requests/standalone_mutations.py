@@ -347,6 +347,11 @@ def run_update(
             body = _preserve_source_marker(body, str(pr_status.get("body") or ""))
 
         if want_push:
+            if config.has_roles:
+                raise ValueError(
+                    f"repository {config.repo!r} defines pr.roles overrides; "
+                    "refusing standalone update --push without actor role resolution (pass --worktrees-command)"
+                )
             cwd = resolve_cwd(args)
             if pr_status is not None:
                 head_repo = str(pr_status.get("headRepository") or "").strip()
@@ -363,7 +368,13 @@ def run_update(
                 if pr_status is not None
                 else ""
             ) or current_git_branch(cwd)
-            push_result = git_push_branch(target_branch, cwd=cwd, dry_run=False)
+            push_result = git_push_branch(
+                target_branch,
+                cwd=cwd,
+                dry_run=False,
+                protected_branches=config.protected_branches,
+                default_branch=config.default_branch,
+            )
 
         if not has_metadata:
             if push_result is None:

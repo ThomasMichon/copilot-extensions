@@ -1245,8 +1245,16 @@ def test_round10_roles_protected_push_wait_validation_mergeable_and_cursor_obs(
     assert "protected" in json.loads(capsys.readouterr().out)["error"].lower()
     assert cli.main(["push", "--head", "dev", "--json"]) == 2
     assert "protected" in json.loads(capsys.readouterr().out)["error"].lower()
+    orig_get_status = driver.get_status
+    monkeypatch.setattr(
+        driver,
+        "get_status",
+        lambda r, n, *, config, token=None: {**orig_get_status(r, n, config=config, token=token), "headRefName": "dev"},
+    )
+    assert cli.main(["update", "--repo", "org/prot", "--number", "9", "--push", "--json"]) == 2
+    assert "protected" in json.loads(capsys.readouterr().out)["error"].lower()
 
-    # 5. Repository with pr.roles overrides refuses standalone merge/create/push:
+    # 5. Repository with pr.roles overrides refuses standalone merge/create/push/update --push:
     (home / ".agent-worktrees" / "config.yaml").write_text(
         yaml.safe_dump({
             "default_branch": "main",
@@ -1265,6 +1273,8 @@ def test_round10_roles_protected_push_wait_validation_mergeable_and_cursor_obs(
     assert cli.main(["create", "--repo", "org/prot", "--title", "Role PR", "--json"]) == 2
     assert "pr.roles" in json.loads(capsys.readouterr().out)["error"]
     assert cli.main(["push", "--head", "feat/x", "--json"]) == 2
+    assert "pr.roles" in json.loads(capsys.readouterr().out)["error"]
+    assert cli.main(["update", "--repo", "org/prot", "--number", "9", "--push", "--json"]) == 2
     assert "pr.roles" in json.loads(capsys.readouterr().out)["error"]
 
 
