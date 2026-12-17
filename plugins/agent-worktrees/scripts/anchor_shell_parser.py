@@ -35,6 +35,191 @@ def git_branch_invocation_is_readonly(args: list[str]) -> bool:
     )
 
 
+def _charge_budget(scan_budget: list[int] | None, amount: int = 1) -> None:
+    if scan_budget is not None:
+        scan_budget[0] -= amount
+        if scan_budget[0] < 0:
+            raise ValueError("shell substitution scan budget exhausted")
+
+
+def _powershell_herestring_bounds(
+    text: str, index: int, *, scan_budget: list[int] | None = None,
+) -> tuple[int, int, int, str] | None:
+    """Return ``(body_start, body_end, end, quote)`` for ``@'\\n...\\n'@`` or ``@"\\n...\\n"@``."""
+    if index + 2 >= len(text) or text[index] != "@" or text[index + 1] not in {"'", '"'}:
+        return None
+    quote = text[index + 1]
+    if text[index + 2] == "\n":
+        body_start = index + 3
+    elif text[index + 2:index + 4] == "\r\n":
+        body_start = index + 4
+    else:
+        return None
+    closer, cursor = quote + "@", body_start
+    while cursor <= len(text):
+        if text.startswith(closer, cursor):
+            _charge_budget(scan_budget, 2)
+            return body_start, cursor, cursor + 2, quote
+        nl = text.find("\n", cursor)
+        if nl < 0:
+            _charge_budget(scan_budget, max(1, len(text) - cursor))
+            return None
+        _charge_budget(scan_budget, max(1, (nl + 1) - cursor))
+        cursor = nl + 1
+    return None
+
+
+def _heredoc_spec(text: str, index: int) -> tuple[int, str, bool, bool] | None:
+    """Parse ``<<[-]DELIM`` at ``index`` -> ``(after_word, delim, strip_tabs, quoted)``."""
+    if not text.startswith("<<", index) or text.startswith("<<<", index):
+        return None
+    cursor = index + 2
+    strip_tabs = cursor < len(text) and text[cursor] == "-"
+    cursor += int(strip_tabs)
+    while cursor < len(text) and text[cursor] in {" ", "\t"}:
+        cursor += 1
+    quoted, chars = False, []
+    while cursor < len(text):
+        ch = text[cursor]
+        if ch in {" ", "\t", "\r", "\n", ";", "|", "&", "(", ")", "<", ">"}:
+            break
+        if ch == "\\":
+            quoted = True
+            if cursor + 1 >= len(text) or text[cursor + 1] in {"\r", "\n"}:
+                cursor += 1
+                break
+            chars.append(text[cursor + 1])
+            cursor += 2
+        elif ch in {"'", '"'}:
+            q, quoted, closed = ch, True, False
+            cursor += 1
+            while cursor < len(text):
+                c = text[cursor]
+                if (
+                    q == '"'
+                    and c == "\\"
+                    and cursor + 1 < len(text)
+                    and text[cursor + 1] in {'"', "\\", "$", "`"}
+                ):
+                    chars.append(text[cursor + 1])
+                    cursor += 2
+                    continue
+                cursor += 1
+                if c == q:
+                    closed = True
+                    break
+                chars.append(c)
+            if not closed:
+                return None
+        else:
+            chars.append(ch)
+            cursor += 1
+    return (cursor, "".join(chars), strip_tabs, quoted) if chars else None
+
+
+def _heredoc_body_end(
+    text: str, start: int, delimiter: str, strip_tabs: bool,
+    *, scan_budget: list[int] | None = None,
+) -> tuple[int, int] | None:
+    """Locate ``delimiter`` line starting at ``start`` -> ``(body_end, after_delim_line)``."""
+    cursor = start
+    while cursor <= len(text):
+        nl = text.find("\n", cursor)
+        line_end, next_cursor = (len(text), len(text)) if nl < 0 else (nl, nl + 1)
+        _charge_budget(scan_budget, max(1, next_cursor - cursor))
+        line = text[cursor:line_end].removesuffix("\r")
+        if (line.lstrip("\t") if strip_tabs else line) == delimiter:
+            return cursor, next_cursor
+        if nl < 0:
+            return None
+        cursor = next_cursor
+    return None
+
+
+def _scan_expandable_body(
+    text: str, body_start: int, body_end: int, tool: str,
+    *, scan_budget: list[int] | None = None,
+    substitutions: list[str] | None = None,
+    spans: list[tuple[int, int]] | None = None,
+) -> bool:
+    """Scan an expandable heredoc or PowerShell ``@"..."@`` body for substitutions."""
+    posix = tool.lower() in {"bash", "sh"}
+    escape, cursor = ("\\" if posix else "`"), body_start
+    while cursor < body_end:
+        _charge_budget(scan_budget)
+        ch = text[cursor]
+        if ch == escape and cursor + 1 < body_end:
+            cursor += 2
+            continue
+        if text.startswith("${", cursor):
+            prefix: str | None = "${"
+        elif text.startswith("$(", cursor):
+            prefix = "$("
+        elif posix and ch == "`":
+            prefix = "`"
+        else:
+            prefix = None
+        if prefix is not None:
+            end = _shell_expression_end(text, cursor, prefix, tool, scan_budget=scan_budget)
+            if end is None or end > body_end:
+                return False
+            if prefix != "${":
+                if substitutions is not None:
+                    substitutions.append(text[cursor + len(prefix):end - 1])
+                if spans is not None:
+                    spans.append((cursor, end))
+            cursor = end
+            continue
+        cursor += 1
+    return True
+
+
+def strip_heredoc_bodies(seg: str, tool: str) -> str:
+    """Remove POSIX heredoc body lines from ``seg`` after substitutions were extracted."""
+    if tool.lower() not in {"bash", "sh"} or "<<" not in seg:
+        return seg
+    out: list[str] = []
+    pending: list[tuple[str, bool]] = []
+    quote: str | None = None
+    index = 0
+    while index < len(seg):
+        ch = seg[index]
+        if quote:
+            if quote == '"' and ch == "\\" and index + 1 < len(seg):
+                out.append(seg[index:index + 2])
+                index += 2
+                continue
+            out.append(ch)
+            quote = None if ch == quote else quote
+        elif ch == "\\" and index + 1 < len(seg):
+            out.append(seg[index:index + 2])
+            index += 2
+            continue
+        elif ch in {"'", '"'}:
+            quote = ch
+            out.append(ch)
+        elif ch == "\n" and pending:
+            out.append(ch)
+            index += 1
+            for delim, strip_tabs in pending:
+                found = _heredoc_body_end(seg, index, delim, strip_tabs)
+                if found is None:
+                    return "".join(out)
+                index = found[1]
+            pending.clear()
+            continue
+        elif (spec := _heredoc_spec(seg, index)) is not None:
+            after, delim, strip_tabs, _ = spec
+            pending.append((delim, strip_tabs))
+            out.append(seg[index:after])
+            index = after
+            continue
+        else:
+            out.append(ch)
+        index += 1
+    return "".join(out)
+
+
 def _shell_expression_end(
     text: str, index: int, prefix: str, tool: str, *, scan_budget: list[int] | None = None,
 ) -> int | None:
@@ -42,15 +227,27 @@ def _shell_expression_end(
     powershell = tool.lower() in {"powershell", "pwsh"}
     kind = "parameter" if prefix == "${" else "backtick" if prefix == "`" else "paren"
     frames: list[tuple[str, str | None]] = [(kind, None)]
+    pending_heredocs: list[tuple[str, bool, bool]] = []
     cursor = index + len(prefix)
     escape = "\\" if posix else "`"
     while cursor < len(text):
-        if scan_budget is not None:
-            scan_budget[0] -= 1
-            if scan_budget[0] < 0:
-                raise ValueError("shell substitution scan budget exhausted")
+        _charge_budget(scan_budget)
         kind, quote = frames[-1]
         char = text[cursor]
+        if posix and pending_heredocs and char == "\n":
+            cursor += 1
+            for delim, strip_tabs, is_quoted in pending_heredocs:
+                found = _heredoc_body_end(text, cursor, delim, strip_tabs, scan_budget=scan_budget)
+                if found is None:
+                    return None
+                body_end, next_cursor = found
+                if not is_quoted and not _scan_expandable_body(
+                    text, cursor, body_end, tool, scan_budget=scan_budget,
+                ):
+                    return None
+                cursor = next_cursor
+            pending_heredocs.clear()
+            continue
         if char == escape and cursor + 1 < len(text) and (
             quote != "'" or kind == "backtick" or powershell and kind == "parameter"
         ):
@@ -82,6 +279,23 @@ def _shell_expression_end(
                 frames[-1] = (kind, None)
             cursor += 1
             continue
+        if powershell and quote is None and char == "@":
+            bounds = _powershell_herestring_bounds(text, cursor, scan_budget=scan_budget)
+            if bounds is not None:
+                body_start, body_end, end_pos, hs_quote = bounds
+                if hs_quote == '"' and not _scan_expandable_body(
+                    text, body_start, body_end, tool, scan_budget=scan_budget,
+                ):
+                    return None
+                cursor = end_pos
+                continue
+        if posix and quote is None and kind == "paren" and text.startswith("<<", cursor):
+            spec = _heredoc_spec(text, cursor)
+            if spec is not None:
+                after_word, delim, strip_tabs, is_quoted = spec
+                pending_heredocs.append((delim, strip_tabs, is_quoted))
+                cursor = after_word
+                continue
         if posix and quote is None and text.startswith("$'", cursor):
             frames[-1] = (kind, "ansi")
             cursor += 2
@@ -103,10 +317,7 @@ def _shell_expression_end(
             end = text.find("\n", cursor)
             if end < 0:
                 return None
-            if scan_budget is not None:
-                scan_budget[0] -= end - cursor
-                if scan_budget[0] < 0:
-                    raise ValueError("shell substitution scan budget exhausted")
+            _charge_budget(scan_budget, end - cursor)
             cursor = end + 1
             continue
         if text.startswith("${", cursor):
@@ -236,6 +447,16 @@ def git_tokens(
                 index += 1
             else:
                 current.append(char)
+        elif powershell_escapes and char == "@":
+            bounds = _powershell_herestring_bounds(seg, index)
+            if bounds is not None:
+                body_start, body_end, end_pos, _ = bounds
+                current.append(seg[body_start:body_end])
+                token_started = True
+                index = end_pos
+                continue
+            current.append(char)
+            token_started = True
         elif char in {"'", '"'}:
             token_started = True
             quote = char
@@ -426,6 +647,7 @@ def shell_segments(cmd: str, tool: str) -> list[str]:
     backtick_substitution = False
     line_comment = False
     block_comment = False
+    pending_heredocs: list[tuple[int | None, str, bool]] = []
     index = 0
     while index < len(cmd):
         char = cmd[index]
@@ -439,14 +661,36 @@ def shell_segments(cmd: str, tool: str) -> list[str]:
         if line_comment:
             if char in {"\r", "\n"}:
                 line_comment = False
-                if substitution_depth or backtick_substitution:
-                    current.append(char)
-                else:
-                    segment = "".join(current)
-                    if segment.strip():
-                        segments.append(segment)
-                    current = []
+                if not (char == "\n" and posix_escapes and pending_heredocs):
+                    if substitution_depth or backtick_substitution:
+                        current.append(char)
+                    else:
+                        segment = "".join(current)
+                        if segment.strip():
+                            segments.append(segment)
+                        current = []
+                    index += 1
+                    continue
+            else:
+                index += 1
+                continue
+        if posix_escapes and pending_heredocs and char == "\n":
             index += 1
+            for owner_idx, delim, strip_tabs in pending_heredocs:
+                found = _heredoc_body_end(cmd, index, delim, strip_tabs)
+                body_end_idx = len(cmd) if found is None else found[1]
+                chunk = "\n" + cmd[index:body_end_idx]
+                if owner_idx is None:
+                    current.append(chunk)
+                else:
+                    segments[owner_idx] += chunk
+                index = body_end_idx
+            pending_heredocs.clear()
+            if not substitution_depth and not backtick_substitution:
+                segment = "".join(current)
+                if segment.strip():
+                    segments.append(segment)
+                current = []
             continue
         continuation_escape = (
             (posix_escapes and char == "\\")
@@ -468,34 +712,33 @@ def shell_segments(cmd: str, tool: str) -> list[str]:
                 index += 1
             continue
         if quote:
+            qprefix = (
+                "$(" if quote == '"' and (posix_escapes or powershell_escapes) and cmd.startswith("$(", index)
+                else "`" if quote == '"' and posix_escapes and char == "`" else None
+            )
+            if qprefix is not None and (end := _shell_expression_end(cmd, index, qprefix, tool)) is not None:
+                current.append(cmd[index:end])
+                index = end
+                continue
             current.append(char)
             if (
-                powershell_escapes
-                and quote == "'"
-                and char == "'"
-                and index + 1 < len(cmd)
-                and cmd[index + 1] == "'"
-            ):
-                current.append(cmd[index + 1])
-                index += 1
-            elif (
-                posix_escapes
-                and quote == '"'
-                and char == "\\"
-                and index + 1 < len(cmd)
-            ):
-                current.append(cmd[index + 1])
-                index += 1
-            elif (
-                powershell_escapes
-                and quote == '"'
-                and char == "`"
-                and index + 1 < len(cmd)
+                (powershell_escapes and quote == "'" and char == "'" and cmd[index + 1:index + 2] == "'")
+                or (posix_escapes and quote == '"' and char == "\\" and index + 1 < len(cmd))
+                or (powershell_escapes and quote == '"' and char == "`" and index + 1 < len(cmd))
             ):
                 current.append(cmd[index + 1])
                 index += 1
             elif char == quote:
                 quote = None
+        elif powershell_escapes and char == "@" and (bounds := _powershell_herestring_bounds(cmd, index)) is not None:
+            current.append(cmd[index:bounds[2]])
+            index = bounds[2]
+            continue
+        elif posix_escapes and (spec := _heredoc_spec(cmd, index)) is not None:
+            pending_heredocs.append((None, spec[1], spec[2]))
+            current.append(cmd[index:spec[0]])
+            index = spec[0]
+            continue
         elif lower_tool in {"bash", "sh", "powershell", "pwsh"} and cmd.startswith("${", index):
             end = _braced_variable_end(cmd, index, tool)
             if end is None:
@@ -537,6 +780,12 @@ def shell_segments(cmd: str, tool: str) -> list[str]:
                 )
             )
         ):
+            prefix = cmd[index:index + 2]
+            end = _shell_expression_end(cmd, index, prefix, tool)
+            if end is not None:
+                current.append(cmd[index:end])
+                index = end
+                continue
             substitution_depth += 1
             current.extend((char, "("))
             index += 1
@@ -570,6 +819,12 @@ def shell_segments(cmd: str, tool: str) -> list[str]:
             segment = "".join(current)
             if segment.strip():
                 segments.append(segment)
+                if pending_heredocs:
+                    flushed_idx = len(segments) - 1
+                    pending_heredocs = [
+                        (flushed_idx if owner is None else owner, d, st)
+                        for owner, d, st in pending_heredocs
+                    ]
             current = []
             if (
                 index + 1 < len(cmd)
@@ -594,21 +849,36 @@ def shell_command_substitutions(
     lower_tool = tool.lower()
     if lower_tool not in {"bash", "sh", "powershell", "pwsh"}:
         return []
-    escape = "\\" if lower_tool in {"bash", "sh"} else "`"
+    posix = lower_tool in {"bash", "sh"}
+    powershell = lower_tool in {"powershell", "pwsh"}
+    escape = "\\" if posix else "`"
     substitutions: list[str] = []
+    pending_heredocs: list[tuple[str, bool, bool]] = []
     quote = None
     index = 0
     while index < len(seg):
-        if scan_budget is not None:
-            scan_budget[0] -= 1
-            if scan_budget[0] < 0:
-                raise ValueError("shell substitution scan budget exhausted")
+        _charge_budget(scan_budget)
         char = seg[index]
+        if posix and pending_heredocs and char == "\n":
+            index += 1
+            for delim, strip_tabs, is_quoted in pending_heredocs:
+                found = _heredoc_body_end(seg, index, delim, strip_tabs, scan_budget=scan_budget)
+                body_end, next_index = (len(seg), len(seg)) if found is None else found
+                if not is_quoted and not _scan_expandable_body(
+                    seg, index, body_end, tool,
+                    scan_budget=scan_budget, substitutions=substitutions, spans=spans,
+                ):
+                    if scan_budget is not None:
+                        raise ValueError("unterminated shell substitution")
+                    return substitutions
+                index = next_index
+            pending_heredocs.clear()
+            continue
         if char == escape and quote != "'" and index + 1 < len(seg):
             index += 2
             continue
         if (
-            lower_tool in {"powershell", "pwsh"}
+            powershell
             and quote == "'"
             and char == "'"
             and index + 1 < len(seg)
@@ -616,6 +886,26 @@ def shell_command_substitutions(
         ):
             index += 2
             continue
+        if powershell and quote is None and char == "@":
+            bounds = _powershell_herestring_bounds(seg, index, scan_budget=scan_budget)
+            if bounds is not None:
+                body_start, body_end, end_pos, hs_quote = bounds
+                if hs_quote == '"' and not _scan_expandable_body(
+                    seg, body_start, body_end, tool,
+                    scan_budget=scan_budget, substitutions=substitutions, spans=spans,
+                ):
+                    if scan_budget is not None:
+                        raise ValueError("unterminated shell substitution")
+                    return substitutions
+                index = end_pos
+                continue
+        if posix and quote is None and seg.startswith("<<", index):
+            spec = _heredoc_spec(seg, index)
+            if spec is not None:
+                after_word, delim, strip_tabs, is_quoted = spec
+                pending_heredocs.append((delim, strip_tabs, is_quoted))
+                index = after_word
+                continue
         if char == "'" and quote != '"':
             quote = None if quote == "'" else "'"
             index += 1

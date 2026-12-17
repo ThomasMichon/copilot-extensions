@@ -232,7 +232,8 @@ def _skip_cmd_if(tokens: list[str]) -> None:
 
 def _literals(tool: str) -> str:
     if tool.lower() in {"powershell", "pwsh"}:
-        return r"""'(?:''|[^'])*'|"(?:`.|[^"`])*"|`."""
+        hs = r"""@'\r?\n(?:[\s\S]*?\r?\n)?'@|@"\r?\n(?:[\s\S]*?\r?\n)?"@"""
+        return hs + r"""|'(?:''|[^'])*'|"(?:`.|[^"`])*"|`."""
     if tool.lower() == "cmd":
         return r'"[^"]*"|\^.'
     return r"""'[^']*'|"(?:\\.|[^"\\])*"|\\."""
@@ -458,26 +459,27 @@ def _scan_close_attempts(
     pending: list[tuple[str, str, dict[str, str]]], attempts: list[CloseAttempt],
     scan_budget: list[int], substitutions: list[bool], overrides: set[str],
 ) -> None:
-    from anchor_shell_parser import shell_command_substitutions, shell_segments
+    import anchor_shell_parser as _asp
 
     while pending:
         command, shell, inherited = pending.pop()
         # A GH_REPO/GH_HOST set elsewhere in the command can redirect later calls.
-        overrides |= (local := _env_overrides(command, shell))
+        overrides |= (local := _env_overrides(_asp.strip_heredoc_bodies(command, shell), shell))
         # A selector inherited from an outer wrapper is unknown once the script changes it.
         changed = {f"GH_{key}" for key in local}
         inherited = {name: ("" if name.upper() in changed else value) for name, value in inherited.items()}
         # Descriptor duplications contain "&"; mask them before command splitting.
         command = re.sub(rf"({_literals(shell)})|(?:(?<!\S)\d+)?[<>]&(?:\d+|-)", lambda match: match[1] if match[1] is not None else " ", command)
-        for segment in shell_segments(command, shell):
+        for segment in _asp.shell_segments(command, shell):
             # A substituted --input body is masked below; keep its closing-state evidence.
             body_hint = bool(_CLOSED_BODY.search(segment))
             spans: list[tuple[int, int]] = []
-            children = shell_command_substitutions(segment, shell, scan_budget=scan_budget, spans=spans)
+            children = _asp.shell_command_substitutions(segment, shell, scan_budget=scan_budget, spans=spans)
             substitutions[0] |= bool(children)
             pending.extend((child, shell, dict(inherited)) for child in children)
             for start, end in reversed(spans):
                 segment = segment[:start] + "__substitution__" + segment[end:]
+            segment = _asp.strip_heredoc_bodies(segment, shell)
             for group in _command_groups(segment, shell):
                 assignments = dict(inherited)
                 tokens = _literal_invocation(group, shell, scan_budget, assignments)
