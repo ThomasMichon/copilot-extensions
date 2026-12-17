@@ -227,6 +227,49 @@ async def test_multihost_unreachable_cooldown_fast_fails_and_recovers_without_bl
     assert len(recovered["bridges"]) == 2
 
 
+def test_unreachable_cooldown_saturates_after_many_consecutive_failures() -> None:
+    from agent_bridge import bridge_fleet_inventory as fleet
+
+    entry = fleet._HostAdmission()
+    for index in range(2000):
+        now = 1000.0 + index
+        entry.record_unreachable(now, "carrier_unavailable")
+        assert entry.probing is False
+        assert entry.retry_at is not None
+        assert entry.retry_at <= now + fleet.HOST_FAILURE_COOLDOWN_MAX
+    assert entry.retry_at == (1000.0 + 1999) + fleet.HOST_FAILURE_COOLDOWN_MAX
+
+
+def test_client_explicit_host_timeout_preserves_legacy_four_reader_daemon_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge.client import BridgeClient
+    from agent_bridge.protocol import HTTP_PROTOCOL_MIN_SUPPORTED, HTTP_PROTOCOL_VERSION
+
+    client = BridgeClient("http://127.0.0.1:9999", "test-token")
+    seen_timeouts: list[float | None] = []
+
+    def fake_request(
+        method: str, path: str, body: dict[str, Any] | None = None, **kwargs: Any,
+    ) -> dict[str, Any]:
+        if path == "/health":
+            return {
+                "protocol_version": HTTP_PROTOCOL_VERSION,
+                "min_protocol_version": HTTP_PROTOCOL_MIN_SUPPORTED,
+                "capabilities": {"bridge_inventory": 2},
+            }
+        seen_timeouts.append(kwargs.get("request_timeout"))
+        return {
+            "version": 1, "identity_version": 2, "bridges": [],
+            "sources": {"hosts": {}}, "complete": True,
+        }
+
+    monkeypatch.setattr(client, "_request", fake_request)
+    hosts = [f"host-{index}" for index in range(16)]
+    client.list_bridges(all_projects=True, hosts=hosts)
+    assert seen_timeouts == [70.0]
+
+
 @pytest.mark.asyncio
 async def test_equal_handles_in_different_paths_do_not_merge_across_daemons() -> None:
     async def remote(host: str) -> dict[str, Any]:

@@ -109,7 +109,7 @@ class InventoryClientMixin:
         fleet: bool = False, excluded_hosts: list[str] | None = None,
         archived: bool = False,
     ) -> dict[str, Any]:
-        from .bridge_fleet_inventory import HOST_CONCURRENCY, HOST_TIMEOUT, validate_report
+        from .bridge_fleet_inventory import validate_report
         from .client import BridgeClientError
         from .client_protocol_floor import protocol_floored_request
         from .protocol import PLUGIN_READINESS_PROTOCOL_VERSION
@@ -158,8 +158,7 @@ class InventoryClientMixin:
             report = validate_report(send(
                 "GET", "/api/v1/bridges", params=params or None,
                 request_timeout=70.0 if fleet else (
-                    (HOST_TIMEOUT * ((len(hosts) + HOST_CONCURRENCY - 1) // HOST_CONCURRENCY) + 10.0)
-                    if hosts else None
+                    (15.0 * ((len(hosts) + 3) // 4) + 10.0) if hosts else None
                 ),
                 _on_request=mark_attempt,
             ))

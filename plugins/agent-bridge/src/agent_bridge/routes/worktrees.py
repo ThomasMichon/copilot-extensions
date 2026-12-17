@@ -35,6 +35,7 @@ from .worktree_entry import WorktreeEntry as _WorktreeEntry
 from .worktree_entry import observe_worktree_list as _observe_worktree_list
 from .worktree_entry import parse_worktree_list as _parse_worktree_list  # noqa: F401 -- compatibility export
 from .worktree_refresh import (
+    FRESH_SECONDS,
     MAX_CRAWL_CONCURRENCY,
     WORKTREE_TIMEOUT_SENTINEL,
     DiscoveryReadError,
@@ -230,8 +231,7 @@ class WorktreeDiscoveryCache:
         except RuntimeError:
             return None
         self._sync_sources(resolver)
-        max_age = max(30.0, self._interval)
-        if not self._refresh.needs_local_refresh(names, max_age=max_age):
+        if not self._refresh.needs_local_refresh(names, max_age=FRESH_SECONDS):
             return None
         scoped = frozenset(names)
         return self._refresh.ensure_local(

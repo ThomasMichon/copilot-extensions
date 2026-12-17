@@ -510,6 +510,9 @@ async def test_local_only_warms_cold_local_sources_and_confirms_native_activity_
     )
     cache = worktrees.WorktreeDiscoveryCache(interval=0)
     cache.start(resolver)
+    # Simulate a long periodic discovery interval (> FRESH_SECONDS) to verify proactive
+    # local refresh still triggers at FRESH_SECONDS before owner deadlines expire.
+    cache._interval = 120.0
     state.resolver = resolver
     state.worktree_discovery_cache = cache
 

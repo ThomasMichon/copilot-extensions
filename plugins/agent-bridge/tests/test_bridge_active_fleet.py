@@ -381,16 +381,29 @@ async def test_cancelling_declared_fleet_settles_reads_without_starting_queued_h
             finalized.append(host)
         raise AssertionError("blocked fleet read unexpectedly completed")
 
+    queued_host = all_hosts[active_limit]
+    active_host = all_hosts[0]
+    admissions = {
+        active_host: fleet._HostAdmission(
+            consecutive_failures=1, retry_at=0.0, probing=False, last_reason="carrier_unavailable",
+        ),
+        queued_host: fleet._HostAdmission(
+            consecutive_failures=1, retry_at=0.0, probing=False, last_reason="carrier_unavailable",
+        ),
+    }
     monkeypatch.setattr(asyncio, "create_task", tracked_task)
     request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(
         resolver=SimpleNamespace(_local_machine=None),
         remote_operations=SimpleNamespace(bridge_inventory=remote),
+        _fleet_host_admissions=admissions,
     )))
     caller = create_task(fleet._observe_hosts(
         request, all_hosts, deadline=60,
     ))
     try:
         await asyncio.wait_for(started.wait(), timeout=5)
+        assert admissions[active_host].probing is True
+        assert admissions[queued_host].probing is False
         caller.cancel()
         with pytest.raises(asyncio.CancelledError):
             await caller
@@ -398,6 +411,9 @@ async def test_cancelling_declared_fleet_settles_reads_without_starting_queued_h
         assert all(task.done() for task in owned)
         assert contacts == all_hosts[:active_limit]
         assert sorted(finalized) == sorted(contacts)
+        assert admissions[active_host].probing is False
+        assert admissions[queued_host].probing is False
+        assert admissions[queued_host].admit(1.0) is True
     finally:
         caller.cancel()
         for task in owned:

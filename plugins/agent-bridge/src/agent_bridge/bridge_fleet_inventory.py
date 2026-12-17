@@ -34,6 +34,9 @@ class _HostAdmission:
     probing: bool = False
     last_reason: str = "carrier_unavailable"
 
+    def is_suppressed(self, now: float) -> bool:
+        return self.retry_at is not None and (now < self.retry_at or self.probing)
+
     def admit(self, now: float) -> bool:
         if self.retry_at is None:
             return True
@@ -50,8 +53,10 @@ class _HostAdmission:
     def record_unreachable(self, now: float, reason: str) -> None:
         self.consecutive_failures += 1
         self.last_reason = reason
+        # Saturate the exponent before multiplying so persistently offline hosts never overflow.
+        shift = min(self.consecutive_failures - 1, 10)
         cooldown = min(
-            HOST_FAILURE_COOLDOWN_INITIAL * (2 ** (self.consecutive_failures - 1)),
+            HOST_FAILURE_COOLDOWN_INITIAL * (1 << shift),
             HOST_FAILURE_COOLDOWN_MAX,
         )
         self.retry_at = now + cooldown
@@ -148,14 +153,25 @@ async def _observe_hosts(
         local_route = is_local_route(resolver, host)
         if not local_route and use_cooldown and admissions is not None:
             entry = admissions.get(host)
-            if entry is not None and not entry.admit(time.monotonic()):
+            if entry is not None and entry.is_suppressed(time.monotonic()):
                 return host, {
                     "availability": "unavailable",
                     "reason": entry.last_reason,
                     "complete": False,
                 }
         async with limit:
+            claimed_probe = False
             try:
+                if not local_route and use_cooldown and admissions is not None:
+                    entry = admissions.get(host)
+                    if entry is not None:
+                        if not entry.admit(time.monotonic()):
+                            return host, {
+                                "availability": "unavailable",
+                                "reason": entry.last_reason,
+                                "complete": False,
+                            }
+                        claimed_probe = entry.probing
                 if local_route:
                     result = await asyncio.wait_for(
                         inventory(request, local_only=True), HOST_TIMEOUT
@@ -178,7 +194,7 @@ async def _observe_hosts(
                        if result.get("activity_version") != 1 else {}),
                 }
             except asyncio.CancelledError:
-                if not local_route and admissions is not None and host in admissions:
+                if claimed_probe and admissions is not None and host in admissions:
                     admissions[host].cancel_probe()
                 raise
             except (
@@ -196,7 +212,7 @@ async def _observe_hosts(
                 if not local_route and admissions is not None:
                     if _is_unreachable_error(error):
                         _record_host_unreachable(admissions, host, reason)
-                    elif host in admissions:
+                    elif claimed_probe and host in admissions:
                         admissions[host].cancel_probe()
                 return host, {
                     "availability": "unavailable",
