@@ -850,6 +850,7 @@ class ContainerResolver:
                 # so the venue itself declares the portable receiving policy
                 # and provider command: the bridge's hosting check then needs
                 # no agent-worktrees inside the member (#13366).
+                spec["venue"]["capabilities"]["driver_exec_env_staging"] = True
                 spec["venue"]["portable_receiving_policy"] = {"version": 1}
                 spec["venue"]["provider_command"] = payload_command_argv()
                 if (repo := getattr(info, "repo", None) or fleet.repo):

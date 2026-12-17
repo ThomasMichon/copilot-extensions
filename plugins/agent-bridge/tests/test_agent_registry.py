@@ -1726,7 +1726,7 @@ class TestPluginInjectionContract:
                 "configured_security_profile": "trusted",
                 "observed_security_profile": "trusted",
                 "effective_security_profile": "trusted",
-                "capabilities": {"host_credentials": True},
+                "capabilities": {"host_credentials": True, "driver_exec_env_staging": True},
                 "portable_receiving_policy": {"version": 1},
                 "provider_command": ["/bin/agent-containers"],
                 "related_plugins": [],
@@ -1795,6 +1795,27 @@ class TestPluginInjectionContract:
         before = len(seen_calls)
         with pytest.raises(RuntimeError, match="Restricted"):
             await venue_plugins.prepare_driver_exec_plugins(restricted)
+        assert len(seen_calls) == before
+
+        # Mixed-version / rollback safety: an older Containers runtime with
+        # host_credentials=True but without driver_exec_env_staging refuses
+        # plugin projection before any guest effect, while preserving empty-plan launches.
+        legacy_provider_target = SpawnTarget(
+            type="command",
+            spawn_command=["/bin/agent-containers", "exec", "--stdio", "driver-1"],
+            user="vscode",
+            venue={
+                **target.venue,
+                "capabilities": {"host_credentials": True},
+            },
+        )
+        before = len(seen_calls)
+        with pytest.raises(RuntimeError, match="does not support driver-exec credential staging"):
+            await venue_plugins.prepare_driver_exec_plugins(legacy_provider_target)
+        assert len(seen_calls) == before
+
+        monkeypatch.setattr(venue_plugins, "venue_plugin_plan", AsyncMock(return_value={"plugins": []}))
+        assert await venue_plugins.prepare_driver_exec_plugins(legacy_provider_target) == []
         assert len(seen_calls) == before
 
     @pytest.mark.asyncio

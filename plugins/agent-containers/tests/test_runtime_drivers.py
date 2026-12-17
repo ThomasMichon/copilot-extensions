@@ -646,6 +646,7 @@ def test_resolver_routes_driver_member_through_exec_wrapper(
     assert venue["driver"] == "example-driver"
     assert venue["capabilities"]["credential_relay"] is True
     assert venue["capabilities"]["session_host"] is False
+    assert venue["capabilities"]["driver_exec_env_staging"] is True
     assert venue["ready"] is True
     assert asyncio.run(resolver.ContainerResolver().target_repo("example-1")) == "example-repo"
     asyncio.run(resolver.ContainerResolver().ensure_ready("example-1"))
@@ -712,37 +713,75 @@ def test_runtime_proxy_stage_and_cleanup_env_for_trusted_driver_exec(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     from agent_containers import driver_exec_env
+    from agent_containers.external_driver import ExecResult, ExternalDriver
 
     config = _write_config(tmp_path, monkeypatch, forward_gh_token=True, relay_enabled=False, size=1)
     fleet.reconcile_up(config, "example")
+    spec = asyncio.run(resolver.ContainerResolver().resolve_spec("example-1"))
+    binding = spec["venue"]["runtime_proxy"]
     member_id = fake.state()["members"]["example-1"]["id"]
-    staged_values: dict[str, str] = {}
-    cleaned: list[tuple[str, str, str]] = []
+    exec_calls: list[dict[str, Any]] = []
+
+    def fake_driver_exec(
+        self: ExternalDriver,
+        name: str,
+        argv: list[str],
+        *,
+        user: str | None = None,
+        env: dict[str, str] | None = None,
+        workdir: str | None = None,
+        stdin: str | None = None,
+        timeout: float = 30.0,
+        instance_id: str | None = None,
+    ) -> ExecResult:
+        exec_calls.append({
+            "name": name, "instance_id": instance_id, "user": user,
+            "argv": list(argv), "stdin": stdin,
+        })
+        if argv and argv[0] == "env":
+            return ExecResult(0, "PATH=/usr/bin\n", "")
+        return ExecResult(0, "", "")
 
     monkeypatch.setattr(driver_exec_env, "host_gh_token", lambda: "tok-private-market")
-    monkeypatch.setattr(driver_exec_env, "container_environment", lambda _h, _u: {"BASE": "1"})
-    monkeypatch.setattr(
-        driver_exec_env,
-        "write_remote_env",
-        lambda _h, _u, values: (
-            staged_values.update(values),
-            "/dev/shm/agent-containers-vscode/0123456789abcdef0123456789abcdef.env",
-        )[1],
-    )
-    monkeypatch.setattr(driver_exec_env, "guard_cleanup_path", lambda _h, _u, p: p)
-    monkeypatch.setattr(
-        driver_exec_env,
-        "cleanup_remote_env",
-        lambda h, u, p: (cleaned.append((h, u, p)), True)[1],
-    )
+    monkeypatch.setattr(ExternalDriver, "exec", fake_driver_exec)
 
-    assert cli.main(["runtime-proxy", "--fleet", "example", "stage-env", member_id, "vscode"]) == 0
+    # Exercise bound stage-env and bound cleanup-env from an initially empty
+    # routing registry through real write_remote_env / guard_cleanup_path /
+    # cleanup_remote_env -> run_routed -> ExternalDriver.exec (no_docker fails
+    # immediately if any call falls back to Docker).
+    runtime_drivers.clear_bindings()
+    assert cli.main([
+        "runtime-proxy", "--fleet", "example", "--member", "example-1",
+        "--expected-runtime", binding["execution_runtime"],
+        "stage-env", member_id, "vscode",
+    ]) == 0
     remote_env = json.loads(capsys.readouterr().out)["remote_env"]
-    assert remote_env == "/dev/shm/agent-containers-vscode/0123456789abcdef0123456789abcdef.env"
-    assert staged_values["GH_TOKEN"] == "tok-private-market"
+    assert isinstance(remote_env, str) and remote_env.endswith(".env")
+    assert exec_calls and all(
+        call["name"] == "example-1" and call["instance_id"] == member_id
+        for call in exec_calls
+    )
+    assert any("tok-private-market" in (call["stdin"] or "") for call in exec_calls)
 
-    assert cli.main(["runtime-proxy", "--fleet", "example", "cleanup-env", member_id, "vscode", remote_env]) == 0
-    assert cleaned == [(f"example.{member_id}", "vscode", remote_env)]
+    exec_calls.clear()
+    runtime_drivers.clear_bindings()
+    before_cleanup = len(fake.state()["calls"])
+    assert cli.main([
+        "runtime-proxy", "--fleet", "example", "--member", "example-1",
+        "--expected-runtime", binding["execution_runtime"],
+        "cleanup-env", member_id, "vscode", remote_env,
+    ]) == 0
+    driver_calls = fake.state()["calls"][before_cleanup:]
+    assert driver_calls[0]["verb"] == "inspect"
+    assert driver_calls[0]["request"]["name"] == "example-1"
+    assert exec_calls and all(
+        call["name"] == "example-1" and call["instance_id"] == member_id
+        for call in exec_calls
+    )
+    assert any(
+        any(remote_env in str(part) for part in call["argv"])
+        for call in exec_calls
+    )
 
 
 def test_namespace_resolve_refuses_conflict_and_invalid_identity(

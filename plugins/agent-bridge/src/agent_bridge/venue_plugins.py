@@ -798,8 +798,24 @@ async def prepare_driver_exec_plugins(target: Any) -> list[str]:
         ]
     capabilities = venue.get("capabilities")
     stage_credentials = isinstance(capabilities, dict) and bool(capabilities.get("host_credentials"))
+    supports_env_staging = isinstance(capabilities, dict) and bool(
+        capabilities.get("driver_exec_env_staging")
+    )
+    if stage_credentials and not supports_env_staging:
+        # Older Containers runtimes advertise host_credentials but do not yet
+        # support runtime-proxy stage-env/cleanup-env: preserve legacy launches
+        # without plugins, and refuse unsupported plugin projection before effects.
+        plan = await venue_plugin_plan(
+            venue, caller=target, codespace=False, layered_related=True,
+        )
+        if plan.get("plugins"):
+            raise RuntimeError(
+                "Container provider does not support driver-exec credential staging "
+                "for host plugin projection"
+            )
+        return []
     remote_env: str | None = None
-    if stage_credentials:
+    if stage_credentials and supports_env_staging:
         rc, out, err = await (
             _run_provider([*runtime, "stage-env", instance, user], timeout=90, environment=environment)
             if environment is not None
