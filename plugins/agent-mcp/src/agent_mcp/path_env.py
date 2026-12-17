@@ -204,6 +204,8 @@ def build_child_env(
     merged = merge_sanitized_path(env.get("PATH"), caller_path, workspace_roots=roots)
     # Never leave an unsanitized PATH in env when every entry was rejected.
     env["PATH"] = merged if merged else _trusted_fallback_path()
+    if sys.platform == "win32":
+        env["NoDefaultCurrentDirectoryInExePath"] = "1"
     if owner_repo is None:
         env[REPO_INDEPENDENT_VAULT_ENV] = "1"
     else:

@@ -443,10 +443,10 @@ class CommandInjector(TokenInjector):
             workspace_roots=workspaces,
         )
 
-    def _cache_key(self) -> str:
+    def _shared_cache_key(self, explicit_key: str | None) -> str:
         from . import token_cache
 
-        base = super()._cache_key()
+        base = explicit_key or super()._cache_key()
         if self._owner_repo is None and self._owner_repo_root is None:
             return base
         return token_cache.default_key(
@@ -457,6 +457,9 @@ class CommandInjector(TokenInjector):
             tenant=None,
             header=self.spec.header,
         )
+
+    def _cache_key(self) -> str:
+        return self._shared_cache_key(None)
 
     def _child_cwd(self) -> str:
         return resolve_execution_cwd(self._owner_repo, self._owner_repo_root, default_home_dir())

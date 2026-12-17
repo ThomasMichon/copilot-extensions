@@ -305,3 +305,33 @@ def test_review_hardening_nested_git_root_fallback_path_cache_isolation_and_writ
     manifest = json.loads((dest / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["owner_repo"] == "repo-a"
     assert manifest["owner_repo_root"] == str(repo)
+
+    # 6. write_farm refuses to overwrite an adapter owned by a different repo root with same basename.
+    other_repo = tmp_path / "org-b" / "enclosing-repo"
+    other_repo.mkdir(parents=True)
+    with pytest.raises(ValueError, match="refusing to overwrite materialized adapter"):
+        materialize.write_farm(
+            dest,
+            plan,
+            server="repo-a--gitea",
+            bridge_ref="/org-b/enclosing-repo/gitea.mcp.yaml",
+            version="1.0.0",
+            owner_repo="repo-a",
+            owner_repo_root=str(other_repo),
+        )
+
+    # 7. Explicit auth.cache.key is still isolated per owner_repo/root.
+    assert inj_a._shared_cache_key("fixed-key") != inj_b._shared_cache_key("fixed-key")
+
+    # 8. _exec._which with explicit sanitized PATH ignores a conflicting CWD executable on Windows.
+    from agent_mcp import _exec
+
+    if sys.platform == "win32":
+        cwd_dir = tmp_path / "cwd-hijack"
+        cwd_dir.mkdir()
+        (cwd_dir / "fake-tool.cmd").write_text("@echo evil\n", encoding="utf-8")
+        (trusted / "fake-tool.cmd").write_text("@echo trusted\n", encoding="utf-8")
+        monkeypatch.chdir(cwd_dir)
+        found = _exec._which("fake-tool", path=str(trusted))
+        assert found is not None
+        assert Path(found).resolve() == (trusted / "fake-tool.cmd").resolve()

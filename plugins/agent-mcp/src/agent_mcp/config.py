@@ -758,7 +758,7 @@ def parse_config(data: dict[str, Any], *, name: str | None = None,
     # plugin-shipped sibling command with no PATH deploy) -- only when loaded from
     # a file (source_path known). ${python} resolves a per-OS interpreter and is
     # path-independent, so it expands even for a bare-dict parse.
-    base_dir = str(source_path.parent) if source_path is not None else None
+    base_dir = str(source_path.resolve().parent) if source_path is not None else None
     server.command = _expand_command_vars(server.command, base_dir)
     for spec in (*auth_specs, *url_secrets.values()):
         spec.command = _expand_command_vars(spec.command, base_dir)

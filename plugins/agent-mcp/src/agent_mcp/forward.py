@@ -136,6 +136,10 @@ def _spawn_serve_host(handle: str) -> None:
     home.mkdir(parents=True, exist_ok=True)
     env_overrides = sockio.daemon_env_overrides(home)
     env_overrides.update(windowless_python_env(python))
+    from .path_env import _trusted_fallback_path, sanitize_inherited_path
+
+    clean_path = sanitize_inherited_path(os.environ.get("PATH"), workspace_roots=(Path.cwd(),))
+    env_overrides["PATH"] = clean_path if clean_path else _trusted_fallback_path()
     # contained_fallback: before adopting spawn_daemon this host always ran
     # inside the forwarder's Job; if that Job forbids breakaway, a host with
     # the forwarder's lifetime still beats losing the multiplexer entirely.

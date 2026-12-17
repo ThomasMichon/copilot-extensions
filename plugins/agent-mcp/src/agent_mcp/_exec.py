@@ -36,6 +36,8 @@ from collections.abc import Sequence
 
 from agent_procutil import no_window_flags
 
+_STDLIB_WHICH = shutil.which
+
 
 def no_window_creationflags() -> int:
     """Windows ``creationflags`` to spawn a child with **no console window**.
@@ -53,6 +55,22 @@ def no_window_creationflags() -> int:
 def _which(name: str, path: str | None = None) -> str | None:
     if path is None:
         return shutil.which(name)
+    # On Windows (Python 3.11), shutil.which() implicitly searches CWD for bare
+    # command names even when an explicit sanitized PATH is supplied. Search only
+    # the supplied directories when looking up a bare command on Windows.
+    if os.name == "nt" and not os.path.dirname(name) and shutil.which is _STDLIB_WHICH:
+        exts = [ext.lower() for ext in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(os.pathsep) if ext]
+        lower_name = name.lower()
+        has_ext = any(lower_name.endswith(ext) for ext in exts)
+        for directory in path.split(os.pathsep):
+            if not directory:
+                continue
+            candidates = [name] if has_ext else [f"{name}{ext}" for ext in exts]
+            for cand_name in candidates:
+                candidate = os.path.join(directory, cand_name)
+                if os.path.isfile(candidate):
+                    return candidate
+        return None
     try:
         return shutil.which(name, path=path)
     except TypeError:

@@ -299,6 +299,9 @@ class Server:
                 sanitized = sanitize_inherited_path(raw_caller_path, workspace_roots=ws)
                 if sanitized:
                     cfg.inherited_path = sanitized
+                    if cfg.routing is not None:
+                        for target_cfg in cfg.routing.targets.values():
+                            target_cfg.inherited_path = sanitized
             if cfg.owner_repo is not None or cfg.inherited_path is not None:
                 key = json.dumps([
                     str(cfg.owner_repo_root or root),
@@ -375,6 +378,9 @@ class Server:
             sanitized = sanitize_inherited_path(raw_caller_path, workspace_roots=ws)
             if sanitized:
                 cfg.inherited_path = sanitized
+                if cfg.routing is not None:
+                    for target_cfg in cfg.routing.targets.values():
+                        target_cfg.inherited_path = sanitized
 
         # Client-bound sink: write one complete JSON-RPC line per message and
         # await the drain so an idle client that stops reading applies real

@@ -59,7 +59,6 @@ class StdioTransport(Transport):
 
     async def start(self) -> None:
         from pathlib import Path
-        import shutil
 
         from ..execution_context import inherited_environment
         from ..home import default_home_dir
@@ -81,12 +80,14 @@ class StdioTransport(Transport):
         if not argv and self.cfg.server.npm:
             # ``server.npm`` names a package; pick the fastest available runner
             # (bunx -> npx) at spawn time against the sanitized child PATH.
+            from .._exec import _which
+
             sanitized_path = env.get("PATH")
             try:
                 argv = resolve_npm_command(
                     self.cfg.server.npm,
                     self.cfg.server.npm_args,
-                    which=lambda binary: shutil.which(binary, path=sanitized_path),
+                    which=lambda binary: _which(binary, path=sanitized_path),
                     env=env,
                 )
             except TypeError:

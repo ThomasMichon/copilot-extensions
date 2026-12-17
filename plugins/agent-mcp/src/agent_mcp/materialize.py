@@ -406,6 +406,22 @@ def write_farm(
     e.g. for tests). The tree is assembled in a sibling temp dir and swapped in.
     """
     server_dir = server_dir.resolve()
+    existing_manifest = server_dir / MANIFEST_NAME
+    if owner_repo_root is not None and existing_manifest.is_file():
+        try:
+            existing_data = json.loads(existing_manifest.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            existing_data = None
+        if isinstance(existing_data, dict):
+            recorded_root = existing_data.get("owner_repo_root")
+            if isinstance(recorded_root, str) and recorded_root and (
+                os.path.normcase(os.path.realpath(recorded_root))
+                != os.path.normcase(os.path.realpath(owner_repo_root))
+            ):
+                raise ValueError(
+                    f"refusing to overwrite materialized adapter {server_dir.name!r} "
+                    f"owned by {recorded_root!r} with {owner_repo_root!r}; pass --name to disambiguate"
+                )
     parent = server_dir.parent
     parent.mkdir(parents=True, exist_ok=True)
     tmp = parent / f".{server_dir.name}.tmp-{os.getpid()}"
