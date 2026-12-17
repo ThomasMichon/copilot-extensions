@@ -61,6 +61,7 @@ class PersistentDecisionClient:
         self._proc_start_time: float | None = None
         self._stderr_task: asyncio.Task[None] | None = None
         self._cleanup_task: asyncio.Task[None] | None = None
+        self._single_attempts: set[asyncio.Task[dict[str, Any]]] = set()
         self._stderr_tail: deque[str] = deque(maxlen=32)
         self._io_lock = asyncio.Lock()
         self._next_id = 0
@@ -558,10 +559,25 @@ class PersistentDecisionClient:
                     "decisions.ask", params, timeout_s=timeout_ms / 1000,
                 )
 
+        task = asyncio.create_task(send(), name="bridge-single-decision")
+        self._single_attempts.add(task)
+
+        def settled(completed: asyncio.Task[dict[str, Any]]) -> None:
+            self._single_attempts.discard(completed)
+            if not completed.cancelled():
+                completed.exception()
+
+        task.add_done_callback(settled)
         try:
-            return await asyncio.wait_for(send(), timeout=(timeout_ms / 1000) + 0.5)
-        except (asyncio.TimeoutError, TimeoutError) as exc:
-            raise DecisionRpcError("Single-attempt decision exceeded its deadline", kind="timeout") from exc
+            done, _ = await asyncio.wait((task,), timeout=(timeout_ms / 1000) + 0.5)
+            if not done:
+                raise DecisionRpcError("Single-attempt decision exceeded its deadline", kind="timeout")
+            return task.result()
+        finally:
+            if not task.done():
+                # The task still owns the I/O lock or has registered its
+                # shielded cleanup. The caller's deadline does not wait on it.
+                task.cancel()
 
     async def ask(
         self,

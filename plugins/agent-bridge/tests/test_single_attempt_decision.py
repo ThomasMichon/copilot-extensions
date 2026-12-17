@@ -145,3 +145,46 @@ async def test_failed_cleanup_keeps_stream_fenced_until_original_process_settles
     else:
         assert await client._ensure_started_locked() is replacement
     assert attempts == 2
+
+
+@pytest.mark.asyncio
+async def test_request_deadline_does_not_wait_for_cleanup_when_cancelled_during_io(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = PersistentDecisionClient(DecisionRouterConfig())
+    entered_io, allow_cleanup = asyncio.Event(), asyncio.Event()
+    writes: list[bytes] = []
+
+    async def drain() -> None:
+        return None
+
+    dirty: Any = SimpleNamespace(
+        stdin=SimpleNamespace(write=writes.append, drain=drain),
+        stdout=asyncio.StreamReader(), returncode=None,
+    )
+    client._proc = dirty
+
+    async def wait_for_frame(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        entered_io.set()
+        await asyncio.Event().wait()
+        raise AssertionError("test frame must be cancelled")
+
+    async def slow_cleanup() -> None:
+        await allow_cleanup.wait()
+        client._proc = None
+
+    monkeypatch.setattr(client, "_read_frame_locked", wait_for_frame)
+    monkeypatch.setattr(client, "_settle_process", slow_cleanup)
+    async with client._io_lock:
+        request = asyncio.create_task(client.ask_once(context={}, questions=[], timeout_ms=30))
+        await asyncio.sleep(0)
+        assert not entered_io.is_set()
+    try:
+        await asyncio.wait_for(entered_io.wait(), timeout=0.3)
+        with pytest.raises(DecisionRpcError, match="exceeded its deadline"):
+            await asyncio.wait_for(asyncio.shield(request), timeout=0.9)
+        assert client._proc is dirty and len(writes) == 1
+        assert client._io_lock.locked() or not client.running
+    finally:
+        allow_cleanup.set()
+        await client.close()
