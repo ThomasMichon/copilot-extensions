@@ -135,26 +135,62 @@ class PersistentDecisionClient:
         except Exception:
             log.debug("Decision server stderr drain stopped", exc_info=True)
 
+    @staticmethod
+    def _pgrp_alive(pgid: int) -> bool:
+        """Return True if any process in POSIX process group ``pgid`` still exists."""
+        if sys.platform == "win32" or pgid <= 0:
+            return False
+        try:
+            if pgid == os.getpgrp():
+                return False
+            os.killpg(pgid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+
     async def _cleanup_process_locked(self) -> None:
         proc = self._proc
-        self._proc = None
         stderr_task = self._stderr_task
         self._stderr_task = None
-        if proc is not None and proc.returncode is None:
-            if sys.platform == "win32":
-                with contextlib.suppress(Exception):
-                    await terminate_windows_tree(proc)
-            else:
-                if not (proc.pid and safe_killpg(proc.pid, signal.SIGTERM)):
+        if proc is not None:
+            pgid = proc.pid or 0
+            if proc.returncode is None:
+                if sys.platform == "win32":
+                    with contextlib.suppress(Exception):
+                        await terminate_windows_tree(proc)
+                elif not (pgid and safe_killpg(pgid, signal.SIGTERM)):
                     with contextlib.suppress(ProcessLookupError):
                         proc.terminate()
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=_CLOSE_TIMEOUT_S)
-            except (asyncio.TimeoutError, TimeoutError):
-                with contextlib.suppress(ProcessLookupError):
-                    proc.kill()
-                with contextlib.suppress(Exception):
-                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=_CLOSE_TIMEOUT_S)
+                except (asyncio.TimeoutError, TimeoutError):
+                    if sys.platform == "win32":
+                        with contextlib.suppress(Exception):
+                            await terminate_windows_tree(proc)
+                    elif pgid:
+                        safe_killpg(pgid, signal.SIGKILL)
+                    with contextlib.suppress(ProcessLookupError):
+                        proc.kill()
+                    with contextlib.suppress(Exception):
+                        await asyncio.wait_for(proc.wait(), timeout=2.0)
+
+            # Even if the POSIX group leader exited cleanly after SIGTERM,
+            # a descendant that ignores SIGTERM can remain in the process group.
+            # Escalate SIGKILL to the whole process group and settle before
+            # releasing ownership of `_proc`.
+            if sys.platform != "win32" and pgid and self._pgrp_alive(pgid):
+                safe_killpg(pgid, signal.SIGKILL)
+                settle_deadline = time.monotonic() + 2.0
+                while self._pgrp_alive(pgid) and time.monotonic() < settle_deadline:
+                    await asyncio.sleep(0.05)
+                if self._pgrp_alive(pgid):
+                    raise DecisionRpcError(
+                        f"Decision server process group {pgid} did not terminate after SIGKILL",
+                        kind="unavailable",
+                    )
+            self._proc = None
         if stderr_task is not None:
             stderr_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):

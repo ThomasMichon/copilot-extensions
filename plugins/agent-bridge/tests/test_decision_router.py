@@ -983,3 +983,117 @@ async def test_hub_snapshot_readiness_tied_omnibox_and_windows_tree_teardown(
     client._proc = FakeProc()  # type: ignore[assignment]
     await client.close()
     assert tree_killed == [4242]
+
+
+@pytest.mark.asyncio
+async def test_posix_cleanup_kills_sigterm_ignoring_descendant_and_candidate_lifespan_closes(
+    tmp_path: Path,
+) -> None:
+    import os
+
+    from agent_bridge.agent_registry_resolver import AgentResolver
+    from agent_bridge.db import Database
+    from agent_bridge.effective_runtime import RuntimeOrigins, ServingRuntimeCapture
+    from agent_bridge.models import ServiceConfig
+    from agent_bridge.restored_app import create_restored_app
+    from agent_bridge.runtime_restore import restore_runtime
+    from agent_bridge.session_manager import session_manager_from_config
+
+    # 1. Real POSIX surviving-descendant regression test (skipped on win32)
+    if sys.platform != "win32":
+        pid_file = tmp_path / "grandchild.pid"
+        leader = tmp_path / "leader_with_grandchild.py"
+        leader.write_text(
+            f"""
+import json, subprocess, sys
+child = subprocess.Popen(
+    [
+        sys.executable,
+        "-c",
+        "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)",
+    ],
+)
+open({str(pid_file)!r}, "w", encoding="utf-8").write(str(child.pid))
+hdrs = {{}}
+while True:
+    line = sys.stdin.buffer.readline()
+    if not line:
+        sys.exit(0)
+    s = line.decode("ascii").strip()
+    if not s:
+        break
+    k, v = s.split(":", 1)
+    hdrs[k.lower()] = v.strip()
+req = json.loads(sys.stdin.buffer.read(int(hdrs["content-length"])).decode("utf-8"))
+resp = {{"jsonrpc": "2.0", "id": req["id"], "result": {{"decisionModels": []}}}}
+body = json.dumps(resp).encode("utf-8")
+sys.stdout.buffer.write(f"Content-Length: {{len(body)}}\\r\\n\\r\\n".encode("ascii") + body)
+sys.stdout.buffer.flush()
+while True:
+    if not sys.stdin.buffer.readline():
+        sys.exit(0)
+""",
+            encoding="utf-8",
+        )
+        client = PersistentDecisionClient(
+            DecisionRouterConfig(
+                copilot_command=[sys.executable, str(leader)],
+                rpc_timeout_s=5.0,
+            )
+        )
+        await client.list_decision_models()
+        grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        await client.close()
+        assert not client.running
+        with pytest.raises(ProcessLookupError):
+            os.kill(grandchild_pid, 0)
+
+    # 2. Restored candidate_lifespan closes resident decision client & shadow writer on shutdown
+    db_path = tmp_path / "candidate.db"
+    cfg = ServiceConfig(db_path=str(db_path), enable_credential_relay=False)
+    db = Database(str(db_path))
+    hosts_dir = tmp_path / "hosts"
+    hosts_dir.mkdir()
+    resolver = AgentResolver({}, {})
+    manager = session_manager_from_config(
+        db,
+        cfg,
+        session_host_state_dir=str(hosts_dir),
+        read_only_rehydrate=True,
+        private_legacy_runtime=True,
+    )
+    manager.set_resolver(resolver)
+    original_app = FastAPI()
+    original_app.state.config = cfg
+    original_app.state.db = db
+    original_app.state.session_manager = manager
+    original_app.state.resolver = resolver
+    original_app.state.auth_token = "fixture" + "-tok"
+    original_app.state.ready = True
+    original_app.state.topology_ready = True
+    original_app.state.credential_relay = None
+    origins = RuntimeOrigins(
+        tmp_path / "config", tmp_path / "install", Path(__file__).absolute(), False, 0, ()
+    )
+    runtime = restore_runtime(
+        ServingRuntimeCapture(
+            original_app, origins, include_resolver=True, include_relay=True
+        )
+        .capture()
+        .private_payload()
+    )
+    db.close()
+
+    closed_events: list[str] = []
+
+    class TrackedClient:
+        async def close(self) -> None:
+            closed_events.append("decision_client_closed")
+
+    cand_app = create_restored_app(runtime)
+    async with cand_app.router.lifespan_context(cand_app):
+        cand_app.state.decision_client = TrackedClient()
+        cand_app.state.decision_shadow_writer = ShadowLogWriter(
+            tmp_path / "cand-shadow.jsonl", max_bytes=4096
+        )
+    assert closed_events == ["decision_client_closed"]
