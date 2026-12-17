@@ -221,10 +221,10 @@ by ACP do not establish long context.
 The event stream exposes `preference_resolution`, `preference_application`
 (status, requested values, actual effective values and failures), `model_applied`,
 `model_fallback` (not-advertised/not-offered/RPC failure or unavailable/mismatched
-readback), and
-`preference_selected`. A create response can have `status: failed`; its selected
-policy field alone is
-not evidence of inheritance or long-context enforcement.
+readback), and `preference_selected`. `preference_application` reports
+`native-default` when a known local profile requests no preferences. A create
+response can have `status: failed`; its selected policy field alone is not
+evidence of inheritance or long-context enforcement.
 
 ## Detached CLI launch helpers
 
