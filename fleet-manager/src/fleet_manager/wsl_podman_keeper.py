@@ -4,12 +4,16 @@ Keeping rootless Podman and ``komodo-periphery`` alive inside a Windows WSL2
 distro across cold reboots without interactive logon requires:
 
 1. A headless Windows Scheduled Task that NEVER launches bare ``wsl.exe`` in a
-   visible console window (uses ``pythonw.exe`` + ``agent_procutil.no_window_kwargs``
-   or ``conhost.exe --headless``).
-2. Explicit distinction between unattended cold-boot triggers
+   visible console window and ALWAYS routes through the admitted
+   ``fleet_manager.wsl_podman_keeper`` Python entrypoint (via ``pythonw.exe`` +
+   ``agent_procutil.no_window_kwargs`` or ``conhost.exe --headless``).
+2. Daemon instance admission via ``agent_procutil.daemon_instances.admit_daemon_instance``
+   before spawning the child ``wsl.exe`` keepalive process, retaining the guard
+   for the keeper's full lifetime and terminating the child cleanly on exit.
+3. Explicit distinction between unattended cold-boot triggers
    (``AtStartup`` + ``S4U`` / ``Password``) and interactive-only triggers
    (``AtLogon`` + ``InteractiveToken``).
-3. Fail-closed scheduling eligibility: a Windows ``<host>-wsl`` target is refused
+4. Fail-closed scheduling eligibility: a Windows ``<host>-wsl`` target is refused
    unless fresh evidence proves the keeper is installed, cold-boot verified,
    rootless ``podman.sock`` is ready, and ``komodo-periphery`` is connected.
 """
@@ -21,17 +25,22 @@ import json
 import ntpath
 import os
 import re
+import signal
 import subprocess
+import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 from xml.sax.saxutils import escape as xml_escape
 
+from agent_procutil.daemon_instances import admit_daemon_instance
+
 from .planning import PlanError, digest, identifier, integer
 from .podman_verifier import verify_rootless_podman_socket
 
 KEEPER_SCHEMA = "fleet-manager.wsl-podman-keeper.v1"
+KEEPER_DAEMON_SERVICE = "fleet-manager-wsl-podman-keeper"
 DEFAULT_MAX_VERIFICATION_AGE_SECONDS = 900
 DEFAULT_KEEPER_MODULE = "fleet_manager.wsl_podman_keeper"
 
@@ -120,17 +129,22 @@ class WslPodmanKeeperSpec:
         if ntpath.basename(self.wsl_exe_path).lower() != "wsl.exe":
             raise PlanError("wsl_exe_path must reference wsl.exe")
 
+        _validate_windows_path(self.pythonw_path, "pythonw_path")
+        if type(self.keeper_module) is not str or not _MODULE_NAME.fullmatch(self.keeper_module):
+            raise PlanError("WSL keeper keeper_module must be a valid dotted Python module")
+        py_base = ntpath.basename(self.pythonw_path).lower()
         if self.wrapper_mode == "pythonw":
-            _validate_windows_path(self.pythonw_path, "pythonw_path")
-            if type(self.keeper_module) is not str or not _MODULE_NAME.fullmatch(self.keeper_module):
-                raise PlanError("WSL keeper keeper_module must be a valid dotted Python module")
-            base = ntpath.basename(self.pythonw_path).lower()
-            if base != "pythonw.exe":
+            if py_base != "pythonw.exe":
                 raise PlanError("pythonw wrapper_mode requires pythonw.exe (never bare console python/wsl)")
         else:
             _validate_windows_path(self.conhost_path, "conhost_path")
             if ntpath.basename(self.conhost_path).lower() != "conhost.exe":
                 raise PlanError("conhost-headless wrapper_mode requires conhost.exe")
+            if py_base not in ("pythonw.exe", "python.exe"):
+                raise PlanError(
+                    "conhost-headless wrapper_mode requires pythonw.exe or python.exe "
+                    "to route through the admitted keeper entrypoint"
+                )
 
         effective_task = self.effective_task_name
         if not _TASK_NAME.fullmatch(effective_task):
@@ -167,12 +181,20 @@ class WslPodmanKeeperSpec:
 
 
 def _validate_headless_action(executable: str, arguments: list[str]) -> None:
-    """Assert the Scheduled Task action never invokes bare wsl.exe or another console host."""
+    """Assert the Scheduled Task action never invokes bare wsl.exe or bypasses keeper admission."""
     base = ntpath.basename(executable).lower()
     if base in _FORBIDDEN_DIRECT_EXECUTABLES:
         raise PlanError("WSL keeper Scheduled Task must never execute bare wsl.exe or a console shell")
-    if base == "conhost.exe" and (not arguments or arguments[0] != "--headless"):
-        raise PlanError("conhost.exe wrapper requires '--headless' as its first argument")
+    if base == "conhost.exe":
+        if len(arguments) < 5 or arguments[0] != "--headless":
+            raise PlanError("conhost.exe wrapper requires '--headless' followed by the keeper entrypoint")
+        wrapped = ntpath.basename(arguments[1]).lower()
+        if wrapped not in ("pythonw.exe", "python.exe") or arguments[2:4] != ["-I", "-m"]:
+            raise PlanError(
+                "conhost.exe --headless must invoke the admitted Python keeper entrypoint (-I -m ...)"
+            )
+    elif base == "pythonw.exe" and (len(arguments) < 3 or arguments[:2] != ["-I", "-m"]):
+        raise PlanError("pythonw.exe wrapper must invoke the admitted Python keeper entrypoint (-I -m ...)")
 
 
 def _in_distro_keepalive_command(spec: WslPodmanKeeperSpec) -> str:
@@ -188,29 +210,30 @@ def render_keeper_task_spec(spec: WslPodmanKeeperSpec) -> dict[str, Any]:
         raise PlanError("render_keeper_task_spec requires a WslPodmanKeeperSpec instance")
 
     keepalive_cmd = _in_distro_keepalive_command(spec)
+    keeper_args = [
+        "-I",
+        "-m", spec.keeper_module,
+        "--distro", spec.distro,
+        "--user", spec.wsl_user,
+        "--wsl-exe", spec.wsl_exe_path,
+        "--podman-socket", spec.effective_podman_socket,
+        "--periphery-unit", spec.periphery_unit,
+    ]
     if spec.wrapper_mode == "pythonw":
         executable = spec.pythonw_path
-        arguments = [
-            "-I",
-            "-m", spec.keeper_module,
-            "--distro", spec.distro,
-            "--user", spec.wsl_user,
-            "--wsl-exe", spec.wsl_exe_path,
-            "--podman-socket", spec.effective_podman_socket,
-            "--periphery-unit", spec.periphery_unit,
-        ]
+        arguments = keeper_args
         spawn_policy = "agent_procutil.no_window_kwargs (GUI pythonw.exe parent + headless child)"
     else:
         executable = spec.conhost_path
         arguments = [
             "--headless",
-            spec.wsl_exe_path,
-            "-d", spec.distro,
-            "--user", spec.wsl_user,
-            "--",
-            "sh", "-ec", keepalive_cmd,
+            spec.pythonw_path,
+            *keeper_args,
         ]
-        spawn_policy = "conhost.exe --headless (suppressed console subsystem host)"
+        spawn_policy = (
+            "conhost.exe --headless -> admitted keeper entrypoint "
+            "(suppressed console subsystem host + daemon_instances admission)"
+        )
 
     _validate_headless_action(executable, arguments)
 
@@ -254,6 +277,7 @@ def render_keeper_task_spec(spec: WslPodmanKeeperSpec) -> dict[str, Any]:
             "executable": executable,
             "arguments": arguments,
             "bare_wsl_forbidden": True,
+            "daemon_service": KEEPER_DAEMON_SERVICE,
             "headless_spawn_policy": spawn_policy,
             "in_distro_keepalive": keepalive_cmd,
         },
@@ -513,6 +537,47 @@ def _validate_keeper_cli_args(
     return [wsl_exe, "-d", distro, "--user", user, "--", "sh", "-ec", keepalive_cmd]
 
 
+def _terminate_child(proc: subprocess.Popen[Any]) -> None:
+    """Ensure the spawned wsl.exe keepalive child is stopped before releasing keeper admission."""
+    if proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+    except OSError:
+        return
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+        except OSError:
+            return
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+def _run_child_keepalive(cmd: list[str], spawn_kwargs: dict[str, Any]) -> int:
+    proc = subprocess.Popen(cmd, **spawn_kwargs)
+    previous_sigterm: Any = None
+    installed_sigterm = False
+    if threading.current_thread() is threading.main_thread() and hasattr(signal, "SIGTERM"):
+        def _handle_sigterm(_signum: int, _frame: Any) -> None:
+            _terminate_child(proc)
+            raise SystemExit(0)
+
+        previous_sigterm = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGTERM, _handle_sigterm)
+        installed_sigterm = True
+    try:
+        return int(proc.wait())
+    finally:
+        if installed_sigterm:
+            signal.signal(signal.SIGTERM, previous_sigterm)
+        _terminate_child(proc)
+
+
 def run_keeper(
     *,
     distro: str,
@@ -522,8 +587,10 @@ def run_keeper(
     periphery_unit: str,
     dry_run: bool = False,
     runner: Callable[[list[str], dict[str, Any]], int] | None = None,
+    runtime_root: str | os.PathLike[str] | None = None,
+    registry_root: str | os.PathLike[str] | None = None,
 ) -> int:
-    """Invoke WSL keepalive headlessly using ``agent_procutil.no_window_kwargs`` on Windows."""
+    """Admit a daemon instance, then run WSL keepalive headlessly for the keeper's lifetime."""
     cmd = _validate_keeper_cli_args(
         distro=distro,
         user=user,
@@ -537,18 +604,31 @@ def run_keeper(
 
         spawn_kwargs.update(no_window_kwargs())
     if dry_run:
-        print(json.dumps({"schema": KEEPER_SCHEMA, "argv": cmd, "headless": True}, sort_keys=True))
+        print(json.dumps({
+            "schema": KEEPER_SCHEMA,
+            "service": KEEPER_DAEMON_SERVICE,
+            "argv": cmd,
+            "headless": True,
+        }, sort_keys=True))
         return 0
-    if runner is not None:
-        return int(runner(cmd, spawn_kwargs))
-    completed = subprocess.run(cmd, check=False, **spawn_kwargs)
-    return int(completed.returncode)
+    with admit_daemon_instance(
+        KEEPER_DAEMON_SERVICE,
+        source=__file__,
+        purpose="production",
+        runtime_root=runtime_root,
+        registry_root=registry_root,
+    ):
+        if runner is not None:
+            return int(runner(cmd, spawn_kwargs))
+        return _run_child_keepalive(cmd, spawn_kwargs)
 
 
 def main(
     argv: list[str] | None = None,
     *,
     runner: Callable[[list[str], dict[str, Any]], int] | None = None,
+    runtime_root: str | os.PathLike[str] | None = None,
+    registry_root: str | os.PathLike[str] | None = None,
 ) -> int:
     """Runnable ``pythonw.exe -I -m fleet_manager.wsl_podman_keeper`` entrypoint."""
     parser = argparse.ArgumentParser(
@@ -570,12 +650,15 @@ def main(
         periphery_unit=args.periphery_unit,
         dry_run=args.dry_run,
         runner=runner,
+        runtime_root=runtime_root,
+        registry_root=registry_root,
     )
 
 
 __all__ = [
     "DEFAULT_KEEPER_MODULE",
     "DEFAULT_MAX_VERIFICATION_AGE_SECONDS",
+    "KEEPER_DAEMON_SERVICE",
     "KEEPER_SCHEMA",
     "WslPodmanEligibility",
     "WslPodmanKeeperSpec",

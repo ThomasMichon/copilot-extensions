@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
@@ -231,10 +232,27 @@ class _PodmanBackend(Backend):
             return self.companion_images[body["image"]]
         if path == "/read/ListStackServices":
             self.calls.append((path, body))
-            return [
-                {"stack_id": body["stack"], "service": svc}
-                for svc in sorted(self.containers_by_service)
-            ]
+            declared: set[str] = set(self.containers_by_service)
+            stack_obj = getattr(self, "stack", None)
+            if isinstance(stack_obj, dict):
+                cfg = stack_obj.get("config")
+                if isinstance(cfg, dict) and isinstance(cfg.get("file_contents"), str):
+                    compose = json.loads(cfg["file_contents"])
+                    if isinstance(compose, dict) and isinstance(compose.get("services"), dict):
+                        declared.update(compose["services"].keys())
+            items: list[dict[str, Any]] = []
+            for svc in sorted(declared):
+                container = self.containers_by_service.get(svc)
+                items.append({
+                    "stack_id": body["stack"],
+                    "service": svc,
+                    "container": (
+                        {"id": container["Id"], "name": f"worker-stack-{svc}-1"}
+                        if container is not None
+                        else None
+                    ),
+                })
+            return items
         if path == "/read/InspectStackContainer":
             self.calls.append((path, body))
             return self.containers_by_service[body["service"]]
@@ -1552,6 +1570,14 @@ def test_incumbent_missing_companion_triggers_deploy_while_verifying_present_com
             memory_bytes=268435456,
             depends_on=("worker",),
         )
+        comp_b = CompanionServiceSpec(
+            name="log-shipper",
+            image=COMP_IMAGE_B,
+            image_id=COMP_IMAGE_B_ID,
+            cpu_millis=250,
+            memory_bytes=134217728,
+            depends_on=("worker",),
+        )
         base_selected = replace(
             rig.selected,
             runtime_engine="podman",
@@ -1560,7 +1586,7 @@ def test_incumbent_missing_companion_triggers_deploy_while_verifying_present_com
             home_volume=canonical(backend.volumes["home-a"]),
             workspace_volume=canonical(backend.volumes["workspace-a"]),
             image_id=RAW_IMAGE_HEX,
-            companion_services=(comp_a,),
+            companion_services=(comp_a, comp_b),
         )
         backend.selected = base_selected
         backend.stack = {
@@ -1571,7 +1597,8 @@ def test_incumbent_missing_companion_triggers_deploy_while_verifying_present_com
             "info": {},
         }
         backend.build_podman_containers(base_selected)
-        # Companion is genuinely absent from the stack
+        # Komodo 2.3.4 retains declared service in ListStackServices with container=None
+        # while the companion container is absent; InspectStackContainer would fail if called.
         del backend.containers_by_service["metrics-relay"]
 
         rig.selected = replace(
@@ -1584,6 +1611,17 @@ def test_incumbent_missing_companion_triggers_deploy_while_verifying_present_com
         receipt = rig.run()
         assert receipt.to_dict()["status"] == "succeeded"
         assert [path for path, _ in backend.writes] == ["/execute/DeployStack"]
+        deploy_idx = next(
+            idx for idx, (path, _) in enumerate(backend.calls) if path == "/execute/DeployStack"
+        )
+        pre_deploy_inspected = [
+            body["service"]
+            for path, body in backend.calls[:deploy_idx]
+            if path == "/read/InspectStackContainer"
+        ]
+        # Present companion was verified before deploy; missing companion was NOT inspected before deploy.
+        assert "log-shipper" in pre_deploy_inspected
+        assert "metrics-relay" not in pre_deploy_inspected
 
 
 @pytest.mark.parametrize("target_service", ["primary", "companion"])
@@ -2035,3 +2073,185 @@ def test_shared_config_source_rejects_conflicting_hashes_and_accepts_identical_h
         )
         accepted_same_svc = replace(rig.selected, config_mounts=(same_svc_a, same_svc_b_match))
         assert len(accepted_same_svc.config_mounts) == 2
+
+
+def test_parse_stack_services_handles_komodo_nullable_containers_and_rejects_unexpected() -> None:
+    from fleet_manager.komodo_workload_specs import parse_stack_services
+
+    services_with_null = [
+        {"stack_id": STACK, "service": "worker", "container": {"id": "a" * 64, "name": "worker-1"}},
+        {"stack_id": STACK, "service": "metrics-relay", "container": None},
+    ]
+    parsed = parse_stack_services(
+        services_with_null,
+        stack_id=STACK,
+        expected_services={"worker", "metrics-relay"},
+        require_all_present=False,
+    )
+    assert parsed == {"worker": True, "metrics-relay": False}
+
+    # Post-deploy readback requires all expected services to have live containers
+    with pytest.raises(PlanError, match="service set differs"):
+        parse_stack_services(
+            services_with_null,
+            stack_id=STACK,
+            expected_services={"worker", "metrics-relay"},
+            require_all_present=True,
+        )
+
+    # Unexpected declared service is still rejected even when container is null
+    with pytest.raises(PlanError, match="service set differs"):
+        parse_stack_services(
+            [*services_with_null, {"stack_id": STACK, "service": "rogue", "container": None}],
+            stack_id=STACK,
+            expected_services={"worker", "metrics-relay"},
+            require_all_present=False,
+        )
+
+
+def test_podman_trusted_systemd_readback_accepts_podman_5_4_safe_tmpfs_defaults() -> None:
+    owner = "f" * 64
+    home_mount = podman_volume("home-a")["Mountpoint"]
+    work_mount = podman_volume("workspace-a")["Mountpoint"]
+    image = {"Config": {"Env": ["PATH=/usr/bin"], "Cmd": ["/sbin/init"], "Entrypoint": [], "User": "1000:1000"}}
+
+    def make_container(run_opts: str, lock_opts: str) -> dict[str, Any]:
+        return {
+            "Id": "d" * 64,
+            "Image": RAW_IMAGE_HEX,
+            "Config": {
+                "Image": IMAGE,
+                "User": "1000:1000",
+                "Hostname": "d" * 12,
+                "Env": ["PATH=/usr/bin", "container=docker"],
+                "Cmd": ["/sbin/init"],
+                "Entrypoint": [],
+                "Tty": True,
+                "Labels": {
+                    "fleet-manager.owner": owner,
+                    "com.docker.compose.project": "worker-stack",
+                    "com.docker.compose.service": "worker",
+                },
+            },
+            "State": {
+                "Running": True,
+                "Status": "running",
+                "Paused": False,
+                "Restarting": False,
+                "Dead": False,
+                "Pid": 123,
+                "StartedAt": "2026-06-01T00:00:00Z",
+            },
+            "HostConfig": {
+                "Privileged": False,
+                "Memory": 536870912,
+                "MemorySwap": 536870912,
+                "RestartPolicy": {"Name": "unless-stopped", "MaximumRetryCount": 0},
+                "NanoCpus": 0,
+                "CpuQuota": 100000,
+                "CpuPeriod": 100000,
+                "CapAdd": ["CAP_SYS_ADMIN"],
+                "PidMode": "private",
+                "PortBindings": {},
+                "Tmpfs": {
+                    "/run": run_opts,
+                    "/run/lock": lock_opts,
+                },
+                "NetworkMode": "bridge",
+            },
+            "NetworkSettings": {
+                "Networks": {"worker-stack_default": {"NetworkID": "net-1"}},
+            },
+            "Mounts": [
+                {
+                    "Type": "volume",
+                    "Name": "home-a",
+                    "Destination": "/home/vscode",
+                    "RW": True,
+                    "Source": home_mount,
+                },
+                {
+                    "Type": "volume",
+                    "Name": "workspace-a",
+                    "Destination": "/workspaces",
+                    "RW": True,
+                    "Source": work_mount,
+                },
+                {
+                    "Type": "tmpfs",
+                    "Destination": "/run",
+                    "RW": True,
+                    "Source": "tmpfs",
+                },
+                {
+                    "Type": "tmpfs",
+                    "Destination": "/run/lock",
+                    "RW": True,
+                    "Source": "tmpfs",
+                },
+            ],
+        }
+
+    expected_volumes = {
+        "/home/vscode": ("home-a", home_mount, False),
+        "/workspaces": ("workspace-a", work_mount, False),
+    }
+
+    # Representative Podman 5.4 implicit safe defaults: rprivate, nodev, tmpcopyup (with m or byte sizes)
+    for run_opts, lock_opts in (
+        (
+            "rw,rprivate,nosuid,nodev,tmpcopyup,size=256m,exec",
+            "rw,rprivate,nosuid,nodev,tmpcopyup,size=64m,exec",
+        ),
+        (
+            "rw,rprivate,nosuid,nodev,tmpcopyup,size=268435456,exec",
+            "rw,rprivate,nosuid,nodev,tmpcopyup,size=67108864,exec",
+        ),
+        (
+            "rw,exec,nosuid,size=256m",
+            "rw,exec,nosuid,size=64m",
+        ),
+    ):
+        result = verify_podman_periphery_readback(
+            make_container(run_opts, lock_opts),
+            image=image,
+            expected_image=IMAGE,
+            expected_image_id=IMAGE_ID,
+            expected_cpu_millis=1000,
+            expected_memory_bytes=536870912,
+            expected_owner=owner,
+            expected_project="worker-stack",
+            expected_service="worker",
+            expected_volumes=expected_volumes,
+            podman_socket=PODMAN_SOCK,
+            trusted_systemd=True,
+        )
+        assert result["runtime_engine"] == "podman"
+
+    # Unsafe, missing-security, or mismatched tmpfs options remain strictly rejected
+    for bad_run_opts in (
+        "rw,rprivate,suid,nodev,tmpcopyup,size=256m,exec",
+        "rw,rprivate,nosuid,dev,tmpcopyup,size=256m,exec",
+        "rw,rprivate,nosuid,nodev,tmpcopyup,size=256m,noexec",
+        "rw,rshared,nosuid,nodev,tmpcopyup,size=256m,exec",
+        "rw,shared,nosuid,nodev,tmpcopyup,size=256m,exec",
+        "ro,rprivate,nosuid,nodev,tmpcopyup,size=256m,exec",
+        "rw,rprivate,nodev,tmpcopyup,size=256m,exec",
+        "rw,rprivate,nosuid,nodev,tmpcopyup,size=512m,exec",
+        "rw,rprivate,nosuid,nodev,tmpcopyup,size=256m,size=268435456,exec",
+    ):
+        with pytest.raises(PlanError, match="volatile storage"):
+            verify_podman_periphery_readback(
+                make_container(bad_run_opts, "rw,rprivate,nosuid,nodev,tmpcopyup,size=64m,exec"),
+                image=image,
+                expected_image=IMAGE,
+                expected_image_id=IMAGE_ID,
+                expected_cpu_millis=1000,
+                expected_memory_bytes=536870912,
+                expected_owner=owner,
+                expected_project="worker-stack",
+                expected_service="worker",
+                expected_volumes=expected_volumes,
+                podman_socket=PODMAN_SOCK,
+                trusted_systemd=True,
+            )

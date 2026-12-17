@@ -484,11 +484,20 @@ def verify_podman_periphery_readback(
     else:
         if not isinstance(tmpfs, dict) or set(tmpfs) != {"/run", "/run/lock"}:
             raise PlanError("Podman trusted systemd volatile storage is incomplete")
+        safe_defaults = frozenset({"rw", "rprivate", "nodev", "tmpcopyup"})
         for path, size in (("/run", 268435456), ("/run/lock", 67108864)):
-            options = set(str(tmpfs[path]).split(","))
-            sizes = {f"size={size}", f"size={size // 1048576}m"}
-            if (len(options & sizes) != 1 or not {"exec", "nosuid"} <= options
-                    or options - sizes - {"rw", "exec", "nosuid"}):
+            raw_opts = tmpfs[path]
+            if type(raw_opts) is not str or not raw_opts:
+                raise PlanError("Podman trusted systemd volatile storage differs from selection")
+            raw_tokens = raw_opts.split(",")
+            if any(not token for token in raw_tokens):
+                raise PlanError("Podman trusted systemd volatile storage differs from selection")
+            options = set(raw_tokens)
+            sizes = {f"size={size}", f"size={size // 1048576}m", f"size={size // 1024}k"}
+            size_tokens = [token for token in raw_tokens if token.startswith("size=")]
+            if (len(size_tokens) != 1 or size_tokens[0] not in sizes
+                    or not {"exec", "nosuid"} <= options
+                    or options - sizes - {"exec", "nosuid"} - safe_defaults):
                 raise PlanError("Podman trusted systemd volatile storage differs from selection")
 
     config_mount_map: Mapping[str, tuple[str, str]] = (

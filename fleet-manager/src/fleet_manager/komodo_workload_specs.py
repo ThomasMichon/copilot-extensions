@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -23,6 +23,7 @@ CONFIG_REVISION_LABEL = "fleet-manager.config-revision"
 _NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,62}\Z")
 _IMAGE = re.compile(r"[a-z0-9][a-z0-9./:_-]*@sha256:[0-9a-f]{64}\Z")
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
+_CONFIG_REVISION = re.compile(r"[0-9a-f]{64}\Z")
 _ENV_KEY = re.compile(r"[A-Z_][A-Z0-9_]{0,63}\Z")
 _ALLOWED_RETENTION = frozenset({"preserve-on-delete"})
 _ALLOWED_SELINUX = frozenset({"Z", "z", "none"})
@@ -719,6 +720,198 @@ def verify_stack_service_container(
     )
 
 
+def build_stack_compose(
+    *,
+    primary_role: str,
+    primary_image: str,
+    primary_cpu_millis: int,
+    primary_memory_bytes: int,
+    resource: str,
+    home_volume_name: str,
+    workspace_volume_name: str,
+    trusted_systemd: bool,
+    extra_volumes: tuple[VolumeMountSpec, ...],
+    config_mounts: tuple[ConfigMountSpec, ...],
+    companion_services: tuple[CompanionServiceSpec, ...],
+) -> dict[str, Any]:
+    """Build deterministic Komodo Compose document for the primary and companion services."""
+    top_volumes: dict[str, dict[str, Any]] = {
+        "home": {"external": True, "name": home_volume_name},
+        "workspace": {"external": True, "name": workspace_volume_name},
+    }
+    name_to_key: dict[str, str] = {
+        home_volume_name: "home",
+        workspace_volume_name: "workspace",
+    }
+
+    def register_volume(vol: VolumeMountSpec) -> dict[str, Any]:
+        key = name_to_key.get(vol.name)
+        if key is None:
+            key = compose_volume_key(vol.name, set(top_volumes))
+            top_volumes[key] = {"external": True, "name": vol.name}
+            name_to_key[vol.name] = key
+        entry: dict[str, Any] = {"type": "volume", "source": key, "target": vol.mount_path}
+        if vol.read_only:
+            entry["read_only"] = True
+        return entry
+
+    primary_volumes: list[dict[str, Any]] = [
+        {"type": "volume", "source": "home", "target": "/home/vscode"},
+        {"type": "volume", "source": "workspace", "target": "/workspaces"},
+        *(register_volume(vol) for vol in extra_volumes),
+        *(cm.compose_entry() for cm in config_mounts),
+    ]
+    primary_labels: dict[str, str] = {"fleet-manager.owner": resource}
+    primary_config_revision = service_config_revision(config_mounts)
+    if primary_config_revision is not None:
+        primary_labels[CONFIG_REVISION_LABEL] = primary_config_revision
+    service: dict[str, Any] = {
+        "image": primary_image,
+        "pull_policy": "never",
+        "restart": "unless-stopped",
+        "cpus": primary_cpu_millis / 1000,
+        "mem_limit": primary_memory_bytes,
+        "memswap_limit": primary_memory_bytes,
+        "volumes": primary_volumes,
+        "labels": primary_labels,
+    }
+    if trusted_systemd:
+        service.update(
+            cap_add=["SYS_ADMIN"],
+            tty=True,
+            environment={"container": "docker"},
+            tmpfs=[
+                "/run:rw,exec,nosuid,size=256m",
+                "/run/lock:rw,exec,nosuid,size=64m",
+            ],
+        )
+    services: dict[str, dict[str, Any]] = {primary_role: service}
+    for comp in companion_services:
+        comp_labels: dict[str, str] = {"fleet-manager.owner": resource}
+        comp_config_revision = service_config_revision(comp.config_mounts)
+        if comp_config_revision is not None:
+            comp_labels[CONFIG_REVISION_LABEL] = comp_config_revision
+        comp_entry: dict[str, Any] = {
+            "image": comp.image,
+            "pull_policy": "never",
+            "restart": "unless-stopped",
+            "cpus": comp.cpu_millis / 1000,
+            "mem_limit": comp.memory_bytes,
+            "memswap_limit": comp.memory_bytes,
+            "labels": comp_labels,
+        }
+        if comp.depends_on:
+            comp_entry["depends_on"] = list(comp.depends_on)
+        if comp.environment:
+            comp_entry["environment"] = dict(comp.environment)
+        comp_mounts = [
+            *(register_volume(vol) for vol in comp.volumes),
+            *(cm.compose_entry() for cm in comp.config_mounts),
+        ]
+        if comp_mounts:
+            comp_entry["volumes"] = comp_mounts
+        services[comp.name] = comp_entry
+    return {"services": services, "volumes": top_volumes}
+
+
+def validate_incumbent_compose(compose_obj: object, expected: dict[str, Any]) -> None:
+    """Validate an incumbent Compose document against selected structure (allowing immutable image/config updates)."""
+    if not isinstance(compose_obj, dict):
+        raise PlanError("Komodo incumbent configuration or storage differs from selection")
+    raw_services = compose_obj.get("services")
+    if not isinstance(raw_services, dict):
+        raise PlanError("Komodo incumbent configuration or storage differs from selection")
+    for svc_name in expected["services"]:
+        svc_entry = raw_services.get(svc_name)
+        old_image = svc_entry.get("image") if isinstance(svc_entry, dict) else None
+        if (not isinstance(old_image, str)
+                or not (_IMAGE.fullmatch(old_image) or _DIGEST.fullmatch(old_image))):
+            raise PlanError("Komodo incumbent image is not immutable")
+        expected["services"][svc_name]["image"] = old_image
+        expected_labels = expected["services"][svc_name]["labels"]
+        if CONFIG_REVISION_LABEL in expected_labels:
+            old_labels = svc_entry.get("labels") if isinstance(svc_entry, dict) else None
+            if not isinstance(old_labels, dict):
+                raise PlanError("Komodo incumbent configuration or storage differs from selection")
+            if CONFIG_REVISION_LABEL in old_labels:
+                old_rev = old_labels[CONFIG_REVISION_LABEL]
+                if not isinstance(old_rev, str) or not _CONFIG_REVISION.fullmatch(old_rev):
+                    raise PlanError("Komodo incumbent config revision is invalid")
+                expected_labels[CONFIG_REVISION_LABEL] = old_rev
+            else:
+                del expected_labels[CONFIG_REVISION_LABEL]
+    if compose_obj != expected:
+        raise PlanError("Komodo incumbent configuration or storage differs from selection")
+
+
+def parse_stack_services(
+    services: object,
+    *,
+    stack_id: str,
+    expected_services: set[str],
+    require_all_present: bool,
+) -> dict[str, bool]:
+    """Validate ListStackServices items and report whether each declared service has a live container."""
+    if not isinstance(services, list):
+        raise PlanError("Komodo Stack service set differs from admitted workload")
+    result: dict[str, bool] = {}
+    for item in services:
+        if not isinstance(item, dict) or item.get("stack_id") != stack_id:
+            raise PlanError("Komodo Stack service set differs from admitted workload")
+        name = item.get("service")
+        if type(name) is not str or name in result or name not in expected_services:
+            raise PlanError("Komodo Stack service set differs from admitted workload")
+        if "container" not in item:
+            has_container = True
+        else:
+            container = item["container"]
+            if container is None:
+                has_container = False
+            elif isinstance(container, dict):
+                has_container = bool(container) and not (
+                    ("id" in container or "name" in container)
+                    and not container.get("id")
+                    and not container.get("name")
+                )
+            else:
+                raise PlanError("Komodo Stack service set differs from admitted workload")
+        result[name] = has_container
+    if require_all_present and (set(result) != expected_services or not all(result.values())):
+        raise PlanError("Komodo Stack service set differs from admitted workload")
+    return result
+
+
+def extract_incumbent_companion_config(
+    prev_services: dict[str, Any], companion_name: str,
+) -> tuple[str, str | None]:
+    """Extract and validate an incumbent companion service's image and optional config revision."""
+    prev_svc = prev_services.get(companion_name)
+    if not isinstance(prev_svc, dict):
+        raise PlanError("Komodo incumbent companion configuration is unavailable")
+    prev_image = prev_svc.get("image")
+    prev_labels = prev_svc.get("labels")
+    if not isinstance(prev_image, str) or not isinstance(prev_labels, dict):
+        raise PlanError("Komodo incumbent companion configuration is unavailable")
+    prev_config_revision = prev_labels.get(CONFIG_REVISION_LABEL)
+    if prev_config_revision is not None and type(prev_config_revision) is not str:
+        raise PlanError("Komodo incumbent companion config revision is invalid")
+    return prev_image, prev_config_revision
+
+
+def assert_container_unchanged(
+    before: dict[str, Any],
+    after: dict[str, Any],
+    *,
+    fingerprint: Callable[[dict[str, Any]], str],
+) -> None:
+    """Assert a container did not mutate or restart between two readback inspections."""
+    if (fingerprint(after) != fingerprint(before)
+            or any(after.get("State", {}).get(key) != before["State"].get(key)
+                   for key in ("Running", "Status", "Paused", "Restarting",
+                               "Dead", "Pid", "StartedAt"))):
+        raise PlanError("Komodo current container changed during readback")
+
+
 __all__ = [
     "CONFIG_REVISION_LABEL",
     "MAX_COMPANION_SERVICES",
@@ -727,10 +920,15 @@ __all__ = [
     "CompanionServiceSpec",
     "ConfigMountSpec",
     "VolumeMountSpec",
+    "assert_container_unchanged",
+    "build_stack_compose",
     "compose_volume_key",
     "expected_volume_map",
+    "extract_incumbent_companion_config",
+    "parse_stack_services",
     "service_config_revision",
     "validate_companion_dag",
+    "validate_incumbent_compose",
     "validate_non_secret_env",
     "validate_service_mounts",
     "validate_shared_config_mounts",

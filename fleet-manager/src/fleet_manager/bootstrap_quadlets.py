@@ -25,6 +25,8 @@ from .planning import PlanError, digest, identifier, integer
 from .podman_verifier import verify_rootless_podman_socket
 
 BOOTSTRAP_RING_SCHEMA = "fleet-manager.bootstrap-ring-quadlets.v1"
+DEFAULT_GATEWAY_CONTAINER_UID = 10001
+DEFAULT_GATEWAY_CONTAINER_GID = 10001
 
 _POSIX_USER = re.compile(r"[a-z_][a-z0-9_-]{0,31}\Z")
 _IMAGE_DIGEST = re.compile(r"[a-z0-9][a-z0-9./:_-]*@sha256:[0-9a-f]{64}\Z")
@@ -101,6 +103,8 @@ class BootstrapRingSpec:
     gateway_config_dir: str | None = None
     gateway_state_dir: str | None = None
     gateway_tls_dir: str | None = None
+    gateway_container_uid: int = DEFAULT_GATEWAY_CONTAINER_UID
+    gateway_container_gid: int = DEFAULT_GATEWAY_CONTAINER_GID
 
     @property
     def effective_podman_socket(self) -> str:
@@ -148,6 +152,18 @@ def verify_bootstrap_ring_spec(spec: BootstrapRingSpec) -> dict[str, Any]:
         raise PlanError("Bootstrap ring service_user must be a valid non-root POSIX user")
     integer(spec.service_uid, "bootstrap ring service_uid", minimum=1000, maximum=65533)
     integer(spec.service_gid, "bootstrap ring service_gid", minimum=1000, maximum=65533)
+    integer(
+        spec.gateway_container_uid,
+        "bootstrap ring gateway_container_uid",
+        minimum=1000,
+        maximum=65533,
+    )
+    integer(
+        spec.gateway_container_gid,
+        "bootstrap ring gateway_container_gid",
+        minimum=1000,
+        maximum=65533,
+    )
     if type(spec.linger_enabled) is not bool:
         raise PlanError("Bootstrap ring linger_enabled must be explicit boolean")
     if not spec.linger_enabled:
@@ -206,6 +222,8 @@ def verify_bootstrap_ring_spec(spec: BootstrapRingSpec) -> dict[str, Any]:
         "service_user": spec.service_user,
         "service_uid": spec.service_uid,
         "service_gid": spec.service_gid,
+        "gateway_container_uid": spec.gateway_container_uid,
+        "gateway_container_gid": spec.gateway_container_gid,
         "linger_verified": True,
         "linger_command": spec.linger_command,
         "podman_socket": socket_path,
@@ -298,8 +316,8 @@ def _render_gateway(spec: BootstrapRingSpec) -> str:
         "[Container]",
         f"Image={spec.gateway_image}",
         f"ContainerName=fleet-gateway-{spec.domain}",
-        f"User={spec.service_uid}:{spec.service_gid}",
-        f"UserNS=keep-id:uid={spec.service_uid},gid={spec.service_gid}",
+        f"User={spec.gateway_container_uid}:{spec.gateway_container_gid}",
+        f"UserNS=keep-id:uid={spec.gateway_container_uid},gid={spec.gateway_container_gid}",
         f"EnvironmentFile={spec.gateway_env_file}",
         *mounts,
         "Network=host",
@@ -486,6 +504,8 @@ def bootstrap_ring_digest(spec: BootstrapRingSpec) -> str:
 
 __all__ = [
     "BOOTSTRAP_RING_SCHEMA",
+    "DEFAULT_GATEWAY_CONTAINER_GID",
+    "DEFAULT_GATEWAY_CONTAINER_UID",
     "REQUIRED_KOMODO_SECRETS",
     "BootstrapRingSpec",
     "bootstrap_ring_digest",

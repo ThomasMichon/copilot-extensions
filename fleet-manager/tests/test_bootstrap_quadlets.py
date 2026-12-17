@@ -8,6 +8,8 @@ from typing import Any
 import pytest
 from fleet_manager.bootstrap_quadlets import (
     BOOTSTRAP_RING_SCHEMA,
+    DEFAULT_GATEWAY_CONTAINER_GID,
+    DEFAULT_GATEWAY_CONTAINER_UID,
     BootstrapRingSpec,
     _assert_no_plaintext_secret_env,
     bootstrap_ring_digest,
@@ -44,6 +46,8 @@ def test_render_bootstrap_ring_quadlets_is_deterministic_and_complete() -> None:
     assert summary["linger_verified"] is True
     assert summary["linger_command"] == "loginctl enable-linger fleet-svc"
     assert summary["podman_socket"] == "/run/user/1000/podman/podman.sock"
+    assert summary["gateway_container_uid"] == DEFAULT_GATEWAY_CONTAINER_UID == 10001
+    assert summary["gateway_container_gid"] == DEFAULT_GATEWAY_CONTAINER_GID == 10001
 
     first = render_bootstrap_ring_quadlets(spec)
     second = render_bootstrap_ring_quadlets(spec)
@@ -62,9 +66,15 @@ def test_render_bootstrap_ring_quadlets_is_deterministic_and_complete() -> None:
     assert "[Network]" in net
     assert "NetworkName=fleet-bootstrap" in net
 
-    # All container Quadlets map host UID/GID via UserNS=keep-id for rootless socket/state access
+    # Gateway Quadlet maps host rootless user to the Gateway image's real passwd UID/GID (10001:10001)
+    gw = first["fleet-gateway.container"]
+    assert "User=10001:10001" in gw
+    assert "UserNS=keep-id:uid=10001,gid=10001" in gw
+    assert "User=1000:1000" not in gw
+    assert "UserNS=keep-id:uid=1000,gid=1000" not in gw
+
+    # Komodo container Quadlets map host UID/GID via UserNS=keep-id for rootless socket/state access
     for unit_name in (
-        "fleet-gateway.container",
         "komodo-mongo.container",
         "komodo-core.container",
         "komodo-periphery.container",
@@ -72,8 +82,14 @@ def test_render_bootstrap_ring_quadlets_is_deterministic_and_complete() -> None:
         assert "User=1000:1000" in first[unit_name]
         assert "UserNS=keep-id:uid=1000,gid=1000" in first[unit_name]
 
+    # Custom Gateway container UID/GID override maps keep-id to the matching image account
+    custom_gw = render_bootstrap_ring_quadlets(
+        _spec(gateway_container_uid=20001, gateway_container_gid=20002)
+    )["fleet-gateway.container"]
+    assert "User=20001:20002" in custom_gw
+    assert "UserNS=keep-id:uid=20001,gid=20002" in custom_gw
+
     # Gateway unit matches shipped Dockerfile contract (/config ro, /state rw; no /var/lib/fleet-gateway)
-    gw = first["fleet-gateway.container"]
     assert "EnvironmentFile=/var/lib/fleet-bootstrap/env/gateway.env" in gw
     assert "Volume=/var/lib/fleet-bootstrap/gateway/config:/config:ro,Z" in gw
     assert "Volume=/var/lib/fleet-bootstrap/gateway/state:/state:Z" in gw
@@ -131,11 +147,15 @@ def test_verify_bootstrap_ring_spec_enforces_preconditions() -> None:
     with pytest.raises(PlanError, match="loginctl enable-linger"):
         render_bootstrap_ring_quadlets(_spec(linger_enabled=False))
 
-    # Root user or UID 0 refused
+    # Root user or UID 0 refused (for both host service identity and gateway container identity)
     with pytest.raises(PlanError, match="non-root"):
         verify_bootstrap_ring_spec(_spec(service_user="root"))
     with pytest.raises(PlanError, match="service_uid"):
         verify_bootstrap_ring_spec(_spec(service_uid=0))
+    with pytest.raises(PlanError, match="gateway_container_uid"):
+        verify_bootstrap_ring_spec(_spec(gateway_container_uid=0))
+    with pytest.raises(PlanError, match="gateway_container_gid"):
+        verify_bootstrap_ring_spec(_spec(gateway_container_gid=999))
 
     # Rootful Docker/Podman sockets or mismatched UID refused
     for bad_sock in (
