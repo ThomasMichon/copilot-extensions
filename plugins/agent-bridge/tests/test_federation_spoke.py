@@ -501,3 +501,174 @@ async def test_spoke_reconnects_catches_up_cursors_and_emits_state_deltas() -> N
         for s in sockets:
             s.close()
         await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_rpc_idempotency_conflict_timeout_snapshot_abort_and_epoch_rotation() -> None:
+    """Cover RPC idempotency, ASGI 504 timeout, snapshot abort, and epoch rotation."""
+    from agent_bridge.federation_store import FederationHubStore
+
+    app, state_data = _make_local_spoke_app(
+        federation_endpoint="https://hub.example/agent-bridge-hub"
+    )
+    turn_counter = {"count": 0}
+    fail_agents = {"flag": False}
+
+    @app.post("/api/v1/sessions/{session_id}/count-turn")
+    async def count_turn(session_id: str) -> Any:
+        turn_counter["count"] += 1
+        return {"session_id": session_id, "count": turn_counter["count"]}
+
+    @app.get("/api/v1/sessions/slow-1/hang")
+    async def hang_route() -> Any:
+        await asyncio.sleep(5.0)
+        return {"ok": True}
+
+    orig_agents_route = None
+    for route in app.routes:
+        if getattr(route, "path", None) == "/api/v1/agents":
+            orig_agents_route = route
+            break
+    assert orig_agents_route is not None
+
+    sockets = [_InMemoryWs(), _InMemoryWs()]
+    idx = 0
+
+    @asynccontextmanager
+    async def _connector(_ws_url: str, _headers: dict[str, str]) -> Any:
+        nonlocal idx
+        ws = sockets[min(idx, len(sockets) - 1)]
+        idx += 1
+        yield ws
+
+    cfg = FederationSpokeConfig(
+        endpoint="https://hub.example/agent-bridge-hub",
+        token="spoke-secret",  # noqa: S106
+        spoke_id="spoke-hardened",
+        reconnect_min_s=0.05,
+        reconnect_max_s=0.1,
+    )
+    runtime = FederationSpokeRuntime(
+        app,
+        cfg,
+        epoch="ep-hard-1",
+        ws_connector=_connector,
+        sync_poll_interval_s=10.0,
+        event_poll_interval_s=0.05,
+        max_concurrent_rpcs=2,
+        rpc_admission_cap=2,
+    )
+
+    # 1. Explicit ASGI deadline produces 504
+    slow_resp = await runtime.execute_rpc(
+        RpcRequestFrame(
+            rpc_id="rpc-slow",
+            method="GET",
+            path="/api/v1/sessions/slow-1/hang",
+            timeout_s=0.1,
+        )
+    )
+    assert slow_resp.status_code == 504
+
+    runtime.start()
+    try:
+        ws1 = sockets[0]
+        raw_h1 = await asyncio.wait_for(ws1.to_hub.get(), timeout=3.0)
+        hello1 = parse_wire_frame(json.loads(raw_h1))
+        assert isinstance(hello1, HelloFrame)
+        store = FederationHubStore(hub_id="hub-real")
+        ack1 = store.register_spoke(hello1)
+        await ws1.to_spoke.put(ack1.model_dump_json())
+        assert await runtime.client.wait_connected(timeout=3.0)
+
+        # Drain initial snapshot into real FederationHubStore
+        raw_snap = await asyncio.wait_for(ws1.to_hub.get(), timeout=3.0)
+        snap1 = parse_wire_frame(json.loads(raw_snap))
+        assert isinstance(snap1, SnapshotFrame)
+        assert store.apply_snapshot(snap1)
+
+        # 2. Repeated rpc_id replays cached response; conflicting payload -> 409
+        req_once = RpcRequestFrame(
+            rpc_id="rpc-idem-1",
+            method="POST",
+            path="/api/v1/sessions/sess-1/count-turn",
+            body={"n": 1},
+        )
+        await ws1.to_spoke.put(req_once.model_dump_json())
+        r1 = parse_wire_frame(json.loads(await asyncio.wait_for(ws1.to_hub.get(), timeout=3.0)))
+        assert isinstance(r1, RpcResponseFrame)
+        assert r1.status_code == 200
+        assert r1.body["count"] == 1
+
+        await ws1.to_spoke.put(req_once.model_dump_json())
+        r2 = parse_wire_frame(json.loads(await asyncio.wait_for(ws1.to_hub.get(), timeout=3.0)))
+        assert isinstance(r2, RpcResponseFrame)
+        assert r2.status_code == 200
+        assert r2.body["count"] == 1
+        assert turn_counter["count"] == 1
+
+        conflict_req = RpcRequestFrame(
+            rpc_id="rpc-idem-1",
+            method="POST",
+            path="/api/v1/sessions/sess-1/count-turn",
+            body={"n": 999},
+        )
+        await ws1.to_spoke.put(conflict_req.model_dump_json())
+        r3 = parse_wire_frame(json.loads(await asyncio.wait_for(ws1.to_hub.get(), timeout=3.0)))
+        assert isinstance(r3, RpcResponseFrame)
+        assert r3.status_code == 409
+
+        # 3. Failed snapshot fetch preserves previous state without emitting removal deltas
+        async def _boom(path: str, params: dict[str, Any] | None = None) -> Any:
+            if fail_agents["flag"] and path == "/api/v1/agents":
+                raise RuntimeError("transient 503")
+            return await orig_get(path, params)
+
+        orig_get = runtime._local_get_json
+        runtime._local_get_json = _boom  # type: ignore[method-assign]
+        fail_agents["flag"] = True
+        with pytest.raises(RuntimeError, match="transient 503"):
+            await runtime._sync_once()
+        assert "alpha" in runtime._prev_agents
+        fail_agents["flag"] = False
+        runtime._local_get_json = orig_get  # type: ignore[method-assign]
+
+        # 4. Log continuity change rotates spoke epoch so FederationHubStore accepts rebuilt seq=1
+        sess_obj: _FakeSession = state_data["session_obj"]
+        sess_obj.event_log.append("agent_message", {"content": "v1"})
+        raw_ev1 = await asyncio.wait_for(ws1.to_hub.get(), timeout=3.0)
+        ev1 = parse_wire_frame(json.loads(raw_ev1))
+        assert isinstance(ev1, SessionEventFrame)
+        assert store.ingest_session_event(ev1) is not None
+
+        # Replace session EventLog with a fresh rebuilt log (new continuity_id, seq starts at 1)
+        rebuilt = EventLog(session_id="sess-1", worktree_id="wt-1")
+        rebuilt.append("agent_message", {"content": "v2-rebuilt"})
+        sess_obj.event_log = rebuilt
+
+        ws2 = sockets[1]
+        raw_h2 = await asyncio.wait_for(ws2.to_hub.get(), timeout=3.0)
+        hello2 = parse_wire_frame(json.loads(raw_h2))
+        assert isinstance(hello2, HelloFrame)
+        assert hello2.epoch != hello1.epoch
+        ack2 = store.register_spoke(hello2)
+        await ws2.to_spoke.put(ack2.model_dump_json())
+
+        rebuilt_ingested = False
+        for _ in range(5):
+            raw_f = await asyncio.wait_for(ws2.to_hub.get(), timeout=3.0)
+            frame = parse_wire_frame(json.loads(raw_f))
+            if isinstance(frame, SnapshotFrame):
+                store.apply_snapshot(frame)
+            elif (
+                isinstance(frame, SessionEventFrame)
+                and frame.data.get("content") == "v2-rebuilt"
+            ):
+                assert store.ingest_session_event(frame) is not None
+                rebuilt_ingested = True
+                break
+        assert rebuilt_ingested
+    finally:
+        for s in sockets:
+            s.close()
+        await runtime.stop()

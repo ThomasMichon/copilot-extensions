@@ -59,6 +59,10 @@ def create_restored_app(runtime: RestoredRuntime) -> FastAPI:
             app.state.candidate_ready = True
             yield
         finally:
+            if getattr(app.state, "federation_spoke", None) is not None:
+                from .federation_spoke_runtime import stop_spoke_federation
+
+                await stop_spoke_federation(app)
             from .routes.decisions import close_decision_runtime
 
             await close_decision_runtime(app)

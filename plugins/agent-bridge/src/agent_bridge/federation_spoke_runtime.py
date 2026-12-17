@@ -1,4 +1,4 @@
-"""Spoke federation runtime: snapshot/delta sync, event pump, and in-process ASGI RPC."""
+"""Spoke federation runtime: snapshot/delta sync, bounded event pump, and ASGI RPC."""
 
 from __future__ import annotations
 
@@ -32,6 +32,8 @@ log = logging.getLogger("agent-bridge.federation.runtime")
 
 _SYNC_POLL_INTERVAL_S = 1.0
 _EVENT_POLL_INTERVAL_S = 0.2
+_EVENT_BATCH_LIMIT = 200
+_LOCAL_SNAPSHOT_TIMEOUT_S = 10.0
 _READONLY_PERMISSION_DETAIL = {
     "reason": "represented_permission_readonly",
     "message": (
@@ -110,6 +112,10 @@ class FederationSpokeRuntime:
         http_client_factory: Any = None,
         sync_poll_interval_s: float = _SYNC_POLL_INTERVAL_S,
         event_poll_interval_s: float = _EVENT_POLL_INTERVAL_S,
+        event_batch_limit: int = _EVENT_BATCH_LIMIT,
+        max_queue_size: int = 2048,
+        max_concurrent_rpcs: int = 32,
+        rpc_admission_cap: int = 64,
     ) -> None:
         self._app = app
         self.config = config
@@ -122,10 +128,12 @@ class FederationSpokeRuntime:
         )
         self._sync_poll_interval_s = max(0.05, sync_poll_interval_s)
         self._event_poll_interval_s = max(0.05, event_poll_interval_s)
+        self._event_batch_limit = max(1, event_batch_limit)
 
         self._asgi_client: httpx.AsyncClient | None = None
         self._stop_event = asyncio.Event()
         self._sync_wake = asyncio.Event()
+        self._event_wake = asyncio.Event()
         self._sync_task: asyncio.Task[None] | None = None
         self._event_task: asyncio.Task[None] | None = None
 
@@ -147,6 +155,9 @@ class FederationSpokeRuntime:
             on_connected=self._handle_connected,
             ws_connector=ws_connector,
             http_client_factory=http_client_factory,
+            max_queue_size=max_queue_size,
+            max_concurrent_rpcs=max_concurrent_rpcs,
+            rpc_admission_cap=rpc_admission_cap,
         )
 
     def _get_asgi_client(self) -> httpx.AsyncClient:
@@ -174,6 +185,7 @@ class FederationSpokeRuntime:
     async def stop(self) -> None:
         self._stop_event.set()
         self._sync_wake.set()
+        self._event_wake.set()
         for attr in ("_sync_task", "_event_task"):
             task = getattr(self, attr)
             setattr(self, attr, None)
@@ -208,13 +220,12 @@ class FederationSpokeRuntime:
             if isinstance(seq, int) and seq > 0
             else self._live_cursors.get(session_id, 0) + 1
         )
-        self._live_cursors[session_id] = max(self._live_cursors.get(session_id, 0), next_seq)
         payload: dict[str, Any] = {"reason": reason, "source": source}
         if exit_code is not None:
             payload["exit_code"] = exit_code
         if worktree_id:
             payload["worktree_id"] = worktree_id
-        self.client.enqueue_frame(
+        enqueued = self.client.enqueue_frame(
             LiveSessionEventFrame(
                 spoke_id=self.spoke_id,
                 epoch=self.epoch,
@@ -225,6 +236,8 @@ class FederationSpokeRuntime:
                 data=payload,
             )
         )
+        if enqueued:
+            self._live_cursors[session_id] = max(self._live_cursors.get(session_id, 0), next_seq)
         self._prev_live_sessions.pop(session_id, None)
         self.client.enqueue_frame(
             StateDeltaFrame(
@@ -286,9 +299,14 @@ class FederationSpokeRuntime:
         kwargs: dict[str, Any] = {"params": frame.query or None, "timeout": timeout}
         if frame.body is not None and frame.method in {"POST", "PUT", "PATCH"}:
             kwargs["json"] = frame.body
+        # httpx.ASGITransport awaits the ASGI app directly without enforcing
+        # httpx timeouts, so enforce an explicit asyncio deadline here.
         try:
-            resp = await client.request(frame.method, normalized, **kwargs)
-        except httpx.TimeoutException:
+            resp = await asyncio.wait_for(
+                client.request(frame.method, normalized, **kwargs),
+                timeout=timeout,
+            )
+        except (asyncio.TimeoutError, httpx.TimeoutException):
             return RpcResponseFrame(
                 rpc_id=frame.rpc_id,
                 status_code=504,
@@ -318,72 +336,91 @@ class FederationSpokeRuntime:
     async def _local_get_json(self, path: str, params: dict[str, Any] | None = None) -> Any:
         client = self._get_asgi_client()
         try:
-            resp = await client.get(path, params=params, timeout=10.0)
-            if resp.status_code == 200:
-                return resp.json()
-        except Exception:
-            log.debug("Federation local snapshot fetch failed for %s", path, exc_info=True)
-        return None
+            resp = await asyncio.wait_for(
+                client.get(path, params=params, timeout=_LOCAL_SNAPSHOT_TIMEOUT_S),
+                timeout=_LOCAL_SNAPSHOT_TIMEOUT_S,
+            )
+        except (asyncio.TimeoutError, httpx.TimeoutException) as exc:
+            raise RuntimeError(f"Local snapshot GET {path} timed out") from exc
+        if resp.status_code != 200:
+            raise RuntimeError(
+                f"Local snapshot GET {path} returned HTTP {resp.status_code}"
+            )
+        try:
+            return resp.json()
+        except ValueError as exc:
+            raise RuntimeError(f"Local snapshot GET {path} returned invalid JSON") from exc
 
     async def collect_snapshot(self) -> SnapshotFrame:
-        """Capture an authoritative point-in-time snapshot of this spoke's local state."""
+        """Capture an authoritative point-in-time snapshot of this spoke's local state.
+
+        Raises ``RuntimeError`` if any required local collection fails to load so
+        a transient error never publishes false empty collections / removals.
+        """
         agents_raw = await self._local_get_json("/api/v1/agents")
         worktrees_raw = await self._local_get_json("/api/v1/worktrees")
         sessions_raw = await self._local_get_json("/api/v1/sessions")
         live_raw = await self._local_get_json("/api/v1/live-sessions")
 
-        agents = (
-            list(agents_raw.get("agents", []))
-            if isinstance(agents_raw, dict) and isinstance(agents_raw.get("agents"), list)
-            else []
-        )
+        if not isinstance(agents_raw, dict) or not isinstance(agents_raw.get("agents"), list):
+            raise RuntimeError("Invalid /api/v1/agents snapshot payload")
+        agents = [dict(a) for a in agents_raw["agents"] if isinstance(a, dict)]
 
         worktrees: list[dict[str, Any]] = []
-        if isinstance(worktrees_raw, dict):
-            groups = worktrees_raw.get("groups")
-            if isinstance(groups, dict):
-                for agent_name, items in groups.items():
-                    if not isinstance(items, list):
-                        continue
-                    for entry in items:
-                        if isinstance(entry, dict):
-                            enriched = dict(entry)
-                            enriched.setdefault("agent", agent_name)
-                            worktrees.append(enriched)
-            elif isinstance(worktrees_raw.get("worktrees"), list):
-                worktrees = [dict(w) for w in worktrees_raw["worktrees"] if isinstance(w, dict)]
+        if not isinstance(worktrees_raw, dict):
+            raise RuntimeError("Invalid /api/v1/worktrees snapshot payload")
+        groups = worktrees_raw.get("groups")
+        if isinstance(groups, dict):
+            for agent_name, items in groups.items():
+                if not isinstance(items, list):
+                    continue
+                for entry in items:
+                    if isinstance(entry, dict):
+                        enriched = dict(entry)
+                        enriched.setdefault("agent", agent_name)
+                        worktrees.append(enriched)
+        elif isinstance(worktrees_raw.get("worktrees"), list):
+            worktrees = [dict(w) for w in worktrees_raw["worktrees"] if isinstance(w, dict)]
+        else:
+            raise RuntimeError("Missing groups/worktrees in /api/v1/worktrees snapshot")
 
+        if not isinstance(sessions_raw, dict) or not isinstance(
+            sessions_raw.get("sessions"), list
+        ):
+            raise RuntimeError("Invalid /api/v1/sessions snapshot payload")
         mgr = getattr(self._app.state, "session_manager", None)
         sessions: list[dict[str, Any]] = []
-        if isinstance(sessions_raw, dict) and isinstance(sessions_raw.get("sessions"), list):
-            for s in sessions_raw["sessions"]:
-                if not isinstance(s, dict):
-                    continue
-                row = dict(s)
-                sid = row.get("session_id") or row.get("id")
-                if mgr is not None and isinstance(sid, str):
-                    sess_obj = mgr.get_session(sid)
-                    if sess_obj is not None and getattr(sess_obj, "event_log", None) is not None:
-                        cid = getattr(sess_obj.event_log, "continuity_id", None)
-                        if isinstance(cid, str) and cid:
-                            row["continuity_id"] = cid
-                sessions.append(row)
+        for s in sessions_raw["sessions"]:
+            if not isinstance(s, dict):
+                continue
+            row = dict(s)
+            sid = row.get("session_id") or row.get("id")
+            if mgr is not None and isinstance(sid, str):
+                sess_obj = mgr.get_session(sid)
+                if sess_obj is not None and getattr(sess_obj, "event_log", None) is not None:
+                    cid = getattr(sess_obj.event_log, "continuity_id", None)
+                    if isinstance(cid, str) and cid:
+                        row["continuity_id"] = cid
+            sessions.append(row)
 
+        if not isinstance(live_raw, dict) or not isinstance(
+            live_raw.get("live_sessions"), list
+        ):
+            raise RuntimeError("Invalid /api/v1/live-sessions snapshot payload")
         live_store = getattr(self._app.state, "live_event_store", None)
         live_sessions: list[dict[str, Any]] = []
-        if isinstance(live_raw, dict) and isinstance(live_raw.get("live_sessions"), list):
-            for ls in live_raw["live_sessions"]:
-                if not isinstance(ls, dict):
-                    continue
-                row = dict(ls)
-                sid = row.get("session_id") or row.get("id")
-                if live_store is not None and isinstance(sid, str):
-                    ev_log = live_store.get(sid)
-                    if ev_log is not None:
-                        cid = getattr(ev_log, "continuity_id", None)
-                        if isinstance(cid, str) and cid:
-                            row["continuity_id"] = cid
-                live_sessions.append(row)
+        for ls in live_raw["live_sessions"]:
+            if not isinstance(ls, dict):
+                continue
+            row = dict(ls)
+            sid = row.get("session_id") or row.get("id")
+            if live_store is not None and isinstance(sid, str):
+                ev_log = live_store.get(sid)
+                if ev_log is not None:
+                    cid = getattr(ev_log, "continuity_id", None)
+                    if isinstance(cid, str) and cid:
+                        row["continuity_id"] = cid
+            live_sessions.append(row)
 
         return SnapshotFrame(
             spoke_id=self.spoke_id,
@@ -397,8 +434,9 @@ class FederationSpokeRuntime:
         )
 
     async def _handle_connected(self, ack: HelloAckFrame) -> None:
-        # Align sent watermarks with the hub's known cursors for this epoch so
-        # any events appended during a transient disconnect catch up cleanly.
+        # Align sent watermarks with the hub's known cursors for this epoch,
+        # enqueue only the initial snapshot here, and wake the bounded event pump
+        # so large catch-up histories stream concurrently while _tx_loop drains.
         self._session_cursors = {
             sid: int(seq) for sid, seq in ack.known_cursors.items() if isinstance(seq, int)
         }
@@ -406,7 +444,7 @@ class FederationSpokeRuntime:
             sid: int(seq) for sid, seq in ack.live_cursors.items() if isinstance(seq, int)
         }
         await self._push_full_snapshot()
-        await self._pump_events_once()
+        self._event_wake.set()
 
     async def _push_full_snapshot(self) -> None:
         snap = await self.collect_snapshot()
@@ -488,9 +526,40 @@ class FederationSpokeRuntime:
             except Exception:
                 log.debug("Federation spoke sync pass failed", exc_info=True)
 
-    async def _pump_events_once(self) -> None:
+    def _rotate_epoch_on_continuity_change(self, stream_label: str, session_id: str) -> None:
+        """Rotate spoke epoch so the hub clears stale per-epoch watermarks before replay."""
+        new_epoch = f"ep-{uuid.uuid4().hex[:12]}"
+        log.info(
+            "Log continuity changed for %s %s; rotating spoke epoch %s -> %s",
+            stream_label,
+            session_id,
+            self.epoch,
+            new_epoch,
+        )
+        self.epoch = new_epoch
+        self._session_cursors.clear()
+        self._live_cursors.clear()
+        self._session_continuities.clear()
+        self._live_continuities.clear()
+        self.client.request_epoch_rotation(new_epoch)
+
+    def _read_bounded_events(self, ev_log: Any, after: int) -> list[Any]:
+        """O(1) skip when unchanged; bounded bisect window when new events exist."""
+        latest = getattr(ev_log, "latest_id", None)
+        if isinstance(latest, int) and latest <= after:
+            return []
+        snap_fn = getattr(ev_log, "snapshot_window_with_floor", None)
+        if callable(snap_fn):
+            _cid, _floor, _head, rows = snap_fn(after=after, limit=self._event_batch_limit)
+            return list(rows)
+        return list(ev_log.get_events(after=after))[: self._event_batch_limit]
+
+    async def _pump_events_once(self) -> bool:
+        """Pump one bounded batch per changed log; return True when more events remain."""
         if not self.client.connected:
-            return
+            return False
+        more_pending = False
+
         mgr = getattr(self._app.state, "session_manager", None)
         if mgr is not None:
             for session in mgr.list_sessions():
@@ -499,14 +568,18 @@ class FederationSpokeRuntime:
                     continue
                 sid = session.session_id
                 cid = getattr(ev_log, "continuity_id", None)
-                if sid in self._session_continuities and self._session_continuities[sid] != cid:
-                    self._session_cursors[sid] = 0
-                    self._sync_wake.set()
-                self._session_continuities[sid] = cid
+                prev_cid = self._session_continuities.get(sid)
+                if prev_cid is not None and cid is not None and prev_cid != cid:
+                    self._rotate_epoch_on_continuity_change("session", sid)
+                    return False
+                if cid is not None:
+                    self._session_continuities[sid] = cid
                 after = self._session_cursors.get(sid, 0)
-                new_events = ev_log.get_events(after=after)
-                for evt in new_events:
-                    self.client.enqueue_frame(
+                batch = self._read_bounded_events(ev_log, after)
+                if not batch:
+                    continue
+                for evt in batch:
+                    enqueued = self.client.enqueue_frame(
                         SessionEventFrame(
                             spoke_id=self.spoke_id,
                             epoch=self.epoch,
@@ -517,7 +590,13 @@ class FederationSpokeRuntime:
                             timestamp=evt.timestamp,
                         )
                     )
+                    if not enqueued:
+                        more_pending = True
+                        break
                     self._session_cursors[sid] = evt.id
+                latest = getattr(ev_log, "latest_id", 0)
+                if isinstance(latest, int) and self._session_cursors.get(sid, 0) < latest:
+                    more_pending = True
 
         live_store = getattr(self._app.state, "live_event_store", None)
         if live_store is not None:
@@ -526,15 +605,19 @@ class FederationSpokeRuntime:
                 if ev_log is None:
                     continue
                 cid = getattr(ev_log, "continuity_id", None)
-                if sid in self._live_continuities and self._live_continuities[sid] != cid:
-                    self._live_cursors[sid] = 0
-                    self._sync_wake.set()
-                self._live_continuities[sid] = cid
+                prev_cid = self._live_continuities.get(sid)
+                if prev_cid is not None and cid is not None and prev_cid != cid:
+                    self._rotate_epoch_on_continuity_change("live_session", sid)
+                    return False
+                if cid is not None:
+                    self._live_continuities[sid] = cid
                 after = self._live_cursors.get(sid, 0)
-                new_events = ev_log.get_events(after=after)
+                batch = self._read_bounded_events(ev_log, after)
+                if not batch:
+                    continue
                 wt_id = row.get("worktree_id") if isinstance(row, dict) else None
-                for evt in new_events:
-                    self.client.enqueue_frame(
+                for evt in batch:
+                    enqueued = self.client.enqueue_frame(
                         LiveSessionEventFrame(
                             spoke_id=self.spoke_id,
                             epoch=self.epoch,
@@ -546,37 +629,43 @@ class FederationSpokeRuntime:
                             timestamp=evt.timestamp,
                         )
                     )
+                    if not enqueued:
+                        more_pending = True
+                        break
                     self._live_cursors[sid] = evt.id
+                latest = getattr(ev_log, "latest_id", 0)
+                if isinstance(latest, int) and self._live_cursors.get(sid, 0) < latest:
+                    more_pending = True
+
+        return more_pending
 
     async def _event_pump_loop(self) -> None:
         while not self._stop_event.is_set():
+            self._event_wake.clear()
+            more = False
             try:
-                await asyncio.wait_for(
-                    self._stop_event.wait(), timeout=self._event_poll_interval_s
-                )
-                return
-            except asyncio.TimeoutError:
-                pass
-            try:
-                await self._pump_events_once()
+                more = await self._pump_events_once()
             except asyncio.CancelledError:
                 raise
             except Exception:
                 log.debug("Federation spoke event pump tick failed", exc_info=True)
+            if self._stop_event.is_set():
+                return
+            wait_s = 0.01 if more else self._event_poll_interval_s
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(self._event_wake.wait(), timeout=wait_s)
 
 
 def start_spoke_federation(app: FastAPI) -> FederationSpokeRuntime | None:
     """Start the opt-in spoke federation runtime when configured; no-op when unset."""
     existing = getattr(app.state, "federation_spoke", None)
-    if existing is not None:
+    if isinstance(existing, FederationSpokeRuntime):
         return existing
     cfg = getattr(app.state, "config", None)
     fed_cfg = getattr(cfg, "federation", None)
     if fed_cfg is None or not fed_cfg.is_active:
         return None
     if getattr(app.state, "passive", False):
-        # Passive ZDD cutover instances must not connect under the same spoke_id
-        # until promoted; standalone/active daemons connect immediately.
         return None
     runtime = FederationSpokeRuntime(app, fed_cfg)
     app.state.federation_spoke = runtime
