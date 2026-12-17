@@ -13,7 +13,13 @@ from typing import TYPE_CHECKING, Any
 from .cache_warm_client import supported
 from .cache_warm_selection import FIELD, VERSION, WarmSelection, acknowledged
 from .command_transport import CommandRoute, Reply, use_read_sender
-from .invocation import CACHE_TARGET_CAPABILITY, configuration_root, use_configuration_root
+from .invocation import (
+    CACHE_TARGET_CAPABILITY,
+    configuration_root,
+    is_repository_independent,
+    use_configuration_root,
+    vault_override,
+)
 
 if TYPE_CHECKING:
     from .config import ResolvedVault
@@ -42,8 +48,11 @@ class ReadSession:
         if not self.initialized:
             # A pinned bootstrap or repository-independent/explicit-vault call
             # must not treat ambient CWD as an explicit repository configuration root.
+            bypass_cwd = configuration_root() is None and (
+                is_repository_independent() or vault_override() is not None
+            )
             if (
-                not config._bypass_ambient_cwd(None)
+                not bypass_cwd
                 and (config.PINNED_CONTEXT_ENV not in os.environ or configuration_root() is not None)
             ):
                 try:
