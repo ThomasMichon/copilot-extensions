@@ -195,6 +195,34 @@ async def _daemon_hygiene_loop(registry_root: Path) -> None:
         )
 
 
+async def _watch_passive_federation_promotion(app: FastAPI) -> None:
+    """Start spoke federation once a ``--passive`` daemon is promoted to active."""
+    import os as _os
+
+    from zdd import routing
+    from zdd.routing import Endpoint
+
+    from .config import config_dir
+    from .federation_spoke_runtime import start_spoke_federation
+
+    my_pid = _os.getpid()
+    while not getattr(app.state, "shutting_down", False):
+        if getattr(app.state, "federation_spoke", None) is not None:
+            return
+        try:
+            data = await asyncio.to_thread(routing.read_table, config_dir())
+            raw = data.get("active") if isinstance(data, dict) else None
+            ep = Endpoint.from_dict(raw) if isinstance(raw, dict) else None
+            if ep is not None and ep.pid == my_pid:
+                start_spoke_federation(app, allow_promoted=True)
+                return
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
+        await asyncio.sleep(0.5)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Retain admission through application startup, service and shutdown."""
@@ -207,9 +235,36 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                     _daemon_hygiene_loop(guard.receipt.registry_root),
                     name="bridge-daemon-hygiene",
                 )
+                fed_promote_task: asyncio.Task[None] | None = None
+                cfg = getattr(app.state, "config", None)
+                fed_cfg = getattr(cfg, "federation", None)
+                if fed_cfg is not None and fed_cfg.is_active:
+                    from .elevated import is_subdaemon
+                    from .federation_spoke_runtime import start_spoke_federation
+
+                    started = start_spoke_federation(app)
+                    if (
+                        started is None
+                        and getattr(app.state, "passive", False)
+                        and not is_subdaemon()
+                    ):
+                        fed_promote_task = asyncio.create_task(
+                            _watch_passive_federation_promotion(app),
+                            name="bridge-federation-promotion-watch",
+                        )
                 try:
                     yield
                 finally:
+                    if fed_promote_task is not None:
+                        fed_promote_task.cancel()
+                        try:
+                            await fed_promote_task
+                        except asyncio.CancelledError:
+                            pass
+                    if getattr(app.state, "federation_spoke", None) is not None:
+                        from .federation_spoke_runtime import stop_spoke_federation
+
+                        await stop_spoke_federation(app)
                     hygiene_task.cancel()
                     try:
                         await hygiene_task
