@@ -318,35 +318,77 @@ def _ensure_windows_explicit_user_dir_acl(directory: Path) -> bool:
         kernel.LocalFree(descriptor)
 
 
+def _win_acl_receipt_path(target: Path) -> Path:
+    return target.parent / f".{target.name}.win-acl-v1"
+
+
+def _win_acl_receipt_token(target: Path, user_sid: str) -> str:
+    import hashlib
+
+    manifest = target / _fs.MANIFEST_NAME
+    digest = hashlib.sha256(manifest.read_bytes()).hexdigest() if os.path.lexists(manifest) else ""
+    return f"{user_sid}:{digest}\n"
+
+
 def repair_windows_footprint_acls(target: Path, *, deadline: float) -> bool:
     """Repair legacy Windows ACLs on an existing unchanged promoted footprint.
 
-    Fast-paths without taking the exclusive rw lease when the root, mirrored
-    top-level directories, manifests, and marketplace catalog already grant
-    explicit ``TokenUser`` access. When any checked entry needs migration, holds
-    the exclusive footprint lease and repairs ordinary directories plus any
-    files lacking explicit ``TokenUser`` access via atomic ``os.replace``.
+    Inspects the root, every ordinary mirrored directory (including nested
+    subdirectories so a legacy protected descendant cannot hide behind healthy
+    ancestors), and the top-level manifests/catalogs. Also gates skipping a
+    full-tree file scan on a sibling completion receipt written only after a
+    complete repair/verification pass succeeds, so an interrupted repair always
+    retries on the next same-commit invocation.
     """
     if sys.platform != "win32" or not os.path.lexists(target):
         return False
     owner_mod = procutil_module("_daemon_instance_owner")
     user_sid = owner_mod._current_sids(os.getpid())[0]
 
-    check_dirs = [target, *(target / d for d in ("apps", "source", "wheels", MARKETPLACE_DIR))]
+    top_dirs = [target, *(target / d for d in ("apps", "source", "wheels", MARKETPLACE_DIR))]
     check_files = [
         target / _fs.MANIFEST_NAME,
         target / _fs.INSTALL_SOURCE_NAME,
         target / MARKETPLACE_MANIFEST_NAME,
         *(target / MARKETPLACE_DIR / rel for rel in _MARKETPLACE_JSON_REL),
     ]
-    needs_repair = False
-    for d in check_dirs:
-        if os.path.lexists(d):
+    receipt_path = _win_acl_receipt_path(target)
+    expected_token = _win_acl_receipt_token(target, user_sid)
+    receipt_matches = False
+    if os.path.lexists(receipt_path):
+        try:
+            _fs.ordinary(receipt_path)
+            receipt_matches = receipt_path.read_text(encoding="utf-8") == expected_token
+        except (OSError, LocalPromotionError):
+            receipt_matches = False
+
+    needs_repair = not receipt_matches
+    if not needs_repair:
+        for d in top_dirs:
+            if not os.path.lexists(d):
+                continue
             _fs.ordinary(d)
-            if stat.S_ISDIR(d.lstat().st_mode) and not _sddl_has_explicit_user_access(
-                _read_windows_sddl(d), user_sid, directory=True,
-            ):
+            if not stat.S_ISDIR(d.lstat().st_mode):
+                continue
+            if not _sddl_has_explicit_user_access(_read_windows_sddl(d), user_sid, directory=True):
                 needs_repair = True
+                break
+            if d is target:
+                continue
+            for root_str, dirnames, _ in os.walk(d, followlinks=False):
+                preparation._remaining(deadline)
+                current = Path(root_str)
+                for dirname in dirnames:
+                    sub = current / dirname
+                    _fs.ordinary(sub)
+                    if stat.S_ISDIR(sub.lstat().st_mode) and not _sddl_has_explicit_user_access(
+                        _read_windows_sddl(sub), user_sid, directory=True,
+                    ):
+                        needs_repair = True
+                        break
+                if needs_repair:
+                    break
+            if needs_repair:
                 break
     if not needs_repair:
         for f in check_files:
@@ -364,7 +406,7 @@ def repair_windows_footprint_acls(target: Path, *, deadline: float) -> bool:
     with _fs.hold_footprint_lease(target, exclusive=True, deadline=deadline):
         if _ensure_windows_explicit_user_dir_acl(target):
             repaired = True
-        for d in check_dirs[1:]:
+        for d in top_dirs[1:]:
             if not os.path.lexists(d):
                 continue
             _fs.ordinary(d)
@@ -396,6 +438,10 @@ def repair_windows_footprint_acls(target: Path, *, deadline: float) -> bool:
                 ):
                     _write_file_atomic(f, f.read_bytes(), mode=0o600, deadline=deadline)
                     repaired = True
+        _write_file_atomic(
+            receipt_path, _win_acl_receipt_token(target, user_sid).encode("utf-8"),
+            mode=0o600, deadline=deadline,
+        )
     return repaired
 
 

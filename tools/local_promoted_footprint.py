@@ -622,7 +622,7 @@ def promote_local(
                 deadline=effective_deadline,
             )
             if existing is not None:
-                _publish_fp._publish.repair_windows_footprint_acls(target, deadline=effective_deadline)
+                _publish_fp.repair_windows_footprint_acls(target, deadline=effective_deadline)
                 _fs.prune_inactive_entries(
                     target, active_generation=None, retain_retired_seconds=retain_retired_seconds,
                     protected_generations=normalized_protected,

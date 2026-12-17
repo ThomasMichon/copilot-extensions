@@ -210,6 +210,11 @@ def _inspect_prior_manifest(target: Path) -> tuple[bool, bool, str | None, bytes
     return True, is_flat, commit, raw
 
 
+def repair_windows_footprint_acls(target: Path, *, deadline: float) -> bool:
+    """Repair legacy Windows ACLs on an existing unchanged promoted footprint."""
+    return _publish.repair_windows_footprint_acls(target, deadline=deadline)
+
+
 def begin_constant_target_mirror(
     target: Path,
     staged: Path,

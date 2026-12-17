@@ -1026,7 +1026,9 @@ def test_windows_same_commit_unchanged_repairs_legacy_dacl_and_rejects_junction_
         finally:
             kernel.LocalFree(sd)
 
-    # Part A: Same-commit promote_local (action == "unchanged") still repairs legacy OWNER RIGHTS DACL.
+    # Part A: Same-commit promote_local (action == "unchanged") still repairs BOTH a
+    # legacy top-level marketplace DACL and a legacy protected nested directory even
+    # when the root, marketplace/, and marketplace.json are already healthy.
     repo, _main_commit, _dev_commit = base_tests._make_repo(tmp_path)
     dev_commit = _write_full_marketplace(repo)
     base_tests._install_fake_pipeline(monkeypatch)
@@ -1035,6 +1037,7 @@ def test_windows_same_commit_unchanged_repairs_legacy_dacl_and_rejects_junction_
     assert first["action"] == "promoted"
 
     market = output / "marketplace"
+    nested = market / "plugins" / "demo-app" / "skills" / "worktree"
     _apply_legacy_owner_rights_dacl(market)
     assert not _publish._sddl_has_explicit_user_access(
         _publish._read_windows_sddl(market), user_sid, directory=True,
@@ -1050,7 +1053,58 @@ def test_windows_same_commit_unchanged_repairs_legacy_dacl_and_rejects_junction_
         user_sid, directory=False,
     )
 
-    # Part B: Linked/junctioned ancestor inside dst is rejected before mutating external directory ACL.
+    # Now with output, marketplace/, and marketplace.json all healthy AND the completion
+    # receipt present, corrupt ONLY a nested directory with a legacy OWNER RIGHTS-only DACL
+    # and confirm same-commit promotion still detects and repairs the nested descendant.
+    _apply_legacy_owner_rights_dacl(nested)
+    assert not _publish._sddl_has_explicit_user_access(
+        _publish._read_windows_sddl(nested), user_sid, directory=True,
+    )
+    third = producer.promote_local(repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
+    assert third["action"] == "unchanged"
+    assert _publish._sddl_has_explicit_user_access(
+        _publish._read_windows_sddl(nested), user_sid, directory=True,
+    )
+    assert _publish._sddl_has_explicit_user_access(
+        _publish._read_windows_sddl(nested / "SKILL.md"), user_sid, directory=False,
+    )
+
+    # Part B: Deterministic check that BOTH _write_temp_bytes and write_selector_temp
+    # route Windows file creation through _daemon_instance_owner.open_private (never
+    # plain os.open), so reverting either writer's S4U fix fails deterministically even
+    # on a non-elevated runner where TokenOwner == TokenUser.
+    import _local_promoted_footprint_fs as _fs
+
+    private_calls: list[Path] = []
+    real_open_private = owner_mod.open_private
+    real_os_open = os.open
+
+    def spy_open_private(path: Path, flags: int, mode: int = 0o600) -> int:
+        private_calls.append(Path(path))
+        return real_open_private(path, flags, mode)
+
+    def forbid_plain_os_open(path: str | bytes | os.PathLike[str], flags: int, mode: int = 0o777) -> int:
+        if isinstance(path, (str, os.PathLike)) and Path(path).parent == tmp_path:
+            raise AssertionError(f"Expected open_private instead of plain os.open for {path}")
+        return real_os_open(path, flags, mode)
+
+    monkeypatch.setattr(owner_mod, "open_private", spy_open_private)
+    monkeypatch.setattr(os, "open", forbid_plain_os_open)
+    temp_payload = tmp_path / "payload.tmp"
+    _publish._write_temp_bytes(temp_payload, b"payload-bytes", mode=0o600)
+    assert temp_payload in private_calls
+    temp_payload.unlink(missing_ok=True)
+
+    selector_target = tmp_path / "selector-out"
+    selector_target.mkdir()
+    selector_tmp = _fs.write_selector_temp(selector_target, {"schema": "test", "version": 1})
+    try:
+        assert selector_tmp in private_calls
+    finally:
+        selector_tmp.unlink(missing_ok=True)
+    monkeypatch.undo()
+
+    # Part C: Linked/junctioned ancestor inside dst is rejected before mutating external directory ACL.
     external = tmp_path / "external-tree"
     (external / "demo").mkdir(parents=True)
     _apply_legacy_owner_rights_dacl(external / "demo")
