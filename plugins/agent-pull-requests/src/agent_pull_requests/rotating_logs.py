@@ -53,11 +53,16 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         r"\1[REDACTED]@",
     ),
     (
+        re.compile(r"(?i)\b((?:set-)?cookie)\s*:\s*[^\r\n]+"),
+        r"\1: [REDACTED]",
+    ),
+    (
         re.compile(
-            r"(?i)\b(token|secret|password|passwd|api[_-]?key|access[_-]?token|refresh[_-]?token"
-            r"|authorization|cookie|credential)\s*([=:])\s*([^\s,;\"'&]+)"
+            r"""(?i)(["']?(?:token|secret|password|passwd|api[_-]?key|access[_-]?token"""
+            r"""|refresh[_-]?token|authorization|cookie|credential)["']?\s*[:=]\s*)"""
+            r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;}"'&]+)"""
         ),
-        r"\1\2[REDACTED]",
+        r"\1[REDACTED]",
     ),
 )
 
@@ -78,6 +83,7 @@ _SENSITIVE_KEYS = frozenset({
 })
 
 _cli_detail: ContextVar[str] = ContextVar("apr_log_cli_detail", default="")
+_cli_instrumented: ContextVar[bool] = ContextVar("apr_log_cli_instrumented", default=False)
 
 
 def note_cli_detail(detail: str | None) -> None:
@@ -221,6 +227,39 @@ def _backup_path(path: Path, index: int) -> Path:
     return path.with_name(f"{path.name}.{index}")
 
 
+def _write_bounded_tail(src: Path, dst: Path, *, max_bytes: int) -> bool:
+    """Copy at most the trailing ``max_bytes`` of ``src`` into ``dst`` on a newline boundary."""
+    tmp = dst.with_name(f".{dst.name}.{os.getpid()}.tmp")
+    try:
+        with src.open("rb") as inp:
+            inp.seek(0, os.SEEK_END)
+            total = inp.tell()
+            start = max(0, total - max_bytes)
+            inp.seek(start)
+            tail = inp.read(max_bytes)
+        if start > 0:
+            nl = tail.find(b"\n")
+            if nl >= 0 and nl + 1 < len(tail):
+                tail = tail[nl + 1:]
+        flags = os.O_CREAT | os.O_TRUNC | os.O_WRONLY | getattr(os, "O_BINARY", 0)
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(tmp, flags, 0o600)
+        try:
+            os.write(fd, tail)
+        finally:
+            os.close(fd)
+        os.replace(tmp, dst)
+        src.unlink()
+        return True
+    except OSError:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return False
+
+
 def _rotate_locked(
     path: Path, *, max_bytes: int, backup_count: int, incoming_bytes: int = 0,
 ) -> bool:
@@ -255,6 +294,8 @@ def _rotate_locked(
                 pass
     dst1 = _backup_path(path, 1)
     if not dst1.is_symlink():
+        if size > max_bytes:
+            return _write_bounded_tail(path, dst1, max_bytes=max_bytes)
         try:
             os.replace(path, dst1)
             return True
@@ -334,13 +375,14 @@ def append_jsonl(
         ).encode("utf-8")
         lock_path = target.with_name(f"{filename}.lock")
         with _advisory_lock(lock_path) as acquired:
-            if acquired:
-                _rotate_locked(
-                    target,
-                    max_bytes=max_bytes,
-                    backup_count=backup_count,
-                    incoming_bytes=len(encoded),
-                )
+            if not acquired:
+                return False
+            _rotate_locked(
+                target,
+                max_bytes=max_bytes,
+                backup_count=backup_count,
+                incoming_bytes=len(encoded),
+            )
             flags = os.O_CREAT | os.O_APPEND | os.O_WRONLY | getattr(os, "O_BINARY", 0)
             if hasattr(os, "O_NOFOLLOW"):
                 flags |= os.O_NOFOLLOW
@@ -448,9 +490,11 @@ def log_daemon_event(
 
 def instrument_cli(main: Any) -> Any:
     """Wrap a CLI entry point to emit one bounded ``cli.jsonl`` record per run."""
-    import sys
 
     def run() -> int:
+        if _cli_instrumented.get():
+            result = main()
+            return 0 if result is None else (result if type(result) is int else 1)
         from . import consumer_telemetry
 
         action = consumer_telemetry.classify(sys.argv[1:]) or (
@@ -459,6 +503,7 @@ def instrument_cli(main: Any) -> Any:
         started = time.monotonic()
         code, interrupted = 1, False
         caught_exc: BaseException | None = None
+        inst_tok = _cli_instrumented.set(True)
         detail_tok = reset_cli_detail()
         try:
             result = main()
@@ -505,5 +550,6 @@ def instrument_cli(main: Any) -> Any:
                 pass
             finally:
                 restore_cli_detail(detail_tok)
+                _cli_instrumented.reset(inst_tok)
 
     return run

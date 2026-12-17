@@ -773,3 +773,40 @@ def test_admitted_command_emits_specific_failure_reasons_content_free(
     else:
         assert records == []
 
+
+def test_real_argparse_and_handled_protocol_error_classify_telemetry_reasons(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_pull_requests import __main__ as apr_main
+    from agent_pull_requests import protocol_base, standalone_cli
+
+    root = _admit(tmp_path, monkeypatch)
+
+    # 1. Real argparse SystemExit(2) classifies as `usage_error`.
+    monkeypatch.setattr(sys, "argv", ["agent-pull-requests", "status", "--unknown-option"])
+    with pytest.raises(SystemExit) as exc_info:
+        consumer_telemetry.instrument(apr_main.main)()
+    assert exc_info.value.code == 2
+
+    # 2. Handled ProtocolError in emit_error classifies as `provider_error`.
+    def _handled_protocol_fail() -> int:
+        try:
+            raise protocol_base.ProtocolError("GitHub GraphQL error (HTTP 502): Bad Gateway")
+        except protocol_base.ProtocolError as exc:
+            standalone_cli.emit_error(str(exc), json_mode=True)
+            return 1
+
+    assert (
+        _run(monkeypatch, ["status", "--repo", "o/r", "--number", "1"], _handled_protocol_fail)
+        == 1
+    )
+
+    records = _readback(root)
+    if sys.platform.startswith("linux") or sys.platform == "win32":
+        assert [(r["event"]["action"], r["event"]["reason"]) for r in records] == [
+            ("status", "usage_error"),
+            ("status", "provider_error"),
+        ]
+    else:
+        assert records == []
+

@@ -79,10 +79,12 @@ def emit_error(
     json_mode: bool,
     repo: str | None = None,
     number: int | None = None,
+    exc: BaseException | None = None,
 ) -> None:
     from . import consumer_telemetry, rotating_logs
 
-    consumer_telemetry.note_failure_reason(message)
+    active_exc = exc if exc is not None else sys.exc_info()[1]
+    consumer_telemetry.note_failure_reason(message, exc=active_exc)
     rotating_logs.note_cli_detail(message)
     if json_mode:
         payload: dict[str, object] = {"error": message}

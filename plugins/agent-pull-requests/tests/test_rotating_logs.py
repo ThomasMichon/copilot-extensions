@@ -49,7 +49,11 @@ def test_rotate_boot_trace_bounds_oversized_file(tmp_path: Path) -> None:
     rotated = rotating_logs.rotate_boot_trace(state_root=tmp_path, max_bytes=512, backup_count=2)
     assert rotated is True
     assert not trace.exists()
-    assert (logs_dir / "boot-trace.jsonl.1").exists()
+    backup = logs_dir / "boot-trace.jsonl.1"
+    assert backup.exists()
+    assert 0 < backup.stat().st_size <= 512
+    for line in backup.read_text(encoding="utf-8").splitlines():
+        assert json.loads(line)["phase"] == "shim-start"
 
 
 def test_secret_redaction_strips_tokens_headers_and_sensitive_keys() -> None:
@@ -57,13 +61,22 @@ def test_secret_redaction_strips_tokens_headers_and_sensitive_keys() -> None:
     raw_header = scheme + "gho_SuperSecretToken1234567890"
     sample = (
         f"auth failed: {raw_header} url=https://alice:hunter2@example.test/api "
-        "token=mysecretvalue123 github_pat_AbCdEfGhIjKlMnOpQrStUv"
+        'token=mysecretvalue123 github_pat_AbCdEfGhIjKlMnOpQrStUv '
+        '{"access_token": "opaque-json-secret"} '
+        "password='opaque-single-secret' Cookie: a=cookie1secret; b=cookie2secret"
     )
     redacted = rotating_logs.redact_text(sample)
-    assert "gho_SuperSecretToken1234567890" not in redacted
-    assert "hunter2" not in redacted
-    assert "mysecretvalue123" not in redacted
-    assert "github_pat_AbCdEfGhIjKlMnOpQrStUv" not in redacted
+    for leaked in (
+        "gho_SuperSecretToken1234567890",
+        "hunter2",
+        "mysecretvalue123",
+        "github_pat_AbCdEfGhIjKlMnOpQrStUv",
+        "opaque-json-secret",
+        "opaque-single-secret",
+        "cookie1secret",
+        "cookie2secret",
+    ):
+        assert leaked not in redacted
 
     redacted_marker = "[REDACTED]"
     record = rotating_logs.redact_record({
@@ -77,6 +90,22 @@ def test_secret_redaction_strips_tokens_headers_and_sensitive_keys() -> None:
     assert record["nested"]["secret"] == redacted_marker
     assert record["nested"]["safe"] == "ok"
     assert "gho_SuperSecretToken1234567890" not in record["detail"]
+
+
+def test_append_jsonl_drops_entry_when_lock_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import contextmanager
+
+    @contextmanager
+    def _never_lock(_path: Path, *, timeout_s: float = 0.0) -> Any:
+        yield False
+
+    monkeypatch.setattr(rotating_logs, "_advisory_lock", _never_lock)
+    logs_dir = tmp_path / "logs"
+    ok = rotating_logs.append_jsonl(logs_dir, "cli.jsonl", {"stream": "cli", "detail": "x"})
+    assert ok is False
+    assert not (logs_dir / "cli.jsonl").exists()
 
 
 def test_concurrent_writers_preserve_valid_jsonl(tmp_path: Path) -> None:
