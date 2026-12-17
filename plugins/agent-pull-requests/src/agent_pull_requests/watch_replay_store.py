@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 import copy
-import json
 import stat
 import time
 import uuid
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Literal, Protocol, TypeVar, cast, overload
 
@@ -18,12 +17,18 @@ from single_instance_lease import OperationLock, OperationLockedError
 from .watch_contract import PRSnapshot
 from .watch_admission import ReplayAdmission
 from .watch_replay import ConsumerScope, ObservationTarget, WatchReplay
+from .watch_replay_types import (
+    Document as Document,
+    ReplayCallerExpired as ReplayCallerExpired,
+    ReplayServiceIdentity as ReplayServiceIdentity,
+    ReplayStoreInvalid as ReplayStoreInvalid,
+    json_object as json_object,
+)
 from .watch_storage import _atomic_write_json as _atomic_write_json
 from . import review_intent as _review_intent
 from .review_workspace import _digest, _scope
 
 _T = TypeVar("_T")
-Document = dict[str, Any]
 Checkpoint = Callable[[], None]
 Commit = Callable[[], None]
 
@@ -50,52 +55,6 @@ review_intent = cast(_ReviewIntentAPI, _review_intent)
 SERVICE_SCHEMA = "agent-pull-requests.watch-service-store/v1"
 OWNER_SCHEMA = "agent-pull-requests.owner-store"
 MAX_OWNER_BYTES = 256 * 1024 * 1024
-
-
-@dataclass(frozen=True)
-class ReplayServiceIdentity:
-    """Trusted storage binding, not authentication or placement authority."""
-
-    fleet: str
-    gateway: str
-    slot: str
-
-    def __post_init__(self) -> None:
-        for value in (self.fleet, self.gateway, self.slot):
-            if (
-                not isinstance(value, str) or not value or len(value) > 256
-                or any(ord(char) < 32 for char in value)
-            ):
-                raise ValueError("invalid replay service identity")
-
-    def document(self) -> dict[str, str]:
-        return {"fleet": self.fleet, "gateway": self.gateway, "slot": self.slot}
-
-
-class ReplayStoreInvalid(ValueError):
-    """Previously provisioned replay state cannot be restored."""
-
-
-class ReplayCallerExpired(PermissionError):
-    """Caller authority expired before a transaction could commit."""
-
-
-def json_object(raw: bytes) -> Document:
-    def pairs(items: list[tuple[str, object]]) -> Document:
-        result: Document = {}
-        for key, value in items:
-            if key in result:
-                raise ValueError("duplicate JSON member")
-            result[key] = value
-        return result
-
-    def invalid_constant(_value: str) -> None:
-        raise ValueError("non-finite JSON number")
-
-    value = json.loads(raw, object_pairs_hook=pairs, parse_constant=invalid_constant)
-    if not isinstance(value, dict):
-        raise ValueError("expected JSON object")
-    return value
 
 
 class ReplayStore:
