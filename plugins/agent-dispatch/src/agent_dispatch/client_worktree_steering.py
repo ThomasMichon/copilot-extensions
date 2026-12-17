@@ -1,0 +1,198 @@
+"""HTTP client mixin for worktree-level steering card endpoints."""
+
+from __future__ import annotations
+
+import urllib.parse
+from typing import Any, cast
+
+
+class WorktreeSteeringClientMixin:
+    """Client methods mapping 1:1 to ``/worktree-steers*`` coordinator routes."""
+
+    def _ws_http(self) -> Any:
+        return cast(Any, self)._http
+
+    def _ws_unwrap(self, resp: Any) -> Any:
+        return cast(Any, self)._unwrap(resp)
+
+    def list_worktree_steers(
+        self,
+        *,
+        status: str | None = "awaiting_steer",
+        machine: str | None = None,
+        repo: str | None = None,
+        worktree_id: str | None = None,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        params: dict[str, Any] = {"limit": limit}
+        if status is not None:
+            params["status"] = status
+        if machine is not None:
+            params["machine"] = machine
+        if repo is not None:
+            params["repo"] = repo
+        if worktree_id is not None:
+            params["worktree_id"] = worktree_id
+        return cast(
+            list[dict[str, Any]],
+            self._ws_unwrap(self._ws_http().get("/worktree-steers", params=params)),
+        )
+
+    def get_worktree_steer(
+        self,
+        worktree_id: str,
+        *,
+        machine: str = "",
+        steer_id: str | None = None,
+    ) -> dict[str, Any]:
+        encoded = urllib.parse.quote(worktree_id, safe="")
+        params: dict[str, Any] = {}
+        if machine:
+            params["machine"] = machine
+        if steer_id:
+            params["steer_id"] = steer_id
+        return cast(
+            dict[str, Any],
+            self._ws_unwrap(self._ws_http().get(f"/worktree-steers/{encoded}", params=params)),
+        )
+
+    def post_worktree_steer(
+        self,
+        worktree_id: str,
+        *,
+        card: dict[str, Any],
+        posture: str = "suspended_idle",
+        machine: str = "",
+        repo: str = "",
+        task_id: str | None = None,
+        sender: str = "",
+        supersede: bool = False,
+    ) -> dict[str, Any]:
+        encoded = urllib.parse.quote(worktree_id, safe="")
+        body: dict[str, Any] = {
+            "card": card,
+            "posture": posture,
+            "machine": machine,
+            "repo": repo,
+            "sender": sender,
+            "supersede": supersede,
+        }
+        if task_id is not None:
+            body["task_id"] = task_id
+        return cast(
+            dict[str, Any],
+            self._ws_unwrap(self._ws_http().post(f"/worktree-steers/{encoded}", json=body)),
+        )
+
+    def save_worktree_steer_draft(
+        self,
+        worktree_id: str,
+        *,
+        fields: dict[str, Any],
+        expected_revision: str,
+        expected_draft_revision: int,
+        machine: str = "",
+    ) -> dict[str, Any]:
+        encoded = urllib.parse.quote(worktree_id, safe="")
+        return cast(
+            dict[str, Any],
+            self._ws_unwrap(
+                self._ws_http().put(
+                    f"/worktree-steers/{encoded}/draft",
+                    json={
+                        "fields": fields,
+                        "expected_revision": expected_revision,
+                        "expected_draft_revision": expected_draft_revision,
+                        "machine": machine,
+                    },
+                )
+            ),
+        )
+
+    def clear_worktree_steer_draft(
+        self,
+        worktree_id: str,
+        *,
+        expected_revision: str,
+        expected_draft_revision: int,
+        machine: str = "",
+    ) -> dict[str, Any]:
+        encoded = urllib.parse.quote(worktree_id, safe="")
+        return cast(
+            dict[str, Any],
+            self._ws_unwrap(
+                self._ws_http().post(
+                    f"/worktree-steers/{encoded}/draft/clear",
+                    json={
+                        "expected_revision": expected_revision,
+                        "expected_draft_revision": expected_draft_revision,
+                        "machine": machine,
+                    },
+                )
+            ),
+        )
+
+    def submit_worktree_steer(
+        self,
+        worktree_id: str,
+        *,
+        fields: dict[str, Any],
+        expected_revision: str,
+        machine: str = "",
+        sender: str = "",
+        request_id: str | None = None,
+        wake: bool = True,
+    ) -> dict[str, Any]:
+        encoded = urllib.parse.quote(worktree_id, safe="")
+        body: dict[str, Any] = {
+            "fields": fields,
+            "expected_revision": expected_revision,
+            "machine": machine,
+            "sender": sender,
+            "wake": wake,
+        }
+        if request_id is not None:
+            body["request_id"] = request_id
+        return cast(
+            dict[str, Any],
+            self._ws_unwrap(
+                self._ws_http().post(f"/worktree-steers/{encoded}/submit", json=body)
+            ),
+        )
+
+    def take_worktree_steer(
+        self,
+        worktree_id: str,
+        *,
+        machine: str = "",
+        consumer: str = "",
+    ) -> dict[str, Any]:
+        encoded = urllib.parse.quote(worktree_id, safe="")
+        return cast(
+            dict[str, Any],
+            self._ws_unwrap(
+                self._ws_http().post(
+                    f"/worktree-steers/{encoded}/take",
+                    json={"machine": machine, "consumer": consumer},
+                )
+            ),
+        )
+
+    def withdraw_worktree_steer(
+        self,
+        worktree_id: str,
+        *,
+        machine: str = "",
+        expected_revision: str | None = None,
+        reason: str = "",
+    ) -> dict[str, Any]:
+        encoded = urllib.parse.quote(worktree_id, safe="")
+        body: dict[str, Any] = {"machine": machine, "reason": reason}
+        if expected_revision is not None:
+            body["expected_revision"] = expected_revision
+        return cast(
+            dict[str, Any],
+            self._ws_unwrap(
+                self._ws_http().post(f"/worktree-steers/{encoded}/withdraw", json=body)
+            ),
+        )
