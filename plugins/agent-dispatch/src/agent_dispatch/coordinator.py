@@ -65,11 +65,8 @@ from .events import EventBus
 from .lease import FencingGuard
 from .loop_governance import LoopGovernance
 from .queue import TaskQueue
-from .queue_worktree_steering import WorktreeSteerStore
 from .registrar_discovery import RegistrarSources
-from .run_waiter_recovery import (
-    recover_run_waiters,
-)
+from .run_waiter_recovery import recover_run_waiters
 from .waiter_maintenance import WaiterMaintenance
 from .satellites import FleetDirectory
 from .worktree_status_relay import WorktreeStatusRelayStore
@@ -228,9 +225,6 @@ def create_app(
     fencing_guard = FencingGuard(directory)
     relay = WorktreeStatusRelayStore(
         Path(queue.db_path).parent / "worktree-status-relay.sqlite3"
-    )
-    worktree_steers = WorktreeSteerStore(
-        Path(queue.db_path).parent / "worktree-steers.sqlite3"
     )
 
     coordinator_mcp = None
@@ -925,7 +919,6 @@ def create_app(
     # Back-compat alias for the pre-generalization attribute name.
     app.state.satellites = directory
     app.state.worktree_status_relay = relay
-    app.state.worktree_steers = worktree_steers
     # Graceful-cutover drain gate (docs/patterns/graceful-daemon-cutover.md).
     app.state.drain_gate = DrainGate()
     from .coordinator_pool_source import CoordinatorPoolSource
@@ -997,7 +990,7 @@ def create_app(
     register_execution_scope_routes(app, queue, bus, control_token=control_token)
     register_execution_runtime_routes(app, queue, bus, control_token=control_token)
     register_worktree_status_routes(app, relay)
-    register_worktree_steering_routes(app, worktree_steers, bus)
+    register_worktree_steering_routes(app, Path(queue.db_path).parent / "worktree-steers.sqlite3", bus)
 
     if mcp_app is not None:
         # Mounted last so the coordinator's own routes take precedence.

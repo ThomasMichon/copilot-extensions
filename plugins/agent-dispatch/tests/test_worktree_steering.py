@@ -36,10 +36,15 @@ def _sample_card() -> dict[str, Any]:
 def test_worktree_steer_cardinality_postures_drafts_cas_and_idempotency(tmp_path: Path) -> None:
     queue = WorktreeSteerStore(tmp_path / "worktree-steers.sqlite3")
     card = _sample_card()
+    repo = "github.com/AcmeOrg/DemoRepo"
 
     # Invalid posture rejected
     with pytest.raises(TaskError, match="invalid posture"):
-        queue.post_worktree_steer("wt-alpha", card=card, posture="unknown")
+        queue.post_worktree_steer("wt-alpha", repo=repo, card=card, posture="unknown")
+
+    # Missing repo rejected
+    with pytest.raises(TaskError, match="repo"):
+        queue.post_worktree_steer("wt-alpha", repo="", card=card)
 
     # Post active card with suspended_idle posture
     posted = queue.post_worktree_steer(
@@ -52,16 +57,17 @@ def test_worktree_steer_cardinality_postures_drafts_cas_and_idempotency(tmp_path
     )
     assert posted["status"] == "awaiting_steer"
     assert posted["posture"] == "suspended_idle"
-    assert posted["repo"] == "github.com/AcmeOrg/DemoRepo"
+    assert posted["repo"] == repo
     assert posted["card_draft_revision"] == 0
 
-    # At-most-one active steering request per (machine, worktree_id)
+    # At-most-one active steering request per (repo, machine, worktree_id)
     with pytest.raises(TaskError, match="already has an active steering request"):
-        queue.post_worktree_steer("wt-alpha", card=card, machine="host-a")
+        queue.post_worktree_steer("wt-alpha", repo=repo, card=card, machine="host-a")
 
     # Different machine or worktree is independent
     other_host = queue.post_worktree_steer(
         "wt-alpha",
+        repo=repo,
         card=card,
         posture="background_working",
         machine="host-b",
@@ -74,12 +80,14 @@ def test_worktree_steer_cardinality_postures_drafts_cas_and_idempotency(tmp_path
         card={**card, "title": "Updated rollout scope"},
         posture="background_working",
         machine="host-a",
-        repo="github.com/AcmeOrg/DemoRepo",
+        repo=repo,
         supersede=True,
     )
     assert superseded_new["id"] != posted["id"]
     assert superseded_new["status"] == "awaiting_steer"
-    old_row = queue.get_worktree_steer("wt-alpha", machine="host-a", steer_id=posted["id"])
+    old_row = queue.get_worktree_steer(
+        "wt-alpha", repo=repo, machine="host-a", steer_id=posted["id"]
+    )
     assert old_row is not None
     assert old_row["status"] == "superseded"
 
@@ -87,6 +95,7 @@ def test_worktree_steer_cardinality_postures_drafts_cas_and_idempotency(tmp_path
     rev = superseded_new["steering_revision"]
     draft1 = queue.save_worktree_steer_draft(
         "wt-alpha",
+        repo=repo,
         machine="host-a",
         fields={"scope": "web-only"},
         expected_revision=rev,
@@ -99,6 +108,7 @@ def test_worktree_steer_cardinality_postures_drafts_cas_and_idempotency(tmp_path
     with pytest.raises(TaskError, match="card_draft_revision changed"):
         queue.save_worktree_steer_draft(
             "wt-alpha",
+            repo=repo,
             machine="host-a",
             fields={"scope": "full"},
             expected_revision=rev,
@@ -109,6 +119,7 @@ def test_worktree_steer_cardinality_postures_drafts_cas_and_idempotency(tmp_path
     with pytest.raises(TaskError, match="steering_revision changed"):
         queue.save_worktree_steer_draft(
             "wt-alpha",
+            repo=repo,
             machine="host-a",
             fields={"scope": "full"},
             expected_revision="stale-rev",
@@ -117,6 +128,7 @@ def test_worktree_steer_cardinality_postures_drafts_cas_and_idempotency(tmp_path
 
     cleared = queue.clear_worktree_steer_draft(
         "wt-alpha",
+        repo=repo,
         machine="host-a",
         expected_revision=rev,
         expected_draft_revision=1,
@@ -128,6 +140,7 @@ def test_worktree_steer_cardinality_postures_drafts_cas_and_idempotency(tmp_path
     with pytest.raises(TaskError, match="only valid when"):
         queue.submit_worktree_steer(
             "wt-alpha",
+            repo=repo,
             machine="host-a",
             fields={"scope": "full", "rationale": "should not be valid when scope=full"},
             expected_revision=rev,
@@ -138,6 +151,7 @@ def test_worktree_steer_cardinality_postures_drafts_cas_and_idempotency(tmp_path
     with pytest.raises(TaskError, match="steering_revision changed"):
         queue.submit_worktree_steer(
             "wt-alpha",
+            repo=repo,
             machine="host-a",
             fields={"scope": "web-only", "rationale": "staged rollout"},
             expected_revision="wrong-rev",
@@ -147,6 +161,7 @@ def test_worktree_steer_cardinality_postures_drafts_cas_and_idempotency(tmp_path
     # Valid submit transitions to answered and supports idempotent replay
     submitted = queue.submit_worktree_steer(
         "wt-alpha",
+        repo=repo,
         machine="host-a",
         fields={
             "scope": "web-only",
@@ -164,6 +179,7 @@ def test_worktree_steer_cardinality_postures_drafts_cas_and_idempotency(tmp_path
 
     replay = queue.submit_worktree_steer(
         "wt-alpha",
+        repo=repo,
         machine="host-a",
         fields={
             "scope": "web-only",
@@ -182,6 +198,7 @@ def test_worktree_steer_cardinality_postures_drafts_cas_and_idempotency(tmp_path
     with pytest.raises(TaskError, match="already used for a different submission"):
         queue.submit_worktree_steer(
             "wt-alpha",
+            repo=repo,
             machine="host-a",
             fields={"scope": "full"},
             expected_revision=rev,
@@ -190,24 +207,28 @@ def test_worktree_steer_cardinality_postures_drafts_cas_and_idempotency(tmp_path
         )
 
     # Agent consumes answered steering response
-    consumed = queue.take_worktree_steer("wt-alpha", machine="host-a", consumer="worker-a")
+    consumed = queue.take_worktree_steer(
+        "wt-alpha", repo=repo, machine="host-a", consumer="worker-a"
+    )
     assert consumed["status"] == "consumed"
     assert consumed["consumed_by"] == "worker-a"
     assert consumed["answer"]["scope"] == "web-only"
 
     # Second take fails cleanly
     with pytest.raises(TaskError, match="no answered steering response"):
-        queue.take_worktree_steer("wt-alpha", machine="host-a", consumer="worker-a")
+        queue.take_worktree_steer("wt-alpha", repo=repo, machine="host-a", consumer="worker-a")
 
-    # Withdraw respects optional expected_revision
+    # Withdraw requires matching expected_revision
     with pytest.raises(TaskError, match="steering_revision changed"):
         queue.withdraw_worktree_steer(
             "wt-alpha",
+            repo=repo,
             machine="host-b",
             expected_revision="bad-rev",
         )
     withdrawn = queue.withdraw_worktree_steer(
         "wt-alpha",
+        repo=repo,
         machine="host-b",
         expected_revision=other_host["steering_revision"],
         reason="operator handled out-of-band",
@@ -236,7 +257,14 @@ def test_worktree_steer_coordinator_http_client_and_events(tmp_path: Path) -> No
         auth_headers = {"Authorization": "Bear" + "er " + "api-secret"}
 
         # Missing worktree returns 404
-        assert tc.get("/worktree-steers/missing-wt", headers=auth_headers).status_code == 404
+        assert (
+            tc.get(
+                "/worktree-steers/missing-wt",
+                params={"repo": "github.com/AcmeOrg/DemoRepo"},
+                headers=auth_headers,
+            ).status_code
+            == 404
+        )
 
         class _TestClientTransport(httpx.BaseTransport):
             def handle_request(self, request: httpx.Request) -> httpx.Response:
@@ -259,30 +287,32 @@ def test_worktree_steer_coordinator_http_client_and_events(tmp_path: Path) -> No
             transport=_TestClientTransport(),
         ) as client:
             card = _sample_card()
+            repo = "github.com/AcmeOrg/DemoRepo"
             posted = client.post_worktree_steer(
                 "wt-http-1",
+                repo=repo,
                 card=card,
                 posture="suspended_idle",
                 machine="host-1",
-                repo="github.com/AcmeOrg/DemoRepo",
                 sender="agent-1",
             )
             assert posted["status"] == "awaiting_steer"
 
             # Duplicate active post returns HTTP 409
             with pytest.raises(DispatchError) as exc_dup:
-                client.post_worktree_steer("wt-http-1", card=card, machine="host-1")
+                client.post_worktree_steer("wt-http-1", repo=repo, card=card, machine="host-1")
             assert exc_dup.value.status_code == 409
 
             listed = client.list_worktree_steers(machine="host-1")
             assert len(listed) == 1
             assert listed[0]["id"] == posted["id"]
 
-            fetched = client.get_worktree_steer("wt-http-1", machine="host-1")
+            fetched = client.get_worktree_steer("wt-http-1", repo=repo, machine="host-1")
             assert fetched["id"] == posted["id"]
 
             draft = client.save_worktree_steer_draft(
                 "wt-http-1",
+                repo=repo,
                 machine="host-1",
                 fields={"scope": "full"},
                 expected_revision=posted["steering_revision"],
@@ -294,6 +324,7 @@ def test_worktree_steer_coordinator_http_client_and_events(tmp_path: Path) -> No
             with pytest.raises(DispatchError) as exc_draft:
                 client.clear_worktree_steer_draft(
                     "wt-http-1",
+                    repo=repo,
                     machine="host-1",
                     expected_revision=posted["steering_revision"],
                     expected_draft_revision=0,
@@ -302,6 +333,7 @@ def test_worktree_steer_coordinator_http_client_and_events(tmp_path: Path) -> No
 
             cleared = client.clear_worktree_steer_draft(
                 "wt-http-1",
+                repo=repo,
                 machine="host-1",
                 expected_revision=posted["steering_revision"],
                 expected_draft_revision=1,
@@ -310,6 +342,7 @@ def test_worktree_steer_coordinator_http_client_and_events(tmp_path: Path) -> No
 
             answered = client.submit_worktree_steer(
                 "wt-http-1",
+                repo=repo,
                 machine="host-1",
                 fields={"scope": "full", "ticket": "T-99"},
                 expected_revision=posted["steering_revision"],
@@ -318,18 +351,22 @@ def test_worktree_steer_coordinator_http_client_and_events(tmp_path: Path) -> No
             )
             assert answered["status"] == "answered"
 
-            taken = client.take_worktree_steer("wt-http-1", machine="host-1", consumer="agent-1")
+            taken = client.take_worktree_steer(
+                "wt-http-1", repo=repo, machine="host-1", consumer="agent-1"
+            )
             assert taken["status"] == "consumed"
 
             # Post another and withdraw it
             posted2 = client.post_worktree_steer(
                 "wt-http-1",
+                repo=repo,
                 card=card,
                 posture="background_working",
                 machine="host-1",
             )
             withdrawn = client.withdraw_worktree_steer(
                 "wt-http-1",
+                repo=repo,
                 machine="host-1",
                 expected_revision=posted2["steering_revision"],
                 reason="no longer needed",
@@ -380,6 +417,8 @@ def test_worktree_steer_cli_subcommands_roundtrip(
                 "worktree-steer",
                 "post",
                 "wt-cli-1",
+                "--repo",
+                "github.com/AcmeOrg/DemoRepo",
                 "--title",
                 "CLI Slow Chat",
                 "--body",
@@ -407,6 +446,8 @@ def test_worktree_steer_cli_subcommands_roundtrip(
                 "worktree-steer",
                 "draft-save",
                 "wt-cli-1",
+                "--repo",
+                "github.com/AcmeOrg/DemoRepo",
                 "--machine",
                 "box-1",
                 "--expected-revision",
@@ -426,6 +467,8 @@ def test_worktree_steer_cli_subcommands_roundtrip(
                 "worktree-steer",
                 "submit",
                 "wt-cli-1",
+                "--repo",
+                "github.com/AcmeOrg/DemoRepo",
                 "--machine",
                 "box-1",
                 "--expected-revision",
@@ -441,7 +484,17 @@ def test_worktree_steer_cli_subcommands_roundtrip(
         assert submitted["status"] == "answered"
 
         rc = cli_main.main(
-            ["worktree-steer", "take", "wt-cli-1", "--machine", "box-1", "--consumer", "agent-cli"]
+            [
+                "worktree-steer",
+                "take",
+                "wt-cli-1",
+                "--repo",
+                "github.com/AcmeOrg/DemoRepo",
+                "--machine",
+                "box-1",
+                "--consumer",
+                "agent-cli",
+            ]
         )
         assert rc == 0
         taken = json.loads(capsys.readouterr().out)
@@ -456,10 +509,12 @@ def test_worktree_steer_idempotent_post_take_wake_status_list_all_upgrade_and_dr
 ) -> None:
     store = WorktreeSteerStore(tmp_path / "worktree-steers.sqlite3")
     card = _sample_card()
+    repo = "github.com/AcmeOrg/DemoRepo"
 
     # 1. Retry-safe post(..., supersede=True, request_id=...) preserves intervening draft
     first = store.post_worktree_steer(
         "wt-retry",
+        repo=repo,
         card=card,
         posture="suspended_idle",
         machine="m1",
@@ -469,6 +524,7 @@ def test_worktree_steer_idempotent_post_take_wake_status_list_all_upgrade_and_dr
     assert first["idempotent_replay"] is False
     drafted = store.save_worktree_steer_draft(
         "wt-retry",
+        repo=repo,
         machine="m1",
         fields={"scope": "web-only"},
         expected_revision=first["steering_revision"],
@@ -479,6 +535,7 @@ def test_worktree_steer_idempotent_post_take_wake_status_list_all_upgrade_and_dr
     # Simulated retry after lost HTTP response does NOT supersede or strand the draft
     replayed_post = store.post_worktree_steer(
         "wt-retry",
+        repo=repo,
         card=card,
         posture="suspended_idle",
         machine="m1",
@@ -495,6 +552,7 @@ def test_worktree_steer_idempotent_post_take_wake_status_list_all_upgrade_and_dr
     with pytest.raises(TaskError, match="already used for a different post"):
         store.post_worktree_steer(
             "wt-retry",
+            repo=repo,
             card={**card, "title": "Different title"},
             posture="suspended_idle",
             machine="m1",
@@ -505,6 +563,7 @@ def test_worktree_steer_idempotent_post_take_wake_status_list_all_upgrade_and_dr
     # 2. Honest wake_status reporting (wake=True -> unsupported; wake=False -> skipped)
     ans1 = store.submit_worktree_steer(
         "wt-retry",
+        repo=repo,
         machine="m1",
         fields={"scope": "full"},
         expected_revision=first["steering_revision"],
@@ -516,9 +575,10 @@ def test_worktree_steer_idempotent_post_take_wake_status_list_all_upgrade_and_dr
     assert ans1["wake_status"] == "unsupported"
     assert ans1["wake_requested"] is True
 
-    # Post and answer a second card so two answered cards exist on (m1, wt-retry)
+    # Post and answer a second card so two answered cards exist on (repo, m1, wt-retry)
     second = store.post_worktree_steer(
         "wt-retry",
+        repo=repo,
         card={**card, "title": "Second question"},
         posture="background_working",
         machine="m1",
@@ -526,6 +586,7 @@ def test_worktree_steer_idempotent_post_take_wake_status_list_all_upgrade_and_dr
     )
     ans2 = store.submit_worktree_steer(
         "wt-retry",
+        repo=repo,
         machine="m1",
         fields={"scope": "web-only", "rationale": "second"},
         expected_revision=second["steering_revision"],
@@ -540,25 +601,27 @@ def test_worktree_steer_idempotent_post_take_wake_status_list_all_upgrade_and_dr
     # 3. Retry-safe take with request_id returns exact first consumed card without
     #    consuming the other answered card or returning 404
     t1 = store.take_worktree_steer(
-        "wt-retry", machine="m1", consumer="agent-1", request_id="take-req-1"
+        "wt-retry", repo=repo, machine="m1", consumer="agent-1", request_id="take-req-1"
     )
     assert t1["idempotent_replay"] is False
     assert t1["status"] == "consumed"
 
     t1_retry = store.take_worktree_steer(
-        "wt-retry", machine="m1", consumer="agent-1", request_id="take-req-1"
+        "wt-retry", repo=repo, machine="m1", consumer="agent-1", request_id="take-req-1"
     )
     assert t1_retry["idempotent_replay"] is True
     assert t1_retry["id"] == t1["id"]
 
     # The other answered card is still unconsumed and available for a fresh request_id
-    remaining = store.list_worktree_steers(status="answered", machine="m1", worktree_id="wt-retry")
+    remaining = store.list_worktree_steers(
+        status="answered", repo=repo, machine="m1", worktree_id="wt-retry"
+    )
     assert len(remaining) == 1
     assert remaining[0]["id"] != t1["id"]
 
     with pytest.raises(TaskError, match="already used for a different take"):
         store.take_worktree_steer(
-            "wt-retry", machine="m1", consumer="other-agent", request_id="take-req-1"
+            "wt-retry", repo=repo, machine="m1", consumer="other-agent", request_id="take-req-1"
         )
 
     # 4. Client list_worktree_steers(status=None) sends status=all (returns history)
@@ -581,11 +644,11 @@ def test_worktree_steer_idempotent_post_take_wake_status_list_all_upgrade_and_dr
                 )
 
         with DispatchClient("http://testserver", transport=_TcTransport()) as client:
-            c1 = client.post_worktree_steer("wt-hist", card=card, machine="m2")
+            c1 = client.post_worktree_steer("wt-hist", repo=repo, card=card, machine="m2")
             client.withdraw_worktree_steer(
-                "wt-hist", machine="m2", expected_revision=c1["steering_revision"]
+                "wt-hist", repo=repo, machine="m2", expected_revision=c1["steering_revision"]
             )
-            c2 = client.post_worktree_steer("wt-hist", card=card, machine="m2")
+            c2 = client.post_worktree_steer("wt-hist", repo=repo, card=card, machine="m2")
             assert len(client.list_worktree_steers(machine="m2")) == 1
             all_rows = client.list_worktree_steers(status=None, machine="m2")
             assert {r["id"] for r in all_rows} == {c1["id"], c2["id"]}
@@ -607,7 +670,7 @@ def test_worktree_steer_idempotent_post_take_wake_status_list_all_upgrade_and_dr
 
     with DispatchClient("http://old-coord", transport=_OldCoordinatorTransport()) as old_client:
         with pytest.raises(DispatchUpgradeRequired, match="worktree_steering"):
-            old_client.post_worktree_steer("wt-old", card=card)
+            old_client.post_worktree_steer("wt-old", repo=repo, card=card)
         with pytest.raises(DispatchUpgradeRequired, match="worktree_steering"):
             old_client.list_worktree_steers()
     assert seen_paths == ["/health", "/health"]
@@ -619,23 +682,26 @@ def test_worktree_steer_idempotent_post_take_wake_status_list_all_upgrade_and_dr
     monkeypatch.setattr(cli_main, "_client", _forbid_client)
     dry_run_invocations = [
         [
-            "worktree-steer", "post", "wt-dry", "--title", "Dry",
+            "worktree-steer", "post", "wt-dry", "--repo", repo, "--title", "Dry",
             "--supersede", "--request-id", "p1", "--dry-run",
         ],
         [
-            "worktree-steer", "draft-save", "wt-dry", "--expected-revision", "r1",
+            "worktree-steer", "draft-save", "wt-dry", "--repo", repo, "--expected-revision", "r1",
             "--expected-draft-revision", "0", "--field", "k=v", "-n",
         ],
         [
-            "worktree-steer", "draft-clear", "wt-dry", "--expected-revision", "r1",
+            "worktree-steer", "draft-clear", "wt-dry", "--repo", repo, "--expected-revision", "r1",
             "--expected-draft-revision", "1", "--dry-run",
         ],
         [
-            "worktree-steer", "submit", "wt-dry", "--expected-revision", "r1",
+            "worktree-steer", "submit", "wt-dry", "--repo", repo, "--expected-revision", "r1",
             "--field", "k=v", "--dry-run",
         ],
-        ["worktree-steer", "take", "wt-dry", "--request-id", "t1", "-n"],
-        ["worktree-steer", "withdraw", "wt-dry", "--expected-revision", "r1", "--dry-run"],
+        ["worktree-steer", "take", "wt-dry", "--repo", repo, "--request-id", "t1", "-n"],
+        [
+            "worktree-steer", "withdraw", "wt-dry", "--repo", repo,
+            "--expected-revision", "r1", "--request-id", "w1", "--dry-run",
+        ],
     ]
     for argv in dry_run_invocations:
         rc = cli_main.main(argv)
@@ -643,4 +709,102 @@ def test_worktree_steer_idempotent_post_take_wake_status_list_all_upgrade_and_dr
         preview = json.loads(capsys.readouterr().out)
         assert preview["dry_run"] is True
         assert preview["worktree_id"] == "wt-dry"
+        assert preview["repo"] == repo
+
+
+def test_worktree_steer_project_isolation_and_withdrawal_retry_fencing(tmp_path: Path) -> None:
+    store = WorktreeSteerStore(tmp_path / "worktree-steers.sqlite3")
+    card = _sample_card()
+    repo_a = "github.com/AcmeOrg/RepoA"
+    repo_b = "github.com/AcmeOrg/RepoB"
+
+    # Two repositories sharing the exact same worktree_id on the same host stay isolated
+    card_a = store.post_worktree_steer(
+        "wt-shared-1234",
+        repo=repo_a,
+        card={**card, "title": "RepoA prompt"},
+        machine="host-1",
+    )
+    card_b = store.post_worktree_steer(
+        "wt-shared-1234",
+        repo=repo_b,
+        card={**card, "title": "RepoB prompt"},
+        machine="host-1",
+    )
+    assert card_a["id"] != card_b["id"]
+
+    # Superseding RepoB never affects RepoA
+    card_b2 = store.post_worktree_steer(
+        "wt-shared-1234",
+        repo=repo_b,
+        card={**card, "title": "RepoB v2"},
+        machine="host-1",
+        supersede=True,
+    )
+    got_a = store.get_worktree_steer("wt-shared-1234", repo=repo_a, machine="host-1")
+    got_b = store.get_worktree_steer("wt-shared-1234", repo=repo_b, machine="host-1")
+    assert got_a is not None and got_a["id"] == card_a["id"]
+    assert got_a["status"] == "awaiting_steer"
+    assert got_b is not None and got_b["id"] == card_b2["id"]
+
+    # Answering and taking RepoA leaves RepoB untouched
+    store.submit_worktree_steer(
+        "wt-shared-1234",
+        repo=repo_a,
+        machine="host-1",
+        fields={"scope": "full"},
+        expected_revision=card_a["steering_revision"],
+    )
+    taken_a = store.take_worktree_steer("wt-shared-1234", repo=repo_a, machine="host-1")
+    assert taken_a["id"] == card_a["id"]
+    still_b = store.get_worktree_steer("wt-shared-1234", repo=repo_b, machine="host-1")
+    assert still_b is not None and still_b["status"] == "awaiting_steer"
+
+    # Replacement-between-retries withdrawal fencing:
+    # Withdraw card_b2 (request_id='wd-1'), post replacement card_b3, then repeat withdraw
+    wd_first = store.withdraw_worktree_steer(
+        "wt-shared-1234",
+        repo=repo_b,
+        machine="host-1",
+        expected_revision=card_b2["steering_revision"],
+        reason="cancelled",
+        request_id="wd-1",
+    )
+    assert wd_first["status"] == "withdrawn"
+    assert wd_first["idempotent_replay"] is False
+
+    card_b3 = store.post_worktree_steer(
+        "wt-shared-1234",
+        repo=repo_b,
+        card={**card, "title": "Replacement card B3"},
+        machine="host-1",
+    )
+    assert card_b3["status"] == "awaiting_steer"
+
+    # Retrying identical withdraw with request_id replays card_b2 without cancelling card_b3
+    wd_retry = store.withdraw_worktree_steer(
+        "wt-shared-1234",
+        repo=repo_b,
+        machine="host-1",
+        expected_revision=card_b2["steering_revision"],
+        reason="cancelled",
+        request_id="wd-1",
+    )
+    assert wd_retry["idempotent_replay"] is True
+    assert wd_retry["id"] == card_b2["id"]
+    active_b3 = store.get_worktree_steer("wt-shared-1234", repo=repo_b, machine="host-1")
+    assert active_b3 is not None and active_b3["id"] == card_b3["id"]
+    assert active_b3["status"] == "awaiting_steer"
+
+    # Retrying without request_id using card_b2's revision is refused (409), preserving card_b3
+    with pytest.raises(TaskError, match="steering_revision changed"):
+        store.withdraw_worktree_steer(
+            "wt-shared-1234",
+            repo=repo_b,
+            machine="host-1",
+            expected_revision=card_b2["steering_revision"],
+            reason="cancelled",
+        )
+    active_b3_after = store.get_worktree_steer("wt-shared-1234", repo=repo_b, machine="host-1")
+    assert active_b3_after is not None and active_b3_after["status"] == "awaiting_steer"
 

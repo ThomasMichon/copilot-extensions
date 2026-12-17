@@ -28,13 +28,16 @@ def _parse_kv_fields(raw_fields: list[str] | None) -> dict[str, str] | None:
     return parsed
 
 
-def _emit_dry_run(action: str, worktree_id: str, machine: str, payload: dict[str, Any]) -> int:
+def _emit_dry_run(
+    action: str, worktree_id: str, repo: str, machine: str, payload: dict[str, Any]
+) -> int:
     return int(
         _core()._emit(
             {
                 "dry_run": True,
                 "action": action,
                 "worktree_id": worktree_id,
+                "repo": repo,
                 "machine": machine,
                 "payload": payload,
             }
@@ -64,11 +67,11 @@ def _cmd_worktree_steer_post(args: argparse.Namespace) -> int:
         return _emit_dry_run(
             "worktree-steer post",
             args.worktree_id,
+            args.repo,
             args.machine or "",
             {
                 "card": card,
                 "posture": args.posture,
-                "repo": args.repo or "",
                 "task_id": args.task_id,
                 "sender": args.sender or "",
                 "supersede": bool(args.supersede),
@@ -80,10 +83,10 @@ def _cmd_worktree_steer_post(args: argparse.Namespace) -> int:
             _core()._emit(
                 c.post_worktree_steer(
                     args.worktree_id,
+                    repo=args.repo,
                     card=card,
                     posture=args.posture,
                     machine=args.machine or "",
-                    repo=args.repo or "",
                     task_id=args.task_id,
                     sender=args.sender or "",
                     supersede=bool(args.supersede),
@@ -114,6 +117,7 @@ def _cmd_worktree_steer_show(args: argparse.Namespace) -> int:
             _core()._emit(
                 c.get_worktree_steer(
                     args.worktree_id,
+                    repo=args.repo,
                     machine=args.machine or "",
                     steer_id=args.steer_id,
                 )
@@ -129,6 +133,7 @@ def _cmd_worktree_steer_draft_save(args: argparse.Namespace) -> int:
         return _emit_dry_run(
             "worktree-steer draft-save",
             args.worktree_id,
+            args.repo,
             args.machine or "",
             {
                 "fields": fields,
@@ -141,6 +146,7 @@ def _cmd_worktree_steer_draft_save(args: argparse.Namespace) -> int:
             _core()._emit(
                 c.save_worktree_steer_draft(
                     args.worktree_id,
+                    repo=args.repo,
                     fields=fields,
                     expected_revision=args.expected_revision,
                     expected_draft_revision=args.expected_draft_revision,
@@ -155,6 +161,7 @@ def _cmd_worktree_steer_draft_clear(args: argparse.Namespace) -> int:
         return _emit_dry_run(
             "worktree-steer draft-clear",
             args.worktree_id,
+            args.repo,
             args.machine or "",
             {
                 "expected_revision": args.expected_revision,
@@ -166,6 +173,7 @@ def _cmd_worktree_steer_draft_clear(args: argparse.Namespace) -> int:
             _core()._emit(
                 c.clear_worktree_steer_draft(
                     args.worktree_id,
+                    repo=args.repo,
                     expected_revision=args.expected_revision,
                     expected_draft_revision=args.expected_draft_revision,
                     machine=args.machine or "",
@@ -182,6 +190,7 @@ def _cmd_worktree_steer_submit(args: argparse.Namespace) -> int:
         return _emit_dry_run(
             "worktree-steer submit",
             args.worktree_id,
+            args.repo,
             args.machine or "",
             {
                 "fields": fields,
@@ -196,6 +205,7 @@ def _cmd_worktree_steer_submit(args: argparse.Namespace) -> int:
             _core()._emit(
                 c.submit_worktree_steer(
                     args.worktree_id,
+                    repo=args.repo,
                     fields=fields,
                     expected_revision=args.expected_revision,
                     machine=args.machine or "",
@@ -212,6 +222,7 @@ def _cmd_worktree_steer_take(args: argparse.Namespace) -> int:
         return _emit_dry_run(
             "worktree-steer take",
             args.worktree_id,
+            args.repo,
             args.machine or "",
             {
                 "consumer": args.consumer or "",
@@ -223,6 +234,7 @@ def _cmd_worktree_steer_take(args: argparse.Namespace) -> int:
             _core()._emit(
                 c.take_worktree_steer(
                     args.worktree_id,
+                    repo=args.repo,
                     machine=args.machine or "",
                     consumer=args.consumer or "",
                     request_id=args.request_id,
@@ -236,10 +248,12 @@ def _cmd_worktree_steer_withdraw(args: argparse.Namespace) -> int:
         return _emit_dry_run(
             "worktree-steer withdraw",
             args.worktree_id,
+            args.repo,
             args.machine or "",
             {
                 "expected_revision": args.expected_revision,
                 "reason": args.reason or "",
+                "request_id": args.request_id,
             },
         )
     with _core()._client(args) as c:
@@ -247,9 +261,11 @@ def _cmd_worktree_steer_withdraw(args: argparse.Namespace) -> int:
             _core()._emit(
                 c.withdraw_worktree_steer(
                     args.worktree_id,
-                    machine=args.machine or "",
+                    repo=args.repo,
                     expected_revision=args.expected_revision,
+                    machine=args.machine or "",
                     reason=args.reason or "",
+                    request_id=args.request_id,
                 )
             )
         )
@@ -275,6 +291,7 @@ def register_worktree_steering_subcommands(sub: Any) -> None:
 
     p = wsub.add_parser("post", help="post an active steering card to a worktree")
     p.add_argument("worktree_id")
+    p.add_argument("--repo", required=True, help="canonical project/repository lane")
     p.add_argument("--title", required=True)
     p.add_argument("--status")
     p.add_argument("--link")
@@ -286,7 +303,6 @@ def register_worktree_steering_subcommands(sub: Any) -> None:
         default="suspended_idle",
     )
     p.add_argument("--machine", default="")
-    p.add_argument("--repo", default="")
     p.add_argument("--task-id", dest="task_id")
     p.add_argument("--sender", default="")
     p.add_argument("--supersede", action="store_true")
@@ -304,12 +320,14 @@ def register_worktree_steering_subcommands(sub: Any) -> None:
 
     sh = wsub.add_parser("show", help="show the active or latest steering card for a worktree")
     sh.add_argument("worktree_id")
+    sh.add_argument("--repo", required=True, help="canonical project/repository lane")
     sh.add_argument("--machine", default="")
     sh.add_argument("--steer-id", dest="steer_id")
     sh.set_defaults(func=_cmd_worktree_steer_show)
 
     ds = wsub.add_parser("draft-save", help="save a CAS-fenced operator draft")
     ds.add_argument("worktree_id")
+    ds.add_argument("--repo", required=True, help="canonical project/repository lane")
     ds.add_argument("--field", action="append", metavar="KEY=VALUE")
     ds.add_argument("--expected-revision", required=True)
     ds.add_argument("--expected-draft-revision", type=int, required=True)
@@ -319,6 +337,7 @@ def register_worktree_steering_subcommands(sub: Any) -> None:
 
     dc = wsub.add_parser("draft-clear", help="clear a CAS-fenced operator draft")
     dc.add_argument("worktree_id")
+    dc.add_argument("--repo", required=True, help="canonical project/repository lane")
     dc.add_argument("--expected-revision", required=True)
     dc.add_argument("--expected-draft-revision", type=int, required=True)
     dc.add_argument("--machine", default="")
@@ -327,6 +346,7 @@ def register_worktree_steering_subcommands(sub: Any) -> None:
 
     sm = wsub.add_parser("submit", help="submit a CAS-fenced operator answer")
     sm.add_argument("worktree_id")
+    sm.add_argument("--repo", required=True, help="canonical project/repository lane")
     sm.add_argument("--field", action="append", metavar="KEY=VALUE")
     sm.add_argument("--expected-revision", required=True)
     sm.add_argument("--machine", default="")
@@ -340,6 +360,7 @@ def register_worktree_steering_subcommands(sub: Any) -> None:
         "take", help="consume an answered steering response as the worktree agent"
     )
     tk.add_argument("worktree_id")
+    tk.add_argument("--repo", required=True, help="canonical project/repository lane")
     tk.add_argument("--machine", default="")
     tk.add_argument("--consumer", default="")
     tk.add_argument("--request-id", dest="request_id", help="stable idempotency key for retries")
@@ -348,8 +369,10 @@ def register_worktree_steering_subcommands(sub: Any) -> None:
 
     wd = wsub.add_parser("withdraw", help="withdraw an active worktree steering card")
     wd.add_argument("worktree_id")
+    wd.add_argument("--repo", required=True, help="canonical project/repository lane")
+    wd.add_argument("--expected-revision", required=True)
     wd.add_argument("--machine", default="")
-    wd.add_argument("--expected-revision")
     wd.add_argument("--reason", default="")
+    wd.add_argument("--request-id", dest="request_id", help="stable idempotency key for retries")
     _add_dry_run_flag(wd)
     wd.set_defaults(func=_cmd_worktree_steer_withdraw)

@@ -58,12 +58,13 @@ class WorktreeSteeringClientMixin:
         self,
         worktree_id: str,
         *,
+        repo: str,
         machine: str = "",
         steer_id: str | None = None,
     ) -> dict[str, Any]:
         self._require_worktree_steering()
         encoded = urllib.parse.quote(worktree_id, safe="")
-        params: dict[str, Any] = {}
+        params: dict[str, Any] = {"repo": repo}
         if machine:
             params["machine"] = machine
         if steer_id:
@@ -77,10 +78,10 @@ class WorktreeSteeringClientMixin:
         self,
         worktree_id: str,
         *,
+        repo: str,
         card: dict[str, Any],
         posture: str = "suspended_idle",
         machine: str = "",
-        repo: str = "",
         task_id: str | None = None,
         sender: str = "",
         supersede: bool = False,
@@ -89,10 +90,10 @@ class WorktreeSteeringClientMixin:
         self._require_worktree_steering()
         encoded = urllib.parse.quote(worktree_id, safe="")
         body: dict[str, Any] = {
+            "repo": repo,
             "card": card,
             "posture": posture,
             "machine": machine,
-            "repo": repo,
             "sender": sender,
             "supersede": supersede,
         }
@@ -109,6 +110,7 @@ class WorktreeSteeringClientMixin:
         self,
         worktree_id: str,
         *,
+        repo: str,
         fields: dict[str, Any],
         expected_revision: str,
         expected_draft_revision: int,
@@ -122,6 +124,7 @@ class WorktreeSteeringClientMixin:
                 self._ws_http().put(
                     f"/worktree-steers/{encoded}/draft",
                     json={
+                        "repo": repo,
                         "fields": fields,
                         "expected_revision": expected_revision,
                         "expected_draft_revision": expected_draft_revision,
@@ -135,6 +138,7 @@ class WorktreeSteeringClientMixin:
         self,
         worktree_id: str,
         *,
+        repo: str,
         expected_revision: str,
         expected_draft_revision: int,
         machine: str = "",
@@ -147,6 +151,7 @@ class WorktreeSteeringClientMixin:
                 self._ws_http().post(
                     f"/worktree-steers/{encoded}/draft/clear",
                     json={
+                        "repo": repo,
                         "expected_revision": expected_revision,
                         "expected_draft_revision": expected_draft_revision,
                         "machine": machine,
@@ -159,6 +164,7 @@ class WorktreeSteeringClientMixin:
         self,
         worktree_id: str,
         *,
+        repo: str,
         fields: dict[str, Any],
         expected_revision: str,
         machine: str = "",
@@ -169,6 +175,7 @@ class WorktreeSteeringClientMixin:
         self._require_worktree_steering()
         encoded = urllib.parse.quote(worktree_id, safe="")
         body: dict[str, Any] = {
+            "repo": repo,
             "fields": fields,
             "expected_revision": expected_revision,
             "machine": machine,
@@ -188,13 +195,14 @@ class WorktreeSteeringClientMixin:
         self,
         worktree_id: str,
         *,
+        repo: str,
         machine: str = "",
         consumer: str = "",
         request_id: str | None = None,
     ) -> dict[str, Any]:
         self._require_worktree_steering()
         encoded = urllib.parse.quote(worktree_id, safe="")
-        body: dict[str, Any] = {"machine": machine, "consumer": consumer}
+        body: dict[str, Any] = {"repo": repo, "machine": machine, "consumer": consumer}
         if request_id is not None:
             body["request_id"] = request_id
         return cast(
@@ -211,15 +219,22 @@ class WorktreeSteeringClientMixin:
         self,
         worktree_id: str,
         *,
+        repo: str,
+        expected_revision: str,
         machine: str = "",
-        expected_revision: str | None = None,
         reason: str = "",
+        request_id: str | None = None,
     ) -> dict[str, Any]:
         self._require_worktree_steering()
         encoded = urllib.parse.quote(worktree_id, safe="")
-        body: dict[str, Any] = {"machine": machine, "reason": reason}
-        if expected_revision is not None:
-            body["expected_revision"] = expected_revision
+        body: dict[str, Any] = {
+            "repo": repo,
+            "expected_revision": expected_revision,
+            "machine": machine,
+            "reason": reason,
+        }
+        if request_id is not None:
+            body["request_id"] = request_id
         return cast(
             dict[str, Any],
             self._ws_unwrap(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException
@@ -15,10 +16,10 @@ from .queue_worktree_steering import WorktreeSteerStore
 class PostWorktreeSteerBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    repo: str
     card: dict[str, Any]
     posture: str = "suspended_idle"
     machine: str = ""
-    repo: str = ""
     task_id: str | None = None
     sender: str = ""
     supersede: bool = False
@@ -28,6 +29,7 @@ class PostWorktreeSteerBody(BaseModel):
 class WorktreeSteerDraftBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    repo: str
     fields: dict[str, Any] = Field(default_factory=dict)
     expected_revision: str
     expected_draft_revision: int
@@ -37,6 +39,7 @@ class WorktreeSteerDraftBody(BaseModel):
 class ClearWorktreeSteerDraftBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    repo: str
     expected_revision: str
     expected_draft_revision: int
     machine: str = ""
@@ -45,6 +48,7 @@ class ClearWorktreeSteerDraftBody(BaseModel):
 class SubmitWorktreeSteerBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    repo: str
     fields: dict[str, Any] = Field(default_factory=dict)
     expected_revision: str
     machine: str = ""
@@ -56,6 +60,7 @@ class SubmitWorktreeSteerBody(BaseModel):
 class TakeWorktreeSteerBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    repo: str
     machine: str = ""
     consumer: str = ""
     request_id: str | None = None
@@ -64,9 +69,11 @@ class TakeWorktreeSteerBody(BaseModel):
 class WithdrawWorktreeSteerBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    repo: str
+    expected_revision: str
     machine: str = ""
-    expected_revision: str | None = None
     reason: str = ""
+    request_id: str | None = None
 
 
 def _http_error(exc: TaskError) -> HTTPException:
@@ -84,9 +91,12 @@ def _http_error(exc: TaskError) -> HTTPException:
 
 def register_worktree_steering_routes(
     app: FastAPI,
-    store: WorktreeSteerStore,
+    db_path: str | Path,
     bus: EventBus,
 ) -> None:
+    store = WorktreeSteerStore(db_path)
+    app.state.worktree_steers = store
+
     def _emit(event_type: str, record: dict[str, Any]) -> None:
         bus.publish(
             {
@@ -126,12 +136,13 @@ def register_worktree_steering_routes(
     @app.get("/worktree-steers/{worktree_id}")
     def get_worktree_steer(
         worktree_id: str,
+        repo: str,
         machine: str = "",
         steer_id: str | None = None,
     ) -> dict[str, Any]:
         try:
             rec = store.get_worktree_steer(
-                worktree_id, machine=machine, steer_id=steer_id
+                worktree_id, repo=repo, machine=machine, steer_id=steer_id
             )
         except TaskError as exc:
             raise _http_error(exc) from exc
@@ -150,10 +161,10 @@ def register_worktree_steering_routes(
         try:
             rec = store.post_worktree_steer(
                 worktree_id,
+                repo=body.repo,
                 card=body.card,
                 posture=body.posture,
                 machine=body.machine,
-                repo=body.repo,
                 task_id=body.task_id,
                 sender=body.sender,
                 supersede=body.supersede,
@@ -173,6 +184,7 @@ def register_worktree_steering_routes(
         try:
             rec = store.save_worktree_steer_draft(
                 worktree_id,
+                repo=body.repo,
                 fields=body.fields,
                 expected_revision=body.expected_revision,
                 expected_draft_revision=body.expected_draft_revision,
@@ -191,6 +203,7 @@ def register_worktree_steering_routes(
         try:
             rec = store.clear_worktree_steer_draft(
                 worktree_id,
+                repo=body.repo,
                 expected_revision=body.expected_revision,
                 expected_draft_revision=body.expected_draft_revision,
                 machine=body.machine,
@@ -208,6 +221,7 @@ def register_worktree_steering_routes(
         try:
             rec = store.submit_worktree_steer(
                 worktree_id,
+                repo=body.repo,
                 fields=body.fields,
                 expected_revision=body.expected_revision,
                 machine=body.machine,
@@ -229,6 +243,7 @@ def register_worktree_steering_routes(
         try:
             rec = store.take_worktree_steer(
                 worktree_id,
+                repo=body.repo,
                 machine=body.machine,
                 consumer=body.consumer,
                 request_id=body.request_id,
@@ -247,11 +262,14 @@ def register_worktree_steering_routes(
         try:
             rec = store.withdraw_worktree_steer(
                 worktree_id,
-                machine=body.machine,
+                repo=body.repo,
                 expected_revision=body.expected_revision,
+                machine=body.machine,
                 reason=body.reason,
+                request_id=body.request_id,
             )
         except TaskError as exc:
             raise _http_error(exc) from exc
-        _emit("worktree_steer.withdrawn", rec)
+        if not rec.get("idempotent_replay"):
+            _emit("worktree_steer.withdrawn", rec)
         return rec
