@@ -34,7 +34,10 @@ _SYNC_POLL_INTERVAL_S = 1.0
 _EVENT_POLL_INTERVAL_S = 0.2
 _READONLY_PERMISSION_DETAIL = {
     "reason": "represented_permission_readonly",
-    "message": "Permissions on represented live sessions are read-only and must be answered in the terminal.",
+    "message": (
+        "Permissions on represented live sessions are read-only and must be "
+        "answered in the terminal."
+    ),
 }
 
 
@@ -62,7 +65,11 @@ def _permission_target_session(path: str) -> tuple[bool, str | None]:
     """Return (is_live_path, session_id) when *path* targets a permission endpoint."""
     stripped = path.rstrip("/")
     parts = stripped.split("/")
-    if len(parts) == 6 and parts[1:3] == ["api", "v1"] and parts[5] in {"permission", "permissions"}:
+    if (
+        len(parts) == 6
+        and parts[1:3] == ["api", "v1"]
+        and parts[5] in {"permission", "permissions"}
+    ):
         if parts[3] == "live-sessions":
             return True, parts[4]
         if parts[3] == "sessions":
@@ -78,7 +85,9 @@ def _item_key(row: dict[str, Any], candidates: tuple[str, ...]) -> str | None:
     return None
 
 
-def _index_rows(rows: list[dict[str, Any]], candidates: tuple[str, ...]) -> dict[str, dict[str, Any]]:
+def _index_rows(
+    rows: list[dict[str, Any]], candidates: tuple[str, ...]
+) -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {}
     for row in rows:
         key = _item_key(row, candidates)

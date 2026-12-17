@@ -60,7 +60,7 @@ class _FakeLiveEventStore:
 
 def _make_local_spoke_app(
     *,
-    token: str = "local-tok",
+    token: str = "local-tok",  # noqa: S107
     federation_endpoint: str | None = None,
 ) -> tuple[FastAPI, dict[str, Any]]:
     state_data: dict[str, Any] = {
@@ -81,7 +81,7 @@ def _make_local_spoke_app(
         federation=(
             FederationSpokeConfig(
                 endpoint=federation_endpoint,
-                token="spoke-secret",
+                token="spoke-secret",  # noqa: S106
                 spoke_id="spoke-test",
                 machine="host-a",
                 environment="linux",
@@ -204,7 +204,8 @@ async def test_spoke_ws_lifecycle_snapshot_deltas_events_rpc_and_instant_shutdow
     runtime.start()
     try:
         # 1. Spoke sends HelloFrame; hub replies HelloAckFrame with known_cursors={'sess-1': 1}
-        hello = parse_wire_frame(json.loads(await asyncio.wait_for(ws_pair.to_hub.get(), timeout=3.0)))
+        raw_hello = await asyncio.wait_for(ws_pair.to_hub.get(), timeout=3.0)
+        hello = parse_wire_frame(json.loads(raw_hello))
         assert isinstance(hello, HelloFrame)
         assert hello.spoke_id == "spoke-test"
         assert hello.epoch == "ep-spoke-1"
@@ -409,7 +410,7 @@ async def test_spoke_falls_back_to_http_sse_when_ws_upgrade_rejected() -> None:
 
 @pytest.mark.asyncio
 async def test_spoke_reconnects_catches_up_cursors_and_emits_state_deltas() -> None:
-    """After a disconnect, spoke reconnects with backoff, replays missed events, and emits state deltas."""
+    """Spoke reconnects with backoff, replays missed events, and emits state deltas."""
     app, state_data = _make_local_spoke_app(
         federation_endpoint="https://hub.example/agent-bridge-hub"
     )
@@ -428,7 +429,7 @@ async def test_spoke_reconnects_catches_up_cursors_and_emits_state_deltas() -> N
 
     cfg = FederationSpokeConfig(
         endpoint="https://hub.example/agent-bridge-hub",
-        token="spoke-secret",
+        token="spoke-secret",  # noqa: S106
         spoke_id="spoke-reconnect",
         reconnect_min_s=0.05,
         reconnect_max_s=0.1,
@@ -445,7 +446,8 @@ async def test_spoke_reconnects_catches_up_cursors_and_emits_state_deltas() -> N
     try:
         # First connection
         ws1 = sockets[0]
-        hello1 = parse_wire_frame(json.loads(await asyncio.wait_for(ws1.to_hub.get(), timeout=3.0)))
+        raw_h1 = await asyncio.wait_for(ws1.to_hub.get(), timeout=3.0)
+        hello1 = parse_wire_frame(json.loads(raw_h1))
         assert isinstance(hello1, HelloFrame)
         await ws1.to_spoke.put(
             HelloAckFrame(hub_id="hub-1", hub_epoch="he-1", known_cursors={}).model_dump_json()
@@ -472,12 +474,13 @@ async def test_spoke_reconnects_catches_up_cursors_and_emits_state_deltas() -> N
                 deltas.append(f)
         assert {d.action: d.key for d in deltas} == {"upsert": "beta", "remove": "alpha"}
 
-        # Drop ws1, append seq 2 while offline, and reconnect on ws2 with known_cursors={'sess-1': 1}
+        # Drop ws1, append seq 2 offline, and reconnect on ws2 with known_cursors
         ws1.close()
         sess_obj.event_log.append("agent_message", {"content": "m2-offline"})
 
         ws2 = sockets[1]
-        hello2 = parse_wire_frame(json.loads(await asyncio.wait_for(ws2.to_hub.get(), timeout=3.0)))
+        raw_h2 = await asyncio.wait_for(ws2.to_hub.get(), timeout=3.0)
+        hello2 = parse_wire_frame(json.loads(raw_h2))
         assert isinstance(hello2, HelloFrame)
         await ws2.to_spoke.put(
             HelloAckFrame(

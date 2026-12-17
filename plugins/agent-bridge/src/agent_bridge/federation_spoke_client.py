@@ -6,7 +6,7 @@ import asyncio
 import contextlib
 import json
 import logging
-import random
+import secrets
 import ssl
 import time
 from collections.abc import Awaitable, Callable
@@ -214,7 +214,13 @@ class FederationSpokeClient:
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
-                    log.warning("Inbound RPC %s (%s %s) failed", frame.rpc_id, frame.method, frame.path, exc_info=True)
+                    log.warning(
+                        "Inbound RPC %s (%s %s) failed",
+                        frame.rpc_id,
+                        frame.method,
+                        frame.path,
+                        exc_info=True,
+                    )
                     resp = RpcResponseFrame(
                         rpc_id=frame.rpc_id,
                         status_code=500,
@@ -265,7 +271,7 @@ class FederationSpokeClient:
             # Reset backoff if the link stayed healthy for at least one heartbeat cycle.
             if time.monotonic() - cycle_started >= max(self.config.heartbeat_interval_s, 5.0):
                 backoff = self.config.reconnect_min_s
-            jitter = random.uniform(0.8, 1.2)
+            jitter = 0.8 + (secrets.randbelow(401) / 1000.0)
             delay = min(self.config.reconnect_max_s, backoff) * jitter
             try:
                 await asyncio.wait_for(self._stop_event.wait(), timeout=delay)
@@ -311,7 +317,9 @@ class FederationSpokeClient:
             if status in _WS_FALLBACK_STATUSES:
                 raise _WsFallbackNeeded(f"HTTP {status}") from exc
             if status in _AUTH_FAILURE_STATUSES:
-                raise PermissionError(f"Federation hub rejected spoke auth (HTTP {status})") from exc
+                raise PermissionError(
+                    f"Federation hub rejected spoke auth (HTTP {status})"
+                ) from exc
             raise
 
         try:
@@ -332,10 +340,8 @@ class FederationSpokeClient:
 
             send_lock = asyncio.Lock()
             last_pong_at = time.monotonic()
-            hb_interval = max(
-                1.0,
-                min(self.config.heartbeat_interval_s, ack.heartbeat_interval_s or self.config.heartbeat_interval_s),
-            )
+            ack_hb = ack.heartbeat_interval_s or self.config.heartbeat_interval_s
+            hb_interval = max(1.0, min(self.config.heartbeat_interval_s, ack_hb))
             pong_deadline = max(hb_interval * 3.0, 30.0)
 
             async def _send_json(payload: dict[str, Any]) -> None:
@@ -415,7 +421,9 @@ class FederationSpokeClient:
             hello = self._build_hello()
             r = await client.post(f"{base_prefix}/hello", json=hello.model_dump(mode="json"))
             if r.status_code in _AUTH_FAILURE_STATUSES:
-                raise PermissionError(f"Federation hub rejected spoke HTTP hello ({r.status_code})")
+                raise PermissionError(
+                    f"Federation hub rejected spoke HTTP hello ({r.status_code})"
+                )
             r.raise_for_status()
             ack = HelloAckFrame.model_validate(r.json())
             self._hub_id = ack.hub_id
@@ -426,10 +434,8 @@ class FederationSpokeClient:
             if self._on_connected is not None:
                 await self._on_connected(ack)
 
-            hb_interval = max(
-                1.0,
-                min(self.config.heartbeat_interval_s, ack.heartbeat_interval_s or self.config.heartbeat_interval_s),
-            )
+            ack_hb = ack.heartbeat_interval_s or self.config.heartbeat_interval_s
+            hb_interval = max(1.0, min(self.config.heartbeat_interval_s, ack_hb))
 
             async def _send_rpc_reply(resp: RpcResponseFrame) -> None:
                 reply_resp = await client.post(
