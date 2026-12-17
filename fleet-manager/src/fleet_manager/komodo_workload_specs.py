@@ -18,6 +18,7 @@ MAX_EXTRA_VOLUMES = 16
 MAX_CONFIG_MOUNTS = 32
 MAX_COMPANION_SERVICES = 4
 MAX_ENV_VARS = 64
+CONFIG_REVISION_LABEL = "fleet-manager.config-revision"
 
 _NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,62}\Z")
 _IMAGE = re.compile(r"[a-z0-9][a-z0-9./:_-]*@sha256:[0-9a-f]{64}\Z")
@@ -482,6 +483,23 @@ def expected_volume_map(
     return expected
 
 
+def service_config_revision(config_mounts: tuple[ConfigMountSpec, ...]) -> str | None:
+    """Return a deterministic SHA-256 config revision for a service's config mounts, or None."""
+    if not config_mounts:
+        return None
+    entries: list[dict[str, str]] = []
+    for cm in sorted(config_mounts, key=lambda item: item.target_path):
+        parsed = decode(cm.materialization_record)
+        if not isinstance(parsed, dict) or type(parsed.get("sha256")) is not str:
+            raise PlanError("Config mount materialization_record sha256 is unavailable")
+        entries.append({
+            "source_path": cm.source_path,
+            "target_path": cm.target_path,
+            "sha256": parsed["sha256"],
+        })
+    return digest(entries)
+
+
 def verify_docker_service_container(
     value: dict[str, Any],
     *,
@@ -495,6 +513,7 @@ def verify_docker_service_container(
     expected_service: str,
     expected_volumes: dict[str, tuple[str, str, bool]],
     expected_config_mounts: dict[str, tuple[str, str]],
+    expected_config_revision: str | None = None,
     expected_extra_env: dict[str, str] | None = None,
     trusted_systemd: bool = False,
     ready: bool = True,
@@ -518,6 +537,8 @@ def verify_docker_service_container(
             or labels.get("fleet-manager.owner") != expected_owner
             or labels.get("com.docker.compose.project") != expected_project
             or labels.get("com.docker.compose.service") != expected_service
+            or (expected_config_revision is not None
+                and labels.get(CONFIG_REVISION_LABEL) != expected_config_revision)
             or host.get("Privileged") is not False
             or host.get("RestartPolicy") != {"Name": "unless-stopped", "MaximumRetryCount": 0}
             or host.get("Memory") != expected_memory_bytes
@@ -616,6 +637,7 @@ def verify_stack_service_container(
     expected_project: str,
     expected_volumes: dict[str, tuple[str, str, bool]],
     expected_config_mounts: dict[str, tuple[str, str]],
+    expected_config_revision: str | None = None,
     expected_extra_env: dict[str, str] | None = None,
     periphery: dict[str, Any] | None = None,
     trusted_systemd: bool = False,
@@ -638,6 +660,7 @@ def verify_stack_service_container(
             expected_volumes=expected_volumes,
             podman_socket=podman_socket,
             expected_config_mounts=expected_config_mounts,
+            expected_config_revision=expected_config_revision,
             expected_extra_env=expected_extra_env,
             periphery=periphery,
             trusted_systemd=trusted_systemd,
@@ -656,6 +679,7 @@ def verify_stack_service_container(
         expected_service=service,
         expected_volumes=expected_volumes,
         expected_config_mounts=expected_config_mounts,
+        expected_config_revision=expected_config_revision,
         expected_extra_env=expected_extra_env,
         trusted_systemd=trusted_systemd,
         ready=ready,
@@ -663,6 +687,7 @@ def verify_stack_service_container(
 
 
 __all__ = [
+    "CONFIG_REVISION_LABEL",
     "MAX_COMPANION_SERVICES",
     "MAX_CONFIG_MOUNTS",
     "MAX_EXTRA_VOLUMES",
@@ -671,6 +696,7 @@ __all__ = [
     "VolumeMountSpec",
     "compose_volume_key",
     "expected_volume_map",
+    "service_config_revision",
     "validate_companion_dag",
     "validate_non_secret_env",
     "validate_service_mounts",

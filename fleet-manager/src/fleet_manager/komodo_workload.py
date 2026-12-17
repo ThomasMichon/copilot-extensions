@@ -16,11 +16,13 @@ import aiohttp
 from .komodo_evidence import native_fingerprint
 from .komodo_roles import KomodoRoleProvider
 from .komodo_workload_specs import (
+    CONFIG_REVISION_LABEL,
     CompanionServiceSpec as CompanionServiceSpec,
     ConfigMountSpec as ConfigMountSpec,
     VolumeMountSpec as VolumeMountSpec,
     compose_volume_key,
     expected_volume_map,
+    service_config_revision,
     validate_companion_dag,
     validate_service_mounts,
     validate_shared_config_mounts,
@@ -43,6 +45,7 @@ MAX_RESPONSE = 256 * 1024
 _NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,62}\Z")
 _IMAGE = re.compile(r"[a-z0-9][a-z0-9./:_-]*@sha256:[0-9a-f]{64}\Z")
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
+_CONFIG_REVISION = re.compile(r"[0-9a-f]{64}\Z")
 _RUNTIME_ENGINES = frozenset({"docker", "podman"})
 
 
@@ -232,6 +235,18 @@ class KomodoWorkloadSelection:
                         or not (_IMAGE.fullmatch(old_image) or _DIGEST.fullmatch(old_image))):
                     raise PlanError("Komodo incumbent image is not immutable")
                 expected["services"][svc_name]["image"] = old_image
+                expected_labels = expected["services"][svc_name]["labels"]
+                if CONFIG_REVISION_LABEL in expected_labels:
+                    old_labels = svc_entry.get("labels") if isinstance(svc_entry, dict) else None
+                    if not isinstance(old_labels, dict):
+                        raise PlanError("Komodo incumbent configuration or storage differs from selection")
+                    if CONFIG_REVISION_LABEL in old_labels:
+                        old_rev = old_labels[CONFIG_REVISION_LABEL]
+                        if not isinstance(old_rev, str) or not _CONFIG_REVISION.fullmatch(old_rev):
+                            raise PlanError("Komodo incumbent config revision is invalid")
+                        expected_labels[CONFIG_REVISION_LABEL] = old_rev
+                    else:
+                        del expected_labels[CONFIG_REVISION_LABEL]
             if (compose_obj != expected or previous != self.config(contents=file_contents)
                     or not re.fullmatch(r"mounts-v2:[0-9a-f]{64}", self.previous_container)):
                 raise PlanError("Komodo incumbent configuration or storage differs from selection")
@@ -276,12 +291,16 @@ class KomodoWorkloadSelection:
             *(register_volume(vol) for vol in self.extra_volumes),
             *(cm.compose_entry() for cm in self.config_mounts),
         ]
+        primary_labels: dict[str, str] = {"fleet-manager.owner": self.resource}
+        primary_config_revision = service_config_revision(self.config_mounts)
+        if primary_config_revision is not None:
+            primary_labels[CONFIG_REVISION_LABEL] = primary_config_revision
         service: dict[str, Any] = {
             "image": self.image, "pull_policy": "never", "restart": "unless-stopped",
             "cpus": self.cpu_millis / 1000, "mem_limit": self.memory_bytes,
             "memswap_limit": self.memory_bytes,
             "volumes": primary_volumes,
-            "labels": {"fleet-manager.owner": self.resource},
+            "labels": primary_labels,
         }
         if self.trusted_systemd:
             service.update(cap_add=["SYS_ADMIN"], tty=True,
@@ -290,6 +309,10 @@ class KomodoWorkloadSelection:
                                   "/run/lock:rw,exec,nosuid,size=64m"])
         services: dict[str, dict[str, Any]] = {self.binding.role: service}
         for comp in self.companion_services:
+            comp_labels: dict[str, str] = {"fleet-manager.owner": self.resource}
+            comp_config_revision = service_config_revision(comp.config_mounts)
+            if comp_config_revision is not None:
+                comp_labels[CONFIG_REVISION_LABEL] = comp_config_revision
             comp_entry: dict[str, Any] = {
                 "image": comp.image,
                 "pull_policy": "never",
@@ -297,7 +320,7 @@ class KomodoWorkloadSelection:
                 "cpus": comp.cpu_millis / 1000,
                 "mem_limit": comp.memory_bytes,
                 "memswap_limit": comp.memory_bytes,
-                "labels": {"fleet-manager.owner": self.resource},
+                "labels": comp_labels,
             }
             if comp.depends_on:
                 comp_entry["depends_on"] = list(comp.depends_on)
@@ -710,35 +733,38 @@ class KomodoWorkloadOwner:
                                 periphery=periphery, ready=False,
                             )
                             needs_deploy = before["State"]["Running"] is not True
-                            if not needs_deploy and selected.companion_services:
+                            if selected.companion_services:
                                 services = await call("/read/ListStackServices", {"stack": selected.stack_id})
                                 expected_services = {
                                     selected.binding.role,
                                     *(comp.name for comp in selected.companion_services),
                                 }
                                 if (not isinstance(services, list)
-                                        or len(services) != len(expected_services)
-                                        or {item.get("service") for item in services} != expected_services):
-                                    needs_deploy = True
-                                else:
-                                    for comp in selected.companion_services:
-                                        comp_before = cast(
-                                            dict[str, Any],
-                                            await call("/read/InspectStackContainer", {
-                                                "stack": selected.stack_id, "service": comp.name}),
-                                        )
-                                        try:
-                                            _verify_companion_container(
-                                                comp_before, selected, comp,
-                                                image=images[comp.name],
-                                                periphery=periphery, ready=False,
-                                            )
-                                        except PlanError:
-                                            needs_deploy = True
-                                            break
-                                        if comp_before.get("State", {}).get("Running") is not True:
-                                            needs_deploy = True
-                                            break
+                                        or any(not isinstance(item, dict)
+                                               or item.get("stack_id") != selected.stack_id
+                                               for item in services)):
+                                    raise PlanError("Komodo Stack service set differs from admitted workload")
+                                observed_list = [item.get("service") for item in services]
+                                observed_services = set(observed_list)
+                                if (len(observed_list) != len(observed_services)
+                                        or not observed_services <= expected_services):
+                                    raise PlanError("Komodo Stack service set differs from admitted workload")
+                                for comp in selected.companion_services:
+                                    if comp.name not in observed_services:
+                                        needs_deploy = True
+                                        continue
+                                    comp_before = cast(
+                                        dict[str, Any],
+                                        await call("/read/InspectStackContainer", {
+                                            "stack": selected.stack_id, "service": comp.name}),
+                                    )
+                                    _verify_companion_container(
+                                        comp_before, selected, comp,
+                                        image=images[comp.name],
+                                        periphery=periphery, ready=False,
+                                    )
+                                    if comp_before["State"]["Running"] is not True:
+                                        needs_deploy = True
                     checkpoint()
                 receipt = cast(
                     TargetReceipt,
@@ -908,6 +934,7 @@ def _verify_companion_container(
         expected_config_mounts={
             cm.target_path: (cm.source_path, cm.selinux_mode) for cm in companion.config_mounts
         },
+        expected_config_revision=service_config_revision(companion.config_mounts),
         expected_extra_env=dict(companion.environment) if companion.environment else None,
         periphery=periphery,
         trusted_systemd=False,
@@ -942,6 +969,7 @@ def _verify_container(
         expected_config_mounts={
             cm.target_path: (cm.source_path, cm.selinux_mode) for cm in selected.config_mounts
         },
+        expected_config_revision=service_config_revision(selected.config_mounts),
         periphery=periphery,
         trusted_systemd=selected.trusted_systemd,
         ready=ready,

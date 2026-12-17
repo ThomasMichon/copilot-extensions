@@ -17,7 +17,11 @@ from fleet_manager.komodo_workload import (
     VolumeMountSpec,
     server_identity,
 )
-from fleet_manager.komodo_workload_specs import verify_docker_service_container
+from fleet_manager.komodo_workload_specs import (
+    CONFIG_REVISION_LABEL,
+    service_config_revision,
+    verify_docker_service_container,
+)
 from fleet_manager.planning import PlanError, canonical, digest
 from fleet_manager.podman_verifier import (
     normalize_image_digest,
@@ -156,6 +160,7 @@ class _PodmanBackend(Backend):
             for cm in selected.config_mounts
         ])
         self.containers_by_service = {"worker": primary}
+        compose_services = selected.compose()["services"]
         for idx, comp in enumerate(selected.companion_services, start=1):
             comp_mounts: list[dict[str, Any]] = [
                 {
@@ -167,6 +172,16 @@ class _PodmanBackend(Backend):
                 }
                 for v in comp.volumes
             ]
+            comp_mounts.extend([
+                {
+                    "Type": "bind",
+                    "Destination": cm.target_path,
+                    "RW": False,
+                    "Source": cm.source_path,
+                    "Mode": f"ro,{cm.selinux_mode}" if cm.selinux_mode in ("Z", "z") else "ro",
+                }
+                for cm in comp.config_mounts
+            ])
             comp_img_cfg = cast(dict[str, Any], self.companion_images[comp.image]["Config"])
             self.containers_by_service[comp.name] = {
                 "Id": str(idx) * 64,
@@ -179,7 +194,7 @@ class _PodmanBackend(Backend):
                     "Entrypoint": [],
                     "Tty": False,
                     "Labels": {
-                        "fleet-manager.owner": selected.resource,
+                        **compose_services[comp.name]["labels"],
                         "com.docker.compose.project": "worker-stack",
                         "com.docker.compose.service": comp.name,
                     },
@@ -1301,3 +1316,472 @@ def test_docker_config_mount_verifier_enforces_exact_selinux_mode() -> None:
                     "/app/config/app.toml": ("/srv/configs/example-stack/app.toml", requested),
                 },
             )
+
+
+@pytest.mark.parametrize(
+    "bad_user",
+    [
+        "",
+        "   ",
+        ":1000",
+        " :1000",
+        "0",
+        "00",
+        "000",
+        "0:0",
+        "0:1000",
+        "00:1000",
+        "000:1000",
+        "+0:1000",
+        "root",
+        "ROOT",
+        "root:root",
+        "root:1000",
+        "Root:1000",
+    ],
+)
+def test_verify_podman_non_root_user_rejects_all_uid_zero_and_empty_specs(bad_user: str) -> None:
+    image: dict[str, Any] = {
+        "Id": RAW_IMAGE_HEX,
+        "Config": {"Env": ["PATH=/usr/bin"], "User": bad_user, "Cmd": ["run"], "Entrypoint": []},
+    }
+    container: dict[str, Any] = {
+        "Id": "a" * 64,
+        "Image": RAW_IMAGE_HEX,
+        "State": {
+            "Running": True,
+            "Status": "running",
+            "Paused": False,
+            "Restarting": False,
+            "Dead": False,
+            "Pid": 42,
+            "StartedAt": "2026-06-01T00:00:00Z",
+        },
+        "Config": {
+            "Image": IMAGE,
+            "User": bad_user,
+            "Env": ["PATH=/usr/bin"],
+            "Cmd": ["run"],
+            "Entrypoint": [],
+            "Tty": False,
+            "Labels": {
+                "fleet-manager.owner": "owner-ref",
+                "com.docker.compose.project": "example-stack",
+                "com.docker.compose.service": "worker",
+            },
+        },
+        "HostConfig": {
+            "Privileged": False,
+            "RestartPolicy": {"Name": "unless-stopped", "MaximumRetryCount": 0},
+            "Memory": 536870912,
+            "MemorySwap": 536870912,
+            "NanoCpus": 0,
+            "CpuQuota": 100000,
+            "CpuPeriod": 100000,
+            "CapAdd": [],
+            "PidMode": "",
+            "PortBindings": {},
+            "Tmpfs": {},
+            "NetworkMode": "example-stack_default",
+        },
+        "Mounts": [],
+    }
+    with pytest.raises(PlanError, match="non-root user"):
+        verify_podman_periphery_readback(
+            container,
+            image=image,
+            expected_image=IMAGE,
+            expected_image_id=IMAGE_ID,
+            expected_cpu_millis=1000,
+            expected_memory_bytes=536870912,
+            expected_owner="owner-ref",
+            expected_project="example-stack",
+            expected_service="worker",
+            expected_volumes={},
+            podman_socket=PODMAN_SOCK,
+            require_non_root_user=True,
+        )
+
+
+@pytest.mark.parametrize(
+    "good_user",
+    ["1000", "1000:1000", "1000:0", "appuser", "appuser:1000", "0001:1000"],
+)
+def test_verify_podman_non_root_user_accepts_valid_non_root_specs(good_user: str) -> None:
+    image: dict[str, Any] = {
+        "Id": RAW_IMAGE_HEX,
+        "Config": {"Env": ["PATH=/usr/bin"], "User": good_user, "Cmd": ["run"], "Entrypoint": []},
+    }
+    container: dict[str, Any] = {
+        "Id": "a" * 64,
+        "Image": RAW_IMAGE_HEX,
+        "State": {
+            "Running": True,
+            "Status": "running",
+            "Paused": False,
+            "Restarting": False,
+            "Dead": False,
+            "Pid": 42,
+            "StartedAt": "2026-06-01T00:00:00Z",
+        },
+        "Config": {
+            "Image": IMAGE,
+            "User": good_user,
+            "Env": ["PATH=/usr/bin"],
+            "Cmd": ["run"],
+            "Entrypoint": [],
+            "Tty": False,
+            "Labels": {
+                "fleet-manager.owner": "owner-ref",
+                "com.docker.compose.project": "example-stack",
+                "com.docker.compose.service": "worker",
+            },
+        },
+        "HostConfig": {
+            "Privileged": False,
+            "RestartPolicy": {"Name": "unless-stopped", "MaximumRetryCount": 0},
+            "Memory": 536870912,
+            "MemorySwap": 536870912,
+            "NanoCpus": 0,
+            "CpuQuota": 100000,
+            "CpuPeriod": 100000,
+            "CapAdd": [],
+            "PidMode": "",
+            "PortBindings": {},
+            "Tmpfs": {},
+            "NetworkMode": "example-stack_default",
+        },
+        "Mounts": [],
+    }
+    res = verify_podman_periphery_readback(
+        container,
+        image=image,
+        expected_image=IMAGE,
+        expected_image_id=IMAGE_ID,
+        expected_cpu_millis=1000,
+        expected_memory_bytes=536870912,
+        expected_owner="owner-ref",
+        expected_project="example-stack",
+        expected_service="worker",
+        expected_volumes={},
+        podman_socket=PODMAN_SOCK,
+        require_non_root_user=True,
+    )
+    assert res["runtime_engine"] == "podman"
+
+
+@pytest.mark.parametrize(
+    "tamper",
+    ["foreign-owner", "unexpected-storage", "foreign-owner-with-stopped-primary", "unexpected-service"],
+)
+def test_incumbent_companion_verification_failures_propagate_without_deploy(
+    tmp_path: Path, harness: Any, tamper: str,
+) -> None:
+    backend = _PodmanBackend()
+    with protocol(backend) as endpoint:
+        rig = _new_rig(tmp_path, harness, _new_backend(), endpoint)
+        rig.backend = backend
+        comp_a = CompanionServiceSpec(
+            name="metrics-relay",
+            image=COMP_IMAGE_A,
+            image_id=COMP_IMAGE_A_ID,
+            cpu_millis=500,
+            memory_bytes=268435456,
+            depends_on=("worker",),
+        )
+        base_selected = replace(
+            rig.selected,
+            runtime_engine="podman",
+            podman_socket=PODMAN_SOCK,
+            engine_observation=podman_engine_observation(),
+            home_volume=canonical(backend.volumes["home-a"]),
+            workspace_volume=canonical(backend.volumes["workspace-a"]),
+            image_id=RAW_IMAGE_HEX,
+            companion_services=(comp_a,),
+        )
+        backend.selected = base_selected
+        backend.stack = {
+            "_id": {"$oid": STACK},
+            "name": "worker-stack",
+            "template": False,
+            "config": base_selected.config(),
+            "info": {},
+        }
+        backend.build_podman_containers(base_selected)
+        if tamper == "foreign-owner":
+            backend.containers_by_service["metrics-relay"]["Config"]["Labels"]["fleet-manager.owner"] = "foreign-owner"
+        elif tamper == "unexpected-storage":
+            backend.containers_by_service["metrics-relay"]["Mounts"].append({
+                "Type": "bind",
+                "Destination": "/unexpected/data",
+                "RW": True,
+                "Source": "/srv/foreign/data",
+            })
+        elif tamper == "foreign-owner-with-stopped-primary":
+            backend.containers_by_service["worker"]["State"]["Running"] = False
+            backend.containers_by_service["worker"]["State"]["Status"] = "exited"
+            backend.containers_by_service["metrics-relay"]["Config"]["Labels"]["fleet-manager.owner"] = "foreign-owner"
+        elif tamper == "unexpected-service":
+            backend.containers_by_service["rogue-sidecar"] = deepcopy(backend.containers_by_service["metrics-relay"])
+
+        rig.selected = replace(
+            base_selected,
+            stack_id=STACK,
+            previous_config=canonical(backend.stack["config"]),
+            previous_container=native_fingerprint(backend.containers_by_service["worker"]),
+        )
+        rig.admit_selection()
+        with pytest.raises(PlanError):
+            rig.run()
+        assert backend.writes == []
+        assert rig.journal.inspect(rig.request) is None
+
+
+def test_incumbent_missing_companion_triggers_deploy_while_verifying_present_companions(
+    tmp_path: Path, harness: Any,
+) -> None:
+    backend = _PodmanBackend()
+    with protocol(backend) as endpoint:
+        rig = _new_rig(tmp_path, harness, _new_backend(), endpoint)
+        rig.backend = backend
+        comp_a = CompanionServiceSpec(
+            name="metrics-relay",
+            image=COMP_IMAGE_A,
+            image_id=COMP_IMAGE_A_ID,
+            cpu_millis=500,
+            memory_bytes=268435456,
+            depends_on=("worker",),
+        )
+        base_selected = replace(
+            rig.selected,
+            runtime_engine="podman",
+            podman_socket=PODMAN_SOCK,
+            engine_observation=podman_engine_observation(),
+            home_volume=canonical(backend.volumes["home-a"]),
+            workspace_volume=canonical(backend.volumes["workspace-a"]),
+            image_id=RAW_IMAGE_HEX,
+            companion_services=(comp_a,),
+        )
+        backend.selected = base_selected
+        backend.stack = {
+            "_id": {"$oid": STACK},
+            "name": "worker-stack",
+            "template": False,
+            "config": base_selected.config(),
+            "info": {},
+        }
+        backend.build_podman_containers(base_selected)
+        # Companion is genuinely absent from the stack
+        del backend.containers_by_service["metrics-relay"]
+
+        rig.selected = replace(
+            base_selected,
+            stack_id=STACK,
+            previous_config=canonical(backend.stack["config"]),
+            previous_container=native_fingerprint(backend.containers_by_service["worker"]),
+        )
+        rig.admit_selection()
+        receipt = rig.run()
+        assert receipt.to_dict()["status"] == "succeeded"
+        assert [path for path, _ in backend.writes] == ["/execute/DeployStack"]
+
+
+@pytest.mark.parametrize("target_service", ["primary", "companion"])
+def test_config_only_update_triggers_recreation_for_primary_and_companion_mounts(
+    tmp_path: Path, harness: Any, target_service: str,
+) -> None:
+    backend = _PodmanBackend()
+    with protocol(backend) as endpoint:
+        rig = _new_rig(tmp_path, harness, _new_backend(), endpoint)
+        rig.backend = backend
+
+        old_primary_cfg = ConfigMountSpec(
+            source_path="/srv/configs/example-stack/worker.toml",
+            target_path="/app/config/worker.toml",
+            approved_root=APPROVED_CONFIG_ROOT,
+            materialization_record=config_materialization(
+                "/srv/configs/example-stack/worker.toml", sha256="a" * 64,
+            ),
+            selinux_mode="Z",
+        )
+        old_comp_cfg = ConfigMountSpec(
+            source_path="/srv/configs/example-stack/relay.toml",
+            target_path="/relay/config/relay.toml",
+            approved_root=APPROVED_CONFIG_ROOT,
+            materialization_record=config_materialization(
+                "/srv/configs/example-stack/relay.toml", sha256="c" * 64,
+            ),
+            selinux_mode="Z",
+        )
+        old_comp = CompanionServiceSpec(
+            name="metrics-relay",
+            image=COMP_IMAGE_A,
+            image_id=COMP_IMAGE_A_ID,
+            cpu_millis=500,
+            memory_bytes=268435456,
+            depends_on=("worker",),
+            config_mounts=(old_comp_cfg,),
+        )
+        old_selected = replace(
+            rig.selected,
+            runtime_engine="podman",
+            podman_socket=PODMAN_SOCK,
+            engine_observation=podman_engine_observation(),
+            home_volume=canonical(backend.volumes["home-a"]),
+            workspace_volume=canonical(backend.volumes["workspace-a"]),
+            image_id=RAW_IMAGE_HEX,
+            config_mounts=(old_primary_cfg,),
+            companion_services=(old_comp,),
+        )
+        backend.selected = old_selected
+        backend.stack = {
+            "_id": {"$oid": STACK},
+            "name": "worker-stack",
+            "template": False,
+            "config": old_selected.config(),
+            "info": {},
+        }
+        backend.build_podman_containers(old_selected)
+
+        # Change ONLY the config materialization sha256 on the targeted service
+        if target_service == "primary":
+            new_primary_cfg = replace(
+                old_primary_cfg,
+                materialization_record=config_materialization(
+                    "/srv/configs/example-stack/worker.toml", sha256="b" * 64,
+                ),
+            )
+            new_selected_base = replace(old_selected, config_mounts=(new_primary_cfg,))
+            affected_name, unaffected_name = "worker", "metrics-relay"
+        else:
+            new_comp_cfg = replace(
+                old_comp_cfg,
+                materialization_record=config_materialization(
+                    "/srv/configs/example-stack/relay.toml", sha256="d" * 64,
+                ),
+            )
+            new_comp = replace(old_comp, config_mounts=(new_comp_cfg,))
+            new_selected_base = replace(old_selected, companion_services=(new_comp,))
+            affected_name, unaffected_name = "metrics-relay", "worker"
+
+        old_compose = old_selected.compose()
+        new_compose = new_selected_base.compose()
+        assert new_compose != old_compose
+        assert (
+            new_compose["services"][affected_name]["labels"][CONFIG_REVISION_LABEL]
+            != old_compose["services"][affected_name]["labels"][CONFIG_REVISION_LABEL]
+        )
+        assert (
+            new_compose["services"][unaffected_name]["labels"][CONFIG_REVISION_LABEL]
+            == old_compose["services"][unaffected_name]["labels"][CONFIG_REVISION_LABEL]
+        )
+
+        rig.selected = replace(
+            new_selected_base,
+            stack_id=STACK,
+            previous_config=canonical(backend.stack["config"]),
+            previous_container=native_fingerprint(backend.containers_by_service["worker"]),
+        )
+        rig.admit_selection()
+        receipt = rig.run()
+        assert receipt.to_dict()["status"] == "succeeded"
+        assert [path for path, _ in backend.writes] == ["/write/UpdateStack", "/execute/DeployStack"]
+        expected_rev = (
+            service_config_revision(rig.selected.config_mounts)
+            if target_service == "primary"
+            else service_config_revision(rig.selected.companion_services[0].config_mounts)
+        )
+        assert expected_rev is not None
+        assert (
+            backend.containers_by_service[affected_name]["Config"]["Labels"][CONFIG_REVISION_LABEL]
+            == expected_rev
+        )
+
+
+def test_config_revision_incumbent_validation_and_stale_readback_fail_closed(
+    tmp_path: Path, harness: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backend = _PodmanBackend()
+    with protocol(backend) as endpoint:
+        rig = _new_rig(tmp_path, harness, _new_backend(), endpoint)
+        rig.backend = backend
+
+        cfg = ConfigMountSpec(
+            source_path="/srv/configs/example-stack/worker.toml",
+            target_path="/app/config/worker.toml",
+            approved_root=APPROVED_CONFIG_ROOT,
+            materialization_record=config_materialization(
+                "/srv/configs/example-stack/worker.toml", sha256="a" * 64,
+            ),
+            selinux_mode="Z",
+        )
+        base_selected = replace(
+            rig.selected,
+            runtime_engine="podman",
+            podman_socket=PODMAN_SOCK,
+            engine_observation=podman_engine_observation(),
+            home_volume=canonical(backend.volumes["home-a"]),
+            workspace_volume=canonical(backend.volumes["workspace-a"]),
+            image_id=RAW_IMAGE_HEX,
+            config_mounts=(cfg,),
+        )
+        backend.selected = base_selected
+        backend.build_podman_containers(base_selected)
+        fp = native_fingerprint(backend.containers_by_service["worker"])
+
+        # Malformed config-revision label in incumbent previous_config fails closed
+        bad_rev_compose = base_selected.compose()
+        bad_rev_compose["services"]["worker"]["labels"][CONFIG_REVISION_LABEL] = "not-a-sha256"
+        bad_rev_cfg = base_selected.config(contents=canonical(bad_rev_compose).decode() + "\n")
+        with pytest.raises(PlanError, match="config revision is invalid"):
+            replace(
+                base_selected,
+                stack_id=STACK,
+                previous_config=canonical(bad_rev_cfg),
+                previous_container=fp,
+            )
+
+        # Foreign owner in incumbent previous_config still fails closed even with valid config revision
+        foreign_owner_compose = base_selected.compose()
+        foreign_owner_compose["services"]["worker"]["labels"]["fleet-manager.owner"] = "foreign-owner"
+        foreign_owner_cfg = base_selected.config(contents=canonical(foreign_owner_compose).decode() + "\n")
+        with pytest.raises(PlanError, match="incumbent configuration or storage differs"):
+            replace(
+                base_selected,
+                stack_id=STACK,
+                previous_config=canonical(foreign_owner_cfg),
+                previous_container=fp,
+            )
+
+        # If DeployStack fails to recreate the container with the new config revision label, readback refuses
+        stale_container = deepcopy(backend.containers_by_service["worker"])
+        backend.stack = {
+            "_id": {"$oid": STACK},
+            "name": "worker-stack",
+            "template": False,
+            "config": base_selected.config(),
+            "info": {},
+        }
+        new_cfg = replace(
+            cfg,
+            materialization_record=config_materialization(
+                "/srv/configs/example-stack/worker.toml", sha256="b" * 64,
+            ),
+        )
+        rig.selected = replace(
+            base_selected,
+            config_mounts=(new_cfg,),
+            stack_id=STACK,
+            previous_config=canonical(backend.stack["config"]),
+            previous_container=fp,
+        )
+        rig.admit_selection()
+        orig_build = backend.build_podman_containers
+
+        def keep_stale_container(selected: KomodoWorkloadSelection) -> None:
+            orig_build(selected)
+            backend.containers_by_service["worker"] = stale_container
+
+        monkeypatch.setattr(backend, "build_podman_containers", keep_stale_container)
+        with pytest.raises(PlanError, match="config revision"):
+            rig.run()

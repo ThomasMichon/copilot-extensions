@@ -350,6 +350,17 @@ def _verify_podman_environment(
             raise PlanError("Podman current container command or image configuration changed")
 
 
+def _is_non_root_user_spec(user_spec: object) -> bool:
+    """Return True only when user_spec explicitly names a non-root user component."""
+    if type(user_spec) is not str:
+        return False
+    user_part = user_spec.split(":", 1)[0].strip().lower()
+    if not user_part or user_part == "root":
+        return False
+    numeric = user_part.removeprefix("+")
+    return not (numeric and numeric.isascii() and numeric.isdigit() and int(numeric) == 0)
+
+
 def verify_podman_periphery_readback(
     container: object,
     *,
@@ -364,6 +375,7 @@ def verify_podman_periphery_readback(
     expected_volumes: Mapping[str, tuple[str, str, bool]],
     podman_socket: str,
     expected_config_mounts: Mapping[str, tuple[str, str]] | None = None,
+    expected_config_revision: str | None = None,
     expected_extra_env: Mapping[str, str] | None = None,
     periphery: Mapping[str, Any] | None = None,
     expected_periphery_public_key: str | None = None,
@@ -419,6 +431,9 @@ def verify_podman_periphery_readback(
             or labels.get("com.docker.compose.project") != expected_project
             or labels.get("com.docker.compose.service") != expected_service):
         raise PlanError("Podman current container ownership labels differ from selection")
+    if (expected_config_revision is not None
+            and labels.get("fleet-manager.config-revision") != expected_config_revision):
+        raise PlanError("Podman current container config revision label differs from selection")
 
     allowed_caps: tuple[object, ...] = (
         (["SYS_ADMIN"], ["CAP_SYS_ADMIN"]) if trusted_systemd else (None, [])
@@ -447,7 +462,7 @@ def verify_podman_periphery_readback(
         expected_env.update(expected_extra_env)
 
     observed_user = config.get("User", "")
-    if require_non_root_user and observed_user in ("", "0", "root", "0:0", "root:root"):
+    if require_non_root_user and not _is_non_root_user_spec(observed_user):
         raise PlanError("Podman rootless container requires an explicit non-root user")
 
     _verify_podman_environment(
