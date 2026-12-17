@@ -12,8 +12,6 @@ import sys
 import venv
 from pathlib import Path
 
-import pytest
-
 REPO_ROOT = Path(__file__).resolve().parents[3]
 RESOLVER_DIR = Path(__file__).resolve().parents[1]
 RESOLVER_PS1 = RESOLVER_DIR / "resolve-runtime.ps1"
@@ -358,7 +356,7 @@ def test_index_service_launch_selects_new_root_before_loading_service_env(tmp_pa
                 "class NativeChildCustody:\n    def __init__(self, pid): pass\n    def retire(self): pass\n",
             )
         proc = subprocess.run(
-            [bash, str(legacy / "bin" / "service-runtime.sh"), legacy.as_posix(), "/usr/bin/uv", "service"],
+            [bash, str(legacy / "bin" / "service-runtime.sh"), legacy.as_posix(), "/usr/bin/uv", "service", ""],
             env=env, capture_output=True, text=True, timeout=30, check=False,
         )
         assert proc.returncode == 0, proc.stderr
@@ -457,12 +455,13 @@ def test_logger_and_installer_engine_vault_commands_refresh_application_home(tmp
 
 
 def test_vault_windows_service_launcher_redirects_state_and_arguments(tmp_path: Path) -> None:
-    """Vault's generated Windows service launcher updates env vars and --configuration-root on selector=new."""
+    """Vault's generated Windows service launcher moves runtime home while preserving external config and refusing incomplete new slots."""
     vault_install_ps1 = REPO_ROOT / "plugins/agent-vault/scripts/install.ps1"
     raw_tpl = _extract_block(vault_install_ps1, '    $launcherBody = @"\n', '\n"@\n    Publish-RuntimeHelperFile -Content $launcherBody')
     assert "$_redirected" in raw_tpl
     assert "`$env:AGENT_VAULT_HOME = `$_appRoot" in raw_tpl
     assert "`$_serviceArguments += @('--configuration-root', `$_configRoot)" in raw_tpl
+    assert "Selected Vault runtime is unavailable; use explicit installation management." in raw_tpl
 
     if sys.platform != "win32" and not shutil.which("pwsh"):
         return
@@ -475,8 +474,26 @@ def test_vault_windows_service_launcher_redirects_state_and_arguments(tmp_path: 
     legacy = home / ".agent-vault"
     new_root = suite / "apps" / "agent-vault"
     _seed_resolvers(legacy)
+
+    # External configuration owner (separate from runtime home), read via the real Vault configuration modules.
+    ext_cfg_root = tmp_path / "external-config-owner"
+    ext_cfg_root.mkdir(parents=True)
+    (ext_cfg_root / ".agent-vault.json").write_text(
+        json.dumps({"enabled": True, "vault": "external-owner-vault"}) + "\n", encoding="utf-8",
+    )
+    ext_cfg_file = ext_cfg_root / "service-config.json"
+    ext_cfg_file.write_text(json.dumps({"group": "external-group", "port": 19942}) + "\n", encoding="utf-8")
+    vault_src = REPO_ROOT / "plugins" / "agent-vault" / "src"
+    cfg_layers_src = REPO_ROOT / "libs" / "configuration-layers" / "src"
+    repo_policy_src = REPO_ROOT / "libs" / "repository-policy" / "src"
+
     svc_body = (
         "import json, os, sys\n"
+        "from agent_vault import config as vault_config\n"
+        "from agent_vault.configuration import runtime_enabled\n"
+        "from agent_vault.service_arguments import parse_service_arguments\n"
+        "parsed = parse_service_arguments()\n"
+        "cfg = vault_config.load_config()\n"
         "print(json.dumps({'argv': sys.argv[1:], "
         "'home': os.environ.get('AGENT_VAULT_HOME'), "
         "'run_dir': os.environ.get('AGENT_VAULT_RUN_DIR'), "
@@ -487,13 +504,28 @@ def test_vault_windows_service_launcher_redirects_state_and_arguments(tmp_path: 
         "'pid': os.environ.get('AGENT_VAULT_PID'), "
         "'log': os.environ.get('AGENT_VAULT_LOG'), "
         "'config': os.environ.get('AGENT_VAULT_CONFIG'), "
+        "'config_root_arg': parsed.configuration_root, "
+        "'bound_root': str(vault_config.configuration_source() or ''), "
+        "'enabled': runtime_enabled(), "
+        "'cfg_group': cfg.group, "
+        "'cfg_port': cfg.port, "
         "'inst_id': os.environ.get('AGENT_VAULT_INSTALLATION_ID')}))\n"
     )
     legacy_py = _seed_probe_slot(legacy, "0.1.0", nested_venv=False, module_path="agent_vault/service.py", body=svc_body)
     new_py = _seed_probe_slot(new_root, "0.2.0", nested_venv=True, module_path="agent_vault/service.py", body=svc_body)
-    # Seed agent_vault/service_arguments.py so --configuration-root is emitted.
-    site_dir = new_py.parent.parent / "Lib" / "site-packages"
-    (site_dir / "agent_vault" / "service_arguments.py").write_text("", encoding="utf-8")
+    site_dir = (
+        new_py.parent.parent / "Lib" / "site-packages"
+        if os.name == "nt"
+        else next((new_py.parent.parent / "lib").glob("python*/site-packages"))
+    )
+    (site_dir / "agent_vault" / "__init__.py").write_text(
+        "import sys\n"
+        f"for _p in ({str(cfg_layers_src)!r}, {str(repo_policy_src)!r}):\n"
+        "    if _p not in sys.path:\n"
+        "        sys.path.insert(0, _p)\n"
+        f"__path__.append({str(vault_src / 'agent_vault')!r})\n",
+        encoding="utf-8",
+    )
 
     (legacy / "bin" / "bootstrap-capture.ps1").write_text("", encoding="utf-8")
     (legacy / "bin" / "bootstrap-uv.ps1").write_text(
@@ -516,8 +548,8 @@ def test_vault_windows_service_launcher_redirects_state_and_arguments(tmp_path: 
         "$($PipePath -replace \"'\",\"''\")": r"\\.\pipe\agent-vault-legacy",
         "$($PidFile -replace \"'\",\"''\")": str(legacy / "run" / "agent-vault-service.pid").replace("'", "''"),
         "$($LogFile -replace \"'\",\"''\")": str(legacy / "logs" / "agent-vault-service.log").replace("'", "''"),
-        "$($serviceConfigurationPath -replace \"'\",\"''\")": str(legacy / "config.yaml").replace("'", "''"),
-        "$($serviceConfigurationRoot -replace \"'\",\"''\")": str(legacy).replace("'", "''"),
+        "$($serviceConfigurationPath -replace \"'\",\"''\")": str(ext_cfg_file).replace("'", "''"),
+        "$($serviceConfigurationRoot -replace \"'\",\"''\")": str(ext_cfg_root).replace("'", "''"),
         "$($installationId -replace \"'\",\"''\")": "legacy-inst-id",
         "$($TaskName -replace \"'\",\"''\")": "Agent Vault Service",
         "$($uv -replace \"'\",\"''\")": str(fake_uv).replace("'", "''"),
@@ -530,12 +562,12 @@ def test_vault_windows_service_launcher_redirects_state_and_arguments(tmp_path: 
 
     launcher = tmp_path / "vault-service.ps1"
     launcher.write_text(rendered + "\n", encoding="utf-8")
-    env = _clean_env(home, "AGENT_VAULT_HOME", "AGENT_VAULT_INSTALLATION_ID")
+    env = _clean_env(home, "AGENT_VAULT_HOME", "AGENT_VAULT_INSTALLATION_ID", "AGENT_VAULT_CONFIG")
     proc = subprocess.run(
         [shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(launcher)],
         env=env, capture_output=True, text=True, timeout=30, check=False, creationflags=_CREATE_NO_WINDOW,
     )
-    assert proc.returncode == 0, proc.stderr
+    assert proc.returncode == 0, f"stdout={proc.stdout!r}\nstderr={proc.stderr!r}"
     data = json.loads(proc.stdout.strip())
     assert data["home"] == str(new_root)
     assert data["run_dir"] == str(new_root / "run")
@@ -545,8 +577,21 @@ def test_vault_windows_service_launcher_redirects_state_and_arguments(tmp_path: 
     assert data["pipe"] == r"\\.\pipe\agent-vault"
     assert data["pid"] == str(new_root / "run" / "agent-vault-service.pid")
     assert data["log"] == str(new_root / "logs" / "agent-vault-service.log")
-    assert data["config"] == str(new_root / "config.yaml")
+    # External configuration owner and captured JSON config remain preserved independently of runtime home.
+    assert data["config"] == str(ext_cfg_file)
+    assert data["config_root_arg"] == str(ext_cfg_root)
+    assert Path(data["bound_root"]).resolve() == ext_cfg_root.resolve()
+    assert data["enabled"] is True
+    assert data["cfg_group"] == "external-group"
+    assert data["cfg_port"] == 19942
     assert data["inst_id"] is None
-    assert "--configuration-root" in data["argv"]
-    idx = data["argv"].index("--configuration-root")
-    assert data["argv"][idx + 1] == str(new_root)
+
+    # Incomplete new-footprint slot must refuse launch rather than falling back to legacy $LinkPython.
+    (new_root / "versions" / "0.2.0" / ".install-complete.json").unlink()
+    proc_incomplete = subprocess.run(
+        [shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(launcher)],
+        env=env, capture_output=True, text=True, timeout=30, check=False, creationflags=_CREATE_NO_WINDOW,
+    )
+    assert proc_incomplete.returncode != 0
+    assert "Selected Vault runtime is unavailable" in (proc_incomplete.stderr + proc_incomplete.stdout)
+    assert not proc_incomplete.stdout.strip()

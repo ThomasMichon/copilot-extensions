@@ -1488,8 +1488,10 @@ if (Test-Path -LiteralPath `$_resolver) {
     . `$_resolver
     `$_py = `$AgentRtPy
     if (`$_py -and `$env:AGENT_RT_ROOT) { `$_appRoot = `$env:AGENT_RT_ROOT }
-}
-if (-not (`$_py -and (Test-Path -LiteralPath `$_py))) {
+    if (-not (`$_py -and (Test-Path -LiteralPath `$_py))) {
+        throw 'Selected Vault runtime is unavailable; use explicit installation management.'
+    }
+} else {
     `$_py = '$($LinkPython -replace "'","''")'
     `$_appRoot = `$_root
 }
@@ -1506,9 +1508,7 @@ if (`$_redirected) {
     `$env:AGENT_VAULT_PIPE = '\\.\pipe\agent-vault'
     `$env:AGENT_VAULT_PID = Join-Path `$_runDir 'agent-vault-service.pid'
     `$env:AGENT_VAULT_LOG = Join-Path `$_logDir 'agent-vault-service.log'
-    `$env:AGENT_VAULT_CONFIG = Join-Path `$_appRoot 'config.yaml'
     Remove-Item Env:AGENT_VAULT_INSTALLATION_ID -ErrorAction SilentlyContinue
-    `$_configRoot = `$_appRoot
 } else {
     `$env:AGENT_VAULT_HOME = '$($InstallDir -replace "'","''")'
     `$env:AGENT_VAULT_RUN_DIR = '$($RunDir -replace "'","''")'
@@ -1518,10 +1518,10 @@ if (`$_redirected) {
     `$env:AGENT_VAULT_PIPE = '$($PipePath -replace "'","''")'
     `$env:AGENT_VAULT_PID = '$($PidFile -replace "'","''")'
     `$env:AGENT_VAULT_LOG = '$($LogFile -replace "'","''")'
-    `$env:AGENT_VAULT_CONFIG = '$($serviceConfigurationPath -replace "'","''")'
     `$env:AGENT_VAULT_INSTALLATION_ID = '$($installationId -replace "'","''")'
-    `$_configRoot = '$($serviceConfigurationRoot -replace "'","''")'
 }
+`$env:AGENT_VAULT_CONFIG = '$($serviceConfigurationPath -replace "'","''")'
+`$_configRoot = '$($serviceConfigurationRoot -replace "'","''")'
 `$env:AGENT_VAULT_TASK_NAME = '$($TaskName -replace "'","''")'
 $portDirective
 Remove-Item Env:AGENT_VAULT_BIND_PORT -ErrorAction SilentlyContinue
