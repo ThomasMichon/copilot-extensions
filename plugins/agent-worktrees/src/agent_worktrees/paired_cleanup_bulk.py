@@ -6,6 +6,8 @@ import argparse
 from pathlib import Path
 from typing import Any
 
+import yaml
+
 from . import config as cfg
 from . import output, paired_cleanup, paired_cleanup_state, tracking
 
@@ -73,7 +75,7 @@ def _is_historically_absent_pair(
             and bool(sibling.worktree_path)
             and paired_cleanup_state.absent(sibling.worktree_path)
         )
-    except (OSError, ValueError, TypeError, AttributeError):
+    except (OSError, ValueError, TypeError, AttributeError, yaml.YAMLError):
         return False
 
 

@@ -572,7 +572,7 @@ def test_bulk_candidate_pair_ids_skips_historically_absent_pairs_but_keeps_extan
     # must NOT abort discovery; both stay in scope for normal per-pair refusal while healthy pairs still run.
     _write_pair("wt-unreadable-path", primary_exists=False, sibling_exists=False)
     _write_pair("wt-bad-sib-yaml", primary_exists=False, sibling_exists=False)
-    (knowledge_tdir / "wt-bad-sib-yaml-k.yaml").write_text("::: [unclosed yaml\n", encoding="utf-8")
+    (knowledge_tdir / "wt-bad-sib-yaml-k.yaml").write_text("worktree_id: [unclosed\n", encoding="utf-8")
 
     real_absent = paired_cleanup_state.absent
 
