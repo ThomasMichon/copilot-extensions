@@ -237,6 +237,16 @@ def automatic_update_refusal(spec: RequestSpec) -> str | None:
                         _ordinary(venv_dir, _stat.S_ISDIR)
                         pyvenv_cfg = venv_dir / "pyvenv.cfg"
                         _ordinary(pyvenv_cfg, _stat.S_ISREG)
+                        launchers = (
+                            ("worktree-manager.ps1", "worktree-manager.cmd")
+                            if _os.name == "nt"
+                            else ("worktree-manager.sh",)
+                        )
+                        for launcher_name in launchers:
+                            launcher = slot_dir / launcher_name
+                            _ordinary(launcher, _stat.S_ISREG)
+                            if _os.name != "nt" and not _os.access(launcher, _os.X_OK):
+                                return False
                         subpaths = (
                             ("Scripts/python.exe", "bin/python")
                             if _os.name == "nt"
@@ -286,11 +296,18 @@ def automatic_update_refusal(spec: RequestSpec) -> str | None:
 
         try:
             ready_fn = None
+            selected_app_footprint = False
+            raw_app_root = Path.home() / ".copilot-extensions" / "apps" / "worktree-manager"
             if manager_root:
                 root = Path(manager_root).expanduser()
             else:
                 default_root_fn, ready_fn = _resolve_footprint_helpers()
                 root = default_root_fn(cell="cell" if cell else "")
+                if not cell:
+                    try:
+                        selected_app_footprint = root == raw_app_root.resolve()
+                    except (OSError, RuntimeError):
+                        selected_app_footprint = False
             if not root.is_absolute():
                 if not spec.cwd or not Path(spec.cwd).is_absolute():
                     return "Manager automatic-maintenance policy requires an absolute request cwd; nothing ran"
@@ -301,18 +318,20 @@ def automatic_update_refusal(spec: RequestSpec) -> str | None:
             refusal = _check_manager_policy(root)
             if refusal is not None:
                 return refusal
-            if not manager_root and not cell:
+            if not manager_root and not cell and selected_app_footprint:
                 # Bootstrap writes install-footprint=new before staging succeeds. If an unpinned
                 # automatic request runs while the application Manager does not yet have a
                 # completed staged slot at the original (unresolved) app path, also honor the
                 # legacy Manager's policy so opt-outs are never bypassed mid-migration.
-                legacy_root = (Path.home() / ".worktree-manager").resolve()
-                raw_app_root = Path.home() / ".copilot-extensions" / "apps" / "worktree-manager"
+                # Resolve the legacy path ONLY when the app Manager is not ready, so a broken
+                # retired legacy symlink never blocks a ready app-footprint request.
                 assert ready_fn is not None
-                if root != legacy_root and not ready_fn(raw_app_root):
-                    legacy_refusal = _check_manager_policy(legacy_root)
-                    if legacy_refusal is not None:
-                        return legacy_refusal
+                if not ready_fn(raw_app_root):
+                    legacy_root = (Path.home() / ".worktree-manager").resolve()
+                    if root != legacy_root:
+                        legacy_refusal = _check_manager_policy(legacy_root)
+                        if legacy_refusal is not None:
+                            return legacy_refusal
         except (OSError, UnicodeError, RuntimeError, ValueError) as error:
             return f"Manager automatic-maintenance policy unavailable: {error}; nothing ran"
     if cell or (spec.backend == "engine-launch-update" and "--no-update" in spec.argv):

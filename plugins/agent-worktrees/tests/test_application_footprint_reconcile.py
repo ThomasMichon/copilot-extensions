@@ -676,6 +676,21 @@ def test_update_driver_request_context_uses_app_footprint_manager_root_on_select
     py_path.write_bytes(b"fixture")
     if _os.name != "nt":
         py_path.chmod(0o755)
+
+    # Without platform slot launchers, the slot is still NOT ready and keeps legacy opt-out in force.
+    assert "WORKTREE_MANAGER_ROOT" not in dict(
+        update_driver_cli._request_context(controller=True, cwd=tmp_path, automatic=True)
+    )
+    missing_launcher_refusal = automatic_updates.automatic_update_refusal(auto_spec)
+    assert missing_launcher_refusal is not None and "maintenance.automatic is false" in missing_launcher_refusal
+
+    launcher_names = ("worktree-manager.ps1", "worktree-manager.cmd") if _os.name == "nt" else ("worktree-manager.sh",)
+    for launcher_name in launcher_names:
+        launcher_path = slot_dir / launcher_name
+        launcher_path.write_text("#!/bin/sh\n", encoding="utf-8")
+        if _os.name != "nt":
+            launcher_path.chmod(0o755)
+
     hardlink = tmp_path / "hardlinked-complete.json"
     _os.link(slot_dir / ".install-complete.json", hardlink)
     try:

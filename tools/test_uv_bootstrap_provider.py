@@ -282,7 +282,7 @@ def _run(
     request: bytes = b"cpython@3.11.11\n", operation: str = "Inspect",
     uv: bool = True, isolate: bool = True, callback_environment: bool = True,
     runtime: bool = False, expected: str | None = None,
-    uv_path: str | None = None,
+    uv_path: str | None = None, cwd: Path | None = None,
 ) -> dict[str, Any]:
     request_file = tmp_path / "bootstrap-python-version.txt"
     request_file.write_bytes(request)
@@ -374,6 +374,7 @@ try {
     script.write_text(source, encoding="utf-8-sig")
     result = subprocess.run(
         [host, "-NoProfile", "-NonInteractive", "-File", str(script)],
+        cwd=None if cwd is None else str(cwd),
         capture_output=True, text=True, encoding="utf-8", timeout=30,
         env={
             **os.environ, "PROVIDER": str(PROVIDER), "REQUEST_FILE": str(request_file),
@@ -887,11 +888,21 @@ def test_posix_bootstrap_environment_clears_empty_uv_dirs_and_preserves_nonempty
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows drive-relative and current-drive-rooted paths")
-@pytest.mark.parametrize("bad_uv_path", ["C:uv.exe", r"\uv.exe", "/uv.exe"])
+@pytest.mark.parametrize("kind", ["drive-relative", "backslash-rooted", "slash-rooted"])
 def test_powershell_bootstrap_rejects_non_fully_qualified_uv_path(
-    host: str, tmp_path: Path, bad_uv_path: str,
+    host: str, tmp_path: Path, kind: str,
 ) -> None:
-    result = _run(host, tmp_path, [], uv_path=bad_uv_path)
+    fixture = tmp_path / "uv.exe"
+    fixture.write_bytes(b"fixture")
+    drive = fixture.drive  # e.g. "Q:" or "C:"
+    rel_from_root = str(fixture).removeprefix(drive)  # e.g. "\\...\\uv.exe"
+    if kind == "drive-relative":
+        bad_uv_path = f"{drive}{fixture.name}"
+    elif kind == "backslash-rooted":
+        bad_uv_path = rel_from_root
+    else:
+        bad_uv_path = rel_from_root.replace("\\", "/")
+    result = _run(host, tmp_path, [], uv_path=bad_uv_path, cwd=tmp_path)
     assert "Bound UV must identify an existing absolute application" in result.get("Error", "")
     assert result["Calls"] == []
 

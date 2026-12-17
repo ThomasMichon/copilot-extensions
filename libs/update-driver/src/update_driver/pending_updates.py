@@ -11,7 +11,7 @@ import time
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .core import RequestSpec, TrustedRunner
@@ -102,6 +102,12 @@ def staged_app_manager_ready(app_root: Path) -> bool:
         _require_ordinary(venv_dir, stat.S_ISDIR)
         pyvenv_cfg = venv_dir / "pyvenv.cfg"
         _require_ordinary(pyvenv_cfg, stat.S_ISREG)
+        launchers = ("worktree-manager.ps1", "worktree-manager.cmd") if os.name == "nt" else ("worktree-manager.sh",)
+        for launcher_name in launchers:
+            launcher = slot_dir / launcher_name
+            _require_ordinary(launcher, stat.S_ISREG)
+            if os.name != "nt" and not os.access(launcher, os.X_OK):
+                return False
         subpaths = ("Scripts/python.exe", "bin/python") if os.name == "nt" else ("bin/python", "Scripts/python.exe")
         for sub in subpaths:
             candidate = venv_dir / sub
@@ -150,11 +156,11 @@ def default_manager_root(*, home: Path | None = None, cell: str = "") -> Path:
 
 
 def default_manager_root_or_none(*, home: Path | None = None, cell: str = "") -> Path | None:
-    """Like :func:`default_manager_root`, returning ``None`` when the selector is invalid."""
+    """Like :func:`default_manager_root`, returning ``None`` when the selector or path is invalid."""
     profile_home = Path.home() if home is None else home
     try:
         return default_manager_root(home=profile_home, cell=cell)
-    except (OSError, ValueError):
+    except (OSError, RuntimeError, ValueError):
         return None
 
 
@@ -194,16 +200,63 @@ def _default_manager_scope_path(
     return key
 
 
-def prepare_scope_cache(spec: RequestSpec, runner: TrustedRunner) -> dict[bool, str | None]:
-    """Pre-resolve the incoming request's default Manager root before taking the queue write lock."""
+def _normalized_cell(spec: RequestSpec) -> str:
+    context = dict(spec.context)
+    cell = context.get("COPILOT_EXTENSIONS_CONTEXT", "")
+    if not cell:
+        return ""
+    selected = Path(cell).expanduser()
+    if not selected.is_absolute():
+        if not spec.cwd or not Path(spec.cwd).is_absolute():
+            return ""
+        selected = Path(spec.cwd) / selected
+    receipt = Path(os.path.normcase(os.path.normpath(str(selected))))
+    if receipt.name == "install.json" and receipt.parent.parent.name == "plugins":
+        return str(receipt.parent.parent.parent)
+    return str(receipt)
+
+
+def prepare_scope_cache(
+    spec: RequestSpec, runner: TrustedRunner, *, db_root: Path | None = None,
+) -> dict[bool, str | None]:
+    """Pre-resolve needed default Manager roots before taking the queue write lock."""
     cache: dict[bool, str | None] = {}
     if spec.backend not in {"manager", "engine", "engine-launch-update"}:
         return cache
     context = dict(spec.context)
-    if context.get("WORKTREE_MANAGER_ROOT"):
-        return cache
     cell = context.get("COPILOT_EXTENSIONS_CONTEXT", "")
-    _default_manager_scope_path(cell=cell, default_roots=cache)
+    if not context.get("WORKTREE_MANAGER_ROOT"):
+        _default_manager_scope_path(cell=cell, default_roots=cache)
+        return cache
+    if db_root is None:
+        return cache
+    db_file = db_root / "queue.sqlite3"
+    if not db_file.is_file():
+        return cache
+    target_cell = _normalized_cell(spec)
+    try:
+        from .core import _database, _request
+
+        with _database(db_root, create=False) as db:
+            rows = db.execute(
+                """SELECT * FROM requests WHERE state='pending' AND started_at IS NULL
+                AND finished_at IS NULL AND boot_id IS NULL""",
+            ).fetchall()
+        for row in rows:
+            waiter = _request(row, db_root)
+            if waiter.spec.backend not in {"manager", "engine", "engine-launch-update"}:
+                continue
+            if _normalized_cell(waiter.spec) != target_cell:
+                continue
+            waiter_ctx = dict(waiter.spec.context)
+            if not waiter_ctx.get("WORKTREE_MANAGER_ROOT"):
+                _default_manager_scope_path(
+                    cell=waiter_ctx.get("COPILOT_EXTENSIONS_CONTEXT", ""),
+                    default_roots=cache,
+                )
+                break
+    except (OSError, sqlite3.Error, ValueError):
+        pass
     return cache
 
 
@@ -284,7 +337,8 @@ def supersede_waiting(
     ]
     peers = [
         request for request in waiting
-        if _update_scope(request.spec, request.runner, default_roots=cache) == scope
+        if _normalized_cell(request.spec) == scope[1]
+        and _update_scope(request.spec, request.runner, default_roots=cache) == scope
     ]
     if "--auto" in spec.argv and any("--auto" not in request.spec.argv for request in peers):
         raise StateError("explicit update already waiting; automatic request not admitted")
@@ -296,3 +350,17 @@ def supersede_waiting(
             for request in peers
         ],
     )
+
+
+def peek_next_request(root: Path, request_id: str | None) -> Any:
+    """Read the next pending/selected request outside SQLite's write transaction."""
+    from .core import _database, _request
+
+    with _database(root, create=True) as db:
+        row = (
+            db.execute("SELECT * FROM requests WHERE id=?", (request_id,)).fetchone()
+            if request_id is not None else db.execute(
+                "SELECT * FROM requests WHERE state='pending' ORDER BY rowid LIMIT 1",
+            ).fetchone()
+        )
+    return None if row is None else _request(row, root)
