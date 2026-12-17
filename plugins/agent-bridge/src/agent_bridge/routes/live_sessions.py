@@ -669,6 +669,8 @@ async def stream_live_events(
                 announced = following
                 yield f"event: continuity\ndata: {json.dumps(note)}\n\n"
             yield chunk
+            if "\nevent: session_ended\n" in chunk or chunk.startswith("event: session_ended\n"):
+                return
 
     return StreamingResponse(
         _announcing_continuity(_sse_event_stream(

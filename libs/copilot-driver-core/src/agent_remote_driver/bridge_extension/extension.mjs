@@ -783,10 +783,9 @@ export async function activateBridgeExtension({
   }
 
   // --- Best-effort immediate shutdown notify on exit (staleness reaping is backstop) ---
-  let shutdownStarted = false;
+  let shutdownPromise = null;
   function shutdown(reason = "process_exit") {
-    if (shutdownStarted) return;
-    shutdownStarted = true;
+    if (shutdownPromise) return shutdownPromise;
     try {
       state.closing = true;
       shutdownController?.abort();
@@ -810,15 +809,25 @@ export async function activateBridgeExtension({
       // One best-effort final drain so the tail's last events aren't lost, then
       // explicit shutdown/deregister (staleness reaping is the secondary backstop).
       flushEvents().catch(() => {});
-      deregister(reason).catch(() => {});
+      shutdownPromise = deregister(reason).catch(() => {});
     } catch {
-      /* ignore */
+      shutdownPromise = Promise.resolve();
     }
+    return shutdownPromise;
   }
-  process.once("SIGINT", () => shutdown("sigint"));
-  process.once("SIGTERM", () => shutdown("sigterm"));
-  process.once("SIGHUP", () => shutdown("sighup"));
-  process.once("beforeExit", () => shutdown("before_exit"));
+  process.once("SIGINT", () => { shutdown("sigint"); });
+  process.once("SIGTERM", () => { shutdown("sigterm"); });
+  process.once("SIGHUP", () => {
+    const done = shutdown("sighup");
+    const timer = setTimeout(() => {}, 300);
+    timer.unref?.();
+    Promise.race([done, new Promise((resolve) => setTimeout(resolve, 300).unref?.())]).finally(() => {
+      if (process.listenerCount("SIGHUP") === 0) {
+        try { process.kill(process.pid, "SIGHUP"); } catch { /* ignore */ }
+      }
+    });
+  });
+  process.once("beforeExit", () => { shutdown("before_exit"); });
 
   // Announce once per session, not once per extension-host start (announce.mjs).
   if (firstLoadThisSession(state.sessionId)) {

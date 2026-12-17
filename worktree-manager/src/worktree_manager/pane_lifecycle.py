@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 from typing import Any
 import urllib.error
 import urllib.parse
@@ -97,12 +98,72 @@ def _register_pane(payload: dict[str, Any], root: Path) -> dict[str, Any]:
 _AUTH_SCHEME = "Bear" + "er"
 
 
+def _normalize_root_path(raw: str) -> str:
+    trimmed = raw.rstrip("/\\")
+    return trimmed.lower().replace("/", "\\") if os.name == "nt" else trimmed
+
+
+def _is_ordinary_dir(path: Path) -> bool:
+    try:
+        return path.is_dir() and not path.is_symlink()
+    except OSError:
+        return False
+
+
+def _is_absent_or_ordinary_dir(path: Path) -> bool:
+    try:
+        return path.is_dir() and not path.is_symlink()
+    except OSError:
+        return not path.exists()
+
+
+def _reads_new_footprint_selector(selector: Path) -> bool:
+    try:
+        if not selector.is_file() or selector.is_symlink() or selector.stat().st_size > 5:
+            return False
+        return selector.read_text(encoding="utf-8") in {"new", "new\n", "new\r\n"}
+    except OSError:
+        return False
+
+
+def _resolve_local_bridge_config_dir(config_dir: Path | None = None) -> Path:
+    """Resolve the active local agent-bridge config dir matching bridge-endpoint.mjs."""
+    if config_dir is not None:
+        return config_dir
+    env_cfg = os.environ.get("AGENT_BRIDGE_CONFIG_DIR")
+    if env_cfg:
+        return Path(env_cfg).expanduser()
+    env_install = os.environ.get("AGENT_BRIDGE_INSTALL_DIR")
+    if env_install:
+        return Path(env_install).expanduser()
+    home = Path.home()
+    context = os.environ.get("COPILOT_EXTENSIONS_CONTEXT", "").strip()
+    agent_home = os.environ.get("AGENT_HOME", "").strip()
+    if (
+        not context
+        and (
+            not agent_home
+            or _normalize_root_path(agent_home) == _normalize_root_path(str(home))
+        )
+    ):
+        suite = home / ".copilot-extensions"
+        apps = suite / "apps"
+        app_root = apps / "agent-bridge"
+        if (
+            _is_ordinary_dir(suite)
+            and _reads_new_footprint_selector(suite / "install-footprint")
+            and not (suite / "marketplaces").exists()
+            and not (suite / "marketplaces").is_symlink()
+            and _is_absent_or_ordinary_dir(apps)
+            and _is_absent_or_ordinary_dir(app_root)
+        ):
+            return app_root
+    return home / ".agent-bridge"  # marketplace-isolation: allow legacy-compatibility
+
+
 def _resolve_local_bridge_endpoint(config_dir: Path | None = None) -> tuple[str, str] | None:
     """Resolve local loopback agent-bridge base URL and bearer token without starting a service."""
-    base_dir = config_dir
-    if base_dir is None:
-        env_dir = os.environ.get("AGENT_BRIDGE_CONFIG_DIR")
-        base_dir = Path(env_dir).expanduser() if env_dir else Path.home() / ".agent-bridge"
+    base_dir = _resolve_local_bridge_config_dir(config_dir)
     token = ""
     auth_file = base_dir / "auth.yaml"
     try:
@@ -143,6 +204,12 @@ def _notify_bridge_pane_exited(
     worktree_id: str,
     exit_code: int | None,
     *,
+    project: str | None = None,
+    worktree_path: str | None = None,
+    mux_session: str | None = None,
+    session_incarnation: str | None = None,
+    pane_id: str | None = None,
+    pane_ended_at: float | None = None,
     config_dir: Path | None = None,
     timeout_s: float = 1.0,
 ) -> dict[str, Any]:
@@ -153,12 +220,24 @@ def _notify_bridge_pane_exited(
     base_url, token = resolved
     encoded_wt = urllib.parse.quote(worktree_id, safe="")
     url = f"{base_url}/api/v1/live-sessions/{encoded_wt}/shutdown"
-    payload = json.dumps({
+    body: dict[str, Any] = {
         "worktree_id": worktree_id,
         "exit_code": exit_code,
         "reason": "pane_exited",
         "source": "pane_lifecycle",
-    }).encode("utf-8")
+        "pane_ended_at": time.time() if pane_ended_at is None else pane_ended_at,
+    }
+    if project:
+        body["project"] = project
+    if worktree_path:
+        body["worktree_path"] = worktree_path
+    if mux_session:
+        body["mux_session"] = mux_session
+    if session_incarnation:
+        body["session_incarnation"] = session_incarnation
+    if pane_id:
+        body["pane_id"] = pane_id
+    payload = json.dumps(body).encode("utf-8")
     auth_prefix = _AUTH_SCHEME + " "
     auth_value = auth_prefix + token
     req = urllib.request.Request(
@@ -267,12 +346,21 @@ def admit(
         action == "end" and result.get("applied")
         and result.get("reason") != "already-observed"
     ):
-        # Only notify bridge shutdown when no sibling live CLI pane remains on
-        # this worktree; otherwise a multi-pane exit would retire a live peer.
-        if entry is None or not entry.get("live"):
+        # Only notify bridge shutdown when mapping state is confirmed non-live;
+        # skip when entry is unavailable (None) or sibling CLI panes remain live.
+        if entry is not None and not entry.get("live"):
+            wt_path = entry.get("worktree_path")
             result = dict(
                 result,
-                bridge_shutdown=_notify_bridge_pane_exited(worktree_id, exit_code),
+                bridge_shutdown=_notify_bridge_pane_exited(
+                    worktree_id,
+                    exit_code,
+                    project=project,
+                    worktree_path=wt_path if isinstance(wt_path, str) else None,
+                    mux_session=mux_session,
+                    session_incarnation=session_incarnation,
+                    pane_id=pane_id,
+                ),
             )
         if runtime is not None and exit_code is not None:
             result = dict(

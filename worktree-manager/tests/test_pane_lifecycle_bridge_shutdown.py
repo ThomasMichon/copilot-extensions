@@ -88,12 +88,17 @@ def test_pane_end_notifies_local_bridge_shutdown_with_exact_auth_header(
         assert len(received) == 1
         assert received[0]["path"] == "/api/v1/live-sessions/wt-fast-exit/shutdown"
         assert received[0]["auth"].split(" ", 1) == ["Bear" + "er", expected_tok]
-        assert received[0]["body"] == {
-            "worktree_id": "wt-fast-exit",
-            "exit_code": 130,
-            "reason": "pane_exited",
-            "source": "pane_lifecycle",
-        }
+        body = received[0]["body"]
+        assert body["worktree_id"] == "wt-fast-exit"
+        assert body["project"] == "example"
+        assert body["worktree_path"] == str(tmp_path / "wt-fast-exit")
+        assert body["mux_session"] == "wt-fast-exit"
+        assert body["session_incarnation"] == "$1:123"
+        assert body["pane_id"] == "%1"
+        assert body["exit_code"] == 130
+        assert body["reason"] == "pane_exited"
+        assert body["source"] == "pane_lifecycle"
+        assert isinstance(body["pane_ended_at"], float)
     finally:
         server.shutdown()
         server.server_close()
@@ -103,3 +108,27 @@ def test_pane_end_notifies_local_bridge_shutdown_with_exact_auth_header(
         "applied": False,
         "reason": "bridge-unavailable",
     }
+
+
+def test_resolve_local_bridge_config_dir_prefers_migrated_footprint_and_install_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("AGENT_BRIDGE_CONFIG_DIR", raising=False)
+    monkeypatch.delenv("AGENT_BRIDGE_INSTALL_DIR", raising=False)
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.delenv("AGENT_HOME", raising=False)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+    # Create both legacy ~/.agent-bridge and migrated ~/.copilot-extensions/apps/agent-bridge
+    legacy = tmp_path / ".agent-bridge"
+    legacy.mkdir()
+    suite = tmp_path / ".copilot-extensions"
+    migrated = suite / "apps" / "agent-bridge"
+    migrated.mkdir(parents=True)
+    (suite / "install-footprint").write_text("new\n", encoding="utf-8")
+
+    assert pane_lifecycle._resolve_local_bridge_config_dir() == migrated
+
+    custom = tmp_path / "custom-install"
+    monkeypatch.setenv("AGENT_BRIDGE_INSTALL_DIR", str(custom))
+    assert pane_lifecycle._resolve_local_bridge_config_dir() == custom

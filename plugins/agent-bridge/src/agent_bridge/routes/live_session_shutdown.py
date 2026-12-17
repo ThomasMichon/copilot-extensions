@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import math
-import time
+import os
 from typing import TYPE_CHECKING, Any, cast
 
 from fastapi import APIRouter, HTTPException, Request
@@ -24,11 +25,17 @@ class ShutdownLiveSessionRequest(BaseModel):
     exit_code: int | None = None
     source: str = "extension"
     worktree_id: str | None = None
+    project: str | None = None
+    worktree_path: str | None = None
+    mux_session: str | None = None
+    session_incarnation: str | None = None
+    pane_id: str | None = None
+    pane_ended_at: float | None = None
 
 
-def _require_finite_start(value: float | None) -> None:
+def _require_finite(value: float | None, name: str = "process_started_at") -> None:
     if value is not None and not math.isfinite(value):
-        raise HTTPException(status_code=422, detail="process_started_at must be finite")
+        raise HTTPException(status_code=422, detail=f"{name} must be finite")
 
 
 def _db(request: Request) -> Database:
@@ -36,6 +43,93 @@ def _db(request: Request) -> Database:
     if db is None:
         raise HTTPException(status_code=503, detail="database not ready")
     return cast("Database", db)
+
+
+def _norm_path(raw: str) -> str:
+    return os.path.normcase(os.path.abspath(raw))
+
+
+def _path_matches(row_cwd: Any, worktree_path: str) -> bool:
+    if not isinstance(row_cwd, str) or not row_cwd:
+        return False
+    norm_cwd = _norm_path(row_cwd)
+    norm_wt = _norm_path(worktree_path)
+    return norm_cwd == norm_wt or norm_cwd.startswith(norm_wt + os.sep)
+
+
+def _parse_venue(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw:
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                return parsed
+        except ValueError:
+            pass
+    return {}
+
+
+def _pane_candidate_matches(row: dict[str, Any], req: ShutdownLiveSessionRequest) -> bool:
+    # Guard against delayed pane exit retiring a replacement session that started later.
+    if req.pane_ended_at is not None:
+        reg_at = row.get("registered_at")
+        if isinstance(reg_at, (int, float)) and float(reg_at) > req.pane_ended_at:
+            return False
+    # Guard against cross-project worktree_id collisions via worktree_path.
+    if req.worktree_path and not _path_matches(row.get("cwd"), req.worktree_path):
+        return False
+    # Guard against mux incarnation / pane mismatch when venue carries mux fields.
+    venue = _parse_venue(row.get("venue"))
+    if req.mux_session:
+        v_mux = venue.get("mux_session") or venue.get("session_name")
+        if isinstance(v_mux, str) and v_mux and v_mux != req.mux_session:
+            return False
+    if req.session_incarnation:
+        v_inc = venue.get("session_incarnation") or venue.get("native_session_incarnation")
+        if isinstance(v_inc, str) and v_inc and v_inc != req.session_incarnation:
+            return False
+    if req.pane_id:
+        v_pane = venue.get("pane_id")
+        if isinstance(v_pane, str) and v_pane and v_pane != req.pane_id:
+            return False
+    return True
+
+
+def _emit_ended_and_drop(
+    request: Request,
+    *,
+    session_id: str,
+    worktree_id: str | None,
+    reason: str,
+    exit_code: int | None,
+    source: str,
+) -> None:
+    ended_seq: int | None = None
+    store = getattr(request.app.state, "live_event_store", None)
+    if store is not None:
+        ev_log = store.get(session_id)
+        if ev_log is not None:
+            end_payload: dict[str, Any] = {"reason": reason, "source": source}
+            if exit_code is not None:
+                end_payload["exit_code"] = exit_code
+            if worktree_id:
+                end_payload["worktree_id"] = worktree_id
+            evt = ev_log.append("session_ended", end_payload)
+            ended_seq = evt.id
+        for sid in store.ids_of(session_id) or [session_id]:
+            store.drop(sid)
+    fed_spoke = getattr(request.app.state, "federation_spoke", None)
+    notify = getattr(fed_spoke, "notify_live_session_ended", None)
+    if callable(notify):
+        notify(
+            session_id,
+            worktree_id=worktree_id,
+            reason=reason,
+            exit_code=exit_code,
+            source=source,
+            seq=ended_seq,
+        )
 
 
 def finish_live_session(
@@ -48,55 +142,72 @@ def finish_live_session(
     exit_code: int | None = None,
     source: str = "extension",
     worktree_id: str | None = None,
+    pane_req: ShutdownLiveSessionRequest | None = None,
 ) -> dict[str, Any]:
-    """Deregister a live session, emit terminal ``session_ended``, and notify federation."""
-    _require_finite_start(process_started_at)
+    """Deregister an exact live session, emit terminal ``session_ended``, and notify federation."""
+    _require_finite(process_started_at, "process_started_at")
     db = _db(request)
-    row = db.get_live_session(session_id)
-    if row is None and (worktree_id or source == "pane_lifecycle"):
-        lookup_handle = worktree_id or session_id
-        row = db.resolve_live_session(lookup_handle, now=time.time())
-    target_sid = (
-        row["session_id"] if isinstance(row, dict) and row.get("session_id") else session_id
-    )
-    resolved_wt = (
-        (row.get("worktree_id") if isinstance(row, dict) else None)
-        or worktree_id
-    )
-    # Only the call that deletes the exact registration drops the represented
-    # log and emits terminal session_ended: a late DELETE/shutdown through a
-    # retired id (or one that lost a race with a rollover) deletes nothing and
-    # must not drop or terminate the live successor's log.
-    deleted = db.deregister_live_session(
-        target_sid, pid=pid, process_started_at=process_started_at
-    )
-    ended_seq: int | None = None
-    store = getattr(request.app.state, "live_event_store", None)
-    if store is not None and deleted:
-        ev_log = store.get(target_sid)
-        if ev_log is not None:
-            end_payload: dict[str, Any] = {"reason": reason, "source": source}
-            if exit_code is not None:
-                end_payload["exit_code"] = exit_code
-            if resolved_wt:
-                end_payload["worktree_id"] = resolved_wt
-            evt = ev_log.append("session_ended", end_payload)
-            ended_seq = evt.id
-        for sid in store.ids_of(target_sid) or [target_sid]:
-            store.drop(sid)
-    if deleted:
-        fed_spoke = getattr(request.app.state, "federation_spoke", None)
-        notify = getattr(fed_spoke, "notify_live_session_ended", None)
-        if callable(notify):
-            notify(
-                target_sid,
-                worktree_id=resolved_wt if isinstance(resolved_wt, str) else None,
+
+    if source == "pane_lifecycle" and pane_req is not None:
+        _require_finite(pane_req.pane_ended_at, "pane_ended_at")
+        # Require at least worktree_path or exact mux identity before matching by worktree_id.
+        if not (
+            pane_req.worktree_path
+            or pane_req.mux_session
+            or pane_req.session_incarnation
+            or pane_req.pane_id
+        ):
+            return {"ok": True, "session_id": session_id, "ended": False}
+        wt_lookup = pane_req.worktree_id or session_id
+        rows = db.list_live_sessions(worktree_id=wt_lookup, include_dead=False)
+        matched = [r for r in rows if _pane_candidate_matches(r, pane_req)]
+        if len(matched) != 1:
+            return {"ok": True, "session_id": session_id, "ended": False}
+        row = matched[0]
+        target_sid = str(row["session_id"])
+        row_pid = row.get("pid") if isinstance(row.get("pid"), int) else None
+        row_started = (
+            float(row["process_started_at"])
+            if isinstance(row.get("process_started_at"), (int, float))
+            else None
+        )
+        deleted = db.deregister_live_session(
+            target_sid, pid=row_pid, process_started_at=row_started
+        )
+        if deleted:
+            wt = row.get("worktree_id")
+            _emit_ended_and_drop(
+                request,
+                session_id=target_sid,
+                worktree_id=wt if isinstance(wt, str) else wt_lookup,
                 reason=reason,
                 exit_code=exit_code,
                 source=source,
-                seq=ended_seq,
             )
-    return {"ok": True, "session_id": target_sid, "ended": bool(deleted)}
+        return {"ok": True, "session_id": target_sid, "ended": bool(deleted)}
+
+    # Exact-row semantics for DELETE and extension /shutdown: never follow
+    # retired rollover aliases to delete a live successor!
+    exact_row = db.get_live_session(session_id)
+    is_exact = isinstance(exact_row, dict) and exact_row.get("session_id") == session_id
+    resolved_wt = (
+        exact_row.get("worktree_id")
+        if is_exact and isinstance(exact_row, dict)
+        else worktree_id
+    )
+    deleted = db.deregister_live_session(
+        session_id, pid=pid, process_started_at=process_started_at
+    )
+    if deleted:
+        _emit_ended_and_drop(
+            request,
+            session_id=session_id,
+            worktree_id=resolved_wt if isinstance(resolved_wt, str) else None,
+            reason=reason,
+            exit_code=exit_code,
+            source=source,
+        )
+    return {"ok": True, "session_id": session_id, "ended": bool(deleted)}
 
 
 @router.post("/{session_id}/shutdown")
@@ -116,4 +227,5 @@ async def shutdown_live_session(
         exit_code=payload.exit_code,
         source=payload.source,
         worktree_id=payload.worktree_id,
+        pane_req=payload if payload.source == "pane_lifecycle" else None,
     )
