@@ -629,9 +629,8 @@ def _execute_runtime_step(step: update_runtime_plan.RuntimeUpdateStep) -> str:
         parsed_budget = float(raw_budget) if raw_budget else None
     except ValueError:
         parsed_budget = None
-    if parsed_budget is not None and 0 < parsed_budget <= 3600:
-        argv.extend(("--budget-seconds", raw_budget))
-        maintenance_timeout = min(3600.0, parsed_budget + 30.0)
+    if parsed_budget is not None and 0 < parsed_budget <= 7200:
+        maintenance_timeout = parsed_budget + 30.0
     try:
         result = run_caller_owned(
             argv, cwd=contexts[0], env=environment, timeout=maintenance_timeout,

@@ -266,6 +266,7 @@ def _default_request(
     *,
     timeout: float = DEFAULT_CALL_TIMEOUT_SECONDS,
     stage: str = "maintenance",
+    deadline: float | None = None,
 ) -> dict[str, Any]:
     try:
         result = _worktrees.run_caller_owned(
@@ -273,10 +274,15 @@ def _default_request(
             max_stdout_bytes=1024 * 1024, max_stderr_bytes=65536,
         )
     except subprocess.TimeoutExpired as error:
-        raise _BudgetExhausted(
-            stage,
-            f"budget-exhausted during {stage} after {timeout:g}s: installed SSH runtime selection is preserved; "
-            "rerun 'agent-ssh driver-dependencies --apply' to complete dependency maintenance",
+        if deadline is not None and time.monotonic() >= deadline:
+            raise _BudgetExhausted(
+                stage,
+                f"budget-exhausted during {stage} after {timeout:g}s: installed SSH runtime selection is preserved; "
+                "rerun 'agent-ssh driver-dependencies --apply' to complete dependency maintenance",
+            ) from error
+        raise driver.DriverError(
+            f"installation owner timed out during {stage} after {timeout:g}s; "
+            "installed SSH runtime selection is preserved"
         ) from error
     try:
         report = json.loads(result.stdout)
@@ -316,7 +322,10 @@ def _call_request(
 ) -> dict[str, Any]:
     timeout = _remaining_budget(deadline, stage)
     if _request is _default_request:
-        return _default_request(command, environment, cwd, arguments, timeout=timeout, stage=stage)
+        return _default_request(
+            command, environment, cwd, arguments,
+            timeout=timeout, stage=stage, deadline=deadline,
+        )
     return _request(command, environment, cwd, arguments)
 
 
@@ -330,7 +339,9 @@ def _default_maintain(
 ) -> tuple[dict[str, Any], bool]:
     attempted = False
     try:
+        _remaining_budget(deadline, "selection")
         requested = selected_dependencies(cwd, machines)
+        _remaining_budget(deadline, "selection")
         if not requested:
             return driver.make_result("ready", "no selected driver runtime dependencies"), attempted
         command, environment = repair_command()
