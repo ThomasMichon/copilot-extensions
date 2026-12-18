@@ -9,6 +9,7 @@ import posixpath
 import socket
 import time
 import uuid
+from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -16,15 +17,26 @@ import httpx
 from .federation_config import FederationSpokeConfig, build_federation_auth_headers
 from .federation_freshness import supports_freshness
 from .federation_freshness_publisher import CoveragePublisher
+from .federation_local_snapshot import local_agents, local_owned_worktrees
+from .federation_snapshot_replay import (
+    LegacySnapshotReplay,
+    collection_deltas,
+    live_registration_visible,
+    supersede_live_endings,
+)
 from .federation_spoke_client import FederationSpokeClient
 from .federation_wire import (
+    CollectionStatus,
+    DeltaKind,
     HelloAckFrame,
     LiveSessionEventFrame,
     RpcRequestFrame,
     RpcResponseFrame,
     SessionEventFrame,
+    SnapshotCompleteness,
     SnapshotFrame,
     StateDeltaFrame,
+    supports_collection_snapshots,
 )
 
 if TYPE_CHECKING:
@@ -144,6 +156,9 @@ class FederationSpokeRuntime:
 
         self._last_snapshot_at: float = 0.0
         self._snapshot_pending = False
+        self._collection_snapshots = False
+        self._last_completeness: SnapshotCompleteness | None = None
+        self._legacy_replay = LegacySnapshotReplay()
         self._connection_generation = 0
         self._prev_agents: dict[str, dict[str, Any]] = {}
         self._prev_worktrees: dict[str, dict[str, Any]] = {}
@@ -373,6 +388,8 @@ class FederationSpokeRuntime:
         )
         if not delta_ok:
             return False
+        if not self._collection_snapshots:
+            self._legacy_replay.remember("live_session", {session_id: None}, {})
         self._prev_live_sessions.pop(session_id, None)
         # Retain ending session metadata/log until delivery is confirmed via reconnect
         # cursor reconciliation (or bounded eviction) so a drop after enqueue still replays.
@@ -388,6 +405,7 @@ class FederationSpokeRuntime:
         exit_code: int | None = None,
         source: str = "live_sessions",
         seq: int | None = None,
+        registered_at: float | None = None,
     ) -> None:
         """Retain ending log across outages, drain pending output, then push session_ended."""
         live_store = getattr(self._app.state, "live_event_store", None)
@@ -395,8 +413,8 @@ class FederationSpokeRuntime:
         existing = self._ending_live_sessions.get(session_id)
         if ev_log is None and isinstance(existing, dict):
             ev_log = existing.get("ev_log")
+        row = self._prev_live_sessions.get(session_id)
         if worktree_id is None:
-            row = self._prev_live_sessions.get(session_id)
             row_wt = row.get("worktree_id") if isinstance(row, dict) else None
             if isinstance(row_wt, str):
                 worktree_id = row_wt
@@ -410,11 +428,15 @@ class FederationSpokeRuntime:
             "terminal_seq": None,
             "ended_emitted": False,
             "enqueued_all": False,
+            "registered_at": registered_at if registered_at is not None else (row or {}).get(
+                "registered_at",
+            ),
         }
         if len(self._ending_live_sessions) >= 256 and session_id not in self._ending_live_sessions:
             oldest = next(iter(self._ending_live_sessions))
             self._ending_live_sessions.pop(oldest, None)
         self._ending_live_sessions[session_id] = pending
+        self._legacy_replay.invalidate_upsert("live_session", session_id)
         if not self.client.connected:
             return
         finished = self._drain_ending_live_session(session_id, pending)
@@ -523,69 +545,11 @@ class FederationSpokeRuntime:
         except ValueError as exc:
             raise RuntimeError(f"Local snapshot GET {path} returned invalid JSON") from exc
 
-    async def collect_snapshot(self) -> SnapshotFrame:
-        """Capture an authoritative point-in-time snapshot of this spoke's local state.
-
-        Raises ``RuntimeError`` if any required local collection fails to load so
-        a transient error never publishes false empty collections / removals.
-        """
-        agents_raw = await self._local_get_json(
-            "/api/v1/agents", params={"require_complete": "true"}
-        )
-        worktrees_raw = await self._local_get_json("/api/v1/worktrees")
+    async def _managed_session_rows(self) -> list[dict[str, Any]]:
+        deferred = getattr(self._app.state, "deferred_cold_start", None)
+        if deferred is not None and not deferred.loaded:
+            raise RuntimeError("local managed session inventory is not loaded")
         sessions_raw = await self._local_get_json("/api/v1/sessions")
-        live_raw = await self._local_get_json("/api/v1/live-sessions")
-
-        if not isinstance(agents_raw, dict) or not isinstance(agents_raw.get("agents"), list):
-            raise RuntimeError("Invalid /api/v1/agents snapshot payload")
-        incomplete_ns = agents_raw.get("incomplete_namespaces")
-        if isinstance(incomplete_ns, list) and incomplete_ns:
-            raise RuntimeError(
-                f"Incomplete /api/v1/agents snapshot: incomplete_namespaces={incomplete_ns!r}"
-            )
-        agents = [dict(a) for a in agents_raw["agents"] if isinstance(a, dict)]
-
-        worktrees: list[dict[str, Any]] = []
-        if not isinstance(worktrees_raw, dict):
-            raise RuntimeError("Invalid /api/v1/worktrees snapshot payload")
-        top_completeness = worktrees_raw.get("completeness")
-        if top_completeness is not None and top_completeness != "complete":
-            raise RuntimeError(
-                f"Incomplete /api/v1/worktrees snapshot: completeness={top_completeness!r}"
-            )
-        discovery = worktrees_raw.get("discovery")
-        if discovery is not None:
-            if not isinstance(discovery, dict) or discovery.get("completeness") != "complete":
-                raise RuntimeError(
-                    f"Incomplete /api/v1/worktrees discovery: {discovery!r}"
-                )
-            sources = discovery.get("sources")
-            if isinstance(sources, dict):
-                for src_name, src_meta in sources.items():
-                    if (
-                        isinstance(src_meta, dict)
-                        and src_meta.get("completeness") not in (None, "complete")
-                    ):
-                        raise RuntimeError(
-                            f"Incomplete /api/v1/worktrees source {src_name!r}: {src_meta!r}"
-                        )
-        groups = worktrees_raw.get("groups")
-        if isinstance(groups, dict):
-            if discovery is None:
-                raise RuntimeError("Missing discovery metadata in /api/v1/worktrees snapshot")
-            for agent_name, items in groups.items():
-                if not isinstance(items, list):
-                    continue
-                for entry in items:
-                    if isinstance(entry, dict):
-                        enriched = dict(entry)
-                        enriched.setdefault("agent", agent_name)
-                        worktrees.append(enriched)
-        elif isinstance(worktrees_raw.get("worktrees"), list):
-            worktrees = [dict(w) for w in worktrees_raw["worktrees"] if isinstance(w, dict)]
-        else:
-            raise RuntimeError("Missing groups/worktrees in /api/v1/worktrees snapshot")
-
         if not isinstance(sessions_raw, dict) or not isinstance(
             sessions_raw.get("sessions"), list
         ):
@@ -599,7 +563,7 @@ class FederationSpokeRuntime:
         sessions: list[dict[str, Any]] = []
         for s in sessions_raw["sessions"]:
             if not isinstance(s, dict):
-                continue
+                raise RuntimeError("Invalid managed session snapshot row")
             row = dict(s)
             sid = row.get("session_id") or row.get("id")
             if isinstance(sid, str):
@@ -614,7 +578,10 @@ class FederationSpokeRuntime:
                     if isinstance(cid, str) and cid:
                         row["continuity_id"] = cid
             sessions.append(row)
+        return sessions
 
+    async def _live_session_rows(self) -> list[dict[str, Any]]:
+        live_raw = await self._local_get_json("/api/v1/live-sessions")
         if not isinstance(live_raw, dict) or not isinstance(
             live_raw.get("live_sessions"), list
         ):
@@ -623,7 +590,7 @@ class FederationSpokeRuntime:
         live_sessions: list[dict[str, Any]] = []
         for ls in live_raw["live_sessions"]:
             if not isinstance(ls, dict):
-                continue
+                raise RuntimeError("Invalid live session snapshot row")
             row = dict(ls)
             sid = row.get("session_id") or row.get("id")
             if live_store is not None and isinstance(sid, str):
@@ -633,21 +600,60 @@ class FederationSpokeRuntime:
                     if isinstance(cid, str) and cid:
                         row["continuity_id"] = cid
             live_sessions.append(row)
+        return live_sessions
 
+    async def _observe_collection(
+        self, name: str, reader: Callable[[], Awaitable[list[dict[str, Any]]]],
+        keys: tuple[str, ...],
+    ) -> tuple[list[dict[str, Any]], CollectionStatus]:
+        try:
+            rows = await asyncio.wait_for(reader(), timeout=_LOCAL_SNAPSHOT_TIMEOUT_S)
+            if len(_index_rows(rows, keys)) != len(rows):
+                raise ValueError("unidentifiable or duplicate snapshot rows")
+        except Exception as exc:
+            log.debug("Federation collection %s incomplete (%s)", name, type(exc).__name__)
+            return [], "incomplete"
+        return rows, "complete"
+
+    async def collect_snapshot(self) -> SnapshotFrame:
+        """Observe each local source independently; failure is not absence."""
+        (agents, a), (worktrees, w), (sessions, s), (live_sessions, live) = await asyncio.gather(
+            self._observe_collection("agents", lambda: local_agents(self._app), ("name",)),
+            self._observe_collection(
+                "worktrees", lambda: local_owned_worktrees(self._app), ("id", "worktree_id"),
+            ),
+            self._observe_collection(
+                "sessions", self._managed_session_rows, ("session_id", "id"),
+            ),
+            self._observe_collection(
+                "live_sessions", self._live_session_rows, ("session_id", "id"),
+            ),
+        )
         return SnapshotFrame(
             spoke_id=self.spoke_id,
             epoch=self.epoch,
             agents=agents,
             worktrees=worktrees,
             sessions=sessions,
-            live_sessions=live_sessions,
+            live_sessions=[
+                row for row in live_sessions
+                if live_registration_visible(
+                    row,
+                    self._ending_live_sessions.get(_item_key(row, ("session_id", "id")) or ""),
+                )
+            ],
             cursors=dict(self._session_cursors),
             live_cursors=dict(self._live_cursors),
+            completeness=SnapshotCompleteness(
+                agents=a, worktrees=w, sessions=s, live_sessions=live,
+            ),
         )
 
     async def _handle_connected(self, ack: HelloAckFrame) -> None:
         self._connection_generation += 1
+        self._legacy_replay.pending.clear()
         negotiated = supports_freshness(ack.capabilities or {})
+        self._collection_snapshots = supports_collection_snapshots(ack.capabilities)
         self._freshness.attach(enabled=negotiated)
         self._snapshot_pending = negotiated
         # Align watermarks before waking the bounded event pump.
@@ -685,47 +691,41 @@ class FederationSpokeRuntime:
         snap = await self.collect_snapshot()
         if generation != self._connection_generation:
             return
-        self._prev_agents = _index_rows(snap.agents, ("name",))
-        self._prev_worktrees = _index_rows(snap.worktrees, ("id", "worktree_id"))
-        self._prev_sessions = _index_rows(snap.sessions, ("session_id", "id"))
-        self._prev_live_sessions = _index_rows(snap.live_sessions, ("session_id", "id"))
-        self._last_snapshot_at = time.monotonic()
-        if self.client.enqueue_frame(snap):
-            self._snapshot_pending = False
-            self._event_wake.set()
+        self._publish_snapshot(snap)
 
-    def _emit_collection_deltas(
-        self,
-        kind: Any,
-        previous: dict[str, dict[str, Any]],
-        current: dict[str, dict[str, Any]],
-    ) -> None:
-        for key, item in current.items():
-            if previous.get(key) != item:
-                self.client.enqueue_frame(
-                    StateDeltaFrame(
-                        spoke_id=self.spoke_id,
-                        epoch=self.epoch,
-                        kind=kind,
-                        action="upsert",
-                        key=key,
-                        item=item,
-                    )
-                )
-        for key in list(previous):
-            if key not in current:
-                self.client.enqueue_frame(
-                    StateDeltaFrame(
-                        spoke_id=self.spoke_id,
-                        epoch=self.epoch,
-                        kind=kind,
-                        action="remove",
-                        key=key,
-                    )
-                )
+    def _publish_snapshot(self, snap: SnapshotFrame) -> None:
+        completeness = snap.completeness
+        if (
+            not self._collection_snapshots and completeness is not None
+            and "incomplete" in completeness.model_dump().values()
+        ):
+            # A legacy hub treats missing snapshot rows as authoritative deletes.
+            self._publish_collection_deltas(snap, replay=True)
+            self._advance_legacy_replay()
+            self._last_snapshot_at = time.monotonic()
+            return
+        outbound = snap if self._collection_snapshots else snap.model_dump(
+            mode="json", exclude={"completeness"},
+        )
+        if not self.client.enqueue_frame(outbound):
+            return
+        self._publish_collection_deltas(snap, emit=False)
+        self._last_completeness = completeness
+        self._last_snapshot_at = time.monotonic()
+        self._snapshot_pending = False
+        self._event_wake.set()
+
+    def _advance_legacy_replay(self) -> None:
+        self._drain_live_endings()
+        self._snapshot_pending = not self._legacy_replay.drain(self.client)
+        if not self._snapshot_pending:
+            self._event_wake.set()
 
     async def _sync_once(self) -> None:
         if not self.client.connected:
+            return
+        if self._legacy_replay.pending:
+            self._advance_legacy_replay()
             return
         now = time.monotonic()
         periodic_due = (
@@ -740,18 +740,44 @@ class FederationSpokeRuntime:
         snap = await self.collect_snapshot()
         if generation != self._connection_generation:
             return
-        cur_agents = _index_rows(snap.agents, ("name",))
-        cur_worktrees = _index_rows(snap.worktrees, ("id", "worktree_id"))
-        cur_sessions = _index_rows(snap.sessions, ("session_id", "id"))
-        cur_live = _index_rows(snap.live_sessions, ("session_id", "id"))
-        self._emit_collection_deltas("agent", self._prev_agents, cur_agents)
-        self._emit_collection_deltas("worktree", self._prev_worktrees, cur_worktrees)
-        self._emit_collection_deltas("session", self._prev_sessions, cur_sessions)
-        self._emit_collection_deltas("live_session", self._prev_live_sessions, cur_live)
-        self._prev_agents = cur_agents
-        self._prev_worktrees = cur_worktrees
-        self._prev_sessions = cur_sessions
-        self._prev_live_sessions = cur_live
+        if self._collection_snapshots and snap.completeness != self._last_completeness:
+            self._publish_snapshot(snap)
+        else:
+            self._publish_collection_deltas(snap)
+
+    def _publish_collection_deltas(
+        self, snap: SnapshotFrame, *, replay: bool = False, emit: bool = True,
+    ) -> None:
+        states = snap.completeness.model_dump() if snap.completeness is not None else {}
+        collections: tuple[tuple[str, DeltaKind, dict[str, dict[str, Any]], tuple[str, ...]], ...]
+        collections = (
+            ("agents", "agent", self._prev_agents, ("name",)),
+            ("worktrees", "worktree", self._prev_worktrees, ("id", "worktree_id")),
+            ("sessions", "session", self._prev_sessions, ("session_id", "id")),
+            ("live_sessions", "live_session", self._prev_live_sessions, ("session_id", "id")),
+        )
+        for name, kind, prev, keys in collections:
+            if states.get(name) == "incomplete":
+                continue
+            current = _index_rows(getattr(snap, name), keys)
+            if kind == "live_session":
+                supersede_live_endings(current, self._ending_live_sessions, self._live_continuities)
+            retained = (
+                None if self._collection_snapshots
+                else self._legacy_replay.remember(kind, prev, current)
+            )
+            if emit:
+                frames = collection_deltas(
+                    self.spoke_id, self.epoch, kind, prev, current,
+                    replay=replay, retained=retained if replay else None,
+                )
+                if replay:
+                    self._legacy_replay.extend(frames)
+                else:
+                    for frame in frames:
+                        self.client.enqueue_frame(frame)
+            prev.clear()
+            prev.update(current)
 
     async def _sync_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -784,6 +810,7 @@ class FederationSpokeRuntime:
         self._live_cursors.clear()
         self._session_continuities.clear()
         self._live_continuities.clear()
+        self._legacy_replay.reset_epoch()
         self.client.request_epoch_rotation(new_epoch)
 
     def _read_bounded_events(self, ev_log: Any, after: int) -> list[Any]:
@@ -857,16 +884,12 @@ class FederationSpokeRuntime:
             if isinstance(latest, int) and self._session_cursors.get(sid, 0) < latest:
                 more_pending = True
 
-        for sid, pending in list(self._ending_live_sessions.items()):
-            if pending.get("enqueued_all"):
-                continue
-            if not self._drain_ending_live_session(sid, pending):
-                more_pending = True
+        more_pending = self._drain_live_endings() or more_pending
 
         live_store = getattr(self._app.state, "live_event_store", None)
         if live_store is not None:
             for sid, row in list(self._prev_live_sessions.items()):
-                if sid in self._ending_live_sessions:
+                if not live_registration_visible(row, self._ending_live_sessions.get(sid)):
                     continue
                 ev_log = live_store.get(sid)
                 if ev_log is None:
@@ -905,6 +928,15 @@ class FederationSpokeRuntime:
                     more_pending = True
 
         return more_pending
+
+    def _drain_live_endings(self) -> bool:
+        retry = False
+        for sid, pending in list(self._ending_live_sessions.items()):
+            if not pending.get("enqueued_all") and not self._drain_ending_live_session(
+                sid, pending,
+            ):
+                retry = True
+        return retry
 
     async def _event_pump_loop(self) -> None:
         while not self._stop_event.is_set():

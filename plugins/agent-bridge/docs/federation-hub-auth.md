@@ -42,3 +42,25 @@ the installed version and reviewing readiness, use the normal Bridge
 service lifecycle to load the new configuration. To roll back, add
 `--remove` with the same file, preview and apply, then converge the service
 through its normal lifecycle. Removal refuses if the enrollment has changed.
+
+## Snapshot completeness
+
+The spoke observes only its local configuration, worktree sources, managed
+sessions, and live registration owner. It does not run fleet discovery to
+build a federation snapshot. Registered local repositories can supply
+worktree inventory without becoming spawn agents. Inventory freshness remains a separate advisory
+signal and is not proof that cached membership is current.
+
+Peers negotiate `collection_snapshots: 1` in the federation hello. A
+negotiated snapshot identifies each collection as `complete` or `incomplete`.
+The hub replaces only complete collections; an incomplete one preserves its
+last same-epoch data and reports incomplete in the spoke summary. A newly
+connected scope starts incomplete until it supplies its first observation.
+An authenticated epoch change still withdraws the previous epoch's ownership.
+An older hub gets the legacy complete snapshot or existing state deltas for
+healthy collections; it never receives a partial replacement frame and
+cannot expose the new completeness indicators. During partial legacy
+publication, a bounded same-epoch set of observed removals is replayed on
+reconnect or queue overflow. The spoke resumes replay in batches as queue
+space becomes available rather than restarting it. A complete legacy snapshot reconciles any
+remaining removals.

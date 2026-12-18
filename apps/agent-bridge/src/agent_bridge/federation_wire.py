@@ -7,6 +7,15 @@ from typing import Annotated, Any, Literal, Union
 
 from pydantic import BaseModel, Field, TypeAdapter, model_validator
 
+COLLECTION_SNAPSHOTS = "collection_snapshots"
+COLLECTION_SNAPSHOTS_VERSION = 1
+CollectionStatus = Literal["complete", "incomplete"]
+
+
+def supports_collection_snapshots(capabilities: dict[str, Any] | None) -> bool:
+    value = (capabilities or {}).get(COLLECTION_SNAPSHOTS)
+    return type(value) is int and value == COLLECTION_SNAPSHOTS_VERSION
+
 FEDERATION_PROTOCOL_VERSION = 1
 FEDERATION_CAPABILITY = "agent_bridge_federation"
 FEDERATION_CAPABILITY_VERSION = 1
@@ -68,6 +77,15 @@ class HelloAckFrame(BaseModel):
     capabilities: dict[str, Any] | None = None
 
 
+class SnapshotCompleteness(BaseModel):
+    model_config = {"extra": "forbid", "frozen": True}
+
+    agents: CollectionStatus
+    worktrees: CollectionStatus
+    sessions: CollectionStatus
+    live_sessions: CollectionStatus
+
+
 class SnapshotFrame(BaseModel):
     type: Literal["snapshot"] = "snapshot"
     spoke_id: str = Field(min_length=1)
@@ -80,6 +98,7 @@ class SnapshotFrame(BaseModel):
     pending_prompts: dict[str, list[dict[str, Any]]] = Field(default_factory=dict)
     cursors: dict[str, int] = Field(default_factory=dict)
     live_cursors: dict[str, int] = Field(default_factory=dict)
+    completeness: SnapshotCompleteness | None = None
     ts: float = Field(default_factory=time.time)
 
 
