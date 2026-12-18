@@ -1693,9 +1693,11 @@ async def test_queued_full_crawl_local_read_after_semaphore_admission_wins_over_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("fleet_publishes_first", [False, True])
 async def test_in_flight_recovery_probe_refusal_does_not_overwrite_recovered_local_evidence(
     metadata_boundary: Any,
     monkeypatch: pytest.MonkeyPatch,
+    fleet_publishes_first: bool,
 ) -> None:
     import asyncio
     import time
@@ -1823,15 +1825,24 @@ async def test_in_flight_recovery_probe_refusal_does_not_overwrite_recovered_loc
         release_remote1.set()
         await asyncio.wait_for(remote2_started.wait(), timeout=2.0)
 
-        # Complete the local recovery probe first (closes the circuit & publishes fresh rows).
-        release_local.set()
-        await asyncio.wait_for(local_task, timeout=2.0)
-        assert not cache._refresh.source_suppressed("local-demo")
+        if fleet_publishes_first:
+            # Fleet batch publishes its probing=True refusal BEFORE the local probe finishes;
+            # the refusal must not advance read ordering or cause the probe to be discarded.
+            release_remote2.set()
+            await asyncio.wait_for(full_task, timeout=2.0)
+            release_local.set()
+            await asyncio.wait_for(local_task, timeout=2.0)
+            assert not cache._refresh.source_suppressed("local-demo")
+        else:
+            # Complete the local recovery probe first (closes the circuit & publishes fresh rows).
+            release_local.set()
+            await asyncio.wait_for(local_task, timeout=2.0)
+            assert not cache._refresh.source_suppressed("local-demo")
 
-        # Now release remote-second; full_task's buffered source-circuit-open refusal (T2 > T1)
-        # must NOT overwrite the recovered healthy local evidence.
-        release_remote2.set()
-        await asyncio.wait_for(full_task, timeout=2.0)
+            # Now release remote-second; full_task's buffered source-circuit-open refusal (T2 > T1)
+            # must NOT overwrite the recovered healthy local evidence.
+            release_remote2.set()
+            await asyncio.wait_for(full_task, timeout=2.0)
         after = await inventory(bound.request, local_only=True, project="demo-project")
         assert after["complete"] is True
         assert after["sources"]["worktrees"]["freshness"] == "fresh"

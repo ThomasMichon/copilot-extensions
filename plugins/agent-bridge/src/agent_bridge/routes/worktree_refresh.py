@@ -671,7 +671,9 @@ class WorktreeRefreshOwner:
                     name, reason, type(result).__name__,
                 )
                 errors[name] = reason
-                if source_started is not None:
+                # An admission refusal performed no read and must never advance
+                # the read-start watermark ahead of an in-flight recovery probe.
+                if source_started is not None and reason != "source-circuit-open":
                     self._source_read_started[name] = source_started
                 continue
             diagnostic = getattr(result, "diagnostic", None)
