@@ -17,7 +17,9 @@ from agent_worktrees import (
     claims_cli,
     claims_owner,
     derived_claims_cli,
+    locks,
     resident_recovery,
+    status_monitor_runtime,
     tracking,
     tracking_claim_write,
     tracking_claims,
@@ -125,20 +127,58 @@ def test_conditional_release_locks_the_pins_and_preserves_already_released(
     assert len(calls) == 1
 
 
-def test_conditional_release_does_not_use_an_old_or_newly_started_writer(
-    monkeypatch: pytest.MonkeyPatch,
+def test_conditional_release_stays_local_with_a_version_six_writer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def attest_writer(verb: str, args: dict[str, Any], **transport: Any) -> dict[str, Any]:
-        assert verb == "claim_settle"
-        assert args["release_if_held"] is True
-        assert transport["min_version"] == 7
-        assert transport["ensure_monitor"] is None
-        return {"error": "fixture writer unavailable"}
+    path = _record(tmp_path)
+    record = tracking.load_record(path)
+    monkeypatch.setattr(
+        tracking_claim_write, "require_project_record_mutation", lambda _record: None,
+    )
+    monkeypatch.setattr(claim_history, "record_event", lambda **_kwargs: None)
+    monkeypatch.setattr(status_monitor_runtime, "_monitor_lock_path", lambda: tmp_path / "lock")
+    monkeypatch.setattr(status_monitor_runtime, "_status_monitor_enabled", lambda: True)
 
-    monkeypatch.setattr(tracking_write, "dispatch", attest_writer)
-    assert resident_recovery.dispatch_claim(
-        "claim_settle", {"release_if_held": "true"},
-    ).get("error") == "rejected"
-    assert resident_recovery.dispatch_claim(
-        "claim_settle", {"release_if_held": True},
-    ) == {"error": "fixture writer unavailable"}
+    def forbidden_wake() -> bool:
+        pytest.fail("dispatch tried to start another writer")
+
+    monkeypatch.setattr(status_monitor_runtime, "_ensure_status_monitor", forbidden_wake)
+    remote_calls: list[dict[str, Any]] = []
+
+    def version_six_writer(_kind: str, payload: dict[str, Any]) -> dict[str, Any]:
+        remote_calls.append(payload)
+        return {"ok": True, "via": "version-six"}
+
+    ordinary = {
+        "worktree_id": "wt-A", "yaml_path": str(path), "ref": REF, "disposition": "released",
+    }
+    conditional = {
+        **ordinary, "expected_kind": "task", "expected_record_nonce": record.creation_nonce,
+        "expected_claim_nonce": record.resources[0].claim_nonce, "release_if_held": True,
+    }
+    server = tracking_write.start_server(version_six_writer)
+    server.start()
+    try:
+        lock_data = {
+            **tracking_write.rendezvous_fields(server), "tracking_write_verbs": ["claim_settle"],
+            "tracking_write_verb_versions": {"claim_settle": 6},
+        }
+        monkeypatch.setattr(locks, "read_lock", lambda _path: lock_data)
+        assert resident_recovery.dispatch_claim("claim_settle", ordinary) == {
+            "ok": True, "via": "version-six",
+        }
+        for pin in ("expected_record_nonce", "expected_claim_nonce"):
+            result = resident_recovery.dispatch_claim(
+                "claim_settle", {**conditional, pin: "stale"},
+            )
+            assert result["error"] == "rejected"
+            assert tracking.load_record(path).resources[0].state == "active"
+        malformed = resident_recovery.dispatch_claim(
+            "claim_settle", {**conditional, "release_if_held": "true"},
+        )
+        assert malformed["error"] == "rejected"
+        assert resident_recovery.dispatch_claim("claim_settle", conditional)["ok"] is True
+        assert tracking.load_record(path).resources[0].state == "released"
+        assert remote_calls == [{"verb": "claim_settle", "args": ordinary}]
+    finally:
+        server.close()
