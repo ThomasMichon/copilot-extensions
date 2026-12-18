@@ -137,6 +137,26 @@ def test_unconfirmed_binding_is_not_censused_every_poll(native, capfd, monkeypat
     assert result["session_reason"] == "mux-binding-unconfirmed"
 
 
+def test_wait_recovers_when_exact_mux_binding_appears_after_initial_miss(
+    native: SimpleNamespace, capfd: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = [0.0]
+    original_binding = native.binding
+    native.record = _record("original")
+    native.binding = None
+
+    def sleep(seconds: float) -> None:
+        now[0] += seconds
+        native.binding = original_binding
+
+    monkeypatch.setattr(receipt.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(receipt.time, "sleep", sleep)
+    rc, result = _run(capfd, timeout=3, resume_session="original")
+    assert rc == 0 and result["session_wait"] == "confirmed"
+    assert result["session_id"] == "original" and native.bindings == 2
+    assert 2.0 <= now[0] < 3.0
+
+
 def test_head_change_during_census_is_not_confirmation(native, capfd, monkeypatch):
     native.record = _record("old")
     def binding(*args, **kwargs):

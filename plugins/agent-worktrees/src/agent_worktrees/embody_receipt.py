@@ -14,6 +14,8 @@ from yaml import YAMLError
 
 from . import checkout_hydration_auto, config as cfg, output, session_liveness, sessions, tracking
 
+_BINDING_RETRY_SECONDS = 2.0
+
 
 def wait_timeout(value: str) -> float:
     try:
@@ -50,13 +52,19 @@ def _observe(result: dict[str, Any], bindings: dict[Any, Any]) -> dict[str, Any]
         live = session_liveness.session_liveness(sid)
         if live != "live":
             return {**observation, "session_reason": f"native-{live}"}
-        # A single process/mux census per compatible live candidate, not per poll.
+        # A missing binding is not durable negative evidence. Rate-limit the
+        # census without ignoring a binding that appears later in the wait.
         key = (sid, entry.pane_id if entry else None)
-        if key not in bindings:
-            bindings[key] = sessions.mux_binding_for_session(
+        cached = bindings.get(key)
+        if key not in bindings or (isinstance(cached, float) and time.monotonic() >= cached):
+            binding = sessions.mux_binding_for_session(
                 sid, expected_session_name=result.get("session"),
             )
-        binding = bindings[key]
+            bindings[key] = (
+                binding if binding else time.monotonic() + _BINDING_RETRY_SECONDS
+            )
+        else:
+            binding = cached if isinstance(cached, dict) else None
         if not binding:
             return {**observation, "session_reason": "mux-binding-unconfirmed"}
         if (
