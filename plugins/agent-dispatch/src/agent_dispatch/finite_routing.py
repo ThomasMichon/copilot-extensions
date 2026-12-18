@@ -19,7 +19,7 @@ if TYPE_CHECKING:
     from .queue import TaskQueue
 
 
-def read_routing_task(conn: sqlite3.Connection, task_id: str) -> Task | None:
+def _routing_metadata_size(conn: sqlite3.Connection, task_id: str) -> int | None:
     size = conn.execute(
         "SELECT coalesce(length(cast(requires AS blob)),0) "
         "+ coalesce(length(cast(excludes AS blob)),0) "
@@ -34,9 +34,14 @@ def read_routing_task(conn: sqlite3.Connection, task_id: str) -> Task | None:
         "+ coalesce(length(cast(standing_charter AS blob)),0) "
         "FROM tasks WHERE id = ?", (task_id,),
     ).fetchone()
+    return int(size[0]) if size is not None else None
+
+
+def read_routing_task(conn: sqlite3.Connection, task_id: str) -> Task | None:
+    size = _routing_metadata_size(conn, task_id)
     if size is None:
         return None
-    if size[0] > 32 * 1024:
+    if size > 32 * 1024:
         raise TaskError("task routing metadata exceeds its preview budget")
     row = conn.execute(
         "SELECT id, substr(title,1,120) AS title, status, kind, repo, requires, excludes, labels, "
