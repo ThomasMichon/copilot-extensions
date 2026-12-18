@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import base64
 import json
+import os
+import shlex
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -551,6 +554,28 @@ def test_github_account_resolution_and_token_precedence(
     assert get_protocol_driver("github").protocol == "github"
     assert get_protocol_driver("gitea").protocol == "gitea"
     assert get_protocol_driver("azure-devops").protocol == "azure-devops"
+
+
+def test_token_command_preserves_quoted_entry_name(tmp_path: Path) -> None:
+    entry = "Example Space/CI Identity (author)"
+    fixture = tmp_path / "credential helper.py"
+    fixture.write_text(
+        "import sys\n"
+        f"assert sys.argv[1:] == {[entry, 'password', '--require-running']!r}\n"
+        "print('fixture-value')\n",
+        encoding="utf-8",
+    )
+    args = [sys.executable, str(fixture), entry]
+    prefix = " ".join(f'"{arg}"' for arg in args) if os.name == "nt" else shlex.join(args)
+    config = ResolvedRepoConfig(
+        repo="example/project",
+        protocol="gitea",
+        perspective="author",
+        token_command=f"{prefix} password --require-running",
+    )
+    result = resolve_driver_token(config)
+    assert result.value == "fixture-value"
+    assert result.auth_kind == "token"
 
 
 def test_review_fixes_cross_endpoint_isolation_and_binding_cache_reuse(
