@@ -23,6 +23,7 @@ from .cli_convergence import (
     sanitize_outbound_mentions,
 )
 from .cli_idempotency import IdempotencyLedger, ReconcileResult
+from .create_attribution import attributed_body
 from .dynamic_subscriptions import _normalize_api_base
 from .protocol_base import ProtocolError, strip_wip_title
 from .protocol_drivers import get_protocol_driver, resolve_driver_and_config
@@ -477,6 +478,7 @@ def run_create(
     watch_request: WatchRequest | None = None,
     state_root: Path | None = None,
     journal_claim: Callable[..., str | None] | None = None,
+    peer_prefix: Callable[[], list[str]] | None = None,
 ) -> int:
     json_mode = bool(getattr(args, "json", False))
     root = resolve_state_root(explicit=state_root)
@@ -638,6 +640,7 @@ def run_create(
 
         # Reconcile an existing open PR on the target head branch unless --new is set.
         existing_pr: dict[str, Any] | None = None
+        existing_status: dict[str, Any] | None = None
         if not getattr(args, "new", False) and not getattr(args, "no_open", False):
             try:
                 open_pulls = driver.list_pulls(repo, state="open", limit=100, config=config)
@@ -663,12 +666,19 @@ def run_create(
                 ):
                     continue
                 existing_pr = item
+                existing_status = cand_status
                 break
 
-        if existing_pr is None and not getattr(args, "no_open", False):
+        if not getattr(args, "no_open", False):
             try:
-                _validate_required_body_sections(eff_body, config.required_body_sections)
-            except ValueError:
+                if existing_pr is None:
+                    _validate_required_body_sections(eff_body, config.required_body_sections)
+                eff_body = attributed_body(
+                    args, config, cwd=cwd, worktree_id=worktree_id, head=source_head_sha,
+                    body=eff_body, existing=existing_status,
+                    peer_prefix=peer_prefix,
+                )
+            except (ValueError, RuntimeError, OSError):
                 if ledger is not None:
                     ledger.release_not_attempted(scope, raw_key, token)
                 raise

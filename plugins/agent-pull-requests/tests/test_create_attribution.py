@@ -1,0 +1,111 @@
+"""The native provider must receive source-owner evidence, never a guessed identity."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import subprocess
+from typing import Any
+
+import pytest
+
+from agent_pull_requests import __main__ as cli
+from agent_pull_requests import create_attribution, standalone_create_merge
+from test_standalone_cli import HEAD_SHA, _FakeDriver, _isolate_env
+
+RAW = f"<!-- agent-worktrees:source worktree=example machine=host session=test head={HEAD_SHA} -->"
+PUBLIC = "<!-- agent-worktrees:source codename=blue-gear-1234 -->"
+
+
+@pytest.fixture
+def checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _FakeDriver:
+    driver = _FakeDriver("gitea")
+    _isolate_env(tmp_path, monkeypatch, {"gitea": driver})
+    root = tmp_path / "checkout"
+    (root / ".git").mkdir(parents=True)
+    (root / ".git/config").write_text('[remote "origin"]\nurl = https://gitea.example.test/org/app.git\n')
+    home = tmp_path / "home"
+    monkeypatch.setenv("AGENT_WORKTREES_HOME", str(home / ".agent-worktrees"))
+    monkeypatch.delenv("AGENT_PULL_REQUESTS_PROJECT", raising=False)
+    (home / ".agent-worktrees").mkdir(exist_ok=True)
+    (home / ".agent-worktrees/repos.yaml").write_text(
+        "repos:\n  app:\n    remote: https://gitea.example.test/org/app.git\n",
+    )
+    tracking = home / ".app/worktrees"
+    tracking.mkdir(parents=True)
+    (tracking / "example.yaml").write_text(json.dumps({
+        "worktree_path": str(root), "worktree_id": "example", "repo": "app",
+    }))
+    (home / ".app/config.yaml").write_text("pr:\n  source_attribution: true\n")
+    monkeypatch.chdir(root)
+    monkeypatch.setattr(standalone_create_merge, "current_git_head_sha", lambda _: HEAD_SHA)
+    monkeypatch.setattr(standalone_create_merge, "current_git_branch", lambda _: "feature/topic")
+    monkeypatch.setattr(standalone_create_merge, "_effective_push_urls",
+                        lambda _, **kw: ["https://gitea.example.test/org/app.git"])
+    monkeypatch.setattr(standalone_create_merge, "git_push_branch", lambda *a, **kw: {})
+    monkeypatch.setattr(cli, "_best_effort_journal_pr_claim", lambda *a, **kw: None)
+    monkeypatch.setattr(cli, "_peer_prefix_factory", lambda: lambda: ["source-owner"])
+    return driver
+
+
+def _prepare(monkeypatch: pytest.MonkeyPatch, marker: str) -> None:
+    def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        assert argv == ["source-owner", "--project", "app", "attribution-prepare", "--json"]
+        assert kwargs["cwd"] == Path.cwd()
+        return subprocess.CompletedProcess(argv, 0, json.dumps({
+            "version": 1, "attributed": True, "marker": marker,
+        }))
+
+    monkeypatch.setattr(create_attribution, "run_command", run)
+
+
+def test_create_stamps_before_provider_write_and_key_replay(
+    checkout: _FakeDriver, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _prepare(monkeypatch, RAW)
+    args = ["create", "--title", "Change", "--body", "Intent", "--key", "example", "--json"]
+    assert cli.main(args) == 0
+    assert cli.main(args) == 0
+    assert [call["body"] for op, call in checkout.calls if op == "create_pull"] == [f"Intent\n\n{RAW}\n"]
+
+
+@pytest.mark.parametrize("marker", [PUBLIC, RAW.replace(HEAD_SHA, "b" * 40), RAW.replace("example", "foreign")])
+def test_bad_private_evidence_refuses_before_push(
+    checkout: _FakeDriver, monkeypatch: pytest.MonkeyPatch, marker: str,
+) -> None:
+    _prepare(monkeypatch, marker)
+    monkeypatch.setattr(standalone_create_merge, "git_push_branch", lambda *a, **kw: pytest.fail("pushed"))
+    assert cli.main(["create", "--title", "Change", "--json"]) == 2
+    assert not any(op == "create_pull" for op, _ in checkout.calls)
+
+
+def test_never_publish_raw_identity_in_codename_mode(
+    checkout: _FakeDriver, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    (tmp_path / "home/.app/config.yaml").write_text("pr:\n  source_attribution: codename\n")
+    _prepare(monkeypatch, RAW)
+    args = ["create", "--title", "Change", "--json"]
+    assert cli.main(args) == 2
+    _prepare(monkeypatch, PUBLIC)
+    assert cli.main(args) == 0
+    assert [call["body"] for op, call in checkout.calls if op == "create_pull"] == [PUBLIC + "\n"]
+
+
+@pytest.mark.parametrize("args", [
+    ["--no-attribution"], ["--head", "unverified"],
+    ["--protocol", "gitea", "--api-base", "https://other.example.test"],
+    ["--body", "Provided\n\n" + RAW],
+])
+def test_private_create_rejects_unverifiable_origin_before_push(
+    checkout: _FakeDriver, monkeypatch: pytest.MonkeyPatch, args: list[str],
+) -> None:
+    _prepare(monkeypatch, RAW)
+    monkeypatch.setattr(standalone_create_merge, "git_push_branch", lambda *a, **kw: pytest.fail("pushed"))
+    assert cli.main(["create", "--title", "Change", "--json", *args]) == 2
+    assert not any(op == "create_pull" for op, _ in checkout.calls)
+
+
+def test_disabled_policy_needs_no_source_peer(checkout: _FakeDriver, tmp_path: Path) -> None:
+    (tmp_path / "home/.app/config.yaml").write_text("pr:\n  source_attribution: false\n")
+    assert cli.main(["create", "--title", "Change", "--body", "Original", "--json"]) == 0
+    assert [call["body"] for op, call in checkout.calls if op == "create_pull"] == ["Original"]

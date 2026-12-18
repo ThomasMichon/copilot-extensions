@@ -382,6 +382,7 @@ def _cmd_create(args: argparse.Namespace) -> int:
         watch_request=_watch_request,
         state_root=_state_root(),
         journal_claim=_best_effort_journal_pr_claim,
+        peer_prefix=_peer_prefix_factory(),
     )
 
 
