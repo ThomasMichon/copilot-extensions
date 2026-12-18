@@ -95,7 +95,9 @@ argument, subprocess environment, and response screening applies to every
 resolved field. Before adding such a binding, verify
 `authenticated-curl-custom-headers-v1` in the executing runtime's
 `invocation-contract --json`; older runtimes reject policy containing this
-scheme.
+scheme. Keep the prior bindings document for rollback. Before downgrading an
+owner, restore compatible policy without the new record; do not activate the
+new document for consumers sharing an owner that does not advertise support.
 
 Basic permits an empty username or password (but not both), supporting API-key
 conventions. With an empty password, the username value is protected as the

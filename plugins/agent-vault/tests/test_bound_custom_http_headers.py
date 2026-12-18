@@ -56,6 +56,67 @@ def test_invalid_header_policy_is_rejected(
         read_bindings(policy)
 
 
+@pytest.mark.parametrize("field", ["username", "password"])
+@pytest.mark.parametrize("value", ["", "bad\rheader", "bad\nheader", "bad\0header", "caf\u00e9"])
+def test_unusable_fields_never_start_curl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsysbinary: pytest.CaptureFixture[bytes],
+    field: str, value: str,
+) -> None:
+    policy = tmp_path / "bindings.json"
+    url = "https://api.example.test/v1"
+    _policy(policy, url, _HEADERS)
+    monkeypatch.setattr(http, "binding_file", lambda: policy)
+    monkeypatch.setattr(http, "curl_binary", lambda: "fixture-curl")
+    monkeypatch.setattr(config, "resolve_context", lambda **_kwargs: None)
+    monkeypatch.setattr(http, "read_credential", lambda args: SimpleNamespace(
+        code=0, value=value if args.field == field else _FIELDS[args.field],
+    ))
+
+    def forbidden(*_args: Any, **_kwargs: Any) -> Any:
+        pytest.fail("invalid mapped credentials reached curl")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", forbidden)
+    assert cli.main(["curl", "--", url]) == 2
+    observed = capsysbinary.readouterr()
+    assert not observed.out
+    assert all(secret.encode() not in observed.err for secret in _FIELDS.values())
+    if value:
+        assert value.encode() not in observed.err
+
+
+@pytest.mark.parametrize("excess", [0, 1])
+def test_aggregate_header_limit_refuses_before_curl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsysbinary: pytest.CaptureFixture[bytes],
+    excess: int,
+) -> None:
+    policy = tmp_path / "bindings.json"
+    url = "https://api.example.test/v1"
+    _policy(policy, url, _HEADERS)
+    key = _FIELDS["username"]
+    overhead = sum(len(name) + 2 for name in _HEADERS)
+    value = "s" * (8192 - overhead - len(key) + excess)
+    monkeypatch.setattr(http, "binding_file", lambda: policy)
+    monkeypatch.setattr(http, "curl_binary", lambda: "fixture-curl")
+    monkeypatch.setattr(config, "resolve_context", lambda **_kwargs: None)
+    monkeypatch.setattr(http, "read_credential", lambda args: SimpleNamespace(
+        code=0, value=key if args.field == "username" else value,
+    ))
+    sent = []
+
+    async def execute(
+        _arguments: Any, headers: http.HeaderPairs, _binary: str, _protected: list[str],
+    ) -> http.CurlResult:
+        sent.append(sum(len(name) + 2 + len(secret) for name, secret in headers))
+        return http.CurlResult(b"ok", 200, 0)
+
+    monkeypatch.setattr(http, "execute", execute)
+    assert cli.main(["curl", "--", url]) == (2 if excess else 0)
+    assert sent == ([] if excess else [8192])
+    observed = capsysbinary.readouterr()
+    assert key.encode() not in observed.out + observed.err
+    assert value.encode() not in observed.out + observed.err
+
+
 @pytest.mark.parametrize("outcome", ["safe", "echo-key", "echo-secret", "redirect", "missing"])
 def test_multiple_headers_reach_only_the_bound_target_and_are_never_exposed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsysbinary: pytest.CaptureFixture[bytes],
