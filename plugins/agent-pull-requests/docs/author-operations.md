@@ -25,6 +25,27 @@ The frontend checks that actual response before the dependent operation.
 Missing or older peers refuse: no raw forge fallback, automatic update,
 credential workaround or silent switch to GitHub.
 
+## One-shot status when a federated read times out
+
+`master_timeout` means the managed read could not confirm the PR's state;
+it does not mean the reviewer is stalled or the PR has no verdict. In
+`status` and `wait` JSON, `retryable: true` on a single-PR query timeout
+allows a later read within existing backoff and time limits. It does not
+replay the timed-out request or extend a deadline. `refresh_hint_sent: true`
+means the master acknowledged a hint before the recovery query failed; it
+does not attest to fresh facts. A hint without an acknowledgment is not
+safe to replay on the basis of these fields.
+
+For a one-shot comparison or when the managed read remains unavailable, use
+the explicit `status --repo ... --number ... --worktrees-command ... --json`
+form above. It reads through the selected Worktrees owner without consulting
+or updating the federated snapshot. Treat this as a separate observation, not
+as a managed watch transition, and do not replace the watch with a direct
+polling loop. Verify the full current head and the target's configured
+review, checks, thread and consent gates before any later write. Older
+clients may report `retryable: false` for this timeout; the explicit native
+read is independent of that diagnostic.
+
 ## Arbitrary-CWD claimant custody (`--claimant-dir`)
 
 Native `author-capabilities`, `create`, `update`, `push`, `ready`, `nudge`,
