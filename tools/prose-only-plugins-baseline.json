@@ -40,8 +40,6 @@
   "plugins/agent-worktrees/scripts/_runtime_admission/libs/zdd/src": "src",
   "plugins/agent-worktrees/scripts/_runtime_admission/worktree-manager/src": "src",
   "plugins/agent-worktrees/src": "src",
-  "plugins/budget-guidance/pyproject.toml": "pyproject",
-  "plugins/budget-guidance/src": "src",
   "plugins/customizing-copilot/libs/dropin-registry/pyproject.toml": "pyproject",
   "plugins/customizing-copilot/libs/dropin-registry/src": "src",
   "plugins/customizing-copilot/libs/plugin-activation/pyproject.toml": "pyproject",
