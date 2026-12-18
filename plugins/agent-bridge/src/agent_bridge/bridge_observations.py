@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import socket
 import time
+from collections.abc import Mapping
 from typing import Any
 
 LOCAL_COLD_WARM_WAIT_SECONDS = 5.0
@@ -142,6 +144,73 @@ def _expected_local_sources(resolver: Any) -> set[str]:
     return expected
 
 
+def canonical_local_machine_for_context(
+    raw: str, resolver: Any,
+) -> str | None:
+    """Return canonical local key when a local envelope reports an uncustomized raw hostname."""
+    import json
+    from machine_transport.machine_environment import MachineEnvironment
+    from .routes.worktree_reporting import reported_context
+
+    host = local_machine(resolver)
+    if host is None:
+        return None
+    try:
+        data = json.loads(raw)
+        context = reported_context(data)
+    except (ValueError, TypeError):
+        return None
+    if context is None:
+        return None
+    execution_machine, rep_host_raw, rep_env_raw = context
+    if execution_machine == host:
+        return host
+    if not (execution_machine.strip() and rep_host_raw.strip() and rep_env_raw.strip()):
+        return None
+    cand = execution_machine.strip().casefold()
+    machines = getattr(resolver, "machines", None)
+    if isinstance(machines, Mapping):
+        foreign = {
+            key.strip().casefold()
+            for key in machines
+            if isinstance(key, str) and key.strip() and key.strip().casefold() != host.casefold()
+        }
+        if cand in foreign:
+            return None
+    rep_host = rep_host_raw.strip().casefold()
+    rep_short = rep_host.split(".", 1)[0]
+    rep_env = rep_env_raw.strip().casefold()
+    expected_fallbacks = {
+        MachineEnvironment(rep_host, rep_env).logical_machine,
+        MachineEnvironment(rep_short, rep_env).logical_machine,
+    }
+    if cand not in expected_fallbacks:
+        return None
+    local_cfg = getattr(resolver, "_local_machine", None)
+    local_env = getattr(resolver, "_local_platform", None) or getattr(
+        local_cfg, "execution_platform", None,
+    )
+    if not isinstance(local_env, str) or not local_env.strip():
+        return None
+    if rep_env != local_env.strip().casefold():
+        return None
+    cfg_hostname = getattr(local_cfg, "hostname", None)
+    local_host = (
+        cfg_hostname.strip().casefold()
+        if isinstance(cfg_hostname, str) and cfg_hostname.strip()
+        else socket.gethostname().strip().casefold()
+    )
+    if not local_host:
+        return None
+    if rep_host == local_host:
+        return host
+    # Only collapse to the unqualified short name when at least one side is
+    # unqualified; distinct qualified FQDNs sharing a short label never match.
+    if "." in rep_host and "." in local_host:
+        return None
+    return host if rep_short == local_host.split(".", 1)[0] else None
+
+
 def cached_local_worktrees(request: Any, *, warm: bool = True) -> dict[str, Any]:
     """Read local worktree observations and warm local-only sources without touching remotes."""
     from .routes import worktrees
@@ -219,7 +288,7 @@ def cached_local_worktrees(request: Any, *, warm: bool = True) -> dict[str, Any]
 async def local_worktrees(
     request: Any, *, cold_wait: float | None = None,
 ) -> dict[str, Any]:
-    """Warm local-only worktree sources, waiting briefly only on an uninitialized cold cache."""
+    """Warm local-only worktree sources, waiting briefly when cold or expired."""
     from .routes import worktrees
 
     resolver = getattr(request.app.state, "resolver", None)
@@ -229,15 +298,16 @@ async def local_worktrees(
     cache = worktrees.cache_for_app(request.app)
     expected = _expected_local_sources(resolver)
     if expected:
-        is_cold = all(
-            (source := cache._refresh.sources.get(name)) is None
-            or (source.updated is None and source.diagnostic is None)
-            for name in expected
-        )
+        snapshot = cached_local_worktrees(request, warm=False)
+        needs_wait = snapshot["discovery"]["freshness"] != "fresh"
         warm_local = getattr(cache, "warm_local_if_stale", None)
         task = warm_local(expected) if callable(warm_local) else None
+        if task is None and needs_wait:
+            in_flight = getattr(cache._refresh, "_local_task", None)
+            if isinstance(in_flight, asyncio.Task) and not in_flight.done():
+                task = in_flight
         wait_limit = LOCAL_COLD_WARM_WAIT_SECONDS if cold_wait is None else cold_wait
-        if is_cold and isinstance(task, asyncio.Task) and wait_limit > 0:
+        if needs_wait and isinstance(task, asyncio.Task) and wait_limit > 0:
             try:
                 await asyncio.wait_for(asyncio.shield(task), timeout=wait_limit)
             except (TimeoutError, asyncio.TimeoutError, RuntimeError):

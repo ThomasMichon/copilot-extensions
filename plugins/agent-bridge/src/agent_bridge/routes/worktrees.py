@@ -74,6 +74,11 @@ _fresh_start_locks: dict[str, asyncio.Lock] = {}
 _CRAWL_SEMAPHORE: contextvars.ContextVar[asyncio.Semaphore | None] = contextvars.ContextVar(
     "agent_bridge_worktree_crawl_semaphore", default=None,
 )
+#: Per-crawl map recording each source's post-semaphore read-start timestamp
+#: without altering ``_crawl_agent``'s call signature.
+_CRAWL_READ_STARTS: contextvars.ContextVar[dict[str, float] | None] = contextvars.ContextVar(
+    "agent_bridge_worktree_crawl_read_starts", default=None,
+)
 
 
 class WorktreeDiscoveryCache:
@@ -396,7 +401,9 @@ class WorktreeDiscoveryCache:
                 ))
             except (OSError, ValueError, RuntimeError):
                 selection_token = _CRAWL_SELECTION.set(((), None))
+        read_starts: dict[str, float] = {}
         semaphore_token = _CRAWL_SEMAPHORE.set(asyncio.Semaphore(self._max_crawl_concurrency))
+        starts_token = _CRAWL_READ_STARTS.set(read_starts)
         try:
             results = await asyncio.gather(
                 *(self._crawl_agent(name, cfg, resolver, epoch=epoch, classify=classify, **({"fresh": True} if fresh else {}))
@@ -404,6 +411,7 @@ class WorktreeDiscoveryCache:
                 return_exceptions=True,
             )
         finally:
+            _CRAWL_READ_STARTS.reset(starts_token)
             _CRAWL_SEMAPHORE.reset(semaphore_token)
             if selection_token is not None:
                 _CRAWL_SELECTION.reset(selection_token)
@@ -419,6 +427,7 @@ class WorktreeDiscoveryCache:
             return
         self._cache = self._refresh.update_results(
             epoch, self._cache, [name for name, _ in eligible], results,
+            read_started=read_starts,
         )
 
     async def _crawl_agent(
@@ -444,6 +453,8 @@ class WorktreeDiscoveryCache:
         if not project:
             return []
         if fresh and agent_name in self._fresh_unsupported:
+            if (starts := _CRAWL_READ_STARTS.get()) is not None:
+                starts[agent_name] = time.monotonic()
             raise DiscoveryReadError("source-refresh-unsupported")
 
         is_local = not config.host
@@ -454,6 +465,8 @@ class WorktreeDiscoveryCache:
             try:
                 target = resolver.resolve(agent_name)
             except (KeyError, ValueError) as exc:
+                if (starts := _CRAWL_READ_STARTS.get()) is not None:
+                    starts[agent_name] = time.monotonic()
                 log.warning("Cannot resolve agent %s for discovery: %s", agent_name, exc)
                 raise DiscoveryReadError("source-unavailable") from exc
             # If the resolved target is the local machine, run locally
@@ -464,18 +477,18 @@ class WorktreeDiscoveryCache:
                 host = target.host or config.host
                 user = target.user or config.ssh_user
 
-        if not self._refresh.admit_source(agent_name, epoch=epoch):
-            raise DiscoveryReadError("source-circuit-open")
-
         inventory_only = agent_name in (getattr(resolver, "inventory_sources", None) or {})
         read_started = time.monotonic()
         timed_out = False
         native_success = False
         cancelled = False
+        admitted = False
 
         async def _run(args: list[str], *, timeout: float | None = None) -> tuple[str | None, str]:
             nonlocal read_started, timed_out
             read_started = time.monotonic()
+            if (starts := _CRAWL_READ_STARTS.get()) is not None:
+                starts[agent_name] = read_started
             if is_local:
                 if inventory_only:
                     from .worktree_inventory import read
@@ -506,6 +519,18 @@ class WorktreeDiscoveryCache:
                     self._passive_unsupported.add(agent_name)
             return passive_raw
 
+        def _canonicalize_local(raw_text: str, entries: list[_WorktreeEntry]) -> list[_WorktreeEntry]:
+            if not is_local or not entries:
+                return entries
+            from ..bridge_observations import canonical_local_machine_for_context
+
+            canonical = canonical_local_machine_for_context(raw_text, resolver)
+            if canonical is not None:
+                for item in entries:
+                    if item.machine != canonical:
+                        item.machine = canonical
+            return entries
+
         async def _execute() -> list[_WorktreeEntry]:
             nonlocal native_success
             used_passive_fallback = False
@@ -526,6 +551,7 @@ class WorktreeDiscoveryCache:
                 observed = _observe_worktree_list(
                     raw, agent_name, fresh=fresh, read_started=read_started, retain=True,
                 )
+                _canonicalize_local(raw, observed)
                 native_success = observed.diagnostic is None and not used_passive_fallback
                 return observed
 
@@ -579,24 +605,35 @@ class WorktreeDiscoveryCache:
             observed = _observe_worktree_list(
                 raw, agent_name, fresh=fresh, read_started=read_started, retain=True,
             )
+            _canonicalize_local(raw, observed)
             native_success = observed.diagnostic is None and not used_passive_fallback
             return observed
+
+        async def _admit_and_execute() -> list[_WorktreeEntry]:
+            nonlocal admitted
+            if (starts := _CRAWL_READ_STARTS.get()) is not None:
+                starts.setdefault(agent_name, time.monotonic())
+            if not self._refresh.admit_source(agent_name, epoch=epoch):
+                raise DiscoveryReadError("source-circuit-open")
+            admitted = True
+            return await _execute()
 
         semaphore = _CRAWL_SEMAPHORE.get()
         try:
             if semaphore is not None:
                 async with semaphore:
-                    return await _execute()
-            return await _execute()
+                    return await _admit_and_execute()
+            return await _admit_and_execute()
         except (TimeoutError, asyncio.TimeoutError, subprocess.TimeoutExpired):
             timed_out = True
             raise
         except asyncio.CancelledError:
             cancelled = True
-            self._refresh.cancel_source_probe(agent_name, epoch=epoch)
+            if admitted:
+                self._refresh.cancel_source_probe(agent_name, epoch=epoch)
             raise
         finally:
-            if not cancelled:
+            if admitted and not cancelled:
                 self._refresh.complete_source(
                     agent_name, epoch=epoch, timed_out=timed_out, native_success=native_success,
                 )
