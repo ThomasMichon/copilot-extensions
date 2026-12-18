@@ -16,6 +16,7 @@ from agent_bridge.federation_store import FederationHubStore
 from agent_bridge.federation_wire import (
     COLLECTION_SNAPSHOTS,
     HelloAckFrame,
+    LiveSessionEventFrame,
     SnapshotFrame,
     StateDeltaFrame,
     parse_wire_frame,
@@ -344,6 +345,40 @@ async def test_large_legacy_replay_resumes_after_queue_capacity_drains(
         await runtime._sync_once()
     assert not runtime._snapshot_pending
     assert seen == [f"live-{i}" for i in range(data["live_count"])]
+
+
+@pytest.mark.asyncio
+async def test_shutdown_between_replay_batches_does_not_restore_live_registration(
+    snapshot_app: tuple[FastAPI, dict[str, Any]],
+) -> None:
+    app, data = snapshot_app
+    data.update(worktrees_complete=False, live_count=300)
+    runtime = _runtime(app)
+    store = FederationHubStore()
+    hello = runtime.client._build_hello().model_copy(update={"capabilities": {}})
+    runtime.client._connected_event.set()
+    await runtime._handle_connected(store.register_spoke(hello))
+    terminal_id = "live-299"
+    assert any(frame.key == terminal_id for frame in runtime._legacy_replay.pending)
+    data["live_count"] = 299
+    runtime.notify_live_session_ended(terminal_id)
+
+    ended = False
+    for _ in range(5):
+        while not runtime.client._outbound.empty():
+            frame = parse_wire_frame(runtime.client._outbound.get_nowait())
+            if isinstance(frame, StateDeltaFrame):
+                assert not (frame.key == terminal_id and frame.action == "upsert")
+                assert store.apply_delta(frame)
+            else:
+                assert isinstance(frame, LiveSessionEventFrame)
+                assert frame.session_id == terminal_id and frame.event == "session_ended"
+                ended = True
+        if not runtime._snapshot_pending:
+            break
+        await runtime._sync_once()
+    assert ended and not runtime._snapshot_pending
+    assert store.list_spokes()[0]["counts"]["live_sessions"] == 299
 
 
 @pytest.mark.asyncio

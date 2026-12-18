@@ -383,6 +383,8 @@ class FederationSpokeRuntime:
         )
         if not delta_ok:
             return False
+        if not self._collection_snapshots:
+            self._legacy_replay.remember("live_session", {session_id: None}, {})
         self._prev_live_sessions.pop(session_id, None)
         # Retain ending session metadata/log until delivery is confirmed via reconnect
         # cursor reconciliation (or bounded eviction) so a drop after enqueue still replays.
@@ -425,6 +427,7 @@ class FederationSpokeRuntime:
             oldest = next(iter(self._ending_live_sessions))
             self._ending_live_sessions.pop(oldest, None)
         self._ending_live_sessions[session_id] = pending
+        self._legacy_replay.invalidate_upsert("live_session", session_id)
         if not self.client.connected:
             return
         finished = self._drain_ending_live_session(session_id, pending)
@@ -623,7 +626,10 @@ class FederationSpokeRuntime:
             agents=agents,
             worktrees=worktrees,
             sessions=sessions,
-            live_sessions=live_sessions,
+            live_sessions=[
+                row for row in live_sessions
+                if _item_key(row, ("session_id", "id")) not in self._ending_live_sessions
+            ],
             cursors=dict(self._session_cursors),
             live_cursors=dict(self._live_cursors),
             completeness=SnapshotCompleteness(
@@ -698,6 +704,7 @@ class FederationSpokeRuntime:
         self._event_wake.set()
 
     def _advance_legacy_replay(self) -> None:
+        self._drain_live_endings()
         self._snapshot_pending = not self._legacy_replay.drain(self.client)
         if not self._snapshot_pending:
             self._event_wake.set()
@@ -863,11 +870,7 @@ class FederationSpokeRuntime:
             if isinstance(latest, int) and self._session_cursors.get(sid, 0) < latest:
                 more_pending = True
 
-        for sid, pending in list(self._ending_live_sessions.items()):
-            if pending.get("enqueued_all"):
-                continue
-            if not self._drain_ending_live_session(sid, pending):
-                more_pending = True
+        more_pending = self._drain_live_endings() or more_pending
 
         live_store = getattr(self._app.state, "live_event_store", None)
         if live_store is not None:
@@ -911,6 +914,15 @@ class FederationSpokeRuntime:
                     more_pending = True
 
         return more_pending
+
+    def _drain_live_endings(self) -> bool:
+        retry = False
+        for sid, pending in list(self._ending_live_sessions.items()):
+            if not pending.get("enqueued_all") and not self._drain_ending_live_session(
+                sid, pending,
+            ):
+                retry = True
+        return retry
 
     async def _event_pump_loop(self) -> None:
         while not self._stop_event.is_set():

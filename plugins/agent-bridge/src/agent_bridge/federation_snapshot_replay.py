@@ -35,6 +35,12 @@ class LegacySnapshotReplay:
     def extend(self, frames: Iterable[StateDeltaFrame]) -> None:
         self.pending.extend(frames)
 
+    def invalidate_upsert(self, kind: DeltaKind, key: str) -> None:
+        self.pending = deque(
+            frame for frame in self.pending
+            if not (frame.kind == kind and frame.key == key and frame.action == "upsert")
+        )
+
     def drain(self, client: FederationSpokeClient) -> bool:
         for _ in range(min(_REPLAY_BATCH_LIMIT, client.outbound_room())):
             if not self.pending or not client.enqueue_frame(self.pending[0]):
