@@ -74,6 +74,11 @@ _fresh_start_locks: dict[str, asyncio.Lock] = {}
 _CRAWL_SEMAPHORE: contextvars.ContextVar[asyncio.Semaphore | None] = contextvars.ContextVar(
     "agent_bridge_worktree_crawl_semaphore", default=None,
 )
+#: Per-crawl map recording each source's post-semaphore read-start timestamp
+#: without altering ``_crawl_agent``'s call signature.
+_CRAWL_READ_STARTS: contextvars.ContextVar[dict[str, float] | None] = contextvars.ContextVar(
+    "agent_bridge_worktree_crawl_read_starts", default=None,
+)
 
 
 class WorktreeDiscoveryCache:
@@ -396,8 +401,9 @@ class WorktreeDiscoveryCache:
                 ))
             except (OSError, ValueError, RuntimeError):
                 selection_token = _CRAWL_SELECTION.set(((), None))
-        batch_started = time.monotonic()
+        read_starts: dict[str, float] = {}
         semaphore_token = _CRAWL_SEMAPHORE.set(asyncio.Semaphore(self._max_crawl_concurrency))
+        starts_token = _CRAWL_READ_STARTS.set(read_starts)
         try:
             results = await asyncio.gather(
                 *(self._crawl_agent(name, cfg, resolver, epoch=epoch, classify=classify, **({"fresh": True} if fresh else {}))
@@ -405,6 +411,7 @@ class WorktreeDiscoveryCache:
                 return_exceptions=True,
             )
         finally:
+            _CRAWL_READ_STARTS.reset(starts_token)
             _CRAWL_SEMAPHORE.reset(semaphore_token)
             if selection_token is not None:
                 _CRAWL_SELECTION.reset(selection_token)
@@ -420,7 +427,7 @@ class WorktreeDiscoveryCache:
             return
         self._cache = self._refresh.update_results(
             epoch, self._cache, [name for name, _ in eligible], results,
-            read_started=batch_started,
+            read_started=read_starts,
         )
 
     async def _crawl_agent(
@@ -446,6 +453,8 @@ class WorktreeDiscoveryCache:
         if not project:
             return []
         if fresh and agent_name in self._fresh_unsupported:
+            if (starts := _CRAWL_READ_STARTS.get()) is not None:
+                starts[agent_name] = time.monotonic()
             raise DiscoveryReadError("source-refresh-unsupported")
 
         is_local = not config.host
@@ -478,6 +487,8 @@ class WorktreeDiscoveryCache:
         async def _run(args: list[str], *, timeout: float | None = None) -> tuple[str | None, str]:
             nonlocal read_started, timed_out
             read_started = time.monotonic()
+            if (starts := _CRAWL_READ_STARTS.get()) is not None:
+                starts[agent_name] = read_started
             if is_local:
                 if inventory_only:
                     from .worktree_inventory import read
@@ -588,7 +599,11 @@ class WorktreeDiscoveryCache:
         try:
             if semaphore is not None:
                 async with semaphore:
+                    if (starts := _CRAWL_READ_STARTS.get()) is not None:
+                        starts.setdefault(agent_name, time.monotonic())
                     return await _execute()
+            if (starts := _CRAWL_READ_STARTS.get()) is not None:
+                starts.setdefault(agent_name, time.monotonic())
             return await _execute()
         except (TimeoutError, asyncio.TimeoutError, subprocess.TimeoutExpired):
             timed_out = True

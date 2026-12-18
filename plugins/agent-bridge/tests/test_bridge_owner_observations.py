@@ -1438,3 +1438,246 @@ async def test_superseded_failed_or_degraded_fleet_crawl_cannot_clobber_newer_lo
     finally:
         release_remote.set()
         await cache.stop()
+
+
+@pytest.mark.asyncio
+async def test_live_refresh_unsupported_reports_partial_even_when_newer_local_refresh_succeeds(
+    metadata_boundary: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import time
+    from agent_bridge import agent_registry
+    from agent_bridge.agent_registry import AgentConfig, AgentResolver
+    from agent_bridge.routes import worktree_refresh, worktrees
+    from agent_bridge.topology import MachineConfig, SshEnvironment
+
+    bound = metadata_boundary
+    state = bound.request.app.state
+    host = "live-outcome-host"
+    local_machine = MachineConfig(
+        key=host,
+        display_name="Live Outcome",
+        hostname="LIVE-OUTCOME",
+        execution_platform="windows",
+        ssh_ready=True,
+        ssh_environments=[SshEnvironment(name="windows", alias="live-outcome", shell="pwsh")],
+    )
+    remote_machine = MachineConfig(
+        key="remote-live-host",
+        display_name="Remote Live",
+        hostname="REMOTE-LIVE",
+        execution_platform="linux",
+        ssh_ready=True,
+        ssh_environments=[SshEnvironment(name="linux", alias="remote-live", shell="bash")],
+    )
+    monkeypatch.setattr(
+        agent_registry, "_detect_local_machine", lambda *_args: (local_machine, "windows"),
+    )
+    resolver = AgentResolver(
+        {
+            "local-demo": AgentConfig(name="local-demo", project="demo-project"),
+            "remote-slow": AgentConfig(
+                name="remote-slow", project="demo-project", host="remote-live-host",
+            ),
+        },
+        {host: local_machine, "remote-live-host": remote_machine},
+    )
+    cache = worktrees.WorktreeDiscoveryCache(interval=0)
+    cache.start(resolver)
+    state.resolver = resolver
+    state.worktree_discovery_cache = cache
+
+    remote_started = asyncio.Event()
+    release_remote = asyncio.Event()
+
+    def payload(machine_key: str, worktree_id: str) -> str:
+        return json.dumps({
+            "version": 1,
+            "ok": True,
+            "contract_version": 1,
+            "reporting_context": {
+                "version": 1, "status": "resolved", "hostname": machine_key.upper(),
+                "machine": machine_key, "environment": "windows", "execution_machine": machine_key,
+            },
+            "projection": {
+                "quality": "current",
+                "observed_at": time.time(),
+                "freshness": {"refreshed_age_s": 0.1, "bound_s": 90.0},
+            },
+            "worktrees": [{
+                "id": worktree_id, "path": f"C:\\work\\{worktree_id}",
+                "status": "active", "session_count": 1,
+                "last_session_id": f"native-{worktree_id}",
+            }],
+        })
+
+    async def fake_local_ex(
+        project: str, args: list[str] | None = None, *, timeout: float | None = None,
+    ) -> tuple[str | None, str]:
+        if args and "--fresh" in args:
+            return None, "error: unrecognized arguments: --fresh"
+        return payload(host, "passive-local-wt"), ""
+
+    async def fake_ssh_ex(
+        host: str | None = None,
+        user: str | None = None,
+        project: str = "",
+        args: list[str] | None = None,
+        *,
+        timeout: float | None = None,
+        ssh_shell: str | None = None,
+    ) -> tuple[str | None, str]:
+        remote_started.set()
+        await release_remote.wait()
+        return payload("remote-live-host", "remote-wt"), ""
+
+    monkeypatch.setattr(worktrees, "_run_local_ex", fake_local_ex)
+    monkeypatch.setattr(worktrees, "_run_ssh_ex", fake_ssh_ex)
+    monkeypatch.setattr(worktree_refresh, "RETRY_SECONDS", 0.0)
+    try:
+        live_task = asyncio.create_task(cache.refresh_live())
+        await asyncio.wait_for(remote_started.wait(), timeout=2.0)
+
+        # A newer passive local-only refresh succeeds while refresh_live() waits on remote.
+        local_report = await asyncio.wait_for(
+            inventory(bound.request, local_only=True, project="demo-project"),
+            timeout=2.0,
+        )
+        assert local_report["complete"] is True
+        assert [row["worktree_id"] for row in local_report["bridges"]] == ["passive-local-wt"]
+
+        release_remote.set()
+        live_result = await asyncio.wait_for(live_task, timeout=2.0)
+        # The explicit live refresh was rejected on local-demo and must report partial,
+        # while the newer passive local cache stays complete and uncorrupted.
+        assert live_result["outcome"] == "partial"
+        after = await inventory(bound.request, local_only=True, project="demo-project")
+        assert after["complete"] is True
+        assert after["sources"]["worktrees"]["completeness"] == "complete"
+        assert [row["worktree_id"] for row in after["bridges"]] == ["passive-local-wt"]
+    finally:
+        release_remote.set()
+        await cache.stop()
+
+
+@pytest.mark.asyncio
+async def test_queued_full_crawl_local_read_after_semaphore_admission_wins_over_earlier_local_refresh(
+    metadata_boundary: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import time
+    from agent_bridge import agent_registry
+    from agent_bridge.agent_registry import AgentConfig, AgentResolver
+    from agent_bridge.routes import worktree_refresh, worktrees
+    from agent_bridge.topology import MachineConfig, SshEnvironment
+
+    bound = metadata_boundary
+    state = bound.request.app.state
+    host = "queued-local-host"
+    local_machine = MachineConfig(
+        key=host,
+        display_name="Queued Local",
+        hostname="QUEUED-LOCAL",
+        execution_platform="windows",
+        ssh_ready=True,
+        ssh_environments=[SshEnvironment(name="windows", alias="queued-local", shell="pwsh")],
+    )
+    remote_machine = MachineConfig(
+        key="remote-first-host",
+        display_name="Remote First",
+        hostname="REMOTE-FIRST",
+        execution_platform="linux",
+        ssh_ready=True,
+        ssh_environments=[SshEnvironment(name="linux", alias="remote-first", shell="bash")],
+    )
+    monkeypatch.setattr(
+        agent_registry, "_detect_local_machine", lambda *_args: (local_machine, "windows"),
+    )
+    # Order remote-first ahead of local-second with concurrency=1 so local-second
+    # waits on the semaphore until remote-first finishes.
+    resolver = AgentResolver(
+        {
+            "remote-first": AgentConfig(
+                name="remote-first", project="demo-project", host="remote-first-host",
+            ),
+            "local-second": AgentConfig(name="local-second", project="demo-project"),
+        },
+        {host: local_machine, "remote-first-host": remote_machine},
+    )
+    cache = worktrees.WorktreeDiscoveryCache(interval=0, max_crawl_concurrency=1)
+    cache.start(resolver)
+    state.resolver = resolver
+    state.worktree_discovery_cache = cache
+
+    remote_started = asyncio.Event()
+    release_remote = asyncio.Event()
+    local_reads = 0
+
+    def payload(machine_key: str, worktree_id: str) -> str:
+        return json.dumps({
+            "version": 1,
+            "ok": True,
+            "contract_version": 1,
+            "reporting_context": {
+                "version": 1, "status": "resolved", "hostname": machine_key.upper(),
+                "machine": machine_key, "environment": "windows", "execution_machine": machine_key,
+            },
+            "projection": {
+                "quality": "current",
+                "observed_at": time.time(),
+                "freshness": {"refreshed_age_s": 0.1, "bound_s": 90.0},
+            },
+            "worktrees": [{
+                "id": worktree_id, "path": f"C:\\work\\{worktree_id}",
+                "status": "active", "session_count": 1,
+                "last_session_id": f"native-{worktree_id}",
+            }],
+        })
+
+    async def fake_local_ex(
+        project: str, args: list[str] | None = None, *, timeout: float | None = None,
+    ) -> tuple[str | None, str]:
+        nonlocal local_reads
+        local_reads += 1
+        if local_reads == 1:
+            return payload(host, "earlier-local-wt"), ""
+        return payload(host, "later-queued-full-wt"), ""
+
+    async def fake_ssh_ex(
+        host: str | None = None,
+        user: str | None = None,
+        project: str = "",
+        args: list[str] | None = None,
+        *,
+        timeout: float | None = None,
+        ssh_shell: str | None = None,
+    ) -> tuple[str | None, str]:
+        remote_started.set()
+        await release_remote.wait()
+        return payload("remote-first-host", "remote-wt"), ""
+
+    monkeypatch.setattr(worktrees, "_run_local_ex", fake_local_ex)
+    monkeypatch.setattr(worktrees, "_run_ssh_ex", fake_ssh_ex)
+    monkeypatch.setattr(worktree_refresh, "RETRY_SECONDS", 0.0)
+    try:
+        full_task = asyncio.create_task(cache.crawl(resolver))
+        await asyncio.wait_for(remote_started.wait(), timeout=2.0)
+
+        # Earlier local-only refresh runs while local-second in full_task is still queued.
+        earlier = await asyncio.wait_for(
+            inventory(bound.request, local_only=True, project="demo-project"),
+            timeout=2.0,
+        )
+        assert [row["worktree_id"] for row in earlier["bridges"]] == ["earlier-local-wt"]
+
+        # Now release remote-first so local-second enters the semaphore and reads AFTER earlier.
+        release_remote.set()
+        await asyncio.wait_for(full_task, timeout=2.0)
+        assert local_reads == 2
+        after = cache.get_all()
+        assert [row.id for row in after["local-second"]] == ["later-queued-full-wt"]
+    finally:
+        release_remote.set()
+        await cache.stop()
