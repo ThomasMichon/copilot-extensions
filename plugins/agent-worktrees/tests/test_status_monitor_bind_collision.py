@@ -24,6 +24,7 @@ from agent_worktrees import status_monitor_cutover as cutover
 from agent_worktrees import status_monitor_runtime as runtime
 from agent_worktrees.runtime_monitor_retirements import CAPABILITY as RETIREMENT
 from agent_worktrees.status_monitor_recovery_contract import CAPABILITY as RECOVERY
+from agent_worktrees.status_monitor_startup import PREPARED_PORT_BUSY_EXIT
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux passive bind-collision exit contract")
@@ -57,7 +58,7 @@ def test_prepared_successor_reports_occupied_control_port(tmp_path: Path) -> Non
             [sys.executable, "-m", "agent_worktrees", "status-monitor", "--passive", "--control-port", str(port)],
             cwd=tmp_path, env=env, capture_output=True, text=True, timeout=15, check=False,
         )
-        assert completed.returncode == cutover.PREPARED_PORT_BUSY_EXIT, completed.stderr
+        assert completed.returncode == PREPARED_PORT_BUSY_EXIT, completed.stderr
         assert "could not bind" in completed.stderr
         assert not (routing.read_table(directory) or {}).get("active")
 
@@ -114,7 +115,7 @@ def test_installer_retry_is_not_blocked_by_silent_occupied_listener(
                     reads += 1
                     if reads <= 2:
                         return None
-                    return 1 if outcome == "other-exit" else cutover.PREPARED_PORT_BUSY_EXIT
+                    return 1 if outcome == "other-exit" else PREPARED_PORT_BUSY_EXIT
 
                 return SimpleNamespace(pid=pid, poll=poll, terminate=lambda: None)
 

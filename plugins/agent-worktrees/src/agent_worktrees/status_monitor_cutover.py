@@ -21,21 +21,18 @@ from urllib.parse import urlparse
 from agent_procutil import spawn_daemon, windowless_python, windowless_python_env
 from single_instance_lease import AlreadyRunningError, SingleInstance
 from zdd import breadcrumb, routing
-from zdd.cutover import CutoverError, CutoverOrchestrator
+from zdd.cutover import CutoverOrchestrator
 
-from . import locks, status_monitor_tokens
-from . import status_monitor_recovery_contract as guarded_recovery
+from . import locks, status_monitor_tokens, status_monitor_recovery_contract as guarded_recovery
 from .status_monitor_drain import DrainTrace
 from .status_monitor_python import direct_monitor_python
 from .status_monitor_control_frames import handle_control_request
 from .status_monitor_health import env_timeout as _env_timeout
+from .status_monitor_startup import Preparation
 
 _BIND = "127.0.0.1"
 _READ_TIMEOUT_S = 5.0
 _CUTOVER_LOCK_TIMEOUT_S = 300.0
-PREPARED_PORT_BUSY_EXIT = 75
-_BUSY_SUCCESSOR_PORT = "status monitor successor exited before binding: address already in use"
-_PREPARATION_PROBE_TIMEOUT_S = 0.5
 # Legacy action name retained as a string constant for control-client framing tests;
 # the resident handoff-prompt-receipt handler and backend are retired (#16238).
 RECEIPT_ACTION = "handoff-prompt-receipt"
@@ -547,23 +544,6 @@ def _make_client(base_url: str) -> ControlClient:
     return ControlClient(base_url, config_dir=routing_dir(), timeout=65.0)
 
 
-def _preparation_remaining(deadline: float) -> float:
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise CutoverError("status-monitor preparation deadline exceeded")
-    return remaining
-
-
-class _PreparationClient:
-    def __init__(self, client: ControlClient, deadline: float) -> None:
-        self.client = client
-        self.deadline = deadline
-
-    def health(self) -> dict[str, Any]:
-        remaining = _preparation_remaining(self.deadline)
-        return self.client._request("health", total_timeout=min(remaining, _PREPARATION_PROBE_TIMEOUT_S))
-
-
 def _predecessor_health_check(host: str, port: int) -> bool:
     from .status_monitor_health import check_predecessor
 
@@ -853,9 +833,7 @@ def activate_after_update(
             return summary
         prepared_health = None
         successor_capabilities: set[str] = set()
-
-        def preparation_client(base_url: str) -> _PreparationClient:
-            return _PreparationClient(make_client(base_url), health_deadline)
+        preparation = Preparation(health_timeout, retry_bind=asynchronous_retirement and sys.platform == "linux", clock=time.monotonic)
 
         def spawn(port: int) -> Any:
             nonlocal prepared_health
@@ -864,24 +842,7 @@ def activate_after_update(
                 spawned_handles.append(handle)
                 print(f"Monitor transition: passive spawned pid={getattr(handle, 'pid', None)} port={port}", flush=True)
             if asynchronous_retirement:
-                from .status_monitor_health import prepared_check
-
-                check = prepared_check(
-                    handle, routing_dir(), preparation_client if sys.platform == "linux" else make_client,
-                    supported_capabilities=successor_capabilities,
-                )
-
-                def check_preparation(host: str, port: int) -> bool:
-                    if sys.platform != "linux":
-                        return check(host, port)
-                    _preparation_remaining(health_deadline)
-                    if handle.poll() == PREPARED_PORT_BUSY_EXIT:
-                        raise CutoverError(_BUSY_SUCCESSOR_PORT)
-                    ready = check(host, port)
-                    _preparation_remaining(health_deadline)
-                    return ready
-
-                prepared_health = check_preparation
+                prepared_health = preparation.check(handle, routing_dir(), make_client, successor_capabilities)
             return handle
 
         published_successor = None
@@ -921,20 +882,7 @@ def activate_after_update(
         if spawned_handles is not None:
             print("Monitor transition: entering native cutover", flush=True)
         run_kwargs: dict[str, Any] = {"held_lock": publication_guard} if asynchronous_retirement else {}
-        health_deadline = time.monotonic() + health_timeout
-        result = orch.run(
-            health_timeout=health_timeout, drain_timeout=drain_timeout, force=False, **run_kwargs,
-        )
-        remaining = health_deadline - time.monotonic()
-        if (
-            asynchronous_retirement and remaining > 0 and result.error == _BUSY_SUCCESSOR_PORT
-            and result.rolled_back and not result.committed and not result.publication_uncertain
-        ):
-            failed_port = result.new_port
-            result = orch.run(
-                health_timeout=remaining, drain_timeout=drain_timeout, force=False, **run_kwargs,
-            )
-            result.steps.insert(0, f"successor bind collision on port {failed_port}; retried after rollback")
+        result = preparation.run(orch.run, drain_timeout, **run_kwargs)
         if reserved and retirement_predecessor is not None:
             if not result.committed and not result.publication_uncertain:
                 retirements.cancel(smr._aw_runtime_home(), retirement_predecessor)

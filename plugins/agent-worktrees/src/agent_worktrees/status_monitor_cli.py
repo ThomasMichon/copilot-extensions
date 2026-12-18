@@ -19,6 +19,7 @@ from .status_monitor_idle import (
 )
 from .status_monitor_presentation import PresentationProgress, passive_presentation_snapshot, run_monitor_sweep
 from .status_monitor_roster_demand import RosterPublishCadence, scheduled_roster_projects
+from .status_monitor_startup import PREPARED_PORT_BUSY_EXIT
 from .status_monitor_content import monitor_content_refresher
 from .status_monitor_wake import _kind_wakes_sweep, _wake_interruptible_wait
 from .checkout_hydration_resident import DehydrationMaintenance
@@ -558,7 +559,7 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
             and error.errno == errno.EADDRINUSE
         ):
             print(f"Status monitor successor could not bind: {error}", file=sys.stderr, flush=True)
-            return status_monitor_cutover.PREPARED_PORT_BUSY_EXIT
+            return PREPARED_PORT_BUSY_EXIT
         raise
     empty_strikes = 0
     idle_guard = None
