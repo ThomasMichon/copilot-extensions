@@ -142,7 +142,7 @@ async def spoke_ws_ingress(ws: WebSocket) -> None:
         conn = rpc.register_connection(
             spoke_id, epoch, _send_json, on_drop=_on_drop, on_close=_on_close
         )
-        await _send_json(ack.model_dump(mode="json"))
+        await _send_json(ack.model_dump(mode="json", exclude_none=True))
 
         while True:
             raw = await ws.receive_text()
@@ -158,7 +158,7 @@ async def spoke_ws_ingress(ws: WebSocket) -> None:
                 if frame.spoke_id == spoke_id:
                     store.apply_snapshot(frame)
             elif isinstance(frame, StateDeltaFrame):
-                if frame.spoke_id == spoke_id:
+                if frame.spoke_id == spoke_id and frame.epoch == epoch:
                     store.apply_delta(frame)
             elif isinstance(frame, SessionEventFrame):
                 if frame.spoke_id == spoke_id:
@@ -191,7 +191,7 @@ async def spoke_http_hello(spoke_id: str, frame: HelloFrame, request: Request) -
         raise HTTPException(status_code=400, detail="spoke_id mismatch")
     _hub_rpc(request.app).invalidate_stale_epoch(spoke_id, frame.epoch)
     ack = _hub_store(request.app).register_spoke(frame)
-    return ack.model_dump(mode="json")
+    return ack.model_dump(mode="json", exclude_none=True)
 
 
 @ingress_router.post("/api/v1/federation/spokes/{spoke_id}/snapshot")

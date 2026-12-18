@@ -312,6 +312,7 @@ def cached_local_worktrees(
 
 async def local_worktrees(
     request: Any, *, cold_wait: float | None = None, report_sample: bool = False,
+    transport_free: bool = False,
 ) -> dict[str, Any]:
     """Warm local-only worktree sources, waiting briefly when cold or expired."""
     from .routes import worktrees
@@ -319,6 +320,12 @@ async def local_worktrees(
     resolver = getattr(request.app.state, "resolver", None)
     host = local_machine(resolver)
     expected, _visible = _local_source_names(resolver) if host is not None else (set(), set())
+    if transport_free:
+        from .routes.worktree_refresh import worktree_sources
+
+        # A local-identity loopback can still use an SSH carrier.
+        configured = worktree_sources(resolver)
+        expected = {name for name in expected if not configured[name].host}
     wait_limit = LOCAL_COLD_WARM_WAIT_SECONDS if cold_wait is None else max(0.0, cold_wait)
     if expected:
         cache = worktrees.cache_for_app(request.app)

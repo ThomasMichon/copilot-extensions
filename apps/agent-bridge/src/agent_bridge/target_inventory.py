@@ -365,7 +365,7 @@ def same_host_observation(first: object, second: object) -> bool:
 async def inventory(
     request: Any, *, refresh: bool = False, local_only: bool = False,
     include_archived: bool = False, archive_project: str | None = None,
-    source_freshness: bool = False,
+    source_freshness: bool = False, transport_free: bool = False,
 ) -> dict[str, Any]:
     """Return addressable targets and honest, independent source observations."""
     from .bridge_observations import local_machine
@@ -506,7 +506,9 @@ async def inventory(
     # and incomplete-source evidence; listing never hydrates or launches targets.
     if local_only:
         from .bridge_observations import local_worktrees
-        workspaces = await local_worktrees(request, report_sample=source_freshness)
+        workspaces = await local_worktrees(
+            request, report_sample=source_freshness, transport_free=transport_free,
+        )
     else:
         workspaces = await worktrees.list_worktrees(request, render=False, refresh=refresh)
     sampled_at = workspaces.get("sampled_at", time.monotonic())

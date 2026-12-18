@@ -10,7 +10,11 @@ from contextlib import contextmanager
 from threading import Lock
 from typing import Any
 
+from pydantic import ValidationError
+
 from .events import EventLog, SseEvent
+from .federation_freshness import CAPABILITY, EVENT, VERSION, CoveragePublication, supports_freshness
+from .federation_freshness_store import RetainedCoverage
 from .federation_store_models import (
     AmbiguousTargetError,
     SpokeRecord,
@@ -85,6 +89,27 @@ class FederationHubStore(_FederationHubQueriesMixin):
 
     def _emit_fleet(self, event: str, data: dict[str, Any]) -> SseEvent:
         return self.fleet_event_log.append(event, data)
+
+    def _emit_coverage_locked(self, spoke: SpokeRecord, *, status: str | None = None) -> None:
+        self._emit_fleet(EVENT, spoke.coverage.render(
+            spoke.spoke_id, spoke.epoch, status or spoke.status, time.monotonic(),
+        ))
+
+    def inventory_freshness(self) -> dict[str, Any]:
+        """Read retained observations and their matching fleet cursor atomically."""
+        with self._lock:
+            now = time.monotonic()
+            return {
+                "version": VERSION,
+                "hub_epoch": self.hub_epoch,
+                "after": self.fleet_event_log.latest_id,
+                "missing_coverage": "unconfirmed",
+                "spokes": [
+                    spoke.coverage.render(spoke.spoke_id, spoke.epoch, spoke.status, now)
+                    for spoke in sorted(self._spokes.values(), key=lambda row: row.spoke_id)
+                    if supports_freshness(spoke.capabilities)
+                ],
+            }
 
     @contextmanager
     def _acquire_spoke_lock(self, spoke_id: str, *, create: bool = False) -> Iterator[bool]:
@@ -213,9 +238,11 @@ class FederationHubStore(_FederationHubQueriesMixin):
     def register_spoke(self, hello: HelloFrame, *, now: float | None = None) -> HelloAckFrame:
         """Register or reconnect a spoke and return ingested cursor watermarks."""
         ts = time.time() if now is None else now
+        negotiated = supports_freshness(hello.capabilities)
         with self._acquire_spoke_lock(hello.spoke_id, create=True):
             with self._lock:
                 existing = self._spokes.get(hello.spoke_id)
+                had_coverage = existing is not None and supports_freshness(existing.capabilities)
                 same_epoch = existing is not None and existing.epoch == hello.epoch
                 if existing is None:
                     spoke = SpokeRecord(
@@ -243,6 +270,7 @@ class FederationHubStore(_FederationHubQueriesMixin):
                     existing.disconnected_at = None
                     if not same_epoch:
                         existing.epoch = hello.epoch
+                        existing.coverage.revision = 0
                         existing.last_snapshot_at = None
                         existing.agents.clear()
                         existing.worktrees.clear()
@@ -258,6 +286,9 @@ class FederationHubStore(_FederationHubQueriesMixin):
                 live_cursors = dict(spoke.live_cursors) if same_epoch else {}
                 self._rebuild_indexes_locked()
                 summary = spoke.to_summary()
+                spoke.coverage.retained = None
+                if negotiated or had_coverage:
+                    self._emit_coverage_locked(spoke, status=None if negotiated else "unsupported")
 
             self._emit_fleet("spoke_connected", {"spoke": summary, "resumed_epoch": same_epoch})
             return HelloAckFrame(
@@ -266,6 +297,7 @@ class FederationHubStore(_FederationHubQueriesMixin):
                 heartbeat_interval_s=self.heartbeat_interval_s,
                 known_cursors=known_cursors,
                 live_cursors=live_cursors,
+                capabilities={CAPABILITY: VERSION} if negotiated else None,
             )
 
     def apply_snapshot(self, frame: SnapshotFrame, *, now: float | None = None) -> bool:
@@ -278,6 +310,7 @@ class FederationHubStore(_FederationHubQueriesMixin):
                 spoke = self._spokes.get(frame.spoke_id)
                 if spoke is None or spoke.epoch != frame.epoch:
                     return False
+                recovered = spoke.status != "connected"
                 spoke.status = "connected"
                 spoke.last_heartbeat_at = ts
                 spoke.last_snapshot_at = ts
@@ -329,6 +362,8 @@ class FederationHubStore(_FederationHubQueriesMixin):
                 # events actually ingested into the hub's event logs.
                 self._rebuild_indexes_locked()
                 summary = spoke.to_summary()
+                if recovered and supports_freshness(spoke.capabilities):
+                    self._emit_coverage_locked(spoke)
 
             self._emit_fleet(
                 "spoke_snapshot",
@@ -338,6 +373,8 @@ class FederationHubStore(_FederationHubQueriesMixin):
 
     def apply_delta(self, frame: StateDeltaFrame, *, now: float | None = None) -> bool:
         """Apply an incremental upsert or remove delta for a spoke's active epoch."""
+        if frame.kind == CAPABILITY:
+            return self._apply_coverage(frame)
         ts = time.time() if now is None else now
         with self._acquire_spoke_lock(frame.spoke_id, create=False) as acquired:
             if not acquired:
@@ -351,6 +388,8 @@ class FederationHubStore(_FederationHubQueriesMixin):
                 if spoke.status == "stale":
                     spoke.status = "connected"
                     needs_rebuild = True
+                    if supports_freshness(spoke.capabilities):
+                        self._emit_coverage_locked(spoke)
 
                 mapping_by_kind: dict[str, dict[str, Any]] = {
                     "agent": spoke.agents,
@@ -539,6 +578,30 @@ class FederationHubStore(_FederationHubQueriesMixin):
             )
             return sse_event
 
+    def _apply_coverage(self, frame: StateDeltaFrame) -> bool:
+        if frame.key != frame.spoke_id or frame.action != "upsert":
+            return False
+        received_at = time.monotonic()
+        try:
+            publication = CoveragePublication.model_validate(frame.item)
+        except ValidationError:
+            return False
+        with self._acquire_spoke_lock(frame.spoke_id) as acquired:
+            if not acquired:
+                return False
+            with self._lock:
+                spoke = self._spokes.get(frame.spoke_id)
+                if (
+                    spoke is None or spoke.epoch != frame.epoch or spoke.status != "connected"
+                    or not supports_freshness(spoke.capabilities)
+                    or publication.revision <= spoke.coverage.revision
+                ):
+                    return False
+                spoke.coverage.revision = publication.revision
+                spoke.coverage.retained = RetainedCoverage(publication, received_at)
+                self._emit_coverage_locked(spoke)
+                return True
+
     def record_heartbeat(
         self, spoke_id: str, *, epoch: str | None = None, now: float | None = None
     ) -> bool:
@@ -559,6 +622,8 @@ class FederationHubStore(_FederationHubQueriesMixin):
                     spoke.status = "connected"
                     healed = True
                     self._rebuild_indexes_locked()
+                    if supports_freshness(spoke.capabilities):
+                        self._emit_coverage_locked(spoke)
             if healed:
                 self._emit_fleet("spoke_recovered", {"spoke_id": spoke_id})
             return True
@@ -582,12 +647,16 @@ class FederationHubStore(_FederationHubQueriesMixin):
                 spoke.status = "disconnected"
                 spoke.disconnected_at = ts
                 self._rebuild_indexes_locked()
+                spoke.coverage.retained = None
+                if supports_freshness(spoke.capabilities):
+                    self._emit_coverage_locked(spoke)
             self._emit_fleet("spoke_disconnected", {"spoke_id": spoke_id, "disconnected_at": ts})
             return True
 
     def reap_liveness(self, *, now: float | None = None) -> dict[str, int]:
         """Transition silent spokes to stale and evict expired disconnected spokes."""
         ts = time.time() if now is None else now
+        mono = time.monotonic()
         stale_candidates: list[str] = []
         evict_candidates: list[str] = []
         staled = 0
@@ -605,6 +674,11 @@ class FederationHubStore(_FederationHubQueriesMixin):
                     and ts - spoke.disconnected_at > self.disconnect_evict_s
                 ):
                     evict_candidates.append(spoke_id)
+                elif (coverage := spoke.coverage.retained) is not None:
+                    expired = coverage.expired_at(mono)
+                    if expired != coverage.expired:
+                        coverage.expired = expired
+                        self._emit_coverage_locked(spoke)
 
         # Serialize every liveness transition and its fleet notification under
         # the per-spoke lock so stale/evicted can never publish after recovery.
@@ -622,6 +696,9 @@ class FederationHubStore(_FederationHubQueriesMixin):
                     ):
                         candidate.status = "stale"
                         self._rebuild_indexes_locked()
+                        candidate.coverage.retained = None
+                        if supports_freshness(candidate.capabilities):
+                            self._emit_coverage_locked(candidate)
                         transitioned = True
                 if transitioned:
                     staled += 1
@@ -643,6 +720,8 @@ class FederationHubStore(_FederationHubQueriesMixin):
                         self._spokes.pop(spoke_id, None)
                         self._purge_spoke_streams_locked(spoke_id)
                         self._rebuild_indexes_locked()
+                        if supports_freshness(candidate.capabilities):
+                            self._emit_coverage_locked(candidate, status="evicted")
                         transitioned = True
                 if transitioned:
                     evicted += 1

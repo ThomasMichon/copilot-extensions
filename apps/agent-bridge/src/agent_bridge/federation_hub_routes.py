@@ -13,6 +13,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from . import __version__
 from .events import SseEvent
 from .federation_config import FederationHubConfig, extract_federation_token
+from .federation_freshness import CAPABILITY, EVENT, VERSION
 from .federation_hub_rpc import (
     FederationRpcRouter,
     FederationRpcTimeoutError,
@@ -162,6 +163,7 @@ async def hub_health(request: Request, probe: str | None = None) -> dict[str, An
         "min_protocol_version": HTTP_PROTOCOL_MIN_SUPPORTED,
         "capabilities": {
             FEDERATION_CAPABILITY: FEDERATION_CAPABILITY_VERSION,
+            CAPABILITY: VERSION,
         },
         "federation": store.summary_counts(),
     }
@@ -191,13 +193,26 @@ async def stream_fleet_events(
     spoke_id: str | None = None,
     session_id: str | None = None,
     worktree_id: str | None = None,
+    inventory_freshness: int = 0,
 ) -> StreamingResponse:
     _require_caller_auth(request)
     store = _hub_store(request.app)
     start = _parse_after(request, after)
     expected_epoch = hub_epoch or continuity_id
+    with_coverage = inventory_freshness == VERSION
+    if with_coverage and (
+        not expected_epoch or (
+            (after is None or after < 0)
+            and not request.headers.get("Last-Event-ID", "").strip().isdigit()
+        )
+    ):
+        raise HTTPException(
+            status_code=428, detail="Inventory freshness requires a hub epoch and fleet cursor",
+        )
 
     def _matches(evt: SseEvent) -> bool:
+        if evt.event == EVENT and not with_coverage:
+            return False
         data = evt.data
         if spoke_id is not None:
             ev_spoke = data.get("spoke_id") or (
@@ -218,7 +233,7 @@ async def stream_fleet_events(
             start,
             is_disconnected=request.is_disconnected,
             filter_fn=_matches,
-            signal_gaps=start > 0,
+            signal_gaps=start > 0 or with_coverage,
             expected_continuity_id=expected_epoch,
             get_continuity_id=lambda: store.hub_epoch,
         ),
@@ -230,6 +245,12 @@ async def stream_fleet_events(
             "X-Agent-Bridge-Continuity": store.hub_epoch,
         },
     )
+
+
+@router.get("/api/v1/federation/inventory-freshness")
+async def inventory_freshness_snapshot(request: Request) -> dict[str, Any]:
+    _require_caller_auth(request)
+    return _hub_store(request.app).inventory_freshness()
 
 
 @router.websocket("/api/v1/federation/stream")
@@ -320,6 +341,8 @@ async def stream_fleet_ws(
                         )
                         return
                     cursor = evt.id
+                    if evt.event == EVENT:
+                        continue
                     data = evt.data
                     if spoke_id is not None:
                         ev_spoke = data.get("spoke_id") or (

@@ -18,6 +18,7 @@ from pydantic import ValidationError
 
 from . import __version__
 from .federation_config import FederationSpokeConfig, build_federation_auth_headers
+from .federation_freshness import CAPABILITY, VERSION, CoveragePublication
 from .federation_wire import (
     FEDERATION_CAPABILITY,
     FEDERATION_CAPABILITY_VERSION,
@@ -28,6 +29,7 @@ from .federation_wire import (
     PongFrame,
     RpcRequestFrame,
     RpcResponseFrame,
+    StateDeltaFrame,
     parse_wire_frame,
 )
 from .protocol import HTTP_PROTOCOL_VERSION
@@ -102,6 +104,7 @@ class FederationSpokeClient:
         reply_queue_cap: int | None = None,
         ws_send_timeout_s: float | None = None,
         command_read_timeout_s: float | None = None,
+        publish_freshness: bool = False,
     ) -> None:
         self.config = config
         self.spoke_id = spoke_id
@@ -121,6 +124,7 @@ class FederationSpokeClient:
         )
         self._ws_send_timeout_s = ws_send_timeout_s
         self._command_read_timeout_s = command_read_timeout_s
+        self._publish_freshness = publish_freshness
 
         self._outbound: asyncio.Queue[dict[str, Any]] = asyncio.Queue(
             maxsize=self._max_queue_size
@@ -234,6 +238,26 @@ class FederationSpokeClient:
             except asyncio.QueueEmpty:
                 break
 
+    def enqueue_freshness(self, publication: CoveragePublication, *, sampled_at: float) -> bool:
+        if self._reconnect_event.is_set():
+            return False
+        frame = StateDeltaFrame(
+            spoke_id=self.spoke_id, epoch=self.epoch, kind=CAPABILITY,
+            action="upsert", key=self.spoke_id, item=publication.model_dump(mode="json"),
+        ).model_dump(mode="json")
+        return self.enqueue_frame({**frame, "_coverage_sampled_at": sampled_at})
+
+    @staticmethod
+    def _prepare_outbound(payload: dict[str, Any]) -> dict[str, Any]:
+        sampled_at = payload.pop("_coverage_sampled_at", None)
+        if sampled_at is not None:
+            elapsed = max(0.0, time.monotonic() - sampled_at)
+            publication = CoveragePublication.model_validate(payload["item"])
+            payload["item"]["sources"] = [
+                source.aged(elapsed).model_dump(mode="json") for source in publication.sources
+            ]
+        return payload
+
     def _build_hello(self) -> HelloFrame:
         return HelloFrame(
             spoke_id=self.spoke_id,
@@ -242,7 +266,10 @@ class FederationSpokeClient:
             bridge_version=__version__,
             http_protocol_version=HTTP_PROTOCOL_VERSION,
             epoch=self.epoch,
-            capabilities={FEDERATION_CAPABILITY: FEDERATION_CAPABILITY_VERSION},
+            capabilities={
+                FEDERATION_CAPABILITY: FEDERATION_CAPABILITY_VERSION,
+                **({CAPABILITY: VERSION} if self._publish_freshness else {}),
+            },
         )
 
     def _start_rpc_workers(self) -> None:
@@ -580,9 +607,11 @@ class FederationSpokeClient:
             self._active_reply_ids = reply_ids
 
             async def _send_json(payload: dict[str, Any]) -> None:
-                raw = json.dumps(payload, separators=(",", ":"), default=str)
                 await asyncio.wait_for(send_lock.acquire(), timeout=send_timeout)
                 try:
+                    raw = json.dumps(
+                        self._prepare_outbound(payload), separators=(",", ":"), default=str,
+                    )
                     await asyncio.wait_for(ws.send(raw), timeout=send_timeout)
                 finally:
                     send_lock.release()
@@ -739,6 +768,7 @@ class FederationSpokeClient:
                         payload = await asyncio.wait_for(self._outbound.get(), timeout=0.5)
                     except asyncio.TimeoutError:
                         continue
+                    payload = self._prepare_outbound(payload)
                     ftype = payload.get("type")
                     if ftype == "snapshot":
                         resp = await client.post(f"{base_prefix}/snapshot", json=payload)
