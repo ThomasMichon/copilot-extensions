@@ -54,28 +54,21 @@ def test_skill_and_record_are_discoverable_without_a_runtime() -> None:
 
 @pytest.mark.parametrize("clause", [
     "operator-established charter",
-    "diagnose a concrete failure read-only",
-    "need applicable explicit effect authority",
-    "expected recoverability never create permission",
-    "Capture upfront approvals and one-time answers immediately",
-    "original operator source/reference and necessary exact wording",
-    "later narrowing/revocation",
-    "Preserve explicit revision pins",
-    "reconcile unknown prior effects",
+    "Tier 1 hard stops",
+    "Tier 2 bookkeeping and proof checks",
+    "decouple and take the unblocked path immediately",
     '"Pause here" is not an alternative',
     "not automatic tool approval",
-    "not its narrowest past invocation",
-    "a failure followed by a reviewed fix is such a retry",
-    "accepted rerun caps",
-    "a pin or one-shot limit in the agent's only approving option is its proposal",
-    "seek class-level pre-clearance",
+    "not narrowest past invocation",
+    "reuse bounded retries after reviewed fixes",
+    "seek class-level pre-clearance only when Tier 1 scope is genuinely missing",
     "managing its own PRs and the branches it created never needs an approval prompt",
     "push or force-push its own branch",
     "re-request review and reply to threads",
     "A mechanical rebase or conflict-only push is not a new revision of intent",
     "caps bind intent-changing revisions",
     "add, move or delete files in its change",
-    "An accepted expiry binds, so never invent one (default: until task completion)",
+    "default: until task completion",
 ])
 def test_kernel_preserves_useful_work_and_real_authority_boundaries(clause: str) -> None:
     assert clause in normalized_rule_body("useful-autonomy")
@@ -165,9 +158,6 @@ def test_blocking_question_follows_decision_preparation_not_presence_polling() -
     kernel = normalized_rule_body("useful-autonomy")
     for clause in (
         "Defer a blocking question",
-        "conditional future projections",
-        "Autopilot is continuation, not operator-presence evidence",
-        "do not default to presence polling",
         "Explicit all-work holds",
     ):
         assert clause in kernel

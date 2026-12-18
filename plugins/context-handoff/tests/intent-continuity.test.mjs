@@ -440,6 +440,26 @@ test("source locators retain exact whitespace and multiline locators use explici
   assert.ok(Buffer.byteLength(outline, "utf8") <= MAX_INTENT_OUTLINE_BYTES);
 });
 
+test("normal startup outline avoids alarmist authorization-confirmation boilerplate", () => {
+  const normal = formatIntentOutline({
+    status: "available",
+    goal: { status: "unbound", goal: null },
+    corpus: { id: "snapshot", home: "/tmp/intent", count: 1 },
+    page: { records: [{ origin: "operator", text: "Fix the failing parser test." }] },
+  });
+  assert.ok(normal.startsWith("Goal (original request excerpt): Fix the failing parser test."));
+  assert.equal(normal.includes("current goal unqualified"), false);
+  assert.equal(normal.includes("confirm current authorization"), false);
+  assert.ok(normal.includes("None recorded beyond standard charter and safety gates."));
+  const emergency = formatIntentOutline({
+    status: "cached-unqualified",
+    goal: { status: "unqualified", goal: null },
+    page: { records: [{ origin: "operator", text: "Fix the failing parser test." }] },
+  });
+  assert.ok(emergency.includes("current goal unqualified"));
+  assert.ok(emergency.includes("confirm current authorization"));
+});
+
 test("the extension-free payload reader returns the exact pinned continuation page", (t) => {
   const f = fixture(t);
   const store = new IntentCorpus(f.a, {
