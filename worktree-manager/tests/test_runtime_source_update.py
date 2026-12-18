@@ -270,7 +270,13 @@ def test_e21_prepare_applications_creates_missing_output_parent_and_surfaces_std
             tool, resolved, ("agent-worktrees",), output.with_name("run-002"), deadline=deadline,
         )
     message = str(exc_info.value)
-    assert message == "Complete-application preparation failed: preparer exited 1 (FileNotFoundError)"
+    assert message.startswith("Complete-application preparation failed (exit 1):")
+    assert "FileNotFoundError:" in message
+    assert "https://[redacted]@feed.example/simple" in message
+    assert "Bearer [redacted]" in message
+    assert "token=[redacted]" in message
+    for leaked in ("raw-bearer-secret", "supersecret", "topsecret", "unfiltered-stdout-secret"):
+        assert leaked not in message
 
 
 @pytest.mark.parametrize("case", ["deadline", "names", "main", "assets", "uv", "extras"])

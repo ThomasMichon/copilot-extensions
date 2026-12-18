@@ -57,12 +57,6 @@ def _ensure_private_parent(
         _check_ordinary_directory(path)
 
 
-_SAFE_ERROR_CATEGORIES = (
-    "FileNotFoundError", "PermissionError", "NotADirectoryError", "IsADirectoryError",
-    "TimeoutError", "ValueError", "RuntimeError", "OSError", "CalledProcessError",
-)
-
-
 _MAX_PREPARER_DETAIL = 4000
 _CREDENTIAL_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
@@ -129,22 +123,6 @@ def _format_preparer_failure(
     if len(redacted) > _MAX_PREPARER_DETAIL:
         redacted = "... " + redacted[-_MAX_PREPARER_DETAIL:].lstrip()
     return f"{label} failed (exit {error.returncode}): {redacted}"
-
-
-def _error_category(raw: object) -> str:
-    """Return a fixed exception category from stderr, never echoing free-form text."""
-    if isinstance(raw, bytes):
-        text = raw.decode("utf-8", errors="replace")
-    elif isinstance(raw, str):
-        text = raw
-    else:
-        return ""
-    for line in reversed(text.splitlines()):
-        stripped = line.strip()
-        for category in _SAFE_ERROR_CATEGORIES:
-            if stripped == category or stripped.startswith(category + ":"):
-                return category
-    return ""
 
 
 def _windows_safe_cwd(
@@ -510,17 +488,18 @@ def prepare_local_applications(
             json.dumps({name: list(values) for name, values in validated_extras.items()}, sort_keys=True),
         ])
     _ensure_private_parent(output.parent, native=native)
+    child_env = _engine_environment(environment)
     try:
         result = engine.run_owned(
             command, cwd=_windows_safe_cwd(provider),
-            env=_engine_environment(environment),
+            env=child_env,
             timeout=remaining, deadline=deadline, procutil=agent_procutil, construction_fd=None,
         )
     except subprocess.CalledProcessError as error:
-        category = _error_category(error.stderr)
-        suffix = f" ({category})" if category else ""
         raise ValueError(
-            f"Local application preparation failed: preparer exited {error.returncode}{suffix}"
+            _format_preparer_failure(
+                "Local application preparation", error, environment=child_env,
+            )
         ) from error
     except (OSError, RuntimeError, subprocess.SubprocessError) as error:
         raise ValueError(f"Local application preparation failed: {error}") from error
@@ -641,17 +620,18 @@ def prepare_applications(
     if extras is not None:
         command.extend(["--application-extras", json.dumps(extras, sort_keys=True)])
     _ensure_private_parent(output.parent, native=native)
+    child_env = _engine_environment(environment)
     try:
         result = installer.engine.run_owned(
-            command, cwd=_windows_safe_cwd(provider), env=_engine_environment(environment),
+            command, cwd=_windows_safe_cwd(provider), env=child_env,
             timeout=deadline - time.monotonic(), deadline=deadline,
             procutil=agent_procutil, construction_fd=None,
         )
     except subprocess.CalledProcessError as error:
-        category = _error_category(error.stderr)
-        suffix = f" ({category})" if category else ""
         raise ValueError(
-            f"Complete-application preparation failed: preparer exited {error.returncode}{suffix}"
+            _format_preparer_failure(
+                "Complete-application preparation", error, environment=child_env,
+            )
         ) from error
     except (OSError, RuntimeError, subprocess.SubprocessError) as error:
         raise ValueError(f"Complete-application preparation failed: {error}") from error

@@ -202,7 +202,7 @@ def selected_project_paths(
             repository, "ls-tree", commit, "--", relative + "/pyproject.toml", deadline=deadline,
         )
         if not entry or entry.split()[0] not in {"100644", "100755"}:
-            raise ValueError("selected Python project is absent or not ordinary at the source commit")
+            raise ValueError(f"selected Python project is absent or not ordinary at the source commit: {key}")
         paths.append(relative)
     return tuple(paths)
 
