@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import sqlite3
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -16,12 +18,12 @@ from tests.test_standing_charter_exposure import CONTROL, DATA, app
 
 
 def test_next_snapshot_carries_exact_revisions_without_claiming_work(
-    admission: SimpleNamespace,
+    admission: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     queue: TaskQueue = admission.queue
     charter: Task = accept(admission)  # type: ignore[no-untyped-call]
     child = queue.create(
-        "Review documents", prompt="Private task text",
+        "Review documents", prompt="Private task text" * 10_000,
         repo=charter.repo, standing_parent_id=charter.id,
     )
     assert isinstance(child, Task)
@@ -31,6 +33,25 @@ def test_next_snapshot_carries_exact_revisions_without_claiming_work(
                  exclusive_key="exclusive")
     queue.create("Work with a related identity", repo=charter.repo, standing_parent_id=charter.id,
                  dedup_key="related")
+    original = queue._open_connection
+
+    def projected(*args: Any, **kwargs: Any) -> sqlite3.Connection:
+        conn = original(*args, **kwargs)
+        if kwargs.get("configure_wal") is False:
+            def authorize(
+                action: int, table: str | None, column: str | None,
+                _schema: str | None, _source: str | None,
+            ) -> int:
+                if (
+                    action == sqlite3.SQLITE_READ and table == "tasks"
+                    and column in {"prompt", "payload_inline", "result", "card", "card_draft"}
+                ):
+                    return sqlite3.SQLITE_DENY
+                return sqlite3.SQLITE_OK
+            conn.set_authorizer(authorize)
+        return conn
+
+    monkeypatch.setattr(queue, "_open_connection", projected)
     path = f"/standing-charters/{charter.id}/next-candidates"
     params = {"repo": charter.repo} if charter.repo is not None else {}
     with app(queue) as api:

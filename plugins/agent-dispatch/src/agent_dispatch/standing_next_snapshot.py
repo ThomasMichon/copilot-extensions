@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, TypedDict
 
 from .admission_holds import STATE_NAME, inhibited, read_holds
 from .assignment_workspace import AssignmentWorkspace
-from .finite_routing import linked_child_available
+from .finite_routing import linked_child_available, read_routing_task
 from .install_paths import install_dir
 from .queue_records import TaskError
 from .queue_standing_recovery import _recovery, recovery_binding
@@ -50,7 +50,7 @@ def _label(title: str) -> str:
 def _snapshot(
     queue: TaskQueue, conn: sqlite3.Connection, task_id: str, repo: str,
 ) -> NextSnapshot:
-    task = queue._fetch(conn, task_id)
+    task = read_routing_task(conn, task_id)
     if task is None or task.repo != repo or task.kind != "standing-charter":
         raise TaskError("no standing charter in the requested repository lane")
     result: NextSnapshot = {
@@ -103,7 +103,7 @@ def _snapshot(
         return defer("child_scope_too_large")
     candidates: list[NextCandidate] = []
     for row in rows:
-        child = queue._fetch(conn, row["id"])
+        child = read_routing_task(conn, row["id"])
         if child is None or not linked_child_available(
             queue, conn, child=child, parent=task, machine=workspace.machine,
             worktree=workspace.worktree, now=now, holds=holds,
@@ -146,5 +146,5 @@ def read_next_snapshot(queue: TaskQueue, task_id: str, repo: str) -> NextSnapsho
             conn.set_progress_handler(budget, 1000)
             conn.execute("BEGIN")
             return _snapshot(queue, conn, task_id, lane)
-    except sqlite3.OperationalError as exc:
+    except (sqlite3.OperationalError, ValueError, TypeError, RecursionError) as exc:
         raise TaskError("bounded next-task evidence is unavailable") from exc
