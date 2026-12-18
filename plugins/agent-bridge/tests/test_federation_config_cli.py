@@ -4,7 +4,8 @@ import pytest
 import yaml
 
 from agent_bridge.__main__ import build_parser
-from agent_bridge.config import load_config
+from agent_bridge.config import load_config, write_default_config
+from agent_bridge.models import ServiceConfig
 
 _STANZA = {
     "endpoint": "https://hub.example.test/federation",
@@ -61,6 +62,7 @@ def test_preview_install_and_remove_are_local_and_preserve_unrelated_state(
         {"token": "fixture-value"},
         {"token_env": "EXAMPLE"},
         {"token_command": "credential-owner"},
+        {"spoke_id": "   "},
     ],
 )
 def test_refuses_unsafe_source_without_changing_machine_config(
@@ -73,6 +75,23 @@ def test_refuses_unsafe_source_without_changing_machine_config(
         _invoke(source, "--apply")
     assert config.read_bytes() == before
     assert "fixture-value" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("layout", ["native", "empty", "comment", "null"])
+def test_enrolls_and_removes_with_canonical_empty_config_forms(
+    paths: tuple[Path, Path], layout: str
+) -> None:
+    source, config = paths
+    alternatives = {"empty": "", "comment": "# Host configuration\n", "null": "null\n"}
+    if layout == "native":
+        config.unlink()
+        write_default_config(ServiceConfig())
+    else:
+        config.write_text(alternatives[layout], encoding="utf-8")
+    _invoke(source, "--apply")
+    assert load_config(strict=True).federation is not None
+    _invoke(source, "--apply", "--remove")
+    assert load_config(strict=True).federation is None
 
 
 @pytest.mark.parametrize("flags", [("--apply",), ("--apply", "--remove")])

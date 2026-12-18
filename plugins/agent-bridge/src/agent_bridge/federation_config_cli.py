@@ -18,8 +18,10 @@ def _read_stanza(source: Path) -> dict[str, Any]:
     if not isinstance(data, dict) or {"token", "token_env"} & data.keys():
         raise ValueError("the source must be a mapping without inline or environment credentials")
     cfg = FederationSpokeConfig.model_validate(data)
-    if not cfg.is_active or not cfg.verify_tls or not cfg.spoke_id or not cfg.endpoint:
+    if not cfg.is_active or not cfg.verify_tls or not cfg.endpoint:
         raise ValueError("a live spoke needs an explicit identity and verified TLS")
+    if not cfg.spoke_id or cfg.spoke_id != cfg.spoke_id.strip():
+        raise ValueError("a spoke ID must be nonempty and have no surrounding whitespace")
     url = urlsplit(cfg.endpoint)
     if url.scheme not in {"https", "wss"} or url.username is not None or url.query or url.fragment:
         raise ValueError("the endpoint must be HTTPS/WSS without user info, query or fragment")
@@ -39,8 +41,10 @@ def update_federation(source: Path, *, remove: bool, apply: bool) -> str:
     with config_file_lock(path):
         before = path.read_bytes() if path.exists() else None
         data = yaml.safe_load(before) if before is not None else {}
+        if data is None:
+            data = {}
         if not isinstance(data, dict) or any(
-            key in data for key in ("federated_endpoint", "hub")
+            data.get(key) is not None for key in ("federated_endpoint", "hub")
         ):
             raise ValueError("the current config uses a different federation ownership shape")
         load_config(strict=True)
