@@ -368,8 +368,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     if getattr(app.state, "publish_on_ready", False) and not independent_source:
         import os as _os
 
-        from . import __version__ as _ver
-        from . import lifecycle_hooks
+        from . import __version__ as _ver, lifecycle_hooks
         from .config import config_dir
         from .install_paths import install_dir
         from .routing_state import ForwardedRouteRefused, skip_forwarded_daemon_start
@@ -379,14 +378,8 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         await asyncio.to_thread(lifecycle_hooks.startup_sweep, config_dir())
         try:
             published_endpoint, previous_endpoint = await asyncio.to_thread(
-                _publish_selected_route,
-                install_dir(),
-                config_dir(),
-                bind=cfg.bind,
-                port=_bound_port,
-                pid=_os.getpid(),
-                version=_ver,
-                require_selector=False,
+                _publish_selected_route, install_dir(), config_dir(), bind=cfg.bind,
+                port=_bound_port, pid=_os.getpid(), version=_ver, require_selector=False,
             )
         except ForwardedRouteRefused as exc:
             await close_database(db)
