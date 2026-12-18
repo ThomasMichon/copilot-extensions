@@ -289,7 +289,9 @@ async def execute(
 def command(args: argparse.Namespace) -> int:
     try:
         arguments = parse_arguments(args.curl_arguments)
-        binding = select_binding(arguments.url, read_bindings(binding_file()))
+        binding = select_binding(
+            arguments.url, read_bindings(binding_file()), method=arguments.method,
+        )
         if arguments.header_names.intersection(name for name, _ in binding.headers):
             raise BindingError("Caller header conflicts with bound authentication")
         binary = curl_binary()
