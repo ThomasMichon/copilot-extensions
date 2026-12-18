@@ -16,12 +16,6 @@ WORKTREE_OPERATIONS = OWNER_OPERATIONS | BATCH_OPERATIONS | {"show", "transitive
 
 def validate_scope(args: argparse.Namespace, operation: str) -> None:
     """Reject selectors that an operation cannot enforce before dispatch."""
-    if getattr(args, "require_complete", False) and operation != "owner":
-        raise ValueError("--require-complete is supported only by claims owner")
-    if getattr(args, "release_if_held", False) and (
-        operation != "settle" or getattr(args, "reclaim", False)
-    ):
-        raise ValueError("--release-if-held is supported only by claims settle without --reclaim")
     selected = list(getattr(args, "claim_worktree_ids", None) or [])
     old_owner = getattr(args, "release_worktree", None)
     target = list(getattr(args, "target", None) or [])

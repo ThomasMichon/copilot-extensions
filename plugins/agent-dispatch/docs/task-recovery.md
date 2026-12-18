@@ -107,7 +107,6 @@ whether coordinator recovery control is configured without exposing its value.
 | `hold` / `unhold` | Independent operator hold, not physical stopping or unknown-send settlement |
 | `release` / `rearm` | Existing suspended-task or exact failed-reservation owners, not universal recovery shortcuts |
 | `reconcile-wake` | Observe the original transport's receipt; never send or authorize replay |
-| `legacy-waiter-closeout` | Observe or explicitly attest cleanup of one retired legacy waiter's workspace claim, without settling its wake |
 
 Reset and assignment detachment refuse unresolved native bindings, active
 reservations/cooling/exclusive custody, active waiters and unproven attempted
@@ -211,78 +210,25 @@ qualified original custody remain explicitly unresolved. An empty history
 cannot produce `not_sent`. No force-clear, new wake, replacement conversation,
 second queue or automatic replay is introduced.
 
-## Operator-attested legacy waiter claim closeout
-
-Use this only for a terminal task whose exact legacy detached process waiter
-is retired but still owns its generation-scoped Worktrees task claim. The
-task's old wake attempts must be stale or failed and lack a qualified send
-receipt. A pending attempt, recorded execution custody, independent task
-hold, active waiter, or ambiguous original owner is not eligible.
-Protocol-based waiters retain their own lifecycle.
-
-Both operations require the coordinator's configured control bearer; a
-data or task token is not sufficient. Preview takes the fully qualified
-original Worktrees owner. Supply the retained JSON result of the original
-`run --detach`, including its `waiter`, process ID, and
-`suspended.claim.claim_binding`. The CLI transmits only the fields needed to
-match the retired waiter and its original claim, not the command or argv.
-If the launch result is absent or does not carry the original claim binding,
-the claim stays held. Preview without the launch result still shows the
-Dispatch evidence but cannot issue a cleanup revision:
+### Preview a legacy detached waiter
 
 ```text
-agent-dispatch legacy-waiter-closeout <task-id> --generation <generation> --owner-ref <machine/project/worktree> --dry-run --original-receipt <retained-launch.json>
+agent-dispatch legacy-waiter-preview <task-id> --generation <generation> --owner-ref <machine/project/worktree> --original-receipt <retained-launch.json>
 ```
 
-Only after reviewing the evidence and independently approving this exact
-claim, supply the preview's queue identity and revision and a named actor
-and audit reason:
+This command reports Dispatch's retained waiter and wake evidence, including
+missing qualified execution custody and any Dispatch refusal reasons. With a
+retained original `run --detach` JSON result, the CLI sends only its task,
+waiter, and claim identity fields. Dispatch compares them to its retired
+waiter record. Omit the receipt to see the retained evidence without claiming
+a match. Do not reconstruct a launch receipt from a current Worktrees claim.
 
-```text
-agent-dispatch legacy-waiter-closeout <task-id> --generation <generation> --owner-ref <machine/project/worktree> --attest --original-receipt <retained-launch.json> --queue-identity <queue-identity> --expected-revision <revision> --actor <actor> --reason "<reason>"
-```
-
-The actor is an audit label asserted by the authenticated control caller,
-not a second credential. A worktree name, age, or missing wake receipt is
-not proof that its current claim is the original one. The operator attests
-the provenance of the launch result; Dispatch matches it against the retained
-task, waiter generation, owner session, and process before using its
-project and incarnation pins. Do not construct a receipt from a current claim.
-If the selected Worktrees owner cannot
-identify the existing claim and record incarnation, the operation refuses
-without binding or changing them. Its owner lookup is on the retained
-waiter's original venue, not a scan of unrelated hosts. A Windows coordinator
-can close out local claims only; remote lookup refuses rather than launching
-an unbrokered Windows SSH proxy process.
-
-The selected Worktrees installation must support strict local task ownership
-observation and incarnation-pinned `claims settle --release-if-held`. A
-partial, unavailable or ambiguous ownership inventory refuses, including a
-duplicate found under the Worktrees persistence fence. An exact claim
-already released at write time is a no-op; other non-held states are refused.
-Older Worktrees builds do not receive an unconditional release fallback.
-
-An accepted attestation records a distinct cleanup-only disposition in
-Dispatch. It does not record a send outcome, change task status, replay
-delivery, retire a process, or finalize a workspace. The coordinator's
-waiter cleanup drainer rechecks the revision and the exact held claim, then
-uses Worktrees' owner-qualified settlement with both incarnation pins.
-`pending` is not a completed release. Observe with the preview command (the
-historical flags may be omitted when reading an existing admission). Only
-`settled: true`, backed by Dispatch's receipt and a matching Worktrees
-read-back, confirms disposition. A lost response retains the original
-attempt; the drainer may retry owner reads to record the final disposition,
-but never repeats the provider write. Observe instead of submitting another
-release.
-
-For `/tasks/{task_id}/legacy-waiter-closeout/{generation}`, GET takes
-`owner_ref` and reads the disposition or refusal reasons. POST at `/preview`
-compares the JSON `owner_ref` and normalized `original` launch receipt without
-writing. POST at the base route takes the same fields, `queue_identity`,
-`expected_revision`, `actor`, `reason`, and
-`operator_attestation: true`. Clients require the running receiver's
-`task_recovery/v1` `legacy_waiter_closeout` operation; older coordinators do
-not get a generic release fallback.
+The control-authenticated `POST /tasks/{task_id}/legacy-waiter-preview/{generation}`
+route is read-only. It takes `owner_ref` and an optional normalized `original`
+receipt in the body, rather than a command or argv. It cannot certify current
+workspace ownership, issue a cleanup revision, attest, release a claim, replay
+a wake, or start a process. `workspace_claim: unobserved` is not an absence or
+settlement claim.
 
 ## Explicit original-key settlement
 

@@ -59,39 +59,12 @@ def dispatch_claim(verb: str, verb_args: dict[str, Any]) -> dict[str, Any]:
     """Use the existing versioned normal claim writer and resident ensure policy."""
     from . import locks, status_monitor_runtime as monitor, tracking_write
 
-    conditional = verb_args.get("release_if_held", False)
-    if (
-        type(conditional) is not bool
-        or ("release_if_held" in verb_args and verb != "claim_settle")
-    ):
-        return {"error": "rejected", "message": "invalid conditional settlement selector"}
     return tracking_write.dispatch(
         verb, verb_args,
         read_lock_data=lambda: locks.read_lock(monitor._monitor_lock_path()),
-        ensure_monitor=(
-            monitor._ensure_status_monitor
-            if not conditional and monitor._status_monitor_enabled() else None
-        ),
-        min_version={
-            "claim_add": 6, "claim_release": 6, "claim_settle": 7 if conditional else 6,
-            "claim_bind": 1,
-        }.get(verb, 4),
+        ensure_monitor=monitor._ensure_status_monitor if monitor._status_monitor_enabled() else None,
+        min_version={"claim_add": 6, "claim_release": 6, "claim_settle": 6, "claim_bind": 1}.get(verb, 4),
     )
-
-
-def require_fenced_claim_writer() -> None:
-    """Do not settle while an advertised resident can write outside the inventory fence."""
-    from . import locks, status_monitor_runtime as monitor, tracking_write
-
-    try:
-        data = locks.read_lock(monitor._monitor_lock_path())
-    except OSError as error:
-        raise ValueError("the resident claim writer is not qualified") from error
-    if (
-        tracking_write.endpoint_from_rendezvous(data) is not None
-        and tracking_write.endpoint_from_rendezvous(data, verb="claim_settle", min_version=7) is None
-    ):
-        raise ValueError("the resident claim writer does not support fenced settlement")
 
 
 def _user_profile() -> Path:

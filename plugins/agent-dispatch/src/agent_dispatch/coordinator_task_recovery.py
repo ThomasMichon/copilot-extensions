@@ -4,21 +4,21 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
 from .control_authority import as_control_authority
 from .coordinator_auth import ControlTokenLike, _make_control_auth
 from .events import EventBus
+from .legacy_waiter_preview import OWNER_PATTERN, OriginalWaiterClaim, preview
 from .queue import TaskQueue
 from .queue_records import TaskError
-from .waiter_claim_receipt import OriginalWaiterClaim
 
 RECOVERY_CONTRACT = {
     "protocol": "task_recovery/v1",
     "operations": [
         "detach_agent", "reset_proposed", "reset_queued", "reconcile_wake", "settle_wake",
-        "legacy_waiter_closeout",
+        "legacy_waiter_preview",
     ],
 }
 
@@ -43,19 +43,11 @@ class ReconcileWakeBody(BaseModel):
     settle_native_send: bool = Field(default=False, strict=True)
 
 
-class LegacyWaiterPreview(BaseModel):
+class LegacyWaiterPreviewBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    owner_ref: str = Field(strict=True, min_length=1, max_length=386)
-    original: OriginalWaiterClaim
-
-
-class LegacyWaiterAttestation(LegacyWaiterPreview):
-    queue_identity: str = Field(strict=True, pattern=r"^[a-f0-9]{32}$")
-    expected_revision: str = Field(strict=True, pattern=r"^[a-f0-9]{64}$")
-    actor: str = Field(strict=True, min_length=1, max_length=256)
-    reason: str = Field(strict=True, min_length=1, max_length=4096)
-    operator_attestation: bool = Field(strict=True)
+    owner_ref: str = Field(strict=True, min_length=1, max_length=386, pattern=OWNER_PATTERN)
+    original: OriginalWaiterClaim | None = None
 
 
 def register_task_recovery_routes(
@@ -106,52 +98,13 @@ def register_task_recovery_routes(
             bus.publish({"type": "task.wake_reconciled", **result})
         return result
 
-    @app.get("/tasks/{task_id}/legacy-waiter-closeout/{generation}", dependencies=[Depends(control)])
-    def waiter_closeout_status(
-        task_id: str, generation: int, owner_ref: str = Query(min_length=1, max_length=386),
-    ) -> dict[str, Any]:
-        from .legacy_waiter_closeout import inspect
-        from .waiter_claim_owner import WorktreesWaiterClaims
-
-        try:
-            return inspect(queue, task_id, generation, owner_ref, claims=WorktreesWaiterClaims())
-        except TaskError as exc:
-            raise HTTPException(409, detail=str(exc)) from exc
-
     @app.post(
-        "/tasks/{task_id}/legacy-waiter-closeout/{generation}/preview",
-        dependencies=[Depends(control)],
+        "/tasks/{task_id}/legacy-waiter-preview/{generation}", dependencies=[Depends(control)],
     )
-    def preview_waiter_closeout(
-        task_id: str, generation: int, body: LegacyWaiterPreview,
+    def legacy_waiter_preview(
+        task_id: str, generation: int, body: LegacyWaiterPreviewBody,
     ) -> dict[str, Any]:
-        from .legacy_waiter_closeout import inspect
-        from .waiter_claim_owner import WorktreesWaiterClaims
-
         try:
-            return inspect(queue, task_id, generation, body.owner_ref,
-                           claims=WorktreesWaiterClaims(), original=body.original)
-        except TaskError as exc:
-            raise HTTPException(409, detail=str(exc)) from exc
-
-    @app.post("/tasks/{task_id}/legacy-waiter-closeout/{generation}", dependencies=[Depends(control)])
-    def attest_waiter_closeout(
-        task_id: str, generation: int, body: LegacyWaiterAttestation,
-    ) -> dict[str, Any]:
-        from .legacy_waiter_closeout import attest
-        from .waiter_claim_owner import WorktreesWaiterClaims
-
-        gate = app.state.drain_gate
-        try:
-            with gate.track_claim():
-                if not getattr(app.state, "legacy_waiter_closeout_enabled", False) or gate.draining:
-                    raise HTTPException(503, detail="coordinator cleanup drainer is not accepting work")
-                return attest(
-                    queue, task_id, generation,
-                    **body.model_dump(exclude={"original"}),
-                    claims=WorktreesWaiterClaims(),
-                    original=body.original,
-                    check_current=lambda: not gate.draining,
-                )
+            return preview(queue, task_id, generation, body.owner_ref, body.original)
         except TaskError as exc:
             raise HTTPException(409, detail=str(exc)) from exc

@@ -22,16 +22,6 @@ def settle(
         key: getattr(args, key, None)
         for key in ("expected_record_nonce", "expected_claim_nonce", "expected_kind")
     }
-    release_if_held = bool(getattr(args, "release_if_held", False))
-    if release_if_held and not (
-        getattr(args, "released", False) and owner_ref
-        and all(pins.values()) and pins["expected_kind"] == "task"
-    ):
-        msg = "claims settle: --release-if-held requires --released and qualified exact task pins"
-        if args.json:
-            return output._json_error(msg, 2)
-        output.err(msg)
-        return 2
     if any(value is not None for value in pins.values()):
         if not owner_ref or not all(pins.values()):
             message = "claims settle: all three identity pins and a qualified --owner-ref are required"
@@ -77,7 +67,6 @@ def settle(
             "worktree_id": wt_id, "yaml_path": str(rec_path), "ref": ref,
             "disposition": disposition, "session_id": claim_history.current_session_id(),
             **pins,
-            **({"release_if_held": True} if release_if_held else {}),
         })
     except tracking_write.ResidentRecoveryHeld as exc:
         return tracking_write.refuse_recovery(exc, json_output=args.json)
@@ -97,17 +86,8 @@ def settle(
             return output._json_error(f"no outbound claim with ref: {ref}")
         output.err(f"no outbound claim with ref: {ref} on {wt_id}")
         return 1
-    if release_if_held and result.get("ok") is not True:
-        message = "conditional release did not receive confirmation from the claim owner"
-        if args.json:
-            return output._json_error(message)
-        output.err(message)
-        return 1
     if args.json:
-        output._json_output({
-            "worktree_id": wt_id, "ref": ref, "disposition": disposition,
-            **({"already_released": result.get("skipped") == "released"} if release_if_held else {}),
-        })
+        output._json_output({"worktree_id": wt_id, "ref": ref, "disposition": disposition})
         return 0
     print(f"settled outbound claim {ref} on {wt_id} -> {disposition}")
     return 0

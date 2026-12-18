@@ -7,10 +7,8 @@ from collections.abc import Iterable
 from pathlib import Path
 
 from . import config as cfg
-from . import allocation_link_discovery, exact_task_claim_inventory, output, tracking
+from . import allocation_link_discovery, output, tracking
 from .tracking_claims import ClaimRef
-
-COMPLETE_TASK_OWNERS = "complete-local-task-claim-owners/v1"
 
 
 def _project_names() -> list[str]:
@@ -240,30 +238,6 @@ def cmd_claims_owner(args: argparse.Namespace, target: list[str]) -> int:
             output.err(msg)
         return 2
     kind, ref = target[0], target[1]
-    if getattr(args, "require_complete", False):
-        if (
-            len(target) != 2 or kind != "task" or not args.json
-            or not getattr(args, "all_states", False)
-        ):
-            return output._json_error(
-                "complete claim observation requires owner task <ref> --all-states --json", 2,
-            )
-        try:
-            owners = [
-                _owner_dict(project, record, claim)
-                for _path, project, record, claim in exact_task_claim_inventory.matching(ref)
-            ]
-        except (OSError, ValueError):
-            output._json_output({
-                "protocol": COMPLETE_TASK_OWNERS,
-                "complete": False, "error": "inventory_unavailable",
-            })
-            return 1
-        output._json_output({
-            "protocol": COMPLETE_TASK_OWNERS,
-            "complete": True, "kind": kind, "ref": ref, "owners": owners,
-        })
-        return 0
     owners = find_claim_owners(
         kind,
         ref,

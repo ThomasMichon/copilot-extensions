@@ -11,8 +11,6 @@ from typing import cast
 
 from .client_task_recovery import WAKE_OUTBOXES, strict_reset_request, validate_recovery_fields
 from .loop_commands import _resolve_cli_module
-from .queue_records import TaskError
-from .waiter_claim_receipt import OriginalWaiterClaim
 
 
 def _core() -> ModuleType:
@@ -69,21 +67,14 @@ def register_task_recovery_commands(
     parser.set_defaults(func=_core()._cmd_reconcile_wake)
 
     parser = sub.add_parser(
-        "legacy-waiter-closeout", allow_abbrev=False,
-        help="preview or observe exact legacy waiter claim cleanup; --attest admits cleanup",
+        "legacy-waiter-preview", allow_abbrev=False,
+        help="inspect retained Dispatch evidence for an exact legacy waiter",
     )
     parser.add_argument("task_id")
     parser.add_argument("--generation", type=int, required=True)
     parser.add_argument("--owner-ref", required=True, help="original machine/project/worktree")
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--attest", action="store_true", help="explicit operator approval")
-    mode.add_argument("--dry-run", "-n", action="store_true", help="read-only preview (default)")
     parser.add_argument("--original-receipt", type=Path, help="retained detached launch JSON")
-    parser.add_argument("--queue-identity")
-    parser.add_argument("--expected-revision")
-    parser.add_argument("--actor")
-    parser.add_argument("--reason")
-    parser.set_defaults(func=_cmd_legacy_waiter_closeout)
+    parser.set_defaults(func=_cmd_legacy_waiter_preview)
 
 
 def _validated_fields(args: argparse.Namespace, *names: str) -> dict[str, str] | None:
@@ -147,8 +138,10 @@ def _cmd_reconcile_wake(args: argparse.Namespace) -> int:
     return cast(int, _core()._emit(result))
 
 
-def _cmd_legacy_waiter_closeout(args: argparse.Namespace) -> int:
-    names = ("queue_identity", "expected_revision", "actor", "reason")
+def _cmd_legacy_waiter_preview(args: argparse.Namespace) -> int:
+    from .legacy_waiter_preview import OriginalWaiterClaim
+    from .queue_records import TaskError
+
     original = None
     if args.original_receipt is not None:
         limit = 128 * 1024
@@ -162,20 +155,8 @@ def _cmd_legacy_waiter_closeout(args: argparse.Namespace) -> int:
             print("agent-dispatch: original detached launch receipt is unavailable or invalid",
                   file=sys.stderr)
             return 2
-    if args.attest:
-        if original is None:
-            print("agent-dispatch: --attest requires --original-receipt", file=sys.stderr)
-            return 2
-        fields = _validated_fields(args, *names)
-        if fields is None:
-            return 2
-    elif any(getattr(args, name) is not None for name in names):
-        print("agent-dispatch: attestation fields require --attest", file=sys.stderr)
-        return 2
-    else:
-        fields = None
     with _core()._client(args, ensure=False, allow_ssh_failover=False) as client:
-        result = client.legacy_waiter_closeout(
-            args.task_id, args.generation, args.owner_ref, attestation=fields, original=original,
+        result = client.legacy_waiter_preview(
+            args.task_id, args.generation, args.owner_ref, original=original,
         )
     return cast(int, _core()._emit(result))

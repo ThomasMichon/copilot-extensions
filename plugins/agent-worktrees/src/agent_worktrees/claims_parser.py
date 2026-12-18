@@ -104,10 +104,6 @@ def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
     )
     p.add_argument("--released", action="store_true", help="With settle: mark the claim released.")
     p.add_argument(
-        "--release-if-held", action="store_true",
-        help="With settle --released and exact task pins: no-op if already released.",
-    )
-    p.add_argument(
         "--expected-record-nonce", help="With settle: pin the owner's record incarnation."
     )
     p.add_argument("--expected-claim-nonce", help="With settle: pin the claim incarnation.")
@@ -147,10 +143,6 @@ def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
     p.add_argument("--actor", default="", dest="claim_actor", help=argparse.SUPPRESS)
     p.add_argument(
         "--all-states", action="store_true", help="With owner: include released claims."
-    )
-    p.add_argument(
-        "--require-complete", action="store_true",
-        help="With owner task: refuse incomplete local claim inventory.",
     )
     p.add_argument(
         "--max-depth", type=int, default=8, help="With retained: traversal depth (1-32)."

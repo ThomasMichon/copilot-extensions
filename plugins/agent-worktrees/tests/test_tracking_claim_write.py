@@ -66,7 +66,7 @@ def test_importing_the_module_registers_all_three_verbs() -> None:
     assert {
         verb: tracking_write._VERB_VERSIONS[verb]
         for verb in ("claim_add", "claim_release", "claim_settle")
-    } == {"claim_add": 6, "claim_release": 6, "claim_settle": 7}
+    } == {"claim_add": 6, "claim_release": 6, "claim_settle": 6}
 
 
 @pytest.mark.parametrize("verb", ["add", "release", "settle"])

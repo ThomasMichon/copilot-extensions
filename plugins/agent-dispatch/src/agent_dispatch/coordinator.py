@@ -261,7 +261,7 @@ def create_app(
         from .verification_drain import drain_verification_requests
         from .periodic_relevance import PeriodicRelevanceMaintenance
         from .wake import drain_wake_outbox
-        from .run_waiter_wake import WaiterDrainers
+        from .run_waiter_wake import drain_run_waiter_wakes
 
         governance = LoopGovernance()
         verification_stop_event = asyncio.Event()
@@ -342,11 +342,15 @@ def create_app(
             if verification_interval > 0
             else None
         )
-        waiter_drainers = (
-            WaiterDrainers(
-                queue, _app.state.drain_gate, interval=wake_interval, is_active=wake_is_active,
-                release_claim=hibernation_claims.release_hibernation_claim_for_host_worktree,
-                execution_incarnation=coordinator_incarnation(app),
+        run_waiter_wake_task = (
+            asyncio.create_task(
+                drain_run_waiter_wakes(
+                    queue,
+                    interval=wake_interval,
+                    is_active=wake_is_active,
+                    release_claim=hibernation_claims.release_hibernation_claim_for_host_worktree,
+                    execution_incarnation=coordinator_incarnation(app),
+                )
             )
             if wake_interval > 0
             else None
@@ -849,8 +853,12 @@ def create_app(
                             await verification_task
                         except asyncio.CancelledError:
                             pass
-                if waiter_drainers is not None:
-                    await waiter_drainers.close()
+                if run_waiter_wake_task is not None:
+                    run_waiter_wake_task.cancel()
+                    try:
+                        await run_waiter_wake_task
+                    except asyncio.CancelledError:
+                        pass
                 if self_retire_task is not None:
                     self_retire_task.cancel()
                     try:
@@ -913,7 +921,6 @@ def create_app(
     app.state.worktree_status_relay = relay
     # Graceful-cutover drain gate (docs/patterns/graceful-daemon-cutover.md).
     app.state.drain_gate = DrainGate()
-    app.state.legacy_waiter_closeout_enabled = wake_interval > 0
     from .coordinator_pool_source import CoordinatorPoolSource
 
     cohort_source = (
@@ -956,6 +963,8 @@ def create_app(
             status_code=status,
             content=jsonable_encoder({"detail": safe_errors}),
         )
+
+
     register_status_routes(
         app, queue, bus, control_token=control_token,
         data_auth_required=token is not None,

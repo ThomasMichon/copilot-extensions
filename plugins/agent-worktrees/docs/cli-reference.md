@@ -746,23 +746,6 @@ is its creator relation inside that same ledger, not the complete inventory.
 Preserve the arrays when projecting metadata. `claims owner <kind> <ref>` is
 the separate reverse resource-owner query.
 
-For owner-to-owner task cleanup, `claims owner task <ref> --all-states
---require-complete --json` returns `complete-local-task-claim-owners/v1` only
-when the registered ledgers on that venue were readable. Missing adopted
-ledgers, unexpected redirections, and opaque claim records fail without
-returning a successful owner set. This is not fleet-wide absence evidence.
-
-`claims settle <ref> --released --release-if-held --owner-ref <m/p/w>
---expected-record-nonce <nonce> --expected-claim-nonce <nonce>
---expected-kind task --json` uses the ordinary Worktrees writer without
-starting a resident monitor. It accepts generation-scoped waiter claims,
-rechecks both exact pins and the claim state under the record lock, and
-verifies unique local ownership at persistence under the same fence as
-claim additions and moves. A resident that predates the fence prevents
-conditional release but still serves ordinary settlement. An exact already-released claim returns
-`already_released: true` without a second write or event; other non-held
-claims refuse. These operations do not authorize a caller to settle.
-
 ### Provider-first compatibility and rollback
 
 This receiver expansion retains deprecated positional selectors and the old
