@@ -18,9 +18,11 @@ an executable project. See the skill for unsupported-reader and registration
 gates.
 
 A stateless harness holds the shareable *intelligence* (instructions, config,
-skills, sub-agents) but no personal state. Personal state (efforts, logs,
-visions, notes, artifacts, personal issues) lives in a separate knowledge repo,
-bound per machine so the committed harness tree stays generic and name-free.
+skills, sub-agents) but no personal state. Durable private knowledge
+(personal efforts, visions, notes and preferences) lives in a separate
+knowledge repo, bound per machine. That does not make it a sink for
+session files or user-facing reports. Follow the
+[result routing guide](../../docs/harness-and-knowledge.md#choose-where-a-result-must-survive).
 This matches the payload-only shape described in `docs/patterns/README.md`.
 
 ## Usage
