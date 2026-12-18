@@ -658,7 +658,8 @@ async def inventory(
             if item.get("kind") == "worktree":
                 if host is None or _identity(item)[1] != host:
                     continue
-                if item.get("observation", {}).get("authoritative") is False:
+                observation = item.get("observation", {})
+                if observation.get("authoritative") is False and observation.get("inventory_only") is not True:
                     omitted_advisory = True
                     continue
             local_targets.append(item)

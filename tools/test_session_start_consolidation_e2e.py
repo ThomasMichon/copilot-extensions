@@ -710,13 +710,10 @@ class TestPhase4DynamicGuidanceConsolidationE2E(unittest.TestCase):
     """End-to-end regression guards for Phase 4 single-hook dynamic guidance & 16 KiB budget (#15386)."""
 
     DYNAMIC_GUIDANCE_PLUGINS = (
-        "agent-codespaces",
         "agent-dispatch",
         "agent-index",
-        "agent-ssh",
         "ai-attribution",
         "budget-guidance",
-        "context-handoff",
     )
 
     def test_single_session_start_hook_across_entire_marketplace(self) -> None:
@@ -738,6 +735,10 @@ class TestPhase4DynamicGuidanceConsolidationE2E(unittest.TestCase):
             {"agent-worktrees": 1},
             f"Expected only agent-worktrees to register 1 sessionStart hook, got: {hooks_by_plugin}",
         )
+        handoff = PLUGINS_DIR / "context-handoff"
+        self.assertFalse((handoff / "scripts" / "write_session_guidance.py").exists())
+        for rule in (handoff / "rules").glob("*.mdc"):
+            self.assertNotIn("session-guidance.instructions.md", rule.read_text(encoding="utf-8"))
         for plugin in self.DYNAMIC_GUIDANCE_PLUGINS:
             self.assertTrue(
                 (PLUGINS_DIR / plugin / "scripts" / "write_session_guidance.py").is_file(),
@@ -770,7 +771,10 @@ home = Path(os.environ["HOME"])
 copilot = home / ".copilot"
 copilot.mkdir(parents=True, exist_ok=True)
 (copilot / "settings.json").write_text(
-    json.dumps({"enabledPlugins": {"ai-attribution@copilot-extensions": True, "budget-guidance@copilot-extensions": True}}),
+    json.dumps({"enabledPlugins": {
+        "ai-attribution@copilot-extensions": True, "budget-guidance@copilot-extensions": True,
+        "agent-ssh@copilot-extensions": True, "agent-codespaces@copilot-extensions": True,
+    }}),
     encoding="utf-8",
 )
 os.environ["COPILOT_HOME"] = str(copilot)
@@ -783,6 +787,10 @@ r1 = dyn.materialize_dynamic_session_guidance({"sessionId": "p4-s1", "cwd": str(
 r2 = dyn.materialize_dynamic_session_guidance({"sessionId": "p4-s2", "cwd": str(home)}, home=home, plugins_root=plugins_root)
 assert r1 is not None and r2 is not None
 assert "budget-guidance" in r1.executed and "budget-guidance" in r2.executed
+for venue in ("agent-codespaces", "agent-ssh"):
+    for result in (r1, r2):
+        assert venue not in result.executed + result.failed + result.cache_hits
+        assert not (copilot / "session-state" / result.session_id / "instructions" / venue).exists()
 print(json.dumps({"ok": True, "r1_exec": list(r1.executed), "r2_hits": list(r2.cache_hits), "r2_exec": list(r2.executed)}))
 """
         with tempfile.TemporaryDirectory(prefix="ce-p4-e2e-") as raw_tmp:

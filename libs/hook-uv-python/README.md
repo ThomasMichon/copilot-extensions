@@ -18,7 +18,7 @@ that search:
   Python: the plugin installer and the bootstrap already run on it. When it is
   missing, uv reports the missing interpreter and the hook keeps its no-op
   result. For a plugin with a runtime installer or the bootstrap, that setup
-  prepares it. Installer-free adopters (`ai-attribution`, `context-handoff`)
+  prepares it. Installer-free adopters such as `ai-attribution`
   document a one-time host step instead: install uv, then run
   `uv python install 3.12`. The same command is the recovery step on any host.
 - It ignores uv configuration files, `.env` files and an ambient `.venv`, and

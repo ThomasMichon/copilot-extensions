@@ -322,18 +322,20 @@ global binstub's first-use `provision` fallback, and provides the
   command catalog, machine context, and launch marker).
 - **Static catalog & launcher consolidation:** `session_catalog_consolidator.py`
   materializes `$SESSION_STATE/.local/bin` launchers across active plugins and
-  writes the 7 static-catalog guidance files in process without spawning per-
-  plugin shells or Python interpreters.
+  writes the consolidated index in process. The seven individual static
+  catalogs are emitted only in compatibility mode.
 - **Concurrent cached/live dynamic sibling guidance:** `session_dynamic_guidance.py`
   runs enabled sibling `write_session_guidance.py` writers post-lifecycle inside
   the remaining hook budget using launch-private staging, lock-serialized
   publication, launch-owner verification, strict source-qualified
   `enabledPlugins` + `trustedFolders` activation, `perf_counter()` outer-cutoff
-  deadlines, and identity-checked process-tree cleanup. Stable
-  repo/machine-scoped plugins (`agent-codespaces`, `agent-index`, `agent-ssh`)
-  serve warm starts from `<runtime-root>/dynamic-guidance-cache/` with zero
+  deadlines, and identity-checked process-tree cleanup. Use `related resolve`
+  for Codespaces delegation and `agent-ssh session-snapshot --json` for local
+  profile evidence on demand. Neither populates a session instruction file.
+  `agent-index` serves warm starts from `<runtime-root>/dynamic-guidance-cache/` with zero
   subprocesses; live-state plugins (`agent-dispatch`, `ai-attribution`,
-  `budget-guidance`, `context-handoff`) always run fresh.
+  `budget-guidance`) bypass the outer cache. Handoff continuity uses
+  plugin rules, not a sibling writer.
 - **Helper publication parity:** every script deployed into
   `~/.agent-worktrees/bin/` must stay synchronized across `install.ps1`,
   `install.sh`, `src/agent_worktrees/installer.py`,

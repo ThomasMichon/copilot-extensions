@@ -956,7 +956,8 @@ readers ignore additional fields. No prior fields or forms are retired.
 | `state` | `live` only with positive native-to-target-mux binding; otherwise `starting` (unregistered or old/incompatible head), `unknown`, `dry-run`, `not-started`, or `launch-failed` |
 | `session_id`, `session_verified`, `session_reason` | Observed registered native head, positive confirmation and reason. Fresh launches do not report an incompatible older head as their new session. `resume_session` separately identifies a selected conversation, not proof it booted |
 | `native_process` | Confirmed binding's mux/pane identity, pane/Copilot PIDs and process birth identities; `null` without confirmation |
-| `session_wait` | `not-requested`, `confirmed`, or `timeout` |
+| `session_wait` | `not-requested`, `confirmed`, `timeout`, or `exited` for a confirmed nonzero launch exit |
+| `exit_code`, `launch_log_path` | Present on `exited`: the observed native exit code and activity log path |
 
 Default behavior does not sleep: it performs one target-local observation.
 If `--new` allocates a worktree but seed staging fails before mux launch,
@@ -965,16 +966,19 @@ The receipt reports `launch_action`/`state: "not-started"`, preserves that paylo
 and identifies the allocated target; do not repeat `--new`.
 Only a compatible, positively live native candidate triggers the existing
 process/mux binding probe; neither cached head/PID nor heuristic active pane
-alone proves native liveness. No history scan or additional launch journal is
-created. Anchor receipts remain `unknown` because the ordinary worktree record
-does not establish their native owner.
+alone proves native liveness. Waited worktree launches check a bounded activity
+log tail for an exit correlated by their own launch ID; they do not scan
+historical sessions or write a separate launch journal. Anchor receipts remain
+`unknown` because the ordinary worktree record does not establish their native
+owner.
 
 `--wait-session-timeout <finite-nonnegative-seconds>` opts into repeated
 target-local registration/liveness checks up to an observation deadline.
-Zero retains one observation. Each compatible live candidate is process/mux
-corroborated once, not censused on every poll; unavailable binding remains
-unconfirmed for that candidate in this invocation. The deadline bounds polling,
-not launch/preparation time or the final already-running bounded identity probe.
+Zero retains one observation. For a compatible live candidate, an incomplete
+process/mux observation is retried at most once per two seconds, not on every
+registration poll. A known head replacement is not accepted. The deadline
+bounds when observations can start or confirm success, not launch/preparation
+time or how long an already-running identity probe takes to return.
 This option cannot be combined with native restart, even when zero.
 `--verify-timeout` remains mux-only.
 
@@ -982,6 +986,9 @@ Requested native confirmation that times out returns exit 3 and `ok: false`
 without killing, relaunching or replaying a seed. It retains target identity,
 legacy launch fields and observed uncertainty. A launch or seed may already have
 occurred: inspect that target and its existing receipts before any retry.
+An exact nonzero exit observed during this wait instead returns `exited` and
+the native code in JSON. The CLI returns that code in the range 1–255, or 4
+if the recorded code is outside the portable process exit range.
 `live` is a sampled native conversation/process observation, **not** input-ready,
 prompt acknowledgement, completed recovery or task completion.
 

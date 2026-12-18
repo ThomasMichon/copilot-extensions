@@ -368,15 +368,17 @@ Multiple repos can be adopted; config merges in memory:
 - **Credential sources:** union across repos (hosts merged)
 - **Target repos:** first definition wins on key conflicts
 
-## Session context map (additionalContext)
+## Check repository delegation
 
-The plugin ships a `sessionStart` hook that injects a brief
-`additionalContext` map of the repos **delegated to CodeSpaces** -- derived from
-`agent-worktrees related list` (entries with
-`delegate: agent-codespaces`) -- so
-every session knows which repos have no local checkout and must be worked via a
-CodeSpace. Nothing to configure; it emits nothing outside a managed project or
-when no repo is CodeSpace-delegated.
+Scope `AGENT_WORKTREES_NO_SELFPROVISION=1` to each discovery invocation
+below (both list and resolve). From the managed caller,
+`agent-worktrees related list --json --require-managed`
+lists declared routes. For `delegate: agent-codespaces` with
+`locus.preferred: codespace` use
+`agent-worktrees related resolve <name>` and confirm the vessel, checkout
+folder and machine before dispatch. Never substitute a local checkout.
+An unmanaged project, refused query or missing runtime is not a successful
+empty list. Do not provision a runtime to discover a route.
 
 ## CLI Reference
 

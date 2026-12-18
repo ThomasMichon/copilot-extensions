@@ -3,5 +3,4 @@ description: 'Find SSH profiles and transports'
 alwaysApply: true
 ---
 
-PATH: `agent-ssh` manages machine aliases, SSH profiles and transport verification.
-Read `instructions/agent-ssh/session-guidance.instructions.md` in the already-disclosed session folder if present. Its absence is not an error.
+PATH: `agent-ssh` manages aliases and profiles. For current local evidence use `agent-ssh session-snapshot --json` with `AGENT_SSH_NO_SELFPROVISION=1` scoped to the command. Not a connectivity probe. Unavailable is not an empty mesh.

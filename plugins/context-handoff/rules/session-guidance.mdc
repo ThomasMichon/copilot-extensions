@@ -1,6 +1,0 @@
----
-description: 'Locate current continuity facts'
-alwaysApply: true
----
-
-Read `instructions/context-handoff/session-guidance.instructions.md` in the already-disclosed session folder if present for authoritative process-manager-agnostic continuity guidance. Its absence is not an error.
