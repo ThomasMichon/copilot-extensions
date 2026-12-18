@@ -10,11 +10,10 @@ In one in-process, stdlib-only pass this module:
 1. Materializes thin launcher forwarders under
    ``<session-state>/<sessionId>/.local/bin/`` pointing at each active sibling
    plugin's payload-local ``bin/`` shim.
-2. Renders and atomically writes per-plugin static command-catalog guidance
+2. In compatibility mode, renders and atomically writes static command-catalog guidance
    files (``instructions/<plugin>/session-guidance.instructions.md``) for
-   sibling plugins that retired their own ``write-session-guidance`` hook, plus
-   one consolidated ``instructions/copilot-extensions/command-catalog.instructions.md``
-   index.
+   sibling plugins that retired their own ``write-session-guidance`` hook.
+   Both modes publish a consolidated command index when commands are present.
 """
 
 from __future__ import annotations
@@ -47,7 +46,6 @@ _DYNAMIC_GUIDANCE_PLUGINS: frozenset[str] = frozenset(
         "agent-ssh",
         "ai-attribution",
         "budget-guidance",
-        "context-handoff",
     }
 )
 

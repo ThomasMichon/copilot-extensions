@@ -2,8 +2,8 @@
 
 Invoked once per session from ``agent-worktrees`` ``sessionStart`` so dynamic
 session-guidance plugins (``agent-codespaces``, ``agent-dispatch``,
-``agent-index``, ``agent-ssh``, ``ai-attribution``, ``budget-guidance``,
-``context-handoff``) do not spawn separate per-plugin PowerShell/bash +
+``agent-index``, ``agent-ssh``, ``ai-attribution``, ``budget-guidance``)
+do not spawn separate per-plugin PowerShell/bash +
 ``hook-uv-python`` launcher chains on every session launch (#15386).
 
 In one bounded pass from the already-running Python interpreter, this module:
@@ -11,11 +11,11 @@ In one bounded pass from the already-running Python interpreter, this module:
    (skipping plugins explicitly disabled in ``settings.json`` and plugins that
    still run their own ``write-session-guidance`` hook in ``hooks.json``).
 2. Serves cache-eligible repo/machine-scoped plugins (``agent-codespaces``,
-   ``agent-index``, ``agent-ssh``, ``ai-attribution``) directly from a bounded
+   ``agent-index``, ``agent-ssh``) directly from a bounded
    per-(plugin, version, cwd) disk cache under ``<runtime-root>/dynamic-guidance-cache/``
    with zero subprocesses on warm starts.
 3. Executes cache misses and live-state plugins (``agent-dispatch``,
-   ``budget-guidance``, ``context-handoff``) concurrently via ``sys.executable -B``
+   ``ai-attribution``, ``budget-guidance``) concurrently via ``sys.executable -B``
    with ``CREATE_NO_WINDOW`` on Windows and per-plugin timeout + fault isolation.
 """
 
@@ -67,7 +67,6 @@ DYNAMIC_PLUGIN_SPECS: tuple[DynamicPluginSpec, ...] = (
     # ai-attribution maintains its own input-invalidated cache and AI_ATTRIBUTION_FORCE_REFRESH.
     DynamicPluginSpec("ai-attribution", cacheable=False, cache_ttl_s=0.0, timeout_s=8.0),
     DynamicPluginSpec("budget-guidance", cacheable=False, cache_ttl_s=0.0, timeout_s=6.0),
-    DynamicPluginSpec("context-handoff", cacheable=False, cache_ttl_s=0.0, timeout_s=8.0),
 )
 
 DYNAMIC_PLUGIN_NAMES: frozenset[str] = frozenset(spec.name for spec in DYNAMIC_PLUGIN_SPECS)

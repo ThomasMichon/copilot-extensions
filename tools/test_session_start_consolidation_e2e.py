@@ -716,7 +716,6 @@ class TestPhase4DynamicGuidanceConsolidationE2E(unittest.TestCase):
         "agent-ssh",
         "ai-attribution",
         "budget-guidance",
-        "context-handoff",
     )
 
     def test_single_session_start_hook_across_entire_marketplace(self) -> None:
@@ -738,6 +737,10 @@ class TestPhase4DynamicGuidanceConsolidationE2E(unittest.TestCase):
             {"agent-worktrees": 1},
             f"Expected only agent-worktrees to register 1 sessionStart hook, got: {hooks_by_plugin}",
         )
+        handoff = PLUGINS_DIR / "context-handoff"
+        self.assertFalse((handoff / "scripts" / "write_session_guidance.py").exists())
+        for rule in (handoff / "rules").glob("*.mdc"):
+            self.assertNotIn("session-guidance.instructions.md", rule.read_text(encoding="utf-8"))
         for plugin in self.DYNAMIC_GUIDANCE_PLUGINS:
             self.assertTrue(
                 (PLUGINS_DIR / plugin / "scripts" / "write_session_guidance.py").is_file(),
