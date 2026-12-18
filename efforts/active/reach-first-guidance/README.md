@@ -76,10 +76,4 @@ references, and make native replacement depend on user-visible equivalence.
 
 ## Journal
 
-- 2026-12-17: [Source audit and decision matrix](docs/audit.md) traces
-  reach, all customization skills and the startup paths. Prefer existing
-  scoped CLI reads over another aggregator. Do not infer live equivalence
-  from a source inventory.
-- 2026-12-17: Found conflicting projected-policy advice, topic-only skill
-  suggestions and compatibility-first templates. Scoped to guidance, not
-  changes to the loader, scanner, runtime or Agent Host Protocol.
+- [2026-12-17: Source audit and decision matrix](journal/2026/12.17%20source-audit.md)
