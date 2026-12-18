@@ -79,6 +79,25 @@ def test_pool_fit_defers_on_incomplete_or_unqualified_input(fault: str) -> None:
     assert result["status"] == "defer" and result["selected"] is None
 
 
+@pytest.mark.parametrize("reason", ["indistinguishable_pool_fit", "model_input_too_large"])
+def test_pool_fit_defers_before_inference_for_valid_but_unusable_options(reason: str) -> None:
+    snapshot = evidence()
+    option = snapshot["candidates"][0]
+    snapshot["candidates"].append({**option, "registration": "second-pool"})
+    if reason == "model_input_too_large":
+        for index, row in enumerate(snapshot["candidates"]):
+            row["task_types"] = [f"{index}-{n:02d}-" + "x" * 250 for n in range(32)]
+
+    def forbidden(_: object) -> object:
+        pytest.fail("unusable options must not call the model")
+
+    result = recommend_pool(
+        lambda: snapshot, forbidden, task_id="private-task", repo="example/tools", model=MODELS[0],
+    )
+    assert result["reason"] == reason
+    assert result["status"] == "defer" and result["selected"] is None
+
+
 def test_pool_advisory_consumes_real_fit_without_placing_or_reserving(q: TaskQueue) -> None:
     label = "x" * 64
     publish(q, pool("private-pool", filters=Filters(permit={"task-type": frozenset({label})})))
