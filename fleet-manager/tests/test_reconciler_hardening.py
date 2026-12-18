@@ -4896,9 +4896,33 @@ def test_override_readiness_probe_only_change_updates_desired_digest_and_reconci
         approver_key_id="suite-key",
         private_key_bytes=priv,
     )
-    probe_v1 = {"command": ["curl", "-f", "http://127.0.0.1:8080/healthz"], "intervalSeconds": 10, "timeoutSeconds": 3}
-    probe_v2_cmd = {"command": ["curl", "-f", "http://127.0.0.1:8080/readyz"], "intervalSeconds": 10, "timeoutSeconds": 3}
-    probe_v3_timing = {"command": ["curl", "-f", "http://127.0.0.1:8080/readyz"], "intervalSeconds": 5, "timeoutSeconds": 8}
+    probe_v1 = {
+        "type": "exec",
+        "auth_required": False,
+        "command": ["curl", "-f", "http://127.0.0.1:8080/healthz"],
+        "interval_seconds": 10,
+        "timeout_seconds": 3,
+        "start_period_seconds": 10,
+        "retries": 3,
+    }
+    probe_v2_cmd = {
+        "type": "exec",
+        "auth_required": False,
+        "command": ["curl", "-f", "http://127.0.0.1:8080/readyz"],
+        "interval_seconds": 10,
+        "timeout_seconds": 3,
+        "start_period_seconds": 10,
+        "retries": 3,
+    }
+    probe_v3_timing = {
+        "type": "exec",
+        "auth_required": False,
+        "command": ["curl", "-f", "http://127.0.0.1:8080/readyz"],
+        "interval_seconds": 5,
+        "timeout_seconds": 8,
+        "start_period_seconds": 10,
+        "retries": 3,
+    }
 
     events: list[str] = []
     gw = FakeGatewayAdapter(events)
@@ -5155,6 +5179,288 @@ def test_long_104_char_deployment_and_machine_names_bound_all_derived_ids_across
         assert rec_dict["status"] == "succeeded"
         assert len(rec_dict["operation"]) <= 128
         assert IDENTIFIER.fullmatch(rec_dict["operation"])
+
+
+def test_invalid_override_readiness_probe_fails_preflight_with_zero_mutations(
+    tmp_path: Path,
+) -> None:
+    from fleet_manager.reconciler_approvals import preflight_service
+    from fleet_manager.suite_release import resolve_locked_release
+
+    rel_v1, lock_v1, trusted, priv, _pub = _make_release("v2026.12.1", seed=1)
+    override_digest = "sha256:" + "9" * 64
+    override_image = f"ghcr.io/copilot-extensions/agent-chat-service@{override_digest}"
+
+    m_initial = compile_manifest_documents(
+        _fleet_docs(
+            release_lock=lock_v1["suite_release_sha256"],
+            services=[
+                _service_doc("chat", service_ref="services/chat", machine="cde-1"),
+                _service_doc("index", service_ref="services/index", machine="cde-1"),
+            ],
+        )
+    )
+    # Candidate BOTH deletes `index` AND overrides `chat` image -> preflight MUST reject invalid
+    # override readiness probes BEFORE deleting `index` or staging any route for `chat`!
+    m_override_and_delete = compile_manifest_documents(
+        _fleet_docs(
+            release_lock=lock_v1["suite_release_sha256"],
+            services=[
+                _service_doc(
+                    "chat",
+                    service_ref="services/chat",
+                    machine="cde-1",
+                    image=override_image,
+                ),
+            ],
+        )
+    )
+    approval = sign_explicit_approval(
+        previous_digest=str(m_initial["canonical_digest"]),
+        candidate_digest=str(m_override_and_delete["canonical_digest"]),
+        source_revision=REV_2,
+        approved_items=[
+            {
+                "kind": "ServiceDeployment",
+                "name": "chat",
+                "action": "modified",
+                "reasons": ["unapproved_image_override"],
+            }
+        ],
+        approver_key_id="suite-key",
+        private_key_bytes=priv,
+    )
+
+    state_path = tmp_path / "controller-state.json"
+    _seed_admitted_state(state_path, m_initial)
+    events: list[str] = []
+    gw = FakeGatewayAdapter(events)
+    komodo = FakeKomodoAdapter(events, journal_dir=tmp_path)
+    engine = ReconcileEngine(
+        gateway=gw,
+        komodo=komodo,
+        journal_factory=_journal_factory(tmp_path),
+        state_path=state_path,
+    )
+    assert engine.reconcile(
+        previous_manifest=m_initial,
+        candidate_manifest=m_initial,
+        suite_release=rel_v1,
+        suite_release_lock=lock_v1,
+        trusted_public_keys=trusted,
+        source_revision=REV_1,
+    ).status == "converged"
+
+    converge_count_before = len(komodo.converge_requests)
+    staged_before = dict(gw.candidate_routes)
+    state_before = state_path.read_text(encoding="utf-8")
+    events.clear()
+
+    invalid_probes: list[dict[str, Any]] = [
+        {"type": "exec", "command": []},
+        {
+            "type": "exec",
+            "auth_required": False,
+            "command": [],
+            "interval_seconds": 10,
+            "timeout_seconds": 3,
+            "start_period_seconds": 5,
+            "retries": 3,
+        },
+        {
+            "type": "http",
+            "auth_required": True,
+            "scheme": "http",
+            "port": 8080,
+            "path": "/health",
+            "interval_seconds": 10,
+            "timeout_seconds": 3,
+            "start_period_seconds": 5,
+            "retries": 3,
+        },
+        {
+            "type": "tcp",
+            "auth_required": False,
+            "interval_seconds": 10,
+            "timeout_seconds": 3,
+            "start_period_seconds": 5,
+            "retries": 3,
+        },
+    ]
+
+    for bad_probe in invalid_probes:
+        raw_override_entry = {
+            "image_digest": override_digest,
+            "state_schema_version": 2,
+            "compatible_from": 1,
+            "service_ref": "services/chat",
+            "readiness_probe": bad_probe,
+        }
+        with pytest.raises(PlanError):
+            OverrideCompatibilityEvidence.from_dict(raw_override_entry, expected_digest=override_digest)
+
+        with pytest.raises(PlanError):
+            engine.reconcile(
+                previous_manifest=m_initial,
+                candidate_manifest=m_override_and_delete,
+                suite_release=rel_v1,
+                suite_release_lock=lock_v1,
+                trusted_public_keys=trusted,
+                source_revision=REV_2,
+                explicit_approvals=approval,
+                override_compatibility={override_digest: raw_override_entry},
+            )
+
+    # Zero mutations: no Gateway staging/unrouting, no Komodo converge/stop, no state changes!
+    assert events == []
+    assert gw.unrouted == []
+    assert gw.candidate_routes == staged_before
+    assert len(komodo.converge_requests) == converge_count_before
+    assert komodo.stopped_services == []
+    assert state_path.read_text(encoding="utf-8") == state_before
+    persisted = ReconcileState.load(state_path)
+    assert set(persisted.last_known_good) == {"chat", "index"}
+    assert persisted.admitted_manifest_digest == m_initial["canonical_digest"]
+
+    # Even if an OverrideCompatibilityEvidence's probe dict is mutated after construction,
+    # preflight_service() still validates and rejects it before any effects!
+    valid_probe: dict[str, Any] = {
+        "type": "exec",
+        "auth_required": False,
+        "command": ["true"],
+        "interval_seconds": 10,
+        "timeout_seconds": 3,
+        "start_period_seconds": 5,
+        "retries": 3,
+    }
+    ev = OverrideCompatibilityEvidence(
+        image_digest=override_digest,
+        state_schema_version=2,
+        compatible_from=1,
+        service_ref="services/chat",
+        readiness_probe=valid_probe,
+    )
+    assert ev.readiness_probe is not None
+    ev.readiness_probe["command"] = []
+    verified_rel = resolve_locked_release(
+        rel_v1,
+        lock_v1,
+        trusted_public_keys=trusted,
+        expected_release_lock=lock_v1["suite_release_sha256"],
+    )
+    with pytest.raises(PlanError, match="command"):
+        preflight_service(
+            "chat",
+            m_override_and_delete["service_deployments"]["chat"],
+            verified_release=verified_rel,
+            override_compat={override_digest: ev},
+        )
+
+
+def test_reconcile_state_round_trips_12_level_admitted_manifest_boundary(
+    tmp_path: Path,
+) -> None:
+    from fleet_manager.planning import canonical
+
+    rel_v1, lock_v1, trusted, _priv, _pub = _make_release("v2026.12.1", seed=1)
+
+    def _nested_config(levels: int) -> dict[str, Any]:
+        node: Any = "leaf"
+        for idx in range(levels, 0, -1):
+            node = {f"l{idx}": node}
+        return cast(dict[str, Any], node)
+
+    # In a compiled manifest: root(0) -> service_deployments(1) -> chat(2) -> config(3).
+    # Adding 9 nested keys puts "leaf" at depth 12 (exact input nesting limit!).
+    m_depth_12 = compile_manifest_documents(
+        _fleet_docs(
+            release_lock=lock_v1["suite_release_sha256"],
+            services=[
+                _service_doc(
+                    "chat",
+                    service_ref="services/chat",
+                    machine="cde-1",
+                    config=_nested_config(9),
+                )
+            ],
+        )
+    )
+    # Confirm m_depth_12 sits at the EXACT 12-level canonical input boundary!
+    canonical(m_depth_12)
+    with pytest.raises(PlanError, match="nesting limit"):
+        canonical({"wrapper": m_depth_12})
+
+    m_depth_12_json = json.dumps(m_depth_12).encode("utf-8")
+
+    # 1. Dry-run accepts the 12-level JSON manifest.
+    dry_engine = ReconcileEngine()
+    dry_rep = dry_engine.reconcile(
+        previous_manifest=m_depth_12_json,
+        candidate_manifest=m_depth_12_json,
+        suite_release=rel_v1,
+        suite_release_lock=lock_v1,
+        trusted_public_keys=trusted,
+        source_revision=REV_1,
+        dry_run=True,
+    )
+    assert dry_rep.status == "dry_run_ok"
+
+    # 2. Live reconcile persists snapshot with embedded 12-level admitted_manifest & round-trips!
+    state_path = tmp_path / "controller-state.json"
+    _seed_admitted_state(state_path, m_depth_12)
+    events: list[str] = []
+    gw = FakeGatewayAdapter(events)
+    komodo = FakeKomodoAdapter(events, journal_dir=tmp_path)
+    live_engine = ReconcileEngine(
+        gateway=gw,
+        komodo=komodo,
+        journal_factory=_journal_factory(tmp_path),
+        state_path=state_path,
+    )
+    live_rep = live_engine.reconcile(
+        previous_manifest=m_depth_12_json,
+        candidate_manifest=m_depth_12_json,
+        suite_release=rel_v1,
+        suite_release_lock=lock_v1,
+        trusted_public_keys=trusted,
+        source_revision=REV_1,
+    )
+    assert live_rep.status == "converged"
+    reloaded = ReconcileState.load(state_path)
+    assert reloaded.admitted_manifest_digest == m_depth_12["canonical_digest"]
+    assert reloaded.admitted_manifest == m_depth_12
+
+    # 3. A compiled manifest at depth 15 (12-level config at depth 3) also round-trips cleanly.
+    m_depth_15 = compile_manifest_documents(
+        _fleet_docs(
+            release_lock=lock_v1["suite_release_sha256"],
+            services=[
+                _service_doc(
+                    "chat",
+                    service_ref="services/chat",
+                    machine="cde-1",
+                    config=_nested_config(12),
+                )
+            ],
+        )
+    )
+    deep_state_path = tmp_path / "deep-state.json"
+    ReconcileState(
+        admitted_manifest_digest=str(m_depth_15["canonical_digest"]),
+        admitted_manifest=m_depth_15,
+    ).save(deep_state_path)
+    reloaded_deep = ReconcileState.load(deep_state_path)
+    assert reloaded_deep.admitted_manifest == m_depth_15
+
+    # 4. A corrupt snapshot exceeding the snapshot depth bound (depth 17) is still rejected!
+    too_deep: Any = "leaf"
+    for idx in range(17):
+        too_deep = {f"k{idx}": too_deep}
+    bad_path = tmp_path / "too-deep-state.json"
+    bad_path.write_text(json.dumps(too_deep), encoding="utf-8")
+    with pytest.raises(PlanError):
+        ReconcileState.load(bad_path)
+
 
 
 

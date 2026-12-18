@@ -87,6 +87,10 @@ def main(argv: list[str] | None = None) -> int:
 
     from .config import ServiceConfig, SSHServiceError
     try:
+        if args.readiness_file is not None:
+            from .hosting import invalidate_readiness
+
+            invalidate_readiness(args.readiness_file)
         return asyncio.run(
             _foreground(ServiceConfig.load(args.config), readiness_file=args.readiness_file)
         )

@@ -179,7 +179,7 @@ def _validate_protocol_versions(raw: object, label: str) -> dict[str, Any]:
     }
 
 
-def _validate_readiness_probe(
+def validate_readiness_probe(
     raw: object,
     label: str,
     *,
@@ -340,7 +340,7 @@ def validate_service_contract(raw: object) -> dict[str, Any]:
         raise PlanError("service-contract health_path must be a normalized URL path or null")
     else:
         health_path = health_path_raw
-    readiness_probe = _validate_readiness_probe(
+    readiness_probe = validate_readiness_probe(
         entry["readiness_probe"],
         "readiness_probe",
         default_port=default_port,
@@ -561,7 +561,7 @@ def _validate_release_services(raw: object) -> dict[str, VerifiedServiceArtifact
         compat_from = entry["compatible_from"]
         assert isinstance(compat_from, int) and not isinstance(compat_from, bool)
         probe = (
-            _validate_readiness_probe(
+            validate_readiness_probe(
                 entry["readiness_probe"], f"services[{norm_ref}].readiness_probe"
             )
             if "readiness_probe" in entry and entry["readiness_probe"] is not None

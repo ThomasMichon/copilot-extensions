@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from .admission_policy import validate_compiled_manifest
-from .planning import MAX_BYTES, MAX_ITEMS, PlanError, canonical, decode, digest, record
+from .planning import MAX_ITEMS, MAX_PLAN_BYTES, PlanError, canonical, digest, record
 from .reconciler_approvals import (
     EXPLICIT_APPROVALS_SCHEMA, EXPLICIT_APPROVALS_VERSION,
     ROLLBACK_APPROVAL_SCHEMA, ROLLBACK_APPROVAL_VERSION,
@@ -562,6 +562,21 @@ def _is_sha256_hex(value: object) -> bool:
     )
 
 
+def _no_dup_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise PlanError("input contains duplicate JSON keys")
+        result[key] = value
+    return result
+
+
+def _validate_snapshot_bounds(payload: Mapping[str, Any]) -> None:
+    canonical({k: v for k, v in payload.items() if k != "admitted_manifest"})
+    if "admitted_manifest" in payload:
+        canonical(payload["admitted_manifest"], output=True)
+
+
 @dataclass
 class ReconcileState:
     """Durable controller state preserving last_known_good, cutovers, retirements, floor & admitted manifest."""
@@ -588,10 +603,7 @@ class ReconcileState:
             raise PlanError("invalid admitted_manifest_digest in reconcile state")
 
     def as_dict(self) -> dict[str, Any]:
-        return {
-            name: record_item.as_dict()
-            for name, record_item in sorted(self.last_known_good.items())
-        }
+        return {name: item.as_dict() for name, item in sorted(self.last_known_good.items())}
 
     def snapshot_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -599,9 +611,7 @@ class ReconcileState:
             "version": RECONCILE_STATE_VERSION,
             "release_floor": self.release_floor.as_dict() if self.release_floor is not None else None,
             "last_known_good": self.as_dict(),
-            "active_cutovers": {
-                name: cp.as_dict() for name, cp in sorted(self.active_cutovers.items())
-            },
+            "active_cutovers": {name: cp.as_dict() for name, cp in sorted(self.active_cutovers.items())},
             "pending_retirements": [item.as_dict() for item in self.pending_retirements],
             "admitted_manifest_digest": self.admitted_manifest_digest,
         }
@@ -614,9 +624,9 @@ class ReconcileState:
         target = Path(path).resolve()
         target.parent.mkdir(parents=True, exist_ok=True)
         payload = self.snapshot_dict()
-        canonical(payload)
+        _validate_snapshot_bounds(payload)
         rendered = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
-        if len(rendered) > MAX_BYTES:
+        if len(rendered) > MAX_PLAN_BYTES:
             raise PlanError("controller state exceeds byte limit")
         tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
         tmp.write_bytes(rendered)
@@ -632,16 +642,21 @@ class ReconcileState:
             raw_bytes = target.read_bytes()
         except OSError as exc:
             raise PlanError("controller state file could not be read") from exc
-        if len(raw_bytes) > MAX_BYTES:
+        if len(raw_bytes) > MAX_PLAN_BYTES:
             raise PlanError("controller state exceeds byte limit")
-        parsed = decode(raw_bytes)
+        try:
+            parsed = json.loads(raw_bytes.decode("utf-8"), object_pairs_hook=_no_dup_pairs)
+        except PlanError:
+            raise
+        except (UnicodeError, ValueError, RecursionError) as exc:
+            raise PlanError("invalid bounded JSON input") from exc
         record(
-            parsed,
-            RECONCILE_STATE_SCHEMA,
+            parsed, RECONCILE_STATE_SCHEMA,
             {"release_floor", "last_known_good", "active_cutovers"},
             {"pending_retirements", "admitted_manifest_digest", "admitted_manifest"},
         )
         assert isinstance(parsed, dict)
+        _validate_snapshot_bounds(parsed)
         raw_floor = parsed["release_floor"]
         if raw_floor is None:
             floor = None
@@ -649,14 +664,9 @@ class ReconcileState:
             floor = ReleaseFloor.from_dict(raw_floor)
         else:
             raise PlanError("invalid release_floor in reconcile state")
-        raw_lkg = parsed["last_known_good"]
-        raw_cutovers = parsed["active_cutovers"]
+        raw_lkg, raw_cutovers = parsed["last_known_good"], parsed["active_cutovers"]
         raw_retirements = parsed.get("pending_retirements", [])
-        if (
-            not isinstance(raw_lkg, Mapping)
-            or not isinstance(raw_cutovers, Mapping)
-            or not isinstance(raw_retirements, list)
-        ):
+        if not isinstance(raw_lkg, Mapping) or not isinstance(raw_cutovers, Mapping) or not isinstance(raw_retirements, list):
             raise PlanError("controller state sections have invalid types")
         raw_admitted_digest = parsed.get("admitted_manifest_digest")
         if raw_admitted_digest is not None and not _is_sha256_hex(raw_admitted_digest):
@@ -666,9 +676,7 @@ class ReconcileState:
         if raw_admitted_manifest is not None:
             if not isinstance(raw_admitted_manifest, Mapping) or raw_admitted_digest is None:
                 raise PlanError("invalid admitted_manifest in reconcile state")
-            admitted_manifest = validate_compiled_manifest(
-                raw_admitted_manifest, "admitted_manifest"
-            )
+            admitted_manifest = validate_compiled_manifest(raw_admitted_manifest, "admitted_manifest")
             if str(admitted_manifest["canonical_digest"]) != raw_admitted_digest:
                 raise PlanError("admitted_manifest_digest does not match admitted_manifest")
         return cls(
@@ -676,9 +684,7 @@ class ReconcileState:
             active_cutovers={str(k): CutoverCheckpoint.from_dict(v) for k, v in raw_cutovers.items()},
             release_floor=floor,
             pending_retirements=[PendingRetirement.from_dict(item) for item in raw_retirements],
-            admitted_manifest_digest=(
-                str(raw_admitted_digest) if raw_admitted_digest is not None else None
-            ),
+            admitted_manifest_digest=str(raw_admitted_digest) if raw_admitted_digest is not None else None,
             admitted_manifest=admitted_manifest,
         )
 

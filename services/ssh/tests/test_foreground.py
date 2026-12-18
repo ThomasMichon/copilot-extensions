@@ -210,3 +210,100 @@ def test_registration_aware_readiness_file_and_cli_probe(tmp_path: Path) -> None
     assert connector.checked_ready is True
     assert connector.checked_after_disconnect is True
     assert main(["--check-ready", str(readiness_file)]) == 1
+
+
+def test_stale_pid1_readiness_marker_rejected_across_container_restart_until_reregistered(
+    config: ServiceConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+    import time
+
+    readiness_file = tmp_path / "ssh-readiness.json"
+    current_pid = os.getpid()
+    current_identity = hosting._process_identity(current_pid)
+    assert current_identity is not None
+
+    # 1. Simulate an ungraceful container restart: a recent connected=True marker survives in
+    # /state whose PID matches the replacement PID (e.g. PID 1), but whose process_start_time
+    # belongs to the crashed predecessor process. check_readiness MUST fail closed immediately!
+    stale_payload = {
+        "schema": hosting._READINESS_SCHEMA,
+        "version": hosting._READINESS_VERSION,
+        "pid": current_pid,
+        "process_start_time": f"{current_identity}-previous-container-incarnation",
+        "slot": "ssh-main",
+        "gateway_origin": "https://gateway.example",
+        "connected": True,
+        "updated_at": time.time(),
+    }
+    readiness_file.write_text(json.dumps(stale_payload), encoding="utf-8")
+    assert main(["--check-ready", str(readiness_file)]) == 1
+
+    # A legacy stale marker with no process_start_time MUST also fail closed.
+    legacy_payload = {k: v for k, v in stale_payload.items() if k != "process_start_time"}
+    readiness_file.write_text(json.dumps(legacy_payload), encoding="utf-8")
+    assert main(["--check-ready", str(readiness_file)]) == 1
+
+    # 2. Foreground startup immediately invalidates the retained marker on disk BEFORE Gateway
+    # registration completes, and only reports ready after the replacement connects.
+    readiness_file.write_text(json.dumps(stale_payload), encoding="utf-8")
+    config_file = tmp_path / "service.json"
+    config_file.write_text(json.dumps(config.to_dict()), encoding="utf-8")
+    observed: dict[str, Any] = {}
+
+    class FakeConnector:
+        def __init__(self, **_: Any) -> None:
+            self.connected = asyncio.Event()
+
+        async def run(self, stop: asyncio.Event) -> None:
+            # Before Gateway registration completes, marker MUST already be invalidated!
+            before = json.loads(readiness_file.read_text(encoding="utf-8"))
+            observed["before_connected_flag"] = before["connected"]
+            observed["before_start_time"] = before["process_start_time"]
+            observed["before_check_ready"] = main(["--check-ready", str(readiness_file)])
+            self.connected.set()
+            for _ in range(40):
+                if main(["--check-ready", str(readiness_file)]) == 0:
+                    observed["after_check_ready"] = 0
+                    break
+                await asyncio.sleep(0.02)
+            stop.set()
+
+    monkeypatch.setattr(
+        hosting,
+        "load_service_credentials",
+        lambda **_: SimpleNamespace(access_token=None, proof_key=None),
+    )
+    monkeypatch.setattr(hosting, "ServiceConnector", FakeConnector)
+    assert main(["--config", str(config_file), "--readiness-file", str(readiness_file)]) == 0
+    assert observed["before_connected_flag"] is False
+    assert observed["before_start_time"] == current_identity
+    assert observed["before_check_ready"] == 1
+    assert observed.get("after_check_ready") == 0
+    # After clean shutdown, marker is invalidated again.
+    assert main(["--check-ready", str(readiness_file)]) == 1
+
+    # 3. Non-forced startup invalidation must not clobber a marker owned by another live process.
+    other_pid = current_pid + 100000
+    live_other_payload = {
+        "schema": hosting._READINESS_SCHEMA,
+        "version": hosting._READINESS_VERSION,
+        "pid": other_pid,
+        "process_start_time": "live-other-owner-token",
+        "slot": "ssh-main",
+        "gateway_origin": "https://gateway.example",
+        "connected": True,
+        "updated_at": time.time(),
+    }
+    readiness_file.write_text(json.dumps(live_other_payload), encoding="utf-8")
+    monkeypatch.setattr(hosting, "pid_alive", lambda pid: pid == other_pid)
+    monkeypatch.setattr(
+        hosting,
+        "_process_identity",
+        lambda pid: "live-other-owner-token" if pid == other_pid else current_identity,
+    )
+    hosting.invalidate_readiness(readiness_file)
+    preserved = json.loads(readiness_file.read_text(encoding="utf-8"))
+    assert preserved["pid"] == other_pid
+    assert preserved["connected"] is True
+

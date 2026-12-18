@@ -18,6 +18,7 @@ from fleet_manager.credential_references import load_service_credentials
 from fleet_manager.gateway_service_connector import ServiceConnector
 from fleet_manager.private_state import create_private_file, private_directory, windows_private
 from single_instance_lease import SingleInstance, pid_alive
+from zdd.diagnostics import process_start_time
 
 from .config import SSHServiceError, ServiceConfig, absolute, check
 from .gateway import SSHService, _drain
@@ -45,23 +46,67 @@ _READINESS_SCHEMA = "agent-ssh.readiness"
 _READINESS_VERSION = 1
 
 
+def _read_boot_id() -> str | None:
+    try:
+        boot_id = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return boot_id or None
+
+
+def _process_identity(pid: int) -> str | None:
+    start_time = process_start_time(pid)
+    if start_time is None:
+        return None
+    boot_id = _read_boot_id()
+    return f"{boot_id}:{start_time}" if boot_id is not None else start_time
+
+
 def _write_readiness(
     path: Path, *, slot: str, gateway_origin: str, connected: bool
 ) -> None:
     target = absolute(str(path))
     target.parent.mkdir(parents=True, exist_ok=True)
+    pid = os.getpid()
     payload = {
         "schema": _READINESS_SCHEMA,
         "version": _READINESS_VERSION,
-        "pid": os.getpid(),
+        "pid": pid,
+        "process_start_time": _process_identity(pid),
         "slot": slot,
         "gateway_origin": gateway_origin,
         "connected": connected,
         "updated_at": time.time(),
     }
-    tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    tmp = target.with_name(f".{target.name}.{pid}.tmp")
     tmp.write_text(json.dumps(payload, sort_keys=True) + "\n", encoding="utf-8")
     os.replace(tmp, target)
+
+
+def invalidate_readiness(
+    path: Path, *, slot: str = "", gateway_origin: str = "", force: bool = False
+) -> None:
+    """Clear any stale readiness marker at foreground startup without clobbering another live owner."""
+    if not force:
+        try:
+            data = json.loads(Path(path).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = None
+        if isinstance(data, dict):
+            other_pid = data.get("pid")
+            recorded_start = data.get("process_start_time")
+            if (
+                isinstance(other_pid, int)
+                and not isinstance(other_pid, bool)
+                and other_pid > 0
+                and other_pid != os.getpid()
+                and isinstance(recorded_start, str)
+                and recorded_start
+                and pid_alive(other_pid)
+                and _process_identity(other_pid) == recorded_start
+            ):
+                return
+    _write_readiness(path, slot=slot, gateway_origin=gateway_origin, connected=False)
 
 
 def check_readiness(path: Path, *, max_age_seconds: float = 30.0) -> bool:
@@ -83,6 +128,12 @@ def check_readiness(path: Path, *, max_age_seconds: float = 30.0) -> bool:
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
         return False
     if not pid_alive(pid):
+        return False
+    recorded_start = data.get("process_start_time")
+    if not isinstance(recorded_start, str) or not recorded_start:
+        return False
+    live_start = _process_identity(pid)
+    if live_start is None or live_start != recorded_start:
         return False
     updated_at = data.get("updated_at")
     if not isinstance(updated_at, (int, float)) or isinstance(updated_at, bool):
@@ -251,6 +302,12 @@ async def registered_lifetime(
     readiness_task: asyncio.Task[None] | None = None
     try:
         if readiness_file is not None:
+            _write_readiness(
+                readiness_file,
+                slot=slot,
+                gateway_origin=gateway_origin,
+                connected=False,
+            )
             readiness_task = asyncio.create_task(
                 _publish_readiness(
                     connector,
@@ -302,6 +359,12 @@ async def run(config: ServiceConfig, *, stop: asyncio.Event | None = None,
     if stop.is_set():
         return
     selected = config.to_dict()
+    if readiness_file is not None:
+        invalidate_readiness(
+            readiness_file,
+            slot=str(selected["slot"]),
+            gateway_origin=str(selected["gateway_origin"]),
+        )
     root = absolute(selected["data_dir"])
     private_directory(root)
     lease_path = absolute(str(root / _LEASE))
@@ -337,6 +400,13 @@ async def run(config: ServiceConfig, *, stop: asyncio.Event | None = None,
             os.close(descriptor)
     if lifecycle is None:
         lease.acquire()
+        if readiness_file is not None:
+            invalidate_readiness(
+                readiness_file,
+                slot=str(selected["slot"]),
+                gateway_origin=str(selected["gateway_origin"]),
+                force=True,
+            )
     service = None
     relay = None
     previous: dict[signal.Signals, SignalHandler] = {}

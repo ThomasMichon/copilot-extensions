@@ -27,7 +27,11 @@ from .planning import (
     record,
 )
 from .role_bindings import fields, reference
-from .suite_release import VerifiedServiceArtifact, VerifiedSuiteRelease
+from .suite_release import (
+    VerifiedServiceArtifact,
+    VerifiedSuiteRelease,
+    validate_readiness_probe,
+)
 
 EXPLICIT_APPROVALS_SCHEMA = "fleet-manager.explicit-approvals"
 EXPLICIT_APPROVALS_VERSION = 1
@@ -348,10 +352,52 @@ class OverrideCompatibilityEvidence:
     service_ref: str | None = None
     readiness_probe: dict[str, Any] | None = None
 
+    def __post_init__(self) -> None:
+        if not isinstance(self.image_digest, str):
+            raise PlanError("override_compatibility image_digest must be a sha256:<64-hex> digest")
+        match = _IMAGE_DIGEST_RE.fullmatch(self.image_digest)
+        if match is None or match.group(1) == _ZERO_SHA256:
+            raise PlanError("override_compatibility image_digest must be a non-zero sha256:<64-hex> digest")
+        integer(self.state_schema_version, "override state_schema_version", minimum=1, maximum=65535)
+        integer(self.compatible_from, "override compatible_from", minimum=1, maximum=self.state_schema_version)
+        if self.service_ref is not None and (
+            not isinstance(self.service_ref, str) or not _REL_PATH_RE.fullmatch(self.service_ref)
+        ):
+            raise PlanError("override_compatibility service_ref must be a normalized path")
+        if self.readiness_probe is not None:
+            object.__setattr__(
+                self, "readiness_probe",
+                validate_readiness_probe(self.readiness_probe, "override_compatibility.readiness_probe"),
+            )
 
-def parse_override_compatibility(
-    raw: object,
-) -> dict[str, OverrideCompatibilityEvidence]:
+    @classmethod
+    def from_dict(cls, raw: object, *, expected_digest: str | None = None) -> OverrideCompatibilityEvidence:
+        canonical(raw)
+        entry = fields(
+            raw, {"image_digest", "state_schema_version", "compatible_from"}, {"service_ref", "readiness_probe"}
+        )
+        img_digest = entry["image_digest"]
+        if not isinstance(img_digest, str):
+            raise PlanError("override_compatibility image_digest must be a string")
+        if expected_digest is not None and img_digest != expected_digest:
+            raise PlanError("override_compatibility image_digest does not match map key")
+        schema_ver, compat_from = entry["state_schema_version"], entry["compatible_from"]
+        integer(schema_ver, "override state_schema_version", minimum=1, maximum=65535)
+        assert isinstance(schema_ver, int) and not isinstance(schema_ver, bool)
+        integer(compat_from, "override compatible_from", minimum=1, maximum=schema_ver)
+        assert isinstance(compat_from, int) and not isinstance(compat_from, bool)
+        raw_ref = entry.get("service_ref")
+        if raw_ref is not None and not isinstance(raw_ref, str):
+            raise PlanError("override_compatibility service_ref must be a normalized path")
+        raw_probe = entry.get("readiness_probe")
+        probe = validate_readiness_probe(raw_probe, "override_compatibility.readiness_probe") if raw_probe is not None else None
+        return cls(
+            image_digest=img_digest, state_schema_version=schema_ver, compatible_from=compat_from,
+            service_ref=raw_ref, readiness_probe=probe,
+        )
+
+
+def parse_override_compatibility(raw: object) -> dict[str, OverrideCompatibilityEvidence]:
     """Parse and validate digest-bound override compatibility evidence map (digest -> evidence)."""
     if raw is None:
         return {}
@@ -377,52 +423,15 @@ def parse_override_compatibility(
         if match is None or match.group(1) == _ZERO_SHA256:
             raise PlanError("override_compatibility key must be a non-zero sha256:<64-hex> digest")
         if isinstance(val, OverrideCompatibilityEvidence):
-            ev = val
-            if ev.image_digest != key:
+            if val.image_digest != key:
                 raise PlanError("override_compatibility evidence image_digest does not match key")
-            integer(ev.state_schema_version, "override state_schema_version", minimum=1, maximum=65535)
-            integer(
-                ev.compatible_from,
-                "override compatible_from",
-                minimum=1,
-                maximum=ev.state_schema_version,
+            parsed[key] = OverrideCompatibilityEvidence(
+                image_digest=val.image_digest, state_schema_version=val.state_schema_version,
+                compatible_from=val.compatible_from, service_ref=val.service_ref,
+                readiness_probe=copy.deepcopy(val.readiness_probe),
             )
-            if ev.readiness_probe is not None:
-                if not isinstance(ev.readiness_probe, dict):
-                    raise PlanError("override_compatibility readiness_probe must be an object")
-                canonical(ev.readiness_probe)
-            parsed[key] = ev
             continue
-        canonical(val)
-        entry = fields(
-            val,
-            {"image_digest", "state_schema_version", "compatible_from"},
-            {"service_ref", "readiness_probe"},
-        )
-        if entry["image_digest"] != key:
-            raise PlanError("override_compatibility image_digest does not match map key")
-        integer(entry["state_schema_version"], "override state_schema_version", minimum=1, maximum=65535)
-        schema_ver = entry["state_schema_version"]
-        assert isinstance(schema_ver, int) and not isinstance(schema_ver, bool)
-        integer(entry["compatible_from"], "override compatible_from", minimum=1, maximum=schema_ver)
-        compat_from = entry["compatible_from"]
-        assert isinstance(compat_from, int) and not isinstance(compat_from, bool)
-        svc_ref: str | None = None
-        if "service_ref" in entry and entry["service_ref"] is not None:
-            raw_ref = entry["service_ref"]
-            if not isinstance(raw_ref, str) or not _REL_PATH_RE.fullmatch(raw_ref):
-                raise PlanError("override_compatibility service_ref must be a normalized path")
-            svc_ref = raw_ref
-        probe = entry.get("readiness_probe")
-        if probe is not None and not isinstance(probe, dict):
-            raise PlanError("override_compatibility readiness_probe must be an object")
-        parsed[key] = OverrideCompatibilityEvidence(
-            image_digest=key,
-            state_schema_version=schema_ver,
-            compatible_from=compat_from,
-            service_ref=svc_ref,
-            readiness_probe=copy.deepcopy(probe) if isinstance(probe, dict) else None,
-        )
+        parsed[key] = OverrideCompatibilityEvidence.from_dict(val, expected_digest=key)
     return parsed
 
 
@@ -657,6 +666,9 @@ def preflight_service(
         compat_from = artifact.compatible_from
         probe = copy.deepcopy(artifact.readiness_probe)
 
+    if probe is not None:
+        probe = validate_readiness_probe(probe, f"service '{service_name}' readiness_probe")
+
     gw = service.get("gateway")
     slot = (
         str(gw["slot"])
@@ -700,22 +712,10 @@ def preflight_service(
     identifier(machine, "service placement machine")
     identifier(slot, "service gateway slot")
     identifier(physical_resource_id(machine, service_name), "physical resource id")
-    identifier(
-        candidate_staging_key(service_name, generation=1, desired_digest=desired_digest),
-        "candidate staging key",
-    )
-    identifier(
-        converge_operation_id(service_name, generation=1, deployment_digest=desired_digest),
-        "convergence operation id",
-    )
-    identifier(
-        delete_operation_id(service_name, generation=1, deployment_digest=desired_digest),
-        "delete operation id",
-    )
-    identifier(
-        candidate_workload_id(service_name, generation=1, slot_label="slot-a"),
-        "candidate workload id",
-    )
+    identifier(candidate_staging_key(service_name, generation=1, desired_digest=desired_digest), "candidate staging key")
+    identifier(converge_operation_id(service_name, generation=1, deployment_digest=desired_digest), "convergence operation id")
+    identifier(delete_operation_id(service_name, generation=1, deployment_digest=desired_digest), "delete operation id")
+    identifier(candidate_workload_id(service_name, generation=1, slot_label="slot-a"), "candidate workload id")
     return PreflightServicePlan(
         service_name=service_name,
         service_ref=service_ref,
