@@ -59,8 +59,10 @@ Do not override mandatory host recovery or policy gates.
 For reports, the [storage policy](../plugins/agent-worktrees/docs/artifact-storage.md#user-output-policy)
 owns target and layout; the selected provider owns account and delivery.
 The portable target can be OneDrive without committing anyone's absolute
-path. A configured target alone neither supplies a cloud client nor proves
-cross-machine delivery.
+path. For a confirmed local OneDrive sync folder, use an authorized
+[ordinary file copy](../plugins/agent-conduct-guidance/docs/artifact-lifecycle.md#local-onedrive-copy)
+and verify the result locally. OneDrive handles sync; a local copy alone
+does not prove cross-machine delivery.
 
 ## Four configuration tiers
 
