@@ -214,25 +214,54 @@ def _extract_bridge_observations(payload: Any, default_project: str = "") -> tup
     return obs, meta
 
 
+def _is_stale_or_unproven(obj: dict[str, Any]) -> bool:
+    """Return True when a worktree roster payload/host is explicitly stale, advisory, or unproven."""
+    raw_avail = obj.get("availability")
+    avail: dict[str, Any] = raw_avail if isinstance(raw_avail, dict) else {}
+    avail_status = str(avail.get("status") or "").strip().lower()
+    if avail_status in ("stale", "advisory", "unavailable", "unknown"):
+        return True
+    raw_proj = obj.get("projection")
+    proj: dict[str, Any] = raw_proj if isinstance(raw_proj, dict) else {}
+    freshness = proj.get("freshness")
+    if isinstance(freshness, dict):
+        if freshness.get("fresh") is False or freshness.get("stale") is True:
+            return True
+        f_status = str(freshness.get("status") or "").strip().lower()
+        if f_status in ("stale", "advisory", "expired", "unavailable", "unknown"):
+            return True
+    elif isinstance(freshness, str) and freshness.strip().lower() in (
+        "stale",
+        "advisory",
+        "expired",
+        "unavailable",
+        "unknown",
+    ):
+        return True
+    return False
+
+
 def _extract_worktrees_observations(payload: Any, default_project: str = "") -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
     """Extract normalized observations from ``agent-worktrees fleet --json`` or ``list --passive --json``."""
     obs: dict[str, dict[str, Any]] = {}
     meta: dict[str, Any] = {"source": "agent-worktrees-cache", "usable": False}
-    rows_with_host: list[tuple[str, dict[str, Any]]] = []
+    rows_with_host: list[tuple[str, dict[str, Any], bool]] = []
     source_dts: list[datetime] = []
 
     if isinstance(payload, list):
-        rows_with_host = [("", r) for r in payload if isinstance(r, dict)]
+        rows_with_host = [("", r, False) for r in payload if isinstance(r, dict)]
         meta["usable"] = True
     elif isinstance(payload, dict):
+        top_stale = _is_stale_or_unproven(payload)
         raw_proj = payload.get("projection")
         proj: dict[str, Any] = raw_proj if isinstance(raw_proj, dict) else {}
         pdt = _parse_epoch_or_iso(proj.get("observed_at") or payload.get("observed_at"))
-        if pdt is not None:
+        if pdt is not None and not top_stale:
             source_dts.append(pdt)
         if isinstance(payload.get("hosts"), list):
             unreachable: list[str] = []
-            reachable_hosts = 0
+            stale_hosts: list[str] = []
+            fresh_reachable_hosts = 0
             for host_entry in payload["hosts"]:
                 if not isinstance(host_entry, dict):
                     continue
@@ -241,27 +270,34 @@ def _extract_worktrees_observations(payload: Any, default_project: str = "") -> 
                     if hname:
                         unreachable.append(hname)
                     continue
-                reachable_hosts += 1
-                raw_hproj = host_entry.get("projection")
-                hproj: dict[str, Any] = raw_hproj if isinstance(raw_hproj, dict) else {}
-                hdt = _parse_epoch_or_iso(hproj.get("observed_at") or host_entry.get("observed_at"))
-                if hdt is not None:
-                    source_dts.append(hdt)
+                host_stale = top_stale or _is_stale_or_unproven(host_entry)
+                if host_stale:
+                    if hname:
+                        stale_hosts.append(hname)
+                else:
+                    fresh_reachable_hosts += 1
+                    raw_hproj = host_entry.get("projection")
+                    hproj: dict[str, Any] = raw_hproj if isinstance(raw_hproj, dict) else {}
+                    hdt = _parse_epoch_or_iso(hproj.get("observed_at") or host_entry.get("observed_at"))
+                    if hdt is not None:
+                        source_dts.append(hdt)
                 for w in host_entry.get("worktrees") or []:
                     if isinstance(w, dict):
-                        rows_with_host.append((hname, w))
+                        rows_with_host.append((hname, w, host_stale))
             meta["unreachable_hosts"] = unreachable
-            meta["usable"] = reachable_hosts > 0
+            meta["stale_hosts"] = stale_hosts
+            meta["usable"] = fresh_reachable_hosts > 0
         elif isinstance(payload.get("worktrees"), list):
-            meta["usable"] = True
+            meta["stale"] = top_stale
+            meta["usable"] = not top_stale
             for w in payload["worktrees"]:
                 if isinstance(w, dict):
-                    rows_with_host.append(("", w))
+                    rows_with_host.append(("", w, top_stale))
 
     if source_dts:
         meta["observed_at"] = min(source_dts).replace(microsecond=0).isoformat()
 
-    for fallback_host, w in rows_with_host:
+    for fallback_host, w, row_stale in rows_with_host:
         wid = str(w.get("id") or w.get("worktree_id") or "").strip()
         if not wid:
             continue
@@ -272,7 +308,9 @@ def _extract_worktrees_observations(payload: Any, default_project: str = "") -> 
         lock_live = w.get("session_lock_live")
         raw_sids = w.get("live_session_ids")
         live_sids: list[Any] = raw_sids if isinstance(raw_sids, list) else []
-        if derived in _LIVE_STATES or lock_live is True or len(live_sids) > 0:
+        if row_stale or _is_stale_or_unproven(w):
+            liveness = "unknown"
+        elif derived in _LIVE_STATES or lock_live is True or len(live_sids) > 0:
             liveness = "live"
         elif derived in _INACTIVE_WORKTREE_STATES and lock_live is not True and len(live_sids) == 0:
             liveness = "inactive"
@@ -627,6 +665,7 @@ def sync_fleet_state(
         "updated": updated,
         "transitions": transitions,
         "newly_finalized": newly_finalized,
+        "sources": sources,
         "dependency_solver": {
             "auto_satisfied_count": len(solver["auto_satisfied"]),
             "unblocked_worktrees": solver["unblocked_worktrees"],

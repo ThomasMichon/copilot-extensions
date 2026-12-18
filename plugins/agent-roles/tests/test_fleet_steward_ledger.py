@@ -1358,3 +1358,23 @@ def test_review_hardening_agents_envelope_tristate_export_import_and_pr_status(
     assert cli.main(["--db", str(unreach_db), "tick", "digest", "--json"]) == 0
     assert "STALE FLEET SYNC:" in json.loads(capsys.readouterr().out)["markdown"]
 
+    # 7) Reachable-but-stale empty-roster host does NOT count as usable or advance last_fleet_sync_at.
+    stale_wt_file = tmp_path / "stale_fleet.json"
+    stale_wt_file.write_text(json.dumps({
+        "hosts": [
+            {
+                "machine": "host-stale",
+                "reachable": True,
+                "availability": {"status": "stale"},
+                "projection": {"observed_at": "2026-12-18T01:00:00Z", "freshness": {"status": "stale"}},
+                "worktrees": [],
+            }
+        ]
+    }), encoding="utf-8")
+    assert cli.main(["--db", str(unreach_db), "sync", "--worktrees-fleet", str(stale_wt_file), "--json"]) == 0
+    s_res = json.loads(capsys.readouterr().out)
+    assert s_res["synced_at"] is None
+    assert s_res["sources"][0]["stale_hosts"] == ["host-stale"]
+    assert cli.main(["--db", str(unreach_db), "tick", "digest", "--json"]) == 0
+    assert "STALE FLEET SYNC:" in json.loads(capsys.readouterr().out)["markdown"]
+
