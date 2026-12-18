@@ -3113,7 +3113,8 @@ function Install-CoordinatorTask {
 # AGENT_DISPATCH_DB=%USERPROFILE%\.agent-dispatch\tasks.db   # default; uncomment to override
 # AGENT_DISPATCH_TOKEN=                                       # set to require bearer auth
 # AGENT_DISPATCH_CONTROL_TOKEN=                               # required to manage producer scopes (and to register evaluators)
-# AGENT_DISPATCH_CONTROL_TOKEN_COMMAND=                       # or fetch it on demand (e.g. a vault CLI) instead of a raw value above
+# AGENT_DISPATCH_CONTROL_TOKEN_COMMAND=                       # use a stable helper, not a version-slot interpreter
+# See docs/configuration.md (Windows coordinator control credential from Vault).
 # refuse task creation against an unregistered repo lane; register every real lane first with 'agent-dispatch registrar add-pointer'
 # AGENT_DISPATCH_ENFORCE_REGISTERED_REPOS=1
 "@

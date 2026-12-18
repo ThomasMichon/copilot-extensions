@@ -41,6 +41,51 @@ Explicit CLI/environment selection remains outside composition. No config read
 starts the coordinator, fetches a token, activates producer scope or grants
 network bind permission. Wildcard bind still requires token admission.
 
+### Windows coordinator control credential from Vault
+
+Use the [Windows Vault command example](examples/windows-vault-control.env.example)
+in the selected coordinator installation's `service.env`. It invokes the
+installer-owned, per-user `agent-vault.ps1` launcher through an absolute
+Windows PowerShell executable. This keeps the command independent of the
+coordinator's `PATH` and lets Vault select its installed runtime on each
+invocation. Do not copy a resolved `versions/<slot>/.../python.exe` path into
+service configuration: a later Vault update can retire that slot while
+ordinary Dispatch reads continue to succeed.
+
+1. As the native coordinator's service user, verify that the two executable
+   paths in the example resolve to the intended Windows PowerShell executable
+   and installed Vault launcher. Run the same launcher prefix with
+   `invocation-contract --json` in place of `get ...` and require
+   `credential-read-require-running-v1`. This checks the selected CLI, not a
+   credential or the service's running configuration.
+2. In an approved configuration change, replace the one control-command
+   assignment with the example, substituting the existing approved full Vault
+   entry path. Keep the quotes around each path or operand, not around the
+   whole command. The command is split into arguments, not evaluated as a
+   shell expression; use the forward slashes shown to preserve Windows paths
+   through that parser. Keep `--require-running` and omit `--prompt` so the
+   read does not start a Vault service or ask to unlock it. Do not print the
+   output of `get`, persist its value in `service.env`, or substitute a worker
+   or data bearer for control authority. A direct `CONTROL_TOKEN` still takes
+   precedence if explicitly configured.
+3. A running coordinator captures the command at process initialization. Its
+   backoff can recover a temporary failure of that **same** command, but
+   editing `service.env` does not reload the command into the incumbent.
+   There is no supported same-process adoption for changing it. Stage the
+   edit and activate it only with the installation owner's approved
+   coordinator lifecycle operation. A guarded generation replacement is a
+   cutover, not a no-restart reload. A reconciliation that reports `reused`
+   leaves the incumbent's command in place. Keep the prior configuration
+   under the same access controls and confirm that the intended generation is
+   serving before treating the edit as applied.
+4. From an independently authorized control client for that same coordinator,
+   run `agent-dispatch control-readiness`. Require `ready: true` and
+   `authorized: true` before retrying any protected operation. A cold helper
+   fetch can briefly return a retryable `server_control_unavailable`; use
+   readiness and the owner diagnostics, not the protected operation itself,
+   to check recovery. General `/health` is not proof of control authority.
+   If readiness remains unavailable, keep the protected state in place.
+
 ### Native local standing admission
 
 With both relationship selectors absent, ordinary coordinator construction
