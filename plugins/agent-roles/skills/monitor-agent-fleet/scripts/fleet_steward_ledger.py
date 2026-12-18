@@ -19,15 +19,32 @@ _SCRIPT_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
-from fleet_steward_schema import (  # noqa: E402
+from fleet_steward_deps import (
+    add_dependency,
+    cycle_out_worktree,
+    list_dependencies,
+    resolve_dependency,
+    solve_dependency_graph,
+)
+from fleet_steward_reports import (
+    classify_claims,
+    export_ledger,
+    import_ledger,
+    render_checkpoint,
+    render_tracker_summary,
+)
+from fleet_steward_schema import (
     DEFAULT_CHECKPOINT_MAX_BYTES,
     DEFAULT_DB_PATH,
+    DEFAULT_GUIDANCE_MAX_AGE_S,
     DEFAULT_TRACKER_MAX_BYTES,
     SCHEMA_VERSION,
     VALID_CHARTER_KINDS,
     VALID_CHARTER_MODES,
     VALID_CHARTER_POSTURES,
     VALID_DELIVERY_STAGES,
+    VALID_DEP_KINDS,
+    VALID_DEP_STATUSES,
     VALID_DISPOSITIONS,
     VALID_GRANT_KINDS,
     VALID_GRANT_STATUSES,
@@ -43,15 +60,7 @@ from fleet_steward_schema import (  # noqa: E402
     resolve_worktree_row,
     row_to_worktree,
 )
-from fleet_steward_reports import (  # noqa: E402
-    classify_claims,
-    export_ledger,
-    import_ledger,
-    render_checkpoint,
-    render_tracker_summary,
-)
-from fleet_steward_tick import render_tick_digest  # noqa: E402
-from fleet_steward_store import (  # noqa: E402
+from fleet_steward_store import (
     add_grant_hold,
     build_decision_packet,
     format_decision_packet_md,
@@ -70,6 +79,12 @@ from fleet_steward_store import (  # noqa: E402
     upsert_thread,
     upsert_worktree,
 )
+from fleet_steward_sync import (
+    check_guidance_freshness,
+    record_guidance_refresh,
+    sync_fleet_state,
+)
+from fleet_steward_tick import render_tick_digest
 
 
 def _emit(data: Any, as_json: bool, text_fallback: str | None = None) -> None:
@@ -80,7 +95,11 @@ def _emit(data: Any, as_json: bool, text_fallback: str | None = None) -> None:
 
 
 def _read_json_source(path_arg: str) -> Any:
-    raw = sys.stdin.read() if path_arg == "-" else Path(path_arg).read_text(encoding="utf-8")
+    try:
+        raw = sys.stdin.read() if path_arg == "-" else Path(path_arg).read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise LedgerError(f"Failed to read JSON input ({path_arg}): {exc}", exit_code=2) from exc
+    raw = raw.removeprefix("\ufeff")
     try:
         return json.loads(raw)
     except json.JSONDecodeError as exc:
@@ -150,6 +169,21 @@ def build_parser() -> argparse.ArgumentParser:
 
     wt_pkt = wt_sub.add_parser("packet", parents=[common], help="Render standalone Operator Decision Packet")
     wt_pkt.add_argument("ref")
+
+    wt_co = wt_sub.add_parser(
+        "cycle-out",
+        parents=[common],
+        help="Record graceful non-FINAL exit: return to dormant queue or attach explicit dependency edge(s)",
+    )
+    wt_co.add_argument("ref")
+    wt_co.add_argument("--brief", default=None)
+    wt_co.add_argument(
+        "--dep",
+        action="append",
+        default=[],
+        help="Repeatable '<kind>:<ref>' dependency edge (kinds: worktree, pr, time, promotion, operator, external)",
+    )
+    wt_co.add_argument("--dep-desc", default="", help="Optional description attached to recorded --dep edge(s)")
 
     gr = sub.add_parser("grant", help="Manage verbatim grants, holds, and exclusions")
     gr_sub = gr.add_subparsers(dest="gr_cmd", required=True)
@@ -284,6 +318,49 @@ def build_parser() -> argparse.ArgumentParser:
     cl_plan.add_argument("--known-finalized", default="")
     cl_plan.add_argument("--known-merged-prs", default="")
 
+    dp = sub.add_parser("dep", help="Manage and solve the worktree dependency graph")
+    dp_sub = dp.add_subparsers(dest="dp_cmd", required=True)
+    dp_add = dp_sub.add_parser("add", parents=[common], help="Add a directed dependency edge for a worktree")
+    dp_add.add_argument("worktree")
+    dp_add.add_argument("--kind", required=True, choices=VALID_DEP_KINDS)
+    dp_add.add_argument("--ref", required=True)
+    dp_add.add_argument("--description", default="")
+    dp_res = dp_sub.add_parser("resolve", parents=[common], help="Mark matching open dependency edge(s) satisfied or waived")
+    dp_res.add_argument("--id", type=int, default=None)
+    dp_res.add_argument("--worktree", default=None)
+    dp_res.add_argument("--kind", default=None, choices=VALID_DEP_KINDS)
+    dp_res.add_argument("--ref", default=None)
+    dp_res.add_argument("--status", default="satisfied", choices=("satisfied", "waived"))
+    dp_res.add_argument("--note", default="")
+    dp_list = dp_sub.add_parser("list", parents=[common], help="List worktree dependency edges")
+    dp_list.add_argument("--worktree", default=None)
+    dp_list.add_argument("--kind", default=None, choices=VALID_DEP_KINDS)
+    dp_list.add_argument("--status", default="open", choices=(*VALID_DEP_STATUSES, "all"))
+    dp_sol = dp_sub.add_parser("solve", parents=[common], help="Solve dependency graph, auto-unblock satisfied waits, and rank ready queue")
+    dp_sol.add_argument("--apply", action="store_true", help="Persist auto-satisfied edges and move unblocked worktrees back to dormant queue")
+    dp_sol.add_argument("--now", default=None, help="Override UTC ISO-8601 evaluation time")
+
+    sy = sub.add_parser("sync", parents=[common], help="Reconcile live fleet status cache JSON (bridge/worktrees/pr-status) into the ledger")
+    sy.add_argument("--bridge-fleet", default=None, help="Path or '-' for `agent-bridge list --fleet --json` or `/api/v1/fleet-snapshot` JSON")
+    sy.add_argument("--worktrees-fleet", default=None, help="Path or '-' for `agent-worktrees fleet --json` or `list --passive --json` JSON")
+    sy.add_argument("--pr-status", default=None, help="Path or '-' for `agent-pull-requests status --json` / `gh pr view --json` enrichment")
+    sy.add_argument("--project", default="", help="Fallback project name for rows omitting project/repo")
+
+    gd = sub.add_parser("guidance", help="Track and enforce <=4h steward guidance & plugin freshness")
+    gd_sub = gd.add_subparsers(dest="gd_cmd", required=True)
+    gd_rec = gd_sub.add_parser("record", parents=[common], help="Record worktree pull-forward and instruction re-read")
+    gd_rec.add_argument("--worktree-head", default="")
+    gd_rec.add_argument("--behind", type=int, default=0)
+    gd_rec.add_argument("--plugin-ref", default="")
+    gd_rec.add_argument("--plugin-drift", action="store_true")
+    gd_rec.add_argument("--re-read", action="append", default=[], help="Repeatable path of instruction/skill file re-read")
+    gd_rec.add_argument("--note", default="")
+    gd_chk = gd_sub.add_parser("check", parents=[common], help="Check <=4h guidance freshness and optional live worktree/plugin drift")
+    gd_chk.add_argument("--max-age-hours", type=float, default=DEFAULT_GUIDANCE_MAX_AGE_S / 3600.0)
+    gd_chk.add_argument("--worktree-dir", default=None)
+    gd_chk.add_argument("--installed-plugin-dir", default=None)
+    gd_chk.add_argument("--promoted-plugin-dir", default=None)
+
     sub.add_parser("export", parents=[common], help="Export entire ledger as JSON")
     imp = sub.add_parser("import", parents=[common], help="Atomically upsert records from JSON")
     imp.add_argument("input", nargs="?", default="-")
@@ -376,6 +453,15 @@ def main(argv: list[str] | None = None) -> int:
                 elif args.wt_cmd == "packet":
                     pkt = build_decision_packet(conn, args.ref)
                     _emit(pkt, args.as_json, format_decision_packet_md(pkt))
+                elif args.wt_cmd == "cycle-out":
+                    res = cycle_out_worktree(
+                        conn,
+                        args.ref,
+                        brief=args.brief,
+                        deps=args.dep,
+                        dep_desc=args.dep_desc,
+                    )
+                    _emit(res, args.as_json)
                 return 0
             if args.command == "grant":
                 if args.gr_cmd == "add":
@@ -472,10 +558,10 @@ def main(argv: list[str] | None = None) -> int:
                         args.as_json,
                     )
                 elif args.sw_cmd == "latest":
-                    res = latest_sweep(conn)
-                    if res is None:
+                    latest_res = latest_sweep(conn)
+                    if latest_res is None:
                         raise LedgerError("No sweeps recorded yet", exit_code=1)
-                    _emit(res, args.as_json)
+                    _emit(latest_res, args.as_json)
                 elif args.sw_cmd == "history":
                     _emit(sweep_history(conn, limit=args.limit), args.as_json)
                 return 0
@@ -525,6 +611,102 @@ def main(argv: list[str] | None = None) -> int:
                     full=args.full,
                 )
                 _emit(result, args.as_json, result["markdown"])
+                return 0
+            if args.command == "dep":
+                if args.dp_cmd == "add":
+                    _emit(
+                        add_dependency(
+                            conn,
+                            args.worktree,
+                            dep_kind=args.kind,
+                            dep_ref=args.ref,
+                            description=args.description,
+                        ),
+                        args.as_json,
+                    )
+                elif args.dp_cmd == "resolve":
+                    _emit(
+                        resolve_dependency(
+                            conn,
+                            dep_id=args.id,
+                            worktree_ref=args.worktree,
+                            dep_kind=args.kind,
+                            dep_ref=args.ref,
+                            status=args.status,
+                            note=args.note,
+                        ),
+                        args.as_json,
+                    )
+                elif args.dp_cmd == "list":
+                    _emit(
+                        list_dependencies(
+                            conn,
+                            worktree_ref=args.worktree,
+                            dep_kind=args.kind,
+                            status=args.status,
+                        ),
+                        args.as_json,
+                    )
+                elif args.dp_cmd == "solve":
+                    _emit(
+                        solve_dependency_graph(conn, now_iso=args.now, apply=args.apply),
+                        args.as_json,
+                    )
+                return 0
+            if args.command == "sync":
+                stdin_flags = [
+                    name
+                    for name, val in (
+                        ("--bridge-fleet", args.bridge_fleet),
+                        ("--worktrees-fleet", args.worktrees_fleet),
+                        ("--pr-status", args.pr_status),
+                    )
+                    if val == "-"
+                ]
+                if len(stdin_flags) > 1:
+                    raise LedgerError(
+                        f"At most one sync input may read from '-' (got {', '.join(stdin_flags)})",
+                        exit_code=2,
+                    )
+                b_payload = _read_json_source(args.bridge_fleet) if args.bridge_fleet else None
+                w_payload = _read_json_source(args.worktrees_fleet) if args.worktrees_fleet else None
+                pr_payload = _read_json_source(args.pr_status) if args.pr_status else None
+                _emit(
+                    sync_fleet_state(
+                        conn,
+                        bridge_payload=b_payload,
+                        worktrees_payload=w_payload,
+                        pr_status_payload=pr_payload,
+                        default_project=args.project,
+                    ),
+                    args.as_json,
+                )
+                return 0
+            if args.command == "guidance":
+                if args.gd_cmd == "record":
+                    _emit(
+                        record_guidance_refresh(
+                            conn,
+                            worktree_head=args.worktree_head,
+                            upstream_behind=args.behind,
+                            plugin_ref=args.plugin_ref,
+                            plugin_drift=args.plugin_drift,
+                            re_read_files=args.re_read,
+                            note=args.note,
+                        ),
+                        args.as_json,
+                    )
+                elif args.gd_cmd == "check":
+                    max_s = max(60, int(args.max_age_hours * 3600))
+                    res = check_guidance_freshness(
+                        conn,
+                        max_age_s=max_s,
+                        worktree_dir=args.worktree_dir,
+                        installed_plugin_dir=args.installed_plugin_dir,
+                        promoted_plugin_dir=args.promoted_plugin_dir,
+                    )
+                    _emit(res, args.as_json)
+                    return 0 if res["fresh"] else 1
                 return 0
             if args.command == "export":
                 _emit(export_ledger(conn), args.as_json)

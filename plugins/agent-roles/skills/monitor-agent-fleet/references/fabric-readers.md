@@ -143,6 +143,7 @@ the audit owner's private scratch.
 When the selected Bridge client/service has a documented no-wake read path:
 
 ```text
+<bridge-argv> list --fleet --json
 <bridge-argv> list --active --all-projects --json
 <bridge-argv> list --active --fleet --json
 <bridge-argv> show <worktree-or-session> --all-projects --json
@@ -150,6 +151,18 @@ When the selected Bridge client/service has a documented no-wake read path:
 <bridge-argv> read <session> --range <first>:<last>
 <bridge-argv> read <session> --tail <count>
 ```
+
+**Central fleet status caches (sync into the ledger every tick):** both
+`agent-worktrees` (`worktree-status-cache.sqlite3`, queried passively via
+`<worktrees-argv> --project <project> fleet --json` or `list --json --passive`)
+and `agent-bridge` (`app_worktree_cache` / `GET /api/v1/fleet-snapshot`,
+queried via `<bridge-argv> list --fleet --json`) maintain central cached fleet
+projections covering running **and** dormant worktrees, activity strings, and
+open PRs. Never filter a tick probe down to `status == "running"` IDs alone:
+pipe both central cache snapshots into
+`fleet_steward_ledger.py sync --bridge-fleet <file|-> --worktrees-fleet <file|->`
+so newly created, dormant, transitioned, and finalized worktrees are reconciled
+programmatically before running `tick digest`.
 
 Do not assume a status-like command is passive: some clients ensure or repair a
 service before querying it. When the client offers a documented no-ensure
@@ -175,6 +188,16 @@ declares them. Discover each repository's active PR policy dynamically from:
    `merge.ready_for_direct_merge`, and `reminder.profile` / `reminder.cautions`).
 3. **Cross-repo narratives:** `<worktrees-argv> related resolve <repo>` and
    `related doc <repo>` when a worker operates across repositories.
+
+**Never treat an empty GitHub `reviewDecision` alone as a missing approval.**
+When a target branch's protection requires status checks (such as a PR gate or
+`maintainer-approval` check) without requiring GitHub pull-request reviews,
+GitHub's `reviewDecision` field remains permanently `""`, and non-required
+cancelled checks can leave `mergeStateStatus == "UNSTABLE"` even while the PR
+is immediately mergeable. Inspect `statusCheckRollup`, branch protection, or
+`pr-status --json` (`merge.ready_for_direct_merge`) before classifying a PR as
+waiting on review, and actively check open PRs for `REQUEST_CHANGES` /
+`changes_requested` verdicts whose author is sitting idle at prompt.
 
 Optionally cache a concise, dated summary of a repo's discovered policy in a
 ledger thread/note for quick reference, and re-verify against the live config or

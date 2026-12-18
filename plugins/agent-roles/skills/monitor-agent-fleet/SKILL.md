@@ -400,24 +400,35 @@ The monitor's standing charter is committed source: this skill plus any
 consumer adapter in the consuming repository. At the start of each cycle, check
 both committed source revisions rather than relying on a stale copy remembered
 in the session or note, and re-read the skill or adapter in full on initial
-assignment, when missing from context, or when its committed revision changed;
-lazy-load specialized references (`repair-escalation.md`,
-`dormant-correction.md`, `path-to-finalization.md`, `round-robin-throughput.md`) only when triggered or
-changed, and keep steady-state sweeps delta-only after confirming no watchdog
-deadline or stall trigger elapsed (see
+assignment, when missing from context, or when its committed revision changed.
+Enforce a **<= 4-hour guidance freshness SLA** (`fleet_steward_ledger.py guidance check`
+/ `guidance record`): at least every 4 hours (and whenever `tick digest` flags
+`STALE GUIDANCE`), pull forward the monitor's clean worktree onto its target
+branch, re-read changed instructions, and confirm installed plugin payloads
+match the active promoted footprint (escalating >4h plugin lag or split-brain
+to the 4-hour infrastructure maintainer); lazy-load specialized references
+(`repair-escalation.md`, `dormant-correction.md`, `path-to-finalization.md`,
+`round-robin-throughput.md`) only when triggered or changed, and keep
+steady-state sweeps delta-only after confirming no watchdog deadline or stall
+trigger elapsed (see [guidance delta](references/guidance-delta.md) and
 [hub-and-spoke ledger](references/hub-and-spoke-ledger.md)). The
 supervisory note holds only tactical, per-target state about active charters;
 durable learnings belong in source through the self-improvement flow below,
 never only in the note or agent memory.
 
 Prefer a queryable [structured per-worktree ledger](references/hub-and-spoke-ledger.md#structured-per-worktree-ledger-contract)
-(`worktrees`, `grants_holds`, `threads`, `steers`, `sweeps`, `charter`) persisted
+(`worktrees`, `worktree_dependencies`, `grants_holds`, `threads`, `steers`, `sweeps`, `charter`) persisted
 outside any single session window so per-target lookups are O(1) and `checkpoint.md`
 stays under 2 KB across context rollovers. Start every ledger-backed recurring tick
-with `fleet_steward_ledger.py tick digest` (`< 2 KB` above-the-fold Attention,
-cross-timezone/same-second deltas, below-the-fold SQL counts with targeted/bulk
-drill-down handles, and `--full` for on-demand audits), delegate deep target
-analysis to bounded cheaper sub-agents, enforce the charter's configurable
+by reconciling live central fleet status caches into the ledger (`fleet_steward_ledger.py sync`
+from `agent-bridge list --fleet --json` / `/api/v1/fleet-snapshot` and
+`agent-worktrees --project <repo> fleet --json`), solving the dependency graph
+(`dep solve --apply`), and running `fleet_steward_ledger.py tick digest` (`< 2 KB`
+above-the-fold Attention: `STALE GUIDANCE`, `STALE FLEET SYNC`, `PR NEEDS ACTION`,
+`DEP UNBLOCKED`, critical-path `ROTATE READY`, cross-timezone/same-second deltas,
+below-the-fold SQL counts with targeted/bulk drill-down handles, and `--full`
+for on-demand audits), delegate deep target analysis to bounded cheaper
+sub-agents, enforce the charter's configurable
 **context rollover ceiling** (for example proactive native context rollover at ~60%
 prompt usage with `< 2 KB` `checkpoint.md`), and under a recorded round-robin/
 planned-lifecycle grant run the recurring-cycle round-robin slot pass each tick so

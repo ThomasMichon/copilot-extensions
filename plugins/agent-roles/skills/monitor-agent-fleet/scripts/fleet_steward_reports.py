@@ -12,6 +12,8 @@ from fleet_steward_schema import (
     DEFAULT_TRACKER_MAX_BYTES,
     SCHEMA_VERSION,
     VALID_DELIVERY_STAGES,
+    VALID_DEP_KINDS,
+    VALID_DEP_STATUSES,
     VALID_HOST_COVERAGE_STATUSES,
     VALID_STEER_STATUSES,
     LedgerError,
@@ -390,6 +392,10 @@ def export_ledger(conn: sqlite3.Connection) -> dict[str, Any]:
         "active_charter_owner": str(active["owner_worktree_id"]) if active is not None else None,
         "charters": charters,
         "worktrees": list_worktrees(conn, include_finalized=True),
+        "worktree_dependencies": [
+            dict(r)
+            for r in conn.execute("SELECT * FROM worktree_dependencies ORDER BY id ASC").fetchall()
+        ],
         "grants_holds": list_grants_holds(conn, status="all"),
         "threads": list_threads(conn, include_closed=True),
         "steers": [dict(r) for r in conn.execute("SELECT * FROM steers ORDER BY id ASC").fetchall()],
@@ -399,7 +405,15 @@ def export_ledger(conn: sqlite3.Connection) -> dict[str, Any]:
 
 def import_ledger(conn: sqlite3.Connection, payload: dict[str, Any]) -> dict[str, int]:
     """Atomically upsert records from an export/migration JSON payload."""
-    counts = {"charters": 0, "worktrees": 0, "grants_holds": 0, "threads": 0, "steers": 0, "sweeps": 0}
+    counts = {
+        "charters": 0,
+        "worktrees": 0,
+        "worktree_dependencies": 0,
+        "grants_holds": 0,
+        "threads": 0,
+        "steers": 0,
+        "sweeps": 0,
+    }
     conn.execute("SAVEPOINT fleet_steward_import")
     try:
         for ch in payload.get("charters", []):
@@ -450,6 +464,38 @@ def import_ledger(conn: sqlite3.Connection, payload: dict[str, Any]) -> dict[str
                 commit=False,
             )
             counts["worktrees"] += 1
+        for dep in payload.get("worktree_dependencies", []):
+            dkind = validate_choice("dep_kind", str(dep["dep_kind"]), VALID_DEP_KINDS)
+            dstatus = validate_choice("status", str(dep.get("status", "open")), VALID_DEP_STATUSES)
+            dwid = canonicalize_worktree_ref(conn, str(dep["worktree_id"]))
+            dref = str(dep["dep_ref"]).strip()
+            if dkind == "worktree":
+                dref = canonicalize_worktree_ref(conn, dref)
+            conn.execute(
+                """
+                INSERT INTO worktree_dependencies (
+                    worktree_id, dep_kind, dep_ref, description, status,
+                    created_at, resolved_at, resolution_note
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(worktree_id, dep_kind, dep_ref) DO UPDATE SET
+                    description = excluded.description,
+                    status = excluded.status,
+                    created_at = excluded.created_at,
+                    resolved_at = excluded.resolved_at,
+                    resolution_note = excluded.resolution_note
+                """,
+                (
+                    dwid,
+                    dkind,
+                    dref,
+                    str(dep.get("description") or ""),
+                    dstatus,
+                    str(dep.get("created_at") or utc_now()),
+                    dep.get("resolved_at"),
+                    str(dep.get("resolution_note") or ""),
+                ),
+            )
+            counts["worktree_dependencies"] += 1
         for gh in payload.get("grants_holds", []):
             add_grant_hold(
                 conn,

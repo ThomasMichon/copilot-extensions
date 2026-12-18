@@ -6,12 +6,18 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from fleet_steward_deps import solve_dependency_graph
 from fleet_steward_reports import _fit_lines_budget, _md_cell
 from fleet_steward_schema import (
     DEFAULT_CHECKPOINT_MAX_BYTES,
     DISPOSITION_PRIORITY,
     LedgerError,
     utc_now,
+)
+from fleet_steward_sync import (
+    check_fleet_sync_freshness,
+    check_guidance_freshness,
+    detect_pr_actions,
 )
 
 _SHORT_OMISSION_TPL = "- (+{omitted} omitted)"
@@ -627,26 +633,73 @@ def render_tick_digest(
     baseline_dt: datetime | None = snap["baseline_dt"]
     baseline_valid: bool = snap["baseline_valid"]
     ambiguous_short_ids: set[str] = snap["ambiguous_short_ids"]
+    has_charter = conn.execute("SELECT 1 FROM charter LIMIT 1").fetchone() is not None
+    guidance_freshness = check_guidance_freshness(conn)
+    fleet_sync_freshness = check_fleet_sync_freshness(conn)
+    pr_actions = detect_pr_actions(conn)
+    dep_graph = solve_dependency_graph(conn, apply=False)
+    blocks_map: dict[str, int] = dep_graph["blocks_count_by_worktree"]
 
     # 1) Above-the-fold attention items (ordered by urgency).
     attention_lines: list[str] = []
+    if not guidance_freshness["fresh"] and (guidance_freshness["status"] == "stale" or has_charter):
+        reason_txt = "; ".join(guidance_freshness["reasons"][:2])
+        attention_lines.append(f"- STALE GUIDANCE: {_md_cell(reason_txt, 95)}")
+    if not fleet_sync_freshness["fresh"] and (fleet_sync_freshness["status"] == "stale" or has_charter):
+        attention_lines.append(
+            f"- STALE FLEET SYNC: {_md_cell(fleet_sync_freshness['reason'], 95)}"
+        )
     for wt in snap["alert_worktrees"]:
         detail = wt["blocker"] or wt["brief"] or wt["disposition"]
         label = _display_wt_id(wt, ambiguous_short_ids)
         attention_lines.append(
             f"- ALERT `{label}` ({wt['host']}): `{wt['disposition']}` — {_md_cell(detail, 85)}"
         )
+    for cyc in dep_graph["cycles"][:3]:
+        attention_lines.append(f"- CYCLE ALERT: {' -> '.join(cyc)}")
+    if pr_actions:
+        items = ", ".join(f"`{a['short_id']}` {a['pr']} ({a['reason']})" for a in pr_actions[:4])
+        extra = f" +{len(pr_actions) - 4}" if len(pr_actions) > 4 else ""
+        attention_lines.append(f"- PR NEEDS ACTION ({len(pr_actions)}): {items}{extra}")
+    if dep_graph["unblocked_worktrees"]:
+        items = ", ".join(
+            f"`{u['short_id']}` ({u['host']})" for u in dep_graph["unblocked_worktrees"][:6]
+        )
+        extra = f" +{len(dep_graph['unblocked_worktrees']) - 6}" if len(dep_graph["unblocked_worktrees"]) > 6 else ""
+        attention_lines.append(
+            f"- DEP UNBLOCKED ({len(dep_graph['unblocked_worktrees'])} ready; run `dep solve --apply`): {items}{extra}"
+        )
     for st in snap["open_steers"]:
         attention_lines.append(
             f"- STEER #{st['id']} `{st['worktree_id']}` [{st['issue_key']}] "
             f"stage=`{st['delivery_stage']}` revisit={st['revisit_at'] or 'next-sweep'}"
         )
-    rotation_ready: list[dict[str, Any]] = snap["rotation_ready"]
+    open_dep_wt_ids = {
+        str(r["worktree_id"])
+        for r in conn.execute(
+            "SELECT DISTINCT worktree_id FROM worktree_dependencies WHERE status = 'open'"
+        ).fetchall()
+    }
+    queue_rank = {
+        str(item["worktree_id"]): idx
+        for idx, item in enumerate(dep_graph["ready_queue"])
+    }
+    rotation_ready: list[dict[str, Any]] = sorted(
+        (w for w in snap["rotation_ready"] if w["worktree_id"] not in open_dep_wt_ids),
+        key=lambda w: (
+            queue_rank.get(w["worktree_id"], 10**9),
+            -blocks_map.get(w["worktree_id"], 0),
+            w["host"],
+            w["short_id"],
+            w["worktree_id"],
+        ),
+    )
     if rotation_ready:
-        ids = ", ".join(
-            f"`{_display_wt_id(w, ambiguous_short_ids)}` ({w['host']})"
-            for w in rotation_ready[:6]
-        )
+        def _fmt_rot(w: dict[str, Any]) -> str:
+            lbl = _display_wt_id(w, ambiguous_short_ids)
+            bc = blocks_map.get(w["worktree_id"], 0)
+            return f"`{lbl}` ({w['host']}, unlocks {bc})" if bc > 0 else f"`{lbl}` ({w['host']})"
+        ids = ", ".join(_fmt_rot(w) for w in rotation_ready[:6])
         extra = f" +{len(rotation_ready) - 6}" if len(rotation_ready) > 6 else ""
         attention_lines.append(
             f"- ROTATE READY ({len(rotation_ready)} aligned inactive, no blocker): {ids}{extra}"
@@ -660,6 +713,12 @@ def render_tick_digest(
         attention_lines.append(
             f"- RECHECK WAITS ({len(recheck_waits)} aligned required_wait): {ids}{extra}"
         )
+    top_shared = [b for b in dep_graph["shared_blockers"] if b["blocked_count"] >= 2]
+    if top_shared:
+        items = ", ".join(
+            f"{b['dep_kind']}:{b['dep_ref']} (blocks {b['blocked_count']})" for b in top_shared[:3]
+        )
+        attention_lines.append(f"- SHARED BLOCKERS: {items}")
     for th in snap["attention_threads"]:
         attention_lines.append(
             f"- THREAD `{th['id']}` ({th['status']}, owner=`{th['owner']}`): "
@@ -774,6 +833,12 @@ def render_tick_digest(
         "open_steers": len(snap["open_steers"]),
         "rotation_ready": len(rotation_ready),
         "recheck_waits": len(recheck_waits),
+        "open_dependencies": dep_graph["open_dependencies_count"],
+        "unblocked_dependencies": len(dep_graph["unblocked_worktrees"]),
+        "unstructured_waits": len(dep_graph["unstructured_waits"]),
+        "pr_actions": len(pr_actions),
+        "guidance_fresh": guidance_freshness["fresh"],
+        "fleet_sync_fresh": fleet_sync_freshness["fresh"],
     }
 
     def _fmt_counts(counts: dict[str, int]) -> str:

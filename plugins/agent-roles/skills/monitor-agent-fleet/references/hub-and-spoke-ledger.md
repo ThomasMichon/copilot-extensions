@@ -110,6 +110,7 @@ persisted outside any single session window) keyed by `worktree_id`:
 | Table | Key columns | Purpose |
 |---|---|---|
 | `worktrees` | `worktree_id`, `host`, `charter_kind`, `root_goal`, `root_source`, `effort_ref`, `delivery_bar`, `disposition`, `triage_status`, `wait_class`, `blocker`, `active_prs_json`, `last_delta_at`, `last_rampup_cursor`, `brief` | O(1) per-worktree status lookup, pre-reactivation vision-triage gating, sub-agent partial updates, and standalone decision packets |
+| `worktree_dependencies` | `id`, `worktree_id`, `dep_kind`, `dep_ref`, `description`, `status`, `created_at`, `resolved_at`, `resolution_note` | Directed dependency graph (`worktree`, `pr`, `time`, `promotion`, `operator`, `external`) solved every tick to auto-unblock waits and prioritize critical-path blockers |
 | `grants_holds` | `id`, `target_or_class`, `kind`, `verbatim_text`, `origin_ref`, `created_at`, `status`, `superseded_by` | Verbatim authority and hold lineage without silent overwrites |
 | `threads` | `id`, `kind`, `origin`, `owner`, `status`, `next_check`, `exit_criterion` | Durable thread register walked at cycle start |
 | `steers` | `id`, `worktree_id`, `issue_key`, `msg_id`, `sent_at`, `delivery_stage`, `adopted_at`, `status` | Deduplicated outbound steer tracking (at most one open steer per target + issue) |
@@ -119,7 +120,8 @@ persisted outside any single session window) keyed by `worktree_id`:
 **Shipped CLI (`scripts/fleet_steward_ledger.py`):** this skill ships a
 portable, zero-dependency Python SQLite CLI (`scripts/fleet_steward_ledger.py`,
 backed by `scripts/fleet_steward_schema.py`, `scripts/fleet_steward_store.py`,
-and `scripts/fleet_steward_reports.py`)
+`scripts/fleet_steward_deps.py`, `scripts/fleet_steward_sync.py`,
+`scripts/fleet_steward_tick.py`, and `scripts/fleet_steward_reports.py`)
 storing state at `$FLEET_STEWARD_LEDGER_DB` (default
 `~/.fleet-steward/ledger.sqlite3`):
 
@@ -127,6 +129,26 @@ storing state at `$FLEET_STEWARD_LEDGER_DB` (default
   rather than through a Windows `.cmd` wrapper shim so JSON arguments are never
   quote-stripped. Every JSON flag (`--active-prs`, `--host-coverage`,
   `--deltas`, `--charter-json`) also accepts `@<file>` or `-` (stdin).
+- `sync --bridge-fleet <path|-> --worktrees-fleet <path|->` reconciles live
+  central fleet status cache snapshots (`agent-bridge list --fleet --json`,
+  `GET /api/v1/fleet-snapshot`, `agent-worktrees --project <repo> fleet --json`,
+  `list --passive --json`) into `worktrees` — inserting newly discovered
+  worktrees, fixing stale `running`/`dormant`/`finalized` dispositions, merging
+  open PR state, recording `last_fleet_sync_at`, and automatically solving the
+  dependency graph.
+- `worktree cycle-out <id> [--dep <kind>:<ref> ...]` records a clean non-FINAL
+  exit: without `--dep` (and no open edges) it returns the worktree directly to
+  `dormant` (ready queue, preserving `triage_status`); with `--dep` it attaches
+  structured dependency edges and sets `required_wait`.
+- `dep add` / `dep resolve` / `dep list` / `dep solve [--apply]` build and
+  routinely solve the fleet dependency graph — auto-satisfying elapsed `time`
+  deadlines, finalized `worktree` blockers, merged/closed `pr` edges, and
+  lifted `operator` holds, detecting cycles, ranking `ROTATE READY` by
+  transitive downstream unlock count (`blocks_count`), and surfacing shared
+  external blockers and legacy unstructured waits.
+- `guidance record` / `guidance check [--max-age-hours 4]` enforces the <= 4h
+  steward guidance freshness SLA (worktree pull-forward + instruction re-read +
+  installed-vs-promoted plugin drift detection).
 - `thread upsert <id> --notes "..." --append-notes` appends to existing notes
   without clobbering earlier learnings.
 - `claims plan --input -` accepts `agent-worktrees claims show --json` directly
@@ -140,8 +162,10 @@ storing state at `$FLEET_STEWARD_LEDGER_DB` (default
   adds metadata and escaping; supports `--since-sweep <id>`, `--full`,
   `--json`) runs at the start of every recurring ledger-backed tick so each
   tick stays as cheap as possible: it bubbles up **Attention** items
-  (waste/unknown worktrees, open or blocked non-main threads, open steers,
-  unreviewed dormant worktrees) and **Change From Last Time** deltas
+  (`STALE GUIDANCE`, `STALE FLEET SYNC`, waste/unknown worktrees, dependency
+  `CYCLE ALERT`, `PR NEEDS ACTION`, `DEP UNBLOCKED`, critical-path `ROTATE READY`,
+  open steers, `RECHECK WAITS`, `SHARED BLOCKERS`, open or blocked non-main
+  threads, unreviewed dormant/waiting worktrees) and **Change From Last Time** deltas
   (cross-timezone comparison against the baseline sweep, conservatively
   flagging same-second writes and warning on invalid baseline timestamps) above
   the fold, emits compact **Below the Fold** discovery counts plus a targeted
