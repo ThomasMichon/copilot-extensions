@@ -57,12 +57,12 @@ def _observe(result: dict[str, Any], bindings: dict[Any, Any]) -> dict[str, Any]
         key = (sid, entry.pane_id if entry else None)
         cached = bindings.get(key)
         if key not in bindings or (isinstance(cached, float) and time.monotonic() >= cached):
+            bindings[key] = time.monotonic() + _BINDING_RETRY_SECONDS
             binding = sessions.mux_binding_for_session(
                 sid, expected_session_name=result.get("session"),
             )
-            bindings[key] = (
-                binding if binding else time.monotonic() + _BINDING_RETRY_SECONDS
-            )
+            if binding:
+                bindings[key] = binding
         else:
             binding = cached if isinstance(cached, dict) else None
         if not binding:
@@ -83,8 +83,9 @@ def _observe(result: dict[str, Any], bindings: dict[Any, Any]) -> dict[str, Any]
                 "native_process": {**binding, "worktree_id": wt_id}}
     except (OSError, ValueError, AttributeError, KeyError, TypeError, RuntimeError,
             subprocess.SubprocessError, YAMLError):
-        for key in bindings:
-            bindings[key] = None
+        for key, candidate in bindings.items():
+            if isinstance(candidate, dict):
+                bindings[key] = time.monotonic() + _BINDING_RETRY_SECONDS
         return observation
 
 

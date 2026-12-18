@@ -15,8 +15,10 @@ from agent_worktrees import config as cfg
 from agent_worktrees import embody_receipt, output, session_liveness, sessions, tracking
 
 
+@pytest.mark.parametrize("record_read_fails", [False, True])
 def test_wait_recovers_when_exact_mux_binding_appears_after_initial_miss(
     tmp_path: Path, capfd: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+    record_read_fails: bool,
 ) -> None:
     now = [0.0]
     samples: list[float] = []
@@ -26,7 +28,16 @@ def test_wait_recovers_when_exact_mux_binding_appears_after_initial_miss(
         session_entry=lambda _sid: SimpleNamespace(pane_id=pane),
     )
     monkeypatch.setattr(cfg, "tracking_dir", lambda: tmp_path)
-    monkeypatch.setattr(tracking, "load_record", lambda _path: record)
+    reads = 0
+
+    def load(_path: Path) -> SimpleNamespace:
+        nonlocal reads
+        reads += 1
+        if record_read_fails and reads == 2:
+            raise OSError("transient record read")
+        return record
+
+    monkeypatch.setattr(tracking, "load_record", load)
     monkeypatch.setattr(session_liveness, "session_liveness", lambda _sid: "live")
 
     def binding(sid: str, *, expected_session_name: str) -> dict[str, Any] | None:
