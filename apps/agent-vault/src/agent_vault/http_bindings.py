@@ -30,6 +30,7 @@ class HttpBinding:
     entry: str
     scheme: str
     headers: tuple[tuple[str, str], ...] = ()
+    exact_path: bool = False
 
 
 def destination(url: str, *, prefix: bool = False) -> Destination:
@@ -133,8 +134,9 @@ def read_bindings(path: Path) -> list[HttpBinding]:
         custom = isinstance(item, dict) and item.get("scheme") == "headers"
         if (
             not isinstance(item, dict)
-            or set(item) != (base_keys | {"headers"} if custom else base_keys)
+            or set(item) - {"exact_path"} != (base_keys | {"headers"} if custom else base_keys)
             or type(item.get("allow_injection")) is not bool
+            or type(item.get("exact_path", False)) is not bool
             or not _text(item.get("entry"))
             or "/" not in item["entry"]
             or item["entry"] != item["entry"].strip()
@@ -147,7 +149,10 @@ def read_bindings(path: Path) -> list[HttpBinding]:
         target = destination(item["url_prefix"], prefix=True)
         headers = _credential_headers(item["headers"], target) if custom else ()
         if item["allow_injection"]:
-            bindings.append(HttpBinding(target, item["entry"], item["scheme"], headers))
+            bindings.append(HttpBinding(
+                target, item["entry"], item["scheme"], headers,
+                exact_path=item.get("exact_path", False),
+            ))
     return bindings
 
 
@@ -156,18 +161,24 @@ def select_binding(url: str, bindings: list[HttpBinding]) -> HttpBinding:
     matches: list[HttpBinding] = []
     for binding in bindings:
         allowed = binding.destination
-        prefix = allowed.path.rstrip("/")
         if (target.scheme, target.host, target.port) == (
             allowed.scheme,
             allowed.host,
             allowed.port,
-        ) and (target.path == prefix or target.path.startswith(prefix + "/")):
+        ) and _path_matches(target.path, binding):
             matches.append(binding)
     if not matches:
         raise BindingError(f"no binding for {target.host}")
     if len(matches) != 1:
         raise BindingError(f"ambiguous binding for {target.host}")
     return matches[0]
+
+
+def _path_matches(path: str, binding: HttpBinding) -> bool:
+    if binding.exact_path:
+        return path == binding.destination.path
+    prefix = binding.destination.path.rstrip("/")
+    return path == prefix or path.startswith(prefix + "/")
 
 
 def binding_file() -> Path:

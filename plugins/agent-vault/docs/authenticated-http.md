@@ -60,6 +60,14 @@ credential. Missing, disabled or overlapping active bindings fail closed:
 `no binding for <host>` or `ambiguous binding for <host>`. There is no
 longest-prefix identity guess.
 
+Set `"exact_path": true` on a binding to match the URL's complete path instead
+of a path prefix. `/v1/action` then permits neither `/v1/action/` nor its
+children. Query strings do not affect the match. Both a matching exact record
+and a matching prefix record still make the selection ambiguous. Before
+deploying policy using `exact_path`, require `authenticated-curl-exact-path-v1`
+from the executing runtime. Older runtimes reject the updated document;
+restore the prior policy before downgrading.
+
 Userinfo, fragments, trailing-dot/ambiguous hosts, dot segments, repeated
 slashes and percent-encoded paths are refused. Query encoding remains allowed.
 Use HTTPS for credentials crossing a network; HTTP bindings also support
