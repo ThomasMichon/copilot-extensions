@@ -107,10 +107,6 @@ Revisit changed evidence, not an identical verdict on a timer.
    nothing happened in between. A terminal result needs no new watch.
 2. Confirm the wait is running with a completion notification or consume its
    immediate result. Cover the next relevant events, including closure.
-   For a durable callback use the existing owner's `watch subscribe` with
-   an authorized wake consumer and verify registration. Its default events
-   are merge and closure, **not** feedback. Use supported review, head,
-   thread or check transitions as needed; the flags differ from `wait`.
    A status snapshot, subscriber ID alone or detached process without a
    return route cannot wake you. Don't race an existing supervisor.
 3. On wake, reconcile the live head, threads, checks, holds and merge state
@@ -119,6 +115,16 @@ Revisit changed evidence, not an identical verdict on a timer.
    reconcile before retrying; use bounded recovery or escalate with the PR,
    cursor, owner and next action. Never silently drop coverage. Transfer
    pending events and verify successor coverage before retiring owned watches.
+
+**Switching to a durable callback?** `watch subscribe` cannot take your
+saved cursor. Its first observation can absorb an intervening approval as
+the baseline. Keep the notifying cursor wait covering the gap until the
+same owner verifies the callback baseline and reconciles live state again.
+If baseline readiness cannot be established, stay with the cursor wait.
+Use an authorized, idempotent wake consumer, acknowledged delivery, a finite
+`--timeout` and explicit supported `--until` events. Defaults cover merge
+and closure, not feedback, and have no deadline. Reconcile duplicate events
+before acting; registration alone is not proof of delivery.
 
 ## Command Reference
 

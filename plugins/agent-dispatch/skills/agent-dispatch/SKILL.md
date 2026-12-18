@@ -630,13 +630,18 @@ place before giving up and resuming anyway with an explicit "never resolved"
 message -- see the plugin README (**Hibernate the wait**).
 
 ```bash
-agent-dispatch run --resume <machine/worktree> --task <id> -- agent-pull-requests wait --repo <owner/repo> --number <n> --since <cursor> --until any --timeout 600 --json
+agent-dispatch run --resume <machine/worktree> --task <id> -- <blocking-event-command>
 agent-dispatch run --detach --resume <machine/worktree> -- <blocking-event-command>
 ```
 
-Use the actual owner and the last handled cursor for that entity. Follow
-`agent-pull-requests:pull-requests` for PR event selection. For another
-dependency use its own event source. Confirm the waiter or supervisor owns
+Use the actual owner and the last handled cursor for that entity. `run`
+re-arms in place only on exit **124**. Standalone `agent-pull-requests wait`
+returns **3** on timeout, which would resume the worker. Use the PR owner's
+notifying wait directly, or a supported adapter that maps only a confirmed
+no-change timeout to 124 and preserves events and errors. See
+`agent-pull-requests:pull-requests` for event selection.
+
+For other dependencies use their own event sources. Confirm the waiter or supervisor owns
 delivery to the intended task before idling. `suspend --no-cooldown` needs
 another verified wake route; suspension itself is not a subscription.
 Respect supervisor-owned idle transitions instead of suspending twice.
