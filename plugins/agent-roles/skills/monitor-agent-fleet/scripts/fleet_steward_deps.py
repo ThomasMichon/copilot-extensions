@@ -265,16 +265,15 @@ def cycle_out_worktree(
     so it re-enters the rotation queue; with one or more dependencies it records
     structured edges in ``worktree_dependencies`` and sets ``required_wait``.
     """
-    wt_row = resolve_worktree_row(conn, worktree_ref)
-    wid = str(wt_row["worktree_id"])
-    if str(wt_row["disposition"]) == "finalized":
-        raise LedgerError(f"Cannot cycle out already-finalized worktree {wid!r}", exit_code=2)
-
     now = now_iso or utc_now()
     parsed_deps = [parse_dep_spec(spec) for spec in (deps or [])]
 
     conn.execute("BEGIN IMMEDIATE")
     try:
+        wt_row = resolve_worktree_row(conn, worktree_ref)
+        wid = str(wt_row["worktree_id"])
+        if str(wt_row["disposition"]) == "finalized":
+            raise LedgerError(f"Cannot cycle out already-finalized worktree {wid!r}", exit_code=2)
         recorded_deps: list[dict[str, Any]] = []
         for kind, ref in parsed_deps:
             recorded_deps.append(
