@@ -1594,7 +1594,10 @@ function Start-ScheduledTask { throw 'task-only must not start task' }
 function powershell.exe { throw 'task-only must not ensure service' }
 function Stop-ScheduledTask { throw 'task-only must not stop task' }
 function New-ScheduledTaskAction { param($Execute,$Argument,$WorkingDirectory) @{} }
-function New-ScheduledTaskTrigger { param([switch]$AtLogOn,$User) [pscustomobject]@{Delay=''} }
+function New-ScheduledTaskTrigger {
+    param([switch]$AtLogOn,[switch]$AtStartup,$User) [pscustomobject]@{Delay=''}
+}
+function New-ScheduledTaskPrincipal { param($UserId,$LogonType,$RunLevel) @{} }
 function New-ScheduledTaskSettingsSet { param([switch]$AllowStartIfOnBatteries,[switch]$DontStopIfGoingOnBatteries,
     [switch]$StartWhenAvailable,$ExecutionTimeLimit,$MultipleInstances,$RestartCount,$RestartInterval) @{} }
 function Register-ScheduledTask { param($TaskName,$Action,$Trigger,$Settings,$Description) $script:registered++ }
