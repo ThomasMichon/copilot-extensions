@@ -568,6 +568,31 @@ async def test_optional_launch_defaults_keep_profile_worker_failure_local(
         assert "USE_TGREP" not in environment
 
 
+@pytest.mark.asyncio
+async def test_optional_defaults_do_not_guess_repo_trust_after_a_bounded_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge import local_launch_env
+    from agent_bridge.local_acp_preferences import LOCAL_SETTINGS_MAX_BYTES
+
+    work_dir = tmp_path / "checkout"
+    work_dir.mkdir()
+    profile = tmp_path / "profile"
+    profile.mkdir()
+    (profile / "config.json").write_text(
+        json.dumps({"trustedFolders": [str(work_dir)]}) + " " * LOCAL_SETTINGS_MAX_BYTES,
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("plugin_activation.resolve_active_plugins",
+                        lambda **_: pytest.fail("unknown trust must not fall back to global plugins"))
+    env = {"COPILOT_HOME": str(profile), SOURCE_ENV: "target-settings"}
+    defaults = await local_launch_env.prepare_direct_launch_env_defaults(
+        env, str(work_dir), [], SpawnTarget(type="local", env=env),
+    )
+    assert defaults[local_launch_env.EVENT_LOG_ROTATION_ENV]
+    assert "USE_TGREP" not in defaults
+
+
 def test_unequal_caller_target_and_context_capability(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("agent_bridge.acp_client.resolve_acp_model_config",
                         lambda: pytest.fail("target mode must not read caller settings"))

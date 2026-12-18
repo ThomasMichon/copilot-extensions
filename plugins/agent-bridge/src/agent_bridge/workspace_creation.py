@@ -115,7 +115,7 @@ async def start_request(
             and request.dispatch_origin is None
             and (existing_v2_key or supports_core_v2_target(target))
         ):
-            if target.type == "local" and source == "target-settings":
+            if target.type == "local" and source == "target-settings" and not existing_v2_key:
                 raise HTTPException(status_code=422, detail={
                     "code": "target_preferences_unsupported",
                     "message": "Core v2 keyed creation cannot apply target-settings preferences",

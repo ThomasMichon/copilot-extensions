@@ -36,7 +36,7 @@ def _copilot_home_from_env(env: dict[str, str]) -> Path:
     return Path.home() / ".copilot"
 
 
-def _path_trusted(copilot_home: Path, target: Path, *, max_bytes: int | None = None) -> bool:
+def _path_trusted(copilot_home: Path, target: Path, *, max_bytes: int | None = None) -> bool | None:
     """Return True when ``target`` is covered by ``trustedFolders`` in ``config.json``."""
     from plugin_activation import PluginStateError, read_json_object
 
@@ -49,7 +49,7 @@ def _path_trusted(copilot_home: Path, target: Path, *, max_bytes: int | None = N
             **({"max_bytes": max_bytes} if max_bytes is not None else {}),
         )
     except (OSError, PluginStateError):
-        return False
+        return None if max_bytes is not None else False
     folders = data.get("trustedFolders")
     if not isinstance(folders, list):
         return False
@@ -127,7 +127,10 @@ def _agent_index_enabled(
     project_root: Path | None = None
     if work_dir:
         candidate = Path(work_dir).expanduser()
-        if candidate.is_dir() and _path_trusted(copilot_home, candidate, max_bytes=max_settings_bytes):
+        trusted = _path_trusted(copilot_home, candidate, max_bytes=max_settings_bytes) if candidate.is_dir() else False
+        if trusted is None:
+            return False
+        if trusted:
             project_root = candidate
             for parent in (candidate, *candidate.parents):
                 if (parent / ".git").exists():

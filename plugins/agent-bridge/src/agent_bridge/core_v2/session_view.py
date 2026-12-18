@@ -424,12 +424,12 @@ class SessionRegistryStore:
         dedup_key: str,
         payload_hash: str,
         candidate_session_id: str,
-        *, normalized_payload_hash: str | None = None,
+        *, normalized_payload_hash: str | None = None, must_exist: bool = False,
     ) -> str:
-        """Atomically map ``dedup_key`` to one stable ``session_id`` or reject payload conflicts."""
+        """Check an existing key or atomically bind it, unless read-only lookup is required."""
         now = time.time()
         with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
+            self._conn.execute("BEGIN" if must_exist else "BEGIN IMMEDIATE")
             try:
                 row = self._conn.execute(
                     "SELECT payload_hash, normalized_payload_hash, session_id FROM v2_create_keys WHERE dedup_key = ?",
@@ -447,6 +447,8 @@ class SessionRegistryStore:
                         )
                     self._conn.execute("COMMIT")
                     return str(row["session_id"])
+                if must_exist:
+                    raise KeyError(dedup_key)
                 self._conn.execute(
                     "INSERT INTO v2_create_keys (dedup_key, payload_hash, normalized_payload_hash, session_id, created_at) "
                     "VALUES (?, ?, ?, ?, ?)",
@@ -532,6 +534,14 @@ class SessionRegistryStore:
                 "UPDATE v2_turns SET status = ? WHERE session_id = ? AND turn_index = ?",
                 (status, session_id, int(turn_index)),
             )
+
+    def has_admitted_turn(self, session_id: str, turn_index: int) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT status FROM v2_turns WHERE session_id = ? AND turn_index = ?",
+                (session_id, turn_index),
+            ).fetchone()
+        return row is not None and row["status"] in {"admitted", "dispatched", "completed", "failed", "interrupted"}
 
     def release_uncommitted_turn(self, session_id: str, turn_index: int, dedup_key: str | None) -> None:
         """Delete a non-executable ``pending_receipt`` turn reservation and its key."""

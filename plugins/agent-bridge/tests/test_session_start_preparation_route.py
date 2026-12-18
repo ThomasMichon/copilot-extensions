@@ -108,12 +108,10 @@ def test_workspace_creations_v2_draining_returns_503() -> None:
     assert "draining" in response.json()["detail"]
 
 
-@pytest.mark.parametrize("existing", [False, True])
 def test_keyed_v2_target_settings_refuses_before_native_start(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, existing: bool,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     manager = _FailingV2KeyedMgr(AssertionError("unsupported policy must not launch Core v2"))
-    monkeypatch.setattr(manager, "has_core_v2_create_key", lambda _key: existing)
     monkeypatch.setattr(
         "agent_bridge.core_v2.transport_builder.supports_core_v2_target", lambda _target: True,
     )
