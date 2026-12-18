@@ -6,10 +6,16 @@ import copy
 from collections.abc import Callable, Mapping
 from typing import Any
 
+from .admission_policy import validate_compiled_manifest
 from .node_journal import NodeJournal
 from .operations import OperationIntent
 from .planning import PlanError, digest
-from .reconciler_approvals import CONFIG_MOUNTS, PreflightServicePlan
+from .reconciler_approvals import (
+    CONFIG_MOUNTS,
+    PreflightServicePlan,
+    candidate_staging_key,
+    converge_operation_id,
+)
 from .reconciler_journal import (
     build_terminal_receipt,
     intent_from_dict,
@@ -38,20 +44,50 @@ __all__ = [
     "candidate_staging_key",
     "converge_candidate_with_journal",
     "inspect_candidate_route_by_key",
+    "resolve_admission_baseline",
     "resolve_candidate_route_id_for_cleanup",
     "stage_or_resume_candidate_route",
     "unready_dependencies_for_service",
 ]
 
 
-def candidate_staging_key(
-    service_name: str,
+def resolve_admission_baseline(
     *,
-    generation: int,
-    desired_digest: str,
-) -> str:
-    """Return a deterministic idempotency key for Step A candidate route staging."""
-    return f"route-{service_name}-gen-{generation}-{desired_digest[:12]}"
+    state: ReconcileState,
+    compiled_previous: dict[str, Any] | None,
+    dry_run: bool,
+) -> dict[str, Any] | None:
+    """Validate or derive the live admission baseline against durable admitted_manifest_digest."""
+    if not dry_run:
+        if state.admitted_manifest_digest is None:
+            if compiled_previous is not None:
+                raise PlanError(
+                    "cannot supply previous_manifest before an initial bootstrap manifest "
+                    "has been durably admitted"
+                )
+            return None
+        if compiled_previous is not None:
+            if str(compiled_previous["canonical_digest"]) != state.admitted_manifest_digest:
+                raise PlanError(
+                    "previous_manifest digest does not match durable admitted_manifest_digest"
+                )
+            return compiled_previous
+        if state.admitted_manifest is not None:
+            durable_prev = validate_compiled_manifest(state.admitted_manifest, "admitted_manifest")
+            if str(durable_prev["canonical_digest"]) != state.admitted_manifest_digest:
+                raise PlanError(
+                    "durable admitted_manifest digest does not match admitted_manifest_digest"
+                )
+            return copy.deepcopy(durable_prev)
+        raise PlanError(
+            "previous_manifest matching durable admitted_manifest_digest is required "
+            "when no durable admitted_manifest snapshot is stored"
+        )
+    if compiled_previous is None and state.admitted_manifest is not None:
+        return copy.deepcopy(
+            validate_compiled_manifest(state.admitted_manifest, "admitted_manifest")
+        )
+    return compiled_previous
 
 
 def inspect_candidate_route_by_key(
@@ -263,6 +299,7 @@ def build_converge_bundle(
         "release_id": verified_release.release_id,
         "suite_release_sha256": verified_release.document_sha256,
         "desired_digest": plan.desired_digest,
+        "readiness_probe": copy.deepcopy(plan.readiness_probe),
         "external_exposure": external_exposure,
         "secret_bindings": secret_bindings,
         "credential_bindings": credential_bindings,
@@ -275,7 +312,11 @@ def build_converge_bundle(
         "disable_auto_update": True,
     }
     dep_digest = digest(intended_effect)
-    operation_id = f"reconcile-{plan.service_name}-g{next_gen}-{dep_digest[:12]}"
+    operation_id = converge_operation_id(
+        plan.service_name,
+        generation=next_gen,
+        deployment_digest=dep_digest,
+    )
     checkpoint = CutoverCheckpoint(
         service_name=plan.service_name,
         phase="staged_candidate",

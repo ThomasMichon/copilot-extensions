@@ -13,9 +13,11 @@ from _reconciler_fakes import (
     FakeGatewayAdapter,
     FakeHostProbe,
     FakeKomodoAdapter,
+    admitted_state as _admitted_state,
     fleet_docs as _fleet_docs,
     journal_factory as _journal_factory,
     make_release as _make_release,
+    seed_admitted_state as _seed_admitted_state,
     service_doc as _service_doc,
 )
 from fleet_manager.__main__ import main as cli_main
@@ -27,7 +29,6 @@ from fleet_manager.reconciler import (
     LiveKomodoState,
     ReadinessCheckResult,
     ReconcileEngine,
-    ReconcileState,
     sign_explicit_approval,
 )
 
@@ -53,6 +54,7 @@ def test_canary_stateless_service_rollout_exact_ordering(tmp_path: Path) -> None
         gateway=gw,
         komodo=komodo,
         journal_factory=_journal_factory(tmp_path),
+        state=_admitted_state(prev_manifest),
     )
 
     report = engine.reconcile(
@@ -101,6 +103,7 @@ def test_fail_closed_before_any_gateway_or_komodo_call(tmp_path: Path) -> None:
         gateway=gw,
         komodo=komodo,
         journal_factory=_journal_factory(tmp_path),
+        state=_admitted_state(prev_manifest),
     )
 
     # 1. Tampered signature fails closed before any call
@@ -238,6 +241,7 @@ def test_komodo_timeout_leaves_unknown_and_recovers_via_live_readback_before_ret
 
     # Pass 1: Komodo times out -> retains UNKNOWN in NodeJournal, candidate route, AND checkpoint.
     state_path = tmp_path / "controller-state.json"
+    _seed_admitted_state(state_path, prev_manifest)
     engine_1 = ReconcileEngine(
         gateway=gw,
         komodo=komodo,
@@ -279,7 +283,6 @@ def test_komodo_timeout_leaves_unknown_and_recovers_via_live_readback_before_ret
         state_path=state_path,
     )
     report_2 = engine_2.reconcile(
-        previous_manifest=prev_manifest,
         candidate_manifest=cand_manifest,
         suite_release=rel,
         suite_release_lock=lock,
@@ -325,7 +328,8 @@ def test_failed_candidate_readiness_tears_down_candidate_and_preserves_siblings(
     events: list[str] = []
     gw = FakeGatewayAdapter(events)
     komodo = FakeKomodoAdapter(events, journal_dir=tmp_path)
-    state = ReconcileState(
+    state = _admitted_state(
+        prev_manifest,
         last_known_good={
             "chat": LastKnownGood(
                 service_name="chat",
@@ -396,7 +400,8 @@ def test_unreachable_host_is_unknown_and_deletion_preserves_volumes(tmp_path: Pa
     events: list[str] = []
     gw = FakeGatewayAdapter(events)
     komodo = FakeKomodoAdapter(events, journal_dir=tmp_path)
-    state = ReconcileState(
+    state = _admitted_state(
+        prev_manifest,
         last_known_good={
             "chat": LastKnownGood(
                 service_name="chat",
@@ -626,6 +631,7 @@ def test_state_schema_incompatibility_and_recovery_in_progress_fail_closed(tmp_p
         gateway=gw,
         komodo=komodo,
         journal_factory=_journal_factory(tmp_path),
+        state=_admitted_state(prev_manifest),
     )
 
     with pytest.raises(PlanError, match="dirty"):
@@ -656,7 +662,6 @@ def test_state_schema_incompatibility_and_recovery_in_progress_fail_closed(tmp_p
     komodo.readiness_overrides.clear()
     komodo.timeout_services.add("chat")
     timeout_report = engine.reconcile(
-        previous_manifest=prev_manifest,
         candidate_manifest=cand_manifest,
         suite_release=rel,
         suite_release_lock=lock,
@@ -674,7 +679,6 @@ def test_state_schema_incompatibility_and_recovery_in_progress_fail_closed(tmp_p
     )
     events.clear()
     pending_report = engine.reconcile(
-        previous_manifest=prev_manifest,
         candidate_manifest=cand_manifest,
         suite_release=rel,
         suite_release_lock=lock,

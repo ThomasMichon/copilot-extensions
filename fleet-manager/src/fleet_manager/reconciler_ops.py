@@ -10,6 +10,8 @@ from .node_journal import NodeJournal
 from .reconciler_approvals import (
     CONFIG_MOUNTS,
     PreflightServicePlan,
+    candidate_workload_id,
+    fallback_stack_id,
     preflight_service,
     topological_service_order,
     vault_grants_for_service,
@@ -107,7 +109,7 @@ def next_candidate_identity(
         slot_label = "slot-a"
     else:
         slot_label = "slot-a" if next_gen % 2 == 1 else "slot-b"
-    return f"{service_name}-gen-{next_gen}-{slot_label}", slot_label
+    return candidate_workload_id(service_name, generation=next_gen, slot_label=slot_label), slot_label
 
 
 def route_matches_checkpoint(route: LiveGatewayRouteState, cp: CutoverCheckpoint) -> bool:
@@ -693,7 +695,7 @@ def complete_cutover_from_checkpoint(
             machine=current.machine,
             generation=current.generation,
             image=current.image,
-            stack_id=current.candidate_stack_id or f"stack-{current.candidate_workload_id}",
+            stack_id=current.candidate_stack_id or fallback_stack_id(current.candidate_workload_id),
             serving_route_id=current.serving_route_id,
             slot=current.slot,
             path_prefix=current.path_prefix,
@@ -804,7 +806,7 @@ def _check_candidate_readiness_or_teardown(
     recovered_from_unknown: bool = False,
 ) -> ServiceReconcileOutcome | None:
     """Verify candidate readiness & state compatibility; return outcome on timeout or failure."""
-    stack_id = cp.candidate_stack_id or f"stack-{cp.candidate_workload_id}"
+    stack_id = cp.candidate_stack_id or fallback_stack_id(cp.candidate_workload_id)
     try:
         readiness = komodo.verify_candidate_readiness(
             cp.service_name,

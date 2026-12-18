@@ -6,7 +6,8 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from .node_journal import NodeJournal
-from .planning import PlanError, digest
+from .planning import PlanError, digest, identifier
+from .reconciler_approvals import delete_operation_id
 from .reconciler_journal import (
     build_terminal_receipt,
     intent_from_dict,
@@ -121,6 +122,10 @@ def reconcile_deletion(
             "KomodoConvergenceAdapter, and journal_factory"
         )
 
+    for machine in target_machines:
+        identifier(machine, "delete target machine")
+        physical_resource_id(machine, service_name)
+
     journals: dict[str, tuple[NodeJournal, str, int, list[tuple[str | None, str | None]]]] = {}
     recovered_any = False
     for machine in target_machines:
@@ -189,7 +194,7 @@ def reconcile_deletion(
             "disable_auto_update": True,
         }
         dep_digest = digest(delete_effect)
-        op_id = f"delete-{service_name}-g{next_gen}-{dep_digest[:12]}"
+        op_id = delete_operation_id(service_name, generation=next_gen, deployment_digest=dep_digest)
         intent = intent_from_dict(
             {
                 "schema": "fleet-manager.operation-intent",

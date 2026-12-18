@@ -16,7 +16,9 @@ from fleet_manager.reconciler import (
     LiveGatewayRouteState,
     LiveKomodoState,
     ReadinessCheckResult,
+    ReconcileState,
 )
+from fleet_manager.reconciler_approvals import bounded_derived_id, fallback_stack_id
 from fleet_manager.suite_release import (
     build_suite_release_document,
     build_suite_release_lock,
@@ -349,7 +351,13 @@ class FakeKomodoAdapter:
             raise KomodoTimeoutError("simulated Komodo HTTP timeout")
         if request.service_name in self.fail_converge_services:
             raise KomodoConvergeError("simulated deterministic Komodo error")
-        stack_id = f"stack-{request.workload_id or request.service_name}"
+        stack_id = fallback_stack_id(request.workload_id or request.service_name)
+        res_ref = bounded_derived_id(
+            "res",
+            request.service_name,
+            f"g{request.generation}",
+            raw=f"res-{request.service_name}-g{request.generation}",
+        )
         state_entry = LiveKomodoState(
             exists=True,
             stack_id=stack_id,
@@ -363,7 +371,7 @@ class FakeKomodoAdapter:
             healthy=True,
             state_schema_version=1,
             in_progress=False,
-            result_ref=f"res-{request.service_name}-g{request.generation}",
+            result_ref=res_ref,
         )
         self.live_state[request.resource] = state_entry
         if request.workload_id:
@@ -373,7 +381,7 @@ class FakeKomodoAdapter:
             container_id=f"ctr-{request.workload_id or request.service_name}",
             image=request.image,
             auto_update_disabled=True,
-            result_ref=f"res-{request.service_name}-g{request.generation}",
+            result_ref=res_ref,
             workload_id=request.workload_id,
         )
 
@@ -420,6 +428,29 @@ class FakeKomodoAdapter:
         self.events.append(
             f"komodo.stop:{service_name}:{workload_id}:preserve_volumes={preserve_volumes}"
         )
+
+
+def admitted_state(
+    manifest: dict[str, Any],
+    **kwargs: Any,
+) -> ReconcileState:
+    """Create a ReconcileState seeded with a durably admitted compiled manifest baseline."""
+    return ReconcileState(
+        admitted_manifest_digest=str(manifest["canonical_digest"]),
+        admitted_manifest=manifest,
+        **kwargs,
+    )
+
+
+def seed_admitted_state(
+    state_path: Path,
+    manifest: dict[str, Any],
+    **kwargs: Any,
+) -> ReconcileState:
+    """Persist a durably admitted manifest baseline to state_path for post-bootstrap tests."""
+    seeded = admitted_state(manifest, **kwargs)
+    seeded.save(state_path)
+    return seeded
 
 
 def journal_factory(journal_dir: Path) -> Any:

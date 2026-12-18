@@ -14,7 +14,18 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .planning import MAX_BYTES, MAX_ITEMS, PlanError, canonical, digest, integer, record
+from .admission_policy import AdmissionDecision, AdmissionItem, evaluate_admission
+from .planning import (
+    IDENTIFIER,
+    MAX_BYTES,
+    MAX_ITEMS,
+    PlanError,
+    canonical,
+    digest,
+    identifier,
+    integer,
+    record,
+)
 from .role_bindings import fields, reference
 from .suite_release import VerifiedServiceArtifact, VerifiedSuiteRelease
 
@@ -376,6 +387,10 @@ def parse_override_compatibility(
                 minimum=1,
                 maximum=ev.state_schema_version,
             )
+            if ev.readiness_probe is not None:
+                if not isinstance(ev.readiness_probe, dict):
+                    raise PlanError("override_compatibility readiness_probe must be an object")
+                canonical(ev.readiness_probe)
             parsed[key] = ev
             continue
         canonical(val)
@@ -643,7 +658,11 @@ def preflight_service(
         probe = copy.deepcopy(artifact.readiness_probe)
 
     gw = service.get("gateway")
-    slot = str(gw["slot"]) if isinstance(gw, Mapping) else f"{service_name}-slot"
+    slot = (
+        str(gw["slot"])
+        if isinstance(gw, Mapping)
+        else bounded_derived_id("slot", service_name, raw=f"{service_name}-slot", suffix="slot")
+    )
     path_prefix = str(gw["path_prefix"]) if isinstance(gw, Mapping) else f"/{service_name}"
     external_exposure = normalize_external_exposure(service)
     vault_grants = vault_grants_for_service(service)
@@ -662,6 +681,7 @@ def preflight_service(
         "suite_release_sha256": verified_release.document_sha256,
         "state_schema_version": schema_ver,
         "compatible_from": compat_from,
+        "readiness_probe": copy.deepcopy(probe),
         "slot": slot,
         "path_prefix": path_prefix,
         "external_exposure": external_exposure,
@@ -675,6 +695,27 @@ def preflight_service(
         "resources": resources,
         "disable_auto_update": True,
     }
+    desired_digest = digest(desired_payload)
+    # Validate all derived identifiers before any Gateway or Komodo effects.
+    identifier(machine, "service placement machine")
+    identifier(slot, "service gateway slot")
+    identifier(physical_resource_id(machine, service_name), "physical resource id")
+    identifier(
+        candidate_staging_key(service_name, generation=1, desired_digest=desired_digest),
+        "candidate staging key",
+    )
+    identifier(
+        converge_operation_id(service_name, generation=1, deployment_digest=desired_digest),
+        "convergence operation id",
+    )
+    identifier(
+        delete_operation_id(service_name, generation=1, deployment_digest=desired_digest),
+        "delete operation id",
+    )
+    identifier(
+        candidate_workload_id(service_name, generation=1, slot_label="slot-a"),
+        "candidate workload id",
+    )
     return PreflightServicePlan(
         service_name=service_name,
         service_ref=service_ref,
@@ -691,8 +732,203 @@ def preflight_service(
         volumes=volumes,
         config=config,
         resources=resources,
-        desired_digest=digest(desired_payload),
+        desired_digest=desired_digest,
         secret_bindings=secret_bindings,
         credential_bindings=credential_bindings,
         depends_on=depends_on,
+    )
+
+
+def bounded_derived_id(
+    prefix: str,
+    *parts: str,
+    raw: str | None = None,
+    suffix: str = "",
+    max_len: int = 128,
+) -> str:
+    """Return a deterministic, collision-resistant, IDENTIFIER-valid string of <= max_len chars."""
+    if raw is not None and len(raw) <= max_len and IDENTIFIER.fullmatch(raw):
+        return raw
+    canonical_hash = digest([prefix, suffix, *parts])[:32]
+    clean_prefix = re.sub(r"[^A-Za-z0-9_.-]+", "-", prefix).strip("._-") or "id"
+    if not clean_prefix[0].isalnum():
+        clean_prefix = f"x{clean_prefix}"
+    tail = f"-h{canonical_hash}"
+    if suffix:
+        clean_suffix = re.sub(r"[^A-Za-z0-9_.-]+", "-", suffix).strip("._-")
+        if clean_suffix:
+            tail = f"{tail}-{clean_suffix}"
+    if len(clean_prefix) + len(tail) > max_len:
+        clean_prefix = clean_prefix[: max(1, max_len - len(tail))]
+    budget = max_len - len(clean_prefix) - len(tail)
+    raw_label = "-".join(p for p in parts if p)
+    clean_label = re.sub(r"[^A-Za-z0-9_.-]+", "-", raw_label).strip("._-")
+    if budget >= 2 and clean_label:
+        snippet = clean_label[: budget - 1].rstrip("._-")
+        candidate = f"{clean_prefix}-{snippet}{tail}" if snippet else f"{clean_prefix}{tail}"
+    else:
+        candidate = f"{clean_prefix}{tail}"
+    identifier(candidate, f"{prefix} derived id")
+    return candidate
+
+
+def physical_resource_id(machine: str, service_name: str) -> str:
+    resource = bounded_derived_id(
+        "res",
+        machine,
+        service_name,
+        raw=f"{machine}.{service_name}-stack",
+        suffix="stack",
+    )
+    identifier(resource, "physical resource id")
+    return resource
+
+
+def converge_operation_id(
+    service_name: str,
+    *,
+    generation: int,
+    deployment_digest: str,
+) -> str:
+    op_id = bounded_derived_id(
+        "reconcile",
+        service_name,
+        f"g{generation}",
+        deployment_digest,
+        raw=f"reconcile-{service_name}-g{generation}-{deployment_digest[:12]}",
+    )
+    identifier(op_id, "convergence operation id")
+    return op_id
+
+
+def delete_operation_id(
+    service_name: str,
+    *,
+    generation: int,
+    deployment_digest: str,
+) -> str:
+    op_id = bounded_derived_id(
+        "delete",
+        service_name,
+        f"g{generation}",
+        deployment_digest,
+        raw=f"delete-{service_name}-g{generation}-{deployment_digest[:12]}",
+    )
+    identifier(op_id, "delete operation id")
+    return op_id
+
+
+def candidate_staging_key(
+    service_name: str,
+    *,
+    generation: int,
+    desired_digest: str,
+) -> str:
+    """Return a deterministic bounded idempotency key for Step A candidate route staging."""
+    key = bounded_derived_id(
+        "route",
+        service_name,
+        f"gen-{generation}",
+        desired_digest,
+        raw=f"route-{service_name}-gen-{generation}-{desired_digest[:12]}",
+    )
+    identifier(key, "candidate staging key")
+    return key
+
+
+def candidate_workload_id(
+    service_name: str,
+    *,
+    generation: int,
+    slot_label: str,
+) -> str:
+    wid = bounded_derived_id(
+        "wl",
+        service_name,
+        f"gen-{generation}",
+        raw=f"{service_name}-gen-{generation}-{slot_label}",
+        suffix=slot_label,
+    )
+    identifier(wid, "candidate workload id")
+    return wid
+
+
+def fallback_stack_id(workload_id: str) -> str:
+    sid = bounded_derived_id(
+        "stack",
+        workload_id,
+        raw=f"stack-{workload_id}",
+    )
+    identifier(sid, "stack id")
+    return sid
+
+
+@dataclass(frozen=True)
+class AdmissionTransitionResult:
+    """Result of standing-policy + Ed25519-signed explicit-approval admission gate."""
+
+    admitted: bool
+    decision: AdmissionDecision
+    approved_explicitly: bool
+    unapproved_items: tuple[AdmissionItem, ...]
+    approver_key_id: str | None = None
+
+
+def admit_manifest_transition(
+    previous: Mapping[str, object] | None,
+    candidate: Mapping[str, object],
+    *,
+    source_revision: str,
+    source_dirty: bool = False,
+    explicit_approvals: Mapping[str, object] | None = None,
+    trusted_approver_keys: Mapping[str, str | bytes] | None = None,
+) -> AdmissionTransitionResult:
+    """Run standing-policy admission; fail closed unless elevated items have Ed25519-signed approval."""
+    decision = evaluate_admission(
+        previous,
+        candidate,
+        source_revision=source_revision,
+        source_dirty=source_dirty,
+    )
+    if decision.standing_admitted:
+        return AdmissionTransitionResult(
+            admitted=True,
+            decision=decision,
+            approved_explicitly=False,
+            unapproved_items=(),
+        )
+    if explicit_approvals is None:
+        return AdmissionTransitionResult(
+            admitted=False,
+            decision=decision,
+            approved_explicitly=False,
+            unapproved_items=decision.requires_explicit_approval,
+        )
+    if not trusted_approver_keys:
+        raise PlanError("trusted_approver_keys are required to verify signed explicit approvals")
+    approver_key_id, approved_keys = verify_signed_approval(
+        explicit_approvals,
+        trusted_approver_keys=trusted_approver_keys,
+        expected_previous_digest=decision.previous_digest,
+        expected_candidate_digest=decision.candidate_digest,
+        expected_source_revision=decision.source_revision,
+    )
+    missing: list[AdmissionItem] = []
+    for item in decision.requires_explicit_approval:
+        key = (item.kind, item.name, item.action, tuple(sorted(item.reasons)))
+        if key not in approved_keys:
+            missing.append(item)
+    if missing:
+        return AdmissionTransitionResult(
+            admitted=False,
+            decision=decision,
+            approved_explicitly=False,
+            unapproved_items=tuple(missing),
+        )
+    return AdmissionTransitionResult(
+        admitted=True,
+        decision=decision,
+        approved_explicitly=True,
+        unapproved_items=(),
+        approver_key_id=approver_key_id,
     )

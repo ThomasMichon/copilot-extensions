@@ -10,12 +10,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
-from .admission_policy import AdmissionDecision, AdmissionItem, evaluate_admission
+from .admission_policy import validate_compiled_manifest
 from .planning import MAX_BYTES, MAX_ITEMS, PlanError, canonical, decode, digest, record
 from .reconciler_approvals import (
     EXPLICIT_APPROVALS_SCHEMA, EXPLICIT_APPROVALS_VERSION,
     ROLLBACK_APPROVAL_SCHEMA, ROLLBACK_APPROVAL_VERSION,
-    verify_signed_approval, verify_signed_rollback_approval,
+    AdmissionTransitionResult, admit_manifest_transition,
+    verify_signed_rollback_approval,
 )
 from .suite_release import VerifiedSuiteRelease
 
@@ -264,6 +265,7 @@ class ReleaseFloor:
     git_commit: str
     superseded_release_sha256s: tuple[str, ...] = ()
     superseded_published_at: Mapping[str, int] = field(default_factory=dict)
+    high_water_published_at: int | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -271,12 +273,26 @@ class ReleaseFloor:
             or len(self.superseded_published_at) > MAX_ITEMS
         ):
             raise PlanError("invalid release_floor in reconcile state")
+        min_hw = max([self.published_at, *self.superseded_published_at.values()])
+        hw = min_hw if self.high_water_published_at is None else self.high_water_published_at
+        if isinstance(hw, bool) or not isinstance(hw, int) or hw < self.published_at:
+            raise PlanError("invalid release_floor in reconcile state")
+        object.__setattr__(self, "high_water_published_at", hw)
+
+    @property
+    def effective_high_water_published_at(self) -> int:
+        return (
+            self.published_at
+            if self.high_water_published_at is None
+            else self.high_water_published_at
+        )
 
     def as_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "release_id": self.release_id,
             "suite_release_sha256": self.suite_release_sha256,
             "published_at": self.published_at,
+            "high_water_published_at": self.effective_high_water_published_at,
             "git_commit": self.git_commit,
             "superseded_release_sha256s": list(self.superseded_release_sha256s),
         }
@@ -317,6 +333,13 @@ class ReleaseFloor:
             )
         ):
             raise PlanError("invalid release_floor in reconcile state")
+        raw_hw = raw.get("high_water_published_at")
+        if raw_hw is None:
+            high_water = max([published_at, *raw_ts.values()])
+        elif isinstance(raw_hw, bool) or not isinstance(raw_hw, int) or raw_hw < published_at:
+            raise PlanError("invalid release_floor in reconcile state")
+        else:
+            high_water = raw_hw
         return cls(
             release_id=release_id,
             suite_release_sha256=suite_sha,
@@ -324,7 +347,18 @@ class ReleaseFloor:
             git_commit=git_commit,
             superseded_release_sha256s=tuple(superseded),
             superseded_published_at=dict(raw_ts),
+            high_water_published_at=high_water,
         )
+
+
+def _opt_str(raw: Mapping[str, Any], key: str) -> str | None:
+    val = raw.get(key)
+    return str(val) if val is not None else None
+
+
+def _opt_int(raw: Mapping[str, Any], key: str) -> int | None:
+    val = raw.get(key)
+    return int(val) if val is not None else None
 
 
 @dataclass(frozen=True)
@@ -372,11 +406,9 @@ class LastKnownGood:
             generation=int(raw["generation"]),
             image=str(raw["image"]),
             stack_id=str(raw["stack_id"]),
-            serving_route_id=(
-                str(raw["serving_route_id"]) if raw.get("serving_route_id") is not None else None
-            ),
-            slot=str(raw["slot"]) if raw.get("slot") is not None else None,
-            path_prefix=str(raw["path_prefix"]) if raw.get("path_prefix") is not None else None,
+            serving_route_id=_opt_str(raw, "serving_route_id"),
+            slot=_opt_str(raw, "slot"),
+            path_prefix=_opt_str(raw, "path_prefix"),
             state_schema_version=int(raw["state_schema_version"]),
             workload_id=str(raw.get("workload_id", "")),
             deployment_digest=str(raw.get("deployment_digest", "")),
@@ -472,45 +504,17 @@ class CutoverCheckpoint:
             desired_digest=str(raw["desired_digest"]),
             suite_release_sha256=str(raw["suite_release_sha256"]),
             suite_release_id=str(raw.get("suite_release_id", "")),
-            suite_release_published_at=(
-                int(raw["suite_release_published_at"])
-                if raw.get("suite_release_published_at") is not None
-                else None
-            ),
+            suite_release_published_at=_opt_int(raw, "suite_release_published_at"),
             suite_release_git_commit=str(raw.get("suite_release_git_commit", "")),
-            candidate_stack_id=(
-                str(raw["candidate_stack_id"]) if raw.get("candidate_stack_id") is not None else None
-            ),
-            serving_route_id=(
-                str(raw["serving_route_id"]) if raw.get("serving_route_id") is not None else None
-            ),
-            operation_id=str(raw["operation_id"]) if raw.get("operation_id") is not None else None,
+            candidate_stack_id=_opt_str(raw, "candidate_stack_id"),
+            serving_route_id=_opt_str(raw, "serving_route_id"),
+            operation_id=_opt_str(raw, "operation_id"),
             converge_digest=str(raw.get("converge_digest", "")),
-            predecessor_generation=(
-                int(raw["predecessor_generation"])
-                if raw.get("predecessor_generation") is not None
-                else None
-            ),
-            predecessor_machine=(
-                str(raw["predecessor_machine"])
-                if raw.get("predecessor_machine") is not None
-                else None
-            ),
-            predecessor_workload_id=(
-                str(raw["predecessor_workload_id"])
-                if raw.get("predecessor_workload_id") is not None
-                else None
-            ),
-            predecessor_stack_id=(
-                str(raw["predecessor_stack_id"])
-                if raw.get("predecessor_stack_id") is not None
-                else None
-            ),
-            predecessor_route_id=(
-                str(raw["predecessor_route_id"])
-                if raw.get("predecessor_route_id") is not None
-                else None
-            ),
+            predecessor_generation=_opt_int(raw, "predecessor_generation"),
+            predecessor_machine=_opt_str(raw, "predecessor_machine"),
+            predecessor_workload_id=_opt_str(raw, "predecessor_workload_id"),
+            predecessor_stack_id=_opt_str(raw, "predecessor_stack_id"),
+            predecessor_route_id=_opt_str(raw, "predecessor_route_id"),
             teardown_pending=bool(raw.get("teardown_pending", False)),
             external_exposure=_load_optional_external_exposure(raw.get("external_exposure")),
             staging_key=str(raw.get("staging_key", "")),
@@ -550,14 +554,38 @@ class PendingRetirement:
         )
 
 
+def _is_sha256_hex(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(ch in "0123456789abcdef" for ch in value)
+    )
+
+
 @dataclass
 class ReconcileState:
-    """Durable controller state preserving last_known_good, active cutovers, retirements, and release floor."""
+    """Durable controller state preserving last_known_good, cutovers, retirements, floor & admitted manifest."""
 
     last_known_good: dict[str, LastKnownGood] = field(default_factory=dict)
     active_cutovers: dict[str, CutoverCheckpoint] = field(default_factory=dict)
     release_floor: ReleaseFloor | None = None
     pending_retirements: list[PendingRetirement] = field(default_factory=list)
+    admitted_manifest_digest: str | None = None
+    admitted_manifest: dict[str, Any] | None = None
+
+    def __post_init__(self) -> None:
+        if self.admitted_manifest is not None:
+            validated = validate_compiled_manifest(self.admitted_manifest, "admitted_manifest")
+            manifest_digest = str(validated["canonical_digest"])
+            if self.admitted_manifest_digest is None:
+                self.admitted_manifest_digest = manifest_digest
+            elif self.admitted_manifest_digest != manifest_digest:
+                raise PlanError("admitted_manifest_digest does not match admitted_manifest")
+            self.admitted_manifest = copy.deepcopy(validated)
+        if self.admitted_manifest_digest is not None and not _is_sha256_hex(
+            self.admitted_manifest_digest
+        ):
+            raise PlanError("invalid admitted_manifest_digest in reconcile state")
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -566,7 +594,7 @@ class ReconcileState:
         }
 
     def snapshot_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "schema": RECONCILE_STATE_SCHEMA,
             "version": RECONCILE_STATE_VERSION,
             "release_floor": self.release_floor.as_dict() if self.release_floor is not None else None,
@@ -575,7 +603,11 @@ class ReconcileState:
                 name: cp.as_dict() for name, cp in sorted(self.active_cutovers.items())
             },
             "pending_retirements": [item.as_dict() for item in self.pending_retirements],
+            "admitted_manifest_digest": self.admitted_manifest_digest,
         }
+        if self.admitted_manifest is not None:
+            payload["admitted_manifest"] = copy.deepcopy(self.admitted_manifest)
+        return payload
 
     def save(self, path: Path) -> None:
         """Atomically persist controller state next to target path."""
@@ -607,7 +639,7 @@ class ReconcileState:
             parsed,
             RECONCILE_STATE_SCHEMA,
             {"release_floor", "last_known_good", "active_cutovers"},
-            {"pending_retirements"},
+            {"pending_retirements", "admitted_manifest_digest", "admitted_manifest"},
         )
         assert isinstance(parsed, dict)
         raw_floor = parsed["release_floor"]
@@ -626,11 +658,28 @@ class ReconcileState:
             or not isinstance(raw_retirements, list)
         ):
             raise PlanError("controller state sections have invalid types")
+        raw_admitted_digest = parsed.get("admitted_manifest_digest")
+        if raw_admitted_digest is not None and not _is_sha256_hex(raw_admitted_digest):
+            raise PlanError("invalid admitted_manifest_digest in reconcile state")
+        raw_admitted_manifest = parsed.get("admitted_manifest")
+        admitted_manifest: dict[str, Any] | None = None
+        if raw_admitted_manifest is not None:
+            if not isinstance(raw_admitted_manifest, Mapping) or raw_admitted_digest is None:
+                raise PlanError("invalid admitted_manifest in reconcile state")
+            admitted_manifest = validate_compiled_manifest(
+                raw_admitted_manifest, "admitted_manifest"
+            )
+            if str(admitted_manifest["canonical_digest"]) != raw_admitted_digest:
+                raise PlanError("admitted_manifest_digest does not match admitted_manifest")
         return cls(
             last_known_good={str(k): LastKnownGood.from_dict(v) for k, v in raw_lkg.items()},
             active_cutovers={str(k): CutoverCheckpoint.from_dict(v) for k, v in raw_cutovers.items()},
             release_floor=floor,
             pending_retirements=[PendingRetirement.from_dict(item) for item in raw_retirements],
+            admitted_manifest_digest=(
+                str(raw_admitted_digest) if raw_admitted_digest is not None else None
+            ),
+            admitted_manifest=admitted_manifest,
         )
 
 
@@ -713,77 +762,6 @@ class ReconcileReport:
         return payload
 
 
-@dataclass(frozen=True)
-class AdmissionTransitionResult:
-    """Result of standing-policy + Ed25519-signed explicit-approval admission gate."""
-
-    admitted: bool
-    decision: AdmissionDecision
-    approved_explicitly: bool
-    unapproved_items: tuple[AdmissionItem, ...]
-    approver_key_id: str | None = None
-
-
-def admit_manifest_transition(
-    previous: Mapping[str, object] | None,
-    candidate: Mapping[str, object],
-    *,
-    source_revision: str,
-    source_dirty: bool = False,
-    explicit_approvals: Mapping[str, object] | None = None,
-    trusted_approver_keys: Mapping[str, str | bytes] | None = None,
-) -> AdmissionTransitionResult:
-    """Run standing-policy admission; fail closed unless elevated items have Ed25519-signed approval."""
-    decision = evaluate_admission(
-        previous,
-        candidate,
-        source_revision=source_revision,
-        source_dirty=source_dirty,
-    )
-    if decision.standing_admitted:
-        return AdmissionTransitionResult(
-            admitted=True,
-            decision=decision,
-            approved_explicitly=False,
-            unapproved_items=(),
-        )
-    if explicit_approvals is None:
-        return AdmissionTransitionResult(
-            admitted=False,
-            decision=decision,
-            approved_explicitly=False,
-            unapproved_items=decision.requires_explicit_approval,
-        )
-    if not trusted_approver_keys:
-        raise PlanError("trusted_approver_keys are required to verify signed explicit approvals")
-    approver_key_id, approved_keys = verify_signed_approval(
-        explicit_approvals,
-        trusted_approver_keys=trusted_approver_keys,
-        expected_previous_digest=decision.previous_digest,
-        expected_candidate_digest=decision.candidate_digest,
-        expected_source_revision=decision.source_revision,
-    )
-    missing: list[AdmissionItem] = []
-    for item in decision.requires_explicit_approval:
-        key = (item.kind, item.name, item.action, tuple(sorted(item.reasons)))
-        if key not in approved_keys:
-            missing.append(item)
-    if missing:
-        return AdmissionTransitionResult(
-            admitted=False,
-            decision=decision,
-            approved_explicitly=False,
-            unapproved_items=tuple(missing),
-        )
-    return AdmissionTransitionResult(
-        admitted=True,
-        decision=decision,
-        approved_explicitly=True,
-        unapproved_items=(),
-        approver_key_id=approver_key_id,
-    )
-
-
 def check_release_floor(
     state: ReconcileState,
     verified_release: VerifiedSuiteRelease,
@@ -796,8 +774,14 @@ def check_release_floor(
     floor = state.release_floor
     if floor is None or verified_release.document_sha256 == floor.suite_release_sha256:
         return False
+    high_water = floor.effective_high_water_published_at
     is_downgrade = (
-        verified_release.published_at < floor.published_at
+        verified_release.published_at < high_water
+        or verified_release.published_at < floor.published_at
+        or (
+            verified_release.published_at == high_water
+            and verified_release.document_sha256 != floor.suite_release_sha256
+        )
         or (
             verified_release.published_at == floor.published_at
             and verified_release.document_sha256 != floor.suite_release_sha256
@@ -856,21 +840,26 @@ def advance_release_floor_metadata(
     if floor is None:
         superseded: tuple[str, ...] = ()
         superseded_ts: dict[str, int] = {}
+        new_high_water = published_at
     elif floor.suite_release_sha256 == suite_release_sha256:
         return False
     elif approved_rollback:
         superseded, superseded_ts = _bounded_superseded(
             floor, new_sha=suite_release_sha256, new_published_at=published_at
         )
+        new_high_water = max(floor.effective_high_water_published_at, published_at)
     else:
+        high_water = floor.effective_high_water_published_at
         if (
-            published_at < floor.published_at
+            published_at <= high_water
+            or published_at < floor.published_at
             or suite_release_sha256 in floor.superseded_release_sha256s
         ):
             return False
         superseded, superseded_ts = _bounded_superseded(
             floor, new_sha=suite_release_sha256, new_published_at=published_at
         )
+        new_high_water = max(high_water, published_at)
     state.release_floor = ReleaseFloor(
         release_id=release_id,
         suite_release_sha256=suite_release_sha256,
@@ -878,6 +867,7 @@ def advance_release_floor_metadata(
         git_commit=git_commit,
         superseded_release_sha256s=superseded,
         superseded_published_at=superseded_ts,
+        high_water_published_at=new_high_water,
     )
     return True
 

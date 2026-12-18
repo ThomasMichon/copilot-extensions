@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import copy
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
-from .admission_policy import load_or_compile_manifest
+from .admission_policy import load_or_compile_manifest, validate_compiled_manifest
 from .node_journal import NodeJournal
 from .planning import PlanError, identifier
 from .reconciler_approvals import (
@@ -41,6 +42,7 @@ from .reconciler_ops import (
 )
 from .reconciler_staging import (
     converge_candidate_with_journal,
+    resolve_admission_baseline,
     stage_or_resume_candidate_route,
     unready_dependencies_for_service,
 )
@@ -582,19 +584,28 @@ class ReconcileEngine:
         dry_run: bool,
     ) -> ReconcileReport:
 
-        compiled_candidate: dict[str, Any] = (
+        compiled_candidate: dict[str, Any] = validate_compiled_manifest(
             load_or_compile_manifest(candidate_manifest)
             if isinstance(candidate_manifest, (str, bytes))
-            else dict(candidate_manifest)
+            else dict(candidate_manifest),
+            "candidate",
         )
         compiled_previous: dict[str, Any] | None = (
             None
             if previous_manifest is None
-            else (
+            else validate_compiled_manifest(
                 load_or_compile_manifest(previous_manifest)
                 if isinstance(previous_manifest, (str, bytes))
-                else dict(previous_manifest)
+                else dict(previous_manifest),
+                "previous",
             )
+        )
+
+        # 0b. Validate or derive admission baseline against durable admitted_manifest_digest.
+        compiled_previous = resolve_admission_baseline(
+            state=self.state,
+            compiled_previous=compiled_previous,
+            dry_run=dry_run,
         )
 
         approver_keys = (
@@ -693,6 +704,16 @@ class ReconcileEngine:
                 trusted_approver_keys=approver_keys,
                 approved_rollback=approved_rollback,
             )
+
+        # 5c. Durably record admitted manifest baseline AFTER admission/release/floor/preflight
+        # checks pass and BEFORE any live deletions or service mutations begin.
+        if not dry_run and (
+            self.state.admitted_manifest_digest != candidate_digest
+            or self.state.admitted_manifest is None
+        ):
+            self.state.admitted_manifest_digest = candidate_digest
+            self.state.admitted_manifest = copy.deepcopy(compiled_candidate)
+            self._persist_state()
 
         outcomes: list[ServiceReconcileOutcome] = []
 

@@ -43,9 +43,11 @@ from _reconciler_fakes import (
     FakeGatewayAdapter,
     FakeHostProbe,
     FakeKomodoAdapter,
+    admitted_state as _admitted_state,
     fleet_docs as _fleet_docs,
     journal_factory as _journal_factory,
     make_release as _make_release,
+    seed_admitted_state as _seed_admitted_state,
     service_doc as _service_doc,
 )
 
@@ -76,6 +78,7 @@ def test_signed_approval_binding_rejects_mismatched_previous_or_candidate_digest
         gateway=FakeGatewayAdapter(events),
         komodo=FakeKomodoAdapter(events, journal_dir=tmp_path),
         journal_factory=_journal_factory(tmp_path),
+        state=_admitted_state(prev_manifest),
     )
 
     # Approval signed for WRONG previous_digest fails closed!
@@ -133,6 +136,7 @@ def test_persisted_release_floor_blocks_downgrade_until_signed_rollback_approval
     komodo = FakeKomodoAdapter(events, journal_dir=tmp_path)
 
     # Converge on v2 -> persists release_floor at v2 sha256
+    _seed_admitted_state(state_path, m_v1)
     engine_v2 = ReconcileEngine(
         gateway=gw,
         komodo=komodo,
@@ -233,6 +237,7 @@ def test_timeout_recovery_keeps_fence_unknown_on_inconclusive_live_readback(tmp_
         gateway=gw,
         komodo=komodo,
         journal_factory=_journal_factory(tmp_path),
+        state=_admitted_state(prev_manifest),
     )
     rep_1 = engine.reconcile(
         previous_manifest=prev_manifest,
@@ -260,7 +265,6 @@ def test_timeout_recovery_keeps_fence_unknown_on_inconclusive_live_readback(tmp_
     )
     events.clear()
     rep_bad_auto = engine.reconcile(
-        previous_manifest=prev_manifest,
         candidate_manifest=cand_manifest,
         suite_release=rel_v2,
         suite_release_lock=lock_v2,
@@ -286,7 +290,6 @@ def test_timeout_recovery_keeps_fence_unknown_on_inconclusive_live_readback(tmp_
     )
     events.clear()
     rep_bad_digest = engine.reconcile(
-        previous_manifest=prev_manifest,
         candidate_manifest=cand_manifest,
         suite_release=rel_v2,
         suite_release_lock=lock_v2,
@@ -313,7 +316,6 @@ def test_timeout_recovery_keeps_fence_unknown_on_inconclusive_live_readback(tmp_
     )
     events.clear()
     rep_unauth = engine.reconcile(
-        previous_manifest=prev_manifest,
         candidate_manifest=cand_manifest,
         suite_release=rel_v2,
         suite_release_lock=lock_v2,
@@ -339,7 +341,6 @@ def test_timeout_recovery_keeps_fence_unknown_on_inconclusive_live_readback(tmp_
     )
     events.clear()
     rep_ok = engine.reconcile(
-        previous_manifest=prev_manifest,
         candidate_manifest=cand_manifest,
         suite_release=rel_v2,
         suite_release_lock=lock_v2,
@@ -367,6 +368,7 @@ def test_idempotent_noop_and_crash_after_flip_resume(tmp_path: Path) -> None:
     events: list[str] = []
     gw = FakeGatewayAdapter(events)
     komodo = FakeKomodoAdapter(events, journal_dir=tmp_path)
+    _seed_admitted_state(state_path, prev_manifest)
     engine = ReconcileEngine(
         gateway=gw,
         komodo=komodo,
@@ -402,7 +404,8 @@ def test_idempotent_noop_and_crash_after_flip_resume(tmp_path: Path) -> None:
 
     # 2. Crash-after-flip resume: persist flipped_serving checkpoint -> fresh engine resumes at drain!
     lkg_chat = engine.state.last_known_good["chat"]
-    crashed_state = ReconcileState(
+    crashed_state = _admitted_state(
+        prev_manifest,
         last_known_good={
             "chat": LastKnownGood(
                 service_name="chat",
@@ -491,7 +494,8 @@ def test_deletion_retires_observed_lkg_after_failed_move_and_fences_via_journal(
     events: list[str] = []
     gw = FakeGatewayAdapter(events)
     komodo = FakeKomodoAdapter(events, journal_dir=tmp_path)
-    state = ReconcileState(
+    state = _admitted_state(
+        prev_manifest,
         last_known_good={
             "chat": LastKnownGood(
                 service_name="chat",
@@ -604,7 +608,8 @@ def test_preflight_runs_before_deletions_and_enforces_digest_bound_override_comp
     events: list[str] = []
     gw = FakeGatewayAdapter(events)
     komodo = FakeKomodoAdapter(events, journal_dir=tmp_path)
-    state = ReconcileState(
+    state = _admitted_state(
+        prev_manifest,
         last_known_good={
             "chat": LastKnownGood(
                 service_name="chat",
@@ -618,7 +623,7 @@ def test_preflight_runs_before_deletions_and_enforces_digest_bound_override_comp
                 path_prefix="/chat",
                 state_schema_version=1,
             )
-        }
+        },
     )
     engine = ReconcileEngine(
         gateway=gw,
@@ -733,7 +738,8 @@ def test_deletion_fails_closed_when_prior_deploy_is_unresolved_unknown(tmp_path:
     gw = FakeGatewayAdapter(events)
     komodo = FakeKomodoAdapter(events, journal_dir=tmp_path)
     komodo.timeout_services.add("chat")
-    state = ReconcileState(
+    state = _admitted_state(
+        prev_manifest,
         last_known_good={
             "chat": LastKnownGood(
                 service_name="chat",
@@ -747,7 +753,7 @@ def test_deletion_fails_closed_when_prior_deploy_is_unresolved_unknown(tmp_path:
                 path_prefix="/chat",
                 state_schema_version=1,
             )
-        }
+        },
     )
     gw.serving_routes["chat"] = ("serving-chat-g1", 1)
     engine = ReconcileEngine(
@@ -814,6 +820,7 @@ def test_live_noop_detects_post_success_workload_and_route_drift_with_bounded_ca
         gateway=gw,
         komodo=komodo,
         journal_factory=_journal_factory(tmp_path),
+        state=_admitted_state(prev_manifest),
         observation_cache_ttl_seconds=30.0,
         clock=lambda: now[0],
     )
@@ -924,6 +931,7 @@ def test_komodo_timeout_retains_candidate_and_resumes_same_generation_on_recover
     komodo = FakeKomodoAdapter(events, journal_dir=tmp_path)
     komodo.timeout_services.add("chat")
 
+    _seed_admitted_state(state_path, prev_manifest)
     engine_1 = ReconcileEngine(
         gateway=gw,
         komodo=komodo,
@@ -968,7 +976,6 @@ def test_komodo_timeout_retains_candidate_and_resumes_same_generation_on_recover
         state_path=state_path,
     )
     rep_resumed = engine_2.reconcile(
-        previous_manifest=prev_manifest,
         candidate_manifest=cand_manifest,
         suite_release=rel_v2,
         suite_release_lock=lock_v2,
@@ -1011,6 +1018,7 @@ def test_recovery_requires_authoritative_readback_and_unhealthy_candidate_rolls_
     komodo = FakeKomodoAdapter(events, journal_dir=tmp_path)
     komodo.timeout_services.add("chat")
 
+    _seed_admitted_state(state_path, prev_manifest)
     engine = ReconcileEngine(
         gateway=gw,
         komodo=komodo,
@@ -1044,7 +1052,6 @@ def test_recovery_requires_authoritative_readback_and_unhealthy_candidate_rolls_
     )
     events.clear()
     rep_unauth = engine.reconcile(
-        previous_manifest=prev_manifest,
         candidate_manifest=cand_manifest,
         suite_release=rel_v2,
         suite_release_lock=lock_v2,
@@ -1071,7 +1078,6 @@ def test_recovery_requires_authoritative_readback_and_unhealthy_candidate_rolls_
     )
     events.clear()
     rep_unhealthy = engine.reconcile(
-        previous_manifest=prev_manifest,
         candidate_manifest=cand_manifest,
         suite_release=rel_v2,
         suite_release_lock=lock_v2,
@@ -1087,7 +1093,6 @@ def test_recovery_requires_authoritative_readback_and_unhealthy_candidate_rolls_
     # Deletion after an unhealthy timed-out candidate ALSO settles recovery and cleans up cleanly!
     komodo.timeout_services.add("chat")
     rep_timeout_2 = engine.reconcile(
-        previous_manifest=prev_manifest,
         candidate_manifest=cand_manifest,
         suite_release=rel_v2,
         suite_release_lock=lock_v2,
@@ -1162,6 +1167,7 @@ def test_atomic_release_floor_persisted_on_first_service_activation_before_later
             return super().converge_stack(request)
 
     komodo = CrashOnSecondServiceKomodo(events, journal_dir=tmp_path)
+    _seed_admitted_state(state_path, m_v1)
     engine = ReconcileEngine(
         gateway=gw,
         komodo=komodo,
@@ -1228,6 +1234,7 @@ def test_controller_lifecycle_lease_blocks_concurrent_engines(tmp_path: Path) ->
             return super().converge_stack(request)
 
     komodo_1 = BlockingKomodo(events, journal_dir=tmp_path)
+    _seed_admitted_state(state_path, prev_manifest)
     engine_1 = ReconcileEngine(
         gateway=gw,
         komodo=komodo_1,
@@ -1302,6 +1309,10 @@ def test_pending_predecessor_retirement_persists_across_unreachable_host_and_com
     probe = FakeHostProbe()
 
     # Pass 1: Deploy chat on cde-1
+    m_empty_1 = compile_manifest_documents(
+        _fleet_docs(release_lock=lock_v1["suite_release_sha256"], services=[])
+    )
+    _seed_admitted_state(state_path, m_empty_1)
     engine = ReconcileEngine(
         gateway=gw,
         komodo=komodo,
@@ -1310,9 +1321,7 @@ def test_pending_predecessor_retirement_persists_across_unreachable_host_and_com
         state_path=state_path,
     )
     rep_1 = engine.reconcile(
-        previous_manifest=compile_manifest_documents(
-            _fleet_docs(release_lock=lock_v1["suite_release_sha256"], services=[])
-        ),
+        previous_manifest=m_empty_1,
         candidate_manifest=m_on_1,
         suite_release=rel_v1,
         suite_release_lock=lock_v1,
@@ -1421,6 +1430,7 @@ def test_timeout_on_machine_a_then_move_to_machine_b_recovers_original_before_cl
     gw = FakeGatewayAdapter(events)
     komodo = FakeKomodoAdapter(events, journal_dir=tmp_path)
     komodo.timeout_services.add("chat")
+    _seed_admitted_state(state_path, m_empty)
     engine = ReconcileEngine(
         gateway=gw,
         komodo=komodo,
@@ -1485,13 +1495,11 @@ def test_timeout_on_machine_a_then_move_to_machine_b_recovers_original_before_cl
     )
     events.clear()
     rep_moved = engine.reconcile(
-        previous_manifest=m_on_1,
         candidate_manifest=m_on_2,
         suite_release=rel_v2,
         suite_release_lock=lock_v2,
         trusted_public_keys=trusted,
         source_revision=REV_2,
-        explicit_approvals=move_approval,
     )
     assert rep_moved.status == "converged"
     assert rep_moved.outcomes[0].machine == "cde-2"
@@ -1533,13 +1541,15 @@ def test_crash_between_journal_acceptance_and_evidence_persistence_during_update
     gw = FakeGatewayAdapter(events)
     komodo = FakeKomodoAdapter(events, journal_dir=tmp_path)
     jf = _journal_factory(tmp_path)
+    m_empty_crash = compile_manifest_documents(
+        _fleet_docs(release_lock=lock_v1["suite_release_sha256"], services=[])
+    )
+    _seed_admitted_state(state_path, m_empty_crash)
     engine = ReconcileEngine(gateway=gw, komodo=komodo, journal_factory=jf, state_path=state_path)
 
     # Converge gen 1 so an existing serving Stack exists on cde-1!
     rep_v1 = engine.reconcile(
-        previous_manifest=compile_manifest_documents(
-            _fleet_docs(release_lock=lock_v1["suite_release_sha256"], services=[])
-        ),
+        previous_manifest=m_empty_crash,
         candidate_manifest=m_v1,
         suite_release=rel_v1,
         suite_release_lock=lock_v1,
@@ -1735,6 +1745,10 @@ def test_uncertain_promotion_flip_with_lost_response_preserved_across_manifest_c
 
     gw = LostResponseAfterFlipGateway(events)
     komodo = FakeKomodoAdapter(events, journal_dir=tmp_path)
+    m_empty_unc = compile_manifest_documents(
+        _fleet_docs(release_lock=lock_v1["suite_release_sha256"], services=[])
+    )
+    _seed_admitted_state(state_path, m_empty_unc)
     engine = ReconcileEngine(
         gateway=gw,
         komodo=komodo,
@@ -1744,9 +1758,7 @@ def test_uncertain_promotion_flip_with_lost_response_preserved_across_manifest_c
 
     # Converge gen 1.
     rep_1 = engine.reconcile(
-        previous_manifest=compile_manifest_documents(
-            _fleet_docs(release_lock=lock_v1["suite_release_sha256"], services=[])
-        ),
+        previous_manifest=m_empty_unc,
         candidate_manifest=m_v1,
         suite_release=rel_v1,
         suite_release_lock=lock_v1,
@@ -1796,7 +1808,6 @@ def test_uncertain_promotion_flip_with_lost_response_preserved_across_manifest_c
         ready=False, state_compatible=True, reason="v3-unhealthy"
     )
     rep_3 = engine.reconcile(
-        previous_manifest=m_v2,
         candidate_manifest=m_v3,
         suite_release=rel_v3,
         suite_release_lock=lock_v3,
@@ -1843,6 +1854,7 @@ def test_readiness_timeout_isolated_per_service_so_siblings_converge(tmp_path: P
 
     komodo = ReadinessTimeoutKomodo(events, journal_dir=tmp_path)
     komodo.readiness_timeout_services.add("chat")
+    _seed_admitted_state(state_path, m_empty)
     engine = ReconcileEngine(
         gateway=gw,
         komodo=komodo,
@@ -1959,7 +1971,8 @@ def test_delete_timeout_recovers_all_recorded_workloads_and_resumes_incomplete_s
     )
     komodo.timeout_stop_workloads.add(w2)
 
-    state = ReconcileState(
+    state = _admitted_state(
+        prev_manifest,
         last_known_good={
             "chat": LastKnownGood(
                 service_name="chat",
@@ -2024,7 +2037,6 @@ def test_delete_timeout_recovers_all_recorded_workloads_and_resumes_incomplete_s
         readback_authoritative=False,
     )
     rep_unauth = engine.reconcile(
-        previous_manifest=prev_manifest,
         candidate_manifest=delete_manifest,
         suite_release=rel_v2,
         suite_release_lock=lock_v2,
@@ -2046,7 +2058,6 @@ def test_delete_timeout_recovers_all_recorded_workloads_and_resumes_incomplete_s
     )
     komodo.stopped_services.clear()
     rep_2 = engine.reconcile(
-        previous_manifest=prev_manifest,
         candidate_manifest=delete_manifest,
         suite_release=rel_v2,
         suite_release_lock=lock_v2,
@@ -2104,6 +2115,7 @@ def test_converged_checkpoint_persisted_before_terminal_receipt_and_resumes_read
             return self._inner.reconcile(intent, receipt)
 
     base_factory_a = _journal_factory(jdir_a)
+    _seed_admitted_state(state_a, manifest)
     crash_engine = ReconcileEngine(
         gateway=gw_a,
         komodo=komodo_a,
@@ -2172,6 +2184,7 @@ def test_converged_checkpoint_persisted_before_terminal_receipt_and_resumes_read
     base_factory_b = _journal_factory(jdir_b)
 
     # First run with readiness_timeout so journal is already settled "succeeded" and candidate runs.
+    _seed_admitted_state(state_b, manifest)
     engine_b1 = ReconcileEngine(
         gateway=gw_b,
         komodo=komodo_b,
@@ -2270,6 +2283,7 @@ def test_lost_response_flip_recovery_advances_release_floor_and_blocks_unapprove
     jfactory = _journal_factory(tmp_path)
 
     # 1. Converge R1 cleanly -> release_floor is R1.
+    _seed_admitted_state(state_path, m_v1)
     engine = ReconcileEngine(
         gateway=gw, komodo=komodo, journal_factory=jfactory, state_path=state_path
     )
@@ -2412,6 +2426,7 @@ def test_failed_candidate_teardown_timeout_retains_checkpoint_and_continues_sibl
         ready=False, state_compatible=True, reason="candidate-not-ready"
     )
     komodo.fail_stop_for.add("chat")
+    _seed_admitted_state(state_path, m1)
     engine = ReconcileEngine(
         gateway=gw,
         komodo=komodo,
@@ -2460,7 +2475,6 @@ def test_failed_candidate_teardown_timeout_retains_checkpoint_and_continues_sibl
     # Pass 3: stop_service succeeds -> finishes tearing down failed gen 1 and converges m2 at gen 2!
     komodo.fail_stop_for.discard("chat")
     rep3 = engine.reconcile(
-        previous_manifest=m1,
         candidate_manifest=m2,
         suite_release=rel_v1,
         suite_release_lock=lock_v1,
@@ -2536,6 +2550,7 @@ def test_predecessor_drain_timeout_retains_checkpoint_and_continues_siblings(
 
     gw = _DrainTimeoutGateway(events)
     komodo = FakeKomodoAdapter(events, journal_dir=tmp_path)
+    _seed_admitted_state(state_path, m_v1)
     engine = ReconcileEngine(
         gateway=gw,
         komodo=komodo,
@@ -2544,15 +2559,6 @@ def test_predecessor_drain_timeout_retains_checkpoint_and_continues_siblings(
     )
 
     # Seed chat at R1 gen 1 (both chat and index already present in manifest for standing admission).
-    m_v1_both = compile_manifest_documents(
-        _fleet_docs(
-            release_lock=lock_v1["suite_release_sha256"],
-            services=[
-                _service_doc("chat", service_ref="services/chat", machine="cde-1"),
-                _service_doc("index", service_ref="services/index", machine="cde-1"),
-            ],
-        )
-    )
     rep_seed = engine.reconcile(
         previous_manifest=m_v1,
         candidate_manifest=m_v1,
@@ -2567,7 +2573,7 @@ def test_predecessor_drain_timeout_retains_checkpoint_and_continues_siblings(
     # chat returns recovery_pending with flipped_serving checkpoint retained, index converges!
     gw.fail_drain_for.add("chat")
     rep1 = engine.reconcile(
-        previous_manifest=m_v1_both,
+        previous_manifest=m_v1,
         candidate_manifest=m_v2,
         suite_release=rel_v2,
         suite_release_lock=lock_v2,
@@ -2604,7 +2610,6 @@ def test_predecessor_drain_timeout_retains_checkpoint_and_continues_siblings(
     # Pass 3: Drain succeeds -> completes gen 2 commit, stops gen 1, then converges m_v2_cfg at gen 3!
     gw.fail_drain_for.discard("chat")
     rep3 = engine.reconcile(
-        previous_manifest=m_v2,
         candidate_manifest=m_v2_cfg,
         suite_release=rel_v2,
         suite_release_lock=lock_v2,
@@ -2689,6 +2694,7 @@ def test_lost_response_flip_on_later_service_recovers_before_mutating_earlier_si
     gw = _LostFlipForIndexGateway(events)
     komodo = FakeKomodoAdapter(events, journal_dir=tmp_path)
     jfactory = _journal_factory(tmp_path)
+    _seed_admitted_state(state_path, m_r1)
     engine = ReconcileEngine(
         gateway=gw, komodo=komodo, journal_factory=jfactory, state_path=state_path
     )
@@ -2822,6 +2828,7 @@ def test_deletion_after_lost_response_flip_recovers_activation_and_advances_floo
     events_a: list[str] = []
     gw_a = _LostFlipGateway(events_a)
     komodo_a = FakeKomodoAdapter(events_a, journal_dir=dir_a)
+    _seed_admitted_state(state_a, m_r1)
     eng_a = ReconcileEngine(
         gateway=gw_a, komodo=komodo_a, journal_factory=_journal_factory(dir_a), state_path=state_a
     )
@@ -2871,6 +2878,7 @@ def test_deletion_after_lost_response_flip_recovers_activation_and_advances_floo
     events_b: list[str] = []
     gw_b = _LostFlipGateway(events_b)
     komodo_b = FakeKomodoAdapter(events_b, journal_dir=dir_b)
+    _seed_admitted_state(state_b, m_r1)
     eng_b = ReconcileEngine(
         gateway=gw_b, komodo=komodo_b, journal_factory=_journal_factory(dir_b), state_path=state_b
     )
@@ -2969,6 +2977,7 @@ def test_external_exposure_changes_and_revocation_reconcile_through_adapters(
     events: list[str] = []
     gw = FakeGatewayAdapter(events)
     komodo = FakeKomodoAdapter(events, journal_dir=tmp_path)
+    _seed_admitted_state(state_path, m_empty)
     engine = ReconcileEngine(
         gateway=gw,
         komodo=komodo,
@@ -3160,6 +3169,7 @@ def test_candidate_route_staging_timeout_returns_per_service_outcome_and_continu
         gateway=gw,
         komodo=komodo,
         journal_factory=_journal_factory(tmp_path),
+        state=_admitted_state(manifest),
     )
 
     rep1 = engine.reconcile(
@@ -3294,6 +3304,7 @@ def test_komodo_converge_error_in_teardown_and_deletion_retains_state_and_contin
         ready=False, state_compatible=True, reason="candidate-not-ready"
     )
     komodo_a.fail_stop_for.add("chat")
+    _seed_admitted_state(state_a, m_both)
     eng_a = ReconcileEngine(
         gateway=gw_a, komodo=komodo_a, journal_factory=_journal_factory(dir_a), state_path=state_a
     )
@@ -3350,6 +3361,7 @@ def test_komodo_converge_error_in_teardown_and_deletion_retains_state_and_contin
     events_b: list[str] = []
     gw_b = FakeGatewayAdapter(events_b)
     komodo_b = _StopConvergeErrorKomodo(events_b, dir_b)
+    _seed_admitted_state(state_b, m_both)
     eng_b = ReconcileEngine(
         gateway=gw_b, komodo=komodo_b, journal_factory=_journal_factory(dir_b), state_path=state_b
     )
@@ -3383,7 +3395,6 @@ def test_komodo_converge_error_in_teardown_and_deletion_retains_state_and_contin
     # Once stop_service recovers, chat completes deletion cleanly while index stays up_to_date!
     komodo_b.fail_stop_for.discard("chat")
     rep_b2 = eng_b.reconcile(
-        previous_manifest=m_both,
         candidate_manifest=m_delete_chat_update_index,
         suite_release=rel_v1,
         suite_release_lock=lock_v1,
@@ -3440,6 +3451,7 @@ def test_applied_staging_lost_response_deduplicates_retry_and_cleans_up_on_delet
         gw = _ApplyThenLoseResponseGateway(events, expose_inspect=expose_inspect)
         gw.lose_response_for.add("chat")
         komodo = FakeKomodoAdapter(events, journal_dir=sub)
+        _seed_admitted_state(state_path, m_empty)
         eng1 = ReconcileEngine(
             gateway=gw, komodo=komodo, journal_factory=_journal_factory(sub), state_path=state_path
         )
@@ -3490,6 +3502,7 @@ def test_applied_staging_lost_response_deduplicates_retry_and_cleans_up_on_delet
         gw = _ApplyThenLoseResponseGateway(events, expose_inspect=expose_inspect)
         gw.lose_response_for.add("chat")
         komodo = FakeKomodoAdapter(events, journal_dir=sub)
+        _seed_admitted_state(state_path, m_empty)
         eng1 = ReconcileEngine(
             gateway=gw, komodo=komodo, journal_factory=_journal_factory(sub), state_path=state_path
         )
@@ -3509,7 +3522,6 @@ def test_applied_staging_lost_response_deduplicates_retry_and_cleans_up_on_delet
             gateway=gw, komodo=komodo, journal_factory=_journal_factory(sub), state_path=state_path
         )
         rep2 = eng2.reconcile(
-            previous_manifest=m_empty,
             candidate_manifest=m_with_chat,
             suite_release=rel_v1,
             suite_release_lock=lock_v1,
@@ -3547,6 +3559,7 @@ def test_depends_on_defers_dependents_until_prerequisite_healthy_serving_and_all
     gw = FakeGatewayAdapter(events)
     komodo = FakeKomodoAdapter(events, journal_dir=tmp_path)
     state_path = tmp_path / "state.json"
+    _seed_admitted_state(state_path, m_v1)
     engine = ReconcileEngine(
         gateway=gw, komodo=komodo, journal_factory=_journal_factory(tmp_path), state_path=state_path
     )
@@ -3694,6 +3707,7 @@ def test_named_secret_and_credential_binding_only_updates_change_digest_and_reac
     gw = FakeGatewayAdapter(events)
     komodo = FakeKomodoAdapter(events, journal_dir=tmp_path)
     state_path = tmp_path / "state.json"
+    _seed_admitted_state(state_path, m_empty)
     engine = ReconcileEngine(
         gateway=gw, komodo=komodo, journal_factory=_journal_factory(tmp_path), state_path=state_path
     )
@@ -3890,6 +3904,7 @@ def test_komodo_readback_timeout_in_deploy_and_delete_recovery_retains_state_and
     gw_a = FakeGatewayAdapter(events_a)
     komodo_a = _ReadbackTimeoutKomodo(events_a, dir_a)
     komodo_a.timeout_services.add("chat")
+    _seed_admitted_state(state_a, m_both)
     eng_a = ReconcileEngine(
         gateway=gw_a, komodo=komodo_a, journal_factory=_journal_factory(dir_a), state_path=state_a
     )
@@ -3936,7 +3951,6 @@ def test_komodo_readback_timeout_in_deploy_and_delete_recovery_retains_state_and
     # Once readback recovers, chat settles and converges while index remains up_to_date.
     komodo_a.timeout_inspect_for.discard("chat")
     rep_a3 = eng_a.reconcile(
-        previous_manifest=m_both,
         candidate_manifest=m_both_index_v2,
         suite_release=rel_v1,
         suite_release_lock=lock_v1,
@@ -3957,6 +3971,7 @@ def test_komodo_readback_timeout_in_deploy_and_delete_recovery_retains_state_and
     events_b: list[str] = []
     gw_b = FakeGatewayAdapter(events_b)
     komodo_b = _ReadbackTimeoutKomodo(events_b, dir_b)
+    _seed_admitted_state(state_b, m_both)
     eng_b = ReconcileEngine(
         gateway=gw_b, komodo=komodo_b, journal_factory=_journal_factory(dir_b), state_path=state_b
     )
@@ -4002,7 +4017,6 @@ def test_komodo_readback_timeout_in_deploy_and_delete_recovery_retains_state_and
     komodo_b.timeout_stop_for.discard("chat")
     komodo_b.timeout_inspect_for.add("chat")
     rep_b2 = eng_b.reconcile(
-        previous_manifest=m_both,
         candidate_manifest=m_delete_chat_update_index_v3,
         suite_release=rel_v1,
         suite_release_lock=lock_v1,
@@ -4030,7 +4044,6 @@ def test_komodo_readback_timeout_in_deploy_and_delete_recovery_retains_state_and
     # Once readback recovers, chat deletion completes cleanly and index stays up_to_date!
     komodo_b.timeout_inspect_for.discard("chat")
     rep_b3 = eng_b.reconcile(
-        previous_manifest=m_both,
         candidate_manifest=m_delete_chat_update_index_v3,
         suite_release=rel_v1,
         suite_release_lock=lock_v1,
@@ -4079,6 +4092,8 @@ def test_run_cli_reconcile_propagates_custom_authority_from_adapter_bundle(tmp_p
         authority=custom_authority,
     )
     assert bundle.authority == custom_authority
+    assert bundle.state_path is not None
+    _seed_admitted_state(bundle.state_path, m_empty)
 
     def _read_json(path: Path, _label: str) -> object:
         return json.loads(path.read_text(encoding="utf-8"))
@@ -4229,11 +4244,12 @@ def test_release_floor_round_trips_beyond_256_releases_and_preserves_rollback_pr
             suite_release_sha256=step_rel.document_sha256,
             published_at=step_rel.published_at,
             git_commit=step_rel.git_commit,
-            approved_rollback=False,
+            approved_rollback=True,
         )
     state.save(state_path)
     reloaded = ReconcileState.load(state_path)
     assert reloaded.release_floor is not None
+    assert reloaded.release_floor.effective_high_water_published_at == base_ts + 900
     assert len(reloaded.release_floor.superseded_release_sha256s) == MAX_ITEMS
     assert high_rel.document_sha256 in reloaded.release_floor.superseded_release_sha256s
     with pytest.raises(PlanError, match="release_floor"):
@@ -4357,6 +4373,7 @@ def test_verified_candidate_retry_rechecks_readiness_before_flip_and_preserves_p
 
     gw = _ConfigurableFlipTimeoutGateway(events)
     komodo = _RecheckKomodo(events, journal_dir=tmp_path)
+    _seed_admitted_state(state_path, m_empty)
     engine = ReconcileEngine(
         gateway=gw,
         komodo=komodo,
@@ -4397,7 +4414,6 @@ def test_verified_candidate_retry_rechecks_readiness_before_flip_and_preserves_p
     komodo.timeout_next_readiness = True
     events.clear()
     rep_rto = engine.reconcile(
-        previous_manifest=m_v1,
         candidate_manifest=m_v2,
         suite_release=rel_v2,
         suite_release_lock=lock_v2,
@@ -4429,7 +4445,6 @@ def test_verified_candidate_retry_rechecks_readiness_before_flip_and_preserves_p
     )
     events.clear()
     rep_unhealthy = engine.reconcile(
-        previous_manifest=m_v1,
         candidate_manifest=m_v2,
         suite_release=rel_v2,
         suite_release_lock=lock_v2,
@@ -4451,7 +4466,6 @@ def test_verified_candidate_retry_rechecks_readiness_before_flip_and_preserves_p
     # 3c. State incompatibility on verified_candidate retry also tears down candidate cleanly.
     gw.timeout_before_apply = True
     rep_flip_to2 = engine.reconcile(
-        previous_manifest=m_v1,
         candidate_manifest=m_v2,
         suite_release=rel_v2,
         suite_release_lock=lock_v2,
@@ -4465,7 +4479,6 @@ def test_verified_candidate_retry_rechecks_readiness_before_flip_and_preserves_p
     )
     events.clear()
     rep_incompat = engine.reconcile(
-        previous_manifest=m_v1,
         candidate_manifest=m_v2,
         suite_release=rel_v2,
         suite_release_lock=lock_v2,
@@ -4483,7 +4496,6 @@ def test_verified_candidate_retry_rechecks_readiness_before_flip_and_preserves_p
     # 4. Already-applied flip (lost response) STILL recovers & promotes even if readiness override fails!
     gw.timeout_after_apply = True
     rep_lost = engine.reconcile(
-        previous_manifest=m_v1,
         candidate_manifest=m_v3,
         suite_release=rel_v3,
         suite_release_lock=lock_v3,
@@ -4500,7 +4512,6 @@ def test_verified_candidate_retry_rechecks_readiness_before_flip_and_preserves_p
     )
     events.clear()
     rep_promoted = engine.reconcile(
-        previous_manifest=m_v1,
         candidate_manifest=m_v3,
         suite_release=rel_v3,
         suite_release_lock=lock_v3,
@@ -4512,6 +4523,639 @@ def test_verified_candidate_retry_rechecks_readiness_before_flip_and_preserves_p
     assert "komodo.readiness:chat" not in events
     assert engine.state.last_known_good["chat"].workload_id == g4_workload
     assert ("chat", "cde-1", g1_workload, True) in komodo.stopped_services
+
+
+def test_live_admission_baseline_enforces_durable_admitted_manifest_digest(
+    tmp_path: Path,
+) -> None:
+    rel_v1, lock_v1, trusted, priv, _pub = _make_release("v2026.12.1", seed=1)
+    state_path = tmp_path / "controller-state.json"
+
+    m_base = compile_manifest_documents(
+        _fleet_docs(
+            release_lock=lock_v1["suite_release_sha256"],
+            services=[_service_doc("chat", service_ref="services/chat", machine="cde-1")],
+        )
+    )
+    m_cfg = compile_manifest_documents(
+        _fleet_docs(
+            release_lock=lock_v1["suite_release_sha256"],
+            services=[
+                _service_doc(
+                    "chat",
+                    service_ref="services/chat",
+                    machine="cde-1",
+                    config={"logLevel": "debug"},
+                )
+            ],
+        )
+    )
+    m_elevated = compile_manifest_documents(
+        _fleet_docs(
+            release_lock=lock_v1["suite_release_sha256"],
+            services=[
+                _service_doc(
+                    "chat",
+                    service_ref="services/chat",
+                    machine="cde-1",
+                    gateway={"slot": "chat-main", "pathPrefix": "/chat", "externalExposure": True},
+                    secrets={"api_token": "vault://fleet/chat/token"},
+                )
+            ],
+        )
+    )
+
+    events: list[str] = []
+    gw = FakeGatewayAdapter(events)
+    komodo = FakeKomodoAdapter(events, journal_dir=tmp_path)
+    jfactory = _journal_factory(tmp_path)
+
+    # (a) Fresh bootstrap with NO durable admitted manifest: passing candidate as previous_manifest
+    # to hide elevated exposure/Vault grants MUST fail closed before any mutations!
+    fresh_engine = ReconcileEngine(
+        gateway=gw, komodo=komodo, journal_factory=jfactory, state_path=state_path
+    )
+    with pytest.raises(PlanError, match="cannot supply previous_manifest"):
+        fresh_engine.reconcile(
+            previous_manifest=m_elevated,
+            candidate_manifest=m_elevated,
+            suite_release=rel_v1,
+            suite_release_lock=lock_v1,
+            trusted_public_keys=trusted,
+            source_revision=REV_1,
+        )
+    assert events == []
+
+    # (b) Genuine bootstrap with previous_manifest=None blocks without signed approval and does NOT
+    # persist admitted_manifest_digest; with Ed25519-signed bootstrap approval it converges & persists!
+    blocked_boot = fresh_engine.reconcile(
+        candidate_manifest=m_base,
+        suite_release=rel_v1,
+        suite_release_lock=lock_v1,
+        trusted_public_keys=trusted,
+        source_revision=REV_1,
+    )
+    assert blocked_boot.status == "blocked_admission"
+    assert fresh_engine.state.admitted_manifest_digest is None
+    assert events == []
+
+    boot_approval = sign_explicit_approval(
+        previous_digest=None,
+        candidate_digest=str(m_base["canonical_digest"]),
+        source_revision=REV_1,
+        approved_items=[
+            {
+                "kind": "Fleet",
+                "name": "canary-fleet",
+                "action": "added",
+                "reasons": ["fleet_control_plane_change"],
+            },
+            {
+                "kind": "Machine",
+                "name": "cde-1",
+                "action": "added",
+                "reasons": ["new_machine_enrollment"],
+            },
+            {
+                "kind": "Machine",
+                "name": "cde-2",
+                "action": "added",
+                "reasons": ["new_machine_enrollment"],
+            },
+        ],
+        approver_key_id="suite-key",
+        private_key_bytes=priv,
+    )
+    rep_boot = fresh_engine.reconcile(
+        candidate_manifest=m_base,
+        suite_release=rel_v1,
+        suite_release_lock=lock_v1,
+        trusted_public_keys=trusted,
+        source_revision=REV_1,
+        explicit_approvals=boot_approval,
+    )
+    assert rep_boot.status == "converged"
+    assert rep_boot.admission_status == "admitted_explicit"
+    persisted = ReconcileState.load(state_path)
+    assert persisted.admitted_manifest_digest == m_base["canonical_digest"]
+    assert persisted.admitted_manifest is not None
+    assert persisted.admitted_manifest["canonical_digest"] == m_base["canonical_digest"]
+
+    # (c) Post-bootstrap: omitting previous_manifest derives baseline from durable state and blocks
+    # unapproved elevated exposure + Vault grants WITHOUT advancing admitted_manifest_digest!
+    events.clear()
+    reloaded = ReconcileEngine(
+        gateway=gw, komodo=komodo, journal_factory=jfactory, state_path=state_path
+    )
+    blocked_elev = reloaded.reconcile(
+        candidate_manifest=m_elevated,
+        suite_release=rel_v1,
+        suite_release_lock=lock_v1,
+        trusted_public_keys=trusted,
+        source_revision=REV_2,
+    )
+    assert blocked_elev.status == "blocked_admission"
+    assert "new_external_exposure" in (blocked_elev.reason or "")
+    assert "new_credential_grant" in (blocked_elev.reason or "")
+    assert events == []
+    assert ReconcileState.load(state_path).admitted_manifest_digest == m_base["canonical_digest"]
+
+    # (d) Tampered/advanced previous_manifest (e.g., driver advancing --previous after rejected pass)
+    # MUST fail closed against durable admitted_manifest_digest!
+    with pytest.raises(PlanError, match="admitted_manifest_digest"):
+        reloaded.reconcile(
+            previous_manifest=m_elevated,
+            candidate_manifest=m_elevated,
+            suite_release=rel_v1,
+            suite_release_lock=lock_v1,
+            trusted_public_keys=trusted,
+            source_revision=REV_2,
+        )
+    assert events == []
+
+    # (e) Standing-policy config update with omitted previous_manifest derives baseline & advances digest.
+    rep_cfg = reloaded.reconcile(
+        candidate_manifest=m_cfg,
+        suite_release=rel_v1,
+        suite_release_lock=lock_v1,
+        trusted_public_keys=trusted,
+        source_revision=REV_2,
+    )
+    assert rep_cfg.status == "converged"
+    assert ReconcileState.load(state_path).admitted_manifest_digest == m_cfg["canonical_digest"]
+
+    # (f) Digest-only state without snapshot fails closed when previous_manifest is omitted.
+    digest_only_engine = ReconcileEngine(
+        gateway=gw,
+        komodo=komodo,
+        journal_factory=jfactory,
+        state=ReconcileState(admitted_manifest_digest=str(m_cfg["canonical_digest"])),
+    )
+    with pytest.raises(PlanError, match="admitted_manifest_digest"):
+        digest_only_engine.reconcile(
+            candidate_manifest=m_cfg,
+            suite_release=rel_v1,
+            suite_release_lock=lock_v1,
+            trusted_public_keys=trusted,
+            source_revision=REV_2,
+        )
+
+
+def test_release_floor_high_water_mark_rejects_evicted_release_after_rollback_beyond_256(
+    tmp_path: Path,
+) -> None:
+    _rel, _lock, trusted, priv, _pub = _make_release("v2026.12.1", seed=1)
+    state_path = tmp_path / "controller-state.json"
+    state = ReconcileState()
+    base_ts = 1797500000
+
+    def _verified(idx: int) -> VerifiedSuiteRelease:
+        sha = f"{idx:064x}"
+        return VerifiedSuiteRelease(
+            release_id=f"rel-{idx}",
+            git_commit=REV_2,
+            published_at=base_ts + idx,
+            payload_sha256=sha,
+            document_sha256=sha,
+            signer_key_id="suite-key",
+            host_apps={},
+            services={},
+            raw={},
+        )
+
+    # 1. Advance sequentially through R1..R300 (> MAX_ITEMS = 256).
+    for idx in range(1, 301):
+        rel = _verified(idx)
+        assert advance_release_floor_metadata(
+            state,
+            release_id=rel.release_id,
+            suite_release_sha256=rel.document_sha256,
+            published_at=rel.published_at,
+            git_commit=rel.git_commit,
+            approved_rollback=False,
+        )
+    assert state.release_floor is not None
+    assert state.release_floor.effective_high_water_published_at == base_ts + 300
+
+    # 2. Approved rollback from R300 -> R1 (evicts R44 from the 256-entry superseded slice).
+    r1 = _verified(1)
+    r44 = _verified(44)
+    r300 = _verified(300)
+    r301 = _verified(301)
+    rb_to_r1 = sign_rollback_approval(
+        from_release_sha256=r300.document_sha256,
+        to_release_sha256=r1.document_sha256,
+        source_revision=REV_2,
+        reason="approved rollback R300 -> R1",
+        approver_key_id="suite-key",
+        private_key_bytes=priv,
+    )
+    assert (
+        check_release_floor(
+            state,
+            r1,
+            source_revision=REV_2,
+            rollback_approval=rb_to_r1,
+            trusted_approver_keys=trusted,
+        )
+        is True
+    )
+    assert advance_release_floor_metadata(
+        state,
+        release_id=r1.release_id,
+        suite_release_sha256=r1.document_sha256,
+        published_at=r1.published_at,
+        git_commit=r1.git_commit,
+        approved_rollback=True,
+    )
+    state.save(state_path)
+    reloaded = ReconcileState.load(state_path)
+    assert reloaded.release_floor is not None
+    assert reloaded.release_floor.suite_release_sha256 == r1.document_sha256
+    assert reloaded.release_floor.published_at == base_ts + 1
+    assert reloaded.release_floor.effective_high_water_published_at == base_ts + 300
+    assert r44.document_sha256 not in reloaded.release_floor.superseded_release_sha256s
+
+    # 3. Attempting R44 (published_at > R1, evicted from superseded) WITHOUT rollback approval
+    # MUST be rejected fail-closed by monotonic high_water_published_at!
+    with pytest.raises(PlanError, match="release_floor"):
+        check_release_floor(
+            reloaded,
+            r44,
+            source_revision=REV_2,
+            rollback_approval=None,
+            trusted_approver_keys=trusted,
+        )
+    # R300 (equal to high_water_published_at) is ALSO rejected without rollback approval.
+    with pytest.raises(PlanError, match="release_floor"):
+        check_release_floor(
+            reloaded,
+            r300,
+            source_revision=REV_2,
+            rollback_approval=None,
+            trusted_approver_keys=trusted,
+        )
+    # Active serving R1 is allowed without another approval.
+    assert (
+        check_release_floor(
+            reloaded,
+            r1,
+            source_revision=REV_2,
+            rollback_approval=None,
+            trusted_approver_keys=trusted,
+        )
+        is False
+    )
+
+    # 4. Explicit signed approval bound to (R1 -> R44) succeeds while keeping high_water at 300.
+    rb_to_r44 = sign_rollback_approval(
+        from_release_sha256=r1.document_sha256,
+        to_release_sha256=r44.document_sha256,
+        source_revision=REV_2,
+        reason="approved transition R1 -> R44",
+        approver_key_id="suite-key",
+        private_key_bytes=priv,
+    )
+    assert (
+        check_release_floor(
+            reloaded,
+            r44,
+            source_revision=REV_2,
+            rollback_approval=rb_to_r44,
+            trusted_approver_keys=trusted,
+        )
+        is True
+    )
+    assert advance_release_floor_metadata(
+        reloaded,
+        release_id=r44.release_id,
+        suite_release_sha256=r44.document_sha256,
+        published_at=r44.published_at,
+        git_commit=r44.git_commit,
+        approved_rollback=True,
+    )
+    assert reloaded.release_floor.effective_high_water_published_at == base_ts + 300
+
+    # 5. Strictly newer forward release R301 (> high_water_published_at) advances without approval.
+    assert (
+        check_release_floor(
+            reloaded,
+            r301,
+            source_revision=REV_2,
+            rollback_approval=None,
+            trusted_approver_keys=trusted,
+        )
+        is False
+    )
+    assert advance_release_floor_metadata(
+        reloaded,
+        release_id=r301.release_id,
+        suite_release_sha256=r301.document_sha256,
+        published_at=r301.published_at,
+        git_commit=r301.git_commit,
+        approved_rollback=False,
+    )
+    assert reloaded.release_floor.effective_high_water_published_at == base_ts + 301
+
+
+def test_override_readiness_probe_only_change_updates_desired_digest_and_reconciles(
+    tmp_path: Path,
+) -> None:
+    rel_v1, lock_v1, trusted, priv, _pub = _make_release("v2026.12.1", seed=1)
+    override_digest = "sha256:" + "8" * 64
+    override_image = f"ghcr.io/copilot-extensions/agent-dispatch-service@{override_digest}"
+
+    m_empty = compile_manifest_documents(
+        _fleet_docs(release_lock=lock_v1["suite_release_sha256"], services=[])
+    )
+    m_override = compile_manifest_documents(
+        _fleet_docs(
+            release_lock=lock_v1["suite_release_sha256"],
+            services=[
+                _service_doc(
+                    "dispatch",
+                    service_ref="services/dispatch",
+                    machine="cde-1",
+                    image=override_image,
+                )
+            ],
+        )
+    )
+    override_approval = sign_explicit_approval(
+        previous_digest=str(m_empty["canonical_digest"]),
+        candidate_digest=str(m_override["canonical_digest"]),
+        source_revision=REV_1,
+        approved_items=[
+            {
+                "kind": "ServiceDeployment",
+                "name": "dispatch",
+                "action": "added",
+                "reasons": ["unapproved_image_override"],
+            }
+        ],
+        approver_key_id="suite-key",
+        private_key_bytes=priv,
+    )
+    probe_v1 = {"command": ["curl", "-f", "http://127.0.0.1:8080/healthz"], "intervalSeconds": 10, "timeoutSeconds": 3}
+    probe_v2_cmd = {"command": ["curl", "-f", "http://127.0.0.1:8080/readyz"], "intervalSeconds": 10, "timeoutSeconds": 3}
+    probe_v3_timing = {"command": ["curl", "-f", "http://127.0.0.1:8080/readyz"], "intervalSeconds": 5, "timeoutSeconds": 8}
+
+    events: list[str] = []
+    gw = FakeGatewayAdapter(events)
+    komodo = FakeKomodoAdapter(events, journal_dir=tmp_path)
+    engine = ReconcileEngine(
+        gateway=gw,
+        komodo=komodo,
+        journal_factory=_journal_factory(tmp_path),
+        state=_admitted_state(m_empty),
+    )
+
+    # 1. Converge gen 1 with probe_v1.
+    rep1 = engine.reconcile(
+        previous_manifest=m_empty,
+        candidate_manifest=m_override,
+        suite_release=rel_v1,
+        suite_release_lock=lock_v1,
+        trusted_public_keys=trusted,
+        source_revision=REV_1,
+        explicit_approvals=override_approval,
+        override_compatibility={
+            override_digest: OverrideCompatibilityEvidence(
+                image_digest=override_digest,
+                state_schema_version=2,
+                compatible_from=1,
+                service_ref="services/dispatch",
+                readiness_probe=probe_v1,
+            )
+        },
+    )
+    assert rep1.status == "converged"
+    assert rep1.outcomes[0].generation == 1
+    digest_1 = engine.state.last_known_good["dispatch"].deployment_digest
+    assert komodo.converge_requests[-1].readiness_probe == probe_v1
+
+    # 2. Same override readiness_probe -> up_to_date no-op.
+    rep_noop = engine.reconcile(
+        candidate_manifest=m_override,
+        suite_release=rel_v1,
+        suite_release_lock=lock_v1,
+        trusted_public_keys=trusted,
+        source_revision=REV_1,
+        override_compatibility={
+            override_digest: OverrideCompatibilityEvidence(
+                image_digest=override_digest,
+                state_schema_version=2,
+                compatible_from=1,
+                service_ref="services/dispatch",
+                readiness_probe=probe_v1,
+            )
+        },
+    )
+    assert rep_noop.outcomes[0].status == "up_to_date"
+
+    # 3. Changing ONLY readiness_probe command MUST change desired_digest and converge gen 2!
+    rep2 = engine.reconcile(
+        candidate_manifest=m_override,
+        suite_release=rel_v1,
+        suite_release_lock=lock_v1,
+        trusted_public_keys=trusted,
+        source_revision=REV_2,
+        override_compatibility={
+            override_digest: OverrideCompatibilityEvidence(
+                image_digest=override_digest,
+                state_schema_version=2,
+                compatible_from=1,
+                service_ref="services/dispatch",
+                readiness_probe=probe_v2_cmd,
+            )
+        },
+    )
+    assert rep2.status == "converged"
+    assert rep2.outcomes[0].status == "converged"
+    assert rep2.outcomes[0].generation == 2
+    digest_2 = engine.state.last_known_good["dispatch"].deployment_digest
+    assert digest_2 != digest_1
+    assert komodo.converge_requests[-1].readiness_probe == probe_v2_cmd
+
+    # 4. Changing ONLY readiness_probe timing MUST change desired_digest and converge gen 3!
+    rep3 = engine.reconcile(
+        candidate_manifest=m_override,
+        suite_release=rel_v1,
+        suite_release_lock=lock_v1,
+        trusted_public_keys=trusted,
+        source_revision=REV_2,
+        override_compatibility={
+            override_digest: OverrideCompatibilityEvidence(
+                image_digest=override_digest,
+                state_schema_version=2,
+                compatible_from=1,
+                service_ref="services/dispatch",
+                readiness_probe=probe_v3_timing,
+            )
+        },
+    )
+    assert rep3.status == "converged"
+    assert rep3.outcomes[0].status == "converged"
+    assert rep3.outcomes[0].generation == 3
+    digest_3 = engine.state.last_known_good["dispatch"].deployment_digest
+    assert digest_3 != digest_2
+    assert komodo.converge_requests[-1].readiness_probe == probe_v3_timing
+
+
+def test_long_104_char_deployment_and_machine_names_bound_all_derived_ids_across_lifecycle(
+    tmp_path: Path,
+) -> None:
+    from fleet_manager.manifest_compiler import MANIFEST_API_VERSION
+    from fleet_manager.planning import IDENTIFIER
+    from fleet_manager.reconciler_journal import physical_resource_id
+
+    rel_v1, lock_v1, trusted, _priv, _pub = _make_release("v2026.12.1", seed=1)
+    long_machine = "node-" + "m" * 75  # 80 chars
+    long_name_a = "svc-" + "a" * 100  # 104 chars
+    long_name_b = "svc-" + "a" * 99 + "b"  # 104 chars, differs only at final char
+    assert len(long_name_a) == 104
+    assert len(long_name_b) == 104
+
+    def _long_fleet_docs(services: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [
+            {
+                "apiVersion": MANIFEST_API_VERSION,
+                "kind": "Fleet",
+                "metadata": {"name": "canary-fleet"},
+                "spec": {
+                    "controller": long_machine,
+                    "releaseLock": lock_v1["suite_release_sha256"],
+                    "deploymentManager": {
+                        "provider": "komodo",
+                        "substrateRef": "komodo-core-1",
+                    },
+                },
+            },
+            {
+                "apiVersion": MANIFEST_API_VERSION,
+                "kind": "Machine",
+                "metadata": {"name": long_machine},
+                "spec": {
+                    "substrate": "linux-cde",
+                    "os": "linux",
+                    "containerRuntime": "podman-rootless-systemd",
+                    "roleClass": "non-interactive",
+                    "capacity": {"cpuMillis": 8000, "memoryMiB": 16384, "diskGiB": 200},
+                },
+            },
+            *services,
+        ]
+
+    m_empty = compile_manifest_documents(_long_fleet_docs([]))
+    m_v1 = compile_manifest_documents(
+        _long_fleet_docs(
+            [
+                _service_doc(long_name_a, service_ref="services/chat", machine=long_machine),
+                _service_doc(long_name_b, service_ref="services/index", machine=long_machine),
+            ]
+        )
+    )
+    m_v2 = compile_manifest_documents(
+        _long_fleet_docs(
+            [
+                _service_doc(
+                    long_name_a,
+                    service_ref="services/chat",
+                    machine=long_machine,
+                    config={"logLevel": "debug"},
+                ),
+                _service_doc(long_name_b, service_ref="services/index", machine=long_machine),
+            ]
+        )
+    )
+
+    events: list[str] = []
+    gw = FakeGatewayAdapter(events)
+    komodo = FakeKomodoAdapter(events, journal_dir=tmp_path)
+    state_path = tmp_path / "controller-state.json"
+    _seed_admitted_state(state_path, m_empty)
+    engine = ReconcileEngine(
+        gateway=gw,
+        komodo=komodo,
+        journal_factory=_journal_factory(tmp_path),
+        state_path=state_path,
+    )
+
+    # 1. Deploy both 104-char deployments on the 80-char machine cleanly.
+    rep1 = engine.reconcile(
+        previous_manifest=m_empty,
+        candidate_manifest=m_v1,
+        suite_release=rel_v1,
+        suite_release_lock=lock_v1,
+        trusted_public_keys=trusted,
+        source_revision=REV_1,
+    )
+    assert rep1.status == "converged"
+    assert {o.service_name: o.status for o in rep1.outcomes} == {
+        long_name_a: "converged",
+        long_name_b: "converged",
+    }
+
+    # Verify EVERY derived ID is <= 128 chars, IDENTIFIER-valid, and collision-free across a & b!
+    res_a = physical_resource_id(long_machine, long_name_a)
+    res_b = physical_resource_id(long_machine, long_name_b)
+    assert res_a != res_b
+    for req in komodo.converge_requests:
+        for val in (req.operation_id, req.resource, req.workload_id):
+            assert len(val) <= 128
+            assert IDENTIFIER.fullmatch(val)
+    for spec in gw.candidate_routes.values():
+        assert len(spec.staging_key) <= 128
+        assert IDENTIFIER.fullmatch(spec.staging_key)
+        assert len(spec.workload_id) <= 128
+        assert IDENTIFIER.fullmatch(spec.workload_id)
+    assert len({req.operation_id for req in komodo.converge_requests}) == 2
+    assert len({spec.staging_key for spec in gw.candidate_routes.values()}) == 2
+
+    # 2. Converge gen 2 update (verifies blue/green slot alternation still works on bounded IDs!).
+    rep2 = engine.reconcile(
+        candidate_manifest=m_v2,
+        suite_release=rel_v1,
+        suite_release_lock=lock_v1,
+        trusted_public_keys=trusted,
+        source_revision=REV_2,
+    )
+    assert rep2.status == "converged"
+    by_svc_2 = {o.service_name: o for o in rep2.outcomes}
+    assert by_svc_2[long_name_a].status == "converged"
+    assert by_svc_2[long_name_a].generation == 2
+    wid_a = by_svc_2[long_name_a].workload_id
+    assert wid_a is not None and wid_a.endswith("-slot-b")
+    assert by_svc_2[long_name_b].status == "up_to_date"
+
+    # 3. Delete both 104-char deployments -> bounded delete operation IDs pass NodeJournal fence!
+    rep3 = engine.reconcile(
+        candidate_manifest=m_empty,
+        suite_release=rel_v1,
+        suite_release_lock=lock_v1,
+        trusted_public_keys=trusted,
+        source_revision=REV_2,
+    )
+    assert rep3.status == "converged"
+    assert {o.service_name: o.status for o in rep3.outcomes} == {
+        long_name_a: "stopped_and_unrouted",
+        long_name_b: "stopped_and_unrouted",
+    }
+    journal = NodeJournal(
+        tmp_path / f"{long_machine}.sqlite3",
+        authority="fleet-controller",
+        installation="controller",
+        target=long_machine,
+        existing_only=True,
+    )
+    for res in (res_a, res_b):
+        rec = cast(Any, journal).inspect_named_external(resource=res)
+        assert rec is not None
+        rec_dict = rec.to_dict()
+        assert rec_dict["status"] == "succeeded"
+        assert len(rec_dict["operation"]) <= 128
+        assert IDENTIFIER.fullmatch(rec_dict["operation"])
+
 
 
 

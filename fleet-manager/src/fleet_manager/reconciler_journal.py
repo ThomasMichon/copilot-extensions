@@ -12,7 +12,8 @@ from typing import Any, cast
 
 from .node_journal import NodeJournal
 from .operations import OperationIntent, TargetReceipt
-from .planning import PlanError, identifier
+from .planning import PlanError
+from .reconciler_approvals import physical_resource_id as physical_resource_id
 from .reconciler_models import (
     CutoverCheckpoint,
     GatewayRouteAdapter,
@@ -41,12 +42,6 @@ class RecoveryOutcome:
     prior_status: str | None = None
     prior_operation_id: str | None = None
     timed_out: bool = False
-
-
-def physical_resource_id(machine: str, service_name: str) -> str:
-    resource = f"{machine}.{service_name}-stack"
-    identifier(resource, "physical resource id")
-    return resource
 
 
 def read_external_owner_intent(journal: NodeJournal, *, resource: str) -> OperationIntent:
