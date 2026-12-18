@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import asdict
 from typing import Any, NoReturn, cast
 
 from zdd.private_protocol import PrivateIPCError, Refusal
@@ -69,11 +68,12 @@ def capture_refresh(owner: WorktreeRefreshOwner) -> dict[str, Any]:
         raise PrivateIPCError(Refusal.AUTHORITY)
     sources = {}
     for name, source in owner.sources.items():
-        fields = asdict(source)
-        if source.valid_until is None:
-            # Keep deadline-free snapshots readable by older receivers.
-            fields.pop("valid_until")
-        sources[name] = fields
+        sources[name] = {
+            "generation": source.generation,
+            "updated": source.updated,
+            "diagnostic": source.diagnostic,
+            **({"valid_until": source.valid_until} if source.valid_until is not None else {}),
+        }
     return _validate({
         **{key: getattr(owner, key) for key in _FIELDS},
         "sources": sources,

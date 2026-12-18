@@ -64,7 +64,13 @@ Use the filter or view that matches the question:
 Do not use `--active` to decide if a conversation exists. It omits unknown
 activity, and a surviving extension process does not prove activity. Check
 `complete`, `activity_complete` when present, and `sources` before reporting
-absence. `show` refuses conflicting matches with `ambiguous_bridge_selector`
+absence. If `fleet_summary.version` is `1`, `complete` covers only reachable
+hosts. Check `unreachable_hosts`, `excluded_hosts` and `discovery_complete`
+before making a fleet-wide claim. Source `state` and `health` distinguish an
+expired snapshot from a failed read; if a refresh is in flight, a later
+targeted `--host HOST` read can observe the result. Do not retry the whole
+fleet to make an unavailable source look empty.
+`show` refuses conflicting matches with `ambiguous_bridge_selector`
 (409). If you know the intended project or host, inspect that scope; if the
 conflict remains, report it rather than selecting a row by recency or liveness.
 `bridge_inventory_incomplete` (503) means the current evidence could not rule
@@ -76,7 +82,7 @@ For `potential-targets`, check the selected CLI's `agent-bridge.potential-target
 version 1 declaration in `version --contracts-json`. Do not substitute `targets`
 or other active discovery if the passive read is unsupported. Unknown assignment
 does not mean a placement is free; the placement owner still admits creation or resume.
-See the [inventory contract](../../docs/target-inventory.md#conversation-inventory)
+See the [inventory contract](../../docs/target-inventory.md#freshness-and-reachable-coverage)
 and [potential placements](../../docs/target-inventory.md#potential-placements)
 for capability requirements and older-peer behavior.
 

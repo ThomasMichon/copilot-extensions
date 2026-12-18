@@ -115,7 +115,7 @@ def normalize_targets(
     return normalized
 
 
-def _expected_local_sources(resolver: Any) -> set[str]:
+def _local_source_names(resolver: Any) -> tuple[set[str], set[str]]:
     from .routes.worktree_refresh import worktree_sources
 
     configured = worktree_sources(resolver)
@@ -127,21 +127,25 @@ def _expected_local_sources(resolver: Any) -> set[str]:
     covered_projects = {
         configured[name].project for name in expected if configured[name].project
     }
+    visible = {
+        name for name in (getattr(resolver, "inventory_sources", None) or {}) if name in configured
+        and configured[name].project and configured[name].worktree_discovery
+    }
     is_loopback = getattr(resolver, "_is_local_loopback_agent", None)
     if callable(is_loopback):
         for name, config in configured.items():
             if (
-                name not in expected
-                and config.project
+                config.project
                 and config.worktree_discovery
                 and config.host
                 and not config.provider
-                and config.project not in covered_projects
                 and is_loopback(config)
             ):
-                expected.add(name)
-                covered_projects.add(config.project)
-    return expected
+                visible.add(name)
+                if config.project not in covered_projects:
+                    expected.add(name)
+                    covered_projects.add(config.project)
+    return expected, visible
 
 
 def canonical_local_machine_for_context(
@@ -211,9 +215,12 @@ def canonical_local_machine_for_context(
     return host if rep_short == local_host.split(".", 1)[0] else None
 
 
-def cached_local_worktrees(request: Any, *, warm: bool = True) -> dict[str, Any]:
+def cached_local_worktrees(
+    request: Any, *, warm: bool = True, sampled_at: float | None = None,
+) -> dict[str, Any]:
     """Read local worktree observations and warm local-only sources without touching remotes."""
     from .routes import worktrees
+    from .routes.worktree_refresh import FRESH_SECONDS, freshness_fields
     from .local_session_catalog import REPOSITORY_INVENTORY_UNAVAILABLE
 
     resolver = getattr(request.app.state, "resolver", None)
@@ -231,38 +238,54 @@ def cached_local_worktrees(request: Any, *, warm: bool = True) -> dict[str, Any]
             },
         }
     cache = worktrees.cache_for_app(request.app)
-    expected = _expected_local_sources(resolver)
+    expected, visible = _local_source_names(resolver)
     if warm and expected:
         warm_local = getattr(cache, "warm_local_if_stale", None)
         if callable(warm_local):
             warm_local(expected)
-    metadata = cache._refresh.metadata()
     cached = cache.get_all()
+    metadata = cache._refresh.metadata(sampled_at=sampled_at)
     groups = {
         name: [entry.to_dict() for entry in entries if entry.machine == host]
         for name, entries in cached.items()
         if name in expected or any(entry.machine == host for entry in entries)
     }
-    names = expected | set(groups)
+    legacy_names = expected | set(groups)
     observations = {
-        name: metadata.get("sources", {}).get(
-            name,
-            {
+        name: {
+            **metadata.get("sources", {}).get(name, {
+                **freshness_fields(age=None, budget=FRESH_SECONDS,
+                                   last_attempt=None, last_success=None),
                 "freshness": "unknown",
                 "completeness": "unknown",
                 "diagnostic": "cache_not_observed",
-            },
-        )
-        for name in names
+            }),
+            "authoritative": name in expected,
+            "legacy_counted": name in legacy_names,
+        }
+        for name in sorted(legacy_names | visible)
     }
+    authoritative = [observations[name] for name in expected]
     mismatch = any(entry.machine != host for name in expected for entry in cached.get(name, []))
     catalog_available = not getattr(resolver, "repository_inventory_unavailable", False)
     complete = (
         catalog_available
         and not mismatch
-        and all(item.get("completeness") == "complete" for item in observations.values())
+        and all(item.get("completeness") == "complete" for item in authoritative)
     )
-    fresh = complete and all(item.get("freshness") == "fresh" for item in observations.values())
+    fresh = all(item.get("freshness") == "fresh" for item in authoritative)
+    legacy_complete = complete and all(
+        observations[name].get("freshness") == "fresh"
+        and observations[name].get("completeness") == "complete"
+        for name in legacy_names
+    )
+    diagnostic = (
+        REPOSITORY_INVENTORY_UNAVAILABLE if not catalog_available
+        else "execution_identity_mismatch" if mismatch
+        else "local_cache_incomplete" if not complete
+        else "local_cache_stale" if not fresh
+        else None
+    )
     return {
         "groups": groups,
         "discovery": {
@@ -270,34 +293,35 @@ def cached_local_worktrees(request: Any, *, warm: bool = True) -> dict[str, Any]
             "sources": observations,
             "cache_only": True,
             "scope": "local",
-            "freshness": "fresh" if fresh else "unknown" if not observations else "stale",
+            "freshness": "fresh" if fresh else "stale",
             "completeness": "complete" if complete else "incomplete",
+            "complete_strict": legacy_complete,
             "repository_inventory": {
                 "availability": "available" if catalog_available else "unavailable",
                 "reason": None if catalog_available else REPOSITORY_INVENTORY_UNAVAILABLE,
             },
-            "diagnostic": REPOSITORY_INVENTORY_UNAVAILABLE
-            if not catalog_available
-            else "execution_identity_mismatch"
-            if mismatch
-            else (None if fresh else "local_cache_incomplete"),
+            "diagnostic": diagnostic,
+            "legacy_diagnostic": (
+                "local_cache_incomplete" if diagnostic == "local_cache_stale" or (
+                    diagnostic is None and not legacy_complete
+                ) else diagnostic
+            ),
         },
     }
 
 
 async def local_worktrees(
-    request: Any, *, cold_wait: float | None = None,
+    request: Any, *, cold_wait: float | None = None, report_sample: bool = False,
 ) -> dict[str, Any]:
     """Warm local-only worktree sources, waiting briefly when cold or expired."""
     from .routes import worktrees
 
     resolver = getattr(request.app.state, "resolver", None)
     host = local_machine(resolver)
-    if host is None:
-        return cached_local_worktrees(request, warm=False)
-    cache = worktrees.cache_for_app(request.app)
-    expected = _expected_local_sources(resolver)
+    expected, _visible = _local_source_names(resolver) if host is not None else (set(), set())
+    wait_limit = LOCAL_COLD_WARM_WAIT_SECONDS if cold_wait is None else max(0.0, cold_wait)
     if expected:
+        cache = worktrees.cache_for_app(request.app)
         snapshot = cached_local_worktrees(request, warm=False)
         needs_wait = snapshot["discovery"]["freshness"] != "fresh"
         warm_local = getattr(cache, "warm_local_if_stale", None)
@@ -306,10 +330,14 @@ async def local_worktrees(
             in_flight = getattr(cache._refresh, "_local_task", None)
             if isinstance(in_flight, asyncio.Task) and not in_flight.done():
                 task = in_flight
-        wait_limit = LOCAL_COLD_WARM_WAIT_SECONDS if cold_wait is None else cold_wait
         if needs_wait and isinstance(task, asyncio.Task) and wait_limit > 0:
             try:
                 await asyncio.wait_for(asyncio.shield(task), timeout=wait_limit)
             except (TimeoutError, asyncio.TimeoutError, RuntimeError):
                 pass
-    return cached_local_worktrees(request, warm=False)
+    sampled_at = time.monotonic()
+    result = cached_local_worktrees(request, warm=False, sampled_at=sampled_at)
+    result["discovery"]["wait_limit_seconds"] = wait_limit if expected else 0.0
+    if report_sample:
+        result["sampled_at"] = sampled_at
+    return result

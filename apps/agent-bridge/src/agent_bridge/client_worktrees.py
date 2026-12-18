@@ -97,6 +97,7 @@ class InventoryClientMixin:
             live=live, all_projects=all_projects, hosts=hosts, local_only=local_only,
             active=active,
             fleet=fleet, excluded_hosts=excluded_hosts, archived=archived,
+            coverage=bool(fleet or hosts),
         )
 
     def _list_bridges(
@@ -108,6 +109,7 @@ class InventoryClientMixin:
         active: bool = False,
         fleet: bool = False, excluded_hosts: list[str] | None = None,
         archived: bool = False,
+        coverage: bool = False,
     ) -> dict[str, Any]:
         from .bridge_fleet_inventory import validate_report
         from .client import BridgeClientError
@@ -131,6 +133,7 @@ class InventoryClientMixin:
                 "local_only": "true" if local_only else None,
                 "include_retained_managed": "true" if include_retained_managed else None,
                 "archived": "true" if archived else None,
+                "coverage": "true" if coverage else None,
             }.items() if value is not None
         }
         capabilities = {

@@ -56,6 +56,7 @@ async def list_bridges(
     hosts: str | None = None, local_only: bool = False, include_retained_managed: bool = False,
     active: bool = False,
     fleet: bool = False, excluded_hosts: str | None = None, archived: bool = False,
+    coverage: bool = False,
 ) -> dict[str, Any]:
     from .bridge_inventory import inventory
     from .bridge_fleet_inventory import declared_fleet_inventory, fleet_inventory
@@ -75,7 +76,8 @@ async def list_bridges(
     if fleet:
         try:
             return await declared_fleet_inventory(
-                request, excluded_hosts.split(",") if excluded_hosts is not None else [], **scope,
+                request, excluded_hosts.split(",") if excluded_hosts is not None else [],
+                coverage=coverage, **scope,
             )
         except (ValueError, RemoteBridgeError) as error:
             raise HTTPException(400, detail=str(error)) from error
@@ -83,7 +85,7 @@ async def list_bridges(
         if local_only:
             raise HTTPException(400, detail="local_only cannot select remote hosts")
         try:
-            return await fleet_inventory(request, hosts.split(","), **scope)
+            return await fleet_inventory(request, hosts.split(","), coverage=coverage, **scope)
         except (ValueError, RemoteBridgeError) as error:
             raise HTTPException(400, detail=str(error)) from error
     return await inventory(request, local_only=local_only, **scope)
