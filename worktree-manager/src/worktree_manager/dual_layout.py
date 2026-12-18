@@ -74,7 +74,8 @@ from ._dual_layout_runtime import (
     collect_local_dependency_closure,
     host_platform as _host_platform,
     is_attributable_binstub,
-    load_versioned_runtime_leases,
+    load_versioned_runtime,
+    protected_versioned_runtime_slots,
     read_package_metadata as _read_package_metadata,
     render_domain_binstubs,
     render_stable_launcher,
@@ -811,7 +812,7 @@ def prune_retired_slots(runtime_root: Path) -> CleanupResult:
     detached_targets: list[tuple[str, Path]] = []
     batch_dir: Path | None = None
     stale_batches: list[Path] = []
-    vr_leases = load_versioned_runtime_leases()
+    vr = load_versioned_runtime()
 
     with ExitStack() as lock_stack:
         def _ensure_batch_dir() -> Path:
@@ -844,10 +845,9 @@ def prune_retired_slots(runtime_root: Path) -> CleanupResult:
                 protected.add(selection.current_slot)
             if selection.rollback_slot is not None:
                 protected.add(selection.rollback_slot)
-            references = vr_leases.read_runtime_references(runtime_root)
-            protected_lower = {slot.lower() for slot in protected} | {
-                slot.lower() for slots in references.values() for slot in slots
-            }
+            protected_lower = {slot.lower() for slot in protected} | protected_versioned_runtime_slots(
+                runtime_root, vr=vr,
+            )
 
             detach_idx = 0
             if versions_dir.is_dir():
@@ -863,15 +863,17 @@ def prune_retired_slots(runtime_root: Path) -> CleanupResult:
                     ):
                         retained.append(entry.name)
                         continue
-                    with vr_leases._cleanup_lease(runtime_root, entry.name) as admitted:
+                    with vr._cleanup_lease(runtime_root, entry.name) as admitted:
                         if not admitted:
                             retained.append(entry.name)
                             continue
-                        live_refs = vr_leases.read_runtime_references(runtime_root)
-                        live_ref_lower = {
-                            slot.lower() for slots in live_refs.values() for slot in slots
-                        }
-                        if entry.name.lower() in live_ref_lower:
+                        live_sel = read_selection(runtime_root)
+                        live_protected = protected_versioned_runtime_slots(runtime_root, vr=vr)
+                        if live_sel.current_slot is not None:
+                            live_protected.add(live_sel.current_slot.lower())
+                        if live_sel.rollback_slot is not None:
+                            live_protected.add(live_sel.rollback_slot.lower())
+                        if entry.name.lower() in live_protected:
                             retained.append(entry.name)
                             continue
                         target_batch = _ensure_batch_dir()

@@ -42,9 +42,9 @@ from runtime_install_environment import (  # noqa: E402
 from runtime_install_inputs import validate_update_request as _validate_update_request  # noqa: E402
 from runtime_install_selection import (  # noqa: E402
     _source_profile_reuse,
+    admit_repair_engine_source as _admit_repair_engine_source,
     base_python as base_python,
     prepared_manager_inputs as prepared_manager_inputs,
-    resolve_repair_engine_source as _resolve_repair_engine_source,
     selection_workspace as _selection_workspace,
     selector_text as _selector_text,
     source_digest,
@@ -608,7 +608,7 @@ def _install_payload(
         from update_entry import validate_manager_ownership
 
         prior_commands = validate_manager_ownership(args.root, args.payload)
-        _resolve_repair_engine_source(args.payload)
+        _, prior_repair_engine = _admit_repair_engine_source(args.payload)
     if args.source_digest is not None and _source_digest(args.payload) != args.source_digest:
         raise RuntimeError("Manager installation source changed after driver admission")
 
@@ -617,6 +617,7 @@ def _install_payload(
             raise RuntimeError("Manager installation source changed during construction")
         if args.repair_update:
             validate_manager_ownership(args.root, args.payload, expected=prior_commands)
+            _admit_repair_engine_source(args.payload, expected=prior_repair_engine)
         _validate_update_request(args)
 
     with ExitStack() as source_custody:
@@ -745,8 +746,7 @@ def _finish(args: argparse.Namespace, slot: Path | int, command: list[str]) -> i
         }), flush=True)
         return 0
     if args.repair_update:
-        _resolve_repair_engine_source(args.payload)
-        command = ["update", "--repair-engine", str(args.payload.parent), *command[1:]]
+        command = ["update", "--repair-engine", str(_admit_repair_engine_source(args.payload)[0]), *command[1:]]
     python = runtime.slot_python(args.root, slot.name)
     if python is None:
         raise RuntimeError("Constructed Manager has no interpreter")

@@ -417,3 +417,65 @@ def test_materialize_main_handles_apps_services_and_legacy_plugins_together(tmp_
     prs._materialize(repo, "agent-pull-requests", prepared)
     assert (prepared / "libs/zdd/src/zdd/__init__.py").is_file()
     assert 'path = "libs/zdd"' in (prepared / "pyproject.toml").read_text(encoding="utf-8")
+
+
+def test_prose_only_guard_allows_promoted_materialized_canonical_libs_and_rejects_uncanonical(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    guard = _load_guard()
+    # Canonical top-level lib: libs/agent-procutil
+    canonical = tmp_path / "libs/agent-procutil"
+    (canonical / "src/agent_procutil").mkdir(parents=True)
+    (canonical / "src/agent_procutil/__init__.py").write_text("CANONICAL = 1\n", encoding="utf-8")
+    (canonical / "pyproject.toml").write_text(
+        '[project]\nname = "agent-procutil"\nversion = "0.1.0"\n', encoding="utf-8",
+    )
+
+    # Baselined legacy plugin: plugins/agent-dispatch
+    plugin = tmp_path / "plugins/agent-dispatch"
+    (plugin / "src/agent_dispatch").mkdir(parents=True)
+    (plugin / "src/agent_dispatch/__init__.py").write_text("DISPATCH = 1\n", encoding="utf-8")
+    (plugin / "pyproject.toml").write_text(
+        '[project]\nname = "agent-dispatch"\nversion = "0.1.0"\n', encoding="utf-8",
+    )
+    baseline_path = tmp_path / "baseline.json"
+    guard.write_baseline(baseline_path, {
+        "plugins/agent-dispatch/pyproject.toml": "pyproject",
+        "plugins/agent-dispatch/src": "src",
+    })
+
+    # Promoted main layout materializes canonical libs/agent-procutil into plugins/agent-dispatch/libs/agent-procutil.
+    shutil.copytree(canonical, plugin / "libs/agent-procutil")
+    assert guard.main(["--root", str(tmp_path), "--baseline", str(baseline_path), "--no-base"]) == 0
+    # Strict mode still refuses everything under plugins/.
+    assert guard.main(["--root", str(tmp_path), "--strict"]) == 1
+    capsys.readouterr()
+
+    # Drifted copy inside plugins/agent-dispatch/libs/agent-procutil/src MUST be rejected.
+    (plugin / "libs/agent-procutil/src/agent_procutil/__init__.py").write_text(
+        "DRIFTED = 2\n", encoding="utf-8",
+    )
+    assert guard.main(["--root", str(tmp_path), "--baseline", str(baseline_path), "--no-base"]) == 1
+    assert "plugins/agent-dispatch/libs/agent-procutil/src" in capsys.readouterr().err
+    shutil.rmtree(plugin / "libs/agent-procutil")
+    shutil.copytree(canonical, plugin / "libs/agent-procutil")
+    assert guard.main(["--root", str(tmp_path), "--baseline", str(baseline_path), "--no-base"]) == 0
+
+    # Uncanonical plugins/agent-dispatch/libs/rogue/{pyproject.toml,src} MUST be rejected.
+    rogue = plugin / "libs/rogue"
+    (rogue / "src/rogue").mkdir(parents=True)
+    (rogue / "src/rogue/__init__.py").write_text("ROGUE = True\n", encoding="utf-8")
+    (rogue / "pyproject.toml").write_text('[project]\nname = "rogue"\nversion = "0.1.0"\n', encoding="utf-8")
+    assert guard.main(["--root", str(tmp_path), "--baseline", str(baseline_path), "--no-base"]) == 1
+    err = capsys.readouterr().err
+    assert "plugins/agent-dispatch/libs/rogue/pyproject.toml" in err
+    assert "plugins/agent-dispatch/libs/rogue/src" in err
+    shutil.rmtree(rogue)
+
+    # Canonical lib copied into a non-baselined plugin MUST still be rejected.
+    shutil.copytree(canonical, tmp_path / "plugins/brand-new/libs/agent-procutil")
+    assert guard.main(["--root", str(tmp_path), "--baseline", str(baseline_path), "--no-base"]) == 1
+    err = capsys.readouterr().err
+    assert "plugins/brand-new/libs/agent-procutil/pyproject.toml" in err
+    assert "plugins/brand-new/libs/agent-procutil/src" in err
+

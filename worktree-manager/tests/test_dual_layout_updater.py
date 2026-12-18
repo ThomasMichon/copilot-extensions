@@ -13,12 +13,18 @@ import os
 import runpy
 import shutil
 import subprocess
+import sys
 import threading
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal
 
 import pytest
+
+if sys.version_info >= (3, 11):
+    import tomllib
+else:
+    import tomli as tomllib
 
 from worktree_manager import (
     _dual_layout_fs,
@@ -3232,5 +3238,321 @@ def test_powershell_binstub_escapes_single_quotes_for_execution_and_attribution(
         )
         assert proc.returncode == 0, f"stdout={proc.stdout!r} stderr={proc.stderr!r}"
         assert "obrien-ok:1.0.0" in proc.stdout
+
+
+def test_prune_honors_inactive_dev_claim_selected_generation_and_previous_version(
+    tmp_path: Path,
+) -> None:
+    """Round 7 Finding 2: pruning MUST preserve dev-claim.json selected_generation,
+    previous_version, and dev slots even when inactive and superseded by newer current/rollback."""
+    import json as _json
+
+    runtime_root = tmp_path / "runtime" / ".agent-dispatch"
+    bin_dir = tmp_path / "bin"
+
+    v1 = tmp_path / "v1"
+    _make_package(v1, "apps/dispatch", name="agent-dispatch", version="1.0.0", marker="v1")
+    r1 = dual_layout.replace_domain_runtime(v1, "agent-dispatch", runtime_root, bin_dir)
+
+    v2 = tmp_path / "v2"
+    _make_package(v2, "apps/dispatch", name="agent-dispatch", version="2.0.0", marker="v2")
+    r2 = dual_layout.replace_domain_runtime(v2, "agent-dispatch", runtime_root, bin_dir)
+
+    v3 = tmp_path / "v3"
+    _make_package(v3, "apps/dispatch", name="agent-dispatch", version="3.0.0", marker="v3")
+    r3 = dual_layout.replace_domain_runtime(v3, "agent-dispatch", runtime_root, bin_dir)
+
+    assert dual_layout.read_selection(runtime_root).current_slot == r3.slot_id
+    assert dual_layout.read_selection(runtime_root).rollback_slot == r2.slot_id
+
+    dev_gen = "dev-0123456789abcdef0123456789abcdef"
+    (runtime_root / "versions" / dev_gen).mkdir(parents=True)
+    (runtime_root / "versions" / "dev").mkdir(parents=True)
+    orphan = runtime_root / "versions" / "0.5.0"
+    orphan.mkdir(parents=True)
+
+    # Inactive (no live process, no lease) dev-claim.json pinning dev_gen and r1.slot_id.
+    claim_path = runtime_root / "dev-claim.json"
+    claim_path.write_text(
+        _json.dumps({
+            "schema": "copilot-extensions.dev-slot-claim",
+            "version": 1,
+            "owner": "worktree:feature-branch",
+            "host": "test-host",
+            "pid": 999999,
+            "claimed_at": "2026-01-01T00:00:00Z",
+            "selected_generation": dev_gen,
+            "previous_version": r1.slot_id,
+        }),
+        encoding="utf-8",
+    )
+
+    cleanup = dual_layout.prune_retired_slots(runtime_root)
+    assert "0.5.0" in cleanup.removed
+    assert not orphan.exists()
+    assert (runtime_root / "versions" / dev_gen).is_dir()
+    assert (runtime_root / "versions" / r1.slot_id).is_dir()
+    assert (runtime_root / "versions" / "dev").is_dir()
+    assert dev_gen in cleanup.retained
+    assert r1.slot_id in cleanup.retained
+    assert "dev" in cleanup.retained
+
+    # Malformed dev-claim.json MUST fail closed rather than silently deleting slots.
+    (runtime_root / "versions" / "0.6.0").mkdir(parents=True)
+    claim_path.write_text("{not valid json", encoding="utf-8")
+    with pytest.raises(ValueError):
+        dual_layout.prune_retired_slots(runtime_root)
+    assert (runtime_root / "versions" / "0.6.0").is_dir()
+
+
+def test_admit_repair_engine_source_returns_root_and_rejects_mid_construction_drift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Round 7 Finding 3: runtime_install_selection.admit_repair_engine_source returns the
+    validated dual-layout checkout root and rejects mid-construction source drift."""
+    monkeypatch.syspath_prepend(str(_SCRIPTS_DIR))
+    import runtime_install_selection
+
+    checkout = tmp_path / "checkout"
+    payload = checkout / "worktree-manager"
+    payload.mkdir(parents=True)
+    _make_package(
+        checkout, "plugins/agent-worktrees", name="agent-worktrees", version="1.0.0", marker="plugin",
+    )
+    root, resolved = runtime_install_selection.admit_repair_engine_source(payload)
+    assert root == checkout
+    assert resolved[0] is not None and getattr(resolved[0], "layout") == "plugin"
+
+    # Re-admitting with the same state succeeds.
+    root2, _ = runtime_install_selection.admit_repair_engine_source(payload, expected=resolved)
+    assert root2 == checkout
+
+    # Adding apps/worktrees mid-construction changes the resolved source and MUST fail closed.
+    _make_package(checkout, "apps/worktrees", name="agent-worktrees", version="2.0.0", marker="app")
+    with pytest.raises(RuntimeError, match="repair engine source changed during construction"):
+        runtime_install_selection.admit_repair_engine_source(payload, expected=resolved)
+
+
+def test_mixed_in_tree_wheel_and_external_local_dep_install_via_governed_closure(
+    tmp_path: Path,
+) -> None:
+    """Round 7 Finding 4: an app referencing BOTH an in-tree wheel (vendor/*.whl) AND an
+    external local dependency (../../libs/shared) MUST discover and install both cleanly."""
+    repo = tmp_path / "repo"
+
+    shared = repo / "libs" / "shared-lib"
+    (shared / "src" / "shared_lib").mkdir(parents=True)
+    (shared / "src" / "shared_lib" / "__init__.py").write_text('SHARED_TAG = "ext-ok"\n', encoding="utf-8")
+    (shared / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["hatchling"]\nbuild-backend = "hatchling.build"\n'
+        '[project]\nname = "shared-lib"\nversion = "0.1.0"\n'
+        '[tool.hatch.build.targets.wheel]\npackages = ["src/shared_lib"]\n',
+        encoding="utf-8",
+    )
+
+    app = repo / "apps" / "dispatch"
+    whl_name = "helper_wheel-1.0.0-py3-none-any.whl"
+    _write_valid_wheel_with_metadata(
+        app / "vendor" / whl_name,
+        dist_name="helper-wheel",
+        pkg_name="helper_wheel",
+        version="1.0.0",
+        body='WHEEL_TAG = "in-tree-ok"\n',
+    )
+    (app / "src" / "agent_dispatch").mkdir(parents=True)
+    (app / "src" / "agent_dispatch" / "__init__.py").write_text(
+        "import helper_wheel\nimport shared_lib\n"
+        "def main() -> int:\n"
+        '    print(f"{helper_wheel.WHEEL_TAG}+{shared_lib.SHARED_TAG}")\n'
+        "    return 0\n",
+        encoding="utf-8",
+    )
+    (app / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["hatchling"]\nbuild-backend = "hatchling.build"\n'
+        '[project]\nname = "agent-dispatch"\nversion = "1.0.0"\n'
+        'dependencies = ["helper-wheel>=1.0", "shared-lib>=0.1"]\n'
+        '[project.scripts]\nagent-dispatch = "agent_dispatch:main"\n'
+        "[tool.uv.sources]\n"
+        f'helper-wheel = {{ path = "vendor/{whl_name}" }}\n'
+        'shared-lib = { path = "../../libs/shared-lib", editable = true }\n'
+        '[tool.hatch.build.targets.wheel]\npackages = ["src/agent_dispatch"]\n',
+        encoding="utf-8",
+    )
+
+    runtime_root = tmp_path / "runtime" / ".agent-dispatch"
+    bin_dir = tmp_path / "bin"
+    res = dual_layout.replace_domain_runtime(repo, "agent-dispatch", runtime_root, bin_dir)
+    assert dual_layout.slot_is_complete(runtime_root, res.slot_id)
+
+    receipt = dual_layout.read_slot_receipt(res.slot)
+    assert receipt is not None
+    proc = subprocess.run(
+        [str(res.slot / str(receipt["python_relpath"])), "-I", str(res.slot / str(receipt["runner_relpath"]))],
+        capture_output=True, text=True, timeout=60, check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "in-tree-ok+ext-ok" in proc.stdout
+
+
+def test_readiness_probe_validates_unconditional_system_exit_main_without_executing_cli(
+    tmp_path: Path,
+) -> None:
+    """Round 7 Finding 5: packages without [project.scripts] whose __main__.py unconditionally
+    runs `raise SystemExit(main())` MUST pass readiness without executing the CLI body."""
+    sentinel = tmp_path / "cli-ran.sentinel"
+    src = tmp_path / "src"
+    pkg = src / "apps" / "dispatch"
+    (pkg / "src" / "agent_dispatch").mkdir(parents=True)
+    (pkg / "src" / "agent_dispatch" / "__init__.py").write_text(
+        "from pathlib import Path\n"
+        "def main() -> int:\n"
+        f"    Path({str(sentinel)!r}).write_text('EXECUTED', encoding='utf-8')\n"
+        '    print("cli-executed")\n'
+        "    return 0\n",
+        encoding="utf-8",
+    )
+    (pkg / "src" / "agent_dispatch" / "__main__.py").write_text(
+        "from . import main\n"
+        "raise SystemExit(main())\n",
+        encoding="utf-8",
+    )
+    (pkg / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["hatchling"]\nbuild-backend = "hatchling.build"\n'
+        '[project]\nname = "agent-dispatch"\nversion = "1.0.0"\n'
+        '[tool.hatch.build.targets.wheel]\npackages = ["src/agent_dispatch"]\n',
+        encoding="utf-8",
+    )
+
+    runtime_root = tmp_path / "runtime" / ".agent-dispatch"
+    bin_dir = tmp_path / "bin"
+    res = dual_layout.replace_domain_runtime(src, "agent-dispatch", runtime_root, bin_dir)
+    assert dual_layout.slot_is_complete(runtime_root, res.slot_id)
+    # Readiness probe MUST NOT have executed the CLI body!
+    assert not sentinel.exists()
+
+    # Running the slot entrypoint DOES execute __main__.py cleanly.
+    receipt = dual_layout.read_slot_receipt(res.slot)
+    assert receipt is not None
+    proc = subprocess.run(
+        [str(res.slot / str(receipt["python_relpath"])), "-I", str(res.slot / str(receipt["runner_relpath"]))],
+        capture_output=True, text=True, timeout=60, check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "cli-executed" in proc.stdout
+    assert sentinel.read_text(encoding="utf-8") == "EXECUTED"
+
+    # Broken import inside __main__.py MUST still fail readiness.
+    broken = tmp_path / "broken"
+    bpkg = broken / "apps" / "dispatch"
+    (bpkg / "src" / "agent_dispatch").mkdir(parents=True)
+    (bpkg / "src" / "agent_dispatch" / "__init__.py").write_text("OK = True\n", encoding="utf-8")
+    (bpkg / "src" / "agent_dispatch" / "__main__.py").write_text(
+        "from .nonexistent_cli import main\nraise SystemExit(main())\n", encoding="utf-8",
+    )
+    (bpkg / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["hatchling"]\nbuild-backend = "hatchling.build"\n'
+        '[project]\nname = "agent-dispatch"\nversion = "2.0.0"\n'
+        '[tool.hatch.build.targets.wheel]\npackages = ["src/agent_dispatch"]\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="Readiness entrypoint probe failed"):
+        dual_layout.replace_domain_runtime(broken, "agent-dispatch", runtime_root, bin_dir)
+
+
+def test_inactive_platform_marker_wheel_preserves_requirement_for_index_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Round 7 Finding 6: when a local wheel source has an inactive platform marker for the
+    current environment, its requirement MUST stay in resolver inputs for index fallback."""
+    from worktree_manager import _dual_layout_deps
+
+    inactive_marker = "sys_platform == 'linux'" if sys.platform == "win32" else "sys_platform == 'win32'"
+    dist_name = "round7-inactive-helper-wheel"
+    pkg_name = "round7_inactive_helper_wheel"
+    repo = tmp_path / "repo"
+    app = repo / "apps" / "dispatch"
+    whl_local = f"{pkg_name}-1.0.0-py3-none-any.whl"
+    _write_valid_wheel_with_metadata(
+        app / "vendor" / whl_local,
+        dist_name=dist_name,
+        pkg_name=pkg_name,
+        version="1.0.0",
+        body='TAG = "inactive-local-1.0.0"\n',
+    )
+    (app / "src" / "agent_dispatch").mkdir(parents=True)
+    (app / "src" / "agent_dispatch" / "__init__.py").write_text(
+        f"import {pkg_name}\n"
+        "def main() -> int:\n"
+        f'    print(f"fallback:{{{pkg_name}.TAG}}")\n'
+        "    return 0\n",
+        encoding="utf-8",
+    )
+    (app / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["hatchling"]\nbuild-backend = "hatchling.build"\n'
+        '[project]\nname = "agent-dispatch"\nversion = "1.0.0"\n'
+        f'dependencies = ["{dist_name}>=1"]\n'
+        '[project.scripts]\nagent-dispatch = "agent_dispatch:main"\n'
+        "[tool.uv.sources]\n"
+        f'{dist_name} = {{ path = "vendor/{whl_local}", marker = "{inactive_marker}" }}\n'
+        '[tool.hatch.build.targets.wheel]\npackages = ["src/agent_dispatch"]\n',
+        encoding="utf-8",
+    )
+
+    # Part A: Without any fallback index providing dist_name, install MUST fail specifically
+    # trying to resolve dist_name (proving it was NOT dropped from resolver inputs!).
+    monkeypatch.setenv("DUAL_LAYOUT_OFFLINE", "1")
+    with pytest.raises(RuntimeError, match=dist_name):
+        dual_layout.replace_domain_runtime(
+            repo, "agent-dispatch", tmp_path / "rt-fail" / ".agent-dispatch", tmp_path / "bin-fail",
+        )
+    monkeypatch.delenv("DUAL_LAYOUT_OFFLINE", raising=False)
+
+    # Part B: Simulate index fallback wheelhouse providing dist_name==1.5.0 while inspecting
+    # the rewritten build-context pyproject.toml passed to policy.run_uv_install.
+    fallback_dir = tmp_path / "fallback-index"
+    _write_valid_wheel_with_metadata(
+        fallback_dir / f"{pkg_name}-1.5.0-py3-none-any.whl",
+        dist_name=dist_name,
+        pkg_name=pkg_name,
+        version="1.5.0",
+        body='TAG = "fallback-index-1.5.0"\n',
+    )
+    real_policy = _dual_layout_deps.load_installer_dependency_policy()
+    observed_manifest: dict[str, Any] = {}
+
+    class _FallbackPolicyProxy:
+        def __getattr__(self, name: str) -> Any:
+            return getattr(real_policy, name)
+
+        def run_uv_install(self, uv: str, args: list[str], **kwargs: Any) -> Any:
+            cwd = Path(kwargs["cwd"])
+            observed_manifest.update(tomllib.loads((cwd / "pyproject.toml").read_text(encoding="utf-8")))
+            return subprocess.run(
+                [uv, "pip", "install", "--find-links", str(fallback_dir), *args],
+                env=kwargs.get("env"),
+                cwd=cwd,
+                capture_output=True,
+                text=True,
+                timeout=300,
+                check=False,
+            )
+
+    monkeypatch.setattr(_dual_layout_deps, "load_installer_dependency_policy", lambda: _FallbackPolicyProxy())
+    rt_ok = tmp_path / "rt-ok" / ".agent-dispatch"
+    bin_ok = tmp_path / "bin-ok"
+    res = dual_layout.replace_domain_runtime(repo, "agent-dispatch", rt_ok, bin_ok)
+    assert dual_layout.slot_is_complete(rt_ok, res.slot_id)
+    assert f"{dist_name}>=1" in observed_manifest.get("project", {}).get("dependencies", [])
+    assert dist_name not in observed_manifest.get("tool", {}).get("uv", {}).get("sources", {})
+
+    receipt = dual_layout.read_slot_receipt(res.slot)
+    assert receipt is not None
+    proc = subprocess.run(
+        [str(res.slot / str(receipt["python_relpath"])), "-I", str(res.slot / str(receipt["runner_relpath"]))],
+        capture_output=True, text=True, timeout=60, check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "fallback:fallback-index-1.5.0" in proc.stdout
+
 
 

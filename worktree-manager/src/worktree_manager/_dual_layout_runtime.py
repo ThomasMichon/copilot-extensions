@@ -21,7 +21,9 @@ from ._dual_layout_deps import (
     install_into_venv as _install_into_venv,
     load_installer_dependency_policy as load_installer_dependency_policy,
     load_staged_closure as _load_staged_closure,
+    load_versioned_runtime as load_versioned_runtime,
     load_versioned_runtime_leases as load_versioned_runtime_leases,
+    protected_versioned_runtime_slots as protected_versioned_runtime_slots,
     stage_local_dependencies as stage_local_dependencies,
 )
 from ._dual_layout_fs import (

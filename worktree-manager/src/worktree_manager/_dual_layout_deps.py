@@ -264,6 +264,81 @@ def load_versioned_runtime_leases() -> Any:
     )
 
 
+def load_versioned_runtime() -> Any:
+    """Load the governed ``versioned_runtime`` module from runtime scripts."""
+    return load_runtime_script_module(
+        "versioned_runtime.py", "_dual_layout_versioned_runtime",
+    )
+
+
+def protected_versioned_runtime_slots(runtime_root: Path, *, vr: Any) -> set[str]:
+    """Return lowercase protected slots from references, selectors, and strict ``dev-claim.json``."""
+    claim_path = vr.dev_claim_path(runtime_root)
+    if claim_path.exists() or is_link_or_reparse_point(claim_path):
+        check_ordinary_path(claim_path, root=runtime_root)
+        if not claim_path.is_file():
+            raise ValueError(f"dev-claim.json is not an ordinary file: {claim_path}")
+    protected: set[str] = vr._leases.gc_protected_versions(
+        runtime_root,
+        keep=None,
+        protect_pids=False,
+        link_name=vr.CURRENT_LINK,
+        selectors=(vr.CURRENT_VERSION_FILE, vr.LAST_KNOWN_GOOD_FILE),
+        current_version=vr.current_version,
+        dev_claim=vr.read_dev_claim,
+        dev_version=vr.DEV_VERSION,
+        live_versions=lambda _r: set(),
+        running=lambda _r: set(),
+        versions=vr.list_versions,
+    )
+    return protected
+
+
+def _discover_in_tree_sources(
+    ctx_primary: Path,
+    ctx_local_dirs: list[Path],
+    ctx_local_wheels: list[Path],
+    *,
+    build_root: Path,
+) -> None:
+    """Discover local wheel and package sources inside ``ctx_primary`` and already-staged dirs."""
+    queue: list[Path] = [ctx_primary, *ctx_local_dirs]
+    seen_dirs: set[Path] = {path.resolve() for path in queue}
+    seen_wheels: set[Path] = {path.resolve() for path in ctx_local_wheels}
+    while queue:
+        cur_dir = queue.pop(0)
+        pyproject = cur_dir / "pyproject.toml"
+        if not pyproject.is_file() or is_link_or_reparse_point(pyproject):
+            continue
+        data: dict[str, Any] = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+        tool = data.get("tool")
+        uv_table = tool.get("uv") if isinstance(tool, dict) else None
+        sources = uv_table.get("sources") if isinstance(uv_table, dict) else None
+        if not isinstance(sources, dict):
+            continue
+        for raw_decl in sources.values():
+            entries = raw_decl if isinstance(raw_decl, list) else [raw_decl]
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                raw_path = entry.get("path")
+                if not isinstance(raw_path, str) or not raw_path.strip():
+                    continue
+                cand = _walk_relative_ordinary(cur_dir, raw_path, boundary=build_root)
+                if cand is None or not cand.exists():
+                    continue
+                cand_r = cand.resolve()
+                if cand.is_file() and cand.suffix == ".whl":
+                    if cand_r not in seen_wheels:
+                        seen_wheels.add(cand_r)
+                        ctx_local_wheels.append(cand)
+                elif cand.is_dir() and (cand / "pyproject.toml").is_file():
+                    if cand_r not in seen_dirs:
+                        seen_dirs.add(cand_r)
+                        ctx_local_dirs.append(cand)
+                        queue.append(cand)
+
+
 def _materialize_build_closure(
     build_root: Path,
     ctx_primary: Path,
@@ -390,6 +465,8 @@ def _run_governed_build_install(
         omitted_requires = rewrite_manifests_for_closed_wheels(
             [ctx_primary, *ctx_local_dirs],
             wheel_info_by_path,
+            active_wheels=active_wheels,
+            target_env=target_env,
             build_root=build_root,
             policy=policy,
         )
@@ -512,6 +589,9 @@ def install_into_venv(
             )
             ctx_local_dirs, ctx_local_wheels = _materialize_build_closure(
                 build_root, ctx_primary, staged_closure,
+            )
+            _discover_in_tree_sources(
+                ctx_primary, ctx_local_dirs, ctx_local_wheels, build_root=build_root,
             )
             _run_governed_build_install(
                 uv, venv_python, build_root, ctx_primary, ctx_local_dirs, ctx_local_wheels,

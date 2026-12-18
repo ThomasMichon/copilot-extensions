@@ -398,8 +398,31 @@ def collect_projects_and_validate_graph(
     return projects, active_wheels, extra_install_reqs, project_requested_extras, wheel_requested_extras
 
 
+def _should_drop_wheel_req(
+    dep_name: str,
+    *,
+    active_wheels: set[str],
+    proj_bindings_map: dict[str, tuple[WheelSourceBinding, ...]],
+    current_extra: str,
+    target_env: dict[str, str],
+) -> bool:
+    if dep_name not in active_wheels:
+        return False
+    proj_bindings = proj_bindings_map.get(dep_name)
+    if proj_bindings is not None:
+        return _binding_matches_context(
+            proj_bindings, current_extra=current_extra, env=target_env,
+        )
+    return True
+
+
 def _split_wheel_reqs(
-    reqs: list[Any], drop_names: set[str],
+    reqs: list[Any],
+    *,
+    active_wheels: set[str],
+    proj_bindings_map: dict[str, tuple[WheelSourceBinding, ...]],
+    current_extra: str,
+    target_env: dict[str, str],
 ) -> tuple[list[Any], list[str]]:
     kept: list[Any] = []
     dropped: list[str] = []
@@ -407,7 +430,13 @@ def _split_wheel_reqs(
         if (
             isinstance(req, str)
             and (m := _REQ_NAME_RE.match(req)) is not None
-            and normalize_dist_name(m.group(1)) in drop_names
+            and _should_drop_wheel_req(
+                normalize_dist_name(m.group(1)),
+                active_wheels=active_wheels,
+                proj_bindings_map=proj_bindings_map,
+                current_extra=current_extra,
+                target_env=target_env,
+            )
         ):
             dropped.append(req)
         else:
@@ -419,11 +448,12 @@ def rewrite_manifests_for_closed_wheels(
     project_dirs: list[Path],
     wheel_info_by_path: dict[Path, LocalWheelInfo],
     *,
+    active_wheels: set[str],
+    target_env: dict[str, str],
     build_root: Path,
     policy: Any,
 ) -> dict[str, list[str]]:
-    """Strip local wheel source entries from build-context manifests, recording omitted Requires-Dist."""
-    closed_names = {info.dist_name for info in wheel_info_by_path.values()}
+    """Strip local wheel source entries from build-context manifests, keeping inactive requirements."""
     omitted_requires: dict[str, list[str]] = {}
     for proj_dir in project_dirs:
         manifest = proj_dir / "pyproject.toml"
@@ -434,7 +464,7 @@ def rewrite_manifests_for_closed_wheels(
         tool = data.get("tool")
         uv_table = tool.get("uv") if isinstance(tool, dict) else None
         sources = uv_table.get("sources") if isinstance(uv_table, dict) else None
-        stripped_names: set[str] = set()
+        proj_bindings: dict[str, list[WheelSourceBinding]] = {}
         if isinstance(sources, dict):
             for key in list(sources):
                 raw_decl = sources[key]
@@ -450,7 +480,15 @@ def rewrite_manifests_for_closed_wheels(
                                 raise RuntimeError(
                                     f"Local wheel source {key!r} does not match wheel distribution {expected_dist!r}"
                                 )
-                            stripped_names.add(expected_dist)
+                            marker_val = entry.get("marker") if isinstance(entry, dict) else None
+                            extra_val = entry.get("extra") if isinstance(entry, dict) else None
+                            proj_bindings.setdefault(expected_dist, []).append(
+                                WheelSourceBinding(
+                                    wheel_dist=expected_dist,
+                                    marker=marker_val if isinstance(marker_val, str) else None,
+                                    extra=extra_val if isinstance(extra_val, str) else None,
+                                )
+                            )
                             changed = True
                             continue
                     kept.append(entry)
@@ -460,13 +498,19 @@ def rewrite_manifests_for_closed_wheels(
                     else:
                         sources[key] = kept if isinstance(raw_decl, list) else kept[0]
         project = data.get("project")
-        if isinstance(project, dict) and (stripped_names or closed_names):
+        if isinstance(project, dict) and active_wheels:
             raw_proj_name = project.get("name")
             proj_dist = normalize_dist_name(raw_proj_name) if isinstance(raw_proj_name, str) else ""
-            drop_names = stripped_names | closed_names
+            proj_bindings_map = {k: tuple(v) for k, v in proj_bindings.items()}
             deps = project.get("dependencies")
             if isinstance(deps, list):
-                new_deps, dropped_deps = _split_wheel_reqs(deps, drop_names)
+                new_deps, dropped_deps = _split_wheel_reqs(
+                    deps,
+                    active_wheels=active_wheels,
+                    proj_bindings_map=proj_bindings_map,
+                    current_extra="",
+                    target_env=target_env,
+                )
                 if dropped_deps:
                     project["dependencies"] = new_deps
                     changed = True
@@ -476,7 +520,13 @@ def rewrite_manifests_for_closed_wheels(
             if isinstance(opt_deps, dict):
                 for group_key, group_reqs in list(opt_deps.items()):
                     if isinstance(group_key, str) and isinstance(group_reqs, list):
-                        new_reqs, dropped_opt = _split_wheel_reqs(group_reqs, drop_names)
+                        new_reqs, dropped_opt = _split_wheel_reqs(
+                            group_reqs,
+                            active_wheels=active_wheels,
+                            proj_bindings_map=proj_bindings_map,
+                            current_extra=normalize_dist_name(group_key),
+                            target_env=target_env,
+                        )
                         if dropped_opt:
                             opt_deps[group_key] = new_reqs
                             changed = True

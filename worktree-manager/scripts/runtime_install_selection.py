@@ -233,13 +233,51 @@ def verify_stage_readiness(
         raise RuntimeError("Manager staging candidate returned no exact readiness result")
 
 
+def _dual_layout_entry_resolvers() -> tuple[Callable[..., Any], Callable[..., Any]]:
+    """Load dual-layout source/entrypoint resolvers even if ``update_entry`` was stubbed in tests."""
+    import importlib.util
+
+    module = sys.modules.get("update_entry")
+    resolve_source = getattr(module, "resolve_domain_source", None) if module is not None else None
+    resolve_entry = getattr(module, "resolve_install_entrypoint", None) if module is not None else None
+    if callable(resolve_source) and callable(resolve_entry):
+        return resolve_source, resolve_entry
+    helper_path = Path(__file__).resolve().with_name("update_entry.py")
+    spec = importlib.util.spec_from_file_location("_runtime_install_update_entry", helper_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Cannot load dual-layout resolvers from {helper_path}")
+    loaded = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(loaded)
+    return loaded.resolve_domain_source, loaded.resolve_install_entrypoint
+
+
 def resolve_repair_engine_source(payload: Path) -> tuple[object | None, Path | None]:
     """Resolve the sibling dual-layout engine source and entrypoint for ``--repair-update``."""
-    from update_entry import resolve_domain_source, resolve_install_entrypoint
-
     source_root = payload.parent
     if not source_root.is_dir():
         return None, None
+    resolve_domain_source, resolve_install_entrypoint = _dual_layout_entry_resolvers()
     source = resolve_domain_source(source_root, "agent-worktrees")
     entrypoint = resolve_install_entrypoint(source_root, "agent-worktrees")
     return source, entrypoint
+
+
+def admit_repair_engine_source(
+    payload: Path,
+    *,
+    expected: tuple[object | None, Path | None] | None = None,
+) -> tuple[Path, tuple[object | None, Path | None]]:
+    """Resolve and validate the sibling dual-layout checkout root for ``--repair-engine``."""
+    source_root = payload.parent
+    resolved = resolve_repair_engine_source(payload)
+    if expected is not None and resolved != expected:
+        raise RuntimeError("Manager repair engine source changed during construction")
+    source, entrypoint = resolved
+    if source is not None:
+        source_path = getattr(source, "path", None)
+        if not isinstance(source_path, Path) or source_path.parents[1] != source_root:
+            raise RuntimeError(f"Repair engine source escaped checkout root: {source_path}")
+        return source_path.parents[1], resolved
+    if entrypoint is not None and not entrypoint.is_relative_to(source_root):
+        raise RuntimeError(f"Repair engine entrypoint escaped checkout root: {entrypoint}")
+    return source_root, resolved

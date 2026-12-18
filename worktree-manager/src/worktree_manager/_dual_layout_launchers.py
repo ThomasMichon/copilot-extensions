@@ -184,7 +184,7 @@ def render_slot_runner(
     return (
         '"""Keeper-lease-aware slot runtime launcher (invoked by stable launcher or directly)."""\n'
         "from __future__ import annotations\n\n"
-        "import importlib\nimport importlib.util\nimport json\nimport os\nimport runpy\n"
+        "import ast\nimport importlib\nimport importlib.util\nimport json\nimport os\nimport runpy\n"
         "import sys\nimport time\nimport uuid\n"
         "from contextlib import contextmanager\nfrom pathlib import Path\n\n"
         f"_PACKAGE = {package_name!r}\n"
@@ -279,6 +279,44 @@ def render_slot_runner(
         "    if not callable(obj):\n"
         '        raise RuntimeError(f"Console-script target {spec!r} is not callable")\n'
         "    return obj\n\n\n"
+        "def _validate_main_module(import_name: str) -> None:\n"
+        '    main_spec = importlib.util.find_spec(f"{import_name}.__main__")\n'
+        "    if main_spec is None or main_spec.loader is None:\n"
+        '        raise RuntimeError(f"Executable module fallback {import_name}.__main__ is missing")\n'
+        "    origin = main_spec.origin\n"
+        '    if not origin or origin in {"built-in", "frozen"}:\n'
+        "        return\n"
+        "    origin_path = Path(origin)\n"
+        "    if not origin_path.is_file():\n"
+        '        raise RuntimeError(f"Executable module fallback {import_name}.__main__ origin is missing: {origin}")\n'
+        '    tree = ast.parse(origin_path.read_text(encoding="utf-8"), filename=origin)\n'
+        '    compile(tree, origin, "exec")\n'
+        "    bound = {}\n"
+        "    for node in tree.body:\n"
+        "        if isinstance(node, ast.Import):\n"
+        "            for alias in node.names:\n"
+        '                bound[alias.asname or alias.name.split(".")[0]] = importlib.import_module(alias.name)\n'
+        "        elif isinstance(node, ast.ImportFrom):\n"
+        "            lvl = node.level or 0\n"
+        '            im = importlib.import_module(("." * lvl) + (node.module or ""), package=import_name) if lvl else (importlib.import_module(node.module) if node.module else None)\n'
+        "            if im is None:\n"
+        "                continue\n"
+        "            for alias in node.names:\n"
+        '                if alias.name == "*":\n'
+        "                    continue\n"
+        '                bound[alias.asname or alias.name] = getattr(im, alias.name) if hasattr(im, alias.name) else importlib.import_module(f"{im.__name__}.{alias.name}")\n'
+        "        elif isinstance(node, ast.Raise) and isinstance(node.exc, ast.Call) and node.exc.args:\n"
+        "            arg0 = node.exc.args[0]\n"
+        "            if isinstance(arg0, ast.Call) and isinstance(arg0.func, ast.Name) and arg0.func.id in bound and not callable(bound[arg0.func.id]):\n"
+        '                raise RuntimeError(f"Executable module fallback {import_name}.__main__ target {arg0.func.id!r} is not callable")\n'
+        "        elif isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):\n"
+        "            call = node.value\n"
+        "            if isinstance(call.func, ast.Name) and call.func.id in bound and not callable(bound[call.func.id]):\n"
+        '                raise RuntimeError(f"Executable module fallback {import_name}.__main__ target {call.func.id!r} is not callable")\n'
+        "            if isinstance(call.func, ast.Attribute) and call.func.attr == 'exit' and call.args:\n"
+        "                arg0 = call.args[0]\n"
+        "                if isinstance(arg0, ast.Call) and isinstance(arg0.func, ast.Name) and arg0.func.id in bound and not callable(bound[arg0.func.id]):\n"
+        '                    raise RuntimeError(f"Executable module fallback {import_name}.__main__ target {arg0.func.id!r} is not callable")\n\n\n'
         "def main(argv: list[str] | None = None) -> int:\n"
         "    args = list(sys.argv[1:] if argv is None else argv)\n"
         "    slot = Path(__file__).resolve().parent.parent\n"
@@ -287,10 +325,7 @@ def render_slot_runner(
         "        if _SCRIPT_TARGET is not None:\n"
         "            _resolve_script_callable(_SCRIPT_TARGET)\n"
         '        elif getattr(mod, "__path__", None) is not None:\n'
-        '            main_spec = importlib.util.find_spec(f"{_IMPORT_NAME}.__main__")\n'
-        "            if main_spec is None:\n"
-        '                raise RuntimeError(f"Executable module fallback {_IMPORT_NAME}.__main__ is missing")\n'
-        '            importlib.import_module(f"{_IMPORT_NAME}.__main__")\n'
+        "            _validate_main_module(_IMPORT_NAME)\n"
         '        print(json.dumps({"ok": True, "slot": slot.name, "package": _PACKAGE, "version": _VERSION, "module_file": getattr(mod, "__file__", None), "script_target": _SCRIPT_TARGET}))\n'
         "        return 0\n"
         "    with _keeper_lease(slot):\n"
