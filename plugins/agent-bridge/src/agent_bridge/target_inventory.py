@@ -377,6 +377,7 @@ async def inventory(
 
     manager = request.app.state.session_manager
     resolver = request.app.state.resolver
+    started = time.monotonic()
     targets: list[dict[str, Any]] = []
     sources: dict[str, Any] = {}
     snapshots = {
@@ -503,6 +504,7 @@ async def inventory(
 
     # This is the ordinary app-owned discovery cache, with its existing freshness
     # and incomplete-source evidence; listing never hydrates or launches targets.
+    sample_offset = time.monotonic() - started
     if local_only:
         from .bridge_observations import local_worktrees
         workspaces = await local_worktrees(request)
@@ -549,4 +551,7 @@ async def inventory(
             in_flight=name == "standalone_session_host"
             and isinstance(host_read, asyncio.Future) and not host_read.done(),
         )
-    return {"version": 1, "targets": targets, "sources": sources}
+    return {
+        "version": 1, "targets": targets, "sources": sources,
+        **({"freshness_sample_offset_s": sample_offset} if source_freshness else {}),
+    }

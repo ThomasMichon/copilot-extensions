@@ -230,6 +230,8 @@ Bridge's 30-second fallback. Native extension observations use a 15-second
 budget and the other immediate local session reads use 30 seconds. The
 coordinator allows for time spent reading and collecting the fleet, so an
 early host's evidence may expire before the aggregate is returned.
+The host's monotonic `freshness_sample_offset_s` discounts time before its
+source ages were sampled, without comparing wall clocks between hosts.
 
 In the worktree source map, only configured, expected local authority counts
 toward that host's completeness; cached foreign contributions or redundant

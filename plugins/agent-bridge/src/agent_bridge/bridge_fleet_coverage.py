@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import OrderedDict
 import sys
 import time
-from typing import Any
+from typing import Any, cast
 
 from .inventory_freshness import utc_now
 
@@ -63,6 +63,9 @@ class CoverageRound:
             return False
         now = time.monotonic()
         elapsed = max(0.0, now - self.started.get(host, now))
+        offset = evidence.get("freshness_sample_offset_s")
+        if type(offset) in (int, float) and 0 <= cast(float, offset) <= elapsed:
+            elapsed -= cast(float, offset)
         sources = evidence["sources"] = {
             name: dict(value) if isinstance(value, dict) else value
             for name, value in sources.items()
@@ -98,13 +101,13 @@ def _age_source(source: object, elapsed: float) -> bool:
     if not isinstance(source, dict):
         return False
     age, budget = source.get("age_seconds"), source.get("budget_s")
-    if (
-        type(age) not in (int, float) or type(budget) not in (int, float)
-        or not 0 <= age <= sys.float_info.max or not 0 < budget <= sys.float_info.max
-    ):
+    if type(age) not in (int, float) or type(budget) not in (int, float):
         return False
-    source["age_seconds"] = age + elapsed
-    if age + elapsed >= budget:
+    age_s, budget_s = cast(float, age), cast(float, budget)
+    if not 0 <= age_s <= sys.float_info.max or not 0 < budget_s <= sys.float_info.max:
+        return False
+    source["age_seconds"] = age_s + elapsed
+    if source["age_seconds"] >= budget_s:
         source["state"] = "refreshing_exceeded" if source.get("in_flight") is True else "exceeded"
         if "freshness" in source:
             source["freshness"] = "stale"

@@ -664,6 +664,7 @@ async def inventory(request: Any, *, local_only: bool = False, **scope: Any) -> 
     report["host"] = host
     if local_only:
         report["source_freshness_version"] = 1
+        report["freshness_sample_offset_s"] = catalog.get("freshness_sample_offset_s")
         report["complete_strict"] = report["complete"] and (
             sources.get("worktrees", {}).get("complete_strict") is not False
         )

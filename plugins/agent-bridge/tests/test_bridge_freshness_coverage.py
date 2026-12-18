@@ -149,8 +149,9 @@ async def test_fleet_separates_unreachable_and_legacy_but_preserves_strict_absen
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("sample_offset", [0.0, 8.0])
 async def test_fleet_age_at_return_can_expire_one_source_without_expiring_another(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, sample_offset: float,
 ) -> None:
     from agent_bridge import bridge_fleet_coverage, bridge_fleet_inventory
 
@@ -162,6 +163,7 @@ async def test_fleet_age_at_return_can_expire_one_source_without_expiring_anothe
     async def remote(host: str) -> dict[str, Any]:
         nonlocal now
         read = fresh_report(host)
+        read["freshness_sample_offset_s"] = sample_offset
         now += 16.0
         return read
 
@@ -171,6 +173,9 @@ async def test_fleet_age_at_return_can_expire_one_source_without_expiring_anothe
     )))
     result = await fleet_inventory(request, ["slow"], coverage=True)
     host = result["sources"]["hosts"]["slow"]
-    assert host["sources"]["extension"]["state"] == "exceeded"
+    assert host["sources"]["extension"]["state"] == (
+        "within_budget" if sample_offset else "exceeded"
+    )
     assert host["sources"]["worktrees"]["sources"]["a"]["state"] == "within_budget"
-    assert not result["complete"] and not result["unreachable_hosts"]
+    assert result["complete"] is bool(sample_offset)
+    assert not result["unreachable_hosts"]
