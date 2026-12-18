@@ -842,7 +842,8 @@ def test_review_round3_sha_gated_checks_human_merge_marker_preservation_and_ghe_
         ResolvedRepoConfig(repo="org/app", protocol="github", perspective="author", api_base="https://forge.example.test/api/v3"),
     )
 
-    # 7. CHANGES_REQUESTED is always vetoed (even on --auto/--consent) and --auto is refused on consent-label repos:
+    # 7. --auto is refused on consent-label repos, --consent signals author readiness without requiring prior review approval,
+    #    and immediate --now merge still vetoes CHANGES_REQUESTED:
     assert cli.main(["merge", "--repo", "org/consent", "--number", "1", "--auto", "--json"]) == 2
     assert "--consent" in json.loads(capsys.readouterr().out)["error"]
 
@@ -853,7 +854,13 @@ def test_review_round3_sha_gated_checks_human_merge_marker_preservation_and_ghe_
             return base
 
     drivers["github"] = _ChangesReqDriver("github")
-    assert cli.main(["merge", "--repo", "org/consent", "--number", "2", "--consent", "--json"]) == 2
+    assert cli.main(["merge", "--repo", "org/consent", "--number", "2", "--consent", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["automerge_label"] == "auto-merge"
+    (home / ".agent-worktrees" / "config.yaml").write_text(
+        yaml.safe_dump({"pr": {"provider": "github", "merge_actor": "submitter-direct"}}),
+        encoding="utf-8",
+    )
+    assert cli.main(["merge", "--repo", "org/direct", "--number", "2", "--now", "--json"]) == 2
     assert "CHANGES_REQUESTED" in json.loads(capsys.readouterr().out)["error"]
 
     # 8. `set --url` updates `repo` from the URL:
@@ -942,8 +949,8 @@ def test_review_round3_sha_gated_checks_human_merge_marker_preservation_and_ghe_
             return base
 
     drivers["github"] = _UnapprovedDriver("github")
-    assert cli.main(["merge", "--repo", "org/consent", "--number", "3", "--consent", "--json"]) == 2
-    assert "approval required" in json.loads(capsys.readouterr().out)["error"]
+    assert cli.main(["merge", "--repo", "org/consent", "--number", "3", "--consent", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["automerge_label"] == "auto-merge"
 
     class _ConflictDriver(_FakeDriver):
         def get_status(self, repo: str, number: int, *, config: Any, token: Any = None) -> dict[str, Any]:
@@ -1035,6 +1042,22 @@ def test_review_round3_sha_gated_checks_human_merge_marker_preservation_and_ghe_
     drivers["gitea"] = _StaleGiteaDriver("gitea")
     assert cli.main([
         "merge", "--repo", "org/consent", "--number", "5", "--consent",
+        "--protocol", "gitea", "--api-base", "https://forge-a.example.test", "--json",
+    ]) == 0
+    assert json.loads(capsys.readouterr().out)["automerge_label"] == "auto-merge"
+    (home / ".agent-worktrees" / "config.yaml").write_text(
+        yaml.safe_dump({
+            "pr": {
+                "provider": "gitea",
+                "api_base": "https://forge-a.example.test",
+                "merge_actor": "submitter-direct",
+                "review_blocking": True,
+            }
+        }),
+        encoding="utf-8",
+    )
+    assert cli.main([
+        "merge", "--repo", "org/direct", "--number", "5", "--now",
         "--protocol", "gitea", "--api-base", "https://forge-a.example.test", "--json",
     ]) == 2
     assert "stale" in json.loads(capsys.readouterr().out)["error"]

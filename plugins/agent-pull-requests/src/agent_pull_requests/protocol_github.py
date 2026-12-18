@@ -53,6 +53,13 @@ from .protocol_base import (
     reject_disallowed_mention,
     resolve_driver_token,
 )
+from .review_request_guard import (
+    GITHUB_CURRENT_HEAD_REVIEWS_QUERY,
+    github_duplicate_review_refusal,
+    no_reviewer_payload,
+    normalize_reviewer_login,
+    requested_review_payload,
+)
 from .repo_config import Protocol, ResolvedRepoConfig, _validate_api_base
 from .watch_contract import PRSnapshot
 
@@ -944,49 +951,35 @@ class GitHubProtocolDriver:
         }
 
     def request_review(
-        self,
-        repo: str,
-        number: int,
-        *,
-        reviewer: str = "",
-        config: ResolvedRepoConfig,
-        token: ResolvedToken | None = None,
+        self, repo: str, number: int, *, reviewer: str = "",
+        config: ResolvedRepoConfig, token: ResolvedToken | None = None,
     ) -> dict[str, Any]:
-        chosen = (reviewer or config.reviewer).strip()
+        chosen = normalize_reviewer_login(reviewer or config.reviewer)
         if not chosen:
-            return {
-                "repo": repo,
-                "number": number,
-                "supported": False,
-                "requested": False,
-                "reviewer": "",
-                "detail": "no reviewer configured for repository",
-                "provider": "github",
-            }
+            return no_reviewer_payload(repo, number, "github")
         login = _AUTOMATED_REVIEWER_LOGINS.get(chosen.lower(), chosen)
         owner, name = parse_repo_slug(repo)
         tok = self._token(config, token)
+        rev_payload = self._graphql(
+            GITHUB_CURRENT_HEAD_REVIEWS_QUERY,
+            {"owner": owner, "name": name, "number": number},
+            config=config, token=tok,
+        )
+        refusal = github_duplicate_review_refusal(
+            rev_payload, repo=repo, number=number, reviewer=login,
+        )
+        if refusal is not None:
+            return refusal
         status, data = self._rest(
-            "POST",
-            f"/repos/{quote(owner, safe='')}/{quote(name, safe='')}/pulls/{number}/requested_reviewers",
-            config=config,
-            token=tok,
-            json_body={"reviewers": [login]},
+            "POST", f"/repos/{quote(owner, safe='')}/{quote(name, safe='')}/pulls/{number}/requested_reviewers",
+            config=config, token=tok, json_body={"reviewers": [login]},
         )
         if status not in (200, 201):
             raise ProtocolError(
                 f"GitHub review request failed (HTTP {status}): {_error_detail(data)}",
-                transient=is_transient_status(status),
-                http_status=status,
+                transient=is_transient_status(status), http_status=status,
             )
-        return {
-            "repo": repo,
-            "number": number,
-            "supported": True,
-            "requested": True,
-            "reviewer": login,
-            "provider": "github",
-        }
+        return requested_review_payload(repo, number, login, "github")
 
 
 __all__ = ["GitHubProtocolDriver", "github_endpoints"]
