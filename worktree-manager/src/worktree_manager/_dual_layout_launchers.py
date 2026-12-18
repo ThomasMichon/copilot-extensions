@@ -395,6 +395,48 @@ def render_stable_launcher(command: str) -> str:
     )
 
 
+def _default_base_python() -> Path:
+    """Return the stable base Python executable rather than a removable venv interpreter."""
+    current = Path(sys.executable)
+    prefix_resolved = Path(sys.prefix).resolve()
+    base_prefix = Path(sys.base_prefix)
+    in_venv = prefix_resolved != base_prefix.resolve()
+    base_raw = getattr(sys, "_base_executable", None)
+    if isinstance(base_raw, str) and base_raw.strip():
+        base_cand = Path(base_raw)
+        if base_cand.is_file() and (
+            not in_venv or not base_cand.resolve().is_relative_to(prefix_resolved)
+        ):
+            if os.name == "nt" and base_cand.name.lower() == "pythonw.exe":
+                console_py = base_cand.parent / "python.exe"
+                if console_py.is_file():
+                    return console_py
+            return base_cand
+    if in_venv:
+        exe_name = (
+            "python.exe"
+            if os.name == "nt" and current.name.lower() == "pythonw.exe"
+            else current.name
+        )
+        base_roots = (Path(sys.base_exec_prefix), base_prefix)
+        rel_candidates = (
+            (Path("python.exe"), Path(exe_name), Path("Scripts") / "python.exe")
+            if os.name == "nt"
+            else (
+                Path("bin") / exe_name,
+                Path("bin") / f"python{sys.version_info.major}.{sys.version_info.minor}",
+                Path("bin") / "python3",
+                Path("bin") / "python",
+            )
+        )
+        for base_root in base_roots:
+            for rel in rel_candidates:
+                cand = base_root / rel
+                if cand.is_file():
+                    return cand
+    return current
+
+
 def render_domain_binstubs(
     command: str,
     runtime_root: Path,
@@ -408,7 +450,7 @@ def render_domain_binstubs(
     plat = host_platform() if platform_name is None else platform_name
     env_var = command.upper().replace("-", "_") + "_ROOT"
     root_posix = runtime_root.as_posix()
-    py_path = Path(sys.executable) if launcher_python is None else launcher_python
+    py_path = _default_base_python() if launcher_python is None else launcher_python
     py_posix = py_path.as_posix()
     sh_body = (
         "#!/usr/bin/env bash\n"

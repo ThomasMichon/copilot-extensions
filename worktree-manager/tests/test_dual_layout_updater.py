@@ -2247,3 +2247,517 @@ def test_stable_launcher_windows_headless_flags_and_interactive_console_preserva
         assert proc.returncode == 5
         assert "HEADLESS-OUT:echo-check" in proc.stdout
         assert "HEADLESS-ERR:echo-check" in proc.stderr
+
+
+# ── Review Round 5 regressions (Findings 1–5) ────────────────────────────
+
+
+@pytest.mark.parametrize("platform_name", ["win32", "linux"])
+def test_generated_binstubs_default_to_stable_base_python_not_manager_venv_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, platform_name: Literal["win32", "linux"],
+) -> None:
+    """Round 5 Finding 1: generated app binstubs MUST default to the stable base Python
+    executable rather than the caller's removable Manager versioned-slot venv interpreter."""
+    import sys as _sys
+    from worktree_manager import _dual_layout_launchers
+
+    # Create simulated stable base Python and removable Manager slot venv Python.
+    base_dir = tmp_path / "managed-python"
+    base_py = (base_dir / "python.exe") if os.name == "nt" else (base_dir / "bin" / "python3")
+    base_py.parent.mkdir(parents=True)
+    base_py.write_bytes(b"base-python")
+
+    slot_venv = tmp_path / ".worktree-manager" / "versions" / "1.0.0" / ".venv"
+    slot_py = (slot_venv / "Scripts" / "python.exe") if os.name == "nt" else (slot_venv / "bin" / "python3")
+    slot_py.parent.mkdir(parents=True)
+    slot_py.write_bytes(b"slot-venv-python")
+
+    runtime_root = tmp_path / "runtime" / ".agent-dispatch"
+
+    # Case A: sys._base_executable points to stable base Python while sys.executable is inside removable slot venv.
+    monkeypatch.setattr(_sys, "executable", str(slot_py))
+    monkeypatch.setattr(_sys, "prefix", str(slot_venv))
+    monkeypatch.setattr(_sys, "base_prefix", str(base_dir))
+    monkeypatch.setattr(_sys, "base_exec_prefix", str(base_dir))
+    monkeypatch.setattr(_sys, "_base_executable", str(base_py), raising=False)
+
+    assert _dual_layout_launchers._default_base_python().resolve() == base_py.resolve()
+    stubs = dual_layout.render_domain_binstubs("agent-dispatch", runtime_root, platform_name=platform_name)
+    for stub_name, body in stubs.items():
+        assert str(slot_venv) not in body and slot_venv.as_posix() not in body, (
+            f"{stub_name} must not depend on removable Manager venv slot"
+        )
+        expected_str = str(base_py).replace("/", "\\") if stub_name.endswith((".cmd", ".ps1")) else base_py.as_posix()
+        assert expected_str in body
+
+    # Case B: sys._base_executable unavailable or points inside venv -> falls back to sys.base_prefix!
+    monkeypatch.setattr(_sys, "_base_executable", str(slot_py), raising=False)
+    assert _dual_layout_launchers._default_base_python().resolve() == base_py.resolve()
+
+    # Pruning the removable Manager slot does not break the resolved base executable path.
+    shutil.rmtree(slot_venv)
+    assert base_py.is_file()
+
+
+def test_delayed_predecessor_retirement_skips_generation_reselected_by_concurrent_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Round 5 Finding 2: delayed predecessor retirement MUST coordinate via runtime_lifecycle_lock
+    and re-check current selection before retiring, skipping retirement when a concurrent rollback
+    has re-selected previous, while never holding .runtime-ops.lock across slow draining."""
+    runtime_root = tmp_path / "runtime" / ".agent-dispatch"
+    bin_dir = tmp_path / "bin"
+    v1, v2, v3 = tmp_path / "v1", tmp_path / "v2", tmp_path / "v3"
+    _make_package(v1, "apps/dispatch", name="agent-dispatch", version="1.0.0", marker="v1")
+    _make_package(v2, "apps/dispatch", name="agent-dispatch", version="2.0.0", marker="v2")
+    _make_package(v3, "apps/dispatch", name="agent-dispatch", version="3.0.0", marker="v3")
+
+    r1 = dual_layout.replace_domain_runtime(v1, "agent-dispatch", runtime_root, bin_dir)
+
+    # Part A: Delay replace_domain_runtime(v2) right before entering runtime_lifecycle_lock for retirement;
+    # execute concurrent rollback_domain_runtime back to r1; resume retirement -> MUST SKIP!
+    real_lifecycle_lock = dual_layout.runtime_lifecycle_lock
+    retire_tid = threading.current_thread().ident
+    delay_entered = threading.Event()
+    rollback_done = threading.Event()
+    delayed_once = False
+    retired_calls: list[str] = []
+
+    def delaying_lifecycle_lock(root: Path, *, timeout: float = 30.0) -> Any:
+        nonlocal delayed_once
+        if not delayed_once and threading.current_thread().ident == retire_tid:
+            delayed_once = True
+            delay_entered.set()
+            assert rollback_done.wait(timeout=30), "concurrent rollback did not finish"
+        return real_lifecycle_lock(root, timeout=timeout)
+
+    monkeypatch.setattr(dual_layout, "runtime_lifecycle_lock", delaying_lifecycle_lock)
+    rb_results: list[dual_layout.RollbackResult] = []
+    rb_errors: list[BaseException] = []
+
+    def run_concurrent_rollback() -> None:
+        try:
+            assert delay_entered.wait(timeout=30), "replace_domain_runtime did not reach retirement"
+            rb_results.append(dual_layout.rollback_domain_runtime("agent-dispatch", runtime_root, bin_dir))
+        except BaseException as exc:
+            rb_errors.append(exc)
+        finally:
+            rollback_done.set()
+
+    rb_thread = threading.Thread(target=run_concurrent_rollback)
+    rb_thread.start()
+    try:
+        r2 = dual_layout.replace_domain_runtime(
+            v2, "agent-dispatch", runtime_root, bin_dir, retire_predecessor=retired_calls.append,
+        )
+    finally:
+        rb_thread.join(timeout=30)
+    monkeypatch.undo()
+
+    assert not rb_errors, rb_errors
+    assert len(rb_results) == 1 and rb_results[0].restored_slot == r1.slot_id
+    assert retired_calls == [], f"re-selected generation {r1.slot_id} must NOT be retired!"
+    assert r2.predecessor_retired is False
+    assert r2.predecessor_warning is not None and "active again" in r2.predecessor_warning
+    assert dual_layout.read_selection(runtime_root).current_slot == r1.slot_id
+    proc1 = _run_host_binstub(bin_dir, "agent-dispatch")
+    assert proc1.returncode == 0 and "v1:1.0.0" in proc1.stdout
+
+    # Part B: While slow retire_predecessor drains r1, .runtime-ops.lock is NOT held (hot-path
+    # launches + leases proceed immediately), AND a concurrent rollback waits until drain completes!
+    drain_entered = threading.Event()
+    drain_release = threading.Event()
+    events: list[str] = []
+
+    def slow_retire(prev_slot: str) -> None:
+        events.append(f"retire-start:{prev_slot}")
+        drain_entered.set()
+        assert drain_release.wait(timeout=30)
+        events.append(f"retire-end:{prev_slot}")
+
+    r3_holder: list[dual_layout.ReplacementResult] = []
+    r3_err: list[BaseException] = []
+
+    def run_replace_v3() -> None:
+        try:
+            r3_holder.append(dual_layout.replace_domain_runtime(
+                v3, "agent-dispatch", runtime_root, bin_dir, retire_predecessor=slow_retire,
+            ))
+        except BaseException as exc:
+            r3_err.append(exc)
+
+    rep_thread = threading.Thread(target=run_replace_v3)
+    rep_thread.start()
+    assert drain_entered.wait(timeout=30)
+
+    # Hot-path lock, lease acquisition, and binstub execution MUST NOT block during draining!
+    with dual_layout.runtime_operation_lock(runtime_root, timeout=1.0):
+        pass
+    active_now = dual_layout.read_selection(runtime_root).current_slot
+    assert active_now is not None and active_now.startswith("3.0.0-")
+    with dual_layout.acquire_slot_lease(runtime_root, active_now):
+        pass
+    proc3 = _run_host_binstub(bin_dir, "agent-dispatch")
+    assert proc3.returncode == 0 and "v3:3.0.0" in proc3.stdout
+
+    # Launch concurrent rollback while drain is paused -> rollback MUST wait until drain finishes!
+    rb2_done = threading.Event()
+    rb2_err: list[BaseException] = []
+
+    def run_rb_during_drain() -> None:
+        try:
+            res = dual_layout.rollback_domain_runtime("agent-dispatch", runtime_root, bin_dir)
+            events.append(f"rollback-done:{res.restored_slot}")
+        except BaseException as exc:
+            rb2_err.append(exc)
+        finally:
+            rb2_done.set()
+
+    rb2_thread = threading.Thread(target=run_rb_during_drain)
+    rb2_thread.start()
+    assert not rb2_done.wait(timeout=0.3), "rollback must serialize behind active retirement drain"
+
+    drain_release.set()
+    rep_thread.join(timeout=30)
+    rb2_thread.join(timeout=30)
+    assert not r3_err and not rb2_err
+    assert events == [f"retire-start:{r1.slot_id}", f"retire-end:{r1.slot_id}", f"rollback-done:{r1.slot_id}"]
+    assert dual_layout.read_selection(runtime_root).current_slot == r1.slot_id
+
+
+def test_overlapping_local_dependency_closure_reuses_verified_descendant_and_fails_on_drift(
+    tmp_path: Path,
+) -> None:
+    """Round 5 Finding 3: recursive closures containing overlapping directories such as
+    libs/helper AND libs/helper/libs/nested MUST verify hash equality, reuse the already-copied
+    descendant without FileExistsError, retain it as an install target, and fail closed on drift."""
+    from worktree_manager import _dual_layout_deps
+
+    repo = tmp_path / "repo"
+    helper = repo / "libs" / "helper"
+    nested = helper / "libs" / "nested"
+
+    (nested / "src" / "nested_lib").mkdir(parents=True)
+    (nested / "src" / "nested_lib" / "__init__.py").write_text('NESTED = "nested-ok"\n', encoding="utf-8")
+    (nested / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["hatchling"]\nbuild-backend = "hatchling.build"\n'
+        '[project]\nname = "nested-lib"\nversion = "0.1.0"\n'
+        '[tool.hatch.build.targets.wheel]\npackages = ["src/nested_lib"]\n',
+        encoding="utf-8",
+    )
+
+    (helper / "src" / "helper_lib").mkdir(parents=True)
+    (helper / "src" / "helper_lib" / "__init__.py").write_text(
+        "import nested_lib\nVALUE = f'helper+{nested_lib.NESTED}'\n",
+        encoding="utf-8",
+    )
+    (helper / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["hatchling"]\nbuild-backend = "hatchling.build"\n'
+        '[project]\nname = "helper-lib"\nversion = "0.1.0"\n'
+        'dependencies = ["nested-lib"]\n'
+        '[tool.uv.sources]\nnested-lib = { path = "libs/nested", editable = true }\n'
+        '[tool.hatch.build.targets.wheel]\npackages = ["src/helper_lib"]\n',
+        encoding="utf-8",
+    )
+
+    app = repo / "apps" / "dispatch"
+    (app / "src" / "agent_dispatch").mkdir(parents=True)
+    (app / "src" / "agent_dispatch" / "__init__.py").write_text(
+        "import helper_lib, nested_lib\n"
+        "def main() -> int:\n"
+        "    print(f'{helper_lib.VALUE}|{nested_lib.NESTED}')\n"
+        "    return 0\n",
+        encoding="utf-8",
+    )
+    (app / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["hatchling"]\nbuild-backend = "hatchling.build"\n'
+        '[project]\nname = "agent-dispatch"\nversion = "1.0.0"\n'
+        'dependencies = ["helper-lib", "nested-lib"]\n'
+        '[project.scripts]\nagent-dispatch = "agent_dispatch:main"\n'
+        '[tool.uv.sources]\n'
+        'helper-lib = { path = "../../libs/helper", editable = true }\n'
+        'nested-lib = { path = "../../libs/helper/libs/nested", editable = true }\n'
+        '[tool.hatch.build.targets.wheel]\npackages = ["src/agent_dispatch"]\n',
+        encoding="utf-8",
+    )
+
+    resolved = dual_layout.resolve_domain_source(repo, "agent-dispatch")
+    assert resolved is not None
+    assert [rel for rel, _ in resolved.local_dependencies] == [
+        "libs/helper",
+        "libs/helper/libs/nested",
+    ]
+
+    # End-to-end install MUST succeed without FileExistsError and execute both libs!
+    runtime_root = tmp_path / "runtime" / ".agent-dispatch"
+    bin_dir = tmp_path / "bin"
+    res = dual_layout.replace_domain_runtime(repo, "agent-dispatch", runtime_root, bin_dir)
+    assert dual_layout.slot_is_complete(runtime_root, res.slot_id)
+    proc = _run_host_binstub(bin_dir, "agent-dispatch")
+    assert proc.returncode == 0, proc.stderr
+    assert "helper+nested-ok|nested-ok" in proc.stdout
+
+    # Drift check: if the frozen staged child differs from the parent's nested copy, MUST fail closed!
+    staging_drift = tmp_path / "staging-drift"
+    _dual_layout_fs.copy_ordinary_tree(app, staging_drift)
+    staged = _dual_layout_deps.stage_local_dependencies(staging_drift, resolved.local_dependencies)
+    staged_map = dict(staged)
+    (staged_map["libs/helper/libs/nested"] / "src" / "nested_lib" / "__init__.py").write_text(
+        'NESTED = "drifted"\n', encoding="utf-8",
+    )
+    build_root = tmp_path / "build-drift"
+    ctx_primary = build_root / "apps" / "dispatch"
+    _dual_layout_fs.copy_ordinary_tree(staging_drift, ctx_primary, ignore_dir_names=_dual_layout_fs.DEFAULT_IGNORE_DIRS | {".local-deps"})
+    with pytest.raises(RuntimeError, match="drifted"):
+        _dual_layout_deps._materialize_build_closure(build_root, ctx_primary, staged)
+
+
+def _write_valid_wheel(dest: Path, *, dist_name: str, pkg_name: str, version: str, body: str) -> Path:
+    import base64 as _base64
+    import hashlib as _hashlib
+    import zipfile as _zipfile
+
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dist_info = f"{pkg_name}-{version}.dist-info"
+    members = {
+        f"{pkg_name}/__init__.py": body.encode("utf-8"),
+        f"{dist_info}/METADATA": (
+            f"Metadata-Version: 2.1\nName: {dist_name}\nVersion: {version}\n"
+        ).encode("utf-8"),
+        f"{dist_info}/WHEEL": (
+            "Wheel-Version: 1.0\nGenerator: dual-layout-test\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
+        ).encode("utf-8"),
+    }
+    record_lines: list[str] = []
+    for name, payload in members.items():
+        digest = _base64.urlsafe_b64encode(_hashlib.sha256(payload).digest()).rstrip(b"=").decode("ascii")
+        record_lines.append(f"{name},sha256={digest},{len(payload)}\n")
+    record_lines.append(f"{dist_info}/RECORD,,\n")
+    members[f"{dist_info}/RECORD"] = "".join(record_lines).encode("utf-8")
+
+    with _zipfile.ZipFile(dest, "w", compression=_zipfile.ZIP_DEFLATED) as zf:
+        for name, payload in members.items():
+            zf.writestr(name, payload)
+    return dest
+
+
+def test_external_and_standalone_local_wheels_install_via_closed_wheel_policy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Round 5 Finding 4: external AND standalone local wheels referenced via tool.uv.sources
+    MUST install end-to-end through supported closed-wheel admission (retain_closed_wheel_install)
+    without failing dependency-policy validation or silently dropping wheel files."""
+    policy = _dual_layout_runtime._load_installer_dependency_policy()
+    closed_wheel_calls: list[list[str]] = []
+    real_retain_closed = policy.retain_closed_wheel_install
+
+    from contextlib import contextmanager as _cm
+
+    @_cm
+    def spy_retain_closed(uv: str, snapshot: Any, *, python: Path, env: dict[str, str] | None = None) -> Any:
+        closed_wheel_calls.append(sorted(snapshot.paths.keys()))
+        with real_retain_closed(uv, snapshot, python=python, env=env) as tx:
+            yield tx
+
+    monkeypatch.setattr(policy, "retain_closed_wheel_install", spy_retain_closed)
+
+    # Part A: External local wheel in repo/vendor/ referenced from repo/apps/dispatch (staged_closure branch).
+    repo = tmp_path / "repo"
+    whl_name = "demo_wheel-1.2.3-py3-none-any.whl"
+    _write_valid_wheel(
+        repo / "vendor" / whl_name,
+        dist_name="demo-wheel",
+        pkg_name="demo_wheel",
+        version="1.2.3",
+        body='WHEEL_TAG = "closed-wheel-external-ok"\n',
+    )
+    app = repo / "apps" / "dispatch"
+    (app / "src" / "agent_dispatch").mkdir(parents=True)
+    (app / "src" / "agent_dispatch" / "__init__.py").write_text(
+        "import demo_wheel\n"
+        "def main() -> int:\n"
+        "    print(demo_wheel.WHEEL_TAG)\n"
+        "    return 0\n",
+        encoding="utf-8",
+    )
+    (app / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["hatchling"]\nbuild-backend = "hatchling.build"\n'
+        '[project]\nname = "agent-dispatch"\nversion = "1.0.0"\n'
+        'dependencies = ["demo-wheel"]\n'
+        '[project.scripts]\nagent-dispatch = "agent_dispatch:main"\n'
+        f'[tool.uv.sources]\ndemo-wheel = {{ path = "../../vendor/{whl_name}" }}\n'
+        '[tool.hatch.build.targets.wheel]\npackages = ["src/agent_dispatch"]\n',
+        encoding="utf-8",
+    )
+
+    runtime_a = tmp_path / "runtime-a" / ".agent-dispatch"
+    bin_a = tmp_path / "bin-a"
+    res_a = dual_layout.replace_domain_runtime(repo, "agent-dispatch", runtime_a, bin_a)
+    assert dual_layout.slot_is_complete(runtime_a, res_a.slot_id)
+    assert closed_wheel_calls == [[whl_name]]
+    proc_a = _run_host_binstub(bin_a, "agent-dispatch")
+    assert proc_a.returncode == 0, proc_a.stderr
+    assert "closed-wheel-external-ok" in proc_a.stdout
+
+    # Part B: Internal local wheel inside standalone package (fallback branch, previously filtered out!).
+    standalone = tmp_path / "standalone-dispatch"
+    _write_valid_wheel(
+        standalone / "vendor" / whl_name,
+        dist_name="demo-wheel",
+        pkg_name="demo_wheel",
+        version="1.2.3",
+        body='WHEEL_TAG = "closed-wheel-standalone-ok"\n',
+    )
+    (standalone / "src" / "agent_dispatch").mkdir(parents=True)
+    (standalone / "src" / "agent_dispatch" / "__init__.py").write_text(
+        "import demo_wheel\n"
+        "def main() -> int:\n"
+        "    print(demo_wheel.WHEEL_TAG)\n"
+        "    return 0\n",
+        encoding="utf-8",
+    )
+    (standalone / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["hatchling"]\nbuild-backend = "hatchling.build"\n'
+        '[project]\nname = "agent-dispatch"\nversion = "1.0.0"\n'
+        'dependencies = ["demo-wheel"]\n'
+        '[project.scripts]\nagent-dispatch = "agent_dispatch:main"\n'
+        f'[tool.uv.sources]\ndemo-wheel = {{ path = "vendor/{whl_name}" }}\n'
+        '[tool.hatch.build.targets.wheel]\npackages = ["src/agent_dispatch"]\n',
+        encoding="utf-8",
+    )
+
+    runtime_b = tmp_path / "runtime-b" / ".agent-dispatch"
+    bin_b = tmp_path / "bin-b"
+    res_b = dual_layout.replace_domain_runtime(standalone, "agent-dispatch", runtime_b, bin_b)
+    assert res_b.layout == "standalone"
+    assert dual_layout.slot_is_complete(runtime_b, res_b.slot_id)
+    assert closed_wheel_calls == [[whl_name], [whl_name]]
+    proc_b = _run_host_binstub(bin_b, "agent-dispatch")
+    assert proc_b.returncode == 0, proc_b.stderr
+    assert "closed-wheel-standalone-ok" in proc_b.stdout
+
+
+def test_legacy_rollback_rejects_broken_cli_or_broken_retained_bootstrap_despite_importable_package(
+    tmp_path: Path,
+) -> None:
+    """Round 5 Finding 5: legacy rollback qualification MUST validate the actual CLI execution
+    path (console-script target / __main__ / retained runtime_launcher.py bootstrap), rejecting
+    a slot whose __init__.py imports cleanly while its CLI or retained bootstrap is broken."""
+    import hashlib as _hashlib
+    import json as _json
+
+    runtime_root = tmp_path / "runtime" / ".agent-dispatch"
+    bin_dir = tmp_path / "bin"
+    legacy_slot_id = "1.0.0"
+    legacy_slot = runtime_root / "versions" / legacy_slot_id
+
+    v1_src = tmp_path / "legacy-v1-src"
+    pkg = _make_package(
+        v1_src, "plugins/agent-dispatch", name="agent-dispatch", version="1.0.0", marker="legacy-cli",
+    )
+    (pkg / "src" / "agent_dispatch" / "__init__.py").write_text("PACKAGE_OK = True\n", encoding="utf-8")
+    (pkg / "src" / "agent_dispatch" / "cli.py").write_text(
+        'def main() -> int:\n    print("legacy-cli:1.0.0")\n    return 0\n',
+        encoding="utf-8",
+    )
+    (pkg / "src" / "agent_dispatch" / "__main__.py").write_text(
+        "from agent_dispatch.cli import main\nif __name__ == '__main__':\n    raise SystemExit(main())\n",
+        encoding="utf-8",
+    )
+    (pkg / "pyproject.toml").write_text(
+        '[project]\nname = "agent-dispatch"\nversion = "1.0.0"\n'
+        '[project.scripts]\nagent-dispatch = "agent_dispatch.cli:main"\n',
+        encoding="utf-8",
+    )
+
+    resolved_v1 = dual_layout.resolve_domain_source(v1_src, "agent-dispatch")
+    assert resolved_v1 is not None
+    _dual_layout_fs.copy_ordinary_tree(resolved_v1.path, legacy_slot)
+    _dual_layout_runtime.build_slot_runtime(
+        legacy_slot, resolved_v1, "agent-dispatch", _dual_layout_runtime.host_platform(),
+    )
+    shutil.rmtree(legacy_slot / ".runtime-bootstrap", ignore_errors=True)
+    (legacy_slot / "pyproject.toml").unlink()
+    payload_hash = _hashlib.sha256(b"legacy-cli-1.0.0").hexdigest()
+    legacy_receipt = {
+        "version": legacy_slot_id,
+        "completed_at": "2026-01-01T00:00:00Z",
+        "pid": os.getpid(),
+        "payload_hash": payload_hash,
+    }
+    (legacy_slot / dual_layout.COMPLETE_MARKER).write_text(_json.dumps(legacy_receipt), encoding="utf-8")
+    (runtime_root / dual_layout.CURRENT_MARKER).write_text(f"{legacy_slot_id}\n", encoding="utf-8")
+
+    # Upgrade to healthy v2.0.0 so legacy 1.0.0 becomes rollback anchor.
+    v2_src = tmp_path / "v2-src"
+    _make_package(v2_src, "apps/dispatch", name="agent-dispatch", version="2.0.0", marker="v2")
+    r2 = dual_layout.replace_domain_runtime(v2_src, "agent-dispatch", runtime_root, bin_dir)
+    assert dual_layout.read_selection(runtime_root).rollback_slot == legacy_slot_id
+
+    installed_pkgs = list((legacy_slot / ".venv").rglob("site-packages/agent_dispatch"))
+    assert installed_pkgs, "expected installed agent_dispatch in legacy venv"
+    installed_pkg = installed_pkgs[0]
+
+    # Case 1: Break console-script CLI module while leaving __init__.py 100% importable!
+    cli_py = installed_pkg / "cli.py"
+    orig_cli = cli_py.read_text(encoding="utf-8")
+    cli_py.write_text("raise ImportError('broken legacy cli entrypoint')\n", encoding="utf-8")
+
+    # Sanity check: plain `import agent_dispatch` STILL succeeds!
+    py_exe = _dual_layout_runtime.legacy_slot_python(legacy_slot)
+    assert py_exe is not None
+    plain_imp = subprocess.run(
+        [str(py_exe), "-I", "-c", "import agent_dispatch; assert agent_dispatch.PACKAGE_OK"],
+        capture_output=True, text=True, check=False,
+    )
+    assert plain_imp.returncode == 0, plain_imp.stderr
+
+    # Rollback MUST REJECT the broken legacy slot and keep r2 active!
+    with pytest.raises(RuntimeError, match="Legacy rollback readiness entrypoint probe"):
+        dual_layout.rollback_domain_runtime("agent-dispatch", runtime_root, bin_dir)
+    assert dual_layout.read_selection(runtime_root).current_slot == r2.slot_id
+
+    # Case 2: Install retained .runtime-bootstrap/runtime_launcher.py, restore cli.py,
+    # then break __main__.py while keeping __init__.py importable -> rollback MUST REJECT!
+    cli_py.write_text(orig_cli, encoding="utf-8")
+    bootstrap_dir = legacy_slot / ".runtime-bootstrap"
+    bootstrap_dir.mkdir(exist_ok=True)
+    for helper_name in (
+        "runtime_launcher.py",
+        "versioned_runtime.py",
+        "versioned_runtime_leases.py",
+        "versioned_runtime_source.py",
+        "versioned_runtime_identity.py",
+        "versioned_runtime_fingerprint.py",
+        "versioned_runtime_construction.py",
+        "versioned_runtime_publication.py",
+        "versioned_runtime_cache.py",
+        "daemon_instance_runtime.pyz",
+    ):
+        shutil.copyfile(_SCRIPTS_DIR / helper_name, bootstrap_dir / helper_name)
+
+    main_py = installed_pkg / "__main__.py"
+    orig_main = main_py.read_text(encoding="utf-8")
+    main_py.write_text("from agent_dispatch.missing_module import nope\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="Legacy rollback readiness entrypoint probe"):
+        dual_layout.rollback_domain_runtime("agent-dispatch", runtime_root, bin_dir)
+    assert dual_layout.read_selection(runtime_root).current_slot == r2.slot_id
+
+    # Case 3: Restore __main__.py, then break retained .runtime-bootstrap/runtime_launcher.py
+    # while package & CLI are intact -> rollback MUST REJECT!
+    main_py.write_text(orig_main, encoding="utf-8")
+    (bootstrap_dir / "runtime_launcher.py").write_text(
+        "raise RuntimeError('corrupt retained bootstrap')\n", encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="Legacy rollback readiness entrypoint probe"):
+        dual_layout.rollback_domain_runtime("agent-dispatch", runtime_root, bin_dir)
+    assert dual_layout.read_selection(runtime_root).current_slot == r2.slot_id
+
+    # Case 4: Restore intact runtime_launcher.py -> rollback SUCCEEDS and executes cleanly!
+    shutil.copyfile(_SCRIPTS_DIR / "runtime_launcher.py", bootstrap_dir / "runtime_launcher.py")
+    rolled = dual_layout.rollback_domain_runtime("agent-dispatch", runtime_root, bin_dir)
+    assert rolled.restored_slot == legacy_slot_id
+    proc = _run_host_binstub(bin_dir, "agent-dispatch")
+    assert proc.returncode == 0, proc.stderr
+    assert "legacy-cli:1.0.0" in proc.stdout
+

@@ -56,6 +56,7 @@ from ._dual_layout_fs import (
     remove_ordinary_tree,
     replace_dir_atomic,
     restore_files as _restore_launcher_targets,
+    runtime_lifecycle_lock,
     runtime_operation_lock,
     snapshot_files as _snapshot_files,
     stage_lock_is_active,
@@ -134,6 +135,7 @@ __all__ = [
     "resolve_domain_source",
     "resolve_install_entrypoint",
     "rollback_domain_runtime",
+    "runtime_lifecycle_lock",
     "runtime_operation_lock",
     "slot_is_complete",
     "slot_matches_source",
@@ -571,31 +573,32 @@ def replace_domain_runtime(
     if reuse_slot_id is not None and reuse_receipt is not None and reuse_lease is not None:
         reuse_lock, reuse_lease_path = reuse_lease
         try:
-            reuse_ready = False
-            try:
-                verify_slot_readiness(
-                    versions_dir / reuse_slot_id,
-                    built=_built_from_receipt(reuse_receipt),
-                    platform_name=plat,
-                    extra_probe=readiness_check,
-                )
-                reuse_ready = True
-            except Exception:
-                # Failed reuse qualification is a cache miss; stage a fresh repair generation.
+            with runtime_lifecycle_lock(runtime_root):
                 reuse_ready = False
-            if reuse_ready:
-                with runtime_operation_lock(runtime_root):
-                    if slot_matches_source(runtime_root, reuse_slot_id, resolved):
-                        selection = read_incumbent_selection(runtime_root)
-                        previous = selection.current_slot
-                        next_rollback = _select_next_rollback(runtime_root, selection, reuse_slot_id)
-                        binstubs = _publish_binstubs_and_selection(
-                            command, runtime_root, bin_dir,
-                            slot_id=reuse_slot_id, rollback_slot=next_rollback, platform_name=plat,
-                        )
-                        slot_id = reuse_slot_id
-                        slot = versions_dir / slot_id
-                        published = True
+                try:
+                    verify_slot_readiness(
+                        versions_dir / reuse_slot_id,
+                        built=_built_from_receipt(reuse_receipt),
+                        platform_name=plat,
+                        extra_probe=readiness_check,
+                    )
+                    reuse_ready = True
+                except Exception:
+                    # Failed reuse qualification is a cache miss; stage a fresh repair generation.
+                    reuse_ready = False
+                if reuse_ready:
+                    with runtime_operation_lock(runtime_root):
+                        if slot_matches_source(runtime_root, reuse_slot_id, resolved):
+                            selection = read_incumbent_selection(runtime_root)
+                            previous = selection.current_slot
+                            next_rollback = _select_next_rollback(runtime_root, selection, reuse_slot_id)
+                            binstubs = _publish_binstubs_and_selection(
+                                command, runtime_root, bin_dir,
+                                slot_id=reuse_slot_id, rollback_slot=next_rollback, platform_name=plat,
+                            )
+                            slot_id = reuse_slot_id
+                            slot = versions_dir / slot_id
+                            published = True
         finally:
             _close_slot_lease(reuse_lock, reuse_lease_path)
 
@@ -682,7 +685,16 @@ def replace_domain_runtime(
     predecessor_warning: str | None = None
     if previous is not None and previous != slot_id and retire_predecessor is not None:
         try:
-            retire_predecessor(previous)
+            with runtime_lifecycle_lock(runtime_root):
+                with runtime_operation_lock(runtime_root):
+                    current_now = read_incumbent_selection(runtime_root).current_slot
+                if current_now == previous:
+                    predecessor_retired = False
+                    predecessor_warning = (
+                        f"Predecessor {previous} retirement skipped: generation is active again"
+                    )
+                else:
+                    retire_predecessor(previous)
         except Exception as exc:  # best-effort retirement never fails an active incoming slot
             predecessor_retired = False
             predecessor_warning = f"Predecessor {previous} retirement deferred: {exc}"
@@ -717,74 +729,75 @@ def rollback_domain_runtime(
     domain = normalize_domain_id(identifier)
     command = command_name_for_domain(domain)
 
-    with runtime_operation_lock(runtime_root):
-        selection = read_selection(runtime_root)
-        expected_current = selection.current_slot
-        candidate = (
-            _validate_slot_id(target_slot)
-            if target_slot is not None
-            else selection.rollback_slot
-        )
-        if candidate is None or not slot_is_complete(runtime_root, candidate):
-            raise RuntimeError(f"No complete rollback generation available for {domain}")
-        slot = runtime_root / "versions" / candidate
-        receipt = read_slot_receipt(slot)
-        if receipt is None:
-            raise RuntimeError(f"Rollback slot receipt is unavailable: {candidate}")
-        lease_lock, lease_path = _open_slot_lease_locked(runtime_root, candidate)
-
-    try:
-        if _is_legacy_receipt(receipt):
-            verify_legacy_slot_readiness(
-                slot,
-                command=command,
-                platform_name=plat,
-                extra_probe=readiness_check,
-            )
-        else:
-            verify_slot_readiness(
-                slot,
-                built=_built_from_receipt(receipt),
-                platform_name=plat,
-                extra_probe=readiness_check,
-            )
+    with runtime_lifecycle_lock(runtime_root):
         with runtime_operation_lock(runtime_root):
-            latest_selection = read_selection(runtime_root)
-            if latest_selection.current_slot != expected_current:
-                raise RuntimeError(
-                    f"Active selection changed during rollback verification: "
-                    f"expected {expected_current!r}, found {latest_selection.current_slot!r}"
+            selection = read_selection(runtime_root)
+            expected_current = selection.current_slot
+            candidate = (
+                _validate_slot_id(target_slot)
+                if target_slot is not None
+                else selection.rollback_slot
+            )
+            if candidate is None or not slot_is_complete(runtime_root, candidate):
+                raise RuntimeError(f"No complete rollback generation available for {domain}")
+            slot = runtime_root / "versions" / candidate
+            receipt = read_slot_receipt(slot)
+            if receipt is None:
+                raise RuntimeError(f"Rollback slot receipt is unavailable: {candidate}")
+            lease_lock, lease_path = _open_slot_lease_locked(runtime_root, candidate)
+
+        try:
+            if _is_legacy_receipt(receipt):
+                verify_legacy_slot_readiness(
+                    slot,
+                    command=command,
+                    platform_name=plat,
+                    extra_probe=readiness_check,
                 )
-            if target_slot is None and latest_selection.rollback_slot != candidate:
-                raise RuntimeError(
-                    f"Rollback target changed during rollback verification: "
-                    f"expected {candidate!r}, found {latest_selection.rollback_slot!r}"
+            else:
+                verify_slot_readiness(
+                    slot,
+                    built=_built_from_receipt(receipt),
+                    platform_name=plat,
+                    extra_probe=readiness_check,
                 )
-            if not slot_is_complete(runtime_root, candidate):
-                raise RuntimeError(f"Rollback candidate is no longer complete: {candidate}")
-            is_legacy = _is_legacy_receipt(receipt)
-            restored_layout = "legacy" if is_legacy else str(receipt.get("layout", "unknown"))
-            restored_version = str(
-                receipt.get("version", candidate)
-                if is_legacy
-                else receipt.get("runtime_version", candidate)
-            )
-            next_rollback = _select_next_rollback(runtime_root, latest_selection, candidate)
-            binstubs = _publish_binstubs_and_selection(
-                command, runtime_root, bin_dir,
-                slot_id=candidate, rollback_slot=next_rollback, platform_name=plat,
-            )
-            return RollbackResult(
-                domain=domain,
-                restored_slot=candidate,
-                restored_version=restored_version,
-                restored_layout=restored_layout,
-                previous_slot=expected_current,
-                slot=slot,
-                binstubs=binstubs,
-            )
-    finally:
-        _close_slot_lease(lease_lock, lease_path)
+            with runtime_operation_lock(runtime_root):
+                latest_selection = read_selection(runtime_root)
+                if latest_selection.current_slot != expected_current:
+                    raise RuntimeError(
+                        f"Active selection changed during rollback verification: "
+                        f"expected {expected_current!r}, found {latest_selection.current_slot!r}"
+                    )
+                if target_slot is None and latest_selection.rollback_slot != candidate:
+                    raise RuntimeError(
+                        f"Rollback target changed during rollback verification: "
+                        f"expected {candidate!r}, found {latest_selection.rollback_slot!r}"
+                    )
+                if not slot_is_complete(runtime_root, candidate):
+                    raise RuntimeError(f"Rollback candidate is no longer complete: {candidate}")
+                is_legacy = _is_legacy_receipt(receipt)
+                restored_layout = "legacy" if is_legacy else str(receipt.get("layout", "unknown"))
+                restored_version = str(
+                    receipt.get("version", candidate)
+                    if is_legacy
+                    else receipt.get("runtime_version", candidate)
+                )
+                next_rollback = _select_next_rollback(runtime_root, latest_selection, candidate)
+                binstubs = _publish_binstubs_and_selection(
+                    command, runtime_root, bin_dir,
+                    slot_id=candidate, rollback_slot=next_rollback, platform_name=plat,
+                )
+                return RollbackResult(
+                    domain=domain,
+                    restored_slot=candidate,
+                    restored_version=restored_version,
+                    restored_layout=restored_layout,
+                    previous_slot=expected_current,
+                    slot=slot,
+                    binstubs=binstubs,
+                )
+        finally:
+            _close_slot_lease(lease_lock, lease_path)
 
 
 def prune_retired_slots(runtime_root: Path) -> CleanupResult:

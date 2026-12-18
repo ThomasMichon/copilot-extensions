@@ -16,6 +16,7 @@ from single_instance_lease import OperationLock, OperationLockedError
 
 _REPARSE_POINT_FLAG = 0x400  # Windows FILE_ATTRIBUTE_REPARSE_POINT
 _OPS_LOCK_NAME = ".runtime-ops.lock"
+_LIFECYCLE_LOCK_NAME = ".runtime-lifecycle.lock"
 LEASE_SCHEMA = "copilot-extensions.dual-layout-lease"
 
 DEFAULT_IGNORE_DIRS: frozenset[str] = frozenset({
@@ -372,6 +373,20 @@ def runtime_operation_lock(runtime_root: Path, *, timeout: float = 30.0) -> Iter
         lock.release()
 
 
+@contextmanager
+def runtime_lifecycle_lock(runtime_root: Path, *, timeout: float = 30.0) -> Iterator[OperationLock]:
+    """Serialize slow slot lifecycle transitions (rollback, reuse, retirement) outside ops lock."""
+    check_ordinary_path(runtime_root)
+    runtime_root.mkdir(parents=True, exist_ok=True)
+    lock_path = runtime_root.resolve() / _LIFECYCLE_LOCK_NAME
+    check_ordinary_path(lock_path, root=runtime_root)
+    lock = _acquire_lock_with_timeout(lock_path, timeout=timeout)
+    try:
+        yield lock
+    finally:
+        lock.release()
+
+
 def acquire_stage_lock(staging_root: Path, stage_name: str) -> OperationLock:
     """Acquire a non-blocking OS lock protecting an active staging directory from pruning."""
     check_ordinary_path(staging_root)
@@ -417,11 +432,14 @@ def open_slot_lease_locked(runtime_root: Path, slot_id: str, *, leases_dir_name:
 
 
 def close_slot_lease(lock: OperationLock, lease_path: Path) -> None:
-    """Release and unlink an OS-locked keeper lease."""
+    """Release and best-effort unlink an OS-locked keeper lease."""
     try:
         lock.release()
     finally:
-        lease_path.unlink(missing_ok=True)
+        try:
+            lease_path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def snapshot_files(targets: list[Path]) -> list[tuple[Path, bytes | None, int]]:
@@ -480,6 +498,10 @@ def live_leased_slots(
     slot_re = _re.compile(slot_id_pattern)
     active: set[str] = set()
     for entry in sorted(leases.iterdir()):
+        if entry.name.startswith(".") and entry.name.endswith(".tmp"):
+            if is_link_or_reparse_point(entry):
+                raise ValueError(f"Dual-layout path must not traverse links or reparse points: {entry}")
+            continue
         check_ordinary_path(entry, root=leases)
         try:
             is_file = entry.is_file()
