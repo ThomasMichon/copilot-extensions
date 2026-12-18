@@ -384,3 +384,108 @@ def test_cli_live_branch_preserves_owned_answer_and_permission_boundaries(
     with pytest.raises(SystemExit) as exc:
         _cmd_answer(args)
     assert exc.value.code == 2
+
+
+def test_question_poll_triggers_history_backfill_after_bridge_restart(api: SimpleNamespace) -> None:
+    from agent_bridge.live_backfill import HistoryBackfill, REPLAY_HISTORY_CONTROL
+    from agent_bridge.live_representation import LiveEventStore
+
+    api.state.live_event_store = LiveEventStore()
+    api.state.history_backfill = HistoryBackfill(started_at=time.time() + 10.0)
+    assert api.client.post(BASE + "/poll", json=observation()).status_code == 200
+    rows = api.db.execute_read(
+        "SELECT kind FROM live_messages WHERE session_id=? AND kind=?",
+        ("native-1", REPLAY_HISTORY_CONTROL),
+    )
+    assert len(rows) == 1
+
+
+def test_cli_answer_routes_tool_call_id_to_exact_live_session_after_owned_404(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from agent_bridge import __main__ as core
+    from agent_bridge.session_lifecycle_cli import _cmd_answer
+
+    client = MagicMock()
+    client.answer_ask_user.side_effect = BridgeClientError(404, "Session native-1 not found")
+    client.live_questions.return_value = {
+        "session_id": "native-1",
+        "availability": "available",
+        "generation": "extension-2",
+        "requests": [{
+            "request_id": "req-live-1",
+            "tool_call_id": "call-live-1",
+            "family": "elicitation",
+            "answerable": True,
+        }],
+    }
+    client.answer_live_question.return_value = {"accepted": True, "state": "accepted", "answer_id": 42}
+    monkeypatch.setattr(core, "_get_client", lambda **_: client)
+    monkeypatch.setattr(core, "_caller_id_for", lambda _: "controller")
+    monkeypatch.setattr(core, "_live_sender_label", lambda _: "fleet-steward")
+    args = core.build_parser().parse_args([
+        "answer", "native-1", "--tool-call-id", "call-live-1", "--field", "color=blue",
+    ])
+    _cmd_answer(args)
+    out = json.loads(capsys.readouterr().out)
+    assert out["accepted"] is True
+    client.answer_live_question.assert_called_once_with(
+        "native-1",
+        "req-live-1",
+        "extension-2",
+        {"color": "blue"},
+        family="elicitation",
+        sender="fleet-steward",
+        action="accept",
+    )
+
+
+def test_live_question_snapshot_recovers_attention_after_bridge_restart(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """After a bridge restart clears in-memory history, a fresh native question
+    poll immediately restores input_required/available on attention/current."""
+    from agent_bridge.app import create_app
+    from agent_bridge.models import ServiceConfig
+
+    monkeypatch.setenv("AGENT_WORKTREES_PROJECTS_YAML", str(tmp_path / "nonexistent-projects.yaml"))
+    app = create_app(
+        config=ServiceConfig(port=0, bind="127.0.0.1", db_path=str(tmp_path / "test.db")),
+        token="synthetic-secret",
+    )
+    scheme = "Bear" + "er "
+    with TestClient(app, headers={"Authorization": scheme + "synthetic-secret"}) as client:
+        reg = client.post("/api/v1/live-sessions", json={
+            "session_id": "live-1", "machine": "host", "cwd": "/wt", "worktree_id": "wt-live",
+            "repo": "example/repo", "branch": "main", "pid": 123, "process_started_at": 1.0,
+        })
+        assert reg.status_code == 200
+        app.state.live_event_store = type(app.state.live_event_store)()
+        before = client.get("/api/v1/sessions/live-1/attention/current").json()
+        assert before["availability"] == "unknown_after_restart"
+        poll = client.post("/api/v1/live-sessions/live-1/questions/poll", json={
+            "generation": "ext-gen-2",
+            "pid": 123,
+            "process_started_at": 1.0,
+            "requests": [{
+                "family": "elicitation",
+                "request_id": "req-after-restart",
+                "tool_call_id": "ask-1",
+                "message": "Continue after restart?",
+                "answerable": True,
+            }],
+        })
+        assert poll.status_code == 200
+        recovered = client.get("/api/v1/sessions/live-1/attention/current").json()
+        assert (recovered["reason"], recovered["availability"], recovered["detail"]) == (
+            "input_required", "available", "Continue after restart?",
+        )
+        # Also surfaces input_required if replayed history tail has no open ask_user.
+        ingest = client.post("/api/v1/live-sessions/live-1/events", json={
+            "events": [{"id": "1", "type": "user.message", "data": {"content": "hello"}}],
+        })
+        assert ingest.status_code == 200
+        with_log = client.get("/api/v1/sessions/live-1/attention/current").json()
+        assert (with_log["reason"], with_log["availability"], with_log["detail"]) == (
+            "input_required", "available", "Continue after restart?",
+        )
