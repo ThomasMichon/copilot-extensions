@@ -20,6 +20,8 @@ from . import __version__
 from .federation_config import FederationSpokeConfig, build_federation_auth_headers
 from .federation_freshness import CAPABILITY, VERSION, CoveragePublication
 from .federation_wire import (
+    COLLECTION_SNAPSHOTS,
+    COLLECTION_SNAPSHOTS_VERSION,
     FEDERATION_CAPABILITY,
     FEDERATION_CAPABILITY_VERSION,
     FEDERATION_PROTOCOL_VERSION,
@@ -268,6 +270,7 @@ class FederationSpokeClient:
             epoch=self.epoch,
             capabilities={
                 FEDERATION_CAPABILITY: FEDERATION_CAPABILITY_VERSION,
+                COLLECTION_SNAPSHOTS: COLLECTION_SNAPSHOTS_VERSION,
                 **({CAPABILITY: VERSION} if self._publish_freshness else {}),
             },
         )
