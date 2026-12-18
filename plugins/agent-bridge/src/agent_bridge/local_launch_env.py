@@ -32,7 +32,7 @@ def _copilot_home_from_env(env: dict[str, str]) -> Path:
     return Path.home() / ".copilot"
 
 
-def _path_trusted(copilot_home: Path, target: Path) -> bool:
+def _path_trusted(copilot_home: Path, target: Path, *, max_bytes: int | None = None) -> bool:
     """Return True when ``target`` is covered by ``trustedFolders`` in ``config.json``."""
     from plugin_activation import PluginStateError, read_json_object
 
@@ -40,7 +40,10 @@ def _path_trusted(copilot_home: Path, target: Path) -> bool:
     if not config_path.is_file():
         return False
     try:
-        _, data = read_json_object(config_path, jsonc_header=True)
+        _, data = read_json_object(
+            config_path, jsonc_header=True,
+            **({"max_bytes": max_bytes} if max_bytes is not None else {}),
+        )
     except (OSError, PluginStateError):
         return False
     folders = data.get("trustedFolders")
@@ -100,6 +103,8 @@ def _agent_index_enabled(
     env: dict[str, str],
     *,
     plugin_args: Sequence[str] | None = None,
+    max_settings_bytes: int | None = None,
+    profile_home: Path | None = None,
 ) -> bool:
     """Return True when ``agent-index`` is active for this local launch.
 
@@ -111,13 +116,14 @@ def _agent_index_enabled(
     """
     if _plugin_args_include_agent_index(plugin_args):
         return True
+    from dropin_registry import ScanAuthority
     from plugin_activation import resolve_active_plugins
 
-    copilot_home = _copilot_home_from_env(env)
+    copilot_home = profile_home if profile_home is not None else _copilot_home_from_env(env)
     project_root: Path | None = None
     if work_dir:
         candidate = Path(work_dir).expanduser()
-        if candidate.is_dir() and _path_trusted(copilot_home, candidate):
+        if candidate.is_dir() and _path_trusted(copilot_home, candidate, max_bytes=max_settings_bytes):
             project_root = candidate
             for parent in (candidate, *candidate.parents):
                 if (parent / ".git").exists():
@@ -129,8 +135,11 @@ def _agent_index_enabled(
             include_projects=False,
             plugin_names=("agent-index",),
             project_root=project_root,
+            **({"max_settings_bytes": max_settings_bytes} if max_settings_bytes is not None else {}),
         )
     except Exception:
+        return False
+    if max_settings_bytes is not None and report.authority is ScanAuthority.INDETERMINATE:
         return False
     return bool(report.active)
 
@@ -141,12 +150,15 @@ def apply_local_launch_env_defaults(
     *,
     plugin_args: Sequence[str] | None = None,
     include_rotation: bool = True,
+    max_settings_bytes: int | None = None,
+    profile_home: Path | None = None,
 ) -> None:
     """Apply event-log rotation and agent-index-gated tgrep defaults in place."""
     if include_rotation:
         env.setdefault(EVENT_LOG_ROTATION_ENV, DEFAULT_EVENT_LOG_ROTATION_BYTES)
     if USE_TGREP_ENV not in env and _agent_index_enabled(
-        work_dir, env, plugin_args=plugin_args,
+        work_dir, env, plugin_args=plugin_args, max_settings_bytes=max_settings_bytes,
+        profile_home=profile_home,
     ):
         env[USE_TGREP_ENV] = DEFAULT_USE_TGREP
 
@@ -164,11 +176,22 @@ async def prepare_direct_launch_env_defaults(
         apply_local_launch_env_defaults(env, work_dir, plugin_args=plugin_args)
         return env
 
-    from .local_acp_preferences import LocalProfileIOError, run_local_profile_io
+    from .local_acp_preferences import (
+        LOCAL_SETTINGS_MAX_BYTES, LocalProfileIOError, local_child_environment,
+        local_profile_home, run_local_profile_io,
+    )
 
     def prepare() -> dict[str, str]:
         candidate = env.copy()
-        apply_local_launch_env_defaults(candidate, work_dir, plugin_args=plugin_args)
+        try:
+            profile_home = local_profile_home(local_child_environment(candidate))
+        except (OSError, KeyError, ValueError):
+            candidate.setdefault(EVENT_LOG_ROTATION_ENV, DEFAULT_EVENT_LOG_ROTATION_BYTES)
+            return candidate
+        apply_local_launch_env_defaults(
+            candidate, work_dir, plugin_args=plugin_args, max_settings_bytes=LOCAL_SETTINGS_MAX_BYTES,
+            profile_home=profile_home,
+        )
         return candidate
 
     try:

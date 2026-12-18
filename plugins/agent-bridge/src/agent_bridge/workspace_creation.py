@@ -115,6 +115,12 @@ async def start_request(
             and request.dispatch_origin is None
             and (existing_v2_key or supports_core_v2_target(target))
         ):
+            if target.type == "local" and source == "target-settings":
+                raise HTTPException(status_code=422, detail={
+                    "code": "target_preferences_unsupported",
+                    "message": "Core v2 keyed creation cannot apply target-settings preferences",
+                    "effect": "not_started",
+                })
             session, creation = await start_keyed_v2(
                 target,
                 creation_key=request.creation_key,

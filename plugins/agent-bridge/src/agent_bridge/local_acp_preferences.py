@@ -19,7 +19,7 @@ from agent_remote_driver.session_preferences import (
     strip_comments,
 )
 
-_MAX_SETTINGS_BYTES = 256 * 1024
+LOCAL_SETTINGS_MAX_BYTES = 256 * 1024
 _PROFILE_READ_TIMEOUT_SECONDS = 5.0
 _READ_SLOTS = threading.BoundedSemaphore(4)
 _OPTIONAL_READ_SLOTS = threading.BoundedSemaphore(2)
@@ -79,10 +79,10 @@ def _settings(path: Path) -> dict[str, Any]:
         with os.fdopen(os.open(path, flags), "rb") as stream:
             if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
                 raise ValueError("settings must be a regular file")
-            raw = stream.read(_MAX_SETTINGS_BYTES + 1)
+            raw = stream.read(LOCAL_SETTINGS_MAX_BYTES + 1)
     except FileNotFoundError as error:
         raise ValueError("settings entry could not be opened") from error
-    if len(raw) > _MAX_SETTINGS_BYTES:
+    if len(raw) > LOCAL_SETTINGS_MAX_BYTES:
         raise ValueError("settings file is too large")
     data = json.loads(strip_comments(raw.decode("utf-8-sig")))
     if not isinstance(data, dict):
@@ -90,7 +90,7 @@ def _settings(path: Path) -> dict[str, Any]:
     return data
 
 
-def _profile_home(env: dict[str, str]) -> Path:
+def local_profile_home(env: dict[str, str]) -> Path:
     if profile := clean(env.get("COPILOT_HOME")):
         home = Path(profile)
         if not home.is_absolute():
@@ -110,18 +110,22 @@ def _profile_home(env: dict[str, str]) -> Path:
     return home / ".copilot"
 
 
-def local_execution_preferences(argv: list[str], env: dict[str, str]) -> dict[str, Any]:
+def local_child_environment(env: dict[str, str]) -> dict[str, str]:
     # Match the Host's two environment overlays and its case-insensitive
     # Windows variable lookup, then apply its explicit child-only removals.
     effective = {**os.environ, **env}
     if sys.platform == "win32":
         effective = {name.upper(): value for name, value in effective.items()}
     take_child_options(effective)
+    return effective
 
+
+def local_execution_preferences(argv: list[str], env: dict[str, str]) -> dict[str, Any]:
+    effective = local_child_environment(env)
     status = "resolved"
     values: dict[str, str] = {}
     try:
-        data = _settings(_profile_home(effective) / "settings.json")
+        data = _settings(local_profile_home(effective) / "settings.json")
         for setting, key in KEYS.items():
             if setting in data and data[setting] is not None and not isinstance(data[setting], str):
                 raise ValueError("settings preference must be a string")

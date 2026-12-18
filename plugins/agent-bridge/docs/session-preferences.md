@@ -33,6 +33,11 @@ The optional request `context` field requires target-settings mode. The
 existing explicit `model`, `effort`, and declared Copilot arguments retain
 their meanings.
 
+Local keyed launches selected by Core v2 do not yet apply target-settings. Bridge
+refuses that combination before creating a session or submitting its prompt;
+it does not relaunch the key under a different owner or silently use caller
+settings.
+
 ## Ordinary same-user local launches
 
 A direct local ACP launch in target-settings mode reads `model`, `effortLevel`,
@@ -50,7 +55,8 @@ load. Any requested model or effort still has to be verified by ACP.
 Profile reads and the launch-default plugin lookup run off the event loop with
 bounded admission and deadlines before spawn: up to two seconds for optional
 plugin lookup and five seconds for preference resolution (or less if the
-configured ACP startup timeout is shorter). If the optional plugin lookup
+configured ACP startup timeout is shorter). Both cap each settings file at
+256 KiB. If the optional plugin lookup
 cannot finish, event-log defaults still apply without changing `USE_TGREP`.
 Stalled optional probes do not occupy required preference-read slots.
 An unreadable or malformed preference profile refuses a fresh launch, even

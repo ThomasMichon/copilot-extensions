@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -105,3 +106,27 @@ def test_workspace_creations_v2_draining_returns_503() -> None:
 
     assert response.status_code == 503
     assert "draining" in response.json()["detail"]
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_keyed_v2_target_settings_refuses_before_native_start(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, existing: bool,
+) -> None:
+    manager = _FailingV2KeyedMgr(AssertionError("unsupported policy must not launch Core v2"))
+    monkeypatch.setattr(manager, "has_core_v2_create_key", lambda _key: existing)
+    monkeypatch.setattr(
+        "agent_bridge.core_v2.transport_builder.supports_core_v2_target", lambda _target: True,
+    )
+    app = FastAPI()
+    app.state.session_manager = manager
+    app.include_router(sessions_route.router)
+    response = TestClient(app).post("/api/v1/sessions/workspace-creations", json={
+        "creation_key": "fixture-key", "target_dir": str(tmp_path),
+        "creation_prompt": "must not run", "preference_source": "target-settings",
+    })
+    assert response.status_code == 422
+    assert response.json()["detail"] == {
+        "code": "target_preferences_unsupported",
+        "message": "Core v2 keyed creation cannot apply target-settings preferences",
+        "effect": "not_started",
+    }

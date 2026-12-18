@@ -6,6 +6,7 @@ import json
 import io
 import logging
 import os
+import stat
 import subprocess
 import tempfile
 from collections.abc import Callable, Iterable, Sequence
@@ -167,14 +168,29 @@ def read_json_object_with_stat(
     path: Path,
     *,
     jsonc_header: bool = False,
+    max_bytes: int | None = None,
 ) -> tuple[str, dict[str, Any], os.stat_result | None]:
     """Read one JSON object and return ``os.fstat`` from the exact handle read."""
     if not path.exists():
         return "", {}, None
     try:
-        with _open_state_text(path) as stream:
-            st = os.fstat(stream.fileno())
-            raw = stream.read()
+        if max_bytes is None:
+            with _open_state_text(path) as stream:
+                st = os.fstat(stream.fileno())
+                raw = stream.read()
+        else:
+            if not stat.S_ISREG(path.stat().st_mode):
+                raise PluginStateError("bounded settings read requires a regular file")
+            with open_binary_shared(path) as binary:
+                st = os.fstat(binary.fileno())
+                if not stat.S_ISREG(st.st_mode):
+                    raise PluginStateError("bounded settings read requires a regular file")
+                if st.st_size > max_bytes:
+                    raise PluginStateError("settings exceed the byte limit")
+                payload = binary.read(max_bytes + 1)
+            if len(payload) > max_bytes:
+                raise PluginStateError("settings exceed the byte limit")
+            raw = payload.decode("utf-8")
         header, body = _split_jsonc_header(raw) if jsonc_header else ("", raw)
         value = json.loads(body, object_pairs_hook=_reject_duplicates)
     except (OSError, UnicodeError, json.JSONDecodeError, PluginStateError) as exc:
@@ -188,9 +204,10 @@ def read_json_object(
     path: Path,
     *,
     jsonc_header: bool = False,
+    max_bytes: int | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Read one JSON object, rejecting malformed input and duplicate keys."""
-    header, value, _st = read_json_object_with_stat(path, jsonc_header=jsonc_header)
+    header, value, _st = read_json_object_with_stat(path, jsonc_header=jsonc_header, max_bytes=max_bytes)
     return header, value
 
 
