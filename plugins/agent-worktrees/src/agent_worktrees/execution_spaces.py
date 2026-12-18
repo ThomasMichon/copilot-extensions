@@ -437,7 +437,9 @@ def require_record_mutation(record: Any, config: Any, *, recover_receiving: bool
                     elif owner.session:
                         guidance = (
                             f"Next step: inspect parent worktree '{owner.project}/{owner.worktree_id}' "
-                            "and confirm it is finalized with its claim settled before retrying cleanup."
+                            "and confirm it is finalized with its claim settled before retrying cleanup, "
+                            f"or run 'agent-worktrees -p {record.repo} doctor --repair-orphaned-owner "
+                            f"{record.worktree_id} --fix' if the parent record is permanently gone."
                         )
                     else:
                         guidance = (
