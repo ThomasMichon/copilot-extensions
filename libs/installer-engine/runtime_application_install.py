@@ -864,36 +864,14 @@ def install(
                 _write(root / "last-known-good", selector_content)
                 _write(slot / "install-success.json", success_content)
         except BaseException as error:
-            if (
-                not start_completed
-                and isinstance(error, Exception)
-                and getattr(error, "returncode", None) == STARTUP_ROLLED_BACK_EXIT_CODE
-                and selector_before[selectors[0]] is not None
-                and selector_before[selectors[0]] == selector_before[selectors[1]]
-                and selector_before[selectors[0]] not in selector_forms
-            ):
-                prior_selector = selector_before[selectors[0]]
-                assert prior_selector is not None
-                try:
-                    with runtime._publication_lease(root), publication.target_leases(root, list(replacements)):
-                        if (
-                            _read(selectors[0]) in selector_forms
-                            and _read(selectors[1]) == selector_before[selectors[1]]
-                            and all(_read(path) == content for path, content in written.items())
-                        ):
-                            for path in written:
-                                original = previous[path]
-                                if original is None:
-                                    path.unlink(missing_ok=True)
-                                else:
-                                    _write(path, original)
-                            _write(selectors[0], prior_selector)
-                            restored = prior_selector.decode("utf-8", errors="replace").strip()
-                            raise ApplicationStartupRolledBack(slot, restored) from error
-                except ApplicationStartupRolledBack:
-                    raise
-                except Exception:
-                    pass
+            if not start_completed and isinstance(error, Exception):
+                _qualification()._rollback_failed_startup(
+                    sys.modules[__name__], error,
+                    root=root, slot=slot, runtime=runtime, publication=publication,
+                    selectors=selectors, selector_before=selector_before,
+                    selector_forms=selector_forms, replacements=replacements,
+                    written=written, previous=previous,
+                )
             uncertain = ApplicationStartupUncertain(slot)
             if isinstance(error, Exception):
                 raise uncertain from error

@@ -179,8 +179,7 @@ def _lease_is_held(path: Any) -> bool:
 def _cmd_source_start(_args: argparse.Namespace) -> None:
     from .source_start import start_installed_slot_exit_code
 
-    rc = start_installed_slot_exit_code()
-    if rc:
+    if rc := start_installed_slot_exit_code():
         raise SystemExit(rc)
 
 

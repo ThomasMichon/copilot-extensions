@@ -799,6 +799,52 @@ def _run(
         raise ApplicationCommandFailed(result.returncode)
 
 
+def _rollback_failed_startup(
+    _installer: ModuleType,
+    error: Exception,
+    *,
+    root: Path,
+    slot: Path,
+    runtime: ModuleType,
+    publication: ModuleType,
+    selectors: tuple[Path, Path],
+    selector_before: dict[Path, bytes | None],
+    selector_forms: tuple[bytes, ...],
+    replacements: dict[Path, bytes],
+    written: dict[Path, bytes],
+    previous: dict[Path, bytes | None],
+) -> None:
+    """Restore previous verified selection when start definitely failed before cutover."""
+    prior_selector = selector_before[selectors[0]]
+    if (
+        getattr(error, "returncode", None) != _installer.STARTUP_ROLLED_BACK_EXIT_CODE
+        or prior_selector is None
+        or prior_selector != selector_before[selectors[1]]
+        or prior_selector in selector_forms
+    ):
+        return
+    try:
+        with runtime._publication_lease(root), publication.target_leases(root, list(replacements)):
+            if (
+                _installer._read(selectors[0]) in selector_forms
+                and _installer._read(selectors[1]) == selector_before[selectors[1]]
+                and all(_installer._read(path) == content for path, content in written.items())
+            ):
+                for path in written:
+                    original = previous[path]
+                    if original is None:
+                        path.unlink(missing_ok=True)
+                    else:
+                        _installer._write(path, original)
+                _installer._write(selectors[0], prior_selector)
+                restored = prior_selector.decode("utf-8", errors="replace").strip()
+                raise _installer.ApplicationStartupRolledBack(slot, restored) from error
+    except _installer.ApplicationStartupRolledBack:
+        raise
+    except Exception:
+        return
+
+
 def _global_replacements(
     _installer: ModuleType, slot: Path, record: dict[str, Any], global_bin: Path | None
 ) -> dict[Path, bytes]:
