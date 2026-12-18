@@ -84,8 +84,10 @@ def _split_jsonc_header(raw: str) -> tuple[str, str]:
     return "".join(lines[:body_start]), "".join(lines[body_start:])
 
 
-def open_binary_shared(path: Path) -> BinaryIO:
+def open_binary_shared(path: Path, *, nonblocking: bool = False) -> BinaryIO:
     if os.name != "nt":
+        if nonblocking:
+            return open(path, "rb", opener=_open_nonblocking)
         return path.open("rb")
     import ctypes
     import msvcrt
@@ -112,6 +114,10 @@ def open_binary_shared(path: Path) -> BinaryIO:
     except BaseException:
         os.close(fd)
         raise
+
+
+def _open_nonblocking(path: str, flags: int) -> int:
+    return os.open(path, flags | getattr(os, "O_NONBLOCK", 0))
 
 
 def _replace_state(source: str, destination: Path) -> None:
@@ -181,7 +187,7 @@ def read_json_object_with_stat(
         else:
             if not stat.S_ISREG(path.stat().st_mode):
                 raise PluginStateError("bounded settings read requires a regular file")
-            with open_binary_shared(path) as binary:
+            with open_binary_shared(path, nonblocking=True) as binary:
                 st = os.fstat(binary.fileno())
                 if not stat.S_ISREG(st.st_mode):
                     raise PluginStateError("bounded settings read requires a regular file")
