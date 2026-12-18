@@ -139,11 +139,41 @@ ratchet reports eight physical files across two projects, four per project for
 each platform. Earlier four/five/six-file counts above describe the preceding
 validation stages, not exclusions from the final strict gate.
 
+## 2026-12-17 - Windows regression recheck after inventory changes
+
+On `f5ee6a42db`, an 18-file selection passed 634 cases and skipped four, with
+three exact-shape failures. The merged subtree targeting and isolation
+readback changes (#16612, #16696) added a health capability and nullable
+session-create fields. The assertions now name those values explicitly;
+the historical fixtures, whole-value comparisons and runtime stay unchanged.
+
+The corrected Windows run passed **696 cases with four skipped** in 137.09
+seconds. The isolated plugin runner remained under the outer ten-minute test
+supervisor bound and cleanup was verified. The exact files under
+`plugins/agent-bridge/tests` were:
+
+| Coverage | Test file stems (each prefixed with `test_`) |
+|---|---|
+| Rendering, source evidence and retained refresh | `worktree_discovery_admission`, `worktree_render_cache`, `worktree_source_evidence`, `inventory_runtime_continuity`, `worktree_inventory_posix` |
+| Fleet/local inventory, optional peer and contract evidence | `target_inventory`, `worktrees_get`, `bridge_fleet_inventory`, `bridge_owner_observations`, `bridge_freshness_coverage`, `sibling_worktree_plugins`, `contract_registry`, `http_targets_contract` |
+| Exact worktree actions and ownership | `worktree_metadata`, `worktree_exact_resume`, `worktree_lineage_authority`, `worktree_lineage`, `worktree_ownership` |
+| Namespace admission and worker lifetime | `cli_namespace_resolver`, `cli_namespace_worker_ownership` |
+
+This includes local-only progress while a remote read is slow and protection
+against stale publication, not proof of same-source native exclusivity between
+the fleet and local-only lanes. The latter still needs a test with the local
+read itself held in flight.
+
+The read-only whole-tree checker still reported HTTP-52 closure and stale
+fingerprint discrepancies. The [contract evidence policy](../../../plugins/agent-bridge/contract/README.md)
+reserves recapture for deliberate protocol-evidence work; it is not part of this
+focused regression run. No registry hashes or capture artifacts changed.
+
 ## Next acceptance
 
-The three fixture failures and two import errors are corrected in the bounded
-selection above. Keep the eighth amendment clause and parent regression gate
-open for the remaining whole-tree registry reconciliation and required wider
-platform evidence, rather than claiming the entire portfolio green.
+The fixture assertions and earlier capture imports are reconciled in the
+bounded selections above. Keep the eighth amendment clause and parent
+regression gate open for the remaining whole-tree registry reconciliation
+and wider platform evidence, rather than claiming the entire portfolio green.
 Native holder/tree settlement, global ownership, broader admission and
 authorized external rendering adoption remain separate parent gates.
