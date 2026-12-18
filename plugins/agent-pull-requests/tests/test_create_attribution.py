@@ -173,3 +173,17 @@ def test_edit_keeps_only_the_real_source_and_refuses_an_open_literal() -> None:
     assert standalone_mutations._preserve_source_marker("Updated", original) == f"Updated\n\n{RAW}\n"
     with pytest.raises(ValueError, match="standalone source"):
         standalone_mutations._preserve_source_marker("<!-- open", original)
+
+
+@pytest.mark.parametrize("body", [f"Text {RAW}", f"- {RAW}", f"<div>\n{RAW}\n</div>"])
+def test_nonstandalone_source_refuses_creation_and_edit(
+    checkout: _FakeDriver, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, body: str,
+) -> None:
+    (tmp_path / "home/.app/config.yaml").write_text("pr:\n  source_attribution: codename\n")
+    _prepare(monkeypatch, PUBLIC)
+    monkeypatch.setattr(standalone_create_merge, "git_push_branch", lambda *a, **kw: pytest.fail("pushed"))
+    assert cli.main(["create", "--title", "Change", "--body", body, "--json"]) == 2
+    with pytest.raises(ValueError, match="standalone source"):
+        standalone_mutations._preserve_source_marker("Updated", body)
+    with pytest.raises(ValueError, match="standalone source"):
+        standalone_mutations._preserve_source_marker(body, "No marker")

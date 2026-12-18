@@ -31,17 +31,31 @@ _PUBLIC = re.compile(
 
 def source_comments(body: str) -> list[str]:
     """Only standalone HTML comments count, not quoted or literal examples."""
-    from marko.block import HTMLBlock
+    from marko.block import HTMLBlock, Quote
+    from marko.element import Element
+    from marko.inline import InlineHTML
     from marko.parser import Parser
 
-    markers = []
-    for block in Parser().parse(body).children:
-        if isinstance(block, HTMLBlock):
-            text = block.body.strip()
-            if re.match(r"<!--\s*agent-worktrees:source\b", text):
-                if not re.fullmatch(r"<!--\s*agent-worktrees:source\s+[^<>\r\n]+-->", text):
-                    raise ValueError("malformed source attribution comment")
-                markers.append(text)
+    markers: list[str] = []
+    pending: list[tuple[Element, bool]] = [(node, True) for node in reversed(Parser().parse(body).children)]
+    while pending:
+        node, standalone = pending.pop()
+        if isinstance(node, Quote):
+            continue
+        if isinstance(node, HTMLBlock):
+            text = node.body.strip()
+        elif isinstance(node, InlineHTML):
+            text = str(node.children)
+            standalone = False
+        else:
+            children: object = getattr(node, "children", ())
+            if isinstance(children, (list, tuple)):
+                pending.extend((child, False) for child in reversed(children) if isinstance(child, Element))
+            continue
+        if re.search(r"<!--\s*agent-worktrees:source\b", text):
+            if not standalone or not re.fullmatch(r"<!--\s*agent-worktrees:source\s+[^<>\r\n]+-->", text):
+                raise ValueError("expected a standalone source attribution comment")
+            markers.append(text)
     return markers
 
 
@@ -58,9 +72,11 @@ def attributed_body(
     peer_prefix: Callable[[], list[str]] | None, driver: PRProtocolDriver,
 ) -> str:
     mode = config.source_attribution
-    if mode is False:
-        return body
-    if mode == "codename" and (not worktree_id or not head or getattr(args, "no_attribution", False)):
+    if mode is False or (mode == "codename" and (
+        not worktree_id or not head or getattr(args, "no_attribution", False)
+    )):
+        if any(not _PUBLIC.fullmatch(marker) for marker in source_comments(body)):
+            raise ValueError("cannot publish supplied private source attribution")
         return body
     if mode is not True and mode != "codename":
         raise ValueError("unsupported pr.source_attribution policy")

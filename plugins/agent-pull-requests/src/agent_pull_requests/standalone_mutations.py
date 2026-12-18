@@ -73,10 +73,11 @@ from .standalone_worktree import (
 
 def _preserve_source_marker(new_body: str, existing_body: str) -> str:
     """Preserve an existing ``agent-worktrees:source`` HTML marker when replacing PR body."""
-    if not existing_body:
-        return new_body
+    new_markers = source_comments(new_body)
     existing_markers = source_comments(existing_body)
     if not existing_markers:
+        if new_markers:
+            raise ValueError("cannot introduce source attribution on a description edit")
         return new_body
     if len(existing_markers) > 1:
         raise ValueError(
@@ -84,7 +85,6 @@ def _preserve_source_marker(new_body: str, existing_body: str) -> str:
             "refusing to overwrite description"
         )
     marker = existing_markers[0]
-    new_markers = source_comments(new_body)
     if len(new_markers) > 1:
         raise ValueError("replacement PR description contains multiple agent-worktrees:source markers")
     if len(new_markers) == 1:
