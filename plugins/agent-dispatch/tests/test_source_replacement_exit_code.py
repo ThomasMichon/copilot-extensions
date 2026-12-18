@@ -87,6 +87,7 @@ def test_dispatch_route_publication_serializes_with_publication_lease(
     from contextlib import contextmanager
     from zdd import routing
     from agent_dispatch import __version__ as dispatch_version
+    from agent_dispatch import publication_lease
     from agent_dispatch import server as dispatch_server
 
     install_root = tmp_path / "install"
@@ -106,7 +107,7 @@ def test_dispatch_route_publication_serializes_with_publication_lease(
         (root / "current-version").write_text("old\n", encoding="utf-8")
         yield
 
-    monkeypatch.setattr(source_start, "_publication_lease_for", rollback_wins_lease)
+    monkeypatch.setattr(publication_lease, "publication_lease_for", rollback_wins_lease)
     dispatch_server._publish_routing(dispatch_config.Config(), 41001, passive=False)
     assert entered == [install_root]
     assert (routing.read_table(routing_root) or {})["active"]["version"] == "old"
@@ -121,7 +122,7 @@ def test_dispatch_route_publication_serializes_with_publication_lease(
         return install_root
 
     (install_root / "current-version").write_text(dispatch_version + "\n", encoding="utf-8")
-    wrapped = source_start._LeaseCoordinatedRouting(routing, verify)
+    wrapped = publication_lease.LeaseCoordinatedRouting(routing, verify)
     with pytest.raises(RuntimeError, match="selected runtime changed"):
         wrapped.publish_active_with_previous_guarded(
             routing_root, bind="127.0.0.1", port=41002, pid=202, version=dispatch_version,

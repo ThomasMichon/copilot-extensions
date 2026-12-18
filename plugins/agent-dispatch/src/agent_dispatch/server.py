@@ -275,11 +275,11 @@ def _publish_routing(cfg: Config, bound_port: int, *, passive: bool = False) -> 
     try:
         from zdd import routing
         from .install_paths import install_dir
-        from .source_start import _publication_lease_for
+        from .publication_lease import publication_lease_for
 
         install_root = install_dir()
         selector_path = install_root / "current-version"
-        with _publication_lease_for(install_root):
+        with publication_lease_for(install_root):
             if selector_path.is_file():
                 selected = selector_path.read_text(encoding="utf-8-sig").strip()
                 if selected != __version__:
