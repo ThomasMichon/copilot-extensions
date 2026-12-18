@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import re
 import subprocess
 import time
@@ -16,6 +17,8 @@ from yaml import YAMLError
 
 from . import activity, checkout_hydration_auto, output, session_liveness, sessions, tracking
 from . import config as cfg
+
+_LAUNCH_LOG_TAIL_BYTES = 64 * 1024
 
 
 def wait_timeout(value: str) -> float:
@@ -85,14 +88,31 @@ def _observe(result: dict[str, Any], bindings: dict[Any, Any]) -> dict[str, Any]
 
 def _launch_exit(worktree: str, launch_id: str) -> int | None:
     try:
-        rows = activity.read_events(
-            worktree_id=worktree, launch_id=launch_id, event="pane_exited", limit=2,
-        )
+        with activity.log_path().open("rb") as stream:
+            end = stream.seek(0, os.SEEK_END)
+            start = max(0, end - _LAUNCH_LOG_TAIL_BYTES)
+            stream.seek(start)
+            data = stream.read(end - start)
     except (OSError, ValueError):
         return None
-    if len(rows) != 1 or rows[0].get("source") != "launcher":
+    if start:
+        data = data.partition(b"\n")[2]
+    key = launch_id.encode("ascii")
+    exits = []
+    for line in data.split(b"\n")[:-1]:
+        if key not in line:
+            continue
+        try:
+            row = json.loads(line)
+        except (UnicodeError, ValueError):
+            continue
+        if isinstance(row, dict) and (
+            row.get("event"), row.get("source"), row.get("worktree_id"), row.get("launch_id")
+        ) == ("pane_exited", "launcher", worktree, launch_id):
+            exits.append(row.get("exit_code"))
+    if len(exits) != 1:
         return None
-    raw = rows[0].get("exit_code")
+    raw = exits[0]
     if isinstance(raw, str) and re.fullmatch(r"-?[0-9]{1,10}", raw):
         raw = int(raw)
     if type(raw) is int and raw != 0 and -(2**31) <= raw < 2**32:

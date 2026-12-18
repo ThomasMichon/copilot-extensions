@@ -65,6 +65,7 @@ def test_embody_wait_distinguishes_exact_early_exit_from_another_attempt(
     emitted = False
     observed_launch = ""
     log = tmp_path / "activity.jsonl"
+    log.write_bytes(b"\n" * 100_000)
     monkeypatch.setattr(cfg, "tracking_dir", lambda: tmp_path)
     monkeypatch.setattr(activity, "log_path", lambda: log)
     monkeypatch.setattr(tracking, "load_record", lambda _path: SimpleNamespace(
