@@ -1318,6 +1318,7 @@ def test_review_hardening_agents_envelope_tristate_export_import_and_pr_status(
             "number": 55,
             "state": "OPEN",
             "reviewDecision": "",
+            "merge": {"ready_for_direct_merge": True},
             "statusCheckRollup": [
                 {"name": "PR gate (required check)", "conclusion": "SUCCESS"},
                 {"context": "maintainer-approval", "state": "SUCCESS"},
@@ -1341,10 +1342,57 @@ def test_review_hardening_agents_envelope_tristate_export_import_and_pr_status(
     assert cli.main(["--db", str(db), "worktree", "get", "fin01", "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["disposition"] == "finalized"
 
-    # PR #55 enriched as merge_ready via statusCheckRollup even with empty reviewDecision.
+    # PR #55 enriched as merge_ready via provider merge.ready_for_direct_merge=True.
     assert cli.main(["--db", str(db), "tick", "digest", "--json"]) == 0
     final_md = json.loads(capsys.readouterr().out)["markdown"]
     assert "org/demo#55 (merge_ready)" in final_md
+
+    # Successive sync with explicit merge_ready=False clears stale merge_ready flag.
+    pr_clear = tmp_path / "pr_clear.json"
+    pr_clear.write_text(json.dumps([
+        {"repo": "org/demo", "number": 55, "state": "OPEN", "review_state": "", "merge_ready": False}
+    ]), encoding="utf-8")
+    assert cli.main(["--db", str(db), "sync", "--pr-status", str(pr_clear), "--json"]) == 0
+    capsys.readouterr()
+    assert cli.main(["--db", str(db), "tick", "digest", "--json"]) == 0
+    assert "org/demo#55 (merge_ready)" not in json.loads(capsys.readouterr().out)["markdown"]
+
+    # Unregistered bare 4-char short ID in dep add is rejected.
+    assert cli.main(["--db", str(db), "dep", "add", "live1", "--kind", "worktree", "--ref", "beef", "--json"]) == 2
+    capsys.readouterr()
+
+    # Existing merged PR is NOT regressed back to open by a stale cached host roster or bare PR string.
+    assert cli.main([
+        "--db", str(db), "worktree", "upsert", "host-a-wt-merged1", "--host", "host-a",
+        "--disposition", "running", "--active-prs", '[{"repo":"org/demo","number":77,"state":"merged"}]', "--json",
+    ]) == 0
+    capsys.readouterr()
+    stale_regress = tmp_path / "stale_regress.json"
+    stale_regress.write_text(json.dumps({
+        "hosts": [
+            {
+                "machine": "host-a",
+                "reachable": True,
+                "availability": {"status": "stale"},
+                "worktrees": [
+                    {
+                        "id": "host-a-wt-merged1",
+                        "execution_machine": "host-a",
+                        "repo": "demo",
+                        "status": "active",
+                        "state": "idle",
+                        "pr": {"repo": "org/demo", "number": 77, "state": "open"},
+                    }
+                ],
+            }
+        ]
+    }), encoding="utf-8")
+    assert cli.main(["--db", str(db), "sync", "--worktrees-fleet", str(stale_regress), "--json"]) == 0
+    capsys.readouterr()
+    assert cli.main(["--db", str(db), "worktree", "get", "host-a-wt-merged1", "--json"]) == 0
+    wt_m = json.loads(capsys.readouterr().out)
+    assert wt_m["active_prs"][0]["state"] == "merged"
+    assert wt_m["disposition"] == "running"
 
     # 6) All-unreachable sync does NOT advance last_fleet_sync_at.
     unreach_db = tmp_path / "unreach.sqlite3"

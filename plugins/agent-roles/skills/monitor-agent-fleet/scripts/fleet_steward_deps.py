@@ -83,6 +83,15 @@ def add_dependency(
         ref_clean = canonicalize_worktree_ref(conn, ref_clean)
         if ref_clean == wid:
             raise LedgerError(f"Self-dependency refused for worktree {wid!r}", exit_code=2)
+        exists = conn.execute(
+            "SELECT 1 FROM worktrees WHERE worktree_id = ?", (ref_clean,)
+        ).fetchone()
+        if exists is None and len(ref_clean) == 4 and all(c in "0123456789abcdefABCDEF" for c in ref_clean):
+            raise LedgerError(
+                f"Unregistered worktree dependency {ref_clean!r} must use a full canonical worktree_id, "
+                "not a bare 4-char short_id",
+                exit_code=2,
+            )
     elif dep_kind == "time":
         if _parse_iso_utc(ref_clean) is None:
             raise LedgerError(
@@ -444,18 +453,12 @@ def solve_dependency_graph(
             for r in conn.execute("SELECT id, status FROM grants_holds").fetchall()
         }
 
-        all_dep_rows = [
+        open_dep_rows = [
             dict(r)
             for r in conn.execute(
-                "SELECT * FROM worktree_dependencies ORDER BY id ASC"
+                "SELECT * FROM worktree_dependencies WHERE status = 'open' ORDER BY id ASC"
             ).fetchall()
         ]
-        open_dep_rows = [d for d in all_dep_rows if str(d["status"]) == "open"]
-        resolved_structured_wts = {
-            str(d["worktree_id"])
-            for d in all_dep_rows
-            if str(d["status"]) in ("satisfied", "waived")
-        }
 
         auto_satisfied: list[dict[str, Any]] = []
         remaining_open_by_wt: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -493,7 +496,7 @@ def solve_dependency_graph(
                 remaining_open_by_wt[wid].append(dep)
 
         unblocked_worktrees: list[dict[str, Any]] = []
-        for wid in sorted(had_dep_wt_ids | (resolved_structured_wts & set(active_wts))):
+        for wid in sorted(had_dep_wt_ids):
             wt = active_wts[wid]
             if not remaining_open_by_wt.get(wid) and wt["disposition"] == "required_wait":
                 unblocked_worktrees.append(wt)

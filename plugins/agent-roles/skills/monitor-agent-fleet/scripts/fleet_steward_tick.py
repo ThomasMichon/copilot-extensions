@@ -680,9 +680,19 @@ def render_tick_digest(
             "SELECT DISTINCT worktree_id FROM worktree_dependencies WHERE status = 'open'"
         ).fetchall()
     }
+    queue_rank = {
+        str(item["worktree_id"]): idx
+        for idx, item in enumerate(dep_graph["ready_queue"])
+    }
     rotation_ready: list[dict[str, Any]] = sorted(
         (w for w in snap["rotation_ready"] if w["worktree_id"] not in open_dep_wt_ids),
-        key=lambda w: (-blocks_map.get(w["worktree_id"], 0), w["host"], w["short_id"], w["worktree_id"]),
+        key=lambda w: (
+            queue_rank.get(w["worktree_id"], 10**9),
+            -blocks_map.get(w["worktree_id"], 0),
+            w["host"],
+            w["short_id"],
+            w["worktree_id"],
+        ),
     )
     if rotation_ready:
         def _fmt_rot(w: dict[str, Any]) -> str:

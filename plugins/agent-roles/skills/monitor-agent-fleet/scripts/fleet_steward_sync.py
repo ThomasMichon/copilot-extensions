@@ -6,7 +6,7 @@ import hashlib
 import json
 import sqlite3
 import subprocess
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -23,10 +23,14 @@ from fleet_steward_store import upsert_worktree
 
 # Finalization comes from explicit lifecycle status, never derived git state "completed".
 _FINALIZED_LIFECYCLE = frozenset({"finalized", "archived"})
-_LIVE_STATES = frozenset({"running", "active", "live"})
+_LIVE_BRIDGE_STATES = frozenset({"running", "live"})
+_LIVE_WORKTREE_STATES = frozenset({"running", "active", "live"})
 _INACTIVE_SNAPSHOT_STATES = frozenset({"dormant", "inactive", "exited", "stopped"})
-_INACTIVE_WORKTREE_STATES = frozenset({"idle", "dormant", "merged", "completed", "complete"})
+_INACTIVE_WORKTREE_STATES = frozenset(
+    {"idle", "dormant", "merged", "completed", "complete", "wip", "dirty", "unused", "convo"}
+)
 _ACTIONABLE_REVIEW_STATES = frozenset({"changes_requested", "request_changes"})
+_TERMINAL_PR_STATES = frozenset({"merged", "closed"})
 
 
 def _parse_iso_utc(raw: str | None) -> datetime | None:
@@ -69,21 +73,24 @@ def _normalize_pr_entry(raw: Any) -> dict[str, Any] | None:
         entry: dict[str, Any] = {
             "number": int(num) if str(num).isdigit() else num,
             "repo": str(raw.get("repo") or "").strip(),
-            "state": str(raw.get("state") or "open").strip().lower(),
         }
+        raw_state = raw.get("state")
+        if isinstance(raw_state, str) and raw_state.strip():
+            entry["state"] = raw_state.strip().lower()
         for key in ("url", "review_state", "checks_state", "merge_ready", "provider", "head_sha"):
-            if raw.get(key) is not None and raw.get(key) != "":
+            if key in raw and raw.get(key) is not None and raw.get(key) != "":
                 entry[key] = raw[key]
         return entry
     if isinstance(raw, str) and "#" in raw:
         repo, num_s = raw.rsplit("#", 1)
         if num_s.strip().isdigit():
-            return {"repo": repo.strip(), "number": int(num_s.strip()), "state": "open"}
+            # Bare string PR reference carries no lifecycle state; omit 'state' so it cannot overwrite terminal state.
+            return {"repo": repo.strip(), "number": int(num_s.strip())}
     return None
 
 
 def _merge_pr_lists(existing: list[dict[str, Any]], incoming: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Merge live PR observations into existing tracked PR list without dropping richer review metadata."""
+    """Merge live PR observations into existing tracked PR list without clobbering richer or terminal state."""
     by_key: dict[tuple[str, str], dict[str, Any]] = {}
     for item in existing:
         norm = _normalize_pr_entry(item)
@@ -95,7 +102,15 @@ def _merge_pr_lists(existing: list[dict[str, Any]], incoming: list[dict[str, Any
             continue
         key = (norm["repo"].lower(), str(norm["number"]))
         prev = by_key.get(key, {})
-        merged = {**prev, **norm}
+        merged = dict(prev)
+        for k, v in norm.items():
+            if k == "state":
+                prev_st = str(prev.get("state") or "").lower()
+                if prev_st in _TERMINAL_PR_STATES and str(v).lower() not in _TERMINAL_PR_STATES:
+                    continue
+            merged[k] = v
+        if "state" not in merged:
+            merged["state"] = "open"
         by_key[key] = merged
     return [by_key[k] for k in sorted(by_key)]
 
@@ -150,7 +165,7 @@ def _extract_bridge_observations(payload: Any, default_project: str = "") -> tup
             disp: dict[str, Any] = raw_disp if isinstance(raw_disp, dict) else {}
             status = str(b.get("status") or "").strip().lower()
             live_flag = b.get("live")
-            if live_flag is True or status in _LIVE_STATES:
+            if live_flag is True or status in _LIVE_BRIDGE_STATES:
                 liveness = "live"
             elif status == "dormant" and live_flag is False:
                 liveness = "inactive"
@@ -176,10 +191,17 @@ def _extract_bridge_observations(payload: Any, default_project: str = "") -> tup
             meta["source"] = payload.get("source") or "fleet-snapshot"
             freshness = str(payload.get("inventory_freshness") or "").strip().lower()
             meta["inventory_freshness"] = freshness or None
-            meta["usable"] = freshness != "unavailable" and (len(raw_items) > 0 or freshness == "fresh")
+            meta["usable"] = freshness == "fresh"
             snap_dt = _parse_epoch_or_iso(payload.get("snapshot_at") or payload.get("observed_at"))
+            age_s = payload.get("snapshot_age_s")
             if snap_dt is not None:
+                if isinstance(age_s, (int, float)) and age_s > 0:
+                    snap_dt = snap_dt - timedelta(seconds=float(age_s))
                 meta["observed_at"] = snap_dt.replace(microsecond=0).isoformat()
+            if freshness in ("stale", "advisory", "unavailable", "unknown"):
+                # Stale/unproven snapshot is coverage evidence only; do not overwrite ledger rows.
+                meta["stale_row_count"] = len(raw_items)
+                return obs, meta
             for item in raw_items:
                 if not isinstance(item, dict):
                     continue
@@ -187,7 +209,9 @@ def _extract_bridge_observations(payload: Any, default_project: str = "") -> tup
                 if not wid:
                     continue
                 state = str(item.get("state") or item.get("status") or "").strip().lower()
-                if state in _LIVE_STATES:
+                turn_state = str(item.get("turn_state") or "").strip().lower()
+                # Snapshot 'active' reflects lifecycle status, not confirmed session liveness.
+                if state in _LIVE_BRIDGE_STATES or turn_state == "running":
                     liveness = "live"
                 elif state in _INACTIVE_SNAPSHOT_STATES:
                     liveness = "inactive"
@@ -274,30 +298,34 @@ def _extract_worktrees_observations(payload: Any, default_project: str = "") -> 
                 if host_stale:
                     if hname:
                         stale_hosts.append(hname)
-                else:
-                    fresh_reachable_hosts += 1
-                    raw_hproj = host_entry.get("projection")
-                    hproj: dict[str, Any] = raw_hproj if isinstance(raw_hproj, dict) else {}
-                    hdt = _parse_epoch_or_iso(hproj.get("observed_at") or host_entry.get("observed_at"))
-                    if hdt is not None:
-                        source_dts.append(hdt)
+                    # Stale/advisory host rosters are coverage evidence only; never mutate ledger rows.
+                    continue
+                fresh_reachable_hosts += 1
+                raw_hproj = host_entry.get("projection")
+                hproj: dict[str, Any] = raw_hproj if isinstance(raw_hproj, dict) else {}
+                hdt = _parse_epoch_or_iso(hproj.get("observed_at") or host_entry.get("observed_at"))
+                if hdt is not None:
+                    source_dts.append(hdt)
                 for w in host_entry.get("worktrees") or []:
                     if isinstance(w, dict):
-                        rows_with_host.append((hname, w, host_stale))
+                        rows_with_host.append((hname, w, False))
             meta["unreachable_hosts"] = unreachable
             meta["stale_hosts"] = stale_hosts
             meta["usable"] = fresh_reachable_hosts > 0
         elif isinstance(payload.get("worktrees"), list):
             meta["stale"] = top_stale
             meta["usable"] = not top_stale
-            for w in payload["worktrees"]:
-                if isinstance(w, dict):
-                    rows_with_host.append(("", w, top_stale))
+            if not top_stale:
+                for w in payload["worktrees"]:
+                    if isinstance(w, dict):
+                        rows_with_host.append(("", w, False))
 
     if source_dts:
         meta["observed_at"] = min(source_dts).replace(microsecond=0).isoformat()
 
     for fallback_host, w, row_stale in rows_with_host:
+        if row_stale or _is_stale_or_unproven(w):
+            continue
         wid = str(w.get("id") or w.get("worktree_id") or "").strip()
         if not wid:
             continue
@@ -306,13 +334,20 @@ def _extract_worktrees_observations(payload: Any, default_project: str = "") -> 
         host = str(w.get("execution_machine") or w.get("machine") or w.get("host") or fallback_host).strip()
 
         lock_live = w.get("session_lock_live")
+        bound_live = w.get("session_bound_live")
+        bridge_live = w.get("session_bridge_live")
         raw_sids = w.get("live_session_ids")
         live_sids: list[Any] = raw_sids if isinstance(raw_sids, list) else []
-        if row_stale or _is_stale_or_unproven(w):
-            liveness = "unknown"
-        elif derived in _LIVE_STATES or lock_live is True or len(live_sids) > 0:
+        has_live_signal = (
+            derived in _LIVE_WORKTREE_STATES
+            or lock_live is True
+            or bound_live is True
+            or bridge_live is True
+            or len(live_sids) > 0
+        )
+        if has_live_signal:
             liveness = "live"
-        elif derived in _INACTIVE_WORKTREE_STATES and lock_live is not True and len(live_sids) == 0:
+        elif derived in _INACTIVE_WORKTREE_STATES:
             liveness = "inactive"
         else:
             liveness = "unknown"
@@ -372,57 +407,72 @@ def _extract_pr_status_enrichment(payload: Any) -> dict[tuple[str, str], dict[st
         if item.get("merged") is True or item.get("mergedAt"):
             pr_state = "merged"
 
-        review_state = str(item.get("review_state") or "").strip().lower()
-        if not review_state and isinstance(item.get("reviews"), list):
-            for rv in reversed(item["reviews"]):
+        review_observed = False
+        review_state = ""
+        if "review_state" in item:
+            review_observed = True
+            review_state = str(item.get("review_state") or "").strip().lower()
+        elif isinstance(item.get("reviewDecision"), str) and item["reviewDecision"].strip():
+            review_observed = True
+            review_state = item["reviewDecision"].strip().lower()
+        elif isinstance(item.get("reviews"), list):
+            review_observed = True
+            has_approved = False
+            for rv in item["reviews"]:
                 if not isinstance(rv, dict) or rv.get("dismissed") or rv.get("stale"):
                     continue
                 st = str(rv.get("state") or "").strip().lower()
-                if st in ("changes_requested", "request_changes", "approved"):
-                    review_state = "changes_requested" if st == "request_changes" else st
+                if st in ("changes_requested", "request_changes"):
+                    review_state = "changes_requested"
                     break
-        if not review_state and isinstance(item.get("reviewDecision"), str) and item["reviewDecision"]:
-            review_state = item["reviewDecision"].strip().lower()
+                if st == "approved":
+                    has_approved = True
+            if not review_state and has_approved:
+                review_state = "approved"
+        elif "reviewDecision" in item:
+            review_observed = True
+            review_state = ""
 
-        checks_state = str(item.get("checks_state") or "").strip().lower()
+        checks_observed = False
+        checks_state = ""
+        if "checks_state" in item:
+            checks_observed = True
+            checks_state = str(item.get("checks_state") or "").strip().lower()
+        rollup = item.get("statusCheckRollup")
+        if isinstance(rollup, list) and rollup and not checks_observed:
+            checks_observed = True
+            states = [
+                str(c.get("conclusion") or c.get("state") or "").strip().lower()
+                for c in rollup
+                if isinstance(c, dict)
+            ]
+            if any(v in ("failure", "error", "timed_out") for v in states):
+                checks_state = "failure"
+            elif states:
+                checks_state = "success"
+
         raw_merge = item.get("merge")
         merge_info: dict[str, Any] = raw_merge if isinstance(raw_merge, dict) else {}
-        merge_ready = bool(item.get("merge_ready") or merge_info.get("ready_for_direct_merge"))
-
-        rollup = item.get("statusCheckRollup")
-        if isinstance(rollup, list) and rollup:
-            check_map: dict[str, str] = {}
-            for c in rollup:
-                if not isinstance(c, dict):
-                    continue
-                cname = str(c.get("name") or c.get("context") or "").strip().lower()
-                cstate = str(c.get("conclusion") or c.get("state") or "").strip().lower()
-                if cname:
-                    check_map[cname] = cstate
-            if any(v in ("failure", "error", "timed_out") for v in check_map.values()) and not checks_state:
-                checks_state = "failure"
-            elif check_map and not checks_state:
-                checks_state = "success"
-            if (
-                not merge_ready
-                and pr_state == "open"
-                and review_state not in _ACTIONABLE_REVIEW_STATES
-                and check_map.get("pr gate (required check)") == "success"
-                and check_map.get("maintainer-approval") == "success"
-            ):
-                merge_ready = True
+        merge_ready_observed = False
+        merge_ready_val = False
+        if "merge_ready" in item and isinstance(item["merge_ready"], bool):
+            merge_ready_observed = True
+            merge_ready_val = item["merge_ready"]
+        elif "ready_for_direct_merge" in merge_info and isinstance(merge_info["ready_for_direct_merge"], bool):
+            merge_ready_observed = True
+            merge_ready_val = merge_info["ready_for_direct_merge"]
 
         enriched: dict[str, Any] = {
             "repo": repo,
             "number": int(num) if str(num).isdigit() else num,
             "state": pr_state,
         }
-        if review_state:
+        if review_observed:
             enriched["review_state"] = review_state
-        if checks_state:
+        if checks_observed:
             enriched["checks_state"] = checks_state
-        if merge_ready:
-            enriched["merge_ready"] = True
+        if merge_ready_observed:
+            enriched["merge_ready"] = merge_ready_val
         by_key[(repo.lower(), str(enriched["number"]))] = enriched
     return by_key
 
@@ -890,10 +940,10 @@ def detect_pr_actions(conn: sqlite3.Connection) -> list[dict[str, Any]]:
             reason = ""
             if review_state in _ACTIONABLE_REVIEW_STATES:
                 reason = "changes_requested"
-            elif merge_ready:
-                reason = "merge_ready"
             elif checks_state in ("failure", "error"):
                 reason = "checks_failed"
+            elif merge_ready:
+                reason = "merge_ready"
             if reason:
                 repo = str(pr.get("repo") or "").strip()
                 num = pr.get("number")
