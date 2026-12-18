@@ -563,6 +563,35 @@ def test_empty_plugin_filter_preserves_entire_previous_roster(tmp_path: Path) ->
     assert report.reconcile(previous) == previous
 
 
+@pytest.mark.parametrize("layer", ["global", "global-override", "project"])
+def test_activation_byte_limit_bounds_cold_and_cached_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, layer: str,
+) -> None:
+    project = tmp_path / "project"
+    settings = {
+        "global": tmp_path / ".copilot" / "settings.json",
+        "global-override": tmp_path / ".copilot" / "settings.local.json",
+        "project": project / ".github" / "copilot" / "settings.json",
+    }[layer]
+    _write_json(settings, {"enabledPlugins": {"demo@local": True}, "other": "x" * 2048})
+    _installed(tmp_path, "local", "demo")
+    monkeypatch.setattr("plugin_activation._config_io._cache_enabled", lambda: True)
+    monkeypatch.setattr("plugin_activation._config_io._is_settled", lambda *_: True)
+
+    def resolve(limit: int | None) -> resolver.ActivationReport:
+        return resolve_active_plugins(
+            home=tmp_path, project_root=project, include_projects=False, max_settings_bytes=limit,
+        )
+
+    for warm in (False, True):
+        if warm:
+            assert "demo@local" in resolve(None).active
+        report = resolve(512)
+        assert report.authority is ScanAuthority.INDETERMINATE
+        assert "demo@local" not in report.active
+        assert any("byte limit" in (finding.detail or "") for finding in report.findings)
+
+
 @pytest.mark.parametrize("override", [False, True])
 @pytest.mark.parametrize("malformed_source", ["unrelated@local", "demo@local"])
 def test_filtered_settings_authority_checks_only_selected_plugin_entries(

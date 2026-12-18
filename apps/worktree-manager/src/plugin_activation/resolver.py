@@ -206,6 +206,7 @@ def resolve_active_plugins(
     plugin_names: tuple[str, ...] | None = None,
     project_root: Path | None = None,
     concurrent_roots: bool = False,
+    max_settings_bytes: int | None = None,
 ) -> ActivationReport:
     """Resolve sources with tri-state authority; optionally restrict to global.
 
@@ -217,6 +218,8 @@ def resolve_active_plugins(
     An explicit project root resolves that checkout instead of scanning the registry.
     Opt-in root overlap joins at most four independent reads before merging results
     in source order, retaining the same per-call marketplace snapshot.
+    A byte limit bounds each global and project settings document, including
+    reads from files that grow after the initial stat.
     """
     user_home = Path(home).expanduser() if home is not None else Path.home()
     copilot_home = (
@@ -238,7 +241,9 @@ def resolve_active_plugins(
     memo = MarketplaceMemo.concurrent() if concurrent_roots else MarketplaceMemo()
     selected_names = frozenset(plugin_names) if plugin_names is not None else None
 
-    global_settings = _user_settings(copilot_home, plugin_names=plugin_names)
+    global_settings = _user_settings(
+        copilot_home, plugin_names=plugin_names, max_bytes=max_settings_bytes,
+    )
     registry_findings.extend(global_settings.findings)
     global_sources = [
         source for source in global_settings.settings.enabled_sources()
@@ -268,7 +273,9 @@ def resolve_active_plugins(
         settings_authorities.append(projects_authority)
     if project_roots:
         for project, root in project_roots:
-            project_settings = _read_settings(root, SETTINGS_RELS, plugin_names=plugin_names)
+            project_settings = _read_settings(
+                root, SETTINGS_RELS, plugin_names=plugin_names, max_bytes=max_settings_bytes,
+            )
             settings_authorities.append(project_settings.authority)
             registry_findings.extend(project_settings.findings)
             if project_root is not None:

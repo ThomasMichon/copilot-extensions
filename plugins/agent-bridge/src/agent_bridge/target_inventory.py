@@ -367,11 +367,13 @@ async def inventory(
     include_archived: bool = False, archive_project: str | None = None,
 ) -> dict[str, Any]:
     """Return addressable targets and honest, independent source observations."""
+    from .bridge_observations import local_machine
     from .routes import worktrees
     from .routes.live_sessions import _to_info
     from .routes.sessions import _session_info
 
     manager = request.app.state.session_manager
+    resolver = request.app.state.resolver
     targets: list[dict[str, Any]] = []
     sources: dict[str, Any] = {}
     managed: dict[str, dict[str, Any]] = {}
@@ -445,10 +447,16 @@ async def inventory(
 
     try:
         registrations = manager.db.list_live_sessions(include_dead=False)
+        delivery_state = getattr(request.app.state, "live_delivery_state", None)
+        observed_processes = (
+            await delivery_state.observe_native_processes(registrations, local_machine(resolver))
+            if delivery_state is not None else set()
+        )
         for row in registrations:
             targets.append({
                 "kind": "live", "handle": row["session_id"], "sources": ["extension"],
                 "registration": _to_info(row).model_dump(mode="json"),
+                **({"native_process_observed": True} if row["session_id"] in observed_processes else {}),
             })
         sources["extension"] = {"availability": "available"}
     except sqlite3.Error as exc:
@@ -473,7 +481,6 @@ async def inventory(
         workspaces = await local_worktrees(request)
     else:
         workspaces = await worktrees.list_worktrees(request, render=False, refresh=refresh)
-    resolver = request.app.state.resolver
     from .routes.worktree_refresh import worktree_sources
     configured_sources = worktree_sources(resolver)
     discovery = workspaces["discovery"]
