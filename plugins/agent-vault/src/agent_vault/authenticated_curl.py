@@ -28,6 +28,7 @@ _JSON_ESCAPE = re.compile(
     rb'\\(?:u[dD][89aAbB][0-9a-fA-F]{2}\\u[dD][c-fC-F][0-9a-fA-F]{2}'
     rb'|u[0-9a-fA-F]{4}|["\\/bfnrt])'
 )
+HeaderPairs = tuple[tuple[str, str], ...]
 
 
 @dataclass(frozen=True)
@@ -72,7 +73,7 @@ def _credential(binding: HttpBinding, field: str, prompt: bool) -> str:
         finally:
             logging.disable(previous_logging)
     warning = getattr(result, "warning", None)
-    if warning:
+    if warning and binding.scheme != "headers":
         import sys
 
         print(f"Warning: {warning}", file=sys.stderr)
@@ -85,7 +86,32 @@ def _credential(binding: HttpBinding, field: str, prompt: bool) -> str:
     return result.value
 
 
-def authentication(binding: HttpBinding, *, prompt: bool = False) -> tuple[str, list[str]]:
+def _custom_authentication(
+    binding: HttpBinding, prompt: bool,
+) -> tuple[HeaderPairs, list[str]]:
+    headers: list[tuple[str, str]] = []
+    values: dict[str, str] = {}
+    size = 0
+    for name, field in binding.headers:
+        if field not in values:
+            values[field] = _credential(binding, field, prompt)
+        value = values[field]
+        if not value or not value.isascii() or any(not 33 <= ord(char) <= 126 for char in value):
+            raise BindingError("Custom credential contains invalid header characters")
+        size += len(name) + 2 + len(value)
+        if size > 8192:
+            raise BindingError("Credentials exceed the HTTP authentication header limit")
+        headers.append((name, value))
+    if not headers:
+        raise BindingError("Custom authentication has no credential headers")
+    return tuple(headers), [*values.values(), *(f"{name}: {value}" for name, value in headers)]
+
+
+def authentication(
+    binding: HttpBinding, *, prompt: bool = False,
+) -> tuple[str | HeaderPairs, list[str]]:
+    if binding.scheme == "headers":
+        return _custom_authentication(binding, prompt)
     password = _credential(binding, "password", prompt)
     protected = [password]
     # Split scheme literals to avoid authoring pipelines masking credential expressions.
@@ -168,7 +194,7 @@ async def _read(stream: asyncio.StreamReader, limit: int) -> bytes:
 
 async def execute(
     arguments: CurlArguments,
-    header: str,
+    header: str | HeaderPairs,
     binary: str,
     protected: list[str],
 ) -> CurlResult:
@@ -198,8 +224,12 @@ async def execute(
         "--url",
         arguments.url,
     ]
-    escaped = header.replace("\\", "\\\\").replace('"', '\\"')
-    stdin = f'header = "Authorization: {escaped}"\n'.encode("utf-8")
+    lines = []
+    headers = (("Authorization", header),) if isinstance(header, str) else header
+    for name, value in headers:
+        escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+        lines.append(f'header = "{name}: {escaped}"\n')
+    stdin = "".join(lines).encode("utf-8")
     excluded = {"SSLKEYLOGFILE", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"}
     environment = {
         key: value
@@ -258,6 +288,8 @@ def command(args: argparse.Namespace) -> int:
     try:
         arguments = parse_arguments(args.curl_arguments)
         binding = select_binding(arguments.url, read_bindings(binding_file()))
+        if arguments.header_names.intersection(name for name, _ in binding.headers):
+            raise BindingError("Caller header conflicts with bound authentication")
         binary = curl_binary()
         header, protected = authentication(binding, prompt=args.prompt)
         operands = "\0".join([arguments.url, arguments.write_out, *arguments.argv]).encode("utf-8")
