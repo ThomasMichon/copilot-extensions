@@ -157,7 +157,8 @@ A copilot-extensions plugin that provides:
   visible), so the worktree's `agent-worktrees finalize` is gated until the box
   is safe. See [`docs/resource-obligations.md`](docs/resource-obligations.md) and
   the `borrowing-codespaces` skill.
-- **Repository delegation on demand** -- from the managed caller use
+- **Repository delegation on demand** -- scope `AGENT_WORKTREES_NO_SELFPROVISION=1`
+  to both discovery commands. From the managed caller use
   `agent-worktrees related list --json --require-managed`, then
   `agent-worktrees related resolve <name>` for the selected target. An
   `agent-codespaces` delegate with preferred locus `codespace` means work

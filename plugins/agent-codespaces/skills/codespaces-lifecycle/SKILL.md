@@ -30,7 +30,8 @@ Invoke `agent-bridge` directly on `PATH` (`~/.local/bin`, with `.local/bin/` in 
 ## Connecting to CodeSpaces
 
 For a related project, first run `agent-worktrees related resolve <name>`
-from its managed caller. Honor the resolved delegate, vessel, machine and
+from its managed caller with `AGENT_WORKTREES_NO_SELFPROVISION=1` scoped
+to that invocation. Honor the resolved delegate, vessel, machine and
 checkout folder. A Codespaces delegation is not a local edit. If lookup is
 unavailable, report the gap; do not infer a route or start a venue as a probe.
 

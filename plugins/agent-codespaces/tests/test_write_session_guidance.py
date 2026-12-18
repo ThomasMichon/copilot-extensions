@@ -205,5 +205,6 @@ def test_hook_and_rule_contracts() -> None:
     assert "\nalwaysApply: true\n---\n" in pointer
     assert "](" not in pointer
     assert "agent-worktrees related resolve <name>" in pointer
+    assert "AGENT_WORKTREES_NO_SELFPROVISION=1" in pointer
     assert "no local checkout" in pointer
     assert "session-guidance.instructions.md" not in pointer

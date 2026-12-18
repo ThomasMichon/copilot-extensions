@@ -370,7 +370,9 @@ Multiple repos can be adopted; config merges in memory:
 
 ## Check repository delegation
 
-From the managed caller, `agent-worktrees related list --json --require-managed`
+Scope `AGENT_WORKTREES_NO_SELFPROVISION=1` to each discovery invocation
+below (both list and resolve). From the managed caller,
+`agent-worktrees related list --json --require-managed`
 lists declared routes. For `delegate: agent-codespaces` with
 `locus.preferred: codespace` use
 `agent-worktrees related resolve <name>` and confirm the vessel, checkout

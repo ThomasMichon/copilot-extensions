@@ -3,4 +3,4 @@ description: 'Find and manage cloud development environments'
 alwaysApply: true
 ---
 
-PATH: `agent-codespaces` manages Codespaces and leases. Before editing a related project use `agent-worktrees related resolve <name>` when managed. If delegated to Codespaces, no local checkout: follow `codespaces-lifecycle`. Missing lookup is not local permission.
+PATH: `agent-codespaces` manages Codespaces and leases. For managed repos use `agent-worktrees related resolve <name>` with `AGENT_WORKTREES_NO_SELFPROVISION=1` scoped to the query. Codespaces delegation means no local checkout; see `codespaces-lifecycle`. Missing lookup is not permission.
