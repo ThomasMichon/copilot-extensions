@@ -1666,6 +1666,10 @@ def test_host_observation_filters_service_and_exact_birth_without_controller_ado
     monkeypatch.setitem(sys.modules, "agent_procutil.daemon_instances", procutil)
     monkeypatch.setitem(sys.modules, "agent_procutil.daemon_observation", observation)
     package(monkeypatch, "_inventory_host")
+    package(monkeypatch, "_inventory_host.routes")
+    package(monkeypatch, "_inventory_host.session_host")
+    load(monkeypatch, "_inventory_host.routes.worktree_refresh", BRIDGE + "routes/worktree_refresh.py")
+    load(monkeypatch, "_inventory_host.inventory_freshness", BRIDGE + "inventory_freshness.py")
     package(monkeypatch, "agent_remote_driver")
     package(monkeypatch, "agent_remote_driver.session_host")
     monkeypatch.setitem(sys.modules, "agent_remote_driver.session_host.osutil", SimpleNamespace(
@@ -1676,7 +1680,7 @@ def test_host_observation_filters_service_and_exact_birth_without_controller_ado
         "libs/copilot-driver-core/src/agent_remote_driver/session_host/registered_inventory.py",
     )
     hosts = load(
-        monkeypatch, "_inventory_host.registered_inventory",
+        monkeypatch, "_inventory_host.session_host.registered_inventory",
         BRIDGE + "session_host/registered_inventory.py",
     )
     state = {
@@ -1730,7 +1734,9 @@ def test_host_observation_filters_service_and_exact_birth_without_controller_ado
     for _ in range(2):
         with pytest.raises(StopIteration) as completed:
             hosts.observe_registered_hosts(app_state).send(None)
-        assert completed.value.value == (rows, evidence)
+        observed_rows, observed_evidence, timing = completed.value.value
+        assert (observed_rows, observed_evidence) == (rows, evidence)
+        assert timing.finished and timing.succeeded_at is not None
     assert len(starts) == 2  # A completed observation is not fresh cache credit.
 
 
