@@ -29,6 +29,16 @@ Every mutation names the exact revision it observed. A stale revision,
 generation, native head or conclusion revision is refused with no effect; it
 is never retried against a newer state on the caller's behalf.
 
+`GET /standing-charters/{id}/next-candidates?repo=<lane>` is a control-only,
+read-only input for advisory next-task selection. It reports the accepted
+standing revision, assignment generation and recorded head revision and up
+to nine eligible finite children with their queue revision and event ID.
+More than 64 queued linked rows, more than nine eligible options or
+unqualified ownership, policy or revision evidence yields no candidates.
+Only fresh children with no reservation history or exclusive/deduplication
+keys qualify. This input does not claim work or contact a model; callers
+must re-read before using a suggestion.
+
 | Operation | Effect |
 |-----------|--------|
 | `reconcile` | Upsert one declared lane; never retires, accepts or launches |
