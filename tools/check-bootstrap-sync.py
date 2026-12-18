@@ -61,8 +61,6 @@ FAMILIES: dict[str, list[str]] = {
     "versioned-venv/driver-agent-vault": ["agent-vault"],
     # Containers slots also bind its persistent base/provider-exec dependency choice.
     "versioned-venv/dependency-profile-agent-containers": ["agent-containers"],
-    # budget-guidance can stamp its payload-local command before Python exists.
-    "versioned-venv/pythonless-budget-guidance": ["budget-guidance"],
     # Agent Index keeps the shared versioned-venv model but is the
     # service-bearing installation-cell exemplar. Its bootstrap can inspect an
     # explicitly selected, validated context without making that root operative.

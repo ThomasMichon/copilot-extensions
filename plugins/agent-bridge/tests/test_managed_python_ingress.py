@@ -336,9 +336,9 @@ def test_session_writer_uses_managed_python(
 
 
 @pytest.fixture(scope="module")
-def materialized_budget_sdk(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    source = PLUGIN.parent / "budget-guidance"
-    payload = tmp_path_factory.mktemp("budget-sdk") / "payload"
+def materialized_containers_sdk(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    source = PLUGIN.parent / "agent-containers"
+    payload = tmp_path_factory.mktemp("containers-sdk") / "payload"
     payload.mkdir()
     for name in ("plugin.json", "pyproject.toml", "payload-invocation.json"):
         shutil.copyfile(source / name, payload / name)
@@ -356,8 +356,8 @@ def materialized_budget_sdk(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 
 @pytest.mark.parametrize("shell", ["pwsh", "powershell"])
-def test_unhinted_materialized_budget_sdk_does_not_adopt_bridge_resolver(
-    materialized_budget_sdk: Path, tmp_path: Path, shell: str,
+def test_unhinted_materialized_containers_sdk_does_not_adopt_bridge_resolver(
+    materialized_containers_sdk: Path, tmp_path: Path, shell: str,
 ) -> None:
     if os.name != "nt":
         pytest.skip("native Windows bootstrap")
@@ -377,7 +377,7 @@ def test_unhinted_materialized_budget_sdk_does_not_adopt_bridge_resolver(
     result = subprocess.run(
         [
             host, "-NoProfile", "-NonInteractive", "-File",
-            str(materialized_budget_sdk / "scripts" / "installation-context" / "installation-context.ps1"),
+            str(materialized_containers_sdk / "scripts" / "installation-context" / "installation-context.ps1"),
             "-Action", "source-id", "-SourceJson",
             json.dumps({"kind": "github", "repo": "example/extensions"}),
             "-MarketplaceKey", "fixture",

@@ -713,7 +713,6 @@ class TestPhase4DynamicGuidanceConsolidationE2E(unittest.TestCase):
         "agent-dispatch",
         "agent-index",
         "ai-attribution",
-        "budget-guidance",
     )
 
     def test_single_session_start_hook_across_entire_marketplace(self) -> None:
@@ -739,6 +738,7 @@ class TestPhase4DynamicGuidanceConsolidationE2E(unittest.TestCase):
         self.assertFalse((handoff / "scripts" / "write_session_guidance.py").exists())
         for rule in (handoff / "rules").glob("*.mdc"):
             self.assertNotIn("session-guidance.instructions.md", rule.read_text(encoding="utf-8"))
+        self.assertFalse((PLUGINS_DIR / "budget-guidance/scripts/write_session_guidance.py").exists())
         for plugin in self.DYNAMIC_GUIDANCE_PLUGINS:
             self.assertTrue(
                 (PLUGINS_DIR / plugin / "scripts" / "write_session_guidance.py").is_file(),
@@ -786,8 +786,8 @@ plugins_root = Path(os.environ["CE_PLUGINS_ROOT"])
 r1 = dyn.materialize_dynamic_session_guidance({"sessionId": "p4-s1", "cwd": str(home)}, home=home, plugins_root=plugins_root)
 r2 = dyn.materialize_dynamic_session_guidance({"sessionId": "p4-s2", "cwd": str(home)}, home=home, plugins_root=plugins_root)
 assert r1 is not None and r2 is not None
-assert "budget-guidance" in r1.executed and "budget-guidance" in r2.executed
-for venue in ("agent-codespaces", "agent-ssh"):
+assert "ai-attribution" in r1.executed and "ai-attribution" in r2.executed
+for venue in ("agent-codespaces", "agent-ssh", "budget-guidance"):
     for result in (r1, r2):
         assert venue not in result.executed + result.failed + result.cache_hits
         assert not (copilot / "session-state" / result.session_id / "instructions" / venue).exists()

@@ -8,6 +8,7 @@ import re
 import shutil
 import sys
 from pathlib import Path
+from typing import TypedDict, cast
 
 import pytest
 
@@ -21,14 +22,14 @@ SPEC.loader.exec_module(native)
 pytestmark = pytest.mark.guard
 PLUGINS = (
     "agent-codespaces", "agent-mcp", "agent-containers", "agent-ssh",
-    "agent-machines", "agent-pull-requests", "budget-guidance",
+    "agent-machines", "agent-pull-requests",
 )
 SHARED = ("agent-codespaces", "agent-ssh", "agent-pull-requests")
 
 
 def _text(plugin: str, language: str) -> str:
     entry = "init" if plugin in {"agent-mcp", "agent-containers", "agent-machines"} else "install"
-    return (native.ROOT / "plugins" / plugin / "scripts" / f"{entry}.{language}").read_text(
+    return (Path(native.ROOT) / "plugins" / plugin / "scripts" / f"{entry}.{language}").read_text(
         encoding="utf-8",
     )
 
@@ -116,9 +117,6 @@ def _writer(plugin: str, language: str) -> str:
             "$sourceFields = Get-SourceManifestFields",
         )
         end = text.index('\necho ""' if language == "sh" else "\n    $prevEAP =", start)
-    elif plugin == "budget-guidance":
-        start = text.index('KIND="$(_source_kind "$PLUGIN_DIR")"' if language == "sh" else "$kind = Get-SourceKind")
-        end = text.index("\necho ''" if language == "sh" else "\n$prevEAP =", start)
     else:
         start = text.index("# -- 5. Deploy manifest" if language == "sh" else "# -- 5. Write deploy manifest")
         end_marker = (
@@ -128,7 +126,12 @@ def _writer(plugin: str, language: str) -> str:
     return text[start:end].replace("$PSScriptRoot", "$ScriptDir")
 
 
-def _payload(tmp_path: Path, plugin: str) -> tuple[Path, dict[str, object]]:
+class ManifestFields(TypedDict):
+    runtime_version: str
+    runtime_source: dict[str, str]
+
+
+def _payload(tmp_path: Path, plugin: str) -> tuple[Path, ManifestFields]:
     payload = tmp_path / "payload with spaces"
     scripts = payload / "scripts"
     scripts.mkdir(parents=True)
@@ -149,12 +152,12 @@ def _payload(tmp_path: Path, plugin: str) -> tuple[Path, dict[str, object]]:
         native.IDENTITY.runtime_version(native.VERSION, "a" * 40, digest),
     )
     (payload / "runtime-source.json").write_text(json.dumps(identity.document()), encoding="utf-8")
-    return payload, native.IDENTITY.manifest_fields(identity)
+    return payload, cast(ManifestFields, native.IDENTITY.manifest_fields(identity))
 
 
-def _setup(tmp_path: Path, plugin: str, language: str, payload: Path, fields: dict[str, object]) -> str:
+def _setup(tmp_path: Path, plugin: str, language: str, payload: Path, fields: ManifestFields) -> str:
     def q(value: Path | str) -> str:
-        return native._quote(value, language)
+        return str(native._quote(value, language))
 
     root = tmp_path / "install"
     root.mkdir()

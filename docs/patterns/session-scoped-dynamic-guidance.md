@@ -137,15 +137,14 @@ hook across the marketplace (`session_catalog_consolidator.py` +
 `session_dynamic_guidance.py`), keeping `agent-worktrees` session guidance
 within a 16 KiB budget (with graceful trailing-prose trim preserving the
 command catalog, machine context, and launch marker). Dynamic sibling plugins
-(`agent-dispatch`, `agent-index`, `ai-attribution` and `budget-guidance`) retain their
+(`agent-dispatch`, `agent-index` and `ai-attribution`) retain their
 plugin-owned `scripts/write_session_guidance.py` writers without registering
 separate per-plugin `sessionStart` hooks in `hooks.json`. During managed
 sessions, `session_dynamic_guidance.py` runs enabled sibling writers
 concurrently into launch-private staging directories under an absolute
 deadline (`COPILOT_EXTENSIONS_GUIDANCE_DEADLINE`), caches eligible
 repo-scoped index output (`agent-index`),
-keeps live-state writers (`agent-dispatch`, `ai-attribution`,
-`budget-guidance`) outside the outer cache, and publishes validated output
+keeps live-state writers (`agent-dispatch`, `ai-attribution`) outside the outer cache, and publishes validated output
 under the shared guidance lock after verifying launch ownership.
 
 Each writer computes the dynamic content and writes it as a **pure side
@@ -166,7 +165,7 @@ using the `sessionId` supplied in the hook's own stdin payload. The write:
 - uses the plugin's own topic-scoped subpath so two plugins never collide;
 - overwrites deterministically on each `sessionStart` invocation (fresh or
   resume) — using either a fresh live computation (for live-state plugins such
-  as `agent-dispatch`, `ai-attribution`, `budget-guidance`)
+  as `agent-dispatch`, `ai-attribution`)
   or an input-keyed TTL cache hit keyed on `(plugin, version, cwd)` (for
   stable repo-scoped `agent-index`, bypassing cache on explicit refresh) — so the
   session file stays accurate without launching redundant cold subprocesses;

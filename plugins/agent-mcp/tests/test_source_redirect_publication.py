@@ -25,7 +25,7 @@ SPEC.loader.exec_module(native)
 pytestmark = pytest.mark.guard
 ADOPTERS = (
     "agent-codespaces", "agent-containers", "agent-mcp", "agent-ssh",
-    "agent-machines", "agent-pull-requests", "budget-guidance",
+    "agent-machines", "agent-pull-requests",
 )
 
 

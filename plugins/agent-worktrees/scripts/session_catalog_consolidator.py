@@ -43,7 +43,6 @@ _DYNAMIC_GUIDANCE_PLUGINS: frozenset[str] = frozenset(
         "agent-dispatch",
         "agent-index",
         "ai-attribution",
-        "budget-guidance",
     }
 )
 

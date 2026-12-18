@@ -17,8 +17,8 @@ from pathlib import Path
 import pytest
 
 REPO = Path(__file__).resolve().parents[3]
-PLUGINS = ("agent-bridge", "agent-dispatch", "agent-vault", "budget-guidance")
-LABELS = dict(zip(PLUGINS, ("Bridge", "Dispatch", "Vault", "Budget"), strict=True))
+PLUGINS = ("agent-bridge", "agent-dispatch", "agent-vault")
+LABELS = dict(zip(PLUGINS, ("Bridge", "Dispatch", "Vault"), strict=True))
 GIT_BASH = Path(r"C:\Program Files\Git\bin\bash.exe")
 BASH = str(GIT_BASH) if GIT_BASH.is_file() else shutil.which("bash")
 PWSH = shutil.which("pwsh")
@@ -138,7 +138,7 @@ def test_nonfile_helper_refused_without_removing_unknown_files(
     assert sentinel.read_bytes() == b"not an installer-owned file"
 
 
-@pytest.mark.parametrize("plugin", tuple(p for p in PLUGINS if p != "budget-guidance"))
+@pytest.mark.parametrize("plugin", PLUGINS)
 @pytest.mark.parametrize("shell", ("ps1", "sh"))
 def test_real_uninstall_foreign_ownership_preserves_all_durable_bytes(
     tmp_path: Path, plugin: str, shell: str,

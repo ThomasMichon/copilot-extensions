@@ -172,7 +172,7 @@ layers four protections.
 ```powershell
 python tools/footprint_conformance.py run --app worktree-manager --work-root <new-empty-dir> --tolerate-active-profile
 python tools/footprint_conformance.py run --app agent-worktrees --footprint <prepared-footprint> --work-root <new-empty-dir>
-python tools/footprint_conformance.py run --app budget-guidance --main --work-root <new-empty-dir>
+python tools/footprint_conformance.py run --app agent-logger --main --work-root <new-empty-dir>
 python tools/footprint_conformance.py select --changed-paths-file changed.txt
 ```
 
@@ -283,7 +283,7 @@ records whether B was built.
   service must retire within 120 s and must not still serve B), repeat B
   idempotently, run B's declared commands, then reverse to A with the same retirement proof. The
   workflow covers `worktree-manager` (resident daemon),
-  `agent-dispatch-service` (private routing) and `budget-guidance`
+  `agent-dispatch-service` (private routing) and `agent-logger`
   (command-only). A and B are classified separately, so a service B adds is
   checked as a service; an application that declares a service without proved
   private routing on either side is refused.
