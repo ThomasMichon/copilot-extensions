@@ -21,17 +21,11 @@ from .federation_hub_rpc import (
 )
 from .federation_hub_sse import (
     is_shutting_down as _is_shutting_down,
-)
-from .federation_hub_sse import (
     parse_after as _parse_after,
-)
-from .federation_hub_sse import (
     sse_from_log as _sse_from_log,
 )
 from .federation_store import AmbiguousTargetError, FederationHubStore
 from .federation_wire import (
-    COLLECTION_SNAPSHOTS,
-    COLLECTION_SNAPSHOTS_VERSION,
     FEDERATION_CAPABILITY,
     FEDERATION_CAPABILITY_VERSION,
     RpcResponseFrame,
@@ -170,7 +164,6 @@ async def hub_health(request: Request, probe: str | None = None) -> dict[str, An
         "capabilities": {
             FEDERATION_CAPABILITY: FEDERATION_CAPABILITY_VERSION,
             CAPABILITY: VERSION,
-            COLLECTION_SNAPSHOTS: COLLECTION_SNAPSHOTS_VERSION,
         },
         "federation": store.summary_counts(),
     }
