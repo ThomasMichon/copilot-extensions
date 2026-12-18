@@ -215,6 +215,9 @@ class FederationSpokeClient:
         except asyncio.TimeoutError:
             return False
 
+    def outbound_room(self) -> int:
+        return self._outbound.maxsize - self._outbound.qsize()
+
     def enqueue_frame(self, frame: Any) -> bool:
         """Enqueue an outbound federation frame without blocking callers."""
         payload = frame.model_dump(mode="json") if hasattr(frame, "model_dump") else dict(frame)

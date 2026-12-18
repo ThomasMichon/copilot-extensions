@@ -20,7 +20,7 @@ from agent_bridge.federation_wire import (
     StateDeltaFrame,
     parse_wire_frame,
 )
-from agent_bridge.routes import worktree_refresh, worktrees
+from agent_bridge.routes import worktrees
 from agent_bridge.routes.worktree_refresh import DiscoveryReadError
 
 
@@ -32,40 +32,38 @@ def snapshot_app(
     data: dict[str, Any] = {
         "worktrees_complete": True, "sessions_available": True, "live_available": True,
         "rows": [], "loopback_rows": [], "loopback_cold": False, "warm_calls": [],
-        "live_count": 5,
+        "live_count": 5, "inventory_rows": [], "expected_owners": {"local-0", "local-1"},
     }
     candidates = {
         f"local-{i}": SimpleNamespace(
             name=f"local-{i}", host="local" if i == 1 else None, provider=None,
             spawnable_as_target=True, project="example", worktree_discovery=i <= 1,
+            spawn_command=None,
         )
         for i in range(8)
     }
     candidates["remote"] = SimpleNamespace(
         name="remote", host="other.example.test", provider=None, spawnable_as_target=True,
-        project="foreign", worktree_discovery=True,
+        project="foreign", worktree_discovery=True, spawn_command=None,
     )
     candidates["carrier"] = SimpleNamespace(
         name="carrier", host="carrier.example.test", provider=None, spawnable_as_target=False,
-        project="example", worktree_discovery=True,
+        project="example", worktree_discovery=True, spawn_command=["fixture-carrier"],
     )
     app.state.resolver = SimpleNamespace(
         agents=candidates,
+        inventory_sources={},
         _local_machine=SimpleNamespace(key="local"),
         _agent_to_dict=lambda config: {"name": config.name, "env": {"FIXTURE": "unused"}},
         _is_local_loopback_agent=lambda cfg: cfg.host in {"local", "carrier.example.test"},
-        resolve=lambda name: SimpleNamespace(
-            host=candidates[name].host, execution_space_key=None,
-        ),
-        is_local_transport=lambda host, *, execution_space_key: host == "local",
+        resolve=lambda _name: pytest.fail("an inventory observation must not prepare a spawn"),
     )
-    monkeypatch.setattr(worktree_refresh, "worktree_sources", lambda resolver: candidates)
 
     class LocalCache:
         def warm_local_if_stale(
             self, owners: set[str], *, transport_free: bool,
         ) -> asyncio.Task[None] | None:
-            assert transport_free and owners == {"local-0", "local-1"}
+            assert transport_free and owners == data["expected_owners"]
             data["warm_calls"].append(set(owners))
             if not data["loopback_cold"]:
                 return None
@@ -83,13 +81,15 @@ def snapshot_app(
             return {
                 owner: [
                     SimpleNamespace(
-                        id=row["id"], machine="local" if owner.startswith("local-") else "remote",
+                        id=row["id"],
+                        machine="local" if owner in data["expected_owners"] else "remote",
                         to_dict=lambda row=row: dict(row),
                     )
                     for row in rows
                 ]
                 for owner, rows in {
                     **foreign, "local-0": data["rows"], "local-1": data["loopback_rows"],
+                    "inventory-only": data["inventory_rows"],
                 }.items()
             }
 
@@ -101,6 +101,7 @@ def snapshot_app(
             "carrier": missing,
             "local-0": fresh if data["worktrees_complete"] else missing,
             "local-1": missing if data["loopback_cold"] else fresh,
+            "inventory-only": fresh,
         }}
 
     cache = LocalCache()
@@ -215,6 +216,28 @@ async def test_loopback_warming_projects_and_deduplicates_only_native_owners(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("enabled_roster", [False, True])
+async def test_registered_inventory_without_a_spawn_agent_remains_authoritative(
+    snapshot_app: tuple[FastAPI, dict[str, Any]], enabled_roster: bool,
+) -> None:
+    app, data = snapshot_app
+    app.state.resolver.inventory_sources["inventory-only"] = SimpleNamespace(
+        name="inventory-only", host=None, provider=None, project="inventory",
+        worktree_discovery=True, spawn_command=None,
+    )
+    if not enabled_roster:
+        app.state.resolver.agents.clear()
+        data["expected_owners"] = set()
+    data["expected_owners"].add("inventory-only")
+    data["inventory_rows"] = [{"id": "inventory-row"}]
+    frame = await _runtime(app).collect_snapshot()
+    assert frame.completeness and frame.completeness.worktrees == "complete"
+    assert {row["id"] for row in frame.worktrees} == {"inventory-row"}
+    assert len(frame.agents) == (8 if enabled_roster else 0)
+    assert all(row["name"] != "inventory-only" for row in frame.agents)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("unavailable", ["agents", "worktrees", "sessions", "live_sessions"])
 async def test_each_local_source_can_fail_without_suppressing_the_others(
     snapshot_app: tuple[FastAPI, dict[str, Any]], unavailable: str,
@@ -299,6 +322,31 @@ async def test_legacy_replays_unconfirmed_removal_with_a_different_collection_in
 
 
 @pytest.mark.asyncio
+async def test_large_legacy_replay_resumes_after_queue_capacity_drains(
+    snapshot_app: tuple[FastAPI, dict[str, Any]],
+) -> None:
+    app, data = snapshot_app
+    data.update(worktrees_complete=False, live_count=2200)
+    runtime = _runtime(app)
+    assert runtime.client._outbound.maxsize < data["live_count"]
+    runtime.client._connected_event.set()
+    await runtime._handle_connected(HelloAckFrame(hub_id="legacy", hub_epoch="generation"))
+    assert runtime.client._outbound.qsize() < data["live_count"]
+    seen: list[str] = []
+    for _ in range(20):
+        while not runtime.client._outbound.empty():
+            frame = parse_wire_frame(runtime.client._outbound.get_nowait())
+            assert isinstance(frame, StateDeltaFrame) and frame.action == "upsert"
+            if frame.kind == "live_session":
+                seen.append(frame.key)
+        if not runtime._snapshot_pending:
+            break
+        await runtime._sync_once()
+    assert not runtime._snapshot_pending
+    assert seen == [f"live-{i}" for i in range(data["live_count"])]
+
+
+@pytest.mark.asyncio
 async def test_transport_free_crawl_refuses_ssh_if_owner_changes_after_selection(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -309,10 +357,8 @@ async def test_transport_free_crawl_refuses_ssh_if_owner_changes_after_selection
     cache = worktrees.WorktreeDiscoveryCache()
     config = AgentConfig(name="formerly-local", project="example", host="other.example.test")
     resolver = cast(AgentResolver, SimpleNamespace(
-        resolve=lambda name: SimpleNamespace(
-            host="other.example.test", user=None, execution_space_key=None,
-        ),
-        is_local_transport=lambda host, *, execution_space_key: False,
+        _is_local_loopback_agent=lambda cfg: False,
+        resolve=lambda _name: pytest.fail("a transport-free crawl must not prepare a spawn"),
     ))
     with pytest.raises(DiscoveryReadError, match="source-unavailable"):
         await cache._crawl_agent("formerly-local", config, resolver, transport_free=True)

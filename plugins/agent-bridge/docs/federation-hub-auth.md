@@ -47,7 +47,8 @@ through its normal lifecycle. Removal refuses if the enrollment has changed.
 
 The spoke observes only its local configuration, worktree sources, managed
 sessions, and live registration owner. It does not run fleet discovery to
-build a federation snapshot. Inventory freshness remains a separate advisory
+build a federation snapshot. Registered local repositories can supply
+worktree inventory without becoming spawn agents. Inventory freshness remains a separate advisory
 signal and is not proof that cached membership is current.
 
 Peers negotiate `collection_snapshots: 1` in the federation hello. A
@@ -60,5 +61,6 @@ An older hub gets the legacy complete snapshot or existing state deltas for
 healthy collections; it never receives a partial replacement frame and
 cannot expose the new completeness indicators. During partial legacy
 publication, a bounded same-epoch set of observed removals is replayed on
-reconnect or queue overflow. A complete legacy snapshot reconciles any
+reconnect or queue overflow. The spoke resumes replay in batches as queue
+space becomes available rather than restarting it. A complete legacy snapshot reconciles any
 remaining removals.

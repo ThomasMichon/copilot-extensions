@@ -32,7 +32,7 @@ async def local_agents(app: FastAPI) -> list[dict[str, Any]]:
 async def local_owned_worktrees(app: FastAPI) -> list[dict[str, Any]]:
     from .bridge_observations import local_machine
     from .routes.worktree_refresh import worktree_sources
-    from .routes.worktrees import cache_for_app
+    from .routes.worktrees import cache_for_app, is_native_local_source
 
     resolver = app.state.resolver
     machine = local_machine(resolver)
@@ -40,19 +40,10 @@ async def local_owned_worktrees(app: FastAPI) -> list[dict[str, Any]]:
         raise RuntimeError("local worktree ownership is unknown")
     configured = worktree_sources(resolver)
     inventory_only = getattr(resolver, "inventory_sources", None) or {}
-    owners: set[str] = set()
-    for name, cfg in configured.items():
-        if name in inventory_only or not cfg.project or not cfg.worktree_discovery or cfg.provider:
-            continue
-        if cfg.host:
-            if not resolver._is_local_loopback_agent(cfg):
-                continue
-            target = resolver.resolve(name)
-            if not resolver.is_local_transport(
-                target.host, execution_space_key=target.execution_space_key,
-            ):
-                continue
-        owners.add(name)
+    owners = {
+        name for name, cfg in configured.items()
+        if cfg.project and cfg.worktree_discovery and is_native_local_source(cfg, resolver)
+    }
     if not owners:
         return []
 
@@ -65,7 +56,9 @@ async def local_owned_worktrees(app: FastAPI) -> list[dict[str, Any]]:
     groups = cache.get_all()
     observations = cache._refresh.metadata().get("sources", {})
     rows: dict[str, dict[str, Any]] = {}
-    for owner in sorted(owners, key=lambda name: (bool(configured[name].host), name)):
+    for owner in sorted(
+        owners, key=lambda name: (name in inventory_only, bool(configured[name].host), name),
+    ):
         state = observations.get(owner, {})
         if state.get("completeness") != "complete" or state.get("freshness") != "fresh":
             raise RuntimeError("local worktree observation is incomplete or stale")

@@ -18,9 +18,11 @@ from .federation_config import FederationSpokeConfig, build_federation_auth_head
 from .federation_freshness import supports_freshness
 from .federation_freshness_publisher import CoveragePublisher
 from .federation_local_snapshot import local_agents, local_owned_worktrees
+from .federation_snapshot_replay import LegacySnapshotReplay, collection_deltas
 from .federation_spoke_client import FederationSpokeClient
 from .federation_wire import (
     CollectionStatus,
+    DeltaKind,
     HelloAckFrame,
     LiveSessionEventFrame,
     RpcRequestFrame,
@@ -41,7 +43,6 @@ _SYNC_POLL_INTERVAL_S = 1.0
 _EVENT_POLL_INTERVAL_S = 0.2
 _EVENT_BATCH_LIMIT = 200
 _LOCAL_SNAPSHOT_TIMEOUT_S = 10.0
-_LEGACY_REMOVAL_LIMIT = 512
 _READONLY_PERMISSION_DETAIL = {
     "reason": "represented_permission_readonly",
     "message": (
@@ -152,7 +153,7 @@ class FederationSpokeRuntime:
         self._snapshot_pending = False
         self._collection_snapshots = False
         self._last_completeness: SnapshotCompleteness | None = None
-        self._legacy_removals: dict[str, set[str]] = {}
+        self._legacy_replay = LegacySnapshotReplay()
         self._connection_generation = 0
         self._prev_agents: dict[str, dict[str, Any]] = {}
         self._prev_worktrees: dict[str, dict[str, Any]] = {}
@@ -632,6 +633,7 @@ class FederationSpokeRuntime:
 
     async def _handle_connected(self, ack: HelloAckFrame) -> None:
         self._connection_generation += 1
+        self._legacy_replay.pending.clear()
         negotiated = supports_freshness(ack.capabilities or {})
         self._collection_snapshots = supports_collection_snapshots(ack.capabilities)
         self._freshness.attach(enabled=negotiated)
@@ -681,9 +683,8 @@ class FederationSpokeRuntime:
         ):
             # A legacy hub treats missing snapshot rows as authoritative deletes.
             self._publish_collection_deltas(snap, replay=True)
-            self._snapshot_pending = False
+            self._advance_legacy_replay()
             self._last_snapshot_at = time.monotonic()
-            self._event_wake.set()
             return
         outbound = snap if self._collection_snapshots else snap.model_dump(
             mode="json", exclude={"completeness"},
@@ -696,41 +697,16 @@ class FederationSpokeRuntime:
         self._snapshot_pending = False
         self._event_wake.set()
 
-    def _emit_collection_deltas(
-        self,
-        kind: Any,
-        previous: dict[str, dict[str, Any]],
-        current: dict[str, dict[str, Any]],
-        *,
-        replay: bool = False,
-        replay_removals: set[str] | None = None,
-    ) -> None:
-        for key, item in current.items():
-            if replay or previous.get(key) != item:
-                self.client.enqueue_frame(
-                    StateDeltaFrame(
-                        spoke_id=self.spoke_id,
-                        epoch=self.epoch,
-                        kind=kind,
-                        action="upsert",
-                        key=key,
-                        item=item,
-                    )
-                )
-        removed = (previous.keys() - current.keys()) | (replay_removals or set())
-        for key in sorted(removed):
-            self.client.enqueue_frame(
-                StateDeltaFrame(
-                    spoke_id=self.spoke_id,
-                    epoch=self.epoch,
-                    kind=kind,
-                    action="remove",
-                    key=key,
-                )
-            )
+    def _advance_legacy_replay(self) -> None:
+        self._snapshot_pending = not self._legacy_replay.drain(self.client)
+        if not self._snapshot_pending:
+            self._event_wake.set()
 
     async def _sync_once(self) -> None:
         if not self.client.connected:
+            return
+        if self._legacy_replay.pending:
+            self._advance_legacy_replay()
             return
         now = time.monotonic()
         periodic_due = (
@@ -754,36 +730,33 @@ class FederationSpokeRuntime:
         self, snap: SnapshotFrame, *, replay: bool = False, emit: bool = True,
     ) -> None:
         states = snap.completeness.model_dump() if snap.completeness is not None else {}
-        for name, kind, prev, keys in (
+        collections: tuple[tuple[str, DeltaKind, dict[str, dict[str, Any]], tuple[str, ...]], ...]
+        collections = (
             ("agents", "agent", self._prev_agents, ("name",)),
             ("worktrees", "worktree", self._prev_worktrees, ("id", "worktree_id")),
             ("sessions", "session", self._prev_sessions, ("session_id", "id")),
             ("live_sessions", "live_session", self._prev_live_sessions, ("session_id", "id")),
-        ):
+        )
+        for name, kind, prev, keys in collections:
             if states.get(name) == "incomplete":
                 continue
             current = _index_rows(getattr(snap, name), keys)
-            retained = self._remember_legacy_removals(kind, prev, current)
+            retained = (
+                None if self._collection_snapshots
+                else self._legacy_replay.remember(kind, prev, current)
+            )
             if emit:
-                self._emit_collection_deltas(
-                    kind, prev, current, replay=replay, replay_removals=retained if replay else None,
+                frames = collection_deltas(
+                    self.spoke_id, self.epoch, kind, prev, current,
+                    replay=replay, retained=retained if replay else None,
                 )
+                if replay:
+                    self._legacy_replay.extend(frames)
+                else:
+                    for frame in frames:
+                        self.client.enqueue_frame(frame)
             prev.clear()
             prev.update(current)
-
-    def _remember_legacy_removals(
-        self, kind: str, previous: dict[str, Any], current: dict[str, Any],
-    ) -> set[str]:
-        if self._collection_snapshots:
-            return set()
-        retained = self._legacy_removals.setdefault(kind, set())
-        retained.difference_update(current)
-        # A legacy peer has no inventory delivery acknowledgement. Keep recent
-        # tombstones across both enqueued snapshots and reconnects.
-        new = (previous.keys() - current.keys()) - retained
-        room = _LEGACY_REMOVAL_LIMIT - len(retained)
-        retained.update(sorted(new)[:room])
-        return retained
 
     async def _sync_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -816,7 +789,7 @@ class FederationSpokeRuntime:
         self._live_cursors.clear()
         self._session_continuities.clear()
         self._live_continuities.clear()
-        self._legacy_removals.clear()
+        self._legacy_replay.reset_epoch()
         self.client.request_epoch_rotation(new_epoch)
 
     def _read_bounded_events(self, ev_log: Any, after: int) -> list[Any]:

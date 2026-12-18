@@ -466,7 +466,13 @@ class WorktreeDiscoveryCache:
                 order[agent_name] = self._refresh.next_read_order()
             raise DiscoveryReadError("source-refresh-unsupported")
 
-        is_local = not config.host
+        is_local = (
+            is_native_local_source(config, resolver) if transport_free else not config.host
+        )
+        if transport_free and not is_local:
+            if (order := _CRAWL_READ_ORDER.get()) is not None:
+                order[agent_name] = self._refresh.next_read_order()
+            raise DiscoveryReadError("source-unavailable")
         host: str | None = None
         user: str | None = None
         if not is_local:
@@ -485,10 +491,6 @@ class WorktreeDiscoveryCache:
             else:
                 host = target.host or config.host
                 user = target.user or config.ssh_user
-        if transport_free and not is_local:
-            if (order := _CRAWL_READ_ORDER.get()) is not None:
-                order[agent_name] = self._refresh.next_read_order()
-            raise DiscoveryReadError("source-unavailable")
 
         inventory_only = agent_name in (getattr(resolver, "inventory_sources", None) or {})
         read_started = time.monotonic()
@@ -699,6 +701,14 @@ def _is_local_target(
 ) -> bool:
     """Use the resolver's selected identity for transport loopback."""
     return resolver.is_local_transport(ssh_host, execution_space_key=execution_space_key)
+
+
+def is_native_local_source(config: AgentConfig, resolver: AgentResolver) -> bool:
+    """Classify a static worktree source without preparing a spawn target."""
+    return not config.provider and (
+        not config.host
+        or (not config.spawn_command and resolver._is_local_loopback_agent(config))
+    )
 
 
 async def _run_ssh(
