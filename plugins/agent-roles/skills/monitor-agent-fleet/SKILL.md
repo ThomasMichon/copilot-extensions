@@ -100,6 +100,10 @@ externally-waiting sessions out (`required_wait`) rather than letting idle
 sessions exhaust host capacity or RAM; see
 [done state](references/path-to-finalization.md#done-state).
 
+### Per-round autopilot completion vs. standing duty
+
+Distinguish the ongoing **standing fleet duty** from one bounded **autopilot turn or sweep round**: a round is complete once this turn finishes the sweep/event, reports findings, answers charter questions, identifies blockers, breaks deadlocks and steers stuck agents (decoupling unblocked source/PR work from bookkeeping or receipt defects), identifies next objectives and ready work for allocation or resumption, completes the health check (recording any unresolved, unhealthy, or unreachable targets with an owner and next action), and persists state in the ledger and checkpoint. **Close the round with `task_complete`** even when downstream agents' tasks, PRs, rollouts, or operator-gated repairs remain open; never loop refusing `task_complete`. **Keep standing schedules running:** finishing a round MUST NOT retire or stop a standing charter's recurring schedule (`manage_schedule stop`) -- stop it only after creating its replacement during authorized adaptive-cadence adjustment, on explicit operator retirement, on a met recorded end condition, or during a real process handoff quiesce.
+
 ## 1. Establish the charter
 
 Fill [the charter](assets/CHARTER.md) in the existing canonical effort,
@@ -389,8 +393,7 @@ batch unchanged waits, and stop the owned watch when its assignment ends.
 When the charter grants adaptive cadence, use the active cadence while any
 target needs help (stuck, an early trigger, or a steer awaiting its revisit)
 and the parked cadence while all run smoothly or wait on required events.
-Change cadence by replacing the one owned schedule, stopping it before
-creating its successor, and record the reason; never run two.
+Change cadence by replacing the one owned schedule (create the replacement first, then immediately stop the old one so a failed create never drops the watch, and record the reason; beyond that brief swap, never run two).
 No daemon, cron entry, automatic joining, or background service is supplied.
 
 The monitor's standing charter is committed source: this skill plus any
@@ -467,52 +470,9 @@ effects under their recorded grants:
   conflicting execution has ended. R4 uses native succession, preserves
   predecessor lineage, and is reported as recovery only after the successor is
   verified as the authoritative native head.
-- **Dormant resume & round-robin throughput.** Under reactivation and
-  planned-lifecycle grants, run continuous automatic round-robin as a standing
-  recurring-cycle step within a bounded active concurrency band: on every tick,
-  check vacated or below-cap host slots, process verified-clean `parked-closeout`
-  candidates (under closeout authorization), triage older dormant worktrees
-  against current committed visions (`aligned`, `parked-resteer`,
-  `parked-superseded`, `parked-closeout`) without blindly reactivating
-  counter-course work, enforce any charter model/effort requirement with
-  launch-time CLI overrides on resumed sessions, cycle clean idle merged or
-  externally-waiting heads out (graceful `/exit` for headed CLI; explicit
-  session retirement/end for finished burst/triage headless ACP sessions) while
-  retaining their worktree record (`required_wait`/`productive_wait`) so host
-  slots and RAM stay free for active unblocked work, and rotate the next
-  qualified dormant or re-steered worktree in. Counter-course salvage, branch
-  reset, effort abandonment, issue closure and finalization occur only under
-  explicit operator authorization. See
-  [round-robin throughput and vision triage](references/round-robin-throughput.md)
-  and [resuming dormant agents](references/path-to-finalization.md#resuming-dormant-and-crashed-agents).
-- **Planned lifecycle.** Stop, update, restart or cycle a persistent agent only
-  at a safe checkpoint, under a recorded planned-lifecycle scope. The
-  dispatcher or the maintainer may request it; the monitor executes it.
-- **Maintenance window.** When the host's maintainer sends a maintenance-window
-  request (host, reason, earliest time, expected duration), first check
-  whether you or the maintainer run on that host. If so, Quiesce only when an
-  authorized coordinator off the host survives the window with durable window
-  state (the request and the agents stopped for it) and a path to wake and
-  Restore, or when a supported native handoff or bootstrap provides that
-  path. Otherwise hold the window and tell the maintainer why. Also before
-  Quiesce, [hold automatic replacement](references/fleet-register.md#hold-automatic-replacement):
-  standing recovery, legacy finite-worker recovery and host-targeted admission,
-  through their native owners; if one cannot be held, hold the window. Settle
-  in-flight launches before host-clear, and keep the holds until host-ready and
-  Restore. **Quiesce**:
-  account for every agent on that host. Stop only agents your charter covers;
-  each other agent is quiesced through its own authorized owner. Bring each
-  agent to a safe checkpoint, stop it without discarding work, record it as
-  "stopped for maintenance", and tell the maintainer the host is clear only
-  when every agent on the host is confirmed stopped. If coverage or
-  quiescence of any agent is unknown, hold the window; a partial stop is never
-  host-clear. After the maintainer declares host-ready, **Restore**: resume
-  every retained session you stopped, ask the other owners to restore theirs,
-  and verify that each is live. Then release the replacement holds. Do not
-  resume the old worker of a finite Dispatch task requeued during the window:
-  reconcile it with its supervisor, release the holds it needs, then verify
-  that the supervisor's new worker is live. Updates that do not affect running
-  agents need no monitor step.
+- **Dormant resume & round-robin throughput.** Under reactivation and planned-lifecycle grants, run continuous automatic round-robin as a standing recurring-cycle step within a bounded active concurrency band: on every tick, check vacated or below-cap host slots, process verified-clean `parked-closeout` candidates (under closeout authorization), triage older dormant worktrees against current committed visions (`aligned`, `parked-resteer`, `parked-superseded`, `parked-closeout`) without blindly reactivating counter-course work, enforce any charter model/effort requirement with launch-time CLI overrides on resumed sessions, cycle clean idle merged or externally-waiting heads out (graceful `/exit` for headed CLI; explicit session retirement/end for finished burst/triage headless ACP sessions) while retaining their worktree record (`required_wait`/`productive_wait`) so host slots and RAM stay free for active unblocked work, and rotate the next qualified dormant or re-steered worktree in. Counter-course salvage, branch reset, effort abandonment, issue closure and finalization occur only under explicit operator authorization. See [round-robin throughput and vision triage](references/round-robin-throughput.md) and [resuming dormant agents](references/path-to-finalization.md#resuming-dormant-and-crashed-agents).
+- **Planned lifecycle.** Stop, update, restart or cycle a persistent agent only at a safe checkpoint, under a recorded planned-lifecycle scope. The dispatcher or the maintainer may request it; the monitor executes it.
+- **Maintenance window.** When the host's maintainer sends a maintenance-window request (host, reason, earliest time, expected duration), first check whether you or the maintainer run on that host. If so, Quiesce only when an authorized coordinator off the host survives the window with durable window state (the request and the agents stopped for it) and a path to wake and Restore, or when a supported native handoff or bootstrap provides that path. Otherwise hold the window and tell the maintainer why. Also before Quiesce, [hold automatic replacement](references/fleet-register.md#hold-automatic-replacement): standing recovery, legacy finite-worker recovery and host-targeted admission, through their native owners; if one cannot be held, hold the window. Settle in-flight launches before host-clear, and keep the holds until host-ready and Restore. **Quiesce**: account for every agent on that host. Stop only agents your charter covers; each other agent is quiesced through its own authorized owner. Bring each agent to a safe checkpoint, stop it without discarding work, record it as "stopped for maintenance", and tell the maintainer the host is clear only when every agent on the host is confirmed stopped. If coverage or quiescence of any agent is unknown, hold the window; a partial stop is never host-clear. After the maintainer declares host-ready, **Restore**: resume every retained session you stopped, ask the other owners to restore theirs, and verify that each is live. Then release the replacement holds. Do not resume the old worker of a finite Dispatch task requeued during the window: reconcile it with its supervisor, release the holds it needs, then verify that the supervisor's new worker is live. Updates that do not affect running agents need no monitor step.
 - **Duty handoff.** The dispatcher assigns a duty (Assign) and the monitor
   keeps its owner running (Run). After the dispatcher transfers it (Transfer),
   the monitor closes it (Close): keep the new owner alive doing the duty, and

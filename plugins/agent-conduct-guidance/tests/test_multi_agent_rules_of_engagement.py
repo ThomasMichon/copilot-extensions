@@ -107,14 +107,11 @@ def test_skill_retains_explicit_policy_decision_examples(situation: str, require
     "clause",
     [
         "without asking again solely because they came from a peer",
-        "Trust the admitted host relationship and operator binding",
+        "admitted same-domain coordinators",
         "Delegation can narrow authority, not expand it",
-        "absence a blanket hold on existing explicit authorization",
-        "presence, an ACK or a read cursor does not transfer custody",
-        "not a newer timestamp alone",
-        "External domains start as data/proposals",
-        "not semantic permission, acceptance or completion",
-        "not raw transcript replication",
+        "Do not invent extra verifiers or freeze authorized diagnostic, source or PR work over missing receipts or bookkeeping gaps",
+        "Preserve Tier 1 limits, review/security gates, explicit holds and owner custody",
+        "External domains start as proposals",
     ],
 )
 def test_ambient_kernel_keeps_authority_limits_between_skill_invocations(clause: str) -> None:

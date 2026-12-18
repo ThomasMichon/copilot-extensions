@@ -424,11 +424,14 @@ def test_fleet_run_learnings_keep_reads_passive_and_receipts_exact() -> None:
     assert "replacing the one owned schedule" in skill
     assert "never run two" in skill
     scenarios = json.loads(_read(SKILL / "assets" / "scenarios.json"))
+    cases_by_id = {case["id"]: case for case in scenarios["cases"]}
     assert {
         "receipt-binding-conflict-not-failure",
         "constituent-model-notice",
         "adaptive-cadence-single-schedule",
-    } <= {case["id"] for case in scenarios["cases"]}
+    } <= set(cases_by_id)
+    cadence_expected = cases_by_id["adaptive-cadence-single-schedule"]["expected"]
+    assert "Create one active-cadence schedule first, then immediately stop the parked schedule" in cadence_expected
 
 
 def test_repair_is_graduated_delegated_and_separately_granted() -> None:
