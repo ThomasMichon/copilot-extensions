@@ -96,36 +96,7 @@ def native_snapshot_plans(repo: Path) -> dict[Path, str]:
 
 
 def _find_symlinked_ancestor(path: Path, root: Path) -> Path | None:
-    root_a = root.absolute()
-    if (
-        path.is_absolute() and path.is_relative_to(root_a)
-        and ".." not in path.parts and ".." not in root_a.parts
-    ):
-        current = path
-        while True:
-            try:
-                info = current.lstat()
-            except FileNotFoundError:
-                pass
-            except OSError:
-                break
-            else:
-                if stat.S_ISLNK(info.st_mode):
-                    return current
-                if getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0):
-                    break
-            if current == root_a:
-                return None
-            current = current.parent
-    # Non-lexical paths and reparse points retain the resolved walk.
-    root_r = root.resolve()
-    current = path
-    while True:
-        if current.is_symlink():
-            return current
-        if current.resolve() == root_r or current.parent == current:
-            return None
-        current = current.parent
+    return uer._find_symlinked_ancestor(path, root)
 
 
 def derived_file_pairs(

@@ -171,16 +171,21 @@ def _materialize_group(
 
 def materialize_all(dest: Path, *, canonical_root: Path) -> list[str]:
     log: list[str] = []
-    dest_plugins = dest / "plugins"
-    source_plugins = canonical_root / "plugins"
-    consumers = (
-        sorted(path for path in source_plugins.iterdir() if path.is_dir())
-        if source_plugins.is_dir() and dest_plugins.is_dir() else []
-    )
-    consumers.extend(
-        canonical_root / name for name in STANDALONE_CONSUMERS
-        if (canonical_root / name).is_dir()
-    )
+    consumers: list[Path] = []
+    seen: set[Path] = set()
+    for tier in ("plugins", "apps", "services"):
+        source_tier = canonical_root / tier
+        dest_tier = dest / tier
+        if source_tier.is_dir() and dest_tier.is_dir():
+            for path in sorted(source_tier.iterdir()):
+                if path.is_dir() and path not in seen:
+                    consumers.append(path)
+                    seen.add(path)
+    for name in STANDALONE_CONSUMERS:
+        candidate = canonical_root / name
+        if candidate.is_dir() and candidate not in seen:
+            consumers.append(candidate)
+            seen.add(candidate)
     for source_consumer in consumers:
         dest_consumer_dir = dest / source_consumer.relative_to(canonical_root)
         if not dest_consumer_dir.is_dir():

@@ -120,6 +120,14 @@ def test_independent_driver_library_listener_cannot_escape_the_census(tmp_path: 
     assert any("host.py::serve::create_server" in problem for problem in GUARD.verify(tmp_path))
 
 
+def test_apps_owner_root_launch_site_is_discovered_by_census(tmp_path: Path) -> None:
+    fixture(tmp_path, "pass\n")
+    source = tmp_path / "apps/dispatch/src/agent_dispatch/worker.py"
+    source.parent.mkdir(parents=True)
+    source.write_text("import subprocess\ndef run(argv):\n    return subprocess.Popen(argv)\n", encoding="utf-8")
+    assert any("apps/dispatch/src/agent_dispatch/worker.py::run::Popen" in p for p in GUARD.verify(tmp_path))
+
+
 def test_ssh_source_start_is_resident_with_its_real_admitted_foreground(tmp_path: Path) -> None:
     root = Path(__file__).resolve().parents[1]
     census = json.loads((root / "tools/daemon-coverage.json").read_text())
@@ -604,3 +612,57 @@ def test_actual_asgi_entry_retains_admission_until_cleanup(
     if relative == "plugins/agent-bridge/src/agent_bridge/app_lifecycle.py":
         expected.extend(("roster_cleanup", "telemetry_cleanup", "database_cleanup"))
     assert events == [*expected, "closed"]
+
+
+def test_verified_generated_apps_excluded_while_authored_and_drifted_apps_enforced(
+    tmp_path: Path,
+) -> None:
+    """Verified generated copies under apps/<published-name> matching their declared canonical
+    source must not duplicate census entries, while authored apps and drifted copies are enforced."""
+    plugin_dir = tmp_path / "plugins" / "agent-dispatch"
+    companion = plugin_dir / "src" / "agent_dispatch" / "companion.py"
+    companion.parent.mkdir(parents=True)
+    companion_code = "import subprocess\ndef _launch_gated(argv):\n    return subprocess.Popen(argv)\n"
+    companion.write_text(companion_code, encoding="utf-8")
+    (plugin_dir / "application-source.json").write_text(
+        json.dumps({
+            "schema": "copilot-extensions.application-source",
+            "version": 1,
+            "name": "agent-dispatch",
+        }),
+        encoding="utf-8",
+    )
+
+    tools_dir = tmp_path / "tools"
+    tools_dir.mkdir(exist_ok=True)
+    (tools_dir / "daemon-coverage.json").write_text(
+        json.dumps({
+            "schema": 1,
+            "prefixes": {"d": "plugins/agent-dispatch/src/agent_dispatch"},
+            "sites": {"caller-contained": {"d:companion.py::_launch_gated::Popen": 1}},
+            "entrypoints": {},
+        }),
+        encoding="utf-8",
+    )
+
+    # 1. Verified generated apps/agent-dispatch copy (byte-identical to plugin source) PASSES!
+    gen_companion = tmp_path / "apps" / "agent-dispatch" / "src" / "agent_dispatch" / "companion.py"
+    gen_companion.parent.mkdir(parents=True)
+    gen_companion.write_text(companion_code, encoding="utf-8")
+    (tmp_path / "apps" / "agent-dispatch" / "runtime-source.json").write_text('{"schema": 1}\n', encoding="utf-8")
+    assert GUARD.verify(tmp_path) == []
+
+    # 2. Drifted copy under generated apps/agent-dispatch MUST FAIL as unclassified!
+    gen_companion.write_text(companion_code + "# drifted\n", encoding="utf-8")
+    problems = GUARD.verify(tmp_path)
+    assert any("apps/agent-dispatch/src/agent_dispatch/companion.py::_launch_gated::Popen" in p for p in problems)
+    gen_companion.write_text(companion_code, encoding="utf-8")
+    assert GUARD.verify(tmp_path) == []
+
+    # 3. Authored apps/demo (no canonical application-source.json producer) MUST BE ENFORCED!
+    authored = tmp_path / "apps" / "demo" / "src" / "demo" / "worker.py"
+    authored.parent.mkdir(parents=True)
+    authored.write_text("import subprocess\ndef run(argv):\n    return subprocess.Popen(argv)\n", encoding="utf-8")
+    authored_problems = GUARD.verify(tmp_path)
+    assert any("apps/demo/src/demo/worker.py::run::Popen" in p for p in authored_problems)
+
