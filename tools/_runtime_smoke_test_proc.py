@@ -15,12 +15,12 @@ import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Union
 
 SCHEMA = "copilot-extensions.runtime-smoke-test"
 VERSION = 1
 
-ProcessRow = tuple[int, str] | tuple[int, str, int]
+ProcessRow = Union[tuple[int, str], tuple[int, str, int]]
 
 
 def list_processes(
