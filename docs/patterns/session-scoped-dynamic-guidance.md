@@ -137,14 +137,13 @@ hook across the marketplace (`session_catalog_consolidator.py` +
 `session_dynamic_guidance.py`), keeping `agent-worktrees` session guidance
 within a 16 KiB budget (with graceful trailing-prose trim preserving the
 command catalog, machine context, and launch marker). Dynamic sibling plugins
-(`agent-codespaces`, `agent-dispatch`, `agent-index`, `agent-ssh`,
-`ai-attribution` and `budget-guidance`) retain their
+(`agent-dispatch`, `agent-index`, `ai-attribution` and `budget-guidance`) retain their
 plugin-owned `scripts/write_session_guidance.py` writers without registering
 separate per-plugin `sessionStart` hooks in `hooks.json`. During managed
 sessions, `session_dynamic_guidance.py` runs enabled sibling writers
 concurrently into launch-private staging directories under an absolute
 deadline (`COPILOT_EXTENSIONS_GUIDANCE_DEADLINE`), caches eligible
-repo/machine-scoped outputs (`agent-codespaces`, `agent-index`, `agent-ssh`),
+repo-scoped index output (`agent-index`),
 keeps live-state writers (`agent-dispatch`, `ai-attribution`,
 `budget-guidance`) outside the outer cache, and publishes validated output
 under the shared guidance lock after verifying launch ownership.
@@ -169,8 +168,7 @@ using the `sessionId` supplied in the hook's own stdin payload. The write:
   resume) — using either a fresh live computation (for live-state plugins such
   as `agent-dispatch`, `ai-attribution`, `budget-guidance`)
   or an input-keyed TTL cache hit keyed on `(plugin, version, cwd)` (for
-  stable repo/machine-scoped plugins such as `agent-codespaces`,
-  `agent-index`, `agent-ssh`, bypassing cache on explicit refresh) — so the
+  stable repo-scoped `agent-index`, bypassing cache on explicit refresh) — so the
   session file stays accurate without launching redundant cold subprocesses;
 - stays within a bounded size (recommend at most 4 KiB per file) -- this is a
   targeted per-session fact sheet, not a spill dump.
@@ -265,6 +263,11 @@ review mechanism is needed -- only a documented content convention.
   live commands to run for the complete picture -- see §2a above.
 - [`ai-attribution`](../../plugins/ai-attribution/) supplies a writer for
   repository-aware publication policy via the consolidated pass.
+- [`agent-codespaces`](../../plugins/agent-codespaces/) and
+  [`agent-ssh`](../../plugins/agent-ssh/) use on-demand managed related
+  lookup and local profile inspection. Their standalone writers remain
+  compatible with earlier launchers; no current startup pass invokes them.
+  Missing evidence is not permission to assume a local route or empty fleet.
 - [`context-handoff`](../../plugins/context-handoff/) uses native rules for
   continuity. Its live monitor and stored transfer records are independent
   of those rules; neither requires a generated copy of the instructions.

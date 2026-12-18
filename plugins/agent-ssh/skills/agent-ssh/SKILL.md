@@ -25,8 +25,9 @@ description: >-
 > **Before you start — readiness (standalone runtime).** The runtime does not
 > require agent-worktrees, agent-bridge, or a harness. In an agent session,
 > invoke `agent-ssh` directly on `PATH` (`~/.local/bin`, or `.local/bin/agent-ssh`
-> in the session folder when `PATH` was not inherited); the command self-provisions
-> on first use. Outside an agent
+> in the session folder when `PATH` was not inherited). For discovery, use
+> an existing runtime with `AGENT_SSH_NO_SELFPROVISION=1` scoped to the child.
+> If unavailable, report the gap; never install just to inspect. Outside an agent
 > session, stamp a management binstub from an explicitly chosen payload or
 > checkout:
 >
@@ -83,9 +84,10 @@ plugins and register against the same contract.
 
 ## Inspect the session snapshot
 
-The exact-session guidance file carries a bounded snapshot from the already
-available runtime; unavailable or older runtimes are reported without provisioning.
-Rerun `agent-ssh session-snapshot --json` for full current data.
+Run `agent-ssh session-snapshot --json` when you need current evidence,
+using the selected installation from the calling repository. Scope
+`AGENT_SSH_NO_SELFPROVISION=1` to this invocation. No startup file is needed.
+Unavailable, refused or unsupported is not an empty mesh.
 `--path` selects a topology file and `--config-d` selects a fragment directory.
 Existing caller topology discovery wins over optional external-state lookup;
 a selected invalid source is never replaced by a fallback.
@@ -266,10 +268,9 @@ chdirs there itself before launching agent-ssh, and fails the invocation closed
 if `<repo>` doesn't resolve, rather than silently falling back to the caller's
 cwd.
 
-The exact-session writer captures the bounded `session-snapshot` described
-above for a validated caller cwd, including when no caller topology exists:
-this allows the optional bound external-state lookup. It does not require a
-root `machines.yaml` and does not infer a missing topology is an empty fleet.
+Run the query from the intended caller even when no local topology exists:
+this allows the optional bound external-state lookup. An older launcher
+may have written a snapshot; it is not evidence of current connectivity.
 Run `mesh-status` for the caller's complete declared mesh; use
 `session-snapshot --json` for full current local-profile evidence. The
 skill-owned unavailable-route procedure above governs repair and maintenance.

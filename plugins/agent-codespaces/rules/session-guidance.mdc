@@ -3,5 +3,4 @@ description: 'Find and manage cloud development environments'
 alwaysApply: true
 ---
 
-PATH: `agent-codespaces` manages Codespaces and leases; see `codespaces-lifecycle`.
-Read `instructions/agent-codespaces/session-guidance.instructions.md` in the already-disclosed session folder if present. Its absence is not an error.
+PATH: `agent-codespaces` manages Codespaces and leases. Before editing a related project use `agent-worktrees related resolve <name>` when managed. If delegated to Codespaces, no local checkout: follow `codespaces-lifecycle`. Missing lookup is not local permission.

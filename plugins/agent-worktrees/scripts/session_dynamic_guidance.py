@@ -1,8 +1,8 @@
 """Consolidated, fault-isolated dynamic session-guidance runner with TTL cache.
 
 Invoked once per session from ``agent-worktrees`` ``sessionStart`` so dynamic
-session-guidance plugins (``agent-codespaces``, ``agent-dispatch``,
-``agent-index``, ``agent-ssh``, ``ai-attribution``, ``budget-guidance``)
+session-guidance plugins (``agent-dispatch``, ``agent-index``,
+``ai-attribution``, ``budget-guidance``)
 do not spawn separate per-plugin PowerShell/bash +
 ``hook-uv-python`` launcher chains on every session launch (#15386).
 
@@ -10,8 +10,7 @@ In one bounded pass from the already-running Python interpreter, this module:
 1. Discovers active sibling dynamic-guidance plugins in the marketplace root
    (skipping plugins explicitly disabled in ``settings.json`` and plugins that
    still run their own ``write-session-guidance`` hook in ``hooks.json``).
-2. Serves cache-eligible repo/machine-scoped plugins (``agent-codespaces``,
-   ``agent-index``, ``agent-ssh``) directly from a bounded
+2. Serves cache-eligible index guidance directly from a bounded
    per-(plugin, version, cwd) disk cache under ``<runtime-root>/dynamic-guidance-cache/``
    with zero subprocesses on warm starts.
 3. Executes cache misses and live-state plugins (``agent-dispatch``,
@@ -58,12 +57,8 @@ class DynamicPluginSpec:
 
 
 DYNAMIC_PLUGIN_SPECS: tuple[DynamicPluginSpec, ...] = (
-    DynamicPluginSpec("agent-codespaces", cacheable=True, cache_ttl_s=120.0, timeout_s=8.0),
     DynamicPluginSpec("agent-dispatch", cacheable=False, cache_ttl_s=0.0, timeout_s=8.0),
     DynamicPluginSpec("agent-index", cacheable=True, cache_ttl_s=120.0, timeout_s=12.0),
-    # agent-ssh subtracts a 7s cleanup reserve from COPILOT_EXTENSIONS_GUIDANCE_DEADLINE
-    # so separate-session contributors are terminated before our outer cutoff fires.
-    DynamicPluginSpec("agent-ssh", cacheable=True, cache_ttl_s=120.0, timeout_s=10.0),
     # ai-attribution maintains its own input-invalidated cache and AI_ATTRIBUTION_FORCE_REFRESH.
     DynamicPluginSpec("ai-attribution", cacheable=False, cache_ttl_s=0.0, timeout_s=8.0),
     DynamicPluginSpec("budget-guidance", cacheable=False, cache_ttl_s=0.0, timeout_s=6.0),
@@ -542,7 +537,7 @@ def _run_dynamic_writer(
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["HOME"] = str(home_dir)
     env["COPILOT_HOME"] = str(staged_output.parents[4])
-    # Sibling writers (e.g. agent-ssh) compare COPILOT_EXTENSIONS_GUIDANCE_DEADLINE
+    # Sibling writers can compare COPILOT_EXTENSIONS_GUIDANCE_DEADLINE
     # against time.perf_counter() and reserve their own cleanup margin before this
     # exact outer cutoff so separate-session contributors are reaped cleanly.
     env["COPILOT_EXTENSIONS_GUIDANCE_DEADLINE"] = (

@@ -29,6 +29,11 @@ Invoke `agent-bridge` directly on `PATH` (`~/.local/bin`, with `.local/bin/` in 
 
 ## Connecting to CodeSpaces
 
+For a related project, first run `agent-worktrees related resolve <name>`
+from its managed caller. Honor the resolved delegate, vessel, machine and
+checkout folder. A Codespaces delegation is not a local edit. If lookup is
+unavailable, report the gap; do not infer a route or start a venue as a probe.
+
 Routine **dispatch** should go through **agent-bridge**, not raw SSH.
 CodeSpace agents are discovered **automatically** via the agent-codespaces
 namespace resolver — **no manual registration is needed past installation**
@@ -641,19 +646,16 @@ does not substitute `gh auth token` for git credential `get`/`fill`.
 
 ## Agent-Bridge Integration
 
-**No manual registration is required.** When agent-codespaces is installed, its
-sessionStart hook drops a small **namespace-provider manifest** into
-`~/.agent-bridge/providers.d/` (declaring the `codespace:` namespace and the <!-- marketplace-isolation: allow deployed-runtime-diagnostics -->
-absolute path to the agent-codespaces binstub). agent-bridge discovers that
-manifest there and registers the `codespace:` **namespace resolver**, driving
+**No manual registration is required.** Bridge discovers the active
+plugin's `references/bridge-provider.json` on demand and registers
+the `codespace:` **namespace resolver**, driving
 the provider over a process boundary. That resolver lists and resolves your
 CodeSpaces **live** (via `gh codespace list`) on demand — so
 the payload-local `agents` output shows them and
 `agent-bridge send codespace:<name>` works immediately,
 with no expiry, including newly-created CodeSpaces.
 
-Because discovery is declarative (a dropped manifest carrying an absolute
-command), it works even though the agent-bridge daemon runs from its own
+Because discovery is declarative, it works even though the agent-bridge daemon runs from its own
 isolated venv and does not need agent-codespaces importable or on `PATH`. There
 is **no imperative `bridge register` step** — installing the plugin is all
 that's needed.

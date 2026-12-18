@@ -157,10 +157,14 @@ A copilot-extensions plugin that provides:
   visible), so the worktree's `agent-worktrees finalize` is gated until the box
   is safe. See [`docs/resource-obligations.md`](docs/resource-obligations.md) and
   the `borrowing-codespaces` skill.
-- **Session context map** -- a `sessionStart` hook injects a brief
-  `additionalContext` map of the repos delegated to CodeSpaces (derived from
-  `agent-worktrees related list`), so every session knows which repos have no
-  local checkout and must be worked via a CodeSpace
+- **Repository delegation on demand** -- from the managed caller use
+  `agent-worktrees related list --json --require-managed`, then
+  `agent-worktrees related resolve <name>` for the selected target. An
+  `agent-codespaces` delegate with preferred locus `codespace` means work
+  in the declared venue, not locally.
+  A missing or refused lookup is not an empty result. Current Worktrees
+  skips the startup map. Older launchers may still write a snapshot;
+  standalone emitters remain for compatibility, not routing authority.
 
 ### Relay-token file transactions
 
@@ -471,7 +475,7 @@ outcomes without another installer fallback. First stamp preserves native
 Windows snapshot versus POSIX payload-pointer behavior. Drift preserves the
 canonical config-derived Connection Owner reconciliation, including disabled
 and unknown configuration; no client-only service flag is introduced.
-Provider registration and exact-session guidance remain independent hooks.
+Bridge provider discovery and repository lookup are independent of setup.
 This migration does not cover primary/payload command publishers, selected
 snapshots, explicit installers or namespaced/custom-root bootstrap publication.
 
@@ -936,20 +940,12 @@ discovery contract or integrating the private owner-wave foundation.
 
 ### Agent-bridge integration (automatic)
 
-Once agent-codespaces is installed, its sessionStart hook drops a
-namespace-provider manifest into `~/.agent-bridge/providers.d/`. agent-bridge
-discovers it there and registers the live `codespace:` namespace resolver, so
+Bridge discovers `references/bridge-provider.json` in the active plugin
+and registers the live `codespace:` namespace resolver on demand, so
 CodeSpaces are addressable as `codespace:<name>` (raw or friendly) — listed and
 resolved live, with no expiry, including newly-created ones. There is **no
 `bridge register` step**; installing the plugin is all that's needed.
-The manifest is versioned and attributes its plugin source/root. If its binstub
-or payload disappears, bridge leaves the namespace inactive, warns without
-breaking other providers, and reports exact cleanup through
-`agent-bridge doctor`.
-
-The current bridge integration is process-boundary first, not PATH/import
-coupled: the manifest carries the absolute agent-codespaces binstub, and
-agent-bridge invokes `namespace-*` commands to list/resolve targets. The
+Bridge invokes `namespace-*` commands to list/resolve targets. The
 credential-relay and Session Host helper paths similarly prefer CLI seams
 (`relay-profile`, `relay-launch-env`, `provision-command`) with in-process import
 fallbacks only when the bridge venv happens to vendor the package. This follows
