@@ -68,6 +68,27 @@ deploying policy using `exact_path`, require `authenticated-curl-exact-path-v1`
 from the executing runtime. Older runtimes reject the updated document;
 restore the prior policy before downgrading.
 
+Set `"allowed_methods": ["GET"]` to limit a binding to GET. The list must be
+nonempty and contain distinct uppercase methods from the supported request
+table below. Omitting it preserves the existing unrestricted method behavior.
+Vault first requires a unique destination match, then checks the method before
+looking up credentials or launching curl. A method mismatch does not fall back
+to another binding.
+
+The check uses the HTTP method curl will send: the last explicit `--request`
+value as spelled, otherwise HEAD for `--head`, POST for inline data (even if
+empty), or GET by default. Curl's incompatible combination of `--head` and
+inline data is refused before credential lookup on a method-scoped binding.
+This limits credential attachment by wire method; it does not make an endpoint
+read-only or replace server-side authorization. A server rejection alone is
+not equivalent because it happens after the credential has been sent.
+
+Before deploying this policy, require `authenticated-curl-allowed-methods-v1`
+from the executing runtime. Older runtimes reject a document containing the
+unknown field rather than ignoring it. Before downgrading, restore a compatible
+document that leaves the method-scoped binding inactive; do not strip the
+restriction while leaving the binding enabled.
+
 Userinfo, fragments, trailing-dot/ambiguous hosts, dot segments, repeated
 slashes and percent-encoded paths are refused. Query encoding remains allowed.
 Use HTTPS for credentials crossing a network; HTTP bindings also support

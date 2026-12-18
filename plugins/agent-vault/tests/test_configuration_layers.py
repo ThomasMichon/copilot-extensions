@@ -439,6 +439,7 @@ def test_native_invocation_contract_is_read_only(monkeypatch: pytest.MonkeyPatch
             "authenticated-curl-v1", "daemon-bind-default-v1", "preserved-cache-recovery-v1",
             "authenticated-curl-custom-headers-v1",
             "authenticated-curl-exact-path-v1",
+            "authenticated-curl-allowed-methods-v1",
             "credential-read-require-running-v1",
             "prepared-application-no-service-v1",
             "windows-machine-cache-v1",
