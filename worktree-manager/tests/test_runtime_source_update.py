@@ -702,7 +702,7 @@ def test_e22_prepare_suite_scales_preparation_budget_for_new_footprint_portfolio
     assert update._preparation_budget_seconds(12) == 3600.0
     assert update._preparation_budget_seconds(25) == 5400.0
 
-    # Simulate selector=new with 12 updatable apps + 2 protected SSH carriers.
+    # Simulate selector=new with 11 updatable apps + 2 protected SSH carriers.
     monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
     monkeypatch.delenv("COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT", raising=False)
     monkeypatch.delenv("COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT_DISABLE", raising=False)
@@ -768,9 +768,9 @@ def test_e22_prepare_suite_scales_preparation_budget_for_new_footprint_portfolio
 
     prepared = update.prepare_suite(None, [])
     assert seen_names == [tuple(sorted(non_ssh))]
-    assert seen_deadlines == [("acquire", 4600.0), ("prepare", 4600.0)]
+    assert seen_deadlines == [("acquire", 4300.0), ("prepare", 4300.0)]
     assert len(synced_calls) == 1
-    assert synced_calls[0][1] == 4600.0
+    assert synced_calls[0][1] == 4300.0
     packet = json.loads(prepared.arguments[prepared.arguments.index("--runtime-sources") + 1])
     assert set(packet["sources"]) == set(non_ssh)
     assert "agent-ssh" not in packet["sources"] and "agent-ssh-service" not in packet["sources"]
