@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import subprocess
 import time
 import uuid
@@ -92,9 +93,9 @@ def _launch_exit(worktree: str, launch_id: str) -> int | None:
     if len(rows) != 1 or rows[0].get("source") != "launcher":
         return None
     raw = rows[0].get("exit_code")
-    if isinstance(raw, str) and raw.isascii() and raw.isdecimal() and len(raw) <= 3:
+    if isinstance(raw, str) and re.fullmatch(r"-?[0-9]{1,10}", raw):
         raw = int(raw)
-    if type(raw) is int and 1 <= raw <= 255:
+    if type(raw) is int and raw != 0 and -(2**31) <= raw < 2**32:
         return raw
     return None
 
@@ -109,7 +110,7 @@ def run(args: argparse.Namespace, operation: Callable[[dict[str, Any]], int]) ->
     timeout = getattr(args, "wait_session_timeout", 0.0) or 0.0
     if not math.isfinite(timeout) or timeout < 0:
         return output._json_error("--wait-session-timeout must be finite and nonnegative", 2)
-    launch_id = uuid.uuid4().hex if timeout else None
+    launch_id = uuid.uuid4().hex if timeout and not getattr(args, "anchor", False) else None
     target: dict[str, Any] = {"launch_exit_observation_id": launch_id} if launch_id else {}
     with output.capture_json_output() as captured, output.stdout_to_stderr():
         # Common entry: a dehydrated target is recreated before any policy or CWD use.
@@ -149,9 +150,11 @@ def run(args: argparse.Namespace, operation: Callable[[dict[str, Any]], int]) ->
                 if timeout and not rc:
                     receipt["session_wait"] = "confirmed"
                 break
+            remaining = deadline - time.monotonic()
             if (
                 timeout and not rc and action in {"resume", "create"}
-                and launch_id and result.get("worktree_id") and time.monotonic() >= next_exit_read
+                and launch_id and result.get("worktree_id") and not result.get("anchor")
+                and (remaining <= 0 or time.monotonic() >= next_exit_read)
             ):
                 code = _launch_exit(result["worktree_id"], launch_id)
                 next_exit_read = time.monotonic() + 1.0
@@ -162,7 +165,7 @@ def run(args: argparse.Namespace, operation: Callable[[dict[str, Any]], int]) ->
                         session_reason="launch-exited", exit_code=code, launch_log_path=path,
                     )
                     result.update(ok=False, error=f"Launch exited with code {code}. See {path}.")
-                    rc = code
+                    rc = code if 1 <= code <= 255 else 4
                     break
             remaining = deadline - time.monotonic()
             if remaining <= 0:
