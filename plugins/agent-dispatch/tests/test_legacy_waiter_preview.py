@@ -242,3 +242,42 @@ def test_invalid_preview_subject_never_uses_control_credentials_or_transport(
         "http://testserver", control_token=forbidden, transport=httpx.MockTransport(forbidden),
     ) as client, pytest.raises(ValueError):
         client.legacy_waiter_preview(task, generation, OWNER)
+
+
+def test_preview_does_not_send_an_unprojected_receipt_or_use_missing_control(
+    tmp_path: Path,
+) -> None:
+    queue = TaskQueue(tmp_path / "tasks.db")
+    task, original = _retired(queue, armed=True)
+    calls = []
+
+    def forbidden(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        pytest.fail("unvalidated preview reached transport")
+
+    with DispatchClient(
+        "http://testserver", token=TOKEN, transport=httpx.MockTransport(forbidden),
+    ) as client:
+        with pytest.raises(ValueError, match="normalized original"):
+            client.legacy_waiter_preview(
+                task, 1, OWNER, original={**original.model_dump(), "argv": ["not forwarded"]},
+            )
+        with pytest.raises(DispatchError, match="configured control credentials"):
+            client.legacy_waiter_preview(task, 1, OWNER, original=original.model_dump())
+    assert not calls
+
+
+def test_preview_checks_control_authorization_before_uploading_receipt(tmp_path: Path) -> None:
+    queue = TaskQueue(tmp_path / "tasks.db")
+    task, original = _retired(queue, armed=True)
+    with TestClient(create_app(queue, token=TOKEN, control_token=CONTROL_TOKEN)) as server:
+        def send(request: httpx.Request) -> httpx.Response:
+            assert request.method == "GET" and request.url.path == "/control-readiness"
+            assert not request.content
+            return server.request(request.method, str(request.url), headers=request.headers)
+
+        with DispatchClient(
+            "http://testserver", control_token=TOKEN, transport=httpx.MockTransport(send),
+        ) as client, pytest.raises(DispatchError) as rejected:
+            client.legacy_waiter_preview(task, 1, OWNER, original=original.model_dump())
+        assert rejected.value.status_code == 403

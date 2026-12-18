@@ -230,6 +230,8 @@ see the retained host and resume target without claiming a match. The
 preview compares host labels case-insensitively but does not infer that
 different aliases identify the same machine. Do not reconstruct a launch
 receipt from a current Worktrees claim.
+The client normalizes the receipt and verifies control readiness before
+uploading any receipt fields.
 
 The control-authenticated `POST /tasks/{task_id}/legacy-waiter-preview/{generation}`
 route is read-only. It takes `owner_ref` and an optional normalized `original`

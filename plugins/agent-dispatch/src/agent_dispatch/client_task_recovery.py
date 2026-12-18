@@ -174,13 +174,31 @@ class TaskRecoveryClientMixin:
         *, original: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Read Dispatch evidence without contacting the retained workspace owner."""
-        from .legacy_waiter_preview import validate_subject
+        from .control_readiness import CONTROL_READINESS_PATH, CONTROL_READINESS_SCHEMA
+        from .legacy_waiter_preview import OriginalWaiterClaim, validate_subject
 
         validate_subject(task_id, generation)
+        try:
+            projected = (
+                OriginalWaiterClaim.model_validate(original) if original is not None else None
+            )
+        except ValueError:
+            raise ValueError("preview requires a normalized original waiter receipt") from None
         headers = self._control_headers()
+        if not headers:
+            raise DispatchError(403, "preview requires configured control credentials")
+        proof = self._unwrap(self._http.get(CONTROL_READINESS_PATH, headers=headers))
+        if (
+            not isinstance(proof, dict) or proof.get("schema") != CONTROL_READINESS_SCHEMA
+            or proof.get("ready") is not True or proof.get("authorized") is not True
+            or proof.get("read_only") is not True
+        ):
+            raise DispatchError(403, "preview control authority could not be verified")
         self._require_task_recovery("legacy_waiter_preview", headers=headers)
         return cast(dict[str, Any], self._unwrap(self._http.post(
             f"/tasks/{task_id}/legacy-waiter-preview/{generation}",
-            json={"owner_ref": owner_ref, "original": original},
+            json={
+                "owner_ref": owner_ref, "original": projected.model_dump() if projected else None,
+            },
             headers=headers,
         )))
