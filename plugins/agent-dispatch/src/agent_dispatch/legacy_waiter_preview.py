@@ -170,7 +170,10 @@ def preview(
         reasons.append("recorded execution custody must be verified by its original owner")
     if any(row["status"] not in {"stale", "failed"} for row in wakes):
         reasons.append("a waiter wake is not stale or failed")
-    process_evidence = original.process_match(waiter) if waiter and original else "unavailable"
+    process_evidence = (
+        original.process_match(waiter)
+        if matches and waiter is not None and original is not None else "unavailable"
+    )
     return {
         "protocol": "legacy-waiter-preview/v1", "queue_identity": queue_identity,
         "task_id": task_id, "task_status": task.status,

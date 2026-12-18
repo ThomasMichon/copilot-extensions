@@ -72,6 +72,11 @@ class TaskRecoveryClientMixin:
                 else self._unwrap(self._http.get("/health", headers=headers))
             )
         except (DispatchError, httpx.TransportError, ValueError) as exc:
+            if (
+                headers is not None and isinstance(exc, DispatchError)
+                and exc.status_code in {401, 403}
+            ):
+                raise
             raise DispatchUpgradeRequired(
                 f"cannot confirm running coordinator {TASK_RECOVERY_PROTOCOL} support: {exc}"
             ) from exc

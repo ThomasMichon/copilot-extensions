@@ -231,7 +231,8 @@ route is read-only. It takes `owner_ref` and an optional normalized `original`
 receipt in the body, rather than a command or argv. It cannot certify current
 workspace ownership, issue a cleanup revision, attest, release a claim, replay
 a wake, or start a process. `workspace_claim: unobserved` is not an absence or
-settlement claim.
+settlement claim. Without an explicit or configured remote authority, the
+preview targets local Dispatch without probing a shared fallback.
 
 ## Explicit original-key settlement
 

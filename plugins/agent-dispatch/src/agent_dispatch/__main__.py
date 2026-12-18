@@ -270,7 +270,7 @@ def _resolve_client_target(
     token = getattr(args, "token", None)
     if url:
         return url, None if control_only else (token or client_token())
-    if authority == "local":
+    if authority == "local" or (authority == "legacy" and control_only):
         return client_url(local=True), None if control_only else (token or client_token())
     if authority == "central":
         surl = shared_url()
@@ -367,7 +367,7 @@ def _client(
 
     authority = client_authority(args)
     use_shared_control = bool(getattr(args, "shared", False)) or authority == "central" or (
-        authority == "legacy" and shared_url() is not None and url == shared_url()
+        not control_only and authority == "legacy" and shared_url() is not None and url == shared_url()
     )
     control = None if read_only else control_token_source(
         args, shared_control_token if use_shared_control else client_control_token,

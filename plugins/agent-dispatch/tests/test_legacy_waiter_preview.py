@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 
 from agent_dispatch import __main__ as cli
 from agent_dispatch.client import DispatchClient
+from agent_dispatch.client_errors import DispatchError
 from agent_dispatch.coordinator import create_app
 from agent_dispatch.legacy_waiter_preview import OriginalWaiterClaim
 from agent_dispatch.queue_task_recovery import _captured
@@ -101,6 +102,7 @@ def test_preview_matches_only_historical_evidence_and_never_mutates(
                 headers=_auth(CONTROL_TOKEN),
             ).json()
             assert not refused["original_receipt_matches"] and refused["dispatch_refusals"]
+            assert refused["process_evidence"] == "unavailable"
     assert _state(queue, task) == before
 
 
@@ -135,15 +137,24 @@ def test_preview_does_not_interpret_pending_or_unqualified_settlement_as_a_recei
             assert "recorded execution custody must be verified" in result["dispatch_refusals"][0]
 
 
+@pytest.mark.parametrize("authority", ["central", "legacy"])
 def test_control_only_cli_uses_same_authority_for_discovery_and_preview(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    authority: str,
 ) -> None:
     queue = TaskQueue(tmp_path / "tasks.db")
     task, _original = _retired(queue, armed=True)
-    monkeypatch.setattr(cli, "shared_url", lambda: "http://testserver")
+    shared = "http://central.invalid"
+    local = "http://local.invalid"
+    monkeypatch.setattr(cli, "shared_url", lambda: shared)
+    monkeypatch.setattr(cli, "client_url", lambda **_kwargs: local)
     monkeypatch.setattr(cli, "shared_token", lambda: pytest.fail("ordinary data token fetched"))
+    monkeypatch.setattr(
+        cli, "has_live_local_coordinator", lambda: pytest.fail("ordinary local health probe used"),
+    )
     with TestClient(create_app(queue, token=TOKEN, control_token=CONTROL_TOKEN)) as server:
-        monkeypatch.setenv("AGENT_DISPATCH_TASK_AUTHORITY", "central")
+        authority_env = "central" if authority == "central" else ""
+        monkeypatch.setenv("AGENT_DISPATCH_TASK_AUTHORITY", authority_env)
 
         def send(request: httpx.Request) -> httpx.Response:
             return server.request(
@@ -151,7 +162,8 @@ def test_control_only_cli_uses_same_authority_for_discovery_and_preview(
             )
 
         def client(url: str, **kwargs: Any) -> DispatchClient:
-            assert url == "http://testserver" and kwargs["token"] is None
+            assert url == (shared if authority == "central" else local)
+            assert kwargs["token"] is None
             return DispatchClient(url, transport=httpx.MockTransport(send), **kwargs)
 
         monkeypatch.setattr(cli, "DispatchClient", client)
@@ -159,4 +171,10 @@ def test_control_only_cli_uses_same_authority_for_discovery_and_preview(
             task_id=task, generation=1, owner_ref=OWNER, original_receipt=None,
             control_token=CONTROL_TOKEN,
         )) == 0
+        with pytest.raises(DispatchError) as rejected:
+            _cmd_legacy_waiter_preview(Namespace(
+                task_id=task, generation=1, owner_ref=OWNER, original_receipt=None,
+                control_token="wrong-control",
+            ))
+        assert rejected.value.status_code == 401
     assert '"execution_custody": "not_recorded"' in capsys.readouterr().out
