@@ -4,9 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import time
-import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, TypedDict, cast
 
@@ -17,7 +16,9 @@ from .queued_resume import maybe_queue_resume_after_stop as _maybe_queue_resume_
 from .retained_metadata_import import MetadataImport
 from .cold_outages import admitted_recovery, guarded_resume, recovery_admission
 from .launch_activity import tracked as _launch_tracked
-from .session_state import hydrating, publish
+from .native_session_import import NATIVE_OWNER_CALLER_PREFIX as _NATIVE_OWNER_CALLER_PREFIX
+from .native_session_import import persist as _persist_native_session
+from .session_state import publish
 from .session_status import SessionStatus
 from .acquisition_worktree_writer import session_writer
 from .owned_workspace import (
@@ -42,9 +43,6 @@ if TYPE_CHECKING:
     from .acquisition_launch_owner import AcquisitionLaunchOwner
     from .hosting_policy import SessionHostingFence
     from .retained_session_recovery import RetainedRecovery
-
-_NATIVE_OWNER_CALLER_PREFIX = "native-owner-resume:"
-
 
 class _ResumeHostOptions(TypedDict, total=False):
     acquisition_launch: AcquisitionLaunchOwner
@@ -76,73 +74,29 @@ class _SessionResumeMixin:
         from .hosting_policy import require_local_target_hosting
 
         require_local_target_hosting(target, operation="native resume")
-        matches = [
-            session for session in self._sessions.values()
-            if session.acp_session_id == native_session_id
-            and session.target.worktree_id == target.worktree_id
-        ]
-        if _metadata is None:
-            retained = self._db.execute_read(
-                "SELECT 1 FROM workspace_embodiments WHERE creation_writer_json IS NOT NULL "
-                "AND (native_session_id=? OR json_extract(worktree_json,'$.id')=?) LIMIT 1",
-                (native_session_id, worktree_id),
-            )
-            if retained and not matches:
-                from .acquisition_contract import AcquisitionRefused
+        return _persist_native_session(self, target, native_session_id, agent_name, worktree_id, _metadata)
 
-                raise AcquisitionRefused(
-                    "retained_metadata_held",
-                    "Native import requires the original retained metadata recovery owner",
-                )
-        if len(matches) > 1:
-            raise ValueError("multiple bridge records claim the native worktree head")
-        if matches:
-            if _metadata is not None:
-                raise ValueError("Retained metadata cannot replace another native control record")
-            session = matches[0]
-            if session.target.cwd != target.cwd or session.status != SessionStatus.STOPPED:
-                raise ValueError("native conversation already has a different or live owner")
-            return session
-        from .events import EventLog
+    async def import_ssh_native_session(
+        self, target: SpawnTarget, native_session_id: str, *, agent_name: str,
+        require_current: Callable[[], Awaitable[None]],
+    ) -> Session:
+        """Import an ordinary dormant SSH conversation after exact owner admission."""
+        self = cast("SessionManager", self)
+        from .hosting_policy import require_ssh_hosting, unsupported_receiver
 
-        if _metadata is not None:
-            _metadata.require(target.to_json(), native_session_id, agent_name)
-        session_id = _metadata.session_id if _metadata is not None else str(uuid.uuid4())[:12]
-        config = _metadata.config if _metadata is not None else {"mcp_servers": target.mcp_servers}
-        session = Session(
-            session_id, f"resumed-{native_session_id[:8]}", target, agent_name,
-            caller_id=_metadata.caller_id if _metadata is not None else _NATIVE_OWNER_CALLER_PREFIX + worktree_id,
-        )
-        session.acp_session_id = native_session_id
-        with hydrating():  # constructed here; nothing else can reach it yet
-            publish(session, status=SessionStatus.STOPPED)
-        session.background_recovery_enabled = False
-        session.mcp_servers = [dict(server) for server in config["mcp_servers"]]
-        session.model_override = config.get("model_override")
-        session.effort_override = config.get("effort_override")
-        self._db.create_session(
-            session_id=session_id,
-            name=session.name,
-            agent_name=agent_name,
-            caller_id=session.caller_id,
-            target_dir=target.cwd,
-            target_type=target.type,
-            status=SessionStatus.STOPPED.value,
-            now=time.time(),
-            target_json=target.to_json(),
-            config_json=json.dumps(config),
-            acp_session_id=native_session_id,
-            background_recovery_enabled=False,
-            _on_create=_metadata.commit if _metadata is not None else None,
-        )
-        session.event_log = EventLog(
-            db=self._db, session_id=session_id, worktree_id=target.worktree_id,
-        )
-        from .consumer_telemetry import bind as bind_consumer_telemetry
+        worktree_id = target.worktree_id
+        if (
+            target.type != "ssh" or target.spawn_command or target.codespace or target.container
+            or not target.cwd or not target.explicit_cwd or not worktree_id or not native_session_id
+        ):
+            raise unsupported_receiver(target.type, operation="native resume")
+        await require_ssh_hosting(target, operation="native resume")
+        await require_current()
+        if self.is_draining:
+            from .session_manager import DaemonDrainingError
 
-        bind_consumer_telemetry(self, session)
-        self._sessions[session_id] = session
-        return session
+            raise DaemonDrainingError("session")
+        return _persist_native_session(self, target, native_session_id, agent_name, worktree_id, None)
 
     @_launch_tracked
     @session_writer
