@@ -108,7 +108,7 @@ def inspect_candidate_route_by_key(
     if not staging_key:
         return None
     inspect_fn = getattr(gateway, "inspect_candidate_route", None)
-    if not callable(inspect_fn):
+    if not callable(inspect_fn) or not bool(getattr(gateway, "supports_staging_key_lookup", True)):
         return None
     found = inspect_fn(service_name, staging_key=staging_key)
     return found if isinstance(found, str) and found else None
@@ -124,7 +124,7 @@ def resolve_candidate_route_id_for_cleanup(
     if cp.phase == "staging_pending":
         key = cp.staging_key or cp.candidate_route_id
         inspect_fn = getattr(gateway, "inspect_candidate_route", None)
-        if callable(inspect_fn):
+        if callable(inspect_fn) and bool(getattr(gateway, "supports_staging_key_lookup", True)):
             found = inspect_fn(service_name, staging_key=key)
             return found if isinstance(found, str) and found else ""
         return None
@@ -143,16 +143,23 @@ def cleanup_candidate_route_for_checkpoint(
         return True
     key = cp.staging_key or cp.candidate_route_id
     inspect_fn = getattr(gateway, "inspect_candidate_route", None)
+    has_inspect = callable(inspect_fn) and bool(getattr(gateway, "supports_staging_key_lookup", True))
     remove_by_key_fn = getattr(gateway, "remove_candidate_route_by_staging_key", None)
-    if callable(inspect_fn):
+    has_remove_by_key = callable(remove_by_key_fn) and bool(
+        getattr(gateway, "supports_remove_by_staging_key", True)
+    )
+    if has_inspect:
+        assert callable(inspect_fn)
         found = inspect_fn(service_name, staging_key=key)
         if isinstance(found, str) and found:
             gateway.remove_candidate_route(service_name, candidate_route_id=found)
             return True
-        if callable(remove_by_key_fn):
+        if has_remove_by_key:
+            assert callable(remove_by_key_fn)
             remove_by_key_fn(service_name, staging_key=key)
         return True
-    if callable(remove_by_key_fn):
+    if has_remove_by_key:
+        assert callable(remove_by_key_fn)
         remove_by_key_fn(service_name, staging_key=key)
         return True
     return False

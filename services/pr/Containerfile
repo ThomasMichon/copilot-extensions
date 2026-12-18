@@ -52,7 +52,7 @@ RUN set -eu; \
     done < /tmp/first-party-dirs.txt; \
     NO_EMIT=""; \
     while IFS= read -r name; do NO_EMIT="${NO_EMIT} --no-emit-package ${name}"; done < /tmp/first-party-names.txt; \
-    printf '%s\n' '/src/services/pr' \
+    printf '%s\n' '/src/services/pr' '/src/plugins/agent-worktrees' \
         | uv pip compile --no-cache --exclude-newer "${CUTOFF}" --generate-hashes --no-header --no-annotate \
             --override /tmp/overrides.txt ${NO_EMIT} \
             - -o /wheels/requirements.lock; \
@@ -62,7 +62,8 @@ RUN set -eu; \
     fi; \
     uv venv /opt/venv; \
     uv pip install --offline --no-index --find-links /wheels --only-binary :all: \
-        --no-cache --no-editable --python /opt/venv/bin/python /wheels/agent_pull_requests_service-*.whl; \
+        --no-cache --no-editable --python /opt/venv/bin/python \
+        /wheels/agent_pull_requests_service-*.whl /wheels/agent_worktrees-*.whl; \
     rm -f /tmp/first-party-dirs.txt /tmp/first-party-names.txt /tmp/overrides.txt /wheels/requirements.lock
 
 FROM ${PYTHON_BASE}
@@ -74,6 +75,7 @@ LABEL org.opencontainers.image.title="agent-pull-requests-service" \
       dev.copilot-extensions.service.contract="copilot-extensions.service-contract/v1"
 
 COPY --from=builder /opt/venv /opt/venv
+RUN /opt/venv/bin/python -I -c "import agent_worktrees; from agent_pull_requests.report_read import RESPONSE_BYTES; from agent_pull_requests_service.reports import core; core(RESPONSE_BYTES)"
 
 RUN set -eu; \
     groupadd --gid 65532 pr-service; \

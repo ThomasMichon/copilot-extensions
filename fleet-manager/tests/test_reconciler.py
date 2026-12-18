@@ -1748,6 +1748,79 @@ def test_unconfirmed_staging_pending_cleanup_retains_checkpoint_without_staging_
     assert gw.removed == []  # Never passed staging key as opaque route ID!
     assert "chat" in state.active_cutovers  # Checkpoint retained until cleanup is confirmed!
 
+    # Same behavior MUST hold when wrapped via bind_reconcile_adapters()!
+    from fleet_manager.reconciler_adapters import (
+        GatewayControlPlaneAdapter,
+        bind_reconcile_adapters,
+    )
+
+    bundle = bind_reconcile_adapters(
+        gateway=cast(Any, gw),
+        komodo=komodo,
+        journal_dir=tmp_path,
+    )
+    assert isinstance(bundle.gateway, GatewayControlPlaneAdapter)
+    assert bundle.gateway.supports_staging_key_lookup is False
+    assert bundle.gateway.supports_remove_by_staging_key is False
+    state_bound = ReconcileState(active_cutovers={"chat": cp})
+    out_bound = reconcile_deletion(
+        "chat",
+        state=state_bound,
+        prev_service=None,
+        host_states={"cde-1": "reachable"},
+        dry_run=False,
+        authority="fleet-controller",
+        principal="reconciler",
+        account="fleet",
+        gateway=bundle.gateway,
+        komodo=bundle.komodo,
+        journal_factory=_journal_factory(tmp_path),
+        persist_state=lambda: None,
+    )
+    assert out_bound.status == "recovery_pending"
+    assert out_bound.reason == "candidate-route-cleanup-unconfirmed"
+    assert "chat" in state_bound.active_cutovers
+
+    # When the wrapped owner implements remove_candidate_route_by_staging_key, bind_reconcile_adapters
+    # forwards it and confirms cleanup cleanly!
+    class _RemoveByKeyGateway(_OpaqueRouteOnlyGateway):
+        def __init__(self) -> None:
+            super().__init__()
+            self.removed_by_key: list[tuple[str, str]] = []
+
+        def remove_candidate_route_by_staging_key(
+            self, service_name: str, *, staging_key: str
+        ) -> None:
+            self.removed_by_key.append((service_name, staging_key))
+
+    gw_rk = _RemoveByKeyGateway()
+    bundle_rk = bind_reconcile_adapters(
+        gateway=cast(Any, gw_rk),
+        komodo=komodo,
+        journal_dir=tmp_path,
+    )
+    assert isinstance(bundle_rk.gateway, GatewayControlPlaneAdapter)
+    assert bundle_rk.gateway.supports_staging_key_lookup is False
+    assert bundle_rk.gateway.supports_remove_by_staging_key is True
+    state_rk = ReconcileState(active_cutovers={"chat": cp})
+    out_rk = reconcile_deletion(
+        "chat",
+        state=state_rk,
+        prev_service=None,
+        host_states={"cde-1": "reachable"},
+        dry_run=False,
+        authority="fleet-controller",
+        principal="reconciler",
+        account="fleet",
+        gateway=bundle_rk.gateway,
+        komodo=bundle_rk.komodo,
+        journal_factory=_journal_factory(tmp_path),
+        persist_state=lambda: None,
+    )
+    assert out_rk.status == "stopped_and_unrouted"
+    assert gw_rk.removed_by_key == [("chat", "staging-key-123")]
+    assert "chat" not in state_rk.active_cutovers
+
 
 
 

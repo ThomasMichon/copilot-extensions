@@ -53,6 +53,7 @@ class GatewayControlPlaneAdapter:
         unroute_service: Callable[..., None],
         inspect_serving_route: Callable[..., LiveGatewayRouteState],
         inspect_candidate_route: Callable[..., str | None] | None = None,
+        remove_candidate_route_by_staging_key: Callable[..., None] | None = None,
     ) -> None:
         for name, fn in (
             ("stage_candidate_route", stage_candidate_route),
@@ -66,6 +67,13 @@ class GatewayControlPlaneAdapter:
                 raise PlanError(f"GatewayControlPlaneAdapter requires callable {name}")
         if inspect_candidate_route is not None and not callable(inspect_candidate_route):
             raise PlanError("GatewayControlPlaneAdapter inspect_candidate_route must be callable")
+        if (
+            remove_candidate_route_by_staging_key is not None
+            and not callable(remove_candidate_route_by_staging_key)
+        ):
+            raise PlanError(
+                "GatewayControlPlaneAdapter remove_candidate_route_by_staging_key must be callable"
+            )
         self._stage_candidate_route = stage_candidate_route
         self._flip_serving_route = flip_serving_route
         self._drain_and_fence_predecessor = drain_and_fence_predecessor
@@ -73,10 +81,18 @@ class GatewayControlPlaneAdapter:
         self._unroute_service = unroute_service
         self._inspect_serving_route = inspect_serving_route
         self._inspect_candidate_route = inspect_candidate_route
+        self._remove_candidate_route_by_staging_key = remove_candidate_route_by_staging_key
 
     @classmethod
     def from_owner(cls, owner: GatewayRouteAdapter) -> GatewayControlPlaneAdapter:
         inspect_cand = getattr(owner, "inspect_candidate_route", None)
+        inspect_supported = callable(inspect_cand) and bool(
+            getattr(owner, "supports_staging_key_lookup", True)
+        )
+        remove_by_key = getattr(owner, "remove_candidate_route_by_staging_key", None)
+        remove_supported = callable(remove_by_key) and bool(
+            getattr(owner, "supports_remove_by_staging_key", True)
+        )
         return cls(
             stage_candidate_route=owner.stage_candidate_route,
             flip_serving_route=owner.flip_serving_route,
@@ -84,13 +100,31 @@ class GatewayControlPlaneAdapter:
             remove_candidate_route=owner.remove_candidate_route,
             unroute_service=owner.unroute_service,
             inspect_serving_route=owner.inspect_serving_route,
-            inspect_candidate_route=inspect_cand if callable(inspect_cand) else None,
+            inspect_candidate_route=(
+                cast(Callable[..., str | None], inspect_cand) if inspect_supported else None
+            ),
+            remove_candidate_route_by_staging_key=(
+                cast(Callable[..., None], remove_by_key) if remove_supported else None
+            ),
         )
+
+    @property
+    def supports_staging_key_lookup(self) -> bool:
+        return self._inspect_candidate_route is not None
+
+    @property
+    def supports_remove_by_staging_key(self) -> bool:
+        return self._remove_candidate_route_by_staging_key is not None
 
     def inspect_candidate_route(self, service_name: str, *, staging_key: str) -> str | None:
         if self._inspect_candidate_route is None:
-            return None
+            raise PlanError("Gateway owner does not support staging-key route lookup")
         return self._inspect_candidate_route(service_name, staging_key=staging_key)
+
+    def remove_candidate_route_by_staging_key(self, service_name: str, *, staging_key: str) -> None:
+        if self._remove_candidate_route_by_staging_key is None:
+            raise PlanError("Gateway owner does not support remove_candidate_route_by_staging_key")
+        self._remove_candidate_route_by_staging_key(service_name, staging_key=staging_key)
 
     def stage_candidate_route(self, spec: CandidateRouteSpec) -> str:
         if not spec.candidate_only:
