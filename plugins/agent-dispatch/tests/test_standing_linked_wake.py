@@ -36,6 +36,8 @@ def test_linked_work_record_is_durable_and_does_not_claim_or_retarget(
     child = queue.create(
         "Review queued change", repo=parked.repo, standing_parent_id=parked.id,
         prompt="Private task details", target_repo="example/target",
+        target_machine=local.workspace.machine.upper(),
+        requires=[f"machine:{local.workspace.machine}"],
     )
     other = queue.create("Other ready child", repo=parked.repo, standing_parent_id=parked.id)
     assert isinstance(child, Task) and isinstance(other, Task)
@@ -73,7 +75,7 @@ def test_linked_work_record_refuses_ineligible_child(
     with app(queue) as api:
         for case in (
             "unlinked", "stale", "held", "wrong-target", "exclusive", "pending-conclusion",
-            "reservation-history", "dedup",
+            "reservation-history", "dedup", "mismatched-capability",
         ):
             child = queue.create(
                 f"Candidate {case}", repo=parked.repo,
@@ -81,8 +83,15 @@ def test_linked_work_record_refuses_ineligible_child(
                 target_worktree="different-worktree" if case == "wrong-target" else None,
                 exclusive_key="same-lane" if case == "exclusive" else None,
                 dedup_key="same-work" if case == "dedup" else None,
+                requires=[f"machine:{local.workspace.machine.upper()}"]
+                if case == "mismatched-capability" else (),
             )
             assert isinstance(child, Task)
+            if case == "mismatched-capability":
+                assert queue.claim_one(
+                    local.workspace.worker_id, repo=parked.repo, task_id=child.id,
+                    machine=local.workspace.machine, worktree=local.workspace.worktree,
+                ) is None
             if case == "held":
                 queue.set_hold(child.id, reason="Await review", actor="operator")
             if case in ("pending-conclusion", "reservation-history"):

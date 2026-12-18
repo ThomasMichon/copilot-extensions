@@ -377,7 +377,10 @@ finite-task wake.
 must be linked to this charter in the same repository lane, eligible for the
 exact logically parked worktree, and not held. This preview admits only fresh
 children without reservation history, exclusive keys, or deduplication keys;
-work with prior or related custody stays with the normal queue owner. Dispatch checks
+work with prior or related custody stays with the normal queue owner. Like
+direct queue claims, required capability tokens match exactly, including
+`machine:` tokens; the separate `target_machine` pin is case-insensitive.
+Dispatch checks
 both tasks in one transaction and retains the child ID, revision, generation
 and latest queue event, not its prompt.
 
