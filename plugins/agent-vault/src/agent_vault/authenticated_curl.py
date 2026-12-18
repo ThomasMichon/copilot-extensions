@@ -142,7 +142,8 @@ def authentication(
 
 def _decode_json_escape(match: re.Match[bytes]) -> bytes:
     try:
-        return json.loads(b'"' + match.group() + b'"').encode("utf-8")
+        decoded = json.loads(b'"' + match.group() + b'"')
+        return decoded.encode("utf-8") if isinstance(decoded, str) else match.group()
     except (ValueError, UnicodeError):
         return match.group()
 
@@ -249,16 +250,17 @@ async def execute(
     except OSError:
         raise BindingError("Native curl could not be launched") from None
     assert process.stdin is not None and process.stdout is not None and process.stderr is not None
-    readers: list[asyncio.Task] = []
+    readers: list[asyncio.Task[bytes] | asyncio.Task[int]] = []
     try:
         process.stdin.write(stdin)
         process.stdin.close()
-        readers = [
-            asyncio.create_task(_read(process.stdout, _BODY_LIMIT + 256)),
-            asyncio.create_task(_read(process.stderr, 65536)),
-            asyncio.create_task(process.wait()),
-        ]
-        output, _, code = await asyncio.wait_for(asyncio.gather(*readers), timeout=65)
+        read_output = asyncio.create_task(_read(process.stdout, _BODY_LIMIT + 256))
+        read_errors = asyncio.create_task(_read(process.stderr, 65536))
+        wait_for_exit = asyncio.create_task(process.wait())
+        readers = [read_output, read_errors, wait_for_exit]
+        output, _, code = await asyncio.wait_for(
+            asyncio.gather(read_output, read_errors, wait_for_exit), timeout=65,
+        )
     except (asyncio.TimeoutError, OSError):
         raise BindingError("Native curl request timed out or its pipe failed") from None
     finally:
@@ -320,7 +322,7 @@ def command(args: argparse.Namespace) -> int:
         return 2
 
 
-def add_commands(subparsers: argparse._SubParsersAction) -> None:
+def add_commands(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     parser = subparsers.add_parser(
         "curl",
         help="Request an opt-in bound URL through native curl without handling credentials",
