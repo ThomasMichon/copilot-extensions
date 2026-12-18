@@ -87,6 +87,43 @@ def _send_delayed_hook(lock_path: Path, *, delay_s: float) -> dict:
     return json.loads(buf.decode("utf-8"))
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux passive bind-collision exit contract")
+def test_prepared_successor_reports_occupied_control_port(tmp_path):
+    from agent_worktrees import runtime_monitor_preparation as preparation
+    from zdd import breadcrumb, routing
+
+    root = tmp_path / ".agent-worktrees"
+    directory = root / "status-monitor-routing"
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    _write_fake_mux(fake_bin)
+    env = {
+        **os.environ,
+        "HOME": str(tmp_path),
+        "AGENT_HOME": str(tmp_path),
+        "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
+        "AGENT_WORKTREES_STATUS_MONITOR": "1",
+        "AGENT_WORKTREES_STATUS_MONITOR_ROUTING_DIR": str(directory),
+    }
+
+    with socket.socket() as incumbent:
+        incumbent.bind(("127.0.0.1", 0))
+        incumbent.listen()
+        port = incumbent.getsockname()[1]
+        witness = routing.publication_witness(directory, deadline=time.monotonic() + 3)
+        breadcrumb.write_breadcrumb(
+            directory, state="started", new_port=port, publication_witness=witness, self_retirement=True,
+        )
+        preparation.launch_environment(directory, env)
+        completed = subprocess.run(
+            [sys.executable, "-m", "agent_worktrees", "status-monitor", "--passive", "--control-port", str(port)],
+            cwd=tmp_path, env=env, capture_output=True, text=True, timeout=15, check=False,
+        )
+        assert completed.returncode == preparation.PORT_BUSY_EXIT, completed.stderr
+        assert "could not bind" in completed.stderr
+        assert not (routing.read_table(directory) or {}).get("active")
+
+
 @pytest.mark.skipif(os.name == "nt", reason="POSIX process rehearsal")
 @pytest.mark.timeout(180)
 def test_real_status_monitor_cutover_drains_live_classify_request(monkeypatch) -> None:

@@ -21,9 +21,10 @@ from urllib.parse import urlparse
 from agent_procutil import spawn_daemon, windowless_python, windowless_python_env
 from single_instance_lease import AlreadyRunningError, SingleInstance
 from zdd import breadcrumb, routing
-from zdd.cutover import CutoverOrchestrator
+from zdd.cutover import CutoverError, CutoverOrchestrator
 
-from . import locks, status_monitor_tokens, status_monitor_recovery_contract as guarded_recovery
+from . import locks, runtime_monitor_preparation, status_monitor_tokens
+from . import status_monitor_recovery_contract as guarded_recovery
 from .status_monitor_drain import DrainTrace
 from .status_monitor_python import direct_monitor_python
 from .status_monitor_control_frames import handle_control_request
@@ -32,6 +33,7 @@ from .status_monitor_health import env_timeout as _env_timeout
 _BIND = "127.0.0.1"
 _READ_TIMEOUT_S = 5.0
 _CUTOVER_LOCK_TIMEOUT_S = 300.0
+_BUSY_SUCCESSOR_PORT = "status monitor successor exited before binding: address already in use"
 # Legacy action name retained as a string constant for control-client framing tests;
 # the resident handoff-prompt-receipt handler and backend are retired (#16238).
 RECEIPT_ACTION = "handoff-prompt-receipt"
@@ -842,9 +844,16 @@ def activate_after_update(
             if asynchronous_retirement:
                 from .status_monitor_health import prepared_check
 
-                prepared_health = prepared_check(
+                check = prepared_check(
                     handle, routing_dir(), make_client, supported_capabilities=successor_capabilities,
                 )
+
+                def check_preparation(host: str, port: int) -> bool:
+                    if sys.platform == "linux" and handle.poll() == runtime_monitor_preparation.PORT_BUSY_EXIT:
+                        raise CutoverError(_BUSY_SUCCESSOR_PORT)
+                    return check(host, port)
+
+                prepared_health = check_preparation
             return handle
 
         published_successor = None
@@ -884,9 +893,20 @@ def activate_after_update(
         if spawned_handles is not None:
             print("Monitor transition: entering native cutover", flush=True)
         run_kwargs: dict[str, Any] = {"held_lock": publication_guard} if asynchronous_retirement else {}
+        health_deadline = time.monotonic() + health_timeout
         result = orch.run(
             health_timeout=health_timeout, drain_timeout=drain_timeout, force=False, **run_kwargs,
         )
+        remaining = health_deadline - time.monotonic()
+        if (
+            asynchronous_retirement and remaining > 0 and result.error == _BUSY_SUCCESSOR_PORT
+            and result.rolled_back and not result.committed and not result.publication_uncertain
+        ):
+            failed_port = result.new_port
+            result = orch.run(
+                health_timeout=remaining, drain_timeout=drain_timeout, force=False, **run_kwargs,
+            )
+            result.steps.insert(0, f"successor bind collision on port {failed_port}; retried after rollback")
         if reserved and retirement_predecessor is not None:
             if not result.committed and not result.publication_uncertain:
                 retirements.cancel(smr._aw_runtime_home(), retirement_predecessor)

@@ -518,8 +518,9 @@ def test_installation_promotes_successor_without_draining_busy_predecessor(
         new.force_terminate()
 
 
+@pytest.mark.parametrize("exit_codes", [(), (75,), (75, 75), (1,)])
 def test_async_installation_replaces_unrouted_predecessor_without_termination(
-    tmp_path, monkeypatch, replacement_retention,
+    tmp_path, monkeypatch, replacement_retention, exit_codes,
 ):
     from agent_worktrees import status_monitor_runtime as runtime
 
@@ -533,6 +534,7 @@ def test_async_installation_replaces_unrouted_predecessor_without_termination(
     monkeypatch.setattr(smc.locks, "process_start_time", lambda pid: "1001")
     monkeypatch.setattr("zdd.diagnostics.process_start_time", lambda pid: "1001")
     monkeypatch.setattr(runtime, "_status_monitor_enabled", lambda: True)
+    monkeypatch.setattr(smc, "sys", SimpleNamespace(platform="linux", executable=sys.executable))
     monkeypatch.setattr(
         runtime, "_restart_status_monitor",
         lambda **_kwargs: pytest.fail("asynchronous installation used old-process termination"),
@@ -542,16 +544,30 @@ def test_async_installation_replaces_unrouted_predecessor_without_termination(
         lambda: pytest.fail("asynchronous installation scheduled a second retirement owner"),
     )
 
+    attempts = []
+
     def spawn(_python, *, port):
+        attempts.append(port)
+        if len(attempts) <= len(exit_codes):
+            code = exit_codes[len(attempts) - 1]
+            return SimpleNamespace(
+                pid=200 + len(attempts), poll=lambda: code,
+                terminate=lambda: None,
+            )
         new.start(port)
         return _Handle(new)
 
     monkeypatch.setattr(smc, "spawn_passive", spawn)
     try:
         result = smc.activate_after_update(
-            runtime_python="python", asynchronous_retirement=True,
+            runtime_python="python", asynchronous_retirement=True, health_timeout=2,
             retirement_predecessor={"pid": 101, "start": "1001", "slot": None, "release_claim": None},
         )
+        assert len(attempts) == (2 if exit_codes[:1] == (75,) else 1)
+        if exit_codes in ((75, 75), (1,)):
+            assert not result["result"]["ok"] and not result["result"]["committed"], result
+            assert not (routing.read_table(directory) or {}).get("active")
+            return
         assert result["action"] == "cutover" and result["result"]["ok"], result
         assert result["result"]["retirement_pending"]
         assert new.promoted and new.alive
