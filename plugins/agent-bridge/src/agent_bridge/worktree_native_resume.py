@@ -344,17 +344,17 @@ async def _resume(
         or preflight.get("resume_session") != native
     ):
         raise _refuse("native_resume_unproven", "Owner did not prove the exact dormant native head")
-    current = await head()
-    if (
-        current["head_session"] != native
-        or current.get("head_revision") != initial.get("head_revision")
-    ):
-        raise _refuse("head_changed", "The authoritative native head changed during preparation")
-    if manager.is_draining:
-        raise _refuse("draining", "Bridge drained during preparation", status=503)
+    async def require_prepared_head() -> None:
+        current = await head()
+        if (
+            current["head_session"] != native
+            or current.get("head_revision") != initial.get("head_revision")
+        ):
+            raise _refuse("head_changed", "The authoritative native head changed during preparation")
+        if manager.is_draining:
+            raise _refuse("draining", "Bridge drained during preparation", status=503)
 
-    await require_owner_hosting(owner, resolver, entry.path, operation="native resume")
-    session = None
+    await require_prepared_head()
     if db.execute_read(
         "SELECT 1 FROM workspace_embodiments WHERE creation_writer_json IS NOT NULL "
         "AND (native_session_id=? OR json_extract(worktree_json,'$.id')=?) LIMIT 1",
@@ -370,13 +370,19 @@ async def _resume(
             explicit_cwd=True,
         )
         target = _apply_bound_charter(target, resolver, entry, worktree_id)
+        if target.type != "ssh":
+            await require_owner_hosting(owner, resolver, entry.path, operation="native resume")
         try:
-            session = manager.import_native_session(target, native, agent_name=owner)
+            session = (
+                await manager.import_ssh_native_session(
+                    target, native, agent_name=owner, require_current=require_prepared_head,
+                )
+                if target.type == "ssh" else manager.import_native_session(target, native, agent_name=owner)
+            )
         except ValueError as exc:
             raise _refuse("native_import_refused", str(exc)) from exc
-    if mode == "acp":
-        assert session is not None
         return await _load_acp(manager, db, store, session, worktree_id, native, delivery, head)
+    await require_owner_hosting(owner, resolver, entry.path, operation="native resume")
     _claim_gate(db, store, worktree_id, delivery, mode, None, native)
     reservation = db.get_cli_mode_reservation(worktree_id)
     if reservation and reservation["expires_at"] > time.time():

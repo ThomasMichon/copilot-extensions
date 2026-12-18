@@ -63,6 +63,13 @@ revisions. Oversized or unconfirmed inputs defer rather than truncate.
 `capacity_checked: false` is deliberate: the view describes configuration
 fit, not a live slot, a reservation, or permission to place a task.
 
+`agent-dispatch --local pool-advisory <task-id> --repo <lane>` uses the same
+explicit control-only transport to suggest where fresh manual work best
+fits the configured pool predicates. It forwards approved bounded titles and
+published task-type labels, not execution identities, and rechecks the
+original task and catalog revisions. `capacity_checked: false` is deliberate;
+a suggestion is not a free slot, reservation, or placement instruction.
+
 | Operation | Effect |
 |-----------|--------|
 | `reconcile` | Upsert one declared lane; never retires, accepts or launches |

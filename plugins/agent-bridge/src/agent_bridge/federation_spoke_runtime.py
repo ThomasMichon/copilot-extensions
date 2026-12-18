@@ -14,6 +14,8 @@ from typing import TYPE_CHECKING, Any
 import httpx
 
 from .federation_config import FederationSpokeConfig, build_federation_auth_headers
+from .federation_freshness import supports_freshness
+from .federation_freshness_publisher import CoveragePublisher
 from .federation_spoke_client import FederationSpokeClient
 from .federation_wire import (
     HelloAckFrame,
@@ -141,6 +143,8 @@ class FederationSpokeRuntime:
         self._event_task: asyncio.Task[None] | None = None
 
         self._last_snapshot_at: float = 0.0
+        self._snapshot_pending = False
+        self._connection_generation = 0
         self._prev_agents: dict[str, dict[str, Any]] = {}
         self._prev_worktrees: dict[str, dict[str, Any]] = {}
         self._prev_sessions: dict[str, dict[str, Any]] = {}
@@ -164,7 +168,9 @@ class FederationSpokeRuntime:
             max_queue_size=max_queue_size,
             max_concurrent_rpcs=max_concurrent_rpcs,
             rpc_admission_cap=rpc_admission_cap,
+            publish_freshness=True,
         )
+        self._freshness = CoveragePublisher(app, self.client)
 
     async def _should_reconnect(self) -> bool:
         """Yield spoke ownership once this daemon is draining, shutting down, or superseded."""
@@ -261,6 +267,7 @@ class FederationSpokeRuntime:
                 with contextlib.suppress(asyncio.CancelledError):
                     await task
         await self.client.stop()
+        await self._freshness.stop()
         if self._asgi_client is not None:
             await self._asgi_client.aclose()
             self._asgi_client = None
@@ -639,9 +646,11 @@ class FederationSpokeRuntime:
         )
 
     async def _handle_connected(self, ack: HelloAckFrame) -> None:
-        # Align sent watermarks with the hub's known cursors for this epoch,
-        # enqueue only the initial snapshot here, and wake the bounded event pump
-        # so large catch-up histories stream concurrently while _tx_loop drains.
+        self._connection_generation += 1
+        negotiated = supports_freshness(ack.capabilities or {})
+        self._freshness.attach(enabled=negotiated)
+        self._snapshot_pending = negotiated
+        # Align watermarks before waking the bounded event pump.
         self._session_cursors = {
             sid: int(seq) for sid, seq in ack.known_cursors.items() if isinstance(seq, int)
         }
@@ -663,17 +672,27 @@ class FederationSpokeRuntime:
             else:
                 pending["ended_emitted"] = False
                 pending["enqueued_all"] = False
-        await self._push_full_snapshot()
+        if not negotiated:
+            await self._push_full_snapshot()
+        else:
+            # A broad snapshot failure cannot prevent an independent coverage
+            # publication (or its carrier) from reaching the hub.
+            self._sync_wake.set()
         self._event_wake.set()
 
     async def _push_full_snapshot(self) -> None:
+        generation = self._connection_generation
         snap = await self.collect_snapshot()
+        if generation != self._connection_generation:
+            return
         self._prev_agents = _index_rows(snap.agents, ("name",))
         self._prev_worktrees = _index_rows(snap.worktrees, ("id", "worktree_id"))
         self._prev_sessions = _index_rows(snap.sessions, ("session_id", "id"))
         self._prev_live_sessions = _index_rows(snap.live_sessions, ("session_id", "id"))
         self._last_snapshot_at = time.monotonic()
-        self.client.enqueue_frame(snap)
+        if self.client.enqueue_frame(snap):
+            self._snapshot_pending = False
+            self._event_wake.set()
 
     def _emit_collection_deltas(
         self,
@@ -713,10 +732,14 @@ class FederationSpokeRuntime:
             self.config.snapshot_interval_s > 0
             and now - self._last_snapshot_at >= self.config.snapshot_interval_s
         )
-        if periodic_due or self.client.consume_overflow_flag():
+        overflowed = self.client.consume_overflow_flag()
+        if self._snapshot_pending or periodic_due or overflowed:
             await self._push_full_snapshot()
             return
+        generation = self._connection_generation
         snap = await self.collect_snapshot()
+        if generation != self._connection_generation:
+            return
         cur_agents = _index_rows(snap.agents, ("name",))
         cur_worktrees = _index_rows(snap.worktrees, ("id", "worktree_id"))
         cur_sessions = _index_rows(snap.sessions, ("session_id", "id"))
@@ -888,7 +911,9 @@ class FederationSpokeRuntime:
             self._event_wake.clear()
             more = False
             try:
-                more = await self._pump_events_once()
+                self._freshness.kick()
+                if not self._snapshot_pending:
+                    more = await self._pump_events_once()
             except asyncio.CancelledError:
                 raise
             except Exception:

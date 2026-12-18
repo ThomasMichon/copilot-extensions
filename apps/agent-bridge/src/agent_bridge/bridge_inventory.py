@@ -615,7 +615,9 @@ def project_bridges(
     }
 
 
-async def inventory(request: Any, *, local_only: bool = False, **scope: Any) -> dict[str, Any]:
+async def inventory(
+    request: Any, *, local_only: bool = False, transport_free: bool = False, **scope: Any,
+) -> dict[str, Any]:
     """Project cached discovery and optional owner-backed native history."""
     from . import target_inventory
     from .bridge_observations import local_machine, normalize_targets
@@ -629,6 +631,7 @@ async def inventory(request: Any, *, local_only: bool = False, **scope: Any) -> 
     elif local_only:
         catalog = await target_inventory.inventory(
             request, refresh=False, local_only=True, source_freshness=True,
+            transport_free=transport_free,
         )
     else:
         catalog = await target_inventory.inventory(request, refresh=False, source_freshness=True)
