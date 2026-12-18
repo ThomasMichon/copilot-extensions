@@ -61,21 +61,30 @@ def _retiring(rec: HostRecord) -> HostRecord:
 @pytest.fixture
 def far_side(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     """The far-side stop: each command is recorded; ``state`` drives the verdict."""
+    from ssh_manager import SSHConfig
+
     sent: dict[str, Any] = {"commands": [], "state": "gone"}
 
-    async def exec_command(_host: str, command: str, **_kwargs: Any) -> Any:
-        sent["commands"].append(command)
+    async def spawn(*args: str, **_kwargs: Any) -> Any:
+        sent["commands"].append(args[-1])
         during = sent.get("during")
         if during is not None:
             during()
-        return _verdict(sent["state"])
+        verdict = _verdict(sent["state"])
+        stdout = (verdict.stdout or "").encode("utf-8")
 
-    monkeypatch.setattr("ssh_manager.ConnectionManager", lambda **_k: SimpleNamespace(
-        ensure_connected=AsyncMock(), disconnect=AsyncMock(), exec_command=exec_command,
-    ))
+        class _Proc:
+            returncode = verdict.exit_code
+
+            async def communicate(self) -> tuple[bytes, bytes]:
+                return stdout, b""
+
+        return _Proc()
+
+    monkeypatch.setattr("agent_bridge.session_host.remote_reap.create_ssh_subprocess", spawn)
     monkeypatch.setattr(
         "agent_bridge.session_host.endpoints.ssh_config_from_endpoint",
-        lambda endpoint: SimpleNamespace(host_alias="synthetic"),
+        lambda endpoint: SSHConfig(host_alias="synthetic"),
     )
     return sent
 

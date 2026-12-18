@@ -2238,22 +2238,29 @@ async def test_remote_reap_stop_waits_for_confirmation_and_releases_only_connect
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
         ).returncode
 
-    async def confirm(*_args: Any, **_kwargs: Any) -> SimpleNamespace:
+    from ssh_manager import SSHConfig
+
+    async def confirm(*_args: Any, **_kwargs: Any) -> Any:
         nonlocal reap_calls
         reap_calls += 1
         entered.set()
         await finish.wait()
         from agent_bridge.session_host.remote_stop import STOP_MARKER
 
-        gone = '{"state": "gone", "reason": "host exited", "authority": "kept"}'
-        return SimpleNamespace(exit_code=0, stdout=STOP_MARKER + gone)
+        gone = (STOP_MARKER + '{"state": "gone", "reason": "host exited", "authority": "kept"}').encode()
 
-    monkeypatch.setattr("ssh_manager.ConnectionManager", lambda **_k: SimpleNamespace(
-        ensure_connected=AsyncMock(), disconnect=AsyncMock(), exec_command=confirm,
-    ))
+        class _Proc:
+            returncode = 0
+
+            async def communicate(self) -> tuple[bytes, bytes]:
+                return gone, b""
+
+        return _Proc()
+
+    monkeypatch.setattr("agent_bridge.session_host.remote_reap.create_ssh_subprocess", confirm)
     monkeypatch.setattr(
         "agent_bridge.session_host.endpoints.ssh_config_from_endpoint",
-        lambda endpoint: SimpleNamespace(host_alias="synthetic"),
+        lambda endpoint: SSHConfig(host_alias="synthetic"),
     )
     operation = asyncio.create_task(manager.stop_session(session.session_id, reap_host=True))
     try:
@@ -6005,15 +6012,23 @@ class TestCodespaceExclusiveClaim:
                 boundary="codespace", endpoint={"codespace": "example-codespace"},
             )
             manager._host_index.register(record)
+            from ssh_manager import SSHConfig
             from agent_bridge.session_host.remote_stop import STOP_MARKER
-            gone = STOP_MARKER + '{"state": "gone", "reason": "host exited", "authority": "kept"}'
-            monkeypatch.setattr("ssh_manager.ConnectionManager", lambda **_k: SimpleNamespace(
-                ensure_connected=AsyncMock(), disconnect=AsyncMock(),
-                exec_command=AsyncMock(return_value=SimpleNamespace(exit_code=0, stdout=gone)),
-            ))
+            gone = (STOP_MARKER + '{"state": "gone", "reason": "host exited", "authority": "kept"}').encode()
+
+            class _GoneProc:
+                returncode = 0
+
+                async def communicate(self) -> tuple[bytes, bytes]:
+                    return gone, b""
+
+            monkeypatch.setattr(
+                "agent_bridge.session_host.remote_reap.create_ssh_subprocess",
+                AsyncMock(return_value=_GoneProc()),
+            )
             monkeypatch.setattr(
                 "agent_bridge.session_host.endpoints.ssh_config_from_endpoint",
-                lambda endpoint: SimpleNamespace(host_alias="synthetic"),
+                lambda endpoint: SSHConfig(host_alias="synthetic"),
             )
         entered = threading.Event()
         finish = threading.Event()

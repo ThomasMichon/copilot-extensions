@@ -187,6 +187,12 @@ def build_remote_exec_args(
         "-o", "ServerAliveInterval=30",
         "-o", "ServerAliveCountMax=3",
         "-o", "BatchMode=yes",
+        # Never multiplexed: a user's ``ControlMaster auto`` in ssh_config would
+        # otherwise route this one-shot exec through a shared ControlMaster.
+        # Command-line ``-o`` options precede any config file (``-F`` included),
+        # and ``config.extra_options`` filters out control/mux keys below, so
+        # these leading values win.
+        *_NO_CONTROL_MASTER,
         "-t" if pty else "-T",
     ]
     for key, val in config.extra_options.items():

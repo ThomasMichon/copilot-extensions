@@ -1346,7 +1346,11 @@ def test_build_remote_exec_args_shape() -> None:
     assert "-F" in argv and "-i" in argv
     assert "-T" in argv
     assert "-N" not in argv  # an exec, not a forward
-    assert "ControlMaster" not in " ".join(argv)  # a probe never multiplexes
+    control = [
+        value for flag, value in zip(argv, argv[1:], strict=False)
+        if flag == "-o" and value.lower().startswith("control")
+    ]
+    assert control == ["ControlMaster=no", "ControlPath=none", "ControlPersist=no"]
     assert argv[-1] == "bash -lc 'echo hi'"  # remote command is the last arg
     assert argv[-2] == cfg.ssh_target
 
