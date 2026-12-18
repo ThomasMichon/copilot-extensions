@@ -308,6 +308,7 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
         launch_preferences: dict[str, str] | None = None,
         confirmed_preferences: dict[str, str] | None = None,
         provider_intent: bool = False,
+        local_target_settings: bool = False,
     ) -> None:
         self._on_event = on_event
         self._on_permission = on_permission
@@ -322,6 +323,7 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
             preference_source, context_override, target_preferences,
             launch_preferences, confirmed_preferences, provider_intent,
         )
+        self._local_target_settings = local_target_settings
 
         self._process: asyncio.subprocess.Process | None = None
         self._connection: ClientSideConnection | None = None  # type: ignore[assignment]

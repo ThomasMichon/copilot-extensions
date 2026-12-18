@@ -23,6 +23,10 @@ Strict managed metadata consumers can use
 `plugin_activation.state.open_binary_shared` while retaining their own
 inode, link, size and before/after integrity checks.
 
+`resolve_active_plugins(max_settings_bytes=...)` optionally caps each global
+and project settings read, including cache hits. An over-limit document is
+reported as indeterminate, not as absent or parsed from a partial snapshot.
+
 Activation restoration retries an explicit Windows sharing or lock violation
 (`winerror` 32 or 33) once after one second. It retains the original snapshot,
 re-reads current documents and preserves refreshed inventory and unrelated

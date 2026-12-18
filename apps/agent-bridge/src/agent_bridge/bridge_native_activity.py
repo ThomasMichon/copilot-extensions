@@ -41,6 +41,7 @@ def native_activity(
     managed: list[dict[str, Any]],
     hosts: list[dict[str, Any]],
     ambiguous: bool,
+    observed_local_cli: bool = False,
 ) -> tuple[bool | None, str | None]:
     if ambiguous or native is None:
         return None, "native_identity_unconfirmed"
@@ -55,7 +56,7 @@ def native_activity(
     if owner_natives is not None:
         if native in owner_natives:
             return True, None
-        if running:
+        if running or observed_local_cli:
             return None, "native_activity_conflict"
         terminal = next((
             row.get("status") for row in managed
@@ -68,4 +69,19 @@ def native_activity(
             else "stopped" if terminal in {"stopped", "ended"}
             else "process-exited"
         )
-    return (True, None) if running else (None, "native_process_unconfirmed")
+    return (True, None) if running or observed_local_cli else (None, "native_process_unconfirmed")
+
+
+def unlisted_live_candidate(row: dict[str, Any]) -> dict[str, Any] | None:
+    if row.get("active") is not None or (
+        row.get("live") is not True and row.get("hosting") != "mux"
+    ):
+        return None
+    return {
+        "diagnostic": "unlisted-live",
+        "host": (row.get("route") or {}).get("host") or row.get("machine"),
+        "project": row.get("project"),
+        "handle": row["handle"],
+        "worktree_id": row.get("worktree_id"),
+        "activity_reason": row.get("activity_reason") or "native_process_unconfirmed",
+    }

@@ -7,7 +7,8 @@ import posixpath
 from typing import Any
 
 from .bridge_native_activity import (
-    native_activity, observed_native_sessions, recorded_native_sessions, workspace_native_identities,
+    native_activity, observed_native_sessions, recorded_native_sessions, unlisted_live_candidate,
+    workspace_native_identities,
 )
 
 CAPABILITY = "bridge_inventory"
@@ -368,6 +369,10 @@ def _project(
     # observation so a replaced conversation is not reported as exited.
     active, activity_reason = native_activity(
         native, owner_natives=observed_natives, managed=managed, hosts=hosts, ambiguous=ambiguous,
+        observed_local_cli=bool(registration) and any(
+            item.get("registration") is registration and item.get("native_process_observed") is True
+            for item in live if item.get("kind") == "live"
+        ),
     )
     return {
         "handle": handle,
@@ -533,6 +538,7 @@ def project_bridges(
             groups.append(group)
         index(item, group)
     bridges = []
+    unlisted_live = []
     activity_complete = True
     for group in groups:
         workspace = next((item for item in group if item.get("kind") == "worktree"), {})
@@ -583,6 +589,8 @@ def project_bridges(
             continue
         activity_complete = activity_complete and row["active"] is not None
         if active and row["active"] is not True:
+            if candidate := unlisted_live_candidate(row):
+                unlisted_live.append(candidate)
             continue
         bridges.append(row)
     sources = {
@@ -596,6 +604,7 @@ def project_bridges(
         **({"archive_version": 1} if include_archived else {}),
         "activity_complete": activity_complete,
         "bridges": bridges,
+        **({"unlisted_live": unlisted_live} if unlisted_live else {}),
         "sources": sources,
         "complete": bool(sources)
         and all(_source_complete(value) for value in sources.values())

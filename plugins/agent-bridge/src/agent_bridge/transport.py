@@ -28,6 +28,7 @@ from ssh_manager import SSHProfileSource, get_default_manager
 from .connect import ConnectError, ConnectStage, ConnectTracker
 from .local_launch_arguments import append_local_launch_arguments as _append_local_launch_arguments
 from .local_launch_env import apply_local_launch_env_defaults as _apply_local_launch_env_defaults
+from .local_launch_env import prepare_direct_launch_env_defaults
 from .posix_fd_state import POWERSHELL_SCRUB, scrub_posix_fd_state
 from .procgroup import safe_killpg, terminate_windows_tree
 from . import resolver_job
@@ -609,7 +610,7 @@ async def resolve_local_launch(
                 target.cwd = work_dir
     if not target.uses_worktree_owner:
         # Project launches receive these defaults from agent-worktrees' launch env.
-        _apply_local_launch_env_defaults(env, work_dir, plugin_args=native_args)
+        env = await prepare_direct_launch_env_defaults(env, work_dir, native_args, target)
     elif target.prepared_plugins is not None:
         _apply_local_launch_env_defaults(
             env, work_dir, plugin_args=native_args, include_rotation=False,

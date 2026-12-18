@@ -151,10 +151,20 @@ agent-bridge list --active --fleet --json
 `--active` requires the executing daemon's `bridge_activity: 1` capability.
 Rows add `active: true|false|null` and `activity_reason`; existing `status` and
 `live` meanings remain compatible. A current workspace owner's native process
-IDs or a matching native execution owner can establish activity. A surviving
-extension, warm mux or cached process hint alone cannot. Unknown native activity
-is `null`, not inactive. The active filter omits unknown rows but sets
-`activity_complete: false` and `complete: false`; it never certifies false zero.
+IDs or a matching native execution owner can establish activity. When owner
+process evidence is unavailable, the serving host can corroborate an exact,
+recent native delivery observation against the original local Copilot process
+incarnation. Local process probes run off the event loop: new receiver
+incarnations pin once successfully verified, and inventory rechecks only
+recent pinned observations, once per receiver in a bounded batch. If the
+250 ms batch budget is exhausted, unverified candidates retain their unknown
+activity. No process or SSH command is launched by this check.
+A registration, warm mux or cached process hint alone cannot
+establish activity. Unknown native activity is `null`, not inactive. The active
+filter omits unknown rows but sets `activity_complete: false` and
+`complete: false`. Known live or mux candidates with unconfirmed activity are
+identified separately in `unlisted_live` (`diagnostic: "unlisted-live"`); their
+presence does not count as an active observation.
 The response declares `activity_version: 1`.
 
 `--fleet` requires `bridge_fleet: 1`. It selects configured machine/environment

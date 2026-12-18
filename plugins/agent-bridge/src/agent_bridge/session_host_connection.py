@@ -15,6 +15,7 @@ from .acp_diagnostics import AcpConnectionClosedError, capture_acp_parse_errors,
 from .committed_cleanup import finish_committed
 from .connect import ConnectError, ConnectStage
 from .hosted_transport_prepare import HostedLaunch, _HostedTransportMixin, child_exit_handler, spawner_stderr_tail
+from .local_launch_env import is_ordinary_direct_target
 from .session_manager import _AcpLaunchTiming, _default_cwd, log
 from .session_host_launch_custody import UnownedLaunch, _SessionHostLaunchCustodyMixin
 from .session_host_launch_fence import LaunchFencePendingError, _SessionHostLaunchFenceMixin
@@ -218,6 +219,13 @@ class _SessionHostConnectionMixin(
                     log.warning("Local guidance refresh failed before spawn", exc_info=True)
 
         preference_options = client_preferences(target, self._db, session_id)
+        read_local_settings = (
+            preference_options["preference_source"] == "target-settings"
+            and not (load_session_id or preference_options.get("confirmed_preferences"))
+            and type(spawner) is LocalSpawner and is_ordinary_direct_target(target)
+            and hosted_launch is None and remote_child_argv is None
+            and privileged_session is None
+        )
         from .container_preference_launch import (
             bind_launch_purpose, verify_launch_receipt, verify_selected_instance,
         )
@@ -261,6 +269,20 @@ class _SessionHostConnectionMixin(
             else:
                 child_env = dict(env or {})
                 child_env["AGENT_BRIDGE_SESSION_ID"] = session_id
+            local_preferences = None
+            if read_local_settings:
+                from .local_acp_preferences import require_local_execution_preferences
+
+                local_preferences = await step("local-preference-resolution", require_local_execution_preferences(
+                    args, child_env, timeout=self._timeouts.session_start, on_event=on_acp_event,
+                    requested={"model": model, "reasoning_effort": effort,
+                               "context": preference_options.get("context_override")},
+                ))
+                # The actual child environment is authoritative for local
+                # profile choices, including variables removed by the Host.
+                preference_options.update(
+                    local_target_settings=True, launch_preferences={}, provider_intent=False,
+                )
             # Bootstrap the Session Host through the boundary Spawner seam (P2a).
             # The seam is boundary-agnostic: LocalSpawner binds a loopback port
             # directly; CodeSpaceSpawner ships+launches the Host on the CS and
@@ -355,13 +377,18 @@ class _SessionHostConnectionMixin(
                 await streams.aclose()
                 await sock.close()
 
+
+                preference_options["local_target_settings"] = True
             core = _core()
             client = core.AcpClient(
                 on_event=on_acp_event,
                 on_permission=permission_callback,
                 model_override=model,
                 effort_override=effort,
-                target_preferences=getattr(hello, "preference_receipt", None),
+                target_preferences=(
+                    local_preferences if local_preferences is not None
+                    else getattr(hello, "preference_receipt", None)
+                ),
                 **preference_options,
             )
             # Surface a mid-session transport drop (loopback socket down, host +
