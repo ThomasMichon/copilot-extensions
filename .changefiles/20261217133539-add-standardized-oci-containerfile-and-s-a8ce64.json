@@ -1,0 +1,9 @@
+{
+  "comment": "Add standardized OCI Containerfile and service-contract.json for declarative Podman fleet deployment.",
+  "changes": [
+    {
+      "plugin": "services/chat",
+      "type": "minor"
+    }
+  ]
+}

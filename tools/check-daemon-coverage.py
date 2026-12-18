@@ -52,7 +52,7 @@ def source_files(root: Path) -> Iterator[Path]:
                 if name.startswith(("test_", "versioned_runtime", "installer_engine")):
                     continue
                 path = Path(directory) / name
-                if path.suffix in {".py", ".ps1", ".sh", ".js", ".mjs", ".ts"} or name.startswith("Dockerfile"):
+                if path.suffix in {".py", ".ps1", ".sh", ".js", ".mjs", ".ts"} or name.startswith(("Dockerfile", "Containerfile")):
                     yield path
 
 
@@ -527,7 +527,7 @@ def verify(root: Path = ROOT, census_path: Path | None = None) -> list[str]:
             elif file.suffix in {".js", ".mjs", ".ts"}:
                 sites = javascript_sites(text)
             else:
-                sites = native_sites(text, docker=file.name.startswith("Dockerfile"))
+                sites = native_sites(text, docker=file.name.startswith(("Dockerfile", "Containerfile")))
         except SyntaxError as error:
             problems.append(f"{relative}: cannot verify source: {error}")
             continue
