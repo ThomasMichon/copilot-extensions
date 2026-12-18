@@ -44,6 +44,30 @@ def report(host: str, kind: str = "live") -> dict[str, Any]:
 
 
 @pytest.mark.asyncio
+async def test_unattributed_live_host_remains_an_identity_gap_in_fleet() -> None:
+    async def remote(host: str) -> dict[str, Any]:
+        value = report(host, "session_host")
+        value.update(activity_version=1, activity_complete=False)
+        value["bridges"][0].update(
+            handle="host-instance:example", session_id=None, worktree_id=None, project=None,
+            active=None, hosting="session_host", activity_reason="native_identity_unconfirmed",
+            route={"handle": "host-instance:example", "kind": "session_host"},
+        )
+        return value
+
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(
+        resolver=SimpleNamespace(_local_machine=None),
+        remote_operations=SimpleNamespace(bridge_inventory=remote),
+    )))
+    result = await fleet_inventory(request, ["host-a"], active=True, coverage=True)
+    assert not result["bridges"] and result["activity_complete"] is False
+    (candidate,) = result["unlisted_live"]
+    assert candidate["hosting"] == "session_host"
+    assert candidate["activity_reason"] == "native_identity_unconfirmed"
+    assert candidate["worktree_id"] is None
+
+
+@pytest.mark.asyncio
 async def test_five_hosts_include_local_managed_remote_registered_and_standalone(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
