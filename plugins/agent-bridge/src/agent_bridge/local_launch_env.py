@@ -6,7 +6,7 @@ from collections.abc import Sequence
 import json
 import os
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypedDict
 
 if TYPE_CHECKING:
     from .spawn_target import SpawnTarget
@@ -16,6 +16,10 @@ DEFAULT_EVENT_LOG_ROTATION_BYTES = str(100 * 1024 * 1024)
 USE_TGREP_ENV = "USE_TGREP"
 DEFAULT_USE_TGREP = "false"
 _OPTIONAL_PROFILE_LOOKUP_SECONDS = 2.0
+
+
+class _ActivationReadLimit(TypedDict, total=False):
+    max_settings_bytes: int
 
 
 def is_ordinary_direct_target(target: SpawnTarget) -> bool:
@@ -130,12 +134,15 @@ def _agent_index_enabled(
                     project_root = parent
                     break
     try:
+        limit: _ActivationReadLimit = {}
+        if max_settings_bytes is not None:
+            limit["max_settings_bytes"] = max_settings_bytes
         report = resolve_active_plugins(
             copilot_home=copilot_home,
             include_projects=False,
             plugin_names=("agent-index",),
             project_root=project_root,
-            **({"max_settings_bytes": max_settings_bytes} if max_settings_bytes is not None else {}),
+            **limit,
         )
     except Exception:
         return False
