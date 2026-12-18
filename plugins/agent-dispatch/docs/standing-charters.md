@@ -380,9 +380,11 @@ children without reservation history, exclusive keys, or deduplication keys;
 work with prior or related custody stays with the normal queue owner. Like
 direct queue claims, required capability tokens match exactly, including
 `machine:` tokens; the separate `target_machine` pin is case-insensitive.
-Dispatch checks
-both tasks in one transaction and retains the child ID, revision, generation
-and latest queue event, not its prompt.
+Dispatch checks both tasks in one transaction and retains the child ID,
+revision, generation and latest queue event, not its prompt. It reads by
+task ID and does not scan for replacements or call an external owner.
+A busy queue refuses after a 250 ms SQLite lock wait; retry the same
+request or refresh its original owner and child revisions.
 
 One linked-work record is retained per park. An exact retry returns the
 retained record without changing either task; a different child cannot

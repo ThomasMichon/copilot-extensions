@@ -44,6 +44,11 @@ def test_linked_work_record_is_durable_and_does_not_claim_or_retarget(
     body = request(local, parked, child)
     with app(queue) as api:
         assert api.post(endpoint(parked), json=body, headers=DATA).status_code == 403
+        with queue._connect() as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            busy = api.post(endpoint(parked), json=body, headers=CONTROL)
+            assert busy.status_code == 409, busy.text
+            assert "transaction is unavailable" in busy.text
         response = api.post(endpoint(parked), json=body, headers=CONTROL)
         assert response.status_code == 200, response.text
         result = response.json()

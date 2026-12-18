@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import sqlite3
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -27,12 +30,24 @@ class StandingLinkedWorkEvent:
     child_updated_at: float
 
 
+@contextmanager
+def _event_transaction(queue: TaskQueue) -> Iterator[sqlite3.Connection]:
+    try:
+        connection = queue._open_connection(factory=sqlite3.Connection, configure_wal=False)
+        with closing(connection) as conn:
+            conn.execute("PRAGMA busy_timeout=250")
+            conn.execute("BEGIN IMMEDIATE")
+            yield conn
+            conn.commit()
+    except sqlite3.OperationalError as exc:
+        raise TaskError("standing linked wake transaction is unavailable") from exc
+
+
 def retain_linked_work_event(
     queue: TaskQueue, task_id: str, event: StandingLinkedWorkEvent,
 ) -> Task:
     workspace, fence = event.workspace, event.fence
-    with queue._connect() as conn:
-        conn.execute("BEGIN IMMEDIATE")
+    with _event_transaction(queue) as conn:
         park = inspect_park(
             queue, conn, task_id, workspace, generation=fence.generation,
             session_id=fence.session_id, head_revision=fence.head_revision,
