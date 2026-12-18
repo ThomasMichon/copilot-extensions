@@ -396,6 +396,7 @@ class WorktreeDiscoveryCache:
                 ))
             except (OSError, ValueError, RuntimeError):
                 selection_token = _CRAWL_SELECTION.set(((), None))
+        batch_started = time.monotonic()
         semaphore_token = _CRAWL_SEMAPHORE.set(asyncio.Semaphore(self._max_crawl_concurrency))
         try:
             results = await asyncio.gather(
@@ -419,6 +420,7 @@ class WorktreeDiscoveryCache:
             return
         self._cache = self._refresh.update_results(
             epoch, self._cache, [name for name, _ in eligible], results,
+            read_started=batch_started,
         )
 
     async def _crawl_agent(

@@ -205,6 +205,7 @@ class WorktreeRefreshOwner:
         self.token: tuple[Any, ...] | None = None
         self.sources: dict[str, SourceEvidence] = {}
         self._admissions: dict[str, ReaderAdmission] = {}
+        self._source_read_started: dict[str, float] = {}
         self.task: asyncio.Task[None] | None = None
         self._live_task: asyncio.Task[None] | None = None
         self._local_task: asyncio.Task[None] | None = None
@@ -269,6 +270,7 @@ class WorktreeRefreshOwner:
         self.epoch += 1
         self.sources = {name: SourceEvidence() for name in names}
         self._admissions = {}
+        self._source_read_started = {}
         self.available = available
         self.initialized = False
         self.last_attempt = None
@@ -614,6 +616,7 @@ class WorktreeRefreshOwner:
     def update_results(
         self, epoch: int, rows: dict[str, list[_Row]], names: list[str],
         results: list[list[_Row] | BaseException],
+        *, read_started: float | None = None,
     ) -> dict[str, list[_Row]]:
         """Publish one completed source batch under its existing epoch."""
         if not self.current(epoch):
@@ -623,6 +626,15 @@ class WorktreeRefreshOwner:
         observations: dict[str, float] = {}
         windows: dict[str, float] = {}
         for name, result in zip(names, results, strict=True):
+            prev_started = self._source_read_started.get(name)
+            if (
+                read_started is not None
+                and prev_started is not None
+                and read_started < prev_started
+            ):
+                # A newer refresh (e.g. local-only) already observed this source;
+                # never overwrite it with a buffered failure, degraded read, or stale rows.
+                continue
             if isinstance(result, BaseException):
                 # The buffered log renders exception objects as type placeholders.
                 reason = (
@@ -633,12 +645,16 @@ class WorktreeRefreshOwner:
                     name, reason, type(result).__name__,
                 )
                 errors[name] = reason
+                if read_started is not None:
+                    self._source_read_started[name] = read_started
                 continue
             diagnostic = getattr(result, "diagnostic", None)
             if diagnostic is not None:
                 errors[name] = diagnostic
                 if self.sources[name].updated is None and result:
                     updated[name] = result
+                if read_started is not None:
+                    self._source_read_started[name] = read_started
                 continue
             observed = getattr(result, "observed", None)
             existing = self.sources.get(name)
@@ -652,12 +668,15 @@ class WorktreeRefreshOwner:
                 continue
             updated[name] = result
             errors[name] = None
+            if read_started is not None:
+                self._source_read_started[name] = read_started
             if observed is not None:
                 observations[name] = observed
             valid_until = getattr(result, "valid_until", None)
             if valid_until is not None:
                 windows[name] = valid_until
-        self.published(epoch, errors, observed=observations, valid_until=windows)
+        if errors or not names:
+            self.published(epoch, errors, observed=observations, valid_until=windows)
         return updated
 
     async def wait(self, task: asyncio.Task[None] | None) -> dict[str, Any]:

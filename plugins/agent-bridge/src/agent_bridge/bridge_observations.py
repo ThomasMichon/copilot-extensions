@@ -146,6 +146,8 @@ def _expected_local_sources(resolver: Any) -> set[str]:
 
 def _local_entry_matches(entry: Any, resolver: Any, host: str) -> bool:
     """Accept canonical local key or verified same-substrate raw-hostname fallback."""
+    from machine_transport.machine_environment import MachineEnvironment
+
     machine = getattr(entry, "machine", None)
     if machine == host:
         return True
@@ -170,7 +172,12 @@ def _local_entry_matches(entry: Any, resolver: Any, host: str) -> bool:
         return False
     rep_host = rep_host_raw.strip().casefold()
     rep_short = rep_host.split(".", 1)[0]
-    if cand not in {rep_host, rep_short}:
+    rep_env = rep_env_raw.strip().casefold()
+    expected_fallbacks = {
+        MachineEnvironment(rep_host, rep_env).logical_machine,
+        MachineEnvironment(rep_short, rep_env).logical_machine,
+    }
+    if cand not in expected_fallbacks:
         return False
     local_cfg = getattr(resolver, "_local_machine", None)
     local_env = getattr(resolver, "_local_platform", None) or getattr(
@@ -178,7 +185,7 @@ def _local_entry_matches(entry: Any, resolver: Any, host: str) -> bool:
     )
     if not isinstance(local_env, str) or not local_env.strip():
         return False
-    if rep_env_raw.strip().casefold() != local_env.strip().casefold():
+    if rep_env != local_env.strip().casefold():
         return False
     cfg_hostname = getattr(local_cfg, "hostname", None)
     local_host = (
@@ -188,8 +195,13 @@ def _local_entry_matches(entry: Any, resolver: Any, host: str) -> bool:
     )
     if not local_host:
         return False
-    local_short = local_host.split(".", 1)[0]
-    return rep_host == local_host or rep_short == local_short
+    if rep_host == local_host:
+        return True
+    # Only collapse to the unqualified short name when at least one side is
+    # unqualified; distinct qualified FQDNs sharing a short label never match.
+    if "." in rep_host and "." in local_host:
+        return False
+    return rep_short == local_host.split(".", 1)[0]
 
 
 def cached_local_worktrees(request: Any, *, warm: bool = True) -> dict[str, Any]:
@@ -223,10 +235,14 @@ def cached_local_worktrees(request: Any, *, warm: bool = True) -> dict[str, Any]
         name: [
             entry.to_dict() if entry.machine == host else {**entry.to_dict(), "machine": host}
             for entry in entries
-            if _local_entry_matches(entry, resolver, host)
+            if (
+                _local_entry_matches(entry, resolver, host)
+                if name in expected
+                else entry.machine == host
+            )
         ]
         for name, entries in cached.items()
-        if name in expected or any(_local_entry_matches(entry, resolver, host) for entry in entries)
+        if name in expected or any(entry.machine == host for entry in entries)
     }
     names = expected | set(groups)
     observations = {
