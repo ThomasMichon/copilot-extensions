@@ -51,7 +51,7 @@ def select_bridge(report: dict[str, Any], handle: str) -> dict[str, Any]:
     ):
         raise BridgeSelectionError(409, "ambiguous_bridge_selector")
     if not matches:
-        if not report["complete"]:
+        if not report.get("complete_strict", report["complete"]):
             raise BridgeSelectionError(503, "bridge_inventory_incomplete")
         raise BridgeSelectionError(404, "bridge_not_found")
     return {
@@ -193,7 +193,9 @@ def _source_complete(value: object) -> bool:
     if not isinstance(value, dict):
         return False
     if "availability" in value:
-        return bool(value["availability"] == "available")
+        return value["availability"] == "available" and (
+            "state" not in value or value["state"] == "within_budget"
+        )
     return bool(value.get("completeness") == "complete" and value.get("freshness") == "fresh")
 
 
@@ -625,9 +627,11 @@ async def inventory(request: Any, *, local_only: bool = False, **scope: Any) -> 
             archive_project=scope.get("project"),
         )
     elif local_only:
-        catalog = await target_inventory.inventory(request, refresh=False, local_only=True)
+        catalog = await target_inventory.inventory(
+            request, refresh=False, local_only=True, source_freshness=True,
+        )
     else:
-        catalog = await target_inventory.inventory(request, refresh=False)
+        catalog = await target_inventory.inventory(request, refresh=False, source_freshness=True)
     targets = list(catalog["targets"])
     known = {item["handle"] for item in targets if item.get("kind") == "managed"}
     manager = request.app.state.session_manager
@@ -648,13 +652,21 @@ async def inventory(request: Any, *, local_only: bool = False, **scope: Any) -> 
         targets = [
             item
             for item in targets
-            if item.get("kind") != "worktree" or (host is not None and _identity(item)[1] == host)
+            if item.get("kind") != "worktree" or (
+                host is not None and _identity(item)[1] == host
+                and item.get("observation", {}).get("authoritative") is not False
+            )
         ]
     sources = dict(catalog["sources"])
     if local_only and host is None:
         sources["local_identity"] = {"availability": "unavailable", "reason": "identity_unknown"}
     report = project_bridges(targets, sources, **scope)
     report["host"] = host
+    if local_only:
+        report["source_freshness_version"] = 1
+        report["complete_strict"] = report["complete"] and (
+            sources.get("worktrees", {}).get("complete_strict") is not False
+        )
     for row in report["bridges"]:
         row["route"] = {
             "host": host,

@@ -189,11 +189,59 @@ selected route, including a single-environment route addressed by its machine ke
 A provider venue exclusion also suppresses its mapped machine routes; those
 routes remain explicitly excluded instead of being contacted for other venues.
 `--fleet` cannot combine with explicit
-`--host` or `local_only`. Declared fleet reads retain the four-reader and
-15-second per-host limits, with a 60-second aggregate observation deadline;
+`--host` or `local_only`. Declared fleet reads retain the bounded host fan-out
+and 15-second per-host limits, with a 60-second aggregate observation deadline;
 unfinished reads remain explicit failures. They do not recursively crawl peers.
 Caller cancellation cancels and settles owned fleet reads, including queued
 hosts that have not yet been contacted.
+
+### Freshness and reachable coverage
+
+The current CLI requests reachable coverage for `list --fleet` and `list
+--host HOST` with `coverage=true`. A response containing `fleet_summary.version:
+1` uses the reachable-host contract. Preexisting clients omit the optional
+query parameter and receive the legacy fleet fold. A current client can read an
+older daemon's response without the summary, but must interpret its `complete`
+as the legacy result, not a reachable-coverage guarantee.
+
+With reachable coverage, `complete` requires at least one reachable host and
+current, complete authoritative evidence for every reachable host. Native
+identity reconciliation must succeed; `--active` also requires native activity
+coverage. A host that answers but cannot provide compatible evidence is
+reachable and incomplete. `sources.hosts` contains only reachable hosts.
+`unreachable_hosts` contains each failed route's `reason` and `last_seen` (the
+coordinator's last observed response for that route, or `null`); `excluded_hosts`
+lists intentional omissions separately. `fleet_summary` reports reachable,
+complete, unreachable and excluded counts plus `discovery_complete`, the
+independent topology/provider discovery result. For the compatibility release,
+`complete_strict` retains the prior all-routes completeness requirement.
+An exact selector must still fail closed if an unobserved route could contain
+the requested session; reachable coverage alone never proves fleet-wide
+absence.
+
+The source owner reports `last_attempt_at` and `last_success_at` as UTC
+timestamps (or `null` when the snapshot has no such observation), `in_flight`,
+`budget_s`, `state` and `health`. Age is measured with a monotonic clock;
+timestamps are diagnostic and need not agree across hosts. A source may be
+structurally complete, yet `exceeded` or `refreshing_exceeded`. A healthy source
+can exceed its budget; a failed refresh can degrade health without erasing
+the last good observation. A Worktrees roster uses its owner's window or
+Bridge's 30-second fallback. Native extension observations use a 15-second
+budget and the other immediate local session reads use 30 seconds. The
+coordinator allows for time spent reading and collecting the fleet, so an
+early host's evidence may expire before the aggregate is returned.
+
+In the worktree source map, only configured, expected local authority counts
+toward that host's completeness; cached foreign contributions or redundant
+aliases are marked `authoritative: false`. Local `diagnostic` distinguishes
+`local_cache_stale` from `local_cache_incomplete` (the old combined meaning
+appears in deprecated `legacy_diagnostic`). `last_refresh.wait_limit_seconds`
+is the caller's wait limit, not a freshness budget; `goal_seconds` is a
+deprecated alias. When a refresh is in flight, a later targeted read can
+observe the result. Inspect the reason and owner before attempting recovery;
+repeated fleet reads do not make a missing or incompatible source current.
+
+### Inventory identity and evidence
 
 The projection includes session-backed dormant worktrees, managed conversations,
 extension registrations and standalone Hosts observed by the existing inventory.

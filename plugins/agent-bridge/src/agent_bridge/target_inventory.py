@@ -365,9 +365,12 @@ def same_host_observation(first: object, second: object) -> bool:
 async def inventory(
     request: Any, *, refresh: bool = False, local_only: bool = False,
     include_archived: bool = False, archive_project: str | None = None,
+    source_freshness: bool = False,
 ) -> dict[str, Any]:
     """Return addressable targets and honest, independent source observations."""
     from .bridge_observations import local_machine
+    from .inventory_freshness import Snapshot
+    from .live_delivery_state import OBSERVATION_TTL
     from .routes import worktrees
     from .routes.live_sessions import _to_info
     from .routes.sessions import _session_info
@@ -376,7 +379,24 @@ async def inventory(
     resolver = request.app.state.resolver
     targets: list[dict[str, Any]] = []
     sources: dict[str, Any] = {}
+    snapshots = {
+        "managed": 30.0,
+        "standalone_session_host": 30.0,
+        "session_host": 30.0,
+        "extension": OBSERVATION_TTL,
+    }
+    captures: dict[str, Snapshot] = {}
+
+    def start(name: str) -> None:
+        if source_freshness:
+            captures[name] = Snapshot(snapshots[name])
+
+    def finish(name: str) -> None:
+        if name in captures:
+            captures[name].finish(sources[name])
+
     managed: dict[str, dict[str, Any]] = {}
+    start("managed")
     for session in manager.list_sessions():
         info = _session_info(session, manager).model_dump(mode="json")
         if info["status"] in {"stopped", "ended", "failed"}:
@@ -390,10 +410,14 @@ async def inventory(
         managed[info["session_id"]] = item
         targets.append(item)
     sources["managed"] = {"availability": "available"}
+    finish("managed")
 
     from .session_host.registered_inventory import observe_registered_hosts
 
+    start("standalone_session_host")
     standalone, sources["standalone_session_host"] = await observe_registered_hosts(request.app.state)
+    finish("standalone_session_host")
+    start("session_host")
     observed_scopes: dict[tuple[int, str], set[str]] = {}
     for item in standalone:
         key = host_observation_key(item["registration"])
@@ -444,7 +468,9 @@ async def inventory(
                 targets.append(item)
         except (OSError, ValueError, RuntimeError) as exc:
             sources["session_host"] = {"availability": "unavailable", "reason": type(exc).__name__}
+    finish("session_host")
 
+    start("extension")
     try:
         registrations = manager.db.list_live_sessions(include_dead=False)
         delivery_state = getattr(request.app.state, "live_delivery_state", None)
@@ -461,6 +487,7 @@ async def inventory(
         sources["extension"] = {"availability": "available"}
     except sqlite3.Error as exc:
         sources["extension"] = {"availability": "unavailable", "reason": type(exc).__name__}
+    finish("extension")
 
     for item in standalone:
         registration = item["registration"]
@@ -515,4 +542,11 @@ async def inventory(
             resolver, local_only=local_only, project=archive_project,
         )
         targets.extend(history)
+    host_read = getattr(request.app.state, "_registered_hosts_read", None)
+    for name, capture in captures.items():
+        sources[name] = capture.report(
+            sources[name],
+            in_flight=name == "standalone_session_host"
+            and isinstance(host_read, asyncio.Future) and not host_read.done(),
+        )
     return {"version": 1, "targets": targets, "sources": sources}

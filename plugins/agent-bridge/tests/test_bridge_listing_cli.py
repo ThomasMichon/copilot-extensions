@@ -223,6 +223,26 @@ def test_human_list_displays_unavailable_control_and_partial_sources(
     assert "incomplete" in output.err.lower()
 
 
+def test_human_fleet_does_not_report_absence_for_an_unreachable_host(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(cli, "_sender_repo", lambda: "demo")
+    monkeypatch.setattr(cli, "_get_client", lambda **_: SimpleNamespace(
+        list_bridges=lambda **_: {
+            "version": 1, "bridges": [], "complete": True, "complete_strict": False,
+            "sources": {"hosts": {"reachable": {}}},
+            "unreachable_hosts": {"missing": {
+                "reason": "carrier_unavailable", "last_seen": None,
+            }},
+            "fleet_summary": {"version": 1, "discovery_complete": True},
+        },
+    ))
+    cli.main(["list", "--fleet", "--project", "demo"])
+    error = capsys.readouterr().err
+    assert "missing unreachable: carrier_unavailable (last seen: unknown)" in error
+    assert "No bridges matched" not in error
+
+
 def test_live_sessions_fleet_selection_retains_the_original_host_routes(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],

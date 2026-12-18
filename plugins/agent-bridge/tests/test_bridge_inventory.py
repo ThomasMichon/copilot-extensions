@@ -862,7 +862,9 @@ async def test_backend_keeps_dormant_managed_metadata_without_hydration(
 
     item = workspace(live=False)
 
-    async def current(_request: Any, *, refresh: bool = False) -> dict[str, Any]:
+    async def current(
+        _request: Any, *, refresh: bool = False, source_freshness: bool = False,
+    ) -> dict[str, Any]:
         assert refresh is False
         return {"version": 1, "targets": [item], "sources": sources()}
 

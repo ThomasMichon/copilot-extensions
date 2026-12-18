@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import time
 from typing import Any
 
+from .bridge_fleet_coverage import CoverageRound
 from .bridge_inventory import _scope_path, inventory
 from .bridge_merge import merge_rows
 from .bridge_native_activity import unlisted_live_candidate
@@ -24,6 +25,7 @@ _UNREACHABLE_ERROR_CODES = frozenset({
     "remote_operation_timeout",
     "remote_bridge_unavailable",
 })
+_ANSWERED_ERROR_CODES = frozenset({"unsupported_operation", "unsupported_version"})
 
 
 @dataclass
@@ -137,7 +139,7 @@ def validate_report(value: Any) -> dict[str, Any]:
 async def _observe_hosts(
     request: Any,
     hosts: list[str],
-    *, deadline: float | None = None,
+    *, deadline: float | None = None, coverage: CoverageRound | None = None,
 ) -> dict[str, dict[str, Any]]:
     from .bridge_declared_fleet import is_local_route
     from .remote_operations import RemoteOperationService, validate_host
@@ -173,6 +175,10 @@ async def _observe_hosts(
                                 "complete": False,
                             }
                         claimed_probe = entry.probing
+                if coverage is not None:
+                    coverage.started[host] = time.monotonic()
+                    if local_route:
+                        coverage.observe_answer(host)
                 if local_route:
                     result = await asyncio.wait_for(
                         inventory(request, local_only=True), HOST_TIMEOUT
@@ -180,13 +186,15 @@ async def _observe_hosts(
                 else:
                     result = await asyncio.wait_for(service.bridge_inventory(host), HOST_TIMEOUT)
                 validated = validate_report(result)
+                if coverage is not None:
+                    coverage.observe_answer(host)
                 if not local_route and admissions is not None:
                     existing = admissions.pop(host, None)
                     if existing is not None:
                         existing.record_success()
                 return host, {
-                    "availability": "available",
                     **validated,
+                    "availability": "available",
                     "identity_complete": type(result.get("identity_version")) is int
                     and result["identity_version"] >= 2,
                     "activity_complete": result.get("activity_version") == 1
@@ -210,6 +218,11 @@ async def _observe_hosts(
                     if isinstance(error, RemoteBridgeError)
                     else type(error).__name__
                 )
+                if coverage is not None and (
+                    isinstance(error, ValueError)
+                    or isinstance(error, RemoteBridgeError) and error.code in _ANSWERED_ERROR_CODES
+                ):
+                    coverage.observe_answer(host)
                 if not local_route and admissions is not None:
                     if _is_unreachable_error(error):
                         _record_host_unreachable(admissions, host, reason)
@@ -322,21 +335,66 @@ def _report(observations: dict[str, dict[str, Any]], **scope: Any) -> dict[str, 
 
 
 async def fleet_inventory(
-    request: Any, hosts: list[str], **scope: Any,
+    request: Any, hosts: list[str], *, coverage: bool = False, **scope: Any,
 ) -> dict[str, Any]:
     if not hosts or len(hosts) > MAX_HOSTS:
         raise ValueError(f"select between 1 and {MAX_HOSTS} Bridge hosts")
-    return _report(await _observe_hosts(request, hosts), **scope)
+    round_ = CoverageRound(request.app.state) if coverage else None
+    observations = await _observe_hosts(request, hosts, coverage=round_)
+    return _fleet_report(observations, round_, **scope)
 
 
 async def declared_fleet_inventory(
-    request: Any, excluded: list[str], **scope: Any,
+    request: Any, excluded: list[str], *, coverage: bool = False, **scope: Any,
 ) -> dict[str, Any]:
     from .bridge_declared_fleet import declared_sources
 
     hosts, unavailable, providers = declared_sources(request.app.state, excluded)
-    observations = await _observe_hosts(request, hosts, deadline=FLEET_TIMEOUT)
-    report = _report({**observations, **unavailable}, **scope)
-    report["sources"]["providers"] = providers
-    report["complete"] = report["complete"] and providers.get("complete") is True
+    round_ = CoverageRound(request.app.state) if coverage else None
+    observations = await _observe_hosts(request, hosts, deadline=FLEET_TIMEOUT, coverage=round_)
+    return _fleet_report({**observations, **unavailable}, round_, providers=providers, **scope)
+
+
+def _fleet_report(
+    observations: dict[str, dict[str, Any]], coverage: CoverageRound | None,
+    *, providers: dict[str, Any] | None = None, **scope: Any,
+) -> dict[str, Any]:
+    reached, unreachable, excluded, topology = (
+        coverage.partition(observations) if coverage else (observations, {}, [], {})
+    )
+    report = _report(reached, **scope)
+    if providers is not None:
+        report["sources"]["providers"] = providers
+    discovered = (providers is None or providers.get("complete") is True) and not topology
+    strict = bool(observations) and report["complete"] and discovered and not (
+        unreachable or excluded
+    ) and all(result.get("complete_strict") is not False for result in reached.values())
+    if coverage is None:
+        report["complete"] = bool(strict)
+        return report
+
+    current_hosts = 0
+    for host, evidence in report["sources"]["hosts"].items():
+        fresh = coverage.refresh_host(host, evidence)
+        evidence["complete"] = fresh and evidence.get("complete") is True and (
+            evidence.get("identity_complete") is True
+            and (not scope.get("active") or evidence.get("activity_complete") is True)
+        )
+        current_hosts += int(evidence["complete"])
+    report["activity_complete"] = bool(reached) and report["activity_complete"]
+    report["complete_strict"] = bool(strict)
+    report["complete"] = bool(reached) and report["complete"] and current_hosts == len(reached)
+    report["unreachable_hosts"] = unreachable
+    if excluded:
+        report["excluded_hosts"] = excluded
+    if topology:
+        report["sources"]["topology"] = topology
+    report["fleet_summary"] = {
+        "version": 1,
+        "reachable_count": len(reached),
+        "complete_count": current_hosts,
+        "unreachable_count": len(unreachable),
+        "excluded_count": len(excluded),
+        "discovery_complete": discovered,
+    }
     return report

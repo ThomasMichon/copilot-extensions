@@ -85,7 +85,21 @@ def command(args: argparse.Namespace) -> None:
             f"{candidate['activity_reason']}",
             file=sys.stderr,
         )
-    if not result["bridges"] and not candidates and not cross_project:
+    for host, evidence in sorted(result.get("unreachable_hosts", {}).items()):
+        print(
+            f"[WARN] Bridge host {host} unreachable: {evidence['reason']} "
+            f"(last seen: {evidence['last_seen'] or 'unknown'}).",
+            file=sys.stderr,
+        )
+    if excluded_hosts := result.get("excluded_hosts"):
+        print(f"[INFO] Excluded Bridge hosts: {', '.join(excluded_hosts)}.", file=sys.stderr)
+    if result.get("fleet_summary", {}).get("discovery_complete") is False:
+        print("[WARN] Declared fleet discovery is incomplete; inspect JSON source evidence.",
+              file=sys.stderr)
+    if (
+        not result["bridges"] and not candidates and not cross_project
+        and result.get("complete_strict", result["complete"])
+    ):
         print(
             f"[INFO] No bridges matched project {scope['project']!r} with these filters. "
             "Drop --project and use --all-projects (or --fleet) to see other projects "
@@ -93,9 +107,7 @@ def command(args: argparse.Namespace) -> None:
             file=sys.stderr,
         )
     if not result["complete"]:
-        print(
-            "[WARN] Bridge inventory is incomplete; inspect JSON source evidence.", file=sys.stderr
-        )
+        print("[WARN] Bridge inventory is incomplete; inspect JSON source evidence.", file=sys.stderr)
 
 
 def show(args: argparse.Namespace) -> None:
@@ -155,8 +167,9 @@ Scope: by default only the project that owns the current working directory.
 Discover names without prior knowledge: run 'list --all-projects --json' (or
 'list --fleet --json') and read each row's 'project', 'machine' and
 'namespace'. A namespace is the hosting venue kind, for example local,
-container or codespace. Incomplete or unavailable sources are reported in
-'sources' and 'complete'; an empty list with complete=false is not "none".
+container or codespace. With fleet coverage, 'complete' applies only to
+reachable hosts; inspect 'unreachable_hosts' separately. An empty partial
+result cannot establish absence.
 """
 
 

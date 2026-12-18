@@ -11,6 +11,8 @@ from collections.abc import Callable, Collection, Coroutine
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
+from ..inventory_freshness import freshness_fields, utc_now
+
 if TYPE_CHECKING:
     from ..agent_registry import AgentResolver
     from ..agent_registry_common import AgentConfig
@@ -171,6 +173,9 @@ class SourceEvidence:
     updated: float | None = None
     diagnostic: str | None = None
     valid_until: float | None = None
+    last_attempt_at: str | None = None
+    last_success_at: str | None = None
+    in_flight_epoch: int | None = None
 
 
 def worktree_sources(resolver: AgentResolver | None) -> dict[str, AgentConfig]:
@@ -295,13 +300,19 @@ class WorktreeRefreshOwner:
             # let it finish under its existing epoch fences rather than faking
             # a circuit-open diagnostic for the replacement source.
             return True
-        return self._admission(name).admit(time.monotonic())
+        admitted = self._admission(name).admit(time.monotonic())
+        if admitted and (source := self.sources.get(name)) is not None:
+            source.last_attempt_at = utc_now()
+            source.in_flight_epoch = epoch
+        return admitted
 
     def complete_source(
         self, name: str, *, epoch: int, timed_out: bool, native_success: bool,
     ) -> None:
         if not self.current(epoch):
             return
+        if (source := self.sources.get(name)) is not None:
+            source.in_flight_epoch = None
         self._admission(name).complete(
             time.monotonic(), timed_out=timed_out, native_success=native_success,
         )
@@ -309,6 +320,8 @@ class WorktreeRefreshOwner:
     def cancel_source_probe(self, name: str, *, epoch: int) -> None:
         if not self.current(epoch):
             return
+        if (source := self.sources.get(name)) is not None:
+            source.in_flight_epoch = None
         admission = self._admissions.get(name)
         if admission is not None:
             admission.probing = False
@@ -620,6 +633,7 @@ class WorktreeRefreshOwner:
                 source.generation = self.generation
                 source.updated = (observed or {}).get(name, now)
                 source.valid_until = (valid_until or {}).get(name)
+                source.last_success_at = utc_now()
         self.initialized = True
 
     def update_results(
@@ -765,9 +779,19 @@ class WorktreeRefreshOwner:
         sources = {}
         for name, source in self.sources.items():
             age = None if source.updated is None else max(0.0, now - source.updated)
+            budget = (
+                source.valid_until - source.updated
+                if source.valid_until is not None and source.updated is not None
+                else max_age
+            )
             sources[name] = {
                 "generation": source.generation,
-                "age_seconds": age,
+                **freshness_fields(
+                    age=age, budget=budget, last_attempt=source.last_attempt_at,
+                    last_success=source.last_success_at,
+                    in_flight=not self.closed and source.in_flight_epoch == self.epoch,
+                    healthy=not self.closed and source.diagnostic is None,
+                ),
                 "freshness": (
                     "unknown" if age is None
                     else "stale" if source.diagnostic or self.closed or (
@@ -806,6 +830,7 @@ class WorktreeRefreshOwner:
             "last_refresh": {
                 "outcome": self.last_outcome,
                 "duration_seconds": self.last_duration,
+                "wait_limit_seconds": LIVE_WAIT_SECONDS,
                 "goal_seconds": LIVE_WAIT_SECONDS,
                 "goal_met": (
                     None if self.pending or self.last_duration is None else

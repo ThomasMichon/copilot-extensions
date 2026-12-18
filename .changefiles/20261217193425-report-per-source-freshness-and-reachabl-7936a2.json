@@ -1,0 +1,9 @@
+{
+  "comment": "Report per-source freshness and reachable fleet inventory coverage",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

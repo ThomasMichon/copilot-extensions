@@ -299,7 +299,7 @@ def test_actual_active_fleet_cli_negotiates_and_reads_without_native_execution(
             assert calls == [
                 ("/health", None),
                 ("/api/v1/bridges", {
-                    "active": "true", "fleet": "true", "excluded_hosts": "",
+                    "active": "true", "fleet": "true", "excluded_hosts": "", "coverage": "true",
                 }),
             ]
             assert not capsys.readouterr().out
@@ -315,7 +315,7 @@ def test_actual_active_fleet_cli_negotiates_and_reads_without_native_execution(
             assert row["project"] == "example-project"
             assert calls == [
                 ("/health", None),
-                ("/api/v1/bridges", {"active": "true", "fleet": "true"}),
+                ("/api/v1/bridges", {"active": "true", "fleet": "true", "coverage": "true"}),
             ]
         else:
             with pytest.raises(SystemExit) as refused:

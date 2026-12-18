@@ -8,6 +8,8 @@ import time
 from collections.abc import Mapping
 from typing import Any
 
+from .inventory_freshness import freshness_fields
+
 LOCAL_COLD_WARM_WAIT_SECONDS = 5.0
 
 
@@ -214,6 +216,7 @@ def canonical_local_machine_for_context(
 def cached_local_worktrees(request: Any, *, warm: bool = True) -> dict[str, Any]:
     """Read local worktree observations and warm local-only sources without touching remotes."""
     from .routes import worktrees
+    from .routes.worktree_refresh import FRESH_SECONDS
     from .local_session_catalog import REPOSITORY_INVENTORY_UNAVAILABLE
 
     resolver = getattr(request.app.state, "resolver", None)
@@ -245,24 +248,38 @@ def cached_local_worktrees(request: Any, *, warm: bool = True) -> dict[str, Any]
     }
     names = expected | set(groups)
     observations = {
-        name: metadata.get("sources", {}).get(
-            name,
-            {
+        name: {
+            **metadata.get("sources", {}).get(name, {
+                **freshness_fields(age=None, budget=FRESH_SECONDS,
+                                   last_attempt=None, last_success=None),
                 "freshness": "unknown",
                 "completeness": "unknown",
                 "diagnostic": "cache_not_observed",
-            },
-        )
-        for name in names
+            }),
+            "authoritative": name in expected,
+        }
+        for name in sorted(names)
     }
+    authoritative = [observations[name] for name in expected]
     mismatch = any(entry.machine != host for name in expected for entry in cached.get(name, []))
     catalog_available = not getattr(resolver, "repository_inventory_unavailable", False)
     complete = (
         catalog_available
         and not mismatch
-        and all(item.get("completeness") == "complete" for item in observations.values())
+        and all(item.get("completeness") == "complete" for item in authoritative)
     )
-    fresh = complete and all(item.get("freshness") == "fresh" for item in observations.values())
+    fresh = all(item.get("freshness") == "fresh" for item in authoritative)
+    legacy_complete = complete and all(
+        item.get("freshness") == "fresh" and item.get("completeness") == "complete"
+        for item in observations.values()
+    )
+    diagnostic = (
+        REPOSITORY_INVENTORY_UNAVAILABLE if not catalog_available
+        else "execution_identity_mismatch" if mismatch
+        else "local_cache_incomplete" if not complete
+        else "local_cache_stale" if not fresh
+        else None
+    )
     return {
         "groups": groups,
         "discovery": {
@@ -270,17 +287,19 @@ def cached_local_worktrees(request: Any, *, warm: bool = True) -> dict[str, Any]
             "sources": observations,
             "cache_only": True,
             "scope": "local",
-            "freshness": "fresh" if fresh else "unknown" if not observations else "stale",
+            "freshness": "fresh" if fresh else "stale",
             "completeness": "complete" if complete else "incomplete",
+            "complete_strict": legacy_complete,
             "repository_inventory": {
                 "availability": "available" if catalog_available else "unavailable",
                 "reason": None if catalog_available else REPOSITORY_INVENTORY_UNAVAILABLE,
             },
-            "diagnostic": REPOSITORY_INVENTORY_UNAVAILABLE
-            if not catalog_available
-            else "execution_identity_mismatch"
-            if mismatch
-            else (None if fresh else "local_cache_incomplete"),
+            "diagnostic": diagnostic,
+            "legacy_diagnostic": (
+                "local_cache_incomplete" if diagnostic == "local_cache_stale" or (
+                    diagnostic is None and not legacy_complete
+                ) else diagnostic
+            ),
         },
     }
 
