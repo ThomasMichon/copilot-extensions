@@ -15,7 +15,7 @@ from typing import Any
 
 from . import application_footprints
 from . import engine_client as ec
-from .runtime_source import ResolvedSource, acquire
+from .runtime_source import ResolvedSource, SourceAcquisitionError, _git, acquire
 from .runtime_source_config import RuntimeSource, configured_source
 from .runtime_source_prepare import (
     prepare_applications,
@@ -206,16 +206,13 @@ def _application_profiles(
     return result
 
 
-def _root_declared_python_projects(checkout: Path) -> frozenset[str]:
-    """Return any extra Python project names declared in the target root ``pyproject.toml``."""
+def _parse_root_declared_python_projects(text: str) -> frozenset[str]:
+    """Parse any extra Python project names declared in a root ``pyproject.toml``."""
     from . import source_config
 
-    manifest = checkout / "pyproject.toml"
-    if manifest.is_symlink() or not manifest.is_file():
-        return frozenset()
     try:
-        data = source_config.tomllib.loads(manifest.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, ValueError):
+        data = source_config.tomllib.loads(text)
+    except (UnicodeError, ValueError):
         return frozenset()
     if not isinstance(data, dict):
         return frozenset()
@@ -229,6 +226,30 @@ def _root_declared_python_projects(checkout: Path) -> frozenset[str]:
     if not isinstance(locations, dict):
         return frozenset()
     return frozenset(name for name in locations if isinstance(name, str))
+
+
+def _root_declared_python_projects(checkout: Path) -> frozenset[str]:
+    """Return any extra Python project names declared in the target root ``pyproject.toml``."""
+    manifest = checkout / "pyproject.toml"
+    if manifest.is_symlink() or not manifest.is_file():
+        return frozenset()
+    try:
+        text = manifest.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return frozenset()
+    return _parse_root_declared_python_projects(text)
+
+
+def _manifest_declares_no_runtime(text: str) -> bool:
+    """True when a parsed ``plugin.json`` declares no installable runtime scope."""
+    try:
+        data = json.loads(text)
+    except (UnicodeError, ValueError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    scope = data.get("runtimeScope")
+    return scope is None or scope == "none"
 
 
 def _is_retired_plugin_runtime(
@@ -250,25 +271,115 @@ def _is_retired_plugin_runtime(
     if manifest.is_symlink() or not manifest.is_file():
         return False
     try:
-        data = json.loads(manifest.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, ValueError):
+        text = manifest.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
         return False
-    if not isinstance(data, dict):
-        return False
-    scope = data.get("runtimeScope")
-    return scope is None or scope == "none"
+    return _manifest_declares_no_runtime(text)
 
 
-def _active_source_targets(names: list[str], checkout: Path) -> list[str]:
-    """Drop non-engine inventory entries whose Python runtime was retired in ``checkout``."""
-    plugins_root = checkout / "plugins"
+def _active_commit_targets(
+    names: list[str],
+    resolved: ResolvedSource,
+    *,
+    deadline: float,
+    environment: dict[str, str] | None = None,
+) -> list[str]:
+    """Filter retired runtimes by reading the selected ``resolved.commit`` without moving checkout HEAD."""
+    candidates = [name for name in names if name != "agent-worktrees"]
+    if not candidates:
+        return names
+    query_paths = ["pyproject.toml"]
+    for name in candidates:
+        query_paths.append(f"plugins/{name}/plugin.json")
+        query_paths.append(f"plugins/{name}/pyproject.toml")
+    try:
+        listing = _git(
+            resolved.checkout, "ls-tree", resolved.commit, "--", *query_paths,
+            deadline=deadline, environment=environment,
+        )
+    except SourceAcquisitionError:
+        return names
+    entries: dict[str, tuple[str, str]] = {}
+    for line in listing.splitlines():
+        if not line:
+            continue
+        meta, sep, rel_path = line.partition("\t")
+        if not sep:
+            continue
+        parts = meta.split(" ")
+        if len(parts) >= 2:
+            entries[rel_path] = (parts[0], parts[1])
+    declared: frozenset[str] = frozenset()
+    root_entry = entries.get("pyproject.toml")
+    if root_entry is not None and root_entry[1] == "blob" and root_entry[0] in {"100644", "100755"}:
+        try:
+            root_text = _git(
+                resolved.checkout, "show", f"{resolved.commit}:pyproject.toml",
+                deadline=deadline, environment=environment,
+            )
+        except SourceAcquisitionError:
+            return names
+        declared = _parse_root_declared_python_projects(root_text)
+    active: list[str] = []
+    for name in names:
+        if name == "agent-worktrees" or name in declared:
+            active.append(name)
+            continue
+        if f"plugins/{name}/pyproject.toml" in entries:
+            active.append(name)
+            continue
+        manifest_entry = entries.get(f"plugins/{name}/plugin.json")
+        if (
+            manifest_entry is None
+            or manifest_entry[1] != "blob"
+            or manifest_entry[0] not in {"100644", "100755"}
+        ):
+            active.append(name)
+            continue
+        try:
+            manifest_text = _git(
+                resolved.checkout, "show", f"{resolved.commit}:plugins/{name}/plugin.json",
+                deadline=deadline, environment=environment,
+            )
+        except SourceAcquisitionError:
+            active.append(name)
+            continue
+        if not _manifest_declares_no_runtime(manifest_text):
+            active.append(name)
+    return active
+
+
+def _active_source_targets(
+    names: list[str],
+    resolved: ResolvedSource,
+    *,
+    deadline: float,
+    environment: dict[str, str] | None = None,
+) -> list[str]:
+    """Drop non-engine inventory entries whose Python runtime was retired in ``resolved.commit``."""
+    git_dir = resolved.checkout / ".git"
+    if git_dir.exists() and not git_dir.is_symlink():
+        return _active_commit_targets(names, resolved, deadline=deadline, environment=environment)
+    plugins_root = resolved.checkout / "plugins"
     if plugins_root.is_symlink() or not plugins_root.is_dir():
         return names
-    declared = _root_declared_python_projects(checkout)
+    declared = _root_declared_python_projects(resolved.checkout)
     return [
         name for name in names
         if not _is_retired_plugin_runtime(plugins_root, name, declared_python_projects=declared)
     ]
+
+
+def _profiles_and_extras(
+    inventory: dict[str, Any], names: list[str],
+) -> tuple[dict[str, dict[str, Any] | None], dict[str, tuple[str, ...]]]:
+    profiles = _application_profiles(inventory, names)
+    extras_map = {
+        name: tuple(profile["extras"])
+        for name, profile in profiles.items()
+        if profile is not None
+    }
+    return profiles, extras_map
 
 
 def _active_local_promotion_targets(
@@ -404,15 +515,9 @@ def prepare_suite(
             install_hint=error.install_hint,
         ) from error
     names = _targets(inventory, arguments)
-    profiles = _application_profiles(inventory, names)
     tool = _preparer()
     output = default_root().absolute() / "runtime-sources" / "applications" / uuid.uuid4().hex
     deadline = time.monotonic() + _preparation_budget_seconds(len(names))
-    extras_map = {
-        name: tuple(profile["extras"])
-        for name, profile in profiles.items()
-        if profile is not None
-    }
     if runtime_source is None:
         custody = ExitStack()
         try:
@@ -427,9 +532,7 @@ def prepare_suite(
                     expected_commit = manifest["source_commit"]
                     expected_tree = manifest["source_tree"]
                     prepared_names = _active_local_promotion_targets(names, leased_target, metadata)
-                    prepared_extras = {
-                        name: value for name, value in extras_map.items() if name in prepared_names
-                    }
+                    profiles, prepared_extras = _profiles_and_extras(inventory, prepared_names)
                     snapshots = prepare_local_applications(
                         tool,
                         leased_target,
@@ -466,10 +569,10 @@ def prepare_suite(
     with (nullcontext(runtime_source) if runtime_source is not None else acquire(
         effective, environment=environment, deadline=deadline,
     )) as resolved:
-        prepared_names = _active_source_targets(names, resolved.checkout)
-        prepared_extras = {
-            name: value for name, value in extras_map.items() if name in prepared_names
-        }
+        prepared_names = _active_source_targets(
+            names, resolved, deadline=deadline, environment=environment,
+        )
+        profiles, prepared_extras = _profiles_and_extras(inventory, prepared_names)
         snapshots = prepare_applications(
             tool, resolved, tuple(prepared_names), output, deadline=deadline,
             environment=environment,

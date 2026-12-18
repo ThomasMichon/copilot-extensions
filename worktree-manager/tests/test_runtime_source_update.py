@@ -1168,3 +1168,138 @@ def test_prepare_suite_local_promotion_skips_retired_runtime_plugins(
     assert tuple(sorted(packet["sources"])) == ("agent-bridge", "agent-worktrees")
     assert "budget-guidance" not in packet["sources"]
 
+
+def test_prepare_suite_reads_retirement_from_selected_commit_not_stale_checkout_head(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When cached checkout HEAD predates retirement, filtering inspects resolved.commit without moving HEAD."""
+    enable()
+    repo = tmp_path / "cached-repo"
+    repo.mkdir()
+
+    def git(*args: str) -> str:
+        res = subprocess.run(
+            ["git", "-C", str(repo), *args],
+            check=True, capture_output=True, text=True, encoding="utf-8",
+        )
+        return res.stdout.strip()
+
+    git("init", "-b", "main")
+    git("config", "user.name", "Test User")
+    git("config", "user.email", "test@example.com")
+
+    # Commit 1 (left checked out as HEAD): budget-guidance still has pyproject.toml and runtimeScope.
+    for name in ("agent-worktrees", "agent-bridge", "budget-guidance"):
+        pdir = repo / "plugins" / name
+        pdir.mkdir(parents=True)
+        (pdir / "plugin.json").write_text(
+            json.dumps({"name": name, "version": "1.0.0", "runtimeScope": "universal"}),
+            encoding="utf-8",
+        )
+        (pdir / "pyproject.toml").write_text(f"[project]\nname = '{name}'\n", encoding="utf-8")
+    git("add", ".")
+    git("commit", "-m", "pre-retirement")
+    pre_commit = git("rev-parse", "HEAD")
+
+    # Commit 2 on a separate branch: budget-guidance retires its Python runtime, then checkout returns to commit 1.
+    git("checkout", "-b", "post-retirement")
+    (repo / "plugins" / "budget-guidance" / "pyproject.toml").unlink()
+    (repo / "plugins" / "budget-guidance" / "plugin.json").write_text(
+        json.dumps({"name": "budget-guidance", "version": "1.0.1"}),
+        encoding="utf-8",
+    )
+    git("add", "-A")
+    git("commit", "-m", "retire budget-guidance runtime")
+    post_commit = git("rev-parse", "HEAD")
+    post_tree = git("rev-parse", f"{post_commit}^{{tree}}")
+    git("checkout", "main")
+
+    # Confirm stale checkout HEAD still has the pre-retirement files on disk.
+    assert git("rev-parse", "HEAD") == pre_commit
+    assert (repo / "plugins" / "budget-guidance" / "pyproject.toml").is_file()
+
+    doc = inventory("agent-worktrees", "agent-bridge", "budget-guidance")
+    # Also include a profile-error row for the retired plugin to verify filtering precedes profile validation.
+    doc["runtime_sources"]["application_profiles"] = {
+        "budget-guidance": {"error": "owned profile query unavailable"},
+    }
+    monkeypatch.setattr(ec, "engine_base_command", lambda: ["selected-engine"])
+    monkeypatch.setattr(ec, "run_json", lambda *_a, **_kw: doc)
+    monkeypatch.setattr(update, "_preparer", lambda: tmp_path / "trusted-preparer")
+
+    @contextmanager
+    def fake_acquire(selection: config.RuntimeSource, **_kw: Any) -> Iterator[ResolvedSource]:
+        yield ResolvedSource(selection, repo, post_commit, post_tree, post_commit, post_commit)
+
+    seen_names: list[tuple[str, ...]] = []
+
+    def fake_prepare(
+        _tool: Path, _resolved: ResolvedSource, names: tuple[str, ...], output: Path, **_kw: Any,
+    ) -> dict[str, Path]:
+        seen_names.append(names)
+        return {name: output / "profiles" / name / "snapshot" for name in names}
+
+    monkeypatch.setattr(update, "acquire", fake_acquire)
+    monkeypatch.setattr(update, "prepare_applications", fake_prepare)
+
+    prepared = update.prepare_suite(None, [])
+    assert git("rev-parse", "HEAD") == pre_commit
+    assert seen_names == [("agent-bridge", "agent-worktrees")]
+    packet = json.loads(prepared.arguments[prepared.arguments.index("--runtime-sources") + 1])
+    assert tuple(sorted(packet["sources"])) == ("agent-bridge", "agent-worktrees")
+    assert "budget-guidance" not in packet["sources"]
+
+
+def test_prepare_suite_local_promotion_ignores_profile_error_for_retired_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Profile errors on a retired plugin do not abort local-promotion preparation."""
+    enable()
+    leased_target = tmp_path / "local-promotion-err"
+    mp = leased_target / "marketplace"
+    for name, scope in (("agent-worktrees", "universal"), ("budget-guidance", None)):
+        plugin_dir = mp / "plugins" / name
+        plugin_dir.mkdir(parents=True)
+        manifest: dict[str, Any] = {"name": name, "version": "1.0.0"}
+        if scope is not None:
+            manifest["runtimeScope"] = scope
+        (plugin_dir / "plugin.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    metadata = {
+        "kind": "local-promotion",
+        "manifest": {
+            "source_commit": "a" * 40,
+            "source_tree": "b" * 40,
+            "main_seed": "e" * 40,
+            "marketplace_dir": "marketplace",
+            "applications": {"agent-worktrees": {"component": "agent-worktrees"}},
+        },
+    }
+
+    @contextmanager
+    def fake_lease(*_a: Any, **_kw: Any) -> Iterator[tuple[Path, dict[str, Any], Path]]:
+        yield leased_target, metadata, leased_target
+
+    doc = inventory("agent-worktrees", "budget-guidance")
+    doc["runtime_sources"]["application_profiles"] = {
+        "budget-guidance": {"error": "owned profile query unavailable"},
+    }
+    monkeypatch.setattr(ec, "engine_base_command", lambda: ["selected-engine"])
+    monkeypatch.setattr(ec, "run_json", lambda *_a, **_kw: doc)
+    monkeypatch.setattr(update, "_preparer", lambda: tmp_path / "trusted-preparer")
+    monkeypatch.setattr(update, "resolve_leased_promoted_override", fake_lease)
+    monkeypatch.setattr("worktree_manager.promoted_footprint.promoted_marketplace_dir", lambda _d, _m: mp)
+    monkeypatch.setattr(
+        update,
+        "prepare_local_applications",
+        lambda _tool, _target, names, output, **_kw: {
+            name: output / "profiles" / name / "snapshot" for name in names
+        },
+    )
+
+    prepared = update.prepare_suite(None, [])
+    packet = json.loads(prepared.arguments[prepared.arguments.index("--runtime-sources") + 1])
+    assert tuple(sorted(packet["sources"])) == ("agent-worktrees",)
+    assert "budget-guidance" not in packet["sources"]
+
+
