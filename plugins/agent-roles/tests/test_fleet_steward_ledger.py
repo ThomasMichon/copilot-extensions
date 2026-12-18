@@ -991,4 +991,556 @@ def test_tick_digest_surfaces_rotation_ready_and_recheck_waits_above_threads(
     assert "TRIAGE NEEDED (1 unreviewed waiting): `4444`" in full_md
 
 
+def test_cycle_out_dependency_graph_solver_and_critical_path(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    db = tmp_path / "deps.sqlite3"
+    conn = schema.open_ledger(db)
+    try:
+        store.upsert_worktree(
+            conn, "host-a-wt-aaaa", host="host-a", disposition="running", triage_status="aligned",
+        )
+        store.upsert_worktree(
+            conn, "host-a-wt-bbbb", host="host-a", disposition="running", triage_status="aligned",
+        )
+        store.upsert_worktree(
+            conn, "host-a-wt-cccc", host="host-a", disposition="running", triage_status="aligned",
+        )
+        store.upsert_worktree(
+            conn, "host-a-wt-dddd", host="host-a", disposition="running", triage_status="aligned",
+        )
+        store.upsert_worktree(
+            conn, "host-a-wt-eeee", host="host-a", disposition="required_wait", triage_status="aligned",
+            blocker="legacy prose wait",
+        )
+        store.add_grant_hold(
+            conn, grant_id="hold-promo", target_or_class="fleet", kind="hold",
+            verbatim_text="Hold deploy", origin_ref="op-1", status="lifted",
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    # 1) Non-FINAL cycle-out without deps returns worktree straight to dormant queue, preserving triage_status.
+    assert cli.main(["--db", str(db), "worktree", "cycle-out", "aaaa", "--brief", "slice 1 merged", "--json"]) == 0
+    co_a = json.loads(capsys.readouterr().out)
+    assert co_a["outcome"] == "requeued"
+    assert co_a["worktree"]["disposition"] == "dormant"
+    assert co_a["worktree"]["triage_status"] == "aligned"
+    assert co_a["worktree"]["blocker"] == ""
+
+    # 2) Cycle-out WITH deps parks in required_wait with structured edges; cccc depends on bbbb which depends on aaaa.
+    assert cli.main([
+        "--db", str(db), "worktree", "cycle-out", "bbbb",
+        "--dep", "worktree:aaaa", "--dep-desc", "needs aaaa schema", "--json",
+    ]) == 0
+    co_b = json.loads(capsys.readouterr().out)
+    assert co_b["outcome"] == "parked_with_dependencies"
+    assert co_b["worktree"]["disposition"] == "required_wait"
+
+    assert cli.main([
+        "--db", str(db), "worktree", "cycle-out", "cccc",
+        "--dep", "worktree:bbbb", "--json",
+    ]) == 0
+    capsys.readouterr()
+
+    # 3) Time deadline + lifted operator hold auto-satisfy via `dep solve --apply`.
+    assert cli.main([
+        "--db", str(db), "worktree", "cycle-out", "dddd",
+        "--dep", "time:2026-12-18T09:00:00Z",
+        "--dep", "operator:hold-promo",
+        "--json",
+    ]) == 0
+    capsys.readouterr()
+
+    # Before --apply, tick digest surfaces DEP UNBLOCKED for dddd and ranks aaaa with `unlocks 2`.
+    assert cli.main(["--db", str(db), "tick", "digest", "--json"]) == 0
+    dig = json.loads(capsys.readouterr().out)
+    md = dig["markdown"]
+    assert "DEP UNBLOCKED (1 ready" in md
+    assert "`dddd`" in md
+    assert "`aaaa` (host-a, unlocks 2)" in md
+    assert dig["below_fold"]["unstructured_waits"] == 1
+
+    # Apply solver: dddd becomes dormant, aaaa leads ready_queue ahead of dddd due to blocks_count=2 > 0.
+    assert cli.main(["--db", str(db), "dep", "solve", "--now", "2026-12-18T10:00:00Z", "--apply", "--json"]) == 0
+    solved = json.loads(capsys.readouterr().out)
+    assert len(solved["auto_satisfied"]) == 2
+    assert [u["short_id"] for u in solved["unblocked_worktrees"]] == ["dddd"]
+    assert solved["ready_queue"][0]["short_id"] == "aaaa"
+    assert solved["ready_queue"][0]["blocks_count"] == 2
+    assert solved["ready_queue"][1]["short_id"] == "dddd"
+
+    # 4) Cycle detection catches A -> C -> B -> A.
+    assert cli.main(["--db", str(db), "dep", "add", "aaaa", "--kind", "worktree", "--ref", "cccc", "--json"]) == 0
+    capsys.readouterr()
+    assert cli.main(["--db", str(db), "tick", "digest", "--json"]) == 0
+    cyc_md = json.loads(capsys.readouterr().out)["markdown"]
+    assert "CYCLE ALERT:" in cyc_md
+
+
+def test_sync_fleet_state_pr_actions_and_4h_guidance_freshness(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    db = tmp_path / "sync.sqlite3"
+    conn = schema.open_ledger(db)
+    try:
+        store.set_charter(
+            conn, owner_worktree_id="steward-0001", mode="recurring-steering", posture="relentless",
+        )
+        store.upsert_worktree(
+            conn, "host-b-wt-1001", host="host-b", disposition="required_wait",
+            triage_status="aligned", brief="old brief",
+        )
+        store.upsert_worktree(
+            conn, "host-b-wt-up01", host="host-b", disposition="running",
+            triage_status="aligned",
+        )
+        store.upsert_worktree(
+            conn, "host-b-wt-dn02", host="host-b", disposition="required_wait",
+            triage_status="aligned", blocker="waiting on up01",
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    assert cli.main(["--db", str(db), "dep", "add", "dn02", "--kind", "worktree", "--ref", "up01", "--json"]) == 0
+    capsys.readouterr()
+
+    # Before sync & guidance record, charter-backed tick digest flags both STALE GUIDANCE and STALE FLEET SYNC.
+    assert cli.main(["--db", str(db), "tick", "digest", "--json"]) == 0
+    pre_md = json.loads(capsys.readouterr().out)["markdown"]
+    assert "STALE GUIDANCE:" in pre_md
+    assert "STALE FLEET SYNC:" in pre_md
+
+    # Sync from live bridge fleet + worktrees cache:
+    # - 1001 is actually running with PR #101 in changes_requested
+    # - up01 finalized -> auto-unblocks dn02
+    # - new dormant worktree 2002 discovered with merge_ready PR #202
+    bridge_file = tmp_path / "bridge.json"
+    bridge_file.write_text(json.dumps({
+        "bridges": [
+            {
+                "worktree_id": "host-b-wt-1001",
+                "machine": "host-b",
+                "project": "demo-repo",
+                "status": "running",
+                "live": True,
+                "title": "Dispatch review recovery",
+                "disposition": {"activity": "PR #101 awaiting author"},
+            },
+            {
+                "worktree_id": "host-b-wt-2002",
+                "machine": "host-b",
+                "project": "demo-repo",
+                "status": "dormant",
+                "live": False,
+                "title": "Federation collections",
+                "disposition": {"activity": "PR #202 checks green"},
+            },
+        ],
+    }), encoding="utf-8")
+
+    wt_file = tmp_path / "wt.json"
+    wt_file.write_text(json.dumps({
+        "worktrees": [
+            {
+                "id": "host-b-wt-1001",
+                "execution_machine": "host-b",
+                "repo": "demo-repo",
+                "status": "active",
+                "state": "active",
+                "pr": {"repo": "org/demo-repo", "number": 101, "state": "open", "review_state": "changes_requested"},
+            },
+            {
+                "id": "host-b-wt-up01",
+                "execution_machine": "host-b",
+                "repo": "demo-repo",
+                "status": "finalized",
+                "state": "finalized",
+            },
+            {
+                "id": "host-b-wt-2002",
+                "execution_machine": "host-b",
+                "repo": "demo-repo",
+                "status": "active",
+                "state": "idle",
+                "pr": {"repo": "org/upstream-repo", "number": 202, "state": "open", "merge_ready": True},
+            },
+        ],
+    }), encoding="utf-8")
+
+    assert cli.main([
+        "--db", str(db), "sync",
+        "--bridge-fleet", str(bridge_file),
+        "--worktrees-fleet", str(wt_file),
+        "--json",
+    ]) == 0
+    sy = json.loads(capsys.readouterr().out)
+    assert "host-b-wt-2002" in sy["inserted"]
+    assert "host-b-wt-up01" in sy["newly_finalized"]
+    assert [u["short_id"] for u in sy["dependency_solver"]["unblocked_worktrees"]] == ["dn02"]
+
+    # Record fresh guidance -> clears STALE GUIDANCE; PR NEEDS ACTION surfaces both #101 and #202.
+    assert cli.main([
+        "--db", str(db), "guidance", "record",
+        "--worktree-head", "abc1234", "--behind", "0", "--plugin-ref", "dev@2026-12-18",
+        "--re-read", "AGENTS.md", "--json",
+    ]) == 0
+    capsys.readouterr()
+
+    assert cli.main(["--db", str(db), "guidance", "check", "--max-age-hours", "4", "--json"]) == 0
+    chk = json.loads(capsys.readouterr().out)
+    assert chk["fresh"] is True
+
+    assert cli.main(["--db", str(db), "tick", "digest", "--json"]) == 0
+    post_md = json.loads(capsys.readouterr().out)["markdown"]
+    assert "STALE GUIDANCE:" not in post_md
+    assert "STALE FLEET SYNC:" not in post_md
+    assert "PR NEEDS ACTION (2):" in post_md
+    assert "101 (changes_requested)" in post_md
+    assert "202 (merge_ready)" in post_md
+    assert "ROTATE READY (1 aligned inactive, no blocker): `dn02` (host-b)" in post_md
+
+    # Live plugin split-brain check: installed older than promoted fails guidance check (exit 1).
+    import os
+    inst_dir = tmp_path / "installed"
+    prom_dir = tmp_path / "promoted"
+    inst_dir.mkdir()
+    prom_dir.mkdir()
+    f_old = inst_dir / "SKILL.md"
+    f_new = prom_dir / "SKILL.md"
+    f_old.write_text("old", encoding="utf-8")
+    f_new.write_text("new", encoding="utf-8")
+    os.utime(f_old, (1700000000, 1700000000))
+    os.utime(f_new, (1700005000, 1700005000))
+    assert cli.main([
+        "--db", str(db), "guidance", "check",
+        "--installed-plugin-dir", str(inst_dir),
+        "--promoted-plugin-dir", str(prom_dir),
+        "--json",
+    ]) == 1
+    drift = json.loads(capsys.readouterr().out)
+    assert drift["fresh"] is False
+    assert drift["live_plugin_drift"] is True
+
+
+def test_review_hardening_agents_envelope_tristate_export_import_and_pr_status(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    db = tmp_path / "hardening.sqlite3"
+    conn = schema.open_ledger(db)
+    try:
+        store.set_charter(conn, owner_worktree_id="steward-0001", mode="recurring-steering")
+        store.upsert_worktree(
+            conn, "host-a-wt-live1", host="host-a", disposition="running", triage_status="aligned",
+        )
+        store.upsert_worktree(
+            conn, "host-a-wt-fin01", host="host-a", disposition="finalized", triage_status="aligned",
+        )
+        store.upsert_worktree(
+            conn, "host-a-wt-wait1", host="host-a", disposition="running", triage_status="aligned",
+        )
+        store.upsert_worktree(
+            conn, "host-a-wt-amb1", host="host-a", disposition="running", triage_status="aligned",
+            active_prs=[{"repo": "org/repo-a", "number": 42, "state": "open"}],
+        )
+        store.upsert_worktree(
+            conn, "host-a-wt-amb2", host="host-a", disposition="running", triage_status="aligned",
+            active_prs=[{"repo": "org/repo-b", "number": 42, "state": "merged"}],
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    # 1) Ambiguous bare PR #42 across two repos must NOT auto-satisfy `pr:42`.
+    assert cli.main([
+        "--db", str(db), "worktree", "cycle-out", "wait1", "--dep", "pr:42", "--json",
+    ]) == 0
+    capsys.readouterr()
+    assert cli.main(["--db", str(db), "dep", "solve", "--apply", "--json"]) == 0
+    sol_amb = json.loads(capsys.readouterr().out)
+    assert sol_amb["auto_satisfied"] == []
+    assert sol_amb["unblocked_worktrees"] == []
+
+    # 2) `dep resolve` immediately requeues a required_wait worktree when last open dep clears.
+    assert cli.main([
+        "--db", str(db), "dep", "resolve", "--worktree", "wait1", "--kind", "pr", "--ref", "42", "--json",
+    ]) == 0
+    res_dep = json.loads(capsys.readouterr().out)
+    assert res_dep["requeued_worktrees"] == ["host-a-wt-wait1"]
+
+    # 3) `dep add` on an aligned dormant worktree removes it from ROTATE READY in tick digest.
+    assert cli.main([
+        "--db", str(db), "dep", "add", "wait1", "--kind", "worktree", "--ref", "host-a-wt-unseen", "--json",
+    ]) == 0
+    capsys.readouterr()
+    assert cli.main(["--db", str(db), "tick", "digest", "--json"]) == 0
+    dig_md = json.loads(capsys.readouterr().out)["markdown"]
+    assert "`wait1` (host-a)" not in dig_md
+
+    # 4) Export/import round-trips worktree_dependencies (open and resolved).
+    assert cli.main(["--db", str(db), "export"]) == 0
+    export_path = tmp_path / "exp.json"
+    export_path.write_text(capsys.readouterr().out, encoding="utf-8")
+    db2 = tmp_path / "restored.sqlite3"
+    assert cli.main(["--db", str(db2), "import", str(export_path), "--json"]) == 0
+    imp_res = json.loads(capsys.readouterr().out)
+    assert imp_res["worktree_dependencies"] == 2
+
+    # 5) Sync handles:
+    #    - `/api/v1/fleet-snapshot` `agents` envelope
+    #    - derived git `state="completed"` does NOT finalize active-lifecycle worktrees
+    #    - `status="retained", live=null` (unknown) does NOT demote running `live1`
+    #    - finalized `fin01` with live session does NOT oscillate back to running
+    #    - unseen referenced upstream `host-a-wt-unseen` finalized -> unblocks `wait1`
+    #    - `prs` history + `--pr-status` enrichment with `PR gate` + `maintainer-approval` green
+    snap_file = tmp_path / "snapshot.json"
+    snap_file.write_text(json.dumps({
+        "source": "fleet-snapshot",
+        "inventory_freshness": "fresh",
+        "agents": [
+            {"worktree_id": "host-a-wt-fin01", "machine": "host-a", "repo": "demo", "state": "live"},
+            {"worktree_id": "host-a-wt-snap1", "machine": "host-a", "repo": "demo", "state": "dormant", "open_prs": ["org/demo#55"]},
+        ],
+    }), encoding="utf-8")
+    wt_file = tmp_path / "wt2.json"
+    wt_file.write_text(json.dumps({
+        "worktrees": [
+            {"id": "host-a-wt-live1", "execution_machine": "host-a", "repo": "demo", "status": "active", "state": "completed", "session_lock_live": True},
+            {"id": "host-a-wt-unseen", "execution_machine": "host-a", "repo": "demo", "status": "finalized", "state": "finalized"},
+        ],
+    }), encoding="utf-8")
+    pr_file = tmp_path / "pr_status.json"
+    pr_file.write_text(json.dumps([
+        {
+            "repo": "org/demo",
+            "number": 55,
+            "state": "OPEN",
+            "reviewDecision": "",
+            "merge": {"ready_for_direct_merge": True},
+            "statusCheckRollup": [
+                {"name": "PR gate (required check)", "conclusion": "SUCCESS"},
+                {"context": "maintainer-approval", "state": "SUCCESS"},
+            ],
+        }
+    ]), encoding="utf-8")
+    assert cli.main([
+        "--db", str(db), "sync",
+        "--bridge-fleet", str(snap_file),
+        "--worktrees-fleet", str(wt_file),
+        "--pr-status", str(pr_file),
+        "--json",
+    ]) == 0
+    sy = json.loads(capsys.readouterr().out)
+    assert "host-a-wt-snap1" in sy["inserted"]
+    assert "host-a-wt-unseen" in sy["newly_finalized"]
+
+    # Verify live1 stayed running (not finalized by derived 'completed') and fin01 stayed finalized.
+    assert cli.main(["--db", str(db), "worktree", "get", "live1", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["disposition"] == "running"
+    assert cli.main(["--db", str(db), "worktree", "get", "fin01", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["disposition"] == "finalized"
+
+    # PR #55 enriched as merge_ready via provider merge.ready_for_direct_merge=True.
+    assert cli.main(["--db", str(db), "tick", "digest", "--json"]) == 0
+    final_md = json.loads(capsys.readouterr().out)["markdown"]
+    assert "org/demo#55 (merge_ready)" in final_md
+
+    # Successive sync with explicit merge_ready=False clears stale merge_ready flag.
+    pr_clear = tmp_path / "pr_clear.json"
+    pr_clear.write_text(json.dumps([
+        {"repo": "org/demo", "number": 55, "state": "OPEN", "review_state": "", "merge_ready": False}
+    ]), encoding="utf-8")
+    assert cli.main(["--db", str(db), "sync", "--pr-status", str(pr_clear), "--json"]) == 0
+    capsys.readouterr()
+    assert cli.main(["--db", str(db), "tick", "digest", "--json"]) == 0
+    assert "org/demo#55 (merge_ready)" not in json.loads(capsys.readouterr().out)["markdown"]
+
+    # Unregistered bare 4-char short ID in dep add is rejected.
+    assert cli.main(["--db", str(db), "dep", "add", "live1", "--kind", "worktree", "--ref", "beef", "--json"]) == 2
+    capsys.readouterr()
+
+    # Existing merged PR is NOT regressed back to open by a stale cached host roster or bare PR string.
+    assert cli.main([
+        "--db", str(db), "worktree", "upsert", "host-a-wt-merged1", "--host", "host-a",
+        "--disposition", "running", "--active-prs", '[{"repo":"org/demo","number":77,"state":"merged"}]', "--json",
+    ]) == 0
+    capsys.readouterr()
+    stale_regress = tmp_path / "stale_regress.json"
+    stale_regress.write_text(json.dumps({
+        "hosts": [
+            {
+                "machine": "host-a",
+                "reachable": True,
+                "availability": {"status": "stale"},
+                "worktrees": [
+                    {
+                        "id": "host-a-wt-merged1",
+                        "execution_machine": "host-a",
+                        "repo": "demo",
+                        "status": "active",
+                        "state": "idle",
+                        "pr": {"repo": "org/demo", "number": 77, "state": "open"},
+                    }
+                ],
+            }
+        ]
+    }), encoding="utf-8")
+    assert cli.main(["--db", str(db), "sync", "--worktrees-fleet", str(stale_regress), "--json"]) == 0
+    capsys.readouterr()
+    assert cli.main(["--db", str(db), "worktree", "get", "host-a-wt-merged1", "--json"]) == 0
+    wt_m = json.loads(capsys.readouterr().out)
+    assert wt_m["active_prs"][0]["state"] == "merged"
+    assert wt_m["disposition"] == "running"
+
+    # 6) All-unreachable sync does NOT advance last_fleet_sync_at.
+    unreach_db = tmp_path / "unreach.sqlite3"
+    assert cli.main(["--db", str(unreach_db), "charter", "set", "steward-0001", "--mode", "recurring-steering", "--json"]) == 0
+    capsys.readouterr()
+    unreach_file = tmp_path / "unreach.json"
+    unreach_file.write_text(json.dumps({"bridges": [], "fleet_summary": {"reachable_count": 0}, "unreachable_hosts": ["h1"]}), encoding="utf-8")
+    assert cli.main(["--db", str(unreach_db), "sync", "--bridge-fleet", str(unreach_file), "--json"]) == 0
+    u_res = json.loads(capsys.readouterr().out)
+    assert u_res["synced_at"] is None
+    assert cli.main(["--db", str(unreach_db), "tick", "digest", "--json"]) == 0
+    assert "STALE FLEET SYNC:" in json.loads(capsys.readouterr().out)["markdown"]
+
+    # 7) Reachable-but-stale empty-roster host does NOT count as usable or advance last_fleet_sync_at.
+    stale_wt_file = tmp_path / "stale_fleet.json"
+    stale_wt_file.write_text(json.dumps({
+        "hosts": [
+            {
+                "machine": "host-stale",
+                "reachable": True,
+                "availability": {"status": "stale"},
+                "projection": {"observed_at": "2026-12-18T01:00:00Z", "freshness": {"status": "stale"}},
+                "worktrees": [],
+            }
+        ]
+    }), encoding="utf-8")
+    assert cli.main(["--db", str(unreach_db), "sync", "--worktrees-fleet", str(stale_wt_file), "--json"]) == 0
+    s_res = json.loads(capsys.readouterr().out)
+    assert s_res["synced_at"] is None
+    assert s_res["sources"][0]["stale_hosts"] == ["host-stale"]
+    assert cli.main(["--db", str(unreach_db), "tick", "digest", "--json"]) == 0
+    assert "STALE FLEET SYNC:" in json.loads(capsys.readouterr().out)["markdown"]
+
+    # 8) Head SHA change clears stale head-specific PR flags; pr-status `live` block + per-reviewer latest review + repo-less match.
+    assert cli.main([
+        "--db", str(db), "worktree", "upsert", "host-a-wt-head1", "--host", "host-a",
+        "--disposition", "running",
+        "--active-prs", '[{"repo":"org/demo","number":88,"state":"open","head_sha":"aaa111","merge_ready":true,"review_state":"approved"}]',
+        "--json",
+    ]) == 0
+    capsys.readouterr()
+    head_bump = tmp_path / "head_bump.json"
+    head_bump.write_text(json.dumps({
+        "worktrees": [{"id": "host-a-wt-head1", "execution_machine": "host-a", "repo": "demo", "status": "active", "state": "active",
+                       "pr": {"repo": "org/demo", "number": 88, "state": "open", "head_sha": "bbb222"}}],
+    }), encoding="utf-8")
+    assert cli.main(["--db", str(db), "sync", "--worktrees-fleet", str(head_bump), "--json"]) == 0
+    capsys.readouterr()
+    assert cli.main(["--db", str(db), "worktree", "get", "host-a-wt-head1", "--json"]) == 0
+    pr88 = json.loads(capsys.readouterr().out)["active_prs"][0]
+    assert pr88["head_sha"] == "bbb222"
+    assert "merge_ready" not in pr88
+    assert "review_state" not in pr88
+
+    # Repo-less pr-status payload with `live` block + superseded review -> matches unambiguous PR #88.
+    pr_live = tmp_path / "pr_live.json"
+    pr_live.write_text(json.dumps([
+        {"number": 88, "state": "OPEN", "live": {"verdict": "REQUEST_CHANGES", "checks_state": "failure"}},
+    ]), encoding="utf-8")
+    assert cli.main(["--db", str(db), "sync", "--pr-status", str(pr_live), "--json"]) == 0
+    capsys.readouterr()
+    assert cli.main(["--db", str(db), "worktree", "get", "host-a-wt-head1", "--json"]) == 0
+    pr88_live = json.loads(capsys.readouterr().out)["active_prs"][0]
+    assert pr88_live["review_state"] == "changes_requested"
+    assert pr88_live["checks_state"] == "failure"
+
+    # Per-reviewer latest disposition: reviewer requests changes then later approves -> approved, not changes_requested.
+    pr_re = tmp_path / "pr_re.json"
+    pr_re.write_text(json.dumps([
+        {
+            "repo": "org/demo", "number": 88, "state": "OPEN", "reviewDecision": "",
+            "reviews": [
+                {"author": {"login": "rev1"}, "state": "CHANGES_REQUESTED"},
+                {"author": {"login": "rev1"}, "state": "APPROVED"},
+            ],
+        }
+    ]), encoding="utf-8")
+    assert cli.main(["--db", str(db), "sync", "--pr-status", str(pr_re), "--json"]) == 0
+    capsys.readouterr()
+    assert cli.main(["--db", str(db), "worktree", "get", "host-a-wt-head1", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["active_prs"][0]["review_state"] == "approved"
+
+    # 9) Advisory mirrored host with projection.quality='current' stays usable; rollup action_required/pending & --pr-status head_sha invalidation.
+    mirrored = tmp_path / "mirrored.json"
+    mirrored.write_text(json.dumps({
+        "hosts": [{
+            "machine": "host-mirror", "reachable": True,
+            "availability": {"status": "advisory"},
+            "projection": {"quality": "current", "observed_at": "2026-12-18T12:00:00Z"},
+            "worktrees": [{"id": "host-mirror-wt-m111", "execution_machine": "host-mirror", "repo": "demo", "status": "active", "state": "idle"}],
+        }]
+    }), encoding="utf-8")
+    assert cli.main(["--db", str(db), "sync", "--worktrees-fleet", str(mirrored), "--json"]) == 0
+    m_res = json.loads(capsys.readouterr().out)
+    assert "host-mirror-wt-m111" in m_res["inserted"]
+    assert m_res["sources"][0]["usable"] is True
+
+    # Set merge_ready=True on PR #88 @ bbb222, then feed pending checks -> invalidates merge_ready; action_required -> failure; new head_sha -> clears old review_state.
+    pr_ready = tmp_path / "pr_ready.json"
+    pr_ready.write_text(json.dumps([{"repo": "org/demo", "number": 88, "state": "OPEN", "head_sha": "bbb222", "merge_ready": True}]), encoding="utf-8")
+    assert cli.main(["--db", str(db), "sync", "--pr-status", str(pr_ready), "--json"]) == 0
+    capsys.readouterr()
+
+    pr_pending = tmp_path / "pr_pending.json"
+    pr_pending.write_text(json.dumps([{"repo": "org/demo", "number": 88, "state": "OPEN", "head_sha": "bbb222", "statusCheckRollup": [{"name": "ci", "status": "IN_PROGRESS"}]}]), encoding="utf-8")
+    assert cli.main(["--db", str(db), "sync", "--pr-status", str(pr_pending), "--json"]) == 0
+    capsys.readouterr()
+    assert cli.main(["--db", str(db), "worktree", "get", "host-a-wt-head1", "--json"]) == 0
+    p88_pend = json.loads(capsys.readouterr().out)["active_prs"][0]
+    assert p88_pend["checks_state"] == "pending"
+    assert p88_pend["merge_ready"] is False
+
+    pr_actreq = tmp_path / "pr_actreq.json"
+    pr_actreq.write_text(json.dumps([{"repo": "org/demo", "number": 88, "state": "OPEN", "headRefOid": "ccc333", "statusCheckRollup": [{"name": "ci", "conclusion": "ACTION_REQUIRED"}]}]), encoding="utf-8")
+    assert cli.main(["--db", str(db), "sync", "--pr-status", str(pr_actreq), "--json"]) == 0
+    capsys.readouterr()
+    assert cli.main(["--db", str(db), "worktree", "get", "host-a-wt-head1", "--json"]) == 0
+    p88_new = json.loads(capsys.readouterr().out)["active_prs"][0]
+    assert p88_new["head_sha"] == "ccc333"
+    assert p88_new["checks_state"] == "failure"
+    assert "review_state" not in p88_new
+
+    # 10) BOM-prefixed sync file + `pr-status --all --json` top-level `live` overlay + unavailable --worktree-dir + superseded hold stays open.
+    bom_pr = tmp_path / "bom_pr.json"
+    bom_pr.write_bytes(
+        b"\xef\xbb\xbf" + json.dumps({
+            "repo": "org/demo", "pr": 88, "state": "open", "head_sha": "ccc333",
+            "prs": [{"repo": "org/demo", "number": 88, "state": "open"}],
+            "live": {"verdict": "REQUEST_CHANGES", "checks_state": "failure"},
+        }).encode("utf-8")
+    )
+    assert cli.main(["--db", str(db), "sync", "--pr-status", str(bom_pr), "--json"]) == 0
+    capsys.readouterr()
+    assert cli.main(["--db", str(db), "worktree", "get", "host-a-wt-head1", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["active_prs"][0]["review_state"] == "changes_requested"
+
+    assert cli.main(["--db", str(db), "guidance", "record", "--worktree-head", "abc", "--behind", "0", "--json"]) == 0
+    capsys.readouterr()
+    assert cli.main(["--db", str(db), "guidance", "check", "--worktree-dir", str(tmp_path / "not-a-repo"), "--json"]) == 1
+    assert json.loads(capsys.readouterr().out)["fresh"] is False
+
+    assert cli.main([
+        "--db", str(db), "grant", "add", "hold-sup", "--target", "fleet", "--kind", "hold",
+        "--verbatim", "old hold", "--origin", "op", "--status", "superseded", "--json",
+    ]) == 0
+    capsys.readouterr()
+    assert cli.main(["--db", str(db), "worktree", "cycle-out", "host-a-wt-head1", "--dep", "operator:hold-sup", "--json"]) == 0
+    capsys.readouterr()
+    assert cli.main(["--db", str(db), "dep", "solve", "--apply", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["auto_satisfied"] == []
 

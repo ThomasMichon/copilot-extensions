@@ -42,12 +42,18 @@ intervention:
    sessions.** Reclaim slots and RAM from clean milestone-complete or
    externally-waiting headed sessions and finished headless burst/triage ACP
    sessions (details below).
-4. **Rotate from the full inactive pool (never scan `dormant` alone).** Sync
-   non-finalized inactive worktrees from the live passive host rosters into the
-   ledger, then evaluate **every** non-running candidate: `ROTATE READY`
-   (`dormant` or `required_wait` with `triage_status = aligned` and empty
-   blocker), `dormant`, AND `required_wait` rows whose prerequisite (release
-   promotion, soak, or lifted operator hold) may have cleared. Select the
+4. **Sync the central fleet status cache, solve the dependency graph, and rotate
+   from the full inactive pool (never scan `dormant` alone).** On every tick,
+   reconcile live bridge and worktree status caches into the ledger via
+   `fleet_steward_ledger.py sync --bridge-fleet ... --worktrees-fleet ...`,
+   then run `fleet_steward_ledger.py dep solve --apply` so expired time waits,
+   finalized upstream worktrees, merged PRs, and lifted holds automatically
+   re-queue blocked dependents and compute critical-path priority (`blocks_count`).
+   Evaluate **every** non-running candidate: `DEP UNBLOCKED`, `ROTATE READY`
+   (ordered by downstream unlock count descending, then oldest waiting first),
+   `dormant`, AND `required_wait` rows whose prerequisite may have cleared
+   (converting legacy free-text `unstructured_waits` into structured graph
+   edges). Select the
    highest-priority vision-aligned worktree (`triage_status = aligned`, or
    explicitly re-steered `parked-resteer`), reactivate it directly on its
    target host via `agent-worktrees embody --worktree-id <id> --resume-head --ensure-mux`
@@ -77,14 +83,18 @@ intervention:
      no dirty or unmerged claimed child worktrees, idle at its prompt — never
      mid-turn — and zero owned background watches, schedules, or helpers),
      issue a graceful `/exit` (graceful session exit) and verify the session
-     exited — whether or not an external gate remains. Retain the worktree
-     record in the structured ledger as `required_wait` or `productive_wait`
-     **only** when a named external gate actually applies (release promotion,
-     operator decision, or cross-repo dependency, recorded in `blocker`); when
-     no external gate remains and further slices are unblocked, record
-     `disposition = dormant` (`triage_status = aligned`, empty `blocker`) so
-     the worktree immediately appears in `ROTATE READY` for the next round-robin
-     pass.
+     exited — whether or not an external gate remains. Record every non-FINAL
+     exit through `fleet_steward_ledger.py worktree cycle-out <id>` so it never
+     strands an unblocked agent in a false rest state:
+     - **No active dependency:** omit `--dep` -> sets `disposition = dormant`,
+       clears `wait_class`/`blocker`, preserves `triage_status`, and places the
+       worktree directly back into the round-robin queue (`ROTATE READY`).
+     - **Explicit dependency:** pass one or more `--dep <kind>:<ref>` flags
+       (`worktree`, `pr`, `time`, `promotion`, `operator`, `external`) ->
+       records directed edges in `worktree_dependencies` and sets
+       `disposition = required_wait` so `dep solve --apply` automatically
+       resumes the worktree as soon as its dependency clears (and prioritizes
+       upstream blockers by downstream fan-out).
    - **Finished headless burst/triage ACP sessions:** independently of headed
      milestone PRs or external gates, explicitly retire/end any headless burst
      or read-only triage ACP session as soon as its bounded turn finishes so

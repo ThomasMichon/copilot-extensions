@@ -23,14 +23,18 @@ worktree's canonical effort or authorized state home. Keep its pointer and
 current state in the current owner's checkpoint. The role belongs to the
 worktree, not an always-on anchor chat or one session generation.
 
-**Core responsibility: keep the harness current.** On the charter's regular
-cadence, update each selected environment's plugin, app, tool and service
-dependencies together through the harness's full repository update
-(`<repo> update --auto`; see the setup skill's "Keep the harness current"), then
-repair whatever failed through its owner. Prefer that whole-harness update to
-piecemeal per-component updates; it keeps components on mutually tested
-versions. The cadence is a duty to propose and perform updates within
-granted authority, not a grant itself; the adopter's adapter names the
+**Core responsibility: keep the harness current (<= 4-hour plugin currency).**
+On the charter's regular cadence (at least every **4 hours**, never backing off
+`harness_full_update` past `14400s`), update each selected environment's
+plugin, app, tool and service dependencies together through the harness's full
+repository update (`<repo> update --auto`; see the setup skill's "Keep the
+harness current"), then repair whatever failed through its owner. Verify after
+each update that **both** the active promoted footprint and the installed
+Copilot plugin payload directory reflect the updated plugins (no split-brain
+where `installed-plugins` lags days behind the promoted footprint). Prefer that
+whole-harness update to piecemeal per-component updates; it keeps components on
+mutually tested versions. The cadence is a duty to propose and perform updates
+within granted authority, not a grant itself; the adopter's adapter names the
 command, cadence and update window.
 
 Unattended cadence runs and their retries must retain `--auto`, including
