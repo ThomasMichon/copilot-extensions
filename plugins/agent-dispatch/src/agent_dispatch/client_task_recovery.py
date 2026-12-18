@@ -57,6 +57,7 @@ class TaskRecoveryClientMixin:
 
     if TYPE_CHECKING:
         _http: httpx.Client
+        _explicit_transport: bool
         _unwrap: Callable[[httpx.Response], Any]
         _control_headers: Callable[[], dict[str, str]]
         health: Callable[[], dict[str, Any]]
@@ -173,7 +174,7 @@ class TaskRecoveryClientMixin:
         self, task_id: str, generation: int, owner_ref: str,
         *, original: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Read Dispatch evidence without contacting the retained workspace owner."""
+        """Read Dispatch evidence with an explicit transport, never ambient proxies."""
         from .control_readiness import CONTROL_READINESS_PATH, CONTROL_READINESS_SCHEMA
         from .legacy_waiter_preview import OriginalWaiterClaim, validate_subject
 
@@ -184,6 +185,8 @@ class TaskRecoveryClientMixin:
             )
         except ValueError:
             raise ValueError("preview requires a normalized original waiter receipt") from None
+        if not self._explicit_transport:
+            raise DispatchError(403, "preview requires an explicit proxy-free transport")
         headers = self._control_headers()
         if not headers:
             raise DispatchError(403, "preview requires configured control credentials")

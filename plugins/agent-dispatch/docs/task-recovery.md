@@ -242,7 +242,9 @@ settlement claim. Target the configured shared coordinator with `--shared`,
 or name a coordinator with `--url` (or `AGENT_DISPATCH_URL` in legacy mode).
 A pinned URL other than the configured shared coordinator requires explicit
 control credentials. Preview does not discover a local endpoint, probe
-fallback listeners, or use ambient HTTP proxies.
+fallback listeners, or use ambient HTTP proxies. Python callers must supply
+an explicit transport they trust with the control credential, such as
+`httpx.HTTPTransport(trust_env=False)`.
 
 ## Explicit original-key settlement
 

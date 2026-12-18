@@ -57,6 +57,7 @@ class DispatchClient(HandoffClaimClientMixin, RelevanceCloseoutClientMixin, Rele
             base_url, token=token, control_token=control_token, task_token=task_token,
             timeout=timeout, transport=transport, tunnel=tunnel,
         )
+        self._explicit_transport = transport is not None
         self._init_control_token(control_token)  # resolved on first control call
         # An optional owned resource (e.g. an SSH failover port-forward) closed
         # together with the HTTP client, so the transport lives exactly as long

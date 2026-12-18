@@ -287,3 +287,15 @@ def test_preview_rejects_missing_or_malformed_control_readiness(code: int, expec
     ) as client, pytest.raises(DispatchError) as rejected:
         client.legacy_waiter_preview("a" * 32, 1, OWNER)
     assert rejected.value.status_code == expected
+
+
+def test_preview_rejects_default_transport_before_resolving_control_credentials(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def forbidden() -> str:
+        pytest.fail("preview resolved credentials for an implicit transport")
+
+    monkeypatch.setenv("HTTP_PROXY", "http://proxy.invalid")
+    with DispatchClient("http://testserver", control_token=forbidden) as client:
+        with pytest.raises(DispatchError, match="explicit proxy-free transport"):
+            client.legacy_waiter_preview("a" * 32, 1, OWNER)
