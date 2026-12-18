@@ -583,6 +583,19 @@ def complete_cutover_from_checkpoint(
                 )
             if route_matches_checkpoint(live_route, current):
                 already_serving_route_id = live_route.serving_route_id or current.serving_route_id
+            else:
+                recheck_outcome = _check_candidate_readiness_or_teardown(
+                    current,
+                    resource=physical_resource_id(current.machine, current.service_name),
+                    state=state,
+                    gateway=gateway,
+                    komodo=komodo,
+                    persist_state=persist_state,
+                    resumed_from_phase=resumed_from_phase,
+                    recovered_from_unknown=recovered_from_unknown,
+                )
+                if recheck_outcome is not None:
+                    return recheck_outcome
         if already_serving_route_id is not None:
             serving_route_id = already_serving_route_id
         else:
@@ -778,29 +791,26 @@ def teardown_failed_candidate(
     return None
 
 
-def verify_and_cutover(
+def _check_candidate_readiness_or_teardown(
     cp: CutoverCheckpoint,
     *,
     resource: str,
     state: ReconcileState,
     gateway: GatewayRouteAdapter,
     komodo: KomodoConvergenceAdapter,
-    host_states: Mapping[str, str],
     persist_state: Callable[[], None],
-    invalidate_cache: Callable[[str], None],
-    verified_release: VerifiedSuiteRelease | None = None,
-    approved_rollback: bool = False,
+    invalidate_cache: Callable[[str], None] | None = None,
     resumed_from_phase: str | None = None,
     recovered_from_unknown: bool = False,
-) -> ServiceReconcileOutcome:
-    """Step C readiness/state-schema verification + candidate teardown on failure + Step D."""
-    assert cp.candidate_stack_id is not None
+) -> ServiceReconcileOutcome | None:
+    """Verify candidate readiness & state compatibility; return outcome on timeout or failure."""
+    stack_id = cp.candidate_stack_id or f"stack-{cp.candidate_workload_id}"
     try:
         readiness = komodo.verify_candidate_readiness(
             cp.service_name,
             machine=cp.machine,
             resource=resource,
-            stack_id=cp.candidate_stack_id,
+            stack_id=stack_id,
             expected_image=cp.image,
             expected_state_schema=cp.state_schema_version,
             compatible_from=cp.compatible_from,
@@ -820,7 +830,8 @@ def verify_and_cutover(
             reason="candidate-readiness-timeout-checkpoint-retained",
         )
     if not readiness.ready or not readiness.state_compatible:
-        invalidate_cache(cp.service_name)
+        if invalidate_cache is not None:
+            invalidate_cache(cp.service_name)
         teardown_blocker = teardown_failed_candidate(
             state=state,
             gateway=gateway,
@@ -854,6 +865,39 @@ def verify_and_cutover(
             resumed_from_phase=resumed_from_phase,
             reason=fail_reason,
         )
+    return None
+
+
+def verify_and_cutover(
+    cp: CutoverCheckpoint,
+    *,
+    resource: str,
+    state: ReconcileState,
+    gateway: GatewayRouteAdapter,
+    komodo: KomodoConvergenceAdapter,
+    host_states: Mapping[str, str],
+    persist_state: Callable[[], None],
+    invalidate_cache: Callable[[str], None],
+    verified_release: VerifiedSuiteRelease | None = None,
+    approved_rollback: bool = False,
+    resumed_from_phase: str | None = None,
+    recovered_from_unknown: bool = False,
+) -> ServiceReconcileOutcome:
+    """Step C readiness/state-schema verification + candidate teardown on failure + Step D."""
+    assert cp.candidate_stack_id is not None
+    failure = _check_candidate_readiness_or_teardown(
+        cp,
+        resource=resource,
+        state=state,
+        gateway=gateway,
+        komodo=komodo,
+        persist_state=persist_state,
+        invalidate_cache=invalidate_cache,
+        resumed_from_phase=resumed_from_phase,
+        recovered_from_unknown=recovered_from_unknown,
+    )
+    if failure is not None:
+        return failure
 
     verified_cp = CutoverCheckpoint(**{**cp.as_dict(), "phase": "verified_candidate"})
     state.active_cutovers[cp.service_name] = verified_cp

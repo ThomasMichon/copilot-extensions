@@ -11,14 +11,11 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from .admission_policy import AdmissionDecision, AdmissionItem, evaluate_admission
-from .planning import MAX_BYTES, PlanError, canonical, decode, digest, record
+from .planning import MAX_BYTES, MAX_ITEMS, PlanError, canonical, decode, digest, record
 from .reconciler_approvals import (
-    EXPLICIT_APPROVALS_SCHEMA,
-    EXPLICIT_APPROVALS_VERSION,
-    ROLLBACK_APPROVAL_SCHEMA,
-    ROLLBACK_APPROVAL_VERSION,
-    verify_signed_approval,
-    verify_signed_rollback_approval,
+    EXPLICIT_APPROVALS_SCHEMA, EXPLICIT_APPROVALS_VERSION,
+    ROLLBACK_APPROVAL_SCHEMA, ROLLBACK_APPROVAL_VERSION,
+    verify_signed_approval, verify_signed_rollback_approval,
 )
 from .suite_release import VerifiedSuiteRelease
 
@@ -28,13 +25,8 @@ RECONCILE_STATE_SCHEMA = "fleet-manager.reconcile-state"
 RECONCILE_STATE_VERSION = 1
 
 CUTOVER_PHASES: tuple[str, ...] = (
-    "staging_pending",
-    "staged_candidate",
-    "converged_candidate",
-    "verified_candidate",
-    "flipped_serving",
-    "drained_predecessor",
-    "committed",
+    "staging_pending", "staged_candidate", "converged_candidate",
+    "verified_candidate", "flipped_serving", "drained_predecessor", "committed",
 )
 
 
@@ -271,15 +263,26 @@ class ReleaseFloor:
     published_at: int
     git_commit: str
     superseded_release_sha256s: tuple[str, ...] = ()
+    superseded_published_at: Mapping[str, int] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if (
+            len(self.superseded_release_sha256s) > MAX_ITEMS
+            or len(self.superseded_published_at) > MAX_ITEMS
+        ):
+            raise PlanError("invalid release_floor in reconcile state")
 
     def as_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "release_id": self.release_id,
             "suite_release_sha256": self.suite_release_sha256,
             "published_at": self.published_at,
             "git_commit": self.git_commit,
             "superseded_release_sha256s": list(self.superseded_release_sha256s),
         }
+        if self.superseded_published_at:
+            payload["superseded_published_at"] = dict(self.superseded_published_at)
+        return payload
 
     @classmethod
     def from_dict(cls, raw: object) -> ReleaseFloor:
@@ -288,24 +291,30 @@ class ReleaseFloor:
         required = ("release_id", "suite_release_sha256", "published_at", "git_commit")
         if any(key not in raw for key in required):
             raise PlanError("invalid release_floor in reconcile state")
-        release_id = raw["release_id"]
-        suite_sha = raw["suite_release_sha256"]
-        published_at = raw["published_at"]
-        git_commit = raw["git_commit"]
+        release_id, suite_sha = raw["release_id"], raw["suite_release_sha256"]
+        published_at, git_commit = raw["published_at"], raw["git_commit"]
         if (
-            not isinstance(release_id, str)
-            or not release_id
-            or not isinstance(suite_sha, str)
-            or not suite_sha
-            or isinstance(published_at, bool)
-            or not isinstance(published_at, int)
-            or not isinstance(git_commit, str)
-            or not git_commit
+            not isinstance(release_id, str) or not release_id
+            or not isinstance(suite_sha, str) or not suite_sha
+            or isinstance(published_at, bool) or not isinstance(published_at, int)
+            or not isinstance(git_commit, str) or not git_commit
         ):
             raise PlanError("invalid release_floor in reconcile state")
         superseded = raw.get("superseded_release_sha256s", [])
-        if not isinstance(superseded, (list, tuple)) or any(
-            not isinstance(item, str) or not item for item in superseded
+        if (
+            not isinstance(superseded, (list, tuple))
+            or len(superseded) > MAX_ITEMS
+            or any(not isinstance(item, str) or not item for item in superseded)
+        ):
+            raise PlanError("invalid release_floor in reconcile state")
+        raw_ts = raw.get("superseded_published_at", {})
+        if (
+            not isinstance(raw_ts, Mapping)
+            or len(raw_ts) > MAX_ITEMS
+            or any(
+                not isinstance(k, str) or not k or isinstance(v, bool) or not isinstance(v, int)
+                for k, v in raw_ts.items()
+            )
         ):
             raise PlanError("invalid release_floor in reconcile state")
         return cls(
@@ -314,6 +323,7 @@ class ReleaseFloor:
             published_at=published_at,
             git_commit=git_commit,
             superseded_release_sha256s=tuple(superseded),
+            superseded_published_at=dict(raw_ts),
         )
 
 
@@ -572,9 +582,12 @@ class ReconcileState:
         target = Path(path).resolve()
         target.parent.mkdir(parents=True, exist_ok=True)
         payload = self.snapshot_dict()
-        canonical(payload, output=True)
+        canonical(payload)
+        rendered = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        if len(rendered) > MAX_BYTES:
+            raise PlanError("controller state exceeds byte limit")
         tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
-        tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        tmp.write_bytes(rendered)
         os.replace(tmp, target)
 
     @classmethod
@@ -808,6 +821,27 @@ def check_release_floor(
     return True
 
 
+def _bounded_superseded(
+    prior: ReleaseFloor, *, new_sha: str, new_published_at: int
+) -> tuple[tuple[str, ...], dict[str, int]]:
+    """Retain at most MAX_ITEMS superseded digests, evicting older-than-floor timestamps first."""
+    timestamps = dict(prior.superseded_published_at)
+    ordered = [
+        sha for sha in prior.superseded_release_sha256s
+        if sha != new_sha and sha != prior.suite_release_sha256
+    ]
+    ordered.append(prior.suite_release_sha256)
+    timestamps[prior.suite_release_sha256] = prior.published_at
+    timestamps.pop(new_sha, None)
+    if len(ordered) > MAX_ITEMS:
+        older = [sha for sha in ordered if timestamps.get(sha, -1) < new_published_at]
+        at_or_newer = [sha for sha in ordered if timestamps.get(sha, -1) >= new_published_at]
+        keep_older = max(0, MAX_ITEMS - len(at_or_newer))
+        ordered = (older[-keep_older:] if keep_older else []) + at_or_newer[-MAX_ITEMS:]
+    pruned_ts = {sha: timestamps[sha] for sha in ordered if sha in timestamps}
+    return tuple(ordered), pruned_ts
+
+
 def advance_release_floor_metadata(
     state: ReconcileState,
     *,
@@ -821,14 +855,12 @@ def advance_release_floor_metadata(
     floor = state.release_floor
     if floor is None:
         superseded: tuple[str, ...] = ()
+        superseded_ts: dict[str, int] = {}
     elif floor.suite_release_sha256 == suite_release_sha256:
         return False
     elif approved_rollback:
-        superseded = tuple(
-            sorted(
-                (set(floor.superseded_release_sha256s) - {suite_release_sha256})
-                | {floor.suite_release_sha256}
-            )
+        superseded, superseded_ts = _bounded_superseded(
+            floor, new_sha=suite_release_sha256, new_published_at=published_at
         )
     else:
         if (
@@ -836,8 +868,8 @@ def advance_release_floor_metadata(
             or suite_release_sha256 in floor.superseded_release_sha256s
         ):
             return False
-        superseded = tuple(
-            sorted(set(floor.superseded_release_sha256s) | {floor.suite_release_sha256})
+        superseded, superseded_ts = _bounded_superseded(
+            floor, new_sha=suite_release_sha256, new_published_at=published_at
         )
     state.release_floor = ReleaseFloor(
         release_id=release_id,
@@ -845,6 +877,7 @@ def advance_release_floor_metadata(
         published_at=published_at,
         git_commit=git_commit,
         superseded_release_sha256s=superseded,
+        superseded_published_at=superseded_ts,
     )
     return True
 
@@ -896,37 +929,15 @@ def advance_release_floor_from_checkpoint(
 
 
 __all__ = [
-    "CUTOVER_PHASES",
-    "EXPLICIT_APPROVALS_SCHEMA",
-    "EXPLICIT_APPROVALS_VERSION",
-    "RECONCILE_REPORT_SCHEMA",
-    "RECONCILE_REPORT_VERSION",
-    "RECONCILE_STATE_SCHEMA",
-    "RECONCILE_STATE_VERSION",
-    "ROLLBACK_APPROVAL_SCHEMA",
-    "ROLLBACK_APPROVAL_VERSION",
-    "AdmissionTransitionResult",
-    "CandidateRouteSpec",
-    "CutoverCheckpoint",
-    "GatewayRouteAdapter",
-    "HostProbeAdapter",
-    "KomodoConvergeError",
-    "KomodoConvergeRequest",
-    "KomodoConvergeResult",
-    "KomodoConvergenceAdapter",
-    "KomodoTimeoutError",
-    "LastKnownGood",
-    "LiveGatewayRouteState",
-    "LiveKomodoState",
-    "PendingRetirement",
-    "ReadinessCheckResult",
-    "ReconcileReport",
-    "ReconcileState",
-    "ReleaseFloor",
-    "ServiceReconcileOutcome",
-    "admit_manifest_transition",
-    "advance_release_floor",
-    "advance_release_floor_from_checkpoint",
-    "advance_release_floor_metadata",
-    "check_release_floor",
+    "CUTOVER_PHASES", "EXPLICIT_APPROVALS_SCHEMA", "EXPLICIT_APPROVALS_VERSION",
+    "RECONCILE_REPORT_SCHEMA", "RECONCILE_REPORT_VERSION", "RECONCILE_STATE_SCHEMA",
+    "RECONCILE_STATE_VERSION", "ROLLBACK_APPROVAL_SCHEMA", "ROLLBACK_APPROVAL_VERSION",
+    "AdmissionTransitionResult", "CandidateRouteSpec", "CutoverCheckpoint",
+    "GatewayRouteAdapter", "HostProbeAdapter", "KomodoConvergeError",
+    "KomodoConvergeRequest", "KomodoConvergeResult", "KomodoConvergenceAdapter",
+    "KomodoTimeoutError", "LastKnownGood", "LiveGatewayRouteState", "LiveKomodoState",
+    "PendingRetirement", "ReadinessCheckResult", "ReconcileReport", "ReconcileState",
+    "ReleaseFloor", "ServiceReconcileOutcome", "admit_manifest_transition",
+    "advance_release_floor", "advance_release_floor_from_checkpoint",
+    "advance_release_floor_metadata", "check_release_floor",
 ]

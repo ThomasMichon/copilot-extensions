@@ -302,9 +302,12 @@ class FakeGatewayAdapter:
 
 
 class FakeKomodoAdapter:
-    def __init__(self, events: list[str], *, journal_dir: Path) -> None:
+    def __init__(
+        self, events: list[str], *, journal_dir: Path, authority: str = "fleet-controller"
+    ) -> None:
         self.events = events
         self.journal_dir = journal_dir
+        self.authority = authority
         self.live_state: dict[str, LiveKomodoState] = {}
         self.timeout_services: set[str] = set()
         self.fail_converge_services: set[str] = set()
@@ -330,7 +333,7 @@ class FakeKomodoAdapter:
         assert request.disable_auto_update is True
         journal = NodeJournal(
             self.journal_dir / f"{request.machine}.sqlite3",
-            authority="fleet-controller",
+            authority=self.authority,
             installation="controller",
             target=request.machine,
             existing_only=True,

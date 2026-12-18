@@ -257,6 +257,7 @@ class ReconcileAdapterBundle:
     journal_factory: Callable[[str], NodeJournal]
     host_probe: HostProbeAdapter | None = None
     state_path: Path | None = None
+    authority: str = "fleet-controller"
 
 
 def make_journal_factory(
@@ -278,6 +279,7 @@ def make_journal_factory(
         )
 
     cast(Any, _open).journal_dir = root
+    cast(Any, _open).authority = authority
     return _open
 
 
@@ -303,6 +305,7 @@ def bind_reconcile_adapters(
         ),
         host_probe=host_probe,
         state_path=resolved_state,
+        authority=authority,
     )
 
 
@@ -409,6 +412,7 @@ def run_cli_reconcile(
         host_probe=adapter_bundle.host_probe if adapter_bundle is not None else None,
         state=loaded_state,
         state_path=None if dry_run else state_file,
+        authority=adapter_bundle.authority if adapter_bundle is not None else "fleet-controller",
         dry_run=dry_run,
     )
     return cast(dict[str, object], report.as_dict())
