@@ -97,11 +97,17 @@ answer. A missing or mismatched original record is logged as unavailable and
 does not block a new session's snapshot; it never becomes a success claim.
 
 Current snapshots expire after 15 seconds and bind the registered extension
-process incarnation. A Bridge restart starts with no answer authority; the
-still-running extension may republish its actual pending in-memory request.
-An extension restart gets a new generation and does not reconstruct pending
-questions from transcript text. Unless a native request is observed again,
-use the original terminal. Forwarded requested/completed events improve
+process incarnation. A Bridge restart starts with no in-memory snapshot; the
+extension clears its idle-poll throttle on reconnect/registration and
+republishes its pending native requests (triggering immediate history backfill
+and restoring `attention` to `input_required` / `available`). The extension
+also persists observed root `ask_user` requests in a session-scoped structured
+sidecar (`agent-bridge-pending-questions.json`) and reconciles against
+structured session state (`events.jsonl` and `input-request-journal`) on
+extension restart so a parked native `ask_user` remains answerable through the
+same single-use native RPC without scraping terminal text or mux characters.
+Completed, terminal-answered, and already-submitted requests are pruned before
+rehydration and never reopen. Forwarded requested/completed events improve
 representation, but passive history remains read-only and cannot mint answers.
 Bounded passive results omit correlation when the complete identifier/family
 pair cannot fit their text budget; `questions` remains the selector source.

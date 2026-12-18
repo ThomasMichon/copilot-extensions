@@ -112,6 +112,8 @@ export async function activateBridgeExtension({
     inboxPoll: null, // delivery inbox poll interval handle
     inboxWake: null,
     inboxAgain: false,
+    questionWake: null,
+    lastQuestionReRegisterAt: 0,
     closing: false,
     deliveryEnabled: DELIVERY_DEFAULT_ON, // /peer MUTE toggle (delivery on by default)
     delivering: false, // guard against overlapping inbox drains
@@ -120,11 +122,14 @@ export async function activateBridgeExtension({
     mainTurn: new MainTurn(), // is the main agent's turn running (not a sub-agent's)?
     lastEventAt: 0, // advanced by the observe-only event handler
     readinessTasks: new Map(),
-    questions: new PendingQuestions(),
+    questions: null,
     questioning: false,
     deliveryAttention: new DeliveryAttention(),
     observingDelivery: false,
   };
+  state.questions = new PendingQuestions({
+    onChange: () => { scheduleQuestionPoll(); },
+  });
 
   function extLog(msg) {
     // Best-effort stderr log (captured by the CLI's extension log).
@@ -234,9 +239,16 @@ export async function activateBridgeExtension({
 
   async function fetchBridge(method, path, body, options) {
     ensureBridgeEndpoint();
+    const prevBase = state.base;
     const res = await endpoint.call(method, path, body, options);
     state.base = endpoint.ep.base;
     state.token = endpoint.ep.token;
+    if (prevBase && state.base && state.base !== prevBase) {
+      healthCache = null;
+      state.questions.lastEmptyPoll = null;
+      state.questions.capability = null;
+      scheduleQuestionPoll();
+    }
     return res;
   }
 
@@ -330,7 +342,11 @@ export async function activateBridgeExtension({
       }).catch(() => {});
     }
     const ok = await register();
-    if (ok) scheduleInboxPoll();
+    if (ok) {
+      scheduleInboxPoll();
+      state.questions.lastEmptyPoll = null;
+      scheduleQuestionPoll();
+    }
     return ok;
   }
 
@@ -357,6 +373,8 @@ export async function activateBridgeExtension({
     (id) => {
       extLog(`registered live session ${id} with local bridge`);
       scheduleInboxPoll();
+      state.questions.lastEmptyPoll = null;
+      scheduleQuestionPoll();
     },
     { ready: metadataReady, prepare: () => refreshRegistrationMetadata(state, resolveCurrentMachine) },
   );
@@ -520,8 +538,17 @@ export async function activateBridgeExtension({
     }
   }
 
+  function scheduleQuestionPoll() {
+    if (state.closing || state.questionWake !== null) return;
+    state.questionWake = setTimeout(() => {
+      state.questionWake = null;
+      pollQuestionAnswers().catch(() => {});
+    }, 0);
+    state.questionWake.unref?.();
+  }
+
   async function pollQuestionAnswers() {
-    if (state.questioning || !state.registered || state.nativeSessionId !== state.sessionId) return;
+    if (state.closing || state.questioning || !state.registered || state.nativeSessionId !== state.sessionId) return;
     state.questioning = true;
     const sid = state.sessionId;
     try {
@@ -533,6 +560,14 @@ export async function activateBridgeExtension({
         log: extLog,
         isCurrent: () => state.registered && state.sessionId === sid && state.nativeSessionId === sid,
       });
+    } catch (error) {
+      if ((error?.status === 404 || error?.status === 409)
+        && Date.now() - state.lastQuestionReRegisterAt >= 5_000) {
+        state.lastQuestionReRegisterAt = Date.now();
+        healthCache = null;
+        heartbeat().catch(() => {});
+      }
+      throw error;
     } finally {
       state.questioning = false;
     }
@@ -623,6 +658,11 @@ export async function activateBridgeExtension({
   });
 
   adoptSessionId(state, session.sessionId);
+  if (state.nativeSessionId) {
+    state.questions.ensureHydrated(state.nativeSessionId)
+      .then(() => { if (state.questions.pending.size > 0) scheduleQuestionPoll(); })
+      .catch(() => {});
+  }
 
   retainedInbox = createRetainedInbox({
     session: createDeliverySession(session), request: retainedBridgeRequest,
@@ -792,6 +832,10 @@ export async function activateBridgeExtension({
       if (state.inboxWake !== null) {
         clearTimeout(state.inboxWake);
         state.inboxWake = null;
+      }
+      if (state.questionWake !== null) {
+        clearTimeout(state.questionWake);
+        state.questionWake = null;
       }
       retainedInbox?.close();
       if (state.heartbeat) {
