@@ -15,10 +15,56 @@ import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Union
 
 SCHEMA = "copilot-extensions.runtime-smoke-test"
 VERSION = 1
+
+ProcessRow = Union[tuple[int, str], tuple[int, str, int]]
+
+
+def list_processes(
+    env: Mapping[str, str], *, deadline: float | None = None,
+) -> tuple[list[ProcessRow] | None, str | None]:
+    budget = 15.0 if deadline is None else remaining_budget(deadline, cap=15.0)
+    if budget is None:
+        return None, "budget exceeded before process census"
+    if os.name == "nt":
+        rc, out, err, err_msg = run_cmd(
+            [
+                "powershell.exe", "-NoProfile", "-Command",
+                "Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,CommandLine | ConvertTo-Json -Compress",
+            ],
+            env=env, timeout=budget,
+        )
+        if err_msg is not None or rc != 0:
+            return None, f"Win32_Process census failed: {err_msg or (err or out).strip()[:180]}"
+        if not out.strip():
+            return [], None
+        parsed = extract_json(out.strip())
+        if not isinstance(parsed, (dict, list)):
+            return None, "Win32_Process census returned invalid JSON"
+        items = [parsed] if isinstance(parsed, dict) else parsed
+        rows: list[ProcessRow] = []
+        for item in items:
+            if isinstance(item, dict) and isinstance(item.get("ProcessId"), int):
+                cmd = item.get("CommandLine")
+                if isinstance(cmd, str) and cmd:
+                    parent = item.get("ParentProcessId")
+                    pid = item["ProcessId"]
+                    rows.append((pid, cmd, parent) if isinstance(parent, int) else (pid, cmd))
+        return rows, None
+
+    rc, out, err, err_msg = run_cmd(["ps", "-eo", "pid=,ppid=,args="], env=env, timeout=budget)
+    if err_msg is not None or rc != 0:
+        return None, f"ps process census failed: {err_msg or (err or out).strip()[:180]}"
+    rows = []
+    for line in out.splitlines():
+        parts = line.strip().split(None, 2)
+        if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit():
+            rows.append((int(parts[0]), parts[2], int(parts[1])))
+    return rows, None
+
 
 SUITE_COMMANDS: tuple[str, ...] = (
     "worktree-manager",
