@@ -305,6 +305,7 @@ async def test_same_user_isolated_non_repo_launch(
     from agent_procutil._interpreter import physical_executable
     from agent_remote_driver.session_host.child_io import CHILD_ENV_UNSET_ENV
 
+    from agent_bridge import local_launch_env
     from agent_bridge.session_host import spawner
 
     caller_home, target_home, target_dir = (tmp_path / name for name in (
@@ -319,6 +320,15 @@ async def test_same_user_isolated_non_repo_launch(
     )
     monkeypatch.setenv("COPILOT_HOME", str(caller_home))
     monkeypatch.setenv("COPILOT_EXTENSIONS_TEST_CONTAINED", "1")
+    monkeypatch.delenv("USE_TGREP", raising=False)
+    test_thread = threading.current_thread()
+    enabled = local_launch_env._agent_index_enabled
+
+    def observe_launch_probe(*args: Any, **kwargs: Any) -> bool:
+        assert threading.current_thread() is not test_thread
+        return enabled(*args, **kwargs)
+
+    monkeypatch.setattr(local_launch_env, "_agent_index_enabled", observe_launch_probe)
     interpreter = physical_executable(getattr(sys, "_base_executable", sys.executable))
     assert interpreter is not None
     audit = tmp_path / "acp.jsonl"
@@ -505,13 +515,18 @@ async def test_timed_out_profile_read_keeps_its_worker_slot(monkeypatch: pytest.
         return {"status": "missing"}
 
     monkeypatch.setattr(preference_reader, "_READ_SLOTS", slots)
+    monkeypatch.setattr(preference_reader, "_MAX_WAITERS", 1)
     monkeypatch.setattr(preference_reader, "local_execution_preferences", blocked_read)
     read = preference_reader.read_local_execution_preferences
     try:
         initial = asyncio.create_task(read(["copilot"], {}, timeout=0.1))
         assert await asyncio.to_thread(started.wait, 2)
         assert (await initial)["reason"] == "settings-read-timeout"
+        waiting = asyncio.create_task(read(["copilot"], {}, timeout=2))
+        await asyncio.sleep(0)
         assert (await read(["copilot"], {}, timeout=1))["reason"] == "settings-read-busy"
+        release.set()
+        assert (await waiting)["status"] == "missing"
     finally:
         release.set()
         assert await asyncio.to_thread(slots.acquire, True, 2)

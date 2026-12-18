@@ -9,8 +9,9 @@ import os
 import stat
 import sys
 import threading
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from agent_remote_driver.session_host.child_io import take_child_options
 from agent_remote_driver.session_preferences import (
@@ -19,6 +20,48 @@ from agent_remote_driver.session_preferences import (
 
 _MAX_SETTINGS_BYTES = 256 * 1024
 _READ_SLOTS = threading.BoundedSemaphore(4)
+_MAX_WAITERS = 4
+_ADMISSION_LOCK = threading.Lock()
+_WAITERS: dict[asyncio.Future[None], asyncio.AbstractEventLoop] = {}
+_T = TypeVar("_T")
+
+
+class LocalProfileIOError(RuntimeError):
+    """Local profile preparation could not finish within its launch budget."""
+
+
+def _notify(waiter: asyncio.Future[None]) -> None:
+    if not waiter.done():
+        waiter.set_result(None)
+
+
+def _release(slots: threading.BoundedSemaphore) -> None:
+    with _ADMISSION_LOCK:
+        slots.release()
+        waiters = tuple(_WAITERS.items())
+    for waiter, loop in waiters:
+        with contextlib.suppress(RuntimeError):
+            loop.call_soon_threadsafe(_notify, waiter)
+
+
+async def _admit(slots: threading.BoundedSemaphore, deadline: float) -> None:
+    loop = asyncio.get_running_loop()
+    while (remaining := deadline - loop.time()) > 0:
+        with _ADMISSION_LOCK:
+            if slots.acquire(blocking=False):
+                return
+            if len(_WAITERS) >= _MAX_WAITERS:
+                raise LocalProfileIOError("settings-read-busy")
+            waiter: asyncio.Future[None] = loop.create_future()
+            _WAITERS[waiter] = loop
+        try:
+            await asyncio.wait_for(waiter, timeout=remaining)
+        except asyncio.TimeoutError:
+            break
+        finally:
+            with _ADMISSION_LOCK:
+                _WAITERS.pop(waiter, None)
+    raise LocalProfileIOError("settings-read-timeout")
 
 
 def _settings(path: Path) -> dict[str, Any]:
@@ -94,37 +137,56 @@ def local_execution_preferences(argv: list[str], env: dict[str, str]) -> dict[st
     return {"status": status, "values": values, "sources": sources, "provider_selected": provider}
 
 
-async def read_local_execution_preferences(
-    argv: list[str], env: dict[str, str], *, timeout: float,
-) -> dict[str, Any]:
-    slots = _READ_SLOTS
-    if not slots.acquire(blocking=False):
-        return {"status": "error", "reason": "settings-read-busy"}
+async def run_local_profile_io(operation: Callable[[], _T], *, timeout: float) -> _T:
+    """Bound settings users, including the launch-time plugin projection."""
     loop = asyncio.get_running_loop()
-    result: asyncio.Future[dict[str, Any]] = loop.create_future()
+    deadline = loop.time() + timeout
+    slots = _READ_SLOTS
+    await _admit(slots, deadline)
+    result: asyncio.Future[_T] = loop.create_future()
 
-    def publish(value: dict[str, Any]) -> None:
+    def publish_value(value: _T) -> None:
         if not result.done():
             result.set_result(value)
 
+    def publish_error(error: Exception) -> None:
+        if not result.done():
+            result.set_exception(error)
+
     def read() -> None:
         try:
-            value = local_execution_preferences(argv, env)
-        except Exception:
-            value = {"status": "error", "reason": "settings-resolution-failed"}
+            try:
+                value = operation()
+            except Exception as error:
+                with contextlib.suppress(RuntimeError):
+                    loop.call_soon_threadsafe(publish_error, error)
+            else:
+                with contextlib.suppress(RuntimeError):
+                    loop.call_soon_threadsafe(publish_value, value)
         finally:
-            slots.release()
-        with contextlib.suppress(RuntimeError):
-            loop.call_soon_threadsafe(publish, value)
+            _release(slots)
 
     # A stalled filesystem call must not occupy the default executor or hold
     # up daemon shutdown. Its slot stays charged until the call actually ends.
     try:
         threading.Thread(target=read, name="bridge-local-acp-preferences", daemon=True).start()
-    except RuntimeError:
-        slots.release()
-        return {"status": "error", "reason": "settings-worker-unavailable"}
+    except RuntimeError as error:
+        _release(slots)
+        raise LocalProfileIOError("settings-worker-unavailable") from error
     try:
-        return await asyncio.wait_for(result, timeout=timeout)
-    except asyncio.TimeoutError:
-        return {"status": "error", "reason": "settings-read-timeout"}
+        return await asyncio.wait_for(result, timeout=max(0, deadline - loop.time()))
+    except asyncio.TimeoutError as error:
+        raise LocalProfileIOError("settings-read-timeout") from error
+
+
+async def read_local_execution_preferences(
+    argv: list[str], env: dict[str, str], *, timeout: float,
+) -> dict[str, Any]:
+    try:
+        return await run_local_profile_io(
+            lambda: local_execution_preferences(argv, env), timeout=timeout,
+        )
+    except LocalProfileIOError as error:
+        return {"status": "error", "reason": str(error)}
+    except ValueError:
+        return {"status": "error", "reason": "invalid-child-environment"}

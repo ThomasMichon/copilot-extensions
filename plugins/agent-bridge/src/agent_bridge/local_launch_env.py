@@ -137,3 +137,26 @@ def apply_local_launch_env_defaults(
         work_dir, env, plugin_args=plugin_args,
     ):
         env[USE_TGREP_ENV] = DEFAULT_USE_TGREP
+
+
+async def prepare_direct_launch_env_defaults(
+    env: dict[str, str], work_dir: str | None, plugin_args: Sequence[str],
+    target_env: dict[str, str],
+) -> dict[str, str]:
+    from agent_remote_driver.session_preferences import SOURCE_ENV
+
+    if target_env.get(SOURCE_ENV) != "target-settings" or USE_TGREP_ENV in env:
+        apply_local_launch_env_defaults(env, work_dir, plugin_args=plugin_args)
+        return env
+
+    from .connect import ConnectStage, stage_policy
+    from .local_acp_preferences import run_local_profile_io
+
+    def prepare() -> dict[str, str]:
+        candidate = env.copy()
+        apply_local_launch_env_defaults(candidate, work_dir, plugin_args=plugin_args)
+        return candidate
+
+    return await run_local_profile_io(
+        prepare, timeout=stage_policy(ConnectStage.LAUNCH_ACP).default_timeout,
+    )
