@@ -156,7 +156,10 @@ def test_all_six_committed_service_contracts_and_containerfiles_aligned() -> Non
     assert "--check-ready" in ssh_cf and "--readiness-file" in ssh_cf
     assert "AGENT_SSH_PORT" not in ssh_cf and "socket.create_connection" not in ssh_cf
 
-    # Builder stages copy required setup.py build resources from libs/
+    # Builder stages copy required setup.py build resources from libs/ and canonical scripts
+    pr_cf = (REPO_ROOT / "services/pr/Containerfile").read_text(encoding="utf-8")
+    assert "COPY libs/" in pr_cf
+    assert "COPY plugins/ai-attribution/scripts/" in pr_cf
     assert "COPY libs/versioned-runtime" in chat_cf
     assert "COPY libs/installer-engine" in chat_cf
     assert "COPY libs/versioned-runtime" in index_cf

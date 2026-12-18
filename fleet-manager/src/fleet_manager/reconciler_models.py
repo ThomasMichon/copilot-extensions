@@ -45,6 +45,31 @@ class KomodoConvergeError(RuntimeError):
     """Raised when a Komodo convergence call fails deterministically."""
 
 
+def _default_external_exposure() -> dict[str, Any]:
+    return {"enabled": False, "gateway_external": False, "ports": [], "hostname": None}
+
+
+def _load_optional_external_exposure(raw: object) -> dict[str, Any] | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping):
+        raise PlanError("invalid external_exposure in reconcile state")
+    raw_ports = raw.get("ports", ())
+    if not isinstance(raw_ports, (list, tuple)) or any(
+        isinstance(p, bool) or not isinstance(p, int) for p in raw_ports
+    ):
+        raise PlanError("invalid external_exposure.ports in reconcile state")
+    raw_host = raw.get("hostname")
+    if raw_host is not None and not isinstance(raw_host, str):
+        raise PlanError("invalid external_exposure.hostname in reconcile state")
+    return {
+        "enabled": bool(raw.get("enabled", False)),
+        "gateway_external": bool(raw.get("gateway_external", False)),
+        "ports": sorted({int(p) for p in raw_ports}),
+        "hostname": raw_host if raw_host else None,
+    }
+
+
 @dataclass(frozen=True)
 class CandidateRouteSpec:
     """Candidate-only Gateway route + scoped Vault grants staged in Step A (AF-06)."""
@@ -58,6 +83,7 @@ class CandidateRouteSpec:
     vault_grants: tuple[str, ...]
     candidate_only: bool = True
     workload_id: str = ""
+    external_exposure: Mapping[str, Any] = field(default_factory=_default_external_exposure)
 
 
 @dataclass(frozen=True)
@@ -91,6 +117,7 @@ class LiveGatewayRouteState:
     workload_id: str | None = None
     slot: str | None = None
     path_prefix: str | None = None
+    external_exposure: Mapping[str, Any] | None = None
     healthy: bool = True
     readback_authoritative: bool = True
 
@@ -117,6 +144,7 @@ class KomodoConvergeRequest:
     state_mount_custody: Mapping[str, Any] = field(default_factory=dict)
     readiness_probe: Mapping[str, Any] | None = None
     suite_release_sha256: str = ""
+    external_exposure: Mapping[str, Any] = field(default_factory=_default_external_exposure)
 
 
 @dataclass(frozen=True)
@@ -247,14 +275,38 @@ class ReleaseFloor:
         }
 
     @classmethod
-    def from_dict(cls, raw: Mapping[str, Any]) -> ReleaseFloor:
+    def from_dict(cls, raw: object) -> ReleaseFloor:
+        if not isinstance(raw, Mapping):
+            raise PlanError("invalid release_floor in reconcile state")
+        required = ("release_id", "suite_release_sha256", "published_at", "git_commit")
+        if any(key not in raw for key in required):
+            raise PlanError("invalid release_floor in reconcile state")
+        release_id = raw["release_id"]
+        suite_sha = raw["suite_release_sha256"]
+        published_at = raw["published_at"]
+        git_commit = raw["git_commit"]
+        if (
+            not isinstance(release_id, str)
+            or not release_id
+            or not isinstance(suite_sha, str)
+            or not suite_sha
+            or isinstance(published_at, bool)
+            or not isinstance(published_at, int)
+            or not isinstance(git_commit, str)
+            or not git_commit
+        ):
+            raise PlanError("invalid release_floor in reconcile state")
         superseded = raw.get("superseded_release_sha256s", [])
+        if not isinstance(superseded, (list, tuple)) or any(
+            not isinstance(item, str) or not item for item in superseded
+        ):
+            raise PlanError("invalid release_floor in reconcile state")
         return cls(
-            release_id=str(raw["release_id"]),
-            suite_release_sha256=str(raw["suite_release_sha256"]),
-            published_at=int(raw["published_at"]),
-            git_commit=str(raw["git_commit"]),
-            superseded_release_sha256s=tuple(str(item) for item in superseded),
+            release_id=release_id,
+            suite_release_sha256=suite_sha,
+            published_at=published_at,
+            git_commit=git_commit,
+            superseded_release_sha256s=tuple(superseded),
         )
 
 
@@ -275,6 +327,7 @@ class LastKnownGood:
     deployment_digest: str = ""
     suite_release_sha256: str = ""
     converge_digest: str = ""
+    external_exposure: dict[str, Any] | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -291,6 +344,7 @@ class LastKnownGood:
             "deployment_digest": self.deployment_digest,
             "suite_release_sha256": self.suite_release_sha256,
             "converge_digest": self.converge_digest,
+            "external_exposure": copy.deepcopy(self.external_exposure),
         }
 
     @classmethod
@@ -311,6 +365,7 @@ class LastKnownGood:
             deployment_digest=str(raw.get("deployment_digest", "")),
             suite_release_sha256=str(raw.get("suite_release_sha256", "")),
             converge_digest=str(raw.get("converge_digest", "")),
+            external_exposure=_load_optional_external_exposure(raw.get("external_exposure")),
         )
 
 
@@ -344,6 +399,7 @@ class CutoverCheckpoint:
     predecessor_stack_id: str | None = None
     predecessor_route_id: str | None = None
     teardown_pending: bool = False
+    external_exposure: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         if self.phase not in CUTOVER_PHASES:
@@ -377,6 +433,7 @@ class CutoverCheckpoint:
             "predecessor_stack_id": self.predecessor_stack_id,
             "predecessor_route_id": self.predecessor_route_id,
             "teardown_pending": self.teardown_pending,
+            "external_exposure": copy.deepcopy(self.external_exposure),
         }
 
     @classmethod
@@ -436,6 +493,7 @@ class CutoverCheckpoint:
                 else None
             ),
             teardown_pending=bool(raw.get("teardown_pending", False)),
+            external_exposure=_load_optional_external_exposure(raw.get("external_exposure")),
         )
 
 
@@ -530,7 +588,12 @@ class ReconcileState:
         )
         assert isinstance(parsed, dict)
         raw_floor = parsed["release_floor"]
-        floor = ReleaseFloor.from_dict(raw_floor) if isinstance(raw_floor, Mapping) else None
+        if raw_floor is None:
+            floor = None
+        elif isinstance(raw_floor, Mapping):
+            floor = ReleaseFloor.from_dict(raw_floor)
+        else:
+            raise PlanError("invalid release_floor in reconcile state")
         raw_lkg = parsed["last_known_good"]
         raw_cutovers = parsed["active_cutovers"]
         raw_retirements = parsed.get("pending_retirements", [])

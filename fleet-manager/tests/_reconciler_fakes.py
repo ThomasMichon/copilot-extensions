@@ -129,6 +129,7 @@ def service_doc(
     secrets: dict[str, str] | None = None,
     config: dict[str, Any] | None = None,
     image: str | None = None,
+    external_exposure: dict[str, Any] | bool | None = None,
 ) -> dict[str, Any]:
     spec: dict[str, Any] = {
         "role": name,
@@ -158,6 +159,8 @@ def service_doc(
         spec["config"] = config
     if image is not None:
         spec["image"] = image
+    if external_exposure is not None:
+        spec["externalExposure"] = external_exposure
     return {
         "apiVersion": MANIFEST_API_VERSION,
         "kind": "ServiceDeployment",
@@ -211,6 +214,7 @@ class FakeGatewayAdapter:
             "workload_id": cand.workload_id if cand is not None else None,
             "slot": slot,
             "path_prefix": path_prefix,
+            "external_exposure": dict(cand.external_exposure) if cand is not None else None,
         }
         self.serving_route_overrides.pop(service_name, None)
         self.events.append(f"gateway.flip_serving:{service_name}:g{generation}")
@@ -265,6 +269,7 @@ class FakeGatewayAdapter:
             workload_id=meta.get("workload_id"),
             slot=meta.get("slot", slot),
             path_prefix=meta.get("path_prefix", path_prefix),
+            external_exposure=meta.get("external_exposure"),
             healthy=True,
             readback_authoritative=True,
         )

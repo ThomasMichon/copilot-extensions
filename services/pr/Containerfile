@@ -24,6 +24,7 @@ COPY libs/ libs/
 COPY fleet-manager/ fleet-manager/
 COPY plugins/agent-worktrees/ plugins/agent-worktrees/
 COPY plugins/agent-pull-requests/ plugins/agent-pull-requests/
+COPY plugins/ai-attribution/scripts/ plugins/ai-attribution/scripts/
 COPY services/pr/ services/pr/
 
 RUN set -eu; \

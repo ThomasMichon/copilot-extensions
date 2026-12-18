@@ -6,6 +6,7 @@ import base64
 import binascii
 import copy
 import hashlib
+import os
 import re
 import subprocess
 from collections.abc import Mapping
@@ -33,6 +34,15 @@ _IMAGE_DIGEST_RE = re.compile(r"^sha256:([0-9a-f]{64})\Z")
 _HEX_REV_RE = re.compile(r"^[0-9a-fA-F]{7,64}\Z")
 _REL_PATH_RE = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*\Z")
 _ZERO_SHA256 = "0" * 64
+_GIT_REPO_ENV_VARS: frozenset[str] = frozenset({
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_PREFIX",
+})
 
 
 def _decode_b64_fixed(value: object, size: int, label: str) -> bytes:
@@ -419,12 +429,16 @@ def load_git_anchored_manifest(
     resolved_repo = Path(repo_path).resolve()
     if not resolved_repo.is_dir():
         raise PlanError("knowledge repository directory does not exist")
+    clean_env = {
+        key: value for key, value in os.environ.items() if key.upper() not in _GIT_REPO_ENV_VARS
+    }
     rev_proc = subprocess.run(
         ["git", "-C", str(resolved_repo), "rev-parse", "--verify", f"{revision}^{{commit}}"],
         capture_output=True,
         text=True,
         timeout=15,
         check=False,
+        env=clean_env,
     )
     if rev_proc.returncode != 0:
         raise PlanError("manifest revision could not be resolved in knowledge repository")
@@ -436,6 +450,7 @@ def load_git_anchored_manifest(
         capture_output=True,
         timeout=15,
         check=False,
+        env=clean_env,
     )
     if show_proc.returncode != 0:
         raise PlanError("manifest path could not be read at reviewed revision")
@@ -445,6 +460,29 @@ def load_git_anchored_manifest(
 
 
 CONFIG_MOUNTS: tuple[dict[str, Any], ...] = ({"path": "/config", "read_only": True},)
+
+
+def normalize_external_exposure(service: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize service + gateway external-exposure settings for digests and adapters."""
+    gw = service.get("gateway")
+    gw_ext = bool(gw.get("external_exposure", False)) if isinstance(gw, Mapping) else False
+    raw_ext = service.get("external_exposure")
+    if isinstance(raw_ext, Mapping):
+        enabled = bool(raw_ext.get("enabled", False)) or gw_ext
+        raw_ports = raw_ext.get("ports", ())
+        ports = sorted({int(p) for p in raw_ports}) if isinstance(raw_ports, (list, tuple)) else []
+        raw_host = raw_ext.get("hostname")
+        hostname = str(raw_host) if isinstance(raw_host, str) and raw_host else None
+    else:
+        enabled = gw_ext
+        ports = []
+        hostname = None
+    return {
+        "enabled": enabled,
+        "gateway_external": gw_ext,
+        "ports": ports,
+        "hostname": hostname,
+    }
 
 
 @dataclass(frozen=True)
@@ -461,6 +499,7 @@ class PreflightServicePlan:
     readiness_probe: dict[str, Any] | None
     slot: str
     path_prefix: str
+    external_exposure: dict[str, Any]
     vault_grants: tuple[str, ...]
     volumes: tuple[dict[str, Any], ...]
     config: dict[str, Any]
@@ -561,6 +600,7 @@ def preflight_service(
     gw = service.get("gateway")
     slot = str(gw["slot"]) if isinstance(gw, Mapping) else f"{service_name}-slot"
     path_prefix = str(gw["path_prefix"]) if isinstance(gw, Mapping) else f"/{service_name}"
+    external_exposure = normalize_external_exposure(service)
     vault_grants = vault_grants_for_service(service)
     volumes = tuple(copy.deepcopy(v) for v in service["storage"]["volumes"])
     config = copy.deepcopy(dict(service.get("config", {})))
@@ -576,6 +616,7 @@ def preflight_service(
         "compatible_from": compat_from,
         "slot": slot,
         "path_prefix": path_prefix,
+        "external_exposure": external_exposure,
         "vault_grants": list(vault_grants),
         "config": config,
         "config_mounts": list(CONFIG_MOUNTS),
@@ -594,6 +635,7 @@ def preflight_service(
         readiness_probe=probe,
         slot=slot,
         path_prefix=path_prefix,
+        external_exposure=external_exposure,
         vault_grants=vault_grants,
         volumes=volumes,
         config=config,

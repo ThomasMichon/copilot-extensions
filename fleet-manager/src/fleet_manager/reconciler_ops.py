@@ -1,13 +1,14 @@
-"""Preflight resolution, monotonic release-floor checks, and journal-fenced deletion helpers."""
+"""Preflight resolution, monotonic release-floor checks, and cutover recovery helpers."""
 
 from __future__ import annotations
 
+import copy
 from collections.abc import Callable, Mapping
 from typing import Any
 
 from .node_journal import NodeJournal
 from .operations import OperationIntent
-from .planning import PlanError, digest
+from .planning import digest
 from .reconciler_approvals import (
     CONFIG_MOUNTS,
     PreflightServicePlan,
@@ -15,13 +16,10 @@ from .reconciler_approvals import (
     topological_service_order,
     vault_grants_for_service,
 )
+from .reconciler_deletion import process_pending_retirements, reconcile_deletion
 from .reconciler_journal import (
     RecoveryOutcome,
-    build_terminal_receipt,
     intent_from_dict,
-    journal_accept_named_external,
-    journal_begin_external,
-    journal_retain_evidence,
     physical_resource_id,
     recover_prior_operation,
     recover_staged_candidate_checkpoint,
@@ -29,6 +27,7 @@ from .reconciler_journal import (
 from .reconciler_models import (
     CutoverCheckpoint,
     GatewayRouteAdapter,
+    HostProbeAdapter,
     KomodoConvergeError,
     KomodoConvergenceAdapter,
     KomodoConvergeRequest,
@@ -51,12 +50,14 @@ __all__ = [
     "advance_release_floor_from_checkpoint",
     "build_converge_bundle",
     "check_release_floor",
+    "classify_host_states",
     "complete_cutover_from_checkpoint",
     "next_candidate_identity",
     "preflight_service",
     "process_pending_retirements",
     "reconcile_deletion",
     "recover_cross_machine_checkpoint",
+    "recover_pending_activations",
     "recover_staged_candidate_checkpoint",
     "recover_uncertain_promotion",
     "resolve_stale_checkpoint",
@@ -64,7 +65,33 @@ __all__ = [
     "teardown_failed_candidate",
     "topological_service_order",
     "vault_grants_for_service",
+    "verify_and_cutover",
 ]
+
+
+def classify_host_states(
+    *,
+    compiled_candidate: Mapping[str, Any],
+    compiled_previous: Mapping[str, Any] | None,
+    state: ReconcileState,
+    host_probe: HostProbeAdapter,
+) -> dict[str, str]:
+    """Classify reachability for every declared or observed machine (unreachable -> unknown)."""
+    all_machines: set[str] = set(compiled_candidate["machines"])
+    if compiled_previous is not None:
+        all_machines.update(compiled_previous["machines"])
+    for lkg in state.last_known_good.values():
+        all_machines.add(lkg.machine)
+    for cp in state.active_cutovers.values():
+        all_machines.add(cp.machine)
+        if cp.predecessor_machine:
+            all_machines.add(cp.predecessor_machine)
+    for pending in state.pending_retirements:
+        all_machines.add(pending.machine)
+    return {
+        machine: ("reachable" if host_probe.is_reachable(machine) else "unknown")
+        for machine in sorted(all_machines)
+    }
 
 
 def next_candidate_identity(
@@ -83,242 +110,6 @@ def next_candidate_identity(
     return f"{service_name}-gen-{next_gen}-{slot_label}", slot_label
 
 
-def reconcile_deletion(
-    service_name: str,
-    *,
-    state: ReconcileState,
-    prev_service: Mapping[str, Any] | None,
-    host_states: Mapping[str, str],
-    dry_run: bool,
-    authority: str,
-    principal: str,
-    account: str,
-    gateway: GatewayRouteAdapter | None,
-    komodo: KomodoConvergenceAdapter | None,
-    journal_factory: Callable[[str], NodeJournal] | None,
-    persist_state: Callable[[], None],
-) -> ServiceReconcileOutcome:
-    """Retire observed serving + candidate identities under the same NodeJournal fence."""
-    lkg = state.last_known_good.get(service_name)
-    cp = state.active_cutovers.get(service_name)
-
-    observed_targets: dict[str, list[tuple[str | None, str | None]]] = {}
-    if lkg is not None:
-        observed_targets.setdefault(lkg.machine, []).append((lkg.workload_id or None, lkg.stack_id))
-    if cp is not None:
-        observed_targets.setdefault(cp.machine, []).append(
-            (cp.candidate_workload_id, cp.candidate_stack_id)
-        )
-        if cp.predecessor_machine and cp.predecessor_workload_id:
-            observed_targets.setdefault(cp.predecessor_machine, []).append(
-                (cp.predecessor_workload_id, cp.predecessor_stack_id)
-            )
-    matching_retirements = [
-        item for item in state.pending_retirements if item.service_name == service_name
-    ]
-    for item in matching_retirements:
-        observed_targets.setdefault(item.machine, []).append((item.workload_id, item.stack_id))
-    if not observed_targets and prev_service is not None:
-        observed_targets[str(prev_service["placement"]["machine"])] = [(None, None)]
-
-    target_machines = sorted(observed_targets)
-    primary_machine = (
-        lkg.machine
-        if lkg is not None
-        else (cp.machine if cp is not None else (target_machines[0] if target_machines else "unknown"))
-    )
-    if not target_machines or any(host_states.get(m) != "reachable" for m in target_machines):
-        return ServiceReconcileOutcome(
-            service_name=service_name,
-            machine=primary_machine,
-            action="delete",
-            status="unknown",
-            workload_id=lkg.workload_id if lkg else (cp.candidate_workload_id if cp else None),
-            volumes_preserved=True,
-            volumes_deleted=False,
-            reason="host-unreachable-never-treated-as-absent",
-        )
-
-    gw = prev_service.get("gateway") if prev_service is not None else None
-    slot = (
-        lkg.slot
-        if lkg is not None and lkg.slot is not None
-        else (cp.slot if cp is not None else (str(gw["slot"]) if isinstance(gw, Mapping) else None))
-    )
-    path_prefix = (
-        lkg.path_prefix
-        if lkg is not None and lkg.path_prefix is not None
-        else (
-            cp.path_prefix
-            if cp is not None
-            else (str(gw["path_prefix"]) if isinstance(gw, Mapping) else None)
-        )
-    )
-    if dry_run:
-        return ServiceReconcileOutcome(
-            service_name=service_name,
-            machine=primary_machine,
-            action="delete",
-            status="planned_stop_and_unroute",
-            workload_id=lkg.workload_id if lkg else (cp.candidate_workload_id if cp else None),
-            volumes_preserved=True,
-            volumes_deleted=False,
-            reason="preserve-on-delete",
-        )
-
-    if gateway is None or komodo is None or journal_factory is None:
-        raise PlanError(
-            "live reconcile execution requires explicitly wired GatewayRouteAdapter, "
-            "KomodoConvergenceAdapter, and journal_factory"
-        )
-
-    journals: dict[str, tuple[NodeJournal, str, int, list[tuple[str | None, str | None]]]] = {}
-    recovered_any = False
-    for machine in target_machines:
-        resource = physical_resource_id(machine, service_name)
-        journal = journal_factory(machine)
-        rec = recover_prior_operation(
-            journal, komodo, resource=resource, machine=machine, service_name=service_name
-        )
-        if rec.recovered_from_unknown:
-            recovered_any = True
-        if rec.blocker is not None:
-            return ServiceReconcileOutcome(
-                service_name=service_name,
-                machine=machine,
-                action="delete",
-                status="unknown",
-                generation=rec.prior_generation,
-                workload_id=lkg.workload_id if lkg else None,
-                recovered_from_unknown=rec.recovered_from_unknown,
-                volumes_preserved=True,
-                volumes_deleted=False,
-                reason=f"prior-operation-unresolved-for-delete:{rec.blocker}",
-            )
-        settled_wids = {wid for wid, _sid in rec.settled_delete_targets if wid is not None}
-        settled_pairs = set(rec.settled_delete_targets)
-        remaining_for_machine = [
-            (wid, sid)
-            for wid, sid in observed_targets[machine]
-            if (wid, sid) not in settled_pairs and (wid is None or wid not in settled_wids)
-        ]
-        journals[machine] = (journal, resource, rec.prior_generation, remaining_for_machine)
-
-    fenced_intents: list[tuple[NodeJournal, Any, str, int]] = []
-    for machine in target_machines:
-        journal, resource, prior_gen, remaining_for_machine = journals[machine]
-        if not remaining_for_machine:
-            continue
-        next_gen = prior_gen + 1
-        workloads = [
-            {"workload_id": wid, "stack_id": sid}
-            for wid, sid in remaining_for_machine
-        ]
-        delete_effect: dict[str, Any] = {
-            "action": "delete",
-            "service_name": service_name,
-            "machine": machine,
-            "resource": resource,
-            "generation": next_gen,
-            "workloads": workloads,
-            "slot": slot,
-            "path_prefix": path_prefix,
-            "preserve_volumes": True,
-            "disable_auto_update": True,
-        }
-        dep_digest = digest(delete_effect)
-        op_id = f"delete-{service_name}-g{next_gen}-{dep_digest[:12]}"
-        intent = intent_from_dict(
-            {
-                "schema": "fleet-manager.operation-intent",
-                "version": 1,
-                "operation": op_id,
-                "authority": authority,
-                "principal": principal,
-                "account": account,
-                "target": machine,
-                "generation": next_gen,
-                "command": "manager.converge",
-                "parameters": {"deployment": dep_digest},
-            }
-        )
-        journal_accept_named_external(journal, intent, resource=resource)
-        journal_retain_evidence(journal, intent, name="intended-effect", evidence=delete_effect)
-        if not journal_begin_external(journal, intent):
-            return ServiceReconcileOutcome(
-                service_name=service_name,
-                machine=machine,
-                action="delete",
-                status="refused_blind_retry",
-                generation=next_gen,
-                recovered_from_unknown=recovered_any,
-                volumes_preserved=True,
-                volumes_deleted=False,
-                reason="journal-forbids-blind-retry",
-            )
-        fenced_intents.append((journal, intent, machine, next_gen))
-
-    try:
-        if cp is not None:
-            gateway.remove_candidate_route(service_name, candidate_route_id=cp.candidate_route_id)
-        gateway.unroute_service(service_name, slot=slot, path_prefix=path_prefix)
-        seen_stops: set[tuple[str, str | None, str | None]] = set()
-        for machine in target_machines:
-            _journal, resource, _prior_gen, remaining_for_machine = journals[machine]
-            for wid, sid in remaining_for_machine:
-                stop_key = (machine, wid, sid)
-                if stop_key in seen_stops:
-                    continue
-                seen_stops.add(stop_key)
-                komodo.stop_service(
-                    service_name,
-                    machine=machine,
-                    resource=resource,
-                    preserve_volumes=True,
-                    workload_id=wid,
-                    stack_id=sid,
-                )
-    except (KomodoTimeoutError, TimeoutError):
-        return ServiceReconcileOutcome(
-            service_name=service_name,
-            machine=primary_machine,
-            action="delete",
-            status="komodo_timeout",
-            recovered_from_unknown=recovered_any,
-            volumes_preserved=True,
-            volumes_deleted=False,
-            reason="komodo-stop-timeout-left-unknown-for-recovery",
-        )
-
-    for journal, intent, _machine, next_gen in fenced_intents:
-        done_receipt = build_terminal_receipt(
-            intent,
-            status="succeeded",
-            sequence=3,
-            result_ref=f"deleted-g{next_gen}",
-        )
-        journal.reconcile(intent, done_receipt)
-
-    state.last_known_good.pop(service_name, None)
-    state.active_cutovers.pop(service_name, None)
-    if matching_retirements:
-        state.pending_retirements = [
-            item for item in state.pending_retirements if item.service_name != service_name
-        ]
-    persist_state()
-    return ServiceReconcileOutcome(
-        service_name=service_name,
-        machine=primary_machine,
-        action="delete",
-        status="stopped_and_unrouted",
-        workload_id=lkg.workload_id if lkg else None,
-        recovered_from_unknown=recovered_any,
-        volumes_preserved=True,
-        volumes_deleted=False,
-        reason="preserve-on-delete",
-    )
-
-
 def route_matches_checkpoint(route: LiveGatewayRouteState, cp: CutoverCheckpoint) -> bool:
     """Return True if an authoritative Gateway serving route already serves this checkpoint."""
     if not route.readback_authoritative or not route.exists:
@@ -326,6 +117,12 @@ def route_matches_checkpoint(route: LiveGatewayRouteState, cp: CutoverCheckpoint
     if route.slot is not None and route.slot != cp.slot:
         return False
     if route.path_prefix is not None and route.path_prefix != cp.path_prefix:
+        return False
+    if (
+        cp.external_exposure is not None
+        and route.external_exposure is not None
+        and dict(route.external_exposure) != dict(cp.external_exposure)
+    ):
         return False
     if route.workload_id is not None and route.workload_id != cp.candidate_workload_id:
         return False
@@ -336,6 +133,120 @@ def route_matches_checkpoint(route: LiveGatewayRouteState, cp: CutoverCheckpoint
         or (route.generation is not None and route.generation == cp.generation)
         or (cp.serving_route_id is not None and route.serving_route_id == cp.serving_route_id)
     )
+
+
+def recover_pending_activations(
+    *,
+    state: ReconcileState,
+    gateway: GatewayRouteAdapter,
+    komodo: KomodoConvergenceAdapter,
+    host_states: Mapping[str, str],
+    persist_state: Callable[[], None],
+    invalidate_cache: Callable[[str], None],
+    preflight_plans: Mapping[str, PreflightServicePlan],
+    verified_release: VerifiedSuiteRelease,
+    source_revision: str,
+    rollback_approval: Mapping[str, object] | None,
+    trusted_approver_keys: Mapping[str, str | bytes],
+    approved_rollback: bool,
+) -> tuple[bool, dict[str, ServiceReconcileOutcome]]:
+    """Recover ALL pending post-verification activations and re-check floor before any mutation."""
+    pre_recovered: dict[str, ServiceReconcileOutcome] = {}
+    for svc_name in sorted(state.active_cutovers):
+        cp = state.active_cutovers.get(svc_name)
+        if cp is None:
+            continue
+        if cp.phase in ("flipped_serving", "drained_predecessor"):
+            if advance_release_floor_from_checkpoint(
+                state,
+                cp,
+                verified_release=verified_release,
+                approved_rollback=approved_rollback,
+            ):
+                persist_state()
+            continue
+        if cp.phase != "verified_candidate" or cp.teardown_pending:
+            continue
+        try:
+            route = gateway.inspect_serving_route(
+                cp.service_name,
+                slot=cp.slot,
+                path_prefix=cp.path_prefix,
+            )
+        except TimeoutError:
+            route = LiveGatewayRouteState(exists=False, readback_authoritative=False)
+        if not route.readback_authoritative:
+            probe_state = ReconcileState(release_floor=state.release_floor)
+            if advance_release_floor_from_checkpoint(
+                probe_state,
+                cp,
+                verified_release=verified_release,
+                approved_rollback=approved_rollback,
+            ):
+                check_release_floor(
+                    probe_state,
+                    verified_release,
+                    source_revision=source_revision,
+                    rollback_approval=rollback_approval,
+                    trusted_approver_keys=trusted_approver_keys,
+                )
+            pre_recovered[svc_name] = ServiceReconcileOutcome(
+                service_name=cp.service_name,
+                machine=cp.machine,
+                action="converge",
+                status="recovery_pending",
+                generation=cp.generation,
+                image=cp.image,
+                workload_id=cp.candidate_workload_id,
+                candidate_route_id=cp.candidate_route_id,
+                resumed_from_phase=cp.phase,
+                reason="inconclusive-serving-route-readback",
+            )
+            continue
+        if not route_matches_checkpoint(route, cp):
+            continue
+        promoted_cp = CutoverCheckpoint(
+            **{
+                **cp.as_dict(),
+                "phase": "flipped_serving",
+                "serving_route_id": route.serving_route_id or cp.serving_route_id,
+            }
+        )
+        state.active_cutovers[svc_name] = promoted_cp
+        advance_release_floor_from_checkpoint(
+            state,
+            promoted_cp,
+            verified_release=verified_release,
+            approved_rollback=approved_rollback,
+        )
+        persist_state()
+        invalidate_cache(svc_name)
+        outcome = complete_cutover_from_checkpoint(
+            promoted_cp,
+            state=state,
+            gateway=gateway,
+            komodo=komodo,
+            host_states=host_states,
+            persist_state=persist_state,
+            verified_release=verified_release,
+            approved_rollback=approved_rollback,
+            resumed_from_phase="verified_candidate",
+        )
+        desired_plan = preflight_plans.get(svc_name)
+        if outcome.status != "converged" or (
+            desired_plan is not None and cp.desired_digest == desired_plan.desired_digest
+        ):
+            pre_recovered[svc_name] = outcome
+
+    if check_release_floor(
+        state,
+        verified_release,
+        source_revision=source_revision,
+        rollback_approval=rollback_approval,
+        trusted_approver_keys=trusted_approver_keys,
+    ):
+        approved_rollback = True
+    return approved_rollback, pre_recovered
 
 
 def recover_uncertain_promotion(
@@ -703,6 +614,7 @@ def complete_cutover_from_checkpoint(
             deployment_digest=current.desired_digest,
             suite_release_sha256=current.suite_release_sha256,
             converge_digest=current.converge_digest,
+            external_exposure=copy.deepcopy(current.external_exposure),
         )
         state.active_cutovers.pop(current.service_name, None)
         _sync_release_floor_for_activation()
@@ -742,8 +654,8 @@ def teardown_failed_candidate(
 ) -> ServiceReconcileOutcome | None:
     """Stop failed candidate workload (preserving volumes) and remove its candidate route.
 
-    Returns a per-service ``recovery_pending`` outcome retaining the checkpoint on timeout so
-    independent sibling services continue reconciling instead of aborting the pass.
+    Returns a per-service ``recovery_pending`` outcome retaining the checkpoint on timeout or
+    deterministic Komodo stop error so independent sibling services continue reconciling.
     """
     existing_cp = state.active_cutovers.get(service_name)
     try:
@@ -757,7 +669,7 @@ def teardown_failed_candidate(
                 stack_id=stack_id,
             )
         gateway.remove_candidate_route(service_name, candidate_route_id=candidate_route_id)
-    except (KomodoTimeoutError, TimeoutError):
+    except (KomodoTimeoutError, TimeoutError, KomodoConvergeError) as exc:
         if existing_cp is not None:
             retained_cp = CutoverCheckpoint(
                 **{
@@ -768,6 +680,11 @@ def teardown_failed_candidate(
             )
             state.active_cutovers[service_name] = retained_cp
             persist_state()
+        reason = (
+            "candidate-teardown-stop-failed-checkpoint-retained"
+            if isinstance(exc, KomodoConvergeError)
+            else "candidate-teardown-stop-timeout-checkpoint-retained"
+        )
         return ServiceReconcileOutcome(
             service_name=service_name,
             machine=machine,
@@ -779,44 +696,106 @@ def teardown_failed_candidate(
             candidate_route_id=candidate_route_id,
             recovered_from_unknown=recovered_from_unknown,
             resumed_from_phase=existing_cp.phase if existing_cp is not None else None,
-            reason="candidate-teardown-stop-timeout-checkpoint-retained",
+            reason=reason,
         )
     state.active_cutovers.pop(service_name, None)
     persist_state()
     return None
 
 
-def process_pending_retirements(
+def verify_and_cutover(
+    cp: CutoverCheckpoint,
     *,
+    resource: str,
     state: ReconcileState,
+    gateway: GatewayRouteAdapter,
     komodo: KomodoConvergenceAdapter,
     host_states: Mapping[str, str],
     persist_state: Callable[[], None],
-) -> tuple[PendingRetirement, ...]:
-    """Retry deferred predecessor stops once their host returns; clear only on confirmed stop."""
-    completed: list[PendingRetirement] = []
-    remaining: list[PendingRetirement] = []
-    for item in state.pending_retirements:
-        if host_states.get(item.machine) != "reachable":
-            remaining.append(item)
-            continue
-        try:
-            komodo.stop_service(
-                item.service_name,
-                machine=item.machine,
-                resource=physical_resource_id(item.machine, item.service_name),
-                preserve_volumes=True,
-                workload_id=item.workload_id,
-                stack_id=item.stack_id,
-            )
-        except (KomodoTimeoutError, TimeoutError, KomodoConvergeError):
-            remaining.append(item)
-            continue
-        completed.append(item)
-    if completed:
-        state.pending_retirements = remaining
-        persist_state()
-    return tuple(completed)
+    invalidate_cache: Callable[[str], None],
+    verified_release: VerifiedSuiteRelease | None = None,
+    approved_rollback: bool = False,
+    resumed_from_phase: str | None = None,
+    recovered_from_unknown: bool = False,
+) -> ServiceReconcileOutcome:
+    """Step C readiness/state-schema verification + candidate teardown on failure + Step D."""
+    assert cp.candidate_stack_id is not None
+    try:
+        readiness = komodo.verify_candidate_readiness(
+            cp.service_name,
+            machine=cp.machine,
+            resource=resource,
+            stack_id=cp.candidate_stack_id,
+            expected_image=cp.image,
+            expected_state_schema=cp.state_schema_version,
+            compatible_from=cp.compatible_from,
+        )
+    except (KomodoTimeoutError, TimeoutError):
+        return ServiceReconcileOutcome(
+            service_name=cp.service_name,
+            machine=cp.machine,
+            action="converge",
+            status="readiness_timeout",
+            generation=cp.generation,
+            image=cp.image,
+            workload_id=cp.candidate_workload_id,
+            candidate_route_id=cp.candidate_route_id,
+            recovered_from_unknown=recovered_from_unknown,
+            resumed_from_phase=resumed_from_phase,
+            reason="candidate-readiness-timeout-checkpoint-retained",
+        )
+    if not readiness.ready or not readiness.state_compatible:
+        invalidate_cache(cp.service_name)
+        teardown_blocker = teardown_failed_candidate(
+            state=state,
+            gateway=gateway,
+            komodo=komodo,
+            persist_state=persist_state,
+            service_name=cp.service_name,
+            machine=cp.machine,
+            resource=resource,
+            candidate_workload_id=cp.candidate_workload_id,
+            candidate_route_id=cp.candidate_route_id,
+            stack_id=cp.candidate_stack_id,
+            recovered_from_unknown=recovered_from_unknown,
+        )
+        if teardown_blocker is not None:
+            return teardown_blocker
+        fail_reason = (
+            readiness.reason
+            if readiness.reason
+            else ("candidate-not-ready" if not readiness.ready else "state-schema-incompatible")
+        )
+        return ServiceReconcileOutcome(
+            service_name=cp.service_name,
+            machine=cp.machine,
+            action="converge",
+            status="rolled_back_candidate",
+            generation=cp.generation,
+            image=cp.image,
+            workload_id=cp.candidate_workload_id,
+            candidate_route_id=cp.candidate_route_id,
+            recovered_from_unknown=recovered_from_unknown,
+            resumed_from_phase=resumed_from_phase,
+            reason=fail_reason,
+        )
+
+    verified_cp = CutoverCheckpoint(**{**cp.as_dict(), "phase": "verified_candidate"})
+    state.active_cutovers[cp.service_name] = verified_cp
+    persist_state()
+    invalidate_cache(cp.service_name)
+    return complete_cutover_from_checkpoint(
+        verified_cp,
+        state=state,
+        gateway=gateway,
+        komodo=komodo,
+        host_states=host_states,
+        persist_state=persist_state,
+        verified_release=verified_release,
+        approved_rollback=approved_rollback,
+        resumed_from_phase=resumed_from_phase,
+        recovered_from_unknown=recovered_from_unknown,
+    )
 
 
 def build_converge_bundle(
@@ -834,6 +813,7 @@ def build_converge_bundle(
     account: str,
 ) -> tuple[CutoverCheckpoint, dict[str, Any], OperationIntent, KomodoConvergeRequest]:
     """Build checkpoint, intended-effect evidence, OperationIntent, and KomodoConvergeRequest."""
+    external_exposure = copy.deepcopy(plan.external_exposure)
     state_custody: dict[str, Any] = {
         "mode": "fenced-handoff",
         "state_mount_path": "/state",
@@ -855,6 +835,7 @@ def build_converge_bundle(
         "release_id": verified_release.release_id,
         "suite_release_sha256": verified_release.document_sha256,
         "desired_digest": plan.desired_digest,
+        "external_exposure": external_exposure,
         "config": plan.config,
         "config_mounts": list(CONFIG_MOUNTS),
         "volumes": list(plan.volumes),
@@ -888,6 +869,7 @@ def build_converge_bundle(
         predecessor_workload_id=(prior_lkg.workload_id or None) if prior_lkg is not None else None,
         predecessor_stack_id=prior_lkg.stack_id if prior_lkg is not None else None,
         predecessor_route_id=prior_lkg.serving_route_id if prior_lkg is not None else None,
+        external_exposure=external_exposure,
     )
     intent = intent_from_dict(
         {
@@ -922,5 +904,6 @@ def build_converge_bundle(
         state_mount_custody=state_custody,
         readiness_probe=plan.readiness_probe,
         suite_release_sha256=verified_release.document_sha256,
+        external_exposure=external_exposure,
     )
     return checkpoint, intended_effect, intent, converge_req

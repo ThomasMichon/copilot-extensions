@@ -650,6 +650,11 @@ def observe_live_serving_state(
             or route.path_prefix is None
             or route.path_prefix == lkg.path_prefix
         )
+        and (
+            lkg.external_exposure is None
+            or route.external_exposure is None
+            or dict(route.external_exposure) == dict(lkg.external_exposure)
+        )
     )
     if not route_ok:
         return LiveObservationVerdict(

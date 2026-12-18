@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
@@ -34,10 +35,11 @@ from .reconciler_models import (
 )
 from .reconciler_ops import (
     PreflightServicePlan, advance_release_floor, build_converge_bundle,
-    check_release_floor, complete_cutover_from_checkpoint, next_candidate_identity,
-    preflight_service, process_pending_retirements, reconcile_deletion,
-    recover_cross_machine_checkpoint, recover_staged_candidate_checkpoint,
-    resolve_stale_checkpoint, teardown_failed_candidate, topological_service_order,
+    check_release_floor, classify_host_states, complete_cutover_from_checkpoint,
+    next_candidate_identity, preflight_service, process_pending_retirements,
+    reconcile_deletion, recover_cross_machine_checkpoint, recover_pending_activations,
+    recover_staged_candidate_checkpoint, resolve_stale_checkpoint,
+    teardown_failed_candidate, topological_service_order, verify_and_cutover,
 )
 from .suite_release import VerifiedSuiteRelease, resolve_locked_release
 
@@ -423,8 +425,22 @@ class ReconcileEngine:
             vault_grants=plan.vault_grants,
             candidate_only=True,
             workload_id=candidate_workload_id,
+            external_exposure=copy.deepcopy(plan.external_exposure),
         )
-        candidate_route_id = gateway.stage_candidate_route(candidate_spec)
+        try:
+            candidate_route_id = gateway.stage_candidate_route(candidate_spec)
+        except (TimeoutError, KomodoTimeoutError):
+            return ServiceReconcileOutcome(
+                service_name=service_name,
+                machine=machine,
+                action="converge",
+                status="gateway_timeout",
+                generation=next_gen,
+                image=plan.image,
+                workload_id=candidate_workload_id,
+                recovered_from_unknown=recovered_any,
+                reason="gateway-stage-candidate-timeout",
+            )
 
         # Step B: Journal FULL intended effect BEFORE mutating Komodo; serialize per physical resource.
         checkpoint, intended_effect, intent, converge_req = build_converge_bundle(
@@ -550,74 +566,16 @@ class ReconcileEngine:
         resumed_from_phase: str | None = None,
         recovered_from_unknown: bool = False,
     ) -> ServiceReconcileOutcome:
-        """Step C readiness/state-schema verification + candidate teardown on failure + Step D."""
-        _, komodo, _ = self._require_live_adapters()
-        assert cp.candidate_stack_id is not None
-        try:
-            readiness = komodo.verify_candidate_readiness(
-                cp.service_name,
-                machine=cp.machine,
-                resource=resource,
-                stack_id=cp.candidate_stack_id,
-                expected_image=cp.image,
-                expected_state_schema=cp.state_schema_version,
-                compatible_from=cp.compatible_from,
-            )
-        except (KomodoTimeoutError, TimeoutError):
-            return ServiceReconcileOutcome(
-                service_name=cp.service_name,
-                machine=cp.machine,
-                action="converge",
-                status="readiness_timeout",
-                generation=cp.generation,
-                image=cp.image,
-                workload_id=cp.candidate_workload_id,
-                candidate_route_id=cp.candidate_route_id,
-                recovered_from_unknown=recovered_from_unknown,
-                resumed_from_phase=resumed_from_phase,
-                reason="candidate-readiness-timeout-checkpoint-retained",
-            )
-        if not readiness.ready or not readiness.state_compatible:
-            teardown_blocker = self._teardown_failed_candidate(
-                service_name=cp.service_name,
-                machine=cp.machine,
-                resource=resource,
-                candidate_workload_id=cp.candidate_workload_id,
-                candidate_route_id=cp.candidate_route_id,
-                stack_id=cp.candidate_stack_id,
-                recovered_from_unknown=recovered_from_unknown,
-            )
-            if teardown_blocker is not None:
-                return teardown_blocker
-            fail_reason = (
-                readiness.reason
-                if readiness.reason
-                else (
-                    "candidate-not-ready"
-                    if not readiness.ready
-                    else "state-schema-incompatible"
-                )
-            )
-            return ServiceReconcileOutcome(
-                service_name=cp.service_name,
-                machine=cp.machine,
-                action="converge",
-                status="rolled_back_candidate",
-                generation=cp.generation,
-                image=cp.image,
-                workload_id=cp.candidate_workload_id,
-                candidate_route_id=cp.candidate_route_id,
-                recovered_from_unknown=recovered_from_unknown,
-                resumed_from_phase=resumed_from_phase,
-                reason=fail_reason,
-            )
-
-        verified_cp = CutoverCheckpoint(**{**cp.as_dict(), "phase": "verified_candidate"})
-        self.state.active_cutovers[cp.service_name] = verified_cp
-        self._persist_state()
-        return self._complete_cutover_from_checkpoint(
-            verified_cp,
+        gateway, komodo, _ = self._require_live_adapters()
+        return verify_and_cutover(
+            cp,
+            resource=resource,
+            state=self.state,
+            gateway=gateway,
+            komodo=komodo,
             host_states=host_states,
+            persist_state=self._persist_state,
+            invalidate_cache=self.invalidate_observation_cache,
             verified_release=verified_release,
             approved_rollback=approved_rollback,
             resumed_from_phase=resumed_from_phase,
@@ -771,21 +729,31 @@ class ReconcileEngine:
             )
 
         # 5. Classify host reachability (unreachable -> unknown, never absent).
-        all_machines: set[str] = set(compiled_candidate["machines"])
-        if compiled_previous is not None:
-            all_machines.update(compiled_previous["machines"])
-        for lkg in self.state.last_known_good.values():
-            all_machines.add(lkg.machine)
-        for cp in self.state.active_cutovers.values():
-            all_machines.add(cp.machine)
-            if cp.predecessor_machine:
-                all_machines.add(cp.predecessor_machine)
-        for pending in self.state.pending_retirements:
-            all_machines.add(pending.machine)
-        host_states: dict[str, str] = {
-            machine: ("reachable" if self._host_probe.is_reachable(machine) else "unknown")
-            for machine in sorted(all_machines)
-        }
+        host_states = classify_host_states(
+            compiled_candidate=compiled_candidate,
+            compiled_previous=compiled_previous,
+            state=self.state,
+            host_probe=self._host_probe,
+        )
+
+        # 5b. Recover ALL pending activations & re-check floor BEFORE any deletion or deployment!
+        pre_recovered_outcomes: dict[str, ServiceReconcileOutcome] = {}
+        if not dry_run and self.state.active_cutovers:
+            gateway, komodo, _ = self._require_live_adapters()
+            approved_rollback, pre_recovered_outcomes = recover_pending_activations(
+                state=self.state,
+                gateway=gateway,
+                komodo=komodo,
+                host_states=host_states,
+                persist_state=self._persist_state,
+                invalidate_cache=self.invalidate_observation_cache,
+                preflight_plans=preflight_plans,
+                verified_release=verified_release,
+                source_revision=admission.decision.source_revision,
+                rollback_approval=rollback_approval,
+                trusted_approver_keys=approver_keys,
+                approved_rollback=approved_rollback,
+            )
 
         outcomes: list[ServiceReconcileOutcome] = []
 
@@ -800,6 +768,9 @@ class ReconcileEngine:
             - set(cand_services)
         )
         for svc_name in removed_names:
+            if svc_name in pre_recovered_outcomes:
+                outcomes.append(pre_recovered_outcomes[svc_name])
+                continue
             self.invalidate_observation_cache(svc_name)
             outcomes.append(
                 reconcile_deletion(
@@ -842,6 +813,9 @@ class ReconcileEngine:
             return approved_rollback
 
         for svc_name in topological_service_order(cand_services):
+            if svc_name in pre_recovered_outcomes:
+                outcomes.append(pre_recovered_outcomes[svc_name])
+                continue
             outcomes.append(
                 self._reconcile_service(
                     preflight_plans[svc_name],
