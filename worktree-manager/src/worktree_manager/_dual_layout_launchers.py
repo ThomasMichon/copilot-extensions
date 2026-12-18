@@ -390,6 +390,19 @@ def render_slot_runner(
         "                obj = getattr(obj, attr)\n"
         '            return ".".join([cur.id, *reversed(parts)]), obj\n'
         "    return None\n\n\n"
+        "def _bind_local_assign(target: ast.expr, value: ast.expr | None, bound: dict[str, object]) -> None:\n"
+        "    if not isinstance(target, ast.Name):\n"
+        "        return\n"
+        "    if isinstance(value, ast.Lambda):\n"
+        "        bound[target.id] = lambda: None\n"
+        "    elif isinstance(value, (ast.Constant, ast.List, ast.Dict, ast.Set, ast.Tuple)):\n"
+        "        bound[target.id] = 0\n"
+        "    elif value is not None:\n"
+        "        resolved = _resolve_bound_target(value, bound)\n"
+        "        if resolved is not None:\n"
+        "            bound[target.id] = resolved[1]\n"
+        "        else:\n"
+        "            bound.pop(target.id, None)\n\n\n"
         "def _validate_ast_stmts(stmts, bound: dict[str, object], import_name: str) -> None:\n"
         "    for node in stmts:\n"
         "        if isinstance(node, ast.Import):\n"
@@ -404,12 +417,24 @@ def render_slot_runner(
         '                if alias.name == "*":\n'
         "                    continue\n"
         '                bound[alias.asname or alias.name] = getattr(im, alias.name) if hasattr(im, alias.name) else importlib.import_module(f"{im.__name__}.{alias.name}")\n'
+        "        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):\n"
+        "            bound[node.name] = lambda: None\n"
+        "        elif isinstance(node, ast.Assign):\n"
+        "            for target in node.targets:\n"
+        "                _bind_local_assign(target, node.value, bound)\n"
+        "        elif isinstance(node, ast.AnnAssign):\n"
+        "            _bind_local_assign(node.target, node.value, bound)\n"
         "        elif isinstance(node, ast.If) and _is_main_guard(node.test):\n"
         "            _validate_ast_stmts(node.body, bound, import_name)\n"
-        "        elif isinstance(node, ast.Raise) and isinstance(node.exc, ast.Call) and node.exc.args and isinstance(node.exc.args[0], ast.Call):\n"
-        "            resolved = _resolve_bound_target(node.exc.args[0].func, bound)\n"
-        "            if resolved is not None and not callable(resolved[1]):\n"
-        '                raise RuntimeError(f"Executable module fallback {import_name}.__main__ target {resolved[0]!r} is not callable")\n'
+        "        elif isinstance(node, ast.Raise):\n"
+        "            exc = node.exc\n"
+        "            is_sys_exit = (isinstance(exc, ast.Call) and isinstance(exc.func, ast.Name) and exc.func.id == 'SystemExit') or (isinstance(exc, ast.Name) and exc.id == 'SystemExit')\n"
+        "            if not is_sys_exit:\n"
+        '                raise RuntimeError(f"Executable module fallback {import_name}.__main__ unconditionally raises at top level")\n'
+        "            if isinstance(exc, ast.Call) and exc.args and isinstance(exc.args[0], ast.Call):\n"
+        "                resolved = _resolve_bound_target(exc.args[0].func, bound)\n"
+        "                if resolved is not None and not callable(resolved[1]):\n"
+        '                    raise RuntimeError(f"Executable module fallback {import_name}.__main__ target {resolved[0]!r} is not callable")\n'
         "        elif isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):\n"
         "            call = node.value\n"
         "            target_call = call.args[0] if (isinstance(call.func, ast.Attribute) and call.func.attr == 'exit' and call.args and isinstance(call.args[0], ast.Call)) else call\n"
@@ -428,14 +453,6 @@ def render_slot_runner(
         '        raise RuntimeError(f"Executable module fallback {import_name}.__main__ origin is missing: {origin}")\n'
         '    tree = ast.parse(origin_path.read_text(encoding="utf-8"), filename=origin)\n'
         '    compile(tree, origin, "exec")\n'
-        "    top_exit = any((isinstance(n, ast.Raise) and isinstance(n.exc, ast.Call) and isinstance(n.exc.func, ast.Name) and n.exc.func.id == 'SystemExit') or (isinstance(n, ast.Expr) and isinstance(n.value, ast.Call) and isinstance(n.value.func, ast.Attribute) and n.value.func.attr == 'exit') for n in tree.body)\n"
-        "    if not top_exit:\n"
-        '        main_mod = importlib.import_module(f"{import_name}.__main__")\n'
-        "        mod_bound = dict(vars(main_mod))\n"
-        "        for node in tree.body:\n"
-        "            if isinstance(node, ast.If) and _is_main_guard(node.test):\n"
-        "                _validate_ast_stmts(node.body, mod_bound, import_name)\n"
-        "        return\n"
         "    _validate_ast_stmts(tree.body, {}, import_name)\n\n\n"
         "def main(argv: list[str] | None = None) -> object:\n"
         "    args = list(sys.argv[1:] if argv is None else argv)\n"

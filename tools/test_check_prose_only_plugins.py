@@ -752,6 +752,96 @@ def test_materialize_main_materializes_installer_engine_for_undeclared_app(tmp_p
     ).read_text(encoding="utf-8")
 
 
+def test_prose_only_guard_rejects_self_referential_and_cyclic_packaged_asset_src(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    guard = _load_guard()
+    plugin = tmp_path / "plugins/legacy"
+    (plugin / "src/legacy").mkdir(parents=True)
+    (plugin / "src/legacy/__init__.py").write_text("LEGACY = 1\n", encoding="utf-8")
+    (plugin / "pyproject.toml").write_text(
+        '[project]\nname = "legacy"\nversion = "0.1.0"\n', encoding="utf-8",
+    )
+    baseline_path = tmp_path / "baseline.json"
+    guard.write_baseline(baseline_path, {
+        "plugins/legacy/pyproject.toml": "pyproject",
+        "plugins/legacy/src": "src",
+    })
+
+    # Case 1: Self-referential packaged-assets.json naming itself as canonicalDir MUST be rejected!
+    new_rt_src = plugin / "scripts/new-runtime/src"
+    new_rt_src.mkdir(parents=True)
+    (new_rt_src / "new.py").write_text("SNEAKY = True\n", encoding="utf-8")
+    (plugin / "packaged-assets.json").write_text(
+        json.dumps({
+            "schema": "copilot-extensions.packaged-assets",
+            "version": 2,
+            "groups": [
+                {
+                    "canonicalDir": "plugins/legacy/scripts/new-runtime",
+                    "payloadDir": "scripts/new-runtime",
+                    "files": ["src/new.py"],
+                }
+            ],
+        }),
+        encoding="utf-8",
+    )
+    assert guard.main(["--root", str(tmp_path), "--baseline", str(baseline_path), "--no-base"]) == 1
+    assert "plugins/legacy/scripts/new-runtime/src" in capsys.readouterr().err
+
+    # Case 2: Cyclic A <-> B unbaselined plugin src/ references MUST BOTH be rejected!
+    shutil.rmtree(plugin / "scripts/new-runtime")
+    (plugin / "scripts/a/src").mkdir(parents=True)
+    (plugin / "scripts/b/src").mkdir(parents=True)
+    (plugin / "scripts/a/src/mod.py").write_text("CYCLE = 1\n", encoding="utf-8")
+    (plugin / "scripts/b/src/mod.py").write_text("CYCLE = 1\n", encoding="utf-8")
+    (plugin / "packaged-assets.json").write_text(
+        json.dumps({
+            "schema": "copilot-extensions.packaged-assets",
+            "version": 2,
+            "groups": [
+                {
+                    "canonicalDir": "plugins/legacy/scripts/b",
+                    "payloadDir": "scripts/a",
+                    "files": ["src/mod.py"],
+                },
+                {
+                    "canonicalDir": "plugins/legacy/scripts/a",
+                    "payloadDir": "scripts/b",
+                    "files": ["src/mod.py"],
+                },
+            ],
+        }),
+        encoding="utf-8",
+    )
+    assert guard.main(["--root", str(tmp_path), "--baseline", str(baseline_path), "--no-base"]) == 1
+    err = capsys.readouterr().err
+    assert "plugins/legacy/scripts/a/src" in err
+    assert "plugins/legacy/scripts/b/src" in err
+
+    # Case 3: Copying from an independently baselined plugin src/ tree (e.g. agent-bridge pattern) PASSES!
+    shutil.rmtree(plugin / "scripts/a")
+    shutil.rmtree(plugin / "scripts/b")
+    (plugin / "scripts/mirror/src/legacy").mkdir(parents=True)
+    shutil.copy2(plugin / "src/legacy/__init__.py", plugin / "scripts/mirror/src/legacy/__init__.py")
+    (plugin / "packaged-assets.json").write_text(
+        json.dumps({
+            "schema": "copilot-extensions.packaged-assets",
+            "version": 2,
+            "groups": [
+                {
+                    "canonicalDir": "plugins/legacy/src/legacy",
+                    "payloadDir": "scripts/mirror/src/legacy",
+                    "files": ["__init__.py"],
+                }
+            ],
+        }),
+        encoding="utf-8",
+    )
+    assert guard.main(["--root", str(tmp_path), "--baseline", str(baseline_path), "--no-base"]) == 0
+
+
+
 
 
 

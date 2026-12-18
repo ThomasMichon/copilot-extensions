@@ -5147,6 +5147,107 @@ def test_standalone_fleet_manager_preserves_command_and_legacy_rollback_module_n
     assert "fm-v1:1.0.0" in proc1.stdout
 
 
+# ── Review Round 14 regression (Finding 2) ───────────────────────────────
+
+
+def test_unguarded_main_call_does_not_execute_during_replacement_or_legacy_rollback_probe(
+    tmp_path: Path,
+) -> None:
+    """Round 14 Finding 2: a module-only package whose `__main__.py` ends with unguarded
+    `main()` MUST NOT execute `main()` during readiness probing in either dual-layout
+    replacement or legacy rollback (no side-effect sentinel written before real invocation)."""
+    import hashlib as _hashlib
+    import json as _json
+
+    sentinel = tmp_path / "unguarded-main-executed.sentinel"
+
+    # Part A: Dual-layout replacement with unguarded `main()` in __main__.py.
+    src_a = tmp_path / "src-a"
+    pkg_a = src_a / "apps" / "dispatch"
+    (pkg_a / "src" / "agent_dispatch").mkdir(parents=True)
+    (pkg_a / "src" / "agent_dispatch" / "__init__.py").write_text("PACKAGE_OK = True\n", encoding="utf-8")
+    (pkg_a / "src" / "agent_dispatch" / "cli.py").write_text(
+        "from pathlib import Path\n"
+        f"SENTINEL = Path({str(sentinel)!r})\n"
+        "def main() -> int:\n"
+        "    SENTINEL.write_text('EXECUTED', encoding='utf-8')\n"
+        "    print('unguarded-cli-ran')\n"
+        "    return 0\n",
+        encoding="utf-8",
+    )
+    (pkg_a / "src" / "agent_dispatch" / "__main__.py").write_text(
+        "from agent_dispatch.cli import main\n"
+        "main()\n",
+        encoding="utf-8",
+    )
+    (pkg_a / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["hatchling"]\nbuild-backend = "hatchling.build"\n'
+        '[project]\nname = "agent-dispatch"\nversion = "1.0.0"\n'
+        '[tool.hatch.build.targets.wheel]\npackages = ["src/agent_dispatch"]\n',
+        encoding="utf-8",
+    )
+
+    rt_a = tmp_path / "rt-a" / ".agent-dispatch"
+    bin_a = tmp_path / "bin-a"
+    res_a = dual_layout.replace_domain_runtime(src_a, "agent-dispatch", rt_a, bin_a)
+    assert dual_layout.slot_is_complete(rt_a, res_a.slot_id)
+    assert not sentinel.exists(), "readiness probe executed unguarded main() during replacement!"
+
+    # Actual launch via binstub DOES run main() and write the sentinel.
+    proc_a = _run_host_binstub(bin_a, "agent-dispatch")
+    assert proc_a.returncode == 0, proc_a.stderr
+    assert "unguarded-cli-ran" in proc_a.stdout
+    assert sentinel.is_file()
+    sentinel.unlink()
+
+    # Part B: Legacy rollback with unguarded `main()` in __main__.py MUST NOT execute main()!
+    rt_b = tmp_path / "rt-b" / ".agent-dispatch"
+    bin_b = tmp_path / "bin-b"
+    legacy_slot_id = "1.0.0"
+    legacy_slot = rt_b / "versions" / legacy_slot_id
+
+    resolved_a = dual_layout.resolve_domain_source(src_a, "agent-dispatch")
+    assert resolved_a is not None
+    _dual_layout_fs.copy_ordinary_tree(resolved_a.path, legacy_slot)
+    _dual_layout_runtime.build_slot_runtime(
+        legacy_slot, resolved_a, "agent-dispatch", _dual_layout_runtime.host_platform(),
+    )
+    shutil.rmtree(legacy_slot / ".runtime-bootstrap", ignore_errors=True)
+    for hook in (legacy_slot / ".venv").rglob("_dual_layout_slot_lease.*"):
+        hook.unlink()
+    if os.name == "nt":
+        (legacy_slot / ".venv" / "Scripts" / "agent-dispatch.cmd").unlink(missing_ok=True)
+    (legacy_slot / "pyproject.toml").unlink()
+    (legacy_slot / dual_layout.COMPLETE_MARKER).write_text(
+        _json.dumps({
+            "version": legacy_slot_id,
+            "completed_at": "2026-01-01T00:00:00Z",
+            "pid": os.getpid(),
+            "payload_hash": _hashlib.sha256(b"unguarded-legacy-1.0.0").hexdigest(),
+        }),
+        encoding="utf-8",
+    )
+    (rt_b / dual_layout.CURRENT_MARKER).write_text(f"{legacy_slot_id}\n", encoding="utf-8")
+
+    v2_src = tmp_path / "v2-src"
+    _make_package(v2_src, "apps/dispatch", name="agent-dispatch", version="2.0.0", marker="v2")
+    dual_layout.replace_domain_runtime(v2_src, "agent-dispatch", rt_b, bin_b)
+    assert not sentinel.exists()
+
+    rolled = dual_layout.rollback_domain_runtime("agent-dispatch", rt_b, bin_b)
+    assert rolled.restored_slot == legacy_slot_id
+    assert not sentinel.exists(), "legacy rollback probe executed unguarded main()!"
+
+    # And unguarded call to a non-callable main() MUST still be rejected!
+    installed_pkgs = list((legacy_slot / ".venv").rglob("site-packages/agent_dispatch"))
+    assert installed_pkgs
+    (installed_pkgs[0] / "cli.py").write_text("main = 999\n", encoding="utf-8")
+    dual_layout.replace_domain_runtime(v2_src, "agent-dispatch", rt_b, bin_b)
+    with pytest.raises(RuntimeError, match="not callable"):
+        dual_layout.rollback_domain_runtime("agent-dispatch", rt_b, bin_b)
+
+
+
 
 
 

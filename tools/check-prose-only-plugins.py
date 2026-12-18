@@ -539,26 +539,38 @@ def _declared_packaged_asset_src_paths(
                     continue
                 src_file = root / canonical_rel / rel_file
                 dst_file = plugin_dir / payload_rel / rel_file
-                src_rels = _ancestor_src_rels(dst_file)
+                src_rels = [rel for rel in _ancestor_src_rels(dst_file) if rel not in effective]
                 if not src_rels:
                     continue
+                src_resolved: Path | None = None
                 try:
+                    src_resolved = src_file.resolve()
+                    dst_resolved = dst_file.resolve()
                     src_ok = (
                         not _is_link_or_reparse(src_file)
-                        and src_file.resolve().is_relative_to(root_resolved)
+                        and src_resolved.is_relative_to(root_resolved)
                         and not _is_link_or_reparse(dst_file)
-                        and dst_file.resolve().is_relative_to(plugin_resolved)
+                        and dst_resolved.is_relative_to(plugin_resolved)
+                        and src_resolved != dst_resolved
                     )
-                except OSError:
+                    if src_ok:
+                        src_rel_posix = src_file.relative_to(root).as_posix()
+                        if src_rel_posix.startswith("plugins/"):
+                            src_ancestors = _ancestor_src_rels(src_file)
+                            src_ok = bool(src_ancestors) and all(anc in effective for anc in src_ancestors)
+                except (OSError, ValueError):
                     src_ok = False
-                if not src_ok:
+                if not src_ok or src_resolved is None:
                     invalid_src.update(src_rels)
                     continue
                 for src_rel in src_rels:
+                    if src_resolved.is_relative_to((root / src_rel).resolve()):
+                        invalid_src.add(src_rel)
+                        continue
                     rel_under_src = dst_file.relative_to(root / src_rel).as_posix()
                     bucket = declared_by_src.setdefault(src_rel, {})
                     prior = bucket.get(rel_under_src)
-                    if prior is not None and prior.resolve() != src_file.resolve():
+                    if prior is not None and prior.resolve() != src_resolved:
                         invalid_src.add(src_rel)
                     else:
                         bucket[rel_under_src] = src_file
