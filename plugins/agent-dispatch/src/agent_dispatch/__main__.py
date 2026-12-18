@@ -368,8 +368,16 @@ def _client(
     from .client_authority import client_authority
 
     authority = client_authority(args)
+    if control_only:
+        from .client_control import preview_control_source
+
+        control = preview_control_source(
+            args, url, authority=authority, shared_url=shared_url(),
+            local=client_control_token, shared=shared_control_token,
+        )
+        return DispatchClient(url, token=None, control_token=control)
     use_shared_control = bool(getattr(args, "shared", False)) or authority == "central" or (
-        not control_only and authority == "legacy" and shared_url() is not None and url == shared_url()
+        authority == "legacy" and shared_url() is not None and url == shared_url()
     )
     control = None if read_only else control_token_source(
         args, shared_control_token if use_shared_control else client_control_token,

@@ -17,6 +17,8 @@ import threading
 from collections.abc import Callable
 from typing import Any, cast
 
+from .client_errors import DispatchError
+
 #: A resolved control bearer, a zero-argument resolver deferred until first
 #: use, or ``None`` for no control authority.
 ControlTokenSource = str | Callable[[], str | None] | None
@@ -40,6 +42,25 @@ def control_token_source(
     if not os.environ.get(direct_var) and os.environ.get(direct_var + "_COMMAND"):
         return resolve
     return resolve()
+
+
+def preview_control_source(
+    args: object, url: str, *, authority: str, shared_url: str | None,
+    local: Callable[[], str | None], shared: Callable[[], str | None],
+) -> ControlTokenSource:
+    """Resolve the control credential only for its configured destination."""
+    if authority == "central" or (
+        authority != "local" and shared_url and url.rstrip("/") == shared_url.rstrip("/")
+    ):
+        return control_token_source(args, shared, shared=True)
+    if authority == "local" or (
+        authority == "legacy" and not os.environ.get("AGENT_DISPATCH_URL")
+    ):
+        return control_token_source(args, local)
+    explicit = getattr(args, "control_token", None)
+    if isinstance(explicit, str) and explicit:
+        return explicit
+    raise DispatchError(403, "a pinned preview URL requires an explicit control credential")
 
 
 class LazyControlTokenMixin:

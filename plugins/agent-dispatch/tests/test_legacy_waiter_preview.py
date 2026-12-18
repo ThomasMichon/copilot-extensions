@@ -137,7 +137,7 @@ def test_preview_does_not_interpret_pending_or_unqualified_settlement_as_a_recei
             assert "recorded execution custody must be verified" in result["dispatch_refusals"][0]
 
 
-@pytest.mark.parametrize("authority", ["central", "legacy", "legacy-override"])
+@pytest.mark.parametrize("authority", ["central", "legacy", "legacy-override", "shared-override"])
 def test_control_only_cli_uses_same_authority_for_discovery_and_preview(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
     authority: str,
@@ -147,16 +147,25 @@ def test_control_only_cli_uses_same_authority_for_discovery_and_preview(
     shared = "http://central.invalid"
     local = "http://local.invalid"
     override = "http://pinned.invalid"
-    expected_url = {"central": shared, "legacy": local, "legacy-override": override}[authority]
+    endpoints = {
+        "central": shared, "legacy": local, "legacy-override": override, "shared-override": shared,
+    }
+    expected_url = endpoints[authority]
     monkeypatch.setattr(cli, "shared_url", lambda: shared)
-    if authority == "legacy-override":
-        monkeypatch.setenv("AGENT_DISPATCH_URL", override)
+    if authority in {"legacy-override", "shared-override"}:
+        monkeypatch.setenv("AGENT_DISPATCH_URL", expected_url + "/")
+        expected_url += "/"
     else:
         monkeypatch.setattr(cli, "client_url", lambda **_kwargs: local)
     monkeypatch.setattr(cli, "shared_token", lambda: pytest.fail("ordinary data token fetched"))
     monkeypatch.setattr(
         cli, "has_live_local_coordinator", lambda: pytest.fail("ordinary local health probe used"),
     )
+    if authority == "shared-override":
+        monkeypatch.setattr(cli, "shared_control_token", lambda: CONTROL_TOKEN)
+        monkeypatch.setattr(
+            cli, "client_control_token", lambda: pytest.fail("local control credential fetched"),
+        )
     with TestClient(create_app(queue, token=TOKEN, control_token=CONTROL_TOKEN)) as server:
         authority_env = "central" if authority == "central" else ""
         monkeypatch.setenv("AGENT_DISPATCH_TASK_AUTHORITY", authority_env)
@@ -172,9 +181,14 @@ def test_control_only_cli_uses_same_authority_for_discovery_and_preview(
             return DispatchClient(url, transport=httpx.MockTransport(send), **kwargs)
 
         monkeypatch.setattr(cli, "DispatchClient", client)
+        if authority == "legacy-override":
+            with pytest.raises(DispatchError, match="pinned preview URL"):
+                _cmd_legacy_waiter_preview(Namespace(
+                    task_id=task, generation=1, owner_ref=OWNER, original_receipt=None,
+                ))
         assert _cmd_legacy_waiter_preview(Namespace(
             task_id=task, generation=1, owner_ref=OWNER, original_receipt=None,
-            control_token=CONTROL_TOKEN,
+            control_token=None if authority == "shared-override" else CONTROL_TOKEN,
         )) == 0
         with pytest.raises(DispatchError) as rejected:
             _cmd_legacy_waiter_preview(Namespace(
