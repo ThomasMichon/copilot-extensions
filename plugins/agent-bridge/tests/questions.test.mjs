@@ -501,3 +501,67 @@ test("poll failure clears empty-poll cooldown and capability cache for immediate
   assert.equal(polls, 3);
   assert.equal(PENDING_QUESTIONS_SIDECAR, "agent-bridge-pending-questions.json");
 });
+
+test("recovery preserves pending sidecar across assistant.turn_end and >2 MiB truncated transcript tail", async () => {
+  const root = mkdtempSync(join(tmpdir(), "ab-q-trunc-"));
+  const sid = "native-trunc-1";
+  const dir = join(root, sid);
+  mkdirSync(dir, { recursive: true });
+  try {
+    // Case 1: assistant.turn_end while ask_user is still open must NOT prune the sidecar.
+    writeFileSync(
+      join(dir, "events.jsonl"),
+      [
+        JSON.stringify({ type: "tool.execution_start", data: { toolCallId: "tool-1", toolName: "ask_user", arguments: { message: "Still waiting" } } }),
+        JSON.stringify({ type: "assistant.turn_end", data: {} }),
+      ].join("\n") + "\n",
+      "utf-8",
+    );
+    const first = new PendingQuestions({ stateRoot: root });
+    first.observe({ type: "tool.execution_start", data: { toolCallId: "tool-1", toolName: "ask_user" } }, sid);
+    first.observe({
+      type: "elicitation.requested",
+      data: { requestId: "req-turn-end", toolCallId: "tool-1", message: "Still waiting" },
+    }, sid);
+    await first.persist();
+
+    const afterTurnEnd = new PendingQuestions({ stateRoot: root });
+    await afterTurnEnd.ensureHydrated(sid);
+    assert.deepEqual([...afterTurnEnd.pending.keys()], ["req-turn-end"]);
+
+    // Case 2: >2 MiB of later non-closing events pushes tool.execution_start outside the tail;
+    // sidecar must remain preserved (not pruned) until positive closure evidence appears.
+    const fillerLine = JSON.stringify({
+      type: "session.warning",
+      data: { message: "x".repeat(4000) },
+    }) + "\n";
+    writeFileSync(
+      join(dir, "events.jsonl"),
+      JSON.stringify({ type: "tool.execution_start", data: { toolCallId: "tool-1", toolName: "ask_user", arguments: { message: "Still waiting" } } })
+        + "\n" + fillerLine.repeat(600),
+      "utf-8",
+    );
+    const afterTruncation = new PendingQuestions({ stateRoot: root });
+    await afterTruncation.ensureHydrated(sid);
+    assert.deepEqual([...afterTruncation.pending.keys()], ["req-turn-end"]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("apply rechecks ownership and deadline after persisting before calling native RPC", async () => {
+  const f = fixture();
+  let current = true;
+  let clock = 10_000;
+  f.control.body.expires_at = 20;
+  f.questions.persist = async () => {
+    current = false;
+    clock = 30_000;
+  };
+  const outcome = await f.questions.apply(f.control, f.session, {
+    isCurrent: () => current,
+    now: () => clock,
+  });
+  assert.equal(outcome.state, "rejected");
+  assert.equal(f.calls.length, 0);
+});

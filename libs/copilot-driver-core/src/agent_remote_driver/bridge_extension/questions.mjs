@@ -80,6 +80,7 @@ async function readTranscriptRecoveryState(sessionDir) {
   const openAskUsers = new Map();
   const completedToolCallIds = new Set();
   const recordedRequestIds = new Set();
+  let sawSessionClear = false;
   const lines = text.split(/\r?\n/);
   const firstIndex = seeked ? 1 : 0;
   for (let i = firstIndex; i < lines.length; i++) {
@@ -93,8 +94,9 @@ async function readTranscriptRecoveryState(sessionDir) {
     }
     if (!event || typeof event !== "object" || isSubAgentEvent(event)) continue;
     const data = event.data && typeof event.data === "object" ? event.data : {};
-    if (["assistant.turn_end", "abort", "session.idle", "assistant.idle", "session.shutdown"].includes(event.type)) {
+    if (["abort", "session.idle", "assistant.idle", "session.shutdown"].includes(event.type)) {
       openAskUsers.clear();
+      sawSessionClear = true;
       continue;
     }
     if (event.type === "tool.execution_start" && data.toolName === "ask_user"
@@ -128,7 +130,7 @@ async function readTranscriptRecoveryState(sessionDir) {
       recordedRequestIds.add(data.requestId);
     }
   }
-  return { openAskUsers, completedToolCallIds, recordedRequestIds };
+  return { openAskUsers, completedToolCallIds, recordedRequestIds, truncated: seeked, sawSessionClear };
 }
 
 async function readJournalRequests(sessionDir, sessionId, openAskUsers, excludedRequestIds) {
@@ -145,34 +147,43 @@ async function readJournalRequests(sessionDir, sessionId, openAskUsers, excluded
   let filesScanned = 0;
 
   async function scanDir(dir, depth) {
+    if (bestByToolCall.size >= openAskUsers.size || filesScanned >= MAX_JOURNAL_FILES) return;
     let entries;
     try {
       entries = await readdir(dir, { withFileTypes: true });
     } catch {
       return;
     }
-    let subdirs = 0;
+    const subdirs = [];
+    const files = [];
     for (const entry of entries) {
-      if (filesScanned >= MAX_JOURNAL_FILES) return;
       if (entry.isSymbolicLink()) continue;
       const full = join(dir, entry.name);
       if (entry.isDirectory()) {
-        if (depth < 1 && subdirs < MAX_JOURNAL_SUBDIRS) {
-          subdirs++;
-          await scanDir(full, depth + 1);
+        if (depth < 1) {
+          try {
+            const info = await lstat(full);
+            if (info.isDirectory() && !info.isSymbolicLink()) {
+              subdirs.push({ full, mtime: Number.isFinite(info.mtimeMs) ? info.mtimeMs : 0 });
+            }
+          } catch { /* ignore */ }
         }
-        continue;
+      } else if (entry.isFile() && entry.name.endsWith(".json")) {
+        try {
+          const info = await lstat(full);
+          if (info.isFile() && !info.isSymbolicLink() && info.size <= MAX_JOURNAL_FILE_BYTES) {
+            files.push({ full, mtime: Number.isFinite(info.mtimeMs) ? info.mtimeMs : 0 });
+          }
+        } catch { /* ignore */ }
       }
-      if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
+    }
+    // Scan newest files and turn subdirectories first so the active parked turn is prioritized.
+    files.sort((a, b) => b.mtime - a.mtime);
+    subdirs.sort((a, b) => b.mtime - a.mtime);
+    for (const file of files) {
+      if (bestByToolCall.size >= openAskUsers.size || filesScanned >= MAX_JOURNAL_FILES) return;
       filesScanned++;
-      let fileInfo;
-      try {
-        fileInfo = await lstat(full);
-        if (!fileInfo.isFile() || fileInfo.isSymbolicLink() || fileInfo.size > MAX_JOURNAL_FILE_BYTES) continue;
-      } catch {
-        continue;
-      }
-      const raw = await readBoundedFile(full, MAX_JOURNAL_FILE_BYTES);
+      const raw = await readBoundedFile(file.full, MAX_JOURNAL_FILE_BYTES);
       if (!raw) continue;
       let record;
       try {
@@ -187,10 +198,13 @@ async function readJournalRequests(sessionDir, sessionId, openAskUsers, excluded
       if (excludedRequestIds.has(record.requestId)) continue;
       if (typeof record.toolCallId !== "string" || !openAskUsers.has(record.toolCallId)) continue;
       const prev = bestByToolCall.get(record.toolCallId);
-      const mtime = Number.isFinite(fileInfo.mtimeMs) ? fileInfo.mtimeMs : 0;
-      if (!prev || mtime >= prev.mtime) {
-        bestByToolCall.set(record.toolCallId, { record, mtime });
+      if (!prev || file.mtime >= prev.mtime) {
+        bestByToolCall.set(record.toolCallId, { record, mtime: file.mtime });
       }
+    }
+    for (const sub of subdirs.slice(0, MAX_JOURNAL_SUBDIRS)) {
+      if (bestByToolCall.size >= openAskUsers.size || filesScanned >= MAX_JOURNAL_FILES) return;
+      await scanDir(sub.full, depth + 1);
     }
   }
 
@@ -304,9 +318,21 @@ export class PendingQuestions {
     const run = (async () => {
       do {
         this._persistAgain = false;
+        // Capture and serialize the session snapshot synchronously before any
+        // await so a rollover mid-I/O cannot cross-write another session's data.
         const sid = this.sessionId;
         const dir = this._sessionDir(sid);
         if (!dir) return;
+        const answerable = [...this.pending.values()].filter((q) => q.answerable);
+        const resolvedIds = [...this.resolved];
+        const isEmpty = answerable.length === 0 && resolvedIds.length === 0;
+        const payload = isEmpty ? null : JSON.stringify({
+          schema_version: PENDING_QUESTIONS_SCHEMA_VERSION,
+          session_id: sid,
+          updated_at: Date.now() / 1000,
+          requests: answerable,
+          resolved_request_ids: resolvedIds,
+        });
         let dirInfo;
         try {
           dirInfo = await lstat(dir);
@@ -315,18 +341,10 @@ export class PendingQuestions {
           return;
         }
         const sidecar = join(dir, PENDING_QUESTIONS_SIDECAR);
-        const answerable = [...this.pending.values()].filter((q) => q.answerable);
-        if (answerable.length === 0 && this.resolved.length === 0) {
+        if (isEmpty) {
           await unlink(sidecar).catch(() => {});
           continue;
         }
-        const payload = JSON.stringify({
-          schema_version: PENDING_QUESTIONS_SCHEMA_VERSION,
-          session_id: sid,
-          updated_at: Date.now() / 1000,
-          requests: answerable,
-          resolved_request_ids: [...this.resolved],
-        });
         const tmp = join(dir, `${PENDING_QUESTIONS_SIDECAR}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`);
         try {
           await writeFile(tmp, payload, { encoding: "utf-8", mode: 0o600 });
@@ -421,8 +439,13 @@ export class PendingQuestions {
           continue;
         }
         if (transcript) {
-          if (!q.tool_call_id || transcript.completedToolCallIds.has(q.tool_call_id)
-            || !transcript.openAskUsers.has(q.tool_call_id)) {
+          const explicitlyClosed = (q.tool_call_id && transcript.completedToolCallIds.has(q.tool_call_id))
+            || transcript.recordedRequestIds.has(q.request_id);
+          const clearedWithoutReopen = transcript.sawSessionClear
+            && !(q.tool_call_id && transcript.openAskUsers.has(q.tool_call_id));
+          const missingFromCompleteTranscript = !transcript.truncated
+            && (!q.tool_call_id || !transcript.openAskUsers.has(q.tool_call_id));
+          if (explicitlyClosed || clearedWithoutReopen || missingFromCompleteTranscript) {
             mutated = true;
             continue;
           }
@@ -577,6 +600,10 @@ export class PendingQuestions {
     this.pending.delete(body.request_id);
     this._markResolved(body.request_id);
     await this.persist().catch(() => {});
+    if (body.session_id !== this.sessionId || body.generation !== this.generation
+      || !isCurrent() || now() / 1000 >= body.expires_at) {
+      return ack("rejected", "native session, generation or answer deadline changed");
+    }
     try {
       const result = await session.rpc.ui[method](response);
       const outcome = result?.success === true
