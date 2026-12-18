@@ -238,3 +238,83 @@ def test_dispatch_route_publication_serializes_with_publication_lease(
     assert publication_lease.ordinary_selection_matches(install_root, "0.4.0.dev9") == (False, "0.4.1-dev3")
     (install_root / "current-version").write_bytes(b"\xff\xfe")
     assert publication_lease.ordinary_selection_matches(install_root, "0.4.1.dev3")[0] is False
+
+    # Canonical versioned_runtime.py returning slot_python() -> None falls back to LKG
+    # cleanly instead of raising AttributeError.
+    scripts_dir = install_root / "scripts"
+    scripts_dir.mkdir(exist_ok=True)
+    (scripts_dir / "versioned_runtime.py").write_text(
+        "from pathlib import Path\n"
+        "def is_complete(root, name):\n"
+        "    return name in ('0.4.2-dev1', '0.4.1-dev3')\n"
+        "def slot_python(root, name):\n"
+        f"    return Path({str(lkg_python)!r}) if name == '0.4.1-dev3' else None\n",
+        encoding="utf-8",
+    )
+    (install_root / "current-version").write_text("0.4.2-dev1\n", encoding="utf-8")
+    (install_root / "last-known-good").write_text("0.4.1-dev3\n", encoding="utf-8")
+    assert publication_lease._slot_is_usable(install_root, "0.4.2-dev1") is False
+    assert publication_lease._slot_is_usable(install_root, "0.4.1-dev3") is True
+    assert publication_lease.ordinary_selection_matches(install_root, "0.4.1.dev3") == (True, "0.4.1-dev3")
+
+
+def test_ordinary_deploy_cutover_coordinates_route_publication_under_publication_lease(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ordinary deploy/_cutover wraps CutoverOrchestrator routing with LeaseCoordinatedRouting."""
+    from collections.abc import Iterator
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    import zdd.breadcrumb as zdd_breadcrumb
+    import zdd.cutover as zdd_cutover
+    from zdd import routing
+    from agent_dispatch import __version__ as dispatch_version
+    from agent_dispatch import publication_lease
+
+    install_root = tmp_path / "install"
+    routing_root = tmp_path / "routing"
+    install_root.mkdir()
+    routing_root.mkdir()
+    (install_root / "current-version").write_text(dispatch_version + "\n", encoding="utf-8")
+    routing.publish_active(routing_root, bind="127.0.0.1", port=41000, pid=101, version="old")
+    monkeypatch.setenv("AGENT_DISPATCH_INSTALL_DIR", str(install_root))
+    monkeypatch.setenv("AGENT_DISPATCH_HOME", str(install_root))
+    monkeypatch.setenv("AGENT_DISPATCH_ROUTING_DIR", str(routing_root))
+    monkeypatch.setattr(dispatch_config, "client_token", lambda: None)
+    monkeypatch.setattr(zdd_breadcrumb, "recover_stale_cutover", lambda *a, **k: {"recovered": False})
+    monkeypatch.setattr(zdd_breadcrumb, "read_breadcrumb", lambda *a, **k: None)
+
+    entered: list[Path] = []
+
+    @contextmanager
+    def rollback_wins_lease(root: Path) -> Iterator[None]:
+        entered.append(root)
+        (root / "current-version").write_text("old\n", encoding="utf-8")
+        yield
+
+    monkeypatch.setattr(publication_lease, "publication_lease_for", rollback_wins_lease)
+    captured: dict[str, object] = {}
+
+    class _FakeOrchestrator:
+        def __init__(self, *_a: object, routing_mod: object = None, **_kw: object) -> None:
+            captured["routing_mod"] = routing_mod
+
+        def run(self, **_kw: object) -> SimpleNamespace:
+            mod = captured["routing_mod"]
+            assert isinstance(mod, publication_lease.LeaseCoordinatedRouting)
+            with pytest.raises(RuntimeError, match="no longer selected"):
+                mod.publish_active(
+                    routing_root, bind="127.0.0.1", port=41005, pid=205, version=dispatch_version,
+                )
+            return SimpleNamespace(
+                ok=False, new_port=None, error="deselected", rolled_back=True,
+                steps=[], to_dict=lambda: {"ok": False, "error": "deselected"},
+            )
+
+    monkeypatch.setattr(zdd_cutover, "CutoverOrchestrator", _FakeOrchestrator)
+    args = argparse.Namespace(
+        json=True, force=False, recover=False, health_timeout=1.0, drain_timeout=1.0,
+    )
+    assert _cmd_cutover(args) == 1
+    assert entered == [install_root]
+    assert (routing.read_table(routing_root) or {})["active"]["version"] == "old"

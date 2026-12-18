@@ -668,6 +668,7 @@ async def test_complete_source_start_serializes_route_publication_with_publicati
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Rollback under the publication lease prevents a racing candidate from publishing."""
+    import os
     from contextlib import contextmanager, nullcontext
     from collections.abc import Iterator
     from agent_bridge import runtime_version, source_start
@@ -724,6 +725,28 @@ async def test_complete_source_start_serializes_route_publication_with_publicati
         version="0.4.1.dev3", require_selector=False,
     )
     assert published_ordinary.port == 32003
+
+    # Canonical versioned_runtime.py returning slot_python() -> None falls back to LKG
+    # cleanly instead of raising AttributeError before fallback.
+    lkg_slot = tmp_path / "versions" / "0.4.1-dev3"
+    lkg_py = lkg_slot / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    lkg_py.parent.mkdir(parents=True, exist_ok=True)
+    lkg_py.write_bytes(b"")
+    runtime_dir = tmp_path / "scripts"
+    runtime_dir.mkdir(exist_ok=True)
+    (runtime_dir / "versioned_runtime.py").write_text(
+        "from pathlib import Path\n"
+        "def is_complete(root, name):\n"
+        "    return name in ('0.4.2-dev1', '0.4.1-dev3')\n"
+        "def slot_python(root, name):\n"
+        f"    return Path({str(lkg_py)!r}) if name == '0.4.1-dev3' else None\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "current-version").write_text("0.4.2-dev1\n", encoding="utf-8")
+    (tmp_path / "last-known-good").write_text("0.4.1-dev3\n", encoding="utf-8")
+    assert source_start._slot_is_usable(tmp_path, "0.4.2-dev1") is False
+    assert source_start._slot_is_usable(tmp_path, "0.4.1-dev3") is True
+    source_start._check_ordinary_selection(tmp_path, "0.4.1.dev3")
 
 
 def test_source_start_keeps_uncertain_when_candidate_publishes_exits_and_is_reaped(
