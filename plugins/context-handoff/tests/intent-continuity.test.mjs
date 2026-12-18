@@ -450,7 +450,16 @@ test("normal startup outline avoids alarmist authorization-confirmation boilerpl
   assert.ok(normal.startsWith("Goal (original request excerpt): Fix the failing parser test."));
   assert.equal(normal.includes("current goal unqualified"), false);
   assert.equal(normal.includes("confirm current authorization"), false);
-  assert.ok(normal.includes("None recorded beyond standard charter and safety gates."));
+  assert.ok(normal.includes("Standard charter and safety gates apply (no separate holds recorded)."));
+  const multiTurn = formatIntentOutline({
+    status: "available",
+    goal: { status: "unbound", goal: null },
+    corpus: { id: "snapshot", home: "/tmp/intent", count: 2 },
+    page: { records: [{ origin: "operator", text: "Publish the package." }] },
+  });
+  assert.ok(multiTurn.includes("later inputs retained on demand"));
+  assert.equal(multiTurn.includes("no separate holds recorded"), false);
+  assert.ok(multiTurn.includes("check relevant retained instructions before Tier 1 effects"));
   const emergency = formatIntentOutline({
     status: "cached-unqualified",
     goal: { status: "unqualified", goal: null },
@@ -470,7 +479,7 @@ test("normal startup outline avoids alarmist authorization-confirmation boilerpl
     });
     assert.ok(outline.includes("current goal unqualified"), JSON.stringify(degradedInput));
     assert.ok(outline.includes("confirm current authorization"), JSON.stringify(degradedInput));
-    assert.equal(outline.includes("None recorded beyond standard charter"), false, JSON.stringify(degradedInput));
+    assert.equal(outline.includes("no separate holds recorded"), false, JSON.stringify(degradedInput));
   }
 });
 

@@ -27,16 +27,30 @@ export function formatIntentOutline(data = {}) {
     || goal.status === "unqualified"
     || goal.status === "unavailable"
     || goal.status === "oversized";
+  const hasLaterHistory = (data.corpus?.count ?? 0) > 1 || Boolean(data.references?.length);
+  const freshSingleInput = !degraded && !canonical && !hasLaterHistory;
   const goalLabel = canonical
     ? "source excerpt"
-    : (degraded ? "original request excerpt; current goal unqualified" : "original request excerpt");
+    : degraded
+      ? "original request excerpt; current goal unqualified"
+      : hasLaterHistory
+        ? "original request excerpt; later inputs retained on demand"
+        : "original request excerpt";
+  const defaultLimits = degraded
+    ? "Not summarized; confirm current authorization and holds before affected effects."
+    : freshSingleInput
+      ? "Standard charter and safety gates apply (no separate holds recorded)."
+      : "Not summarized here; check relevant retained instructions before Tier 1 effects.";
+  const defaultObligations = degraded
+    ? "Not summarized; do not assume there are no active flows or external responsibilities."
+    : "None recorded in this outline; check active worktree or effort state when relevant.";
   const lines = [
     text
       ? `Goal (${goalLabel}): ${line(text, 512)}`
       : "Goal: Not summarized. Use the source pointers to recover the current objective when needed.",
     "",
-    `Limits/holds: ${line(recovery.limits, 256) || (degraded ? "Not summarized; confirm current authorization and holds before affected effects." : "None recorded beyond standard charter and safety gates.")}`,
-    `Live obligations: ${line(recovery.obligations, 256) || (degraded ? "Not summarized; do not assume there are no active flows or external responsibilities." : "None recorded in this outline; check active worktree or effort state when relevant.")}`,
+    `Limits/holds: ${line(recovery.limits, 256) || defaultLimits}`,
+    `Live obligations: ${line(recovery.obligations, 256) || defaultObligations}`,
     `Next action: ${line(recovery.nextAction, 256) || "Proceed directly with the current request within your charter."}`,
     "",
     "Sources (on demand):",
