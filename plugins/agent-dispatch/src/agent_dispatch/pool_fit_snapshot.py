@@ -9,7 +9,12 @@ from contextlib import closing
 from typing import TYPE_CHECKING, TypedDict
 
 from .admission_holds import STATE_NAME, inhibited, read_holds
-from .finite_routing import finite_available, read_routing_task
+from .finite_routing import (
+    MAX_ROUTING_METADATA_BYTES,
+    finite_available,
+    read_routing_task,
+    routing_metadata_size,
+)
 from .install_paths import install_dir
 from .queue_pool_placement import _permits
 from .queue_records import TaskError
@@ -73,7 +78,12 @@ def _bounded_catalog_metadata(conn: sqlite3.Connection) -> bool:
 def _read(
     queue: TaskQueue, conn: sqlite3.Connection, task_id: str, repo: str,
 ) -> PoolFitSnapshot:
-    task = read_routing_task(conn, task_id)
+    checked_size = routing_metadata_size(conn, task_id)
+    if checked_size is None:
+        raise TaskError("no finite task in the requested repository lane")
+    if checked_size > MAX_ROUTING_METADATA_BYTES:
+        raise TaskError("task routing metadata exceeds its preview budget")
+    task = read_routing_task(conn, task_id, checked_size=checked_size)
     if task is None or task.repo != repo or task.kind != "finite":
         raise TaskError("no finite task in the requested repository lane")
     result: PoolFitSnapshot = {
