@@ -5481,6 +5481,164 @@ def test_legacy_windows_cmd_wrapper_preserves_literal_metacharacter_and_env_argv
     assert _json.loads(proc2.stdout.strip().splitlines()[-1]) == batch_args
 
 
+# ── Review Round 16 regressions (Findings 1–4) ───────────────────────────
+
+
+def test_legacy_windows_cmd_under_percent_and_ampersand_path_launches_with_ordinary_args(
+    tmp_path: Path,
+) -> None:
+    """Round 16 Finding 1: `_build_safe_cmd_invocation` MUST include `cand` in its metacharacter
+    check so multi-statement `.cmd` wrappers under literal `%NAME%` or `R&D` directories launch
+    cleanly even when user arguments are ordinary."""
+    import json as _json
+
+    for special_dir in ("%NAME%", "R&D"):
+        runtime_root = tmp_path / special_dir / ".agent-dispatch"
+        runtime_root.mkdir(parents=True)
+        launcher = runtime_root / dual_layout.LAUNCHER_SCRIPT
+        launcher.write_text(_dual_layout_runtime.render_stable_launcher("agent-dispatch"), encoding="utf-8")
+
+        slot = runtime_root / "versions" / "1.0.0-batch"
+        ep = slot / ".venv" / "Scripts" / "agent-dispatch.cmd"
+        ep.parent.mkdir(parents=True)
+        helper = slot / "echo_args.py"
+        helper.write_text("import json, sys\nprint(json.dumps(sys.argv[1:]))\n", encoding="utf-8")
+        helper_cmd = str(helper).replace("%", "%%")
+        ep.write_text(
+            "@echo off\r\n"
+            "echo pre-step>nul\r\n"
+            f'"{sys.executable}" -I "{helper_cmd}" %*\r\n',
+            encoding="utf-8",
+        )
+        (runtime_root / dual_layout.SELECTION_MARKER).write_text(
+            "CURRENT_SLOT=1.0.0-batch\nROLLBACK_SLOT=\n", encoding="utf-8",
+        )
+
+        if os.name == "nt":
+            from worktree_manager import _dual_layout_deps
+
+            env = _dual_layout_deps.clean_subprocess_env()
+            env["NAME"] = "WRONG_EXPANSION"
+            proc = subprocess.run(
+                [sys.executable, "-I", str(launcher), "ordinary-arg"],
+                capture_output=True, text=True, timeout=60, env=env, check=False,
+            )
+            assert proc.returncode == 0, f"dir={special_dir!r} stdout={proc.stdout!r} stderr={proc.stderr!r}"
+            assert _json.loads(proc.stdout.strip().splitlines()[-1]) == ["ordinary-arg"]
+        else:
+            import importlib.util as _importlib_util
+
+            spec = _importlib_util.spec_from_file_location(f"_test_r16_cmd_{len(special_dir)}", launcher)
+            assert spec is not None and spec.loader is not None
+            mod = _importlib_util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            cmd, extra_env = mod._build_safe_cmd_invocation(ep, ["ordinary-arg"])
+            assert isinstance(cmd, str) and "/v:on" in cmd
+            assert extra_env["_DL_CMD"] == str(ep)
+
+
+def test_stable_launcher_allows_posix_interpreter_symlink_in_legacy_module_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Round 16 Finding 2: legacy module-only fallback in `.runtime-launcher.py` MUST allow
+    POSIX `bin/python` symlinks (matching the retained-bootstrap branch) while rejecting
+    symlinked parent/env directories."""
+    import importlib.util as _importlib_util
+
+    runtime_root = tmp_path / "runtime" / ".agent-dispatch"
+    runtime_root.mkdir(parents=True)
+    launcher = runtime_root / dual_layout.LAUNCHER_SCRIPT
+    launcher.write_text(_dual_layout_runtime.render_stable_launcher("agent-dispatch"), encoding="utf-8")
+
+    spec = _importlib_util.spec_from_file_location("_test_r16_posix_py_link", launcher)
+    assert spec is not None and spec.loader is not None
+    mod = _importlib_util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    slot_dir = runtime_root / "versions" / "1.0.0-posix-legacy"
+    bin_dir = slot_dir / ".venv" / "bin"
+    bin_dir.mkdir(parents=True)
+    py_path = bin_dir / "python"
+    py_path.write_text("", encoding="utf-8")
+
+    monkeypatch.setattr(mod.sys, "platform", "linux")
+    real_is_link = mod._is_link
+
+    def fake_is_link(path: Path) -> bool:
+        if path == py_path:
+            return True
+        return bool(real_is_link(path))
+
+    monkeypatch.setattr(mod, "_is_link", fake_is_link)
+    cmd, extra_env = mod._resolve_slot_command(slot_dir, ["--version"])
+    assert cmd == [str(py_path), "-I", "-m", "agent_dispatch", "--version"]
+    assert extra_env == {}
+
+    # Symlinked bin directory MUST still be rejected!
+    def fake_is_link_bin(path: Path) -> bool:
+        if path == bin_dir:
+            return True
+        return bool(real_is_link(path))
+
+    monkeypatch.setattr(mod, "_is_link", fake_is_link_bin)
+    with pytest.raises(RuntimeError, match="no runnable entrypoint"):
+        mod._resolve_slot_command(slot_dir, ["--version"])
+
+
+def test_relative_runtime_root_normalizes_to_absolute_in_binstubs_and_runs_from_other_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Round 16 Finding 3: passing a relative `Path('runtime')` to `render_domain_binstubs`,
+    `replace_domain_runtime`, or `repair_domain_binstubs` MUST embed the absolute normalized
+    root in all three shell variants so the installed command works from any working directory."""
+    install_cwd = tmp_path / "install-cwd"
+    other_cwd = tmp_path / "other-cwd"
+    install_cwd.mkdir()
+    other_cwd.mkdir()
+    bin_dir = tmp_path / "bin"
+    src = tmp_path / "src"
+    _make_package(src, "apps/dispatch", name="agent-dispatch", version="1.0.0", marker="abs-root-ok")
+
+    monkeypatch.chdir(install_cwd)
+    rel_root = Path("runtime")
+    abs_root = (install_cwd / "runtime").resolve()
+
+    stubs = dual_layout.render_domain_binstubs("agent-dispatch", rel_root, platform_name="win32")
+    assert abs_root.as_posix() in stubs["agent-dispatch"]
+    assert str(abs_root).replace("/", "\\") in stubs["agent-dispatch.cmd"]
+    assert str(abs_root).replace("/", "\\") in stubs["agent-dispatch.ps1"]
+
+    res = dual_layout.replace_domain_runtime(src, "agent-dispatch", rel_root, bin_dir)
+    assert dual_layout.slot_is_complete(abs_root, res.slot_id)
+    assert dual_layout.repair_domain_binstubs("agent-dispatch", rel_root, bin_dir)
+
+    # Switch to a completely different working directory and run the installed binstub!
+    monkeypatch.chdir(other_cwd)
+    proc = _run_host_binstub(bin_dir, "agent-dispatch")
+    assert proc.returncode == 0, f"stdout={proc.stdout!r} stderr={proc.stderr!r}"
+    assert "abs-root-ok:1.0.0" in proc.stdout
+
+
+def test_readiness_probe_succeeds_under_percent_fleet_dir_with_poisoned_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Round 16 Finding 4: native Windows readiness probe MUST encode `.cmd` entrypoint paths
+    via `windows_batch_command` so a literal `%FLEET%` installation directory passes readiness
+    even when `FLEET` is set to a bogus value in the ambient environment."""
+    monkeypatch.setenv("FLEET", "WRONG_POISONED_FLEET_DIR")
+    runtime_root = tmp_path / "apps" / "%FLEET%" / ".agent-dispatch"
+    bin_dir = tmp_path / "bin"
+    src = tmp_path / "src"
+    _make_package(src, "apps/dispatch", name="agent-dispatch", version="1.0.0", marker="probe-pct-ok")
+
+    res = dual_layout.replace_domain_runtime(src, "agent-dispatch", runtime_root, bin_dir)
+    assert dual_layout.slot_is_complete(runtime_root, res.slot_id)
+    proc = _run_host_binstub(bin_dir, "agent-dispatch")
+    assert proc.returncode == 0, f"stdout={proc.stdout!r} stderr={proc.stderr!r}"
+    assert "probe-pct-ok:1.0.0" in proc.stdout
+
+
+
 
 
 

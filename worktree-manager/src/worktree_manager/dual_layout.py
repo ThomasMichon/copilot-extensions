@@ -270,6 +270,7 @@ def repair_domain_binstubs(
 ) -> tuple[Path, ...]:
     """Write or repair ``PATH`` binstubs and reconcile selection markers under shared lock."""
     plat = _host_platform() if platform_name is None else platform_name
+    runtime_root = Path(os.path.abspath(runtime_root))
     with runtime_operation_lock(runtime_root):
         selection = read_selection(runtime_root)
         if selection.current_slot is None or not slot_is_complete(runtime_root, selection.current_slot):
@@ -328,6 +329,7 @@ def replace_domain_runtime(
 ) -> ReplacementResult:
     """Stage, build, probe, establish shims, and atomically publish a domain runtime."""
     plat = _host_platform() if platform_name is None else platform_name
+    runtime_root = Path(os.path.abspath(runtime_root))
     check_ordinary_path(runtime_root)
     check_ordinary_path(bin_dir)
     resolved = resolve_domain_source(
@@ -560,6 +562,7 @@ def rollback_domain_runtime(
 ) -> RollbackResult:
     """Protect candidate with a keeper lease, probe outside lock, revalidate, then commit rollback."""
     plat = _host_platform() if platform_name is None else platform_name
+    runtime_root = Path(os.path.abspath(runtime_root))
     check_ordinary_path(runtime_root)
     check_ordinary_path(bin_dir)
     domain = normalize_domain_id(identifier)

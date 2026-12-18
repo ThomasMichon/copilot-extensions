@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from agent_procutil import no_window_kwargs
+from plugin_resolve.execution import windows_batch_command
 
 from ._dual_layout_deps import (
     clean_subprocess_env as _clean_subprocess_env,
@@ -263,9 +264,10 @@ def verify_slot_readiness(
         )
 
     plat_host = host_platform()
+    probe_env = dict(clean_env)
     if platform_name == plat_host:
         if plat_host == "win32" and ep_exe.suffix.lower() in {".cmd", ".bat"}:
-            probe_cmd = [os.environ.get("ComSpec", "cmd.exe"), "/d", "/c", str(ep_exe), "--dual-layout-probe"]
+            probe_cmd = windows_batch_command([str(ep_exe), "--dual-layout-probe"], probe_env)
         else:
             probe_cmd = [str(ep_exe), "--dual-layout-probe"]
     else:
@@ -275,7 +277,7 @@ def verify_slot_readiness(
         probe_cmd,
         capture_output=True,
         text=True,
-        env=clean_env,
+        env=probe_env,
         timeout=60,
         check=False,
         **no_window_kwargs(),

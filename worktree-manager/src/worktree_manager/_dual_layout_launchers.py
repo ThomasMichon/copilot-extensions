@@ -548,16 +548,17 @@ def render_stable_launcher(command: str) -> str:
         '    return [str(exe), *tokens[1:], *args], {k: v for k, v in env_vars.items() if k.upper() != "SLOT_DIR"}\n\n\n'
         "def _build_safe_cmd_invocation(cand: Path, args: list[str]) -> tuple[list[str] | str, dict[str, str]]:\n"
         '    comspec = os.environ.get("ComSpec", "cmd.exe")\n'
-        '    if not any(any(ch in a for ch in \'&|<>^%"!\\r\\n\') for a in args):\n'
-        '        return [comspec, "/d", "/c", str(cand), *args], {}\n'
-        '    if any("\\r" in a or "\\n" in a for a in args):\n'
-        '        raise ValueError("Refusing newline in legacy batch wrapper argument")\n'
-        '    extra_env: dict[str, str] = {"_DL_CMD": str(cand)}\n'
+        "    cand_str = str(cand)\n"
+        '    if not any(any(ch in s for ch in \'&|<>^%"!\\r\\n\') for s in (cand_str, *args)):\n'
+        '        return [comspec, "/d", "/c", cand_str, *args], {}\n'
+        '    if any("\\r" in s or "\\n" in s for s in (cand_str, *args)):\n'
+        '        raise ValueError("Refusing newline in legacy batch wrapper invocation")\n'
+        '    extra_env: dict[str, str] = {"_DL_CMD": cand_str}\n'
         "    refs: list[str] = []\n"
         "    for idx, arg in enumerate(args):\n"
         '        extra_env[f"_DL_A{idx}"] = arg\n'
         '        refs.append(f\'"!_DL_A{idx}!"\')\n'
-        '    inner = \'"!_DL_CMD!" \' + " ".join(refs)\n'
+        '    inner = \'"!_DL_CMD!" \' + " ".join(refs) if refs else \'"!_DL_CMD!"\'\n'
         '    return f\'"{comspec}" /d /v:on /c "{inner}"\', extra_env\n\n\n'
         "def _resolve_slot_command(slot_dir: Path, args: list[str]) -> tuple[list[str] | str, dict[str, str]]:\n"
         '    is_win = sys.platform == "win32"\n'
@@ -606,7 +607,13 @@ def render_stable_launcher(command: str) -> str:
         "                return _build_safe_cmd_invocation(cand, args)\n"
         "            return [str(cand), *args], {}\n"
         "    for py_cand in (py_exe, slot_dir / ('Scripts/python.exe' if is_win else 'bin/python')):\n"
-        "        if py_cand.is_file() and not _is_link(py_cand):\n"
+        "        env_root = py_cand.parent.parent\n"
+        "        if (\n"
+        "            not _is_link(env_root)\n"
+        "            and not _is_link(py_cand.parent)\n"
+        "            and (not is_win or not _is_link(py_cand))\n"
+        "            and py_cand.is_file()\n"
+        "        ):\n"
         '            return [str(py_cand), "-I", "-m", _IMPORT_FALLBACK, *args], {}\n'
         '    raise RuntimeError(f"Selected runtime slot has no runnable entrypoint: {slot_dir}")\n\n\n'
         "def main(argv: list[str] | None = None) -> int:\n"
@@ -734,6 +741,7 @@ def render_domain_binstubs(
     """Render stable ``PATH`` shims invoking the locked ``.runtime-launcher.py`` (no ``uv run``)."""
     if not _DOMAIN_RE.fullmatch(command):
         raise ValueError(f"Invalid command name: {command!r}")
+    runtime_root = Path(os.path.abspath(runtime_root))
     plat = host_platform() if platform_name is None else platform_name
     env_var = command.upper().replace("-", "_") + "_ROOT"
     root_posix = runtime_root.as_posix()
