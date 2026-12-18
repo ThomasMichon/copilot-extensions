@@ -17,6 +17,100 @@ from test_worktree_metadata import metadata_boundary as metadata_boundary
 from test_worktree_native_resume import boundary as boundary
 
 
+@pytest.mark.asyncio
+async def test_active_fleet_preserves_observed_mux_and_explains_unconfirmed_candidate(
+    metadata_boundary: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge import bridge_fleet_inventory as fleet
+    from agent_bridge.live_delivery_state import DeliveryStateObservation, LiveDeliveryState
+    from agent_bridge.routes.live_delivery_state import publish_state
+    from test_bridge_inventory import sources, workspace
+
+    bound = metadata_boundary
+    state = bound.request.app.state
+    state.resolver = SimpleNamespace(agents={}, _local_machine=SimpleNamespace(key="host-a"))
+    state.live_delivery_state = LiveDeliveryState()
+    state.db = bound.db
+    mux = workspace(live=True)
+    mux["worktree"].update(
+        mux_session=True, last_session_id="native-a", session_lock_live=True,
+        live_session_ids=["native-a"],
+    )
+    mux["observation"] = {"freshness": "stale", "completeness": "incomplete"}
+    evidence = sources()
+    evidence["worktrees"] = mux["observation"]
+    bound.db.register_live_session(
+        "native-a", machine="host-a", cwd=mux["worktree"]["path"],
+        worktree_id="workspace-a", repo="demo", branch=None, pid=123, role=None,
+        process_started_at=10.5, now=time.time(),
+    )
+    actual_start = 10.0
+    monkeypatch.setattr(
+        "agent_bridge.live_delivery_state.local_copilot_process_start",
+        lambda pid: actual_start if pid == 123 else None,
+    )
+    include_workspace = True
+
+    async def workspaces(_request: Any) -> dict[str, Any]:
+        from agent_bridge.routes.worktree_entry import parse_worktree_list
+
+        (entry,) = parse_worktree_list(json.dumps({"worktrees": [mux["worktree"]]}), "demo")
+        return {
+            "groups": {"demo": [entry.to_dict()]} if include_workspace else {},
+            "discovery": evidence["worktrees"],
+        }
+
+    monkeypatch.setattr("agent_bridge.bridge_observations.local_worktrees", workspaces)
+    monkeypatch.setattr(
+        "agent_bridge.routes.worktree_refresh.worktree_sources",
+        lambda _resolver: {"demo": SimpleNamespace(project="demo")},
+    )
+    observation = DeliveryStateObservation(pid=123, process_started_at=10.5, generation="g")
+    await publish_state("native-a", observation, bound.request)
+
+    async def roster() -> dict[str, Any]:
+        local = await fleet.inventory(bound.request, local_only=True)
+        return fleet._report({"host-a": {**local, "identity_complete": True}}, active=True)
+
+    result = await roster()
+    (row,) = result["bridges"]
+    assert row["session_id"] == "native-a"
+    assert (row["hosting"], row["active"], row["control"]) == ("mux", True, "registered")
+    assert result["complete"] is False
+    assert not result.get("unlisted_live")
+
+    include_workspace = False
+    (row,) = (await roster())["bridges"]
+    assert (row["session_id"], row["worktree_id"], row["active"]) == (
+        "native-a", "workspace-a", True,
+    )
+    include_workspace = True
+
+    evidence["worktrees"] = {"freshness": "fresh", "completeness": "complete"}
+    mux["worktree"].update(session_lock_live=False, live_session_ids=[])
+    local_active = await fleet.inventory(bound.request, local_only=True, active=True)
+    assert not local_active["bridges"]
+    assert local_active["unlisted_live"][0]["activity_reason"] == "native_activity_conflict"
+    evidence["worktrees"] = mux["observation"]
+    mux["worktree"].update(session_lock_live=True, live_session_ids=["native-a"])
+
+    actual_start = 20.0  # Reused PID: the accepted native observation belongs to the old process.
+    await publish_state("native-a", observation, bound.request)
+    result = await roster()
+    assert result["bridges"] == []
+    assert result["activity_complete"] is False
+    assert result["unlisted_live"] == [{
+        "diagnostic": "unlisted-live", "host": "host-a", "project": "demo",
+        "handle": "workspace-a", "worktree_id": "workspace-a",
+        "activity_reason": "native_process_unconfirmed",
+    }]
+
+    include_workspace = False
+    result = await roster()
+    assert not result["bridges"]
+    assert result["unlisted_live"][0]["worktree_id"] == "workspace-a"
+
+
 @pytest.mark.parametrize(("supported", "empty_exclusion"), [
     pytest.param(False, False, id="prior_provider"),
     pytest.param(True, False, id="current_provider"),

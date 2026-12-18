@@ -48,11 +48,18 @@ def _exact(request: Request, session_id: str) -> dict[str, Any]:
 async def publish_state(
     session_id: str, body: DeliveryStateObservation, request: Request,
 ) -> dict[str, Any]:
+    from ..bridge_observations import local_machine
+    from ..live_delivery_state import is_local_native_registration
+
     row = _exact(request, session_id)
     if row.get("pid") != body.pid or row.get("process_started_at") != body.process_started_at:
         raise HTTPException(409, "native extension incarnation changed")
+    host = local_machine(getattr(request.app.state, "resolver", None))
     try:
-        request.app.state.live_delivery_state.publish(session_id, body)
+        request.app.state.live_delivery_state.publish(
+            session_id, body,
+            local_native=is_local_native_registration(row, host),
+        )
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
     return {"ok": True}
