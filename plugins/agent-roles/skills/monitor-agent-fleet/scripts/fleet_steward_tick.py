@@ -380,6 +380,45 @@ def _fetch_digest_snapshot(
                 """
             ).fetchall()
         ]
+        unreviewed_waiting = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT worktree_id, short_id, host
+                FROM worktrees
+                WHERE disposition IN ('required_wait', 'productive_wait')
+                  AND triage_status = 'unreviewed'
+                ORDER BY host ASC, short_id ASC, worktree_id ASC
+                """
+            ).fetchall()
+        ]
+        rotation_ready = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT worktree_id, short_id, host, disposition
+                FROM worktrees
+                WHERE disposition IN ('dormant', 'required_wait')
+                  AND triage_status = 'aligned'
+                  AND (blocker IS NULL OR trim(blocker) = '')
+                ORDER BY host ASC, short_id ASC, worktree_id ASC
+                """
+            ).fetchall()
+        ]
+        recheck_waits = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT worktree_id, short_id, host
+                FROM worktrees
+                WHERE disposition = 'required_wait'
+                  AND triage_status = 'aligned'
+                  AND blocker IS NOT NULL
+                  AND trim(blocker) != ''
+                ORDER BY host ASC, short_id ASC, worktree_id ASC
+                """
+            ).fetchall()
+        ]
         open_steers = [
             dict(r)
             for r in conn.execute(
@@ -517,7 +556,13 @@ def _fetch_digest_snapshot(
             ]
 
         displayed_worktrees = (
-            alert_worktrees + unreviewed_dormant[:6] + delta_wt_candidates + active_worktrees_full
+            alert_worktrees
+            + unreviewed_dormant[:6]
+            + unreviewed_waiting[:6]
+            + rotation_ready[:6]
+            + recheck_waits[:6]
+            + delta_wt_candidates
+            + active_worktrees_full
         )
         ambiguous_short_ids = _resolve_ambiguous_short_ids(conn, displayed_worktrees)
 
@@ -535,6 +580,9 @@ def _fetch_digest_snapshot(
             "ambiguous_short_ids": ambiguous_short_ids,
             "alert_worktrees": alert_worktrees,
             "unreviewed_dormant": unreviewed_dormant,
+            "unreviewed_waiting": unreviewed_waiting,
+            "rotation_ready": rotation_ready,
+            "recheck_waits": recheck_waits,
             "open_steers": open_steers,
             "attention_threads": attention_threads,
             "delta_wt_candidates": delta_wt_candidates,
@@ -593,6 +641,25 @@ def render_tick_digest(
             f"- STEER #{st['id']} `{st['worktree_id']}` [{st['issue_key']}] "
             f"stage=`{st['delivery_stage']}` revisit={st['revisit_at'] or 'next-sweep'}"
         )
+    rotation_ready: list[dict[str, Any]] = snap["rotation_ready"]
+    if rotation_ready:
+        ids = ", ".join(
+            f"`{_display_wt_id(w, ambiguous_short_ids)}` ({w['host']})"
+            for w in rotation_ready[:6]
+        )
+        extra = f" +{len(rotation_ready) - 6}" if len(rotation_ready) > 6 else ""
+        attention_lines.append(
+            f"- ROTATE READY ({len(rotation_ready)} aligned inactive, no blocker): {ids}{extra}"
+        )
+    recheck_waits: list[dict[str, Any]] = snap["recheck_waits"]
+    if recheck_waits:
+        ids = ", ".join(
+            f"`{_display_wt_id(w, ambiguous_short_ids)}`" for w in recheck_waits[:6]
+        )
+        extra = f" +{len(recheck_waits) - 6}" if len(recheck_waits) > 6 else ""
+        attention_lines.append(
+            f"- RECHECK WAITS ({len(recheck_waits)} aligned required_wait): {ids}{extra}"
+        )
     for th in snap["attention_threads"]:
         attention_lines.append(
             f"- THREAD `{th['id']}` ({th['status']}, owner=`{th['owner']}`): "
@@ -606,6 +673,15 @@ def render_tick_digest(
         extra = f" +{len(unreviewed_dormant) - 6}" if len(unreviewed_dormant) > 6 else ""
         attention_lines.append(
             f"- TRIAGE NEEDED ({len(unreviewed_dormant)} unreviewed dormant): {ids}{extra}"
+        )
+    unreviewed_waiting: list[dict[str, Any]] = snap["unreviewed_waiting"]
+    if unreviewed_waiting:
+        ids = ", ".join(
+            f"`{_display_wt_id(w, ambiguous_short_ids)}`" for w in unreviewed_waiting[:6]
+        )
+        extra = f" +{len(unreviewed_waiting) - 6}" if len(unreviewed_waiting) > 6 else ""
+        attention_lines.append(
+            f"- TRIAGE NEEDED ({len(unreviewed_waiting)} unreviewed waiting): {ids}{extra}"
         )
 
     # 2) Change from last time (cross-timezone instant comparison, conservative on same-second writes).
@@ -696,6 +772,8 @@ def render_tick_digest(
         "threads_by_status": dict(sorted(thread_counts.items())),
         "active_grants_by_kind": dict(sorted(grant_counts.items())),
         "open_steers": len(snap["open_steers"]),
+        "rotation_ready": len(rotation_ready),
+        "recheck_waits": len(recheck_waits),
     }
 
     def _fmt_counts(counts: dict[str, int]) -> str:

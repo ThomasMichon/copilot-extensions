@@ -567,7 +567,7 @@ def _cmd_embody(args: argparse.Namespace, target: dict[str, Any]) -> int:
             return output._json_error(f"Could not prepare launch-owned setup: {exc}", exit_code=3)
         target.update(launch_attempted=True, resume_session=resume_target)
         result = sessions.mux_new_session(
-            wt_id, work_dir, mux_command, env)
+            wt_id, work_dir, mux_command, embody_receipt.launch_environment(target, env))
         if result.get("ok"):
             target.update(created=result.get("created", True), new_pane=result.get("new_pane"))
     finally:

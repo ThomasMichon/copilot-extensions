@@ -23,8 +23,8 @@ the canonical dependency materializer. First stamp and manifest-selected drift
 submit fixed native actions before holding any outer provisioning lock. The
 15-second hook returns exactly `{}`; stderr identifies its launched supervisor
 and log, not durable acceptance. The ordinary request receipt and result in that
-log remain authoritative. Healthy and namespaced hooks remain no-ops; companion
-registration and session guidance keep their independent hooks.
+log remain authoritative. Healthy and namespaced hooks remain no-ops.
+Current profile evidence is queried separately from setup.
 POSIX drift detection reads the selected source path and version from one
 native JSON snapshot, without Python or UV. The invoked payload owns that
 reader; the manifest-selected payload still owns version comparison and driver
@@ -228,7 +228,13 @@ chain or claim route/connectivity health: both remain `unobserved`, and
 `ssh.ready` remains declared state. A generated fragment can exist without
 being selected by OpenSSH.
 
-The output-free session-start writer combines the attributable command catalog
+Current Worktrees no longer requests this snapshot at launch. Use
+`agent-ssh session-snapshot --json` from the intended caller with
+`AGENT_SSH_NO_SELFPROVISION=1` scoped to that process. A missing runtime
+is a diagnostic, not a request to install. Older Worktrees versions may
+still invoke the compatibility writer; a previous file is not current evidence.
+
+The compatibility writer combines the attributable command catalog
 with a bounded snapshot in the exact session's guidance file. It uses the
 payload's existing runtime with self-provisioning disabled; an absent, older
 or refused runtime produces an explicit unavailable status. Resume replaces
@@ -628,7 +634,7 @@ safe deletion.
 
 ### Exact-session snapshots
 
-Session guidance invokes a thin native snapshot launcher instead of nesting
+The compatibility writer invokes a thin native snapshot launcher instead of nesting
 the interactive shell dispatchers. Installation decisions still belong to the
 packaged installation-context APIs; completed interpreters are selected by the
 owning payload's versioned-runtime API. Explicit contexts retain active

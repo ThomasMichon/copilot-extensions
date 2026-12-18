@@ -108,7 +108,7 @@ Legacy `~/.<app>/` roots remain supported on unmigrated (`legacy`) machines.
 |--------|------|-------------|-----------|
 | [efforts](../plugins/efforts/) | Planning and execution skills, plus opt-in transactional agendas with ordered subqueues and context-qualified continuations | Marketplace payload (skills + assets + standard-library Python helper) | Loaded on demand when a skill matches; legacy execution remains explicit; no runtime to install; optional agency/Manager delivery is separately negotiated |
 | [visions](../plugins/visions/) | North-star skills (`envisioning`, `visions-setup`) | Marketplace payload (skills + assets) | Loaded on demand when a skill matches; no runtime to install |
-| [context-handoff](../plugins/context-handoff/) | Continuity writer + session **extension** + `/handoff` skill | Marketplace payload (scripts, extension, and skill; no per-plugin `sessionStart` hook) | `write_session_guidance.py` runs inside `agent-worktrees`' consolidated `sessionStart` pass (`session_dynamic_guidance.py`) and remains directly invocable standalone; extension is auto-discovered from the enabled plugin's `extensions/` dir |
+| [context-handoff](../plugins/context-handoff/) | Continuity rules + session **extension** + handoff skills | Marketplace payload; no session guidance writer | Native rules carry standing policy. The extension supplies monitoring and transfer tools independently. |
 | [customizing-copilot](../plugins/customizing-copilot/) | Customization and CLI-diagnostics skills (authoring skills, sub-agents, MCP servers, plugins, harnesses, review, startup hangs, module decomposition, agent hoisting, guidance-change A/B evaluation) | Marketplace payload (skills) | Loaded on demand when a CLI customization or startup-diagnostics prompt matches; no runtime to install |
 | [copilot-extensions-harness](../plugins/copilot-extensions-harness/) | Consumer diagnosis, release checks and canonical repair boundary | Payload-only skills and static consumer projection | No hooks, agents or runtime; unrelated product tasks do not acquire source-maintenance scope |
 | [copilot-extensions-maintainer](../plugins/copilot-extensions-maintainer/) | Optional contribution, review, release-triage and clean-room procedures | Payload-only skills, agents, static maintenance projections and scoped publication guard | `defaultEnabled: false`; enablement is availability, not authority; explicit source assignments can use repository docs without enabling it |
@@ -169,22 +169,24 @@ Across `copilot-extensions`, `agent-worktrees` owns the **single** runtime
    `plugins/agent-worktrees/scripts/session_catalog_consolidator.py` runs in
    process inside `agent-worktrees`' `sessionStart` pass, materializing
    `$SESSION_STATE/.local/bin` command launchers across active plugins and
-   writing the static command-catalog guidance files for the 7 static-only
+   writing a consolidated index. Only compatibility mode also writes
+   individual command-catalog guidance files for the seven static-only
    plugins (`agent-bridge`, `agent-containers`, `agent-logger`,
    `agent-machines`, `agent-mcp`, `agent-pull-requests`, `agent-vault`) with
    zero extra shell or Python spawns.
 4. **Consolidated, cached dynamic session guidance & 16 KiB budget.**
    `plugins/agent-worktrees/scripts/session_dynamic_guidance.py` runs
-   post-lifecycle within the remaining hook budget, executing the 7 dynamic
+   post-lifecycle within the remaining hook budget, executing the four eligible
    writers concurrently via `sys.executable -B` (`CREATE_NO_WINDOW` on Windows)
    into launch-private staging with lock-serialized publication, launch-owner
    verification, `perf_counter()` deadline handoff strictly inside the outer
-   cutoff, and identity-checked process-tree cleanup. Stable repo/machine-scoped
-   outputs (`agent-codespaces`, `agent-index`, `agent-ssh`) are served from an
+   cutoff, and identity-checked process-tree cleanup. Codespaces delegation
+   and SSH profile evidence are queried when needed, not copied at startup.
+   The stable repo-scoped output (`agent-index`) is served from an
    input-keyed per-(plugin, version, cwd) disk TTL cache with zero subprocesses
    on warm starts (`AGENT_WORKTREES_DYNAMIC_GUIDANCE_REFRESH=1` forces refresh);
-   live-state writers (`agent-dispatch`, `ai-attribution`, `budget-guidance`,
-   `context-handoff`) always run fresh. `agent-worktrees`' own guidance file
+   live-state writers (`agent-dispatch`, `ai-attribution`, `budget-guidance`)
+   bypass the outer cache. `agent-worktrees`' own guidance file
    uses a 16 KiB budget with graceful `fit_guidance_budget` trimming rather
    than dropping the file at 4 KiB. Deployed helper scripts are kept in parity
    across `install.ps1`, `install.sh`, `installer.py`,

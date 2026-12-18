@@ -913,9 +913,14 @@ class MasterClient:
         self, binding: _TargetBinding, repo: str, number: int,
         *, expected_provider: str | None = None, deadline_override: float | None = None,
     ) -> tuple[PRSnapshot, dict[str, Any]]:
-        response = self._repository_operation(
-            binding.target, "query", {"number": number}, deadline_override=deadline_override,
-        )
+        try:
+            response = self._repository_operation(
+                binding.target, "query", {"number": number}, deadline_override=deadline_override,
+            )
+        except MasterUnavailableError as exc:
+            if exc.code == "master_timeout":
+                exc.retryable = True
+            raise
         resp_identity = response.get("identity") if isinstance(response, dict) else None
         resp_provider = resp_identity.get("provider") if isinstance(resp_identity, dict) else None
         resp_endpoint = resp_identity.get("endpoint") if isinstance(resp_identity, dict) else None

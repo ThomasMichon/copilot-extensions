@@ -13,7 +13,7 @@ session-only anchor recovery, accumulated linked-worktree history and explicit
 reference-only startup links, persistence, paging, privacy and explicit
 native-host/model-reading limits.
 
-The complete six-file Python helper/test scope is checked with strict MyPy
+The Python helper/test scope is checked with strict MyPy
 on the declared Linux and Windows analysis targets:
 `python tools/typecheck.py context-handoff` from the repository root.
 Prepare a missing checker environment explicitly with the same command's
@@ -114,7 +114,7 @@ pressure.
 
 | Piece | Type | Role |
 |-------|------|------|
-| **continuity guidance hook** | Declarative `sessionStart` hook | Writes the full owner-marked continuity contract to the exact session folder and emits only `{}` |
+| **continuity rules** | Always-applied native plugin rules | Advertise native rollover and the separate transfer procedure without a session-folder copy |
 | **context-handoff extension** | Copilot CLI session extension (`extension.mjs`) | Monitors `session.usage_info` for exact token counts; applies percentage-based soft/hard/**force** thresholds (55% / 70% / 79% by default) with optional repository overrides, delivered on the next idle -- soft/hard warnings fire under the default `manual-only` mode too (any mode other than `off`); only the force tier's auto-draft/store/trigger + mutating-tool-call denial, and `trigger_handoff`'s live-cutover signaling, are opt-in (`mode: auto` in `.context-handoff/config.yaml`; the default, `manual-only`, always still stores/seeds a handoff on request, see § Thresholds); provides `generate_handoff_prompt`, `save_handoff_prompt`, `consume_handoff`, and `trigger_handoff` tools plus **`/handoff-continue`**, **`/consume-handoff`**, and the compatibility **`/resume-handoff`** alias |
 | **context-handoff skill** | Skill | Owns the `/handoff` workflow: compose the continuation prompt from the extension's structured facts and the agent's live context, decide when to store it, and decide whether to ask or trigger |
 | **[context-handoff-setup skill](skills/context-handoff-setup/SKILL.md)** | Skill | Configures the plugin and handoff policy |
@@ -274,9 +274,8 @@ hook surface a plugin normally uses cannot replicate it:
   discarded (only `preToolUse` can *deny* a tool call, not inject a message).
 
 So token monitoring and idle-boundary nudges require the extension payload.
-The ambient continuity contract does not: it is delivered independently through
-the plugin's static instruction pointer plus a declarative `sessionStart` file
-writer.
+The ambient continuity contract does not: it ships in native plugin rules,
+independent of the extension, Worktrees and any session-start writer.
 
 ## How the extension is delivered
 
@@ -293,22 +292,18 @@ There is **no** installed runtime, venv, binstub, copy to
 plugin is the plugin setup; the extension activates on the **next** Copilot CLI
 session.
 
-The `sessionStart` guidance writer has one host prerequisite. It runs through
-the vendored `scripts/hook-uv-python.*` helper on uv-managed CPython 3.12 (the
-repository pin), and it never downloads Python or uses a system Python.
-Prepare the host once: install [uv](https://docs.astral.sh/uv/), then run
-`uv python install 3.12` (hosts that previously prepared only 3.11 must run
-this command after upgrading). Without them, the hook still emits `{}` and
-writes no guidance file; its stderr names the missing piece. The extension
-itself does not need Python.
+No Python or shell emitter is needed for the rules. Older Worktrees
+versions skip this payload's absent writer; current Worktrees no longer
+selects a handoff writer even beside an older payload. Existing session
+files are left alone. This change does not remove checkpoints, stored
+handoffs, intent records, the extension or the payload-local CLI.
 
 ## Verify
 
-A session where the plugin hooks loaded receives the full owner-marked
-continuity contract in
-`instructions/context-handoff/session-guidance.instructions.md` beneath its
-exact session folder. The plugin rule `rules/session-guidance.mdc`, loaded with
-the plugin, instructs the agent to read that file if present. The hook itself emits only `{}`.
+Check `/instructions` for `context-handoff:awareness` and
+`context-handoff:handoff-fallback` in a fresh session. They carry the
+native-first decision and the fallback procedure. Do not expect a generated
+guidance file. Discovery alone does not prove model use or tool readiness.
 
 A loaded extension exposes `generate_handoff_prompt`, `save_handoff_prompt`,
 `consume_handoff`, and `trigger_handoff`, plus `/handoff-continue` and

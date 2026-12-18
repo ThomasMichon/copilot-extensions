@@ -117,11 +117,9 @@
   discovery, project/`.claude`/`.ai`/suite agent ownership, Task-disabled
   exemptions, MCP readiness and equivalent fallback checks, origin/version-aware
   external advisories, collision remediation, and counts-only context inventory.
-- **context-handoff:** payload-only hook tests covering the owner/version-marked
-  continuity kernel, its 2 KB budget, the bounded 3 KB adjacent agent-worktrees
-  compatibility catalog, plugin-root compatibility aliases, incomplete-payload
-  failure-open behavior, oversized-catalog fallback, and cross-platform kernel
-  and catalog semantics; Node tests cover thresholds, configuration, successor
+- **context-handoff:** Worktrees tests verify that even a legacy handoff
+  writer is not invoked. Node tests cover the always-applied continuity
+  rules without a generated session file, thresholds, configuration, successor
   seeds, storage, prompt-before-session candidate association, retry-safe
   acknowledgement/takeover, payload-local extension-free CLI parity, exact
   plugin-root resolution, and guidance. The identity-free

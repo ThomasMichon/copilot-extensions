@@ -25,9 +25,13 @@ Under a recorded round-robin / planned-lifecycle grant, execute slot rotation
 as a standing step on **every recurring tick** rather than waiting for manual
 intervention:
 
-1. **Check vacated and below-cap host slots.** Compare active rotating slots on
-   each reachable host against `target_active_min..target_active_max`,
-   `max_slots`, and live CPU/memory headroom.
+1. **Check vacated and below-cap host slots independently per host.** Compare
+   active rotating slots on each reachable host against
+   `target_active_min..target_active_max`, `max_slots`, and live CPU/memory
+   headroom. A memory or slot ceiling reached on one host (for example a
+   Windows RAM reserve dip) pauses new launches on **that host only** — never
+   halt rotations on another host (such as WSL or Linux) that still has free
+   slots and headroom.
 2. **Process verified-clean `parked-closeout` candidates.** Under a recorded
    closeout grant, batch-finalize candidates only after verifying `ahead == 0`,
    `dirty == 0`, zero open PRs, no attributable or uncertain stash WIP in
@@ -38,12 +42,21 @@ intervention:
    sessions.** Reclaim slots and RAM from clean milestone-complete or
    externally-waiting headed sessions and finished headless burst/triage ACP
    sessions (details below).
-4. **Rotate the next qualified worktree in.** Select the highest-priority
-   vision-aligned dormant or re-steered worktree that passed the mandatory
-   vision-alignment triage gate (`triage_status = aligned`, or explicitly
-   re-steered `parked-resteer`), reactivate it with explicit launch-time CLI
-   overrides for the charter's required model and reasoning effort, and verify
-   liveness and runtime metadata.
+4. **Rotate from the full inactive pool (never scan `dormant` alone).** Sync
+   non-finalized inactive worktrees from the live passive host rosters into the
+   ledger, then evaluate **every** non-running candidate: `ROTATE READY`
+   (`dormant` or `required_wait` with `triage_status = aligned` and empty
+   blocker), `dormant`, AND `required_wait` rows whose prerequisite (release
+   promotion, soak, or lifted operator hold) may have cleared. Select the
+   highest-priority vision-aligned worktree (`triage_status = aligned`, or
+   explicitly re-steered `parked-resteer`), reactivate it directly on its
+   target host via `agent-worktrees embody --worktree-id <id> --resume-head --ensure-mux`
+   with explicit launch-time CLI overrides for the charter's required model and
+   reasoning effort (using a **login shell `bash -lc`** on Linux/WSL so user
+   `PATH` resolves `~/.local/bin/copilot` rather than a non-login shim), and
+   verify liveness and runtime metadata. If a single worktree's resume fails,
+   record and route the literal error to the host maintainer and keep rotating
+   the remaining eligible candidates in the same tick.
 
 ### Per-slot milestone and cycle-out rules
 
@@ -66,10 +79,12 @@ intervention:
      issue a graceful `/exit` (graceful session exit) and verify the session
      exited — whether or not an external gate remains. Retain the worktree
      record in the structured ledger as `required_wait` or `productive_wait`
-     when a named external gate applies (release promotion, operator decision,
-     or cross-repo dependency), or its updated clean milestone/dormant state
-     when no external gate remains, so live host slots and RAM stay available
-     for active unblocked work and the worktree can be resumed cleanly later.
+     **only** when a named external gate actually applies (release promotion,
+     operator decision, or cross-repo dependency, recorded in `blocker`); when
+     no external gate remains and further slices are unblocked, record
+     `disposition = dormant` (`triage_status = aligned`, empty `blocker`) so
+     the worktree immediately appears in `ROTATE READY` for the next round-robin
+     pass.
    - **Finished headless burst/triage ACP sessions:** independently of headed
      milestone PRs or external gates, explicitly retire/end any headless burst
      or read-only triage ACP session as soon as its bounded turn finishes so
