@@ -15,9 +15,12 @@ dependencies = ["agent-configuration-layers"]
 command = ["agent-procutil"]
 command-errors = ["agent-procutil", "agent-single-instance-lease"]
 otlp = [
-    "opentelemetry-sdk>=1.45.1,<2",
-    "opentelemetry-exporter-otlp-proto-common>=1.45.1,<2",
-    "opentelemetry-proto>=1.45.1,<2",
+    # Keep OpenTelemetry below 1.46.0 until FastAPI fixes
+    # fastapi/telemetry/_asgi.py:332 get_logger() signature compatibility.
+    "opentelemetry-api>=1.45.1,<1.46.0",
+    "opentelemetry-sdk>=1.45.1,<1.46.0",
+    "opentelemetry-exporter-otlp-proto-common>=1.45.1,<1.46.0",
+    "opentelemetry-proto>=1.45.1,<1.46.0",
 ]
 
 [tool.uv]

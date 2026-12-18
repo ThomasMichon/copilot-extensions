@@ -7,7 +7,7 @@ exclude-newer = "7 days"
 
 [project]
 name = "agent-index"
-version = "0.12.40-dev1"
+version = "0.12.41-dev1"
 description = "Portable indexing and semantic-search engine for a harness repo and its immediate ecosystem."
 readme = "README.md"
 license = "MIT"
@@ -93,6 +93,8 @@ server = [
     # declares its own fastapi/uvicorn/pydantic dependency directly rather
     # than relying on this extra.
     "fastapi>=0.110",
+    # Avoid fastapi/telemetry/_asgi.py:332 TypeError under opentelemetry-api==1.46.0.
+    "opentelemetry-api>=1.44.0,<1.46.0",
     "uvicorn>=0.52.3",
     "pydantic>=2.0",
 ]

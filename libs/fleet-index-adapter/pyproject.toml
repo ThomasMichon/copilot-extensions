@@ -35,6 +35,7 @@ dev = [
     # Test-only: proves the adapter against the real agent-index FastAPI
     # app over a real TCP socket, not merely a stand-in HTTP handler.
     "fastapi>=0.110",
+    "opentelemetry-api>=1.44.0,<1.46.0",
     "uvicorn>=0.52.3",
 ]
 
