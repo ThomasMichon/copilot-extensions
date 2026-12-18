@@ -210,6 +210,8 @@ def _isolate_env(
     home.mkdir(exist_ok=True)
     state_root.mkdir(exist_ok=True)
     monkeypatch.setenv("AGENT_HOME", str(home))
+    monkeypatch.setenv("AGENT_WORKTREES_HOME", str(home / ".agent-worktrees"))
+    monkeypatch.delenv("AGENT_PULL_REQUESTS_PROJECT", raising=False)
     monkeypatch.setenv("AGENT_PULL_REQUESTS_HOME", str(state_root))
     monkeypatch.delenv("AGENT_PULL_REQUESTS_WORKTREES_COMMAND", raising=False)
     monkeypatch.delenv("AGENT_PULL_REQUESTS_MASTER_CONFIG", raising=False)
@@ -1405,7 +1407,7 @@ def test_round11_new_absent_branch_fail_closed_push_abandon_local_and_set_active
     assert "publication_checks" in json.loads(capsys.readouterr().out)["error"]
 
     (home / ".agent-worktrees" / "config.yaml").write_text(
-        yaml.safe_dump({"pr": {"provider": "github"}}),
+        yaml.safe_dump({"pr": {"provider": "github", "source_attribution": False}}),
         encoding="utf-8",
     )
     push_attempts = {"n": 0}
@@ -1421,6 +1423,7 @@ def test_round11_new_absent_branch_fail_closed_push_abandon_local_and_set_active
     capsys.readouterr()
     # Reservation was released on push failure so same-process retry with the same key succeeds:
     assert cli.main(["create", "--repo", "org/app", "--title", "Retry key", "--key", "push-fail-key-1", "--json"]) == 0
+    assert push_attempts["n"] == 2
     assert json.loads(capsys.readouterr().out)["number"] == 42
 
     # Tracking record stores registered project name in `repo` and PR entry omits `repo`;

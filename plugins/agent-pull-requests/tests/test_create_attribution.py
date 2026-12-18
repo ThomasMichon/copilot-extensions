@@ -26,8 +26,6 @@ def checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _FakeDriver:
     (root / ".git").mkdir(parents=True)
     (root / ".git/config").write_text('[remote "origin"]\nurl = https://gitea.example.test/org/app.git\n')
     home = tmp_path / "home"
-    monkeypatch.setenv("AGENT_WORKTREES_HOME", str(home / ".agent-worktrees"))
-    monkeypatch.delenv("AGENT_PULL_REQUESTS_PROJECT", raising=False)
     (home / ".agent-worktrees").mkdir(exist_ok=True)
     (home / ".agent-worktrees/repos.yaml").write_text(
         "repos:\n  app:\n    remote: https://gitea.example.test/org/app.git\n",
