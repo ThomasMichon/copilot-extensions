@@ -68,6 +68,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--version", action="version", version=__version__)
     parser.add_argument("--config", type=Path)
+    parser.add_argument("--data-dir", type=Path, default=None)
     parser.add_argument("--readiness-file", type=Path, default=None)
     parser.add_argument("--check-ready", type=Path, default=None)
     args = parser.parse_args(argv)
@@ -91,8 +92,13 @@ def main(argv: list[str] | None = None) -> int:
             from .hosting import invalidate_readiness
 
             invalidate_readiness(args.readiness_file, create=False)
+        loaded = ServiceConfig.load(args.config)
+        if args.data_dir is not None:
+            raw_config = loaded.to_dict()
+            raw_config["data_dir"] = str(args.data_dir)
+            loaded = ServiceConfig.from_dict(raw_config)
         return asyncio.run(
-            _foreground(ServiceConfig.load(args.config), readiness_file=args.readiness_file)
+            _foreground(loaded, readiness_file=args.readiness_file)
         )
     except (OSError, PlanError, SSHServiceError, TransportError,
             AlreadyRunningError, sqlite3.Error, subprocess.SubprocessError, RuntimeError) as exc:

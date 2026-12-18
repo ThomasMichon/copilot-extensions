@@ -716,7 +716,7 @@ def preflight_service(
     identifier(converge_operation_id(service_name, generation=1, deployment_digest=desired_digest), "convergence operation id")
     identifier(delete_operation_id(service_name, generation=1, deployment_digest=desired_digest), "delete operation id")
     identifier(candidate_workload_id(service_name, generation=1, slot_label="slot-a"), "candidate workload id")
-    return PreflightServicePlan(
+    plan = PreflightServicePlan(
         service_name=service_name,
         service_ref=service_ref,
         machine=machine,
@@ -737,6 +737,10 @@ def preflight_service(
         credential_bindings=credential_bindings,
         depends_on=depends_on,
     )
+    from .reconciler_staging import preflight_service_journal_evidence
+
+    preflight_service_journal_evidence(plan, verified_release=verified_release)
+    return plan
 
 
 def bounded_derived_id(

@@ -9,7 +9,7 @@ from typing import Any
 from .admission_policy import validate_compiled_manifest
 from .node_journal import NodeJournal
 from .operations import OperationIntent
-from .planning import PlanError, digest
+from .planning import PlanError, canonical, digest
 from .reconciler_approvals import (
     CONFIG_MOUNTS,
     PreflightServicePlan,
@@ -40,15 +40,22 @@ from .reconciler_models import (
 from .suite_release import VerifiedSuiteRelease
 
 __all__ = [
+    "MAX_EXTERNAL_EVIDENCE_BYTES",
     "build_converge_bundle",
+    "build_converge_intended_effect",
     "candidate_staging_key",
     "converge_candidate_with_journal",
     "inspect_candidate_route_by_key",
+    "preflight_service_journal_evidence",
     "resolve_admission_baseline",
     "resolve_candidate_route_id_for_cleanup",
     "stage_or_resume_candidate_route",
     "unready_dependencies_for_service",
+    "validate_journal_evidence_bounds",
 ]
+
+# Matches NodeJournal.retain_external_evidence() canonical byte limit (node_journal.py).
+MAX_EXTERNAL_EVIDENCE_BYTES = 65536
 
 
 def resolve_admission_baseline(
@@ -259,7 +266,7 @@ def unready_dependencies_for_service(
     return tuple(unready)
 
 
-def build_converge_bundle(
+def build_converge_intended_effect(
     *,
     plan: PreflightServicePlan,
     verified_release: VerifiedSuiteRelease,
@@ -267,14 +274,9 @@ def build_converge_bundle(
     next_gen: int,
     candidate_workload_id: str,
     workload_slot: str,
-    candidate_route_id: str,
-    prior_lkg: LastKnownGood | None,
-    authority: str,
-    principal: str,
-    account: str,
-    staging_key: str = "",
-) -> tuple[CutoverCheckpoint, dict[str, Any], OperationIntent, KomodoConvergeRequest]:
-    """Build checkpoint, intended-effect evidence, OperationIntent, and KomodoConvergeRequest."""
+    predecessor_workload_id: str | None,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, str], dict[str, Any]]:
+    """Build compact, cryptographically config-bound NodeJournal intended-effect evidence."""
     external_exposure = copy.deepcopy(plan.external_exposure)
     secret_bindings = copy.deepcopy(plan.secret_bindings)
     credential_bindings = copy.deepcopy(plan.credential_bindings)
@@ -283,7 +285,7 @@ def build_converge_bundle(
         "state_mount_path": "/state",
         "preserve_on_delete": True,
         "candidate_workload_id": candidate_workload_id,
-        "predecessor_workload_id": (prior_lkg.workload_id or None) if prior_lkg is not None else None,
+        "predecessor_workload_id": predecessor_workload_id,
         "volumes": [str(v["name"]) for v in plan.volumes],
     }
     intended_effect: dict[str, Any] = {
@@ -304,13 +306,89 @@ def build_converge_bundle(
         "secret_bindings": secret_bindings,
         "credential_bindings": credential_bindings,
         "depends_on": list(plan.depends_on),
-        "config": plan.config,
+        "config_sha256": digest(plan.config),
         "config_mounts": list(CONFIG_MOUNTS),
         "volumes": list(plan.volumes),
         "resources": plan.resources,
         "state_mount_custody": state_custody,
         "disable_auto_update": True,
     }
+    return intended_effect, state_custody, external_exposure, secret_bindings, credential_bindings
+
+
+def validate_journal_evidence_bounds(
+    evidence: Mapping[str, Any],
+    *,
+    label: str = "intended-effect",
+) -> bytes:
+    """Validate complete NodeJournal external-evidence canonical encoding, depth, and byte bounds."""
+    encoded = canonical(evidence)
+    if len(encoded) > MAX_EXTERNAL_EVIDENCE_BYTES:
+        raise PlanError(
+            f"{label} journal evidence exceeds {MAX_EXTERNAL_EVIDENCE_BYTES}-byte NodeJournal limit"
+        )
+    return encoded
+
+
+def preflight_service_journal_evidence(
+    plan: PreflightServicePlan,
+    *,
+    verified_release: VerifiedSuiteRelease,
+) -> bytes:
+    """Validate worst-case projected NodeJournal intended-effect bounds BEFORE any mutations."""
+    resource = physical_resource_id(plan.machine, plan.service_name)
+    # Worst-case bounded identifiers (128-char IDENTIFIERs & max int64 generation) guarantee
+    # runtime evidence stays within NodeJournal's 65,536-byte limit across all generations.
+    projected_effect, _, _, _, _ = build_converge_intended_effect(
+        plan=plan,
+        verified_release=verified_release,
+        resource=resource,
+        next_gen=(1 << 63) - 1,
+        candidate_workload_id="w" * 128,
+        workload_slot="slot-b",
+        predecessor_workload_id="p" * 128,
+    )
+    return validate_journal_evidence_bounds(
+        projected_effect,
+        label=f"service '{plan.service_name}' intended-effect",
+    )
+
+
+def build_converge_bundle(
+    *,
+    plan: PreflightServicePlan,
+    verified_release: VerifiedSuiteRelease,
+    resource: str,
+    next_gen: int,
+    candidate_workload_id: str,
+    workload_slot: str,
+    candidate_route_id: str,
+    prior_lkg: LastKnownGood | None,
+    authority: str,
+    principal: str,
+    account: str,
+    staging_key: str = "",
+) -> tuple[CutoverCheckpoint, dict[str, Any], OperationIntent, KomodoConvergeRequest]:
+    """Build checkpoint, intended-effect evidence, OperationIntent, and KomodoConvergeRequest."""
+    (
+        intended_effect,
+        state_custody,
+        external_exposure,
+        secret_bindings,
+        credential_bindings,
+    ) = build_converge_intended_effect(
+        plan=plan,
+        verified_release=verified_release,
+        resource=resource,
+        next_gen=next_gen,
+        candidate_workload_id=candidate_workload_id,
+        workload_slot=workload_slot,
+        predecessor_workload_id=(prior_lkg.workload_id or None) if prior_lkg is not None else None,
+    )
+    validate_journal_evidence_bounds(
+        intended_effect,
+        label=f"service '{plan.service_name}' intended-effect",
+    )
     dep_digest = digest(intended_effect)
     operation_id = converge_operation_id(
         plan.service_name,

@@ -434,3 +434,110 @@ def test_fresh_state_volume_same_directory_readiness_and_ownership_guard(
     assert spoof_readiness.read_text(encoding="utf-8") == '{"unrelated": true}\n'
 
 
+def test_passwd_home_separated_from_guarded_data_dir_without_registry_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fleet_manager.private_state import private_directory
+
+    if TYPE_CHECKING:
+        from services.ssh.tests.conftest import document
+    else:
+        from conftest import document
+
+    # Exercise the real daemon-instance registry path without any env override.
+    monkeypatch.delenv("COPILOT_EXTENSIONS_DAEMON_REGISTRY", raising=False)
+    monkeypatch.delenv("COPILOT_EXTENSIONS_DAEMON_INSTANCE", raising=False)
+    monkeypatch.delenv("COPILOT_EXTENSIONS_DAEMON_TEST_CONTEXT", raising=False)
+    monkeypatch.setattr(
+        hosting,
+        "load_service_credentials",
+        lambda **_: SimpleNamespace(access_token=None, proof_key=None),
+    )
+
+    def _point_account_home_to(home_dir: Path) -> None:
+        if sys.platform == "win32":
+            import ctypes
+
+            def _fake_shgetfolder(
+                _hwnd: Any, _csidl: int, _token: Any, _flags: int, buf: Any,
+            ) -> int:
+                buf.value = str(home_dir / ".local" / "state")
+                return 0
+
+            monkeypatch.setattr(
+                cast(Any, ctypes).windll,
+                "shell32",
+                SimpleNamespace(SHGetFolderPathW=_fake_shgetfolder),
+            )
+        else:
+            import pwd
+
+            monkeypatch.setattr(
+                pwd,
+                "getpwuid",
+                lambda _uid: SimpleNamespace(pw_dir=str(home_dir)),
+            )
+
+    # 1. Negative proof: when passwd home collides with data_dir=/state (no registry override),
+    #    daemon admission creates /state/.local/... before hosting.run(), and the fresh-directory
+    #    guard rejects .local as unowned-service-data-directory.
+    colliding_state = tmp_path / "colliding-state"
+    private_directory(colliding_state)
+    _point_account_home_to(colliding_state)
+    colliding_cfg = tmp_path / "colliding-ssh-service.json"
+    colliding_cfg.write_text(json.dumps(document(colliding_state)), encoding="utf-8")
+    colliding_readiness = colliding_state / "ssh-readiness.json"
+    assert main(["--config", str(colliding_cfg), "--readiness-file", str(colliding_readiness)]) == 1
+    assert (
+        colliding_state / ".local" / "state" / "copilot-extensions" / "daemon-instances"
+    ).is_dir()
+    assert not (colliding_state / "directory.sqlite3").exists()
+
+    # 2. Containerfile layout: fresh empty /state volume with passwd home=/state/home and
+    #    CMD --data-dir /state/data --readiness-file /state/ssh-readiness.json (even when the
+    #    config file itself names /state) registers cleanly without any registry override.
+    state_dir = tmp_path / "state"
+    private_directory(state_dir)
+    home_dir = state_dir / "home"
+    data_dir = state_dir / "data"
+    readiness_file = state_dir / "ssh-readiness.json"
+    _point_account_home_to(home_dir)
+    config_file = tmp_path / "ssh-service.json"
+    config_file.write_text(json.dumps(document(state_dir)), encoding="utf-8")
+
+    observed: dict[str, Any] = {}
+
+    class SeparatedConnector:
+        def __init__(self, **_: Any) -> None:
+            self.connected = asyncio.Event()
+
+        async def run(self, stop: asyncio.Event) -> None:
+            observed["before_ready"] = main(["--check-ready", str(readiness_file)])
+            self.connected.set()
+            for _ in range(40):
+                if main(["--check-ready", str(readiness_file)]) == 0:
+                    observed["after_ready"] = 0
+                    break
+                await asyncio.sleep(0.02)
+            stop.set()
+
+    monkeypatch.setattr(hosting, "ServiceConnector", SeparatedConnector)
+    assert (
+        main([
+            "--config", str(config_file),
+            "--data-dir", str(data_dir),
+            "--readiness-file", str(readiness_file),
+        ])
+        == 0
+    )
+    registry_dir = home_dir / ".local" / "state" / "copilot-extensions" / "daemon-instances"
+    assert registry_dir.is_dir()
+    assert list(registry_dir.glob("*.instance"))
+    assert (data_dir / "directory.sqlite3").is_file()
+    assert not (data_dir / ".local").exists()
+    assert observed["before_ready"] == 1
+    assert observed.get("after_ready") == 0
+    assert main(["--check-ready", str(readiness_file)]) == 1
+
+
+

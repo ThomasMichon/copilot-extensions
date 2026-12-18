@@ -70,13 +70,13 @@ COPY --from=builder /opt/venv /opt/venv
 
 RUN set -eu; \
     groupadd --gid 65532 ssh-service; \
-    useradd --uid 65532 --gid 65532 --home-dir /state \
+    useradd --uid 65532 --gid 65532 --home-dir /state/home \
         --no-create-home --shell /usr/sbin/nologin ssh-service; \
     mkdir -p /config; \
-    install -d -m 700 -o 65532 -g 65532 /state
+    install -d -m 700 -o 65532 -g 65532 /state /state/home /state/data
 
 ENV PATH="/opt/venv/bin:${PATH}" \
-    HOME=/state \
+    HOME=/state/home \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
@@ -89,4 +89,4 @@ HEALTHCHECK --interval=10s --timeout=3s --start-period=10s --retries=3 \
     CMD ["python", "-I", "-m", "agent_ssh_service", "--check-ready", "/state/ssh-readiness.json"]
 
 ENTRYPOINT ["python", "-I", "-m", "agent_ssh_service"]
-CMD ["--config", "/config/ssh-service.json", "--readiness-file", "/state/ssh-readiness.json"]
+CMD ["--config", "/config/ssh-service.json", "--data-dir", "/state/data", "--readiness-file", "/state/ssh-readiness.json"]

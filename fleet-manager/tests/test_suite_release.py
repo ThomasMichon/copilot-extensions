@@ -154,6 +154,8 @@ def test_all_six_committed_service_contracts_and_containerfiles_aligned() -> Non
     assert ssh_contract["readiness_probe"]["type"] == "exec"
     assert "--check-ready" in ssh_contract["readiness_probe"]["command"]
     assert "--check-ready" in ssh_cf and "--readiness-file" in ssh_cf
+    assert "--home-dir /state/home" in ssh_cf and "HOME=/state/home" in ssh_cf
+    assert '"--data-dir", "/state/data"' in ssh_cf
     assert "AGENT_SSH_PORT" not in ssh_cf and "socket.create_connection" not in ssh_cf
 
     # Builder stages copy required setup.py build resources from libs/ and canonical scripts

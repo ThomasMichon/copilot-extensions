@@ -5635,6 +5635,189 @@ def test_persistent_container_deltas_fail_closed_before_baseline_or_effects(
     )
 
 
+def test_large_config_journals_compact_digest_and_oversize_evidence_fails_preflight_before_mutations(
+    tmp_path: Path,
+) -> None:
+    from fleet_manager.planning import canonical, digest
+    from fleet_manager.reconciler_staging import MAX_EXTERNAL_EVIDENCE_BYTES
+    from fleet_manager.reconciler_journal import (
+        journal_read_evidence,
+        physical_resource_id,
+        read_external_owner_intent,
+    )
+
+    rel_v1, lock_v1, trusted, priv, pub_b64 = _make_release("v2026.12.1", seed=1)
+    m_empty = compile_manifest_documents(
+        _fleet_docs(release_lock=lock_v1["suite_release_sha256"], services=[])
+    )
+
+    # Part A: A permitted 65,500-character config value passes preflight, converges cleanly,
+    # forwards the full config to Komodo, and journals compact config_sha256 evidence well
+    # below NodeJournal's 65,536-byte limit.
+    large_config = {"payload": "a" * 65500}
+    m_large_cfg = compile_manifest_documents(
+        _fleet_docs(
+            release_lock=lock_v1["suite_release_sha256"],
+            services=[
+                _service_doc(
+                    "chat",
+                    service_ref="services/chat",
+                    machine="cde-1",
+                    config=large_config,
+                )
+            ],
+        )
+    )
+    dir_a = tmp_path / "large_cfg"
+    dir_a.mkdir()
+    state_a = dir_a / "state.json"
+    _seed_admitted_state(state_a, m_empty)
+    events_a: list[str] = []
+    gw_a = FakeGatewayAdapter(events_a)
+    komodo_a = FakeKomodoAdapter(events_a, journal_dir=dir_a)
+    engine_a = ReconcileEngine(
+        gateway=gw_a,
+        komodo=komodo_a,
+        journal_factory=_journal_factory(dir_a),
+        state_path=state_a,
+    )
+    rep_a = engine_a.reconcile(
+        previous_manifest=m_empty,
+        candidate_manifest=m_large_cfg,
+        suite_release=rel_v1,
+        suite_release_lock=lock_v1,
+        trusted_public_keys=trusted,
+        source_revision=REV_1,
+    )
+    assert rep_a.status == "converged"
+    assert len(komodo_a.converge_requests) == 1
+    assert komodo_a.converge_requests[0].config == large_config
+
+    journal_a = _journal_factory(dir_a)("cde-1")
+    owner_intent = read_external_owner_intent(
+        journal_a, resource=physical_resource_id("cde-1", "chat")
+    )
+    evidence = journal_read_evidence(journal_a, owner_intent)["intended-effect"]
+    assert "config" not in evidence
+    assert evidence["config_sha256"] == digest(large_config)
+    assert len(canonical(evidence)) < MAX_EXTERNAL_EVIDENCE_BYTES
+
+    # Part B: A valid manifest whose complete projected NodeJournal evidence exceeds 65,536 bytes
+    # (256 valid long secret bindings on a second desired service, alongside an earlier deletion
+    # of `chat` and a valid sibling `dispatch`) MUST fail closed in preflight with ZERO mutations!
+    oversize_secrets = {
+        f"secret-{idx:03d}-{'k' * 90}": f"vault://fleet/svc/key-{idx:03d}/{'v' * 220}"
+        for idx in range(256)
+    }
+    m_prev_chat = compile_manifest_documents(
+        _fleet_docs(
+            release_lock=lock_v1["suite_release_sha256"],
+            services=[_service_doc("chat", service_ref="services/chat", machine="cde-1")],
+        )
+    )
+    m_oversize = compile_manifest_documents(
+        _fleet_docs(
+            release_lock=lock_v1["suite_release_sha256"],
+            services=[
+                _service_doc("dispatch", service_ref="services/dispatch", machine="cde-1"),
+                _service_doc(
+                    "index",
+                    service_ref="services/index",
+                    machine="cde-1",
+                    secrets=oversize_secrets,
+                ),
+            ],
+        )
+    )
+    dir_b = tmp_path / "oversize_evidence"
+    dir_b.mkdir()
+    state_b = dir_b / "state.json"
+    ReconcileState(
+        admitted_manifest_digest=str(m_prev_chat["canonical_digest"]),
+        admitted_manifest=m_prev_chat,
+        last_known_good={
+            "chat": LastKnownGood(
+                service_name="chat",
+                machine="cde-1",
+                generation=1,
+                image=rel_v1["services"]["services/chat"]["image"],
+                stack_id="stack-chat-gen-1-slot-a",
+                workload_id="chat-gen-1-slot-a",
+                serving_route_id="serving-chat-g1",
+                slot="chat-slot",
+                path_prefix="/chat",
+                state_schema_version=1,
+            )
+        },
+    ).save(state_b)
+    events_b: list[str] = []
+    gw_b = FakeGatewayAdapter(events_b)
+    komodo_b = FakeKomodoAdapter(events_b, journal_dir=dir_b)
+    engine_b = ReconcileEngine(
+        gateway=gw_b,
+        komodo=komodo_b,
+        journal_factory=_journal_factory(dir_b),
+        state_path=state_b,
+    )
+    # Sign explicit approval for adding secret-bearing service + deleting chat so preflight runs.
+    adm_preview = engine_b.reconcile(
+        previous_manifest=m_prev_chat,
+        candidate_manifest=m_oversize,
+        suite_release=rel_v1,
+        suite_release_lock=lock_v1,
+        trusted_public_keys=trusted,
+        source_revision=REV_2,
+        dry_run=True,
+    )
+    if adm_preview.status == "blocked_admission":
+        from fleet_manager.admission_policy import evaluate_admission
+
+        dec = evaluate_admission(m_prev_chat, m_oversize, source_revision=REV_2)
+        signed_approval = sign_explicit_approval(
+            previous_digest=dec.previous_digest,
+            candidate_digest=dec.candidate_digest,
+            source_revision=REV_2,
+            approved_items=[
+                {
+                    "kind": item.kind,
+                    "name": item.name,
+                    "action": item.action,
+                    "reasons": list(item.reasons),
+                }
+                for item in dec.requires_explicit_approval
+            ],
+            approver_key_id=next(iter(trusted)),
+            private_key_bytes=priv,
+        )
+    else:
+        signed_approval = None
+
+    for dry_run in (True, False):
+        with pytest.raises(PlanError, match="NodeJournal limit"):
+            engine_b.reconcile(
+                previous_manifest=m_prev_chat,
+                candidate_manifest=m_oversize,
+                suite_release=rel_v1,
+                suite_release_lock=lock_v1,
+                trusted_public_keys=trusted,
+                source_revision=REV_2,
+                explicit_approvals=signed_approval,
+                dry_run=dry_run,
+            )
+    assert events_b == []
+    assert gw_b.candidate_routes == {}
+    assert gw_b.unrouted == []
+    assert gw_b.removed_candidates == []
+    assert komodo_b.converge_requests == []
+    assert komodo_b.stopped_services == []
+    assert not (dir_b / "cde-1.sqlite3").exists()
+    reloaded_b = ReconcileState.load(state_b)
+    assert reloaded_b.admitted_manifest_digest == m_prev_chat["canonical_digest"]
+    assert "chat" in reloaded_b.last_known_good
+    assert pub_b64
+
+
+
 
 
 
