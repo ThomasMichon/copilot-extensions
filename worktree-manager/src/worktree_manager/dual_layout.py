@@ -96,12 +96,12 @@ from ._dual_layout_slots import (
     SelectionState,
     allocate_fresh_slot_id as _allocate_fresh_slot_id,
     command_name_for_domain,
-    commit_selection as _commit_selection,
     find_reusable_slot as _find_reusable_slot,
     is_legacy_receipt as _is_legacy_receipt,
     legacy_plugin_name,
     make_slot_id,
     normalize_domain_id,
+    publish_authoritative_selection as _publish_authoritative_selection,
     read_incumbent_selection,
     read_selection,
     read_slot_receipt,
@@ -111,6 +111,7 @@ from ._dual_layout_slots import (
     select_next_rollback as _select_next_rollback,
     slot_is_complete,
     slot_matches_source,
+    sync_legacy_markers as _sync_legacy_markers,
 )
 
 __all__ = [
@@ -232,6 +233,7 @@ def _publish_binstubs_and_selection(
     slot_id: str,
     rollback_slot: str | None,
     platform_name: PlatformKind,
+    on_selection_committed: Callable[[], None] | None = None,
 ) -> tuple[tuple[Path, ...], str | None]:
     """Establish shims and commit ``current-selection`` (forward-only); restore pre-commit targets on failure."""
     admit_binstub_targets(command, runtime_root, bin_dir, platform_name=platform_name)
@@ -241,14 +243,22 @@ def _publish_binstubs_and_selection(
         runtime_root / SELECTION_MARKER,
     ]
     snapshot = _snapshot_files(targets)
+    selection_committed = False
     try:
         binstubs = _write_binstubs(command, runtime_root, bin_dir, platform_name=platform_name)
-        marker_warnings = _commit_selection(runtime_root, slot_id, rollback_slot)
-        warning = "; ".join(marker_warnings) if marker_warnings else None
-        return binstubs, warning
+        _publish_authoritative_selection(runtime_root, slot_id, rollback_slot)
+        selection_committed = True
     except BaseException:
-        _restore_launcher_targets(snapshot)
+        if not selection_committed:
+            _restore_launcher_targets(snapshot)
         raise
+    if on_selection_committed is not None:
+        on_selection_committed()
+    # Forward-only commit point passed: even KeyboardInterrupt/BaseException during
+    # legacy marker sync must never restore the old selection or delete the slot.
+    marker_warnings = _sync_legacy_markers(runtime_root, slot_id, rollback_slot)
+    warning = "; ".join(marker_warnings) if marker_warnings else None
+    return binstubs, warning
 
 
 def repair_domain_binstubs(
@@ -474,15 +484,21 @@ def replace_domain_runtime(
                 selection = read_incumbent_selection(runtime_root)
                 previous = selection.current_slot
                 next_rollback = _select_next_rollback(runtime_root, selection, slot_id)
+                def _mark_published() -> None:
+                    nonlocal published
+                    published = True
+
                 try:
                     binstubs, compatibility_marker_warning = _publish_binstubs_and_selection(
                         command, runtime_root, bin_dir,
                         slot_id=slot_id, rollback_slot=next_rollback, platform_name=plat,
+                        on_selection_committed=_mark_published,
                     )
                     published = True
                 except BaseException:
-                    (slot / COMPLETE_MARKER).unlink(missing_ok=True)
-                    receipt_committed = False
+                    if not published:
+                        (slot / COMPLETE_MARKER).unlink(missing_ok=True)
+                        receipt_committed = False
                     raise
         except BaseException:
             if slot_reserved and not published and not receipt_committed and slot.exists():

@@ -4103,7 +4103,12 @@ def test_auto_lease_and_slot_runner_fork_safety_child_exit_and_parent_exit(
 
     unlock_calls: list[object] = []
     real_unlock = auto_mod._os_unlock
-    monkeypatch.setattr(auto_mod, "_os_unlock", lambda s: (unlock_calls.append(s), real_unlock(s)))
+
+    def _track_auto_unlock(stream: object) -> None:
+        unlock_calls.append(stream)
+        real_unlock(stream)
+
+    monkeypatch.setattr(auto_mod, "_os_unlock", _track_auto_unlock)
     # Simulate an inherited stream object so closing the child's copy does not drop parent's OS fd.
     closed_child_stream: list[bool] = []
 
@@ -4170,8 +4175,12 @@ def test_auto_lease_and_slot_runner_fork_safety_child_exit_and_parent_exit(
             def close(self) -> None:
                 fake_child_closed.append(True)
 
+        def _track_runner_unlock(stream: object) -> None:
+            runner_unlock_calls.append(stream)
+            real_run_unlock(stream)
+
         entry[0] = _FakeRunnerStream()
-        monkeypatch.setattr(run_mod, "_os_unlock", lambda s: (runner_unlock_calls.append(s), real_run_unlock(s)))
+        monkeypatch.setattr(run_mod, "_os_unlock", _track_runner_unlock)
         monkeypatch.setattr(run_mod.os, "getpid", lambda: p_runner_pid + 60001)
 
     assert fake_child_closed == [True]
@@ -4275,12 +4284,14 @@ def test_auto_lease_and_slot_runner_fork_safety_child_exit_and_parent_exit(
             f"while not Path({str(release_surviving_child)!r}).exists():\n"
             "    time.sleep(0.05)\n"
         )
-        parent_proc_2 = subprocess.run(
-            [str(slot1_python), "-c", script_b2],
-            capture_output=True, text=True, timeout=30, check=False,
-            env=_dual_layout_deps.clean_subprocess_env(),
-        )
-        assert parent_proc_2.returncode == 0, parent_proc_2.stderr
+        b2_err_log = gate / "b2-stderr.log"
+        with b2_err_log.open("wb") as err_stream:
+            parent_proc_2 = subprocess.run(
+                [str(slot1_python), "-c", script_b2],
+                stdout=subprocess.DEVNULL, stderr=err_stream, timeout=30, check=False,
+                env=_dual_layout_deps.clean_subprocess_env(),
+            )
+        assert parent_proc_2.returncode == 0, b2_err_log.read_text(encoding="utf-8", errors="replace")
         deadline = _time.monotonic() + 30.0
         while not surviving_child_ready.exists() and _time.monotonic() < deadline:
             _time.sleep(0.05)
@@ -4532,6 +4543,251 @@ def test_dev_prerelease_versions_satisfy_unconstrained_and_bounded_requirements_
         dual_layout.replace_domain_runtime(
             repo_bad, "agent-dispatch", tmp_path / "rt-dev-bad" / ".agent-dispatch", tmp_path / "bin-dev-bad",
         )
+
+
+# ── Review Round 11 regressions (Findings 2–5) ───────────────────────────
+
+
+def test_legacy_rollback_rejects_broken_console_wrapper_despite_healthy_package_and_metadata(
+    tmp_path: Path,
+) -> None:
+    """Round 11 Finding 2: for mode == 'console', rollback readiness MUST validate the
+    selected console wrapper itself so a broken wrapper (e.g. importing a missing module)
+    is rejected even when the installed package and entry-point metadata are healthy."""
+    import hashlib as _hashlib
+    import io as _io
+    import json as _json
+    import zipfile as _zipfile
+
+    runtime_root = tmp_path / "runtime" / ".agent-dispatch"
+    bin_dir = tmp_path / "bin"
+    legacy_slot_id = "1.0.0"
+    legacy_slot = runtime_root / "versions" / legacy_slot_id
+
+    v1_src = tmp_path / "legacy-v1-src"
+    pkg = _make_package(
+        v1_src, "plugins/agent-dispatch", name="agent-dispatch", version="1.0.0", marker="legacy-wrap",
+    )
+    (pkg / "src" / "agent_dispatch" / "__init__.py").write_text("PACKAGE_OK = True\n", encoding="utf-8")
+    (pkg / "src" / "agent_dispatch" / "cli.py").write_text(
+        'def main() -> int:\n    print("legacy-wrap:1.0.0")\n    return 0\n',
+        encoding="utf-8",
+    )
+    (pkg / "pyproject.toml").write_text(
+        '[project]\nname = "agent-dispatch"\nversion = "1.0.0"\n'
+        '[project.scripts]\nagent-dispatch = "agent_dispatch.cli:main"\n',
+        encoding="utf-8",
+    )
+
+    resolved_v1 = dual_layout.resolve_domain_source(v1_src, "agent-dispatch")
+    assert resolved_v1 is not None
+    _dual_layout_fs.copy_ordinary_tree(resolved_v1.path, legacy_slot)
+    _dual_layout_runtime.build_slot_runtime(
+        legacy_slot, resolved_v1, "agent-dispatch", _dual_layout_runtime.host_platform(),
+    )
+    shutil.rmtree(legacy_slot / ".runtime-bootstrap", ignore_errors=True)
+    for hook in (legacy_slot / ".venv").rglob("_dual_layout_slot_lease.*"):
+        hook.unlink()
+    (legacy_slot / "pyproject.toml").unlink()
+    # Keep only the native console wrapper (.exe on Windows, bin/agent-dispatch on POSIX).
+    if os.name == "nt":
+        cmd_wrapper = legacy_slot / ".venv" / "Scripts" / "agent-dispatch.cmd"
+        cmd_wrapper.unlink(missing_ok=True)
+    legacy_receipt = {
+        "version": legacy_slot_id,
+        "completed_at": "2026-01-01T00:00:00Z",
+        "pid": os.getpid(),
+        "payload_hash": _hashlib.sha256(b"legacy-wrap-1.0.0").hexdigest(),
+    }
+    (legacy_slot / dual_layout.COMPLETE_MARKER).write_text(_json.dumps(legacy_receipt), encoding="utf-8")
+    (runtime_root / dual_layout.CURRENT_MARKER).write_text(f"{legacy_slot_id}\n", encoding="utf-8")
+
+    # Upgrade to v2 so legacy 1.0.0 becomes rollback anchor.
+    v2_src = tmp_path / "v2-src"
+    _make_package(v2_src, "apps/dispatch", name="agent-dispatch", version="2.0.0", marker="v2")
+    r2 = dual_layout.replace_domain_runtime(v2_src, "agent-dispatch", runtime_root, bin_dir)
+    assert dual_layout.read_selection(runtime_root).rollback_slot == legacy_slot_id
+
+    # Corrupt ONLY the selected console wrapper with a syntactically valid import of a missing module,
+    # leaving agent_dispatch package AND console_scripts metadata 100% healthy!
+    if os.name == "nt":
+        wrapper = legacy_slot / ".venv" / "Scripts" / "agent-dispatch.exe"
+        assert wrapper.is_file() and _zipfile.is_zipfile(wrapper)
+        orig_wrapper_bytes = wrapper.read_bytes()
+        # Preserve PE stub prefix before PK\x03\x04 and replace embedded __main__.py.
+        pk_offset = orig_wrapper_bytes.find(b"PK\x03\x04")
+        assert pk_offset > 0
+        with _zipfile.ZipFile(wrapper) as zf:
+            orig_main = zf.read("__main__.py").decode("utf-8")
+        shebang = orig_main.splitlines()[0]
+        broken_main = (
+            f"{shebang}\n"
+            "import missing_wrapper_dep_xyz\n"
+            "if __name__ == '__main__':\n"
+            "    missing_wrapper_dep_xyz.main()\n"
+        )
+        zip_buf = _io.BytesIO()
+        with _zipfile.ZipFile(zip_buf, "w") as zf:
+            zf.writestr("__main__.py", broken_main.encode("utf-8"))
+        wrapper.write_bytes(orig_wrapper_bytes[:pk_offset] + zip_buf.getvalue())
+    else:
+        wrapper = legacy_slot / ".venv" / "bin" / "agent-dispatch"
+        assert wrapper.is_file()
+        orig_wrapper_bytes = wrapper.read_bytes()
+        shebang = orig_wrapper_bytes.decode("utf-8").splitlines()[0]
+        broken_script = (
+            f"{shebang}\n"
+            "import missing_wrapper_dep_xyz\n"
+            "if __name__ == '__main__':\n"
+            "    missing_wrapper_dep_xyz.main()\n"
+        )
+        wrapper.write_text(broken_script, encoding="utf-8")
+        wrapper.chmod(0o755)
+
+    # Rollback MUST reject the broken console wrapper even though metadata and package are healthy!
+    with pytest.raises(RuntimeError, match="Legacy rollback readiness entrypoint probe"):
+        dual_layout.rollback_domain_runtime("agent-dispatch", runtime_root, bin_dir)
+    assert dual_layout.read_selection(runtime_root).current_slot == r2.slot_id
+
+    # Restore intact console wrapper -> rollback SUCCEEDS and executes cleanly!
+    wrapper.write_bytes(orig_wrapper_bytes)
+    if os.name != "nt":
+        wrapper.chmod(0o755)
+    rolled = dual_layout.rollback_domain_runtime("agent-dispatch", runtime_root, bin_dir)
+    assert rolled.restored_slot == legacy_slot_id
+    proc = _run_host_binstub(bin_dir, "agent-dispatch")
+    assert proc.returncode == 0, proc.stderr
+    assert "legacy-wrap:1.0.0" in proc.stdout
+
+
+def test_standalone_worktree_manager_preserves_command_name_across_replace_and_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Round 11 Finding 3: standalone prepared worktree-manager packages MUST preserve the
+    published `worktree-manager` command name (never `agent-worktree-manager`) across
+    replacement, repair, and rollback."""
+    monkeypatch.delenv("WORKTREE_MANAGER_ROOT", raising=False)
+    assert dual_layout.command_name_for_domain("worktree-manager") == "worktree-manager"
+    assert dual_layout.legacy_plugin_name("worktree-manager") == "worktree-manager"
+
+    runtime_root = tmp_path / "runtime" / ".worktree-manager"
+    bin_dir = tmp_path / "bin"
+
+    v1_dir = tmp_path / "prepared-wm-v1"
+    _make_package(v1_dir, ".", name="worktree-manager", version="1.0.0", marker="wm-v1")
+    v2_dir = tmp_path / "prepared-wm-v2"
+    _make_package(v2_dir, ".", name="worktree-manager", version="2.0.0", marker="wm-v2")
+
+    res1 = dual_layout.replace_domain_runtime(v1_dir, "worktree-manager", runtime_root, bin_dir)
+    assert res1.layout == "standalone"
+    assert res1.domain == "worktree-manager"
+    stub_names = {p.name for p in res1.binstubs}
+    assert "worktree-manager" in stub_names
+    assert not any(name.startswith("agent-worktree-manager") for name in stub_names)
+    proc1 = _run_host_binstub(bin_dir, "worktree-manager")
+    assert proc1.returncode == 0, proc1.stderr
+    assert "wm-v1:1.0.0" in proc1.stdout
+
+    res2 = dual_layout.replace_domain_runtime(v2_dir, "worktree-manager", runtime_root, bin_dir)
+    assert res2.previous_slot == res1.slot_id
+    proc2 = _run_host_binstub(bin_dir, "worktree-manager")
+    assert proc2.returncode == 0, proc2.stderr
+    assert "wm-v2:2.0.0" in proc2.stdout
+
+    rolled = dual_layout.rollback_domain_runtime("worktree-manager", runtime_root, bin_dir)
+    assert rolled.restored_slot == res1.slot_id
+    assert not any(p.name.startswith("agent-worktree-manager") for p in bin_dir.iterdir())
+    proc_rb = _run_host_binstub(bin_dir, "worktree-manager")
+    assert proc_rb.returncode == 0, proc_rb.stderr
+    assert "wm-v1:1.0.0" in proc_rb.stdout
+
+
+def test_keyboard_interrupt_during_legacy_marker_sync_preserves_committed_selection_and_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Round 11 Finding 4: KeyboardInterrupt during legacy compatibility-marker sync AFTER
+    current-selection is atomically replaced MUST NOT restore the old selection or delete the
+    newly published slot."""
+    runtime_root = tmp_path / "runtime" / ".agent-dispatch"
+    bin_dir = tmp_path / "bin"
+    v1, v2 = tmp_path / "v1", tmp_path / "v2"
+    _make_package(v1, "apps/dispatch", name="agent-dispatch", version="1.0.0", marker="v1")
+    _make_package(v2, "apps/dispatch", name="agent-dispatch", version="2.0.0", marker="v2")
+
+    r1 = dual_layout.replace_domain_runtime(v1, "agent-dispatch", runtime_root, bin_dir)
+
+    def interrupt_after_commit(_root: Path, _current: str, _rollback: str | None) -> tuple[str, ...]:
+        raise KeyboardInterrupt("simulated Ctrl+C during sync_legacy_markers")
+
+    monkeypatch.setattr(dual_layout, "_sync_legacy_markers", interrupt_after_commit)
+    with pytest.raises(KeyboardInterrupt, match="simulated Ctrl\\+C"):
+        dual_layout.replace_domain_runtime(v2, "agent-dispatch", runtime_root, bin_dir)
+    monkeypatch.undo()
+
+    # Authoritative selection MUST stay on v2, and the v2 slot + receipt MUST remain intact!
+    sel = dual_layout.read_selection(runtime_root)
+    assert sel.current_slot is not None and sel.current_slot != r1.slot_id
+    assert sel.rollback_slot == r1.slot_id
+    assert dual_layout.slot_is_complete(runtime_root, sel.current_slot)
+    assert (runtime_root / "versions" / sel.current_slot / dual_layout.COMPLETE_MARKER).is_file()
+
+    # Live binstub executes the newly committed v2 generation immediately!
+    proc = _run_host_binstub(bin_dir, "agent-dispatch")
+    assert proc.returncode == 0, proc.stderr
+    assert "v2:2.0.0" in proc.stdout
+
+    # Separate reconciliation brings legacy markers up to date.
+    assert dual_layout.reconcile_legacy_markers(runtime_root) == ()
+    assert (runtime_root / dual_layout.CURRENT_MARKER).read_text(encoding="utf-8").strip() == sel.current_slot
+    assert (runtime_root / dual_layout.ROLLBACK_MARKER).read_text(encoding="utf-8").strip() == r1.slot_id
+
+
+def test_slot_runner_preserves_sys_exit_semantics_for_console_script_return_values(
+    tmp_path: Path,
+) -> None:
+    """Round 11 Finding 5: console-script return values MUST preserve `sys.exit(target())`
+    semantics (string -> stderr message + exit 1; None -> exit 0; int -> exit that code)."""
+    runtime_root = tmp_path / "runtime" / ".agent-dispatch"
+    bin_dir = tmp_path / "bin"
+    src = tmp_path / "src"
+    pkg = src / "apps" / "dispatch"
+    (pkg / "src" / "agent_dispatch").mkdir(parents=True)
+    (pkg / "src" / "agent_dispatch" / "__init__.py").write_text(
+        "import sys\n"
+        "def main() -> object:\n"
+        "    mode = sys.argv[1] if len(sys.argv) > 1 else 'zero'\n"
+        "    if mode == 'errstr':\n"
+        "        return 'fatal: bad option'\n"
+        "    if mode == 'none':\n"
+        "        return None\n"
+        "    if mode == 'two':\n"
+        "        return 2\n"
+        "    return 0\n",
+        encoding="utf-8",
+    )
+    (pkg / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["hatchling"]\nbuild-backend = "hatchling.build"\n'
+        '[project]\nname = "agent-dispatch"\nversion = "1.0.0"\n'
+        '[project.scripts]\nagent-dispatch = "agent_dispatch:main"\n'
+        '[tool.hatch.build.targets.wheel]\npackages = ["src/agent_dispatch"]\n',
+        encoding="utf-8",
+    )
+
+    dual_layout.replace_domain_runtime(src, "agent-dispatch", runtime_root, bin_dir)
+
+    p_err = _run_host_binstub(bin_dir, "agent-dispatch", "errstr")
+    assert p_err.returncode == 1
+    assert "fatal: bad option" in p_err.stderr
+
+    p_none = _run_host_binstub(bin_dir, "agent-dispatch", "none")
+    assert p_none.returncode == 0, p_none.stderr
+
+    p_zero = _run_host_binstub(bin_dir, "agent-dispatch", "zero")
+    assert p_zero.returncode == 0, p_zero.stderr
+
+    p_two = _run_host_binstub(bin_dir, "agent-dispatch", "two")
+    assert p_two.returncode == 2
+
 
 
 

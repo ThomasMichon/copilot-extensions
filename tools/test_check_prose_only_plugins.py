@@ -656,4 +656,62 @@ def test_prose_only_guard_src_layout_manifest_drift_rejected_and_materializer_re
     assert "plugins/agent-dispatch/libs/ssh-manager/src" in err
 
 
+def test_prose_only_guard_packaged_asset_src_requires_complete_coverage_and_byte_parity(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    guard = _load_guard()
+    canonical_dir = tmp_path / "libs/helper"
+    canonical_dir.mkdir(parents=True)
+    (canonical_dir / "helper.py").write_text("HELPER = 1\n", encoding="utf-8")
+    (canonical_dir / "extra.py").write_text("EXTRA = 2\n", encoding="utf-8")
+
+    plugin = tmp_path / "plugins/agent-worktrees"
+    (plugin / "src/agent_worktrees").mkdir(parents=True)
+    (plugin / "src/agent_worktrees/__init__.py").write_text("WT = 1\n", encoding="utf-8")
+    (plugin / "pyproject.toml").write_text(
+        '[project]\nname = "agent-worktrees"\nversion = "0.1.0"\n', encoding="utf-8",
+    )
+    manifest_doc = {
+        "schema": "copilot-extensions.packaged-assets",
+        "version": 2,
+        "groups": [
+            {
+                "canonicalDir": "libs/helper",
+                "payloadDir": "scripts/new-runtime/src/helper",
+                "files": ["helper.py", "extra.py"],
+            }
+        ],
+    }
+    (plugin / "packaged-assets.json").write_text(json.dumps(manifest_doc, indent=2), encoding="utf-8")
+
+    baseline_path = tmp_path / "baseline.json"
+    guard.write_baseline(baseline_path, {
+        "plugins/agent-worktrees/pyproject.toml": "pyproject",
+        "plugins/agent-worktrees/src": "src",
+    })
+
+    # Complete declared-file coverage with exact byte parity PASSES.
+    target_dir = plugin / "scripts/new-runtime/src/helper"
+    target_dir.mkdir(parents=True)
+    shutil.copy2(canonical_dir / "helper.py", target_dir / "helper.py")
+    shutil.copy2(canonical_dir / "extra.py", target_dir / "extra.py")
+    assert guard.main(["--root", str(tmp_path), "--baseline", str(baseline_path), "--no-base"]) == 0
+
+    # Adding an unlisted sibling under scripts/new-runtime/src/ MUST be rejected!
+    unlisted = plugin / "scripts/new-runtime/src/unlisted_runtime.py"
+    unlisted.write_text("UNLISTED = True\n", encoding="utf-8")
+    assert guard.main(["--root", str(tmp_path), "--baseline", str(baseline_path), "--no-base"]) == 1
+    assert "plugins/agent-worktrees/scripts/new-runtime/src" in capsys.readouterr().err
+    unlisted.unlink()
+    assert guard.main(["--root", str(tmp_path), "--baseline", str(baseline_path), "--no-base"]) == 0
+
+    # Drifting one declared file while another still matches MUST be rejected!
+    (target_dir / "extra.py").write_text("EXTRA = 999\n", encoding="utf-8")
+    assert guard.main(["--root", str(tmp_path), "--baseline", str(baseline_path), "--no-base"]) == 1
+    assert "plugins/agent-worktrees/scripts/new-runtime/src" in capsys.readouterr().err
+    shutil.copy2(canonical_dir / "extra.py", target_dir / "extra.py")
+    assert guard.main(["--root", str(tmp_path), "--baseline", str(baseline_path), "--no-base"]) == 0
+
+
+
 

@@ -372,7 +372,7 @@ def render_slot_runner(
         "                arg0 = call.args[0]\n"
         "                if isinstance(arg0, ast.Call) and isinstance(arg0.func, ast.Name) and arg0.func.id in bound and not callable(bound[arg0.func.id]):\n"
         '                    raise RuntimeError(f"Executable module fallback {import_name}.__main__ target {arg0.func.id!r} is not callable")\n\n\n'
-        "def main(argv: list[str] | None = None) -> int:\n"
+        "def main(argv: list[str] | None = None) -> object:\n"
         "    args = list(sys.argv[1:] if argv is None else argv)\n"
         "    slot = Path(__file__).resolve().parent.parent\n"
         '    if args == ["--dual-layout-probe"]:\n'
@@ -387,8 +387,7 @@ def render_slot_runner(
         "        if _SCRIPT_TARGET is not None:\n"
         "            target = _resolve_script_callable(_SCRIPT_TARGET)\n"
         "            sys.argv = [sys.argv[0], *args]\n"
-        "            rc = target()\n"
-        "            return int(rc) if isinstance(rc, int) else 0\n"
+        "            return target()\n"
         "        sys.argv = [sys.argv[0], *args]\n"
         '        runpy.run_module(_IMPORT_NAME, run_name="__main__")\n'
         "        return 0\n\n\n"

@@ -4,9 +4,12 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
+import zipfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -326,21 +329,88 @@ _LEGACY_PROBE_SCRIPT = (
     "import ast, importlib, importlib.metadata, importlib.util, json, sys\n"
     "from pathlib import Path\n"
     "command, import_name, mode = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+    "wrapper_code_path = sys.argv[4] if len(sys.argv) > 4 else ''\n"
+    "extra_module = sys.argv[5] if len(sys.argv) > 5 else ''\n"
     "mod = importlib.import_module(import_name)\n"
     "eps = [ep for ep in importlib.metadata.entry_points(group='console_scripts') if ep.name == command]\n"
     "for ep in eps:\n"
     "    target = ep.load()\n"
     "    if not callable(target):\n"
     "        raise RuntimeError(f'Legacy console-script target {ep.value!r} is not callable')\n"
-    "def _check_main() -> None:\n"
-    "    if getattr(mod, '__path__', None) is None:\n"
+    "def _is_main_guard(test: ast.expr) -> bool:\n"
+    "    if not isinstance(test, ast.Compare) or len(test.ops) != 1 or not isinstance(test.ops[0], ast.Eq) or len(test.comparators) != 1:\n"
+    "        return False\n"
+    "    left, right = test.left, test.comparators[0]\n"
+    "    return (\n"
+    "        (isinstance(left, ast.Name) and left.id == '__name__' and isinstance(right, ast.Constant) and right.value == '__main__')\n"
+    "        or (isinstance(right, ast.Name) and right.id == '__name__' and isinstance(left, ast.Constant) and left.value == '__main__')\n"
+    "    )\n"
+    "def _resolve_call_target(func: ast.expr, bound: dict[str, object]) -> tuple[str, object] | None:\n"
+    "    if isinstance(func, ast.Name) and func.id in bound:\n"
+    "        return func.id, bound[func.id]\n"
+    "    if isinstance(func, ast.Attribute):\n"
+    "        parts = [func.attr]\n"
+    "        cur: ast.expr = func.value\n"
+    "        while isinstance(cur, ast.Attribute):\n"
+    "            parts.append(cur.attr)\n"
+    "            cur = cur.value\n"
+    "        if isinstance(cur, ast.Name) and cur.id in bound:\n"
+    "            obj: object = bound[cur.id]\n"
+    "            for attr in reversed(parts):\n"
+    "                if not hasattr(obj, attr):\n"
+    "                    raise RuntimeError(f'Wrapper target {cur.id}.{attr} is missing')\n"
+    "                obj = getattr(obj, attr)\n"
+    "            return '.'.join([cur.id, *reversed(parts)]), obj\n"
+    "    return None\n"
+    "def _validate_ast_block(stmts: list[ast.stmt], bound: dict[str, object], *, pkg: str | None, label: str, reject_top_raise: bool = False) -> None:\n"
+    "    for n in stmts:\n"
+    "        if isinstance(n, ast.Import):\n"
+    "            for a in n.names:\n"
+    "                bound[a.asname or a.name.split('.')[0]] = importlib.import_module(a.name)\n"
+    "        elif isinstance(n, ast.ImportFrom):\n"
+    "            lvl = n.level or 0\n"
+    "            im = importlib.import_module(('.' * lvl) + (n.module or ''), package=pkg) if lvl else (importlib.import_module(n.module) if n.module else None)\n"
+    "            if im is None:\n"
+    "                continue\n"
+    "            for a in n.names:\n"
+    "                if a.name == '*':\n"
+    "                    continue\n"
+    "                bound[a.asname or a.name] = getattr(im, a.name) if hasattr(im, a.name) else importlib.import_module(f'{im.__name__}.{a.name}')\n"
+    "        elif isinstance(n, ast.If) and _is_main_guard(n.test):\n"
+    "            _validate_ast_block(n.body, bound, pkg=pkg, label=label, reject_top_raise=reject_top_raise)\n"
+    "        elif isinstance(n, ast.Raise):\n"
+    "            exc = n.exc\n"
+    "            is_sys_exit = (\n"
+    "                isinstance(exc, ast.Call)\n"
+    "                and isinstance(exc.func, ast.Name)\n"
+    "                and exc.func.id == 'SystemExit'\n"
+    "            ) or (isinstance(exc, ast.Name) and exc.id == 'SystemExit')\n"
+    "            if reject_top_raise and not is_sys_exit:\n"
+    "                raise RuntimeError(f'{label} unconditionally raises at top level')\n"
+    "            if isinstance(exc, ast.Call) and exc.args and isinstance(exc.args[0], ast.Call):\n"
+    "                resolved = _resolve_call_target(exc.args[0].func, bound)\n"
+    "                if resolved is not None and not callable(resolved[1]):\n"
+    "                    raise RuntimeError(f'{label} target {resolved[0]!r} is not callable')\n"
+    "        elif isinstance(n, ast.Expr) and isinstance(n.value, ast.Call):\n"
+    "            call = n.value\n"
+    "            if isinstance(call.func, ast.Attribute) and call.func.attr == 'exit' and call.args and isinstance(call.args[0], ast.Call):\n"
+    "                resolved = _resolve_call_target(call.args[0].func, bound)\n"
+    "                if resolved is not None and not callable(resolved[1]):\n"
+    "                    raise RuntimeError(f'{label} target {resolved[0]!r} is not callable')\n"
+    "            else:\n"
+    "                resolved = _resolve_call_target(call.func, bound)\n"
+    "                if resolved is not None and not callable(resolved[1]):\n"
+    "                    raise RuntimeError(f'{label} target {resolved[0]!r} is not callable')\n"
+    "def _check_main(target_mod_name: str) -> None:\n"
+    "    target_mod = importlib.import_module(target_mod_name)\n"
+    "    if getattr(target_mod, '__path__', None) is None:\n"
     "        return\n"
-    "    spec = importlib.util.find_spec(f'{import_name}.__main__')\n"
+    "    spec = importlib.util.find_spec(f'{target_mod_name}.__main__')\n"
     "    if spec is None:\n"
-    "        raise RuntimeError(f'Legacy executable module {import_name}.__main__ is missing')\n"
+    "        raise RuntimeError(f'Legacy executable module {target_mod_name}.__main__ is missing')\n"
     "    origin = spec.origin\n"
     "    if not origin or not Path(origin).is_file():\n"
-    "        importlib.import_module(f'{import_name}.__main__')\n"
+    "        importlib.import_module(f'{target_mod_name}.__main__')\n"
     "        return\n"
     "    tree = ast.parse(Path(origin).read_text(encoding='utf-8'), filename=origin)\n"
     "    compile(tree, origin, 'exec')\n"
@@ -350,33 +420,95 @@ _LEGACY_PROBE_SCRIPT = (
     "        for n in tree.body\n"
     "    )\n"
     "    if not top_exit:\n"
-    "        importlib.import_module(f'{import_name}.__main__')\n"
+    "        importlib.import_module(f'{target_mod_name}.__main__')\n"
     "        return\n"
-    "    bound: dict[str, object] = {}\n"
-    "    for n in tree.body:\n"
-    "        if isinstance(n, ast.Import):\n"
-    "            for a in n.names:\n"
-    "                bound[a.asname or a.name.split('.')[0]] = importlib.import_module(a.name)\n"
-    "        elif isinstance(n, ast.ImportFrom):\n"
-    "            lvl = n.level or 0\n"
-    "            im = importlib.import_module(('.' * lvl) + (n.module or ''), package=import_name) if lvl else (importlib.import_module(n.module) if n.module else None)\n"
-    "            if im is None:\n"
-    "                continue\n"
-    "            for a in n.names:\n"
-    "                if a.name == '*':\n"
-    "                    continue\n"
-    "                bound[a.asname or a.name] = getattr(im, a.name) if hasattr(im, a.name) else importlib.import_module(f'{im.__name__}.{a.name}')\n"
-    "        elif isinstance(n, ast.Raise) and isinstance(n.exc, ast.Call) and n.exc.args:\n"
-    "            arg0 = n.exc.args[0]\n"
-    "            if isinstance(arg0, ast.Call) and isinstance(arg0.func, ast.Name) and arg0.func.id in bound and not callable(bound[arg0.func.id]):\n"
-    "                raise RuntimeError(f'Legacy __main__ target {arg0.func.id!r} is not callable')\n"
+    "    _validate_ast_block(tree.body, {}, pkg=target_mod_name, label=f'Legacy {target_mod_name}.__main__')\n"
+    "if wrapper_code_path:\n"
+    "    w_src = Path(wrapper_code_path).read_text(encoding='utf-8')\n"
+    "    w_tree = ast.parse(w_src, filename=wrapper_code_path)\n"
+    "    compile(w_tree, wrapper_code_path, 'exec')\n"
+    "    _validate_ast_block(w_tree.body, {}, pkg=None, label=f'Legacy console wrapper {command}', reject_top_raise=True)\n"
+    "if extra_module:\n"
+    "    _check_main(extra_module)\n"
     "if mode in {'bootstrap', 'module'} or not eps:\n"
-    "    _check_main()\n"
-    "print(json.dumps({'ok': True, 'mode': mode, 'import_name': import_name, 'console_scripts': len(eps)}))\n"
+    "    _check_main(import_name)\n"
+    "print(json.dumps({'ok': True, 'mode': mode, 'import_name': import_name, 'console_scripts': len(eps), 'wrapper_checked': bool(wrapper_code_path or extra_module)}))\n"
 )
 
 
-def _check_legacy_console_candidate(cand: Path, *, slot_dir: Path, host_is_win: bool) -> None:
+def _resolve_shebang_interpreter(shebang_line: str, *, host_is_win: bool) -> Path | None:
+    stripped = shebang_line.strip()
+    if not stripped:
+        return None
+    if stripped.startswith('"') and stripped.count('"') >= 2:
+        exe_text = stripped[1 : stripped.index('"', 1)]
+        return Path(exe_text) if exe_text else None
+    direct = Path(stripped)
+    if direct.is_file():
+        return direct
+    try:
+        tokens = shlex.split(stripped, posix=(not host_is_win))
+    except ValueError:
+        tokens = stripped.split()
+    if not tokens:
+        return None
+    if tokens[0] == "/usr/bin/env":
+        return None
+    return Path(tokens[0])
+
+
+def _inspect_shell_or_cmd_wrapper(
+    cand: Path, text: str, *, slot_dir: Path, host_is_win: bool,
+) -> tuple[str | None, str | None]:
+    """Validate script references inside a legacy ``.cmd``/``.bat`` or shell console wrapper."""
+    slot_win = str(slot_dir).replace("/", "\\")
+    dp0_win = str(cand.parent).replace("/", "\\") + "\\"
+    expanded = text.replace("%~dp0", dp0_win)
+    slot_assign = re.search(r'(?im)^\s*set\s+"?SLOT_DIR=([^"\r\n]+)"?', expanded)
+    if slot_assign:
+        resolved_slot = str(Path(slot_assign.group(1)).resolve())
+        expanded = re.sub(r"(?i)%SLOT_DIR%", resolved_slot.replace("\\", "\\\\"), expanded)
+    else:
+        expanded = re.sub(r"(?i)%SLOT_DIR%", slot_win.replace("\\", "\\\\"), expanded)
+    expanded = expanded.replace("$SLOT_DIR", slot_dir.as_posix())
+
+    # Check if the wrapper invokes a specific Python script file.
+    py_script_match = re.search(r'(?:"([^"\r\n]+\.py)"|\'([^\'\r\n]+\.py)\'|(\S+\.py))', expanded)
+    if py_script_match:
+        raw_script = py_script_match.group(1) or py_script_match.group(2) or py_script_match.group(3)
+        if raw_script and not raw_script.startswith(("%", "$")):
+            script_path = Path(raw_script)
+            if not script_path.is_absolute():
+                script_path = (cand.parent / script_path).resolve()
+            if not script_path.is_file() or is_link_or_reparse_point(script_path):
+                raise RuntimeError(
+                    f"Legacy console wrapper {cand} references missing script: {script_path}"
+                )
+            return script_path.read_text(encoding="utf-8"), None
+
+    # Check if the wrapper invokes `python ... -m <module>`.
+    mod_match = re.search(r"(?:^|\s)-m\s+([A-Za-z_][A-Za-z0-9_.]*)", expanded)
+    if mod_match:
+        return None, mod_match.group(1)
+
+    # Reject references to nonexistent literal .exe paths inside .cmd wrappers.
+    if host_is_win:
+        for exe_match in re.finditer(r'"([^"\r\n]+\.exe)"', expanded, flags=re.IGNORECASE):
+            raw_exe = exe_match.group(1)
+            if "%" in raw_exe:
+                continue
+            exe_path = Path(raw_exe)
+            if not exe_path.is_file():
+                raise RuntimeError(
+                    f"Legacy console wrapper {cand} references missing executable: {exe_path}"
+                )
+    return None, None
+
+
+def _check_legacy_console_candidate(
+    cand: Path, *, slot_dir: Path, host_is_win: bool, fallback_python: Path,
+) -> tuple[Path, str | None, str | None]:
+    """Validate a legacy console wrapper and return ``(probe_python, wrapper_code, extra_module)``."""
     check_ordinary_path(cand, root=slot_dir)
     raw = cand.read_bytes()
     if not raw:
@@ -385,15 +517,61 @@ def _check_legacy_console_candidate(cand: Path, *, slot_dir: Path, host_is_win: 
     if suffix == ".exe":
         if raw[:2] != b"MZ":
             raise RuntimeError(f"Legacy Windows executable is invalid: {cand}")
-    elif suffix not in {".cmd", ".bat"} and not host_is_win:
+        if zipfile.is_zipfile(cand):
+            with zipfile.ZipFile(cand) as zf:
+                if "__main__.py" not in zf.namelist():
+                    raise RuntimeError(f"Legacy Windows console wrapper missing __main__.py: {cand}")
+                main_src = zf.read("__main__.py").decode("utf-8")
+            compile(main_src, f"{cand}!__main__.py", "exec")
+            probe_py = fallback_python
+            if main_src.startswith("#!"):
+                shebang_py = _resolve_shebang_interpreter(
+                    main_src.splitlines()[0][2:], host_is_win=True,
+                )
+                if shebang_py is not None:
+                    if not shebang_py.is_file():
+                        raise RuntimeError(
+                            f"Legacy Windows console wrapper has broken shebang: {cand} -> {shebang_py}"
+                        )
+                    probe_py = shebang_py
+            return probe_py, main_src, None
+        return fallback_python, None, None
+    if suffix in {".cmd", ".bat"}:
+        text = raw.decode("utf-8")
+        wrapper_code, extra_mod = _inspect_shell_or_cmd_wrapper(
+            cand, text, slot_dir=slot_dir, host_is_win=host_is_win,
+        )
+        return fallback_python, wrapper_code, extra_mod
+    if not host_is_win:
         if not os.access(cand, os.X_OK):
             raise RuntimeError(f"Legacy POSIX entrypoint is not executable: {cand}")
         if raw.startswith(b"#!"):
-            first = raw.splitlines()[0][2:].decode("utf-8", errors="replace").strip().split()
-            if first and first[0] != "/usr/bin/env" and not Path(first[0]).is_file():
+            first_line = raw.splitlines()[0][2:].decode("utf-8", errors="replace").strip()
+            shebang_exe = _resolve_shebang_interpreter(first_line, host_is_win=False)
+            if shebang_exe is not None and not shebang_exe.is_file():
                 raise RuntimeError(f"Legacy POSIX entrypoint has broken shebang: {cand}")
-            if first and "python" in " ".join(first).lower():
-                compile(raw.decode("utf-8"), str(cand), "exec")
+            if "python" in first_line.lower():
+                text = raw.decode("utf-8")
+                compile(text, str(cand), "exec")
+                probe_py = shebang_exe if shebang_exe is not None else fallback_python
+                return probe_py, text, None
+            if any(sh_name in first_line.lower() for sh_name in ("/sh", "bash", "env sh", "env bash")):
+                shell_bin = shutil.which("bash" if "bash" in first_line.lower() else "sh")
+                if shell_bin is not None:
+                    syntax = subprocess.run(
+                        [shell_bin, "-n", str(cand)],
+                        capture_output=True, text=True, timeout=30, check=False,
+                    )
+                    if syntax.returncode != 0:
+                        raise RuntimeError(
+                            f"Legacy POSIX shell wrapper has invalid syntax: {cand}: {syntax.stderr.strip()}"
+                        )
+                text = raw.decode("utf-8")
+                wrapper_code, extra_mod = _inspect_shell_or_cmd_wrapper(
+                    cand, text, slot_dir=slot_dir, host_is_win=False,
+                )
+                return fallback_python, wrapper_code, extra_mod
+    return fallback_python, None, None
 
 
 def verify_legacy_slot_readiness(
@@ -426,6 +604,9 @@ def verify_legacy_slot_readiness(
     use_win_layout = host_is_win if py_matches_host else (platform_name == "win32")
 
     mode = "bootstrap" if use_bootstrap else "module"
+    probe_py = py_exe
+    wrapper_code: str | None = None
+    extra_module: str | None = None
     if not use_bootstrap:
         legacy_candidates = (
             (
@@ -439,32 +620,35 @@ def verify_legacy_slot_readiness(
         )
         for cand in legacy_candidates:
             if cand.is_file() and not is_link_or_reparse_point(cand):
-                _check_legacy_console_candidate(cand, slot_dir=slot_dir, host_is_win=use_win_layout)
+                probe_py, wrapper_code, extra_module = _check_legacy_console_candidate(
+                    cand, slot_dir=slot_dir, host_is_win=use_win_layout, fallback_python=py_exe,
+                )
                 mode = "console"
                 break
 
     if py_matches_host:
         clean_env = _clean_subprocess_env()
-        if use_bootstrap:
-            with tempfile.TemporaryDirectory(prefix="dual-layout-legacy-probe-") as tmp_dir:
+        with tempfile.TemporaryDirectory(prefix="dual-layout-legacy-probe-") as tmp_dir:
+            wrapper_code_arg = ""
+            if wrapper_code is not None:
+                wrapper_tmp = Path(tmp_dir) / "wrapper_under_probe.py"
+                wrapper_tmp.write_text(wrapper_code, encoding="utf-8")
+                wrapper_code_arg = str(wrapper_tmp)
+            if use_bootstrap:
                 probe_script = Path(tmp_dir) / "probe.py"
                 probe_script.write_text(_LEGACY_PROBE_SCRIPT, encoding="utf-8")
                 probe_cmd = [
-                    str(py_exe), "-I", "-S", "-B", "-X", "utf8",
-                    str(legacy_bootstrap), str(probe_script), command, import_name, "bootstrap",
+                    str(probe_py), "-I", "-S", "-B", "-X", "utf8",
+                    str(legacy_bootstrap), str(probe_script),
+                    command, import_name, "bootstrap", wrapper_code_arg, extra_module or "",
                 ]
-                proc = subprocess.run(
-                    probe_cmd,
-                    capture_output=True,
-                    text=True,
-                    env=clean_env,
-                    timeout=60,
-                    check=False,
-                    **no_window_kwargs(),
-                )
-        else:
+            else:
+                probe_cmd = [
+                    str(probe_py), "-I", "-c", _LEGACY_PROBE_SCRIPT,
+                    command, import_name, mode, wrapper_code_arg, extra_module or "",
+                ]
             proc = subprocess.run(
-                [str(py_exe), "-I", "-c", _LEGACY_PROBE_SCRIPT, command, import_name, mode],
+                probe_cmd,
                 capture_output=True,
                 text=True,
                 env=clean_env,

@@ -42,6 +42,7 @@ _NON_AGENT_DOMAINS: frozenset[str] = frozenset({
     "efforts",
     "harness-knowledge",
     "visions",
+    "worktree-manager",
     "wsl-setup",
 })
 
@@ -338,16 +339,10 @@ def reconcile_legacy_markers(runtime_root: Path) -> tuple[str, ...]:
     return sync_legacy_markers(runtime_root, selection.current_slot, selection.rollback_slot)
 
 
-def commit_selection(
+def publish_authoritative_selection(
     runtime_root: Path, current_slot: str, rollback_slot: str | None,
-) -> tuple[str, ...]:
-    """Atomically commit authoritative ``current-selection`` (forward-only), then sync legacy markers.
-
-    Pre-commit path validation and the atomic ``current-selection`` replacement fail closed by
-    raising. Once ``current-selection`` is published, the commit is forward-only: subsequent
-    legacy compatibility-marker failures are returned as warning strings for separate reporting
-    and reconciliation rather than rolling back the live selection or deleting its slot.
-    """
+) -> None:
+    """Validate marker targets and atomically publish ``current-selection`` (forward-only commit)."""
     _validate_slot_id(current_slot)
     if rollback_slot is not None:
         _validate_slot_id(rollback_slot)
@@ -364,6 +359,19 @@ def commit_selection(
     ]
     payload = ("\n".join(lines) + "\n").encode("utf-8")
     write_atomic(selection_path, payload)
+
+
+def commit_selection(
+    runtime_root: Path, current_slot: str, rollback_slot: str | None,
+) -> tuple[str, ...]:
+    """Atomically commit authoritative ``current-selection`` (forward-only), then sync legacy markers.
+
+    Pre-commit path validation and the atomic ``current-selection`` replacement fail closed by
+    raising. Once ``current-selection`` is published, the commit is forward-only: subsequent
+    legacy compatibility-marker failures are returned as warning strings for separate reporting
+    and reconciliation rather than rolling back the live selection or deleting its slot.
+    """
+    publish_authoritative_selection(runtime_root, current_slot, rollback_slot)
     return sync_legacy_markers(runtime_root, current_slot, rollback_slot)
 
 
