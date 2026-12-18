@@ -1475,3 +1475,43 @@ def test_review_hardening_agents_envelope_tristate_export_import_and_pr_status(
     assert cli.main(["--db", str(db), "worktree", "get", "host-a-wt-head1", "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["active_prs"][0]["review_state"] == "approved"
 
+    # 9) Advisory mirrored host with projection.quality='current' stays usable; rollup action_required/pending & --pr-status head_sha invalidation.
+    mirrored = tmp_path / "mirrored.json"
+    mirrored.write_text(json.dumps({
+        "hosts": [{
+            "machine": "host-mirror", "reachable": True,
+            "availability": {"status": "advisory"},
+            "projection": {"quality": "current", "observed_at": "2026-12-18T12:00:00Z"},
+            "worktrees": [{"id": "host-mirror-wt-m111", "execution_machine": "host-mirror", "repo": "demo", "status": "active", "state": "idle"}],
+        }]
+    }), encoding="utf-8")
+    assert cli.main(["--db", str(db), "sync", "--worktrees-fleet", str(mirrored), "--json"]) == 0
+    m_res = json.loads(capsys.readouterr().out)
+    assert "host-mirror-wt-m111" in m_res["inserted"]
+    assert m_res["sources"][0]["usable"] is True
+
+    # Set merge_ready=True on PR #88 @ bbb222, then feed pending checks -> invalidates merge_ready; action_required -> failure; new head_sha -> clears old review_state.
+    pr_ready = tmp_path / "pr_ready.json"
+    pr_ready.write_text(json.dumps([{"repo": "org/demo", "number": 88, "state": "OPEN", "head_sha": "bbb222", "merge_ready": True}]), encoding="utf-8")
+    assert cli.main(["--db", str(db), "sync", "--pr-status", str(pr_ready), "--json"]) == 0
+    capsys.readouterr()
+
+    pr_pending = tmp_path / "pr_pending.json"
+    pr_pending.write_text(json.dumps([{"repo": "org/demo", "number": 88, "state": "OPEN", "head_sha": "bbb222", "statusCheckRollup": [{"name": "ci", "status": "IN_PROGRESS"}]}]), encoding="utf-8")
+    assert cli.main(["--db", str(db), "sync", "--pr-status", str(pr_pending), "--json"]) == 0
+    capsys.readouterr()
+    assert cli.main(["--db", str(db), "worktree", "get", "host-a-wt-head1", "--json"]) == 0
+    p88_pend = json.loads(capsys.readouterr().out)["active_prs"][0]
+    assert p88_pend["checks_state"] == "pending"
+    assert p88_pend["merge_ready"] is False
+
+    pr_actreq = tmp_path / "pr_actreq.json"
+    pr_actreq.write_text(json.dumps([{"repo": "org/demo", "number": 88, "state": "OPEN", "headRefOid": "ccc333", "statusCheckRollup": [{"name": "ci", "conclusion": "ACTION_REQUIRED"}]}]), encoding="utf-8")
+    assert cli.main(["--db", str(db), "sync", "--pr-status", str(pr_actreq), "--json"]) == 0
+    capsys.readouterr()
+    assert cli.main(["--db", str(db), "worktree", "get", "host-a-wt-head1", "--json"]) == 0
+    p88_new = json.loads(capsys.readouterr().out)["active_prs"][0]
+    assert p88_new["head_sha"] == "ccc333"
+    assert p88_new["checks_state"] == "failure"
+    assert "review_state" not in p88_new
+
