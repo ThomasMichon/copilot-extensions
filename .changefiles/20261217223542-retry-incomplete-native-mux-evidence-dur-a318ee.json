@@ -1,0 +1,9 @@
+{
+  "comment": "Retry incomplete native mux evidence during embody confirmation",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

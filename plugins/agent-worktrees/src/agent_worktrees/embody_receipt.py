@@ -20,6 +20,8 @@ from . import config as cfg
 
 _LAUNCH_LOG_TAIL_BYTES = 64 * 1024
 
+_BINDING_RETRY_SECONDS = 2.0
+
 
 def wait_timeout(value: str) -> float:
     try:
@@ -56,13 +58,19 @@ def _observe(result: dict[str, Any], bindings: dict[Any, Any]) -> dict[str, Any]
         live = session_liveness.session_liveness(sid)
         if live != "live":
             return {**observation, "session_reason": f"native-{live}"}
-        # A single process/mux census per compatible live candidate, not per poll.
+        # A missing binding is not durable negative evidence. Rate-limit the
+        # census without ignoring a binding that appears later in the wait.
         key = (sid, entry.pane_id if entry else None)
-        if key not in bindings:
-            bindings[key] = sessions.mux_binding_for_session(
+        cached = bindings.get(key)
+        if key not in bindings or (isinstance(cached, float) and time.monotonic() >= cached):
+            bindings[key] = time.monotonic() + _BINDING_RETRY_SECONDS
+            binding = sessions.mux_binding_for_session(
                 sid, expected_session_name=result.get("session"),
             )
-        binding = bindings[key]
+            if binding:
+                bindings[key] = binding
+        else:
+            binding = cached if isinstance(cached, dict) else None
         if not binding:
             return {**observation, "session_reason": "mux-binding-unconfirmed"}
         if (
@@ -81,8 +89,9 @@ def _observe(result: dict[str, Any], bindings: dict[Any, Any]) -> dict[str, Any]
                 "native_process": {**binding, "worktree_id": wt_id}}
     except (OSError, ValueError, AttributeError, KeyError, TypeError, RuntimeError,
             subprocess.SubprocessError, YAMLError):
-        for key in bindings:
-            bindings[key] = None
+        for key, candidate in bindings.items():
+            if isinstance(candidate, dict):
+                bindings[key] = time.monotonic() + _BINDING_RETRY_SECONDS
         return observation
 
 
@@ -161,18 +170,23 @@ def run(args: argparse.Namespace, operation: Callable[[dict[str, Any]], int]) ->
                "session_reason": state,
                "native_process": None, "session_wait": "not-requested"}
     if action in ("reuse", "resume", "create"):
+        receipt.update(state="unknown", session_reason="registration-unavailable")
         deadline = time.monotonic() + (timeout if not rc else 0)
         bindings: dict[Any, Any] = {}
+        waiting = bool(timeout and not rc)
         next_exit_read = 0.0
         while True:
-            receipt.update(_observe(result, bindings))
-            if receipt["session_verified"]:
-                if timeout and not rc:
-                    receipt["session_wait"] = "confirmed"
-                break
+            if not waiting or time.monotonic() < deadline:
+                observation = _observe(result, bindings)
+                if not waiting or time.monotonic() < deadline or not observation["session_verified"]:
+                    receipt.update(observation)
+                if receipt["session_verified"]:
+                    if waiting:
+                        receipt["session_wait"] = "confirmed"
+                    break
             remaining = deadline - time.monotonic()
             if (
-                timeout and not rc and action in {"resume", "create"}
+                waiting and action in {"resume", "create"}
                 and launch_id and result.get("worktree_id") and not result.get("anchor")
                 and (remaining <= 0 or time.monotonic() >= next_exit_read)
             ):
@@ -189,16 +203,16 @@ def run(args: argparse.Namespace, operation: Callable[[dict[str, Any]], int]) ->
                     break
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                if timeout and not rc:
-                    receipt["session_wait"] = "timeout"
-                    result["ok"] = False
-                    result["error"] = (
-                        "Native session was not confirmed before the observation deadline; "
-                        "launch may have occurred. Inspect this target before retrying; "
-                        "do not create another process or resend an unconfirmed prompt."
-                    )
-                    rc = 3
                 break
             time.sleep(min(0.3, remaining))
+        if waiting and not rc and not receipt["session_verified"]:
+            receipt["session_wait"] = "timeout"
+            result["ok"] = False
+            result["error"] = (
+                "Native session was not confirmed before the observation deadline; "
+                "launch may have occurred. Inspect this target before retrying; "
+                "do not create another process or resend an unconfirmed prompt."
+            )
+            rc = 3
     output._json_output({**result, **receipt})
     return rc

@@ -974,10 +974,11 @@ owner.
 
 `--wait-session-timeout <finite-nonnegative-seconds>` opts into repeated
 target-local registration/liveness checks up to an observation deadline.
-Zero retains one observation. Each compatible live candidate is process/mux
-corroborated once, not censused on every poll; unavailable binding remains
-unconfirmed for that candidate in this invocation. The deadline bounds polling,
-not launch/preparation time or the final already-running bounded identity probe.
+Zero retains one observation. For a compatible live candidate, an incomplete
+process/mux observation is retried at most once per two seconds, not on every
+registration poll. A known head replacement is not accepted. The deadline
+bounds when observations can start or confirm success, not launch/preparation
+time or how long an already-running identity probe takes to return.
 This option cannot be combined with native restart, even when zero.
 `--verify-timeout` remains mux-only.
 
