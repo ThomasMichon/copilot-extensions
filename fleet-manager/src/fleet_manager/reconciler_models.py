@@ -571,8 +571,23 @@ def _no_dup_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return result
 
 
+MAX_PENDING_RETIREMENTS = 4096
+
+
 def _validate_snapshot_bounds(payload: Mapping[str, Any]) -> None:
-    canonical({k: v for k, v in payload.items() if k != "admitted_manifest"})
+    canonical(
+        {
+            k: v
+            for k, v in payload.items()
+            if k not in ("admitted_manifest", "pending_retirements")
+        }
+    )
+    if "pending_retirements" in payload:
+        raw_retirements = payload["pending_retirements"]
+        if not isinstance(raw_retirements, list) or len(raw_retirements) > MAX_PENDING_RETIREMENTS:
+            raise PlanError("pending_retirements collection exceeds bounds")
+        for item in raw_retirements:
+            canonical(item)
     if "admitted_manifest" in payload:
         canonical(payload["admitted_manifest"], output=True)
 
@@ -618,6 +633,21 @@ class ReconcileState:
         if self.admitted_manifest is not None:
             payload["admitted_manifest"] = copy.deepcopy(self.admitted_manifest)
         return payload
+
+    def can_accept_pending_retirement(self, pending: PendingRetirement) -> bool:
+        """Return whether persisting one more deferred predecessor retirement fits state bounds."""
+        if pending in self.pending_retirements:
+            return True
+        if len(self.pending_retirements) + 1 > MAX_PENDING_RETIREMENTS:
+            return False
+        payload = self.snapshot_dict()
+        payload["pending_retirements"] = [*payload["pending_retirements"], pending.as_dict()]
+        try:
+            _validate_snapshot_bounds(payload)
+        except PlanError:
+            return False
+        rendered = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        return len(rendered) <= MAX_PLAN_BYTES
 
     def save(self, path: Path) -> None:
         """Atomically persist controller state next to target path."""
@@ -926,8 +956,9 @@ def advance_release_floor_from_checkpoint(
 
 __all__ = [
     "CUTOVER_PHASES", "EXPLICIT_APPROVALS_SCHEMA", "EXPLICIT_APPROVALS_VERSION",
-    "RECONCILE_REPORT_SCHEMA", "RECONCILE_REPORT_VERSION", "RECONCILE_STATE_SCHEMA",
-    "RECONCILE_STATE_VERSION", "ROLLBACK_APPROVAL_SCHEMA", "ROLLBACK_APPROVAL_VERSION",
+    "MAX_PENDING_RETIREMENTS", "RECONCILE_REPORT_SCHEMA", "RECONCILE_REPORT_VERSION",
+    "RECONCILE_STATE_SCHEMA", "RECONCILE_STATE_VERSION", "ROLLBACK_APPROVAL_SCHEMA",
+    "ROLLBACK_APPROVAL_VERSION",
     "AdmissionTransitionResult", "CandidateRouteSpec", "CutoverCheckpoint",
     "GatewayRouteAdapter", "HostProbeAdapter", "KomodoConvergeError",
     "KomodoConvergeRequest", "KomodoConvergeResult", "KomodoConvergenceAdapter",

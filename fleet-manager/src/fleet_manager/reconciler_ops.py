@@ -546,6 +546,22 @@ def complete_cutover_from_checkpoint(
             approved_rollback=approved_rollback,
         )
 
+    def _projected_predecessor_retirement() -> PendingRetirement | None:
+        if (
+            current.predecessor_workload_id
+            and current.predecessor_workload_id != current.candidate_workload_id
+            and current.predecessor_machine
+        ):
+            return PendingRetirement(
+                service_name=current.service_name,
+                machine=current.predecessor_machine,
+                workload_id=current.predecessor_workload_id,
+                stack_id=current.predecessor_stack_id,
+                generation=current.predecessor_generation,
+                route_id=current.predecessor_route_id,
+            )
+        return None
+
     if current.phase == "verified_candidate":
         already_serving_route_id: str | None = None
         if resumed_from_phase == "verified_candidate":
@@ -601,6 +617,24 @@ def complete_cutover_from_checkpoint(
         if already_serving_route_id is not None:
             serving_route_id = already_serving_route_id
         else:
+            projected_pending = _projected_predecessor_retirement()
+            if (
+                projected_pending is not None
+                and not state.can_accept_pending_retirement(projected_pending)
+            ):
+                return ServiceReconcileOutcome(
+                    service_name=current.service_name,
+                    machine=current.machine,
+                    action="converge",
+                    status="recovery_pending",
+                    generation=current.generation,
+                    image=current.image,
+                    workload_id=current.candidate_workload_id,
+                    candidate_route_id=current.candidate_route_id,
+                    recovered_from_unknown=recovered_from_unknown,
+                    resumed_from_phase=resumed_from_phase,
+                    reason="pending-retirement-backlog-full",
+                )
             try:
                 serving_route_id = gateway.flip_serving_route(
                     current.service_name,
@@ -655,35 +689,42 @@ def complete_cutover_from_checkpoint(
                 resumed_from_phase=resumed_from_phase or current.phase,
                 reason="predecessor-drain-timeout-checkpoint-retained",
             )
-        if (
-            current.predecessor_workload_id
-            and current.predecessor_workload_id != current.candidate_workload_id
-            and current.predecessor_machine
-        ):
-            pending = PendingRetirement(
-                service_name=current.service_name,
-                machine=current.predecessor_machine,
-                workload_id=current.predecessor_workload_id,
-                stack_id=current.predecessor_stack_id,
-                generation=current.predecessor_generation,
-                route_id=current.predecessor_route_id,
-            )
-            if host_states.get(current.predecessor_machine) == "reachable":
+        pending = _projected_predecessor_retirement()
+        if pending is not None:
+            defer_retirement = False
+            if host_states.get(pending.machine) == "reachable":
                 try:
                     komodo.stop_service(
                         current.service_name,
-                        machine=current.predecessor_machine,
-                        resource=physical_resource_id(
-                            current.predecessor_machine, current.service_name
-                        ),
+                        machine=pending.machine,
+                        resource=physical_resource_id(pending.machine, current.service_name),
                         preserve_volumes=True,
-                        workload_id=current.predecessor_workload_id,
-                        stack_id=current.predecessor_stack_id,
+                        workload_id=pending.workload_id,
+                        stack_id=pending.stack_id,
                     )
                 except (KomodoTimeoutError, TimeoutError, KomodoConvergeError):
-                    if pending not in state.pending_retirements:
-                        state.pending_retirements.append(pending)
-            elif pending not in state.pending_retirements:
+                    defer_retirement = True
+            else:
+                defer_retirement = True
+            if defer_retirement and pending not in state.pending_retirements:
+                if not state.can_accept_pending_retirement(pending):
+                    state.active_cutovers[current.service_name] = current
+                    _sync_release_floor_for_activation()
+                    persist_state()
+                    return ServiceReconcileOutcome(
+                        service_name=current.service_name,
+                        machine=current.machine,
+                        action="converge",
+                        status="recovery_pending",
+                        generation=current.generation,
+                        image=current.image,
+                        workload_id=current.candidate_workload_id,
+                        candidate_route_id=current.candidate_route_id,
+                        serving_route_id=current.serving_route_id,
+                        recovered_from_unknown=recovered_from_unknown,
+                        resumed_from_phase=resumed_from_phase or current.phase,
+                        reason="pending-retirement-backlog-full",
+                    )
                 state.pending_retirements.append(pending)
         current = CutoverCheckpoint(**{**current.as_dict(), "phase": "drained_predecessor"})
         state.active_cutovers[current.service_name] = current

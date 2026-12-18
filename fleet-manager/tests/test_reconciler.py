@@ -689,3 +689,138 @@ def test_state_schema_incompatibility_and_recovery_in_progress_fail_closed(tmp_p
     assert events == ["komodo.inspect:chat"]
     assert rel_v1["release_id"] == "v2026.12.1"
 
+
+def test_reconciler_257th_pending_retirement_persists_and_full_backlog_blocks_before_flip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """257th deferred predecessor retirement persists cleanly; true capacity blocks before route flip."""
+    from fleet_manager import reconciler_models
+    from fleet_manager.reconciler_models import (
+        KomodoConvergeError,
+        PendingRetirement,
+        ReconcileState,
+    )
+
+    rel_v1, lock_v1, trusted, priv, pub_b64 = _make_release("v2026.12.1", seed=1)
+    rel_v2, lock_v2, _, _, _ = _make_release("v2026.12.2", seed=2, priv_key=priv, pub_b64=pub_b64)
+    rel_v3, lock_v3, _, _, _ = _make_release("v2026.12.3", seed=3, priv_key=priv, pub_b64=pub_b64)
+    empty_manifest = compile_manifest_documents(
+        _fleet_docs(release_lock=lock_v1["suite_release_sha256"], services=[])
+    )
+    prev_manifest = compile_manifest_documents(
+        _fleet_docs(
+            release_lock=lock_v1["suite_release_sha256"],
+            services=[
+                _service_doc("chat", service_ref="services/chat", machine="cde-1"),
+                _service_doc("index", service_ref="services/index", machine="cde-1"),
+            ],
+        )
+    )
+    cand_manifest = compile_manifest_documents(
+        _fleet_docs(
+            release_lock=lock_v2["suite_release_sha256"],
+            services=[
+                _service_doc("chat", service_ref="services/chat", machine="cde-1"),
+                _service_doc("index", service_ref="services/index", machine="cde-1"),
+            ],
+        )
+    )
+    cand_v3 = compile_manifest_documents(
+        _fleet_docs(
+            release_lock=lock_v3["suite_release_sha256"],
+            services=[
+                _service_doc("chat", service_ref="services/chat", machine="cde-1"),
+                _service_doc("index", service_ref="services/index", machine="cde-1"),
+            ],
+        )
+    )
+
+    state_path = tmp_path / "reconcile-state.json"
+    events: list[str] = []
+    gw = FakeGatewayAdapter(events)
+    komodo = FakeKomodoAdapter(events, journal_dir=tmp_path)
+    engine = ReconcileEngine(
+        gateway=gw,
+        komodo=komodo,
+        journal_factory=_journal_factory(tmp_path),
+        state=_admitted_state(empty_manifest),
+        state_path=state_path,
+    )
+    init_report = engine.reconcile(
+        candidate_manifest=prev_manifest,
+        suite_release=rel_v1,
+        suite_release_lock=lock_v1,
+        trusted_public_keys=trusted,
+        source_revision=REV_2,
+    )
+    assert init_report.status == "converged"
+
+    # Seed 256 outstanding predecessor retirements on an unreachable machine so none drain.
+    engine.state.pending_retirements = [
+        PendingRetirement(
+            service_name="legacy",
+            machine="offline-node",
+            workload_id=f"legacy-gen-{i}-slot-a",
+            stack_id=f"stack-legacy-{i}",
+            generation=i,
+        )
+        for i in range(1, 257)
+    ]
+    engine.state.save(state_path)
+    assert len(ReconcileState.load(state_path).pending_retirements) == 256
+
+    # Fail predecessor stop for chat during upgrade -> appends the 257th pending retirement.
+    pred_chat_wid = engine.state.last_known_good["chat"].workload_id
+    orig_stop = komodo.stop_service
+
+    def _fail_pred_chat_stop(
+        service_name: str, *, workload_id: str | None = None, **kwargs: Any
+    ) -> None:
+        if service_name == "legacy" or (service_name == "chat" and workload_id == pred_chat_wid):
+            raise KomodoConvergeError("simulated predecessor stop failure")
+        orig_stop(service_name, workload_id=workload_id, **kwargs)
+
+    monkeypatch.setattr(komodo, "stop_service", _fail_pred_chat_stop)
+
+    report_257 = engine.reconcile(
+        candidate_manifest=cand_manifest,
+        suite_release=rel_v2,
+        suite_release_lock=lock_v2,
+        trusted_public_keys=trusted,
+        source_revision=REV_2,
+    )
+    assert report_257.status == "converged"
+    assert {o.service_name: o.status for o in report_257.outcomes} == {
+        "chat": "converged",
+        "index": "converged",
+    }
+    reloaded = ReconcileState.load(state_path)
+    assert len(reloaded.pending_retirements) == 257
+    assert any(
+        item.service_name == "chat" and item.workload_id == pred_chat_wid
+        for item in reloaded.pending_retirements
+    )
+
+    # When the durable backlog is genuinely at capacity, promotion is blocked BEFORE flipping
+    # the serving route, no pending retirement is discarded, and sibling services still reconcile.
+    serving_chat_before = gw.serving_routes["chat"]
+    monkeypatch.setattr(reconciler_models, "MAX_PENDING_RETIREMENTS", 257)
+    # Remove index's predecessor so index does not require backlog capacity (proving sibling isolation).
+    engine.state.last_known_good.pop("index")
+    engine.state.save(state_path)
+
+    full_report = engine.reconcile(
+        candidate_manifest=cand_v3,
+        suite_release=rel_v3,
+        suite_release_lock=lock_v3,
+        trusted_public_keys=trusted,
+        source_revision=REV_2,
+    )
+    outcomes_by_svc = {o.service_name: o for o in full_report.outcomes}
+    assert outcomes_by_svc["chat"].status == "recovery_pending"
+    assert outcomes_by_svc["chat"].reason == "pending-retirement-backlog-full"
+    assert gw.serving_routes["chat"] == serving_chat_before
+    assert outcomes_by_svc["index"].status == "converged"
+    assert len(ReconcileState.load(state_path).pending_retirements) == 257
+
+

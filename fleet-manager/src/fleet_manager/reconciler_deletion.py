@@ -28,6 +28,8 @@ from .reconciler_models import (
 )
 from .reconciler_staging import resolve_candidate_route_id_for_cleanup
 
+MAX_DELETE_WORKLOADS_PER_INTENT = 250
+
 __all__ = ["process_pending_retirements", "reconcile_deletion"]
 
 
@@ -128,6 +130,7 @@ def reconcile_deletion(
 
     journals: dict[str, tuple[NodeJournal, str, int, list[tuple[str | None, str | None]]]] = {}
     recovered_any = False
+    has_remaining_delete_batches = False
     for machine in target_machines:
         resource = physical_resource_id(machine, service_name)
         journal = journal_factory(machine)
@@ -164,12 +167,23 @@ def reconcile_deletion(
             )
         settled_wids = {wid for wid, _sid in rec.settled_delete_targets if wid is not None}
         settled_pairs = set(rec.settled_delete_targets)
-        remaining_for_machine = [
-            (wid, sid)
-            for wid, sid in observed_targets[machine]
-            if (wid, sid) not in settled_pairs and (wid is None or wid not in settled_wids)
-        ]
-        journals[machine] = (journal, resource, rec.prior_generation, remaining_for_machine)
+        remaining_for_machine: list[tuple[str | None, str | None]] = []
+        seen_machine_targets: set[tuple[str | None, str | None]] = set()
+        for wid, sid in observed_targets[machine]:
+            if (wid, sid) in settled_pairs or (wid is not None and wid in settled_wids):
+                continue
+            if (wid, sid) in seen_machine_targets:
+                continue
+            seen_machine_targets.add((wid, sid))
+            remaining_for_machine.append((wid, sid))
+        journals[machine] = (
+            journal,
+            resource,
+            rec.prior_generation,
+            remaining_for_machine[:MAX_DELETE_WORKLOADS_PER_INTENT],
+        )
+        if len(remaining_for_machine) > MAX_DELETE_WORKLOADS_PER_INTENT:
+            has_remaining_delete_batches = True
 
     fenced_intents: list[tuple[NodeJournal, Any, str, int]] = []
     for machine in target_machines:
@@ -275,6 +289,33 @@ def reconcile_deletion(
             result_ref=f"deleted-g{next_gen}",
         )
         journal.reconcile(intent, done_receipt)
+
+    if has_remaining_delete_batches:
+        stopped_triples = {
+            (machine, wid, sid)
+            for machine in target_machines
+            for wid, sid in journals[machine][3]
+        }
+        state.pending_retirements = [
+            item
+            for item in state.pending_retirements
+            if not (
+                item.service_name == service_name
+                and (item.machine, item.workload_id, item.stack_id) in stopped_triples
+            )
+        ]
+        persist_state()
+        return ServiceReconcileOutcome(
+            service_name=service_name,
+            machine=primary_machine,
+            action="delete",
+            status="recovery_pending",
+            workload_id=lkg.workload_id if lkg else None,
+            recovered_from_unknown=recovered_any,
+            volumes_preserved=True,
+            volumes_deleted=False,
+            reason="delete-retirement-batch-remaining",
+        )
 
     state.last_known_good.pop(service_name, None)
     state.active_cutovers.pop(service_name, None)
