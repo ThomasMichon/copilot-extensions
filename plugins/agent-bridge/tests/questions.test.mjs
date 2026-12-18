@@ -623,6 +623,76 @@ test("journal recovery enforces mode/source exclusions, handles supersession, an
     concurrent.observe({ type: "tool.execution_complete", data: { toolCallId: "tool-sup", success: true } }, sid);
     await hydrating;
     assert.equal(concurrent.pending.size, 0);
+
+    // 4. Recovered tool correlation lets a replacement request for the same tool_call_id stay answerable.
+    const replaced = new PendingQuestions({ stateRoot: root });
+    await replaced.ensureHydrated(sid);
+    replaced.observe({
+      type: "elicitation.requested",
+      data: { requestId: "req-replacement", toolCallId: "tool-sup", message: "Choose v2" },
+    }, sid);
+    assert.equal(replaced.pending.get("req-replacement")?.answerable, true);
+
+    // 5. After submitting the newest journal request (req-new), restarting before tool completion
+    // must NOT resurrect the older superseded journal request (req-old).
+    const submitSession = {
+      rpc: { ui: { handlePendingElicitation: async () => ({ success: true }) } },
+      log: async () => {},
+    };
+    await superseded.apply({
+      id: 9,
+      sender: "controller",
+      body: {
+        session_id: sid,
+        generation: superseded.generation,
+        request_id: "req-new",
+        family: "elicitation",
+        action: "accept",
+        content: { x: "y" },
+        expires_at: Date.now() / 1000 + 60,
+      },
+    }, submitSession);
+    const afterSubmitRestart = new PendingQuestions({ stateRoot: root });
+    await afterSubmitRestart.ensureHydrated(sid);
+    assert.equal(afterSubmitRestart.pending.size, 0);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("full-transcript verification prunes sidecar when completion occurred before the 2 MiB tail", async () => {
+  const root = mkdtempSync(join(tmpdir(), "ab-q-closed-tail-"));
+  const sid = "native-closed-tail-1";
+  const dir = join(root, sid);
+  mkdirSync(dir, { recursive: true });
+  try {
+    const fillerLine = JSON.stringify({ type: "session.warning", data: { message: "w".repeat(4000) } }) + "\n";
+    writeFileSync(
+      join(dir, "events.jsonl"),
+      [
+        JSON.stringify({ type: "tool.execution_start", data: { toolCallId: "tool-closed", toolName: "ask_user", arguments: { message: "Old" } } }),
+        JSON.stringify({ type: "tool.execution_complete", data: { toolCallId: "tool-closed", success: true } }),
+      ].join("\n") + "\n" + fillerLine.repeat(600),
+      "utf-8",
+    );
+    writeFileSync(
+      join(dir, PENDING_QUESTIONS_SIDECAR),
+      JSON.stringify({
+        schema_version: 1,
+        session_id: sid,
+        updated_at: Date.now() / 1000,
+        requests: [{
+          family: "elicitation", request_id: "req-closed-old", tool_call_id: "tool-closed",
+          message: "Old", requested_schema: null, choices: null, allow_freeform: true,
+          answerable: true, reason: null,
+        }],
+        resolved_request_ids: [],
+      }),
+      "utf-8",
+    );
+    const recovered = new PendingQuestions({ stateRoot: root });
+    await recovered.ensureHydrated(sid);
+    assert.equal(recovered.pending.size, 0);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
