@@ -689,7 +689,9 @@ def check_guidance_freshness(
     live_behind: int | None = None
     if worktree_dir:
         live_behind = _git_behind_count(Path(worktree_dir).expanduser())
-        if live_behind is not None and live_behind > 0:
+        if live_behind is None:
+            reasons.append(f"unable to verify live git behind-count for {worktree_dir}")
+        elif live_behind > 0:
             reasons.append(f"live worktree {worktree_dir} is {live_behind} commit(s) behind upstream")
 
     live_plugin_drift = False

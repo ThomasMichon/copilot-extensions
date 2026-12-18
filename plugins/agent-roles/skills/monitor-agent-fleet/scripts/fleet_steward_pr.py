@@ -109,6 +109,9 @@ def extract_pr_status_enrichment(payload: Any) -> dict[tuple[str, str], dict[str
     if isinstance(payload, dict):
         if isinstance(payload.get("prs"), list):
             entries = [x for x in payload["prs"] if isinstance(x, dict)]
+            # `pr-status --all --json` also carries the active PR's top-level `live` evidence.
+            if payload.get("pr") is not None or payload.get("number") is not None:
+                entries.append(payload)
         elif isinstance(payload.get("items"), list):
             entries = [x for x in payload["items"] if isinstance(x, dict)]
         else:

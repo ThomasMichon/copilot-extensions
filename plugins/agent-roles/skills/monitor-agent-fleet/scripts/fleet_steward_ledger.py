@@ -95,7 +95,11 @@ def _emit(data: Any, as_json: bool, text_fallback: str | None = None) -> None:
 
 
 def _read_json_source(path_arg: str) -> Any:
-    raw = sys.stdin.read() if path_arg == "-" else Path(path_arg).read_text(encoding="utf-8")
+    try:
+        raw = sys.stdin.read() if path_arg == "-" else Path(path_arg).read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise LedgerError(f"Failed to read JSON input ({path_arg}): {exc}", exit_code=2) from exc
+    raw = raw.removeprefix("\ufeff")
     try:
         return json.loads(raw)
     except json.JSONDecodeError as exc:

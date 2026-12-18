@@ -1515,3 +1515,32 @@ def test_review_hardening_agents_envelope_tristate_export_import_and_pr_status(
     assert p88_new["checks_state"] == "failure"
     assert "review_state" not in p88_new
 
+    # 10) BOM-prefixed sync file + `pr-status --all --json` top-level `live` overlay + unavailable --worktree-dir + superseded hold stays open.
+    bom_pr = tmp_path / "bom_pr.json"
+    bom_pr.write_bytes(
+        b"\xef\xbb\xbf" + json.dumps({
+            "repo": "org/demo", "pr": 88, "state": "open", "head_sha": "ccc333",
+            "prs": [{"repo": "org/demo", "number": 88, "state": "open"}],
+            "live": {"verdict": "REQUEST_CHANGES", "checks_state": "failure"},
+        }).encode("utf-8")
+    )
+    assert cli.main(["--db", str(db), "sync", "--pr-status", str(bom_pr), "--json"]) == 0
+    capsys.readouterr()
+    assert cli.main(["--db", str(db), "worktree", "get", "host-a-wt-head1", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["active_prs"][0]["review_state"] == "changes_requested"
+
+    assert cli.main(["--db", str(db), "guidance", "record", "--worktree-head", "abc", "--behind", "0", "--json"]) == 0
+    capsys.readouterr()
+    assert cli.main(["--db", str(db), "guidance", "check", "--worktree-dir", str(tmp_path / "not-a-repo"), "--json"]) == 1
+    assert json.loads(capsys.readouterr().out)["fresh"] is False
+
+    assert cli.main([
+        "--db", str(db), "grant", "add", "hold-sup", "--target", "fleet", "--kind", "hold",
+        "--verbatim", "old hold", "--origin", "op", "--status", "superseded", "--json",
+    ]) == 0
+    capsys.readouterr()
+    assert cli.main(["--db", str(db), "worktree", "cycle-out", "host-a-wt-head1", "--dep", "operator:hold-sup", "--json"]) == 0
+    capsys.readouterr()
+    assert cli.main(["--db", str(db), "dep", "solve", "--apply", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["auto_satisfied"] == []
+

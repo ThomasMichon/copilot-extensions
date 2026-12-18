@@ -410,7 +410,7 @@ def solve_dependency_graph(
     - ``time`` edge whose ISO-8601 UTC deadline ``<= now`` -> satisfied.
     - ``worktree`` edge targeting a ``finalized`` worktree -> satisfied.
     - ``pr`` edge whose PR appears ``merged``/``closed`` in tracked ``active_prs`` -> satisfied.
-    - ``operator`` edge referencing a grant/hold with status ``lifted``/``superseded``/``expired`` -> satisfied.
+    - ``operator`` edge referencing a grant/hold with status ``lifted``/``expired`` -> satisfied (``superseded`` holds stay open for explicit lineage resolution).
 
     When ``apply=True``, persists auto-satisfied edges and promotes newly unblocked
     ``required_wait`` worktrees back into ``disposition='dormant'`` (ready queue).
@@ -498,7 +498,7 @@ def solve_dependency_graph(
                     reason = f"upstream PR {ref} is {pr_state}"
             elif kind == "operator":
                 gst = grant_status.get(ref.lower())
-                if gst in ("lifted", "superseded", "expired"):
+                if gst in ("lifted", "expired"):
                     reason = f"operator hold/grant {ref} is {gst}"
 
             if reason is not None:
