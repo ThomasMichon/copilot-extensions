@@ -3,7 +3,7 @@
 - **Subject:** The toolkit's adopter-facing documentation
 - **Scope:** leaf
 - **Status:** Active
-- **Last revised:** 2026-10-12
+- **Last revised:** 2026-12-17
 - **Reality docs:** [Documentation architecture](../../docs/documentation-architecture.md)
 
 ## Purpose & Intent
@@ -33,6 +33,15 @@ harness as the toolkit itself.
 An adopter should reach a first useful capability without reading an
 encyclopedia, then find the relevant configuration and operational references
 as their deployment grows.
+
+### Separate reader paths
+
+An operator should find setup, limits and signs of success; a contributor
+should find design, packaging and validation; an agent should find the
+capability and the next decision. Give each a recognizable starting point
+and share references rather than interleaving three manuals. Let Copilot
+explain its own current behavior. Distinguish the recommended format for
+a given client and task from accepted compatibility layouts.
 
 ### Capability-honest selection
 

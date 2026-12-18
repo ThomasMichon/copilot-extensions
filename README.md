@@ -1,9 +1,10 @@
 # copilot-extensions
 
-A general-purpose [Copilot CLI](https://docs.github.com/copilot/how-tos/use-copilot-agents/use-copilot-cli)
-toolkit for **assembling your own agent harness**. Select plugins for local
-worktree sessions, planning, continuity, live agent communication, durable
-task queues, remote venues, and authenticated tools.
+**Extend the reach of [Copilot](https://docs.github.com/copilot/how-tos/use-copilot-agents/use-copilot-cli)**
+across repositories, machines, agents, harnesses and interaction surfaces.
+For example, an agent can locate a related project, coordinate work with
+a remote session and track the result without sharing a checkout.
+[Choose the capabilities](docs/capabilities.md) for your own agent harness.
 
 This repository supplies reusable components—not a preconfigured operator
 harness. You own your repositories, workflow policy, accounts, credentials,
