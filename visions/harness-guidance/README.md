@@ -3,7 +3,7 @@
 - **Subject:** Ambient guidance across repositories, plugins, skills, and operator policy
 - **Scope:** leaf
 - **Status:** Active
-- **Last revised:** 2026-12-17
+- **Last revised:** 2026-12-18
 - **Reality docs:** `docs/patterns/session-scoped-dynamic-guidance.md`, `docs/patterns/worktree-scoped-dynamic-guidance.md`, `docs/harness-runbook.md`
 
 ## Purpose & Intent
@@ -39,14 +39,9 @@ portable, attributable, and intentionally budgeted.
 - **Model selection** stays with the host. Harness guidance does not ship
   model-routing data, prescribe a driver/delegate hierarchy or require a model
   chooser before work.
-- **Budget posture** combines finite allowance, consumption, reset horizon,
-  recent pace, and projection into a sourced, freshness-bearing input that can
-  inform optional monthly economy strategies without blocking requests or
-  becoming model/delegation selection.
-- **Budget adapters** obtain partial or complete posture from provider APIs,
-  manual/static configuration, or explicitly configured external readers behind
-  one portable contract. Each adapter remains attributable and reports
-  unavailable or stale data honestly.
+- **Session quota** is an on-demand view of the user's actual monthly
+  allowance, usage and reset evidence supplied by the requesting Copilot
+  session. It is not an estimate, a spending recommendation or a work gate.
 - **Outcome economics** includes retries, discarded work and follow-up costs,
   so a cheap call is not mistaken for an inexpensive accepted result.
 - **Operator policy** is personal ambient guidance that can follow an agent
@@ -337,28 +332,13 @@ because provider models, costs and capabilities change faster than reviewed
 guidance. It should not inject a model chooser, discovery hook or delegation
 policy into unrelated work.
 
-### advisory-monthly-economy
+### on-demand-monthly-quota
 
-Budget guidance should help users read current usage and quota and understand
-monthly pace, projected exhaustion and remaining balance. Economic suggestions
-may encourage valid-result reuse or consideration of budget before a prolonged
-speculative detour, but never require a lookup, block honoring a request, select
-models, or route drivers and delegates.
-
-### adapter-based-budget-posture
-
-Allowance, consumption, reset horizon, and recent usage may come from different
-authorities. Harnesses should compose provider, manual, and external readings
-through a portable contract that carries source, capture time, freshness,
-availability, and explicit errors rather than assuming one universal billing
-surface.
-
-### concise-current-budget-guidance
-
-The current posture should reach an applicable decision-maker as a concise,
-attributable cue and through equivalent machine-readable status. Detailed
-history and accounting remain external; the harness carries only enough current
-state to understand current usage and monthly pace.
+One lightweight extension tool should answer quota questions from the
+current session's supported interface. Preserve provider, period, unit,
+scope and observation time when supplied. Never manufacture a monthly
+allowance from request counts, a billing report, a different account or an
+earlier period. No routine startup read or copied session guidance.
 
 ### consuming-harness-guidance-trials
 
@@ -556,26 +536,18 @@ driver/delegate ranks or automatic worker-control behavior.
 
 ### unavailable-is-not-zero
 
-Missing, stale, unauthorized, contradictory, or adapter-failed budget data is a
+Missing, stale, unauthorized, ambiguous or contradictory quota data is a
 visible state. It must never be converted into zero consumption, full remaining
 allowance, or another optimistic success-shaped default.
 
-### session-attributed-advisory-pacing
+### session-attributed-quota
 
 Quota guidance belongs to the account serving the requesting agent, not an
 unverified default account in a new runtime. Monthly entitlement and reset are
 period-specific facts; acquisition time does not establish provider freshness.
-Run-rate projections describe conditional monthly pace, not worker counts or
-delegation strategy. Provider access validation and product safety gates remain
+Provider access validation and product safety gates remain
 authoritative. Worker mutations, sleeps and suspensions are never side effects
 of quota reads.
-
-### one-posture-many-surfaces
-
-Injected guidance, CLI status and economy information should derive
-from the same resolved budget posture. A presenter may reshape the result for
-its audience, but it should not independently recalculate or reinterpret the
-underlying balance and freshness.
 
 ### accepted-outcome-economics
 
@@ -586,7 +558,7 @@ delegation hierarchy.
 
 ### product-gates-remain-independent
 
-Economy advice must not lower correctness, safety, review or publication
+Quota information must not lower correctness, safety, review or publication
 requirements. A cheap result that fails ordinary acceptance is not an
 optimization.
 
@@ -609,6 +581,9 @@ not recreate a second composition runtime beside the host.
 
 ### Additional boundaries
 
+- No separate budget runtime, manual allowance configuration, external
+  readers, billing adapters, pacing forecasts or automatic economy advice.
+  Context-size auditing remains a distinct customization task.
 - This vision does not prescribe one configuration schema or hook script.
 - It does not dictate arbitrary delegation or non-delegation, set count-based
   thresholds, require a model/budget lookup, or prescribe a driver/delegate hierarchy.
