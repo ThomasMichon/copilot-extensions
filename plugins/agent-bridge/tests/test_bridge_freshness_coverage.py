@@ -69,19 +69,30 @@ async def test_advisory_alias_cannot_degrade_a_local_authority_then_it_expires(
     resolver._local_machine = SimpleNamespace(key=bound.entry.machine)
     authority = resolver.agents["example"]
     authority.worktree_discovery, authority.host, authority.provider = True, None, None
+    resolver.agents["redundant"] = SimpleNamespace(
+        **{**vars(authority), "host": "local-loopback"},
+    )
+    resolver._is_local_loopback_agent = lambda config: config.host == "local-loopback"
     resolver.inventory_sources = {
         "inventory:alias": SimpleNamespace(**{**vars(authority), "host": "other-host"}),
     }
     cache = state.worktree_discovery_cache
     owner = cache._refresh
-    owner.bind(("two sources",), ["example", "inventory:alias"], available=True)
+    owner.bind(("three sources",), ["example", "inventory:alias", "redundant"], available=True)
     cache._cache = {"example": [bound.entry], "inventory:alias": [bound.entry]}
-    owner.published(owner.epoch, {"example": None, "inventory:alias": "source-read-failed"})
+    assert owner.admit_source("redundant", epoch=owner.epoch)
+    owner.complete_source("redundant", epoch=owner.epoch, timed_out=True, native_success=False)
+    owner.published(owner.epoch, {
+        "example": None, "inventory:alias": "source-read-failed", "redundant": "source-read-failed",
+    })
 
     discovery = cached_local_worktrees(bound.request, warm=False)["discovery"]
     assert discovery["sources"]["example"]["authoritative"] is True
     assert discovery["sources"]["inventory:alias"]["authoritative"] is False
     assert discovery["sources"]["inventory:alias"]["health"] == "degraded"
+    redundant = discovery["sources"]["redundant"]
+    assert redundant["authoritative"] is False and redundant["legacy_counted"] is False
+    assert redundant["last_attempt_at"] and redundant["health"] == "degraded"
     assert discovery["diagnostic"] is None
     assert discovery["legacy_diagnostic"] == "local_cache_incomplete"
     assert discovery["complete_strict"] is False

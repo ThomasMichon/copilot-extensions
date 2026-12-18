@@ -238,7 +238,10 @@ source ages were sampled, without comparing wall clocks between hosts.
 
 In the worktree source map, only configured, expected local authority counts
 toward that host's completeness; cached foreign contributions or redundant
-aliases are marked `authoritative: false`. Local `diagnostic` distinguishes
+aliases are marked `authoritative: false`. These observations remain visible
+even if their cached rosters are empty; the
+`legacy_counted` marker identifies sources that participated in the old
+coverage fold. Local `diagnostic` distinguishes
 `local_cache_stale` from `local_cache_incomplete` (the old combined meaning
 appears in deprecated `legacy_diagnostic`). `last_refresh.wait_limit_seconds`
 is the caller's wait limit, not a freshness budget; `goal_seconds` is a

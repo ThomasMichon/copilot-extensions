@@ -91,7 +91,7 @@ class CoverageRound:
                         if worktrees.get("completeness") == "complete" and not worktrees.get("diagnostic"):
                             worktrees["diagnostic"] = "local_cache_stale"
                             worktrees["legacy_diagnostic"] = "local_cache_incomplete"
-                elif not fresh:
+                elif not fresh and source.get("legacy_counted") is not False:
                     advisory_current = False
         else:
             checks.append(False)
