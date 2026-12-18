@@ -93,10 +93,16 @@ def owners(
 
     def capture(*argv: str, timeout: float) -> SimpleNamespace:
         calls.append(list(argv))
-        assert argv[0] == "claims", "The focused release witness must not call another owner"
-        args = cli.build_parser().parse_args(list(argv))
-        with cli_output.capture_json_output() as output:
-            code = cli.cmd_claims(args)
+        command, project = cli._extract_project_flag(list(argv))
+        assert project == "creator" and command[0] == "claims"
+        args = cli.build_parser().parse_args(command)
+        previous = current["project"]
+        current["project"] = project
+        try:
+            with cli_output.capture_json_output() as output:
+                code = cli.cmd_claims(args)
+        finally:
+            current["project"] = previous
         return SimpleNamespace(returncode=code, stdout=output.getvalue(), stderr="")
 
     monkeypatch.setattr(procutil, "run_agent_worktrees_capture", capture)
