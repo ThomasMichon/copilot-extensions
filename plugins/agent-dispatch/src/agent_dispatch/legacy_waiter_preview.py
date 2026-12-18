@@ -90,8 +90,14 @@ class OriginalWaiterClaim(BaseModel):
         return "mismatch"
 
     def matches(self, waiter: dict[str, Any], owner_ref: str) -> bool:
-        machine, _project, worktree = owner_ref.split("/", 2)
-        legacy_owner = f"{machine}/{worktree}"
+        machine, project, worktree = owner_ref.split("/", 2)
+        retained_host = waiter["host"]
+        if not isinstance(retained_host, str) or retained_host.casefold() != machine.casefold():
+            return False
+        resume_targets = {
+            worktree, f"{machine}/{worktree}", owner_ref,
+            f"{retained_host}/{worktree}", f"{retained_host}/{project}/{worktree}",
+        }
         return (
             self.task_id == waiter["task_id"]
             and self.waiter_generation == waiter["generation"]
@@ -100,8 +106,7 @@ class OriginalWaiterClaim(BaseModel):
             and self.owner_session_id == waiter["owner_session_id"]
             and self.process_match(waiter) != "mismatch"
             and self.resume_worktree == waiter["resume_worktree"]
-            and self.resume_worktree in {worktree, legacy_owner, owner_ref}
-            and waiter["host"] == machine
+            and self.resume_worktree in resume_targets
             and self.owner_ref == owner_ref
             and self.claim_ref == waiter_claim_key(self.task_id, self.waiter_generation)
         )
@@ -173,7 +178,7 @@ def preview(
     if original is None:
         reasons.append("original detached launch claim receipt is missing")
     elif not matches:
-        reasons.append("original launch receipt does not match the retained waiter and owner")
+        reasons.append("original launch receipt does not match the retained waiter fields")
     has_custody = any(row["has_custody"] for row in wakes)
     if has_custody:
         reasons.append("recorded execution custody must be verified by its original owner")
@@ -187,6 +192,8 @@ def preview(
         "protocol": "legacy-waiter-preview/v1", "queue_identity": queue_identity,
         "task_id": task_id, "task_status": task.status,
         "waiter_generation": generation, "waiter_state": waiter["state"] if waiter else None,
+        "retained_host": waiter["host"] if waiter else None,
+        "retained_resume_worktree": waiter["resume_worktree"] if waiter else None,
         "owner_ref": owner_ref, "claim_ref": waiter_claim_key(task_id, generation),
         "retained_waiter_fields_match": matches,
         "original_claim_binding": "unverified",

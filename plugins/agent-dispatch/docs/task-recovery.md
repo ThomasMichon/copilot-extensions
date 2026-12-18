@@ -226,8 +226,10 @@ record, not validation of the supplied project, record nonce, or claim nonce
 by their workspace owner. `original_claim_binding` is always `unverified`.
 A matching PID does not verify the process incarnation;
 the launch result does not carry the process start token. Omit the receipt to
-see the retained evidence without claiming a match. Do not reconstruct a
-launch receipt from a current Worktrees claim.
+see the retained host and resume target without claiming a match. The
+preview compares host labels case-insensitively but does not infer that
+different aliases identify the same machine. Do not reconstruct a launch
+receipt from a current Worktrees claim.
 
 The control-authenticated `POST /tasks/{task_id}/legacy-waiter-preview/{generation}`
 route is read-only. It takes `owner_ref` and an optional normalized `original`

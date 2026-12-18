@@ -22,7 +22,8 @@ from tests.test_task_scope_auth import CONTROL_TOKEN, TOKEN, _auth
 
 OWNER = "host-a/project-a/workspace+adopted"
 WORKER = "headless-real-owner"
-WORKSPACE = "host-a/workspace+adopted"
+HOST = "Host-A"
+WORKSPACE = f"{HOST}/workspace+adopted"
 
 
 def _retired(queue: TaskQueue, *, armed: bool) -> tuple[str, OriginalWaiterClaim]:
@@ -32,7 +33,7 @@ def _retired(queue: TaskQueue, *, armed: bool) -> tuple[str, OriginalWaiterClaim
     queue.suspend(task.id, WORKER, reason="fixture")
     if armed:
         waiter = queue.register_run_waiter(
-            task.id, pid=101, host="host-a", start_token="original-start",
+            task.id, pid=101, host=HOST, start_token="original-start",
             resume_worktree=WORKSPACE, command=["fixture"],
         )
         queue.recover_dead_run_waiter(
@@ -40,7 +41,7 @@ def _retired(queue: TaskQueue, *, armed: bool) -> tuple[str, OriginalWaiterClaim
         )
     else:
         waiter = queue.prepare_run_waiter(
-            task.id, worker_id=WORKER, host="host-a", reason="fixture",
+            task.id, worker_id=WORKER, host=HOST, reason="fixture",
             resume_worktree=WORKSPACE, command=["fixture"],
         )
         queue.cancel_preparing_run_waiter(task.id, generation=1, reason="fixture")
@@ -105,6 +106,8 @@ def test_preview_matches_only_historical_evidence_and_never_mutates(
             assert not refused["retained_waiter_fields_match"] and refused["dispatch_refusals"]
             assert refused["original_claim_binding"] == "unverified"
             assert refused["process_evidence"] == "unavailable"
+            assert refused["retained_host"] == HOST
+            assert refused["retained_resume_worktree"] == WORKSPACE
     assert _state(queue, task) == before
 
 
