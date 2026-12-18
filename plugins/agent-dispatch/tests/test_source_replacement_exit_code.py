@@ -216,3 +216,14 @@ def test_dispatch_route_publication_serializes_with_publication_lease(
             routing_root, bind="127.0.0.1", port=41002, pid=202, version=dispatch_version,
         )
     assert (routing.read_table(routing_root) or {})["active"]["version"] == "old"
+
+    # Canonical ordinary selection accepts PEP 440 normalized dev spelling and LKG fallback.
+    lkg_slot = install_root / "versions" / "0.4.1-dev3"
+    lkg_slot.mkdir(parents=True)
+    (lkg_slot / ".install-complete.json").write_text("{}", encoding="utf-8")
+    (install_root / "current-version").write_text("0.4.1-dev3\n", encoding="utf-8")
+    assert publication_lease.ordinary_selection_matches(install_root, "0.4.1.dev3") == (True, "0.4.1-dev3")
+    (install_root / "current-version").write_text("0.4.2-dev1\n", encoding="utf-8")
+    (install_root / "last-known-good").write_text("0.4.1-dev3\n", encoding="utf-8")
+    assert publication_lease.ordinary_selection_matches(install_root, "0.4.1.dev3") == (True, "0.4.1-dev3")
+    assert publication_lease.ordinary_selection_matches(install_root, "0.4.0.dev9") == (False, "0.4.1-dev3")

@@ -56,6 +56,55 @@ class LeaseCoordinatedRouting:
             return self._wrapped.publish_active_with_previous_guarded(*args, **kwargs)
 
 
+def _normalized_version(value: str) -> str:
+    """Normalize PEP 440 prerelease separators while keeping local suffixes exact."""
+    import re
+
+    base, plus, local = value.strip().partition("+")
+    normalized = re.sub(r"[-_](?=(?:dev|post|rc|a|b)\d+$)", ".", base, flags=re.IGNORECASE).lower()
+    return f"{normalized}+{local}" if plus else normalized
+
+
+def _executing_slot_version(root: Path, fallback: str) -> str:
+    """Return this process's physical ``versions/<slot>`` name under *root*, or *fallback*."""
+    slot = Path(sys.prefix).parent if Path(sys.prefix).name == ".venv" else Path(sys.prefix)
+    if slot.parent.name == "versions":
+        try:
+            if slot.parent.parent.samefile(root):
+                return slot.name
+        except OSError:
+            pass
+    return fallback
+
+
+def _slot_is_usable(root: Path, name: str) -> bool:
+    slot = root / "versions" / name
+    return slot.is_dir() and (slot / ".install-complete.json").is_file()
+
+
+def ordinary_selection_matches(install_root: Path, version: str) -> tuple[bool, str]:
+    """Validate running physical slot against canonical selection (including LKG fallback)."""
+    selector_path = install_root / "current-version"
+    if not selector_path.is_file():
+        return True, ""
+    selected = selector_path.read_text(encoding="utf-8-sig").strip()
+    if not selected:
+        return True, ""
+    effective = selected
+    lkg_path = install_root / "last-known-good"
+    if (
+        (install_root / "versions").is_dir()
+        and not _slot_is_usable(install_root, selected)
+        and lkg_path.is_file()
+    ):
+        lkg = lkg_path.read_text(encoding="utf-8-sig").strip()
+        if lkg and _slot_is_usable(install_root, lkg):
+            effective = lkg
+    running = _executing_slot_version(install_root, version)
+    matched = running == effective or _normalized_version(running) == _normalized_version(effective)
+    return matched, effective
+
+
 def confirm_rolled_back_exit_and_settle_breadcrumb(
     routing_root: Path,
     *,
@@ -66,7 +115,7 @@ def confirm_rolled_back_exit_and_settle_breadcrumb(
     """Confirm all spawned handles exited, route is unchanged, and owned terminal breadcrumb is cleared."""
     import os
     from zdd import breadcrumb, routing
-    from .single_instance import SingleInstance
+    from zdd.cutover_lock import CutoverLock, CutoverLockedError
 
     try:
         all_exited = all(
@@ -79,14 +128,10 @@ def confirm_rolled_back_exit_and_settle_breadcrumb(
             getattr(handle, "pid", None) for handle in handles.values()
             if isinstance(getattr(handle, "pid", None), int)
         }
-        import time
-        lock = SingleInstance(routing_root / "cutover.lock")
-        deadline = time.monotonic() + max(0.0, lock_timeout)
-        acquired = lock.acquire()
-        while not acquired and time.monotonic() < deadline:
-            time.sleep(0.05)
-            acquired = lock.acquire()
-        if not acquired:
+        lock = CutoverLock(routing_root)
+        try:
+            lock.acquire(timeout=max(0.0, lock_timeout), poll=0.05)
+        except CutoverLockedError:
             return False
         try:
             active_now = (routing.read_table(routing_root, strict=True) or {}).get("active")

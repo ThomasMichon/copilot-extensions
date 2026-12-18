@@ -3305,6 +3305,10 @@ def test_definite_pre_ready_startup_failure_rolls_back_upgrade_to_last_known_goo
         app_json.write_text(json.dumps(app_data), encoding="utf-8")
         monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(separate_routing))
         assert qualification._active_route_names_slot(installer, root, incoming) is True
+        # Normalized PEP 440 dev route version (0.4.1.dev3) matches hyphenated slot (0.4.1-dev3).
+        norm_route = separate_routing / "norm-active.json"
+        norm_route.write_text(json.dumps({"active": {"version": "0.4.1.dev3"}}), encoding="utf-8")
+        assert qualification._active_route_file_names_slot(installer, norm_route, "0.4.1-dev3") is True
         monkeypatch.delenv("AGENT_BRIDGE_CONFIG_DIR", raising=False)
         assert qualification._active_route_names_slot(installer, root, incoming) is False
     finally:

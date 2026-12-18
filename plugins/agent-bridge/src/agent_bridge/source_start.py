@@ -169,6 +169,42 @@ def _executing_slot_version(root: Path, fallback: str) -> str:
     return fallback
 
 
+def _normalized_ordinary_version(value: str) -> str:
+    """Normalize PEP 440 prerelease separators while keeping local suffixes exact."""
+    import re
+
+    base, plus, local = value.strip().partition("+")
+    normalized = re.sub(r"[-_](?=(?:dev|post|rc|a|b)\d+$)", ".", base, flags=re.IGNORECASE).lower()
+    return f"{normalized}+{local}" if plus else normalized
+
+
+def _check_ordinary_selection(root: Path, version: str) -> None:
+    """Validate running slot against canonical selection (including LKG fallback)."""
+    selector_path = root / "current-version"
+    if not selector_path.is_file():
+        return
+    try:
+        selected = selector_path.read_text(encoding="utf-8-sig").strip()
+    except (OSError, UnicodeError) as exc:
+        raise ServingReconcileError("selected runtime marker is unavailable") from exc
+    if not selected:
+        return
+    effective = selected
+    versions_dir = root / "versions"
+    lkg_path = root / "last-known-good"
+    if (
+        versions_dir.is_dir()
+        and not (versions_dir / selected / ".install-complete.json").is_file()
+        and lkg_path.is_file()
+    ):
+        lkg = lkg_path.read_text(encoding="utf-8-sig").strip()
+        if lkg and (versions_dir / lkg / ".install-complete.json").is_file():
+            effective = lkg
+    running = _executing_slot_version(root, version)
+    if running != effective and _normalized_ordinary_version(running) != _normalized_ordinary_version(effective):
+        raise ServingReconcileError("executing runtime is no longer selected")
+
+
 def _publish_selected_route(
     root: Path,
     cfg_dir: Path,
@@ -185,8 +221,8 @@ def _publish_selected_route(
     with _publication_lease_for(root):
         if require_selector:
             _check_selection(root, version)
-        elif (root / "current-version").is_file():
-            _check_selection(root, _executing_slot_version(root, version))
+        else:
+            _check_ordinary_selection(root, version)
         return publish_daemon_route_unless_forwarded(
             cfg_dir, bind=bind, port=port, pid=pid, version=version,
         )

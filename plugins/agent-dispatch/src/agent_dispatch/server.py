@@ -285,18 +285,16 @@ def _publish_routing(
     try:
         from zdd import routing
         from .install_paths import install_dir
-        from .publication_lease import publication_lease_for
+        from .publication_lease import ordinary_selection_matches, publication_lease_for
 
         install_root = install_dir()
-        selector_path = install_root / "current-version"
         with publication_lease_for(install_root):
-            if selector_path.is_file():
-                selected = selector_path.read_text(encoding="utf-8-sig").strip()
-                if selected != __version__:
-                    raise CoordinatorDeselectedError(
-                        f"coordinator version {__version__!r} is no longer selected "
-                        f"(current-version={selected!r}); aborting startup"
-                    )
+            matched, effective = ordinary_selection_matches(install_root, __version__)
+            if not matched:
+                raise CoordinatorDeselectedError(
+                    f"coordinator version {__version__!r} is no longer selected "
+                    f"(selected={effective!r}); aborting startup"
+                )
             if advertise_fn is not None:
                 advertise_fn()
             try:
@@ -598,7 +596,7 @@ def serve(cfg: Config | None = None, *, passive: bool = False, force: bool = Fal
                     _settle_federation(fed_runner, interrupted=sys.exc_info()[1])
             finally:
                 _pending_discovery = None
-                if route_published or _wake_route_owned:
+                if route_published or _wake_route_owned or passive:
                     _clear_routing()
                     clear_endpoint(run_dir(), owner_pid=os.getpid())
                 if app is not None and hasattr(app.state, "queue"):

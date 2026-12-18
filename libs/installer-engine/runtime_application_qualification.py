@@ -799,6 +799,15 @@ def _run(
         raise ApplicationCommandFailed(result.returncode)
 
 
+def _normalized_route_version(_installer: ModuleType, value: str) -> str:
+    """Normalize PEP 440 prerelease separators (e.g. ``0.4.1-dev3`` -> ``0.4.1.dev3``)."""
+    base, plus, local = value.strip().partition("+")
+    normalized = _installer.re.sub(
+        r"[-_](?=(?:dev|post|rc|a|b)\d+$)", ".", base, flags=_installer.re.IGNORECASE,
+    ).lower()
+    return f"{normalized}+{local}" if plus else normalized
+
+
 def _active_route_file_names_slot(_installer: ModuleType, active_file: Path, slot_name: str) -> bool:
     """True (fail-closed) if *active_file* names *slot_name* or is unreadable."""
     try:
@@ -814,7 +823,16 @@ def _active_route_file_names_slot(_installer: ModuleType, active_file: Path, slo
     except (OSError, UnicodeDecodeError, ValueError):
         return True
     active = data.get("active") if isinstance(data, dict) else None
-    return isinstance(active, dict) and active.get("version") == slot_name
+    if not isinstance(active, dict):
+        return False
+    active_version = active.get("version")
+    if not isinstance(active_version, str):
+        return False
+    return (
+        active_version == slot_name
+        or _normalized_route_version(_installer, active_version)
+        == _normalized_route_version(_installer, slot_name)
+    )
 
 
 def _active_route_names_slot(_installer: ModuleType, root: Path, slot: Path) -> bool:
