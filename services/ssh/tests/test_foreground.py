@@ -555,11 +555,15 @@ def test_windows_readiness_sharing_violation_retries_and_cleans_temp_file(
     class _WinSharingError(PermissionError):
         winerror = 32
 
-    err = _WinSharingError(13, "sharing violation")
-    monkeypatch.setattr(hosting.os, "name", "nt")
-    monkeypatch.setattr(
-        hosting.os, "replace", lambda _src, _dst: (_ for _ in ()).throw(err)
+    def _fail_replace(_src: object, _dst: object) -> None:
+        raise _WinSharingError(13, "sharing violation")
+
+    fake_os = SimpleNamespace(
+        name="nt",
+        getpid=os.getpid,
+        replace=_fail_replace,
     )
+    monkeypatch.setattr(hosting, "os", fake_os)
     assert hosting._write_readiness(
         readiness_file, slot="ssh", gateway_origin="https://gateway.example", connected=True
     ) is False
