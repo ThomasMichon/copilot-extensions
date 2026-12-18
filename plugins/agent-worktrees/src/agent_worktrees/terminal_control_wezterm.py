@@ -474,6 +474,15 @@ class WezTermCliBackend:
             return True
         return False
 
+    @classmethod
+    def _is_tab_spawn_connect_refusal(cls, exc: TerminalControlError) -> bool:
+        detail = str(exc)
+        return (
+            exc.code == "command-failed"
+            and "failed to connect to socket" in detail.lower()
+            and cls._is_pre_connect_refusal(detail)
+        )
+
     @staticmethod
     def _is_socket_connection_error(detail: str) -> bool:
         lower = detail.lower()
@@ -783,9 +792,10 @@ class WezTermCliBackend:
                         raw_out, creating_inc, pinned_env = cold_result
 
         if raw_out is None:
-            # Never allow wezterm cli to auto-start a headless wezterm-mux-server --daemonize
-            # when targeting a discovered gui-sock-* under a cold-launch-capable open_pane.
-            use_no_auto_start = can_cold_launch_gui and self._is_gui_socket(sock_path) and has_gui_cold_launch
+            # Opening a tab must not daemonize a headless mux if its endpoint disappeared.
+            use_no_auto_start = not new_window or (
+                can_cold_launch_gui and self._is_gui_socket(sock_path) and has_gui_cold_launch
+            )
             try:
                 raw_out = self._run_cli(
                     subargs,
@@ -806,12 +816,16 @@ class WezTermCliBackend:
                     or exc.code != "command-failed"
                     or not self._is_pre_connect_refusal(str(exc))
                 ):
+                    if not new_window and self._is_tab_spawn_connect_refusal(exc):
+                        raise TerminalControlError(str(exc), code="backend-unavailable") from exc
                     raise
                 failed_inc = creating_inc
                 self._dead_sockets.add(failed_inc)
                 retry_timeout = deadline - time.monotonic()
                 if retry_timeout < 0.05:
                     self._dead_sockets.discard(failed_inc)
+                    if not new_window and self._is_tab_spawn_connect_refusal(exc):
+                        raise TerminalControlError(str(exc), code="backend-unavailable") from exc
                     raise
                 retry_sock, retry_inc, _ = self._select_socket()
                 if can_cold_launch_gui:
@@ -841,7 +855,9 @@ class WezTermCliBackend:
                         retry_env["WEZTERM_UNIX_SOCKET"] = str(retry_sock.resolve())
                     else:
                         retry_env.pop("WEZTERM_UNIX_SOCKET", None)
-                    retry_no_auto = can_cold_launch_gui and self._is_gui_socket(retry_sock) and has_gui_cold_launch
+                    retry_no_auto = not new_window or (
+                        can_cold_launch_gui and self._is_gui_socket(retry_sock) and has_gui_cold_launch
+                    )
                     try:
                         raw_out = self._run_cli(
                             subargs,
@@ -851,8 +867,14 @@ class WezTermCliBackend:
                             pinned_env=retry_env,
                             use_pinned_env=True,
                         ).strip()
-                    except TerminalControlError:
+                    except TerminalControlError as retry_exc:
                         self._dead_sockets.discard(failed_inc)
+                        if (
+                            not new_window
+                            and self._is_tab_spawn_connect_refusal(exc)
+                            and self._is_tab_spawn_connect_refusal(retry_exc)
+                        ):
+                            raise TerminalControlError(str(retry_exc), code="backend-unavailable") from retry_exc
                         raise
                     # If the unpinned retry succeeded with no replacement socket observable,
                     # the original socket may have recovered transiently; clear its exclusion
