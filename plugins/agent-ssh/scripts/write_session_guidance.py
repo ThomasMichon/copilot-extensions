@@ -25,7 +25,7 @@ from typing import Any
 _SESSION_IDENTIFIER = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,127})$")
 _MAX_INPUT_BYTES = 64 * 1024
 _GUIDANCE_MAX_BYTES = 4 * 1024
-_SUBPROCESS_TIMEOUT_S = 10.0
+_SUBPROCESS_TIMEOUT_S = 15.0
 _GUIDANCE_HEADER = "# Agent SSH session guidance\n\n"
 
 

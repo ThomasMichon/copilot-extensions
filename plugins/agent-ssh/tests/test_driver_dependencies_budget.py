@@ -170,6 +170,26 @@ def test_selected_dependencies_bounds_state_root_lookup_by_deadline(
     assert observed_timeouts == [0.25]
 
 
+@pytest.mark.parametrize("remaining,expected", [(30.0, 10.0), (0.25, 0.25)])
+def test_selected_dependencies_uses_ten_second_lookup_ceiling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, remaining: float, expected: float,
+) -> None:
+    observed: list[float | None] = []
+    monkeypatch.setattr(time, "monotonic", lambda: 100.0)
+    monkeypatch.setattr(_worktrees, "validate_context", lambda: None)
+    monkeypatch.setattr(mesh, "find_machines_file", lambda _cwd: None)
+
+    def state_root(
+        cwd: Path, own: Any, *, timeout: float | None = None,
+    ) -> tuple[None, str]:
+        observed.append(timeout)
+        return None, "not-required"
+
+    monkeypatch.setattr(_worktrees, "state_root", state_root)
+    assert driver_dependencies.selected_dependencies(tmp_path, deadline=100.0 + remaining) == ()
+    assert observed == [expected]
+
+
 def test_state_root_timeout_with_remaining_budget_continues_to_next_repository(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:

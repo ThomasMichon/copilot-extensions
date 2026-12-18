@@ -32,7 +32,7 @@ def selected_dependencies(
             selected_path = mesh.find_machines_file(cwd)
             if selected_path is None:
                 if deadline is not None:
-                    lookup_timeout = min(5.0, _remaining_budget(deadline, "selection"))
+                    lookup_timeout = min(10.0, _remaining_budget(deadline, "selection"))
                     try:
                         external, status = _worktrees.state_root(cwd, own, timeout=lookup_timeout)
                     except subprocess.TimeoutExpired as error:
