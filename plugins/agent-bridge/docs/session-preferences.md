@@ -37,6 +37,7 @@ Local keyed launches selected by Core v2 do not yet apply target-settings.
 Bridge refuses that combination for a new key before creating a session or
 submitting its prompt. An exact retry of a pre-existing key can report a
 recorded session and prompt admission without launching or submitting again.
+An interrupted turn can still prove admission without proving execution.
 If the original outcome cannot be confirmed, Bridge reports it as unconfirmed
 rather than claiming nothing started. A historical receipt does not verify
 which preferences were applied.

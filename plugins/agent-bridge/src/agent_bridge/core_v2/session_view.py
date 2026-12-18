@@ -541,7 +541,7 @@ class SessionRegistryStore:
                 "SELECT status FROM v2_turns WHERE session_id = ? AND turn_index = ?",
                 (session_id, turn_index),
             ).fetchone()
-        return row is not None and row["status"] in {"admitted", "dispatched", "completed", "failed", "interrupted"}
+        return row is not None and row["status"] in {"admitted", "dispatched", "completed", "failed", "interrupted", "unknown_interrupted"}
 
     def release_uncommitted_turn(self, session_id: str, turn_index: int, dedup_key: str | None) -> None:
         """Delete a non-executable ``pending_receipt`` turn reservation and its key."""

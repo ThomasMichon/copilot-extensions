@@ -773,7 +773,9 @@ async def test_keyed_v2_replay_ignores_automatic_plugin_drift(tmp_path: Path, le
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("prior", ["admitted", "pending_receipt", "missing-prompt", "missing-native"])
+@pytest.mark.parametrize("prior", [
+    "admitted", "unknown_interrupted", "pending_receipt", "missing-prompt", "missing-native",
+])
 async def test_keyed_v2_local_target_settings_replays_only_recorded_effects(
     tmp_path: Path, prior: str,
 ) -> None:
@@ -799,11 +801,14 @@ async def test_keyed_v2_local_target_settings_replays_only_recorded_effects(
             launch_id="fixture-launch", acp_session_id=native,
         )
         store.resolve_create_key("fixture-key", canonical_payload_hash(payload), "fixture-session")
-        if prior in {"admitted", "pending_receipt"}:
+        if prior in {"admitted", "unknown_interrupted", "pending_receipt"}:
             store.allocate_turn_index(
                 "fixture-session", prompt="saved prompt", dedup_key="creation-prompt:fixture-key",
-                payload_hash=canonical_payload_hash({"prompt": "saved prompt"}), initial_status=prior,
+                payload_hash=canonical_payload_hash({"prompt": "saved prompt"}),
+                initial_status="dispatched" if prior == "unknown_interrupted" else prior,
             )
+            if prior == "unknown_interrupted":
+                store.update_turn_status("fixture-session", 0, prior)
         facade: Any = SimpleNamespace(
             _registry=store,
             get_session=lambda _sid: SimpleNamespace(acp_session_id=native),
@@ -816,7 +821,7 @@ async def test_keyed_v2_local_target_settings_replays_only_recorded_effects(
                 facade, target, creation_key="fixture-key", creation_prompt="different prompt",
             )
         assert conflict.value.code == "creation_conflict"
-        if prior == "admitted":
+        if prior in {"admitted", "unknown_interrupted"}:
             _, outcome = await _FacadeCompatMixin.start_keyed_v2_session(
                 facade, target, creation_key="fixture-key", creation_prompt="saved prompt",
             )
