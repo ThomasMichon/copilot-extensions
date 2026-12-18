@@ -23,6 +23,10 @@ _destination: ContextVar[
 REMOTE_TRANSPORT_SETTINGS = ("receivepack", "uploadpack", "proxy", "proxyauthmethod", "vcs", "mirror", "pushoption")
 
 
+def _partial_output(raw: str | bytes | None) -> str:
+    return raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw or ""
+
+
 def _auth_attempts(auth: list[str]) -> list[list[str]]:
     if auth and isinstance(auth, GitAuthArgs) and auth.allow_ambient_retry:
         return [auth, []]
@@ -136,7 +140,14 @@ def push(
                     isolated_repository=True,
                 )
         except subprocess.TimeoutExpired as exc:
-            return git_ops.PushResult(ok=False, stderr=push_timeout.message(exc, timeout))
+            detail = (
+                f"git push timed out after {exc.timeout}s without completing.\n"
+                "The branch may or may not have been pushed; reconcile the remote ref before retrying."
+            )
+            return git_ops.PushResult(
+                ok=False, stdout=_partial_output(exc.stdout),
+                stderr=detail + "\n" + _partial_output(exc.stderr),
+            )
         if result.returncode == 0:
             warning = ""
             if pinned and pinned[0] == remote:

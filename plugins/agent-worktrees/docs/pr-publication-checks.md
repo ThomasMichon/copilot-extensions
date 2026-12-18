@@ -69,6 +69,8 @@ object with `schema: agent-worktrees.source-push-diagnostics`, `version: 1`,
 push operation, not a proven failing hook or validation task. `returncode`
 is Git's actual exit status when available, otherwise `null` (for example
 when transport admission failed or the process timed out).
+Timeouts preserve separately captured partial streams, with an owning-operation
+timeout notice prepended to stderr; they do not retry the transport.
 
 Streams are independently redacted before truncation to at most 4,096
 characters each; oversized streams keep their beginning and end. URLs,

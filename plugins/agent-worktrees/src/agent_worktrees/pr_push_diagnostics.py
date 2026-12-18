@@ -17,19 +17,26 @@ class PushFailure(Protocol):
 _LIMIT = 4096
 _ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
 _CONTROLS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
-_SENSITIVE_LINE = re.compile(
-    r"""(?ix)
-    \b(?:http\.[^\s=]*extraheader|credential[._-]helper|
-       [\w.-]*(?:authorization|cookie|password|passwd|token|secret|api[_-]?key)[\w.-]*|
-       signature|sig)["']?\s*[:=]
-    """
+_ASSIGNMENTS = re.compile(r"""([\w.-]+)(["']?[ \t]*[:=])?""")
+_SENSITIVE_KEYS = (
+    "authorization", "cookie", "password", "passwd", "token", "secret",
+    "api-key", "api_key", "apikey", "credential", "extraheader", "signature",
 )
-_URL = re.compile(r"""(?i)\b[a-z][a-z0-9+.-]*://[^\s<>'"]+""")
+_URL = re.compile(r"""(?i)\b[a-z][a-z0-9+.-]*://[^\s<>"]+""")
 _CREDENTIAL = re.compile(
     r"(?i)\b(?:bearer|basic)\s+\S+|"
     r"\b(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]+|"
     r"[A-Za-z0-9_./+~=-]{32,}"
 )
+
+
+def _sensitive(line: str) -> bool:
+    for token in _ASSIGNMENTS.finditer(line):
+        if token.group(2):
+            key = token.group(1).lower()
+            if key == "sig" or any(name in key for name in _SENSITIVE_KEYS):
+                return True
+    return False
 
 
 def _stream(text: str) -> tuple[str, bool]:
@@ -39,7 +46,7 @@ def _stream(text: str) -> tuple[str, bool]:
     for line in text.splitlines():
         if "-----BEGIN " in line and "PRIVATE KEY-----" in line:
             private_key = True
-        sensitive = private_key or bool(_SENSITIVE_LINE.search(line))
+        sensitive = private_key or _sensitive(line)
         continuation = folded and bool(line[:1].isspace())
         lines.append("[REDACTED]" if sensitive or continuation else line)
         folded = sensitive or continuation
