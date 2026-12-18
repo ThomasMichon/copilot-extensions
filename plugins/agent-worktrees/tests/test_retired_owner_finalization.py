@@ -882,3 +882,111 @@ def test_orphaned_owner_repair_refuses_unproven_or_invalid_session_qualified_own
         assert code == 1 and reason in report["error"] and not report["repaired"]
     assert orphaned.ledger.read_bytes() == before and not _repair_files(orphaned)
 
+
+def test_orphaned_owner_repair_tolerates_non_live_parent_sidecar_residue(
+    orphaned: SimpleNamespace,
+) -> None:
+    sidecar = orphaned.parent.with_suffix("")
+    (sidecar / "hook-facts").mkdir(parents=True)
+    (sidecar / "handoff").mkdir(parents=True)
+    (sidecar / "launch-admission.lock").write_text("999999              ", encoding="ascii")
+    (sidecar / "lifecycle.lock").write_text("999999              ", encoding="ascii")
+    (sidecar / "dehydration-candidate.lock").write_bytes(b"")
+    (sidecar / "launch-seed.json").write_text(
+        json.dumps({"version": 1, "seed_id": "seed-1", "finished": True}), encoding="utf-8",
+    )
+    (sidecar / "hook-facts" / "00a1694129b84127a9326bcef5199f15.json").write_text(
+        json.dumps({"ok": True}), encoding="utf-8",
+    )
+    (sidecar / "handoff" / "handoff-e2c0dbfb-6b7d-44ec-bec4-8d13ac8019b6.json").write_text(
+        json.dumps({"consumed": True}), encoding="utf-8",
+    )
+
+    code, report = _doctor(orphaned)
+    assert (code, report["error"], report["repairable"]) == (0, None, True)
+    artifacts = report["evidence"]["residual_parent_artifacts"]
+    assert any("non-live residue:" in item for item in artifacts)
+
+    code, report = _doctor(orphaned, "--fix")
+    assert (code, report["repaired"]) == (0, True)
+    assert (sidecar / "launch-admission.lock").read_text(encoding="ascii") == "999999              "
+    assert (sidecar / "handoff" / "handoff-e2c0dbfb-6b7d-44ec-bec4-8d13ac8019b6.json").is_file()
+
+
+@pytest.mark.parametrize("fault", [
+    "held-launch-admission-lock",
+    "unconsumed-handoff",
+    "unfinished-launch-seed",
+    "unknown-hook-fact-name",
+])
+def test_orphaned_owner_repair_refuses_active_or_unrecognized_sidecar_residue(
+    orphaned: SimpleNamespace, fault: str,
+) -> None:
+    import threading
+    from single_instance_lease import SingleInstance
+
+    sidecar = orphaned.parent.with_suffix("")
+    (sidecar / "handoff").mkdir(parents=True)
+    (sidecar / "hook-facts").mkdir(parents=True)
+    release, ready, holder = threading.Event(), threading.Event(), None
+    if fault == "held-launch-admission-lock":
+        def hold() -> None:
+            with SingleInstance(sidecar, service="worktree launch admission", lock_name="launch-admission.lock"):
+                ready.set()
+                release.wait(30)
+
+        holder = threading.Thread(target=hold)
+        holder.start()
+        assert ready.wait(30)
+        expected = "launch-admission.lock is currently held"
+    elif fault == "unconsumed-handoff":
+        (sidecar / "handoff" / "handoff-pending-1234.json").write_text(
+            json.dumps({"consumed": False}), encoding="utf-8",
+        )
+        expected = "(retired-parent/)"
+    elif fault == "unfinished-launch-seed":
+        (sidecar / "launch-seed.json").write_text(
+            json.dumps({"version": 1, "seed_id": "seed-1", "finished": False}), encoding="utf-8",
+        )
+        expected = "(retired-parent/)"
+    else:
+        (sidecar / "hook-facts" / "notes.txt").write_text("keep", encoding="utf-8")
+        expected = "(retired-parent/)"
+    before = orphaned.ledger.read_bytes()
+    try:
+        for extra in ((), ("--fix",)):
+            code, report = _doctor(orphaned, *extra)
+            assert code == 1 and expected in report["error"] and not report["repaired"]
+    finally:
+        release.set()
+        if holder is not None:
+            holder.join(30)
+    assert orphaned.ledger.read_bytes() == before and not _repair_files(orphaned)
+
+
+def test_orphaned_owner_repair_allows_paired_harness_external_owner_but_refuses_knowledge_companion(
+    orphaned: SimpleNamespace,
+) -> None:
+    orphaned.data.update(
+        pair_id="pair-001",
+        pair_role="harness",
+        pair_kind="worktree",
+        pair_ref=f"{orphaned.local_machine}/knowledge/old-host-worktree-k",
+    )
+    orphaned.ledger.write_text(yaml.safe_dump(orphaned.data, sort_keys=False), encoding="utf-8")
+    code, report = _doctor(orphaned, "--fix")
+    assert (code, report["error"], report["repaired"]) == (0, None, True)
+    repaired = tracking.load_record(orphaned.ledger)
+    assert repaired.owner_ref is None
+    assert repaired.pair_id == "pair-001"
+    assert repaired.pair_role == "harness"
+    assert repaired.pair_ref == f"{orphaned.local_machine}/knowledge/old-host-worktree-k"
+
+    orphaned.data.update(
+        pair_role="knowledge",
+        pair_ref=orphaned.data["owner_ref"],
+    )
+    orphaned.ledger.write_text(yaml.safe_dump(orphaned.data, sort_keys=False), encoding="utf-8")
+    code, report = _doctor(orphaned)
+    assert code == 1 and "paired records keep their reciprocal relation" in report["error"]
+

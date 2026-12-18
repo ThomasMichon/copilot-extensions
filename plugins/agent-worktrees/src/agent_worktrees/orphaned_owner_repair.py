@@ -33,6 +33,11 @@ if TYPE_CHECKING:
 
 _OWNER_LINE = re.compile(r"(?m)^owner_ref: [^\r\n]*(?:\r?\n|$)")
 _SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+_HOOK_FACT_FILE = re.compile(r"[0-9a-fA-F]{16,64}\.json")
+_HANDOFF_FILE = re.compile(r"handoff-[A-Za-z0-9_.-]+\.json")
+_SINGLE_INSTANCE_SIDECAR_LOCKS = frozenset({"launch-admission.lock", "lifecycle.lock"})
+_RECORD_SIDECAR_LOCKS = frozenset({"dehydration-candidate.lock"})
+_MAX_CONSUMED_HANDOFF_BYTES = 1024 * 1024
 _OTHER_PASSES = (
     "recovery_report", "repair_machine_record", "from_machine", "to_machine",
     "guest_distribution", "repair_creation", "seed_id", "repair_record",
@@ -94,22 +99,124 @@ def _residual_lock(lock: Path) -> str:
     return f"{lock.name} (empty, unheld)"
 
 
-def _residual_sidecar(sidecar: Path) -> str:
-    """Accept only a sidecar tree made solely of real, empty directories."""
-    if sidecar.is_symlink() or not sidecar.is_dir():
+def _is_reparse_point(info: os.stat_result) -> bool:
+    return bool(getattr(info, "st_file_attributes", 0) & 0x400)
+
+
+def _probe_single_instance_lock(lock: Path, sidecar_name: str) -> None:
+    """Read-only non-blocking probe of a SingleInstance lease file (zero writes)."""
+    from single_instance_lease import lease as _lease
+
+    try:
+        info = lock.lstat()
+        if lock.is_symlink() or _is_reparse_point(info) or not lock.is_file() or info.st_size > 1024:
+            raise _present(f"{sidecar_name}/")
+    except OSError as exc:
+        raise _present(f"{sidecar_name}/") from exc
+    flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(lock), flags)
+    except OSError as exc:
+        raise _present(f"{sidecar_name}/") from exc
+    with os.fdopen(fd, "r+b", buffering=0) as handle:
+        try:
+            _lease._acquire_os_lock(handle)
+        except OSError as exc:
+            raise OrphanedOwnerRefused(
+                f"parent sidecar lock {sidecar_name}/{lock.name} is currently held"
+            ) from exc
+        _lease._release_os_lock(handle)
+
+
+def _is_consumed_handoff(path: Path) -> bool:
+    """True only when *path* is an ordinary regular consumed handoff JSON file."""
+    try:
+        info = path.lstat()
+        if (
+            path.is_symlink() or _is_reparse_point(info)
+            or not path.is_file() or info.st_size > _MAX_CONSUMED_HANDOFF_BYTES
+        ):
+            return False
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return False
+    return isinstance(data, dict) and data.get("consumed") is True
+
+
+def _is_finished_launch_seed(path: Path) -> bool:
+    """True only when *path* is an ordinary regular finished launch-seed JSON file."""
+    try:
+        info = path.lstat()
+        if (
+            path.is_symlink() or _is_reparse_point(info)
+            or not path.is_file() or info.st_size > _MAX_CONSUMED_HANDOFF_BYTES
+        ):
+            return False
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return False
+    return isinstance(data, dict) and data.get("version") == 1 and data.get("finished") is True
+
+
+def _classify_sidecar_file(sidecar: Path, file_path: Path) -> str:
+    """Classify one ordinary non-symlink file inside ``<parent_id>/``, or refuse."""
+    try:
+        info = file_path.lstat()
+    except OSError as exc:
+        raise _present(f"{sidecar.name}/") from exc
+    if file_path.is_symlink() or _is_reparse_point(info) or not file_path.is_file():
         raise _present(f"{sidecar.name}/")
+    rel = file_path.relative_to(sidecar)
+    parts = rel.parts
+    if len(parts) == 1:
+        name = parts[0]
+        if name in _SINGLE_INSTANCE_SIDECAR_LOCKS:
+            _probe_single_instance_lock(file_path, sidecar.name)
+            return f"{name} (unheld)"
+        if name in _RECORD_SIDECAR_LOCKS:
+            _residual_lock(file_path)
+            return f"{name} (empty, unheld)"
+        if name == "launch-seed.json" and _is_finished_launch_seed(file_path):
+            return "launch-seed.json (finished)"
+        raise _present(f"{sidecar.name}/")
+    if len(parts) == 2:
+        subdir, name = parts
+        if subdir == "hook-facts" and _HOOK_FACT_FILE.fullmatch(name):
+            return f"hook-facts/{name} (cache)"
+        if subdir == "handoff" and _HANDOFF_FILE.fullmatch(name) and _is_consumed_handoff(file_path):
+            return f"handoff/{name} (consumed)"
+    raise _present(f"{sidecar.name}/")
+
+
+def _residual_sidecar(sidecar: Path) -> str:
+    """Accept only a sidecar tree made of real dirs and verified non-live removal residue."""
+    try:
+        sidecar_info = sidecar.lstat()
+    except OSError as exc:
+        raise _present(f"{sidecar.name}/") from exc
+    if sidecar.is_symlink() or _is_reparse_point(sidecar_info) or not sidecar.is_dir():
+        raise _present(f"{sidecar.name}/")
+
     def unreadable(error: OSError) -> None:
         raise _present(f"{sidecar.name}/") from error
 
+    classified: list[str] = []
     try:
         # onerror: an unenumerable subtree must never read as empty.
         for root, dirs, files in os.walk(sidecar, onerror=unreadable, followlinks=False):
-            linked = [name for name in dirs if Path(root, name).is_symlink()]
-            if files or linked:
-                raise _present(f"{sidecar.name}/")
+            for name in dirs:
+                subdir = Path(root, name)
+                if subdir.is_symlink() or _is_reparse_point(subdir.lstat()):
+                    raise _present(f"{sidecar.name}/")
+            for name in sorted(files):
+                classified.append(_classify_sidecar_file(sidecar, Path(root, name)))
+    except OrphanedOwnerRefused:
+        raise
     except OSError as exc:
         raise _present(f"{sidecar.name}/") from exc
-    return f"{sidecar.name}/ (empty directories only)"
+    if not classified:
+        return f"{sidecar.name}/ (empty directories only)"
+    return f"{sidecar.name}/ (non-live residue: {', '.join(classified)})"
 
 
 def _parent_tracking_absent(records: Path, worktree_id: str) -> list[str]:
@@ -299,7 +406,14 @@ def prove(record_id: str) -> dict[str, Any]:
         )
     ):
         raise OrphanedOwnerRefused("owner reference is not an ordinary qualified worktree owner")
-    if record.is_paired or record.pair_ref:
+    if (
+        (record.is_paired or record.pair_ref)
+        and (
+            record.pair_role != "harness"
+            or record.owner_ref == record.pair_ref
+            or (record.pair_claim_ref is not None and owner == record.pair_claim_ref)
+        )
+    ):
         raise OrphanedOwnerRefused("paired records keep their reciprocal relation")
     config = execution_spaces.project_record_config(record)
     try:
