@@ -135,6 +135,7 @@ def _discover_bridge_connection(
     config_dir: Path,
     *,
     environ: dict[str, str] | None = None,
+    verify_listener: bool = True,
 ) -> tuple[str, str]:
     env = os.environ if environ is None else environ
     explicit_url = env.get("AGENT_BRIDGE_BASE_URL")
@@ -144,7 +145,7 @@ def _discover_bridge_connection(
         try:
             from zdd.routing import read_active_endpoint
 
-            endpoint = read_active_endpoint(config_dir, verify_listener=True)
+            endpoint = read_active_endpoint(config_dir, verify_listener=verify_listener)
         except Exception as exc:
             raise BridgeAdapterError("agent-bridge endpoint discovery is unavailable") from exc
         if endpoint is None:
@@ -153,7 +154,7 @@ def _discover_bridge_connection(
     try:
         raw_auth = yaml.safe_load((config_dir / "auth.yaml").read_text(encoding="utf-8")) or {}
         token = str(raw_auth.get("token") or "") if isinstance(raw_auth, dict) else ""
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, yaml.YAMLError) as exc:
         raise BridgeAdapterError("agent-bridge auth token is unavailable") from exc
     if not token:
         raise BridgeAdapterError("agent-bridge auth token is empty")
