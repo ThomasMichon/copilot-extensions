@@ -13,7 +13,7 @@ MAX_SOURCES = 128
 MAX_VALIDITY_S = 3600.0
 SNAPSHOT_SOURCES = ("managed", "session_host", "standalone_session_host", "extension")
 
-SourceName = Annotated[str, Field(min_length=1, max_length=128, pattern=r"^[a-zA-Z0-9_.:-]+$")]
+SourceName = Annotated[str, Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:@-]*$")]
 FreshnessState = Literal["within_budget", "exceeded", "refreshing_exceeded", "unknown"]
 SourceHealth = Literal["healthy", "degraded", "unknown"]
 

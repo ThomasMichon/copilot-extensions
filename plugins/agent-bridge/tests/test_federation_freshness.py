@@ -175,7 +175,11 @@ async def test_skew_invalid_publications_and_cursor_gaps() -> None:
         oversized["item"]["sources"] *= MAX_SOURCES
         malformed = _coverage(epoch="e2")
         malformed["item"]["sources"][0]["state"] = "fresh_forever"
-        for invalid in (_coverage(), _coverage(epoch="e2", key="spoke-b"), oversized, malformed):
+        private_path = _coverage(epoch="e2")
+        private_path["item"]["sources"][0]["name"] = "worktree:/private/path"
+        for invalid in (
+            _coverage(), _coverage(epoch="e2", key="spoke-b"), oversized, malformed, private_path,
+        ):
             assert (await http.post(f"{_SPOKE}/delta", headers=spoke, json=invalid)).status_code == 409
         assert (await http.get(_SNAPSHOT, headers=caller)).json()["spokes"][0]["status"] == "unconfirmed"
         assert (await http.post(
@@ -263,7 +267,10 @@ async def test_spoke_negotiates_and_publishes_without_a_complete_broad_snapshot(
             "complete_authoritative": True, "activity_complete": False,
             "sources": {
                 **dict.fromkeys(SNAPSHOT_SOURCES, source),
-                "worktrees": {"sources": {"foreign": {**source, "authoritative": False}}},
+                "worktrees": {"sources": {
+                    "web-app@dev6": {**source, "authoritative": True},
+                    "foreign": {**source, "authoritative": False},
+                }},
             },
         }
 
@@ -285,7 +292,9 @@ async def test_spoke_negotiates_and_publishes_without_a_complete_broad_snapshot(
         if negotiated:
             assert item["kind"] == CAPABILITY and observed.is_set()
             assert item["item"]["activity_complete"] is False
-            assert {source["name"] for source in item["item"]["sources"]} == set(SNAPSHOT_SOURCES)
+            assert {source["name"] for source in item["item"]["sources"]} == {
+                *SNAPSHOT_SOURCES, "worktree:web-app@dev6",
+            }
             assert all(0 < source["remaining_s"] <= 29.0 for source in item["item"]["sources"])
             assert "irrelevant" not in str(item) and "_coverage_sampled_at" not in item
         else:
@@ -304,7 +313,7 @@ async def test_transport_free_warming_excludes_even_authoritative_loopback(
     resolver._local_machine = SimpleNamespace(key=metadata_boundary.entry.machine)
     direct = resolver.agents["example"]
     direct.worktree_discovery, direct.host, direct.provider = True, None, None
-    resolver.agents["other-project"] = SimpleNamespace(
+    resolver.agents["other-project@dev6"] = SimpleNamespace(
         **{**vars(direct), "host": "local-loopback", "project": "other-project"},
     )
     resolver._is_local_loopback_agent = lambda config: config.host == "local-loopback"
@@ -312,5 +321,5 @@ async def test_transport_free_warming_excludes_even_authoritative_loopback(
     monkeypatch.setattr(state.worktree_discovery_cache, "warm_local_if_stale", warmed.append)
     result = await local_worktrees(metadata_boundary.request, transport_free=True)
     assert warmed == [{"example"}]
-    assert result["discovery"]["sources"]["other-project"]["authoritative"] is True
-    assert result["discovery"]["sources"]["other-project"]["freshness"] == "unknown"
+    assert result["discovery"]["sources"]["other-project@dev6"]["authoritative"] is True
+    assert result["discovery"]["sources"]["other-project@dev6"]["freshness"] == "unknown"
