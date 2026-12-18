@@ -118,6 +118,14 @@ def test_disabled_missing_and_overlapping_bindings_fail_closed(tmp_path: Path) -
         select_binding(URL, [binding(), broad])
 
 
+def test_method_scope_never_selects_among_overlapping_bindings(tmp_path: Path) -> None:
+    scoped = read_bindings(document(tmp_path / "bindings.json", allowed_methods=["GET"]))
+    with pytest.raises(BindingError, match="ambiguous binding"):
+        select_binding(URL, [*scoped, binding()], method="POST")
+    with pytest.raises(BindingError, match="method not allowed"):
+        select_binding(URL, scoped)
+
+
 @pytest.mark.parametrize(
     "updates",
     [
@@ -129,6 +137,13 @@ def test_disabled_missing_and_overlapping_bindings_fail_closed(tmp_path: Path) -
         {"entry": " API/service"},
         {"url_prefix": "https://api.example.test/v1/?scope=admin"},
         {"url_prefix": "https://api.example.test/v1/?"},
+        {"allowed_methods": None},
+        {"allowed_methods": "GET"},
+        {"allowed_methods": [], "allow_injection": False},
+        {"allowed_methods": ["GET", "GET"]},
+        {"allowed_methods": ["get"]},
+        {"allowed_methods": ["TRACE"]},
+        {"allowed_methods": [["GET"]]},
         {"unknown": True},
     ],
 )
@@ -325,6 +340,39 @@ def test_unsafe_options_are_refused_before_credential_lookup(
     assert http.command(argparse.Namespace(curl_arguments=arguments, prompt=False)) == 2
     read.assert_not_called()
     assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize("options", [
+    ["--request=POST"],
+    ["-Xget"],
+    ["-XGET", "--request", "DELETE"],
+    ["-sI"],
+    ["-d", ""],
+    ["--data-raw", "body"],
+    ["--data-binary=body"],
+    ["--head", "--data", "body", "-XGET"],
+])
+def test_get_binding_rejects_other_requests_before_credentials_or_curl(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    options: list[str],
+) -> None:
+    path = document(
+        tmp_path / "bindings.json", url_prefix="https://api.example.test/v1/items",
+        exact_path=True, allowed_methods=["GET"],
+    )
+    monkeypatch.setattr(http, "binding_file", lambda: path)
+    credential = Mock(side_effect=AssertionError("credential read is forbidden"))
+    binary = Mock(side_effect=AssertionError("curl selection is forbidden"))
+    monkeypatch.setattr(http, "read_credential", credential)
+    monkeypatch.setattr(http, "curl_binary", binary)
+    args = argparse.Namespace(curl_arguments=["--", *options, URL], prompt=True)
+    assert http.command(args) == 2
+    credential.assert_not_called()
+    binary.assert_not_called()
+    captured = capsys.readouterr()
+    assert captured.out == "" and "method not allowed" in captured.err
 
 
 def test_supported_operands_remain_data_not_curl_options() -> None:
