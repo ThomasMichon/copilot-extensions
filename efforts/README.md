@@ -8,9 +8,6 @@ that pattern to this repository.
 
 ## Active effort index
 
-[Session quota only](active/session-quota-only/README.md) (#16810)
-retains the Copilot extension tool and retires the budget runtime.
-
 The [Native ADO Worker Credentials](active/native-ado-worker-credentials/README.md)
 plan addresses #16470 through the existing credential owner and native publication
 path, with immutable worker policy and separate rollout authorization.
@@ -212,6 +209,7 @@ new behavior, nor permission to resume held implementation or deployment.
 
 | Effort | Outcome | Coordination |
 |--------|---------|--------------|
+| [Session quota only](2026/12/18%20session-quota-only/README.md) | Monthly quota on demand; budget runtime and startup guidance retired on dev. | #16810, #16811, #16815 |
 | [Reach-first guidance](2026/12/17%20reach-first-guidance/README.md) | Audited session copies and applied task-first guidance and current Copilot formats to customization authoring. | #16745, #16747, #16752 |
 | [Compact plugin discovery](2026/12/17%20compact-plugin-discovery/README.md) | All 25 plugins advertise a command or skill; rule sources reduced by 61%. | #16730, #16731, #16733 |
 | [Architecture, Vision, and CLI-Surface Simplification](2026/12/13%20architecture-and-cli-simplification/README.md) | Done; Phases 1–4 (`#16262`–`#16351`) promoted to `main` (`#16358`), 19 KillSwitch GUIDs (`1.02 ms` revert), `PATH`-first `[CLI-RELEARN]`, `libs/cli-core`, and 5 orchestration drills qualified across Windows and Linux | #16260; preserves #7028 (`source-managed-runtime-installs`) and #7947 (`reconstructible-runtime-state`) |
