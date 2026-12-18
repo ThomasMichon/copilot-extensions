@@ -139,9 +139,14 @@ def _cmd_reconcile_wake(args: argparse.Namespace) -> int:
 
 
 def _cmd_legacy_waiter_preview(args: argparse.Namespace) -> int:
-    from .legacy_waiter_preview import OriginalWaiterClaim
+    from .legacy_waiter_preview import OriginalWaiterClaim, validate_subject
     from .queue_records import TaskError
 
+    try:
+        validate_subject(args.task_id, args.generation)
+    except ValueError as error:
+        print(f"agent-dispatch: {error}", file=sys.stderr)
+        return 2
     original = None
     if args.original_receipt is not None:
         limit = 128 * 1024

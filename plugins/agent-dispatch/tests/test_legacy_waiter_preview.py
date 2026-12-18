@@ -137,7 +137,7 @@ def test_preview_does_not_interpret_pending_or_unqualified_settlement_as_a_recei
             assert "recorded execution custody must be verified" in result["dispatch_refusals"][0]
 
 
-@pytest.mark.parametrize("authority", ["central", "legacy"])
+@pytest.mark.parametrize("authority", ["central", "legacy", "legacy-override"])
 def test_control_only_cli_uses_same_authority_for_discovery_and_preview(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
     authority: str,
@@ -146,8 +146,13 @@ def test_control_only_cli_uses_same_authority_for_discovery_and_preview(
     task, _original = _retired(queue, armed=True)
     shared = "http://central.invalid"
     local = "http://local.invalid"
+    override = "http://pinned.invalid"
+    expected_url = {"central": shared, "legacy": local, "legacy-override": override}[authority]
     monkeypatch.setattr(cli, "shared_url", lambda: shared)
-    monkeypatch.setattr(cli, "client_url", lambda **_kwargs: local)
+    if authority == "legacy-override":
+        monkeypatch.setenv("AGENT_DISPATCH_URL", override)
+    else:
+        monkeypatch.setattr(cli, "client_url", lambda **_kwargs: local)
     monkeypatch.setattr(cli, "shared_token", lambda: pytest.fail("ordinary data token fetched"))
     monkeypatch.setattr(
         cli, "has_live_local_coordinator", lambda: pytest.fail("ordinary local health probe used"),
@@ -162,7 +167,7 @@ def test_control_only_cli_uses_same_authority_for_discovery_and_preview(
             )
 
         def client(url: str, **kwargs: Any) -> DispatchClient:
-            assert url == (shared if authority == "central" else local)
+            assert url == expected_url
             assert kwargs["token"] is None
             return DispatchClient(url, transport=httpx.MockTransport(send), **kwargs)
 
@@ -178,3 +183,16 @@ def test_control_only_cli_uses_same_authority_for_discovery_and_preview(
             ))
         assert rejected.value.status_code == 401
     assert '"execution_custody": "not_recorded"' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("task,generation", [("invalid/id", 1), ("a" * 32, 0), ("a" * 32, True)])
+def test_invalid_preview_subject_never_uses_control_credentials_or_transport(
+    task: str, generation: int,
+) -> None:
+    def forbidden(*_args: Any) -> Any:
+        pytest.fail("invalid preview reached credential resolution or transport")
+
+    with DispatchClient(
+        "http://testserver", control_token=forbidden, transport=httpx.MockTransport(forbidden),
+    ) as client, pytest.raises(ValueError):
+        client.legacy_waiter_preview(task, generation, OWNER)

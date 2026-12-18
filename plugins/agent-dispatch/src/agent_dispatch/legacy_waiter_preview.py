@@ -21,6 +21,13 @@ _PART = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}"
 OWNER_PATTERN = rf"^{_PART}/{_PART}/[^#\s\\\x00-\x1f\x7f]{{1,256}}$"
 
 
+def validate_subject(task_id: str, generation: int) -> None:
+    if not isinstance(task_id, str) or not re.fullmatch(r"[a-f0-9]{32}", task_id):
+        raise ValueError("the original task ID is required")
+    if type(generation) is not int or not 1 <= generation < 2**63:
+        raise ValueError("the original positive waiter generation is required")
+
+
 class OriginalWaiterClaim(BaseModel):
     """Only fields needed from a retained launch result; never send its argv."""
 
@@ -104,10 +111,12 @@ def preview(
     queue: TaskQueue, task_id: str, generation: int, owner_ref: str,
     original: OriginalWaiterClaim | None = None,
 ) -> dict[str, Any]:
-    if not re.fullmatch(r"[a-f0-9]{32}", task_id) or not re.fullmatch(OWNER_PATTERN, owner_ref):
-        raise TaskError("the original task ID and qualified workspace owner are required")
-    if type(generation) is not int or not 1 <= generation < 2**63:
-        raise TaskError("the original positive waiter generation is required")
+    try:
+        validate_subject(task_id, generation)
+    except ValueError as error:
+        raise TaskError(str(error)) from error
+    if not re.fullmatch(OWNER_PATTERN, owner_ref):
+        raise TaskError("the qualified workspace owner is required")
     with queue._connect() as conn:
         conn.execute("BEGIN")
         task = queue._fetch(conn, task_id)

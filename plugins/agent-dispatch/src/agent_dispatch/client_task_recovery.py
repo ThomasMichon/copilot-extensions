@@ -174,6 +174,9 @@ class TaskRecoveryClientMixin:
         *, original: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Read Dispatch evidence without contacting the retained workspace owner."""
+        from .legacy_waiter_preview import validate_subject
+
+        validate_subject(task_id, generation)
         headers = self._control_headers()
         self._require_task_recovery("legacy_waiter_preview", headers=headers)
         return cast(dict[str, Any], self._unwrap(self._http.post(
