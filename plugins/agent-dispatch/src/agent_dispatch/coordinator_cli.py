@@ -794,7 +794,11 @@ def _cmd_cutover(
             print(f"[WARN] Cutover rolled back: {result.error}", file=sys.stderr)
         else:
             print(f"[FAIL] Cutover failed: {result.error}", file=sys.stderr)
-    return 0 if result.ok else 1
+    if result.ok:
+        return 0
+    if source_replacement and result.rolled_back:
+        return 78
+    return 1
 
 
 def _resolve_serve_host(args: argparse.Namespace, base: _config.Config) -> str:

@@ -162,9 +162,13 @@ def _healthy_selected(
     )
 
 
+STARTUP_ROLLED_BACK_EXIT_CODE = 78
+
+
 def start_selected_source(
     *, timeout: float = DEFAULT_SOURCE_START_TIMEOUT_S, selection_root: Path | None = None,
     selection_version: str | None = None,
+    definite_exit_holder: list[int] | None = None,
 ) -> bool:
     from . import __version__
     from .config import config_dir, load_config
@@ -209,6 +213,8 @@ def start_selected_source(
                     f"(pid={pid}, port={port}, exit_code={exit_code}, elapsed={elapsed:.1f}s)",
                     file=sys.stderr,
                 )
+                if definite_exit_holder is not None and _selected_endpoint(core, __version__) is None:
+                    definite_exit_holder.append(exit_code)
                 return False
             time.sleep(0.25)
         exit_code = poll() if callable(poll) else None
@@ -247,7 +253,7 @@ def start_selected_source(
         core._release_ensure_lock(fd)
 
 
-def start_installed_slot() -> bool:
+def start_installed_slot(*, definite_exit_holder: list[int] | None = None) -> bool:
     if os.environ.get("AGENT_BRIDGE_NO_ENSURE") == "1":
         return True
     from importlib.metadata import version
@@ -277,4 +283,14 @@ def start_installed_slot() -> bool:
         raise ServingReconcileError("Bridge callback package and slot generation differ")
     if core._active_endpoint_is_forward():
         return True
-    return start_selected_source(selection_root=root, selection_version=layout[0])
+    return start_selected_source(
+        selection_root=root, selection_version=layout[0],
+        definite_exit_holder=definite_exit_holder,
+    )
+
+
+def start_installed_slot_exit_code() -> int:
+    definite_exit: list[int] = []
+    if start_installed_slot(definite_exit_holder=definite_exit):
+        return 0
+    return STARTUP_ROLLED_BACK_EXIT_CODE if definite_exit else 1

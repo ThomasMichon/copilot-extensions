@@ -248,6 +248,19 @@ def test_source_start_fails_fast_when_spawned_child_exits_early(
     assert "exited before becoming ready" in err
     assert "pid=22" in err and "exit_code=1" in err
 
+    definite_exit: list[int] = []
+    assert not source_start.start_selected_source(definite_exit_holder=definite_exit)
+    assert definite_exit == [1]
+
+    monkeypatch.setattr(
+        source_start, "start_installed_slot",
+        lambda *, definite_exit_holder=None: (definite_exit_holder.append(70), False)[1]
+        if definite_exit_holder is not None else False,
+    )
+    assert source_start.start_installed_slot_exit_code() == source_start.STARTUP_ROLLED_BACK_EXIT_CODE
+    monkeypatch.setattr(source_start, "start_installed_slot", lambda *, definite_exit_holder=None: False)
+    assert source_start.start_installed_slot_exit_code() == 1
+
 
 def test_source_start_timeout_emits_diagnostic_on_stderr(
     runtime: Runtime, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],

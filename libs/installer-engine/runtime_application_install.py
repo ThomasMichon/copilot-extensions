@@ -37,6 +37,9 @@ def require_publication_selection(helper: Path) -> None:
     _qualification().require_publication_selection(sys.modules[__name__], helper)
 
 
+STARTUP_ROLLED_BACK_EXIT_CODE = 78
+
+
 class ApplicationStartupUncertain(RuntimeError):
     """Startup was invoked; only its application owner can reconcile its effects."""
 
@@ -45,6 +48,17 @@ class ApplicationStartupUncertain(RuntimeError):
         super().__init__(
             "application startup outcome is unknown; selection and launchers retained "
             "for application-owned reconciliation"
+        )
+
+
+class ApplicationStartupRolledBack(RuntimeError):
+    """Startup definitely failed before cutover; prior verified selection was restored."""
+
+    def __init__(self, slot: Path, restored: str) -> None:
+        self.slot = slot
+        self.restored = restored
+        super().__init__(
+            f"application startup failed cleanly before cutover; restored previous selection {restored}"
         )
 
 
@@ -834,8 +848,10 @@ def install(
                 raise
         if not start:
             return {"state": "installed", "slot": str(slot)}
+        start_completed = False
         try:
             _run(record, start, root, slot, timeout=budgets["start"])
+            start_completed = True
             unchanged()
             with runtime._publication_lease(root), publication.target_leases(root, list(replacements)):
                 if (
@@ -848,6 +864,36 @@ def install(
                 _write(root / "last-known-good", selector_content)
                 _write(slot / "install-success.json", success_content)
         except BaseException as error:
+            if (
+                not start_completed
+                and isinstance(error, Exception)
+                and getattr(error, "returncode", None) == STARTUP_ROLLED_BACK_EXIT_CODE
+                and selector_before[selectors[0]] is not None
+                and selector_before[selectors[0]] == selector_before[selectors[1]]
+                and selector_before[selectors[0]] not in selector_forms
+            ):
+                prior_selector = selector_before[selectors[0]]
+                assert prior_selector is not None
+                try:
+                    with runtime._publication_lease(root), publication.target_leases(root, list(replacements)):
+                        if (
+                            _read(selectors[0]) in selector_forms
+                            and _read(selectors[1]) == selector_before[selectors[1]]
+                            and all(_read(path) == content for path, content in written.items())
+                        ):
+                            for path in written:
+                                original = previous[path]
+                                if original is None:
+                                    path.unlink(missing_ok=True)
+                                else:
+                                    _write(path, original)
+                            _write(selectors[0], prior_selector)
+                            restored = prior_selector.decode("utf-8", errors="replace").strip()
+                            raise ApplicationStartupRolledBack(slot, restored) from error
+                except ApplicationStartupRolledBack:
+                    raise
+                except Exception:
+                    pass
             uncertain = ApplicationStartupUncertain(slot)
             if isinstance(error, Exception):
                 raise uncertain from error

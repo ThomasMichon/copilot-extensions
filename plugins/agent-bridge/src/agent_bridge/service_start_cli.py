@@ -177,10 +177,11 @@ def _lease_is_held(path: Any) -> bool:
 
 
 def _cmd_source_start(_args: argparse.Namespace) -> None:
-    from .source_start import start_installed_slot
+    from .source_start import start_installed_slot_exit_code
 
-    if not start_installed_slot():
-        raise SystemExit(1)
+    rc = start_installed_slot_exit_code()
+    if rc:
+        raise SystemExit(rc)
 
 
 @daemon_entrypoint("agent-bridge", source=__file__, purpose="production")

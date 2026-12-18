@@ -3207,6 +3207,65 @@ def test_fresh_repair_generation_replaces_selection_and_retires_old_frontend(app
     assert facts["args"] == ["--after-replacement"]
 
 
+def test_definite_pre_ready_startup_failure_rolls_back_upgrade_to_last_known_good(
+    application: tuple[Path, Path, Path, dict[str, str]], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root, slot, caller, environment = application
+    environment["UV_PYTHON"] = sys.executable
+    incoming = slot.with_name(slot.name + ".repair." + "e" * 32)
+    shutil.copytree(slot, incoming)
+    extension = ".cmd" if os.name == "nt" else ".sh"
+    first = invoke(slot / ("install" + extension), [], caller, environment)
+    assert first.returncode == 0, first.stdout + first.stderr
+    assert (root / "current-version").read_text().strip() == slot.name
+    assert (root / "last-known-good").read_text().strip() == slot.name
+
+    staged = invoke(incoming / ("install" + extension), ["--stage"], caller, environment)
+    assert staged.returncode == 0, staged.stderr
+
+    mod_name = "_test_rollback_installer"
+    spec = importlib.util.spec_from_file_location(mod_name, incoming / "install.py")
+    assert spec is not None and spec.loader is not None
+    installer = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, mod_name, installer)
+    spec.loader.exec_module(installer)
+    qualification = installer._qualification()
+    real_run = installer._run
+
+    def failing_start_78(
+        record: dict[str, Any], command: list[str], run_root: Path, run_slot: Path, *, timeout: float = 180,
+    ) -> None:
+        if command == record["start"]:
+            raise qualification.ApplicationCommandFailed(installer.STARTUP_ROLLED_BACK_EXIT_CODE)
+        real_run(record, command, run_root, run_slot, timeout=timeout)
+
+    monkeypatch.setattr(installer, "_run", failing_start_78)
+    monkeypatch.setattr(sys, "prefix", str(incoming / ".venv"))
+    monkeypatch.setattr(sys, "executable", str(
+        incoming / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python"),
+    ))
+    with pytest.raises(installer.ApplicationStartupRolledBack) as rolled_back:
+        installer.install(incoming, stage=False, global_bin=root / "global")
+    assert rolled_back.value.restored == slot.name
+    assert (root / "current-version").read_text().strip() == slot.name
+    assert (root / "last-known-good").read_text().strip() == slot.name
+    assert not (incoming / "install-success.json").exists()
+
+    # Generic exit code 1 (uncertain outcome) must still raise ApplicationStartupUncertain.
+    def failing_start_1(
+        record: dict[str, Any], command: list[str], run_root: Path, run_slot: Path, *, timeout: float = 180,
+    ) -> None:
+        if command == record["start"]:
+            raise qualification.ApplicationCommandFailed(1)
+        real_run(record, command, run_root, run_slot, timeout=timeout)
+
+    monkeypatch.setattr(installer, "_run", failing_start_1)
+    with pytest.raises(installer.ApplicationStartupUncertain):
+        installer.install(incoming, stage=False, global_bin=root / "global")
+    assert (root / "current-version").read_text().strip() == incoming.name
+    assert (root / "last-known-good").read_text().strip() == slot.name
+
+
 @pytest.mark.parametrize("extension", [".cmd", ".ps1", ".sh"])
 def test_global_uses_nested_home_relative_root(application: tuple[Path, Path, Path, dict[str, str]], extension: str) -> None:
     root, slot, caller, environment = application

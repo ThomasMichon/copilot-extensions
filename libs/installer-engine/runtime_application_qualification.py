@@ -749,6 +749,14 @@ def require_publication_selection(_installer: ModuleType, helper: Path) -> None:
         raise ValueError("selected application helper lacks global-bin/v1 support")
 
 
+class ApplicationCommandFailed(RuntimeError):
+    """Application setup/start callback exited non-zero."""
+
+    def __init__(self, returncode: int) -> None:
+        self.returncode = returncode
+        super().__init__(f"application command failed with exit code {returncode}")
+
+
 def _run(
     _installer: ModuleType,
     record: dict[str, Any],
@@ -788,9 +796,7 @@ def _run(
         creationflags=getattr(_installer.subprocess, "CREATE_NO_WINDOW", 0),
     )
     if result.returncode:
-        raise RuntimeError(
-            f"application command failed with exit code {result.returncode}"
-        )
+        raise ApplicationCommandFailed(result.returncode)
 
 
 def _global_replacements(
