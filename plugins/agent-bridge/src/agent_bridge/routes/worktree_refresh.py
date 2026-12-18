@@ -687,10 +687,21 @@ class WorktreeRefreshOwner:
                 read_started.get(name) if isinstance(read_started, dict) else read_started
             )
             prev_started = self._source_read_started.get(name)
+            existing = self.sources.get(name)
+            observed = getattr(result, "observed", None)
             if (
                 source_started is not None
                 and prev_started is not None
-                and source_started < prev_started
+                and (
+                    source_started < prev_started
+                    or (
+                        source_started == prev_started
+                        and observed is not None
+                        and existing is not None
+                        and existing.updated is not None
+                        and observed < existing.updated
+                    )
+                )
             ):
                 # A newer refresh (e.g. local-only) already observed this source;
                 # never overwrite it with a buffered failure, degraded read, or stale rows.
@@ -700,7 +711,6 @@ class WorktreeRefreshOwner:
                 reason = (
                     str(result) if isinstance(result, DiscoveryReadError) else "source-read-failed"
                 )
-                existing = self.sources.get(name)
                 if (
                     reason == "source-circuit-open"
                     and not self.source_suppressed(name)
@@ -729,8 +739,6 @@ class WorktreeRefreshOwner:
                 if source_started is not None:
                     self._source_read_started[name] = source_started
                 continue
-            observed = getattr(result, "observed", None)
-            existing = self.sources.get(name)
             if (
                 source_started is None
                 and observed is not None

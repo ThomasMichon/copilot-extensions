@@ -89,6 +89,22 @@ def test_advisory_alias_cannot_degrade_a_local_authority_then_it_expires(
     assert expired["legacy_diagnostic"] == "local_cache_incomplete"
 
 
+def test_equal_clock_ticks_do_not_overwrite_newer_worktree_evidence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(refresh, "time", SimpleNamespace(monotonic=lambda: 100.0))
+    owner = refresh.WorktreeRefreshOwner()
+    owner.bind(("fixture",), ["local"], available=True)
+    latest = owner.update_results(
+        owner.epoch, {}, ["local"], [refresh.ObservedRows(["new"], 99.0)], read_started=100.0,
+    )
+    after = owner.update_results(
+        owner.epoch, latest, ["local"], [refresh.ObservedRows(["old"], 90.0)], read_started=100.0,
+    )
+    assert after["local"] == ["new"]
+    assert owner.metadata()["sources"]["local"]["age_seconds"] == 1.0
+
+
 def fresh_report(host: str) -> dict[str, Any]:
     fresh = {
         "state": "within_budget", "health": "healthy",
