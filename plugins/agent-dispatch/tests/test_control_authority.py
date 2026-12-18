@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from pathlib import Path
+import os
 import shlex
 import subprocess
 import sys
@@ -64,6 +65,55 @@ def _settled(authority: ControlAuthority) -> str | None:
     first = authority.current()
     assert authority.wait_for_fetch(5.0)
     return first if first is not None else authority.peek()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows service command and PowerShell")
+def test_windows_vault_service_command_follows_stable_launcher_across_slot_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_dispatch.install_paths import coordinator_service_environment
+
+    monkeypatch.setenv("PSExecutionPolicyPreference", "Restricted")
+    example = (
+        Path(__file__).resolve().parents[1]
+        / "docs" / "examples" / "windows-vault-control.env.example"
+    )
+    (tmp_path / "service.env").write_bytes(example.read_bytes())
+    home = tmp_path / "profile with spaces"
+    stable = home / ".local" / "bin"
+    stable.mkdir(parents=True)
+    (stable / "agent-vault.ps1").write_text(
+        """\
+if (($args -join '|') -cne 'get|Example/Dispatch Control|password|--require-running') { exit 3 }
+$selection = (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'current-version') -Raw).Trim()
+$slot = Join-Path $PSScriptRoot ('versions/' + $selection + '/response')
+[Console]::WriteLine((Get-Content -LiteralPath $slot -Raw).Trim())
+""",
+        encoding="ascii",
+    )
+    current = stable / "current-version"
+    old = stable / "versions" / "old" / "response"
+    new = stable / "versions" / "new" / "response"
+    for path in (old, new):
+        path.parent.mkdir(parents=True)
+    old.write_text("fixture-first", encoding="ascii")
+    new.write_text("fixture-second", encoding="ascii")
+    env = {"SYSTEMROOT": os.environ["SystemRoot"], "USERPROFILE": str(home)}
+    settings = coordinator_service_environment(env, tmp_path, strict=True)
+    command = settings["AGENT_DISPATCH_CONTROL_TOKEN_COMMAND"]
+
+    def resolve(expected: str) -> None:
+        authority = ControlAuthority(command=command)
+        try:
+            assert _settled(authority) == expected
+        finally:
+            authority.close()
+
+    current.write_text("old", encoding="ascii")
+    resolve("fixture-first")
+    current.write_text("new", encoding="ascii")
+    old.unlink()
+    resolve("fixture-second")
 
 
 def test_failure_is_not_cached_backoff_doubles_and_recovery_caches(
