@@ -130,19 +130,22 @@ def merge_rows(rows: list[dict[str, Any]]) -> tuple[dict[str, Any], bool]:
     if any("active" in row for row in ordered):
         matching = [row for row in ordered if native and row.get("session_id") == native]
         activity = {row["active"] for row in matching if type(row.get("active")) is bool}
-        confirmed = next(iter(activity)) if len(activity) == 1 and not ambiguous else None
         unknown_reasons = [
             row["activity_reason"] for row in matching
             if row.get("active") is None and isinstance(row.get("activity_reason"), str)
         ]
+        conflicted = len(activity) > 1 or "native_activity_conflict" in unknown_reasons
+        confirmed = (
+            next(iter(activity)) if len(activity) == 1 and not ambiguous and not conflicted
+            else None
+        )
         merged["active"] = confirmed
         merged["activity_reason"] = (
             None if confirmed is True
             else next((
                 row.get("activity_reason") for row in matching if row.get("active") is False
             ), "process-exited") if confirmed is False
-            else "native_activity_conflict"
-            if len(activity) > 1 or "native_activity_conflict" in unknown_reasons
+            else "native_activity_conflict" if conflicted
             else "native_identity_unconfirmed" if ambiguous
             else next(iter(unknown_reasons), "native_process_unconfirmed")
         )

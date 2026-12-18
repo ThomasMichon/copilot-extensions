@@ -125,10 +125,15 @@ async def test_active_fleet_preserves_observed_mux_and_explains_unconfirmed_cand
     observation = DeliveryStateObservation(pid=123, process_started_at=10.5, generation="g")
     await publish_state("native-a", observation, bound.request)
 
-    async def roster() -> dict[str, Any]:
+    async def roster(
+        *other: tuple[str, dict[str, Any]],
+    ) -> dict[str, Any]:
         local = await inventory(bound.request, local_only=True)
-        return fleet._report({"host-a": {**local, "identity_complete": True}}, active=True)
+        return fleet._report(
+            {"host-a": {**local, "identity_complete": True}, **dict(other)}, active=True,
+        )
 
+    positive = await inventory(bound.request, local_only=True)
     result = await roster()
     (row,) = result["bridges"]
     assert row["session_id"] == "native-a"
@@ -149,6 +154,9 @@ async def test_active_fleet_preserves_observed_mux_and_explains_unconfirmed_cand
     assert not local_active["bridges"]
     assert local_active["unlisted_live"][0]["activity_reason"] == "native_activity_conflict"
     assert (await roster())["unlisted_live"][0]["activity_reason"] == "native_activity_conflict"
+    disputed = await roster(("host-a-alias", {**positive, "identity_complete": True}))
+    assert not disputed["bridges"]
+    assert disputed["unlisted_live"][0]["activity_reason"] == "native_activity_conflict"
     evidence["worktrees"] = mux["observation"]
     mux["worktree"].update(session_lock_live=True, live_session_ids=["native-a"])
 
