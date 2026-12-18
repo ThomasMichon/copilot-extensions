@@ -24,7 +24,8 @@ Use the smallest delivery path that the host already understands:
   it with the plugin. No consumer copy, selector, lock or checked-in fallback
   exists. See
   `plugins/customizing-copilot/skills/authoring-skills/references/plugin-rules.md`.
-- **Facts computed at session start** use
+- **Current facts** use a short static cue and a scoped owner CLI query.
+  Only necessary launch records use
   [`session-scoped-dynamic-guidance.md`](session-scoped-dynamic-guidance.md):
   a plugin-rule pointer plus an exact-session file written by `sessionStart`.
 - **Task-specific detail** stays in the owning skill and loads on demand.

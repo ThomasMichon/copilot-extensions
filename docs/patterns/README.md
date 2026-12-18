@@ -483,11 +483,15 @@ core of the principles above; a reviewer checks a change against these.
   §Features/self-auditing-drop-in-composition* and
   §Behaviors/stale-drop-ins-are-inert-and-legible*; see
   [`drop-in-registry-hygiene.md`](drop-in-registry-hygiene.md).)
-- **Depended-on ambient session guidance never relies solely on `sessionStart`
+- **Query current facts at the point of use.** A short plugin rule gives
+  the expected CLI and purpose. Prefer a bounded, non-mutating owner query
+  over a session copy. Name the unrecoverable fact or machine consumer
+  before adding a launch record.
+- **Indispensable launch evidence never relies solely on `sessionStart`
   `additionalContext` composition.** Multi-hook `additionalContext` aggregation
   is empirically unreliable -- sessions have been observed where no
   contributor's output reached the model at all, not just a last-writer-wins
-  loss. Ambient session guidance a harness depends on must be delivered through a
+  loss. A required exact-session record must be delivered through a
   plugin-rule pointer plus an output-free `sessionStart` hook
   side effect that writes session-scoped content to
   `~/.copilot/session-state/<sessionId>/instructions/<plugin>/<topic>.instructions.md`,
@@ -505,8 +509,8 @@ core of the principles above; a reviewer checks a change against these.
   copies.** Policy that must apply before any skill is chosen is an
   always-applied `rules/<topic>.mdc` plugin rule that the host loads with the
   plugin. Do not copy it into consumer checkouts, keep checked-in selectors or
-  reviewed fallback bodies, or rewrite it per session. Only values computed at
-  session start use the exact-session file above. (Serves *Vision
+  reviewed fallback bodies, or rewrite it per session. Only indispensable
+  computed launch records use the exact-session file above. (Serves *Vision
   harness-guidance §Behaviors/ambient-delivery-fails-open*; see
   [`worktree-scoped-dynamic-guidance.md`](worktree-scoped-dynamic-guidance.md)
   for the retired projection and its leftover-copy cleanup.)
@@ -532,7 +536,7 @@ the exemplars, and the vision it serves):
 | [runtime-agent-plugin](runtime-agent-plugin.md) | The complete “add an `agent-*` plugin” path: choose the smallest runtime shape, implement the cross-platform install contract, generate payload-local commands, wire attributable bootstrap/glossary hooks, write skills against logical commands, and add service/provider ownership without dynamic initial-context snapshots |
 | [circumstantial-hook-contracts](circumstantial-hook-contracts.md) | Binding hook responsibilities and the plugin-delivered practical contract: fact exposure, event-time intervention, acknowledgement, failure/retry behavior and whole-path cleanup budgets |
 | [hook-architecture](hook-architecture.md) | The runtime shape of every plugin hook: native shell (sh, PowerShell 5.1, cmd), a thin redirect to the installed binstub and version slot, reading files that services publish, fire-and-forget Python only, time budgets and the shrink-only allowlist enforced by `tools/check-hook-architecture.py` |
-| [session-scoped-dynamic-guidance](session-scoped-dynamic-guidance.md) | The primary delivery path for guidance a harness depends on: a plugin-rule pointer plus a `sessionStart` hook side effect that writes per-session dynamic content to `~/.copilot/session-state/<sessionId>/instructions/<plugin>/<topic>.instructions.md`, avoiding unreliable `additionalContext` aggregation entirely |
+| [session-scoped-dynamic-guidance](session-scoped-dynamic-guidance.md) | Prefer scoped owner CLI reads. Preserve exact-session files for necessary launch evidence and existing machine readers. |
 | [worktree-scoped-dynamic-guidance](worktree-scoped-dynamic-guidance.md) | Retired: static instruction projection is replaced by plugin rules; `agent-worktrees` only removes leftover generated copies from older releases |
 | [context-handoff-lifecycle](context-handoff-lifecycle.md) | How a stored continuation becomes a successor-owned session without losing prompt fidelity, moving the head early, trusting a reused PID, depending on effort/knowledge state, or crossing an ambient/lossy command boundary |
 | [telemetry-qos-engagement](telemetry-qos-engagement.md) | Proposed QoS/Engagement measurement semantics, OTel span/event/metric mapping, failure buckets and the source-owned event catalog; no runtime adoption claim |

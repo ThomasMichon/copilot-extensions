@@ -1,13 +1,8 @@
 ---
 name: building-harnesses
 description: >
-  Turn a repo into an effective agent control-harness with the copilot-extensions
-  plugin suite -- greenfield ("make me a control repo"), brownfield ("build out my
-  harness"), or audit ("make sure my repo follows best practices"). Routes to and
-  drives the opinionated Control-Harness Runbook: repo structure, repo-scoped
-  plugin registration, agent-worktrees adoption, AGENTS.md + connective-tissue
-  skills, SSH/agent-bridge, Picker validation, efforts/visions, skill/agent
-  review, and agent-mcp delegation.
+  Build, extend or audit an agent control harness. Use the control-harness
+  runbook to select and verify only the capabilities this repository needs.
   Trigger phrases include:
   - 'build my harness'
   - 'build out my harness'
@@ -70,13 +65,12 @@ opinionated one, apply the opinion and move on.
    `copilot-extensions-setup`).
 3. Adopt the harness + register/link related target repos (skills:
    `agent-worktrees:agent-worktrees-repos`, `agent-worktrees:agent-worktrees-related`, `agent-worktrees:working-cross-repo`).
-4. `AGENTS.md` + connective-tissue skills (skills: `authoring-skills`,
-   `defining-subagents`). Keep repository identity, local invariants, and minimal
-   fail-safes in a lean `AGENTS.md`; plugin-owned ambient policy is config-backed
-   and injected by its owning plugin, with detailed procedures in skills. Retain
-   static coverage for critical rules on headless/cloud paths that do not load
-   plugin hooks (see `customizing-copilot:authoring-skills` § *sessionStart
-   context injection*).
+4. Keep repository identity, constraints and visitor routes in `AGENTS.md`.
+   Give each enabled plugin a short rule naming its command or skill and
+   purpose. Query current facts when needed; reserve session files for
+   indispensable launch evidence. Add a local skill only for a distinct
+   decision or procedure. Verify discovery and safety on hookless paths
+   too (see `authoring-skills`).
 5. SSH mesh + agent-bridge topology (skills: `agent-ssh:agent-ssh`, `agent-bridge:agent-bridge`).
 6. Validate end-to-end through the **Picker**.
 7. Enable efforts + visions (skills: `efforts:efforts-setup`, `visions:visions-setup`).
