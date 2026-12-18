@@ -30,8 +30,25 @@ _URL = re.compile(r"""([a-zA-Z][a-zA-Z0-9+.-]*)(://[^\s<>"]+)?""")
 _CREDENTIAL = re.compile(
     r"(?i)\b(?:bearer|basic)\s+\S+|"
     r"\b(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]+|"
-    r"[A-Za-z0-9_./+~=-]{32,}"
+    r"\beyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|"
+    r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b"
 )
+
+
+def _unclosed_quote(text: str) -> bool:
+    quote = ""
+    escaped = False
+    for char in text:
+        if escaped:
+            escaped = False
+        elif char == "\\" and quote != "'":
+            escaped = True
+        elif quote:
+            if char == quote:
+                quote = ""
+        elif char in ("'", '"'):
+            quote = char
+    return bool(quote)
 
 
 def _sensitive(line: str) -> tuple[bool, bool]:
@@ -40,7 +57,7 @@ def _sensitive(line: str) -> tuple[bool, bool]:
             key = token.group(1).lower()
             if key == "sig" or any(name in key for name in _SENSITIVE_KEYS):
                 value = line[token.end():].strip()
-                return True, not value or value.startswith(("{", "["))
+                return True, not value or value.startswith(("{", "[")) or _unclosed_quote(line)
     return False, False
 
 

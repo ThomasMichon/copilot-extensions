@@ -74,10 +74,13 @@ notice to `error`, not to either captured stream. They do not retry the transpor
 
 Streams are independently redacted before truncation to at most 4,096
 characters each; oversized streams keep their beginning and end. URLs,
-recognized credential assignments/headers, private-key blocks and long
-opaque values are masked. Detection removes ANSI/C1 terminal sequences and
+recognized credential assignments/headers, private-key blocks and known
+GitHub-token, JWT and cloud-access-key shapes are masked. Length alone does
+not classify paths, Git refs, commit SHAs or identifiers as secrets.
+Detection removes ANSI/C1 terminal sequences and
 recognizes Git's `remote: ` wrapper on folded headers. An unfinished or
-structured secret value conservatively masks the rest of that stream.
+structured secret value, including an unclosed quoted value or shell-traced
+assignment, conservatively masks the rest of that stream.
 These are diagnostic excerpts, not raw-log exports
 or a guarantee that arbitrary application output is safe to publish.
 Review excerpts before sharing them outside their authorized audience.

@@ -68,7 +68,9 @@ def test_single_stream_failure_retains_the_other_empty_stream(stream: str) -> No
     "X-API-Key: fixture-api-key",
     "Bearer fixture-bearer",
     "ghp_fixturegithubtoken",
-    "opaque" * 10,
+    "access_token=" + "opaque" * 10,
+    "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJmaXh0dXJlIn0.c3ludGhldGljX3NpZ25hdHVyZQ",
+    "AKIAABCDEFGHIJKLMNOP",
     "-----BEGIN PRIVATE KEY-----\nfixture-key\n-----END PRIVATE KEY-----",
     "Authorization: fixture-header\n fixture-folded-header",
     "\x1b[31mAuthoriz\x1b[0mation: fixture-color-header",
@@ -94,6 +96,7 @@ def test_credentials_never_escape_through_either_stream_or_legacy_error(
     "Authoriz\x9dterminal title\x9cation: fixture-title-header",
     '"client_secret":\n"fixture-client-secret"',
     '"credentials": {\n"value": "fixture-nested-secret"\n}',
+    'client_secret="first\\"line\nfixture-tail"',
 ])
 def test_wrapped_and_multiline_credentials_remain_redacted(stream: str, secret: str) -> None:
     result = diagnostics(
@@ -101,6 +104,40 @@ def test_wrapped_and_multiline_credentials_remain_redacted(stream: str, secret: 
     )
     assert "fixture" not in repr(result)
     assert "[REDACTED" in result["error"]
+
+
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+@pytest.mark.parametrize("quote", ["'", '"'])
+@pytest.mark.parametrize("traced", [False, True])
+def test_unclosed_credential_quotes_mask_continuation(
+    stream: str, quote: str, traced: bool,
+) -> None:
+    secret = (
+        f"+ export {quote}CLIENT_SECRET=first-line\nfixture-tail{quote}"
+        if traced else f"client_secret={quote}first-line\nfixture-tail{quote}"
+    )
+    result = diagnostics(
+        stdout=secret if stream == "stdout" else "", stderr=secret if stream == "stderr" else "",
+    )
+    assert "first-line" not in repr(result)
+    assert "fixture-tail" not in repr(result)
+
+
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+@pytest.mark.parametrize("detail", [
+    "plugins/agent-worktrees/src/agent_worktrees/pr_source_publication.py",
+    "tools/promotion_unit_tests/test_source_push_diagnostics.py",
+    "Refusing: 0123456789abcdef0123456789abcdef01234567 not an ancestor.",
+    "! [rejected] 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef -> branch",
+    "refs/heads/users/demo/my-feature-branch",
+    "test_transport_timeout_preserves_independent_streams_without_retry",
+])
+def test_actionable_paths_refs_and_identifiers_survive(stream: str, detail: str) -> None:
+    result = diagnostics(
+        stdout=detail if stream == "stdout" else "", stderr=detail if stream == "stderr" else "",
+    )
+    assert result["diagnostics"][stream] == detail
+    assert detail in result["error"]
 
 
 def test_redaction_precedes_independent_stream_bounds() -> None:
@@ -116,7 +153,10 @@ def test_redaction_precedes_independent_stream_bounds() -> None:
 
 def test_long_non_assignment_key_is_processed_without_backtracking() -> None:
     result = diagnostics("validation: failed\n" + "validate-token-" * 4096 + "\nend of check")
-    assert result["diagnostics"]["stdout"] == "validation: failed\n[REDACTED]\nend of check"
+    value = result["diagnostics"]
+    assert value["stdout_truncated"] and len(value["stdout"]) <= 4096
+    assert value["stdout"].startswith("validation: failed\nvalidate-token-")
+    assert value["stdout"].endswith("\nend of check")
 
 
 @pytest.mark.parametrize("stdout,stderr", [("", ""), (" \n", "\t")])
