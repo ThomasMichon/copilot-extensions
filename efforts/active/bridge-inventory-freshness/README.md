@@ -82,21 +82,21 @@ any deployment or adoption claim from source completion.
 
 ### Phase 1 - Freshness and reachability reporting
 
-- [ ] Expose each source's `last_attempt_at`, `last_success_at`, `in_flight`, `budget_s`, freshness state, health and authority using existing observation owners.
-- [ ] Separate `local_cache_stale` from incomplete; retain the deprecated combined diagnostic and distinguish the caller wait limit from source budgets.
-- [ ] Compose `fleet_summary`, reachable-only `complete`, `unreachable_hosts` and the transition-only `complete_strict`; never certify an unobserved fleet.
-- [ ] Document trust and reprobe behavior, version skew and the compatibility window.
+- [x] Expose each source's `last_attempt_at`, `last_success_at`, `in_flight`, `budget_s`, freshness state, health and authority using existing observation owners. #16768
+- [x] Separate `local_cache_stale` from incomplete; retain the deprecated combined diagnostic and distinguish caller wait limits from source budgets. #16768
+- [x] Compose `fleet_summary`, reachable-only `complete`, `unreachable_hosts` and the transition-only `complete_strict`; never certify an unobserved fleet. #16768
+- [x] Document trust and reprobe behavior, version skew and the compatibility window. #16768
 
 ### Phase 2 - Live freshness and liveness updates
 
-- [ ] Write the hub/feed design note, covering authoritative producer, event identity, initial state, transitions, expiry, reconnect, gaps and mixed versions.
+- [x] Write the [hub/feed design note](push-contract.md), covering authoritative producer, event identity, initial state, transitions, expiry, reconnect, gaps and mixed versions.
 - [ ] Deliver the reviewed subscription contract without recurring SSH sweeps or changes to transport custody.
 
 ## Validation Plan
 
-- [ ] Fake-clock tests cover structurally complete but expired observations, overdue in-flight refreshes, failed refreshes and independent source budgets.
-- [ ] Composed home/peer tests cover advisory degradation, reachable partial and legacy peers, known versus unknown last-seen evidence, and all-unreachable fleets.
-- [ ] Verify ordinary JSON/text consumers distinguish absence from unknown and do not duplicate unreachable hosts across fleet results.
+- [x] Fake-clock tests cover structurally complete but expired observations, overdue in-flight refreshes, failed refreshes and independent source budgets. #16768
+- [x] Composed home/peer tests cover advisory degradation, reachable partial and legacy peers, known versus unknown last-seen evidence, and all-unreachable fleets. #16768
+- [x] Verify ordinary JSON/text consumers distinguish absence from unknown and do not duplicate unreachable hosts across fleet results. #16768
 - [ ] Drive expiry, publication, reconnect and version skew through the existing feed boundary; demonstrate no SSH probes are triggered by subscription.
 - [ ] Both code slices pass the affected tests, contract checks and the repository's required source review and CI before merge.
 
@@ -113,3 +113,4 @@ authenticated hub/feed in Phase 2.
 ## Journal
 
 - [2026-12-17 - Kickoff](journal/2026/12.17-kickoff.md)
+- [2026-12-17 - Reporting slice merged](journal/2026/12.17-reporting-merged.md)
