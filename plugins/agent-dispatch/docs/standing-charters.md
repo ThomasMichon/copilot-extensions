@@ -39,6 +39,23 @@ Only fresh children with no reservation history or exclusive/deduplication
 keys qualify. This input does not claim work or contact a model; callers
 must re-read before using a suggestion.
 
+`agent-dispatch --local next-advisory <charter-id> --repo <lane>` explicitly
+queries a selected coordinator and one already-running Bridge decision endpoint.
+It needs the selected coordinator's control credential (local
+`AGENT_DISPATCH_CONTROL_TOKEN` or the corresponding shared binding), not
+its ordinary data token. Use `--shared` or configured central authority
+to select the shared coordinator without a data bearer. An arbitrary
+`--url` requires its own explicit control credential. The command does not
+probe, start services or open an SSH tunnel.
+Local mode requires a published active route file and does not fall back
+to legacy rendezvous or WSL Windows-client discovery.
+Run it only for lanes whose bounded task and charter titles are approved for
+the decision backend; no task IDs, payloads or worktree paths are sent to it.
+Missing or changed revisions, an uncertain model decision or unavailable
+providers yield a deferral. A suggestion requires a second matching read and
+never claims, starts, retargets or wakes work. The optional `--model` selects
+one supported model; there is no retry or fallback.
+
 | Operation | Effect |
 |-----------|--------|
 | `reconcile` | Upsert one declared lane; never retires, accepts or launches |
