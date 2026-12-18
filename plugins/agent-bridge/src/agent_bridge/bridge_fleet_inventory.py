@@ -390,16 +390,13 @@ def _fleet_report(
             or evidence.get("source_freshness_version") != 1
         ):
             continue
-        fresh = coverage.refresh_host(host, evidence)
+        fresh, strict_fresh = coverage.refresh_host(host, evidence)
+        strict = strict and strict_fresh is not False
         evidence["complete"] = fresh and evidence.get("complete") is True and (
             evidence.get("identity_complete") is True
             and (not scope.get("active") or evidence.get("activity_complete") is True)
         )
         current_hosts += int(evidence["complete"])
-    strict = bool(strict) and all(
-        evidence.get("freshness_coverage") != "incomplete"
-        for evidence in report["sources"]["hosts"].values()
-    )
     if not report_coverage:
         report["complete"] = strict
         return report

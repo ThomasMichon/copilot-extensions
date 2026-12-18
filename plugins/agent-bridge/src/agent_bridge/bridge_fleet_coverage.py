@@ -54,13 +54,13 @@ class CoverageRound:
                 }
         return reached, unreachable, sorted(excluded), topology
 
-    def refresh_host(self, host: str, evidence: dict[str, Any]) -> bool:
+    def refresh_host(self, host: str, evidence: dict[str, Any]) -> tuple[bool, bool | None]:
         sources = evidence.get("sources")
         if type(evidence.get("source_freshness_version")) is not int or (
             evidence["source_freshness_version"] != 1 or not isinstance(sources, dict)
         ):
             evidence["freshness_coverage"] = "unconfirmed"
-            return False
+            return False, None
         now = time.monotonic()
         elapsed = max(0.0, now - self.started.get(host, now))
         offset = evidence.get("freshness_sample_offset_s")
@@ -71,6 +71,7 @@ class CoverageRound:
             for name, value in sources.items()
         }
         checks = [_age_source(sources.get(name), elapsed) for name in _REQUIRED_SNAPSHOTS]
+        advisory_current = True
         worktrees = sources.get("worktrees")
         if isinstance(worktrees, dict) and isinstance(children := worktrees.get("sources"), dict):
             checks.append(
@@ -90,11 +91,13 @@ class CoverageRound:
                         if worktrees.get("completeness") == "complete" and not worktrees.get("diagnostic"):
                             worktrees["diagnostic"] = "local_cache_stale"
                             worktrees["legacy_diagnostic"] = "local_cache_incomplete"
+                elif not fresh:
+                    advisory_current = False
         else:
             checks.append(False)
         complete = all(checks)
         evidence["freshness_coverage"] = "within_budget" if complete else "incomplete"
-        return complete
+        return complete, complete and advisory_current
 
 
 def _age_source(source: object, elapsed: float) -> bool:

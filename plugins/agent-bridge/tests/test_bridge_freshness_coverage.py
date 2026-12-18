@@ -247,3 +247,34 @@ async def test_cold_local_read_samples_worktree_and_live_evidence_at_the_same_in
     assert host["sources"]["extension"]["age_seconds"] == 10.0
     assert host["sources"]["worktrees"]["sources"]["example"]["age_seconds"] == 0.0
     assert result["complete"] and result["complete_strict"]
+
+
+@pytest.mark.asyncio
+async def test_advisory_expiry_preserves_reachable_coverage_but_not_strict_absence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge import bridge_fleet_coverage, bridge_fleet_inventory
+
+    now = 100.0
+    clock = SimpleNamespace(monotonic=lambda: now)
+    monkeypatch.setattr(bridge_fleet_coverage, "time", clock)
+    monkeypatch.setattr(bridge_fleet_inventory, "time", clock)
+
+    async def remote(host: str) -> dict[str, Any]:
+        nonlocal now
+        read = fresh_report(host)
+        sources = read["sources"]["worktrees"]["sources"]
+        sources["advisory"] = {**sources["a"], "authoritative": False, "budget_s": 1.0}
+        now += 2.0
+        return read
+
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(
+        resolver=SimpleNamespace(_local_machine=None),
+        remote_operations=SimpleNamespace(bridge_inventory=remote),
+    )))
+    result = await fleet_inventory(request, ["host"], coverage=True)
+    assert result["complete"] and not result["complete_strict"]
+    with pytest.raises(BridgeSelectionError) as miss:
+        select_bridge(result, "no-such-session")
+    assert miss.value.status == 503
+    assert not (await fleet_inventory(request, ["host"]))["complete"]
