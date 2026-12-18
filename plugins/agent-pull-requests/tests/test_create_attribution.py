@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 
 from agent_pull_requests import __main__ as cli
-from agent_pull_requests import create_attribution, standalone_create_merge
+from agent_pull_requests import create_attribution, standalone_create_merge, standalone_mutations
 from test_standalone_cli import HEAD_SHA, _FakeDriver, _isolate_env
 
 RAW = f"<!-- agent-worktrees:source worktree=example machine=host session=test head={HEAD_SHA} -->"
@@ -112,7 +112,9 @@ def test_disabled_policy_needs_no_source_peer(checkout: _FakeDriver, tmp_path: P
     assert [call["body"] for op, call in checkout.calls if op == "create_pull"] == ["Original"]
 
 
-@pytest.mark.parametrize("host,provider", [("github.com", "github"), ("forge.example.test", "gitea")])
+@pytest.mark.parametrize("host,provider", [
+    ("github.com", "github"), ("ghe.example.test", "github"), ("forge.example.test", "gitea"),
+])
 def test_registered_destination_inherits_global_policy(
     checkout: _FakeDriver, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, host: str, provider: str,
 ) -> None:
@@ -136,3 +138,38 @@ def test_private_policy_does_not_authorize_public_destination(
     monkeypatch.setattr(checkout, "is_private_repository", lambda *a, **kw: False)
     monkeypatch.setattr(standalone_create_merge, "git_push_branch", lambda *a, **kw: pytest.fail("pushed"))
     assert cli.main(["create", "--title", "Change", "--json"]) == 2
+
+
+@pytest.mark.parametrize("body", ["```text\nstill open", "<!-- still open", "~~~"])
+def test_hidden_opening_marker_refuses_before_push(
+    checkout: _FakeDriver, monkeypatch: pytest.MonkeyPatch, body: str,
+) -> None:
+    _prepare(monkeypatch, RAW)
+    monkeypatch.setattr(standalone_create_merge, "git_push_branch", lambda *a, **kw: pytest.fail("pushed"))
+    assert cli.main(["create", "--title", "Change", "--body", body, "--json"]) == 2
+
+
+def test_literal_examples_are_not_real_markers(checkout: _FakeDriver, monkeypatch: pytest.MonkeyPatch) -> None:
+    _prepare(monkeypatch, RAW)
+    example = f"```md\n{PUBLIC}\n```\n\n> {RAW}"
+    assert cli.main(["create", "--title", "Change", "--body", example, "--json"]) == 0
+    assert [call["body"] for op, call in checkout.calls if op == "create_pull"] == [example + "\n\n" + RAW + "\n"]
+
+
+@pytest.mark.parametrize("real", [True, False])
+def test_reuse_requires_an_actual_opening_marker(
+    checkout: _FakeDriver, monkeypatch: pytest.MonkeyPatch, real: bool,
+) -> None:
+    body = f"```\n{RAW}\n```" + (f"\n\n{RAW}" if real else "")
+    monkeypatch.setattr(checkout, "get_status", lambda *a, **kw: {"body": body, "headRepository": "org/app"})
+    monkeypatch.setattr(standalone_create_merge, "current_git_branch", lambda _: "feat/direct")
+    assert cli.main(["create", "--title", "Change", "--json"]) == (0 if real else 2)
+    assert not any(op == "create_pull" for op, _ in checkout.calls)
+
+
+def test_edit_keeps_only_the_real_source_and_refuses_an_open_literal() -> None:
+    example = f"```md\n{PUBLIC}\n```"
+    original = f"{example}\n\n{RAW}"
+    assert standalone_mutations._preserve_source_marker("Updated", original) == f"Updated\n\n{RAW}\n"
+    with pytest.raises(ValueError, match="standalone source"):
+        standalone_mutations._preserve_source_marker("<!-- open", original)

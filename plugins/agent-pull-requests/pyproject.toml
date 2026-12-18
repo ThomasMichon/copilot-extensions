@@ -30,6 +30,7 @@ dependencies = [
     "agent-procutil",
     "agent-single-instance-lease",
     "agent-zdd",
+    "marko>=2.2.5,<3",
     "pyyaml>=6.0.3",
 ]
 

@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 
 from .native_command import run_observation_command
 from .protocol_base import PRProtocolDriver
+from .protocol_github import github_endpoints
 from .repo_config import ResolvedRepoConfig, _find_git_root, _read_git_origin_url, parse_remote_slug_and_protocol
 from .standalone_worktree import canonical_provider_authority, find_local_worktree_record
 from .worktree_author import resolve_worktrees_prefix
@@ -26,6 +27,29 @@ _PUBLIC = re.compile(
     r"<!-- agent-worktrees:source codename=[a-z0-9-]+"
     r"(?: root=[a-z0-9-]+)?(?: enc=[A-Za-z0-9+/=_-]+)? -->"
 )
+
+
+def source_comments(body: str) -> list[str]:
+    """Only standalone HTML comments count, not quoted or literal examples."""
+    from marko.block import HTMLBlock
+    from marko.parser import Parser
+
+    markers = []
+    for block in Parser().parse(body).children:
+        if isinstance(block, HTMLBlock):
+            text = block.body.strip()
+            if re.match(r"<!--\s*agent-worktrees:source\b", text):
+                if not re.fullmatch(r"<!--\s*agent-worktrees:source\s+[^<>\r\n]+-->", text):
+                    raise ValueError("malformed source attribution comment")
+                markers.append(text)
+    return markers
+
+
+def append_source_comment(body: str, marker: str) -> str:
+    composed = f"{body.rstrip()}\n\n{marker}\n" if body.strip() else f"{marker}\n"
+    if source_comments(composed) != [marker]:
+        raise ValueError("description must expose one standalone source comment; close any open literal")
+    return composed
 
 
 def attributed_body(
@@ -55,11 +79,15 @@ def attributed_body(
         host = urlsplit(config.api_base).hostname
         hosts = frozenset({host}) if host and config.protocol == "gitea" else frozenset()
         slug, protocol, api = parse_remote_slug_and_protocol(_read_git_origin_url(root), gitea_hosts=hosts)
+        if config.protocol == "github" and protocol in (None, "github"):
+            matches = github_endpoints(api)[0] == github_endpoints(config.api_base)[0]
+        else:
+            matches = protocol == config.protocol and canonical_provider_authority(
+                config.protocol, api,
+            ) == canonical_provider_authority(config.protocol, config.api_base)
         if (config.source not in {"project", "inrepo-committed", "global"}
                 or not config.project or not slug or slug.casefold() != config.repo.casefold()
-                or protocol != config.protocol
-                or canonical_provider_authority(protocol, api)
-                != canonical_provider_authority(config.protocol, config.api_base)):
+                or not matches):
             raise ValueError("private attribution needs a matching registered destination; use --worktrees-command")
         private = getattr(driver, "is_private_repository", None)
         if private is None or private(config.repo, config=config) is not True:
@@ -68,14 +96,13 @@ def attributed_body(
     if existing is not None:
         # The opening head is immutable; do not restamp an existing PR as a new creation.
         if mode is True:
-            published = str(existing.get("body") or "")
-            markers = [match for line in published.splitlines() if (match := _RAW.fullmatch(line))]
-            if (len(markers) != 1 or markers[0][1] != worktree_id
-                    or len(re.findall(r"<!--\s*agent-worktrees:source\b", published)) != 1):
+            markers = source_comments(str(existing.get("body") or ""))
+            original = _RAW.fullmatch(markers[0]) if len(markers) == 1 else None
+            if not original or original[1] != worktree_id:
                 raise ValueError("existing PR needs its original source attribution reconciled before reuse")
         return body
 
-    if re.search(r"<!--\s*agent-worktrees:source\b", body):
+    if source_comments(body):
         raise ValueError("omit the source marker; the managed source owner supplies it")
     prefix = resolve_worktrees_prefix(args, prefix_factory=peer_prefix, include_project=False)
     if config.project:
@@ -97,4 +124,4 @@ def attributed_body(
             raise ValueError("source marker does not match the publishing worktree and head")
     elif not _PUBLIC.fullmatch(marker):
         raise ValueError("source owner did not supply a public codename marker")
-    return f"{body.rstrip()}\n\n{marker}\n" if body.strip() else f"{marker}\n"
+    return append_source_comment(body, marker)

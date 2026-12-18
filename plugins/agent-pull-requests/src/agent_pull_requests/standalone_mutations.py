@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +18,7 @@ from .cli_convergence import (
     convergence_enabled,
     sanitize_outbound_mentions,
 )
+from .create_attribution import append_source_comment, source_comments
 from .protocol_base import ProtocolError, normalize_review_event
 from .protocol_drivers import get_protocol_driver
 from .repo_config import ResolvedRepoConfig
@@ -71,14 +71,11 @@ from .standalone_worktree import (
     update_local_tracked_pr,
 )
 
-_SOURCE_MARKER_RE = re.compile(r"<!--\s*agent-worktrees:source\b[^>]*-->")
-
-
 def _preserve_source_marker(new_body: str, existing_body: str) -> str:
     """Preserve an existing ``agent-worktrees:source`` HTML marker when replacing PR body."""
     if not existing_body:
         return new_body
-    existing_markers = _SOURCE_MARKER_RE.findall(existing_body)
+    existing_markers = source_comments(existing_body)
     if not existing_markers:
         return new_body
     if len(existing_markers) > 1:
@@ -87,7 +84,7 @@ def _preserve_source_marker(new_body: str, existing_body: str) -> str:
             "refusing to overwrite description"
         )
     marker = existing_markers[0]
-    new_markers = _SOURCE_MARKER_RE.findall(new_body)
+    new_markers = source_comments(new_body)
     if len(new_markers) > 1:
         raise ValueError("replacement PR description contains multiple agent-worktrees:source markers")
     if len(new_markers) == 1:
@@ -97,8 +94,7 @@ def _preserve_source_marker(new_body: str, existing_body: str) -> str:
                 "omit the marker to preserve the original automatically"
             )
         return new_body
-    trimmed = new_body.rstrip()
-    return f"{trimmed}\n\n{marker}\n" if trimmed else f"{marker}\n"
+    return append_source_comment(new_body, marker)
 
 
 def _verify_expected_head(

@@ -233,6 +233,9 @@ Never infer the source from branch text or copy raw markers across hosts.
 Worktrees-backed Gitea description updates use the verified base repository's
 visibility to preserve a permitted opening marker, not the editor's identity
 or a fork's visibility. A visibility change during the edit requires reconciliation.
+Only a standalone Markdown HTML comment counts. Quoted and fenced examples
+are not ownership evidence. Close open code fences and HTML comments before
+submitting a description so the appended marker remains readable.
 
 ```text
 agent-pull-requests create --repo <owner/repo> --head <branch> [--base <branch>] --title <t> [--body <b>] [--draft] [--claimant-dir <abs-path>] [--json]
