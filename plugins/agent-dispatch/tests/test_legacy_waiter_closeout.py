@@ -397,7 +397,10 @@ def test_shutdown_waits_for_the_original_owner_call(
     assert outcome["workspace_claim"] == "released"
 
 
-def test_worktrees_adapter_uses_pinned_owner_verbs(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("complete", [True, False])
+def test_worktrees_adapter_requires_complete_owner_inventory(
+    monkeypatch: pytest.MonkeyPatch, complete: bool,
+) -> None:
     calls: list[tuple[str, ...]] = []
     binding = {
         "contract": "context-handoff-creator-claim/v1", "machine": "host-a",
@@ -412,21 +415,32 @@ def test_worktrees_adapter_uses_pinned_owner_verbs(monkeypatch: pytest.MonkeyPat
         if verb == "binding":
             payload = {"claim_binding": binding}
         elif verb == "owner":
-            payload = {"kind": "task", "ref": "fixture:1",
-                       "owners": [{"owner_ref": OWNER, "state": "active"}]}
+            payload = {
+                "kind": "task", "ref": "fixture:1",
+                "owners": [{"owner_ref": OWNER, "state": "active"}],
+            }
+            if complete:
+                payload.update(protocol="complete-local-task-claim-owners/v1", complete=True)
         else:
-            payload = {"worktree_id": "wt-1", "ref": "fixture:1", "disposition": "released"}
+            payload = {
+                "worktree_id": "wt-1", "ref": "fixture:1",
+                "disposition": "released", "already_released": False,
+            }
         return subprocess.CompletedProcess(args, 0, json.dumps(payload))
 
     monkeypatch.setattr(remote_dispatch, "local_machine", lambda: "host-a")
     monkeypatch.setattr(waiter_claim_owner, "run_agent_worktrees_capture", capture)
     adapter = waiter_claim_owner.WorktreesWaiterClaims()
     owner = ClaimOwner.parse(OWNER)
+    if not complete:
+        with pytest.raises(TaskError, match="missing or ambiguous"):
+            adapter.observe("host-a", owner, "fixture:1")
+        return
     evidence = adapter.observe("host-a", owner, "fixture:1")
     assert evidence == ClaimEvidence("workspace-nonce", "claim-nonce", "active")
     adapter.settle("host-a", owner, "fixture:1", evidence)
     assert calls[-1] == (
         "--project", "project-a", "claims", "settle", "fixture:1", "--owner-ref", OWNER,
-        "--released", "--expected-record-nonce", "workspace-nonce",
+        "--released", "--release-if-held", "--expected-record-nonce", "workspace-nonce",
         "--expected-claim-nonce", "claim-nonce", "--expected-kind", "task", "--json",
     )

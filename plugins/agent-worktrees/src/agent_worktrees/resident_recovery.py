@@ -59,11 +59,18 @@ def dispatch_claim(verb: str, verb_args: dict[str, Any]) -> dict[str, Any]:
     """Use the existing versioned normal claim writer and resident ensure policy."""
     from . import locks, status_monitor_runtime as monitor, tracking_write
 
+    conditional = verb == "claim_settle" and verb_args.get("release_if_held") is True
     return tracking_write.dispatch(
         verb, verb_args,
         read_lock_data=lambda: locks.read_lock(monitor._monitor_lock_path()),
-        ensure_monitor=monitor._ensure_status_monitor if monitor._status_monitor_enabled() else None,
-        min_version={"claim_add": 6, "claim_release": 6, "claim_settle": 6, "claim_bind": 1}.get(verb, 4),
+        ensure_monitor=(
+            monitor._ensure_status_monitor
+            if not conditional and monitor._status_monitor_enabled() else None
+        ),
+        min_version={
+            "claim_add": 6, "claim_release": 6, "claim_settle": 7 if conditional else 6,
+            "claim_bind": 1,
+        }.get(verb, 4),
     )
 
 

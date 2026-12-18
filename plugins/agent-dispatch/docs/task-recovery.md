@@ -252,6 +252,12 @@ waiter's original venue, not a scan of unrelated hosts. A Windows coordinator
 can close out local claims only; remote lookup refuses rather than launching
 an unbrokered Windows SSH proxy process.
 
+The selected Worktrees installation must support strict local task ownership
+observation and incarnation-pinned `claims settle --release-if-held`. A
+partial, unavailable or ambiguous ownership inventory refuses. An exact claim
+already released at write time is a no-op; other non-held states are refused.
+Older Worktrees builds do not receive an unconditional release fallback.
+
 An accepted attestation records a distinct cleanup-only disposition in
 Dispatch. It does not record a send outcome, change task status, replay
 delivery, retire a process, or finalize a workspace. The coordinator's

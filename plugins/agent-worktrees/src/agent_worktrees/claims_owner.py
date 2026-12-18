@@ -238,6 +238,32 @@ def cmd_claims_owner(args: argparse.Namespace, target: list[str]) -> int:
             output.err(msg)
         return 2
     kind, ref = target[0], target[1]
+    if getattr(args, "require_complete", False):
+        if (
+            len(target) != 2 or kind != "task" or not args.json
+            or not getattr(args, "all_states", False)
+        ):
+            return output._json_error(
+                "complete claim observation requires owner task <ref> --all-states --json", 2,
+            )
+        try:
+            projects = allocation_link_discovery.registered_projects()
+            owners = [
+                _owner_dict(project, record, claim)
+                for project in sorted(projects)
+                for record in allocation_link_discovery.current_records(project)
+                for claim in record.resources
+                if claim.kind == kind and claim.ref == ref
+            ]
+            if not projects or projects != allocation_link_discovery.registered_projects():
+                raise allocation_link_discovery.AllocationDiscoveryError("project registry changed")
+        except (OSError, ValueError):
+            return output._json_error("complete local task claim inventory is unavailable")
+        output._json_output({
+            "protocol": "complete-local-task-claim-owners/v1",
+            "complete": True, "kind": kind, "ref": ref, "owners": owners,
+        })
+        return 0
     owners = find_claim_owners(
         kind,
         ref,

@@ -1,0 +1,9 @@
+{
+  "comment": "Add complete local task claim observation and incarnation-pinned conditional release",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

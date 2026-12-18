@@ -277,6 +277,9 @@ def apply_claim_settle(args: dict[str, Any]) -> dict[str, Any]:
     ref = args["ref"]
     disposition = args["disposition"]
     skip_if_released = bool(args.get("skip_if_released"))
+    release_if_held = args.get("release_if_held", False)
+    if type(release_if_held) is not bool:
+        return {"error": "rejected", "message": "conditional release selection must be boolean"}
 
     with ExitStack() as stack:
         if rejection := _enter_claim_record(stack, yaml_path):
@@ -288,6 +291,10 @@ def apply_claim_settle(args: dict[str, Any]) -> dict[str, Any]:
         pins = tuple(args.get(key) for key in (
             "expected_record_nonce", "expected_claim_nonce", "expected_kind",
         ))
+        if release_if_held and (
+            not all(pins) or pins[2] != "task" or disposition != obligations.RELEASED
+        ):
+            return {"error": "rejected", "message": "conditional release requires exact task pins"}
         if any(pin is not None for pin in pins):
             try:
                 selector = claims_binding.record_selector(record)
@@ -307,6 +314,11 @@ def apply_claim_settle(args: dict[str, Any]) -> dict[str, Any]:
                 return {"error": "rejected", "message": "creator handoff has an associated successor candidate"}
         if match is not None and match.has_producer:
             return {"error": "rejected", "message": "producer claims require verified close or accepted handoff"}
+        if release_if_held and match is not None:
+            if match.state == obligations.RELEASED:
+                return {"ok": True, "skipped": "released"}
+            if match.state not in {obligations.ACTIVE, obligations.AT_REST}:
+                return {"error": "rejected", "message": "exact task claim is no longer held"}
         if match is not None and disposition != obligations.ACTIVE:
             if rejection := _reject_active_deploy_lease_clear(match):
                 return rejection
@@ -380,4 +392,4 @@ def apply_claim_bind(args: dict[str, Any]) -> dict[str, Any]:
 tracking_write.register_verb("claim_bind", apply_claim_bind)
 tracking_write.register_verb("claim_add", apply_claim_add, version=6)
 tracking_write.register_verb("claim_release", apply_claim_release, version=6)
-tracking_write.register_verb("claim_settle", apply_claim_settle, version=6)
+tracking_write.register_verb("claim_settle", apply_claim_settle, version=7)

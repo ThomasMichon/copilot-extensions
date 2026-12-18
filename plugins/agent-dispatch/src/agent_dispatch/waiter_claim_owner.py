@@ -117,10 +117,14 @@ class WorktreesWaiterClaims:
 
     def observe(self, host: str, owner: ClaimOwner, ref: str) -> ClaimEvidence:
         pins = self._binding(host, owner, ref)
-        response = self._invoke(host, owner, "claims", "owner", "task", ref, "--all-states")
+        response = self._invoke(
+            host, owner, "claims", "owner", "task", ref, "--all-states", "--require-complete",
+        )
         matches = response.get("owners")
         if (
-            response.get("kind") != "task" or response.get("ref") != ref
+            response.get("protocol") != "complete-local-task-claim-owners/v1"
+            or response.get("complete") is not True
+            or response.get("kind") != "task" or response.get("ref") != ref
             or not isinstance(matches, list) or len(matches) != 1
             or not isinstance(matches[0], dict) or matches[0].get("owner_ref") != owner.ref
         ):
@@ -135,11 +139,13 @@ class WorktreesWaiterClaims:
     ) -> None:
         result = self._invoke(
             host, owner, "claims", "settle", ref, "--owner-ref", owner.ref, "--released",
+            "--release-if-held",
             "--expected-record-nonce", expected.record_nonce,
             "--expected-claim-nonce", expected.claim_nonce, "--expected-kind", "task",
         )
         if (
             result.get("worktree_id") != owner.worktree or result.get("ref") != ref
             or result.get("disposition") != "released"
+            or type(result.get("already_released")) is not bool
         ):
             raise TaskError("workspace owner did not acknowledge the exact settlement")
