@@ -253,7 +253,16 @@ def test_gh_issue_create_binds_source_project_from_checkout(
 
         monkeypatch.setattr(cfg, "load_config", no_project)
     if mode.startswith("anonymous-"):
-        cfg.load_project_config("target-repo").default_repo.pr.source_attribution = False
+        read_project = cfg.load_project_config
+
+        def anonymous_destination(name: str) -> cfg.Config:
+            config = read_project(name)
+            if name != "target-repo":
+                return config
+            repo = config.default_repo
+            return replace(config, repos={name: replace(repo, pr=replace(repo.pr, source_attribution=False))})
+
+        monkeypatch.setattr(cfg, "load_project_config", anonymous_destination)
     monkeypatch.setattr(cfg, "detect_platform", lambda: "linux")
     monkeypatch.setattr(identity_marker, "load_identity_key", lambda: None if mode == "missing-key" else b"k" * 32)
     monkeypatch.setenv("AGENT_WORKTREES_REQUIRE_ENCRYPTED_IDENTITY", "1")
