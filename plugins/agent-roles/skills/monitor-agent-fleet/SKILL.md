@@ -393,7 +393,7 @@ batch unchanged waits, and stop the owned watch when its assignment ends.
 When the charter grants adaptive cadence, use the active cadence while any
 target needs help (stuck, an early trigger, or a steer awaiting its revisit)
 and the parked cadence while all run smoothly or wait on required events.
-Change cadence by replacing the one owned schedule (create the replacement first, then immediately stop the old one so a failed create never drops the watch, and record the reason; never run two).
+Change cadence by replacing the one owned schedule (create the replacement first, then immediately stop the old one so a failed create never drops the watch, and record the reason; beyond that brief swap, never run two).
 No daemon, cron entry, automatic joining, or background service is supplied.
 
 The monitor's standing charter is committed source: this skill plus any

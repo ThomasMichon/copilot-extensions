@@ -34,16 +34,19 @@ export function formatIntentOutline(data = {}) {
     : degraded
       ? "original request excerpt; current goal unqualified"
       : hasLaterHistory
-        ? "original request excerpt; later inputs retained on demand"
+        ? "original request excerpt; later inputs may amend or cancel it"
         : "original request excerpt";
   const defaultLimits = degraded
     ? "Not summarized; confirm current authorization and holds before affected effects."
     : freshSingleInput
-      ? "Standard charter and safety gates apply (no separate holds recorded)."
-      : "Not summarized here; check relevant retained instructions before Tier 1 effects.";
+      ? "Not separately summarized; follow the full current request and standard charter/safety gates."
+      : "Not separately summarized; check retained later inputs for amendments or holds before Tier 1 effects.";
   const defaultObligations = degraded
     ? "Not summarized; do not assume there are no active flows or external responsibilities."
     : "None recorded in this outline; check active worktree or effort state when relevant.";
+  const defaultNextAction = (degraded || hasLaterHistory)
+    ? "Check relevant retained inputs for later amendments, then proceed within your charter."
+    : "Proceed directly with the current request within your charter.";
   const lines = [
     text
       ? `Goal (${goalLabel}): ${line(text, 512)}`
@@ -51,7 +54,7 @@ export function formatIntentOutline(data = {}) {
     "",
     `Limits/holds: ${line(recovery.limits, 256) || defaultLimits}`,
     `Live obligations: ${line(recovery.obligations, 256) || defaultObligations}`,
-    `Next action: ${line(recovery.nextAction, 256) || "Proceed directly with the current request within your charter."}`,
+    `Next action: ${line(recovery.nextAction, 256) || defaultNextAction}`,
     "",
     "Sources (on demand):",
   ];

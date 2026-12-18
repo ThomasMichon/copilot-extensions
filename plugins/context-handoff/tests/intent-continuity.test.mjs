@@ -450,16 +450,28 @@ test("normal startup outline avoids alarmist authorization-confirmation boilerpl
   assert.ok(normal.startsWith("Goal (original request excerpt): Fix the failing parser test."));
   assert.equal(normal.includes("current goal unqualified"), false);
   assert.equal(normal.includes("confirm current authorization"), false);
-  assert.ok(normal.includes("Standard charter and safety gates apply (no separate holds recorded)."));
+  assert.ok(normal.includes("Not separately summarized; follow the full current request and standard charter/safety gates."));
+  assert.ok(normal.includes("Proceed directly with the current request within your charter."));
+  const longWithTrailingHold = formatIntentOutline({
+    status: "available",
+    goal: { status: "unbound", goal: null },
+    corpus: { id: "snapshot", home: "/tmp/intent", count: 1 },
+    page: { records: [{ origin: "operator", text: `${"Analyze the layout. ".repeat(40)}HOLD: do not deploy.` }] },
+  });
+  assert.equal(longWithTrailingHold.includes("no separate holds"), false);
+  assert.ok(longWithTrailingHold.includes("follow the full current request"));
   const multiTurn = formatIntentOutline({
     status: "available",
     goal: { status: "unbound", goal: null },
     corpus: { id: "snapshot", home: "/tmp/intent", count: 2 },
-    page: { records: [{ origin: "operator", text: "Publish the package." }] },
+    page: { records: [
+      { origin: "operator", text: "Publish the package." },
+      { origin: "operator", text: "Cancel publication; keep draft only." },
+    ] },
   });
-  assert.ok(multiTurn.includes("later inputs retained on demand"));
-  assert.equal(multiTurn.includes("no separate holds recorded"), false);
-  assert.ok(multiTurn.includes("check relevant retained instructions before Tier 1 effects"));
+  assert.ok(multiTurn.includes("later inputs may amend or cancel it"));
+  assert.equal(multiTurn.includes("Proceed directly with the current request"), false);
+  assert.ok(multiTurn.includes("check retained later inputs for amendments or holds before Tier 1 effects"));
   const emergency = formatIntentOutline({
     status: "cached-unqualified",
     goal: { status: "unqualified", goal: null },
@@ -479,7 +491,7 @@ test("normal startup outline avoids alarmist authorization-confirmation boilerpl
     });
     assert.ok(outline.includes("current goal unqualified"), JSON.stringify(degradedInput));
     assert.ok(outline.includes("confirm current authorization"), JSON.stringify(degradedInput));
-    assert.equal(outline.includes("no separate holds recorded"), false, JSON.stringify(degradedInput));
+    assert.equal(outline.includes("Proceed directly with the current request"), false, JSON.stringify(degradedInput));
   }
 });
 
