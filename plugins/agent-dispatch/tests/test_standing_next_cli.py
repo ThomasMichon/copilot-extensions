@@ -191,6 +191,35 @@ def test_explicit_tie_defers_despite_high_probability() -> None:
     assert result["status"] == "defer" and result["selected"] is None
 
 
+@pytest.mark.parametrize(("offered", "expected"), [
+    (0.05, "defer"),
+    (0.699, "defer"),
+    (0.70, "suggested"),
+])
+def test_confidence_boundary_and_defer_do_not_take_an_unneeded_read(
+    offered: float, expected: str,
+) -> None:
+    reads = 0
+    response = choose()
+    response["answers"][0]["probabilities"] = [
+        {"value": "option-0", "probability": offered},
+        {"value": "defer", "probability": 1.0 - offered},
+    ]
+    def read() -> object:
+        nonlocal reads
+        reads += 1
+        return snapshot()
+
+    result = next_cli.recommend_next(
+        read, lambda _: response, task_id="original-parent",
+        repo="example/tools", model=next_cli.MODELS[0],
+    )
+    assert result["status"] == expected
+    assert (reads, result["selected"]) == (
+        (2, "private-child") if expected == "suggested" else (1, None)
+    )
+
+
 def test_advisory_accepts_the_live_contract_of_the_isolated_coordinator(
     admission: SimpleNamespace,
 ) -> None:
