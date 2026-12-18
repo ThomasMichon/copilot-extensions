@@ -274,31 +274,43 @@ def _publish_routing(cfg: Config, bound_port: int, *, passive: bool = False) -> 
         return
     try:
         from zdd import routing
+        from .install_paths import install_dir
+        from .source_start import _publication_lease_for
 
-        try:
-            # Dead-port watchdog: retire any advertised-but-dead endpoint a prior
-            # crashed coordinator/cutover left before we announce ourselves.
-            svc = "agent-dispatch"  # marketplace-isolation: allow legacy-compatibility
-            routing.reap_stale_active(routing_dir(), service=svc)
-        except Exception:
-            log.debug("startup dead-port sweep skipped", exc_info=True)
-
-        routing.publish_active(
-            routing_dir(),
-            # Normalize a bracketed IPv6 wildcard ("[::]") to zdd routing's
-            # own canonical form ("::") before publishing: zdd.routing
-            # .Endpoint.client_host only special-cases the unbracketed form,
-            # so a bracketed bind would otherwise round-trip through the
-            # routing table unnormalized and produce an unroutable
-            # "http://[::]:<port>" client URL, misclassifying a healthy
-            # wildcard-bound coordinator as dead (review follow-up on
-            # ThomasMichon/copilot-extensions#3066).
-            bind="::" if cfg.host == "[::]" else cfg.host,
-            port=bound_port,
-            pid=os.getpid(),
-            version=__version__,
-            demote_existing=True,
-        )
+        install_root = install_dir()
+        selector_path = install_root / "current-version"
+        with _publication_lease_for(install_root):
+            if selector_path.is_file():
+                selected = selector_path.read_text(encoding="utf-8-sig").strip()
+                if selected != __version__:
+                    log.warning(
+                        "skipping zdd route publication: selected version %r != %r",
+                        selected, __version__,
+                    )
+                    return
+            try:
+                # Dead-port watchdog: retire any advertised-but-dead endpoint a prior
+                # crashed coordinator/cutover left before we announce ourselves.
+                svc = "agent-dispatch"  # marketplace-isolation: allow legacy-compatibility
+                routing.reap_stale_active(routing_dir(), service=svc)
+            except Exception:
+                log.debug("startup dead-port sweep skipped", exc_info=True)
+            routing.publish_active(
+                routing_dir(),
+                # Normalize a bracketed IPv6 wildcard ("[::]") to zdd routing's
+                # own canonical form ("::") before publishing: zdd.routing
+                # .Endpoint.client_host only special-cases the unbracketed form,
+                # so a bracketed bind would otherwise round-trip through the
+                # routing table unnormalized and produce an unroutable
+                # "http://[::]:<port>" client URL, misclassifying a healthy
+                # wildcard-bound coordinator as dead (review follow-up on
+                # ThomasMichon/copilot-extensions#3066).
+                bind="::" if cfg.host == "[::]" else cfg.host,
+                port=bound_port,
+                pid=os.getpid(),
+                version=__version__,
+                demote_existing=True,
+            )
         try:
             from zdd import lifecycle
 

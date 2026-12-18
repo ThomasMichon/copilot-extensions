@@ -3290,6 +3290,26 @@ def test_definite_pre_ready_startup_failure_rolls_back_upgrade_to_last_known_goo
         json.dumps({"active": {"version": slot.name}}), encoding="utf-8",
     )
 
+    # Configured separate routing directory (e.g. AGENT_BRIDGE_CONFIG_DIR) naming the
+    # incoming slot must also block rollback even when <root>/active.json names incumbent.
+    separate_routing = root.parent / "separate-routing"
+    separate_routing.mkdir(exist_ok=True)
+    (separate_routing / "active.json").write_text(
+        json.dumps({"active": {"version": incoming.name}}), encoding="utf-8",
+    )
+    app_json = incoming / "application.json"
+    orig_app_text = app_json.read_text(encoding="utf-8")
+    try:
+        app_data = json.loads(orig_app_text)
+        app_data["name"] = "agent-bridge"
+        app_json.write_text(json.dumps(app_data), encoding="utf-8")
+        monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(separate_routing))
+        assert qualification._active_route_names_slot(installer, root, incoming) is True
+        monkeypatch.delenv("AGENT_BRIDGE_CONFIG_DIR", raising=False)
+        assert qualification._active_route_names_slot(installer, root, incoming) is False
+    finally:
+        app_json.write_text(orig_app_text, encoding="utf-8")
+
     # Overlapping startup attempt (newer .startup-attempt token or active.json for slot)
     # must prevent the first installer from rolling back underneath the newer startup.
     def failing_start_78_after_overlapping_attempt(

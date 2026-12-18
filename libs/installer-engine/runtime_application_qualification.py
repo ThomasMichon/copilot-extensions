@@ -799,9 +799,8 @@ def _run(
         raise ApplicationCommandFailed(result.returncode)
 
 
-def _active_route_names_slot(_installer: ModuleType, root: Path, slot_name: str) -> bool:
-    """True (fail-closed) if ``active.json`` names *slot_name* or is unreadable."""
-    active_file = root / "active.json"
+def _active_route_file_names_slot(_installer: ModuleType, active_file: Path, slot_name: str) -> bool:
+    """True (fail-closed) if *active_file* names *slot_name* or is unreadable."""
     try:
         info = active_file.lstat()
     except FileNotFoundError:
@@ -816,6 +815,31 @@ def _active_route_names_slot(_installer: ModuleType, root: Path, slot_name: str)
         return True
     active = data.get("active") if isinstance(data, dict) else None
     return isinstance(active, dict) and active.get("version") == slot_name
+
+
+def _active_route_names_slot(_installer: ModuleType, root: Path, slot: Path) -> bool:
+    """True (fail-closed) if root or configured routing ``active.json`` names *slot*."""
+    roots: list[Path] = [root]
+    try:
+        app_record = _installer.json.loads((slot / "application.json").read_text(encoding="utf-8"))
+        app_name = app_record.get("name") if isinstance(app_record, dict) else None
+    except Exception:
+        return True
+    env_var = {
+        "agent-bridge": "AGENT_BRIDGE_CONFIG_DIR",
+        "agent-dispatch": "AGENT_DISPATCH_ROUTING_DIR",
+    }.get(app_name) if isinstance(app_name, str) else None
+    if env_var:
+        configured = _installer.os.environ.get(env_var, "").strip()
+        if configured:
+            configured_path = Path(configured)
+            if not configured_path.is_absolute():
+                return True
+            roots.append(configured_path)
+    return any(
+        _active_route_file_names_slot(_installer, candidate / "active.json", slot.name)
+        for candidate in roots
+    )
 
 
 def _rollback_failed_startup(
@@ -849,7 +873,7 @@ def _rollback_failed_startup(
         with runtime._publication_lease(root), publication.target_leases(root, list(replacements)):
             if (
                 _installer._read(attempt_marker) == attempt_token
-                and not _active_route_names_slot(_installer, root, slot.name)
+                and not _active_route_names_slot(_installer, root, slot)
                 and _installer._read(selectors[0]) in selector_forms
                 and _installer._read(selectors[1]) == selector_before[selectors[1]]
                 and all(_installer._read(path) == content for path, content in written.items())

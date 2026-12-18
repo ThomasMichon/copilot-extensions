@@ -76,3 +76,54 @@ def test_run_coordinator_confirms_successor_exit_without_incumbent(
     )
     assert outcome["rolled_back"] is True
     assert outcome["successor_exit_confirmed"] is expected_confirmed
+
+
+def test_dispatch_route_publication_serializes_with_publication_lease(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A rollback restoring current-version under the publication lease blocks Dispatch publish."""
+    import os
+    from collections.abc import Iterator
+    from contextlib import contextmanager
+    from zdd import routing
+    from agent_dispatch import __version__ as dispatch_version
+    from agent_dispatch import server as dispatch_server
+
+    install_root = tmp_path / "install"
+    routing_root = tmp_path / "routing"
+    install_root.mkdir()
+    routing_root.mkdir()
+    (install_root / "current-version").write_text(dispatch_version + "\n", encoding="utf-8")
+    routing.publish_active(routing_root, bind="127.0.0.1", port=41000, pid=os.getpid(), version="old")
+    monkeypatch.setenv("AGENT_DISPATCH_INSTALL_DIR", str(install_root))
+    monkeypatch.setenv("AGENT_DISPATCH_ROUTING_DIR", str(routing_root))
+
+    entered: list[Path] = []
+
+    @contextmanager
+    def rollback_wins_lease(root: Path) -> Iterator[None]:
+        entered.append(root)
+        (root / "current-version").write_text("old\n", encoding="utf-8")
+        yield
+
+    monkeypatch.setattr(source_start, "_publication_lease_for", rollback_wins_lease)
+    dispatch_server._publish_routing(dispatch_config.Config(), 41001, passive=False)
+    assert entered == [install_root]
+    assert (routing.read_table(routing_root) or {})["active"]["version"] == "old"
+
+    # Cutover routing wrapper also verifies selection inside the publication lease.
+    calls: list[str] = []
+
+    def verify() -> Path:
+        calls.append("verify")
+        if (install_root / "current-version").read_text(encoding="utf-8").strip() != dispatch_version:
+            raise RuntimeError("selected runtime changed")
+        return install_root
+
+    (install_root / "current-version").write_text(dispatch_version + "\n", encoding="utf-8")
+    wrapped = source_start._LeaseCoordinatedRouting(routing, verify)
+    with pytest.raises(RuntimeError, match="selected runtime changed"):
+        wrapped.publish_active_with_previous_guarded(
+            routing_root, bind="127.0.0.1", port=41002, pid=202, version=dispatch_version,
+        )
+    assert (routing.read_table(routing_root) or {})["active"]["version"] == "old"
