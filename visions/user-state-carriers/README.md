@@ -1,20 +1,21 @@
 # User-State Carriers - Vision
 
 - **Subject:** Optional user-owned synchronization carriers for independently
-  governed Vault artifacts, machine heartbeats, portable preferences, and
+  governed user deliverables, Vault artifacts, machine heartbeats, portable preferences, and
   inert per-machine maintenance bundles and receipts
 - **Scope:** leaf (cross-cutting capability)
 - **Status:** Active
-- **Last revised:** 2026-12-16
+- **Last revised:** 2026-12-17
 - **Reality docs:** [Configuration](../../docs/configuration.md),
   [agent-vault](../../plugins/agent-vault/README.md),
-  [agent-machines](../../plugins/agent-machines/README.md)
+  [agent-machines](../../plugins/agent-machines/README.md),
+  [local user output](../../plugins/agent-worktrees/docs/artifact-output.md)
 
 ## Purpose & Intent
 
 A user should be able to reuse an explicitly selected personal synchronization
 carrier across their approved machines. OneDrive should be a supported carrier
-choice for encrypted Vault artifacts, high-latency health broadcasts, nonsecret
+choice for selected user deliverables, encrypted Vault artifacts, high-latency health broadcasts, nonsecret
 portable preferences, and inert per-machine mechanical maintenance bundles and
 receipts. Reusing an established carrier should avoid requiring a second
 always-reachable fleet service for these exchanges.
@@ -80,6 +81,22 @@ installation, login, repository creation, deployment, access expansion or a
 binding change. Effects still use the owning capability's existing explicit
 adoption and approval rules.
 
+### durable-results-without-session-export
+
+An agent should honor a supported user choice of workflow or destination
+instead of its generic default. A user should be able to request an artifact
+in one session and find it later from another approved machine, without
+sharing a harness checkout or reconstructing the originating conversation.
+Preserve the intended account, audience and organization across machines;
+resolve physical locations locally.
+
+Session storage may hold a temporary draft when its retention and sharing
+rules permit. Transfer only the selected, finished result through the
+destination's authorized protocol. Keep recovery state and unrelated
+material private. Distinguish staging, verified destination delivery, cloud
+acknowledgment and observation on another machine. Missing proof remains
+visible; do not silently deliver somewhere else or repeat an uncertain write.
+
 ### authorized-maintenance-queue-carriage
 
 An explicitly selected carrier may also carry per-machine mechanical
@@ -131,6 +148,8 @@ replicas from provider backups, version history and recycle bins.
 
 ## Non-Goals / Boundaries
 
+- No automatic mirroring of session folders, transcripts, prompts, checkpoints,
+  scratch or knowledge repositories merely because a carrier is configured.
 - No distributed lock, lease, leader election, autonomous agent-to-agent
   dispatch queue, or background/implicit remote-command execution built from
   synchronized files (carrier-backed maintenance bundles remain strictly inert

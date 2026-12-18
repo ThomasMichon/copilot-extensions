@@ -28,8 +28,9 @@ Invoke `agent-worktrees` directly on `PATH` (`~/.local/bin`, with `.local/bin/` 
 
 A **stateless harness** is a shareable/forkable control plane that holds the
 *intelligence* (instructions, config, skills, sub-agents) but **no personal
-state**. Personal state -- efforts, logs, visions, notes, artifacts, personal
-issues -- lives in a separate **knowledge** repo, bound **per machine**. This
+state**. Durable personal knowledge belongs in a separate **knowledge** repo,
+bound **per machine**. Use the configured logging and delivery owners for
+session history and finished reports. Binding does not export session files. This
 skill performs that binding **harness-first**: you already cloned the harness;
 now point it at your knowledge repo (or create one).
 
