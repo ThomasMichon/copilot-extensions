@@ -663,6 +663,48 @@ async def test_source_retries_host_attachment_after_native_exit_without_stopping
     assert (routing.read_table(tmp_path) or {})["active"]["version"] == GENERATION
 
 
+@pytest.mark.asyncio
+async def test_complete_source_start_serializes_route_publication_with_publication_lease(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rollback under the publication lease prevents a racing candidate from publishing."""
+    from contextlib import contextmanager
+    from collections.abc import Iterator
+    from agent_bridge import runtime_version, source_start
+    from zdd import routing
+
+    monkeypatch.setattr(agent_bridge, "__version__", GENERATION)
+    monkeypatch.setattr(runtime_version, "__version__", GENERATION)
+    monkeypatch.setenv("AGENT_BRIDGE_INSTALL_DIR", str(tmp_path))
+    monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(tmp_path))
+    (tmp_path / "current-version").write_text(GENERATION, encoding="utf-8")
+    routing.publish_active(tmp_path, bind="127.0.0.1", port=32000, pid=101, version="old")
+
+    lease_entered: list[Path] = []
+
+    @contextmanager
+    def rollback_wins_lease(root: Path) -> Iterator[None]:
+        lease_entered.append(root)
+        # Simulate installer rollback completing under the publication lease right
+        # before the standalone candidate acquires it to publish active.json.
+        (root / "current-version").write_text("old\n", encoding="utf-8")
+        yield
+
+    monkeypatch.setattr(source_start, "_publication_lease_for", rollback_wins_lease)
+    app = _app(
+        uvicorn_server=SimpleNamespace(started=True, should_exit=False),
+        ready=True, shutting_down=False, bound_port=32001,
+        config=SimpleNamespace(bind="127.0.0.1", enable_credential_relay=False),
+        session_manager=SimpleNamespace(_generation_id="new"),
+    )
+    published = asyncio.Event()
+    await source_start.complete_source_start(app, published, None)
+    assert lease_entered == [tmp_path]
+    assert not published.is_set()
+    assert app.state.uvicorn_server.should_exit is True
+    assert (routing.read_table(tmp_path) or {})["active"]["version"] == "old"
+
+
 def test_settled_native_call_finishes_when_asyncio_run_cancels_pending_tasks() -> None:
     import subprocess
     import textwrap

@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Iterator
+from contextlib import contextmanager
+import importlib.util
 import logging
 import os
 from pathlib import Path
@@ -54,7 +57,7 @@ async def complete_source_start(
     from .elevated import is_subdaemon
     from .install_paths import install_dir
     from .routing_state import (
-        ForwardedRouteRefused, publish_daemon_route_unless_forwarded,
+        ForwardedRouteRefused,
         skip_forwarded_daemon_start,
     )
     from .runtime_version import write_running_version
@@ -69,9 +72,13 @@ async def complete_source_start(
         else:
             return
         current, previous = await settled_thread_call(
-            publish_daemon_route_unless_forwarded, config_dir(),
-            bind=app.state.config.bind, port=app.state.bound_port,
-            pid=os.getpid(), version=__version__,
+            _publish_selected_route,
+            install_dir(),
+            config_dir(),
+            bind=app.state.config.bind,
+            port=app.state.bound_port,
+            pid=os.getpid(),
+            version=__version__,
         )
         if not is_subdaemon():
             write_running_version(
@@ -125,6 +132,48 @@ def _check_selection(root: Path, version: str) -> None:
         raise ServingReconcileError("selected source runtime marker is unavailable") from exc
     if selected != version:
         raise ServingReconcileError("executing source runtime is no longer selected")
+
+
+@contextmanager
+def _publication_lease_for(root: Path) -> Iterator[None]:
+    """Serialize route publication with installer selector rollback when leases exist."""
+    slot = Path(sys.prefix).parent if Path(sys.prefix).name == ".venv" else Path(sys.prefix)
+    candidates = (
+        slot / "runtime" / "versioned_runtime_leases.py",
+        slot / ".runtime-bootstrap" / "versioned_runtime_leases.py",
+        root / "scripts" / "versioned_runtime_leases.py",
+    )
+    leases_path = next((path for path in candidates if path.is_file()), None)
+    if leases_path is None:
+        yield
+        return
+    spec = importlib.util.spec_from_file_location("_bridge_source_start_leases", leases_path)
+    if spec is None or spec.loader is None:
+        yield
+        return
+    leases = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(leases)
+    with leases._publication_lease(root):
+        yield
+
+
+def _publish_selected_route(
+    root: Path,
+    cfg_dir: Path,
+    *,
+    bind: str,
+    port: int,
+    pid: int,
+    version: str,
+) -> tuple[Endpoint, Endpoint | None]:
+    """Verify selection and publish ``active.json`` under the root publication lease."""
+    from .routing_state import publish_daemon_route_unless_forwarded
+
+    with _publication_lease_for(root):
+        _check_selection(root, version)
+        return publish_daemon_route_unless_forwarded(
+            cfg_dir, bind=bind, port=port, pid=pid, version=version,
+        )
 
 
 def _selected_endpoint(core: ModuleType, version: str) -> Endpoint | None:
