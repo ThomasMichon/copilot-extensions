@@ -1,0 +1,51 @@
+{
+  "schema": "copilot-extensions.service-contract/v1",
+  "service_id": "agent-ssh-service",
+  "domain": "ssh",
+  "template_id": "ssh.service",
+  "service_ref": "services/ssh",
+  "image_name": "ghcr.io/copilot-extensions/agent-ssh-service",
+  "containerfile": "services/ssh/Containerfile",
+  "context_dir": ".",
+  "default_port": null,
+  "health_path": null,
+  "readiness_probe": {
+    "type": "exec",
+    "command": [
+      "python",
+      "-I",
+      "-m",
+      "agent_ssh_service",
+      "--check-ready",
+      "/state/ssh-readiness.json"
+    ],
+    "auth_required": false,
+    "interval_seconds": 10,
+    "timeout_seconds": 3,
+    "start_period_seconds": 10,
+    "retries": 3
+  },
+  "config_mount": {
+    "path": "/config",
+    "read_only": true
+  },
+  "state_mount": {
+    "path": "/state",
+    "read_only": false
+  },
+  "requires_gateway_conduit": true,
+  "requires_vault_client": false,
+  "non_root_uid": 65532,
+  "protocol_versions": {
+    "api": {
+      "min": 1,
+      "max": 1
+    },
+    "gateway_conduit": 2
+  },
+  "state_compatibility": {
+    "schema_version": 1,
+    "compatible_from": 1,
+    "retention_policy": "preserve-on-delete"
+  }
+}
