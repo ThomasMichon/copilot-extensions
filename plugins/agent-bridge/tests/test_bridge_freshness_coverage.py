@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Any
@@ -42,6 +43,9 @@ def test_source_budget_and_in_flight_are_independent_of_completeness(
     assert checking["short"]["state"] == "refreshing_exceeded"
     assert checking["short"]["in_flight"] and not checking["long"]["in_flight"]
     assert checking["short"]["last_attempt_at"] != short["last_attempt_at"]
+    assert owner.admit_source("short", epoch=owner.epoch)
+    owner.complete_source("short", epoch=owner.epoch, timed_out=False, native_success=True)
+    assert owner.metadata()["sources"]["short"]["in_flight"]
     owner.complete_source("short", epoch=owner.epoch, timed_out=True, native_success=False)
     owner.published(owner.epoch, {"short": "source-read-failed"})
     after = owner.metadata()["sources"]["short"]
@@ -113,6 +117,8 @@ async def test_fleet_separates_unreachable_and_legacy_but_preserves_strict_absen
             raise RemoteBridgeError(503, "carrier_unavailable", "unreachable")
         if host == "legacy":
             raise RemoteBridgeError(501, "unsupported_operation", "older carrier")
+        if host == "answered-error":
+            raise RemoteBridgeError(502, "remote_bridge_error", "malformed inventory")
         return fresh_report(host)
 
     request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(
@@ -136,9 +142,10 @@ async def test_fleet_separates_unreachable_and_legacy_but_preserves_strict_absen
         select_bridge(result, "no-such-session")
     assert miss.value.status == 503
 
-    mixed = await fleet_inventory(request, [*hosts, "legacy"], coverage=True)
+    mixed = await fleet_inventory(request, [*hosts, "legacy", "answered-error"], coverage=True)
     assert mixed["complete"] is False
-    assert "legacy" in mixed["sources"]["hosts"] and "legacy" not in mixed["unreachable_hosts"]
+    assert set(mixed["sources"]["hosts"]) == {"ready", "legacy", "answered-error"}
+    assert set(mixed["unreachable_hosts"]) == set(hosts) - {"ready"}
     assert mixed["sources"]["hosts"]["legacy"]["freshness_coverage"] == "unconfirmed"
     strict = await fleet_inventory(request, hosts)
     assert strict["complete"] is False and "recoverable" in strict["sources"]["hosts"]
@@ -178,4 +185,49 @@ async def test_fleet_age_at_return_can_expire_one_source_without_expiring_anothe
     )
     assert host["sources"]["worktrees"]["sources"]["a"]["state"] == "within_budget"
     assert result["complete"] is bool(sample_offset)
+    assert result["complete_strict"] is bool(sample_offset)
     assert not result["unreachable_hosts"]
+    if not sample_offset:
+        with pytest.raises(BridgeSelectionError) as miss:
+            select_bridge(result, "no-such-session")
+        assert miss.value.status == 503
+
+
+@pytest.mark.asyncio
+async def test_cold_local_read_samples_worktree_and_live_evidence_at_the_same_instant(
+    metadata_boundary: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge import (
+        bridge_fleet_coverage, bridge_fleet_inventory, bridge_observations,
+        inventory_freshness, target_inventory,
+    )
+
+    now = 100.0
+    clock = SimpleNamespace(monotonic=lambda: now)
+    for module in (
+        bridge_fleet_coverage, bridge_fleet_inventory, bridge_observations,
+        inventory_freshness, refresh, target_inventory,
+    ):
+        monkeypatch.setattr(module, "time", clock)
+    bound = metadata_boundary
+    state = bound.request.app.state
+    resolver = state.resolver
+    resolver._local_machine = SimpleNamespace(key=bound.entry.machine, ssh_environments=[])
+    config = resolver.agents["example"]
+    config.worktree_discovery, config.host, config.provider = True, None, None
+    cache = state.worktree_discovery_cache
+    cache._refresh.bind(("cold",), ["example"], available=True)
+    cache._cache = {}
+
+    async def warm() -> None:
+        nonlocal now
+        now += 10.0
+        cache._refresh.published(cache._refresh.epoch, {"example": None})
+
+    monkeypatch.setattr(cache, "warm_local_if_stale", lambda _sources: asyncio.create_task(warm()))
+    result = await fleet_inventory(bound.request, [bound.entry.machine], coverage=True)
+    host = result["sources"]["hosts"][bound.entry.machine]
+    assert host["freshness_sample_offset_s"] == 10.0
+    assert host["sources"]["extension"]["age_seconds"] == 10.0
+    assert host["sources"]["worktrees"]["sources"]["example"]["age_seconds"] == 0.0
+    assert result["complete"] and result["complete_strict"]

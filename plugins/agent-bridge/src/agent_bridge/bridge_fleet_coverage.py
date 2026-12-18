@@ -7,7 +7,7 @@ import sys
 import time
 from typing import Any, cast
 
-from .inventory_freshness import utc_now
+from .routes.worktree_refresh import utc_now
 
 _MAX_SEEN_ROUTES = 256
 _TOPOLOGY_REASONS = frozenset({

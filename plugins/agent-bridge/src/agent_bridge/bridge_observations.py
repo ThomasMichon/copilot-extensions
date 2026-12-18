@@ -8,8 +8,6 @@ import time
 from collections.abc import Mapping
 from typing import Any
 
-from .inventory_freshness import freshness_fields
-
 LOCAL_COLD_WARM_WAIT_SECONDS = 5.0
 
 
@@ -213,10 +211,12 @@ def canonical_local_machine_for_context(
     return host if rep_short == local_host.split(".", 1)[0] else None
 
 
-def cached_local_worktrees(request: Any, *, warm: bool = True) -> dict[str, Any]:
+def cached_local_worktrees(
+    request: Any, *, warm: bool = True, sampled_at: float | None = None,
+) -> dict[str, Any]:
     """Read local worktree observations and warm local-only sources without touching remotes."""
     from .routes import worktrees
-    from .routes.worktree_refresh import FRESH_SECONDS
+    from .routes.worktree_refresh import FRESH_SECONDS, freshness_fields
     from .local_session_catalog import REPOSITORY_INVENTORY_UNAVAILABLE
 
     resolver = getattr(request.app.state, "resolver", None)
@@ -239,8 +239,8 @@ def cached_local_worktrees(request: Any, *, warm: bool = True) -> dict[str, Any]
         warm_local = getattr(cache, "warm_local_if_stale", None)
         if callable(warm_local):
             warm_local(expected)
-    metadata = cache._refresh.metadata()
     cached = cache.get_all()
+    metadata = cache._refresh.metadata(sampled_at=sampled_at)
     groups = {
         name: [entry.to_dict() for entry in entries if entry.machine == host]
         for name, entries in cached.items()
@@ -305,18 +305,16 @@ def cached_local_worktrees(request: Any, *, warm: bool = True) -> dict[str, Any]
 
 
 async def local_worktrees(
-    request: Any, *, cold_wait: float | None = None,
+    request: Any, *, cold_wait: float | None = None, report_sample: bool = False,
 ) -> dict[str, Any]:
     """Warm local-only worktree sources, waiting briefly when cold or expired."""
     from .routes import worktrees
 
     resolver = getattr(request.app.state, "resolver", None)
     host = local_machine(resolver)
-    if host is None:
-        return cached_local_worktrees(request, warm=False)
-    cache = worktrees.cache_for_app(request.app)
-    expected = _expected_local_sources(resolver)
+    expected = _expected_local_sources(resolver) if host is not None else set()
     if expected:
+        cache = worktrees.cache_for_app(request.app)
         snapshot = cached_local_worktrees(request, warm=False)
         needs_wait = snapshot["discovery"]["freshness"] != "fresh"
         warm_local = getattr(cache, "warm_local_if_stale", None)
@@ -331,4 +329,8 @@ async def local_worktrees(
                 await asyncio.wait_for(asyncio.shield(task), timeout=wait_limit)
             except (TimeoutError, asyncio.TimeoutError, RuntimeError):
                 pass
-    return cached_local_worktrees(request, warm=False)
+    sampled_at = time.monotonic()
+    result = cached_local_worktrees(request, warm=False, sampled_at=sampled_at)
+    if report_sample:
+        result["sampled_at"] = sampled_at
+    return result

@@ -169,9 +169,17 @@ async def read_observation(
     client_factory: Callable[[], BridgeClient],
 ) -> dict[str, Any]:
     if operation == "bridge.inventory":
-        return await asyncio.to_thread(
-            client_factory().list_bridges, all_projects=True, local_only=True
-        )
+        from .client import BridgeClientError
+
+        try:
+            return await asyncio.to_thread(
+                client_factory().list_bridges, all_projects=True, local_only=True
+            )
+        except BridgeClientError as error:
+            raise RemoteBridgeError(
+                error.status, "remote_bridge_error", "the remote Bridge inventory read failed",
+                details={"bridge_inventory_answered": True},
+            ) from error
     observation = parse_request(
         {key: value for key, value in payload.items() if key not in {"operation", "version"}}
     )

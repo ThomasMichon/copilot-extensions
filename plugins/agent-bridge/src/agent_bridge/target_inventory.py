@@ -504,12 +504,12 @@ async def inventory(
 
     # This is the ordinary app-owned discovery cache, with its existing freshness
     # and incomplete-source evidence; listing never hydrates or launches targets.
-    sample_offset = time.monotonic() - started
     if local_only:
         from .bridge_observations import local_worktrees
-        workspaces = await local_worktrees(request)
+        workspaces = await local_worktrees(request, report_sample=source_freshness)
     else:
         workspaces = await worktrees.list_worktrees(request, render=False, refresh=refresh)
+    sampled_at = workspaces.get("sampled_at", time.monotonic())
     from .routes.worktree_refresh import worktree_sources
     configured_sources = worktree_sources(resolver)
     discovery = workspaces["discovery"]
@@ -547,11 +547,11 @@ async def inventory(
     host_read = getattr(request.app.state, "_registered_hosts_read", None)
     for name, capture in captures.items():
         sources[name] = capture.report(
-            sources[name],
+            sources[name], sampled_at=sampled_at,
             in_flight=name == "standalone_session_host"
             and isinstance(host_read, asyncio.Future) and not host_read.done(),
         )
     return {
         "version": 1, "targets": targets, "sources": sources,
-        **({"freshness_sample_offset_s": sample_offset} if source_freshness else {}),
+        **({"freshness_sample_offset_s": sampled_at - started} if local_only and source_freshness else {}),
     }
