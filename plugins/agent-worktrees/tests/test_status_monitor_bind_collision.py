@@ -131,12 +131,21 @@ def test_installer_retry_is_not_blocked_by_silent_occupied_listener(
 
             server = cutover.ControlServer(control, port=port, token="test-token")
             server.start()
-            servers.callback(server.close)
-            return SimpleNamespace(pid=pid, poll=lambda: None)
+            stopped = False
+
+            def terminate() -> None:
+                nonlocal stopped
+                if not stopped:
+                    stopped = True
+                    server.close()
+
+            servers.callback(terminate)
+            return SimpleNamespace(pid=pid, poll=lambda: 0 if stopped else None, terminate=terminate)
 
         monkeypatch.setattr(cutover, "spawn_passive", spawn)
         summary = cutover.activate_after_update(
-            runtime_python="python", asynchronous_retirement=True, health_timeout=4,
+            runtime_python="python", asynchronous_retirement=True,
+            health_timeout=4 if outcome == "other-exit" else 12,
         )
         accepted, _ = occupied.accept()
         accepted.close()
