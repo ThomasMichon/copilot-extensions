@@ -564,7 +564,38 @@ def execute_predecessor_drain_cutoff(
     if pending is None:
         return (updated, True, None)
 
+    is_cross_machine = pending.machine != updated.machine
+
+    def _defer_cross_machine_predecessor() -> tuple[CutoverCheckpoint, bool, ServiceReconcileOutcome | None]:
+        if pending not in state.pending_retirements:
+            if not state.can_accept_pending_retirement(pending):
+                state.active_cutovers[updated.service_name] = updated
+                sync_release_floor()
+                persist_state()
+                return (
+                    updated,
+                    False,
+                    ServiceReconcileOutcome(
+                        service_name=updated.service_name,
+                        machine=updated.machine,
+                        action="converge",
+                        status="recovery_pending",
+                        generation=updated.generation,
+                        image=updated.image,
+                        workload_id=updated.candidate_workload_id,
+                        candidate_route_id=updated.candidate_route_id,
+                        serving_route_id=updated.serving_route_id,
+                        recovered_from_unknown=recovered_from_unknown,
+                        resumed_from_phase=resumed_from_phase or updated.phase,
+                        reason="pending-retirement-backlog-full",
+                    ),
+                )
+            state.pending_retirements.append(pending)
+        return (updated, True, None)
+
     if host_states.get(pending.machine) != "reachable":
+        if is_cross_machine:
+            return _defer_cross_machine_predecessor()
         state.active_cutovers[updated.service_name] = updated
         sync_release_floor()
         persist_state()
@@ -596,6 +627,8 @@ def execute_predecessor_drain_cutoff(
             stack_id=pending.stack_id,
         )
     except (KomodoTimeoutError, TimeoutError, KomodoConvergeError):
+        if is_cross_machine:
+            return _defer_cross_machine_predecessor()
         state.active_cutovers[updated.service_name] = updated
         sync_release_floor()
         persist_state()

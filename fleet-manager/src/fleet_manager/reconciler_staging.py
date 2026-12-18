@@ -507,15 +507,9 @@ def converge_candidate_with_journal(
     journal_accept_named_external(journal, intent, resource=resource)
     journal_retain_evidence(journal, intent, name="intended-effect", evidence=intended_effect)
     if not journal_begin_external(journal, intent):
-        try:
-            gateway.remove_candidate_route(service_name, candidate_route_id=candidate_route_id)
-            state.active_cutovers.pop(service_name, None)
-            persist_state()
-        except (KomodoTimeoutError, TimeoutError):
-            state.active_cutovers[service_name] = CutoverCheckpoint(
-                **{**checkpoint.as_dict(), "teardown_pending": True}
-            )
-            persist_state()
+        # Preserve any live candidate route owned by an in-flight duplicate intent in the shared journal.
+        state.active_cutovers.pop(service_name, None)
+        persist_state()
         return (
             None,
             ServiceReconcileOutcome(

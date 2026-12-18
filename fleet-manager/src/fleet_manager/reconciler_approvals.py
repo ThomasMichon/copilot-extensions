@@ -9,7 +9,7 @@ import hashlib
 import os
 import re
 import subprocess
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -551,6 +551,10 @@ def normalize_credential_bindings(service: Mapping[str, Any]) -> dict[str, Any]:
     return result
 
 
+SUPPORTED_GATEWAY_CONDUIT_VERSIONS: frozenset[int] = frozenset({1, 2})
+SUPPORTED_API_RANGE: tuple[int, int] = (1, 1)
+
+
 @dataclass(frozen=True)
 class PreflightServicePlan:
     """Validated pre-mutation plan for one desired service deployment."""
@@ -574,6 +578,9 @@ class PreflightServicePlan:
     secret_bindings: dict[str, str] = field(default_factory=dict)
     credential_bindings: dict[str, Any] = field(default_factory=dict)
     depends_on: tuple[str, ...] = ()
+    api_min: int = 1
+    api_max: int = 1
+    gateway_conduit_version: int = 1
 
 
 def topological_service_order(service_deployments: Mapping[str, Mapping[str, Any]]) -> list[str]:
@@ -666,6 +673,10 @@ def preflight_service(
         compat_from = artifact.compatible_from
         probe = copy.deepcopy(artifact.readiness_probe)
 
+    api_min = artifact.api_min if artifact is not None else 1
+    api_max = artifact.api_max if artifact is not None else 1
+    gateway_conduit_version = artifact.gateway_conduit_version if artifact is not None else 1
+
     if probe is not None:
         probe = validate_readiness_probe(probe, f"service '{service_name}' readiness_probe")
 
@@ -693,6 +704,9 @@ def preflight_service(
         "suite_release_sha256": verified_release.document_sha256,
         "state_schema_version": schema_ver,
         "compatible_from": compat_from,
+        "api_min": api_min,
+        "api_max": api_max,
+        "gateway_conduit_version": gateway_conduit_version,
         "readiness_probe": copy.deepcopy(probe),
         "slot": slot,
         "path_prefix": path_prefix,
@@ -736,11 +750,42 @@ def preflight_service(
         secret_bindings=secret_bindings,
         credential_bindings=credential_bindings,
         depends_on=depends_on,
+        api_min=api_min,
+        api_max=api_max,
+        gateway_conduit_version=gateway_conduit_version,
     )
     from .reconciler_staging import preflight_service_journal_evidence
 
     preflight_service_journal_evidence(plan, verified_release=verified_release)
     return plan
+
+
+def validate_protocol_compatibility(
+    preflight_plans: Mapping[str, PreflightServicePlan],
+    *,
+    supported_gateway_conduit_versions: Collection[int] = SUPPORTED_GATEWAY_CONDUIT_VERSIONS,
+    supported_api_range: tuple[int, int] = SUPPORTED_API_RANGE,
+) -> None:
+    """Validate artifact API ranges and gateway_conduit_version against peers BEFORE any mutation."""
+    sup_min, sup_max = supported_api_range
+    for svc_name, plan in sorted(preflight_plans.items()):
+        if plan.gateway_conduit_version not in supported_gateway_conduit_versions:
+            raise PlanError(
+                f"service '{svc_name}' requires unsupported gateway_conduit_version "
+                f"{plan.gateway_conduit_version}"
+            )
+        if max(plan.api_min, sup_min) > min(plan.api_max, sup_max):
+            raise PlanError(
+                f"service '{svc_name}' API range [{plan.api_min}, {plan.api_max}] "
+                f"does not overlap supported peer API range [{sup_min}, {sup_max}]"
+            )
+        for dep_name in plan.depends_on:
+            dep = preflight_plans.get(dep_name)
+            if dep is not None and max(plan.api_min, dep.api_min) > min(plan.api_max, dep.api_max):
+                raise PlanError(
+                    f"service '{svc_name}' API range [{plan.api_min}, {plan.api_max}] "
+                    f"does not overlap dependency '{dep_name}' API range [{dep.api_min}, {dep.api_max}]"
+                )
 
 
 def bounded_derived_id(

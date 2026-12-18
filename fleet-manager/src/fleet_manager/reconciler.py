@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 from collections.abc import Callable, Mapping
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
@@ -14,7 +15,7 @@ from .reconciler_approvals import (
     EXPLICIT_APPROVALS_SCHEMA, EXPLICIT_APPROVALS_VERSION,
     ROLLBACK_APPROVAL_SCHEMA, ROLLBACK_APPROVAL_VERSION,
     OverrideCompatibilityEvidence, fallback_stack_id, parse_override_compatibility,
-    sign_explicit_approval, sign_rollback_approval,
+    sign_explicit_approval, sign_rollback_approval, validate_protocol_compatibility,
     verify_signed_approval, verify_signed_rollback_approval,
 )
 from .reconciler_journal import (
@@ -120,18 +121,19 @@ class ReconcileEngine:
         """Invalidate cached healthy live observations for one service or all services."""
         self._obs_cache.invalidate(service_name)
 
-    def _resolve_lifecycle_lock_path(self, *, dry_run: bool) -> Path | None:
+    def _resolve_lifecycle_lock_paths(self, *, dry_run: bool) -> tuple[Path, ...]:
         if dry_run:
-            return None
+            return ()
+        paths: set[Path] = set()
         if self._lock_path is not None:
-            return self._lock_path
+            paths.add(Path(self._lock_path).resolve())
         if self._state_path is not None:
             target = Path(self._state_path).resolve()
-            return target.with_name(f".{target.name}.reconcile.lock")
+            paths.add(target.with_name(f".{target.name}.reconcile.lock"))
         journal_dir = getattr(self._journal_factory, "journal_dir", None)
         if isinstance(journal_dir, (str, Path)):
-            return Path(journal_dir).resolve() / ".reconcile.lock"
-        return None
+            paths.add(Path(journal_dir).resolve() / ".reconcile.lock")
+        return tuple(sorted(paths, key=lambda p: str(p)))
 
     def _persist_state(self) -> None:
         if self._state_path is not None:
@@ -577,8 +579,12 @@ class ReconcileEngine:
         if not dry_run:
             self._require_live_adapters()
 
-        lock_path = self._resolve_lifecycle_lock_path(dry_run=dry_run)
-        with controller_lifecycle_lease(lock_path, timeout_seconds=self._lock_timeout_seconds):
+        lock_paths = self._resolve_lifecycle_lock_paths(dry_run=dry_run)
+        with ExitStack() as stack:
+            for lock_path in lock_paths:
+                stack.enter_context(
+                    controller_lifecycle_lease(lock_path, timeout_seconds=self._lock_timeout_seconds)
+                )
             if not dry_run and self._state_path is not None and (
                 self._owns_state_path or Path(self._state_path).exists()
             ):
@@ -725,6 +731,7 @@ class ReconcileEngine:
                 verified_release=verified_release,
                 override_compat=parsed_overrides,
             )
+        validate_protocol_compatibility(preflight_plans)
 
         # 5. Classify host reachability (unreachable -> unknown, never absent).
         host_states = classify_host_states(

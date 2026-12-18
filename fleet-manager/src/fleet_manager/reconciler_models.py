@@ -383,15 +383,10 @@ class LastKnownGood:
 
     def as_dict(self) -> dict[str, Any]:
         return {
-            "service_name": self.service_name,
-            "machine": self.machine,
-            "generation": self.generation,
-            "image": self.image,
-            "stack_id": self.stack_id,
-            "workload_id": self.workload_id,
-            "serving_route_id": self.serving_route_id,
-            "slot": self.slot,
-            "path_prefix": self.path_prefix,
+            "service_name": self.service_name, "machine": self.machine,
+            "generation": self.generation, "image": self.image, "stack_id": self.stack_id,
+            "workload_id": self.workload_id, "serving_route_id": self.serving_route_id,
+            "slot": self.slot, "path_prefix": self.path_prefix,
             "state_schema_version": self.state_schema_version,
             "deployment_digest": self.deployment_digest,
             "suite_release_sha256": self.suite_release_sha256,
@@ -402,14 +397,10 @@ class LastKnownGood:
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> LastKnownGood:
         return cls(
-            service_name=str(raw["service_name"]),
-            machine=str(raw["machine"]),
-            generation=int(raw["generation"]),
-            image=str(raw["image"]),
-            stack_id=str(raw["stack_id"]),
-            serving_route_id=_opt_str(raw, "serving_route_id"),
-            slot=_opt_str(raw, "slot"),
-            path_prefix=_opt_str(raw, "path_prefix"),
+            service_name=str(raw["service_name"]), machine=str(raw["machine"]),
+            generation=int(raw["generation"]), image=str(raw["image"]),
+            stack_id=str(raw["stack_id"]), serving_route_id=_opt_str(raw, "serving_route_id"),
+            slot=_opt_str(raw, "slot"), path_prefix=_opt_str(raw, "path_prefix"),
             state_schema_version=int(raw["state_schema_version"]),
             workload_id=str(raw.get("workload_id", "")),
             deployment_digest=str(raw.get("deployment_digest", "")),
@@ -780,10 +771,23 @@ class ServiceReconcileOutcome:
         }
 
 
+MAX_OBSERVED_HOSTS = MAX_OBSERVED_SERVICES * 2 + MAX_PENDING_RETIREMENTS
+
+
 def _canonical_reconcile_report(payload: Mapping[str, Any]) -> bytes:
-    """Serialize reconcile reports with reconcile-specific observed-service bounds."""
-    canonical({k: v for k, v in payload.items() if k not in ("outcomes", "last_known_good")}, output=True)
+    """Serialize reconcile reports with reconcile-specific observed-service and host bounds."""
+    excluded = ("outcomes", "last_known_good", "host_states")
+    canonical({k: v for k, v in payload.items() if k not in excluded}, output=True)
     _validate_observed_mapping(payload["last_known_good"], label="last_known_good")
+    raw_hosts = payload["host_states"]
+    if not isinstance(raw_hosts, Mapping) or len(raw_hosts) > MAX_OBSERVED_HOSTS:
+        raise PlanError("reconcile report host_states exceed bounds")
+    for host_key, host_val in raw_hosts.items():
+        if (
+            not isinstance(host_key, str) or len(host_key.encode("utf-8")) > 256
+            or not isinstance(host_val, str) or len(host_val.encode("utf-8")) > 256
+        ):
+            raise PlanError("reconcile report host_states entry exceeds bounds")
     raw_outcomes = payload["outcomes"]
     if not isinstance(raw_outcomes, list) or len(raw_outcomes) > MAX_OBSERVED_SERVICES:
         raise PlanError("reconcile report outcomes exceed bounds")

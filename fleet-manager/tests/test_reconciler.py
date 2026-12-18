@@ -1106,7 +1106,7 @@ def test_reconcile_report_as_dict_renders_above_513_last_known_good_entries() ->
     lkg_entries = {
         f"svc-{i:04d}": {
             "service_name": f"svc-{i:04d}",
-            "machine": "offline-node",
+            "machine": f"offline-node-{i:04d}",
             "generation": 1,
             "image": f"ghcr.io/example/svc-{i:04d}@sha256:{'a' * 64}",
             "stack_id": f"stack-svc-{i:04d}",
@@ -1122,6 +1122,7 @@ def test_reconcile_report_as_dict_renders_above_513_last_known_good_entries() ->
         }
         for i in range(520)
     }
+    host_states = {"cde-1": "reachable", **{f"offline-node-{i:04d}": "unreachable" for i in range(520)}}
     report = ReconcileReport(
         status="converged",
         fleet_name="test-fleet",
@@ -1132,7 +1133,7 @@ def test_reconcile_report_as_dict_renders_above_513_last_known_good_entries() ->
         candidate_digest="e" * 64,
         dry_run=False,
         admission_status="admitted",
-        host_states={"cde-1": "reachable"},
+        host_states=host_states,
         outcomes=(
             ServiceReconcileOutcome(
                 service_name="chat",
@@ -1146,6 +1147,7 @@ def test_reconcile_report_as_dict_renders_above_513_last_known_good_entries() ->
     )
     rendered = report.as_dict()
     assert len(rendered["last_known_good"]) == 520
+    assert len(rendered["host_states"]) == 521
     assert len(rendered["canonical_digest"]) == 64
 
 
@@ -1263,6 +1265,254 @@ def test_reconciler_bounded_drain_timeout_budget_forces_exact_target_cutoff_acro
     )
     assert rep4.status == "converged"
     assert ReconcileState.load(state_path).last_known_good["chat"].generation == 3
+
+
+def test_preflight_rejects_signed_release_with_incompatible_protocol_range_before_mutation(
+    tmp_path: Path,
+) -> None:
+    """Signed release with non-overlapping API range or unsupported conduit version fails preflight."""
+    from fleet_manager.suite_release import (
+        build_suite_release_lock,
+        sign_suite_release,
+        verify_suite_release,
+    )
+
+    rel_v1, lock_v1, trusted, priv, pub_b64 = _make_release("v2026.12.1", seed=1)
+    empty_m = compile_manifest_documents(
+        _fleet_docs(release_lock=lock_v1["suite_release_sha256"], services=[])
+    )
+    # Build a validly signed release whose chat service requires API [2, 3] (non-overlapping with [1, 1]).
+    unsigned = {k: v for k, v in copy.deepcopy(rel_v1).items() if k != "signature"}
+    unsigned["release_id"] = "v2026.12.9"
+    unsigned["services"]["services/chat"]["protocol_versions"]["api"] = {"min": 2, "max": 3}
+    key_id = next(iter(trusted))
+    bad_rel = sign_suite_release(unsigned, key_id=key_id, private_key_bytes=priv)
+    bad_lock = build_suite_release_lock(verify_suite_release(bad_rel, trusted_public_keys=trusted))
+    cand_bad = compile_manifest_documents(
+        _fleet_docs(
+            release_lock=bad_lock["suite_release_sha256"],
+            services=[_service_doc("chat", service_ref="services/chat", machine="cde-1")],
+        )
+    )
+    events: list[str] = []
+    gw = FakeGatewayAdapter(events)
+    komodo = FakeKomodoAdapter(events, journal_dir=tmp_path)
+    engine = ReconcileEngine(
+        gateway=gw,
+        komodo=komodo,
+        journal_factory=_journal_factory(tmp_path),
+        state=_admitted_state(empty_m),
+    )
+    with pytest.raises(PlanError, match="API range"):
+        engine.reconcile(
+            candidate_manifest=cand_bad,
+            suite_release=bad_rel,
+            suite_release_lock=bad_lock,
+            trusted_public_keys=trusted,
+            source_revision=REV_2,
+        )
+    assert events == []
+
+
+def test_cross_machine_drain_timeout_with_unreachable_predecessor_commits_forward_and_defers_retirement(
+    tmp_path: Path,
+) -> None:
+    """Cross-machine move with drain timeouts + unreachable predecessor commits forward after budget."""
+    from fleet_manager.reconciler_models import KomodoTimeoutError, ReconcileState
+
+    rel_v1, lock_v1, trusted, priv, pub_b64 = _make_release("v2026.12.1", seed=1)
+    rel_v2, lock_v2, _, _, _ = _make_release("v2026.12.2", seed=2, priv_key=priv, pub_b64=pub_b64)
+    rel_v3, lock_v3, _, _, _ = _make_release("v2026.12.3", seed=3, priv_key=priv, pub_b64=pub_b64)
+    empty_m = compile_manifest_documents(
+        _fleet_docs(release_lock=lock_v1["suite_release_sha256"], services=[])
+    )
+    m_v1 = compile_manifest_documents(
+        _fleet_docs(
+            release_lock=lock_v1["suite_release_sha256"],
+            services=[_service_doc("chat", service_ref="services/chat", machine="cde-1")],
+        )
+    )
+    m_v2 = compile_manifest_documents(
+        _fleet_docs(
+            release_lock=lock_v2["suite_release_sha256"],
+            services=[_service_doc("chat", service_ref="services/chat", machine="cde-2")],
+        )
+    )
+    m_v3 = compile_manifest_documents(
+        _fleet_docs(
+            release_lock=lock_v3["suite_release_sha256"],
+            services=[_service_doc("chat", service_ref="services/chat", machine="cde-2")],
+        )
+    )
+
+    events: list[str] = []
+
+    class _DrainTimeoutGw(FakeGatewayAdapter):
+        def __init__(self, ev: list[str]) -> None:
+            super().__init__(ev)
+            self.fail_drain = False
+
+        def drain_and_fence_predecessor(
+            self, service_name: str, *, predecessor_generation: int | None, active_generation: int
+        ) -> None:
+            if self.fail_drain and service_name == "chat":
+                raise KomodoTimeoutError("drain timeout")
+            super().drain_and_fence_predecessor(
+                service_name,
+                predecessor_generation=predecessor_generation,
+                active_generation=active_generation,
+            )
+
+    state_path = tmp_path / "cross-machine-drain.json"
+    gw = _DrainTimeoutGw(events)
+    komodo = FakeKomodoAdapter(events, journal_dir=tmp_path)
+    jf = _journal_factory(tmp_path)
+
+    # Initial deploy on cde-1.
+    ReconcileEngine(
+        gateway=gw, komodo=komodo, journal_factory=jf,
+        state=_admitted_state(empty_m), state_path=state_path,
+    ).reconcile(
+        candidate_manifest=m_v1, suite_release=rel_v1, suite_release_lock=lock_v1,
+        trusted_public_keys=trusted, source_revision=REV_2,
+    )
+    pred_wid = ReconcileState.load(state_path).last_known_good["chat"].workload_id
+
+    # Move chat to cde-2 while cde-1 is unreachable AND Gateway drain times out.
+    gw.fail_drain = True
+    probe = FakeHostProbe(unreachable={"cde-1"})
+    for expected_attempts in (1, 2):
+        rep = ReconcileEngine(
+            gateway=gw, komodo=komodo, journal_factory=jf,
+            host_probe=probe, state_path=state_path,
+        ).reconcile(
+            candidate_manifest=m_v2, suite_release=rel_v2, suite_release_lock=lock_v2,
+            trusted_public_keys=trusted, source_revision=REV_2,
+        )
+        assert rep.outcomes[0].status == "recovery_pending"
+        assert ReconcileState.load(state_path).active_cutovers["chat"].drain_timeout_attempts == expected_attempts
+
+    # 3rd pass: budget expired on cross-machine move -> commits forward on cde-2 and retains
+    # exact cde-1 predecessor in pending_retirements!
+    rep3 = ReconcileEngine(
+        gateway=gw, komodo=komodo, journal_factory=jf,
+        host_probe=probe, state_path=state_path,
+    ).reconcile(
+        candidate_manifest=m_v2, suite_release=rel_v2, suite_release_lock=lock_v2,
+        trusted_public_keys=trusted, source_revision=REV_2,
+    )
+    assert rep3.status == "converged"
+    assert rep3.outcomes[0].reason == "predecessor-drain-budget-expired-forced-cutoff"
+    saved3 = ReconcileState.load(state_path)
+    assert "chat" not in saved3.active_cutovers
+    assert saved3.last_known_good["chat"].machine == "cde-2"
+    assert any(
+        item.machine == "cde-1" and item.workload_id == pred_wid
+        for item in saved3.pending_retirements
+    )
+
+    # Later desired update (R3 on cde-2) proceeds cleanly.
+    gw.fail_drain = False
+    rep4 = ReconcileEngine(
+        gateway=gw, komodo=komodo, journal_factory=jf,
+        host_probe=probe, state_path=state_path,
+    ).reconcile(
+        candidate_manifest=m_v3, suite_release=rel_v3, suite_release_lock=lock_v3,
+        trusted_public_keys=trusted, source_revision=REV_2,
+    )
+    assert rep4.status == "converged"
+    assert ReconcileState.load(state_path).last_known_good["chat"].generation == 3
+
+
+def test_two_engines_sharing_journal_with_different_state_files_serialize_and_preserve_inflight_candidate(
+    tmp_path: Path,
+) -> None:
+    """Two engines sharing a journal dir with different state files serialize on journal lock & preserve candidate routes."""
+    from fleet_manager.reconciler_approvals import preflight_service
+    from fleet_manager.reconciler_staging import converge_candidate_with_journal
+    from fleet_manager.suite_release import verify_suite_release
+
+    rel_v1, lock_v1, trusted, _priv, _pub = _make_release("v2026.12.1", seed=1)
+    empty_m = compile_manifest_documents(
+        _fleet_docs(release_lock=lock_v1["suite_release_sha256"], services=[])
+    )
+    m_v1 = compile_manifest_documents(
+        _fleet_docs(
+            release_lock=lock_v1["suite_release_sha256"],
+            services=[_service_doc("chat", service_ref="services/chat", machine="cde-1")],
+        )
+    )
+    jf = _journal_factory(tmp_path)
+    state_a = tmp_path / "state-a.json"
+    state_b = tmp_path / "state-b.json"
+    events: list[str] = []
+    gw = FakeGatewayAdapter(events)
+    komodo = FakeKomodoAdapter(events, journal_dir=tmp_path)
+
+    engine_a = ReconcileEngine(
+        gateway=gw, komodo=komodo, journal_factory=jf,
+        state=_admitted_state(empty_m), state_path=state_a,
+    )
+    engine_b = ReconcileEngine(
+        gateway=gw, komodo=komodo, journal_factory=jf,
+        state=_admitted_state(empty_m), state_path=state_b,
+    )
+    # Both engines resolve the SAME shared journal lock path despite different state files.
+    locks_a = set(engine_a._resolve_lifecycle_lock_paths(dry_run=False))
+    locks_b = set(engine_b._resolve_lifecycle_lock_paths(dry_run=False))
+    assert (tmp_path.resolve() / ".reconcile.lock") in (locks_a & locks_b)
+
+    # Even if an engine encounters an already-started duplicate intent in the shared journal,
+    # converge_candidate_with_journal refuses blind retry WITHOUT removing the live candidate route.
+    verified = verify_suite_release(rel_v1, trusted_public_keys=trusted)
+    plan = preflight_service(
+        "chat", m_v1["service_deployments"]["chat"], verified_release=verified, override_compat={}
+    )
+    from fleet_manager.reconciler_models import CandidateRouteSpec
+
+    cand_route_id = gw.stage_candidate_route(
+        CandidateRouteSpec(
+            service_name="chat",
+            machine="cde-1",
+            slot=plan.slot,
+            path_prefix=plan.path_prefix,
+            generation=1,
+            workload_id="chat-gen-1-slot-a",
+            image=plan.image,
+            vault_grants=plan.vault_grants,
+            external_exposure=plan.external_exposure,
+            staging_key="k1",
+        )
+    )
+    journal = jf("cde-1")
+    from fleet_manager.reconciler_journal import (
+        journal_accept_named_external,
+        journal_begin_external,
+        physical_resource_id,
+    )
+    from fleet_manager.reconciler_staging import build_converge_bundle
+
+    resource = physical_resource_id("cde-1", "chat")
+    _, _, intent, _ = build_converge_bundle(
+        plan=plan, verified_release=verified, resource=resource, next_gen=1,
+        candidate_workload_id="chat-gen-1-slot-a", workload_slot="slot-a",
+        candidate_route_id=cand_route_id, prior_lkg=None,
+        authority="fleet-controller", principal="reconciler", account="fleet", staging_key="k1",
+    )
+    journal_accept_named_external(journal, intent, resource=resource)
+    assert journal_begin_external(journal, intent) is True  # Other engine owns in-flight intent!
+
+    cp, outcome = converge_candidate_with_journal(
+        plan=plan, verified_release=verified, resource=resource, next_gen=1,
+        candidate_workload_id="chat-gen-1-slot-a", workload_slot="slot-a",
+        candidate_route_id=cand_route_id, prior_lkg=None,
+        authority="fleet-controller", principal="reconciler", account="fleet", staging_key="k1",
+        state=_admitted_state(empty_m), journal=journal, gateway=gw, komodo=komodo,
+        persist_state=lambda: None, teardown_failed=lambda **_kw: None, recovered_any=False,
+    )
+    assert cp is None and outcome is not None and outcome.status == "refused_blind_retry"
+    assert cand_route_id in gw.candidate_routes
+
 
 
 
