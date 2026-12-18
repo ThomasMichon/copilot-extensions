@@ -17,6 +17,7 @@ from .queue_records import TaskError
 OWNER_PART = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 NONCE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:@-]{0,255}")
 HELD = frozenset({"active", "at-rest"})
+COMPLETE_TASK_OWNERS = "complete-local-task-claim-owners/v1"
 
 
 class ClaimOwnerUnavailable(TaskError):
@@ -86,9 +87,19 @@ class WorktreesWaiterClaims:
                 )
             if result is None or result.returncode == 255:
                 raise ClaimOwnerUnavailable("original workspace owner is unavailable")
+            try:
+                value = json.loads(result.stdout)
+            except ValueError as exc:
+                raise TaskError("original workspace owner returned unqualified evidence") from exc
+            if (
+                args[:2] == ("claims", "owner") and isinstance(value, dict)
+                and value.get("protocol") == COMPLETE_TASK_OWNERS
+                and value.get("complete") is False
+                and value.get("error") == "inventory_unavailable"
+            ):
+                raise ClaimOwnerUnavailable("complete original workspace inventory is unavailable")
             if result.returncode:
                 raise TaskError("original workspace owner did not confirm the requested operation")
-            value = json.loads(result.stdout)
         except (OSError, ValueError, RuntimeError) as exc:
             if isinstance(exc, TaskError):
                 raise
@@ -122,7 +133,7 @@ class WorktreesWaiterClaims:
         )
         matches = response.get("owners")
         if (
-            response.get("protocol") != "complete-local-task-claim-owners/v1"
+            response.get("protocol") != COMPLETE_TASK_OWNERS
             or response.get("complete") is not True
             or response.get("kind") != "task" or response.get("ref") != ref
             or not isinstance(matches, list) or len(matches) != 1

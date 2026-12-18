@@ -59,7 +59,12 @@ def dispatch_claim(verb: str, verb_args: dict[str, Any]) -> dict[str, Any]:
     """Use the existing versioned normal claim writer and resident ensure policy."""
     from . import locks, status_monitor_runtime as monitor, tracking_write
 
-    conditional = verb == "claim_settle" and verb_args.get("release_if_held") is True
+    conditional = verb_args.get("release_if_held", False)
+    if (
+        type(conditional) is not bool
+        or ("release_if_held" in verb_args and verb != "claim_settle")
+    ):
+        return {"error": "rejected", "message": "invalid conditional settlement selector"}
     return tracking_write.dispatch(
         verb, verb_args,
         read_lock_data=lambda: locks.read_lock(monitor._monitor_lock_path()),

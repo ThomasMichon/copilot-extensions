@@ -397,9 +397,9 @@ def test_shutdown_waits_for_the_original_owner_call(
     assert outcome["workspace_claim"] == "released"
 
 
-@pytest.mark.parametrize("complete", [True, False])
+@pytest.mark.parametrize("mode", ["complete", "legacy", "unavailable"])
 def test_worktrees_adapter_requires_complete_owner_inventory(
-    monkeypatch: pytest.MonkeyPatch, complete: bool,
+    monkeypatch: pytest.MonkeyPatch, mode: str,
 ) -> None:
     calls: list[tuple[str, ...]] = []
     binding = {
@@ -415,11 +415,16 @@ def test_worktrees_adapter_requires_complete_owner_inventory(
         if verb == "binding":
             payload = {"claim_binding": binding}
         elif verb == "owner":
+            if mode == "unavailable":
+                return subprocess.CompletedProcess(args, 1, json.dumps({
+                    "protocol": "complete-local-task-claim-owners/v1", "complete": False,
+                    "error": "inventory_unavailable",
+                }))
             payload = {
                 "kind": "task", "ref": "fixture:1",
                 "owners": [{"owner_ref": OWNER, "state": "active"}],
             }
-            if complete:
+            if mode == "complete":
                 payload.update(protocol="complete-local-task-claim-owners/v1", complete=True)
         else:
             payload = {
@@ -432,7 +437,11 @@ def test_worktrees_adapter_requires_complete_owner_inventory(
     monkeypatch.setattr(waiter_claim_owner, "run_agent_worktrees_capture", capture)
     adapter = waiter_claim_owner.WorktreesWaiterClaims()
     owner = ClaimOwner.parse(OWNER)
-    if not complete:
+    if mode == "unavailable":
+        with pytest.raises(ClaimOwnerUnavailable, match="inventory is unavailable"):
+            adapter.observe("host-a", owner, "fixture:1")
+        return
+    if mode == "legacy":
         with pytest.raises(TaskError, match="missing or ambiguous"):
             adapter.observe("host-a", owner, "fixture:1")
         return

@@ -10,6 +10,8 @@ from . import config as cfg
 from . import allocation_link_discovery, output, tracking
 from .tracking_claims import ClaimRef
 
+COMPLETE_TASK_OWNERS = "complete-local-task-claim-owners/v1"
+
 
 def _project_names() -> list[str]:
     try:
@@ -248,19 +250,26 @@ def cmd_claims_owner(args: argparse.Namespace, target: list[str]) -> int:
             )
         try:
             projects = allocation_link_discovery.registered_projects()
-            owners = [
-                _owner_dict(project, record, claim)
-                for project in sorted(projects)
-                for record in allocation_link_discovery.current_records(project)
-                for claim in record.resources
-                if claim.kind == kind and claim.ref == ref
-            ]
+            owners = []
+            for project in sorted(projects):
+                for record in allocation_link_discovery.current_records(project):
+                    for claim in record.resources:
+                        if claim.metadata_opaque:
+                            raise allocation_link_discovery.AllocationDiscoveryError(
+                                "opaque resource claim metadata"
+                            )
+                        if claim.kind == kind and claim.ref == ref:
+                            owners.append(_owner_dict(project, record, claim))
             if not projects or projects != allocation_link_discovery.registered_projects():
                 raise allocation_link_discovery.AllocationDiscoveryError("project registry changed")
         except (OSError, ValueError):
-            return output._json_error("complete local task claim inventory is unavailable")
+            output._json_output({
+                "protocol": COMPLETE_TASK_OWNERS,
+                "complete": False, "error": "inventory_unavailable",
+            })
+            return 1
         output._json_output({
-            "protocol": "complete-local-task-claim-owners/v1",
+            "protocol": COMPLETE_TASK_OWNERS,
             "complete": True, "kind": kind, "ref": ref, "owners": owners,
         })
         return 0

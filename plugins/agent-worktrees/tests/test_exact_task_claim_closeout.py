@@ -8,12 +8,15 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 from machine_transport import detect_platform
 
 from agent_worktrees import (
     allocation_link_discovery,
     claim_history,
+    claims_cli,
     claims_owner,
+    derived_claims_cli,
     resident_recovery,
     tracking,
     tracking_claim_write,
@@ -64,7 +67,32 @@ def test_owner_diagnostic_refuses_a_partly_readable_inventory(
     (other / "bad.yaml").write_text("[broken", encoding="utf-8")
     assert claims_owner.cmd_claims_owner(args, ["task", REF]) != 0
     refused = json.loads(capfd.readouterr().out)
-    assert "owners" not in refused and "inventory is unavailable" in refused["error"]
+    assert "owners" not in refused and refused["error"] == "inventory_unavailable"
+    opaque = yaml.safe_load((tdir / "wt-A.yaml").read_text(encoding="utf-8"))
+    opaque["resources"] = {"unreadable-claim": True}
+    (other / "bad.yaml").write_text(yaml.safe_dump(opaque), encoding="utf-8")
+    [record] = allocation_link_discovery.current_records("other")
+    assert record.resources[0].metadata_opaque
+    assert claims_owner.cmd_claims_owner(args, ["task", REF]) != 0
+    refused = json.loads(capfd.readouterr().out)
+    assert refused["complete"] is False and "owners" not in refused
+
+
+def test_incompatible_owner_and_release_flags_refuse_before_dispatch(
+    monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
+) -> None:
+    def forbidden(*_args: object) -> Any:
+        pytest.fail("conflicting disposition reached derived directory cleanup")
+
+    monkeypatch.setattr(derived_claims_cli, "claims_settle_reclaim", forbidden)
+    assert claims_cli.cmd_claims(argparse.Namespace(
+        target=["settle", REF], reclaim=True, release_if_held=True, json=True,
+    )) == 2
+    assert "--release-if-held" in json.loads(capfd.readouterr().out)["error"]
+    assert claims_cli.cmd_claims(argparse.Namespace(
+        target=["find", "pr"], require_complete=True, json=True,
+    )) == 2
+    assert "--require-complete" in json.loads(capfd.readouterr().out)["error"]
 
 
 @pytest.mark.parametrize("starting", ["active", "at-rest", "abandoned"])
@@ -108,6 +136,9 @@ def test_conditional_release_does_not_use_an_old_or_newly_started_writer(
         return {"error": "fixture writer unavailable"}
 
     monkeypatch.setattr(tracking_write, "dispatch", attest_writer)
+    assert resident_recovery.dispatch_claim(
+        "claim_settle", {"release_if_held": "true"},
+    ).get("error") == "rejected"
     assert resident_recovery.dispatch_claim(
         "claim_settle", {"release_if_held": True},
     ) == {"error": "fixture writer unavailable"}
