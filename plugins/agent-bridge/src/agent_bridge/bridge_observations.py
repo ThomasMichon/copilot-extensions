@@ -144,16 +144,30 @@ def _expected_local_sources(resolver: Any) -> set[str]:
     return expected
 
 
-def _local_entry_matches(entry: Any, resolver: Any, host: str) -> bool:
-    """Accept canonical local key or verified same-substrate raw-hostname fallback."""
+def canonical_local_machine_for_context(
+    raw: str, resolver: Any,
+) -> str | None:
+    """Return canonical local key when a local envelope reports an uncustomized raw hostname."""
+    import json
     from machine_transport.machine_environment import MachineEnvironment
+    from .routes.worktree_reporting import reported_context
 
-    machine = getattr(entry, "machine", None)
-    if machine == host:
-        return True
-    if not isinstance(machine, str) or not machine.strip():
-        return False
-    cand = machine.strip().casefold()
+    host = local_machine(resolver)
+    if host is None:
+        return None
+    try:
+        data = json.loads(raw)
+        context = reported_context(data)
+    except (ValueError, TypeError):
+        return None
+    if context is None:
+        return None
+    execution_machine, rep_host_raw, rep_env_raw = context
+    if execution_machine == host:
+        return host
+    if not (execution_machine.strip() and rep_host_raw.strip() and rep_env_raw.strip()):
+        return None
+    cand = execution_machine.strip().casefold()
     machines = getattr(resolver, "machines", None)
     if isinstance(machines, Mapping):
         foreign = {
@@ -162,14 +176,7 @@ def _local_entry_matches(entry: Any, resolver: Any, host: str) -> bool:
             if isinstance(key, str) and key.strip() and key.strip().casefold() != host.casefold()
         }
         if cand in foreign:
-            return False
-    rep_host_raw = getattr(entry, "reported_hostname", None)
-    rep_env_raw = getattr(entry, "reported_environment", None)
-    if not (
-        isinstance(rep_host_raw, str) and rep_host_raw.strip()
-        and isinstance(rep_env_raw, str) and rep_env_raw.strip()
-    ):
-        return False
+            return None
     rep_host = rep_host_raw.strip().casefold()
     rep_short = rep_host.split(".", 1)[0]
     rep_env = rep_env_raw.strip().casefold()
@@ -178,15 +185,15 @@ def _local_entry_matches(entry: Any, resolver: Any, host: str) -> bool:
         MachineEnvironment(rep_short, rep_env).logical_machine,
     }
     if cand not in expected_fallbacks:
-        return False
+        return None
     local_cfg = getattr(resolver, "_local_machine", None)
     local_env = getattr(resolver, "_local_platform", None) or getattr(
         local_cfg, "execution_platform", None,
     )
     if not isinstance(local_env, str) or not local_env.strip():
-        return False
+        return None
     if rep_env != local_env.strip().casefold():
-        return False
+        return None
     cfg_hostname = getattr(local_cfg, "hostname", None)
     local_host = (
         cfg_hostname.strip().casefold()
@@ -194,14 +201,14 @@ def _local_entry_matches(entry: Any, resolver: Any, host: str) -> bool:
         else socket.gethostname().strip().casefold()
     )
     if not local_host:
-        return False
+        return None
     if rep_host == local_host:
-        return True
+        return host
     # Only collapse to the unqualified short name when at least one side is
     # unqualified; distinct qualified FQDNs sharing a short label never match.
     if "." in rep_host and "." in local_host:
-        return False
-    return rep_short == local_host.split(".", 1)[0]
+        return None
+    return host if rep_short == local_host.split(".", 1)[0] else None
 
 
 def cached_local_worktrees(request: Any, *, warm: bool = True) -> dict[str, Any]:
@@ -232,15 +239,7 @@ def cached_local_worktrees(request: Any, *, warm: bool = True) -> dict[str, Any]
     metadata = cache._refresh.metadata()
     cached = cache.get_all()
     groups = {
-        name: [
-            entry.to_dict() if entry.machine == host else {**entry.to_dict(), "machine": host}
-            for entry in entries
-            if (
-                _local_entry_matches(entry, resolver, host)
-                if name in expected
-                else entry.machine == host
-            )
-        ]
+        name: [entry.to_dict() for entry in entries if entry.machine == host]
         for name, entries in cached.items()
         if name in expected or any(entry.machine == host for entry in entries)
     }
@@ -256,11 +255,7 @@ def cached_local_worktrees(request: Any, *, warm: bool = True) -> dict[str, Any]
         )
         for name in names
     }
-    mismatch = any(
-        not _local_entry_matches(entry, resolver, host)
-        for name in expected
-        for entry in cached.get(name, [])
-    )
+    mismatch = any(entry.machine != host for name in expected for entry in cached.get(name, []))
     catalog_available = not getattr(resolver, "repository_inventory_unavailable", False)
     complete = (
         catalog_available

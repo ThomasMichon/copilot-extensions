@@ -1690,3 +1690,234 @@ async def test_queued_full_crawl_local_read_after_semaphore_admission_wins_over_
     finally:
         release_remote.set()
         await cache.stop()
+
+
+@pytest.mark.asyncio
+async def test_in_flight_recovery_probe_refusal_does_not_overwrite_recovered_local_evidence(
+    metadata_boundary: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import time
+    from agent_bridge import agent_registry
+    from agent_bridge.agent_registry import AgentConfig, AgentResolver
+    from agent_bridge.routes import worktree_refresh, worktrees
+    from agent_bridge.topology import MachineConfig, SshEnvironment
+
+    bound = metadata_boundary
+    state = bound.request.app.state
+    host = "probe-recovery-host"
+    local_machine = MachineConfig(
+        key=host,
+        display_name="Probe Recovery",
+        hostname="PROBE-RECOVERY",
+        execution_platform="windows",
+        ssh_ready=True,
+        ssh_environments=[SshEnvironment(name="windows", alias="probe-recovery", shell="pwsh")],
+    )
+    remote_machine = MachineConfig(
+        key="remote-probe-host",
+        display_name="Remote Probe",
+        hostname="REMOTE-PROBE",
+        execution_platform="linux",
+        ssh_ready=True,
+        ssh_environments=[SshEnvironment(name="linux", alias="remote-probe", shell="bash")],
+    )
+    monkeypatch.setattr(
+        agent_registry, "_detect_local_machine", lambda *_args: (local_machine, "windows"),
+    )
+    resolver = AgentResolver(
+        {
+            "local-demo": AgentConfig(name="local-demo", project="demo-project"),
+            "remote-slow": AgentConfig(
+                name="remote-slow", project="demo-project", host="remote-probe-host",
+            ),
+        },
+        {host: local_machine, "remote-probe-host": remote_machine},
+    )
+    cache = worktrees.WorktreeDiscoveryCache(interval=0)
+    cache.start(resolver)
+    state.resolver = resolver
+    state.worktree_discovery_cache = cache
+
+    local_probing = asyncio.Event()
+    release_local = asyncio.Event()
+    remote_started = asyncio.Event()
+    release_remote = asyncio.Event()
+
+    def payload(machine_key: str, worktree_id: str) -> str:
+        return json.dumps({
+            "version": 1,
+            "ok": True,
+            "contract_version": 1,
+            "reporting_context": {
+                "version": 1, "status": "resolved", "hostname": machine_key.upper(),
+                "machine": machine_key, "environment": "windows", "execution_machine": machine_key,
+            },
+            "projection": {
+                "quality": "current",
+                "observed_at": time.time(),
+                "freshness": {"refreshed_age_s": 0.1, "bound_s": 90.0},
+            },
+            "worktrees": [{
+                "id": worktree_id, "path": f"C:\\work\\{worktree_id}",
+                "status": "active", "session_count": 1,
+                "last_session_id": f"native-{worktree_id}",
+            }],
+        })
+
+    async def fake_local_ex(
+        project: str, args: list[str] | None = None, *, timeout: float | None = None,
+    ) -> tuple[str | None, str]:
+        local_probing.set()
+        await release_local.wait()
+        return payload(host, "recovered-wt"), ""
+
+    async def fake_ssh_ex(
+        host: str | None = None,
+        user: str | None = None,
+        project: str = "",
+        args: list[str] | None = None,
+        *,
+        timeout: float | None = None,
+        ssh_shell: str | None = None,
+    ) -> tuple[str | None, str]:
+        remote_started.set()
+        await release_remote.wait()
+        return payload("remote-probe-host", "remote-wt"), ""
+
+    monkeypatch.setattr(worktrees, "_run_local_ex", fake_local_ex)
+    monkeypatch.setattr(worktrees, "_run_ssh_ex", fake_ssh_ex)
+    monkeypatch.setattr(worktree_refresh, "RETRY_SECONDS", 0.0)
+    try:
+        # Put local-demo in a probe-due cooldown state (retry_at elapsed).
+        admission = cache._refresh._admission("local-demo")
+        admission.retry_at = time.monotonic() - 1.0
+
+        # Start local recovery probe (sets admission.probing=True and pauses at T1).
+        local_task = cache.warm_local_if_stale({"local-demo"})
+        assert local_task is not None
+        await asyncio.wait_for(local_probing.wait(), timeout=2.0)
+        assert admission.probing is True
+
+        # A concurrent fleet crawl hits probing=True refusal (source-circuit-open at T2 > T1)
+        # while waiting on remote-slow.
+        full_task = asyncio.create_task(
+            cache._do_crawl(resolver, classify=False, epoch=cache._refresh.epoch),
+        )
+        await asyncio.wait_for(remote_started.wait(), timeout=2.0)
+
+        # Complete the local recovery probe first (closes the circuit & publishes fresh rows).
+        release_local.set()
+        await asyncio.wait_for(local_task, timeout=2.0)
+        assert not cache._refresh.source_suppressed("local-demo")
+
+        # Now release remote-slow; full_task's buffered source-circuit-open refusal (T2 > T1)
+        # must NOT overwrite the recovered healthy local evidence.
+        release_remote.set()
+        await asyncio.wait_for(full_task, timeout=2.0)
+        after = await inventory(bound.request, local_only=True, project="demo-project")
+        assert after["complete"] is True
+        assert after["sources"]["worktrees"]["freshness"] == "fresh"
+        assert after["sources"]["worktrees"]["completeness"] == "complete"
+        assert after["sources"]["worktrees"]["sources"]["local-demo"]["diagnostic"] is None
+        assert [row["worktree_id"] for row in after["bridges"]] == ["recovered-wt"]
+    finally:
+        release_local.set()
+        release_remote.set()
+        await cache.stop()
+
+
+@pytest.mark.asyncio
+async def test_schema1_worktree_snapshot_preserves_legacy_entry_fields_after_canonicalization(
+    metadata_boundary: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+    from dataclasses import fields as dc_fields
+    from agent_bridge import agent_registry
+    from agent_bridge.agent_registry import AgentConfig, AgentResolver
+    from agent_bridge.bridge_observations import cached_local_worktrees
+    from agent_bridge.loop_governance import LoopGovernance
+    from agent_bridge.routes import worktree_inventory, worktrees
+    from agent_bridge.routes.worktree_entry import WorktreeEntry
+    from agent_bridge.topology import MachineConfig, SshEnvironment
+    from agent_bridge.worktree_runtime import capture_worktrees, restore_worktrees
+
+    bound = metadata_boundary
+    host = "snapshot-host"
+    local_machine = MachineConfig(
+        key=host,
+        display_name="Snapshot Host",
+        hostname="WORKSTATION-SNAP",
+        execution_platform="windows",
+        ssh_ready=True,
+        ssh_environments=[SshEnvironment(name="windows", alias="snapshot-host", shell="pwsh")],
+    )
+    monkeypatch.setattr(
+        agent_registry, "_detect_local_machine", lambda *_args: (local_machine, "windows"),
+    )
+    resolver = AgentResolver(
+        {},
+        {host: local_machine},
+        inventory_sources={
+            "inventory:helper-repo": AgentConfig(
+                name="inventory:helper-repo", project="helper-repo",
+            ),
+        },
+    )
+    governance = LoopGovernance(helper=lambda _checkpoint: {"status": "ready"})
+    cache = worktrees.WorktreeDiscoveryCache(interval=0)
+    cache.start(resolver, governance=governance)
+
+    async def fake_inventory_read(
+        project: str, args: list[str], *, timeout: float | None = None,
+    ) -> tuple[str | None, str]:
+        return json.dumps({
+            "version": 1,
+            "ok": True,
+            "contract_version": 1,
+            "reporting_context": {
+                "version": 1,
+                "status": "resolved",
+                "hostname": "WORKSTATION-SNAP",
+                "machine": "workstation-snap",
+                "environment": "windows",
+                "execution_machine": "workstation-snap",
+            },
+            "projection": {
+                "quality": "current",
+                "observed_at": time.time(),
+                "freshness": {"refreshed_age_s": 0.2, "bound_s": 90.0},
+            },
+            "worktrees": [{
+                "id": "snap-wt",
+                "path": "C:\\work\\snap-wt",
+                "status": "active",
+                "session_count": 1,
+                "last_session_id": "native-snap-wt",
+            }],
+        }), ""
+
+    monkeypatch.setattr(worktree_inventory, "read", fake_inventory_read)
+    try:
+        await cache.crawl(resolver)
+        snapshot = capture_worktrees(cache, resolver, governance)
+        entries_map = snapshot["entries"]
+        assert isinstance(entries_map, dict)
+        entry_dict = entries_map["inventory:helper-repo"][0]
+        assert entry_dict["machine"] == host
+        assert "reported_hostname" not in entry_dict
+        assert "reported_environment" not in entry_dict
+        assert set(entry_dict) == {f.name for f in dc_fields(WorktreeEntry)}
+
+        frozen = restore_worktrees(snapshot, resolver)
+        bound.request.app.state.resolver = resolver
+        bound.request.app.state.worktree_discovery_cache = frozen
+        result = cached_local_worktrees(bound.request, warm=False)
+        assert result["discovery"]["completeness"] == "complete"
+        assert result["discovery"]["diagnostic"] is None
+        assert result["groups"]["inventory:helper-repo"][0]["machine"] == host
+        await frozen.stop()
+    finally:
+        await cache.stop()

@@ -523,6 +523,18 @@ class WorktreeDiscoveryCache:
                     self._passive_unsupported.add(agent_name)
             return passive_raw
 
+        def _canonicalize_local(raw_text: str, entries: list[_WorktreeEntry]) -> list[_WorktreeEntry]:
+            if not is_local or not entries:
+                return entries
+            from ..bridge_observations import canonical_local_machine_for_context
+
+            canonical = canonical_local_machine_for_context(raw_text, resolver)
+            if canonical is not None:
+                for item in entries:
+                    if item.machine != canonical:
+                        item.machine = canonical
+            return entries
+
         async def _execute() -> list[_WorktreeEntry]:
             nonlocal native_success
             used_passive_fallback = False
@@ -543,6 +555,7 @@ class WorktreeDiscoveryCache:
                 observed = _observe_worktree_list(
                     raw, agent_name, fresh=fresh, read_started=read_started, retain=True,
                 )
+                _canonicalize_local(raw, observed)
                 native_success = observed.diagnostic is None and not used_passive_fallback
                 return observed
 
@@ -596,6 +609,7 @@ class WorktreeDiscoveryCache:
             observed = _observe_worktree_list(
                 raw, agent_name, fresh=fresh, read_started=read_started, retain=True,
             )
+            _canonicalize_local(raw, observed)
             native_success = observed.diagnostic is None and not used_passive_fallback
             return observed
 

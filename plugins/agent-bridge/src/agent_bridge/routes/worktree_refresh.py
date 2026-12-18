@@ -655,6 +655,17 @@ class WorktreeRefreshOwner:
                 reason = (
                     str(result) if isinstance(result, DiscoveryReadError) else "source-read-failed"
                 )
+                existing = self.sources.get(name)
+                if (
+                    reason == "source-circuit-open"
+                    and not self.source_suppressed(name)
+                    and existing is not None
+                    and existing.updated is not None
+                    and existing.diagnostic is None
+                ):
+                    # A concurrent recovery probe succeeded and closed the circuit;
+                    # do not replace recovered healthy evidence with an in-flight probe refusal.
+                    continue
                 log.warning(
                     "Worktree discovery failed for %s: %s (%s)",
                     name, reason, type(result).__name__,
