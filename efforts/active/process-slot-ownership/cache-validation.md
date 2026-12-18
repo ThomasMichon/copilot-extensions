@@ -149,7 +149,9 @@ the historical fixtures, whole-value comparisons and runtime stay unchanged.
 
 The corrected Windows run passed **696 cases with four skipped** in 137.09
 seconds. The isolated plugin runner remained under the outer ten-minute test
-supervisor bound and cleanup was verified. The exact files under
+supervisor bound and cleanup was verified. The four skipped cases require a
+native POSIX process group and cannot establish Windows or Linux custody from
+this run. The exact files under
 `plugins/agent-bridge/tests` were:
 
 | Coverage | Test file stems (each prefixed with `test_`) |
