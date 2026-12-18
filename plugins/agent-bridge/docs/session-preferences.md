@@ -38,16 +38,20 @@ their meanings.
 A direct local ACP launch in target-settings mode reads `model`, `effortLevel`,
 and `contextTier` from the execution user's Copilot profile, including an
 absolute launch `COPILOT_HOME` override. It uses the resolved child environment
-and arguments, not the caller's worktree or its settings. This also applies
+and arguments after applying Host environment removals, not the caller's
+worktree or its settings. This also applies
 when a managed caller selects an explicit non-repository directory with isolated
 plugin policy. The local settings read does not require the configured
 executable to provide provenance or a Host attestation.
 
 If the profile is missing or has no model configured, the session can keep its
-native model; any requested model or effort still has to be verified by ACP.
-An unreadable profile is not treated as an unconfigured profile. This path
-does not identify the user or profile of an elevated, remote or opaque
-provider command and does not change launch authorization or workspace custody.
+native model when ACP advertises a current model that can be saved for later
+load. Any requested model or effort still has to be verified by ACP.
+Profile reads are bounded before spawn. An unreadable or malformed profile is
+not treated as unconfigured, even with an explicit request. This path does not
+interpret Worktrees-managed wrappers or identify the user or profile of an
+elevated, remote or opaque provider command. It does not change launch
+authorization or workspace custody.
 
 ## Cross-venue receipt and capability boundary
 

@@ -9,7 +9,7 @@ import time
 from dataclasses import is_dataclass, replace as replace_record
 from typing import TYPE_CHECKING, Any, TypedDict, cast
 
-from agent_remote_driver.session_preferences import client_preferences, execution_settings
+from agent_remote_driver.session_preferences import client_preferences
 from .acp_call_log import launch_stall_details
 from .acp_diagnostics import AcpConnectionClosedError, capture_acp_parse_errors, describe_truncated_child
 from .committed_cleanup import finish_committed
@@ -223,7 +223,7 @@ class _SessionHostConnectionMixin(
             and not (load_session_id or preference_options.get("confirmed_preferences"))
             and type(spawner) is LocalSpawner and target.type == "local"
             and hosted_launch is None and remote_child_argv is None
-            and privileged_session is None and not (
+            and privileged_session is None and not target.uses_worktree_owner and not (
                 target.elevated or target.user or target.spawn_command
                 or target.codespace or target.container
             )
@@ -271,6 +271,19 @@ class _SessionHostConnectionMixin(
             else:
                 child_env = dict(env or {})
                 child_env["AGENT_BRIDGE_SESSION_ID"] = session_id
+            local_preferences = None
+            if read_local_settings:
+                from .local_acp_preferences import local_execution_preferences
+
+                local_preferences = await step("local-preference-resolution", asyncio.wait_for(
+                    asyncio.to_thread(local_execution_preferences, args, child_env),
+                    timeout=self._timeouts.session_start,
+                ))
+                # The actual child environment is authoritative for local
+                # profile choices, including variables removed by the Host.
+                preference_options.update(
+                    local_target_settings=True, launch_preferences={}, provider_intent=False,
+                )
             # Bootstrap the Session Host through the boundary Spawner seam (P2a).
             # The seam is boundary-agnostic: LocalSpawner binds a loopback port
             # directly; CodeSpaceSpawner ships+launches the Host on the CS and
@@ -365,11 +378,7 @@ class _SessionHostConnectionMixin(
                 await streams.aclose()
                 await sock.close()
 
-            receipt = getattr(hello, "preference_receipt", None)
-            if read_local_settings:
-                # This is the ordinary same-user launch plan, not a settings
-                # assertion accepted from a remote Host.
-                receipt = await asyncio.to_thread(execution_settings, args, child_env, spawned.child_pid)
+
                 preference_options["local_target_settings"] = True
             core = _core()
             client = core.AcpClient(
@@ -377,7 +386,10 @@ class _SessionHostConnectionMixin(
                 on_permission=permission_callback,
                 model_override=model,
                 effort_override=effort,
-                target_preferences=receipt,
+                target_preferences=(
+                    local_preferences if local_preferences is not None
+                    else getattr(hello, "preference_receipt", None)
+                ),
                 **preference_options,
             )
             # Surface a mid-session transport drop (loopback socket down, host +

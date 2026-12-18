@@ -162,6 +162,12 @@ class AcpPreferencesMixin:
             desired[_ACP_EFFORT_CONFIG_ID] = self.effort_override
         if target_mode and self.context_override and not preserving:
             desired["context"] = self.context_override
+        if target_mode and self._local_target_settings and receipt.get("status") == "error":
+            self._emit("preference_application", {
+                "status": "error", "requested": desired, "effective": {},
+                "failures": [{"reason": receipt.get("reason", "settings-unavailable")}],
+            })
+            raise PreferenceApplicationError("target-settings error: local profile could not be resolved")
         if not desired and not target_mode:
             if resuming:
                 selected = self._selected_preferences(config_options)
@@ -346,18 +352,14 @@ class AcpPreferencesMixin:
                 item for item in fallbacks
                 if item["config"] in {"model", "reasoning_effort"}
             ]
-            if not desired.get("model") and not allow_native_default:
-                reason = (
-                    "settings-unavailable"
-                    if self._local_target_settings and receipt.get("status") == "error"
-                    else "intent-unavailable"
-                )
-                required_failures.append({"config": "model", "reason": reason})
+            if not desired.get("model"):
+                if not allow_native_default:
+                    required_failures.append({"config": "model", "reason": "intent-unavailable"})
+                elif not effective.get("model"):
+                    required_failures.append({"config": "model", "reason": "native-default-unconfirmed"})
             if required_failures:
                 status = "error" if any(
-                    item["reason"] in {
-                        "rpc-failed", "readback-unavailable", "not-confirmed", "settings-unavailable",
-                    }
+                    item["reason"] in {"rpc-failed", "readback-unavailable", "not-confirmed"}
                     for item in required_failures
                 ) else "unsupported"
                 self._emit("preference_application", {
@@ -368,7 +370,7 @@ class AcpPreferencesMixin:
                     f"target-settings {status}: required model/effort was not verified"
                 )
             self._emit("preference_application", {
-                "status": "applied" if desired else "native-default",
+                "status": "applied" if applied else "unsupported" if desired else "native-default",
                 "requested": desired, "effective": effective,
                 "context_failures": [
                     item for item in fallbacks

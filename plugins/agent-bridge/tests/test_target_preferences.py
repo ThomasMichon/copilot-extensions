@@ -236,11 +236,18 @@ def test_golden_unsealed_settings_are_not_accepted_as_authority() -> None:
     asyncio.run(scenario())
 
 
-def test_connection_propagates_host_authority(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("managed_local", [False, True])
+def test_connection_propagates_host_authority(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, managed_local: bool,
+) -> None:
+    from agent_bridge.session_host.spawner import LocalSpawner
     from agent_bridge.session_host_connection import _SessionHostConnectionMixin
 
-    monkeypatch.setattr("agent_bridge.session_host_connection.execution_settings",
-                        lambda *_: pytest.fail("remote launch must not read the local profile"))
+    monkeypatch.setattr("agent_bridge.local_acp_preferences.local_execution_preferences",
+                        lambda *_: pytest.fail("not an ordinary direct same-user launch"))
+    monkeypatch.setattr("agent_bridge.transport.resolve_local_launch",
+                        AsyncMock(return_value=(["worktree-launch"], str(tmp_path), {})))
+    monkeypatch.setattr("agent_bridge.local_static_preparation.prepare_for_launch", AsyncMock())
 
     class HostConnectionHarness(_SessionHostConnectionMixin):
         _db: MagicMock
@@ -256,7 +263,9 @@ def test_connection_propagates_host_authority(tmp_path: Path, monkeypatch: pytes
         receipt = {"version": 1, "child_pid": 123, "status": "unsupported",
                    "values": {}, "sources": {}}
         spawned = SimpleNamespace(local_port=1, child_pid=123, nonce="nonce", boundary="test")
-        spawner = SimpleNamespace(boundary="test", spawn=AsyncMock(return_value=spawned))
+        spawn = AsyncMock(return_value=spawned)
+        monkeypatch.setattr(LocalSpawner, "spawn", spawn)
+        spawner = LocalSpawner() if managed_local else SimpleNamespace(boundary="test", spawn=spawn)
         sock = SimpleNamespace(attach=AsyncMock(return_value=SimpleNamespace(
             preference_receipt=receipt,
         )), close=AsyncMock())
@@ -274,10 +283,12 @@ def test_connection_propagates_host_authority(tmp_path: Path, monkeypatch: pytes
             patch("agent_bridge.session_manager.AcpClient", return_value=fake_client) as factory,
         ):
             await manager._connect_via_session_host(
-                SpawnTarget(type="local", cwd=str(tmp_path), env={SOURCE_ENV: "target-settings"}),
+                SpawnTarget(type="local", cwd=str(tmp_path), env={SOURCE_ENV: "target-settings"},
+                            project="fixture" if managed_local else None),
                 tracker=MagicMock(), session_id="session", on_acp_event=lambda *_: None,
-                permission_callback=None, spawner=spawner, remote_child_argv=["copilot"],
-                remote_cwd="workspace",
+                permission_callback=None, spawner=spawner,
+                remote_child_argv=None if managed_local else ["copilot"],
+                remote_cwd=None if managed_local else "workspace",
             )
             assert factory.call_args.kwargs["preference_source"] == "target-settings"
             assert factory.call_args.kwargs["target_preferences"] == receipt
@@ -291,6 +302,7 @@ async def test_same_user_isolated_non_repo_launch(
     selection: str, real_process_table: None,
 ) -> None:
     from agent_procutil._interpreter import physical_executable
+    from agent_remote_driver.session_host.child_io import CHILD_ENV_UNSET_ENV
 
     from agent_bridge.session_host import spawner
 
@@ -330,7 +342,8 @@ for line in sys.stdin:
         result = {"protocolVersion": 1, "agentCapabilities": {}}
     elif method == "session/new":
         with Path(audit).open("a", encoding="utf-8") as stream:
-            stream.write(json.dumps([os.getcwd(), params["cwd"]]) + "\\n")
+            stream.write(json.dumps([os.getcwd(), params["cwd"], os.getenv("COPILOT_HOME"),
+                                     os.getenv("COPILOT_MODEL")]) + "\\n")
         result = {"sessionId": "fixture-acp", "configOptions": options()}
     elif method == "session/set_config_option":
         if not (selection == "failed-readback" and params["configId"] == "model"):
@@ -357,10 +370,15 @@ for line in sys.stdin:
     app = SimpleNamespace(state=SimpleNamespace(session_manager=session_manager, agent_resolver=None))
     request = cast(Request, SimpleNamespace(app=app, headers={}))
     explicit = selection == "override"
+    profile_key = "Copilot_Home" if sys.platform == "win32" else "COPILOT_HOME"
     try:
         response = await start_session(StartSessionRequest(
             target_dir=str(target_dir), plugin_policy="isolated",
-            preference_source="target-settings", env={"COPILOT_HOME": str(target_home)},
+            preference_source="target-settings", env={
+                profile_key: str(target_home), "HOME": str(tmp_path),
+                "COPILOT_MODEL": "saved", "COPILOT_OFFLINE": "true",
+                CHILD_ENV_UNSET_ENV: '["COPILOT_MODEL", "COPILOT_OFFLINE"]',
+            },
             caller_session_id="fixture-caller",
             caller_owner_ref="fixture-machine/fixture-project/fixture-worktree",
             copilot_args=["--model=local", "--reasoning-effort=high"] if explicit else None,
@@ -371,8 +389,9 @@ for line in sys.stdin:
         assert response.caller_session_id == "fixture-caller"
         assert session.target.caller_owner_ref == "fixture-machine/fixture-project/fixture-worktree"
         assert session.target.worktree_id is None and session.target.plugin_policy == "isolated"
-        cwd, acp_cwd = json.loads(audit.read_text(encoding="utf-8"))
+        cwd, acp_cwd, home, model_env = json.loads(audit.read_text(encoding="utf-8"))
         assert Path(cwd) == Path(acp_cwd) == target_dir
+        assert Path(home) == target_home and model_env is None
         events = session_manager.db.get_events(response.session_id)
         application = next(event["data"] for event in events
                            if event["event_type"] == "preference_application")
@@ -399,21 +418,61 @@ for line in sys.stdin:
             await asyncio.to_thread(handle.proc.wait, timeout=10)
 
 
-@pytest.mark.parametrize("status", ["missing", "error"])
-def test_local_start_distinguishes_unconfigured_preferences_from_reader_error(status: str) -> None:
+def test_unconfigured_local_profile_requires_a_restorable_native_selection() -> None:
     value, events = client(
-        target_preferences={"status": status, "values": {}}, local_target_settings=True,
+        target_preferences={"status": "missing", "values": {}}, local_target_settings=True,
     )
-    if status == "error":
-        with pytest.raises(PreferenceApplicationError):
-            run(value._apply_model_config(options()))
-    else:
-        run(value._apply_model_config(options()))
-        assert value.confirmed_preferences["model"] == "native"
+    run(value._apply_model_config(options()))
+    assert value.confirmed_preferences["model"] == "native"
+    assert value._preferences_ready
+    assert next(data for kind, data in events if kind == "preference_application")[
+        "status"
+    ] == "native-default"
+    restored, _ = client(confirmed_preferences=value.confirmed_preferences)
+    run(restored._apply_model_config(options(), resuming=True))
+    assert restored._preferences_ready
+
+    value, events = client(
+        target_preferences={"status": "missing", "values": {}}, local_target_settings=True,
+    )
+    with pytest.raises(PreferenceApplicationError):
+        run(value._apply_model_config(options()[1:]))
+    assert not value._preferences_ready
     assert not calls(value)
-    assert value._preferences_ready == (status == "missing")
     application = next(data for kind, data in events if kind == "preference_application")
-    assert application["status"] == ("native-default" if status == "missing" else "error")
+    assert application["failures"][0]["reason"] == "native-default-unconfirmed"
+
+
+def test_unsupported_local_context_is_nonfatal_but_not_applied() -> None:
+    value, events = client(
+        target_preferences={"status": "resolved", "values": {"context": "long_context"}},
+        local_target_settings=True,
+    )
+    run(value._apply_model_config(options()))
+    assert value._preferences_ready and not calls(value)
+    application = next(data for kind, data in events if kind == "preference_application")
+    assert application["status"] == "unsupported"
+    assert application["context_failures"][0]["reason"] == "not-advertised"
+
+
+@pytest.mark.parametrize("invalid", ["malformed", "oversized", "directory"])
+def test_bad_local_profile_is_not_a_default_even_with_an_explicit_model(
+    tmp_path: Path, invalid: str,
+) -> None:
+    from agent_bridge.local_acp_preferences import local_execution_preferences
+
+    settings = tmp_path / "settings.json"
+    if invalid == "directory":
+        settings.mkdir()
+    else:
+        settings.write_bytes(b"{}" + b" " * (256 * 1024) if invalid == "oversized" else b"{")
+    receipt = local_execution_preferences(["copilot"], {"COPILOT_HOME": str(tmp_path)})
+    value, events = client(target_preferences=receipt, local_target_settings=True,
+                           model_override="requested")
+    with pytest.raises(PreferenceApplicationError, match="local profile could not be resolved"):
+        run(value._apply_model_config(options()))
+    assert not value._preferences_ready and not calls(value)
+    assert not any(kind == "preference_selected" for kind, _ in events)
 
 
 def test_unequal_caller_target_and_context_capability(monkeypatch: pytest.MonkeyPatch) -> None:
