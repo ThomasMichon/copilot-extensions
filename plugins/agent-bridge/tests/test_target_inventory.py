@@ -275,8 +275,13 @@ async def test_archive_lookup_reaches_owner_from_bridge_api(
         assert args == ["record", "--worktree-id", "removed-workspace", "--json"]
         return archive_record("removed-workspace", "native-retained"), None
 
-    async def hosts(_state: Any) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-        return [], {"availability": "available"}
+    from agent_bridge.inventory_freshness import Snapshot
+
+    async def hosts(_state: Any) -> tuple[list[dict[str, Any]], dict[str, Any], Snapshot]:
+        evidence = {"availability": "available"}
+        timing = Snapshot(30.0)
+        timing.finish(evidence)
+        return [], evidence, timing
 
     monkeypatch.setattr(target_inventory, "_read_archive_owner", owner)
     monkeypatch.setattr(registered_inventory, "observe_registered_hosts", hosts)

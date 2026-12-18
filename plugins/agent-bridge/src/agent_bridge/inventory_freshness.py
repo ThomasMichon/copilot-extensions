@@ -15,8 +15,10 @@ class Snapshot:
         self.attempted_at = utc_now()
         self.budget = budget
         self.succeeded_at: str | None = None
+        self.finished = False
 
     def finish(self, evidence: dict[str, Any]) -> None:
+        self.finished = True
         if evidence.get("availability") == "available":
             self.succeeded_at = utc_now()
 
@@ -27,9 +29,10 @@ class Snapshot:
             **evidence,
             "authoritative": True,
             **freshness_fields(
-                age=max(0.0, sampled_at - self.started) if self.succeeded_at else None,
+                age=max(0.0, sampled_at - self.started)
+                if self.succeeded_at and evidence.get("availability") == "available" else None,
                 budget=self.budget, last_attempt=self.attempted_at,
                 last_success=self.succeeded_at,
-                in_flight=in_flight, healthy=self.succeeded_at is not None,
+                in_flight=in_flight, healthy=evidence.get("availability") == "available",
             ),
         }

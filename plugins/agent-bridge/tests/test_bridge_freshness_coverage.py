@@ -300,3 +300,45 @@ async def test_advisory_expiry_preserves_reachable_coverage_but_not_strict_absen
         select_bridge(result, "no-such-session")
     assert miss.value.status == 503
     assert not (await fleet_inventory(request, ["host"]))["complete"]
+
+
+@pytest.mark.asyncio
+async def test_late_joiner_keeps_the_shared_host_observation_age(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from collections.abc import Callable
+
+    from agent_bridge import inventory_freshness
+    from agent_bridge.session_host import registered_inventory
+
+    now = 100.0
+    monkeypatch.setattr(inventory_freshness, "time", SimpleNamespace(monotonic=lambda: now))
+    callbacks: list[Callable[[], None]] = []
+    monkeypatch.setattr(registered_inventory, "threading", SimpleNamespace(
+        Thread=lambda *, target, **_kwargs: SimpleNamespace(start=lambda: callbacks.append(target)),
+    ))
+    monkeypatch.setattr(registered_inventory, "registered_hosts", lambda: (
+        [], {"availability": "available"},
+    ))
+    state = SimpleNamespace()
+    tasks = [asyncio.create_task(registered_inventory.observe_registered_hosts(state))]
+    try:
+        await asyncio.sleep(0)
+        now += 31.0
+        tasks.append(asyncio.create_task(registered_inventory.observe_registered_hosts(state)))
+        await asyncio.sleep(0)
+        (publish,) = callbacks
+        publish()
+        joined = await asyncio.gather(*tasks)
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+    reports = [
+        timing.report(evidence, sampled_at=now)
+        for _, evidence, timing in joined
+    ]
+    assert reports[0] == reports[1]
+    assert reports[1]["age_seconds"] == 31.0
+    assert reports[1]["state"] == "exceeded"

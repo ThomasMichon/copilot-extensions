@@ -382,7 +382,6 @@ async def inventory(
     sources: dict[str, Any] = {}
     snapshots = {
         "managed": 30.0,
-        "standalone_session_host": 30.0,
         "session_host": 30.0,
         "extension": OBSERVATION_TTL,
     }
@@ -415,9 +414,10 @@ async def inventory(
 
     from .session_host.registered_inventory import observe_registered_hosts
 
-    start("standalone_session_host")
-    standalone, sources["standalone_session_host"] = await observe_registered_hosts(request.app.state)
-    finish("standalone_session_host")
+    standalone, host_evidence, host_timing = await observe_registered_hosts(request.app.state)
+    sources["standalone_session_host"] = host_evidence
+    if source_freshness:
+        captures["standalone_session_host"] = host_timing
     start("session_host")
     observed_scopes: dict[tuple[int, str], set[str]] = {}
     for item in standalone:
@@ -544,12 +544,10 @@ async def inventory(
             resolver, local_only=local_only, project=archive_project,
         )
         targets.extend(history)
-    host_read = getattr(request.app.state, "_registered_hosts_read", None)
     for name, capture in captures.items():
         sources[name] = capture.report(
             sources[name], sampled_at=sampled_at,
-            in_flight=name == "standalone_session_host"
-            and isinstance(host_read, asyncio.Future) and not host_read.done(),
+            in_flight=not capture.finished,
         )
     return {
         "version": 1, "targets": targets, "sources": sources,
