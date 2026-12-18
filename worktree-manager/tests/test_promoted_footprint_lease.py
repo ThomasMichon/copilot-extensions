@@ -548,7 +548,7 @@ def test_prepare_local_applications_batches_portfolio_forwards_containers_extras
             run_owned=_run_cpe,
         )),
     )
-    with pytest.raises(ValueError, match=r"Local application preparation failed: preparer exited 2 \(ValueError\)"):
+    with pytest.raises(ValueError, match=r"Local application preparation failed \(exit 2\): ValueError: boom"):
         rsp.prepare_local_applications(
             tool, local_folder, names, output, commit="2" * 40, deadline=deadline, extras=extras,
         )
