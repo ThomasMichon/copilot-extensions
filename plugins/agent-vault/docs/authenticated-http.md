@@ -72,6 +72,32 @@ explicitly selected local endpoints.
 | `token` | Authorization with the token scheme | `password` |
 | `bearer` | Authorization with the Bearer scheme | `password` |
 | `basic` | Authorization with a UTF-8 user/password pair encoded as Basic | `username`, `password` |
+| `headers` | Named `X-API-*` credential headers | Mapped to `username` or `password` in the same entry |
+
+For an API that expects a key and secret in separate headers, configure an
+owner-selected binding like this:
+
+```json
+{
+  "url_prefix": "https://api.example.test/v1/",
+  "entry": "API/scoped-actor",
+  "scheme": "headers",
+  "allow_injection": true,
+  "headers": {"X-API-Key": "username", "X-API-Secret": "password"}
+}
+```
+
+This scheme allows one to four case-insensitively distinct `X-API-*` names,
+and requires HTTPS except for a literal loopback address. Each mapped field
+must be nonempty visible ASCII. The caller cannot supply a conflicting
+header. All required fields must resolve before curl starts, and the same
+argument, subprocess environment, and response screening applies to every
+resolved field. Before adding such a binding, verify
+`authenticated-curl-custom-headers-v1` in the executing runtime's
+`invocation-contract --json`; older runtimes reject policy containing this
+scheme. Keep the prior bindings document for rollback. Before downgrading an
+owner, restore compatible policy without the new record; do not activate the
+new document for consumers sharing an owner that does not advertise support.
 
 Basic permits an empty username or password (but not both), supporting API-key
 conventions. With an empty password, the username value is protected as the

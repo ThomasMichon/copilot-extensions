@@ -1572,6 +1572,7 @@ the services it stopped. Ordinary standalone behavior is unchanged.
 | [Architecture](docs/architecture.md) | Service design, API reference, deployment |
 | [Delegated-agent contract](docs/delegation-contract.md) | Current-to-target lifecycle, identity, attention, and idempotency semantics |
 | [Machine Configuration](docs/machine-config.md) | Topology setup -- machines.yaml, agents config |
+| [Federation hub caller credentials](docs/federation-hub-auth.md) | Independent caller admission and private stdin delivery |
 
 ## Skills
 

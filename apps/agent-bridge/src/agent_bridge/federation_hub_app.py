@@ -117,6 +117,9 @@ def run_hub_server(config: FederationHubConfig, *, log_level: str = "info") -> N
 
 
 def _cmd_hub(args: argparse.Namespace) -> None:
+    import os
+    import sys
+
     from .federation_config import FederationHubConfig
 
     overrides: dict[str, Any] = {
@@ -130,27 +133,36 @@ def _cmd_hub(args: argparse.Namespace) -> None:
     }
     if args.allow_insecure_no_auth:
         overrides["allow_insecure_no_auth"] = True
-    cfg = FederationHubConfig.from_env(overrides=overrides)
+    if getattr(args, "credentials_stdin", False):
+        from .federation_hub_credentials import read_hub_credentials
+
+        if (
+            args.caller_token is not None
+            or args.spoke_token is not None
+            or args.allow_insecure_no_auth
+            or any(
+                name in os.environ
+                for name in (
+                    "AGENT_BRIDGE_HUB_CALLER_TOKEN",
+                    "AGENT_BRIDGE_HUB_SPOKE_TOKEN",
+                    "AGENT_BRIDGE_HUB_SPOKE_TOKENS",
+                )
+            )
+        ):
+            raise SystemExit("Hub credential stdin cannot be combined with legacy authentication")
+        try:
+            overrides.update(read_hub_credentials(sys.stdin.buffer))
+            cfg = FederationHubConfig.from_env(overrides=overrides)
+            cfg.validate_auth_ready()
+        except ValueError:
+            raise SystemExit("Hub credential stdin admission refused") from None
+    else:
+        cfg = FederationHubConfig.from_env(overrides=overrides)
     run_hub_server(cfg, log_level=args.log_level)
 
 
 def register_hub_command(sub: argparse._SubParsersAction[Any]) -> None:
-    """Register the ``agent-bridge hub`` CLI subcommand."""
-    hub_p = sub.add_parser(
-        "hub",
-        help="Run agent-bridge in zero-agent federated hub mode",
-    )
-    hub_p.add_argument("--host", default=None, help="Bind address (default: 0.0.0.0)")
-    hub_p.add_argument("--port", type=int, default=None, help="Listen port (default: 9285)")
-    hub_p.add_argument("--hub-id", default=None, help="Logical hub identifier")
-    hub_p.add_argument("--caller-token", default=None, help="Caller auth token (or AGENT_BRIDGE_HUB_CALLER_TOKEN)")
-    hub_p.add_argument("--spoke-token", default=None, help="Spoke auth token (or AGENT_BRIDGE_HUB_SPOKE_TOKEN)")
-    hub_p.add_argument("--heartbeat-timeout", type=float, default=None, help="Spoke stale threshold in seconds")
-    hub_p.add_argument("--disconnect-evict", type=float, default=None, help="Disconnected spoke eviction TTL in seconds")
-    hub_p.add_argument("--log-level", default="info", help="Uvicorn log level")
-    hub_p.add_argument(
-        "--allow-insecure-no-auth",
-        action="store_true",
-        help="Disable token authentication (for isolated local test harnesses only)",
-    )
-    hub_p.set_defaults(func=_cmd_hub)
+    """Retain the original parser import path."""
+    from .federation_hub_cli import register_hub_command as register
+
+    register(sub)
