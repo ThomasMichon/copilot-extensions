@@ -51,8 +51,8 @@ These answer different questions: what to prescribe and what actually loads.
 
 ### Audit and direction
 
-- [ ] Reconcile the mission, guidance ownership and reader paths.
-- [ ] Classify active writers, retained consumers, and replacement paths.
+- [x] Reconcile the mission, guidance ownership and reader paths.
+- [x] Classify active writers, retained consumers, and replacement paths.
   Distinguish removing prose from removing operational side effects.
 
 ### Authoring and review
@@ -61,8 +61,8 @@ These answer different questions: what to prescribe and what actually loads.
 
 ## Validation Plan
 
-- [ ] Trace each reach dimension to an agent entrypoint and a replacement test.
-- [ ] Compare live CLI coverage with the facts a session copy provides and
+- [x] Trace each reach dimension to an agent entrypoint and a replacement test.
+- [x] Compare live CLI coverage with the facts a session copy provides and
   name residual needs, failure behavior and migration evidence.
 - [ ] Check portable and Copilot-specific examples, navigation, skill discovery
   and rule budgets. Preserve existing package formats and user choices.
@@ -76,4 +76,5 @@ references, and make native replacement depend on user-visible equivalence.
 
 ## Journal
 
+- [2026-12-17: Reviewed direction](journal/2026/12.17%20direction.md)
 - [2026-12-17: Source audit and decision matrix](journal/2026/12.17%20source-audit.md)

@@ -1,15 +1,8 @@
 ---
 name: orchestrating-componentization-campaigns
 description: >
-  Runbook for *running* a multi-file module-componentization campaign as a
-  coordinator dispatching background agents -- one isolated worktree and one
-  background sub-agent per file, incremental multi-PR slicing within a file,
-  the "don't race review" merge discipline, detouring around shared
-  repo-wide CI blockers, and long-running-agent monitoring (polling vs.
-  scheduled check-ins). This is the *process/orchestration* layer;
-  `componentizing-modules` is the *mechanical* how-to-split-one-file layer --
-  use both together. Distilled from the `module-componentization-discipline`
-  effort's live sessions.
+  Coordinate an assigned multi-file decomposition campaign across worktrees
+  and reviews. For a single module use componentizing-modules instead.
   Trigger phrases include:
   - 'run the componentization campaign'
   - 'dispatch a slice for this file'

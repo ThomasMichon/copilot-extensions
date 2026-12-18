@@ -1,16 +1,8 @@
 ---
 name: setting-up-release-pipeline
 description: >
-  Stand up (or audit) a tiered dev/main promotion pipeline for a
-  plugin-marketplace or multi-component harness repo, so it can be checked
-  out stably from `main` by passive consumers while accepting continuous
-  contributor work on `dev` -- greenfield ("set up a release pipeline like
-  copilot-extensions"), brownfield ("my repo needs a stable branch for
-  consumers"), or audit ("check our dev/main pipeline for the same
-  misconfigurations copilot-extensions hit"). Routes to and drives the
-  portable dev-main-promotion-pipeline pattern doc: branch roles, ruleset
-  config, the changefile/version-bump/vendoring system, and the generic
-  CONTRIBUTING template.
+  Set up or audit a dev/main promotion pipeline with stable releases,
+  changefiles and validation gates for a marketplace or multi-component repo.
   Trigger phrases include:
   - 'set up a release pipeline'
   - 'dev main pipeline'

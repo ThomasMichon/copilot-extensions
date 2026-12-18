@@ -3,4 +3,4 @@ description: 'Author and review Copilot customizations'
 alwaysApply: true
 ---
 
-[owner: customizing-copilot] Use `authoring-skills`, `defining-subagents` and `reviewing-customizations` for plugin guidance. Keep standing policy in `rules/*.mdc` (`alwaysApply: true`), procedures in skills, and `sessionStart` writers only for computed facts. Retire redundant static writers; no consumer copies. Resolve skill assets from the skill directory, not hook variables.
+[owner: customizing-copilot] Use `authoring-skills`, `defining-subagents`, `installing-plugins` or `reviewing-customizations`. Rules for policy, skills for tasks, CLI reads for current facts, writers for necessary launch evidence. No plugin copies; keep repo safety gates. Resolve assets from the skill directory, not hook variables.

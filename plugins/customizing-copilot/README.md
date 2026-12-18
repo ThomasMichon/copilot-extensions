@@ -10,6 +10,15 @@ the plugin; they do **not** require that repo to be registered as an agent
 harness. Some skills teach harness/plugin patterns, but the install itself is
 just plugin enablement.
 
+## Start with the decision
+
+| Reader | First stop |
+|---|---|
+| Using Copilot | `copilot help` for this build, `/env` for loaded components, [plugin activation](skills/installing-plugins/SKILL.md) for scope and verification. |
+| Packaging a capability | [Choose the manifest format](references/plugin-formats.md) before choosing directories. |
+| Writing guidance | [Choose what to expose](skills/authoring-skills/SKILL.md). Describe reach and real constraints; let the agent choose the approach. |
+| Reviewing a change | [Check discovery and behavior](skills/reviewing-customizations/SKILL.md). A shorter prompt that loses access or safety is a regression. |
+
 ## What it does (and how to use it)
 
 Ask for the customization task in natural language (or explicitly mention a
@@ -32,9 +41,9 @@ skill name) and Copilot loads the matching skill:
 | [orchestrating-componentization-campaigns](skills/orchestrating-componentization-campaigns/SKILL.md) | coordinating a multi-file componentization campaign across background agents | Per-file worktree + background-agent dispatch, incremental multi-PR slicing within one file, unblocking a stalled agent, diagnosing/detouring around shared repo-wide CI blockers, and long-running-agent monitoring (direct polling vs. scheduled check-ins) |
 | [evaluating-guidance-changes](skills/evaluating-guidance-changes/SKILL.md) | proving a change to instructions, `AGENTS.md`, a skill, or an agent definition doesn't make the agent worse | Controlled A/B method: fixed sandboxed scenarios with observable gating checks (incl. stop-correctly controls), baseline vs. candidate under identical settings, outcome-based comparison with repetitions and variance, cost limits, unattended-run safety, and recorded provenance |
 
-Each skill supplements the base CLI documentation with this repo's authoring
-patterns, and points at authoritative GitHub Copilot CLI and Anthropic Agent
-Skills documentation where relevant.
+Use Copilot's own documentation for host behavior. Suite conventions may
+be stricter; compatibility with another client is not a requirement to
+adopt its layout or semantics.
 
 ## Choosing a surface: declarative first
 
@@ -99,8 +108,8 @@ Provides:
   temporary local fake provider. Current model settings and a 300-second
   timeout preserve large-harness behavior; raw data and interpretation stay
   local. The tool does not log an existing/shared service or invent provenance.
-- Authoring and diagnostic skills, the bundled `reviewing-customizations` scanner and instruction
-  projection manager, and the cross-platform
+- Authoring and diagnostic skills, the bundled `reviewing-customizations`
+  scanner and the cross-platform
   `installing-plugins/scripts/plugin-activation.py` state helper.
   Inspection distinguishes base and repository-local plugin declarations
   from installed inventory; it does not attest live foreground activation.

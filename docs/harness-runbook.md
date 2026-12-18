@@ -443,38 +443,30 @@ states, concisely:
   not a manual.
 - **Keep ambient guidance with its owner.** Repository identity, irreducible
   local invariants, configuration pointers, and minimal safety/publication
-  fail-safes live here. Generic plugin-owned ambient policy is config-backed and
-  delivered by the owning plugin through a checked-in static pointer plus an
-  output-free `sessionStart` writer that renders a concise context kernel into
-  that exact session's guidance file; detailed procedures live in on-demand
-  skills. A one-shot skill body decays,
-  but copying wholesale plugin policy into `AGENTS.md` creates a second owner.
-  Follow `docs/patterns/session-scoped-dynamic-guidance.md`.
-- **Preserve launch-path fallbacks.** Some headless/cloud paths do not load
-  plugin hooks. Keep critical static fail-safes on those paths even after
-  plugin-owned injection exists.
+  fail-safes live here. Each plugin ships a short native rule with its purpose
+  and expected CLI or skill. Prefer a scoped owner query for current facts.
+  Reserve [session files](patterns/session-scoped-dynamic-guidance.md) for
+  indispensable launch evidence. Verify safety on hookless paths without
+  copying plugin policy into the repository. A repository's own minimal
+  safety and publication gates are not projections. Keep them where plugins
+  can be absent; block removal without equivalent verified protection.
 
 Keep it **voice-neutral** unless the operator explicitly wants personality
 (unopinionated seam #7).
 
 ### Connective-tissue skills (`.github/skills/`)
 
-Thin, repo-local skills that stitch generic capability to local reality. Common
-kinds:
+Add a local skill only when the binding changes a decision or procedure.
+Use a related-repo narrative for ownership, a registry for machines, an
+addendum for placement conventions and the client's help for syntax.
+For example, a list of machines is not a skill. Choosing a safe venue
+when a host is unavailable can be one. State the inputs, boundaries and
+checkable result; leave strategy open where multiple approaches are valid.
 
-- **Repo redirect / narrative pointers** — a thin trigger-skill per related
-  repo that routes to its narrative (substance stays in the narrative, per
-  Phase 3).
-- **Machine/context skills** — one per machine the harness runs on (hardware,
-  paths, local scope), loaded on demand.
-- **Binding addenda** — the short efforts/visions repo addenda (Phase 7) that
-  specialize the generic pattern to this repo.
-- **Domain glue** — any repo-specific convention worth a trigger phrase.
-
-Author these with the **`customizing-copilot:authoring-skills`** skill (SKILL.md frontmatter,
-folder convention, validation checklist). Prefer **many small, well-triggered
-skills** over one giant skill — but only add a skill when a real trigger
-justifies it (mind context budget).
+Use `customizing-copilot:authoring-skills` for the task and
+[plugin formats](../plugins/customizing-copilot/references/plugin-formats.md)
+if the capability must travel. Count discovery metadata as well as the
+invoked body. Check that a smaller prompt has not hidden a necessary route.
 
 > **Knowledge goes into reviewable flows, not agent memory.** Conventions →
 > docs + skills; invariants → an architecture/contract doc; intent → a vision;
@@ -746,8 +738,8 @@ resources only when correction is authorized. Highest-value checks, in order:
    full `services/`/`tools/` suite was replicated into the harness, flag it and
    propose extracting it to a related repo.
 3. **Guidance ownership is coherent** (Phase 4): `AGENTS.md` is a lean map with
-   repository-owned invariants/fail-safes, plugin ambient policy is injected by
-   its owner where supported, and skills contain detailed procedures.
+   repository-owned invariants/fail-safes, short plugin rules expose reach,
+   current facts are queried on demand and skills lead to verifiable outcomes.
 4. **efforts + visions are adopted with addenda** (Phase 7); planning lives in
    `efforts/`, not scattered `docs/plans/*.md`.
 5. **SSH uses aliases, never raw IPs** (Phase 5).
