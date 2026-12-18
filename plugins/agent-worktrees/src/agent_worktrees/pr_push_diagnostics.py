@@ -12,6 +12,7 @@ class PushFailure(Protocol):
     stdout: str
     stderr: str
     returncode: int | None
+    timeout_streams: tuple[str, str] | None
 
 
 _LIMIT = 4096
@@ -22,7 +23,7 @@ _SENSITIVE_KEYS = (
     "authorization", "cookie", "password", "passwd", "token", "secret",
     "api-key", "api_key", "apikey", "credential", "extraheader", "signature",
 )
-_URL = re.compile(r"""(?i)\b[a-z][a-z0-9+.-]*://[^\s<>"]+""")
+_URL = re.compile(r"""([a-zA-Z][a-zA-Z0-9+.-]*)(://[^\s<>"]+)?""")
 _CREDENTIAL = re.compile(
     r"(?i)\b(?:bearer|basic)\s+\S+|"
     r"\b(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]+|"
@@ -52,7 +53,10 @@ def _stream(text: str) -> tuple[str, bool]:
         folded = sensitive or continuation
         if "-----END " in line and "PRIVATE KEY-----" in line:
             private_key = False
-    safe = _CREDENTIAL.sub("[REDACTED]", _URL.sub("[REDACTED URL]", "\n".join(lines))).strip()
+    urls = _URL.sub(
+        lambda match: "[REDACTED URL]" if match.group(2) else match.group(), "\n".join(lines),
+    )
+    safe = _CREDENTIAL.sub("[REDACTED]", urls).strip()
     truncated = len(safe) > _LIMIT
     if truncated:
         marker = "\n[... truncated ...]\n"
@@ -63,16 +67,23 @@ def _stream(text: str) -> tuple[str, bool]:
 
 def source_push_failure(pushed: PushFailure) -> dict[str, object]:
     """Keep both streams, redacting before truncation and legacy error rendering."""
-    stdout, stdout_truncated = _stream(pushed.stdout)
-    stderr, stderr_truncated = _stream(pushed.stderr)
+    timeout_streams = pushed.timeout_streams
+    timed_out = timeout_streams is not None
+    raw_stdout, raw_stderr = timeout_streams if timeout_streams is not None else (pushed.stdout, pushed.stderr)
+    stdout, stdout_truncated = _stream(raw_stdout)
+    stderr, stderr_truncated = _stream(raw_stderr)
     detail = "\n".join(
         f"git ({name}): {value}" for name, value in (("stdout", stdout), ("stderr", stderr)) if value
     )
+    error = detail or "Source push failed"
+    if timed_out:
+        error = "Source push timed out; publication outcome remains unknown.\n" + error
     return {
-        "error": detail or "Source push failed",
+        "error": error,
         "diagnostics": {
             "schema": "agent-worktrees.source-push-diagnostics", "version": 1,
             "stage": "push", "returncode": pushed.returncode,
+            "timed_out": timed_out,
             "stdout": stdout, "stderr": stderr,
             "stdout_truncated": stdout_truncated, "stderr_truncated": stderr_truncated,
         },

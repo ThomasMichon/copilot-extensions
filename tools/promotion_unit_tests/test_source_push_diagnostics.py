@@ -19,10 +19,13 @@ def load(name: str, filename: str) -> ModuleType:
     return module
 
 
-def diagnostics(stdout: str = "", stderr: str = "", returncode: int | None = 1) -> dict[str, Any]:
+def diagnostics(
+    stdout: str = "", stderr: str = "", returncode: int | None = 1,
+    timeout_streams: tuple[str, str] | None = None,
+) -> dict[str, Any]:
     module = load("_source_push_diagnostics", "pr_push_diagnostics.py")
     return cast(dict[str, Any], module.source_push_failure(SimpleNamespace(
-        stdout=stdout, stderr=stderr, returncode=returncode,
+        stdout=stdout, stderr=stderr, returncode=returncode, timeout_streams=timeout_streams,
     )))
 
 
@@ -33,6 +36,7 @@ def test_stdout_failure_survives_stderr_advisory() -> None:
     assert result["diagnostics"] == {
         "schema": "agent-worktrees.source-push-diagnostics", "version": 1,
         "stage": "push", "returncode": 1,
+        "timed_out": False,
         "stdout": "validation: rejected candidate", "stderr": "LFS: advisory",
         "stdout_truncated": False, "stderr_truncated": False,
     }
@@ -127,12 +131,14 @@ def test_transport_timeout_preserves_independent_streams_without_retry(
         )
 
     def push_result(**values: Any) -> SimpleNamespace:
-        return SimpleNamespace(**({"returncode": None, "stdout": "", "stderr": ""} | values))
+        return SimpleNamespace(**({
+            "returncode": None, "stdout": "", "stderr": "", "timeout_streams": None,
+        } | values))
 
     for suffix, attributes in (
         ("git_ops", {"git": fail, "_auth_config_args": lambda *a, **k: [], "PushResult": push_result}),
         ("git_acquisition_budget", {}),
-        ("push_timeout", {"DEFAULT_PUSH_TIMEOUT": 30}),
+        ("push_timeout", {"DEFAULT_PUSH_TIMEOUT": 30, "message": lambda *a: "legacy combined output"}),
         ("github_credentials", {"GitAuthArgs": list}),
     ):
         stub = ModuleType(package + "." + suffix)
@@ -141,13 +147,16 @@ def test_transport_timeout_preserves_independent_streams_without_retry(
         monkeypatch.setitem(sys.modules, stub.__name__, stub)
     transport = load(package + ".transport", "git_push_transport.py")
     pushed = transport.push("origin", "HEAD:refs/heads/fix", cwd=Path("fixture"))
-    result = diagnostics(pushed.stdout, pushed.stderr, pushed.returncode)
+    result = diagnostics(
+        pushed.stdout, pushed.stderr, pushed.returncode, timeout_streams=pushed.timeout_streams,
+    )
     value = result["diagnostics"]
     assert calls == ["push"]
     assert value["returncode"] is None
-    assert "timed out" in value["stderr"]
+    assert value["timed_out"] and "timed out" in result["error"]
+    assert "legacy combined output" not in repr(result)
     if mode == "empty":
-        assert value["stdout"] == "" and not value["stderr_truncated"]
+        assert value["stdout"] == value["stderr"] == "" and not value["stderr_truncated"]
     else:
         assert value["stdout_truncated"] and value["stderr_truncated"]
         assert len(value["stdout"]) <= 4096 and len(value["stderr"]) <= 4096

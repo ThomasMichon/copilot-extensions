@@ -140,13 +140,9 @@ def push(
                     isolated_repository=True,
                 )
         except subprocess.TimeoutExpired as exc:
-            detail = (
-                f"git push timed out after {exc.timeout}s without completing.\n"
-                "The branch may or may not have been pushed; reconcile the remote ref before retrying."
-            )
             return git_ops.PushResult(
-                ok=False, stdout=_partial_output(exc.stdout),
-                stderr=detail + "\n" + _partial_output(exc.stderr),
+                ok=False, stderr=push_timeout.message(exc, timeout),
+                timeout_streams=(_partial_output(exc.stdout), _partial_output(exc.stderr)),
             )
         if result.returncode == 0:
             warning = ""

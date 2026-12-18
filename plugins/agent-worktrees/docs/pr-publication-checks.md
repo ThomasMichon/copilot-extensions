@@ -64,13 +64,13 @@ behavior; do not run a push just to discover diagnostic support.
 
 A failed `pr-push --workspace ...` transport returns an additive `diagnostics`
 object with `schema: agent-worktrees.source-push-diagnostics`, `version: 1`,
-`stage: push`, `returncode`, independent `stdout` / `stderr` strings and
+`stage: push`, `returncode`, `timed_out`, independent `stdout` / `stderr` strings and
 `stdout_truncated` / `stderr_truncated` booleans. The stage names the owning
 push operation, not a proven failing hook or validation task. `returncode`
 is Git's actual exit status when available, otherwise `null` (for example
 when transport admission failed or the process timed out).
-Timeouts preserve separately captured partial streams, with an owning-operation
-timeout notice prepended to stderr; they do not retry the transport.
+Timeouts preserve separately captured partial streams and prepend a timeout
+notice to `error`, not to either captured stream. They do not retry the transport.
 
 Streams are independently redacted before truncation to at most 4,096
 characters each; oversized streams keep their beginning and end. URLs,
