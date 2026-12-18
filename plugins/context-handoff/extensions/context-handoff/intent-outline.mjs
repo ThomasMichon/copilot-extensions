@@ -28,24 +28,28 @@ export function formatIntentOutline(data = {}) {
     || goal.status === "unavailable"
     || goal.status === "oversized";
   const hasLaterHistory = (data.corpus?.count ?? 0) > 1 || Boolean(data.references?.length);
-  const freshSingleInput = !degraded && !canonical && !hasLaterHistory;
+  const fromCurrentSession = Boolean(
+    data.sessionId && firstOperator?.sessionId && firstOperator.sessionId === data.sessionId,
+  );
+  const priorSessionHistory = !canonical && Boolean(firstOperator) && !fromCurrentSession;
+  const freshSingleInput = !degraded && !canonical && !hasLaterHistory && fromCurrentSession;
   const goalLabel = canonical
     ? "source excerpt"
     : degraded
       ? "original request excerpt; current goal unqualified"
-      : hasLaterHistory
-        ? "original request excerpt; later inputs may amend or cancel it"
+      : (hasLaterHistory || priorSessionHistory)
+        ? "original request excerpt; prior or later inputs may amend or cancel it"
         : "original request excerpt";
   const defaultLimits = degraded
     ? "Not summarized; confirm current authorization and holds before affected effects."
     : freshSingleInput
       ? "Not separately summarized; follow the full current request and standard charter/safety gates."
-      : "Not separately summarized; check retained later inputs for amendments or holds before Tier 1 effects.";
+      : "Not separately summarized; check retained inputs for amendments or holds before Tier 1 effects.";
   const defaultObligations = degraded
     ? "Not summarized; do not assume there are no active flows or external responsibilities."
     : "None recorded in this outline; check active worktree or effort state when relevant.";
-  const defaultNextAction = (degraded || hasLaterHistory)
-    ? "Check relevant retained inputs for later amendments, then proceed within your charter."
+  const defaultNextAction = (degraded || hasLaterHistory || priorSessionHistory)
+    ? "Check relevant retained inputs for current intent, then proceed within your charter."
     : "Proceed directly with the current request within your charter.";
   const lines = [
     text

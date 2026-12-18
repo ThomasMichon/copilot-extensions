@@ -443,9 +443,10 @@ test("source locators retain exact whitespace and multiline locators use explici
 test("normal startup outline avoids alarmist authorization-confirmation boilerplate", () => {
   const normal = formatIntentOutline({
     status: "available",
+    sessionId: "s-current",
     goal: { status: "unbound", goal: null },
     corpus: { id: "snapshot", home: "/tmp/intent", count: 1 },
-    page: { records: [{ origin: "operator", text: "Fix the failing parser test." }] },
+    page: { records: [{ origin: "operator", sessionId: "s-current", text: "Fix the failing parser test." }] },
   });
   assert.ok(normal.startsWith("Goal (original request excerpt): Fix the failing parser test."));
   assert.equal(normal.includes("current goal unqualified"), false);
@@ -454,24 +455,35 @@ test("normal startup outline avoids alarmist authorization-confirmation boilerpl
   assert.ok(normal.includes("Proceed directly with the current request within your charter."));
   const longWithTrailingHold = formatIntentOutline({
     status: "available",
+    sessionId: "s-current",
     goal: { status: "unbound", goal: null },
     corpus: { id: "snapshot", home: "/tmp/intent", count: 1 },
-    page: { records: [{ origin: "operator", text: `${"Analyze the layout. ".repeat(40)}HOLD: do not deploy.` }] },
+    page: { records: [{ origin: "operator", sessionId: "s-current", text: `${"Analyze the layout. ".repeat(40)}HOLD: do not deploy.` }] },
   });
   assert.equal(longWithTrailingHold.includes("no separate holds"), false);
   assert.ok(longWithTrailingHold.includes("follow the full current request"));
+  const crossSession = formatIntentOutline({
+    status: "available",
+    sessionId: "s-new",
+    goal: { status: "unbound", goal: null },
+    corpus: { id: "snapshot", home: "/tmp/intent", count: 1 },
+    page: { records: [{ origin: "operator", sessionId: "s-old", text: "Old session objective." }] },
+  });
+  assert.ok(crossSession.includes("prior or later inputs may amend or cancel it"));
+  assert.equal(crossSession.includes("Proceed directly with the current request"), false);
   const multiTurn = formatIntentOutline({
     status: "available",
+    sessionId: "s-current",
     goal: { status: "unbound", goal: null },
     corpus: { id: "snapshot", home: "/tmp/intent", count: 2 },
     page: { records: [
-      { origin: "operator", text: "Publish the package." },
-      { origin: "operator", text: "Cancel publication; keep draft only." },
+      { origin: "operator", sessionId: "s-current", text: "Publish the package." },
+      { origin: "operator", sessionId: "s-current", text: "Cancel publication; keep draft only." },
     ] },
   });
-  assert.ok(multiTurn.includes("later inputs may amend or cancel it"));
+  assert.ok(multiTurn.includes("prior or later inputs may amend or cancel it"));
   assert.equal(multiTurn.includes("Proceed directly with the current request"), false);
-  assert.ok(multiTurn.includes("check retained later inputs for amendments or holds before Tier 1 effects"));
+  assert.ok(multiTurn.includes("check retained inputs for amendments or holds before Tier 1 effects"));
   const emergency = formatIntentOutline({
     status: "cached-unqualified",
     goal: { status: "unqualified", goal: null },

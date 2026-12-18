@@ -100,13 +100,20 @@ No stored record, snapshot or handoff is migrated or deleted.
 Snapshots pin all record hashes. Automatic recovery supplies an outline of at
 most 4,096 UTF-8 bytes (plus the short event wrapper), not a corpus page. It
 starts with one goal paragraph of at most 512 bytes, labelled as a source
-excerpt. Without a canonical Goal, an original operator-request excerpt is
+excerpt. Without a canonical Goal, an original operator-request excerpt from a
+fresh single-input current session stays neutral (telling the agent to follow
+the full current request and standard charter/safety gates rather than emitting
+alarmist authorization boilerplate); when prior-session or multi-turn retained
+inputs exist, the outline notes that prior or later inputs may amend or cancel
+it; and when capture or Goal discovery is degraded (`cached-unqualified`,
+`unavailable`, `incomplete`, `unqualified`, or `oversized`), the excerpt stays
 explicitly unqualified as the current goal. Short limits/holds, live obligations
 and one next action follow, then source pointers with one-line descriptions.
 An effort can supply those short lines through `Authorization Evidence & Limits`
 (or `Scope Approvals`), `Outstanding Background Flows & External State`, and
-`Next Action` sections. Missing summaries remain explicitly unknown; shortened
-lines are not substitutes for the source approval or completion gate.
+`Next Action` sections. Missing summaries are never overstated as confirmed
+absences of holds; shortened lines are not substitutes for the source approval
+or completion gate.
 Single-line locators preserve whitespace exactly. Locators that exceed the
 display budget or contain line breaks use an explicit-facts marker, not a
 modified or truncated path. Explicit facts retain the exact locators.
