@@ -373,6 +373,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         from .install_paths import install_dir
         from .routing_state import ForwardedRouteRefused, skip_forwarded_daemon_start
         from .source_start import _publish_selected_route
+        from zdd import routing
 
         _bound_port = getattr(app.state, "bound_port", cfg.port)
         await asyncio.to_thread(lifecycle_hooks.startup_sweep, config_dir())
@@ -505,10 +506,8 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 await reattach_task
             if published_endpoint is not None and published_endpoint.pid is not None:
                 await asyncio.to_thread(
-                    routing.restore_previous_if_owner,
-                    config_dir(),
-                    pid=published_endpoint.pid,
-                    generation=published_endpoint.generation,
+                    routing.restore_previous_if_owner, config_dir(),
+                    pid=published_endpoint.pid, generation=published_endpoint.generation,
                 )
             await asyncio.to_thread(db.close)
             raise RuntimeError(str(readiness_exception)) from readiness_exception
