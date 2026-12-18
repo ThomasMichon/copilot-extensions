@@ -3,5 +3,5 @@ description: 'Keep role assignments and validation goal-directed'
 alwaysApply: true
 ---
 
-[owner: agent-roles] Skills for assigned roles: `managing-agent-topology`, `monitor-agent-fleet`, `maintain-agent-infrastructure`, `review-pull-requests`, `triage-issue-backlog`, `consolidate-issue-backlog`. No implicit monitoring, messaging or control authority.
+[owner: agent-roles] Prefer the skill matching your assigned role: `managing-agent-topology`, `monitor-agent-fleet`, `maintain-agent-infrastructure`, `review-pull-requests`, `triage-issue-backlog`, `consolidate-issue-backlog`. Confirm scope before acting. No implicit monitoring, messaging or control authority.
 Tie experiments to unmet acceptance criteria and new evidence. Start with the smallest real consumer. On repeated failure isolate the limiting stage; diagnostic runs never waive original checks, limits or review. Save the goal and return action before detours, track unrelated gaps separately and stop polishing once accepted.

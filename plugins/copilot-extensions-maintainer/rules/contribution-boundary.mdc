@@ -3,5 +3,5 @@ description: 'Discover the suite contribution procedure'
 alwaysApply: true
 ---
 
-[owner: copilot-extensions-maintainer] For assigned organization-neutral source work use `contributing-to-copilot-extensions`. Enabling this plugin or approving local repair grants no maintenance or publication authority. Automatic maintenance needs a charter and destinations.
+[owner: copilot-extensions-maintainer] For assigned organization-neutral source work prefer `contributing-to-copilot-extensions`: find or claim the issue, validate the change and follow `CONTRIBUTING.md` through review. Enabling this plugin or approving local repair grants no maintenance or publication authority. Automatic maintenance needs a charter and destinations.
 For an explicitly adopted suite infrastructure-maintainer source-repair extension the skill owns the diagnosis-through-consumer-verification loop.

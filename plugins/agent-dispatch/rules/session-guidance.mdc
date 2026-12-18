@@ -3,5 +3,5 @@ description: 'Discover queued work and task ownership'
 alwaysApply: true
 ---
 
-PATH: `agent-dispatch` manages durable tasks, claims and steering (`list`, `show`, `card show`), not live conversations.
+Prefer `agent-dispatch` on PATH for durable tasks, not live conversations. `list`, `show <id>` and `card show` reveal work and custody. Claim before acting on queued work; `focus` advertises your goal.
 Read `instructions/agent-dispatch/session-guidance.instructions.md` in the already-disclosed session folder if present. Its absence is not an error.

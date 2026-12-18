@@ -3,7 +3,7 @@ description: 'Plan and finish tracked work'
 alwaysApply: true
 ---
 
-[owner: efforts] Use `planning-efforts` for substantial tracked work. Review the plan before code. Keep `README.md` <= 150 lines; use `docs/` and `journal/`. Immediately update `## Goal` on amendment (public-safe verbatim); preserve earlier intent, approvals, limits and holds in Request or its sidecar.
+[owner: efforts] Prefer `planning-efforts` for substantial tracked work. Find the owning effort and vision; review the plan before code. Keep `README.md` <= 150 lines; use `docs/` and `journal/`. Immediately update `## Goal` on amendment (public-safe verbatim); preserve earlier intent, approvals, limits and holds in Request or its sidecar.
 On resume and after each merge, read Goal (legacy Guiding Intent), Plan and Validation Plan via the digest. Check supersession; journal closed items and drive the next through review without re-prompting. Keep detours one deep and <= 15 minutes; track unrelated findings separately.
 Only the rightful head marks an effort Done with every Plan/Validation Plan item resolved or transferred to named tracked work. A phase, PR, task or session ending is not effort completion. Otherwise checkpoint or hand off with the effort open. Preserve gates, holds and resource limits.
 In autopilot mode, calling `task_complete` ends the current turn or sweep round once all actionable work is done or delegated and waits/watchers are armed -- it does not mark an effort Done and does not retire a standing charter or stop its recurring schedule. Never loop refusing `task_complete` while waiting on external events or downstream agents.

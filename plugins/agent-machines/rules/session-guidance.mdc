@@ -3,5 +3,5 @@ description: 'Inspect and reconcile declared machine requirements'
 alwaysApply: true
 ---
 
-PATH: `agent-machines plan` previews desired machine state. Use `restore-machinestate` for authorized reconciliation, not live session discovery.
-In the already-disclosed session folder, use `instructions/agent-machines/session-guidance.instructions.md` if present; otherwise `.local/bin/agent-machines` there or PATH.
+Prefer `agent-machines plan` on PATH to preview desired machine state, `doctor` for layout health. Use `restore-machinestate` for authorized reconciliation, not live session discovery.
+In the already-disclosed session folder use `instructions/agent-machines/session-guidance.instructions.md` if present; fallback `.local/bin/agent-machines` or PATH.
