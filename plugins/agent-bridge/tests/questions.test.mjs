@@ -564,4 +564,66 @@ test("apply rechecks ownership and deadline after persisting before calling nati
   });
   assert.equal(outcome.state, "rejected");
   assert.equal(f.calls.length, 0);
+  // Pre-RPC rejection preserves the still-open pending question for future recovery/answering.
+  assert.equal(f.questions.pending.has("question-1"), true);
+  assert.equal(f.questions.resolved.includes("question-1"), false);
+});
+
+test("journal recovery enforces mode/source exclusions, handles supersession, and respects concurrent closure", async () => {
+  const root = mkdtempSync(join(tmpdir(), "ab-q-edges-"));
+  const sid = "native-edges-1";
+  const dir = join(root, sid);
+  const turnDir = join(dir, "input-request-journal", "turn-latest");
+  mkdirSync(turnDir, { recursive: true });
+  try {
+    // 1. Excluded URL/sourced elicitations in journal are never recovered as answerable.
+    writeFileSync(
+      join(dir, "events.jsonl"),
+      [
+        JSON.stringify({ type: "assistant.turn_start", data: { turnId: "turn-latest" } }),
+        JSON.stringify({ type: "tool.execution_start", data: { toolCallId: "tool-url", toolName: "ask_user", arguments: { message: "Open URL", mode: "url" } } }),
+        JSON.stringify({ type: "tool.execution_start", data: { toolCallId: "tool-sup", toolName: "ask_user", arguments: { message: "Choose" } } }),
+      ].join("\n") + "\n",
+      "utf-8",
+    );
+    writeFileSync(
+      join(turnDir, "req-url.json"),
+      JSON.stringify({ sessionId: sid, requestId: "req-url", toolCallId: "tool-url", kind: "elicitation", mode: "url" }),
+      "utf-8",
+    );
+    // 2. Old sidecar entry for tool-sup is superseded by a newer journal request for the same tool_call_id.
+    writeFileSync(
+      join(dir, PENDING_QUESTIONS_SIDECAR),
+      JSON.stringify({
+        schema_version: 1,
+        session_id: sid,
+        updated_at: (Date.now() - 60_000) / 1000,
+        requests: [{
+          family: "elicitation", request_id: "req-old", tool_call_id: "tool-sup",
+          message: "Choose", requested_schema: null, choices: null, allow_freeform: true,
+          answerable: true, reason: null,
+        }],
+        resolved_request_ids: [],
+      }),
+      "utf-8",
+    );
+    writeFileSync(
+      join(turnDir, "req-new.json"),
+      JSON.stringify({ sessionId: sid, requestId: "req-new", toolCallId: "tool-sup", kind: "elicitation" }),
+      "utf-8",
+    );
+    const superseded = new PendingQuestions({ stateRoot: root });
+    await superseded.ensureHydrated(sid);
+    assert.deepEqual([...superseded.pending.keys()], ["req-new"]);
+    assert.equal(superseded.pending.has("req-url"), false);
+
+    // 3. Tool completion arriving concurrently while hydration is in flight prevents resurrection.
+    const concurrent = new PendingQuestions({ stateRoot: root });
+    const hydrating = concurrent.ensureHydrated(sid);
+    concurrent.observe({ type: "tool.execution_complete", data: { toolCallId: "tool-sup", success: true } }, sid);
+    await hydrating;
+    assert.equal(concurrent.pending.size, 0);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
