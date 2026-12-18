@@ -23,7 +23,7 @@ from single_instance_lease import AlreadyRunningError, SingleInstance
 from zdd import breadcrumb, routing
 from zdd.cutover import CutoverError, CutoverOrchestrator
 
-from . import locks, runtime_monitor_preparation, status_monitor_tokens
+from . import locks, status_monitor_tokens
 from . import status_monitor_recovery_contract as guarded_recovery
 from .status_monitor_drain import DrainTrace
 from .status_monitor_python import direct_monitor_python
@@ -33,7 +33,9 @@ from .status_monitor_health import env_timeout as _env_timeout
 _BIND = "127.0.0.1"
 _READ_TIMEOUT_S = 5.0
 _CUTOVER_LOCK_TIMEOUT_S = 300.0
+PREPARED_PORT_BUSY_EXIT = 75
 _BUSY_SUCCESSOR_PORT = "status monitor successor exited before binding: address already in use"
+_PREPARATION_PROBE_TIMEOUT_S = 0.5
 # Legacy action name retained as a string constant for control-client framing tests;
 # the resident handoff-prompt-receipt handler and backend are retired (#16238).
 RECEIPT_ACTION = "handoff-prompt-receipt"
@@ -545,6 +547,18 @@ def _make_client(base_url: str) -> ControlClient:
     return ControlClient(base_url, config_dir=routing_dir(), timeout=65.0)
 
 
+class _PreparationClient:
+    def __init__(self, client: ControlClient, deadline: float) -> None:
+        self.client = client
+        self.deadline = deadline
+
+    def health(self) -> dict[str, Any]:
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("status-monitor preparation deadline exceeded")
+        return self.client._request("health", total_timeout=min(remaining, _PREPARATION_PROBE_TIMEOUT_S))
+
+
 def _predecessor_health_check(host: str, port: int) -> bool:
     from .status_monitor_health import check_predecessor
 
@@ -835,6 +849,9 @@ def activate_after_update(
         prepared_health = None
         successor_capabilities: set[str] = set()
 
+        def preparation_client(base_url: str) -> _PreparationClient:
+            return _PreparationClient(make_client(base_url), health_deadline)
+
         def spawn(port: int) -> Any:
             nonlocal prepared_health
             handle = spawn_passive(py, port=port)
@@ -845,11 +862,12 @@ def activate_after_update(
                 from .status_monitor_health import prepared_check
 
                 check = prepared_check(
-                    handle, routing_dir(), make_client, supported_capabilities=successor_capabilities,
+                    handle, routing_dir(), preparation_client if sys.platform == "linux" else make_client,
+                    supported_capabilities=successor_capabilities,
                 )
 
                 def check_preparation(host: str, port: int) -> bool:
-                    if sys.platform == "linux" and handle.poll() == runtime_monitor_preparation.PORT_BUSY_EXIT:
+                    if sys.platform == "linux" and handle.poll() == PREPARED_PORT_BUSY_EXIT:
                         raise CutoverError(_BUSY_SUCCESSOR_PORT)
                     return check(host, port)
 

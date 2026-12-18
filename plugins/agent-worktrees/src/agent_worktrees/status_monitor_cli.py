@@ -558,7 +558,7 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
             and error.errno == errno.EADDRINUSE
         ):
             print(f"Status monitor successor could not bind: {error}", file=sys.stderr, flush=True)
-            return preparation.PORT_BUSY_EXIT
+            return status_monitor_cutover.PREPARED_PORT_BUSY_EXIT
         raise
     empty_strikes = 0
     idle_guard = None

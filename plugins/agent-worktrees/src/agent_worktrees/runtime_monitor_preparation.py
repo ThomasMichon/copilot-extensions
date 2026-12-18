@@ -9,7 +9,6 @@ import time
 from zdd import breadcrumb, diagnostics, publication_history, routing
 
 ENV = "AGENT_WORKTREES_MONITOR_PREPARATION"
-PORT_BUSY_EXIT = 75
 CAPABILITY = "status-monitor-passive-cancel-v1"
 ACTION = "cancel-preparation"
 _ATTEMPT = ("pid", "owner_process_start_time", "started_at", "publication_witness", "new_port")
