@@ -37,12 +37,8 @@ def server(
     echo: bool = False,
     status: int = 200,
     bodies: list[bytes] | None = None,
-    methods: list[str] | None = None,
 ) -> Iterator[str]:
     class Handler(BaseHTTPRequestHandler):
-        def do_HEAD(self) -> None:
-            self.do_GET()
-
         def do_POST(self) -> None:
             size = int(self.headers.get("Content-Length", "0"))
             received = self.rfile.read(size)
@@ -51,8 +47,6 @@ def server(
             self.do_GET()
 
         def do_GET(self) -> None:
-            if methods is not None:
-                methods.append(self.command)
             header = self.headers.get("Authorization", "")
             requests.append(header)
             result = header.encode() if echo else body
@@ -61,11 +55,10 @@ def server(
                 self.send_header("Location", location)
             self.send_header("Content-Length", str(len(result)))
             self.end_headers()
-            if self.command != "HEAD":
-                try:
-                    self.wfile.write(result)
-                except (BrokenPipeError, ConnectionResetError):
-                    pass
+            try:
+                self.wfile.write(result)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
 
         def log_message(self, message_format: str, *args: object) -> None:
             pass
@@ -86,8 +79,6 @@ def configure(
     tmp_path: Path,
     url: str,
     scheme: str = "bearer",
-    *,
-    allowed_methods: list[str] | None = None,
 ) -> None:
     path = tmp_path / "bindings.json"
     path.write_text(
@@ -100,7 +91,6 @@ def configure(
                         "entry": "API/service",
                         "scheme": scheme,
                         "allow_injection": True,
-                        **({"allowed_methods": allowed_methods} if allowed_methods else {}),
                     }
                 ],
             }
@@ -170,26 +160,6 @@ def test_system_curl_auth_is_private_and_reaches_only_the_bound_endpoint(
         assert base64.b64decode(observed[0].split(" ", 1)[1]).decode() == "sample-user:" + SECRET
     else:
         assert observed[0].split(" ", 1)[1] == SECRET
-
-
-def test_method_policy_matches_the_wire_method(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    observed: list[str] = []
-    methods: list[str] = []
-    with server(observed, methods=methods) as url:
-        configure(monkeypatch, tmp_path, url, allowed_methods=["GET"])
-        assert cli.main(["curl", "--", url]) == 0
-        assert cli.main(["curl", "--", "-XPOST", "-XGET", url]) == 0
-        assert cli.main(["curl", "--", "--head", "-XGET", url]) == 0
-        assert cli.main(["curl", "--", "--data-raw", "sample", url]) == 2
-        configure(monkeypatch, tmp_path, url, allowed_methods=["HEAD"])
-        assert cli.main(["curl", "--", "--head", url]) == 0
-        configure(monkeypatch, tmp_path, url, allowed_methods=["POST"])
-        assert cli.main(["curl", "--", "--data-raw", "sample", url]) == 0
-    assert methods == ["GET", "GET", "GET", "HEAD", "POST"]
-    assert [header.split(" ", 1)[1] for header in observed] == [SECRET] * 5
 
 
 def test_basic_mixed_unicode_json_echo_never_reaches_stdout(

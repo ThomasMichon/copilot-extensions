@@ -28,12 +28,15 @@ _FIELDS = {"username": "fixture-key-with-distinct-mark", "password": "fixture-se
 _HEADERS = {"X-API-Key": "username", "X-API-Secret": "password"}
 
 
-def _policy(path: Path, url: str, headers: dict[str, str]) -> None:
+def _policy(
+    path: Path, url: str, headers: dict[str, str], *, allowed_methods: list[str] | None = None,
+) -> None:
     path.write_text(json.dumps({
         "version": 1,
         "bindings": [{
             "url_prefix": url, "entry": "API/fixture", "scheme": "headers",
             "allow_injection": True, "headers": headers,
+            **({"allowed_methods": allowed_methods} if allowed_methods is not None else {}),
         }],
     }), encoding="utf-8")
 
@@ -117,7 +120,9 @@ def test_aggregate_header_limit_refuses_before_curl(
     assert value.encode() not in observed.out + observed.err
 
 
-@pytest.mark.parametrize("outcome", ["safe", "echo-key", "echo-secret", "redirect", "missing"])
+@pytest.mark.parametrize("outcome", [
+    "safe", "method-scope", "echo-key", "echo-secret", "redirect", "missing",
+])
 def test_multiple_headers_reach_only_the_bound_target_and_are_never_exposed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsysbinary: pytest.CaptureFixture[bytes],
     caplog: pytest.LogCaptureFixture, outcome: str,
@@ -127,7 +132,7 @@ def test_multiple_headers_reach_only_the_bound_target_and_are_never_exposed(
     except BindingError:
         pytest.skip("native curl unavailable")
 
-    requests: list[tuple[str, str, str]] = []
+    requests: list[tuple[str, str, str, str]] = []
     launched: list[bool] = []
     reads: list[str] = []
     policy = tmp_path / "bindings.json"
@@ -160,9 +165,17 @@ def test_multiple_headers_reach_only_the_bound_target_and_are_never_exposed(
     allowlisted = _HEADERS if outcome != "safe" else {**_HEADERS, "X-API-Extra": "username"}
 
     class Handler(BaseHTTPRequestHandler):
+        def do_HEAD(self) -> None:
+            self.do_GET()
+
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            self.do_GET()
+
         def do_GET(self) -> None:
             requests.append((
-                self.path, self.headers.get("X-API-Key", ""), self.headers.get("X-API-Secret", ""),
+                self.command, self.path,
+                self.headers.get("X-API-Key", ""), self.headers.get("X-API-Secret", ""),
             ))
             payload = {
                 "echo-key": _FIELDS["username"].encode(),
@@ -173,14 +186,16 @@ def test_multiple_headers_reach_only_the_bound_target_and_are_never_exposed(
                 self.send_header("Location", "/elsewhere")
             self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
-            self.wfile.write(payload)
+            if self.command != "HEAD":
+                self.wfile.write(payload)
 
         def log_message(self, _format: str, *args: object) -> None:
             pass
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         origin = f"http://127.0.0.1:{server.server_port}"
-        _policy(policy, origin + "/api", allowlisted)
+        url = origin + "/api"
+        _policy(policy, url, allowlisted, allowed_methods=["GET"] if outcome == "method-scope" else None)
         files = set(tmp_path.iterdir())
         thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         thread.start()
@@ -190,9 +205,18 @@ def test_multiple_headers_reach_only_the_bound_target_and_are_never_exposed(
                 assert cli.main([
                     "curl", "--", "-H", "x-API-EXTRA: supplied", origin + "/api",
                 ]) == 2
+            if outcome == "method-scope":
+                assert cli.main(["curl", "--", "--data-raw", "sample", url]) == 2
             assert not reads and not launched and not requests
             capsysbinary.readouterr()
-            code = cli.main(["curl", "--", origin + "/api"])
+            code = cli.main(["curl", "--", url])
+            if outcome == "method-scope":
+                assert cli.main(["curl", "--", "-XPOST", "-XGET", url]) == 0
+                assert cli.main(["curl", "--", "--head", "-XGET", url]) == 0
+                _policy(policy, url, allowlisted, allowed_methods=["HEAD"])
+                assert cli.main(["curl", "--", "--head", url]) == 0
+                _policy(policy, url, allowlisted, allowed_methods=["POST"])
+                assert cli.main(["curl", "--", "--data-raw", "sample", url]) == 0
         finally:
             server.shutdown()
             thread.join(timeout=5)
@@ -203,7 +227,13 @@ def test_multiple_headers_reach_only_the_bound_target_and_are_never_exposed(
         assert value not in caplog.text
     if outcome == "missing":
         assert code == 2 and not launched and not requests
+    elif outcome == "method-scope":
+        assert code == 0 and launched == [True] * 5
+        assert requests == [
+            (method, "/api", _FIELDS["username"], _FIELDS["password"])
+            for method in ("GET", "GET", "GET", "HEAD", "POST")
+        ]
     else:
-        assert requests == [("/api", _FIELDS["username"], _FIELDS["password"])]
+        assert requests == [("GET", "/api", _FIELDS["username"], _FIELDS["password"])]
         assert launched == [True]
         assert (code, observed.out) == ((0, b"safe response") if outcome == "safe" else (2, b""))
