@@ -458,6 +458,20 @@ test("normal startup outline avoids alarmist authorization-confirmation boilerpl
   });
   assert.ok(emergency.includes("current goal unqualified"));
   assert.ok(emergency.includes("confirm current authorization"));
+  for (const degradedInput of [
+    { status: "available", goal: { status: "unavailable", goal: null } },
+    { status: "available", goal: { status: "oversized", goal: null } },
+    { status: "incomplete", pendingInputs: 1, goal: { status: "unbound", goal: null } },
+    { status: "unavailable", goal: { status: "unbound", goal: null } },
+  ]) {
+    const outline = formatIntentOutline({
+      ...degradedInput,
+      page: { records: [{ origin: "operator", text: "Fix the failing parser test." }] },
+    });
+    assert.ok(outline.includes("current goal unqualified"), JSON.stringify(degradedInput));
+    assert.ok(outline.includes("confirm current authorization"), JSON.stringify(degradedInput));
+    assert.equal(outline.includes("None recorded beyond standard charter"), false, JSON.stringify(degradedInput));
+  }
 });
 
 test("the extension-free payload reader returns the exact pinned continuation page", (t) => {

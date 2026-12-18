@@ -20,17 +20,23 @@ export function formatIntentOutline(data = {}) {
   const canonical = goal.goal || goal.excerpt;
   const text = canonical || firstOperator?.text;
   const recovery = goal.recovery ?? {};
-  const unqualified = data.status === "cached-unqualified" || goal.status === "unqualified";
+  const degraded = data.status === "cached-unqualified"
+    || data.status === "unavailable"
+    || data.status === "incomplete"
+    || Boolean(data.pendingInputs)
+    || goal.status === "unqualified"
+    || goal.status === "unavailable"
+    || goal.status === "oversized";
   const goalLabel = canonical
     ? "source excerpt"
-    : (unqualified ? "original request excerpt; current goal unqualified" : "original request excerpt");
+    : (degraded ? "original request excerpt; current goal unqualified" : "original request excerpt");
   const lines = [
     text
       ? `Goal (${goalLabel}): ${line(text, 512)}`
       : "Goal: Not summarized. Use the source pointers to recover the current objective when needed.",
     "",
-    `Limits/holds: ${line(recovery.limits, 256) || (unqualified ? "Not summarized; confirm current authorization and holds before affected effects." : "None recorded beyond standard charter and safety gates.")}`,
-    `Live obligations: ${line(recovery.obligations, 256) || (unqualified ? "Not summarized; do not assume there are no active flows or external responsibilities." : "None recorded in this outline; check active worktree or effort state when relevant.")}`,
+    `Limits/holds: ${line(recovery.limits, 256) || (degraded ? "Not summarized; confirm current authorization and holds before affected effects." : "None recorded beyond standard charter and safety gates.")}`,
+    `Live obligations: ${line(recovery.obligations, 256) || (degraded ? "Not summarized; do not assume there are no active flows or external responsibilities." : "None recorded in this outline; check active worktree or effort state when relevant.")}`,
     `Next action: ${line(recovery.nextAction, 256) || "Proceed directly with the current request within your charter."}`,
     "",
     "Sources (on demand):",
