@@ -62,7 +62,7 @@ def test_prepared_successor_reports_occupied_control_port(tmp_path: Path) -> Non
         assert not (routing.read_table(directory) or {}).get("active")
 
 
-@pytest.mark.parametrize("outcome", ["retry-succeeds", "retry-collides", "other-exit"])
+@pytest.mark.parametrize("outcome", ["retry-succeeds", "retry-collides", "other-exit", "deadline-exhausted"])
 def test_installer_retry_is_not_blocked_by_silent_occupied_listener(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str,
 ) -> None:
@@ -88,6 +88,9 @@ def test_installer_retry_is_not_blocked_by_silent_occupied_listener(
 
     monkeypatch.setattr(replacement, "prepare", prepare)
     attempts: list[int] = []
+    terminated: list[int] = []
+    clock_offset = 0.0
+    monkeypatch.setattr(cutover, "time", SimpleNamespace(monotonic=lambda: time.monotonic() + clock_offset))
     with socket.socket() as occupied, ExitStack() as servers:
         occupied.bind(("127.0.0.1", 0))
         occupied.listen()
@@ -96,10 +99,11 @@ def test_installer_retry_is_not_blocked_by_silent_occupied_listener(
         next_port = cutover.pick_free_port()
         monkeypatch.setattr(
             cutover, "pick_free_port",
-            lambda: next_port if attempts and outcome == "retry-succeeds" else occupied_port,
+            lambda: next_port if attempts and outcome in {"retry-succeeds", "deadline-exhausted"} else occupied_port,
         )
 
         def spawn(_python: str, *, port: int) -> SimpleNamespace:
+            nonlocal clock_offset
             attempts.append(port)
             pid = 200 + len(attempts)
             if port == occupied_port:
@@ -113,6 +117,10 @@ def test_installer_retry_is_not_blocked_by_silent_occupied_listener(
                     return 1 if outcome == "other-exit" else cutover.PREPARED_PORT_BUSY_EXIT
 
                 return SimpleNamespace(pid=pid, poll=poll, terminate=lambda: None)
+
+            if outcome == "deadline-exhausted":
+                clock_offset = 60.0
+                return SimpleNamespace(pid=pid, poll=lambda: None, terminate=lambda: terminated.append(pid))
 
             published = False
 
@@ -153,3 +161,6 @@ def test_installer_retry_is_not_blocked_by_silent_occupied_listener(
         assert result["committed"] == (outcome == "retry-succeeds"), result
         assert len(attempts) == (1 if outcome == "other-exit" else 2), result
         assert bool((routing.read_table(directory) or {}).get("active")) == result["committed"]
+        if outcome == "deadline-exhausted":
+            assert result["error"] == "status-monitor preparation deadline exceeded"
+            assert terminated == [202]

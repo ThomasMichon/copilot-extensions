@@ -547,15 +547,20 @@ def _make_client(base_url: str) -> ControlClient:
     return ControlClient(base_url, config_dir=routing_dir(), timeout=65.0)
 
 
+def _preparation_remaining(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise CutoverError("status-monitor preparation deadline exceeded")
+    return remaining
+
+
 class _PreparationClient:
     def __init__(self, client: ControlClient, deadline: float) -> None:
         self.client = client
         self.deadline = deadline
 
     def health(self) -> dict[str, Any]:
-        remaining = self.deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError("status-monitor preparation deadline exceeded")
+        remaining = _preparation_remaining(self.deadline)
         return self.client._request("health", total_timeout=min(remaining, _PREPARATION_PROBE_TIMEOUT_S))
 
 
@@ -867,9 +872,14 @@ def activate_after_update(
                 )
 
                 def check_preparation(host: str, port: int) -> bool:
-                    if sys.platform == "linux" and handle.poll() == PREPARED_PORT_BUSY_EXIT:
+                    if sys.platform != "linux":
+                        return check(host, port)
+                    _preparation_remaining(health_deadline)
+                    if handle.poll() == PREPARED_PORT_BUSY_EXIT:
                         raise CutoverError(_BUSY_SUCCESSOR_PORT)
-                    return check(host, port)
+                    ready = check(host, port)
+                    _preparation_remaining(health_deadline)
+                    return ready
 
                 prepared_health = check_preparation
             return handle
