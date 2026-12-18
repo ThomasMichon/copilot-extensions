@@ -112,6 +112,4 @@ authenticated hub/feed in Phase 2.
 
 ## Journal
 
-### 2026-12-17 - Kickoff
-
-- #16765 claims the reporting and subscription work. #16678 and #16760 remain distinct.
+- [2026-12-17 - Kickoff](journal/2026/12.17-kickoff.md)
