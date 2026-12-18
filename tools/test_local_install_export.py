@@ -209,3 +209,12 @@ def test_unsupported_build_metadata_remains_data_only(
     assert (output / "source/apps/demo/pyproject.toml").read_bytes() == metadata.read_bytes()
     assert (output / "source/apps/demo/never_execute.py").read_bytes() == backend.read_bytes()
     assert (output / "source/apps/demo/legacy.whl").read_bytes() == b"development data"
+
+
+def test_selected_project_paths_names_absent_project(repository: tuple[Path, str]) -> None:
+    repo, commit = repository
+    with pytest.raises(
+        ValueError,
+        match=r"selected Python project is absent or not ordinary at the source commit: budget-guidance",
+    ):
+        export.selected_project_paths(repo, commit, ("demo", "budget-guidance"), time.monotonic() + 30)
