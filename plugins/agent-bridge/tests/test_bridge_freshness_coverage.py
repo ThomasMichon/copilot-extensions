@@ -342,3 +342,31 @@ async def test_late_joiner_keeps_the_shared_host_observation_age(
     assert reports[0] == reports[1]
     assert reports[1]["age_seconds"] == 31.0
     assert reports[1]["state"] == "exceeded"
+
+
+@pytest.mark.asyncio
+async def test_answered_reprobe_clears_the_previous_unreachable_cooldown() -> None:
+    offline = True
+    reads = []
+
+    async def remote(host: str) -> dict[str, Any]:
+        reads.append(host)
+        if host == "reprobed":
+            if offline:
+                raise RemoteBridgeError(503, "carrier_unavailable", "unreachable")
+            raise RemoteBridgeError(502, "remote_bridge_error", "malformed inventory")
+        return fresh_report(host)
+
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(
+        resolver=SimpleNamespace(_local_machine=None),
+        remote_operations=SimpleNamespace(bridge_inventory=remote),
+    )))
+    fleet = ["ready", "reprobed"]
+    first = await fleet_inventory(request, fleet, coverage=True)
+    assert first["complete"] and "reprobed" in first["unreachable_hosts"]
+    offline = False
+    await fleet_inventory(request, ["reprobed"], coverage=True)
+    again = await fleet_inventory(request, fleet, coverage=True)
+    assert reads.count("reprobed") == 3
+    assert not again["complete"] and not again["unreachable_hosts"]
+    assert again["sources"]["hosts"]["reprobed"]["reason"] == "remote_bridge_error"

@@ -222,16 +222,19 @@ async def _observe_hosts(
                     if isinstance(error, RemoteBridgeError)
                     else type(error).__name__
                 )
-                if coverage is not None and (
+                answered = (
                     isinstance(error, ValueError)
                     or isinstance(error, RemoteBridgeError) and (
                         error.code in _ANSWERED_ERROR_CODES
                         or error.details.get("bridge_inventory_answered") is True
                     )
-                ):
+                )
+                if coverage is not None and answered:
                     coverage.observe_answer(host)
                 if not local_route and admissions is not None:
-                    if _is_unreachable_error(error):
+                    if answered:
+                        admissions.pop(host, None)
+                    elif _is_unreachable_error(error):
                         _record_host_unreachable(admissions, host, reason)
                     elif claimed_probe and host in admissions:
                         admissions[host].cancel_probe()
