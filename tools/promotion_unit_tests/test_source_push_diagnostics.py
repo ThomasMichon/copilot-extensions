@@ -87,6 +87,22 @@ def test_credentials_never_escape_through_either_stream_or_legacy_error(
     assert "[REDACTED" in result["error"]
 
 
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+@pytest.mark.parametrize("secret", [
+    "remote: Authorization: fixture-header\nremote:  fixture-folded-header",
+    "Authoriz\x9b31mation: fixture-color-header",
+    "Authoriz\x9dterminal title\x9cation: fixture-title-header",
+    '"client_secret":\n"fixture-client-secret"',
+    '"credentials": {\n"value": "fixture-nested-secret"\n}',
+])
+def test_wrapped_and_multiline_credentials_remain_redacted(stream: str, secret: str) -> None:
+    result = diagnostics(
+        stdout=secret if stream == "stdout" else "", stderr=secret if stream == "stderr" else "",
+    )
+    assert "fixture" not in repr(result)
+    assert "[REDACTED" in result["error"]
+
+
 def test_redaction_precedes_independent_stream_bounds() -> None:
     secret_url = "https://example.invalid/" + "a" * 10000 + "?sig=fixture-signature"
     result = diagnostics("first\n" + "x\n" * 5000 + "last", secret_url)

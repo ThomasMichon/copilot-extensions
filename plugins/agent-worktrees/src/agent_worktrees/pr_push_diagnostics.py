@@ -16,7 +16,10 @@ class PushFailure(Protocol):
 
 
 _LIMIT = 4096
-_ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
+_ANSI = re.compile(
+    r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|"
+    r"(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)"
+)
 _CONTROLS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 _ASSIGNMENTS = re.compile(r"""([\w.-]+)(["']?[ \t]*[:=])?""")
 _SENSITIVE_KEYS = (
@@ -31,24 +34,29 @@ _CREDENTIAL = re.compile(
 )
 
 
-def _sensitive(line: str) -> bool:
+def _sensitive(line: str) -> tuple[bool, bool]:
     for token in _ASSIGNMENTS.finditer(line):
         if token.group(2):
             key = token.group(1).lower()
             if key == "sig" or any(name in key for name in _SENSITIVE_KEYS):
-                return True
-    return False
+                value = line[token.end():].strip()
+                return True, not value or value.startswith(("{", "["))
+    return False, False
 
 
 def _stream(text: str) -> tuple[str, bool]:
     text = _CONTROLS.sub("", _ANSI.sub("", text.replace("\r\n", "\n").replace("\r", "\n")))
     lines = []
-    folded = private_key = False
+    folded = private_key = suppress_rest = False
     for line in text.splitlines():
+        payload = line.removeprefix("remote: ")
         if "-----BEGIN " in line and "PRIVATE KEY-----" in line:
             private_key = True
-        sensitive = private_key or _sensitive(line)
-        continuation = folded and bool(line[:1].isspace())
+        sensitive, multiline = _sensitive(payload)
+        # An unfinished secret value has no trustworthy line boundary.
+        suppress_rest = suppress_rest or multiline
+        sensitive = private_key or suppress_rest or sensitive
+        continuation = folded and bool(payload[:1].isspace())
         lines.append("[REDACTED]" if sensitive or continuation else line)
         folded = sensitive or continuation
         if "-----END " in line and "PRIVATE KEY-----" in line:

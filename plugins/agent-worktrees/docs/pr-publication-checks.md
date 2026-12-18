@@ -75,7 +75,10 @@ notice to `error`, not to either captured stream. They do not retry the transpor
 Streams are independently redacted before truncation to at most 4,096
 characters each; oversized streams keep their beginning and end. URLs,
 recognized credential assignments/headers, private-key blocks and long
-opaque values are masked. These are diagnostic excerpts, not raw-log exports
+opaque values are masked. Detection removes ANSI/C1 terminal sequences and
+recognizes Git's `remote: ` wrapper on folded headers. An unfinished or
+structured secret value conservatively masks the rest of that stream.
+These are diagnostic excerpts, not raw-log exports
 or a guarantee that arbitrary application output is safe to publish.
 Review excerpts before sharing them outside their authorized audience.
 The existing `error` string includes both sanitized excerpts for older readers.
