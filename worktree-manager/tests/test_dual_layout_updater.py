@@ -4969,6 +4969,185 @@ def test_guarded_main_non_callable_target_rejected_in_replacement_and_legacy_rol
     assert rolled.restored_slot == legacy_slot_id
 
 
+# ── Review Round 13 regressions (Findings 2–3) ───────────────────────────
+
+
+def test_fork_handoff_preserves_protection_during_parent_exit_and_concurrent_prune(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Round 13 Finding 2: both auto-lease and slot-runner `_after_fork_in_child()` MUST keep
+    inherited protection open until the child's replacement lease is locked, and parent exit
+    during blocked child registration MUST NOT drop/unlink protection while pruning runs."""
+    import importlib.util as _importlib_util
+
+    from worktree_manager import _dual_layout_wheels
+
+    runtime_root = tmp_path / "runtime" / ".agent-dispatch"
+    bin_dir = tmp_path / "bin"
+    v1, v2, v3 = tmp_path / "v1", tmp_path / "v2", tmp_path / "v3"
+    _make_package(v1, "apps/dispatch", name="agent-dispatch", version="1.0.0", marker="v1")
+    _make_package(v2, "apps/dispatch", name="agent-dispatch", version="2.0.0", marker="v2")
+    _make_package(v3, "apps/dispatch", name="agent-dispatch", version="3.0.0", marker="v3")
+
+    r1 = dual_layout.replace_domain_runtime(v1, "agent-dispatch", runtime_root, bin_dir)
+    receipt = dual_layout.read_slot_receipt(r1.slot)
+    assert receipt is not None
+    slot1_python = r1.slot / str(receipt["python_relpath"])
+    site_packages = _dual_layout_wheels.venv_site_packages(slot1_python, root=r1.slot)
+    auto_lease_py = site_packages / "_dual_layout_slot_lease.py"
+    runner_py = r1.slot / str(receipt["runner_relpath"])
+
+    # Upgrade twice so r1 is retired and protected ONLY by live leases!
+    dual_layout.replace_domain_runtime(v2, "agent-dispatch", runtime_root, bin_dir)
+    dual_layout.replace_domain_runtime(v3, "agent-dispatch", runtime_root, bin_dir)
+
+    def _load(name: str, path: Path) -> Any:
+        spec = _importlib_util.spec_from_file_location(name, path)
+        assert spec is not None and spec.loader is not None
+        mod = _importlib_util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    # Case A: Auto-lease module handoff during parent exit + concurrent prune.
+    auto_mod = _load("_test_r13_auto_handoff", auto_lease_py)
+    assert auto_mod._LEASE_STATE is not None
+    p_stream, p_path, p_pid = auto_mod._LEASE_STATE
+    real_acquire = auto_mod._acquire_auto_lease
+    checked_auto: list[bool] = []
+
+    def gated_acquire() -> None:
+        # Inherited lease stream MUST still be open during child registration!
+        assert not p_stream.closed
+        assert p_path.is_file()
+        if sys.platform != "win32":
+            # Simulate parent exiting while child is blocked inside registration:
+            # parent closes its dup fd and probes p_path -> MUST NOT unlink p_path!
+            parent_dup = os.fdopen(os.dup(p_stream.fileno()), "r+b", buffering=0)
+            auto_mod._release_owned_lease(parent_dup, p_path)
+            assert p_path.is_file(), "parent exit unlinked lease still held by fork child!"
+        cleaned_mid = dual_layout.prune_retired_slots(runtime_root)
+        assert r1.slot_id in cleaned_mid.retained and r1.slot.is_dir()
+        checked_auto.append(True)
+        real_acquire()
+
+    monkeypatch.setattr(auto_mod, "_acquire_auto_lease", gated_acquire)
+    monkeypatch.setattr(auto_mod.os, "getpid", lambda: p_pid + 70001)
+    auto_mod._after_fork_in_child()
+    assert checked_auto == [True]
+    assert p_stream.closed, "inherited stream must close after child lease is established"
+    assert not p_path.exists(), "stale parent lease should be cleaned once unheld"
+    assert auto_mod._LEASE_STATE is not None
+    _c_stream, c_path, c_pid = auto_mod._LEASE_STATE
+    assert c_pid == p_pid + 70001 and c_path != p_path and c_path.is_file()
+    cleaned_after_auto = dual_layout.prune_retired_slots(runtime_root)
+    assert r1.slot_id in cleaned_after_auto.retained and r1.slot.is_dir()
+    auto_mod._release_lease()
+    assert not c_path.exists()
+    monkeypatch.undo()
+
+    # Case B: Slot runner `_keeper_lease` handoff during parent exit + concurrent prune.
+    run_mod = _load("_test_r13_runner_handoff", runner_py)
+    real_open = run_mod._open_lease
+    checked_runner: list[bool] = []
+    with run_mod._keeper_lease(r1.slot) as rp_path:
+        entry = run_mod._ACTIVE_LEASES[0]
+        rp_stream = entry[0]
+        rp_pid = entry[2]
+
+        def gated_open(slot: Path) -> Any:
+            assert not rp_stream.closed
+            assert rp_path.is_file()
+            if sys.platform != "win32":
+                parent_dup = os.fdopen(os.dup(rp_stream.fileno()), "r+b", buffering=0)
+                run_mod._release_owned_lease(parent_dup, rp_path)
+                assert rp_path.is_file(), "runner parent exit unlinked lease still held by fork child!"
+            cleaned_mid = dual_layout.prune_retired_slots(runtime_root)
+            assert r1.slot_id in cleaned_mid.retained and r1.slot.is_dir()
+            checked_runner.append(True)
+            return real_open(slot)
+
+        monkeypatch.setattr(run_mod, "_open_lease", gated_open)
+        monkeypatch.setattr(run_mod.os, "getpid", lambda: rp_pid + 70002)
+        run_mod._after_fork_in_child()
+        assert checked_runner == [True]
+        assert rp_stream.closed
+        assert not rp_path.exists()
+        rc_path = entry[1]
+        assert rc_path is not None and rc_path != rp_path and rc_path.is_file()
+        cleaned_after_runner = dual_layout.prune_retired_slots(runtime_root)
+        assert r1.slot_id in cleaned_after_runner.retained and r1.slot.is_dir()
+    assert not rc_path.exists()
+    monkeypatch.undo()
+
+
+def test_standalone_fleet_manager_preserves_command_and_legacy_rollback_module_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Round 13 Finding 3: standalone fleet-manager packages MUST preserve the published
+    `fleet-manager` command name and probe `fleet_manager` (not `agent_fleet_manager`) on
+    legacy rollback."""
+    import hashlib as _hashlib
+    import json as _json
+
+    monkeypatch.delenv("FLEET_MANAGER_ROOT", raising=False)
+    assert dual_layout.command_name_for_domain("fleet-manager") == "fleet-manager"
+    assert dual_layout.legacy_plugin_name("fleet-manager") == "fleet-manager"
+
+    runtime_root = tmp_path / "runtime" / ".fleet-manager"
+    bin_dir = tmp_path / "bin"
+    legacy_slot_id = "1.0.0"
+    legacy_slot = runtime_root / "versions" / legacy_slot_id
+
+    v1_dir = tmp_path / "prepared-fm-v1"
+    _make_package(v1_dir, ".", name="fleet-manager", version="1.0.0", marker="fm-v1")
+    v2_dir = tmp_path / "prepared-fm-v2"
+    _make_package(v2_dir, ".", name="fleet-manager", version="2.0.0", marker="fm-v2")
+
+    # Seed a legacy versioned_runtime 1.0.0 slot for fleet-manager.
+    resolved_v1 = dual_layout.resolve_domain_source(v1_dir, "fleet-manager")
+    assert resolved_v1 is not None
+    _dual_layout_fs.copy_ordinary_tree(resolved_v1.path, legacy_slot)
+    _dual_layout_runtime.build_slot_runtime(
+        legacy_slot, resolved_v1, "fleet-manager", _dual_layout_runtime.host_platform(),
+    )
+    shutil.rmtree(legacy_slot / ".runtime-bootstrap", ignore_errors=True)
+    for hook in (legacy_slot / ".venv").rglob("_dual_layout_slot_lease.*"):
+        hook.unlink()
+    if os.name == "nt":
+        (legacy_slot / ".venv" / "Scripts" / "fleet-manager.cmd").unlink(missing_ok=True)
+    (legacy_slot / "pyproject.toml").unlink()
+    (legacy_slot / dual_layout.COMPLETE_MARKER).write_text(
+        _json.dumps({
+            "version": legacy_slot_id,
+            "completed_at": "2026-01-01T00:00:00Z",
+            "pid": os.getpid(),
+            "payload_hash": _hashlib.sha256(b"fm-v1-1.0.0").hexdigest(),
+        }),
+        encoding="utf-8",
+    )
+    (runtime_root / dual_layout.CURRENT_MARKER).write_text(f"{legacy_slot_id}\n", encoding="utf-8")
+
+    # Upgrade to standalone v2 -> must publish `fleet-manager` (never `agent-fleet-manager`).
+    res2 = dual_layout.replace_domain_runtime(v2_dir, "fleet-manager", runtime_root, bin_dir)
+    assert res2.layout == "standalone"
+    assert res2.domain == "fleet-manager"
+    stub_names = {p.name for p in res2.binstubs}
+    assert "fleet-manager" in stub_names
+    assert not any(name.startswith("agent-fleet-manager") for name in stub_names)
+    proc2 = _run_host_binstub(bin_dir, "fleet-manager")
+    assert proc2.returncode == 0, proc2.stderr
+    assert "fm-v2:2.0.0" in proc2.stdout
+
+    # Roll back to legacy 1.0.0 -> must probe `fleet_manager` and restore cleanly!
+    rolled = dual_layout.rollback_domain_runtime("fleet-manager", runtime_root, bin_dir)
+    assert rolled.restored_slot == legacy_slot_id
+    assert not any(p.name.startswith("agent-fleet-manager") for p in bin_dir.iterdir())
+    proc1 = _run_host_binstub(bin_dir, "fleet-manager")
+    assert proc1.returncode == 0, proc1.stderr
+    assert "fm-v1:1.0.0" in proc1.stdout
+
+
+
 
 
 

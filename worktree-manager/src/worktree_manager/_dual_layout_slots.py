@@ -41,6 +41,7 @@ _NON_AGENT_DOMAINS: frozenset[str] = frozenset({
     "context-handoff",
     "customizing-copilot",
     "efforts",
+    "fleet-manager",
     "harness-knowledge",
     "visions",
     "worktree-manager",

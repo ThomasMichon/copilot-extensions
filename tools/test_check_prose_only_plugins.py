@@ -713,5 +713,45 @@ def test_prose_only_guard_packaged_asset_src_requires_complete_coverage_and_byte
     assert guard.main(["--root", str(tmp_path), "--baseline", str(baseline_path), "--no-base"]) == 0
 
 
+def test_materialize_main_materializes_installer_engine_for_undeclared_app(tmp_path: Path) -> None:
+    """An undeclared app under apps/<name> (absent from root pyproject.toml) MUST still
+    receive materialized installer-engine assets from materialize()."""
+    repo = tmp_path / "repo"
+    shutil.copytree(
+        REPO / "libs/installer-engine",
+        repo / "libs/installer-engine",
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "tests"),
+    )
+    app = repo / "apps/undeclared-demo"
+    (app / "src/undeclared_demo").mkdir(parents=True)
+    (app / "src/undeclared_demo/__init__.py").write_text("DEMO = True\n", encoding="utf-8")
+    (app / "pyproject.toml").write_text(
+        '[project]\nname = "undeclared-demo"\nversion = "0.1.0"\n', encoding="utf-8",
+    )
+    (app / "scripts").mkdir(parents=True)
+    (app / "scripts/install.ps1").write_text(
+        ". (Join-Path $PSScriptRoot '..\\..\\..\\libs\\installer-engine\\installer-engine.ps1')\n",
+        encoding="utf-8",
+    )
+    (app / "scripts/install.sh").write_text(
+        '. "$SCRIPT_DIR/../../../libs/installer-engine/installer-engine.sh"\n',
+        encoding="utf-8",
+    )
+
+    dest = tmp_path / "snapshot"
+    shutil.copytree(repo, dest)
+    log = mm.materialize(dest, canonical_root=repo)
+    assert not any(line.startswith("SKIP") for line in log), log
+    assert (dest / "apps/undeclared-demo/scripts/installer-engine.ps1").is_file()
+    assert (dest / "apps/undeclared-demo/scripts/installer-engine.sh").is_file()
+    assert "../../../libs/installer-engine" not in (
+        dest / "apps/undeclared-demo/scripts/install.sh"
+    ).read_text(encoding="utf-8")
+    assert "..\\..\\..\\libs\\installer-engine" not in (
+        dest / "apps/undeclared-demo/scripts/install.ps1"
+    ).read_text(encoding="utf-8")
+
+
+
 
 

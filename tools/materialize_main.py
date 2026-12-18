@@ -739,13 +739,13 @@ def materialize(
     log.extend(mpiv.materialize(dest, canonical_root=canonical_root))
     log.extend(materialize_launch_wrapper_assets(dest, canonical_root=canonical_root))
 
-    seen_declared: set[str] = set()
-    for source_consumer in declared.values():
-        consumer = dest / source_consumer.relative_to(canonical_root)
-        key = _canonical_path_key(consumer)
-        if key in seen_declared:
+    for consumer in consumers:
+        if not consumer.is_dir():
             continue
-        seen_declared.add(key)
+        source_consumer = canonical_root / consumer.relative_to(dest)
+        if not source_consumer.is_dir():
+            continue
+        key = _canonical_path_key(consumer)
         arguments = {
             "source_consumer_dir": source_consumer, "dest_consumer_dir": consumer,
             "canonical_root": canonical_root, "dest_root": dest,
