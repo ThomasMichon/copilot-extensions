@@ -9,7 +9,7 @@ import time
 from dataclasses import is_dataclass, replace as replace_record
 from typing import TYPE_CHECKING, Any, TypedDict, cast
 
-from agent_remote_driver.session_preferences import client_preferences
+from agent_remote_driver.session_preferences import PreferenceApplicationError, client_preferences
 from .acp_call_log import launch_stall_details
 from .acp_diagnostics import AcpConnectionClosedError, capture_acp_parse_errors, describe_truncated_child
 from .committed_cleanup import finish_committed
@@ -273,12 +273,29 @@ class _SessionHostConnectionMixin(
                 child_env["AGENT_BRIDGE_SESSION_ID"] = session_id
             local_preferences = None
             if read_local_settings:
-                from .local_acp_preferences import local_execution_preferences
+                from .local_acp_preferences import read_local_execution_preferences
 
-                local_preferences = await step("local-preference-resolution", asyncio.wait_for(
-                    asyncio.to_thread(local_execution_preferences, args, child_env),
-                    timeout=self._timeouts.session_start,
+                local_preferences = await step("local-preference-resolution", read_local_execution_preferences(
+                    args, child_env, timeout=self._timeouts.session_start,
                 ))
+                if local_preferences["status"] == "error":
+                    reason = local_preferences["reason"]
+                    on_acp_event("preference_resolution", {
+                        "source": "target-settings", "status": "error", "reason": reason,
+                    })
+                    on_acp_event("preference_application", {
+                        "status": "error", "effective": {},
+                        "requested": {
+                            key: value for key, value in (
+                                ("model", model), ("reasoning_effort", effort),
+                                ("context", preference_options.get("context_override")),
+                            ) if value
+                        },
+                        "failures": [{"reason": reason}],
+                    })
+                    raise PreferenceApplicationError(
+                        f"target-settings error: local profile could not be resolved ({reason})"
+                    )
                 # The actual child environment is authoritative for local
                 # profile choices, including variables removed by the Host.
                 preference_options.update(

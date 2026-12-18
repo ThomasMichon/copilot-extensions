@@ -36,10 +36,10 @@ their meanings.
 ## Ordinary same-user local launches
 
 A direct local ACP launch in target-settings mode reads `model`, `effortLevel`,
-and `contextTier` from the execution user's Copilot profile, including an
-absolute launch `COPILOT_HOME` override. It uses the resolved child environment
-and arguments after applying Host environment removals, not the caller's
-worktree or its settings. This also applies
+and `contextTier` from the effective child home (`HOME` on POSIX, `USERPROFILE`
+or its standard fallback on Windows) unless the launch selects an absolute
+`COPILOT_HOME`. It uses the child environment and arguments after applying
+Host environment removals, not the caller's worktree or its settings. This also applies
 when a managed caller selects an explicit non-repository directory with isolated
 plugin policy. The local settings read does not require the configured
 executable to provide provenance or a Host attestation.
@@ -47,8 +47,8 @@ executable to provide provenance or a Host attestation.
 If the profile is missing or has no model configured, the session can keep its
 native model when ACP advertises a current model that can be saved for later
 load. Any requested model or effort still has to be verified by ACP.
-Profile reads are bounded before spawn. An unreadable or malformed profile is
-not treated as unconfigured, even with an explicit request. This path does not
+Profile reads are bounded before spawn. An unreadable or malformed profile
+refuses launch, even with an explicit request. This path does not
 interpret Worktrees-managed wrappers or identify the user or profile of an
 elevated, remote or opaque provider command. It does not change launch
 authorization or workspace custody.

@@ -6,7 +6,8 @@ import contextlib
 import copy
 import json
 import sys
-from collections.abc import Awaitable
+import threading
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -296,7 +297,7 @@ def test_connection_propagates_host_authority(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("selection", ["settings", "override", "failed-readback"])
+@pytest.mark.parametrize("selection", ["settings", "override", "failed-readback", "bad-settings"])
 async def test_same_user_isolated_non_repo_launch(
     session_manager: SessionManager, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     selection: str, real_process_table: None,
@@ -313,7 +314,8 @@ async def test_same_user_isolated_non_repo_launch(
         path.mkdir()
     (caller_home / "settings.json").write_text('{"model":"saved"}', encoding="utf-8")
     (target_home / "settings.json").write_text(
-        '{"model":"target","effortLevel":"medium"}', encoding="utf-8",
+        "{" if selection == "bad-settings" else '{"model":"target","effortLevel":"medium"}',
+        encoding="utf-8",
     )
     monkeypatch.setenv("COPILOT_HOME", str(caller_home))
     monkeypatch.setenv("COPILOT_EXTENSIONS_TEST_CONTAINED", "1")
@@ -382,19 +384,25 @@ for line in sys.stdin:
             caller_session_id="fixture-caller",
             caller_owner_ref="fixture-machine/fixture-project/fixture-worktree",
             copilot_args=["--model=local", "--reasoning-effort=high"] if explicit else None,
-            model="requested" if explicit else None,
+            model="requested" if explicit or selection == "bad-settings" else None,
         ), request)
         session = session_manager.get_session(response.session_id)
         assert session is not None
         assert response.caller_session_id == "fixture-caller"
         assert session.target.caller_owner_ref == "fixture-machine/fixture-project/fixture-worktree"
         assert session.target.worktree_id is None and session.target.plugin_policy == "isolated"
-        cwd, acp_cwd, home, model_env = json.loads(audit.read_text(encoding="utf-8"))
-        assert Path(cwd) == Path(acp_cwd) == target_dir
-        assert Path(home) == target_home and model_env is None
         events = session_manager.db.get_events(response.session_id)
         application = next(event["data"] for event in events
                            if event["event_type"] == "preference_application")
+        if selection == "bad-settings":
+            assert response.status == SessionStatus.FAILED
+            assert application["status"] == "error"
+            assert application["requested"] == {"model": "requested"}
+            assert not handles and not audit.exists()
+            return
+        cwd, acp_cwd, home, model_env = json.loads(audit.read_text(encoding="utf-8"))
+        assert Path(cwd) == Path(acp_cwd) == target_dir
+        assert Path(home) == target_home and model_env is None
         if selection == "failed-readback":
             assert response.status == SessionStatus.FAILED
             assert application["status"] == "error"
@@ -455,24 +463,59 @@ def test_unsupported_local_context_is_nonfatal_but_not_applied() -> None:
     assert application["context_failures"][0]["reason"] == "not-advertised"
 
 
-@pytest.mark.parametrize("invalid", ["malformed", "oversized", "directory"])
-def test_bad_local_profile_is_not_a_default_even_with_an_explicit_model(
-    tmp_path: Path, invalid: str,
+@pytest.mark.parametrize("invalid", ["oversized", "directory", "broken-link"])
+def test_invalid_local_profile_is_not_missing(
+    tmp_path: Path, invalid: str, native_file_symlink: Callable[[Path, Path], None],
 ) -> None:
     from agent_bridge.local_acp_preferences import local_execution_preferences
 
     settings = tmp_path / "settings.json"
     if invalid == "directory":
         settings.mkdir()
+    elif invalid == "broken-link":
+        native_file_symlink(settings, tmp_path / "absent")
     else:
-        settings.write_bytes(b"{}" + b" " * (256 * 1024) if invalid == "oversized" else b"{")
+        settings.write_bytes(b"{}" + b" " * (256 * 1024))
     receipt = local_execution_preferences(["copilot"], {"COPILOT_HOME": str(tmp_path)})
-    value, events = client(target_preferences=receipt, local_target_settings=True,
-                           model_override="requested")
-    with pytest.raises(PreferenceApplicationError, match="local profile could not be resolved"):
-        run(value._apply_model_config(options()))
-    assert not value._preferences_ready and not calls(value)
-    assert not any(kind == "preference_selected" for kind, _ in events)
+    assert receipt == {"status": "error", "reason": "settings-unavailable"}
+
+
+def test_local_preferences_use_child_home_without_a_profile_override(tmp_path: Path) -> None:
+    from agent_bridge.local_acp_preferences import local_execution_preferences
+
+    profile = tmp_path / ".copilot"
+    profile.mkdir()
+    (profile / "settings.json").write_text('{"model":"target"}', encoding="utf-8")
+    key = "USERPROFILE" if sys.platform == "win32" else "HOME"
+    receipt = local_execution_preferences(["copilot"], {key: str(tmp_path)})
+    assert receipt["values"] == {"model": "target"}
+
+
+@pytest.mark.asyncio
+async def test_timed_out_profile_read_keeps_its_worker_slot(monkeypatch: pytest.MonkeyPatch) -> None:
+    from agent_bridge import local_acp_preferences as preference_reader
+
+    slots = threading.BoundedSemaphore(1)
+    started, release = threading.Event(), threading.Event()
+
+    def blocked_read(*_args: Any) -> dict[str, Any]:
+        assert threading.current_thread().daemon
+        started.set()
+        assert release.wait(5)
+        return {"status": "missing"}
+
+    monkeypatch.setattr(preference_reader, "_READ_SLOTS", slots)
+    monkeypatch.setattr(preference_reader, "local_execution_preferences", blocked_read)
+    read = preference_reader.read_local_execution_preferences
+    try:
+        initial = asyncio.create_task(read(["copilot"], {}, timeout=0.1))
+        assert await asyncio.to_thread(started.wait, 2)
+        assert (await initial)["reason"] == "settings-read-timeout"
+        assert (await read(["copilot"], {}, timeout=1))["reason"] == "settings-read-busy"
+    finally:
+        release.set()
+        assert await asyncio.to_thread(slots.acquire, True, 2)
+        slots.release()
 
 
 def test_unequal_caller_target_and_context_capability(monkeypatch: pytest.MonkeyPatch) -> None:

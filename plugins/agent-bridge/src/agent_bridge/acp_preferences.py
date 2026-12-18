@@ -162,12 +162,6 @@ class AcpPreferencesMixin:
             desired[_ACP_EFFORT_CONFIG_ID] = self.effort_override
         if target_mode and self.context_override and not preserving:
             desired["context"] = self.context_override
-        if target_mode and self._local_target_settings and receipt.get("status") == "error":
-            self._emit("preference_application", {
-                "status": "error", "requested": desired, "effective": {},
-                "failures": [{"reason": receipt.get("reason", "settings-unavailable")}],
-            })
-            raise PreferenceApplicationError("target-settings error: local profile could not be resolved")
         if not desired and not target_mode:
             if resuming:
                 selected = self._selected_preferences(config_options)
