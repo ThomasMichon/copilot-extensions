@@ -39,9 +39,9 @@ def metadata_project(
 
     def lookup(anchor: Path) -> str | None:
         if require_unique:
-            from .project_anchor_lookup import unique_project_for_anchor
+            from .project_anchor_lookup import unique_project_for_anchors
 
-            return unique_project_for_anchor(anchor, absolute_only=absolute_only)
+            return unique_project_for_anchors(anchor, absolute_only=absolute_only)
         if absolute_only:
             return _reverse_lookup_project(anchor, absolute_only=True)
         return _reverse_lookup_project(anchor)
@@ -70,6 +70,10 @@ def metadata_project(
             if not common_text:
                 raise ValueError("Empty Git common-directory marker")
             common = (git_dir / common_text).resolve()
+            if require_unique:
+                from .project_anchor_lookup import unique_project_for_anchors
+
+                return unique_project_for_anchors(common, common.parent, absolute_only=absolute_only)
             return lookup(common) or lookup(common.parent)
     return None
 

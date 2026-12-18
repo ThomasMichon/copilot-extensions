@@ -221,6 +221,7 @@ def test_restore_or_preserve_description_repairs_omitted_and_mangled_markers() -
         ("unmanaged", "no managed worktree record"),
         ("ambiguous", "no managed worktree record"),
         ("conflicting-anchor", "no managed worktree record"),
+        ("conflicting-anchor-forms", "no managed worktree record"),
         ("malformed-git-marker", "no managed worktree record"),
         ("anonymous-malformed-git-marker", None),
         ("malformed-anchor", "no managed worktree record"),
@@ -241,9 +242,10 @@ def test_gh_issue_create_binds_source_project_from_checkout(
     (git_dir / "commondir").write_text("../..\n", encoding="utf-8")
     git_marker = "invalid\n" if mode.endswith("malformed-git-marker") else f"gitdir: {git_dir.as_posix()}\n"
     (agent_cwd / ".git").write_text(git_marker, encoding="utf-8")
-    if mode == "ambiguous":
+    if mode in {"ambiguous", "conflicting-anchor-forms"}:
         registry = repos.read_registry()
-        for owner in ("producer-one", "producer-two"):
+        owners = ("producer-one", "producer-two") if mode == "ambiguous" else ("producer-one",)
+        for owner in owners:
             registry.repos[owner] = repos.RepoEntry(name=owner, paths={"linux": str(common)})
     if mode == "conflicting-anchor":
         monkeypatch.setattr(projects_registry, "read_projects_registry", lambda *a, **k: {
