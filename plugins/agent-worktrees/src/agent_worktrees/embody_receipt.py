@@ -133,7 +133,7 @@ def run(args: argparse.Namespace, operation: Callable[[dict[str, Any]], int]) ->
         "attempted" if result.get("launch_attempted") else "not-started"
     )
     state = "not-started" if action == "not-started" else "launch-failed" if rc else "dry-run"
-    receipt = {"embody_receipt": {"schema": "agent-worktrees.embody", "version": 1,
+    receipt: dict[str, Any] = {"embody_receipt": {"schema": "agent-worktrees.embody", "version": 1,
                                  "supports_wait_session": True},
                "launch_action": action, "state": state,
                "session_id": None, "session_verified": False,
