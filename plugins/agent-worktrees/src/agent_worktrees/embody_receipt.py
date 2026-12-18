@@ -123,24 +123,32 @@ def run(args: argparse.Namespace, operation: Callable[[dict[str, Any]], int]) ->
     if action in ("reuse", "resume", "create"):
         deadline = time.monotonic() + (timeout if not rc else 0)
         bindings: dict[Any, Any] = {}
+        waiting = bool(timeout and not rc)
         while True:
-            receipt.update(_observe(result, bindings))
+            if waiting and time.monotonic() >= deadline:
+                break
+            observation = _observe(result, bindings)
+            remaining = deadline - time.monotonic()
+            if waiting and remaining <= 0:
+                if not observation["session_verified"]:
+                    receipt.update(observation)
+                break
+            receipt.update(observation)
             if receipt["session_verified"]:
-                if timeout and not rc:
+                if waiting:
                     receipt["session_wait"] = "confirmed"
                 break
-            remaining = deadline - time.monotonic()
             if remaining <= 0:
-                if timeout and not rc:
-                    receipt["session_wait"] = "timeout"
-                    result["ok"] = False
-                    result["error"] = (
-                        "Native session was not confirmed before the observation deadline; "
-                        "launch may have occurred. Inspect this target before retrying; "
-                        "do not create another process or resend an unconfirmed prompt."
-                    )
-                    rc = 3
                 break
             time.sleep(min(0.3, remaining))
+        if waiting and not receipt["session_verified"]:
+            receipt["session_wait"] = "timeout"
+            result["ok"] = False
+            result["error"] = (
+                "Native session was not confirmed before the observation deadline; "
+                "launch may have occurred. Inspect this target before retrying; "
+                "do not create another process or resend an unconfirmed prompt."
+            )
+            rc = 3
     output._json_output({**result, **receipt})
     return rc

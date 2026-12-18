@@ -51,3 +51,31 @@ def test_wait_recovers_when_exact_mux_binding_appears_after_initial_miss(
     result = json.loads(capfd.readouterr().out)
     assert result["session_wait"] == "confirmed" and result["session_id"] == "original"
     assert len(samples) == 2 and 2.0 <= samples[1] < 3.0
+
+
+@pytest.mark.parametrize("observations_cross_deadline", [False, True])
+def test_deadline_prevents_a_late_observation_or_success(
+    capfd: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+    observations_cross_deadline: bool,
+) -> None:
+    now = [0.0]
+    samples: list[float] = []
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(time, "sleep", lambda seconds: now.__setitem__(0, now[0] + seconds))
+
+    def observe(_result: dict[str, Any], _bindings: dict[Any, Any]) -> dict[str, Any]:
+        samples.append(now[0])
+        if observations_cross_deadline:
+            now[0] += 1.0
+        return {"session_verified": observations_cross_deadline, "state": "starting"}
+
+    monkeypatch.setattr(embody_receipt, "_observe", observe)
+
+    def operation(_target: dict[str, Any]) -> int:
+        output._json_output({"created": True, "session": "wt-example"})
+        return 0
+
+    assert embody_receipt.run(argparse.Namespace(wait_session_timeout=0.5), operation) == 3
+    result = json.loads(capfd.readouterr().out)
+    assert result["session_wait"] == "timeout" and not result["session_verified"]
+    assert samples == ([0.0] if observations_cross_deadline else [0.0, 0.3])
