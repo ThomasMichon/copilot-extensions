@@ -20,13 +20,16 @@ if TYPE_CHECKING:
 
 def finite_available(
     queue: TaskQueue, conn: sqlite3.Connection, task: Task, now: float,
+    *, holds: frozenset[str] | None = None,
 ) -> bool:
     if (
         task.kind != "finite" or task.status != Status.QUEUED or task.not_before > now
         or task.owner is not None or task.hold_reason is not None or task.awaiting_steer
         or task.exclusive_key is not None or task.dedup_key is not None
         or task.source == "ci-repair" or task.producer_fence is not None
-        or inhibited(pool=None, instance=None, labels=task.labels, kind=task.kind, agents=())
+        or inhibited(
+            pool=None, instance=None, labels=task.labels, kind=task.kind, agents=(), holds=holds,
+        )
     ):
         return False
     if (
@@ -56,6 +59,7 @@ def linked_child_available(
     machine: str,
     worktree: str,
     now: float,
+    holds: frozenset[str] | None = None,
 ) -> bool:
     if parent.repo is None or child.repo != parent.repo or child.standing_parent_id != parent.id:
         return False
@@ -70,5 +74,5 @@ def linked_child_available(
         set(child.requires) <= proven
         and machine_matches(child.target_machine, machine)
         and child.target_worktree in (None, worktree)
-        and finite_available(queue, conn, child, now)
+        and finite_available(queue, conn, child, now, holds=holds)
     )
