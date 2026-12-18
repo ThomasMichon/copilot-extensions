@@ -78,8 +78,18 @@ def _executing_slot_version(root: Path, fallback: str) -> str:
 
 
 def _slot_is_usable(root: Path, name: str) -> bool:
+    import json
+    import os
+
     slot = root / "versions" / name
-    return slot.is_dir() and (slot / ".install-complete.json").is_file()
+    marker = slot / ".install-complete.json"
+    python = slot / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    if not slot.is_dir() or not marker.is_file() or not python.is_file():
+        return False
+    try:
+        return isinstance(json.loads(marker.read_text(encoding="utf-8")), dict)
+    except (OSError, UnicodeError, ValueError):
+        return False
 
 
 def ordinary_selection_matches(install_root: Path, version: str) -> tuple[bool, str]:
@@ -87,7 +97,10 @@ def ordinary_selection_matches(install_root: Path, version: str) -> tuple[bool, 
     selector_path = install_root / "current-version"
     if not selector_path.is_file():
         return True, ""
-    selected = selector_path.read_text(encoding="utf-8-sig").strip()
+    try:
+        selected = selector_path.read_text(encoding="utf-8-sig").strip()
+    except (OSError, UnicodeError):
+        return False, "<unreadable>"
     if not selected:
         return True, ""
     effective = selected
@@ -97,7 +110,10 @@ def ordinary_selection_matches(install_root: Path, version: str) -> tuple[bool, 
         and not _slot_is_usable(install_root, selected)
         and lkg_path.is_file()
     ):
-        lkg = lkg_path.read_text(encoding="utf-8-sig").strip()
+        try:
+            lkg = lkg_path.read_text(encoding="utf-8-sig").strip()
+        except (OSError, UnicodeError):
+            lkg = ""
         if lkg and _slot_is_usable(install_root, lkg):
             effective = lkg
     running = _executing_slot_version(install_root, version)

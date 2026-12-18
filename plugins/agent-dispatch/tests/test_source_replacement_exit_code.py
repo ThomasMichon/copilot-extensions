@@ -217,13 +217,22 @@ def test_dispatch_route_publication_serializes_with_publication_lease(
         )
     assert (routing.read_table(routing_root) or {})["active"]["version"] == "old"
 
-    # Canonical ordinary selection accepts PEP 440 normalized dev spelling and LKG fallback.
+    # Canonical ordinary selection accepts PEP 440 normalized dev spelling and LKG fallback,
+    # including when current slot has corrupt marker or missing interpreter, and fails closed
+    # on invalid-UTF-8 current-version.
     lkg_slot = install_root / "versions" / "0.4.1-dev3"
-    lkg_slot.mkdir(parents=True)
+    lkg_python = lkg_slot / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    lkg_python.parent.mkdir(parents=True)
+    lkg_python.write_bytes(b"")
     (lkg_slot / ".install-complete.json").write_text("{}", encoding="utf-8")
     (install_root / "current-version").write_text("0.4.1-dev3\n", encoding="utf-8")
     assert publication_lease.ordinary_selection_matches(install_root, "0.4.1.dev3") == (True, "0.4.1-dev3")
+    corrupt_slot = install_root / "versions" / "0.4.2-dev1"
+    corrupt_slot.mkdir(parents=True)
+    (corrupt_slot / ".install-complete.json").write_text("{bad-json", encoding="utf-8")
     (install_root / "current-version").write_text("0.4.2-dev1\n", encoding="utf-8")
     (install_root / "last-known-good").write_text("0.4.1-dev3\n", encoding="utf-8")
     assert publication_lease.ordinary_selection_matches(install_root, "0.4.1.dev3") == (True, "0.4.1-dev3")
     assert publication_lease.ordinary_selection_matches(install_root, "0.4.0.dev9") == (False, "0.4.1-dev3")
+    (install_root / "current-version").write_bytes(b"\xff\xfe")
+    assert publication_lease.ordinary_selection_matches(install_root, "0.4.1.dev3")[0] is False

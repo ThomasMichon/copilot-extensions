@@ -178,6 +178,20 @@ def _normalized_ordinary_version(value: str) -> str:
     return f"{normalized}+{local}" if plus else normalized
 
 
+def _slot_is_usable(root: Path, name: str) -> bool:
+    import json
+
+    slot = root / "versions" / name
+    marker = slot / ".install-complete.json"
+    python = slot / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    if not slot.is_dir() or not marker.is_file() or not python.is_file():
+        return False
+    try:
+        return isinstance(json.loads(marker.read_text(encoding="utf-8")), dict)
+    except (OSError, UnicodeError, ValueError):
+        return False
+
+
 def _check_ordinary_selection(root: Path, version: str) -> None:
     """Validate running slot against canonical selection (including LKG fallback)."""
     selector_path = root / "current-version"
@@ -194,11 +208,14 @@ def _check_ordinary_selection(root: Path, version: str) -> None:
     lkg_path = root / "last-known-good"
     if (
         versions_dir.is_dir()
-        and not (versions_dir / selected / ".install-complete.json").is_file()
+        and not _slot_is_usable(root, selected)
         and lkg_path.is_file()
     ):
-        lkg = lkg_path.read_text(encoding="utf-8-sig").strip()
-        if lkg and (versions_dir / lkg / ".install-complete.json").is_file():
+        try:
+            lkg = lkg_path.read_text(encoding="utf-8-sig").strip()
+        except (OSError, UnicodeError):
+            lkg = ""
+        if lkg and _slot_is_usable(root, lkg):
             effective = lkg
     running = _executing_slot_version(root, version)
     if running != effective and _normalized_ordinary_version(running) != _normalized_ordinary_version(effective):
