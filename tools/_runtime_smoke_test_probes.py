@@ -23,6 +23,7 @@ from _runtime_smoke_test_proc import (
     TRACEBACK_MARKERS,
     VERSION,
     CheckResult,
+    ProcessRow,
     _NO_MUX_SERVER_MARKERS,
     _is_windows,
     analyze_picker_captures,
@@ -32,6 +33,7 @@ from _runtime_smoke_test_proc import (
     home_dir,
     is_project_knowledge_only,
     list_local_wt_mux_sessions,
+    list_processes as _list_processes,
     remaining_budget,
     resolve_anchor,
     run_cmd,
@@ -340,53 +342,6 @@ def check_aliases_and_contexts(
     )
 
 
-def _list_processes(
-    env: Mapping[str, str],
-    *,
-    deadline: float | None = None,
-) -> tuple[list[tuple[int, str]] | None, str | None]:
-    budget = 15.0 if deadline is None else remaining_budget(deadline, cap=15.0)
-    if budget is None:
-        return None, "budget exceeded before process census"
-    if os.name == "nt":
-        rc, out, err, err_msg = run_cmd(
-            [
-                "powershell.exe",
-                "-NoProfile",
-                "-Command",
-                "Get-CimInstance Win32_Process | Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress",
-            ],
-            env=env,
-            timeout=budget,
-        )
-        if err_msg is not None or rc != 0:
-            return None, f"Win32_Process census failed: {err_msg or (err or out).strip()[:180]}"
-        stripped = out.strip()
-        if not stripped:
-            return [], None
-        parsed = extract_json(stripped)
-        if not isinstance(parsed, (dict, list)):
-            return None, "Win32_Process census returned invalid JSON"
-        items = [parsed] if isinstance(parsed, dict) else parsed
-        rows: list[tuple[int, str]] = []
-        for item in items:
-            if isinstance(item, dict) and isinstance(item.get("ProcessId"), int):
-                cmd = item.get("CommandLine")
-                if isinstance(cmd, str) and cmd:
-                    rows.append((item["ProcessId"], cmd))
-        return rows, None
-
-    rc, out, err, err_msg = run_cmd(["ps", "-eo", "pid=,args="], env=env, timeout=budget)
-    if err_msg is not None or rc != 0:
-        return None, f"ps process census failed: {err_msg or (err or out).strip()[:180]}"
-    rows = []
-    for line in out.splitlines():
-        parts = line.strip().split(None, 1)
-        if len(parts) == 2 and parts[0].isdigit():
-            rows.append((int(parts[0]), parts[1]))
-    return rows, None
-
-
 def _tokenize_cmdline(cmdline: str) -> list[str]:
     try:
         tokens = shlex.split(cmdline, posix=(os.name != "nt"))
@@ -455,10 +410,27 @@ def _is_drift_exempt_process(tokens: Sequence[str]) -> bool:
     return False
 
 
+def _is_session_mcp_child(tokens: Sequence[str], parent: Sequence[str]) -> bool:
+    if (
+        len(tokens) < 3 or tokens[1] != "-I"
+        or not Path(tokens[2]).is_absolute() or not tokens[2].endswith(".py")
+    ):
+        return False
+    if not parent or _normalize_dir(tokens[0]) != _normalize_dir(parent[0]):
+        return False
+    i = 1
+    while i < len(parent) and parent[i] in {"-B", "-E", "-I", "-s", "-S", "-u"}:
+        i += 1
+    return (
+        len(parent) > i + 2 and parent[i] == "-m" and parent[i + 1] == "agent_mcp"
+        and parent[i + 2] in _EXEMPT_MODULE_SUBCOMMANDS["agent_mcp"]
+    )
+
+
 def detect_version_drift(
     *,
     home: Path,
-    processes: Sequence[tuple[int, str]],
+    processes: Sequence[ProcessRow],
     grace_seconds: float,
     now_epoch: float | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -480,7 +452,9 @@ def detect_version_drift(
 
     stale: list[dict[str, Any]] = []
     exempted: list[dict[str, Any]] = []
-    for pid, cmdline in processes:
+    by_pid = {row[0]: row[1] for row in processes}
+    for row in processes:
+        pid, cmdline = row[0], row[1]
         tokens = _tokenize_cmdline(cmdline)
         matched_app: str | None = None
         matched_ver: str | None = None
@@ -519,7 +493,10 @@ def detect_version_drift(
             "seconds_since_update": round(age_since_update, 1),
             "cmdline_head": cmdline[:160],
         }
-        if _is_drift_exempt_process(tokens):
+        parent_cmdline = by_pid.get(row[2], "") if len(row) == 3 and row[2] != pid else ""
+        if _is_drift_exempt_process(tokens) or (
+            matched_app == "agent-mcp" and _is_session_mcp_child(tokens, _tokenize_cmdline(parent_cmdline))
+        ):
             exempted.append(record)
         else:
             stale.append(record)
