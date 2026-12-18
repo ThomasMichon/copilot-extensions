@@ -991,4 +991,235 @@ def test_tick_digest_surfaces_rotation_ready_and_recheck_waits_above_threads(
     assert "TRIAGE NEEDED (1 unreviewed waiting): `4444`" in full_md
 
 
+def test_cycle_out_dependency_graph_solver_and_critical_path(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    db = tmp_path / "deps.sqlite3"
+    conn = schema.open_ledger(db)
+    try:
+        store.upsert_worktree(
+            conn, "host-a-wt-aaaa", host="host-a", disposition="running", triage_status="aligned",
+        )
+        store.upsert_worktree(
+            conn, "host-a-wt-bbbb", host="host-a", disposition="running", triage_status="aligned",
+        )
+        store.upsert_worktree(
+            conn, "host-a-wt-cccc", host="host-a", disposition="running", triage_status="aligned",
+        )
+        store.upsert_worktree(
+            conn, "host-a-wt-dddd", host="host-a", disposition="running", triage_status="aligned",
+        )
+        store.upsert_worktree(
+            conn, "host-a-wt-eeee", host="host-a", disposition="required_wait", triage_status="aligned",
+            blocker="legacy prose wait",
+        )
+        store.add_grant_hold(
+            conn, grant_id="hold-promo", target_or_class="fleet", kind="hold",
+            verbatim_text="Hold deploy", origin_ref="op-1", status="lifted",
+        )
+        conn.commit()
+    finally:
+        conn.close()
 
+    # 1) Non-FINAL cycle-out without deps returns worktree straight to dormant queue, preserving triage_status.
+    assert cli.main(["--db", str(db), "worktree", "cycle-out", "aaaa", "--brief", "slice 1 merged", "--json"]) == 0
+    co_a = json.loads(capsys.readouterr().out)
+    assert co_a["outcome"] == "requeued"
+    assert co_a["worktree"]["disposition"] == "dormant"
+    assert co_a["worktree"]["triage_status"] == "aligned"
+    assert co_a["worktree"]["blocker"] == ""
+
+    # 2) Cycle-out WITH deps parks in required_wait with structured edges; cccc depends on bbbb which depends on aaaa.
+    assert cli.main([
+        "--db", str(db), "worktree", "cycle-out", "bbbb",
+        "--dep", "worktree:aaaa", "--dep-desc", "needs aaaa schema", "--json",
+    ]) == 0
+    co_b = json.loads(capsys.readouterr().out)
+    assert co_b["outcome"] == "parked_with_dependencies"
+    assert co_b["worktree"]["disposition"] == "required_wait"
+
+    assert cli.main([
+        "--db", str(db), "worktree", "cycle-out", "cccc",
+        "--dep", "worktree:bbbb", "--json",
+    ]) == 0
+    capsys.readouterr()
+
+    # 3) Time deadline + lifted operator hold auto-satisfy via `dep solve --apply`.
+    assert cli.main([
+        "--db", str(db), "worktree", "cycle-out", "dddd",
+        "--dep", "time:2026-12-18T09:00:00Z",
+        "--dep", "operator:hold-promo",
+        "--json",
+    ]) == 0
+    capsys.readouterr()
+
+    # Before --apply, tick digest surfaces DEP UNBLOCKED for dddd and ranks aaaa with `unlocks 2`.
+    assert cli.main(["--db", str(db), "tick", "digest", "--json"]) == 0
+    dig = json.loads(capsys.readouterr().out)
+    md = dig["markdown"]
+    assert "DEP UNBLOCKED (1 ready" in md
+    assert "`dddd`" in md
+    assert "`aaaa` (host-a, unlocks 2)" in md
+    assert dig["below_fold"]["unstructured_waits"] == 1
+
+    # Apply solver: dddd becomes dormant, aaaa leads ready_queue ahead of dddd due to blocks_count=2 > 0.
+    assert cli.main(["--db", str(db), "dep", "solve", "--now", "2026-12-18T10:00:00Z", "--apply", "--json"]) == 0
+    solved = json.loads(capsys.readouterr().out)
+    assert len(solved["auto_satisfied"]) == 2
+    assert [u["short_id"] for u in solved["unblocked_worktrees"]] == ["dddd"]
+    assert solved["ready_queue"][0]["short_id"] == "aaaa"
+    assert solved["ready_queue"][0]["blocks_count"] == 2
+    assert solved["ready_queue"][1]["short_id"] == "dddd"
+
+    # 4) Cycle detection catches A -> C -> B -> A.
+    assert cli.main(["--db", str(db), "dep", "add", "aaaa", "--kind", "worktree", "--ref", "cccc", "--json"]) == 0
+    capsys.readouterr()
+    assert cli.main(["--db", str(db), "tick", "digest", "--json"]) == 0
+    cyc_md = json.loads(capsys.readouterr().out)["markdown"]
+    assert "CYCLE ALERT:" in cyc_md
+
+
+def test_sync_fleet_state_pr_actions_and_4h_guidance_freshness(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    db = tmp_path / "sync.sqlite3"
+    conn = schema.open_ledger(db)
+    try:
+        store.set_charter(
+            conn, owner_worktree_id="steward-0001", mode="recurring-steering", posture="relentless",
+        )
+        store.upsert_worktree(
+            conn, "host-b-wt-1001", host="host-b", disposition="required_wait",
+            triage_status="aligned", brief="old brief",
+        )
+        store.upsert_worktree(
+            conn, "host-b-wt-up01", host="host-b", disposition="running",
+            triage_status="aligned",
+        )
+        store.upsert_worktree(
+            conn, "host-b-wt-dn02", host="host-b", disposition="required_wait",
+            triage_status="aligned", blocker="waiting on up01",
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    assert cli.main(["--db", str(db), "dep", "add", "dn02", "--kind", "worktree", "--ref", "up01", "--json"]) == 0
+    capsys.readouterr()
+
+    # Before sync & guidance record, charter-backed tick digest flags both STALE GUIDANCE and STALE FLEET SYNC.
+    assert cli.main(["--db", str(db), "tick", "digest", "--json"]) == 0
+    pre_md = json.loads(capsys.readouterr().out)["markdown"]
+    assert "STALE GUIDANCE:" in pre_md
+    assert "STALE FLEET SYNC:" in pre_md
+
+    # Sync from live bridge fleet + worktrees cache:
+    # - 1001 is actually running with PR #101 in changes_requested
+    # - up01 finalized -> auto-unblocks dn02
+    # - new dormant worktree 2002 discovered with merge_ready PR #202
+    bridge_file = tmp_path / "bridge.json"
+    bridge_file.write_text(json.dumps({
+        "bridges": [
+            {
+                "worktree_id": "host-b-wt-1001",
+                "machine": "host-b",
+                "project": "demo-repo",
+                "status": "running",
+                "live": True,
+                "title": "Dispatch review recovery",
+                "disposition": {"activity": "PR #101 awaiting author"},
+            },
+            {
+                "worktree_id": "host-b-wt-2002",
+                "machine": "host-b",
+                "project": "demo-repo",
+                "status": "dormant",
+                "live": False,
+                "title": "Federation collections",
+                "disposition": {"activity": "PR #202 checks green"},
+            },
+        ],
+    }), encoding="utf-8")
+
+    wt_file = tmp_path / "wt.json"
+    wt_file.write_text(json.dumps({
+        "worktrees": [
+            {
+                "id": "host-b-wt-1001",
+                "execution_machine": "host-b",
+                "repo": "demo-repo",
+                "status": "active",
+                "state": "active",
+                "pr": {"repo": "org/demo-repo", "number": 101, "state": "open", "review_state": "changes_requested"},
+            },
+            {
+                "id": "host-b-wt-up01",
+                "execution_machine": "host-b",
+                "repo": "demo-repo",
+                "status": "finalized",
+                "state": "finalized",
+            },
+            {
+                "id": "host-b-wt-2002",
+                "execution_machine": "host-b",
+                "repo": "demo-repo",
+                "status": "active",
+                "state": "idle",
+                "pr": {"repo": "org/upstream-repo", "number": 202, "state": "open", "merge_ready": True},
+            },
+        ],
+    }), encoding="utf-8")
+
+    assert cli.main([
+        "--db", str(db), "sync",
+        "--bridge-fleet", str(bridge_file),
+        "--worktrees-fleet", str(wt_file),
+        "--json",
+    ]) == 0
+    sy = json.loads(capsys.readouterr().out)
+    assert "host-b-wt-2002" in sy["inserted"]
+    assert "host-b-wt-up01" in sy["newly_finalized"]
+    assert [u["short_id"] for u in sy["dependency_solver"]["unblocked_worktrees"]] == ["dn02"]
+
+    # Record fresh guidance -> clears STALE GUIDANCE; PR NEEDS ACTION surfaces both #101 and #202.
+    assert cli.main([
+        "--db", str(db), "guidance", "record",
+        "--worktree-head", "abc1234", "--behind", "0", "--plugin-ref", "dev@2026-12-18",
+        "--re-read", "AGENTS.md", "--json",
+    ]) == 0
+    capsys.readouterr()
+
+    assert cli.main(["--db", str(db), "guidance", "check", "--max-age-hours", "4", "--json"]) == 0
+    chk = json.loads(capsys.readouterr().out)
+    assert chk["fresh"] is True
+
+    assert cli.main(["--db", str(db), "tick", "digest", "--json"]) == 0
+    post_md = json.loads(capsys.readouterr().out)["markdown"]
+    assert "STALE GUIDANCE:" not in post_md
+    assert "STALE FLEET SYNC:" not in post_md
+    assert "PR NEEDS ACTION (2):" in post_md
+    assert "101 (changes_requested)" in post_md
+    assert "202 (merge_ready)" in post_md
+    assert "ROTATE READY (1 aligned inactive, no blocker): `dn02` (host-b)" in post_md
+
+    # Live plugin split-brain check: installed older than promoted fails guidance check (exit 1).
+    import os
+    inst_dir = tmp_path / "installed"
+    prom_dir = tmp_path / "promoted"
+    inst_dir.mkdir()
+    prom_dir.mkdir()
+    f_old = inst_dir / "SKILL.md"
+    f_new = prom_dir / "SKILL.md"
+    f_old.write_text("old", encoding="utf-8")
+    f_new.write_text("new", encoding="utf-8")
+    os.utime(f_old, (1700000000, 1700000000))
+    os.utime(f_new, (1700005000, 1700005000))
+    assert cli.main([
+        "--db", str(db), "guidance", "check",
+        "--installed-plugin-dir", str(inst_dir),
+        "--promoted-plugin-dir", str(prom_dir),
+        "--json",
+    ]) == 1
+    drift = json.loads(capsys.readouterr().out)
+    assert drift["fresh"] is False
+    assert drift["live_plugin_drift"] is True

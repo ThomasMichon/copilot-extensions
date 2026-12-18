@@ -69,3 +69,25 @@ then resolves actual conflicts and refreshes guidance through the host's
 documented context/restart mechanism. A pull or payload update alone is not
 proof of reload. An anchor, reference checkout or foreign worktree may require
 a different owner flow; never prescribe a forced pull or reset generically.
+
+## Standing fleet-monitor <= 4-hour guidance freshness SLA
+
+A standing fleet monitor cannot supervise accurately from a worktree hundreds of
+commits behind `origin` or from a superseded plugin payload directory:
+
+1. **Worktree pull-forward and instruction re-read (<= 4h).** At least once
+   every 4 hours (and immediately whenever `fleet_steward_ledger.py tick digest`
+   raises `STALE GUIDANCE`), fetch and fast-forward/rebase the monitor's own
+   clean worktree onto its default branch, re-read any changed worktree
+   instructions (`AGENTS.md`, consumer adapter `SKILL.md`, and upstream
+   `monitor-agent-fleet` skill/references), and record the refresh with
+   `fleet_steward_ledger.py guidance record --worktree-head <sha> --behind 0 --plugin-ref <ref> --re-read <path>`.
+2. **Plugin payload currency and split-brain detection (<= 4h).** The host's
+   4-hour infrastructure maintainer keeps installed plugins converged with the
+   active promoted footprint. Run `fleet_steward_ledger.py guidance check`
+   passing `--worktree-dir`, `--installed-plugin-dir`, and
+   `--promoted-plugin-dir` when applicable. If the installed plugin directory
+   lags the promoted footprint or hasn't updated within 4 hours, invoke the
+   current promoted script path directly and immediately route a plugin-sync
+   defect to the host's infrastructure maintainer rather than continuing on
+   stale scripts.

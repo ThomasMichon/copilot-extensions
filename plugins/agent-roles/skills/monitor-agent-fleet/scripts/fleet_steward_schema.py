@@ -11,10 +11,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, cast
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 DEFAULT_DB_PATH = Path.home() / ".fleet-steward" / "ledger.sqlite3"
 DEFAULT_CHECKPOINT_MAX_BYTES = 2000
 DEFAULT_TRACKER_MAX_BYTES = 15360
+DEFAULT_GUIDANCE_MAX_AGE_S = 14400  # 4 hours
+DEFAULT_SYNC_MAX_AGE_S = 3600  # 1 hour
 
 VALID_CHARTER_KINDS = ("completion", "standing", "exploratory", "unknown")
 VALID_ROOT_SOURCES = (
@@ -78,6 +80,8 @@ VALID_CHARTER_MODES = (
 )
 VALID_CHARTER_POSTURES = ("conservative", "relentless")
 VALID_HOST_COVERAGE_STATUSES = ("read", "gap", "paused")
+VALID_DEP_KINDS = ("worktree", "pr", "time", "promotion", "operator", "external")
+VALID_DEP_STATUSES = ("open", "satisfied", "waived")
 
 _SHORT_ID_RE = re.compile(r"([0-9a-fA-F]{4})$")
 
@@ -175,6 +179,7 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
         "threads",
         "steers",
         "sweeps",
+        "worktree_dependencies",
     }
     expected_indexes = {
         "idx_worktrees_short_id_lower",
@@ -184,6 +189,8 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
         "idx_grants_holds_updated_at",
         "idx_steers_sent_at",
         "idx_steers_adopted_at",
+        "idx_worktree_deps_wt_status",
+        "idx_worktree_deps_kind_ref_status",
     }
     existing_tables = {
         str(r[0])
@@ -351,6 +358,28 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
             cadence TEXT NOT NULL DEFAULT '15m'
         )
         """,
+        """
+        CREATE TABLE IF NOT EXISTS worktree_dependencies (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            worktree_id TEXT NOT NULL,
+            dep_kind TEXT NOT NULL,
+            dep_ref TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'open',
+            created_at TEXT NOT NULL,
+            resolved_at TEXT,
+            resolution_note TEXT NOT NULL DEFAULT '',
+            UNIQUE(worktree_id, dep_kind, dep_ref)
+        )
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS idx_worktree_deps_wt_status
+            ON worktree_dependencies (worktree_id, status)
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS idx_worktree_deps_kind_ref_status
+            ON worktree_dependencies (dep_kind, dep_ref, status)
+        """,
     )
 
     conn.execute("BEGIN IMMEDIATE")
@@ -371,6 +400,11 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
         if row is None:
             conn.execute(
                 "INSERT INTO schema_meta (key, value) VALUES ('version', ?)",
+                (str(SCHEMA_VERSION),),
+            )
+        elif str(row["value"]) != str(SCHEMA_VERSION):
+            conn.execute(
+                "UPDATE schema_meta SET value = ? WHERE key = 'version'",
                 (str(SCHEMA_VERSION),),
             )
         conn.commit()
