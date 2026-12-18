@@ -22,6 +22,7 @@ COMPLETE_MARKER = ".install-complete.json"
 STAGE_SLOT_MARKER = ".slot-id"
 
 AST_VALIDATION_HELPERS_SRC = (
+    "_UNKNOWN = object()\n\n\n"
     "def _is_main_guard(test: ast.expr) -> bool:\n"
     "    if not isinstance(test, ast.Compare) or len(test.ops) != 1 or not isinstance(test.ops[0], ast.Eq) or len(test.comparators) != 1:\n"
     "        return False\n"
@@ -55,7 +56,11 @@ AST_VALIDATION_HELPERS_SRC = (
     '                raise RuntimeError(f"{label} references undefined target {cur.id!r}")\n'
     "            else:\n"
     "                return None\n"
+    "            if obj is _UNKNOWN:\n"
+    '                return ".".join([cur.id, *reversed(parts)]), _UNKNOWN\n'
     "            for attr in reversed(parts):\n"
+    "                if obj is _UNKNOWN:\n"
+    '                    return ".".join([cur.id, *reversed(parts)]), _UNKNOWN\n'
     "                if not hasattr(obj, attr):\n"
     '                    raise RuntimeError(f"{label} target {cur.id}.{attr} is missing")\n'
     "                obj = getattr(obj, attr)\n"
@@ -69,11 +74,11 @@ AST_VALIDATION_HELPERS_SRC = (
     "    elif isinstance(value, (ast.Constant, ast.List, ast.Dict, ast.Set, ast.Tuple)):\n"
     "        bound[target.id] = 0\n"
     "    elif value is not None:\n"
-    "        resolved = _resolve_call_target(value, bound)\n"
-    "        if resolved is not None:\n"
-    "            bound[target.id] = resolved[1]\n"
+    "        if isinstance(value, (ast.Name, ast.Attribute)):\n"
+    "            resolved = _resolve_call_target(value, bound)\n"
+    "            bound[target.id] = resolved[1] if resolved is not None else _UNKNOWN\n"
     "        else:\n"
-    "            bound.pop(target.id, None)\n\n\n"
+    "            bound[target.id] = _UNKNOWN\n\n\n"
     "def _eval_static_cond(test: ast.expr) -> bool | None:\n"
     "    import os as _os\n"
     "    def _static_val(expr: ast.expr) -> tuple[bool, object]:\n"
@@ -208,17 +213,17 @@ AST_VALIDATION_HELPERS_SRC = (
     '                raise RuntimeError(f"{label} unconditionally raises at top level")\n'
     "            if isinstance(exc, ast.Call) and exc.args and isinstance(exc.args[0], ast.Call):\n"
     "                resolved = _resolve_call_target(exc.args[0].func, bound, require_defined=True, label=label)\n"
-    "                if resolved is not None and not callable(resolved[1]):\n"
+    "                if resolved is not None and resolved[1] is not _UNKNOWN and not callable(resolved[1]):\n"
     '                    raise RuntimeError(f"{label} target {resolved[0]!r} is not callable")\n'
     "        elif isinstance(n, ast.Expr) and isinstance(n.value, ast.Call):\n"
     "            call = n.value\n"
     "            outer = _resolve_call_target(call.func, bound, require_defined=True, label=label)\n"
-    "            if outer is not None and not callable(outer[1]):\n"
+    "            if outer is not None and outer[1] is not _UNKNOWN and not callable(outer[1]):\n"
     '                raise RuntimeError(f"{label} target {outer[0]!r} is not callable")\n'
     '            is_exit_call = ((isinstance(call.func, ast.Attribute) and call.func.attr == "exit") or (isinstance(call.func, ast.Name) and call.func.id == "exit"))\n'
     "            if is_exit_call and call.args and isinstance(call.args[0], ast.Call):\n"
     "                inner = _resolve_call_target(call.args[0].func, bound, require_defined=True, label=label)\n"
-    "                if inner is not None and not callable(inner[1]):\n"
+    "                if inner is not None and inner[1] is not _UNKNOWN and not callable(inner[1]):\n"
     '                    raise RuntimeError(f"{label} target {inner[0]!r} is not callable")\n\n\n'
 )
 

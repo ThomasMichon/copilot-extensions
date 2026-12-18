@@ -183,10 +183,13 @@ def render_slot_auto_lease_module() -> str:
         "    _LEASE_STATE = None\n"
         "    try:\n"
         "        _acquire_auto_lease()\n"
-        "    finally:\n"
-        "        if state is not None:\n"
-        "            _close_inherited_lease(state[0])\n"
-        "            _try_unlink_unheld_lease(state[1])\n\n\n"
+        "    except BaseException as exc:\n"
+        '        sys.stderr.write(f"dual-layout post-fork auto-lease failed: {exc}\\n")\n'
+        "        sys.stderr.flush()\n"
+        "        os._exit(1)\n"
+        "    if state is not None:\n"
+        "        _close_inherited_lease(state[0])\n"
+        "        _try_unlink_unheld_lease(state[1])\n\n\n"
         "def _fail_auto_lease(slot_id: str, reason: object) -> None:\n"
         '    sys.stderr.write(f"dual-layout auto-lease failed for slot {slot_id}: {reason}\\n")\n'
         "    raise SystemExit(1)\n\n\n"
@@ -326,24 +329,21 @@ def render_slot_runner(
         "def _after_fork_in_child() -> None:\n"
         "    for entry in list(_ACTIVE_LEASES):\n"
         "        old_stream, old_path = entry[0], entry[1]\n"
-        "        entry[0] = None\n"
-        "        entry[1] = None\n"
-        "        entry[2] = None\n"
+        "        entry[0] = entry[1] = entry[2] = None\n"
         "        try:\n"
         "            new_stream, new_path, new_pid = _open_lease(entry[3])\n"
-        "            entry[0] = new_stream\n"
-        "            entry[1] = new_path\n"
-        "            entry[2] = new_pid\n"
-        "        except OSError:\n"
-        "            pass\n"
-        "        finally:\n"
-        "            if old_stream is not None:\n"
-        "                try:\n"
-        "                    old_stream.close()\n"
-        "                except OSError:\n"
-        "                    pass\n"
-        "            if old_path is not None:\n"
-        "                _try_unlink_unheld_lease(old_path)\n\n\n"
+        "            entry[0], entry[1], entry[2] = new_stream, new_path, new_pid\n"
+        "        except BaseException as exc:\n"
+        '            sys.stderr.write(f"dual-layout post-fork runner lease failed: {exc}\\n")\n'
+        "            sys.stderr.flush()\n"
+        "            os._exit(1)\n"
+        "        if old_stream is not None:\n"
+        "            try:\n"
+        "                old_stream.close()\n"
+        "            except OSError:\n"
+        "                pass\n"
+        "        if old_path is not None:\n"
+        "            _try_unlink_unheld_lease(old_path)\n\n\n"
         "@contextmanager\n"
         "def _keeper_lease(slot: Path):\n"
         "    global _FORK_REGISTERED\n"
@@ -568,6 +568,25 @@ def render_stable_launcher(command: str) -> str:
         '        refs.append(f\'"!_DL_A{idx}!"\')\n'
         '    inner = \'"!_DL_CMD!" \' + " ".join(refs) if refs else \'"!_DL_CMD!"\'\n'
         '    return f\'"{comspec}" /d /v:on /c "{inner}"\', extra_env\n\n\n'
+        "def _legacy_import_module(slot_dir: Path) -> str:\n"
+        '    for sp in (*slot_dir.glob(".venv/Lib/site-packages"), *slot_dir.glob(".venv/lib/python*/site-packages"), *slot_dir.glob("Lib/site-packages"), *slot_dir.glob("lib/python*/site-packages")):\n'
+        "        if not sp.is_dir() or _is_link(sp):\n"
+        "            continue\n"
+        "        if (sp / _IMPORT_FALLBACK).exists() or (sp / f'{_IMPORT_FALLBACK}.py').is_file():\n"
+        "            return _IMPORT_FALLBACK\n"
+        '        for ep_file in sorted(sp.glob("*.dist-info/entry_points.txt")):\n'
+        "            if _is_link(ep_file) or not ep_file.is_file():\n"
+        "                continue\n"
+        "            in_cs = False\n"
+        '            for raw_line in ep_file.read_text(encoding="utf-8", errors="replace").splitlines():\n'
+        "                line = raw_line.strip()\n"
+        '                if line.startswith("["):\n'
+        '                    in_cs = line == "[console_scripts]"\n'
+        '                elif in_cs and "=" in line:\n'
+        '                    k, _, v = line.partition("=")\n'
+        "                    if k.strip() == _COMMAND and v.strip():\n"
+        '                        return v.strip().split(":", 1)[0].split(".", 1)[0]\n'
+        "    return _IMPORT_FALLBACK\n\n\n"
         "def _resolve_slot_command(slot_dir: Path, args: list[str]) -> tuple[list[str] | str, dict[str, str]]:\n"
         '    is_win = sys.platform == "win32"\n'
         '    py_rel = ".venv/Scripts/python.exe" if is_win else ".venv/bin/python"\n'
@@ -598,7 +617,7 @@ def render_stable_launcher(command: str) -> str:
         "                and (not is_win or not _is_link(py_cand))\n"
         "                and py_cand.is_file()\n"
         "            ):\n"
-        '                return [str(py_cand), "-I", "-S", "-B", "-X", "utf8", str(legacy_bootstrap), "-m", _IMPORT_FALLBACK, *args], {}\n'
+        '                return [str(py_cand), "-I", "-S", "-B", "-X", "utf8", str(legacy_bootstrap), "-m", _legacy_import_module(slot_dir), *args], {}\n'
         "    # Legacy incumbent fallback when current-selection has not been committed yet.\n"
         "    legacy_candidates = (\n"
         '        [slot_dir / ".venv/Scripts" / f"{_COMMAND}.exe", slot_dir / ".venv/Scripts" / f"{_COMMAND}.cmd",\n'
@@ -622,7 +641,7 @@ def render_stable_launcher(command: str) -> str:
         "            and (not is_win or not _is_link(py_cand))\n"
         "            and py_cand.is_file()\n"
         "        ):\n"
-        '            return [str(py_cand), "-I", "-m", _IMPORT_FALLBACK, *args], {}\n'
+        '            return [str(py_cand), "-I", "-m", _legacy_import_module(slot_dir), *args], {}\n'
         '    raise RuntimeError(f"Selected runtime slot has no runnable entrypoint: {slot_dir}")\n\n\n'
         "def main(argv: list[str] | None = None) -> int:\n"
         "    args = list(sys.argv[1:] if argv is None else argv)\n"

@@ -334,12 +334,16 @@ _LEGACY_PROBE_SCRIPT = (
     "command, import_name, mode = sys.argv[1], sys.argv[2], sys.argv[3]\n"
     "wrapper_code_path = sys.argv[4] if len(sys.argv) > 4 else ''\n"
     "extra_module = sys.argv[5] if len(sys.argv) > 5 else ''\n"
-    "mod = importlib.import_module(import_name)\n"
     "eps = [ep for ep in importlib.metadata.entry_points(group='console_scripts') if ep.name == command]\n"
     "for ep in eps:\n"
     "    target = ep.load()\n"
     "    if not callable(target):\n"
     "        raise RuntimeError(f'Legacy console-script target {ep.value!r} is not callable')\n"
+    "resolved_import = import_name\n"
+    "if importlib.util.find_spec(resolved_import) is None and eps:\n"
+    "    resolved_import = eps[0].value.split(':', 1)[0].split('.', 1)[0]\n"
+    "if mode != 'console' or (not eps and not wrapper_code_path and not extra_module):\n"
+    "    importlib.import_module(resolved_import)\n"
     + AST_VALIDATION_HELPERS_SRC
     + "def _check_main(target_mod_name: str) -> None:\n"
     "    target_mod = importlib.import_module(target_mod_name)\n"
@@ -365,8 +369,8 @@ _LEGACY_PROBE_SCRIPT = (
     "if extra_module:\n"
     "    _check_main(extra_module)\n"
     "if mode in {'bootstrap', 'module'} or not eps:\n"
-    "    _check_main(import_name)\n"
-    "print(json.dumps({'ok': True, 'mode': mode, 'import_name': import_name, 'console_scripts': len(eps), 'wrapper_checked': bool(wrapper_code_path or extra_module)}))\n"
+    "    _check_main(resolved_import)\n"
+    "print(json.dumps({'ok': True, 'mode': mode, 'import_name': resolved_import, 'console_scripts': len(eps), 'wrapper_checked': bool(wrapper_code_path or extra_module)}))\n"
 )
 
 
@@ -439,6 +443,17 @@ def _inspect_shell_or_cmd_wrapper(
     return None, None
 
 
+_POSIX_NATIVE_MAGICS: tuple[bytes, ...] = (
+    b"\x7fELF",
+    b"\xfe\xed\xfa\xce",
+    b"\xfe\xed\xfa\xcf",
+    b"\xce\xfa\xed\xfe",
+    b"\xcf\xfa\xed\xfe",
+    b"\xca\xfe\xba\xbe",
+    b"\xbe\xba\xfe\xca",
+)
+
+
 def _check_legacy_console_candidate(
     cand: Path, *, slot_dir: Path, host_is_win: bool, fallback_python: Path,
 ) -> tuple[Path, str | None, str | None]:
@@ -505,6 +520,10 @@ def _check_legacy_console_candidate(
                     cand, text, slot_dir=slot_dir, host_is_win=False,
                 )
                 return fallback_python, wrapper_code, extra_mod
+            raise RuntimeError(f"Legacy POSIX entrypoint has unsupported shebang: {cand}")
+        if raw[:4] in _POSIX_NATIVE_MAGICS:
+            return fallback_python, None, None
+        raise RuntimeError(f"Legacy POSIX entrypoint has unsupported executable format: {cand}")
     return fallback_python, None, None
 
 

@@ -5969,6 +5969,303 @@ def test_direct_slot_python_fails_closed_when_auto_lease_acquisition_fails(
     assert "dual-layout auto-lease failed" in broken.stderr
 
 
+# ── Review Round 20 regressions (Findings 1–4) ───────────────────────────
+
+
+def test_constructor_assignment_and_method_call_passes_replacement_and_legacy_rollback(
+    tmp_path: Path,
+) -> None:
+    """Round 20 Finding 1: statically unknown constructor/factory assignments such as
+    `parser = argparse.ArgumentParser(); parser.add_argument('--value')` MUST NOT be treated
+    as undefined targets in replacement or legacy rollback readiness."""
+    import hashlib as _hashlib
+    import json as _json
+
+    sentinel = tmp_path / "ctor-cli-ran.sentinel"
+    src = tmp_path / "src-ctor"
+    pkg = src / "apps" / "dispatch"
+    (pkg / "src" / "agent_dispatch").mkdir(parents=True)
+    (pkg / "src" / "agent_dispatch" / "__init__.py").write_text(
+        "from pathlib import Path\n"
+        f"SENTINEL = Path({str(sentinel)!r})\n"
+        "def run(val: str) -> int:\n"
+        "    SENTINEL.write_text(val, encoding='utf-8')\n"
+        "    print(f'ctor-ok:{val}')\n"
+        "    return 0\n",
+        encoding="utf-8",
+    )
+    (pkg / "src" / "agent_dispatch" / "__main__.py").write_text(
+        "import argparse\n"
+        "from agent_dispatch import run\n"
+        "if __name__ == '__main__':\n"
+        "    parser = argparse.ArgumentParser()\n"
+        "    parser.add_argument('--value', default='ok')\n"
+        "    ns = parser.parse_args()\n"
+        "    raise SystemExit(run(ns.value))\n",
+        encoding="utf-8",
+    )
+    (pkg / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["hatchling"]\nbuild-backend = "hatchling.build"\n'
+        '[project]\nname = "agent-dispatch"\nversion = "1.0.0"\n'
+        '[tool.hatch.build.targets.wheel]\npackages = ["src/agent_dispatch"]\n',
+        encoding="utf-8",
+    )
+
+    rt_a = tmp_path / "rt-a" / ".agent-dispatch"
+    bin_a = tmp_path / "bin-a"
+    res_a = dual_layout.replace_domain_runtime(src, "agent-dispatch", rt_a, bin_a)
+    assert dual_layout.slot_is_complete(rt_a, res_a.slot_id)
+    assert not sentinel.exists(), "constructor probe executed CLI!"
+    proc_a = _run_host_binstub(bin_a, "agent-dispatch", "--value", "hello")
+    assert proc_a.returncode == 0, proc_a.stderr
+    assert "ctor-ok:hello" in proc_a.stdout
+    sentinel.unlink()
+
+    # Legacy rollback with the same constructor/method-call pattern MUST also pass!
+    rt_b = tmp_path / "rt-b" / ".agent-dispatch"
+    bin_b = tmp_path / "bin-b"
+    legacy_slot_id = "1.0.0"
+    legacy_slot = rt_b / "versions" / legacy_slot_id
+    resolved = dual_layout.resolve_domain_source(src, "agent-dispatch")
+    assert resolved is not None
+    _dual_layout_fs.copy_ordinary_tree(resolved.path, legacy_slot)
+    _dual_layout_runtime.build_slot_runtime(
+        legacy_slot, resolved, "agent-dispatch", _dual_layout_runtime.host_platform(),
+    )
+    shutil.rmtree(legacy_slot / ".runtime-bootstrap", ignore_errors=True)
+    for hook in (legacy_slot / ".venv").rglob("_dual_layout_slot_lease.*"):
+        hook.unlink()
+    if os.name == "nt":
+        (legacy_slot / ".venv" / "Scripts" / "agent-dispatch.cmd").unlink(missing_ok=True)
+    (legacy_slot / "pyproject.toml").unlink()
+    (legacy_slot / dual_layout.COMPLETE_MARKER).write_text(
+        _json.dumps({
+            "version": legacy_slot_id,
+            "completed_at": "2026-01-01T00:00:00Z",
+            "pid": os.getpid(),
+            "payload_hash": _hashlib.sha256(b"ctor-legacy-1.0.0").hexdigest(),
+        }),
+        encoding="utf-8",
+    )
+    (rt_b / dual_layout.CURRENT_MARKER).write_text(f"{legacy_slot_id}\n", encoding="utf-8")
+
+    v2_src = tmp_path / "v2"
+    _make_package(v2_src, "apps/dispatch", name="agent-dispatch", version="2.0.0", marker="v2")
+    dual_layout.replace_domain_runtime(v2_src, "agent-dispatch", rt_b, bin_b)
+    rolled = dual_layout.rollback_domain_runtime("agent-dispatch", rt_b, bin_b)
+    assert rolled.restored_slot == legacy_slot_id
+    assert not sentinel.exists()
+
+
+def test_post_fork_lease_failure_terminates_child_with_os_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Round 20 Finding 2: if lease acquisition fails in `_after_fork_in_child()` for either
+    the auto-lease module or slot runner, the callback MUST terminate via `os._exit(1)` rather
+    than swallowing the error or raising SystemExit (which CPython's register_at_fork ignores)."""
+    import importlib.util as _importlib_util
+
+    from worktree_manager import _dual_layout_wheels
+
+    runtime_root = tmp_path / "runtime" / ".agent-dispatch"
+    bin_dir = tmp_path / "bin"
+    src = tmp_path / "v1"
+    _make_package(src, "apps/dispatch", name="agent-dispatch", version="1.0.0", marker="v1")
+    res = dual_layout.replace_domain_runtime(src, "agent-dispatch", runtime_root, bin_dir)
+    receipt = dual_layout.read_slot_receipt(res.slot)
+    assert receipt is not None
+    slot_python = res.slot / str(receipt["python_relpath"])
+    site_packages = _dual_layout_wheels.venv_site_packages(slot_python, root=res.slot)
+    auto_lease_py = site_packages / "_dual_layout_slot_lease.py"
+    runner_py = res.slot / str(receipt["runner_relpath"])
+
+    class _SimulatedOsExit(BaseException):
+        def __init__(self, code: int) -> None:
+            super().__init__(code)
+            self.code = code
+
+    def _fake_os_exit(code: int) -> None:
+        raise _SimulatedOsExit(code)
+
+    def _load(name: str, path: Path) -> Any:
+        spec = _importlib_util.spec_from_file_location(name, path)
+        assert spec is not None and spec.loader is not None
+        mod = _importlib_util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    # Case A: Auto-lease `_after_fork_in_child()` calls `os._exit(1)` on acquisition failure.
+    auto_mod = _load("_test_r20_auto_fork_fail", auto_lease_py)
+    assert auto_mod._LEASE_STATE is not None
+    p_stream, p_path, _p_pid = auto_mod._LEASE_STATE
+    monkeypatch.setattr(auto_mod, "_acquire_auto_lease", lambda: (_ for _ in ()).throw(SystemExit(1)))
+    monkeypatch.setattr(auto_mod.os, "_exit", _fake_os_exit)
+    with pytest.raises(_SimulatedOsExit) as exc_auto:
+        auto_mod._after_fork_in_child()
+    assert exc_auto.value.code == 1
+    assert not p_stream.closed and p_path.is_file()
+    auto_mod._release_owned_lease(p_stream, p_path)
+    monkeypatch.undo()
+
+    # Case B: Slot runner `_after_fork_in_child()` calls `os._exit(1)` on acquisition failure.
+    run_mod = _load("_test_r20_runner_fork_fail", runner_py)
+    with run_mod._keeper_lease(res.slot) as rp_path:
+        entry = run_mod._ACTIVE_LEASES[0]
+        rp_stream = entry[0]
+        monkeypatch.setattr(run_mod, "_open_lease", lambda _slot: (_ for _ in ()).throw(OSError("lease broken")))
+        monkeypatch.setattr(run_mod.os, "_exit", _fake_os_exit)
+        with pytest.raises(_SimulatedOsExit) as exc_run:
+            run_mod._after_fork_in_child()
+        assert exc_run.value.code == 1
+        assert not rp_stream.closed and rp_path.is_file()
+        # Restore entry so outer context manager cleans up parent lease normally.
+        entry[0], entry[1], entry[2] = rp_stream, rp_path, os.getpid()
+        monkeypatch.undo()
+
+    # Case C: On POSIX, verify a REAL os.fork() child terminates with exit status 1 when lease fails!
+    if hasattr(os, "fork"):
+        from worktree_manager import _dual_layout_deps
+
+        marker = tmp_path / "fork-child-should-not-run.txt"
+        leases_path = runtime_root / dual_layout.LEASES_DIR
+        script = (
+            "import os, shutil\nfrom pathlib import Path\n"
+            f"leases = Path({str(leases_path)!r})\n"
+            "if leases.is_dir(): shutil.rmtree(leases)\n"
+            "leases.write_text('blocked', encoding='utf-8')\n"
+            "pid = os.fork()\n"
+            "if pid == 0:\n"
+            f"    Path({str(marker)!r}).write_text('BAD', encoding='utf-8')\n"
+            "    os._exit(0)\n"
+            "_, status = os.waitpid(pid, 0)\n"
+            "assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 1, status\n"
+        )
+        proc = subprocess.run(
+            [str(slot_python), "-c", script],
+            capture_output=True, text=True, timeout=30,
+            env=_dual_layout_deps.clean_subprocess_env(), check=False,
+        )
+        assert proc.returncode == 0, f"stdout={proc.stdout!r} stderr={proc.stderr!r}"
+        assert not marker.exists()
+
+
+def test_posix_corrupt_non_shebang_console_wrapper_rejected_in_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Round 20 Finding 3: a POSIX console wrapper corrupted to `garbage\\n` (mode 0755)
+    MUST be rejected by `_check_legacy_console_candidate` / rollback readiness so the
+    incumbent selection remains unchanged."""
+    slot_dir = tmp_path / "versions" / "1.0.0"
+    wrapper = slot_dir / ".venv" / "bin" / "agent-dispatch"
+    py_exe = slot_dir / ".venv" / "bin" / "python"
+    wrapper.parent.mkdir(parents=True)
+    py_exe.write_bytes(b"#!/bin/sh\n")
+    wrapper.write_bytes(b"garbage\n")
+    if os.name != "nt":
+        wrapper.chmod(0o755)
+    else:
+        monkeypatch.setattr(os, "access", lambda *_a, **_kw: True)
+
+    with pytest.raises(RuntimeError, match="unsupported executable format"):
+        _dual_layout_runtime._check_legacy_console_candidate(
+            wrapper, slot_dir=slot_dir, host_is_win=False, fallback_python=py_exe,
+        )
+
+    # Genuine ELF magic header is still accepted.
+    wrapper.write_bytes(b"\x7fELF\x02\x01\x01\x00")
+    probe_py, w_code, extra_mod = _dual_layout_runtime._check_legacy_console_candidate(
+        wrapper, slot_dir=slot_dir, host_is_win=False, fallback_python=py_exe,
+    )
+    assert probe_py == py_exe and w_code is None and extra_mod is None
+
+
+def test_legacy_command_with_distinct_import_module_name_passes_rollback_and_launch(
+    tmp_path: Path,
+) -> None:
+    """Round 20 Finding 4: a legacy slot whose command name (`agent-remote-driver`) differs from
+    its Python module (`agent_remote_driver_app:main`) MUST pass rollback readiness and execute
+    cleanly via the stable launcher."""
+    import hashlib as _hashlib
+    import importlib.util as _importlib_util
+    import json as _json
+
+    runtime_root = tmp_path / "runtime" / ".agent-remote-driver"
+    bin_dir = tmp_path / "bin"
+    legacy_slot_id = "1.0.0"
+    legacy_slot = runtime_root / "versions" / legacy_slot_id
+
+    v1_src = tmp_path / "v1-ard"
+    pkg1 = v1_src / "plugins" / "agent-remote-driver"
+    (pkg1 / "src" / "agent_remote_driver_app").mkdir(parents=True)
+    (pkg1 / "src" / "agent_remote_driver_app" / "__init__.py").write_text(
+        'def main() -> int:\n    print("ard-legacy-ok:1.0.0")\n    return 0\n',
+        encoding="utf-8",
+    )
+    (pkg1 / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["hatchling"]\nbuild-backend = "hatchling.build"\n'
+        '[project]\nname = "agent-remote-driver"\nversion = "1.0.0"\n'
+        '[project.scripts]\nagent-remote-driver = "agent_remote_driver_app:main"\n'
+        '[tool.hatch.build.targets.wheel]\npackages = ["src/agent_remote_driver_app"]\n',
+        encoding="utf-8",
+    )
+
+    resolved_v1 = dual_layout.resolve_domain_source(v1_src, "agent-remote-driver")
+    assert resolved_v1 is not None
+    _dual_layout_fs.copy_ordinary_tree(resolved_v1.path, legacy_slot)
+    _dual_layout_runtime.build_slot_runtime(
+        legacy_slot, resolved_v1, "agent-remote-driver", _dual_layout_runtime.host_platform(),
+    )
+    shutil.rmtree(legacy_slot / ".runtime-bootstrap", ignore_errors=True)
+    for hook in (legacy_slot / ".venv").rglob("_dual_layout_slot_lease.*"):
+        hook.unlink()
+    if os.name == "nt":
+        (legacy_slot / ".venv" / "Scripts" / "agent-remote-driver.cmd").unlink(missing_ok=True)
+    (legacy_slot / "pyproject.toml").unlink()
+    (legacy_slot / dual_layout.COMPLETE_MARKER).write_text(
+        _json.dumps({
+            "version": legacy_slot_id,
+            "completed_at": "2026-01-01T00:00:00Z",
+            "pid": os.getpid(),
+            "payload_hash": _hashlib.sha256(b"ard-legacy-1.0.0").hexdigest(),
+        }),
+        encoding="utf-8",
+    )
+    (runtime_root / dual_layout.CURRENT_MARKER).write_text(f"{legacy_slot_id}\n", encoding="utf-8")
+
+    # Upgrade to v2 so legacy 1.0.0 becomes rollback anchor.
+    v2_src = tmp_path / "v2-ard"
+    pkg2 = v2_src / "apps" / "remote-driver"
+    (pkg2 / "src" / "agent_remote_driver_app").mkdir(parents=True)
+    (pkg2 / "src" / "agent_remote_driver_app" / "__init__.py").write_text(
+        'def main() -> int:\n    print("ard-v2-ok:2.0.0")\n    return 0\n',
+        encoding="utf-8",
+    )
+    (pkg2 / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["hatchling"]\nbuild-backend = "hatchling.build"\n'
+        '[project]\nname = "agent-remote-driver"\nversion = "2.0.0"\n'
+        '[project.scripts]\nagent-remote-driver = "agent_remote_driver_app:main"\n'
+        '[tool.hatch.build.targets.wheel]\npackages = ["src/agent_remote_driver_app"]\n',
+        encoding="utf-8",
+    )
+    dual_layout.replace_domain_runtime(v2_src, "agent-remote-driver", runtime_root, bin_dir)
+
+    # Rollback to legacy 1.0.0 MUST succeed without ModuleNotFoundError for agent_remote_driver!
+    rolled = dual_layout.rollback_domain_runtime("agent-remote-driver", runtime_root, bin_dir)
+    assert rolled.restored_slot == legacy_slot_id
+    proc = _run_host_binstub(bin_dir, "agent-remote-driver")
+    assert proc.returncode == 0, proc.stderr
+    assert "ard-legacy-ok:1.0.0" in proc.stdout
+
+    # Verify stable launcher's `_legacy_import_module` also resolves `agent_remote_driver_app`!
+    launcher_path = runtime_root / dual_layout.LAUNCHER_SCRIPT
+    spec = _importlib_util.spec_from_file_location("_test_r20_ard_launcher", launcher_path)
+    assert spec is not None and spec.loader is not None
+    lmod = _importlib_util.module_from_spec(spec)
+    spec.loader.exec_module(lmod)
+    assert lmod._legacy_import_module(legacy_slot) == "agent_remote_driver_app"
+
+
+
 
 
 
