@@ -1728,22 +1728,28 @@ async def test_in_flight_recovery_probe_refusal_does_not_overwrite_recovered_loc
     )
     resolver = AgentResolver(
         {
+            "remote-first": AgentConfig(
+                name="remote-first", project="demo-project", host="remote-probe-host",
+            ),
             "local-demo": AgentConfig(name="local-demo", project="demo-project"),
-            "remote-slow": AgentConfig(
-                name="remote-slow", project="demo-project", host="remote-probe-host",
+            "remote-second": AgentConfig(
+                name="remote-second", project="demo-project", host="remote-probe-host",
             ),
         },
         {host: local_machine, "remote-probe-host": remote_machine},
     )
-    cache = worktrees.WorktreeDiscoveryCache(interval=0)
+    cache = worktrees.WorktreeDiscoveryCache(interval=0, max_crawl_concurrency=1)
     cache.start(resolver)
     state.resolver = resolver
     state.worktree_discovery_cache = cache
 
     local_probing = asyncio.Event()
     release_local = asyncio.Event()
-    remote_started = asyncio.Event()
-    release_remote = asyncio.Event()
+    remote1_started = asyncio.Event()
+    release_remote1 = asyncio.Event()
+    remote2_started = asyncio.Event()
+    release_remote2 = asyncio.Event()
+    ssh_calls = 0
 
     def payload(machine_key: str, worktree_id: str) -> str:
         return json.dumps({
@@ -1782,9 +1788,15 @@ async def test_in_flight_recovery_probe_refusal_does_not_overwrite_recovered_loc
         timeout: float | None = None,
         ssh_shell: str | None = None,
     ) -> tuple[str | None, str]:
-        remote_started.set()
-        await release_remote.wait()
-        return payload("remote-probe-host", "remote-wt"), ""
+        nonlocal ssh_calls
+        ssh_calls += 1
+        if ssh_calls == 1:
+            remote1_started.set()
+            await release_remote1.wait()
+            return payload("remote-probe-host", "remote-wt-1"), ""
+        remote2_started.set()
+        await release_remote2.wait()
+        return payload("remote-probe-host", "remote-wt-2"), ""
 
     monkeypatch.setattr(worktrees, "_run_local_ex", fake_local_ex)
     monkeypatch.setattr(worktrees, "_run_ssh_ex", fake_ssh_ex)
@@ -1794,27 +1806,31 @@ async def test_in_flight_recovery_probe_refusal_does_not_overwrite_recovered_loc
         admission = cache._refresh._admission("local-demo")
         admission.retry_at = time.monotonic() - 1.0
 
-        # Start local recovery probe (sets admission.probing=True and pauses at T1).
+        # Start fleet crawl first; remote-first holds the single semaphore slot so
+        # local-demo has NOT claimed probing=True yet.
+        full_task = asyncio.create_task(cache.crawl(resolver))
+        await asyncio.wait_for(remote1_started.wait(), timeout=2.0)
+        assert admission.probing is False
+
+        # Local-only refresh runs its recovery probe immediately (probing=True at T1).
         local_task = cache.warm_local_if_stale({"local-demo"})
         assert local_task is not None
         await asyncio.wait_for(local_probing.wait(), timeout=2.0)
         assert admission.probing is True
 
-        # A concurrent fleet crawl hits probing=True refusal (source-circuit-open at T2 > T1)
-        # while waiting on remote-slow.
-        full_task = asyncio.create_task(
-            cache._do_crawl(resolver, classify=False, epoch=cache._refresh.epoch),
-        )
-        await asyncio.wait_for(remote_started.wait(), timeout=2.0)
+        # Release remote-first: full_task's local-demo hits probing=True refusal
+        # (source-circuit-open at T2 > T1), then remote-second pauses full_task.
+        release_remote1.set()
+        await asyncio.wait_for(remote2_started.wait(), timeout=2.0)
 
         # Complete the local recovery probe first (closes the circuit & publishes fresh rows).
         release_local.set()
         await asyncio.wait_for(local_task, timeout=2.0)
         assert not cache._refresh.source_suppressed("local-demo")
 
-        # Now release remote-slow; full_task's buffered source-circuit-open refusal (T2 > T1)
+        # Now release remote-second; full_task's buffered source-circuit-open refusal (T2 > T1)
         # must NOT overwrite the recovered healthy local evidence.
-        release_remote.set()
+        release_remote2.set()
         await asyncio.wait_for(full_task, timeout=2.0)
         after = await inventory(bound.request, local_only=True, project="demo-project")
         assert after["complete"] is True
@@ -1824,7 +1840,8 @@ async def test_in_flight_recovery_probe_refusal_does_not_overwrite_recovered_loc
         assert [row["worktree_id"] for row in after["bridges"]] == ["recovered-wt"]
     finally:
         release_local.set()
-        release_remote.set()
+        release_remote1.set()
+        release_remote2.set()
         await cache.stop()
 
 

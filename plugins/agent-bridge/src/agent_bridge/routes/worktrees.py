@@ -477,16 +477,12 @@ class WorktreeDiscoveryCache:
                 host = target.host or config.host
                 user = target.user or config.ssh_user
 
-        if not self._refresh.admit_source(agent_name, epoch=epoch):
-            if (starts := _CRAWL_READ_STARTS.get()) is not None:
-                starts[agent_name] = time.monotonic()
-            raise DiscoveryReadError("source-circuit-open")
-
         inventory_only = agent_name in (getattr(resolver, "inventory_sources", None) or {})
         read_started = time.monotonic()
         timed_out = False
         native_success = False
         cancelled = False
+        admitted = False
 
         async def _run(args: list[str], *, timeout: float | None = None) -> tuple[str | None, str]:
             nonlocal read_started, timed_out
@@ -613,25 +609,31 @@ class WorktreeDiscoveryCache:
             native_success = observed.diagnostic is None and not used_passive_fallback
             return observed
 
+        async def _admit_and_execute() -> list[_WorktreeEntry]:
+            nonlocal admitted
+            if (starts := _CRAWL_READ_STARTS.get()) is not None:
+                starts.setdefault(agent_name, time.monotonic())
+            if not self._refresh.admit_source(agent_name, epoch=epoch):
+                raise DiscoveryReadError("source-circuit-open")
+            admitted = True
+            return await _execute()
+
         semaphore = _CRAWL_SEMAPHORE.get()
         try:
             if semaphore is not None:
                 async with semaphore:
-                    if (starts := _CRAWL_READ_STARTS.get()) is not None:
-                        starts.setdefault(agent_name, time.monotonic())
-                    return await _execute()
-            if (starts := _CRAWL_READ_STARTS.get()) is not None:
-                starts.setdefault(agent_name, time.monotonic())
-            return await _execute()
+                    return await _admit_and_execute()
+            return await _admit_and_execute()
         except (TimeoutError, asyncio.TimeoutError, subprocess.TimeoutExpired):
             timed_out = True
             raise
         except asyncio.CancelledError:
             cancelled = True
-            self._refresh.cancel_source_probe(agent_name, epoch=epoch)
+            if admitted:
+                self._refresh.cancel_source_probe(agent_name, epoch=epoch)
             raise
         finally:
-            if not cancelled:
+            if admitted and not cancelled:
                 self._refresh.complete_source(
                     agent_name, epoch=epoch, timed_out=timed_out, native_success=native_success,
                 )
