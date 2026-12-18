@@ -2313,9 +2313,7 @@ def _save_record_contents_unlocked(
     All locked writers pass here. Refresh the record cache after persistence;
     native owner notifications remain deferred until record/pair release.
 
-    **Every revision-merge below only protects a stale-snapshot writer on
-    current code** -- a still-live OLDER-code process has no such field and
-    can drop it on an unrelated save (pre-existing/systemic, not per-field).
+    Revision merges cannot protect against older live writers dropping unknown fields.
     """
     from . import dispatch_cohort, pr_authority, pr_publication_state, receiving_allocation, resource_producer
     from . import exact_task_claim_inventory

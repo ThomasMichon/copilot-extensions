@@ -16,6 +16,7 @@ from . import config as cfg
 from .tracking_claims import ResourceClaim
 
 _WAITER_REF = re.compile(r"[a-f0-9]{32}:[1-9][0-9]{0,18}")
+_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 _expected: ContextVar[tuple[Path, str] | None] = ContextVar("exact_task_claim_owner", default=None)
 
 
@@ -28,7 +29,7 @@ def _check_path(path: Path, *, directory: bool) -> None:
     kind_ok = stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)
     if (
         not kind_ok
-        or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        or getattr(info, "st_file_attributes", 0) & _REPARSE_POINT
         or path.resolve(strict=True) != path.absolute()
     ):
         raise ValueError("unexpected task-claim ledger redirection or type")
