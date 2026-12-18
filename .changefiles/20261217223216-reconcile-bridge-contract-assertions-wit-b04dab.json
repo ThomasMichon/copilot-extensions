@@ -1,0 +1,9 @@
+{
+  "comment": "Reconcile Bridge contract assertions with the additive subtree targeting fields",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}
