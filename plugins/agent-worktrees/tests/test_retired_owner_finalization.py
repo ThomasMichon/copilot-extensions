@@ -278,6 +278,7 @@ def test_recovery_checks_actual_parent_binding_probe(
 
     def bindings(
         *, worktree_id: str, session_ids: list[str], strict: bool = False,
+        worktree_path: str = "",
     ) -> list[dict[str, str]]:
         seen.append((worktree_id, session_ids, strict))
         if probe == "unknown":
@@ -758,3 +759,126 @@ def test_orphaned_owner_repair_retry_accepts_only_matching_audit(
     else:
         assert code == 1 and "cannot be verified" in report["error"]
         assert orphaned.ledger.read_bytes() == before
+
+
+@pytest.mark.parametrize("with_session", [False, True])
+def test_orphaned_owner_repair_unblocks_finalized_child_cleanup(
+    orphaned: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, with_session: bool,
+) -> None:
+    from agent_worktrees import cleanup_gc_cli, cleanup_reap, procs
+
+    session_id = "af48e0c0-87ef-43fb-a96e-a6aa1c01aa06"
+    base_ref = f"{orphaned.local_machine}/example/retired-parent"
+    owner_ref = f"{base_ref}#{session_id}" if with_session else base_ref
+    orphaned.data.update(
+        status="finalized",
+        completed_at="2026-11-10T10:00:00",
+        resources=[],
+        owner_ref=owner_ref,
+        controllers=[{
+            "kind": "worktree",
+            "source": "owner-ref",
+            "state": "active",
+            "relation_revision": 1,
+            "created_at": "2026-11-06T12:00:00+00:00",
+            "controller_ref": owner_ref,
+            **({"controller_session_id": session_id} if with_session else {}),
+        }],
+        controller_revision=1,
+    )
+    orphaned.ledger.write_text(yaml.safe_dump(orphaned.data), encoding="utf-8")
+    # Leave the empty unheld .lock sidecar that ordinary parent record pruning leaves behind.
+    orphaned.parent.with_suffix(".lock").write_bytes(b"")
+
+    monkeypatch.setattr(sessions, "verify_worktree_active", lambda record, **kw: sessions.LiveVerdict())
+    monkeypatch.setattr(sessions, "_list_mux_sessions", lambda: set())
+    monkeypatch.setattr(sessions, "scan_sessions_fast", lambda records: sessions.SessionContext())
+    monkeypatch.setattr(procs, "checkout_retirement_blocker", lambda path: None)
+
+    config = orphaned.load()
+    before_cleanup = cleanup_gc_cli._revalidate_cleanup_safety(
+        orphaned.checkout.name,
+        repo=config.default_repo,
+        tracking_path=orphaned.ledger.parent,
+    )
+    assert not before_cleanup.cleanable
+    assert "doctor --repair-orphaned-owner" in before_cleanup.reason
+    if with_session:
+        assert "--recover-retired-owner" not in before_cleanup.reason
+
+    code, report = _doctor(orphaned)
+    assert (code, report["error"], report["repairable"], report["repaired"]) == (0, None, True, False)
+    assert report["evidence"]["owner_ref"] == owner_ref
+    if with_session:
+        assert report["evidence"]["owner_session"] == f"dead ({session_id})"
+    else:
+        assert "owner_session" not in report["evidence"]
+    assert report["evidence"]["residual_parent_artifacts"] == ["retired-parent.lock (empty, unheld)"]
+
+    code, report = _doctor(orphaned, "--fix")
+    assert (code, report["repaired"]) == (0, True)
+    repaired = tracking.load_record(orphaned.ledger)
+    assert repaired.owner_ref is None and repaired.status == "finalized"
+
+    after_cleanup = cleanup_gc_cli._revalidate_cleanup_safety(
+        orphaned.checkout.name,
+        repo=config.default_repo,
+        tracking_path=orphaned.ledger.parent,
+        reap=lambda rec, info: cleanup_reap._reap_locked(
+            rec, info, config.default_repo, orphaned.ledger.parent,
+        ),
+    )
+    assert after_cleanup.cleanable and after_cleanup.failures == 0, (
+        after_cleanup.reason, after_cleanup.warnings,
+    )
+    assert not orphaned.checkout.exists()
+    retired = tracking.load_record(orphaned.ledger)
+    assert retired.status == "archived" and retired.reaped_at
+
+
+@pytest.mark.parametrize(("fault", "reason"), [
+    ("live-owner-session", "controlling parent session is still live"),
+    ("unknown-owner-session", "cannot be proven inactive"),
+    ("traversal-owner-session", "ordinary qualified worktree owner"),
+    ("anchor-owner-session", "ordinary qualified worktree owner"),
+    ("live-controller-ref-session", "controlling parent session is still live"),
+    ("traversal-controller-ref-session", "child controller metadata is opaque"),
+])
+def test_orphaned_owner_repair_refuses_unproven_or_invalid_session_qualified_owner(
+    orphaned: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, fault: str, reason: str,
+) -> None:
+    session_id = "af48e0c0-87ef-43fb-a96e-a6aa1c01aa06"
+    if fault == "traversal-owner-session":
+        orphaned.data["owner_ref"] = f"{orphaned.local_machine}/example/retired-parent#../escape"
+    elif fault == "anchor-owner-session":
+        orphaned.data["owner_ref"] = f"{orphaned.local_machine}/example/@anchor#{session_id}"
+    elif fault in {"live-owner-session", "unknown-owner-session"}:
+        orphaned.data["owner_ref"] = f"{orphaned.local_machine}/example/retired-parent#{session_id}"
+        state = "live" if fault == "live-owner-session" else "unknown"
+        monkeypatch.setattr(session_liveness, "session_liveness", lambda sid: state)
+    else:
+        other_sid = "../escape" if fault == "traversal-controller-ref-session" else "22222222-3333-4444-8555-666666666666"
+        orphaned.data.update(
+            controllers=[{
+                "kind": "worktree",
+                "source": "owner-ref",
+                "state": "active",
+                "relation_revision": 1,
+                "created_at": "2026-11-06T12:00:00+00:00",
+                "controller_ref": f"{orphaned.local_machine}/example/retired-parent#{other_sid}",
+            }],
+            controller_revision=1,
+        )
+        if fault == "live-controller-ref-session":
+            monkeypatch.setattr(
+                session_liveness,
+                "session_liveness",
+                lambda sid: "live" if sid == other_sid else "dead",
+            )
+    orphaned.ledger.write_text(yaml.safe_dump(orphaned.data), encoding="utf-8")
+    before = orphaned.ledger.read_bytes()
+    for extra in ((), ("--fix",)):
+        code, report = _doctor(orphaned, *extra)
+        assert code == 1 and reason in report["error"] and not report["repaired"]
+    assert orphaned.ledger.read_bytes() == before and not _repair_files(orphaned)
+
