@@ -26,9 +26,6 @@ def _publication_body(plugin: str, suffix: str) -> str:
     if plugin == "agent-containers":
         start = text.index("# -- 5. Write deploy manifest")
         return text[start:text.index("# -- Machine-local", start)]
-    if plugin == "budget-guidance":
-        start = text.index("$manifest = [ordered]@{")
-        return text[start:text.index("\n$prevEAP =", start)]
     marker = "$sourcePublication =" if suffix == "ps1" else 'SOURCE_FIELDS=""'
     end = "\n$prevEAP =" if suffix == "ps1" else "\necho ''"
     start = text.index(marker)
@@ -36,8 +33,8 @@ def _publication_body(plugin: str, suffix: str) -> str:
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows native manifest producers")
-@pytest.mark.parametrize("plugin", ["agent-containers", "budget-guidance"])
-def test_native_wheel_manifest_publishes_completed_construction_hash(tmp_path, monkeypatch, plugin):
+@pytest.mark.parametrize("plugin", ["agent-containers"])
+def test_native_wheel_manifest_publishes_completed_construction_hash(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, plugin: str) -> None:
     monkeypatch.syspath_prepend(str(ROOT / "libs" / "versioned-runtime"))
     monkeypatch.syspath_prepend(str(ROOT / "libs" / "installer-engine"))
     import install_source
@@ -73,7 +70,7 @@ def test_native_wheel_manifest_publishes_completed_construction_hash(tmp_path, m
     install_source.engine.runtime.mark_complete(root, generation, payload_hash=fingerprint)
     (root / "current-version").write_text(generation)
 
-    def quote(value):
+    def quote(value: Path | str) -> str:
         return "'" + str(value).replace("'", "''") + "'"
 
     harness = tmp_path / "manifest.ps1"
@@ -95,7 +92,7 @@ def test_native_wheel_manifest_publishes_completed_construction_hash(tmp_path, m
     result = subprocess.run(
         [shell, "-NoProfile", "-NonInteractive", "-File", str(harness)],
         cwd=tmp_path, capture_output=True, text=True, timeout=30,
-        creationflags=subprocess.CREATE_NO_WINDOW,
+        creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
     )
     assert result.returncode == 0, result.stdout + result.stderr
     manifest = json.loads((root / "deploy-manifest.json").read_text(encoding="utf-8-sig"))
@@ -194,7 +191,7 @@ def test_sdk_refusal_preserves_native_source_manifest(
     result = subprocess.run(
         command, cwd=tmp_path, env=environment, capture_output=True, text=True,
         encoding="utf-8", timeout=30,
-        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0) if os.name == "nt" else 0,
     )
     assert result.returncode != 0, result.stdout + result.stderr
     assert "injected ownership publication refusal" in result.stderr

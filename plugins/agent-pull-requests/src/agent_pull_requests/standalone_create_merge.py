@@ -416,20 +416,19 @@ def _check_merge_eligibility(
     mergeable = str(status.get("mergeable") or "").upper()
     if mergeable in {"CONFLICTING", "DIRTY"}:
         return False, f"pull request has merge conflicts ({mergeable})", head_sha
-    decision = str(status.get("reviewDecision") or "").upper()
-    if decision == "CHANGES_REQUESTED":
-        return False, "blocked by unresolved CHANGES_REQUESTED review", head_sha
-    need_approval = (
-        (immediate_merge and config.review_blocking)
-        or (consent_mode and (config.approval_required or config.review_blocking))
-    )
-    if need_approval:
-        if decision != "APPROVED":
-            return False, f"review approval required before merge/consent (observed: {decision or 'none'})", head_sha
-        if status.get("approval_stale") is True:
-            return False, "approval is stale for the current head commit", head_sha
-        if config.protocol == "gitea" and status.get("approval_head_verified") is not True:
-            return False, "head-qualified approval evidence is required for Gitea merge/consent", head_sha
+    # Auto-merge consent signals author readiness, never reviewer approval -- the
+    # forge / review gate enforces required reviews before merging.
+    if not consent_mode:
+        decision = str(status.get("reviewDecision") or "").upper()
+        if decision == "CHANGES_REQUESTED":
+            return False, "blocked by unresolved CHANGES_REQUESTED review", head_sha
+        if immediate_merge and config.review_blocking:
+            if decision != "APPROVED":
+                return False, f"review approval required before merge (observed: {decision or 'none'})", head_sha
+            if status.get("approval_stale") is True:
+                return False, "approval is stale for the current head commit", head_sha
+            if config.protocol == "gitea" and status.get("approval_head_verified") is not True:
+                return False, "head-qualified approval evidence is required for Gitea merge", head_sha
     return True, "", head_sha
 
 

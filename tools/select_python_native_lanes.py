@@ -20,7 +20,6 @@ from pathlib import Path
 SUBSYSTEMS: tuple[str, ...] = (
     "command_bootstrap",
     "index",
-    "budget",
     "mcp",
     "codespaces",
     "containers",
@@ -48,7 +47,6 @@ _PLUGIN_PREFIX_MAP: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("plugins/agent-ssh/", ("ssh",)),
     ("plugins/agent-vault/", ("vault", "command_bootstrap")),
     ("plugins/agent-worktrees/", ("worktrees",)),
-    ("plugins/budget-guidance/", ("budget",)),
 )
 
 # Exact payload-invocation test files that exercise more than one subsystem
@@ -60,7 +58,6 @@ _EXACT_PAYLOAD_TEST_MAP: dict[str, tuple[str, ...]] = {
 # Payload-invocation test filename prefixes -> affected subsystem(s).
 _PAYLOAD_TEST_PREFIX_MAP: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("libs/payload-invocation/tests/test_bridge_", ("bridge",)),
-    ("libs/payload-invocation/tests/test_budget_", ("budget",)),
     ("libs/payload-invocation/tests/test_codespaces_", ("codespaces",)),
     ("libs/payload-invocation/tests/test_containers_", ("containers",)),
     ("libs/payload-invocation/tests/test_dispatch_", ("dispatch", "command_bootstrap")),
@@ -107,7 +104,6 @@ def _is_ignored_metadata(path: str) -> bool:
 _SHARED_TEST_FILES: frozenset[str] = frozenset({
     "libs/payload-invocation/tests/test_bridge_service_source.py",
     "libs/payload-invocation/tests/test_bridge_windows_service_source.py",
-    "libs/payload-invocation/tests/test_budget_index_source.py",
     "libs/payload-invocation/tests/test_codespaces_installer_bootstrap.py",
     "libs/payload-invocation/tests/test_codespaces_owner_source.py",
     "libs/payload-invocation/tests/test_codespaces_windows_owner_source.py",

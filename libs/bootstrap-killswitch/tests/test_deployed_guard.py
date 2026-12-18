@@ -24,7 +24,7 @@ pytestmark = pytest.mark.skipif(os.name == "nt" or BASH is None, reason="native 
 
 
 @pytest.mark.parametrize(("plugin", "installer"), [
-    ("agent-worktrees", "install"), ("budget-guidance", "install"),
+    ("agent-worktrees", "install"),
     ("agent-ssh", "install"), ("agent-pull-requests", "install"),
     ("agent-machines", "init"),
 ])

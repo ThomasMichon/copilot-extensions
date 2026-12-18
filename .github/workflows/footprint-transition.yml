@@ -62,7 +62,7 @@ jobs:
       PYTHONUTF8: "1"
       MATRIX: >-
         update:worktree-manager update:agent-dispatch-service
-        update:budget-guidance overlap:worktree-manager legacy:worktree-manager
+        update:agent-logger overlap:worktree-manager legacy:worktree-manager
     steps: &transition-steps
       - id: enabled
         name: Honour the requested runner family

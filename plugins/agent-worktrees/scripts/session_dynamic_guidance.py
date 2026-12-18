@@ -2,7 +2,7 @@
 
 Invoked once per session from ``agent-worktrees`` ``sessionStart`` so dynamic
 session-guidance plugins (``agent-dispatch``, ``agent-index``,
-``ai-attribution``, ``budget-guidance``)
+``ai-attribution``)
 do not spawn separate per-plugin PowerShell/bash +
 ``hook-uv-python`` launcher chains on every session launch (#15386).
 
@@ -14,7 +14,7 @@ In one bounded pass from the already-running Python interpreter, this module:
    per-(plugin, version, cwd) disk cache under ``<runtime-root>/dynamic-guidance-cache/``
    with zero subprocesses on warm starts.
 3. Executes cache misses and live-state plugins (``agent-dispatch``,
-   ``ai-attribution``, ``budget-guidance``) concurrently via ``sys.executable -B``
+   ``ai-attribution``) concurrently via ``sys.executable -B``
    with ``CREATE_NO_WINDOW`` on Windows and per-plugin timeout + fault isolation.
 """
 
@@ -61,7 +61,6 @@ DYNAMIC_PLUGIN_SPECS: tuple[DynamicPluginSpec, ...] = (
     DynamicPluginSpec("agent-index", cacheable=True, cache_ttl_s=120.0, timeout_s=12.0),
     # ai-attribution maintains its own input-invalidated cache and AI_ATTRIBUTION_FORCE_REFRESH.
     DynamicPluginSpec("ai-attribution", cacheable=False, cache_ttl_s=0.0, timeout_s=8.0),
-    DynamicPluginSpec("budget-guidance", cacheable=False, cache_ttl_s=0.0, timeout_s=6.0),
 )
 
 DYNAMIC_PLUGIN_NAMES: frozenset[str] = frozenset(spec.name for spec in DYNAMIC_PLUGIN_SPECS)

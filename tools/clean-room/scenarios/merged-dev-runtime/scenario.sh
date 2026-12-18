@@ -19,7 +19,7 @@ CHECKOUT="$HOME/merged-source"
 RUNTIME="$HOME/.$PLUGIN"
 
 case "$PLUGIN" in
-    agent-bridge|agent-codespaces|agent-containers|agent-mcp|agent-ssh|agent-machines|agent-pull-requests|budget-guidance|agent-worktrees|agent-dispatch|agent-index|agent-logger|agent-vault) ;;
+    agent-bridge|agent-codespaces|agent-containers|agent-mcp|agent-ssh|agent-machines|agent-pull-requests|agent-worktrees|agent-dispatch|agent-index|agent-logger|agent-vault) ;;
     *)
         jam "repo-config" "Selected plugin is not a declared source-install adopter" \
             "Use one of this scenario's explicitly supported runtime plugins."

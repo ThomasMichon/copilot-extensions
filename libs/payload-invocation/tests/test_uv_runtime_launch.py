@@ -14,12 +14,10 @@ import pytest
 from test_generate import _manifest, generator
 
 
-def _installed_powershell_shim() -> str:
-    source = (Path(__file__).resolve().parents[3] /
-              "plugins/budget-guidance/scripts/install.ps1").read_text(encoding="utf-8")
-    return source.split("$ps1Content = @'\n", 1)[1].split(
-        "\n'@\n    [System.IO.File]::WriteAllText($ps1Path", 1,
-    )[0]
+def _installed_shim(shim: Path, home: Path) -> Path:
+    destination = home / ".copilot/installed-plugins/example/agent-example"
+    shutil.copytree(shim.parent.parent, destination)
+    return destination / "bin" / shim.name
 
 
 _UV_HINTS = (
@@ -77,7 +75,7 @@ def test_prepared_uv_command_preserves_generation_arguments_streams_and_exit(
     (manifest.parent / "plugin.json").write_text('{"name":"agent-example"}')
     root = tmp_path / "home"
     root.mkdir()
-    runtime = root / (".budget-guidance" if kind.startswith("installed-") else ".agent-example")
+    runtime = root / ".agent-example"
     runtime = runtime / "versions/selected"
     environment = {**os.environ, "UV_PYTHON_DOWNLOADS": "never"}
     for key in ("UV_PYTHON", "UV_NO_MANAGED_PYTHON", "UV_MANAGED_PYTHON",
@@ -98,7 +96,7 @@ def test_prepared_uv_command_preserves_generation_arguments_streams_and_exit(
         text=True, env=environment, timeout=10,
         creationflags=int(getattr(subprocess, "CREATE_NO_WINDOW", 0)),
     ).strip()
-    package = Path(library) / ("budget_guidance" if kind.startswith("installed-") else "agent_example")
+    package = Path(library) / "agent_example"
     package.mkdir()
     (package / "__init__.py").write_text("")
     (package / "__main__.py").write_text(
@@ -109,7 +107,7 @@ def test_prepared_uv_command_preserves_generation_arguments_streams_and_exit(
         "import os\nraise SystemExit(int(os.environ['FIXTURE_EXIT']))\n"
     )
     scripts = manifest.parent / "scripts"
-    resolver = Path(__file__).resolve().parents[3] / "plugins/budget-guidance/scripts/resolve-runtime.sh"
+    resolver = Path(__file__).resolve().parents[3] / "libs/versioned-runtime/resolve-runtime.sh"
     shutil.copyfile(resolver, scripts / "resolve-runtime.sh")
     selected_root = runtime.parents[1]
     (runtime / ".install-complete.json").write_text(json.dumps({
@@ -146,18 +144,7 @@ def test_prepared_uv_command_preserves_generation_arguments_streams_and_exit(
     env[directory_hint] = str(foreign)
     shim = manifest.parent / "bin" / ("agent-example" if posix else "agent-example.ps1")
     if kind.startswith("installed-"):
-        shim = tmp_path / ("installed.sh" if posix else "installed.ps1")
-        content = _installed_powershell_shim()
-        if posix:
-            installer = resolver.with_name("install.sh").read_text(encoding="utf-8")
-            content = installer.split("cat > \"$STUB\" << 'STUBEOF'\n", 1)[1].split(
-                "\nSTUBEOF", 1,
-            )[0]
-        shim.write_text(content, encoding="utf-8")
-        installed = root / ".budget-guidance/bin"
-        installed.mkdir(parents=True)
-        name = "resolve-runtime.sh" if posix else "resolve-runtime.ps1"
-        shutil.copyfile(scripts / name, installed / name)
+        shim = _installed_shim(shim, root)
     if not posix:
         wrapper = tmp_path / "shadowed-uv.ps1"
         wrapper.write_text(_same_host_wrapper(shim, legacy=kind.endswith("-legacy")), encoding="utf-8")
@@ -215,8 +202,7 @@ def test_powershell_early_exit_restores_same_host_environment(
     assert generator.process_manifest(manifest, check=False) == []
     shim = manifest.parent / "bin/agent-example.ps1"
     if installed:
-        shim = tmp_path / "installed.ps1"
-        shim.write_text(_installed_powershell_shim(), encoding="utf-8")
+        shim = _installed_shim(shim, tmp_path / "home")
     wrapper = tmp_path / "caller.ps1"
     prefix = ""
     if failure == "empty-values":

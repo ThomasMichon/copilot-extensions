@@ -294,7 +294,7 @@ def test_lifecycle_teardown_outlasts_work_that_exhausts_the_run_deadline(
     if contained in os.environ:
         monkeypatch.setenv(contained, os.environ[contained])
     args = conformance.parser().parse_args(
-        ["run", "--app", "budget-guidance", "--work-root", str(tmp_path), "--timeout", "600"])
+        ["run", "--app", "agent-logger", "--work-root", str(tmp_path), "--timeout", "600"])
     run = conformance.Conformance(args)
     monkeypatch.setattr(run, "_install", lambda *, stage: None)
     run.activate()
@@ -741,7 +741,7 @@ def test_user_startup_surfaces_follow_the_active_xdg_config_root(
 
 @pytest.mark.parametrize(("name", "declaration", "kind"), [
     ("worktree-manager", {"setup": [], "start": []}, "private"),
-    ("budget-guidance", {"setup": [], "start": []}, "command-only"),
+    ("agent-logger", {"setup": [], "start": []}, "command-only"),
     ("agent-ssh-service", {"setup": [], "start": ["serve"]}, "unrouted"),
     ("agent-vault", {"setup": ["prepare"], "start": []}, "unrouted"),
 ])
@@ -768,7 +768,7 @@ def test_gate_refuses_unrouted_lifecycle_unless_the_host_is_disposable() -> None
     with pytest.raises(conformance.StepRefused, match="no private routing for agent-ssh-service"):
         conformance.gate(kinds, disposable=False)
     assert "disposable host" in conformance.gate(kinds, disposable=True)
-    assert conformance.gate({"budget-guidance": "command-only"}, disposable=False)
+    assert conformance.gate({"agent-logger": "command-only"}, disposable=False)
     assert guard.disposable_host({"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted"})
     assert not guard.disposable_host({"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "self-hosted"})
     assert guard.disposable_host({}, explicit=True)

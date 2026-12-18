@@ -54,7 +54,7 @@ mechanics. Plugin-local guides and skills own their current commands.
 | MCP | [Transport/catalog/auth/materialization](../plugins/agent-mcp/README.md), [bridge workflow](../plugins/agent-mcp/skills/agent-mcp/SKILL.md) |
 | Machines | [Requirements reconciliation](../plugins/agent-machines/README.md) |
 | Vault | [Overview/CLI](../plugins/agent-vault/README.md), [day-to-day use](../plugins/agent-vault/skills/agent-vault/SKILL.md), [setup](../plugins/agent-vault/skills/agent-vault-setup/SKILL.md) |
-| Budget | [Offline posture](../plugins/budget-guidance/README.md) |
+| Quota | [Session quota](../plugins/budget-guidance/README.md) |
 | WSL | [Windows/WSL setup guidance](../plugins/wsl-setup/README.md) |
 | Knowledge binding | [Optional private-state binding](../plugins/harness-knowledge/README.md) |
 | Attribution | [Publication guidance](../plugins/ai-attribution/README.md) |

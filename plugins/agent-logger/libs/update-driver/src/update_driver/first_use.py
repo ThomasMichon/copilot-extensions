@@ -8,7 +8,6 @@ import importlib.util
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import sys
@@ -30,7 +29,6 @@ RECIPES = {
     "agent-logger": "AGENT_LOGGER",
     "agent-bridge": "AGENT_BRIDGE",
     "agent-mcp": "AGENT_MCP",
-    "budget-guidance": "BUDGET_GUIDANCE",
     "agent-dispatch": "AGENT_DISPATCH",
 }
 LOGGER_COMMANDS = (
@@ -84,13 +82,6 @@ MCP_CONTEXT_KEYS = (
     "AGENT_MCP_NO_SELFPROVISION", "AGENT_MCP_PINNED_CONTEXT",
     "AGENT_MCP_NO_CUTOVER", "AGENT_MCP_CUTOVER_DRAIN_TIMEOUT",
     "AGENT_MCP_CUTOVER_HEALTH_TIMEOUT", "AGENT_MCP_NO_VERSION_REAP",
-)
-BUDGET_CONTEXT_KEYS = (
-    "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME",
-    "XDG_DATA_HOME", "XDG_CACHE_HOME", "COPILOT_EXTENSIONS_CONTEXT", "COPILOT_PLUGIN_ROOT",
-    "BUDGET_GUIDANCE_NO_SELFPROVISION", "BUDGET_GUIDANCE_PINNED_CONTEXT",
-    "UV_CACHE_DIR", "UV_PYTHON_INSTALL_DIR", "UV_PYTHON_CACHE_DIR",
-    "UV_OFFLINE", "UV_NO_CACHE",
 )
 DISPATCH_SMOKE_KEYS = (
     "COPILOT_PLUGIN_INSTALL_SMOKE", "COPILOT_PLUGIN_INSTALL_SMOKE_SLEEP",
@@ -200,7 +191,6 @@ def _environment(payload: Path) -> dict[str, str]:
         "AGENT_BRIDGE_CONFIG_DIR", "AGENT_BRIDGE_INSTALL_DIR",
         "AGENT_MCP_VALIDATED_CONTEXT", "AGENT_MCP_PAYLOAD_ROOT", "AGENT_MCP_ACTION",
         "AGENT_MCP_MARKETPLACE_ROOT",
-        "BUDGET_GUIDANCE_ACTION", "BUDGET_GUIDANCE_FORCE", "BUDGET_GUIDANCE_INSTALL_DIR",
         "AGENT_DISPATCH_VALIDATED_CONTEXT", "AGENT_DISPATCH_PAYLOAD_ROOT",
         "AGENT_DISPATCH_ACTION", "AGENT_DISPATCH_DRY_RUN", "AGENT_DISPATCH_FORCE",
         "AGENT_DISPATCH_CONFIG_DIR", "AGENT_DISPATCH_INSTALL_DIR",
@@ -246,8 +236,8 @@ def _inspect_payload(
         raise ProvisionError("owning payload does not declare a supported fixed provision recipe")
     if installer_action == "stamp-provision" and plugin != "agent-ssh":
         raise ProvisionError("stamp-to-selected-snapshot provisioning requires SSH")
-    if installer_action == "install" and plugin not in ("agent-logger", "agent-bridge", "budget-guidance"):
-        raise ProvisionError("fixed install action requires Logger, Bridge or Budget")
+    if installer_action == "install" and plugin not in ("agent-logger", "agent-bridge"):
+        raise ProvisionError("fixed install action requires Logger or Bridge")
     prefix = RECIPES[plugin]
     if plugin == "agent-bridge" and any(not (scripts / name).is_file() for name in BRIDGE_HELPERS):
         raise ProvisionError("Bridge first use requires its complete materialized installation helpers")
@@ -280,30 +270,7 @@ def _inspect_payload(
             if shutil.which(tool) is None:
                 raise ProvisionError(f"Bridge first use requires native tool: {tool}")
     no_self = prefix + "_NO_SELFPROVISION"
-    if plugin == "budget-guidance":
-        if (
-            manifest.get("schema") != "copilot-extensions.payload-invocation"
-            or type(manifest.get("version")) is not int or manifest["version"] != 1
-            or manifest.get("command") != plugin or manifest.get("module") != "budget_guidance"
-            or manifest.get("runtimeRoot") != ".budget-guidance"
-            or manifest.get("pythonLauncher") != "uv"
-            or not isinstance(manifest.get("bootstrapPython"), str)
-            or re.fullmatch(r"3\.\d+\.\d+", manifest["bootstrapPython"], flags=re.ASCII) is None
-            or manifest.get("installer") != "install"
-            or manifest.get("installerLifecycle") is not True
-            or manifest.get("noSelfProvisionEnv") != no_self
-            or any(key in manifest for key in (
-                "installationContext", "provisionMode", "payloadDispatcher", "commands",
-            ))
-        ):
-            raise ProvisionError("Budget first use requires its fixed V1 installation declaration")
-        if (
-            runtime_root != Path.home() / ".budget-guidance"
-            or payload.parent.parent != Path.home() / ".copilot" / "installed-plugins"
-            or payload.name != plugin
-        ):
-            raise ProvisionError("Budget first use requires its canonical installed payload and default legacy root")
-    elif (
+    if (
         manifest.get("schema") != "copilot-extensions.payload-invocation"
         or type(manifest.get("version")) is not int or manifest["version"] != 2
         or (plugin != "agent-logger" and manifest.get("command") != plugin)
@@ -542,7 +509,6 @@ def _prepare(
         "agent-logger": LOGGER_CONTEXT_KEYS,
         "agent-bridge": BRIDGE_CONTEXT_KEYS,
         "agent-mcp": MCP_CONTEXT_KEYS,
-        "budget-guidance": BUDGET_CONTEXT_KEYS,
         "agent-dispatch": DISPATCH_CONTEXT_KEYS,
     }[admission["plugin"]]
     context = {key: os.environ[key] for key in context_keys if key in os.environ}
@@ -625,7 +591,6 @@ def _execute(admission: dict[str, Any], *, root: Path, client_only: bool = False
                 "agent-pull-requests", "agent-ssh", "agent-codespaces", "agent-logger",
                 "agent-bridge",
                 "agent-mcp",
-                "budget-guidance",
                 "agent-dispatch",
             }
             inputs = _path(

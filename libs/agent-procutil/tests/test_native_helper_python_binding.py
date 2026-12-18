@@ -94,7 +94,7 @@ def _materialized_engine(area: Path) -> Path:
     })
     changes = materializer.materialize_derived_files(
         area, canonical_root=ROOT,
-        copied_consumer=(ROOT / "plugins/budget-guidance", candidate), file_names=files,
+        copied_consumer=(ROOT / "plugins/agent-containers", candidate), file_names=files,
     )
     assert len(changes) == len(files) and not any(line.startswith("SKIP ") for line in changes), changes
     return candidate / "scripts"

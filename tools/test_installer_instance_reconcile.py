@@ -33,7 +33,7 @@ INSTALLERS = (
         for name in (
             "agent-bridge", "agent-codespaces", "agent-dispatch", "agent-index",
             "agent-logger", "agent-pull-requests", "agent-ssh", "agent-vault",
-            "agent-worktrees", "budget-guidance",
+            "agent-worktrees",
         )
     ),
     *((name, "init") for name in ("agent-containers", "agent-mcp", "agent-machines")),

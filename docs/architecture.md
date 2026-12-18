@@ -100,12 +100,12 @@ Legacy `~/.<app>/` roots remain supported on unmigrated (`legacy`) machines.
 | [agent-index](../plugins/agent-index/) | Lightweight retrieval CLI + managed host companion | `~/.copilot-extensions/apps/agent-index/` (`~/.agent-index/`) + dispatch-owned host generations | `~/.local/bin/agent-index` | Explicit configured host service supervised and provisioned only by running agent-dispatch; independent warm engine unchanged |
 | [agent-machines](../plugins/agent-machines/) | Machine-state reconciler CLI | `~/.copilot-extensions/apps/agent-machines/` (`~/.agent-machines/`) | `~/.local/bin/agent-machines` | On-demand CLI (no daemon, no `sessionStart` hook); reconciled explicitly or through its declared installer/readiness flow |
 | [agent-vault](../plugins/agent-vault/) | Local secret store: CLI + vault service | `~/.copilot-extensions/apps/agent-vault/` (`~/.agent-vault/`) | `~/.local/bin/agent-vault` | On-demand CLI + a persistent vault daemon (Windows scheduled task / Linux systemd user unit); discovers registered repository configs directly (`repo_discovery.py`) without a `sessionStart` hook; ships a `vault-askpass` SUDO_ASKPASS helper |
-| [budget-guidance](../plugins/budget-guidance/) | Current budget-posture CLI | `~/.copilot-extensions/apps/budget-guidance/` (`~/.budget-guidance/`) | `~/.local/bin/budget-guidance` | On-demand CLI and output-free [exact-session cue](../plugins/budget-guidance/docs/session-guidance.md); offline readings plus explicitly authorized [external readers](../plugins/budget-guidance/docs/external-readers.md); unconfigured budget remains unavailable |
 
 ### Payload-only plugins (no installer, no runtime)
 
 | Plugin | Kind | Deployed as | Lifecycle |
 |--------|------|-------------|-----------|
+| [budget-guidance](../plugins/budget-guidance/) | Monthly quota and usage | Marketplace SDK extension | Reads the requesting session on demand; no startup writer |
 | [efforts](../plugins/efforts/) | Planning and execution skills, plus opt-in transactional agendas with ordered subqueues and context-qualified continuations | Marketplace payload (skills + assets + standard-library Python helper) | Loaded on demand when a skill matches; legacy execution remains explicit; no runtime to install; optional agency/Manager delivery is separately negotiated |
 | [visions](../plugins/visions/) | North-star skills (`envisioning`, `visions-setup`) | Marketplace payload (skills + assets) | Loaded on demand when a skill matches; no runtime to install |
 | [context-handoff](../plugins/context-handoff/) | Continuity rules + session **extension** + handoff skills | Marketplace payload; no session guidance writer | Native rules carry standing policy. The extension supplies monitoring and transfer tools independently. |
@@ -176,7 +176,7 @@ Across `copilot-extensions`, `agent-worktrees` owns the **single** runtime
    zero extra shell or Python spawns.
 4. **Consolidated, cached dynamic session guidance & 16 KiB budget.**
    `plugins/agent-worktrees/scripts/session_dynamic_guidance.py` runs
-   post-lifecycle within the remaining hook budget, executing the four eligible
+   post-lifecycle within the remaining hook budget, executing the eligible
    writers concurrently via `sys.executable -B` (`CREATE_NO_WINDOW` on Windows)
    into launch-private staging with lock-serialized publication, launch-owner
    verification, `perf_counter()` deadline handoff strictly inside the outer
@@ -185,7 +185,7 @@ Across `copilot-extensions`, `agent-worktrees` owns the **single** runtime
    The stable repo-scoped output (`agent-index`) is served from an
    input-keyed per-(plugin, version, cwd) disk TTL cache with zero subprocesses
    on warm starts (`AGENT_WORKTREES_DYNAMIC_GUIDANCE_REFRESH=1` forces refresh);
-   live-state writers (`agent-dispatch`, `ai-attribution`, `budget-guidance`)
+   live-state writers (`agent-dispatch`, `ai-attribution`)
    bypass the outer cache. `agent-worktrees`' own guidance file
    uses a 16 KiB budget with graceful `fit_guidance_budget` trimming rather
    than dropping the file at 4 KiB. Deployed helper scripts are kept in parity
@@ -388,7 +388,7 @@ flowchart TB
       AV["agent-vault/<br/>scripts • src"]
       AI["agent-index/<br/>scripts • src"]
       AK["agent-machines/<br/>scripts • src"]
-      PO["efforts/ • visions/ • context-handoff/ • customizing-copilot/ • copilot-extensions-harness/ • wsl-setup/ • harness-knowledge/ • ai-attribution/ • agent-conduct-guidance/ • agent-roles/ • agent-remote-driver/<br/>(payload-only: skills / hooks / extension)"]
+      PO["budget-guidance/ • efforts/ • visions/ • context-handoff/ • customizing-copilot/ • copilot-extensions-harness/ • wsl-setup/ • harness-knowledge/ • ai-attribution/ • agent-conduct-guidance/ • agent-roles/ • agent-remote-driver/<br/>(payload-only: skills / hooks / extension)"]
     end
     subgraph RT["Local runtimes"]
       RW["~/.agent-worktrees/<br/>versions/ • current-version • bin"]

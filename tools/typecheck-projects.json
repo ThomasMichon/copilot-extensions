@@ -707,14 +707,6 @@
       "level": "strict"
     },
     {
-      "name": "budget-guidance",
-      "include": [
-        "plugins/budget-guidance"
-      ],
-      "exclude": [],
-      "level": "pending"
-    },
-    {
       "name": "context-handoff",
       "include": [
         "plugins/context-handoff"
@@ -1042,15 +1034,6 @@
       "name": "agent-worktrees-application",
       "include": [
         "apps/agent-worktrees"
-      ],
-      "exclude": [],
-      "level": "pending",
-      "requirements": "tools/typecheck-runner-requirements.txt"
-    },
-    {
-      "name": "budget-guidance-application",
-      "include": [
-        "apps/budget-guidance"
       ],
       "exclude": [],
       "level": "pending",
