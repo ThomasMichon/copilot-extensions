@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import sys
+import threading
 from types import SimpleNamespace
 from typing import Any
 
@@ -192,6 +194,38 @@ async def test_upstream_error_returns_before_slow_cleanup(
     finally:
         release.set()
         await client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process group cleanup")
+async def test_process_table_cleanup_does_not_block_the_bridge_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = PersistentDecisionClient(DecisionRouterConfig())
+    entered = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.get_ident()
+    client._proc = SimpleNamespace(  # type: ignore[assignment]
+        returncode=0,
+    )
+    client._proc_pgid = 123
+    client._proc_start_time = 1.0
+
+    def scan(_pgid: int, _start: float) -> list[tuple[int, float]]:
+        assert threading.get_ident() != loop_thread
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(2.0)
+        return []
+
+    monkeypatch.setattr(client, "_find_owned_pgrp_members", scan)
+    closing = asyncio.create_task(client.close())
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=1.0)
+        assert not closing.done()
+    finally:
+        release.set()
+        await closing
 
 
 @pytest.mark.asyncio

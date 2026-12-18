@@ -304,6 +304,12 @@ class PersistentDecisionClient:
         await asyncio.shield(task)
         self._cleanup_task = None
 
+    def _signal_owned_group(self, pgid: int, leader_start: float, sig: int) -> bool:
+        members = self._find_owned_pgrp_members(pgid, leader_start)
+        for pid, start in members:
+            self._signal_verified_member(pid, start, sig)
+        return bool(members)
+
     async def _settle_process(self) -> None:
         proc = self._proc
         owned_pgid = self._proc_pgid
@@ -321,8 +327,9 @@ class PersistentDecisionClient:
                         # Always use identity-verified signaling on POSIX: asyncio's
                         # child watcher can reap the leader before updating
                         # ``proc.returncode``, allowing numeric PID/PGID reuse.
-                        for m_pid, m_start in self._find_owned_pgrp_members(pgid, leader_start):
-                            self._signal_verified_member(m_pid, m_start, signal.SIGTERM)
+                        await asyncio.to_thread(
+                            self._signal_owned_group, pgid, leader_start, signal.SIGTERM,
+                        )
                     try:
                         await asyncio.wait_for(proc.wait(), timeout=_CLOSE_TIMEOUT_S)
                     except (asyncio.TimeoutError, TimeoutError):
@@ -332,10 +339,9 @@ class PersistentDecisionClient:
                             with contextlib.suppress(ProcessLookupError):
                                 proc.kill()
                         elif pgid and leader_start is not None:
-                            for m_pid, m_start in self._find_owned_pgrp_members(
-                                pgid, leader_start
-                            ):
-                                self._signal_verified_member(m_pid, m_start, signal.SIGKILL)
+                            await asyncio.to_thread(
+                                self._signal_owned_group, pgid, leader_start, signal.SIGKILL,
+                            )
                         with contextlib.suppress(Exception):
                             await asyncio.wait_for(proc.wait(), timeout=2.0)
                 if proc.returncode is None:
@@ -345,17 +351,20 @@ class PersistentDecisionClient:
                 # unverified numeric PGID (protects against PGID reuse after an
                 # idle child exits and is reaped by asyncio).
                 if sys.platform != "win32" and pgid and leader_start is not None:
-                    members = self._find_owned_pgrp_members(pgid, leader_start)
-                    if members:
-                        for m_pid, m_start in members:
-                            self._signal_verified_member(m_pid, m_start, signal.SIGKILL)
+                    if await asyncio.to_thread(
+                        self._signal_owned_group, pgid, leader_start, signal.SIGKILL,
+                    ):
                         settle_deadline = time.monotonic() + 2.0
                         while time.monotonic() < settle_deadline:
-                            remaining = self._find_owned_pgrp_members(pgid, leader_start)
+                            remaining = await asyncio.to_thread(
+                                self._find_owned_pgrp_members, pgid, leader_start,
+                            )
                             if not remaining:
                                 break
                             await asyncio.sleep(0.05)
-                        if self._find_owned_pgrp_members(pgid, leader_start):
+                        if await asyncio.to_thread(
+                            self._find_owned_pgrp_members, pgid, leader_start,
+                        ):
                             raise DecisionRpcError(
                                 f"Decision server pgrp {pgid} did not terminate after SIGKILL",
                                 kind="unavailable",
