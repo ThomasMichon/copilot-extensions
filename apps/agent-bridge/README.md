@@ -2,6 +2,23 @@
 
 [Configuration reference](docs/configuration.md)
 
+### Single-attempt decisions
+
+`POST /api/v1/decisions/ask-once` is an authenticated explicit read of the
+configured decision backend. Its JSON body uses `context`, `questions` and
+optional `model` like `/api/v1/decisions/ask`, with `timeout_ms` from 250 to
+2500 (default 2500). The deadline includes time queued behind another request,
+startup and I/O. The service sends at most one decision request; it never
+retries or chooses a fallback model. Invalid input is rejected before
+starting the decision client.
+
+A timeout or upstream stream failure may leave subprocess cleanup running.
+The resident client keeps that stream fenced until cleanup settles; subsequent
+requests do not resume a partially read frame. Normal Bridge shutdown also
+joins the original cleanup and reports an unconfirmed shutdown as a warning.
+The deadline applies to the inference response, not to process retirement
+or to the host's independent shutdown or takeover deadline.
+
 ### `[DATA]` / `[PROC]` CLI Convergence (`agent-cli-core`)
 
 Behind KillSwitch GUID `6c2e94b1-8d37-4f52-a190-3e7b5c8d2a14` (and subsystem

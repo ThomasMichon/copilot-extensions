@@ -26,13 +26,22 @@ class RoutePromptRequest(BaseModel):
     model: str | None = None
 
 
-class RawDecisionAskRequest(BaseModel):
-    """Generic authenticated passthrough for POST /api/v1/decisions/ask."""
-
+class _DecisionAskFields(BaseModel):
     context: dict[str, Any]
     questions: list[dict[str, Any]] = Field(..., min_length=1, max_length=32)
     model: str | None = None
+
+
+class RawDecisionAskRequest(_DecisionAskFields):
+    """Generic authenticated passthrough for POST /api/v1/decisions/ask."""
+
     timeout_ms: int | None = Field(default=None, ge=250, le=30_000)
+
+
+class SingleDecisionAskRequest(_DecisionAskFields):
+    """An interactive decision with one attempt and a smaller time budget."""
+
+    timeout_ms: int = Field(default=2500, ge=250, le=2500)
 
 
 def _decision_config(request: Request) -> DecisionRouterConfig:
@@ -159,16 +168,32 @@ async def decisions_ask(
             timeout_ms=body.timeout_ms,
         )
     except DecisionRpcError as exc:
-        status = (
-            429
-            if exc.kind == "rateLimited"
-            else (400 if exc.kind in ("invalidRequest", "tooLarge") else 503)
+        raise _decision_http_error(exc) from exc
+
+
+@router.post("/api/v1/decisions/ask-once")
+async def decisions_ask_once(
+    body: SingleDecisionAskRequest, request: Request,
+) -> dict[str, Any]:
+    """Single attempt with no retry or alternate-model fallback."""
+    try:
+        return await get_decision_client(request).ask_once(
+            context=body.context, questions=body.questions, model=body.model,
+            timeout_ms=body.timeout_ms,
         )
-        raise HTTPException(
-            status_code=status,
-            detail={
-                "kind": exc.kind,
-                "message": str(exc),
-                "retry_after_ms": exc.retry_after_ms,
-            },
-        ) from exc
+    except DecisionRpcError as exc:
+        raise _decision_http_error(exc) from exc
+
+
+def _decision_http_error(exc: DecisionRpcError) -> HTTPException:
+    status = 429 if exc.kind == "rateLimited" else (
+        400 if exc.kind in ("invalidRequest", "tooLarge") else 503
+    )
+    return HTTPException(
+        status_code=status,
+        detail={
+            "kind": exc.kind,
+            "message": str(exc),
+            "retry_after_ms": exc.retry_after_ms,
+        },
+    )
