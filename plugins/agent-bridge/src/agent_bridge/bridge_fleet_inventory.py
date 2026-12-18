@@ -261,7 +261,9 @@ async def _observe_hosts(
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
-def _report(observations: dict[str, dict[str, Any]], **scope: Any) -> dict[str, Any]:
+def _report(
+    observations: dict[str, dict[str, Any]], *, strict_complete: bool | None = None, **scope: Any,
+) -> dict[str, Any]:
     scoped_rows: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
     native_workspaces: dict[tuple[Any, ...], set[str]] = {}
     for host, result in observations.items():
@@ -315,23 +317,23 @@ def _report(observations: dict[str, dict[str, Any]], **scope: Any) -> dict[str, 
         unlisted_live = [
             candidate for row in matching if (candidate := unlisted_live_candidate(row))
         ]
+    activities_known = all(
+        result.get("activity_complete") is True for result in observations.values()
+    ) and all(row.get("active") is not None for row, _conflict in reconciled)
+    identities_agree = not any(conflict for _row, conflict in reconciled)
+    consistent = identities_agree and (not scope.get("active") or activities_known)
     return {
         "version": 1,
         "identity_version": 2,
         "activity_version": 1,
-        "activity_complete": all(
-            result.get("activity_complete") is True for result in observations.values()
-        ) and all(row.get("active") is not None for row, _conflict in reconciled),
+        "activity_complete": activities_known,
         "bridges": bridges,
         **({"unlisted_live": unlisted_live} if unlisted_live else {}),
-        "complete": not any(conflict for _row, conflict in reconciled)
-        and all(
+        "complete": consistent and all(
             result["complete"] is True and result.get("identity_complete") is True
             for result in observations.values()
-        ) and (not scope.get("active") or (
-            all(result.get("activity_complete") is True for result in observations.values())
-            and all(row.get("active") is not None for row, _conflict in reconciled)
-        )),
+        ),
+        **({"complete_strict": consistent and strict_complete} if strict_complete is not None else {}),
         "sources": {
             "hosts": {
                 host: {key: value for key, value in result.items() if key != "bridges"}
@@ -376,13 +378,23 @@ def _fleet_report(
         coverage.partition(observations) if report_coverage
         else (observations, {}, [], {})
     )
-    report = _report(reached, **scope)
+    discovered = (providers is None or providers.get("complete") is True) and not topology
+    strict = bool(observations) and discovered and not (
+        unreachable or excluded
+    ) and all(
+        result.get("complete") is True and result.get("identity_complete") is True
+        and result.get("complete_strict") is not False for result in reached.values()
+    )
+    suitable = {
+        host: {**result, "complete": result.get("complete_authoritative") is True}
+        if report_coverage and result.get("source_freshness_version") == 1
+        else result
+        for host, result in reached.items()
+    }
+    report = _report(suitable, strict_complete=strict, **scope)
     if providers is not None:
         report["sources"]["providers"] = providers
-    discovered = (providers is None or providers.get("complete") is True) and not topology
-    strict = bool(observations) and report["complete"] and discovered and not (
-        unreachable or excluded
-    ) and all(result.get("complete_strict") is not False for result in reached.values())
+    strict = bool(report.pop("complete_strict"))
     current_hosts = 0
     for host, evidence in report["sources"]["hosts"].items():
         if not report_coverage and (

@@ -11,7 +11,7 @@ from test_worktree_metadata import metadata_boundary as metadata_boundary
 from test_worktree_native_resume import boundary as boundary
 
 from agent_bridge.bridge_fleet_inventory import fleet_inventory
-from agent_bridge.bridge_inventory import BridgeSelectionError, select_bridge
+from agent_bridge.bridge_inventory import BridgeSelectionError, inventory, select_bridge
 from agent_bridge.bridge_observations import cached_local_worktrees
 from agent_bridge.remote_errors import RemoteBridgeError
 from agent_bridge.routes import worktree_refresh as refresh
@@ -53,11 +53,16 @@ def test_source_budget_and_in_flight_are_independent_of_completeness(
     assert after["last_success_at"] == short["last_success_at"]
 
 
-def test_advisory_alias_cannot_degrade_a_local_authority_then_it_expires(
+@pytest.mark.asyncio
+async def test_advisory_alias_cannot_degrade_a_local_authority_then_it_expires(
     metadata_boundary: Any, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from agent_bridge import bridge_observations, inventory_freshness, target_inventory
+
     now = 510.0
-    monkeypatch.setattr(refresh, "time", SimpleNamespace(monotonic=lambda: now))
+    clock = SimpleNamespace(monotonic=lambda: now)
+    for module in (bridge_observations, inventory_freshness, refresh, target_inventory):
+        monkeypatch.setattr(module, "time", clock)
     bound = metadata_boundary
     state = bound.request.app.state
     resolver = state.resolver
@@ -81,6 +86,22 @@ def test_advisory_alias_cannot_degrade_a_local_authority_then_it_expires(
     assert discovery["legacy_diagnostic"] == "local_cache_incomplete"
     assert discovery["complete_strict"] is False
     assert discovery["completeness"] == "complete" and discovery["freshness"] == "fresh"
+    peer = await inventory(bound.request, local_only=True)
+    assert peer["complete_authoritative"] is True
+    assert peer["complete"] is False
+    with pytest.raises(BridgeSelectionError) as old_consumer_miss:
+        select_bridge({k: peer[k] for k in ("bridges", "sources", "complete")}, "missing")
+    assert old_consumer_miss.value.status == 503
+
+    async def remote(_host: str) -> dict[str, Any]:
+        return peer
+
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(
+        resolver=SimpleNamespace(_local_machine=None),
+        remote_operations=SimpleNamespace(bridge_inventory=remote),
+    )))
+    assert (await fleet_inventory(request, ["host"], coverage=True))["complete"]
+    assert not (await fleet_inventory(request, ["host"]))["complete"]
 
     now += 31.0
     expired = cached_local_worktrees(bound.request, warm=False)["discovery"]
@@ -113,6 +134,7 @@ def fresh_report(host: str) -> dict[str, Any]:
     return {
         **report(host),
         "source_freshness_version": 1,
+        "complete_authoritative": True,
         "sources": {
             **{name: dict(fresh) for name in (
                 "managed", "session_host", "standalone_session_host", "extension",

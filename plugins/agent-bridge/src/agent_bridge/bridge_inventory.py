@@ -648,15 +648,18 @@ async def inventory(request: Any, *, local_only: bool = False, **scope: Any) -> 
     resolver = getattr(request.app.state, "resolver", None)
     host = local_machine(resolver)
     targets = normalize_targets(targets, resolver, catalog["sources"].get("worktrees"))
+    omitted_advisory = False
     if local_only:
-        targets = [
-            item
-            for item in targets
-            if item.get("kind") != "worktree" or (
-                host is not None and _identity(item)[1] == host
-                and item.get("observation", {}).get("authoritative") is not False
-            )
-        ]
+        local_targets = []
+        for item in targets:
+            if item.get("kind") == "worktree":
+                if host is None or _identity(item)[1] != host:
+                    continue
+                if item.get("observation", {}).get("authoritative") is False:
+                    omitted_advisory = True
+                    continue
+            local_targets.append(item)
+        targets = local_targets
     sources = dict(catalog["sources"])
     if local_only and host is None:
         sources["local_identity"] = {"availability": "unavailable", "reason": "identity_unknown"}
@@ -665,9 +668,12 @@ async def inventory(request: Any, *, local_only: bool = False, **scope: Any) -> 
     if local_only:
         report["source_freshness_version"] = 1
         report["freshness_sample_offset_s"] = catalog.get("freshness_sample_offset_s")
-        report["complete_strict"] = report["complete"] and (
-            sources.get("worktrees", {}).get("complete_strict") is not False
+        report["complete_authoritative"] = report["complete"]
+        strict = (
+            report["complete"] and not omitted_advisory
+            and sources.get("worktrees", {}).get("complete_strict") is not False
         )
+        report["complete"] = report["complete_strict"] = strict
     for row in report["bridges"]:
         row["route"] = {
             "host": host,

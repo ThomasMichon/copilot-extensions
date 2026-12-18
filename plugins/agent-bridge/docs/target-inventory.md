@@ -203,6 +203,9 @@ The current CLI requests reachable coverage for `list --fleet` and `list
 query parameter and receive the legacy fleet fold. A current client can read an
 older daemon's response without the summary, but must interpret its `complete`
 as the legacy result, not a reachable-coverage guarantee.
+At the receiving host, an ordinary `local_only` reply also retains strict
+`complete` for older coordinators; compatible coordinators use its additive
+`complete_authoritative` and versioned freshness evidence.
 
 With reachable coverage, `complete` requires at least one reachable host and
 current, complete authoritative evidence for every reachable host. Native
