@@ -465,6 +465,8 @@ class WorktreeDiscoveryCache:
             try:
                 target = resolver.resolve(agent_name)
             except (KeyError, ValueError) as exc:
+                if (starts := _CRAWL_READ_STARTS.get()) is not None:
+                    starts[agent_name] = time.monotonic()
                 log.warning("Cannot resolve agent %s for discovery: %s", agent_name, exc)
                 raise DiscoveryReadError("source-unavailable") from exc
             # If the resolved target is the local machine, run locally
@@ -476,6 +478,8 @@ class WorktreeDiscoveryCache:
                 user = target.user or config.ssh_user
 
         if not self._refresh.admit_source(agent_name, epoch=epoch):
+            if (starts := _CRAWL_READ_STARTS.get()) is not None:
+                starts[agent_name] = time.monotonic()
             raise DiscoveryReadError("source-circuit-open")
 
         inventory_only = agent_name in (getattr(resolver, "inventory_sources", None) or {})

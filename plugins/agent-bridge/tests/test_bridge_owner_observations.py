@@ -1310,7 +1310,7 @@ async def test_local_inventory_rejects_conflicting_qualified_hostnames_and_accep
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure_mode", ["read_failed", "degraded_stale"])
+@pytest.mark.parametrize("failure_mode", ["read_failed", "degraded_stale", "circuit_open"])
 async def test_superseded_failed_or_degraded_fleet_crawl_cannot_clobber_newer_local_refresh(
     metadata_boundary: Any,
     monkeypatch: pytest.MonkeyPatch,
@@ -1392,7 +1392,9 @@ async def test_superseded_failed_or_degraded_fleet_crawl_cannot_clobber_newer_lo
         local_attempt += 1
         # The first call belongs to the older full crawl and fails/degrades;
         # later calls belong to the newer local-only refresh and succeed.
-        if local_attempt == 1 or (failure_mode == "read_failed" and local_attempt == 2):
+        if failure_mode != "circuit_open" and (
+            local_attempt == 1 or (failure_mode == "read_failed" and local_attempt == 2)
+        ):
             if failure_mode == "read_failed":
                 return None, "transient read error"
             return payload(host, "stale-wt", stale=True), ""
@@ -1415,8 +1417,15 @@ async def test_superseded_failed_or_degraded_fleet_crawl_cannot_clobber_newer_lo
     monkeypatch.setattr(worktrees, "_run_ssh_ex", fake_ssh_ex)
     monkeypatch.setattr(worktree_refresh, "RETRY_SECONDS", 0.0)
     try:
+        if failure_mode == "circuit_open":
+            # Open circuit for local-demo so the full crawl gets early source-circuit-open.
+            admission = cache._refresh._admission("local-demo")
+            admission.retry_at = time.monotonic() + 60.0
         full_task = asyncio.create_task(cache.crawl(resolver))
         await asyncio.wait_for(remote_started.wait(), timeout=2.0)
+        if failure_mode == "circuit_open":
+            # Cooldown expires before the newer local-only refresh runs.
+            cache._refresh._admission("local-demo").retry_at = None
 
         # Run a newer local-only refresh while the older full crawl is blocked on remote SSH.
         local_report = await asyncio.wait_for(
