@@ -235,7 +235,8 @@ class WorktreeRefreshOwner:
         self.token: tuple[Any, ...] | None = None
         self.sources: dict[str, SourceEvidence] = {}
         self._admissions: dict[str, ReaderAdmission] = {}
-        self._source_read_started: dict[str, float] = {}
+        self._source_read_order: dict[str, int] = {}
+        self._read_sequence = 0
         self._task_had_error: dict[asyncio.Task[Any], bool] = {}
         self.task: asyncio.Task[None] | None = None
         self._live_task: asyncio.Task[None] | None = None
@@ -301,7 +302,7 @@ class WorktreeRefreshOwner:
         self.epoch += 1
         self.sources = {name: SourceEvidence() for name in names}
         self._admissions = {}
-        self._source_read_started = {}
+        self._source_read_order = {}
         self.available = available
         self.initialized = False
         self.last_attempt = None
@@ -356,6 +357,11 @@ class WorktreeRefreshOwner:
         source = self.sources.get(name)
         if source is not None and source.in_flight_epoch == epoch and source.in_flight_count:
             source.in_flight_count -= 1
+
+    def next_read_order(self) -> int:
+        # Local and full crawls may admit reads in the same monotonic tick.
+        self._read_sequence += 1
+        return self._read_sequence
 
     def source_suppressed(self, name: str, *, now: float | None = None) -> bool:
         admission = self._admissions.get(name)
@@ -670,7 +676,7 @@ class WorktreeRefreshOwner:
     def update_results(
         self, epoch: int, rows: dict[str, list[_Row]], names: list[str],
         results: list[list[_Row] | BaseException],
-        *, read_started: dict[str, float] | float | None = None,
+        *, read_order: dict[str, int] | None = None,
     ) -> dict[str, list[_Row]]:
         """Publish one completed source batch under its existing epoch."""
         if not self.current(epoch):
@@ -683,26 +689,11 @@ class WorktreeRefreshOwner:
         for name, result in zip(names, results, strict=True):
             if isinstance(result, BaseException) or getattr(result, "diagnostic", None) is not None:
                 batch_had_error = True
-            source_started = (
-                read_started.get(name) if isinstance(read_started, dict) else read_started
-            )
-            prev_started = self._source_read_started.get(name)
+            sequence = read_order.get(name) if read_order is not None else None
+            previous = self._source_read_order.get(name)
             existing = self.sources.get(name)
             observed = getattr(result, "observed", None)
-            if (
-                source_started is not None
-                and prev_started is not None
-                and (
-                    source_started < prev_started
-                    or (
-                        source_started == prev_started
-                        and observed is not None
-                        and existing is not None
-                        and existing.updated is not None
-                        and observed < existing.updated
-                    )
-                )
-            ):
+            if sequence is not None and previous is not None and sequence < previous:
                 # A newer refresh (e.g. local-only) already observed this source;
                 # never overwrite it with a buffered failure, degraded read, or stale rows.
                 continue
@@ -728,19 +719,19 @@ class WorktreeRefreshOwner:
                 errors[name] = reason
                 # An admission refusal performed no read and must never advance
                 # the read-start watermark ahead of an in-flight recovery probe.
-                if source_started is not None and reason != "source-circuit-open":
-                    self._source_read_started[name] = source_started
+                if sequence is not None and reason != "source-circuit-open":
+                    self._source_read_order[name] = sequence
                 continue
             diagnostic = getattr(result, "diagnostic", None)
             if diagnostic is not None:
                 errors[name] = diagnostic
                 if self.sources[name].updated is None and result:
                     updated[name] = result
-                if source_started is not None:
-                    self._source_read_started[name] = source_started
+                if sequence is not None:
+                    self._source_read_order[name] = sequence
                 continue
             if (
-                source_started is None
+                sequence is None
                 and observed is not None
                 and existing is not None
                 and existing.updated is not None
@@ -750,8 +741,8 @@ class WorktreeRefreshOwner:
                 continue
             updated[name] = result
             errors[name] = None
-            if source_started is not None:
-                self._source_read_started[name] = source_started
+            if sequence is not None:
+                self._source_read_order[name] = sequence
             if observed is not None:
                 observations[name] = observed
             valid_until = getattr(result, "valid_until", None)

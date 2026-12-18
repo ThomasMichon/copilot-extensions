@@ -110,20 +110,26 @@ async def test_advisory_alias_cannot_degrade_a_local_authority_then_it_expires(
     assert expired["legacy_diagnostic"] == "local_cache_incomplete"
 
 
+@pytest.mark.parametrize("old_result", [
+    refresh.ObservedRows(["old"], 90.0),
+    refresh.DiscoveryReadError("source-read-failed"),
+])
 def test_equal_clock_ticks_do_not_overwrite_newer_worktree_evidence(
     monkeypatch: pytest.MonkeyPatch,
+    old_result: list[str] | BaseException,
 ) -> None:
     monkeypatch.setattr(refresh, "time", SimpleNamespace(monotonic=lambda: 100.0))
     owner = refresh.WorktreeRefreshOwner()
     owner.bind(("fixture",), ["local"], available=True)
+    buffered = {"local": owner.next_read_order()}
+    current = {"local": owner.next_read_order()}
     latest = owner.update_results(
-        owner.epoch, {}, ["local"], [refresh.ObservedRows(["new"], 99.0)], read_started=100.0,
+        owner.epoch, {}, ["local"], [refresh.ObservedRows(["new"], 99.0)], read_order=current,
     )
-    after = owner.update_results(
-        owner.epoch, latest, ["local"], [refresh.ObservedRows(["old"], 90.0)], read_started=100.0,
-    )
+    after = owner.update_results(owner.epoch, latest, ["local"], [old_result], read_order=buffered)
     assert after["local"] == ["new"]
     assert owner.metadata()["sources"]["local"]["age_seconds"] == 1.0
+    assert owner.metadata()["sources"]["local"]["health"] == "healthy"
 
 
 def fresh_report(host: str) -> dict[str, Any]:
