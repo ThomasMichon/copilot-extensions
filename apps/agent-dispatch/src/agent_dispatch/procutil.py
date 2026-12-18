@@ -181,6 +181,32 @@ def _slot_python(root: Path, version: str) -> Path | None:
     return None
 
 
+_SELECTION_SLOT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*")
+
+
+def _read_selection_field(root: Path, field: str) -> str | None:
+    """Read a validated slot field from atomic ``current-selection`` without following links."""
+    marker = root / "current-selection"
+    try:
+        info = marker.lstat()
+    except OSError:
+        return None
+    if marker.is_symlink() or getattr(info, "st_file_attributes", 0) & 0x400:
+        return None
+    try:
+        raw = marker.read_text(encoding="utf-8-sig")
+    except (OSError, ValueError):
+        return None
+    for line in raw.splitlines():
+        key, sep, val = line.partition("=")
+        if sep and key == field:
+            slot = val.strip()
+            if slot and _SELECTION_SLOT_RE.fullmatch(slot) and not slot.endswith("."):
+                return slot
+            return None
+    return None
+
+
 def _read_marker(root: Path, name: str) -> str | None:
     """Read a plain-text marker file (``current-version`` / ``last-known-good``)."""
     try:
@@ -230,12 +256,15 @@ def resolve_runtime_python(root: Path) -> Path | None:
     RedirectionGuard blocks) and **never** falls back to a PATH python -- returns
     ``None`` when no runtime is installed so the caller degrades deliberately.
     """
-    p = _slot_python(root, _read_marker(root, "current-version") or "")
-    if p is not None:
-        return p
-    p = _slot_python(root, _read_marker(root, "last-known-good") or "")
-    if p is not None:
-        return p
+    for slot in (
+        _read_selection_field(root, "CURRENT_SLOT"),
+        _read_selection_field(root, "ROLLBACK_SLOT"),
+        _read_marker(root, "current-version"),
+        _read_marker(root, "last-known-good"),
+    ):
+        p = _slot_python(root, slot or "")
+        if p is not None:
+            return p
     versions = _list_versions(root)  # newest last
     for ver in reversed(versions):
         if (root / "versions" / ver / ".install-complete.json").is_file():
@@ -286,7 +315,8 @@ def resolve_own_runtime_python() -> str:
         and Path(__file__).resolve().is_relative_to(prefix.resolve())
     ):
         root = Path(paths[2])
-        resolved = _slot_python(root, _read_marker(root, "current-version") or "")
+        slot = _read_selection_field(root, "CURRENT_SLOT") or _read_marker(root, "current-version") or ""
+        resolved = _slot_python(root, slot)
         if resolved is None:
             raise RuntimeError("Selected Dispatch application interpreter is unavailable")
         return str(resolved)

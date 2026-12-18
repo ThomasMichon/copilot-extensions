@@ -95,17 +95,49 @@ def prepare_update(
         return prepared
 
 
+def _resolve_publication_sdk(source: Path, fresh_script: Path) -> Path:
+    """Resolve the directory carrying ``scripts/command_binding.py`` independently of ``fresh_script``."""
+    from . import dual_layout
+
+    dual_layout.check_ordinary_path(source)
+    candidates: list[Path] = [
+        source / "apps" / "worktrees",
+        source / "plugins" / "agent-worktrees",
+        fresh_script.parent.parent,
+    ]
+    seen: set[Path] = set()
+    for candidate in candidates:
+        if candidate in seen:
+            continue
+        seen.add(candidate)
+        if not candidate.exists() and not dual_layout.is_link_or_reparse_point(candidate):
+            continue
+        dual_layout.check_ordinary_path(candidate, root=source)
+        binding = candidate / "scripts" / "command_binding.py"
+        if not binding.exists() and not dual_layout.is_link_or_reparse_point(binding):
+            continue
+        dual_layout.check_ordinary_path(binding, root=source)
+        if binding.is_file():
+            return candidate
+    raise RuntimeError("Fresh bootstrap publication SDK (scripts/command_binding.py) is unavailable")
+
+
 def _policy_sdk(
     source: Path,
 ) -> tuple[Path, Path, dict[str, Any], dict[str, Any], ModuleType]:
+    from . import dual_layout
     from .core_install import install_script
 
     fresh_script = install_script(source)
     if fresh_script is None:
         raise RuntimeError("Fresh bootstrap engine installer is unavailable")
-    sdk = fresh_script.parent.parent
+    sdk = _resolve_publication_sdk(source, fresh_script)
     policy = source / "worktree-manager/scripts/update_entry.py"
-    if policy.is_symlink() or not policy.is_file() or policy.resolve() != policy.absolute():
+    if (
+        dual_layout.is_link_or_reparse_point(policy)
+        or not policy.is_file()
+        or policy.resolve() != policy.absolute()
+    ):
         raise RuntimeError("Fresh bootstrap publication reader is unavailable or indirect")
     helper = runpy.run_path(str(policy))
     api, primitive = helper["_publication_api"](sdk)
@@ -327,7 +359,13 @@ def _incumbent(
         raise RuntimeError("Engine runtime bin is not an ordinary directory")
     payload = refreshed_payload
     helper["_ordinary"](payload)
-    script = payload / "scripts" / fresh_script.name
+    from . import dual_layout
+
+    script = dual_layout.resolve_install_entrypoint(
+        payload, "agent-worktrees", platform_name="win32" if os.name == "nt" else "linux",
+    )
+    if script is None:
+        script = payload / "scripts" / fresh_script.name
     helper["_ordinary"](script)
     if not script.is_file():
         raise RuntimeError("Refreshed engine payload has no supported native installer")
@@ -382,10 +420,17 @@ def _wait(command: list[str], environment: dict[str, str], cwd: Path) -> int:
 def _invoke(installation: _Installation, action: str, environment: dict[str, str]) -> int:
     """The supported CLI validates ownership, mints a capability, and holds custody."""
     from update_driver import participant_environment
+    from . import dual_layout
     from .update_bootstrap_python import prepare
 
     artifact = installation.artifact or installation.payload
-    script = artifact / "scripts" / ("install.ps1" if os.name == "nt" else "install.sh")
+    plat: dual_layout.PlatformKind = "win32" if os.name == "nt" else "linux"
+    resolved_entry = (
+        dual_layout.resolve_install_entrypoint(artifact, "agent-worktrees", platform_name=plat)
+        if artifact.is_dir()
+        else None
+    )
+    script = resolved_entry or (artifact / "scripts" / ("install.ps1" if os.name == "nt" else "install.sh"))
     source_argument = None
     if installation.source_snapshot is not None:
         from .runtime_source_repair import engine_installer
@@ -594,7 +639,12 @@ def _promoted_legacy_engine_payload(
         promoted_footprint._ordinary(plugin_dir)
         if not plugin_dir.is_dir() or not plugin_dir.resolve().is_relative_to(resolved_market):
             break
-        script = plugin_dir / "scripts" / ("install.ps1" if os.name == "nt" else "install.sh")
+        from . import dual_layout
+
+        plat: dual_layout.PlatformKind = "win32" if os.name == "nt" else "linux"
+        script = dual_layout.resolve_install_entrypoint(
+            plugin_dir, "agent-worktrees", platform_name=plat,
+        ) or (plugin_dir / "scripts" / ("install.ps1" if os.name == "nt" else "install.sh"))
         promoted_footprint._ordinary(script)
         if not script.is_file():
             raise promoted_footprint.PromotedFootprintError(

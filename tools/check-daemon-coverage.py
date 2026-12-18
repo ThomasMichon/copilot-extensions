@@ -39,11 +39,93 @@ NATIVE = re.compile(
 )
 
 
+_APP_NAME_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+_GENERATED_APP_HELPERS: dict[str, str] = {
+    "install.py": "libs/installer-engine/runtime_application_install.py",
+    "runtime_application_qualification.py": "libs/installer-engine/runtime_application_qualification.py",
+    "_standalone_runtime_build.py": "libs/versioned-runtime/standalone_build.py",
+}
+
+
+def _declared_generated_apps(root: Path) -> dict[str, Path]:
+    """Map opted-in generated ``apps/<name>`` outputs to their canonical source directories."""
+    declared: dict[str, Path] = {}
+    root_resolved = root.resolve()
+    for pattern in ("*/application-source.json", "*/*/application-source.json"):
+        for declaration in sorted(root.glob(pattern)):
+            if declaration.is_symlink() or not declaration.is_file():
+                continue
+            rel = declaration.relative_to(root)
+            if rel.parts[0] == "apps" or any(part in SKIP for part in rel.parts[:-1]):
+                continue
+            try:
+                if not declaration.resolve().is_relative_to(root_resolved):
+                    continue
+                doc = json.loads(declaration.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(doc, dict):
+                continue
+            name = doc.get("name")
+            if (
+                doc == {
+                    "schema": "copilot-extensions.application-source",
+                    "version": 1,
+                    "name": name,
+                }
+                and isinstance(name, str)
+                and _APP_NAME_RE.fullmatch(name)
+            ):
+                declared[name] = declaration.parent
+    return declared
+
+
+def _is_verified_generated_app_copy(
+    root: Path, path: Path, declared_apps: dict[str, Path],
+) -> bool:
+    """True only when ``apps/<name>/<rel>`` is byte-identical to its canonical source or helper."""
+    if path.is_symlink():
+        return False
+    try:
+        rel = path.relative_to(root)
+    except ValueError:
+        return False
+    if len(rel.parts) < 3 or rel.parts[0] != "apps":
+        return False
+    app_name = rel.parts[1]
+    canonical_owner = declared_apps.get(app_name)
+    if canonical_owner is None:
+        return False
+    subpath = Path(*rel.parts[2:])
+    subpath_posix = subpath.as_posix()
+    candidates: list[Path] = [canonical_owner / subpath]
+    helper_rel = _GENERATED_APP_HELPERS.get(subpath_posix)
+    if helper_rel is not None:
+        candidates.append(root / helper_rel)
+    for other_name, other_owner in declared_apps.items():
+        if other_name != app_name:
+            candidates.append(other_owner / subpath)
+    try:
+        actual_bytes = path.read_bytes()
+    except OSError:
+        return False
+    for cand in candidates:
+        if cand.is_symlink() or not cand.is_file():
+            continue
+        try:
+            if cand.read_bytes() == actual_bytes:
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def source_files(root: Path) -> Iterator[Path]:
     import os
 
+    declared_apps = _declared_generated_apps(root)
     for owner in (
-        "plugins", "worktree-manager", "fleet-manager", "services", "tools",
+        "apps", "plugins", "worktree-manager", "fleet-manager", "services", "tools",
         "libs/copilot-driver-core",
     ):
         for directory, dirs, files in os.walk(root / owner):
@@ -53,6 +135,8 @@ def source_files(root: Path) -> Iterator[Path]:
                     continue
                 path = Path(directory) / name
                 if path.suffix in {".py", ".ps1", ".sh", ".js", ".mjs", ".ts"} or name.startswith(("Dockerfile", "Containerfile")):
+                    if owner == "apps" and _is_verified_generated_app_copy(root, path, declared_apps):
+                        continue
                     yield path
 
 

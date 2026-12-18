@@ -288,9 +288,12 @@ def _materialize(
     snapshot: Path, plugin: str, destination: Path, *, deadline: float | None = None,
 ) -> None:
     _remaining(deadline)
-    source = snapshot / plugin if plugin == "worktree-manager" else snapshot / "plugins" / plugin
-    if not (source / "pyproject.toml").is_file():
-        raise SourcePreparationError(f"No Python runtime consumer at {source.relative_to(snapshot)}")
+    source = uv_editable_ref.resolve_dual_layout_consumer(
+        snapshot, plugin, skip_published_apps=True,
+    )
+    if source is None:
+        fallback = snapshot / plugin if plugin == "worktree-manager" else snapshot / "plugins" / plugin
+        raise SourcePreparationError(f"No Python runtime consumer at {fallback.relative_to(snapshot)}")
     def copy_file(source: str, destination: str) -> str:
         with open(source, "rb") as incoming, open(destination, "wb") as output:
             _copy(incoming, output, deadline=deadline)

@@ -1,20 +1,255 @@
-"""Fresh-installer ownership admission; never import the installed application."""
+"""Fresh-installer ownership admission and dual-layout source lookup; never import the installed application."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import runpy
+import stat
+import sys
 from pathlib import Path
 from types import ModuleType
-from typing import Any
+from typing import Any, NamedTuple
 
-import tomllib
+if sys.version_info >= (3, 11):
+    import tomllib
+else:
+    import tomli as tomllib
+
+_DOMAIN_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+_SERVICE_DOMAIN_ALIASES: dict[str, str] = {
+    "pr": "pull-requests",
+}
+_NON_AGENT_DOMAINS: frozenset[str] = frozenset({
+    "budget-guidance",
+    "context-handoff",
+    "customizing-copilot",
+    "efforts",
+    "harness-knowledge",
+    "visions",
+    "wsl-setup",
+})
+
+# Built-in fallback hashes mirroring manager_launcher_ownership.py so
+# standalone installed payloads without a sibling checkout still validate
+# historical Manager launchers fail-closed.
+_FALLBACK_OWNED_STUBS: dict[str, frozenset[str]] = {
+    "worktree-manager.cmd": frozenset({
+        "62ae2e9623bc954609d976e16ecd32676cf50ece2d3f6f3f9f024e6d97e46620",
+        "d3b51a19396ab637da6bc48ddf6f8a050d011e8de4787b85b8394c9a5b3319da",
+        "e5166fbe6d9bb2ffb2e18b6adb5b9fd28b6aada9be772da784508ef789b72efd",
+        "fa96da97ca82f2f3ac72fc33bed22b04467ec1eee018e289bcc70d691766d858",
+        "db1f2e5c3e7df70d8eee1659fd08d465485d4ad49d0bc7fb9900ff8667dd8022",
+        "84c13cdc024a25402bbe1428ff13410da1ffb9b9f9c21245846bc8b02c46e443",
+        "4b75cb5b0bada24cbcf1a65ba9c6bde2ae2dfaddaf37e367c5a6e564eca42ce3",
+    }),
+    "worktree-manager.ps1": frozenset({
+        "5b62b9bb3cda33f3593d3d7b5b39767c457ed71495b27b68d2610df7f64dba8c",
+        "178c23ea5f11a521702b23a6055b182b3f45323697189a46c504a9e1de19351a",
+        "3ca986ce56b2a4bd8ffe1a1cd20dad83ba69c8a77eb5162f66b2cf745104eeff",
+        "29c2bae43865a9307665f83fb2ed3c7e24c6d661b906dc47f44950d8900febbc",
+        "55d2077997a9d1528b5c1e9aba3a4eb04327366ba2460e9244254f42b42ba2db",
+        "fe7809ba94fa714b866ce6f6e33d136b4b3e877db909778c41181cdd4ad0b030",
+        "56e68cfacd94738a19081a5ca0e843524c7be939aa28bedc77a8e79efbf527ae",
+        "aa592e68512b709c894e02be04710cacf91cd90942e40af0cfd74e031981fd71",
+    }),
+    "worktree-manager": frozenset({
+        "0d441295c7d436c25c3aaabe1ff47faaf15af161839787716b99d915fc635727",
+        "6fcbee70bde487cf763063d6a2533721b4a10cabe6a19fe2a2c82108057d0ecc",
+        "1d378d9461dcb0c892d1b64f443c8a38dee4ff666ca484db62697bb3424b2c65",
+        "37836dbddadb559b209ec2ab08ba0f9fd062503f6794441c17c2cb9f44390ca2",
+        "c23fd51c53fd009783ff161163a76f7fef4674e3822278a7ff228529e508d5b2",
+        "da4d602f53b5c55c242e567c037d0a1e47cf8b7cc6bc34483234242008f5657d",
+    }),
+}
+
+
+class DualLayoutSource(NamedTuple):
+    """Resolved runtime package source under dual layout (new ``apps/`` or legacy ``plugins/``)."""
+
+    domain: str
+    layout: str
+    path: Path
+    pyproject: Path
+    install_script: Path | None
+
+
+def _is_link_or_reparse_point(path: Path) -> bool:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    return (
+        os.path.islink(path)
+        or stat.S_ISLNK(info.st_mode)
+        or bool(getattr(info, "st_file_attributes", 0) & 0x400)
+    )
 
 
 def _ordinary(path: Path) -> None:
-    if path.is_symlink() or path.resolve() != path.absolute():
+    if _is_link_or_reparse_point(path) or path.resolve() != path.absolute():
         raise RuntimeError(f"Update ownership path is indirect: {path}")
+
+
+def _ordinary_within(path: Path, root: Path) -> None:
+    """Verify ``path`` and every existing ancestor up to ``root`` is ordinary and contained."""
+    root_resolved = root.resolve()
+    _ordinary(root)
+    if ".." in path.parts:
+        raise RuntimeError(f"Update ownership path contains parent traversal: {path}")
+    current = path
+    while True:
+        if _is_link_or_reparse_point(current):
+            raise RuntimeError(f"Update ownership path is indirect: {current}")
+        if current == root or current.parent == current:
+            break
+        current = current.parent
+    resolved = path.resolve()
+    if resolved != root_resolved and root_resolved not in resolved.parents:
+        raise RuntimeError(f"Update ownership path escapes source root: {path}")
+
+
+def normalize_domain_id(identifier: str) -> str:
+    """Validate and normalize a domain/plugin/service name to its canonical domain ID."""
+    if not isinstance(identifier, str) or not _DOMAIN_RE.fullmatch(identifier):
+        raise ValueError(f"Invalid domain identifier: {identifier!r}")
+    bare = identifier.removeprefix("agent-")
+    return _SERVICE_DOMAIN_ALIASES.get(bare, bare)
+
+
+def legacy_plugin_name(identifier: str) -> str:
+    """Map a domain or plugin name to its legacy ``plugins/<name>`` directory name."""
+    domain = normalize_domain_id(identifier)
+    if identifier.startswith("agent-"):
+        return f"agent-{domain}"
+    if domain in _NON_AGENT_DOMAINS:
+        return domain
+    return f"agent-{domain}"
+
+
+def _find_entrypoint(directory: Path, *, platform_name: str | None = None) -> Path | None:
+    is_windows = (os.name == "nt") if platform_name is None else (platform_name in {"nt", "win32"})
+    ext = "ps1" if is_windows else "sh"
+    for rel in (Path("bin") / f"setup.{ext}", Path("scripts") / f"install.{ext}", Path(f"bootstrap.{ext}")):
+        candidate = directory / rel
+        if not candidate.is_symlink() and candidate.is_file():
+            return candidate
+    return None
+
+
+def resolve_domain_source(
+    source_root: Path,
+    identifier: str,
+    *,
+    include_services: bool = False,
+    prefer_layout: str | None = None,
+    platform_name: str | None = None,
+) -> DualLayoutSource | None:
+    """Resolve a domain's runtime source under ``source_root`` (``apps/<domain>`` preferred).
+
+    Supports both new ``apps/<domain>/`` and legacy ``plugins/<name>/`` layouts
+    (and optionally ``services/<domain>/``) without requiring any sibling repo
+    checkout outside ``source_root``.
+    """
+    if prefer_layout not in (None, "app", "plugin"):
+        raise ValueError(f"Unsupported prefer_layout: {prefer_layout!r}")
+    domain = normalize_domain_id(identifier)
+    legacy = legacy_plugin_name(identifier)
+    _ordinary(source_root)
+
+    app_candidates: list[tuple[str, Path]] = [("app", source_root / "apps" / domain)]
+    if identifier != domain:
+        app_candidates.append(("app", source_root / "apps" / identifier))
+
+    plugin_candidates: list[tuple[str, Path]] = [("plugin", source_root / "plugins" / legacy)]
+    if identifier != legacy:
+        plugin_candidates.append(("plugin", source_root / "plugins" / identifier))
+
+    service_candidates: list[tuple[str, Path]] = []
+    if include_services:
+        service_candidates.append(("service", source_root / "services" / domain))
+        for alias, target in _SERVICE_DOMAIN_ALIASES.items():
+            if target == domain:
+                service_candidates.append(("service", source_root / "services" / alias))
+
+    ordered = (
+        [*plugin_candidates, *app_candidates, *service_candidates]
+        if prefer_layout == "plugin"
+        else [*app_candidates, *plugin_candidates, *service_candidates]
+    )
+    seen: set[Path] = set()
+    for layout, candidate in ordered:
+        if candidate in seen:
+            continue
+        seen.add(candidate)
+        if not candidate.exists() and not candidate.is_symlink():
+            continue
+        _ordinary_within(candidate, source_root)
+        if not candidate.is_dir():
+            continue
+        manifest = candidate / "pyproject.toml"
+        if not manifest.exists() and not manifest.is_symlink():
+            continue
+        _ordinary_within(manifest, source_root)
+        if manifest.is_file():
+            return DualLayoutSource(
+                domain=domain,
+                layout=layout,
+                path=candidate,
+                pyproject=manifest,
+                install_script=_find_entrypoint(candidate, platform_name=platform_name),
+            )
+    return None
+
+
+def resolve_install_entrypoint(
+    source_root: Path,
+    identifier: str,
+    *,
+    platform_name: str | None = None,
+) -> Path | None:
+    """Resolve the explicit setup/update entrypoint for ``identifier`` under dual layout."""
+    domain = normalize_domain_id(identifier)
+    legacy = legacy_plugin_name(identifier)
+    _ordinary(source_root)
+    is_windows = (os.name == "nt") if platform_name is None else (platform_name in {"nt", "win32"})
+    ext = "ps1" if is_windows else "sh"
+
+    candidates = [
+        source_root / "apps" / domain / "bin" / f"setup.{ext}",
+        source_root / "apps" / domain / "scripts" / f"install.{ext}",
+        source_root / "install" / domain / f"bootstrap.{ext}",
+        source_root / "plugins" / legacy / "scripts" / f"install.{ext}",
+        source_root / "services" / domain / f"bootstrap.{ext}",
+    ]
+    for alias, target in _SERVICE_DOMAIN_ALIASES.items():
+        if target == domain:
+            candidates.append(source_root / "services" / alias / f"bootstrap.{ext}")
+            candidates.append(source_root / "install" / alias / f"bootstrap.{ext}")
+    candidates.extend([
+        source_root / "bin" / f"setup.{ext}",
+        source_root / "scripts" / f"install.{ext}",
+        source_root / f"bootstrap.{ext}",
+    ])
+    for candidate in candidates:
+        if not candidate.exists() and not _is_link_or_reparse_point(candidate):
+            continue
+        _ordinary_within(candidate, source_root)
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def owns_launcher(name: str, body: bytes | None) -> bool:
+    """Verify published Manager launchers solely from the digest-covered built-in hash table.
+
+    Never executes any sibling helper file outside the digest-verified Manager payload.
+    """
+    return (
+        body is not None
+        and hashlib.sha256(body).hexdigest() in _FALLBACK_OWNED_STUBS.get(name, frozenset())
+    )
 
 
 def _publication_api(engine: Path) -> tuple[dict[str, Any], ModuleType]:
@@ -82,11 +317,7 @@ def validate_manager_ownership(
             raise RuntimeError("Manager registration does not own the selected installation")
     if selected and not manager_seen:
         raise RuntimeError("Selected Manager provider is not registered")
-    ownership = (
-        payload.parent / "plugins/agent-worktrees/src/agent_worktrees"
-        / "manager_launcher_ownership.py"
-    )
-    owns = runpy.run_path(str(ownership))["owns_launcher"] if not manager_seen else None
+    owns = owns_launcher if not manager_seen else None
     commands = {}
     for name in ("worktree-manager", "worktree-manager.cmd", "worktree-manager.ps1", "worktree-manager.sh"):
         path = local_bin / name

@@ -42,6 +42,7 @@ from runtime_install_environment import (  # noqa: E402
 from runtime_install_inputs import validate_update_request as _validate_update_request  # noqa: E402
 from runtime_install_selection import (  # noqa: E402
     _source_profile_reuse,
+    admit_repair_engine_source as _admit_repair_engine_source,
     base_python as base_python,
     prepared_manager_inputs as prepared_manager_inputs,
     selection_workspace as _selection_workspace,
@@ -49,6 +50,8 @@ from runtime_install_selection import (  # noqa: E402
     source_digest,
     selected_version as _selected_version,
     source_install_selection as source_install_selection,
+    stage_application as stage_application,
+    verify_stage_readiness as verify_stage_readiness,
 )
 engine = installer_engine
 _source_digest = source_digest
@@ -56,7 +59,6 @@ _bootstrap_hold_path = bootstrap_hold_path
 if TYPE_CHECKING:
     from runtime_install_environment import ApplicationOptions, StageOptions
     from update_driver.participant import BorrowedCustody
-    from worktree_manager.self_install import SelfInstallResult
 
 
 @contextmanager
@@ -181,53 +183,6 @@ def candidate(
                 arguments["reuse_generations"] = False
                 ready = custody.enter_context(engine.numbered_candidate(root, repaired, **arguments))
             yield ready
-
-
-def stage_application(root: Path, slot: Path, version: str, unchanged: Callable[[], None]) -> SelfInstallResult:
-    """Prove readiness while the caller retains qualified application inputs."""
-    from worktree_manager.runtime_stage import probe
-    from worktree_manager.self_install import SelfInstallResult
-
-    probe(root)
-    unchanged()
-    return SelfInstallResult(
-        version=version, action="staged", root=str(root), slot=str(slot), marker=slot.name,
-    )
-
-
-def verify_stage_readiness(
-    root: Path, ready: engine.ReadyCandidate, *,
-    wheel_inputs: WheelInstallInputs | WheelReuseInputs | None = None, timeout: float = 60,
-) -> None:
-    """Probe the installed app under the candidate's existing retained custody."""
-    root = root.resolve()
-    if ready.slot.parent != root / "versions":
-        raise RuntimeError("Manager staging candidate belongs to another installation")
-    python = runtime.slot_python(root, ready.slot.name)
-    if python is None:
-        raise RuntimeError("Manager staging candidate has no interpreter")
-    inputs = engine.FrozenInputs(
-        ready.frozen_plugin, engine._package_roots(ready.frozen_plugin), ready.payload_hash,
-        wheel_inputs=wheel_inputs,
-    )
-    result = engine._child(
-        [
-            str(python), "-I", "-S", "-B", "-X", "utf8",
-            str(ready.slot / ".runtime-bootstrap" / "runtime_launcher.py"),
-            "-m", "worktree_manager.runtime_stage", "--root", str(root),
-        ],
-        inputs=inputs, descriptor=ready.descriptor, timeout=timeout,
-        cwd=root, candidate=ready.slot, environment=_installation_child_options().get("env"),
-    )
-    record = json.loads(result.stdout)
-    if (
-        not isinstance(record, dict) or type(record.get("version")) is not int
-        or record.get("ready") is not True or record != {
-            "schema": "copilot-extensions.manager-stage-readiness", "version": 1,
-            "generation": ready.slot.name, "ready": True,
-        }
-    ):
-        raise RuntimeError("Manager staging candidate returned no exact readiness result")
 
 
 def activate(root: Path, version: str, *, expected: str | None, after_publish: Callable[[], None] | None = None,
@@ -623,14 +578,12 @@ def _foreground_install(args: argparse.Namespace, driver: ModuleType) -> Path | 
 
 def _uninstall(args: argparse.Namespace) -> int:
     from runtime_uninstall import submit_uninstall
-
     return submit_uninstall(args, _execution_driver, _installation_custody, _source_digest)
 
 
 def _install(args: argparse.Namespace) -> Path | int:
     if getattr(args, "wheel_profile", None) is not None:
         from install_source import wheel_inputs, wheel_selection
-
         with wheel_inputs(
             args.wheel_profile, args.wheel_directory, expected_profile_sha256=args.wheel_profile_sha256,
         ) as wheels:
@@ -655,6 +608,7 @@ def _install_payload(
         from update_entry import validate_manager_ownership
 
         prior_commands = validate_manager_ownership(args.root, args.payload)
+        _, prior_repair_engine = _admit_repair_engine_source(args.payload)
     if args.source_digest is not None and _source_digest(args.payload) != args.source_digest:
         raise RuntimeError("Manager installation source changed after driver admission")
 
@@ -663,6 +617,7 @@ def _install_payload(
             raise RuntimeError("Manager installation source changed during construction")
         if args.repair_update:
             validate_manager_ownership(args.root, args.payload, expected=prior_commands)
+            _admit_repair_engine_source(args.payload, expected=prior_repair_engine)
         _validate_update_request(args)
 
     with ExitStack() as source_custody:
@@ -791,7 +746,7 @@ def _finish(args: argparse.Namespace, slot: Path | int, command: list[str]) -> i
         }), flush=True)
         return 0
     if args.repair_update:
-        command = ["update", "--repair-engine", str(args.payload.parent), *command[1:]]
+        command = ["update", "--repair-engine", str(_admit_repair_engine_source(args.payload)[0]), *command[1:]]
     python = runtime.slot_python(args.root, slot.name)
     if python is None:
         raise RuntimeError("Constructed Manager has no interpreter")
