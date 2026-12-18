@@ -164,7 +164,10 @@ establish activity. Unknown native activity is `null`, not inactive. The active
 filter omits unknown rows but sets `activity_complete: false` and
 `complete: false`. Known live or mux candidates with unconfirmed activity are
 identified separately in `unlisted_live` (`diagnostic: "unlisted-live"`); their
-presence does not count as an active observation.
+presence does not count as an active observation. `hosting` distinguishes a
+Session Host wrapper from a managed or mux conversation. A running Host without
+published native identity is `native_identity_unconfirmed`; its `worktree_id`
+is `null` unless ownership was independently established.
 The response declares `activity_version: 1`.
 
 `--fleet` requires `bridge_fleet: 1`. It selects configured machine/environment
@@ -238,10 +241,12 @@ source ages were sampled, without comparing wall clocks between hosts.
 
 In the worktree source map, only configured, expected local authority counts
 toward that host's completeness; cached foreign contributions or redundant
-aliases are marked `authoritative: false`. These observations remain visible
-even if their cached rosters are empty; the
+aliases and registered inventory-only sources are marked `authoritative: false`.
+Inventory-only sources can still contribute cached local rows; a failed or
+missing inventory-only read does not block authoritative coverage. These
+observations remain visible even if their cached rosters are empty; the
 `legacy_counted` marker identifies sources that participated in the old
-coverage fold. Local `diagnostic` distinguishes
+coverage fold, which exact absence checks still require. Local `diagnostic` distinguishes
 `local_cache_stale` from `local_cache_incomplete` (the old combined meaning
 appears in deprecated `legacy_diagnostic`). Worktrees `wait_limit_seconds`
 is the local inventory caller's wait cap (normally five seconds);

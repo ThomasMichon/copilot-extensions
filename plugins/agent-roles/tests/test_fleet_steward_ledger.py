@@ -946,4 +946,49 @@ def test_tick_digest_review_regressions(
     assert not missing_db.parent.exists()
 
 
+def test_tick_digest_surfaces_rotation_ready_and_recheck_waits_above_threads(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    db = tmp_path / "rotation_ready.sqlite3"
+    conn = schema.open_ledger(db)
+    try:
+        store.upsert_worktree(
+            conn, "host-a-wt-1111", host="host-a", disposition="required_wait",
+            triage_status="aligned", blocker="", brief="clean milestone ready for next slice",
+        )
+        store.upsert_worktree(
+            conn, "host-b-wt-2222", host="host-b", disposition="dormant",
+            triage_status="aligned", blocker="", brief="dormant aligned candidate",
+        )
+        store.upsert_worktree(
+            conn, "host-a-wt-3333", host="host-a", disposition="required_wait",
+            triage_status="aligned", blocker="awaiting promotion", brief="waiting on gate",
+        )
+        store.upsert_worktree(
+            conn, "host-b-wt-4444", host="host-b", disposition="required_wait",
+            triage_status="unreviewed", blocker="", brief="unreviewed waiting worktree",
+        )
+        # Seed many open threads so compact 2 KB cap would clip anything placed after threads.
+        for i in range(18):
+            store.upsert_thread(
+                conn, thread_id=f"T-busy-{i:02d}", kind="charter", origin="op", owner="steward",
+                status="open", next_check=f"Check ongoing thread item {i}", exit_criterion="done",
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+    assert cli.main(["--db", str(db), "tick", "digest", "--json"]) == 0
+    res = json.loads(capsys.readouterr().out)
+    md = res["markdown"]
+    assert res["below_fold"]["rotation_ready"] == 2
+    assert res["below_fold"]["recheck_waits"] == 1
+    assert "ROTATE READY (2 aligned inactive, no blocker): `1111` (host-a), `2222` (host-b)" in md
+    assert "RECHECK WAITS (1 aligned required_wait): `3333`" in md
+    assert md.index("ROTATE READY") < md.index("THREAD `T-busy-00`")
+    assert cli.main(["--db", str(db), "tick", "digest", "--full", "--json"]) == 0
+    full_md = json.loads(capsys.readouterr().out)["markdown"]
+    assert "TRIAGE NEEDED (1 unreviewed waiting): `4444`" in full_md
+
+
 

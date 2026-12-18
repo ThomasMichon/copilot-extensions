@@ -615,7 +615,9 @@ def project_bridges(
     }
 
 
-async def inventory(request: Any, *, local_only: bool = False, **scope: Any) -> dict[str, Any]:
+async def inventory(
+    request: Any, *, local_only: bool = False, transport_free: bool = False, **scope: Any,
+) -> dict[str, Any]:
     """Project cached discovery and optional owner-backed native history."""
     from . import target_inventory
     from .bridge_observations import local_machine, normalize_targets
@@ -629,6 +631,7 @@ async def inventory(request: Any, *, local_only: bool = False, **scope: Any) -> 
     elif local_only:
         catalog = await target_inventory.inventory(
             request, refresh=False, local_only=True, source_freshness=True,
+            transport_free=transport_free,
         )
     else:
         catalog = await target_inventory.inventory(request, refresh=False, source_freshness=True)
@@ -655,7 +658,8 @@ async def inventory(request: Any, *, local_only: bool = False, **scope: Any) -> 
             if item.get("kind") == "worktree":
                 if host is None or _identity(item)[1] != host:
                     continue
-                if item.get("observation", {}).get("authoritative") is False:
+                observation = item.get("observation", {})
+                if observation.get("authoritative") is False and observation.get("inventory_only") is not True:
                     omitted_advisory = True
                     continue
             local_targets.append(item)

@@ -1,0 +1,9 @@
+{
+  "comment": "Exclude static handoff instructions from the dynamic session writer pass, including older sibling payloads.",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

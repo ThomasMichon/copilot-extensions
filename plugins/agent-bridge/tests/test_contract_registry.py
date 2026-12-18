@@ -688,6 +688,7 @@ def test_health_fixture_matches_route_serialization(
         "versioned_messages": 1,
         "quiescent_stop": 1,
         "live_message_inspection": 1,
+        "subtree_targeting": 1,
     }
     expected["protocol_version"] = bridge_protocol.HTTP_PROTOCOL_VERSION
     expected["drain_contract"] = _fixture("inputs/http47/negotiated-drain.json")["advertised"]["drain_contract"]
@@ -753,6 +754,7 @@ def test_session_create_request_fixture_proves_unknown_field_tolerance() -> None
         "provider_instance": False, "remote_session_id": None,
         "worktree_writer": None, "preference_source": None, "context": None,
         "anchor_break_glass": None, "anchor_direct": False, "dispatch_origin": None,
+        "subdir": None, "plugin_policy": None,
     }
     assert json.dumps(request.model_dump(mode="json"), sort_keys=True) == json.dumps(
         expected, sort_keys=True,
@@ -771,6 +773,7 @@ def test_session_create_response_fixture_matches_model() -> None:
     )
     assert response.model_dump(mode="json") == {
         **expected, "creation": None, "remote_relationship": None,
+        "subdir": None, "effective_cwd": None, "plugin_policy": None,
     }
 
 

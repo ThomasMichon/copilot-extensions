@@ -1,0 +1,9 @@
+{
+  "comment": "Add a read-only preview of retained Dispatch evidence for retired legacy waiters",
+  "changes": [
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    }
+  ]
+}

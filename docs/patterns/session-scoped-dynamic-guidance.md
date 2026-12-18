@@ -138,7 +138,7 @@ hook across the marketplace (`session_catalog_consolidator.py` +
 within a 16 KiB budget (with graceful trailing-prose trim preserving the
 command catalog, machine context, and launch marker). Dynamic sibling plugins
 (`agent-codespaces`, `agent-dispatch`, `agent-index`, `agent-ssh`,
-`ai-attribution`, `budget-guidance`, and `context-handoff`) retain their
+`ai-attribution` and `budget-guidance`) retain their
 plugin-owned `scripts/write_session_guidance.py` writers without registering
 separate per-plugin `sessionStart` hooks in `hooks.json`. During managed
 sessions, `session_dynamic_guidance.py` runs enabled sibling writers
@@ -146,7 +146,7 @@ concurrently into launch-private staging directories under an absolute
 deadline (`COPILOT_EXTENSIONS_GUIDANCE_DEADLINE`), caches eligible
 repo/machine-scoped outputs (`agent-codespaces`, `agent-index`, `agent-ssh`),
 keeps live-state writers (`agent-dispatch`, `ai-attribution`,
-`budget-guidance`, `context-handoff`) fresh, and publishes validated output
+`budget-guidance`) outside the outer cache, and publishes validated output
 under the shared guidance lock after verifying launch ownership.
 
 Each writer computes the dynamic content and writes it as a **pure side
@@ -167,7 +167,7 @@ using the `sessionId` supplied in the hook's own stdin payload. The write:
 - uses the plugin's own topic-scoped subpath so two plugins never collide;
 - overwrites deterministically on each `sessionStart` invocation (fresh or
   resume) — using either a fresh live computation (for live-state plugins such
-  as `agent-dispatch`, `ai-attribution`, `budget-guidance`, `context-handoff`)
+  as `agent-dispatch`, `ai-attribution`, `budget-guidance`)
   or an input-keyed TTL cache hit keyed on `(plugin, version, cwd)` (for
   stable repo/machine-scoped plugins such as `agent-codespaces`,
   `agent-index`, `agent-ssh`, bypassing cache on explicit refresh) — so the
@@ -263,22 +263,11 @@ review mechanism is needed -- only a documented content convention.
   static `rules/worktree-context-guide.mdc` plugin rule (loaded with the
   plugin) carries the field-meaning explainer and the
   live commands to run for the complete picture -- see §2a above.
-- Runtime command plugins such as
-  [`agent-bridge`](../../plugins/agent-bridge/),
-  [`agent-codespaces`](../../plugins/agent-codespaces/),
-  [`agent-containers`](../../plugins/agent-containers/),
-  [`agent-dispatch`](../../plugins/agent-dispatch/),
-  [`agent-index`](../../plugins/agent-index/),
-  [`agent-logger`](../../plugins/agent-logger/),
-  [`agent-machines`](../../plugins/agent-machines/),
-  [`agent-mcp`](../../plugins/agent-mcp/),
-  [`agent-ssh`](../../plugins/agent-ssh/), and
-  [`agent-vault`](../../plugins/agent-vault/) use a side-effect-only writer
-  hook backed by a portable `write_session_guidance.py`. Each invokes only its
-  own emitters and writes only its own session-scoped file.
-- [`ai-attribution`](../../plugins/ai-attribution/) and
-  [`context-handoff`](../../plugins/context-handoff/) use the same writer shape
-  for repository-aware publication policy and the continuity contract.
+- [`ai-attribution`](../../plugins/ai-attribution/) supplies a writer for
+  repository-aware publication policy via the consolidated pass.
+- [`context-handoff`](../../plugins/context-handoff/) uses native rules for
+  continuity. Its live monitor and stored transfer records are independent
+  of those rules; neither requires a generated copy of the instructions.
 - Static-only plugins such as
   [`agent-conduct-guidance`](../../plugins/agent-conduct-guidance/) and
   [`copilot-extensions-harness`](../../plugins/copilot-extensions-harness/)

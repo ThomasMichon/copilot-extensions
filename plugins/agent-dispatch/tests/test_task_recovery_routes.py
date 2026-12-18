@@ -90,6 +90,7 @@ def test_recovery_support_is_advertised_by_the_running_coordinator(api: TestClie
         "protocol": "task_recovery/v1",
         "operations": [
             "detach_agent", "reset_proposed", "reset_queued", "reconcile_wake", "settle_wake",
+            "legacy_waiter_preview",
         ],
     }
 
