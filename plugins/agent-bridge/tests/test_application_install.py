@@ -704,6 +704,37 @@ async def test_complete_source_start_serializes_route_publication_with_publicati
     assert app.state.uvicorn_server.should_exit is True
     assert (routing.read_table(tmp_path) or {})["active"]["version"] == "old"
 
+    # Direct non-source (+repair.*) publication path also checks selection under the lease.
+    with pytest.raises(ServingReconcileError):
+        source_start._publish_selected_route(
+            tmp_path, tmp_path, bind="127.0.0.1", port=32002, pid=202,
+            version="0.4.1+repair.deadbeef", require_selector=False,
+        )
+    assert (routing.read_table(tmp_path) or {})["active"]["version"] == "old"
+
+
+def test_source_start_keeps_uncertain_when_candidate_publishes_exits_and_is_reaped(
+    runtime: Runtime, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If a candidate publishes, exits, and is reaped between polls, exit stays 1 (not 78)."""
+    from zdd import routing
+
+    root, state, core, source_start = runtime
+    cfg_dir = Path(core._INSTALL_DIR)
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    routing.publish_active(cfg_dir, bind="127.0.0.1", port=32000, pid=101, version="old")
+
+    def launch_publish_exit_reap(argv: list[str], **_options: Any) -> SimpleNamespace:
+        # Simulate candidate publishing active.json, exiting, and being reaped (table cleared).
+        routing.publish_active(cfg_dir, bind="127.0.0.1", port=int(argv[-1]), pid=202, version=GENERATION)
+        (cfg_dir / "active.json").unlink()
+        return SimpleNamespace(pid=202, poll=lambda: 1)
+
+    core._launch_bridge_daemon = launch_publish_exit_reap
+    definite_exit: list[int] = []
+    assert source_start.start_selected_source(timeout=5.0, definite_exit_holder=definite_exit) is False
+    assert definite_exit == []
+
 
 def test_settled_native_call_finishes_when_asyncio_run_cancels_pending_tasks() -> None:
     import subprocess

@@ -165,12 +165,14 @@ def _publish_selected_route(
     port: int,
     pid: int,
     version: str,
+    require_selector: bool = True,
 ) -> tuple[Endpoint, Endpoint | None]:
     """Verify selection and publish ``active.json`` under the root publication lease."""
     from .routing_state import publish_daemon_route_unless_forwarded
 
     with _publication_lease_for(root):
-        _check_selection(root, version)
+        if require_selector or (root / "current-version").is_file():
+            _check_selection(root, version)
         return publish_daemon_route_unless_forwarded(
             cfg_dir, bind=bind, port=port, pid=pid, version=version,
         )
@@ -211,8 +213,15 @@ def _healthy_selected(
     )
 
 
-def _route_published_for_candidate(core: ModuleType, version: str, pid: int | None) -> bool:
-    """True when the raw active route already names this candidate (even if exited)."""
+def _route_published_for_candidate(
+    core: ModuleType,
+    version: str,
+    pid: int | None,
+    *,
+    baseline_table: dict[str, Any] | None = None,
+    check_baseline: bool = False,
+) -> bool:
+    """True when the routing table names this candidate or changed since launch."""
     from .config import config_dir
 
     try:
@@ -227,10 +236,14 @@ def _route_published_for_candidate(core: ModuleType, version: str, pid: int | No
         table = routing.read_table(config_dir(), strict=True)
     except Exception:
         return True
-    active = table.get("active") if isinstance(table, dict) else None
-    if isinstance(active, dict) and (
-        active.get("version") == version or (pid is not None and active.get("pid") == pid)
-    ):
+    if isinstance(table, dict):
+        for key in ("active", "previous"):
+            entry = table.get(key)
+            if isinstance(entry, dict) and (
+                entry.get("version") == version or (pid is not None and entry.get("pid") == pid)
+            ):
+                return True
+    if check_baseline and table != baseline_table:
         return True
     return False
 
@@ -264,6 +277,8 @@ def start_selected_source(
         port: int | None = None,
         handle: Any = None,
         lock_fd: int | None = None,
+        baseline_table: dict[str, Any] | None = None,
+        baseline_valid: bool = False,
     ) -> bool:
         poll = getattr(handle, "poll", None)
         last_renew = started
@@ -289,7 +304,11 @@ def start_selected_source(
                 if (
                     definite_exit_holder is not None
                     and pid is not None
-                    and not _route_published_for_candidate(core, __version__, pid)
+                    and baseline_valid
+                    and not _route_published_for_candidate(
+                        core, __version__, pid,
+                        baseline_table=baseline_table, check_baseline=True,
+                    )
                 ):
                     definite_exit_holder.append(exit_code)
                 return False
@@ -321,11 +340,20 @@ def start_selected_source(
             probe.bind((cfg.bind or "0.0.0.0", 0))
             port = probe.getsockname()[1]
         _check_selection(root, selected)
+        try:
+            baseline_table = routing.read_table(config_dir(), strict=True)
+            baseline_valid = True
+        except Exception:
+            baseline_table = None
+            baseline_valid = False
         handle = core._launch_bridge_daemon(
             [*core._daemon_launch_argv(), "--port", str(port)],
             display="agent-bridge selected source generation", contained_last_resort=False,
         )
-        return wait(pid=handle.pid, port=port, handle=handle, lock_fd=fd)
+        return wait(
+            pid=handle.pid, port=port, handle=handle, lock_fd=fd,
+            baseline_table=baseline_table, baseline_valid=baseline_valid,
+        )
     finally:
         core._release_ensure_lock(fd)
 

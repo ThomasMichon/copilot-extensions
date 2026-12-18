@@ -108,8 +108,34 @@ def test_dispatch_route_publication_serializes_with_publication_lease(
         yield
 
     monkeypatch.setattr(publication_lease, "publication_lease_for", rollback_wins_lease)
-    dispatch_server._publish_routing(dispatch_config.Config(), 41001, passive=False)
+    advertised: list[bool] = []
+    with pytest.raises(dispatch_server.CoordinatorDeselectedError):
+        dispatch_server._publish_routing(
+            dispatch_config.Config(), 41001, passive=False,
+            advertise_fn=lambda: advertised.append(True),
+        )
     assert entered == [install_root]
+    assert advertised == []
+    assert (routing.read_table(routing_root) or {})["active"]["version"] == "old"
+
+    # Full serve() path aborts cleanly without advertising or writing running-version.
+    (install_root / "current-version").write_text(dispatch_version + "\n", encoding="utf-8")
+    monkeypatch.setenv("AGENT_DISPATCH_HOME", str(tmp_path / "home"))
+    (tmp_path / "home").mkdir()
+    monkeypatch.setattr(dispatch_server, "has_live_local_coordinator", lambda **_kw: False)
+    monkeypatch.setattr(dispatch_server, "advertise_endpoint", lambda *_a, **_kw: advertised.append(True))
+    wrote_version: list[bool] = []
+    from agent_dispatch import runtime_version as dispatch_rv
+    monkeypatch.setattr(dispatch_rv, "write_running_version", lambda *_a, **_kw: wrote_version.append(True))
+    with pytest.raises(dispatch_server.CoordinatorDeselectedError):
+        dispatch_server.serve(
+            dispatch_config.Config(
+                host="127.0.0.1", port=0, db_path=str(tmp_path / "home" / "dispatch.db"),
+            ),
+            passive=False, force=True,
+        )
+    assert advertised == []
+    assert wrote_version == []
     assert (routing.read_table(routing_root) or {})["active"]["version"] == "old"
 
     # Cutover routing wrapper also verifies selection inside the publication lease.

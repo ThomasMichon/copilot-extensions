@@ -264,7 +264,17 @@ def advertise_endpoint(cfg: Config) -> Path | None:
         return None
 
 
-def _publish_routing(cfg: Config, bound_port: int, *, passive: bool = False) -> None:
+class CoordinatorDeselectedError(RuntimeError):
+    """Raised when current-version no longer selects this coordinator generation."""
+
+
+def _publish_routing(
+    cfg: Config,
+    bound_port: int,
+    *,
+    passive: bool = False,
+    advertise_fn: Callable[[], Any] | None = None,
+) -> None:
     """Publish this coordinator into the shared zdd routing table (best-effort).
 
     A passive cutover instance must NOT seize the active route until the
@@ -283,11 +293,12 @@ def _publish_routing(cfg: Config, bound_port: int, *, passive: bool = False) -> 
             if selector_path.is_file():
                 selected = selector_path.read_text(encoding="utf-8-sig").strip()
                 if selected != __version__:
-                    log.warning(
-                        "skipping zdd route publication: selected version %r != %r",
-                        selected, __version__,
+                    raise CoordinatorDeselectedError(
+                        f"coordinator version {__version__!r} is no longer selected "
+                        f"(current-version={selected!r}); aborting startup"
                     )
-                    return
+            if advertise_fn is not None:
+                advertise_fn()
             try:
                 # Dead-port watchdog: retire any advertised-but-dead endpoint a prior
                 # crashed coordinator/cutover left before we announce ourselves.
@@ -328,6 +339,8 @@ def _publish_routing(cfg: Config, bound_port: int, *, passive: bool = False) -> 
                 _lifecycle_started = True
         except Exception:
             log.debug("start lifecycle record skipped", exc_info=True)
+    except CoordinatorDeselectedError:
+        raise
     except Exception as exc:
         log.warning("could not publish zdd routing table (%s); discovery degraded", exc)
 
@@ -453,6 +466,7 @@ def serve(cfg: Config | None = None, *, passive: bool = False, force: bool = Fal
         app = None
         sock = None
         fed_runner = None
+        route_published = False
         try:
             check_bind_safety(cfg)
         except UnsafeBindError as exc:
@@ -472,16 +486,19 @@ def serve(cfg: Config | None = None, *, passive: bool = False, force: bool = Fal
         sock = _bind_listen_socket(cfg.host, _server_bind_port())
         bound_port = sock.getsockname()[1]
         global _wake_route_owned, _pending_discovery
-        _wake_route_owned = not passive
+        _wake_route_owned = False
         _pending_discovery = replace(cfg, port=bound_port) if passive else None
-        # Advertise the bound endpoint for discovery (see the endpoint-rendezvous lib
-        # and docs/patterns/local-endpoint-discovery.md). Additive: discovery-capable
-        # clients resolve this dynamic port from the rendezvous file.
-        if not passive:
-            advertise_endpoint(replace(cfg, port=bound_port))
-        # Publish the zdd routing table (skipped while passive) so clients follow this
-        # generation across a graceful cutover (docs/patterns/graceful-daemon-cutover.md).
-        _publish_routing(cfg, bound_port, passive=passive)
+        # Publish the zdd routing table and discovery endpoint inside the
+        # selection-checked publication lease (skipped while passive) so a
+        # deselected generation aborts before advertising or serving.
+        _publish_routing(
+            cfg,
+            bound_port,
+            passive=passive,
+            advertise_fn=None if passive else lambda: advertise_endpoint(replace(cfg, port=bound_port)),
+        )
+        route_published = not passive
+        _wake_route_owned = not passive
         # Record the *actually-running* version so the launch-path reconciler can tell
         # a lagging live coordinator from an up-to-date on-disk manifest (dotfiles
         # #533). Best-effort; a dead-pid/missing file is treated as absent by readers.
@@ -581,8 +598,9 @@ def serve(cfg: Config | None = None, *, passive: bool = False, force: bool = Fal
                     _settle_federation(fed_runner, interrupted=sys.exc_info()[1])
             finally:
                 _pending_discovery = None
-                _clear_routing()
-                clear_endpoint(run_dir(), owner_pid=os.getpid())
+                if route_published or _wake_route_owned:
+                    _clear_routing()
+                    clear_endpoint(run_dir(), owner_pid=os.getpid())
                 if app is not None and hasattr(app.state, "queue"):
                     app.state.queue.close()
                 if sock is not None:
