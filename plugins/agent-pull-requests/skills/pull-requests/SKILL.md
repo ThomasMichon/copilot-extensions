@@ -55,8 +55,10 @@ the configured provider binding, attribution, tracking, or claim obligations.
 ## Core Author Workflow
 
 ```bash
-# 1. Inspect the target repo's configured flow profile first
+# 1. From the source worktree root, check the tracked branch and target policy
+agent-pull-requests --help     # also: agent-pull-requests <verb> --help
 agent-worktrees get pr-profile   # direct | pr-human-merge | pr-agent-merge | pr-self-merge
+agent-pull-requests research --json   # live settings where supported; not a grant
 
 # 2. Open a PR from the current worktree (squashes, pushes head, opens & records PR)
 agent-pull-requests create --title "Concise PR title" --body-file <path> --json
@@ -66,7 +68,7 @@ agent-pull-requests create --title "Concise PR title" --body-file <path> --json
 agent-pull-requests cursor
 agent-pull-requests status --threads --json
 # If waiting, run in a background shell that wakes this session on exit
-agent-pull-requests wait --since <cursor> --until any --timeout 600 --json
+agent-pull-requests wait --since <cursor> --until any --timeout <seconds> --json
 
 # 4. Peek at live state or check status anytime (one-shot, non-blocking)
 agent-pull-requests status --json
@@ -100,7 +102,8 @@ A round-bound reviewer returns its result to the supervising owner as directed;
 that owner keeps follow-up coverage through landing or accepted transfer.
 Revisit changed evidence, not an identical verdict on a timer.
 
-1. For each PR, use the same target, provider and perspective for `cursor`,
+1. Use the consuming repository's review window in seconds. For each PR,
+   use the same target, provider and perspective for `cursor`,
    `status` and `wait`. Use the last handled event's **opaque cursor**. If
    none exists, capture one **before** reading live state, then handle anything
    already actionable. Don't take a new baseline after a push and assume
