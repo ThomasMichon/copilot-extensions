@@ -51,7 +51,7 @@ def select_bridge(report: dict[str, Any], handle: str) -> dict[str, Any]:
     ):
         raise BridgeSelectionError(409, "ambiguous_bridge_selector")
     if not matches:
-        if not report["complete"]:
+        if not report.get("complete_strict", report["complete"]):
             raise BridgeSelectionError(503, "bridge_inventory_incomplete")
         raise BridgeSelectionError(404, "bridge_not_found")
     return {
@@ -193,7 +193,9 @@ def _source_complete(value: object) -> bool:
     if not isinstance(value, dict):
         return False
     if "availability" in value:
-        return bool(value["availability"] == "available")
+        return value["availability"] == "available" and (
+            "state" not in value or value["state"] == "within_budget"
+        )
     return bool(value.get("completeness") == "complete" and value.get("freshness") == "fresh")
 
 
@@ -625,9 +627,11 @@ async def inventory(request: Any, *, local_only: bool = False, **scope: Any) -> 
             archive_project=scope.get("project"),
         )
     elif local_only:
-        catalog = await target_inventory.inventory(request, refresh=False, local_only=True)
+        catalog = await target_inventory.inventory(
+            request, refresh=False, local_only=True, source_freshness=True,
+        )
     else:
-        catalog = await target_inventory.inventory(request, refresh=False)
+        catalog = await target_inventory.inventory(request, refresh=False, source_freshness=True)
     targets = list(catalog["targets"])
     known = {item["handle"] for item in targets if item.get("kind") == "managed"}
     manager = request.app.state.session_manager
@@ -644,17 +648,32 @@ async def inventory(request: Any, *, local_only: bool = False, **scope: Any) -> 
     resolver = getattr(request.app.state, "resolver", None)
     host = local_machine(resolver)
     targets = normalize_targets(targets, resolver, catalog["sources"].get("worktrees"))
+    omitted_advisory = False
     if local_only:
-        targets = [
-            item
-            for item in targets
-            if item.get("kind") != "worktree" or (host is not None and _identity(item)[1] == host)
-        ]
+        local_targets = []
+        for item in targets:
+            if item.get("kind") == "worktree":
+                if host is None or _identity(item)[1] != host:
+                    continue
+                if item.get("observation", {}).get("authoritative") is False:
+                    omitted_advisory = True
+                    continue
+            local_targets.append(item)
+        targets = local_targets
     sources = dict(catalog["sources"])
     if local_only and host is None:
         sources["local_identity"] = {"availability": "unavailable", "reason": "identity_unknown"}
     report = project_bridges(targets, sources, **scope)
     report["host"] = host
+    if local_only:
+        report["source_freshness_version"] = 1
+        report["freshness_sample_offset_s"] = catalog.get("freshness_sample_offset_s")
+        report["complete_authoritative"] = report["complete"]
+        strict = (
+            report["complete"] and not omitted_advisory
+            and sources.get("worktrees", {}).get("complete_strict") is not False
+        )
+        report["complete"] = report["complete_strict"] = strict
     for row in report["bridges"]:
         row["route"] = {
             "host": host,

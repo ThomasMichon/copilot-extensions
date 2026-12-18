@@ -138,7 +138,7 @@ async def test_active_fleet_preserves_observed_mux_and_explains_unconfirmed_cand
     )
     include_workspace = True
 
-    async def workspaces(_request: Any) -> dict[str, Any]:
+    async def workspaces(_request: Any, *, report_sample: bool = False) -> dict[str, Any]:
         from agent_bridge.routes.worktree_entry import parse_worktree_list
 
         (entry,) = parse_worktree_list(json.dumps({"worktrees": [mux["worktree"]]}), "demo")
@@ -299,7 +299,7 @@ def test_actual_active_fleet_cli_negotiates_and_reads_without_native_execution(
             assert calls == [
                 ("/health", None),
                 ("/api/v1/bridges", {
-                    "active": "true", "fleet": "true", "excluded_hosts": "",
+                    "active": "true", "fleet": "true", "excluded_hosts": "", "coverage": "true",
                 }),
             ]
             assert not capsys.readouterr().out
@@ -315,7 +315,7 @@ def test_actual_active_fleet_cli_negotiates_and_reads_without_native_execution(
             assert row["project"] == "example-project"
             assert calls == [
                 ("/health", None),
-                ("/api/v1/bridges", {"active": "true", "fleet": "true"}),
+                ("/api/v1/bridges", {"active": "true", "fleet": "true", "coverage": "true"}),
             ]
         else:
             with pytest.raises(SystemExit) as refused:

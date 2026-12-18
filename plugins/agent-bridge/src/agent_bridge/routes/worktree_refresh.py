@@ -9,6 +9,7 @@ import math
 import time
 from collections.abc import Callable, Collection, Coroutine
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 if TYPE_CHECKING:
@@ -25,6 +26,31 @@ RETRY_SECONDS = 10.0
 MAX_CRAWL_CONCURRENCY = 4
 WORKTREE_TIMEOUT_SENTINEL = "worktree_owner_timeout"
 _Row = TypeVar("_Row")
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def freshness_fields(
+    *,
+    age: float | None,
+    budget: float,
+    last_attempt: str | None,
+    last_success: str | None,
+    in_flight: bool = False,
+    healthy: bool = True,
+) -> dict[str, Any]:
+    return {
+        "age_seconds": age,
+        "last_attempt_at": last_attempt,
+        "last_success_at": last_success,
+        "in_flight": in_flight,
+        "budget_s": budget,
+        "state": "within_budget" if age is not None and age < budget
+        else "refreshing_exceeded" if in_flight else "exceeded",
+        "health": "degraded" if not healthy else "unknown" if age is None else "healthy",
+    }
 
 
 class ObservedRows(list[_Row]):
@@ -171,6 +197,10 @@ class SourceEvidence:
     updated: float | None = None
     diagnostic: str | None = None
     valid_until: float | None = None
+    last_attempt_at: str | None = None
+    last_success_at: str | None = None
+    in_flight_epoch: int = -1
+    in_flight_count: int = 0
 
 
 def worktree_sources(resolver: AgentResolver | None) -> dict[str, AgentConfig]:
@@ -205,7 +235,8 @@ class WorktreeRefreshOwner:
         self.token: tuple[Any, ...] | None = None
         self.sources: dict[str, SourceEvidence] = {}
         self._admissions: dict[str, ReaderAdmission] = {}
-        self._source_read_started: dict[str, float] = {}
+        self._source_read_order: dict[str, int] = {}
+        self._read_sequence = 0
         self._task_had_error: dict[asyncio.Task[Any], bool] = {}
         self.task: asyncio.Task[None] | None = None
         self._live_task: asyncio.Task[None] | None = None
@@ -271,7 +302,7 @@ class WorktreeRefreshOwner:
         self.epoch += 1
         self.sources = {name: SourceEvidence() for name in names}
         self._admissions = {}
-        self._source_read_started = {}
+        self._source_read_order = {}
         self.available = available
         self.initialized = False
         self.last_attempt = None
@@ -295,13 +326,21 @@ class WorktreeRefreshOwner:
             # let it finish under its existing epoch fences rather than faking
             # a circuit-open diagnostic for the replacement source.
             return True
-        return self._admission(name).admit(time.monotonic())
+        admitted = self._admission(name).admit(time.monotonic())
+        if admitted and (source := self.sources.get(name)) is not None:
+            source.last_attempt_at = utc_now()
+            if source.in_flight_epoch != epoch:
+                source.in_flight_count = 0
+                source.in_flight_epoch = epoch
+            source.in_flight_count += 1
+        return admitted
 
     def complete_source(
         self, name: str, *, epoch: int, timed_out: bool, native_success: bool,
     ) -> None:
         if not self.current(epoch):
             return
+        self._finish_source_read(name, epoch)
         self._admission(name).complete(
             time.monotonic(), timed_out=timed_out, native_success=native_success,
         )
@@ -309,9 +348,20 @@ class WorktreeRefreshOwner:
     def cancel_source_probe(self, name: str, *, epoch: int) -> None:
         if not self.current(epoch):
             return
+        self._finish_source_read(name, epoch)
         admission = self._admissions.get(name)
         if admission is not None:
             admission.probing = False
+
+    def _finish_source_read(self, name: str, epoch: int) -> None:
+        source = self.sources.get(name)
+        if source is not None and source.in_flight_epoch == epoch and source.in_flight_count:
+            source.in_flight_count -= 1
+
+    def next_read_order(self) -> int:
+        # Local and full crawls may admit reads in the same monotonic tick.
+        self._read_sequence += 1
+        return self._read_sequence
 
     def source_suppressed(self, name: str, *, now: float | None = None) -> bool:
         admission = self._admissions.get(name)
@@ -620,12 +670,13 @@ class WorktreeRefreshOwner:
                 source.generation = self.generation
                 source.updated = (observed or {}).get(name, now)
                 source.valid_until = (valid_until or {}).get(name)
+                source.last_success_at = utc_now()
         self.initialized = True
 
     def update_results(
         self, epoch: int, rows: dict[str, list[_Row]], names: list[str],
         results: list[list[_Row] | BaseException],
-        *, read_started: dict[str, float] | float | None = None,
+        *, read_order: dict[str, int] | None = None,
     ) -> dict[str, list[_Row]]:
         """Publish one completed source batch under its existing epoch."""
         if not self.current(epoch):
@@ -638,15 +689,11 @@ class WorktreeRefreshOwner:
         for name, result in zip(names, results, strict=True):
             if isinstance(result, BaseException) or getattr(result, "diagnostic", None) is not None:
                 batch_had_error = True
-            source_started = (
-                read_started.get(name) if isinstance(read_started, dict) else read_started
-            )
-            prev_started = self._source_read_started.get(name)
-            if (
-                source_started is not None
-                and prev_started is not None
-                and source_started < prev_started
-            ):
+            sequence = read_order.get(name) if read_order is not None else None
+            previous = self._source_read_order.get(name)
+            existing = self.sources.get(name)
+            observed = getattr(result, "observed", None)
+            if sequence is not None and previous is not None and sequence < previous:
                 # A newer refresh (e.g. local-only) already observed this source;
                 # never overwrite it with a buffered failure, degraded read, or stale rows.
                 continue
@@ -655,7 +702,6 @@ class WorktreeRefreshOwner:
                 reason = (
                     str(result) if isinstance(result, DiscoveryReadError) else "source-read-failed"
                 )
-                existing = self.sources.get(name)
                 if (
                     reason == "source-circuit-open"
                     and not self.source_suppressed(name)
@@ -673,21 +719,19 @@ class WorktreeRefreshOwner:
                 errors[name] = reason
                 # An admission refusal performed no read and must never advance
                 # the read-start watermark ahead of an in-flight recovery probe.
-                if source_started is not None and reason != "source-circuit-open":
-                    self._source_read_started[name] = source_started
+                if sequence is not None and reason != "source-circuit-open":
+                    self._source_read_order[name] = sequence
                 continue
             diagnostic = getattr(result, "diagnostic", None)
             if diagnostic is not None:
                 errors[name] = diagnostic
                 if self.sources[name].updated is None and result:
                     updated[name] = result
-                if source_started is not None:
-                    self._source_read_started[name] = source_started
+                if sequence is not None:
+                    self._source_read_order[name] = sequence
                 continue
-            observed = getattr(result, "observed", None)
-            existing = self.sources.get(name)
             if (
-                source_started is None
+                sequence is None
                 and observed is not None
                 and existing is not None
                 and existing.updated is not None
@@ -697,8 +741,8 @@ class WorktreeRefreshOwner:
                 continue
             updated[name] = result
             errors[name] = None
-            if source_started is not None:
-                self._source_read_started[name] = source_started
+            if sequence is not None:
+                self._source_read_order[name] = sequence
             if observed is not None:
                 observations[name] = observed
             valid_until = getattr(result, "valid_until", None)
@@ -760,14 +804,27 @@ class WorktreeRefreshOwner:
             return time.monotonic()
         return source.valid_until if source.valid_until is not None else source.updated + max_age
 
-    def metadata(self, *, max_age: float = FRESH_SECONDS) -> dict[str, Any]:
-        now = time.monotonic()
+    def metadata(
+        self, *, max_age: float = FRESH_SECONDS, sampled_at: float | None = None,
+    ) -> dict[str, Any]:
+        now = time.monotonic() if sampled_at is None else sampled_at
         sources = {}
         for name, source in self.sources.items():
             age = None if source.updated is None else max(0.0, now - source.updated)
+            budget = (
+                source.valid_until - source.updated
+                if source.valid_until is not None and source.updated is not None
+                else max_age
+            )
             sources[name] = {
                 "generation": source.generation,
-                "age_seconds": age,
+                **freshness_fields(
+                    age=age, budget=budget, last_attempt=source.last_attempt_at,
+                    last_success=source.last_success_at,
+                    in_flight=not self.closed and source.in_flight_epoch == self.epoch
+                    and source.in_flight_count > 0,
+                    healthy=not self.closed and source.diagnostic is None,
+                ),
                 "freshness": (
                     "unknown" if age is None
                     else "stale" if source.diagnostic or self.closed or (
@@ -806,6 +863,7 @@ class WorktreeRefreshOwner:
             "last_refresh": {
                 "outcome": self.last_outcome,
                 "duration_seconds": self.last_duration,
+                "explicit_refresh_wait_limit_seconds": LIVE_WAIT_SECONDS,
                 "goal_seconds": LIVE_WAIT_SECONDS,
                 "goal_met": (
                     None if self.pending or self.last_duration is None else
