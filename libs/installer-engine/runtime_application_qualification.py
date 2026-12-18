@@ -849,7 +849,6 @@ def _rollback_failed_startup(
         with runtime._publication_lease(root), publication.target_leases(root, list(replacements)):
             if (
                 _installer._read(attempt_marker) == attempt_token
-                and not (slot / "install-success.json").exists()
                 and not _active_route_names_slot(_installer, root, slot.name)
                 and _installer._read(selectors[0]) in selector_forms
                 and _installer._read(selectors[1]) == selector_before[selectors[1]]
