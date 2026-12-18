@@ -369,6 +369,7 @@ def prepare_native_metadata_current_and_fallback(
     fallback_marker: str | Callable[[], str | None] | None = "",
     attribution_override: bool | None = None,
     config: cfg.Config | None = None,
+    visibility: str | None = None,
 ) -> tuple[str, str | Callable[[], str | None] | None]:
     """Sanitize ``raw_current`` against destination/PR policy for native metadata updates."""
     if not core.auto_attribution_enabled():
@@ -391,6 +392,7 @@ def prepare_native_metadata_current_and_fallback(
         or matched_pr is not None
         or core._project_for_slug(target_repo_slug, active_cfg, target_host=host) is not None
         or provider_name.strip().casefold() == "github"
+        or visibility is not None
         or req_has_source
     )
     if not has_policy_binding:
@@ -401,6 +403,7 @@ def prepare_native_metadata_current_and_fallback(
         pr_number=pr_number,
         target_host=host,
         config=active_cfg,
+        visibility=visibility,
     )
     if attribution_override is False:
         from .providers.attribution_body import strip_unquoted_source_comments
