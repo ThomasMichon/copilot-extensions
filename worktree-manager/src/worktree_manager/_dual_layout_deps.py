@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -286,24 +287,37 @@ def collect_local_install_targets(staging_dir: Path, source: object) -> list[Pat
     return targets
 
 
+_MODULE_LOAD_LOCK = threading.RLock()
+
+
 def load_runtime_script_module(script_name: str, mod_name: str) -> Any:
     """Load a governed runtime script module from ``runtime_scripts``."""
     scripts_dir = runtime_scripts(Path(__file__).resolve().parent, running_payload_dir)
     script_path = scripts_dir / script_name
     if not script_path.is_file():
         raise RuntimeError(f"Governed runtime script is unavailable: {script_path}")
-    existing = sys.modules.get(mod_name)
-    existing_file = getattr(existing, "__file__", None)
-    if existing is not None and isinstance(existing_file, str):
-        if Path(existing_file).resolve() == script_path.resolve():
-            return existing
-    spec = importlib.util.spec_from_file_location(mod_name, script_path)
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"Cannot load runtime script from {script_path}")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[mod_name] = module
-    spec.loader.exec_module(module)
-    return module
+    with _MODULE_LOAD_LOCK:
+        existing = sys.modules.get(mod_name)
+        existing_file = getattr(existing, "__file__", None)
+        if existing is not None and isinstance(existing_file, str):
+            if Path(existing_file).resolve() == script_path.resolve():
+                return existing
+        spec = importlib.util.spec_from_file_location(mod_name, script_path)
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"Cannot load runtime script from {script_path}")
+        module = importlib.util.module_from_spec(spec)
+        previous = sys.modules.get(mod_name)
+        sys.modules[mod_name] = module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            if sys.modules.get(mod_name) is module:
+                if previous is None:
+                    sys.modules.pop(mod_name, None)
+                else:
+                    sys.modules[mod_name] = previous
+            raise
+        return module
 
 
 def load_installer_dependency_policy() -> Any:

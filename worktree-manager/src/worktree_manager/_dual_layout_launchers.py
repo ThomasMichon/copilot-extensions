@@ -524,8 +524,8 @@ def render_stable_launcher(command: str) -> str:
         "    exec_lines: list[str] = []\n"
         "    for raw in text.splitlines():\n"
         "        line = raw.strip()\n"
-        "        low = line.lower()\n"
-        '        if not line or low.startswith(("@echo", "echo off", "rem ", "setlocal", "endlocal", "exit /b")):\n'
+        '        norm = " ".join(line.lower().split())\n'
+        '        if not norm or norm in {"@echo off", "echo off", "rem", "setlocal", "@setlocal", "endlocal", "@endlocal", "exit /b %errorlevel%", "@exit /b %errorlevel%"} or norm.startswith(("rem ", "::", "setlocal ", "@setlocal ")):\n'
         "            continue\n"
         '        m_set = re.match(r\'(?i)^set\\s+"([^"=\\r\\n]+)=([^"\\r\\n]*)"$\', line)\n'
         "        if m_set:\n"

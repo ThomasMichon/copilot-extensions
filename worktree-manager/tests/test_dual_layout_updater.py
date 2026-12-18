@@ -6265,6 +6265,213 @@ def test_legacy_command_with_distinct_import_module_name_passes_rollback_and_lau
     assert lmod._legacy_import_module(legacy_slot) == "agent_remote_driver_app"
 
 
+# ── Review Round 21 regressions (Findings 1–3) ───────────────────────────
+
+
+def test_load_runtime_script_module_serializes_concurrent_init_and_cleans_up_failures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Round 21 Finding 1: concurrent callers of `load_runtime_script_module` MUST NOT observe
+    a partially initialized module before `exec_module()` finishes, and failed initializations
+    MUST be evicted from `sys.modules`."""
+    from worktree_manager import _dual_layout_deps
+
+    scripts_dir = tmp_path / "scripts"
+    scripts_dir.mkdir()
+    slow_script = scripts_dir / "slow_mod.py"
+    slow_script.write_text(
+        "import time\n"
+        "time.sleep(0.2)\n"
+        "READY_ATTR = 'fully-initialized'\n",
+        encoding="utf-8",
+    )
+    failing_script = scripts_dir / "failing_mod.py"
+    failing_script.write_text("PARTIAL = 1\nraise RuntimeError('init boom')\n", encoding="utf-8")
+
+    monkeypatch.setattr(_dual_layout_deps, "runtime_scripts", lambda *_a, **_kw: scripts_dir)
+    slow_name = "_test_r21_concurrent_slow_mod"
+    fail_name = "_test_r21_failing_mod"
+    sys.modules.pop(slow_name, None)
+    sys.modules.pop(fail_name, None)
+
+    barrier = threading.Barrier(2)
+    observed: list[str] = []
+    errors: list[BaseException] = []
+
+    def worker() -> None:
+        try:
+            barrier.wait(timeout=10)
+            mod = _dual_layout_deps.load_runtime_script_module("slow_mod.py", slow_name)
+            observed.append(str(mod.READY_ATTR))
+        except BaseException as exc:
+            errors.append(exc)
+
+    try:
+        t1 = threading.Thread(target=worker)
+        t2 = threading.Thread(target=worker)
+        t1.start()
+        t2.start()
+        t1.join(timeout=30)
+        t2.join(timeout=30)
+        assert not errors, errors
+        assert observed == ["fully-initialized", "fully-initialized"]
+
+        with pytest.raises(RuntimeError, match="init boom"):
+            _dual_layout_deps.load_runtime_script_module("failing_mod.py", fail_name)
+        assert fail_name not in sys.modules
+    finally:
+        sys.modules.pop(slow_name, None)
+        sys.modules.pop(fail_name, None)
+
+
+def test_class_staticmethod_entrypoint_passes_replacement_and_legacy_rollback(
+    tmp_path: Path,
+) -> None:
+    """Round 21 Finding 2: a class-scoped entrypoint (`class Entry: ...; Entry.main()`) MUST
+    treat the class as unknown rather than memberless so both replacement and legacy rollback pass."""
+    import hashlib as _hashlib
+    import json as _json
+
+    sentinel = tmp_path / "class-entry-ran.sentinel"
+    src = tmp_path / "src-cls"
+    pkg = src / "apps" / "dispatch"
+    (pkg / "src" / "agent_dispatch").mkdir(parents=True)
+    (pkg / "src" / "agent_dispatch" / "__init__.py").write_text("OK = True\n", encoding="utf-8")
+    (pkg / "src" / "agent_dispatch" / "__main__.py").write_text(
+        "import sys\nfrom pathlib import Path\n"
+        f"SENTINEL = Path({str(sentinel)!r})\n"
+        "class Entry:\n"
+        "    @staticmethod\n"
+        "    def main() -> int:\n"
+        "        SENTINEL.write_text('RAN', encoding='utf-8')\n"
+        "        print('class-entry-ok')\n"
+        "        return 0\n"
+        "if __name__ == '__main__':\n"
+        "    sys.exit(Entry.main())\n",
+        encoding="utf-8",
+    )
+    (pkg / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["hatchling"]\nbuild-backend = "hatchling.build"\n'
+        '[project]\nname = "agent-dispatch"\nversion = "1.0.0"\n'
+        '[tool.hatch.build.targets.wheel]\npackages = ["src/agent_dispatch"]\n',
+        encoding="utf-8",
+    )
+
+    rt_a = tmp_path / "rt-a" / ".agent-dispatch"
+    bin_a = tmp_path / "bin-a"
+    res_a = dual_layout.replace_domain_runtime(src, "agent-dispatch", rt_a, bin_a)
+    assert dual_layout.slot_is_complete(rt_a, res_a.slot_id)
+    assert not sentinel.exists()
+    proc_a = _run_host_binstub(bin_a, "agent-dispatch")
+    assert proc_a.returncode == 0, proc_a.stderr
+    assert "class-entry-ok" in proc_a.stdout
+    sentinel.unlink()
+
+    # Legacy rollback with the same class entrypoint MUST also succeed!
+    rt_b = tmp_path / "rt-b" / ".agent-dispatch"
+    bin_b = tmp_path / "bin-b"
+    legacy_slot_id = "1.0.0"
+    legacy_slot = rt_b / "versions" / legacy_slot_id
+    resolved = dual_layout.resolve_domain_source(src, "agent-dispatch")
+    assert resolved is not None
+    _dual_layout_fs.copy_ordinary_tree(resolved.path, legacy_slot)
+    _dual_layout_runtime.build_slot_runtime(
+        legacy_slot, resolved, "agent-dispatch", _dual_layout_runtime.host_platform(),
+    )
+    shutil.rmtree(legacy_slot / ".runtime-bootstrap", ignore_errors=True)
+    for hook in (legacy_slot / ".venv").rglob("_dual_layout_slot_lease.*"):
+        hook.unlink()
+    if os.name == "nt":
+        (legacy_slot / ".venv" / "Scripts" / "agent-dispatch.cmd").unlink(missing_ok=True)
+    (legacy_slot / "pyproject.toml").unlink()
+    (legacy_slot / dual_layout.COMPLETE_MARKER).write_text(
+        _json.dumps({
+            "version": legacy_slot_id,
+            "completed_at": "2026-01-01T00:00:00Z",
+            "pid": os.getpid(),
+            "payload_hash": _hashlib.sha256(b"cls-legacy-1.0.0").hexdigest(),
+        }),
+        encoding="utf-8",
+    )
+    (rt_b / dual_layout.CURRENT_MARKER).write_text(f"{legacy_slot_id}\n", encoding="utf-8")
+
+    v2_src = tmp_path / "v2"
+    _make_package(v2_src, "apps/dispatch", name="agent-dispatch", version="2.0.0", marker="v2")
+    dual_layout.replace_domain_runtime(v2_src, "agent-dispatch", rt_b, bin_b)
+    rolled = dual_layout.rollback_domain_runtime("agent-dispatch", rt_b, bin_b)
+    assert rolled.restored_slot == legacy_slot_id
+    assert not sentinel.exists()
+
+
+def test_windows_cmd_wrapper_preserves_explicit_exit_code_and_echo_output(
+    tmp_path: Path,
+) -> None:
+    """Round 21 Finding 3: `_parse_windows_cmd_wrapper` MUST NOT drop meaningful batch
+    statements like `exit /b 17` or `@echo banner`; those wrappers MUST execute through batch
+    transport and preserve their exact exit code and stdout."""
+    import importlib.util as _importlib_util
+
+    runtime_root = tmp_path / "runtime" / ".agent-dispatch"
+    runtime_root.mkdir(parents=True)
+    launcher = runtime_root / dual_layout.LAUNCHER_SCRIPT
+    launcher.write_text(_dual_layout_runtime.render_stable_launcher("agent-dispatch"), encoding="utf-8")
+
+    slot1 = runtime_root / "versions" / "1.0.0-exit17"
+    ep1 = slot1 / ".venv" / "Scripts" / "agent-dispatch.cmd"
+    ep1.parent.mkdir(parents=True)
+    helper = slot1 / "ok.py"
+    helper.write_text("print('py-ran')\n", encoding="utf-8")
+    ep1.write_text(
+        "@echo off\r\n"
+        f'"{sys.executable}" -I "{helper}" %*\r\n'
+        "exit /b 17\r\n",
+        encoding="utf-8",
+    )
+
+    slot2 = runtime_root / "versions" / "1.0.0-echo"
+    ep2 = slot2 / ".venv" / "Scripts" / "agent-dispatch.cmd"
+    ep2.parent.mkdir(parents=True)
+    ep2.write_text(
+        "@echo off\r\n"
+        "@echo banner-line\r\n"
+        f'"{sys.executable}" -I "{helper}" %*\r\n',
+        encoding="utf-8",
+    )
+
+    # Cross-platform parser assertion: neither wrapper is eligible for direct-exec optimization!
+    spec = _importlib_util.spec_from_file_location("_test_r21_cmd_parser", launcher)
+    assert spec is not None and spec.loader is not None
+    lmod = _importlib_util.module_from_spec(spec)
+    spec.loader.exec_module(lmod)
+    assert lmod._parse_windows_cmd_wrapper(ep1, slot1, []) is None
+    assert lmod._parse_windows_cmd_wrapper(ep2, slot2, []) is None
+
+    if os.name == "nt":
+        from worktree_manager import _dual_layout_deps
+
+        env = _dual_layout_deps.clean_subprocess_env()
+        (runtime_root / dual_layout.SELECTION_MARKER).write_text(
+            "CURRENT_SLOT=1.0.0-exit17\nROLLBACK_SLOT=\n", encoding="utf-8",
+        )
+        p1 = subprocess.run(
+            [sys.executable, "-I", str(launcher)],
+            capture_output=True, text=True, timeout=60, env=env, check=False,
+        )
+        assert p1.returncode == 17, f"rc={p1.returncode} stdout={p1.stdout!r} stderr={p1.stderr!r}"
+        assert "py-ran" in p1.stdout
+
+        (runtime_root / dual_layout.SELECTION_MARKER).write_text(
+            "CURRENT_SLOT=1.0.0-echo\nROLLBACK_SLOT=\n", encoding="utf-8",
+        )
+        p2 = subprocess.run(
+            [sys.executable, "-I", str(launcher)],
+            capture_output=True, text=True, timeout=60, env=env, check=False,
+        )
+        assert p2.returncode == 0, f"stdout={p2.stdout!r} stderr={p2.stderr!r}"
+        assert "banner-line" in p2.stdout and "py-ran" in p2.stdout
+
+
+
 
 
 

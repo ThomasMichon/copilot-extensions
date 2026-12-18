@@ -163,8 +163,10 @@ AST_VALIDATION_HELPERS_SRC = (
     '                if a.name == "*":\n'
     "                    continue\n"
     '                bound[a.asname or a.name] = getattr(im, a.name) if hasattr(im, a.name) else importlib.import_module(f"{im.__name__}.{a.name}")\n'
-    "        elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):\n"
+    "        elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):\n"
     "            bound[n.name] = lambda: None\n"
+    "        elif isinstance(n, ast.ClassDef):\n"
+    "            bound[n.name] = _UNKNOWN\n"
     "        elif isinstance(n, ast.Assign):\n"
     "            for target in n.targets:\n"
     "                _bind_local_assign(target, n.value, bound)\n"
