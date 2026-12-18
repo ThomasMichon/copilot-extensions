@@ -65,6 +65,7 @@ class HelloAckFrame(BaseModel):
     heartbeat_interval_s: float = 15.0
     known_cursors: dict[str, int] = Field(default_factory=dict)
     live_cursors: dict[str, int] = Field(default_factory=dict)
+    capabilities: dict[str, Any] | None = None
 
 
 class SnapshotFrame(BaseModel):
@@ -89,6 +90,7 @@ DeltaKind = Literal[
     "live_session",
     "pending_questions",
     "pending_prompts",
+    "inventory_freshness",
 ]
 
 

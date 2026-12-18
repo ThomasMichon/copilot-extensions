@@ -6,6 +6,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+from .federation_freshness_store import SpokeCoverage
+
 SpokeStatus = Literal["connected", "stale", "disconnected"]
 StreamKey = tuple[str, str]
 
@@ -45,6 +47,7 @@ class SpokeRecord:
     pending_prompts: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     session_cursors: dict[str, int] = field(default_factory=dict)
     live_cursors: dict[str, int] = field(default_factory=dict)
+    coverage: SpokeCoverage = field(default_factory=SpokeCoverage)
 
     def to_summary(self) -> dict[str, Any]:
         return {

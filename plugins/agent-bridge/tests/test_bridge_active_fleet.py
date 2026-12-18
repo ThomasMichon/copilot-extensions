@@ -138,7 +138,10 @@ async def test_active_fleet_preserves_observed_mux_and_explains_unconfirmed_cand
     )
     include_workspace = True
 
-    async def workspaces(_request: Any, *, report_sample: bool = False) -> dict[str, Any]:
+    async def workspaces(
+        _request: Any, *, report_sample: bool = False, transport_free: bool = False,
+    ) -> dict[str, Any]:
+        assert transport_free is False
         from agent_bridge.routes.worktree_entry import parse_worktree_list
 
         (entry,) = parse_worktree_list(json.dumps({"worktrees": [mux["worktree"]]}), "demo")

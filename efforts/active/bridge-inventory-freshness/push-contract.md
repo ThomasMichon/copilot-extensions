@@ -38,6 +38,10 @@ Keep one observation in flight per spoke and schedule no new SSH reads.
 Do not gate freshness publication on a separate legacy broad snapshot being
 complete, and do not make a freshness subscriber start any producer or wake
 any remote service. An absent/old owner remains explicitly unconfirmed.
+The spoke samples on its existing event-pump cadence, coalescing quiet
+observations and sending changes and useful renewals. A loopback source that
+requires SSH can contribute its existing local cache evidence, but the
+publisher cannot refresh it over that carrier.
 
 Deliver complete replacement events for a spoke rather than patching its
 source map. A newer authenticated epoch starts unconfirmed and excludes prior
@@ -62,6 +66,26 @@ Read this snapshot from the hub cache rather than probing the spokes.
 Reconnect with the same hub epoch and last applied event; on a retention gap,
 epoch change or unsupported version, do not apply old deltas as new evidence.
 An event denotes observed coverage, never control or permission to act.
+
+1. Require `inventory_freshness: 1` from hub `/health`. With the usual hub
+   caller authorization, read `GET /api/v1/federation/inventory-freshness`.
+   It returns `version`, `hub_epoch`, `after` (the fleet event cursor), and
+   `spokes`. Missing entries are `unconfirmed`; the snapshot is not the
+   roster of configured machines.
+2. With the same caller authorization, connect to
+   `GET /api/v1/federation/events?inventory_freshness=1&hub_epoch=<epoch>&after=<cursor>`.
+   Apply each `inventory_freshness_changed` event as a replacement for its
+   `spoke_id`, checkpointing the SSE `id`, not the publisher's `revision`.
+   `withdrawn` clears prior evidence; `evicted` or `unsupported` withdrawals
+   also remove the entry. The existing feed without the query option does not
+   deliver these events.
+3. Resume from the last applied cursor on reconnect. On `bridge_control`
+   with `full_reconcile`, discard the projection and read a new snapshot.
+   `complete_at_sample` and `activity_complete_at_sample` are historical
+   observations; `remaining_s` describes the source at hub rendering time
+   and is not a new receiver lease when replayed. `confidence: advisory`
+   cannot substitute for a current owner observation. Neither a disconnected
+   stream nor an unobserved spoke certifies any coverage.
 
 ## Acceptance
 
