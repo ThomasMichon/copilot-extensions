@@ -22,6 +22,7 @@ from .federation_snapshot_replay import (
     LegacySnapshotReplay,
     collection_deltas,
     live_registration_visible,
+    supersede_live_endings,
 )
 from .federation_spoke_client import FederationSpokeClient
 from .federation_wire import (
@@ -759,6 +760,8 @@ class FederationSpokeRuntime:
             if states.get(name) == "incomplete":
                 continue
             current = _index_rows(getattr(snap, name), keys)
+            if kind == "live_session":
+                supersede_live_endings(current, self._ending_live_sessions, self._live_continuities)
             retained = (
                 None if self._collection_snapshots
                 else self._legacy_replay.remember(kind, prev, current)

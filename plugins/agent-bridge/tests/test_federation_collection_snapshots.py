@@ -10,6 +10,7 @@ import pytest
 from fastapi import FastAPI, HTTPException
 
 from agent_bridge.agent_registry import AgentConfig, AgentResolver
+from agent_bridge.events import EventLog
 from agent_bridge.federation_config import FederationSpokeConfig
 from agent_bridge.federation_spoke_runtime import FederationSpokeRuntime
 from agent_bridge.federation_store import FederationHubStore
@@ -241,6 +242,20 @@ async def test_registered_inventory_without_a_spawn_agent_remains_authoritative(
 
 
 @pytest.mark.asyncio
+async def test_conflicting_native_paths_are_not_coalesced_as_authoritative(
+    snapshot_app: tuple[FastAPI, dict[str, Any]],
+) -> None:
+    app, data = snapshot_app
+    data.update(
+        rows=[{"id": "collision", "path": "/repo/first"}],
+        loopback_rows=[{"id": "collision", "path": "/repo/second"}],
+    )
+    frame = await _runtime(app).collect_snapshot()
+    assert frame.completeness and frame.completeness.worktrees == "incomplete"
+    assert not frame.worktrees and len(frame.live_sessions) == 5
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("unavailable", ["agents", "worktrees", "sessions", "live_sessions"])
 async def test_each_local_source_can_fail_without_suppressing_the_others(
     snapshot_app: tuple[FastAPI, dict[str, Any]], unavailable: str,
@@ -411,6 +426,70 @@ async def test_same_id_can_register_again_after_terminal_delivery_without_reconn
     restored = parse_wire_frame(runtime.client._outbound.get_nowait())
     assert isinstance(restored, StateDeltaFrame) and restored.action == "upsert"
     assert store.apply_delta(restored) and restored.epoch == frame.epoch
+    assert [row["registered_at"] for row in store.list_live_sessions()] == [101.0]
+
+
+@pytest.mark.asyncio
+async def test_same_id_new_continuity_does_not_replay_the_old_terminal_cursor(
+    snapshot_app: tuple[FastAPI, dict[str, Any]],
+) -> None:
+    app, data = snapshot_app
+    session_id = "live-0"
+    data.update(worktrees_complete=False, live_count=1)
+    log = EventLog(session_id=session_id)
+    app.state.live_event_store = SimpleNamespace(get=lambda _sid: log)
+    runtime = _runtime(app)
+    store = FederationHubStore()
+    acknowledged = {"capabilities": {COLLECTION_SNAPSHOTS: 1}}
+    ack = store.register_spoke(runtime.client._build_hello())
+    runtime.client._connected_event.set()
+    await runtime._handle_connected(ack.model_copy(update=acknowledged))
+    frame = parse_wire_frame(runtime.client._outbound.get_nowait())
+    assert isinstance(frame, SnapshotFrame) and store.apply_snapshot(frame)
+
+    for i in range(5):
+        log.append("agent_message", {"content": f"old-{i}"})
+    await runtime._pump_events_once()
+    while not runtime.client._outbound.empty():
+        event = parse_wire_frame(runtime.client._outbound.get_nowait())
+        assert isinstance(event, LiveSessionEventFrame)
+        assert store.ingest_live_event(event) is not None
+    runtime.notify_live_session_ended(session_id, registered_at=100.0)
+    while not runtime.client._outbound.empty():
+        event = parse_wire_frame(runtime.client._outbound.get_nowait())
+        if isinstance(event, StateDeltaFrame):
+            assert store.apply_delta(event)
+        else:
+            assert isinstance(event, LiveSessionEventFrame) and event.seq == 6
+            assert store.ingest_live_event(event) is not None
+
+    data["live_registered_at"] = 101.0
+    log = EventLog(session_id=session_id)
+    for i in range(6):
+        log.append("agent_message", {"content": f"new-{i}"})
+    await runtime._sync_once()
+    accepted = parse_wire_frame(runtime.client._outbound.get_nowait())
+    assert isinstance(accepted, StateDeltaFrame) and store.apply_delta(accepted)
+    await runtime._pump_events_once()
+    assert runtime.epoch != frame.epoch and runtime.client._reconnect_event.is_set()
+
+    runtime.client._connected_event.clear()
+    runtime.client._reconnect_event.clear()
+    runtime.client._clear_outbound()
+    ack = store.register_spoke(runtime.client._build_hello())
+    assert not ack.live_cursors
+    runtime.client._connected_event.set()
+    await runtime._handle_connected(ack.model_copy(update=acknowledged))
+    restored = parse_wire_frame(runtime.client._outbound.get_nowait())
+    assert isinstance(restored, SnapshotFrame) and store.apply_snapshot(restored)
+    await runtime._pump_events_once()
+    received = []
+    while not runtime.client._outbound.empty():
+        event = parse_wire_frame(runtime.client._outbound.get_nowait())
+        assert isinstance(event, LiveSessionEventFrame)
+        assert store.ingest_live_event(event) is not None
+        received.append((event.seq, event.event, event.data["content"]))
+    assert received == [(i + 1, "agent_message", f"new-{i}") for i in range(6)]
     assert [row["registered_at"] for row in store.list_live_sessions()] == [101.0]
 
 

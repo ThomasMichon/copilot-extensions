@@ -65,6 +65,20 @@ def live_registration_visible(row: dict[str, Any], ending: dict[str, Any] | None
     )
 
 
+def supersede_live_endings(
+    current: dict[str, dict[str, Any]],
+    endings: dict[str, dict[str, Any]],
+    continuities: dict[str, str | None],
+) -> None:
+    for session_id, row in current.items():
+        ending = endings.get(session_id)
+        if ending is not None and live_registration_visible(row, ending):
+            del endings[session_id]
+            # Keep the older epoch's cursor until the new event log rotates it.
+            if continuities.get(session_id) is None:
+                continuities[session_id] = ""
+
+
 def collection_deltas(
     spoke_id: str, epoch: str, kind: DeltaKind,
     previous: dict[str, dict[str, Any]], current: dict[str, dict[str, Any]],
