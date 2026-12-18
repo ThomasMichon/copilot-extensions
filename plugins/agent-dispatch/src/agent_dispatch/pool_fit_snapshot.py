@@ -22,6 +22,8 @@ MAX_SCOPES = 32
 MAX_METADATA_BYTES = 512 * 1024
 MAX_DEFINITIONS = 64
 MAX_OPTIONS = 9
+MAX_TASK_TYPES = 32
+MAX_TASK_TYPE_CHARS = 256
 
 
 class PoolOption(TypedDict):
@@ -121,14 +123,17 @@ def _read(
             agents=(), holds=holds,
         ) or not _permits(definition, task):
             continue
+        task_types = sorted(definition.filters.permit.get("task-type", ()))
+        if len(task_types) > MAX_TASK_TYPES or any(
+            not 1 <= len(value) <= MAX_TASK_TYPE_CHARS or not value.isprintable()
+            for value in task_types
+        ):
+            return defer("pool_task_type_scope_too_large")
         candidates.append({
             "registration": definition.registration_id, "machine": definition.machine,
             "environment": definition.env,
             "label": " ".join(definition.registration_id.split())[:120],
-            "task_types": [
-                " ".join(label.split())[:48]
-                for label in sorted(definition.filters.permit.get("task-type", ()))[:8]
-            ],
+            "task_types": task_types,
         })
         if len(candidates) > MAX_OPTIONS:
             return defer("candidate_set_too_large")

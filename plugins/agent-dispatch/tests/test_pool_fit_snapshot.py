@@ -10,15 +10,17 @@ from tests.test_standing_charter_exposure import CONTROL, DATA, app
 
 
 def test_pool_fit_uses_published_filters_without_claiming_capacity(q: TaskQueue) -> None:
+    match = "z" * 64
+    types = frozenset({match, *(f"type-{index}" for index in range(8))})
     revision = publish(
         q,
-        pool("docs", filters=Filters(permit={"task-type": frozenset({"docs"})})),
+        pool("docs", filters=Filters(permit={"task-type": types})),
         pool("tests", filters=Filters(permit={"task-type": frozenset({"test"})})),
         pool("elsewhere", machine="host-b"),
     )
     task = q.create(
         "Review docs", prompt="private task body", repo="example/tools",
-        labels=["docs"], target_machine="host-a",
+        labels=[match], target_machine="host-a",
     )
     coordination = q.create(
         "Coordinate docs", repo="example/tools", labels=["docs"], execution_mode="coordination",
@@ -35,6 +37,7 @@ def test_pool_fit_uses_published_filters_without_claiming_capacity(q: TaskQueue)
         assert snapshot["catalog_revision"] == revision and snapshot["task_event_id"] > 0
         assert snapshot["task_updated_at"] == task.updated_at
         assert [row["registration"] for row in snapshot["candidates"]] == ["docs"]
+        assert snapshot["candidates"][0]["task_types"] == sorted(types)
         assert "private task body" not in response.text
         unavailable = api.get(
             f"/pool-catalog/fit/{coordination.id}", params=params, headers=CONTROL,
@@ -62,12 +65,21 @@ def test_pool_fit_bounds_task_selectors_and_all_loaded_catalog_text(q: TaskQueue
     publish(q, pool("docs"))
     task = q.create("Candidate", repo="example/tools")
     large_task = q.create("Oversized", repo="example/tools", labels=["x" * 40_000])
+    many_selectors = q.create(
+        "Too many selectors", repo="example/tools", labels=[f"type-{i}" for i in range(33)],
+    )
     assert isinstance(task, Task) and isinstance(large_task, Task)
+    assert isinstance(many_selectors, Task)
     params = {"repo": "example/tools"}
     with app(q) as api:
         response = api.get(f"/pool-catalog/fit/{large_task.id}", params=params, headers=CONTROL)
         assert response.status_code == 409, response.text
         assert "routing metadata exceeds" in response.text
+        response = api.get(
+            f"/pool-catalog/fit/{many_selectors.id}", params=params, headers=CONTROL,
+        )
+        assert response.status_code == 409, response.text
+        assert "routing selectors exceed" in response.text
         with q._connect() as conn:
             conn.execute(
                 "UPDATE pool_publication_scopes SET publisher_id = ?",
