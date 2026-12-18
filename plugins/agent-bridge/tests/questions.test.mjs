@@ -1,6 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { PendingQuestions, pollQuestions } from "../../../libs/copilot-driver-core/src/agent_remote_driver/bridge_extension/questions.mjs";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  PENDING_QUESTIONS_SIDECAR,
+  PendingQuestions,
+  pollQuestions,
+} from "../../../libs/copilot-driver-core/src/agent_remote_driver/bridge_extension/questions.mjs";
 
 function fixture(family = "elicitation", extra = {}) {
   const questions = new PendingQuestions();
@@ -282,4 +289,215 @@ test("transient null health does not cache unsupported capability for questions"
   await pollQuestions("native-1", options);
   assert.equal(healthAttempts, 2);
   assert.equal(polls, 1);
+});
+
+test("restarted extension rehydrates pending ask_user from structured sidecar and answers once", async () => {
+  const root = mkdtempSync(join(tmpdir(), "ab-q-sidecar-"));
+  const sid = "native-restart-1";
+  const dir = join(root, sid);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(
+    join(dir, "events.jsonl"),
+    JSON.stringify({
+      type: "tool.execution_start",
+      data: {
+        toolCallId: "tool-ask-1",
+        toolName: "ask_user",
+        arguments: {
+          message: "Pick a deployment target",
+          requestedSchema: { type: "object", properties: { target: { type: "string" } } },
+        },
+      },
+    }) + "\n",
+    "utf-8",
+  );
+  try {
+    const before = new PendingQuestions({ stateRoot: root });
+    before.observe({ type: "tool.execution_start", data: { toolCallId: "tool-ask-1", toolName: "ask_user" } }, sid);
+    before.observe({
+      type: "elicitation.requested",
+      data: {
+        requestId: "req-persist-1",
+        toolCallId: "tool-ask-1",
+        message: "Pick a deployment target",
+        requestedSchema: { type: "object", properties: { target: { type: "string" } } },
+      },
+    }, sid);
+    await before.persist();
+
+    // Simulate a fresh extension host restart (empty in-memory state, no new CLI events).
+    const restarted = new PendingQuestions({ stateRoot: root });
+    const rpcCalls = [];
+    const session = {
+      rpc: {
+        ui: {
+          handlePendingElicitation: async (body) => { rpcCalls.push(body); return { success: true }; },
+        },
+      },
+      log: async () => {},
+    };
+    const postedSnapshots = [];
+    const acks = [];
+    await pollQuestions(sid, {
+      questions: restarted,
+      identity: { pid: 456, process_started_at: 2 },
+      session,
+      endpointKey: () => "http://127.0.0.1:9280",
+      request: async (method, path, body) => {
+        if (path === "/health") return { capabilities: { live_question_answers: 1 } };
+        if (path.endsWith("/poll")) {
+          postedSnapshots.push(body);
+          return {
+            controls: [{
+              id: 7,
+              sender: "fleet-steward",
+              body: {
+                session_id: sid,
+                generation: body.generation,
+                request_id: "req-persist-1",
+                family: "elicitation",
+                action: "accept",
+                content: { target: "canary" },
+                expires_at: Date.now() / 1000 + 60,
+              },
+            }],
+          };
+        }
+        if (path.endsWith("/ack")) {
+          acks.push(body);
+          return { acked: 1 };
+        }
+        throw new Error(`unexpected ${method} ${path}`);
+      },
+    });
+    assert.equal(postedSnapshots.length, 1);
+    assert.equal(postedSnapshots[0].requests.length, 1);
+    assert.equal(postedSnapshots[0].requests[0].request_id, "req-persist-1");
+    assert.equal(postedSnapshots[0].requests[0].answerable, true);
+    assert.equal(rpcCalls.length, 1);
+    assert.deepEqual(rpcCalls[0], {
+      requestId: "req-persist-1",
+      result: { action: "accept", content: { target: "canary" } },
+    });
+    assert.equal(acks.length, 1);
+    assert.equal(acks[0].state, "accepted");
+
+    // A second restart after apply() must NOT resurrect the already-answered request.
+    const third = new PendingQuestions({ stateRoot: root });
+    await third.ensureHydrated(sid);
+    assert.equal(third.pending.size, 0);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("restarted extension recovers open root ask_user from input-request-journal when sidecar is absent", async () => {
+  const root = mkdtempSync(join(tmpdir(), "ab-q-journal-"));
+  const sid = "native-journal-1";
+  const dir = join(root, sid);
+  const turnDir = join(dir, "input-request-journal", "turn-a");
+  mkdirSync(turnDir, { recursive: true });
+  writeFileSync(
+    join(dir, "events.jsonl"),
+    [
+      JSON.stringify({
+        type: "tool.execution_start",
+        agentId: "subagent-1",
+        data: { toolCallId: "tool-nested", toolName: "ask_user", arguments: { message: "Nested" } },
+      }),
+      JSON.stringify({
+        type: "tool.execution_start",
+        data: {
+          toolCallId: "tool-open-1",
+          toolName: "ask_user",
+          arguments: {
+            message: "Approve rollout?",
+            requestedSchema: { type: "object", properties: { approve: { type: "boolean" } } },
+          },
+        },
+      }),
+    ].join("\n") + "\n",
+    "utf-8",
+  );
+  writeFileSync(
+    join(turnDir, "req-nested.json"),
+    JSON.stringify({ sessionId: sid, requestId: "req-nested", toolCallId: "tool-nested", kind: "elicitation" }),
+    "utf-8",
+  );
+  writeFileSync(
+    join(turnDir, "req-journal-1.json"),
+    JSON.stringify({ sessionId: sid, requestId: "req-journal-1", toolCallId: "tool-open-1", kind: "elicitation" }),
+    "utf-8",
+  );
+  try {
+    const recovered = new PendingQuestions({ stateRoot: root });
+    await recovered.ensureHydrated(sid);
+    assert.deepEqual([...recovered.pending.keys()], ["req-journal-1"]);
+    const q = recovered.pending.get("req-journal-1");
+    assert.equal(q.tool_call_id, "tool-open-1");
+    assert.equal(q.message, "Approve rollout?");
+    assert.equal(q.answerable, true);
+
+    // Once completed in events.jsonl, a later restart must not resurrect it.
+    writeFileSync(
+      join(dir, "events.jsonl"),
+      JSON.stringify({
+        type: "tool.execution_start",
+        data: { toolCallId: "tool-open-1", toolName: "ask_user", arguments: { message: "Approve rollout?" } },
+      }) + "\n" + JSON.stringify({
+        type: "human_response.recorded",
+        data: { requestId: "req-journal-1", toolCallId: "tool-open-1" },
+      }) + "\n" + JSON.stringify({
+        type: "tool.execution_complete",
+        data: { toolCallId: "tool-open-1", success: true },
+      }) + "\n",
+      "utf-8",
+    );
+    const afterComplete = new PendingQuestions({ stateRoot: root });
+    await afterComplete.ensureHydrated(sid);
+    assert.equal(afterComplete.pending.size, 0);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("poll failure clears empty-poll cooldown and capability cache for immediate bridge-restart resync", async () => {
+  let clock = 1_000;
+  const f = fixture();
+  f.questions.reset("native-1");
+  let polls = 0;
+  let healthCalls = 0;
+  let failOnce = false;
+  const options = {
+    ...f,
+    identity: { pid: 123, process_started_at: 1 },
+    endpointKey: () => "http://127.0.0.1:9280",
+    now: () => clock,
+    getHealth: async () => {
+      healthCalls += 1;
+      return { capabilities: { live_question_answers: 1 } };
+    },
+    request: async () => {
+      polls += 1;
+      if (failOnce) {
+        failOnce = false;
+        throw Object.assign(new Error("registration stale"), { status: 409 });
+      }
+      return { controls: [] };
+    },
+  };
+  await pollQuestions("native-1", options);
+  assert.equal(polls, 1);
+  // Advance past cooldown and simulate a 409 during bridge restart.
+  clock += 11_000;
+  failOnce = true;
+  await assert.rejects(pollQuestions("native-1", options), /registration stale/);
+  assert.equal(f.questions.lastEmptyPoll, null);
+  assert.equal(f.questions.capability, null);
+  // Next tick 2s later immediately rechecks health and re-publishes without waiting 10s.
+  clock += 2_000;
+  await pollQuestions("native-1", options);
+  assert.equal(healthCalls, 2);
+  assert.equal(polls, 3);
+  assert.equal(PENDING_QUESTIONS_SIDECAR, "agent-bridge-pending-questions.json");
 });

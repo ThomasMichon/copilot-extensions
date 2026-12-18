@@ -1,4 +1,8 @@
 import { randomUUID } from "node:crypto";
+import { constants } from "node:fs";
+import { lstat, open, readdir, rename, unlink, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { defaultStateRoot } from "./announce.mjs";
 import { isSubAgentEvent } from "./delivery.mjs";
 
 export const QUESTION_TYPES = [
@@ -6,16 +10,254 @@ export const QUESTION_TYPES = [
   "user_input.requested", "user_input.completed",
 ];
 
+export const PENDING_QUESTIONS_SIDECAR = "agent-bridge-pending-questions.json";
+const PENDING_QUESTIONS_SCHEMA_VERSION = 1;
+const PENDING_QUESTIONS_MAX_BYTES = 128 * 1024;
+const RECOVERY_TRANSCRIPT_MAX_BYTES = 2 * 1024 * 1024;
+const MAX_JOURNAL_SUBDIRS = 64;
+const MAX_JOURNAL_FILES = 256;
+const MAX_JOURNAL_FILE_BYTES = 16 * 1024;
+const MAX_RESOLVED_IDS = 64;
+
 const METHODS = {
   elicitation: "handlePendingElicitation",
   user_input: "handlePendingUserInput",
 };
 
+const safeSegment = (value) => typeof value === "string"
+  && /^[A-Za-z0-9._-]{1,160}$/.test(value) && value !== "." && value !== "..";
+
+async function readBoundedFile(path, maxBytes) {
+  let handle;
+  try {
+    const info = await lstat(path);
+    if (!info.isFile() || info.isSymbolicLink() || info.size > maxBytes) return null;
+    handle = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW || 0));
+    const stat = await handle.stat();
+    if (!stat.isFile() || stat.size > maxBytes) return null;
+    const buf = Buffer.alloc(stat.size);
+    let offset = 0;
+    while (offset < buf.length) {
+      const { bytesRead } = await handle.read(buf, offset, buf.length - offset, null);
+      if (!bytesRead) break;
+      offset += bytesRead;
+    }
+    return buf.subarray(0, offset).toString("utf-8");
+  } catch {
+    return null;
+  } finally {
+    if (handle) await handle.close().catch(() => {});
+  }
+}
+
+async function readTranscriptRecoveryState(sessionDir) {
+  const transcriptPath = join(sessionDir, "events.jsonl");
+  let handle;
+  let text = null;
+  let seeked = false;
+  try {
+    const info = await lstat(transcriptPath);
+    if (!info.isFile() || info.isSymbolicLink()) return null;
+    handle = await open(transcriptPath, constants.O_RDONLY | (constants.O_NOFOLLOW || 0));
+    const stat = await handle.stat();
+    if (!stat.isFile()) return null;
+    const start = Math.max(0, stat.size - RECOVERY_TRANSCRIPT_MAX_BYTES);
+    seeked = start > 0;
+    const length = stat.size - start;
+    const buf = Buffer.alloc(length);
+    let offset = 0;
+    while (offset < length) {
+      const { bytesRead } = await handle.read(buf, offset, length - offset, start + offset);
+      if (!bytesRead) break;
+      offset += bytesRead;
+    }
+    text = buf.subarray(0, offset).toString("utf-8");
+  } catch {
+    return null;
+  } finally {
+    if (handle) await handle.close().catch(() => {});
+  }
+  const openAskUsers = new Map();
+  const completedToolCallIds = new Set();
+  const recordedRequestIds = new Set();
+  const lines = text.split(/\r?\n/);
+  const firstIndex = seeked ? 1 : 0;
+  for (let i = firstIndex; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (!line) continue;
+    let event;
+    try {
+      event = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (!event || typeof event !== "object" || isSubAgentEvent(event)) continue;
+    const data = event.data && typeof event.data === "object" ? event.data : {};
+    if (["assistant.turn_end", "abort", "session.idle", "assistant.idle", "session.shutdown"].includes(event.type)) {
+      openAskUsers.clear();
+      continue;
+    }
+    if (event.type === "tool.execution_start" && data.toolName === "ask_user"
+      && typeof data.toolCallId === "string" && data.toolCallId) {
+      const args = data.arguments && typeof data.arguments === "object" ? data.arguments : {};
+      openAskUsers.set(data.toolCallId, {
+        tool_call_id: data.toolCallId,
+        message: String(args.message ?? args.question ?? "").slice(0, 16000),
+        requested_schema: args.requestedSchema && typeof args.requestedSchema === "object"
+          ? args.requestedSchema : null,
+        choices: Array.isArray(args.choices) ? args.choices.slice(0, 100) : null,
+        allow_freeform: args.allowFreeform !== false,
+      });
+      continue;
+    }
+    if (event.type === "tool.execution_complete" && typeof data.toolCallId === "string" && data.toolCallId) {
+      completedToolCallIds.add(data.toolCallId);
+      openAskUsers.delete(data.toolCallId);
+      continue;
+    }
+    if (event.type === "human_response.recorded") {
+      if (typeof data.requestId === "string" && data.requestId) recordedRequestIds.add(data.requestId);
+      if (typeof data.toolCallId === "string" && data.toolCallId) {
+        completedToolCallIds.add(data.toolCallId);
+        openAskUsers.delete(data.toolCallId);
+      }
+      continue;
+    }
+    if ((event.type === "elicitation.completed" || event.type === "user_input.completed")
+      && typeof data.requestId === "string" && data.requestId) {
+      recordedRequestIds.add(data.requestId);
+    }
+  }
+  return { openAskUsers, completedToolCallIds, recordedRequestIds };
+}
+
+async function readJournalRequests(sessionDir, sessionId, openAskUsers, excludedRequestIds) {
+  if (openAskUsers.size === 0) return [];
+  const journalRoot = join(sessionDir, "input-request-journal");
+  let rootInfo;
+  try {
+    rootInfo = await lstat(journalRoot);
+    if (!rootInfo.isDirectory() || rootInfo.isSymbolicLink()) return [];
+  } catch {
+    return [];
+  }
+  const bestByToolCall = new Map();
+  let filesScanned = 0;
+
+  async function scanDir(dir, depth) {
+    let entries;
+    try {
+      entries = await readdir(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    let subdirs = 0;
+    for (const entry of entries) {
+      if (filesScanned >= MAX_JOURNAL_FILES) return;
+      if (entry.isSymbolicLink()) continue;
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (depth < 1 && subdirs < MAX_JOURNAL_SUBDIRS) {
+          subdirs++;
+          await scanDir(full, depth + 1);
+        }
+        continue;
+      }
+      if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
+      filesScanned++;
+      let fileInfo;
+      try {
+        fileInfo = await lstat(full);
+        if (!fileInfo.isFile() || fileInfo.isSymbolicLink() || fileInfo.size > MAX_JOURNAL_FILE_BYTES) continue;
+      } catch {
+        continue;
+      }
+      const raw = await readBoundedFile(full, MAX_JOURNAL_FILE_BYTES);
+      if (!raw) continue;
+      let record;
+      try {
+        record = JSON.parse(raw);
+      } catch {
+        continue;
+      }
+      if (!record || typeof record !== "object") continue;
+      if (record.sessionId !== sessionId) continue;
+      if (record.kind !== "elicitation" && record.kind !== "user_input") continue;
+      if (typeof record.requestId !== "string" || !record.requestId || record.requestId.length > 512) continue;
+      if (excludedRequestIds.has(record.requestId)) continue;
+      if (typeof record.toolCallId !== "string" || !openAskUsers.has(record.toolCallId)) continue;
+      const prev = bestByToolCall.get(record.toolCallId);
+      const mtime = Number.isFinite(fileInfo.mtimeMs) ? fileInfo.mtimeMs : 0;
+      if (!prev || mtime >= prev.mtime) {
+        bestByToolCall.set(record.toolCallId, { record, mtime });
+      }
+    }
+  }
+
+  await scanDir(journalRoot, 0);
+  const recovered = [];
+  for (const [toolCallId, { record }] of bestByToolCall) {
+    const tool = openAskUsers.get(toolCallId);
+    if (!tool) continue;
+    recovered.push({
+      family: record.kind,
+      request_id: record.requestId,
+      tool_call_id: toolCallId,
+      message: tool.message,
+      requested_schema: tool.requested_schema,
+      choices: tool.choices,
+      allow_freeform: tool.allow_freeform,
+      answerable: true,
+      reason: null,
+    });
+  }
+  return recovered;
+}
+
+function normalizePersistedQuestion(entry) {
+  if (!entry || typeof entry !== "object") return null;
+  const family = entry.family;
+  if (family !== "elicitation" && family !== "user_input") return null;
+  if (typeof entry.request_id !== "string" || !entry.request_id || entry.request_id.length > 512) return null;
+  if (entry.answerable !== true) return null;
+  const toolCallId = typeof entry.tool_call_id === "string" && entry.tool_call_id.length <= 512
+    ? entry.tool_call_id : null;
+  return {
+    family,
+    request_id: entry.request_id,
+    tool_call_id: toolCallId,
+    message: String(entry.message ?? "").slice(0, 16000),
+    requested_schema: entry.requested_schema && typeof entry.requested_schema === "object"
+      ? entry.requested_schema : null,
+    choices: Array.isArray(entry.choices) ? entry.choices.slice(0, 100) : null,
+    allow_freeform: entry.allow_freeform !== false,
+    answerable: true,
+    reason: null,
+  };
+}
+
 export class PendingQuestions {
-  constructor() {
+  constructor({ stateRoot = undefined, onChange = null } = {}) {
+    this._stateRoot = stateRoot;
+    this._onChange = typeof onChange === "function" ? onChange : null;
+    this._persistTimer = null;
+    this._persisting = null;
+    this._persistAgain = false;
     this.reset(null);
     this.acks = new Map();
     this.capability = null;
+  }
+
+  _resolveStateRoot() {
+    if (this._stateRoot === null) return null;
+    if (typeof this._stateRoot === "string") return this._stateRoot;
+    return defaultStateRoot();
+  }
+
+  _sessionDir(sessionId = this.sessionId) {
+    const root = this._resolveStateRoot();
+    if (!root || !safeSegment(sessionId)) return null;
+    return join(root, sessionId);
   }
 
   reset(sessionId) {
@@ -24,7 +266,10 @@ export class PendingQuestions {
     this.pending = new Map();
     this.tools = new Map();
     this.seen = new Set();
+    this.resolved = [];
     this.lastEmptyPoll = null;
+    this._hydratedSessionId = null;
+    this._hydrating = null;
   }
 
   remember(requestId) {
@@ -32,47 +277,252 @@ export class PendingQuestions {
     if (this.seen.size > 512) this.seen.delete(this.seen.values().next().value);
   }
 
+  _markResolved(requestId) {
+    if (typeof requestId !== "string" || !requestId) return;
+    this.remember(requestId);
+    const idx = this.resolved.indexOf(requestId);
+    if (idx >= 0) this.resolved.splice(idx, 1);
+    this.resolved.push(requestId);
+    while (this.resolved.length > MAX_RESOLVED_IDS) this.resolved.shift();
+  }
+
+  _schedulePersist() {
+    if (this._resolveStateRoot() === null || !safeSegment(this.sessionId)) return;
+    if (this._persistTimer !== null) return;
+    this._persistTimer = setTimeout(() => {
+      this._persistTimer = null;
+      this.persist().catch(() => {});
+    }, 0);
+    this._persistTimer.unref?.();
+  }
+
+  async persist() {
+    if (this._persisting) {
+      this._persistAgain = true;
+      return this._persisting;
+    }
+    const run = (async () => {
+      do {
+        this._persistAgain = false;
+        const sid = this.sessionId;
+        const dir = this._sessionDir(sid);
+        if (!dir) return;
+        let dirInfo;
+        try {
+          dirInfo = await lstat(dir);
+          if (!dirInfo.isDirectory() || dirInfo.isSymbolicLink()) return;
+        } catch {
+          return;
+        }
+        const sidecar = join(dir, PENDING_QUESTIONS_SIDECAR);
+        const answerable = [...this.pending.values()].filter((q) => q.answerable);
+        if (answerable.length === 0 && this.resolved.length === 0) {
+          await unlink(sidecar).catch(() => {});
+          continue;
+        }
+        const payload = JSON.stringify({
+          schema_version: PENDING_QUESTIONS_SCHEMA_VERSION,
+          session_id: sid,
+          updated_at: Date.now() / 1000,
+          requests: answerable,
+          resolved_request_ids: [...this.resolved],
+        });
+        const tmp = join(dir, `${PENDING_QUESTIONS_SIDECAR}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`);
+        try {
+          await writeFile(tmp, payload, { encoding: "utf-8", mode: 0o600 });
+          await rename(tmp, sidecar);
+        } catch {
+          await unlink(tmp).catch(() => {});
+        }
+      } while (this._persistAgain);
+    })().finally(() => {
+      this._persisting = null;
+    });
+    this._persisting = run;
+    return run;
+  }
+
+  async ensureHydrated(sessionId) {
+    if (!sessionId) return;
+    if (this.sessionId !== sessionId) this.reset(sessionId);
+    if (this._hydratedSessionId === sessionId) return;
+    if (this._hydrating && this._hydrating.sessionId === sessionId) {
+      await this._hydrating.promise;
+      return;
+    }
+    const promise = this._hydrate(sessionId).finally(() => {
+      if (this._hydrating?.promise === promise) this._hydrating = null;
+    });
+    this._hydrating = { sessionId, promise };
+    await promise;
+  }
+
+  async _hydrate(sessionId) {
+    const dir = this._sessionDir(sessionId);
+    if (!dir) {
+      if (this.sessionId === sessionId) this._hydratedSessionId = sessionId;
+      return;
+    }
+    try {
+      const dirInfo = await lstat(dir);
+      if (!dirInfo.isDirectory() || dirInfo.isSymbolicLink()) {
+        if (this.sessionId === sessionId) this._hydratedSessionId = sessionId;
+        return;
+      }
+    } catch {
+      if (this.sessionId === sessionId) this._hydratedSessionId = sessionId;
+      return;
+    }
+    const transcript = await readTranscriptRecoveryState(dir);
+    const sidecarRaw = await readBoundedFile(join(dir, PENDING_QUESTIONS_SIDECAR), PENDING_QUESTIONS_MAX_BYTES);
+    let sidecar = null;
+    if (sidecarRaw) {
+      try {
+        const parsed = JSON.parse(sidecarRaw);
+        if (parsed && typeof parsed === "object"
+          && parsed.schema_version === PENDING_QUESTIONS_SCHEMA_VERSION
+          && parsed.session_id === sessionId) {
+          sidecar = parsed;
+        }
+      } catch {
+        sidecar = null;
+      }
+    }
+    if (this.sessionId !== sessionId) return;
+    const excludedRequestIds = new Set(this.seen);
+    if (transcript) {
+      for (const id of transcript.recordedRequestIds) {
+        excludedRequestIds.add(id);
+        this.remember(id);
+      }
+    }
+    if (Array.isArray(sidecar?.resolved_request_ids)) {
+      for (const id of sidecar.resolved_request_ids.slice(-MAX_RESOLVED_IDS)) {
+        if (typeof id === "string" && id && id.length <= 512) {
+          excludedRequestIds.add(id);
+          this._markResolved(id);
+        }
+      }
+    }
+    let mutated = false;
+    const pendingToolCalls = new Set(
+      [...this.pending.values()].map((q) => q.tool_call_id).filter(Boolean),
+    );
+    const recoveredFromSidecar = [];
+    if (Array.isArray(sidecar?.requests)) {
+      for (const rawEntry of sidecar.requests.slice(0, 32)) {
+        const q = normalizePersistedQuestion(rawEntry);
+        if (!q) {
+          mutated = true;
+          continue;
+        }
+        if (excludedRequestIds.has(q.request_id) || this.pending.has(q.request_id)) {
+          mutated = true;
+          continue;
+        }
+        if (transcript) {
+          if (!q.tool_call_id || transcript.completedToolCallIds.has(q.tool_call_id)
+            || !transcript.openAskUsers.has(q.tool_call_id)) {
+            mutated = true;
+            continue;
+          }
+        }
+        if (q.tool_call_id && pendingToolCalls.has(q.tool_call_id)) continue;
+        recoveredFromSidecar.push(q);
+      }
+    }
+    for (const q of recoveredFromSidecar) {
+      this.remember(q.request_id);
+      excludedRequestIds.add(q.request_id);
+      this.pending.set(q.request_id, q);
+      if (q.tool_call_id) pendingToolCalls.add(q.tool_call_id);
+    }
+    if (transcript && transcript.openAskUsers.size > 0) {
+      const missingOpen = new Map();
+      for (const [toolCallId, info] of transcript.openAskUsers) {
+        if (!pendingToolCalls.has(toolCallId)) missingOpen.set(toolCallId, info);
+      }
+      if (missingOpen.size > 0) {
+        const fromJournal = await readJournalRequests(dir, sessionId, missingOpen, excludedRequestIds);
+        if (this.sessionId !== sessionId) return;
+        for (const q of fromJournal) {
+          if (this.seen.has(q.request_id) || this.pending.has(q.request_id)) continue;
+          if (q.tool_call_id && [...this.pending.values()].some((p) => p.tool_call_id === q.tool_call_id)) {
+            continue;
+          }
+          this.remember(q.request_id);
+          this.pending.set(q.request_id, q);
+          mutated = true;
+        }
+      }
+    }
+    while (this.pending.size > 32) this.pending.delete(this.pending.keys().next().value);
+    this._hydratedSessionId = sessionId;
+    if (mutated) {
+      this.lastEmptyPoll = null;
+      await this.persist();
+    }
+  }
+
   observe(event, sessionId) {
     if (sessionId !== this.sessionId) this.reset(sessionId);
     if (!sessionId || isSubAgentEvent(event)) return;
     const data = event?.data || {};
+    let changed = false;
     if (event.type === "tool.execution_start") {
       this.tools.set(data.toolCallId, data.toolName);
       if (this.tools.size > 128) this.tools.delete(this.tools.keys().next().value);
     }
     if (["abort", "session.idle", "assistant.idle"].includes(event.type)) {
-      this.pending.clear();
+      if (this.pending.size > 0) {
+        for (const id of this.pending.keys()) this._markResolved(id);
+        this.pending.clear();
+        changed = true;
+      }
     }
     if (event.type === "tool.execution_complete") {
       this.tools.delete(data.toolCallId);
       for (const [id, question] of this.pending) {
-        if (question.tool_call_id === data.toolCallId) this.pending.delete(id);
+        if (question.tool_call_id === data.toolCallId) {
+          this.pending.delete(id);
+          this._markResolved(id);
+          changed = true;
+        }
       }
     }
-    if (!QUESTION_TYPES.includes(event.type) || typeof data.requestId !== "string"
-      || !data.requestId || data.requestId.length > 512) return;
-    if (event.type.endsWith(".completed")) {
-      this.pending.delete(data.requestId);
-      this.remember(data.requestId);
-      return;
+    if (QUESTION_TYPES.includes(event.type) && typeof data.requestId === "string"
+      && data.requestId && data.requestId.length <= 512) {
+      if (event.type.endsWith(".completed")) {
+        if (this.pending.delete(data.requestId)) changed = true;
+        this._markResolved(data.requestId);
+      } else if (!this.seen.has(data.requestId)) {
+        this.remember(data.requestId);
+        const family = event.type.split(".")[0];
+        const agentQuestion = this.tools.get(data.toolCallId) === "ask_user"
+          && !data.elicitationSource && (data.mode === undefined || data.mode === "form");
+        for (const [id, question] of this.pending) {
+          if (data.toolCallId && question.tool_call_id === data.toolCallId) {
+            this.pending.delete(id);
+            this._markResolved(id);
+          }
+        }
+        this.pending.set(data.requestId, {
+          family, request_id: data.requestId, tool_call_id: data.toolCallId || null,
+          message: String(data.message ?? data.question ?? "").slice(0, 16000),
+          requested_schema: data.requestedSchema || null,
+          choices: data.choices || null, allow_freeform: data.allowFreeform !== false,
+          answerable: agentQuestion,
+          reason: agentQuestion ? null : "only agent-initiated ask_user questions are answerable",
+        });
+        if (this.pending.size > 32) this.pending.delete(this.pending.keys().next().value);
+        changed = true;
+      }
     }
-    if (this.seen.has(data.requestId)) return;
-    this.remember(data.requestId);
-    const family = event.type.split(".")[0];
-    const agentQuestion = this.tools.get(data.toolCallId) === "ask_user"
-      && !data.elicitationSource && (data.mode === undefined || data.mode === "form");
-    for (const [id, question] of this.pending) {
-      if (data.toolCallId && question.tool_call_id === data.toolCallId) this.pending.delete(id);
+    if (changed) {
+      this.lastEmptyPoll = null;
+      this._schedulePersist();
+      this._onChange?.(sessionId);
     }
-    this.pending.set(data.requestId, {
-      family, request_id: data.requestId, tool_call_id: data.toolCallId || null,
-      message: String(data.message ?? data.question ?? "").slice(0, 16000),
-      requested_schema: data.requestedSchema || null,
-      choices: data.choices || null, allow_freeform: data.allowFreeform !== false,
-      answerable: agentQuestion,
-      reason: agentQuestion ? null : "only agent-initiated ask_user questions are answerable",
-    });
-    if (this.pending.size > 32) this.pending.delete(this.pending.keys().next().value);
   }
 
   snapshot(session, identity) {
@@ -122,9 +572,11 @@ export class PendingQuestions {
     } else {
       response = { requestId: body.request_id, result: { action: body.action, content } };
     }
-    // Reserve before yielding. The native RPC arbitrates against the terminal;
-    // neither a duplicate control nor a lost acknowledgment retries the answer.
+    // Reserve before yielding and persist resolution before RPC so neither a
+    // duplicate control nor an extension crash mid-RPC can resurrect the request.
     this.pending.delete(body.request_id);
+    this._markResolved(body.request_id);
+    await this.persist().catch(() => {});
     try {
       const result = await session.rpc.ui[method](response);
       const outcome = result?.success === true
@@ -157,6 +609,8 @@ export async function pollQuestions(sid, {
   getHealth = null,
   idlePollMs = QUESTION_IDLE_POLL_MS,
 }) {
+  if (!isCurrent()) return;
+  await questions.ensureHydrated(sid);
   if (!isCurrent() || questions.sessionId !== sid) return;
   const key = endpointKey();
   if (!questions.capability || questions.capability.key !== key
@@ -190,7 +644,14 @@ export async function pollQuestions(sid, {
   const snapshot = questions.snapshot(session, identity);
   const sentEmpty = snapshot.requests.length === 0;
   if (!sentEmpty) questions.lastEmptyPoll = null;
-  const result = await request("POST", `${base}/poll`, snapshot);
+  let result;
+  try {
+    result = await request("POST", `${base}/poll`, snapshot);
+  } catch (error) {
+    questions.lastEmptyPoll = null;
+    if ([404, 409].includes(error?.status)) questions.capability = null;
+    throw error;
+  }
   const controls = result?.controls || [];
   if (sentEmpty && questions.pending.size === 0 && questions.acks.size === 0 && controls.length === 0) {
     questions.lastEmptyPoll = { sid, generation: questions.generation, key, at: now() };

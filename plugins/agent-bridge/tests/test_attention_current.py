@@ -357,6 +357,41 @@ def test_a_represented_session_after_a_restart_has_no_boundary(client, app):
     assert (body["availability"], body["since"], body["position"]) == ("unknown_after_restart", None, None)
 
 
+def test_a_live_question_snapshot_recovers_attention_after_bridge_restart(client, app):
+    """After a bridge restart clears in-memory history, a fresh native question
+    poll immediately restores input_required/available on attention/current."""
+    response = client.post("/api/v1/live-sessions", json={
+        "session_id": "live-1", "machine": "host", "cwd": "/wt", "worktree_id": "wt-live",
+        "repo": "example/repo", "branch": "main", "pid": 123, "process_started_at": 1.0,
+    })
+    assert response.status_code == 200
+    app.state.live_event_store = type(app.state.live_event_store)()
+    assert _current(client, "live-1")["availability"] == "unknown_after_restart"
+    poll = client.post("/api/v1/live-sessions/live-1/questions/poll", json={
+        "generation": "ext-gen-2",
+        "pid": 123,
+        "process_started_at": 1.0,
+        "requests": [{
+            "family": "elicitation",
+            "request_id": "req-after-restart",
+            "tool_call_id": "ask-1",
+            "message": "Continue after restart?",
+            "answerable": True,
+        }],
+    })
+    assert poll.status_code == 200
+    body = _current(client, "live-1")
+    assert (body["reason"], body["availability"], body["detail"]) == (
+        "input_required", "available", "Continue after restart?",
+    )
+    # Also surfaces input_required if replayed history tail has no open ask_user.
+    _ingest_live(client, {"id": "1", "type": "user.message", "data": {"content": "hello"}})
+    body_with_log = _current(client, "live-1")
+    assert (body_with_log["reason"], body_with_log["availability"], body_with_log["detail"]) == (
+        "input_required", "available", "Continue after restart?",
+    )
+
+
 def test_a_represented_boundary_from_before_this_generation_has_no_position(client):
     """A history replay renumbers what an earlier generation already reported:
     the boundary keeps its time but gets no position to compare."""

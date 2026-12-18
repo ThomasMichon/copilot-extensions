@@ -378,6 +378,60 @@ def test_cli_live_branch_preserves_owned_answer_and_permission_boundaries(
     _cmd_answer(args)
     assert json.loads(capsys.readouterr().out)["accepted"] is True
     client.answer_ask_user.assert_not_called()
+
+
+def test_question_poll_triggers_history_backfill_after_bridge_restart(api: SimpleNamespace) -> None:
+    from agent_bridge.live_backfill import HistoryBackfill, REPLAY_HISTORY_CONTROL
+    from agent_bridge.live_representation import LiveEventStore
+
+    api.state.live_event_store = LiveEventStore()
+    api.state.history_backfill = HistoryBackfill(started_at=time.time() + 10.0)
+    assert api.client.post(BASE + "/poll", json=observation()).status_code == 200
+    rows = api.db.execute_read(
+        "SELECT kind FROM live_messages WHERE session_id=? AND kind=?",
+        ("native-1", REPLAY_HISTORY_CONTROL),
+    )
+    assert len(rows) == 1
+
+
+def test_cli_answer_routes_tool_call_id_to_exact_live_session_after_owned_404(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from agent_bridge import __main__ as core
+    from agent_bridge.session_lifecycle_cli import _cmd_answer
+
+    client = MagicMock()
+    client.answer_ask_user.side_effect = BridgeClientError(404, "Session native-1 not found")
+    client.live_questions.return_value = {
+        "session_id": "native-1",
+        "availability": "available",
+        "generation": "extension-2",
+        "requests": [{
+            "request_id": "req-live-1",
+            "tool_call_id": "call-live-1",
+            "family": "elicitation",
+            "answerable": True,
+        }],
+    }
+    client.answer_live_question.return_value = {"accepted": True, "state": "accepted", "answer_id": 42}
+    monkeypatch.setattr(core, "_get_client", lambda **_: client)
+    monkeypatch.setattr(core, "_caller_id_for", lambda _: "controller")
+    monkeypatch.setattr(core, "_live_sender_label", lambda _: "fleet-steward")
+    args = core.build_parser().parse_args([
+        "answer", "native-1", "--tool-call-id", "call-live-1", "--field", "color=blue",
+    ])
+    _cmd_answer(args)
+    out = json.loads(capsys.readouterr().out)
+    assert out["accepted"] is True
+    client.answer_live_question.assert_called_once_with(
+        "native-1",
+        "req-live-1",
+        "extension-2",
+        {"color": "blue"},
+        family="elicitation",
+        sender="fleet-steward",
+        action="accept",
+    )
     client.answer_permission.assert_not_called()
     client.get_session_status.assert_not_called()
     args.option_id = "approve"
