@@ -12,6 +12,7 @@ from .coordinator_auth import ControlTokenLike, _make_control_auth
 from .events import EventBus
 from .queue import TaskQueue
 from .queue_records import TaskError
+from .waiter_claim_receipt import OriginalWaiterClaim
 
 RECOVERY_CONTRACT = {
     "protocol": "task_recovery/v1",
@@ -42,14 +43,16 @@ class ReconcileWakeBody(BaseModel):
     settle_native_send: bool = Field(default=False, strict=True)
 
 
-class LegacyWaiterAttestation(BaseModel):
+class LegacyWaiterPreview(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     owner_ref: str = Field(strict=True, min_length=1, max_length=386)
+    original: OriginalWaiterClaim
+
+
+class LegacyWaiterAttestation(LegacyWaiterPreview):
     queue_identity: str = Field(strict=True, pattern=r"^[a-f0-9]{32}$")
     expected_revision: str = Field(strict=True, pattern=r"^[a-f0-9]{64}$")
-    original_record_nonce: str = Field(strict=True, min_length=1, max_length=256)
-    original_claim_nonce: str = Field(strict=True, min_length=1, max_length=256)
     actor: str = Field(strict=True, min_length=1, max_length=256)
     reason: str = Field(strict=True, min_length=1, max_length=4096)
     operator_attestation: bool = Field(strict=True)
@@ -106,17 +109,28 @@ def register_task_recovery_routes(
     @app.get("/tasks/{task_id}/legacy-waiter-closeout/{generation}", dependencies=[Depends(control)])
     def waiter_closeout_status(
         task_id: str, generation: int, owner_ref: str = Query(min_length=1, max_length=386),
-        original_record_nonce: str | None = Query(default=None, max_length=256),
-        original_claim_nonce: str | None = Query(default=None, max_length=256),
     ) -> dict[str, Any]:
-        from .legacy_waiter_closeout import inspect, original_pins
+        from .legacy_waiter_closeout import inspect
         from .waiter_claim_owner import WorktreesWaiterClaims
 
         try:
-            return inspect(
-                queue, task_id, generation, owner_ref, claims=WorktreesWaiterClaims(),
-                pins=original_pins(original_record_nonce, original_claim_nonce),
-            )
+            return inspect(queue, task_id, generation, owner_ref, claims=WorktreesWaiterClaims())
+        except TaskError as exc:
+            raise HTTPException(409, detail=str(exc)) from exc
+
+    @app.post(
+        "/tasks/{task_id}/legacy-waiter-closeout/{generation}/preview",
+        dependencies=[Depends(control)],
+    )
+    def preview_waiter_closeout(
+        task_id: str, generation: int, body: LegacyWaiterPreview,
+    ) -> dict[str, Any]:
+        from .legacy_waiter_closeout import inspect
+        from .waiter_claim_owner import WorktreesWaiterClaims
+
+        try:
+            return inspect(queue, task_id, generation, body.owner_ref,
+                           claims=WorktreesWaiterClaims(), original=body.original)
         except TaskError as exc:
             raise HTTPException(409, detail=str(exc)) from exc
 
@@ -124,7 +138,7 @@ def register_task_recovery_routes(
     def attest_waiter_closeout(
         task_id: str, generation: int, body: LegacyWaiterAttestation,
     ) -> dict[str, Any]:
-        from .legacy_waiter_closeout import attest, original_pins
+        from .legacy_waiter_closeout import attest
         from .waiter_claim_owner import WorktreesWaiterClaims
 
         gate = app.state.drain_gate
@@ -134,9 +148,9 @@ def register_task_recovery_routes(
                     raise HTTPException(503, detail="coordinator cleanup drainer is not accepting work")
                 return attest(
                     queue, task_id, generation,
-                    **body.model_dump(exclude={"original_record_nonce", "original_claim_nonce"}),
+                    **body.model_dump(exclude={"original"}),
                     claims=WorktreesWaiterClaims(),
-                    pins=original_pins(body.original_record_nonce, body.original_claim_nonce),
+                    original=body.original,
                     check_current=lambda: not gate.draining,
                 )
         except TaskError as exc:

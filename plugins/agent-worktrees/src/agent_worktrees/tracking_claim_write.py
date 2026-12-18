@@ -40,6 +40,7 @@ from pathlib import Path
 from typing import Any
 
 from . import activity, claim_history, claims_binding, obligations, tracking, tracking_claims, tracking_write
+from . import exact_task_claim_inventory
 from .execution_spaces import ExecutionSpaceError, require_project_record_mutation
 
 
@@ -293,8 +294,9 @@ def apply_claim_settle(args: dict[str, Any]) -> dict[str, Any]:
         ))
         if release_if_held and (
             not all(pins) or pins[2] != "task" or disposition != obligations.RELEASED
+            or not exact_task_claim_inventory.is_waiter_ref(ref)
         ):
-            return {"error": "rejected", "message": "conditional release requires exact task pins"}
+            return {"error": "rejected", "message": "conditional release requires exact waiter pins"}
         if any(pin is not None for pin in pins):
             try:
                 selector = claims_binding.record_selector(record)
@@ -341,6 +343,8 @@ def apply_claim_settle(args: dict[str, Any]) -> dict[str, Any]:
             return {"error": "rejected", "message": str(exc)}
         if settled is None:
             return {"error": "not_found"}
+        if release_if_held:
+            stack.enter_context(exact_task_claim_inventory.require_unique_on_save(yaml_path, ref))
         try:
             tracking.save_record(record, yaml_path)
         except ValueError as exc:

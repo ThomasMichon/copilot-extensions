@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
+from pathlib import Path
 from types import ModuleType
 from typing import cast
 
 from .client_task_recovery import WAKE_OUTBOXES, strict_reset_request, validate_recovery_fields
 from .loop_commands import _resolve_cli_module
+from .queue_records import TaskError
+from .waiter_claim_receipt import OriginalWaiterClaim
 
 
 def _core() -> ModuleType:
@@ -74,8 +78,7 @@ def register_task_recovery_commands(
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--attest", action="store_true", help="explicit operator approval")
     mode.add_argument("--dry-run", "-n", action="store_true", help="read-only preview (default)")
-    parser.add_argument("--original-record-nonce", help="from the original waiter claim receipt")
-    parser.add_argument("--original-claim-nonce", help="from the original waiter claim receipt")
+    parser.add_argument("--original-receipt", type=Path, help="retained detached launch JSON")
     parser.add_argument("--queue-identity")
     parser.add_argument("--expected-revision")
     parser.add_argument("--actor")
@@ -146,13 +149,23 @@ def _cmd_reconcile_wake(args: argparse.Namespace) -> int:
 
 def _cmd_legacy_waiter_closeout(args: argparse.Namespace) -> int:
     names = ("queue_identity", "expected_revision", "actor", "reason")
-    originals = ("original_record_nonce", "original_claim_nonce")
     original = None
-    if args.attest or any(getattr(args, name) is not None for name in originals):
-        original = _validated_fields(args, *originals)
-        if original is None:
+    if args.original_receipt is not None:
+        limit = 128 * 1024
+        try:
+            with args.original_receipt.open("rb") as stream:
+                raw = stream.read(limit + 1)
+            if len(raw) > limit:
+                raise ValueError
+            original = OriginalWaiterClaim.from_launch(json.loads(raw)).model_dump()
+        except (OSError, ValueError, TaskError):
+            print("agent-dispatch: original detached launch receipt is unavailable or invalid",
+                  file=sys.stderr)
             return 2
     if args.attest:
+        if original is None:
+            print("agent-dispatch: --attest requires --original-receipt", file=sys.stderr)
+            return 2
         fields = _validated_fields(args, *names)
         if fields is None:
             return 2

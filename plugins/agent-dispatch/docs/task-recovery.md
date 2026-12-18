@@ -222,16 +222,16 @@ Protocol-based waiters retain their own lifecycle.
 
 Both operations require the coordinator's configured control bearer; a
 data or task token is not sufficient. Preview takes the fully qualified
-original Worktrees owner. To qualify for cleanup, recover the original
-Worktrees receipt from when this generation journaled its claim (the
-`suspended.claim.claim_binding` returned by `run --detach`, if retained).
-Use its `creation_nonce` and `claim_nonce` together with its owner; do not
-substitute a new claim binding read during incident investigation. Preview
-without historical pins still shows Dispatch's retained evidence but cannot
-issue a cleanup revision:
+original Worktrees owner. Supply the retained JSON result of the original
+`run --detach`, including its `waiter`, process ID, and
+`suspended.claim.claim_binding`. The CLI transmits only the fields needed to
+match the retired waiter and its original claim, not the command or argv.
+If the launch result is absent or does not carry the original claim binding,
+the claim stays held. Preview without the launch result still shows the
+Dispatch evidence but cannot issue a cleanup revision:
 
 ```text
-agent-dispatch legacy-waiter-closeout <task-id> --generation <generation> --owner-ref <machine/project/worktree> --dry-run --original-record-nonce <record-nonce> --original-claim-nonce <claim-nonce>
+agent-dispatch legacy-waiter-closeout <task-id> --generation <generation> --owner-ref <machine/project/worktree> --dry-run --original-receipt <retained-launch.json>
 ```
 
 Only after reviewing the evidence and independently approving this exact
@@ -239,13 +239,16 @@ claim, supply the preview's queue identity and revision and a named actor
 and audit reason:
 
 ```text
-agent-dispatch legacy-waiter-closeout <task-id> --generation <generation> --owner-ref <machine/project/worktree> --attest --original-record-nonce <record-nonce> --original-claim-nonce <claim-nonce> --queue-identity <queue-identity> --expected-revision <revision> --actor <actor> --reason "<reason>"
+agent-dispatch legacy-waiter-closeout <task-id> --generation <generation> --owner-ref <machine/project/worktree> --attest --original-receipt <retained-launch.json> --queue-identity <queue-identity> --expected-revision <revision> --actor <actor> --reason "<reason>"
 ```
 
 The actor is an audit label asserted by the authenticated control caller,
 not a second credential. A worktree name, age, or missing wake receipt is
-not proof that its current claim is the original one. Review the
-incarnations before attesting. If the selected Worktrees owner cannot
+not proof that its current claim is the original one. The operator attests
+the provenance of the launch result; Dispatch matches it against the retained
+task, waiter generation, owner session, and process before using its
+project and incarnation pins. Do not construct a receipt from a current claim.
+If the selected Worktrees owner cannot
 identify the existing claim and record incarnation, the operation refuses
 without binding or changing them. Its owner lookup is on the retained
 waiter's original venue, not a scan of unrelated hosts. A Windows coordinator
@@ -254,7 +257,8 @@ an unbrokered Windows SSH proxy process.
 
 The selected Worktrees installation must support strict local task ownership
 observation and incarnation-pinned `claims settle --release-if-held`. A
-partial, unavailable or ambiguous ownership inventory refuses. An exact claim
+partial, unavailable or ambiguous ownership inventory refuses, including a
+duplicate found under the Worktrees persistence fence. An exact claim
 already released at write time is a no-op; other non-held states are refused.
 Older Worktrees builds do not receive an unconditional release fallback.
 
@@ -271,10 +275,11 @@ attempt; the drainer may retry owner reads to record the final disposition,
 but never repeats the provider write. Observe instead of submitting another
 release.
 
-`GET` and `POST /tasks/{task_id}/legacy-waiter-closeout/{generation}` expose
-the same operations. GET takes `owner_ref` and optional
-`original_record_nonce` and `original_claim_nonce`. POST requires all three,
-`queue_identity`, `expected_revision`, `actor`, `reason`, and
+For `/tasks/{task_id}/legacy-waiter-closeout/{generation}`, GET takes
+`owner_ref` and reads the disposition or refusal reasons. POST at `/preview`
+compares the JSON `owner_ref` and normalized `original` launch receipt without
+writing. POST at the base route takes the same fields, `queue_identity`,
+`expected_revision`, `actor`, `reason`, and
 `operator_attestation: true`. Clients require the running receiver's
 `task_recovery/v1` `legacy_waiter_closeout` operation; older coordinators do
 not get a generic release fallback.

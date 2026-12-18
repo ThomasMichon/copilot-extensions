@@ -26,6 +26,7 @@ from agent_dispatch.run_waiter_wake import (
     drain_run_waiter_wakes,
 )
 from agent_dispatch.waiter_claim_owner import ClaimEvidence, ClaimOwner, ClaimOwnerUnavailable
+from agent_dispatch.waiter_claim_receipt import OriginalWaiterClaim
 from tests._helpers import RepoDefaultingQueue as TaskQueue
 
 OWNER = "host-a/project-a/wt-1"
@@ -87,10 +88,37 @@ def history(tmp_path: Path) -> History:
 
 def _preview(
     history: History, *, owner: str = OWNER, generation: int = 1,
-    pins: tuple[str, str] | None = ORIGINAL,
+    with_receipt: bool = True,
 ) -> dict[str, Any]:
     queue, task, claims = history
-    return closeout.inspect(queue, task, generation, owner, claims=claims, pins=pins)
+    return closeout.inspect(
+        queue, task, generation, owner, claims=claims,
+        original=_original(task) if with_receipt else None,
+    )
+
+
+def _original(task: str) -> OriginalWaiterClaim:
+    return OriginalWaiterClaim.from_launch({
+        "detached": True, "pid": 101, "resume_worktree": "host-a/wt-1",
+        "waiter": {
+            "task_id": task, "generation": 1, "task_generation": 1,
+            "owner": "host-a/wt-1", "owner_session_id": "fixture-session",
+            "resume_worktree": "host-a/wt-1", "state": "preparing",
+        },
+        "suspended": {
+            "generation": 1, "waiter_generation": 1, "owner_session_id": "fixture-session",
+            "claim_key": f"{task}:1",
+            "claim": {
+                "kind": "task", "worktree_id": "wt-1", "ref": f"{task}:1", "state": "active",
+                "claim_binding": {
+                    "contract": "context-handoff-creator-claim/v1", "kind": "task",
+                    "ref": f"{task}:1", "machine": "host-a", "project": "project-a",
+                    "worktree_id": "wt-1", "creation_nonce": ORIGINAL[0],
+                    "claim_nonce": ORIGINAL[1],
+                },
+            },
+        },
+    })
 
 
 def _approve(
@@ -102,7 +130,7 @@ def _approve(
         "owner_ref": OWNER, "expected_revision": view["revision"],
         "queue_identity": view["queue_identity"], "actor": "operator",
         "reason": "verified exact retired waiter", "operator_attestation": True,
-        "pins": ORIGINAL,
+        "original": _original(task),
         **changes,
     }
     return closeout.attest(queue, task, 1, **request, claims=claims)
@@ -120,7 +148,7 @@ def test_preview_is_read_only_and_unapproved_claim_stays_held(history: History) 
     assert preview["eligible"] and preview["missing_qualified_send_receipt"]
     assert preview["claim"]["state"] == "active"
     assert preview["wake_history"][0]["status"] == "stale"
-    unqualified = _preview(history, pins=None)
+    unqualified = _preview(history, with_receipt=False)
     assert not unqualified["eligible"] and unqualified["revision"] is None
     with pytest.raises(TaskError, match="explicit operator attestation"):
         _approve(history, preview, operator_attestation=False)
@@ -183,7 +211,7 @@ def test_wrong_generation_active_or_changed_legacy_evidence_refuses(history: His
         closeout.attest(
             queue, task, 2, owner_ref=OWNER, queue_identity=preview["queue_identity"],
             expected_revision=preview["revision"], operator_attestation=True,
-            actor="operator", reason="fixture", claims=claims, pins=ORIGINAL,
+            actor="operator", reason="fixture", claims=claims, original=_original(task),
         )
     with queue._connect() as conn:
         conn.execute("UPDATE run_waiters SET state='active' WHERE task_id=?", (task,))
@@ -223,6 +251,27 @@ def test_replacement_before_first_preview_has_no_revision(history: History) -> N
     preview = _preview(history)
     assert not preview["eligible"] and preview["revision"] is None
     assert "current owner does not match the original claim receipt" in preview["reasons"]
+    assert not closeout.drain_one(queue, claims, check_current=lambda: True)
+    assert claims.writes == 0
+
+
+@pytest.mark.parametrize(
+    ("owner", "receipt_changes"),
+    [
+        ("host-a/other-project/wt-1", {}),
+        (OWNER, {"owner_session_id": "replacement-session"}),
+        (OWNER, {"waiter_pid": 102}),
+    ],
+)
+def test_original_receipt_must_bind_the_retained_waiter_and_project(
+    history: History, owner: str, receipt_changes: dict[str, Any],
+) -> None:
+    queue, task, claims = history
+    receipt = _original(task).model_copy(update=receipt_changes)
+    result = closeout.inspect(queue, task, 1, owner, claims=claims, original=receipt)
+    assert not result["eligible"] and result["revision"] is None
+    reason = "original launch receipt does not match the retained waiter and owner"
+    assert reason in result["reasons"]
     assert not closeout.drain_one(queue, claims, check_current=lambda: True)
     assert claims.writes == 0
 
@@ -341,11 +390,10 @@ def test_http_requires_control_authority_and_explicit_operator_attestation(
     route = f"/tasks/{task}/legacy-waiter-closeout/1"
     with TestClient(app) as client:
         assert client.get(route, params={"owner_ref": OWNER}, headers=DATA_AUTH).status_code == 403
-        selectors = {
-            "owner_ref": OWNER, "original_record_nonce": ORIGINAL[0],
-            "original_claim_nonce": ORIGINAL[1],
-        }
-        preview = client.get(route, params=selectors, headers=AUTH).json()
+        selectors = {"owner_ref": OWNER, "original": _original(task).model_dump()}
+        denied = client.post(f"{route}/preview", json=selectors, headers=DATA_AUTH)
+        assert denied.status_code == 403
+        preview = client.post(f"{route}/preview", json=selectors, headers=AUTH).json()
         request = {
             **selectors, "queue_identity": preview["queue_identity"],
             "expected_revision": preview["revision"], "actor": "operator", "reason": "fixture",

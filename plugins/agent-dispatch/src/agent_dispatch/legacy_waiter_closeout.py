@@ -14,12 +14,12 @@ from .queue_records import SpawnState, Status, TaskError
 from .queue_task_recovery import _captured, _encoded, reconciliation_revision
 from .waiter_claim_owner import (
     HELD,
-    NONCE,
     ClaimEvidence,
     ClaimOwner,
     ClaimOwnerUnavailable,
     WaiterClaimProvider,
 )
+from .waiter_claim_receipt import OriginalWaiterClaim
 from .wake_recovery_target import HISTORY_LIMIT
 
 if TYPE_CHECKING:
@@ -65,6 +65,7 @@ def _selector(task_id: str, generation: int, owner_ref: str) -> ClaimOwner:
 
 def _snapshot(
     queue: TaskQueue, conn: sqlite3.Connection, task_id: str, generation: int, owner: ClaimOwner,
+    original: OriginalWaiterClaim | None,
 ) -> dict[str, Any]:
     captured = _captured(queue, conn, task_id)
     if any(len(value) > HISTORY_LIMIT for key, value in captured.items() if key != "task"):
@@ -101,6 +102,10 @@ def _snapshot(
             or waiter["task_generation"] > task["generation"]
         ):
             reasons.append("retained waiter does not qualify the original workspace owner")
+    if original is None:
+        reasons.append("original detached launch claim receipt is required")
+    elif waiter is None or not original.matches(waiter, owner):
+        reasons.append("original launch receipt does not match the retained waiter and owner")
     wakes = [
         row for row in captured["run_waiter_wakes"] if row["waiter_generation"] == generation
     ]
@@ -122,6 +127,7 @@ def _snapshot(
         "wake_history": [{"id": row["id"], "status": row["status"], "attempts": row["attempts"]}
                          for row in wakes],
         "reasons": reasons, "dispatch_revision": reconciliation_revision(captured),
+        "original_receipt": original.model_dump() if original else None,
     }
 
 
@@ -129,16 +135,6 @@ def _revision(snapshot: dict[str, Any], evidence: ClaimEvidence) -> str:
     return hashlib.sha256(_encoded({
         "protocol": PROTOCOL, "dispatch": snapshot, "claim": asdict(evidence),
     }).encode()).hexdigest()
-
-
-def original_pins(record_nonce: str | None, claim_nonce: str | None) -> tuple[str, str] | None:
-    if record_nonce is None and claim_nonce is None:
-        return None
-    if not record_nonce or not claim_nonce or not all(
-        NONCE.fullmatch(value) for value in (record_nonce, claim_nonce)
-    ):
-        raise TaskError("supply both incarnation pins from the original claim receipt")
-    return record_nonce, claim_nonce
 
 
 def _read_receipt(conn: sqlite3.Connection, task_id: str, generation: int) -> sqlite3.Row | None:
@@ -171,29 +167,27 @@ def _readback(
 
 def inspect(
     queue: TaskQueue, task_id: str, generation: int, owner_ref: str,
-    *, claims: WaiterClaimProvider, pins: tuple[str, str] | None = None,
+    *, claims: WaiterClaimProvider, original: OriginalWaiterClaim | None = None,
 ) -> dict[str, Any]:
     owner = _selector(task_id, generation, owner_ref)
     with queue._connect() as conn:
         conn.execute("BEGIN")
         row = _read_receipt(conn, task_id, generation)
         if row is None:
-            snapshot = _snapshot(queue, conn, task_id, generation, owner)
+            snapshot = _snapshot(queue, conn, task_id, generation, owner, original)
         else:
             basis = json.loads(row["basis"])
             if basis["owner_ref"] != owner.ref or basis["queue_identity"] != _queue_identity(conn):
                 raise TaskError("closeout receipt belongs to a different owner or queue")
-            if pins is not None and ClaimEvidence(**basis["claim"]).pins != pins:
+            if original is not None and basis.get("original_receipt") != original.model_dump():
                 raise TaskError("closeout receipt belongs to a different historical claim")
     if row is not None:
         return _readback(row, basis, owner, claims)
     evidence = None
-    if pins is None:
-        snapshot["reasons"].append("original workspace and claim receipt pins are required")
-    if not snapshot["reasons"]:
+    if original is not None and not snapshot["reasons"]:
         try:
             evidence = claims.observe(snapshot["host"], owner, snapshot["claim_ref"])
-            if evidence.pins != pins:
+            if evidence.pins != original.pins:
                 snapshot["reasons"].append(
                     "current owner does not match the original claim receipt"
                 )
@@ -204,7 +198,9 @@ def inspect(
             snapshot["reasons"].append(str(exc))
     allowed = evidence is not None and not snapshot["reasons"]
     return {
-        "protocol": PROTOCOL, **{k: v for k, v in snapshot.items() if k != "dispatch_revision"},
+        "protocol": PROTOCOL, **{
+            k: v for k, v in snapshot.items() if k not in {"dispatch_revision", "original_receipt"}
+        },
         "claim": asdict(evidence) if evidence is not None else None,
         "eligible": allowed,
         "revision": _revision(snapshot, evidence) if allowed and evidence else None,
@@ -215,7 +211,7 @@ def inspect(
 def attest(
     queue: TaskQueue, task_id: str, generation: int, *, owner_ref: str, queue_identity: str,
     expected_revision: str, actor: str, reason: str, operator_attestation: bool,
-    claims: WaiterClaimProvider, pins: tuple[str, str] | None,
+    claims: WaiterClaimProvider, original: OriginalWaiterClaim,
     check_current: Callable[[], bool] = lambda: True,
 ) -> dict[str, Any]:
     owner = _selector(task_id, generation, owner_ref)
@@ -229,7 +225,8 @@ def attest(
         )
     request = _encoded({
         "owner_ref": owner.ref, "queue_identity": queue_identity,
-        "revision": expected_revision, "actor": actor, "reason": reason, "original_pins": pins,
+        "revision": expected_revision, "actor": actor, "reason": reason,
+        "original_receipt": original.model_dump(),
     })
     with queue._connect() as conn:
         conn.execute("BEGIN")
@@ -237,17 +234,15 @@ def attest(
             raise TaskError("queue incarnation changed")
         row = _read_receipt(conn, task_id, generation)
         if row is None:
-            snapshot = _snapshot(queue, conn, task_id, generation, owner)
+            snapshot = _snapshot(queue, conn, task_id, generation, owner, original)
         elif row["request"] != request:
             raise TaskError("an attestation already exists for a different request")
     if row is not None:
         return _readback(row, json.loads(row["basis"]), owner, claims)
     if snapshot["reasons"]:
         raise TaskError("; ".join(snapshot["reasons"]))
-    if pins is None:
-        raise TaskError("original workspace and claim receipt pins are required")
     evidence = claims.observe(snapshot["host"], owner, snapshot["claim_ref"])
-    if evidence.pins != pins:
+    if evidence.pins != original.pins:
         raise TaskError("current owner does not match the original claim receipt")
     if evidence.state not in HELD or _revision(snapshot, evidence) != expected_revision:
         raise TaskError("preview revision or held claim changed")
@@ -255,7 +250,7 @@ def attest(
         raise TaskError("coordinator is draining; attestation was not recorded")
     with queue._connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        current = _snapshot(queue, conn, task_id, generation, owner)
+        current = _snapshot(queue, conn, task_id, generation, owner, original)
         if current != snapshot:
             raise TaskError("task or waiter evidence changed during owner observation")
         row = _read_receipt(conn, task_id, generation)
@@ -343,6 +338,14 @@ def drain_one(
         )
         return True
     try:
+        original = OriginalWaiterClaim.model_validate(basis.get("original_receipt"))
+        if original.pins != expected.pins:
+            raise ValueError("receipt and expected claim disagree")
+    except ValueError:
+        _record_result(queue, task_id, generation, "pending", "blocked",
+                       "retained original launch receipt is missing or unqualified")
+        return True
+    try:
         evidence = claims.observe(basis["host"], owner, basis["claim_ref"])
         if evidence != expected:
             raise TaskError("original owner's held claim changed before cleanup")
@@ -350,7 +353,7 @@ def drain_one(
             return False
         with queue._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            if _snapshot(queue, conn, task_id, generation, owner) != basis:
+            if _snapshot(queue, conn, task_id, generation, owner, original) != basis:
                 raise TaskError("task or waiter evidence changed before cleanup")
             cur = conn.execute(
                 "UPDATE legacy_waiter_closeouts SET state='attempted', updated_at=?, retry_at=?"

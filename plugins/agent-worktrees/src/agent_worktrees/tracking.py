@@ -2318,6 +2318,7 @@ def _save_record_contents_unlocked(
     can drop it on an unrelated save (pre-existing/systemic, not per-field).
     """
     from . import dispatch_cohort, pr_authority, pr_publication_state, receiving_allocation, resource_producer
+    from . import exact_task_claim_inventory
     if path is None:
         path = record.yaml_path
     capture_before = save_notifications.prepare(current, path)
@@ -2931,8 +2932,9 @@ def _save_record_contents_unlocked(
             sort_keys=False,
         )
 
-    pr_authority.write_record(record, path, content)
-    record_cache.store(path, record, content=content, capture_before=capture_before)
+    with exact_task_claim_inventory.save_guard(record, current, path):
+        pr_authority.write_record(record, path, content)
+        record_cache.store(path, record, content=content, capture_before=capture_before)
     save_notifications.worktree_changed(record.worktree_path)
     receiving_allocation.persist_conclusion(record)
 

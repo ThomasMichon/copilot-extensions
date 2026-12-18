@@ -161,19 +161,26 @@ class TaskRecoveryClientMixin:
 
     def legacy_waiter_closeout(
         self, task_id: str, generation: int, owner_ref: str,
-        *, attestation: dict[str, str] | None = None, original: dict[str, str] | None = None,
+        *, attestation: dict[str, str] | None = None, original: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Preview, observe, or explicitly attest without a legacy mutation fallback."""
         self._require_task_recovery("legacy_waiter_closeout")
         route = f"/tasks/{task_id}/legacy-waiter-closeout/{generation}"
         headers = self._control_headers()
-        selectors = {**(original or {}), "owner_ref": owner_ref}
-        if attestation is None:
+        selectors = {"owner_ref": owner_ref}
+        if attestation is not None:
+            if original is None:
+                raise ValueError("attestation requires the original detached launch receipt")
+            response = self._http.post(route, json={
+                **attestation, **selectors, "original": original, "operator_attestation": True,
+            }, headers=headers, timeout=30.0)
+        elif original is not None:
+            response = self._http.post(
+                f"{route}/preview", json={**selectors, "original": original},
+                headers=headers, timeout=30.0,
+            )
+        else:
             response = self._http.get(
                 route, params=selectors, headers=headers, timeout=30.0,
             )
-        else:
-            response = self._http.post(route, json={
-                **attestation, **selectors, "operator_attestation": True,
-            }, headers=headers, timeout=30.0)
         return cast(dict[str, Any], self._unwrap(response))

@@ -79,6 +79,21 @@ def dispatch_claim(verb: str, verb_args: dict[str, Any]) -> dict[str, Any]:
     )
 
 
+def require_fenced_claim_writer() -> None:
+    """Do not settle while an advertised resident can write outside the inventory fence."""
+    from . import locks, status_monitor_runtime as monitor, tracking_write
+
+    try:
+        data = locks.read_lock(monitor._monitor_lock_path())
+    except OSError as error:
+        raise ValueError("the resident claim writer is not qualified") from error
+    if (
+        tracking_write.endpoint_from_rendezvous(data) is not None
+        and tracking_write.endpoint_from_rendezvous(data, verb="claim_settle", min_version=7) is None
+    ):
+        raise ValueError("the resident claim writer does not support fenced settlement")
+
+
 def _user_profile() -> Path:
     try:
         if sys.platform == "win32":

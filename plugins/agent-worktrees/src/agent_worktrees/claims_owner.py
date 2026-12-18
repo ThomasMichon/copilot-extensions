@@ -7,7 +7,7 @@ from collections.abc import Iterable
 from pathlib import Path
 
 from . import config as cfg
-from . import allocation_link_discovery, output, tracking
+from . import allocation_link_discovery, exact_task_claim_inventory, output, tracking
 from .tracking_claims import ClaimRef
 
 COMPLETE_TASK_OWNERS = "complete-local-task-claim-owners/v1"
@@ -249,19 +249,10 @@ def cmd_claims_owner(args: argparse.Namespace, target: list[str]) -> int:
                 "complete claim observation requires owner task <ref> --all-states --json", 2,
             )
         try:
-            projects = allocation_link_discovery.registered_projects()
-            owners = []
-            for project in sorted(projects):
-                for record in allocation_link_discovery.current_records(project):
-                    for claim in record.resources:
-                        if claim.metadata_opaque:
-                            raise allocation_link_discovery.AllocationDiscoveryError(
-                                "opaque resource claim metadata"
-                            )
-                        if claim.kind == kind and claim.ref == ref:
-                            owners.append(_owner_dict(project, record, claim))
-            if not projects or projects != allocation_link_discovery.registered_projects():
-                raise allocation_link_discovery.AllocationDiscoveryError("project registry changed")
+            owners = [
+                _owner_dict(project, record, claim)
+                for _path, project, record, claim in exact_task_claim_inventory.matching(ref)
+            ]
         except (OSError, ValueError):
             output._json_output({
                 "protocol": COMPLETE_TASK_OWNERS,
