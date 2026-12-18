@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import PurePath
+import sys
 import time
-from typing import Literal
+from typing import Any, Literal
 
 import psutil
 from pydantic import BaseModel, ConfigDict, Field
@@ -16,22 +17,47 @@ from .db_core import live_session_is_fresh
 CAPABILITY = "live_delivery_observation"
 OBSERVATION_TTL = 15.0
 MAX_OBSERVATIONS = 1024
+_RECEIVER_START_TOLERANCE = 2.0
+_MAX_RECEIVER_ANCESTORS = 4
 
 
-def is_local_native_registration(row: dict, host: str | None) -> bool:
+def is_local_native_registration(row: dict[str, Any], host: str | None) -> bool:
     return bool(host and row.get("machine") == host and not row.get("venue"))
 
 
-def local_copilot_process_start(pid: int) -> float | None:
+@dataclass(frozen=True)
+class NativeProcess:
+    receiver_started: float
+    pid: int
+    started: float
+
+
+def local_copilot_process(pid: int, reported_start: float) -> NativeProcess | None:
     try:
-        process = psutil.Process(pid)
-        if (
-            Path(process.exe()).name.casefold() not in {"copilot", "copilot.exe"}
-            or process.status() == psutil.STATUS_ZOMBIE
-            or not process.is_running()
-        ):
+        receiver = psutil.Process(pid)
+        receiver_started = receiver.create_time()
+        # Node reports wall time minus uptime; OS birth has coarser clock
+        # resolution on some hosts. Subsequent reads also compare the exact pin.
+        if abs(receiver_started - reported_start) > _RECEIVER_START_TOLERANCE:
             return None
-        return process.create_time()
+        process: psutil.Process | None = receiver
+        for _ in range(_MAX_RECEIVER_ANCESTORS + 1):
+            if process is None or process.status() == psutil.STATUS_ZOMBIE:
+                return None
+            image = PurePath(process.exe()).name.casefold()
+            if image in {"copilot", "copilot.exe"} or (
+                sys.platform == "win32" and image.startswith("copilot.exe.old-")
+            ):
+                if process.is_running() and receiver.is_running():
+                    return NativeProcess(receiver_started, process.pid, process.create_time())
+                return None
+            if image not in {"node", "node.exe"}:
+                return None
+            parent = process.parent()
+            if parent is None or parent.create_time() > process.create_time():
+                return None
+            process = parent
+        return None
     except (OSError, psutil.Error):
         return None
 
@@ -51,7 +77,7 @@ class DeliveryStateObservation(BaseModel):
 class _Observed:
     value: DeliveryStateObservation
     observed_at: float
-    native_process_start: float | None
+    native_process: NativeProcess | None
 
 
 class LiveDeliveryState:
@@ -66,11 +92,11 @@ class LiveDeliveryState:
         previous = self._matching_observation(session_id, value.pid, value.process_started_at)
         # Pin the OS birth time independently of the extension's clock/uptime
         # estimate. A later observation must not rebind the same incarnation.
-        started = (
-            previous.native_process_start if previous and previous.native_process_start is not None
-            else local_copilot_process_start(value.pid)
+        native = (
+            previous.native_process if previous and previous.native_process is not None
+            else local_copilot_process(value.pid, value.process_started_at)
         ) if local_native else None
-        self._observations[session_id] = _Observed(value, time.monotonic(), started)
+        self._observations[session_id] = _Observed(value, time.monotonic(), native)
         self._observations.move_to_end(session_id)
         while len(self._observations) > MAX_OBSERVATIONS:
             self._observations.popitem(last=False)
@@ -83,18 +109,20 @@ class LiveDeliveryState:
             return observed
         return None
 
-    def observes_native_process(self, row: dict) -> bool:
+    def observes_native_process(self, row: dict[str, Any]) -> bool:
         observed = self._matching_observation(
             row["session_id"], row.get("pid"), row.get("process_started_at"),
         )
         return bool(
             observed
-            and observed.native_process_start is not None
+            and observed.native_process is not None
             and time.monotonic() - observed.observed_at <= OBSERVATION_TTL
-            and local_copilot_process_start(observed.value.pid) == observed.native_process_start
+            and local_copilot_process(
+                observed.value.pid, observed.value.process_started_at,
+            ) == observed.native_process
         )
 
-    def inspect(self, row: dict | None) -> dict:
+    def inspect(self, row: dict[str, Any] | None) -> dict[str, Any]:
         unknown = {"availability": "unavailable", "state": "unknown", "reasons": []}
         if row is None:
             return {**unknown, "reason": "live registration unavailable"}
@@ -107,7 +135,7 @@ class LiveDeliveryState:
         ):
             return {**unknown, "reason": "fresh native delivery observation unavailable"}
         value = observed.value
-        reasons = list(value.pending)
+        reasons: list[str] = list(value.pending)
         if value.muted:
             reasons.append("muted")
         if reasons:
