@@ -45,7 +45,6 @@ ADOPTERS: dict[str, tuple[str, ...]] = {
     "agent-ssh": (".sh",),
     "agent-vault": (".sh", ".ps1"),
     "ai-attribution": (".sh", ".ps1"),
-    "context-handoff": (".sh", ".ps1"),
 }
 
 CALL_MARKERS = {".sh": "hook_uv_python ", ".ps1": "Invoke-HookUvPython "}

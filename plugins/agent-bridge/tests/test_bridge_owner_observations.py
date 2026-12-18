@@ -940,8 +940,8 @@ async def test_local_inventory_accepts_uncustomized_raw_hostname_repo_and_reject
             select_bridge(report, "nonexistent-worktree")
         assert (missing.value.status, missing.value.reason) == (404, "bridge_not_found")
 
-        # Foreign execution spaces, wrong environments, different hosts, and withdrawals
-        # must still trigger execution_identity_mismatch.
+        # Foreign contributions still prevent strict absence, without changing
+        # what the direct local owner has established.
         for bad_context in (
             {
                 "version": 1, "status": "resolved", "hostname": "WORKSTATION-01",
@@ -963,8 +963,9 @@ async def test_local_inventory_accepts_uncustomized_raw_hostname_repo_and_reject
             helper_context = bad_context
             await cache.crawl(resolver)
             bad_report = await inventory(bound.request, local_only=True)
-            assert bad_report["sources"]["worktrees"]["completeness"] == "incomplete"
-            assert bad_report["sources"]["worktrees"]["diagnostic"] == "execution_identity_mismatch"
+            assert bad_report["sources"]["worktrees"]["completeness"] == "complete"
+            assert bad_report["sources"]["worktrees"]["legacy_diagnostic"] == "execution_identity_mismatch"
+            assert bad_report["complete_authoritative"] is True
             assert bad_report["complete"] is False
     finally:
         await cache.stop()
@@ -1304,7 +1305,8 @@ async def test_local_inventory_rejects_conflicting_qualified_hostnames_and_accep
         await cache.crawl(resolver)
         bad_report = await inventory(bound.request, local_only=True)
         assert bad_report["complete"] is False
-        assert bad_report["sources"]["worktrees"]["diagnostic"] == "execution_identity_mismatch"
+        assert bad_report["complete_authoritative"] is True
+        assert bad_report["sources"]["worktrees"]["legacy_diagnostic"] == "execution_identity_mismatch"
     finally:
         await cache.stop()
 

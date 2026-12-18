@@ -28,7 +28,7 @@ without changing that effort's custody, lifecycle or rollout gates.
 
 | Participant | Role in this effort | Reached via |
 |---|---|---|
-| Reporting author | Owns both slices, validation and source PRs | #16765 |
+| Reporting author | Owns the reporting and feed slices, verification and source PRs | #16765 |
 | Existing Bridge and Worktrees owners | Retain transport, discovery and roster custody | #13811, #16678 and #16760 |
 
 ## Coordination
@@ -90,15 +90,21 @@ any deployment or adoption claim from source completion.
 ### Phase 2 - Live freshness and liveness updates
 
 - [x] Write the [hub/feed design note](push-contract.md), covering authoritative producer, event identity, initial state, transitions, expiry, reconnect, gaps and mixed versions.
-- [ ] Deliver the reviewed subscription contract without recurring SSH sweeps or changes to transport custody.
+- [x] Deliver the reviewed subscription contract without recurring SSH sweeps or changes to transport custody. #16774
+
+### Phase 3 - Qualify the reporting boundary
+
+- [ ] Keep local inventory-only sources advisory for negotiated coverage without discarding their cached rows or waiving strict exact absence checks.
+- [ ] Distinguish a live host wrapper without native identity from an identified conversation with unconfirmed activity; keep an unknown workspace unassigned.
 
 ## Validation Plan
 
 - [x] Fake-clock tests cover structurally complete but expired observations, overdue in-flight refreshes, failed refreshes and independent source budgets. #16768
 - [x] Composed home/peer tests cover advisory degradation, reachable partial and legacy peers, known versus unknown last-seen evidence, and all-unreachable fleets. #16768
 - [x] Verify ordinary JSON/text consumers distinguish absence from unknown and do not duplicate unreachable hosts across fleet results. #16768
-- [ ] Drive expiry, publication, reconnect and version skew through the existing feed boundary; demonstrate no SSH probes are triggered by subscription.
-- [ ] Both code slices pass the affected tests, contract checks and the repository's required source review and CI before merge.
+- [x] Drive expiry, publication, reconnect and version skew through the existing feed boundary; demonstrate no SSH probes are triggered by subscription. #16774
+- [x] The original reporting and feed slices passed affected tests, review and required CI before merge. #16768, #16774
+- [ ] Test absent and cached inventory-only sources across negotiated and strict readers, and anonymous Host rows across the fleet fold; verify the promoted correction on the selected runtime.
 
 ## Proposal
 

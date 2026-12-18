@@ -5,14 +5,20 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
+import re
 import subprocess
 import time
+import uuid
 from collections.abc import Callable
 from typing import Any
 
 from yaml import YAMLError
 
-from . import checkout_hydration_auto, config as cfg, output, session_liveness, sessions, tracking
+from . import activity, checkout_hydration_auto, output, session_liveness, sessions, tracking
+from . import config as cfg
+
+_LAUNCH_LOG_TAIL_BYTES = 64 * 1024
 
 
 def wait_timeout(value: str) -> float:
@@ -80,11 +86,52 @@ def _observe(result: dict[str, Any], bindings: dict[Any, Any]) -> dict[str, Any]
         return observation
 
 
+def _launch_exit(worktree: str, launch_id: str) -> int | None:
+    try:
+        with activity.log_path().open("rb") as stream:
+            end = stream.seek(0, os.SEEK_END)
+            start = max(0, end - _LAUNCH_LOG_TAIL_BYTES)
+            stream.seek(start)
+            data = stream.read(end - start)
+    except (OSError, ValueError):
+        return None
+    if start:
+        data = data.partition(b"\n")[2]
+    key = launch_id.encode("ascii")
+    exits = []
+    for line in data.split(b"\n")[:-1]:
+        if key not in line:
+            continue
+        try:
+            row = json.loads(line)
+        except (UnicodeError, ValueError):
+            continue
+        if isinstance(row, dict) and (
+            row.get("event"), row.get("source"), row.get("worktree_id"), row.get("launch_id")
+        ) == ("pane_exited", "launcher", worktree, launch_id):
+            exits.append(row.get("exit_code"))
+    if len(exits) != 1:
+        return None
+    raw = exits[0]
+    if isinstance(raw, str) and re.fullmatch(r"-?[0-9]{1,10}", raw):
+        raw = int(raw)
+    if type(raw) is int and raw != 0 and -(2**31) <= raw < 2**32:
+        return raw
+    return None
+
+
+def launch_environment(target: dict[str, Any], env: dict[str, str]) -> dict[str, str]:
+    if not (launch_id := target.get("launch_exit_observation_id")):
+        return env
+    return {**env, "WORKTREE_LAUNCH_ID": launch_id}
+
+
 def run(args: argparse.Namespace, operation: Callable[[dict[str, Any]], int]) -> int:
     timeout = getattr(args, "wait_session_timeout", 0.0) or 0.0
     if not math.isfinite(timeout) or timeout < 0:
         return output._json_error("--wait-session-timeout must be finite and nonnegative", 2)
-    target: dict[str, Any] = {}
+    launch_id = uuid.uuid4().hex if timeout and not getattr(args, "anchor", False) else None
+    target: dict[str, Any] = {"launch_exit_observation_id": launch_id} if launch_id else {}
     with output.capture_json_output() as captured, output.stdout_to_stderr():
         # Common entry: a dehydrated target is recreated before any policy or CWD use.
         if (refused := checkout_hydration_auto.embody_error(args)) is not None:
@@ -92,6 +139,7 @@ def run(args: argparse.Namespace, operation: Callable[[dict[str, Any]], int]) ->
         else:
             rc = operation(target)
     result = json.loads(captured.getvalue())
+    target.pop("launch_exit_observation_id", None)
     result = {**target, **result}
     result.setdefault("ok", rc == 0)
     if isinstance(result.get("worktree"), dict):
@@ -106,7 +154,7 @@ def run(args: argparse.Namespace, operation: Callable[[dict[str, Any]], int]) ->
         "attempted" if result.get("launch_attempted") else "not-started"
     )
     state = "not-started" if action == "not-started" else "launch-failed" if rc else "dry-run"
-    receipt = {"embody_receipt": {"schema": "agent-worktrees.embody", "version": 1,
+    receipt: dict[str, Any] = {"embody_receipt": {"schema": "agent-worktrees.embody", "version": 1,
                                  "supports_wait_session": True},
                "launch_action": action, "state": state,
                "session_id": None, "session_verified": False,
@@ -115,12 +163,30 @@ def run(args: argparse.Namespace, operation: Callable[[dict[str, Any]], int]) ->
     if action in ("reuse", "resume", "create"):
         deadline = time.monotonic() + (timeout if not rc else 0)
         bindings: dict[Any, Any] = {}
+        next_exit_read = 0.0
         while True:
             receipt.update(_observe(result, bindings))
             if receipt["session_verified"]:
                 if timeout and not rc:
                     receipt["session_wait"] = "confirmed"
                 break
+            remaining = deadline - time.monotonic()
+            if (
+                timeout and not rc and action in {"resume", "create"}
+                and launch_id and result.get("worktree_id") and not result.get("anchor")
+                and (remaining <= 0 or time.monotonic() >= next_exit_read)
+            ):
+                code = _launch_exit(result["worktree_id"], launch_id)
+                next_exit_read = time.monotonic() + 1.0
+                if code is not None:
+                    path = str(activity.log_path())
+                    receipt.update(
+                        state="launch-failed", session_wait="exited",
+                        session_reason="launch-exited", exit_code=code, launch_log_path=path,
+                    )
+                    result.update(ok=False, error=f"Launch exited with code {code}. See {path}.")
+                    rc = code if 1 <= code <= 255 else 4
+                    break
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 if timeout and not rc:

@@ -92,8 +92,7 @@ test("extension no longer re-delivers the awareness nudge from in-memory module 
     join(plugin, "extensions", "context-handoff", "extension.mjs"),
     "utf8",
   );
-  // The fresh-session awareness message moved to the static, naturally
-  // idempotent session-guidance file (scripts/emit-guidance.*) so a
+  // The fresh-session awareness message lives in a native plugin rule so a
   // mid-session extension re-fork (reconnect/reload) can never replay it --
   // see efforts/active/context-handoff-overhaul's journal for the incident
   // (a reload replayed this nudge and raced the skill registry, producing a
@@ -547,18 +546,25 @@ test("quiescing owned background work is required before composing, in every sur
   assert.match(triggerDesc, /unless neither is safe/i);
   assert.match(triggerDesc, /this exception never applies to schedules/i);
 
-  // The always-on sessionStart ambient guidance (emit-guidance.sh/.ps1) is
-  // read even when the context-handoff extension itself never registers --
-  // it must at least point at quiescing, not just syncing.
-  const emitSh = readFileSync(
-    join(plugin, "scripts", "emit-guidance.sh"),
-    "utf8",
-  );
-  const emitPs1 = readFileSync(
-    join(plugin, "scripts", "emit-guidance.ps1"),
-    "utf8",
-  );
-  for (const emitSource of [emitSh, emitPs1]) {
-    assert.match(emitSource, /quiesce/i);
-  }
+  assert.match(fallback, /alwaysApply: true/);
+  assert.match(fallback, /ask first for turn-end follow-ups unless pre-authorized/);
+  assert.match(fallback, /`trigger_handoff` directly for required pressure/);
+  assert.match(fallback, /Transfer is not completion/);
+  assert.match(fallback, /default `manual-only` stores a seed, never manages processes/);
+});
+
+test("fresh sessions discover native-first continuity without a startup file or extension nudge", () => {
+  const awareness = readFileSync(join(plugin, "rules", "awareness.mdc"), "utf8");
+  const manifest = JSON.parse(readFileSync(join(plugin, "plugin.json"), "utf8"));
+  assert.equal(manifest.hooks, undefined);
+  assert.equal(manifest.sessionContext, undefined);
+  assert.match(awareness, /^---\r?\ndescription: .+\r?\nalwaysApply: true\r?\n---/);
+  assert.match(awareness, /\[owner: context-handoff\].*available from turn one/);
+  assert.match(awareness, /all four tools are present without explicit false/);
+  assert.match(awareness, /Unknown metadata does not prove unavailability/);
+  assertOrdered(awareness, "current-owner `session_artifacts`", "terminal `new_context`",
+    "checkpoint before native rollover");
+  assert.match(awareness, /authority and limits, holds, obligations and one next action/);
+  assert.match(awareness, /only `auto` arms cutover/);
+  assert.doesNotMatch(awareness, /session-guidance\.instructions\.md/);
 });

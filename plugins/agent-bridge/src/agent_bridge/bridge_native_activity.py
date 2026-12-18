@@ -83,5 +83,6 @@ def unlisted_live_candidate(row: dict[str, Any]) -> dict[str, Any] | None:
         "project": row.get("project"),
         "handle": row["handle"],
         "worktree_id": row.get("worktree_id"),
+        "hosting": row.get("hosting"),
         "activity_reason": row.get("activity_reason") or "native_process_unconfirmed",
     }

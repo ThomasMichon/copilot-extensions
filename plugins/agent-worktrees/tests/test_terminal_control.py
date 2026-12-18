@@ -597,7 +597,7 @@ def test_review_regressions_election_empty_args_association_coalescing_and_budge
 
     def slow_spawn_runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         stage_calls.append(list(argv))
-        if argv[1:3] == ["cli", "spawn"]:
+        if argv[1:4] == ["cli", "--no-auto-start", "spawn"]:
             time.sleep(0.22)
             return subprocess.CompletedProcess(argv, 0, "88\n", "")
         return subprocess.CompletedProcess(argv, 0, "", "")
@@ -988,7 +988,7 @@ def test_review_round3_keyed_close_knowledge_sibling_and_incarnation_parity(
     fake_bin.write_text("stub", encoding="utf-8")
 
     def _inc_runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        if argv[1:3] == ["cli", "spawn"]:
+        if argv[1:4] == ["cli", "--no-auto-start", "spawn"]:
             return subprocess.CompletedProcess(argv, 0, "55\n", "")
         if "list" in argv:
             return subprocess.CompletedProcess(
