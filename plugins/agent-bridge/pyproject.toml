@@ -25,7 +25,7 @@ dependencies = [
     "fastapi>=0.141.1",
     # fastapi==0.165.1 calls _logs.get_logger() with 3 positional args in
     # fastapi/telemetry/_asgi.py:332, which crashes with TypeError/HTTP 500
-    # under opentelemetry-api==1.46.0 (gim-home/odsp-web-harness#2591).
+    # under opentelemetry-api==1.46.0.
     "opentelemetry-api>=1.44.0,<1.46.0",
     # Plain uvicorn (not the [standard] extra) so the HTTP path stays pure
     # Python (h11) on every platform. agent-bridge serves low-traffic localhost
