@@ -69,17 +69,21 @@ in one step, run your harness update command:
 <your-harness> update
 ```
 
-If you have not adopted a harness repository, run:
+If you have not adopted a harness repository (Worktree Manager alone), run:
 
 ```bash
-worktree-manager update
+worktree-manager update --target worktree-manager
 ```
 
 `copilot plugin update` refreshes skills and hooks only; it does **not** update
-installed Python runtimes or background services. If a command or launcher is
-damaged, you can safely re-run the Install bootstrap command above (without
-`-ForceNewFootprint` / `--force-new-footprint`) to repair the installation
-while preserving your configuration and data.
+installed Python runtimes or background services. On a machine already using
+the **new** layout (`~/.copilot-extensions/install-footprint` set to `new`),
+if a command or launcher is damaged, you can safely re-run the Install
+bootstrap command above without `-ForceNewFootprint` / `--force-new-footprint`
+to repair the installation while preserving your configuration and data. On a
+legacy (`~/.<app>/`) machine, use the legacy Worktree Manager bootstrap
+(`worktree-manager/bootstrap.{sh,ps1}`) instead—enabling the new selector does
+not migrate existing legacy state.
 
 ### Migrate an existing legacy (`~/.<app>/`) machine
 
@@ -90,16 +94,20 @@ in place **without stopping SSH or active Copilot sessions**:
 # 1. Check readiness (read-only) and clear any reported blockers
 worktree-manager footprint migrate --plan
 
-# 2. Run the migration in the background (pass --owner-session <id> outside a Copilot session)
+# 2. Prepare writers per the migration runbook (for example, verify Bridge has
+#    no hosted sessions before stopping it; --plan can report ready while writers run)
+
+# 3. Run the migration in the background (pass --owner-session <id> outside a Copilot session)
 worktree-manager footprint migrate --apply --detach
 
-# 3. Monitor progress until outcome is "applied"
+# 4. Monitor progress until outcome is "applied"
 worktree-manager footprint migrate --status
 ```
 
 Forward migration installs compatibility shims so Copilot sessions started
 before the switch keep working, and retains a rollback journal so you can
-return to the legacy layout with `worktree-manager footprint migrate --rollback --detach`.
+return to the legacy layout with `worktree-manager footprint migrate --rollback --detach`
+(pass `--owner-session <id>` outside a Copilot session).
 See [Migrating an existing machine to the new application footprint](docs/footprint-migration.md)
 for the complete step-by-step runbook.
 
