@@ -163,6 +163,38 @@ async def test_no_rpc_frame_is_sent_after_deadline(
 
 
 @pytest.mark.asyncio
+async def test_upstream_error_returns_before_slow_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = PersistentDecisionClient(DecisionRouterConfig())
+    stream = asyncio.StreamReader()
+    payload = b'{"id":1,"error":{"message":"upstream unavailable","data":{"kind":"unavailable"}}}'
+    stream.feed_data(f"Content-Length: {len(payload)}\r\n\r\n".encode() + payload)
+    writes: list[bytes] = []
+    client._proc = SimpleNamespace(  # type: ignore[assignment]
+        stdin=SimpleNamespace(write=writes.append, drain=lambda: asyncio.sleep(0)),
+        stdout=stream, returncode=None,
+    )
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def cleanup() -> None:
+        entered.set()
+        await release.wait()
+        client._proc = None
+
+    monkeypatch.setattr(client, "_settle_process", cleanup)
+    try:
+        with pytest.raises(DecisionRpcError, match="upstream unavailable") as error:
+            await client.ask_once(context={}, questions=[], timeout_ms=800)
+        assert error.value.kind == "unavailable"
+        await asyncio.wait_for(entered.wait(), timeout=0.5)
+        assert not client.running and len(writes) == 1
+    finally:
+        release.set()
+        await client.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("close", [False, True])
 async def test_failed_cleanup_keeps_stream_fenced_until_original_process_settles(
     monkeypatch: pytest.MonkeyPatch, close: bool,

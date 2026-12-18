@@ -284,17 +284,23 @@ class PersistentDecisionClient:
         except OSError:
             return False
 
-    async def _cleanup_process_locked(self) -> None:
+    def _start_cleanup_locked(self) -> asyncio.Task[None] | None:
         task = self._cleanup_task
         if task is None or (task.done() and (task.cancelled() or task.exception() is not None)):
             if self._proc is None:
                 self._cleanup_task = None
-                return
+                return None
             task = asyncio.create_task(self._settle_process(), name="bridge-decision-cleanup")
             # A request cancellation may leave the cleanup awaiting the child.
             # Observe any failure even if no other request comes to collect it.
             task.add_done_callback(lambda completed: None if completed.cancelled() else completed.exception())
             self._cleanup_task = task
+        return task
+
+    async def _cleanup_process_locked(self) -> None:
+        task = self._start_cleanup_locked()
+        if task is None:
+            return
         await asyncio.shield(task)
         self._cleanup_task = None
 
@@ -445,6 +451,12 @@ class PersistentDecisionClient:
                 raise DecisionRpcError("Single-attempt decision exceeded its deadline", kind="timeout")
             return seconds
 
+        async def settle() -> None:
+            if admission_deadline is None:
+                await self._cleanup_process_locked()
+            else:
+                self._start_cleanup_locked()
+
         remaining()
         proc = await self._ensure_started_locked()
         if proc.stdin is None or proc.stdout is None:
@@ -460,10 +472,10 @@ class PersistentDecisionClient:
             proc.stdin.write(frame)
             await asyncio.wait_for(proc.stdin.drain(), timeout=min(5.0, write_budget))
         except asyncio.CancelledError:
-            await self._cleanup_process_locked()
+            await settle()
             raise
         except (OSError, asyncio.TimeoutError, TimeoutError) as exc:
-            await self._cleanup_process_locked()
+            await settle()
             raise DecisionRpcError(
                 f"Failed writing to decision server: {exc}", kind="unavailable"
             ) from exc
@@ -511,7 +523,7 @@ class PersistentDecisionClient:
                 "unavailable",
                 "upstreamProtocol",
             }:
-                await self._cleanup_process_locked()
+                await settle()
             raise
 
     async def call_rpc(
