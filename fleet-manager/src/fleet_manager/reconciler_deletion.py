@@ -6,7 +6,7 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from .node_journal import NodeJournal
-from .planning import PlanError, digest, identifier
+from .planning import PlanError, canonical, digest, identifier
 from .reconciler_approvals import delete_operation_id
 from .reconciler_journal import (
     build_terminal_receipt,
@@ -18,6 +18,7 @@ from .reconciler_journal import (
     recover_prior_operation,
 )
 from .reconciler_models import (
+    CutoverCheckpoint,
     GatewayRouteAdapter,
     KomodoConvergeError,
     KomodoConvergenceAdapter,
@@ -26,11 +27,108 @@ from .reconciler_models import (
     ReconcileState,
     ServiceReconcileOutcome,
 )
-from .reconciler_staging import resolve_candidate_route_id_for_cleanup
+from .reconciler_staging import (
+    MAX_EXTERNAL_EVIDENCE_BYTES,
+    resolve_candidate_route_id_for_cleanup,
+)
 
 MAX_DELETE_WORKLOADS_PER_INTENT = 250
+MAX_PREDECESSOR_DRAIN_ATTEMPTS = 3
 
-__all__ = ["process_pending_retirements", "reconcile_deletion"]
+__all__ = [
+    "MAX_DELETE_WORKLOADS_PER_INTENT",
+    "MAX_PREDECESSOR_DRAIN_ATTEMPTS",
+    "execute_predecessor_drain_cutoff",
+    "process_pending_retirements",
+    "reconcile_deletion",
+]
+
+
+def _build_delete_effect(
+    *,
+    service_name: str,
+    machine: str,
+    resource: str,
+    generation: int,
+    targets: list[tuple[str | None, str | None]],
+    slot: str | None,
+    path_prefix: str | None,
+) -> dict[str, Any]:
+    return {
+        "action": "delete",
+        "service_name": service_name,
+        "machine": machine,
+        "resource": resource,
+        "generation": generation,
+        "workloads": [{"workload_id": wid, "stack_id": sid} for wid, sid in targets],
+        "slot": slot,
+        "path_prefix": path_prefix,
+        "preserve_volumes": True,
+        "disable_auto_update": True,
+    }
+
+
+def _select_bounded_delete_batch(
+    remaining: list[tuple[str | None, str | None]],
+    *,
+    service_name: str,
+    machine: str,
+    resource: str,
+    generation: int,
+    slot: str | None,
+    path_prefix: str | None,
+) -> tuple[list[tuple[str | None, str | None]], dict[str, Any], bool]:
+    """Select the largest prefix of targets whose complete canonical delete effect fits 65,536 bytes."""
+    limit = min(len(remaining), MAX_DELETE_WORKLOADS_PER_INTENT)
+    if limit == 0:
+        effect = _build_delete_effect(
+            service_name=service_name,
+            machine=machine,
+            resource=resource,
+            generation=generation,
+            targets=[],
+            slot=slot,
+            path_prefix=path_prefix,
+        )
+        return ([], effect, False)
+
+    def _fits(count: int) -> dict[str, Any] | None:
+        effect = _build_delete_effect(
+            service_name=service_name,
+            machine=machine,
+            resource=resource,
+            generation=generation,
+            targets=remaining[:count],
+            slot=slot,
+            path_prefix=path_prefix,
+        )
+        try:
+            encoded = canonical(effect)
+        except PlanError:
+            return None
+        return effect if len(encoded) <= MAX_EXTERNAL_EVIDENCE_BYTES else None
+
+    full_effect = _fits(limit)
+    if full_effect is not None:
+        return (remaining[:limit], full_effect, limit < len(remaining))
+
+    lo, hi = 1, limit
+    best_count = 0
+    best_effect: dict[str, Any] | None = None
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        candidate = _fits(mid)
+        if candidate is not None:
+            best_count = mid
+            best_effect = candidate
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    if best_effect is None or best_count == 0:
+        raise PlanError(
+            f"single delete target journal evidence exceeds {MAX_EXTERNAL_EVIDENCE_BYTES}-byte limit"
+        )
+    return (remaining[:best_count], best_effect, best_count < len(remaining))
 
 
 def reconcile_deletion(
@@ -128,7 +226,9 @@ def reconcile_deletion(
         identifier(machine, "delete target machine")
         physical_resource_id(machine, service_name)
 
-    journals: dict[str, tuple[NodeJournal, str, int, list[tuple[str | None, str | None]]]] = {}
+    journals: dict[
+        str, tuple[NodeJournal, str, int, list[tuple[str | None, str | None]], dict[str, Any] | None]
+    ] = {}
     recovered_any = False
     has_remaining_delete_batches = False
     for machine in target_machines:
@@ -176,37 +276,31 @@ def reconcile_deletion(
                 continue
             seen_machine_targets.add((wid, sid))
             remaining_for_machine.append((wid, sid))
+        batch, delete_effect_pre, machine_has_more = _select_bounded_delete_batch(
+            remaining_for_machine,
+            service_name=service_name,
+            machine=machine,
+            resource=resource,
+            generation=rec.prior_generation + 1,
+            slot=slot,
+            path_prefix=path_prefix,
+        )
         journals[machine] = (
             journal,
             resource,
             rec.prior_generation,
-            remaining_for_machine[:MAX_DELETE_WORKLOADS_PER_INTENT],
+            batch,
+            delete_effect_pre if batch else None,
         )
-        if len(remaining_for_machine) > MAX_DELETE_WORKLOADS_PER_INTENT:
+        if machine_has_more:
             has_remaining_delete_batches = True
 
     fenced_intents: list[tuple[NodeJournal, Any, str, int]] = []
     for machine in target_machines:
-        journal, resource, prior_gen, remaining_for_machine = journals[machine]
-        if not remaining_for_machine:
+        journal, resource, prior_gen, remaining_for_machine, delete_effect = journals[machine]
+        if not remaining_for_machine or delete_effect is None:
             continue
         next_gen = prior_gen + 1
-        workloads = [
-            {"workload_id": wid, "stack_id": sid}
-            for wid, sid in remaining_for_machine
-        ]
-        delete_effect: dict[str, Any] = {
-            "action": "delete",
-            "service_name": service_name,
-            "machine": machine,
-            "resource": resource,
-            "generation": next_gen,
-            "workloads": workloads,
-            "slot": slot,
-            "path_prefix": path_prefix,
-            "preserve_volumes": True,
-            "disable_auto_update": True,
-        }
         dep_digest = digest(delete_effect)
         op_id = delete_operation_id(service_name, generation=next_gen, deployment_digest=dep_digest)
         intent = intent_from_dict(
@@ -250,7 +344,7 @@ def reconcile_deletion(
         gateway.unroute_service(service_name, slot=slot, path_prefix=path_prefix)
         seen_stops: set[tuple[str, str | None, str | None]] = set()
         for machine in target_machines:
-            _journal, resource, _prior_gen, remaining_for_machine = journals[machine]
+            _journal, resource, _prior_gen, remaining_for_machine, _effect = journals[machine]
             for wid, sid in remaining_for_machine:
                 stop_key = (machine, wid, sid)
                 if stop_key in seen_stops:
@@ -368,3 +462,159 @@ def process_pending_retirements(
         state.pending_retirements = remaining
         persist_state()
     return tuple(completed)
+
+
+def execute_predecessor_drain_cutoff(
+    current: CutoverCheckpoint,
+    *,
+    pending: PendingRetirement | None,
+    state: ReconcileState,
+    gateway: GatewayRouteAdapter,
+    komodo: KomodoConvergenceAdapter,
+    host_states: Mapping[str, str],
+    route_matches: Callable[[Any, CutoverCheckpoint], bool],
+    sync_release_floor: Callable[[], None],
+    persist_state: Callable[[], None],
+    resumed_from_phase: str | None,
+    recovered_from_unknown: bool,
+) -> tuple[CutoverCheckpoint, bool, ServiceReconcileOutcome | None]:
+    """Enforce bounded drain handoff budget; on expiry apply exact-target cutoff with exclusive-writer check.
+
+    Returns ``(updated_checkpoint, predecessor_already_stopped, blocker_outcome)``.
+    When ``blocker_outcome`` is ``None``, the caller may transition to ``drained_predecessor``
+    and commit the healthy incoming generation.
+    """
+    next_attempts = current.drain_timeout_attempts + 1
+    updated = CutoverCheckpoint(**{**current.as_dict(), "drain_timeout_attempts": next_attempts})
+    if next_attempts < MAX_PREDECESSOR_DRAIN_ATTEMPTS:
+        state.active_cutovers[updated.service_name] = updated
+        sync_release_floor()
+        persist_state()
+        return (
+            updated,
+            False,
+            ServiceReconcileOutcome(
+                service_name=updated.service_name,
+                machine=updated.machine,
+                action="converge",
+                status="recovery_pending",
+                generation=updated.generation,
+                image=updated.image,
+                workload_id=updated.candidate_workload_id,
+                candidate_route_id=updated.candidate_route_id,
+                serving_route_id=updated.serving_route_id,
+                recovered_from_unknown=recovered_from_unknown,
+                resumed_from_phase=resumed_from_phase or updated.phase,
+                reason="predecessor-drain-timeout-checkpoint-retained",
+            ),
+        )
+
+    # Budget expired: recheck authoritative serving route before applying exact-target cutoff.
+    try:
+        live_route = gateway.inspect_serving_route(
+            updated.service_name,
+            slot=updated.slot,
+            path_prefix=updated.path_prefix,
+        )
+    except (KomodoTimeoutError, TimeoutError):
+        state.active_cutovers[updated.service_name] = updated
+        sync_release_floor()
+        persist_state()
+        return (
+            updated,
+            False,
+            ServiceReconcileOutcome(
+                service_name=updated.service_name,
+                machine=updated.machine,
+                action="converge",
+                status="recovery_pending",
+                generation=updated.generation,
+                image=updated.image,
+                workload_id=updated.candidate_workload_id,
+                candidate_route_id=updated.candidate_route_id,
+                serving_route_id=updated.serving_route_id,
+                recovered_from_unknown=recovered_from_unknown,
+                resumed_from_phase=resumed_from_phase or updated.phase,
+                reason="predecessor-forced-cutoff-route-readback-timeout",
+            ),
+        )
+    if not live_route.readback_authoritative or not route_matches(live_route, updated):
+        state.active_cutovers[updated.service_name] = updated
+        sync_release_floor()
+        persist_state()
+        return (
+            updated,
+            False,
+            ServiceReconcileOutcome(
+                service_name=updated.service_name,
+                machine=updated.machine,
+                action="converge",
+                status="recovery_pending",
+                generation=updated.generation,
+                image=updated.image,
+                workload_id=updated.candidate_workload_id,
+                candidate_route_id=updated.candidate_route_id,
+                serving_route_id=updated.serving_route_id,
+                recovered_from_unknown=recovered_from_unknown,
+                resumed_from_phase=resumed_from_phase or updated.phase,
+                reason="predecessor-forced-cutoff-serving-ownership-unconfirmed",
+            ),
+        )
+
+    if pending is None:
+        return (updated, True, None)
+
+    if host_states.get(pending.machine) != "reachable":
+        state.active_cutovers[updated.service_name] = updated
+        sync_release_floor()
+        persist_state()
+        return (
+            updated,
+            False,
+            ServiceReconcileOutcome(
+                service_name=updated.service_name,
+                machine=updated.machine,
+                action="converge",
+                status="recovery_pending",
+                generation=updated.generation,
+                image=updated.image,
+                workload_id=updated.candidate_workload_id,
+                candidate_route_id=updated.candidate_route_id,
+                serving_route_id=updated.serving_route_id,
+                recovered_from_unknown=recovered_from_unknown,
+                resumed_from_phase=resumed_from_phase or updated.phase,
+                reason="predecessor-forced-cutoff-pending-exclusive-writer",
+            ),
+        )
+    try:
+        komodo.stop_service(
+            updated.service_name,
+            machine=pending.machine,
+            resource=physical_resource_id(pending.machine, updated.service_name),
+            preserve_volumes=True,
+            workload_id=pending.workload_id,
+            stack_id=pending.stack_id,
+        )
+    except (KomodoTimeoutError, TimeoutError, KomodoConvergeError):
+        state.active_cutovers[updated.service_name] = updated
+        sync_release_floor()
+        persist_state()
+        return (
+            updated,
+            False,
+            ServiceReconcileOutcome(
+                service_name=updated.service_name,
+                machine=updated.machine,
+                action="converge",
+                status="recovery_pending",
+                generation=updated.generation,
+                image=updated.image,
+                workload_id=updated.candidate_workload_id,
+                candidate_route_id=updated.candidate_route_id,
+                serving_route_id=updated.serving_route_id,
+                recovered_from_unknown=recovered_from_unknown,
+                resumed_from_phase=resumed_from_phase or updated.phase,
+                reason="predecessor-forced-cutoff-pending-exclusive-writer",
+            ),
+        )
+    return (updated, True, None)

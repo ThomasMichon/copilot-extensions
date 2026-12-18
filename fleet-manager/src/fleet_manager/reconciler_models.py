@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
 from collections.abc import Mapping
@@ -11,7 +12,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from .admission_policy import validate_compiled_manifest
-from .planning import MAX_ITEMS, MAX_PLAN_BYTES, PlanError, canonical, digest, record
+from .planning import MAX_ITEMS, MAX_PLAN_BYTES, PlanError, canonical, record
 from .reconciler_approvals import (
     EXPLICIT_APPROVALS_SCHEMA, EXPLICIT_APPROVALS_VERSION,
     ROLLBACK_APPROVAL_SCHEMA, ROLLBACK_APPROVAL_VERSION,
@@ -450,10 +451,13 @@ class CutoverCheckpoint:
     teardown_pending: bool = False
     external_exposure: dict[str, Any] | None = None
     staging_key: str = ""
+    drain_timeout_attempts: int = 0
 
     def __post_init__(self) -> None:
         if self.phase not in CUTOVER_PHASES:
             raise PlanError(f"unsupported cutover phase: {self.phase}")
+        if self.drain_timeout_attempts < 0:
+            raise PlanError("drain_timeout_attempts must be non-negative")
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -485,6 +489,7 @@ class CutoverCheckpoint:
             "teardown_pending": self.teardown_pending,
             "external_exposure": copy.deepcopy(self.external_exposure),
             "staging_key": self.staging_key,
+            "drain_timeout_attempts": self.drain_timeout_attempts,
         }
 
     @classmethod
@@ -518,6 +523,7 @@ class CutoverCheckpoint:
             teardown_pending=bool(raw.get("teardown_pending", False)),
             external_exposure=_load_optional_external_exposure(raw.get("external_exposure")),
             staging_key=str(raw.get("staging_key", "")),
+            drain_timeout_attempts=int(raw.get("drain_timeout_attempts", 0)),
         )
 
 
@@ -534,23 +540,17 @@ class PendingRetirement:
 
     def as_dict(self) -> dict[str, Any]:
         return {
-            "service_name": self.service_name,
-            "machine": self.machine,
-            "workload_id": self.workload_id,
-            "stack_id": self.stack_id,
-            "generation": self.generation,
-            "route_id": self.route_id,
+            "service_name": self.service_name, "machine": self.machine,
+            "workload_id": self.workload_id, "stack_id": self.stack_id,
+            "generation": self.generation, "route_id": self.route_id,
         }
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> PendingRetirement:
         return cls(
-            service_name=str(raw["service_name"]),
-            machine=str(raw["machine"]),
-            workload_id=str(raw["workload_id"]),
-            stack_id=str(raw["stack_id"]) if raw.get("stack_id") is not None else None,
-            generation=int(raw["generation"]) if raw.get("generation") is not None else None,
-            route_id=str(raw["route_id"]) if raw.get("route_id") is not None else None,
+            service_name=str(raw["service_name"]), machine=str(raw["machine"]),
+            workload_id=str(raw["workload_id"]), stack_id=_opt_str(raw, "stack_id"),
+            generation=_opt_int(raw, "generation"), route_id=_opt_str(raw, "route_id"),
         )
 
 
@@ -769,21 +769,30 @@ class ServiceReconcileOutcome:
 
     def as_dict(self) -> dict[str, Any]:
         return {
-            "service_name": self.service_name,
-            "machine": self.machine,
-            "action": self.action,
-            "status": self.status,
-            "generation": self.generation,
-            "image": self.image,
-            "workload_id": self.workload_id,
-            "candidate_route_id": self.candidate_route_id,
-            "serving_route_id": self.serving_route_id,
+            "service_name": self.service_name, "machine": self.machine,
+            "action": self.action, "status": self.status, "generation": self.generation,
+            "image": self.image, "workload_id": self.workload_id,
+            "candidate_route_id": self.candidate_route_id, "serving_route_id": self.serving_route_id,
             "recovered_from_unknown": self.recovered_from_unknown,
             "resumed_from_phase": self.resumed_from_phase,
             "volumes_preserved": self.volumes_preserved,
-            "volumes_deleted": self.volumes_deleted,
-            "reason": self.reason,
+            "volumes_deleted": self.volumes_deleted, "reason": self.reason,
         }
+
+
+def _canonical_reconcile_report(payload: Mapping[str, Any]) -> bytes:
+    """Serialize reconcile reports with reconcile-specific observed-service bounds."""
+    canonical({k: v for k, v in payload.items() if k not in ("outcomes", "last_known_good")}, output=True)
+    _validate_observed_mapping(payload["last_known_good"], label="last_known_good")
+    raw_outcomes = payload["outcomes"]
+    if not isinstance(raw_outcomes, list) or len(raw_outcomes) > MAX_OBSERVED_SERVICES:
+        raise PlanError("reconcile report outcomes exceed bounds")
+    for item in raw_outcomes:
+        canonical(item, output=True)
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    if len(raw) > MAX_PLAN_BYTES:
+        raise PlanError("reconcile report exceeds byte limit")
+    return raw
 
 
 @dataclass(frozen=True)
@@ -806,24 +815,17 @@ class ReconcileReport:
 
     def as_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
-            "schema": RECONCILE_REPORT_SCHEMA,
-            "version": RECONCILE_REPORT_VERSION,
-            "status": self.status,
-            "fleet_name": self.fleet_name,
-            "release_id": self.release_id,
-            "release_sha256": self.release_sha256,
-            "release_floor_sha256": self.release_floor_sha256,
-            "source_revision": self.source_revision,
-            "candidate_digest": self.candidate_digest,
-            "dry_run": self.dry_run,
-            "admission_status": self.admission_status,
-            "host_states": dict(sorted(self.host_states.items())),
+            "schema": RECONCILE_REPORT_SCHEMA, "version": RECONCILE_REPORT_VERSION,
+            "status": self.status, "fleet_name": self.fleet_name,
+            "release_id": self.release_id, "release_sha256": self.release_sha256,
+            "release_floor_sha256": self.release_floor_sha256, "source_revision": self.source_revision,
+            "candidate_digest": self.candidate_digest, "dry_run": self.dry_run,
+            "admission_status": self.admission_status, "host_states": dict(sorted(self.host_states.items())),
             "outcomes": [item.as_dict() for item in self.outcomes],
-            "last_known_good": copy.deepcopy(self.last_known_good),
-            "reason": self.reason,
+            "last_known_good": copy.deepcopy(self.last_known_good), "reason": self.reason,
         }
-        payload["canonical_digest"] = digest(payload, output=True)
-        canonical(payload, output=True)
+        payload["canonical_digest"] = hashlib.sha256(_canonical_reconcile_report(payload)).hexdigest()
+        _canonical_reconcile_report(payload)
         return payload
 
 

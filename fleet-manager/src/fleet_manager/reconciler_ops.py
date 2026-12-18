@@ -16,7 +16,11 @@ from .reconciler_approvals import (
     topological_service_order,
     vault_grants_for_service,
 )
-from .reconciler_deletion import process_pending_retirements, reconcile_deletion
+from .reconciler_deletion import (
+    execute_predecessor_drain_cutoff,
+    process_pending_retirements,
+    reconcile_deletion,
+)
 from .reconciler_journal import (
     RecoveryOutcome,
     physical_resource_id,
@@ -694,7 +698,10 @@ def complete_cutover_from_checkpoint(
         _sync_release_floor_for_activation()
         persist_state()
 
+    forced_cutoff_reason: str | None = None
     if current.phase == "flipped_serving":
+        pending = _projected_predecessor_retirement()
+        predecessor_stopped = False
         try:
             gateway.drain_and_fence_predecessor(
                 current.service_name,
@@ -702,25 +709,23 @@ def complete_cutover_from_checkpoint(
                 active_generation=current.generation,
             )
         except (KomodoTimeoutError, TimeoutError):
-            state.active_cutovers[current.service_name] = current
-            _sync_release_floor_for_activation()
-            persist_state()
-            return ServiceReconcileOutcome(
-                service_name=current.service_name,
-                machine=current.machine,
-                action="converge",
-                status="recovery_pending",
-                generation=current.generation,
-                image=current.image,
-                workload_id=current.candidate_workload_id,
-                candidate_route_id=current.candidate_route_id,
-                serving_route_id=current.serving_route_id,
+            current, predecessor_stopped, cutoff_blocker = execute_predecessor_drain_cutoff(
+                current,
+                pending=pending,
+                state=state,
+                gateway=gateway,
+                komodo=komodo,
+                host_states=host_states,
+                route_matches=route_matches_checkpoint,
+                sync_release_floor=_sync_release_floor_for_activation,
+                persist_state=persist_state,
+                resumed_from_phase=resumed_from_phase,
                 recovered_from_unknown=recovered_from_unknown,
-                resumed_from_phase=resumed_from_phase or current.phase,
-                reason="predecessor-drain-timeout-checkpoint-retained",
             )
-        pending = _projected_predecessor_retirement()
-        if pending is not None:
+            if cutoff_blocker is not None:
+                return cutoff_blocker
+            forced_cutoff_reason = "predecessor-drain-budget-expired-forced-cutoff"
+        if pending is not None and not predecessor_stopped:
             defer_retirement = False
             if host_states.get(pending.machine) == "reachable":
                 try:
@@ -795,6 +800,7 @@ def complete_cutover_from_checkpoint(
         resumed_from_phase=resumed_from_phase,
         volumes_preserved=True,
         volumes_deleted=False,
+        reason=forced_cutoff_reason,
     )
 
 

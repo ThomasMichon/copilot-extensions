@@ -987,4 +987,283 @@ def test_reconciler_257th_observed_service_persists_and_full_observed_capacity_b
     assert len(ReconcileState.load(state_path).last_known_good) == 257
 
 
+def test_reconcile_deletion_bounds_long_id_delete_effect_under_65536_bytes_across_passes(
+    tmp_path: Path,
+) -> None:
+    """Deleting 250+ long-ID workloads pre-sizes each NodeJournal delete effect <= 65,536 bytes."""
+    from fleet_manager.reconciler_models import PendingRetirement, ReconcileState
+
+    rel_v1, lock_v1, trusted, priv, pub_b64 = _make_release("v2026.12.1", seed=1)
+    rel_v2, lock_v2, _, _, _ = _make_release("v2026.12.2", seed=2, priv_key=priv, pub_b64=pub_b64)
+    empty_manifest = compile_manifest_documents(
+        _fleet_docs(release_lock=lock_v1["suite_release_sha256"], services=[])
+    )
+    with_chat = compile_manifest_documents(
+        _fleet_docs(
+            release_lock=lock_v1["suite_release_sha256"],
+            services=[_service_doc("chat", service_ref="services/chat", machine="cde-1")],
+        )
+    )
+    delete_chat = compile_manifest_documents(
+        _fleet_docs(release_lock=lock_v2["suite_release_sha256"], services=[])
+    )
+
+    state_path = tmp_path / "delete-long-ids.json"
+    events: list[str] = []
+    gw = FakeGatewayAdapter(events)
+    komodo = FakeKomodoAdapter(events, journal_dir=tmp_path)
+    engine = ReconcileEngine(
+        gateway=gw,
+        komodo=komodo,
+        journal_factory=_journal_factory(tmp_path),
+        state=_admitted_state(empty_manifest),
+        state_path=state_path,
+    )
+    assert (
+        engine.reconcile(
+            candidate_manifest=with_chat,
+            suite_release=rel_v1,
+            suite_release_lock=lock_v1,
+            trusted_public_keys=trusted,
+            source_revision=REV_2,
+        ).status
+        == "converged"
+    )
+
+    # Seed 250 pending retirements with 120+ char workload/stack IDs (~75 KB if put in one intent).
+    prefix = "chat-" + ("x" * 100)
+    engine.state.pending_retirements = [
+        PendingRetirement(
+            service_name="chat",
+            machine="cde-1",
+            workload_id=f"{prefix}-w-{i:04d}",
+            stack_id=f"{prefix}-s-{i:04d}",
+            generation=i + 10,
+        )
+        for i in range(250)
+    ]
+    engine.state.save(state_path)
+
+    # Pass 1: deletes only the largest prefix fitting <= 65,536 bytes and retains excess targets.
+    # Prevent process_pending_retirements from draining them before reconcile_deletion by invoking
+    # reconcile_deletion directly with the loaded state.
+    from fleet_manager.reconciler_deletion import reconcile_deletion
+
+    st = ReconcileState.load(state_path)
+    jf = _journal_factory(tmp_path)
+    out1 = reconcile_deletion(
+        "chat",
+        state=st,
+        prev_service=None,
+        host_states={"cde-1": "reachable"},
+        dry_run=False,
+        authority="fleet-controller",
+        principal="reconciler",
+        account="fleet",
+        gateway=gw,
+        komodo=komodo,
+        journal_factory=jf,
+        persist_state=lambda: st.save(state_path),
+    )
+    assert out1.status == "recovery_pending"
+    assert out1.reason == "delete-retirement-batch-remaining"
+    after_1 = ReconcileState.load(state_path)
+    assert 0 < len(after_1.pending_retirements) < 250
+
+    # Subsequent passes drain remaining targets cleanly without ever exceeding 65,536 bytes.
+    from functools import partial
+
+    final_out = out1
+    for _ in range(5):
+        if final_out.status == "stopped_and_unrouted":
+            break
+        st = ReconcileState.load(state_path)
+        final_out = reconcile_deletion(
+            "chat",
+            state=st,
+            prev_service=None,
+            host_states={"cde-1": "reachable"},
+            dry_run=False,
+            authority="fleet-controller",
+            principal="reconciler",
+            account="fleet",
+            gateway=gw,
+            komodo=komodo,
+            journal_factory=jf,
+            persist_state=partial(st.save, state_path),
+        )
+    assert final_out.status == "stopped_and_unrouted"
+    final_state = ReconcileState.load(state_path)
+    assert final_state.pending_retirements == []
+    assert "chat" not in final_state.last_known_good
+    assert delete_chat["service_deployments"] == {}
+
+
+def test_reconcile_report_as_dict_renders_above_513_last_known_good_entries() -> None:
+    """ReconcileReport.as_dict() serializes >513 retained LKG entries consistent with state bounds."""
+    from fleet_manager.reconciler_models import ReconcileReport, ServiceReconcileOutcome
+
+    lkg_entries = {
+        f"svc-{i:04d}": {
+            "service_name": f"svc-{i:04d}",
+            "machine": "offline-node",
+            "generation": 1,
+            "image": f"ghcr.io/example/svc-{i:04d}@sha256:{'a' * 64}",
+            "stack_id": f"stack-svc-{i:04d}",
+            "workload_id": f"svc-{i:04d}-gen-1-slot-a",
+            "serving_route_id": f"serving-svc-{i:04d}-g1",
+            "slot": f"svc-{i:04d}",
+            "path_prefix": f"/svc-{i:04d}",
+            "state_schema_version": 1,
+            "deployment_digest": "b" * 64,
+            "suite_release_sha256": "c" * 64,
+            "converge_digest": "d" * 64,
+            "external_exposure": None,
+        }
+        for i in range(520)
+    }
+    report = ReconcileReport(
+        status="converged",
+        fleet_name="test-fleet",
+        release_id="v2026.12.1",
+        release_sha256="c" * 64,
+        release_floor_sha256="c" * 64,
+        source_revision=REV_2,
+        candidate_digest="e" * 64,
+        dry_run=False,
+        admission_status="admitted",
+        host_states={"cde-1": "reachable"},
+        outcomes=(
+            ServiceReconcileOutcome(
+                service_name="chat",
+                machine="cde-1",
+                action="converge",
+                status="converged",
+                generation=1,
+            ),
+        ),
+        last_known_good=lkg_entries,
+    )
+    rendered = report.as_dict()
+    assert len(rendered["last_known_good"]) == 520
+    assert len(rendered["canonical_digest"]) == 64
+
+
+def test_reconciler_bounded_drain_timeout_budget_forces_exact_target_cutoff_across_restarts(
+    tmp_path: Path,
+) -> None:
+    """Repeated drain timeouts across controller restarts expire budget and apply exact-target cutoff."""
+    from fleet_manager.reconciler_models import KomodoTimeoutError, ReconcileState
+
+    rel_v1, lock_v1, trusted, priv, pub_b64 = _make_release("v2026.12.1", seed=1)
+    rel_v2, lock_v2, _, _, _ = _make_release("v2026.12.2", seed=2, priv_key=priv, pub_b64=pub_b64)
+    rel_v3, lock_v3, _, _, _ = _make_release("v2026.12.3", seed=3, priv_key=priv, pub_b64=pub_b64)
+    empty_m = compile_manifest_documents(
+        _fleet_docs(release_lock=lock_v1["suite_release_sha256"], services=[])
+    )
+    m_v1 = compile_manifest_documents(
+        _fleet_docs(
+            release_lock=lock_v1["suite_release_sha256"],
+            services=[_service_doc("chat", service_ref="services/chat", machine="cde-1")],
+        )
+    )
+    m_v2 = compile_manifest_documents(
+        _fleet_docs(
+            release_lock=lock_v2["suite_release_sha256"],
+            services=[_service_doc("chat", service_ref="services/chat", machine="cde-1")],
+        )
+    )
+    m_v3 = compile_manifest_documents(
+        _fleet_docs(
+            release_lock=lock_v3["suite_release_sha256"],
+            services=[_service_doc("chat", service_ref="services/chat", machine="cde-1")],
+        )
+    )
+
+    events: list[str] = []
+
+    class _AlwaysDrainTimeoutGateway(FakeGatewayAdapter):
+        def __init__(self, ev: list[str]) -> None:
+            super().__init__(ev)
+            self.fail_drain = False
+
+        def drain_and_fence_predecessor(
+            self, service_name: str, *, predecessor_generation: int | None, active_generation: int
+        ) -> None:
+            if self.fail_drain and service_name == "chat":
+                raise KomodoTimeoutError("persistent predecessor drain timeout")
+            super().drain_and_fence_predecessor(
+                service_name,
+                predecessor_generation=predecessor_generation,
+                active_generation=active_generation,
+            )
+
+    state_path = tmp_path / "drain-budget.json"
+    gw = _AlwaysDrainTimeoutGateway(events)
+    komodo = FakeKomodoAdapter(events, journal_dir=tmp_path)
+    jf = _journal_factory(tmp_path)
+
+    # Seed R1 on disk.
+    ReconcileEngine(
+        gateway=gw, komodo=komodo, journal_factory=jf,
+        state=_admitted_state(empty_m), state_path=state_path,
+    ).reconcile(
+        candidate_manifest=m_v1, suite_release=rel_v1, suite_release_lock=lock_v1,
+        trusted_public_keys=trusted, source_revision=REV_2,
+    )
+    pred_wid = ReconcileState.load(state_path).last_known_good["chat"].workload_id
+
+    # Enable persistent drain timeout and restart a fresh ReconcileEngine on every pass.
+    gw.fail_drain = True
+    rep1 = ReconcileEngine(
+        gateway=gw, komodo=komodo, journal_factory=jf, state_path=state_path,
+    ).reconcile(
+        candidate_manifest=m_v2, suite_release=rel_v2, suite_release_lock=lock_v2,
+        trusted_public_keys=trusted, source_revision=REV_2,
+    )
+    assert rep1.outcomes[0].status == "recovery_pending"
+    assert rep1.outcomes[0].reason == "predecessor-drain-timeout-checkpoint-retained"
+    assert ReconcileState.load(state_path).active_cutovers["chat"].drain_timeout_attempts == 1
+
+    rep2 = ReconcileEngine(
+        gateway=gw, komodo=komodo, journal_factory=jf, state_path=state_path,
+    ).reconcile(
+        candidate_manifest=m_v2, suite_release=rel_v2, suite_release_lock=lock_v2,
+        trusted_public_keys=trusted, source_revision=REV_2,
+    )
+    assert rep2.outcomes[0].status == "recovery_pending"
+    assert rep2.outcomes[0].reason == "predecessor-drain-timeout-checkpoint-retained"
+    assert ReconcileState.load(state_path).active_cutovers["chat"].drain_timeout_attempts == 2
+
+    # Pass 3 (fresh restarted controller): handoff budget (3) expires -> exact-target cutoff stops
+    # ONLY pred_wid, commits gen 2 LKG, and clears active_cutovers so later updates are unblocked!
+    rep3 = ReconcileEngine(
+        gateway=gw, komodo=komodo, journal_factory=jf, state_path=state_path,
+    ).reconcile(
+        candidate_manifest=m_v2, suite_release=rel_v2, suite_release_lock=lock_v2,
+        trusted_public_keys=trusted, source_revision=REV_2,
+    )
+    assert rep3.status == "converged"
+    assert rep3.outcomes[0].status == "converged"
+    assert rep3.outcomes[0].reason == "predecessor-drain-budget-expired-forced-cutoff"
+    saved3 = ReconcileState.load(state_path)
+    assert "chat" not in saved3.active_cutovers
+    assert saved3.last_known_good["chat"].generation == 2
+    stopped_wids = [wid for _, _, wid, _ in komodo.stopped_services]
+    assert pred_wid in stopped_wids
+    assert saved3.last_known_good["chat"].workload_id not in stopped_wids
+
+    # Pass 4: Later desired update (R3) is no longer permanently wedged.
+    gw.fail_drain = False
+    rep4 = ReconcileEngine(
+        gateway=gw, komodo=komodo, journal_factory=jf, state_path=state_path,
+    ).reconcile(
+        candidate_manifest=m_v3, suite_release=rel_v3, suite_release_lock=lock_v3,
+        trusted_public_keys=trusted, source_revision=REV_2,
+    )
+    assert rep4.status == "converged"
+    assert ReconcileState.load(state_path).last_known_good["chat"].generation == 3
+
+
+
 
