@@ -863,7 +863,7 @@ class WorktreeRefreshOwner:
             "last_refresh": {
                 "outcome": self.last_outcome,
                 "duration_seconds": self.last_duration,
-                "wait_limit_seconds": LIVE_WAIT_SECONDS,
+                "explicit_refresh_wait_limit_seconds": LIVE_WAIT_SECONDS,
                 "goal_seconds": LIVE_WAIT_SECONDS,
                 "goal_met": (
                     None if self.pending or self.last_duration is None else

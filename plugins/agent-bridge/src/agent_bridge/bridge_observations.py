@@ -319,6 +319,7 @@ async def local_worktrees(
     resolver = getattr(request.app.state, "resolver", None)
     host = local_machine(resolver)
     expected, _visible = _local_source_names(resolver) if host is not None else (set(), set())
+    wait_limit = LOCAL_COLD_WARM_WAIT_SECONDS if cold_wait is None else max(0.0, cold_wait)
     if expected:
         cache = worktrees.cache_for_app(request.app)
         snapshot = cached_local_worktrees(request, warm=False)
@@ -329,7 +330,6 @@ async def local_worktrees(
             in_flight = getattr(cache._refresh, "_local_task", None)
             if isinstance(in_flight, asyncio.Task) and not in_flight.done():
                 task = in_flight
-        wait_limit = LOCAL_COLD_WARM_WAIT_SECONDS if cold_wait is None else cold_wait
         if needs_wait and isinstance(task, asyncio.Task) and wait_limit > 0:
             try:
                 await asyncio.wait_for(asyncio.shield(task), timeout=wait_limit)
@@ -337,6 +337,7 @@ async def local_worktrees(
                 pass
     sampled_at = time.monotonic()
     result = cached_local_worktrees(request, warm=False, sampled_at=sampled_at)
+    result["discovery"]["wait_limit_seconds"] = wait_limit if expected else 0.0
     if report_sample:
         result["sampled_at"] = sampled_at
     return result

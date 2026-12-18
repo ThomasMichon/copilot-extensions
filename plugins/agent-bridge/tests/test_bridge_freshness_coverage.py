@@ -33,7 +33,7 @@ def test_source_budget_and_in_flight_are_independent_of_completeness(
     now += 31.0
     initial = owner.metadata()
     assert initial["completeness"] == "complete" and initial["freshness"] == "stale"
-    assert initial["last_refresh"]["wait_limit_seconds"] != initial["sources"]["short"]["budget_s"]
+    assert initial["last_refresh"]["explicit_refresh_wait_limit_seconds"] == 10.0
     short, long = initial["sources"]["short"], initial["sources"]["long"]
     assert (short["state"], short["health"], short["in_flight"]) == ("exceeded", "healthy", False)
     assert (long["state"], long["budget_s"]) == ("within_budget", 90.0)
@@ -285,6 +285,9 @@ async def test_cold_local_read_samples_worktree_and_live_evidence_at_the_same_in
     assert host["freshness_sample_offset_s"] == 10.0
     assert host["sources"]["extension"]["age_seconds"] == 10.0
     assert host["sources"]["worktrees"]["sources"]["example"]["age_seconds"] == 0.0
+    worktrees = host["sources"]["worktrees"]
+    assert worktrees["wait_limit_seconds"] == 5.0
+    assert worktrees["last_refresh"]["explicit_refresh_wait_limit_seconds"] == 10.0
     assert result["complete"] and result["complete_strict"]
 
 

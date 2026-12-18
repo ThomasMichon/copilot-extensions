@@ -243,9 +243,11 @@ even if their cached rosters are empty; the
 `legacy_counted` marker identifies sources that participated in the old
 coverage fold. Local `diagnostic` distinguishes
 `local_cache_stale` from `local_cache_incomplete` (the old combined meaning
-appears in deprecated `legacy_diagnostic`). `last_refresh.wait_limit_seconds`
-is the caller's wait limit, not a freshness budget; `goal_seconds` is a
-deprecated alias. When a refresh is in flight, a later targeted read can
+appears in deprecated `legacy_diagnostic`). Worktrees `wait_limit_seconds`
+is the local inventory caller's wait cap (normally five seconds);
+`last_refresh.explicit_refresh_wait_limit_seconds` is the separate explicit
+refresh cap, with deprecated `goal_seconds` as its alias. Neither is a
+freshness budget. When a refresh is in flight, a later targeted read can
 observe the result. Inspect the reason and owner before attempting recovery;
 repeated fleet reads do not make a missing or incompatible source current.
 
