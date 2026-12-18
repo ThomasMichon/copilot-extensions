@@ -1,0 +1,9 @@
+{
+  "comment": "Skip retired-runtime plugins in prepare_suite() when upgrading from pre-retirement engine inventories",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}
