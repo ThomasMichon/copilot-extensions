@@ -510,7 +510,7 @@ def collect_projects_and_validate_graph(
                             f"Local wheel {selected_whl.dist_name}=={selected_whl.version} requires Python "
                             f"{selected_whl.requires_python!r}, incompatible with {python_ver}"
                         )
-                if selected_whl.version not in req.specifier:
+                if not req.specifier.contains(selected_whl.version, prereleases=True):
                     raise RuntimeError(
                         f"Local wheel {selected_whl.dist_name}=={selected_whl.version} does not satisfy "
                         f"requirement {req_str!r}"
@@ -538,7 +538,7 @@ def collect_projects_and_validate_graph(
                     raise RuntimeError(
                         f"Duplicate active local directory distribution in closure: {dep_name}"
                     )
-                if dep_proj.version not in req.specifier:
+                if not req.specifier.contains(dep_proj.version, prereleases=True):
                     raise RuntimeError(
                         f"Local project {dep_proj.dist_name}=={dep_proj.version} does not satisfy "
                         f"requirement {req_str!r}"
@@ -828,7 +828,7 @@ def verify_installed_wheel_graph(
                 dep_name = normalize_dist_name(req.name)
                 if dep_name in active_wheel_infos:
                     whl = active_wheel_infos[dep_name]
-                    if whl.version not in req.specifier:
+                    if not req.specifier.contains(whl.version, prereleases=True):
                         raise RuntimeError(
                             f"Installed distribution {dist_name!r} requires {req_str!r}, "
                             f"incompatible with closed wheel {whl.dist_name}=={whl.version}"
@@ -845,7 +845,7 @@ def verify_installed_wheel_graph(
                         raise RuntimeError(
                             f"Closed wheel {dist_name!r} requires {req_str!r}, which is not installed in slot venv"
                         )
-                    if dep_ver not in req.specifier:
+                    if not req.specifier.contains(dep_ver, prereleases=True):
                         raise RuntimeError(
                             f"Closed wheel {dist_name!r} requires {req_str!r}, "
                             f"incompatible with installed {dep_name}=={dep_ver}"

@@ -4058,5 +4058,482 @@ def test_secondary_console_script_executes_after_publication_and_abandoned_slot_
     assert "demo-aux-ok:1.0.0" in aux_after.stdout
 
 
+# ── Review Round 10 regressions (Findings 1–5) ───────────────────────────
+
+
+def test_auto_lease_and_slot_runner_fork_safety_child_exit_and_parent_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Round 10 Finding 2: fork children MUST NOT unlock or unlink the parent's lease on exit,
+    and surviving fork children MUST hold an independent lease that outlives parent exit —
+    for BOTH the automatic .pth lease module and the slot runner's _keeper_lease context."""
+    import importlib.util as _importlib_util
+
+    from worktree_manager import _dual_layout_wheels
+
+    runtime_root = tmp_path / "runtime" / ".agent-dispatch"
+    bin_dir = tmp_path / "bin"
+    v1, v2, v3 = tmp_path / "v1", tmp_path / "v2", tmp_path / "v3"
+    _make_package(v1, "apps/dispatch", name="agent-dispatch", version="1.0.0", marker="v1")
+    _make_package(v2, "apps/dispatch", name="agent-dispatch", version="2.0.0", marker="v2")
+    _make_package(v3, "apps/dispatch", name="agent-dispatch", version="3.0.0", marker="v3")
+
+    r1 = dual_layout.replace_domain_runtime(v1, "agent-dispatch", runtime_root, bin_dir)
+    receipt = dual_layout.read_slot_receipt(r1.slot)
+    assert receipt is not None
+    slot1_python = r1.slot / str(receipt["python_relpath"])
+    site_packages = _dual_layout_wheels.venv_site_packages(slot1_python, root=r1.slot)
+    auto_lease_py = site_packages / "_dual_layout_slot_lease.py"
+    runner_py = r1.slot / str(receipt["runner_relpath"])
+    assert auto_lease_py.is_file() and runner_py.is_file()
+
+    # ── Part A: Direct PID-mismatch & after-fork handler tests (cross-platform: Win + POSIX) ──
+    def _load_mod(name: str, path: Path) -> Any:
+        spec = _importlib_util.spec_from_file_location(name, path)
+        assert spec is not None and spec.loader is not None
+        mod = _importlib_util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    # A1. Automatic lease module: child PID mismatch MUST close inherited fd without unlock/unlink.
+    auto_mod = _load_mod("_test_auto_lease_fork_a1", auto_lease_py)
+    assert auto_mod._LEASE_STATE is not None
+    parent_stream, parent_lease_path, parent_pid = auto_mod._LEASE_STATE
+    assert parent_pid == os.getpid() and parent_lease_path.is_file()
+
+    unlock_calls: list[object] = []
+    real_unlock = auto_mod._os_unlock
+    monkeypatch.setattr(auto_mod, "_os_unlock", lambda s: (unlock_calls.append(s), real_unlock(s)))
+    # Simulate an inherited stream object so closing the child's copy does not drop parent's OS fd.
+    closed_child_stream: list[bool] = []
+
+    class _FakeInheritedStream:
+        def close(self) -> None:
+            closed_child_stream.append(True)
+
+    auto_mod._LEASE_STATE = (_FakeInheritedStream(), parent_lease_path, parent_pid)
+    monkeypatch.setattr(auto_mod.os, "getpid", lambda: parent_pid + 50001)
+    auto_mod._release_lease()
+    assert closed_child_stream == [True]
+    assert unlock_calls == [], "child exit must NEVER unlock parent's lease"
+    assert parent_lease_path.is_file(), "child exit must NEVER unlink parent's lease"
+    assert r1.slot_id in _dual_layout_fs.live_leased_slots(runtime_root, leases_dir_name=dual_layout.LEASES_DIR)
+
+    # A2. Automatic lease module: _after_fork_in_child closes inherited fd and acquires child-owned lease
+    # that survives parent exit!
+    child_pid = parent_pid + 50002
+    closed_inherited_2: list[bool] = []
+
+    class _FakeInheritedStream2:
+        def close(self) -> None:
+            closed_inherited_2.append(True)
+
+    auto_mod._LEASE_STATE = (_FakeInheritedStream2(), parent_lease_path, parent_pid)
+    monkeypatch.setattr(auto_mod.os, "getpid", lambda: child_pid)
+    auto_mod._after_fork_in_child()
+    assert closed_inherited_2 == [True]
+    assert parent_lease_path.is_file()
+    assert auto_mod._LEASE_STATE is not None
+    _child_stream, child_lease_path, acquired_child_pid = auto_mod._LEASE_STATE
+    assert acquired_child_pid == child_pid
+    assert child_lease_path != parent_lease_path and child_lease_path.is_file()
+
+    # Now parent exits (releasing parent_stream & parent_lease_path): surviving child lease MUST protect r1!
+    real_unlock(parent_stream)
+    parent_stream.close()
+    parent_lease_path.unlink(missing_ok=True)
+    assert not parent_lease_path.exists()
+    assert r1.slot_id in _dual_layout_fs.live_leased_slots(runtime_root, leases_dir_name=dual_layout.LEASES_DIR)
+
+    # Child exits cleanly -> releases its own child lease!
+    auto_mod._release_lease()
+    assert not child_lease_path.exists()
+    monkeypatch.undo()
+
+    # A3. Slot runner _keeper_lease: PID-mismatch finally and _after_fork_in_child protection.
+    run_mod = _load_mod("_test_slot_runner_fork_a3", runner_py)
+    real_run_unlock = run_mod._os_unlock
+    runner_unlock_calls: list[object] = []
+
+    # Subcase A3a: Child exits _keeper_lease without after_in_child -> no unlock, no unlink of parent lease!
+    with run_mod._keeper_lease(r1.slot) as p_runner_lease:
+        assert p_runner_lease.is_file()
+        assert len(run_mod._ACTIVE_LEASES) == 1
+        entry = run_mod._ACTIVE_LEASES[0]
+        p_runner_stream = entry[0]
+        p_runner_pid = entry[2]
+        assert p_runner_pid == os.getpid()
+        # Swap in fake inherited stream & child PID before exiting the context to simulate child exit.
+        fake_child_closed: list[bool] = []
+
+        class _FakeRunnerStream:
+            def close(self) -> None:
+                fake_child_closed.append(True)
+
+        entry[0] = _FakeRunnerStream()
+        monkeypatch.setattr(run_mod, "_os_unlock", lambda s: (runner_unlock_calls.append(s), real_run_unlock(s)))
+        monkeypatch.setattr(run_mod.os, "getpid", lambda: p_runner_pid + 60001)
+
+    assert fake_child_closed == [True]
+    assert runner_unlock_calls == [], "runner child exit must NEVER unlock parent's lease"
+    assert p_runner_lease.is_file(), "runner child exit must NEVER unlink parent's lease"
+    assert r1.slot_id in _dual_layout_fs.live_leased_slots(runtime_root, leases_dir_name=dual_layout.LEASES_DIR)
+    real_run_unlock(p_runner_stream)
+    p_runner_stream.close()
+    p_runner_lease.unlink(missing_ok=True)
+    monkeypatch.undo()
+
+    # Subcase A3b: _after_fork_in_child in runner establishes child-owned lease that survives parent exit!
+    runner_child_pid = os.getpid() + 60002
+    with run_mod._keeper_lease(r1.slot) as p_runner_lease_2:
+        assert p_runner_lease_2.is_file()
+        entry2 = run_mod._ACTIVE_LEASES[0]
+        p_runner_stream_2 = entry2[0]
+        fake_inherited_closed: list[bool] = []
+
+        class _FakeRunnerStream2:
+            def close(self) -> None:
+                fake_inherited_closed.append(True)
+
+        entry2[0] = _FakeRunnerStream2()
+        monkeypatch.setattr(run_mod.os, "getpid", lambda: runner_child_pid)
+        run_mod._after_fork_in_child()
+        assert fake_inherited_closed == [True]
+        assert p_runner_lease_2.is_file()
+        c_runner_lease = entry2[1]
+        assert c_runner_lease is not None and c_runner_lease != p_runner_lease_2
+        assert entry2[2] == runner_child_pid and c_runner_lease.is_file()
+
+        # Parent exits while child is still inside _keeper_lease: child's lease keeps r1 live!
+        real_run_unlock(p_runner_stream_2)
+        p_runner_stream_2.close()
+        p_runner_lease_2.unlink(missing_ok=True)
+        assert not p_runner_lease_2.exists()
+        assert r1.slot_id in _dual_layout_fs.live_leased_slots(runtime_root, leases_dir_name=dual_layout.LEASES_DIR)
+
+    # Child exited _keeper_lease -> child's own lease is cleaned up cleanly!
+    assert not c_runner_lease.exists()
+    monkeypatch.undo()
+
+    # ── Part B: Real POSIX os.fork() end-to-end tests (child exit + parent exit) ──
+    if hasattr(os, "fork"):
+        import time as _time
+
+        from worktree_manager import _dual_layout_deps
+
+        # Upgrade twice so r1 is only protected by live leases (not current/rollback).
+        dual_layout.replace_domain_runtime(v2, "agent-dispatch", runtime_root, bin_dir)
+        dual_layout.replace_domain_runtime(v3, "agent-dispatch", runtime_root, bin_dir)
+
+        gate = tmp_path / "fork-gate"
+        gate.mkdir()
+        child_exited_flag = gate / "child-exited"
+        release_parent_flag = gate / "release-parent"
+        surviving_child_ready = gate / "surviving-ready"
+        release_surviving_child = gate / "release-surviving"
+
+        # B1: Fork child exits normally while parent remains alive -> parent's lease MUST stay live!
+        script_b1 = (
+            "import os, sys, time\nfrom pathlib import Path\n"
+            f"pid = os.fork()\n"
+            "if pid == 0:\n"
+            "    sys.exit(0)\n"
+            "os.waitpid(pid, 0)\n"
+            f"Path({str(child_exited_flag)!r}).write_text(str(os.getpid()), encoding='utf-8')\n"
+            f"while not Path({str(release_parent_flag)!r}).exists():\n"
+            "    time.sleep(0.05)\n"
+        )
+        parent_proc = subprocess.Popen(
+            [str(slot1_python), "-c", script_b1],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            env=_dual_layout_deps.clean_subprocess_env(),
+        )
+        try:
+            deadline = _time.monotonic() + 30.0
+            while not child_exited_flag.exists() and _time.monotonic() < deadline:
+                assert parent_proc.poll() is None, parent_proc.communicate()
+                _time.sleep(0.05)
+            assert child_exited_flag.exists()
+            assert r1.slot_id in _dual_layout_fs.live_leased_slots(runtime_root, leases_dir_name=dual_layout.LEASES_DIR)
+            cleaned = dual_layout.prune_retired_slots(runtime_root)
+            assert r1.slot_id in cleaned.retained and r1.slot.is_dir()
+            release_parent_flag.write_text("go\n", encoding="utf-8")
+            parent_proc.communicate(timeout=30)
+            assert parent_proc.returncode == 0
+        finally:
+            if parent_proc.poll() is None:
+                parent_proc.terminate()
+                parent_proc.wait(timeout=10)
+
+        # B2: Parent exits normally while forked child survives -> child's lease MUST protect r1!
+        script_b2 = (
+            "import os, sys, time\nfrom pathlib import Path\n"
+            "pid = os.fork()\n"
+            "if pid > 0:\n"
+            "    sys.exit(0)\n"
+            f"Path({str(surviving_child_ready)!r}).write_text(str(os.getpid()), encoding='utf-8')\n"
+            f"while not Path({str(release_surviving_child)!r}).exists():\n"
+            "    time.sleep(0.05)\n"
+        )
+        parent_proc_2 = subprocess.run(
+            [str(slot1_python), "-c", script_b2],
+            capture_output=True, text=True, timeout=30, check=False,
+            env=_dual_layout_deps.clean_subprocess_env(),
+        )
+        assert parent_proc_2.returncode == 0, parent_proc_2.stderr
+        deadline = _time.monotonic() + 30.0
+        while not surviving_child_ready.exists() and _time.monotonic() < deadline:
+            _time.sleep(0.05)
+        assert surviving_child_ready.exists()
+        try:
+            assert r1.slot_id in _dual_layout_fs.live_leased_slots(runtime_root, leases_dir_name=dual_layout.LEASES_DIR)
+            cleaned2 = dual_layout.prune_retired_slots(runtime_root)
+            assert r1.slot_id in cleaned2.retained and r1.slot.is_dir()
+        finally:
+            release_surviving_child.write_text("go\n", encoding="utf-8")
+            surviving_pid = int(surviving_child_ready.read_text(encoding="utf-8").strip())
+            deadline = _time.monotonic() + 15.0
+            while _time.monotonic() < deadline:
+                if r1.slot_id not in _dual_layout_fs.live_leased_slots(runtime_root, leases_dir_name=dual_layout.LEASES_DIR):
+                    break
+                _time.sleep(0.05)
+            assert surviving_pid > 0
+
+
+def test_cmd_binstub_escapes_percent_paths_for_native_execution_attribution_and_repair(
+    tmp_path: Path,
+) -> None:
+    """Round 10 Finding 3: Windows `.cmd` binstubs MUST escape literal `%` as `%%` in BOTH
+    runtime root and launcher Python paths, decode `%%` during attribution/repair, and execute
+    natively under cmd.exe without expanding matching environment variables."""
+    pct_root_parent = tmp_path / "apps" / "%FLEET%"
+    runtime_root = pct_root_parent / ".agent-dispatch"
+    bin_dir = tmp_path / "bin"
+    fake_py = tmp_path / "py" / "%PYROOT%" / "python.exe"
+
+    # 1. Verify escaping in BOTH embedded paths and attribution decoding.
+    stubs = dual_layout.render_domain_binstubs(
+        "agent-dispatch", runtime_root, platform_name="win32", launcher_python=fake_py,
+    )
+    cmd_text = stubs["agent-dispatch.cmd"]
+    assert "%%FLEET%%" in cmd_text
+    assert "%%PYROOT%%" in cmd_text
+    assert str(runtime_root).replace("/", "\\").replace("%", "%%") in cmd_text
+    assert str(fake_py).replace("/", "\\").replace("%", "%%") in cmd_text
+
+    bin_dir.mkdir(parents=True)
+    cmd_path = bin_dir / "agent-dispatch.cmd"
+    cmd_path.write_text(cmd_text, encoding="utf-8")
+    assert dual_layout.is_attributable_binstub(
+        cmd_path, command="agent-dispatch", runtime_root=runtime_root,
+    )
+    assert not dual_layout.is_attributable_binstub(
+        cmd_path, command="agent-dispatch", runtime_root=tmp_path / "apps" / "WRONG" / ".agent-dispatch",
+    )
+
+    # 2. Full install + repair under literal `%FLEET%` directory!
+    src = tmp_path / "src"
+    _make_package(src, "apps/dispatch", name="agent-dispatch", version="1.0.0", marker="percent-fleet-ok")
+    res = dual_layout.replace_domain_runtime(
+        src, "agent-dispatch", runtime_root, bin_dir, platform_name="win32",
+    )
+    assert dual_layout.slot_is_complete(runtime_root, res.slot_id)
+    repaired = dual_layout.repair_domain_binstubs(
+        "agent-dispatch", runtime_root, bin_dir, platform_name="win32",
+    )
+    assert cmd_path in repaired
+
+    # 3. Native cmd.exe execution on Windows with FLEET and PYROOT env vars poisoned!
+    if os.name == "nt":
+        from worktree_manager import _dual_layout_deps
+
+        env = _dual_layout_deps.clean_subprocess_env()
+        env["FLEET"] = "WRONG_ENV_EXPANSION"
+        env["PYROOT"] = "WRONG_PY_EXPANSION"
+        env.pop("AGENT_DISPATCH_ROOT", None)
+        proc = subprocess.run(
+            [os.environ.get("ComSpec", "cmd.exe"), "/d", "/c", str(cmd_path)],
+            capture_output=True, text=True, timeout=60, env=env, check=False,
+        )
+        assert proc.returncode == 0, f"stdout={proc.stdout!r} stderr={proc.stderr!r}"
+        assert "percent-fleet-ok:1.0.0" in proc.stdout
+
+        # Also prove a literal `%PYROOT%` launcher_python path executes via native cmd.exe!
+        slot_receipt = dual_layout.read_slot_receipt(res.slot)
+        assert slot_receipt is not None
+        pct_py_venv = tmp_path / "py" / "%PYROOT%" / "venv"
+        venv_proc = subprocess.run(
+            [sys.executable, "-I", "-m", "venv", "--without-pip", "--copies", str(pct_py_venv)],
+            capture_output=True, text=True, timeout=60, check=False,
+        )
+        assert venv_proc.returncode == 0, venv_proc.stderr
+        pct_py_exe = pct_py_venv / "Scripts" / "python.exe"
+        assert pct_py_exe.is_file()
+        pct_stubs = dual_layout.render_domain_binstubs(
+            "agent-dispatch", runtime_root, platform_name="win32", launcher_python=pct_py_exe,
+        )
+        pct_cmd_path = bin_dir / "agent-dispatch.cmd"
+        pct_cmd_path.write_text(pct_stubs["agent-dispatch.cmd"], encoding="utf-8")
+        assert dual_layout.is_attributable_binstub(
+            pct_cmd_path, command="agent-dispatch", runtime_root=runtime_root,
+        )
+        proc2 = subprocess.run(
+            [os.environ.get("ComSpec", "cmd.exe"), "/d", "/c", str(pct_cmd_path)],
+            capture_output=True, text=True, timeout=60, env=env, check=False,
+        )
+        assert proc2.returncode == 0, f"stdout={proc2.stdout!r} stderr={proc2.stderr!r}"
+        assert "percent-fleet-ok:1.0.0" in proc2.stdout
+
+
+@pytest.mark.parametrize("failing_marker", [dual_layout.CURRENT_MARKER, dual_layout.ROLLBACK_MARKER])
+def test_forward_only_selection_commit_retains_slot_and_reports_legacy_marker_failure_with_concurrent_reader(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failing_marker: str,
+) -> None:
+    """Round 10 Finding 4: once authoritative `current-selection` is atomically replaced,
+    a subsequent legacy-marker failure MUST NOT roll back `current-selection` or delete the
+    published slot; a concurrent lock-free reader MUST keep seeing an intact runnable slot,
+    compatibility-marker failure MUST be reported, and reconciliation MUST repair the markers."""
+    runtime_root = tmp_path / "runtime" / ".agent-dispatch"
+    bin_dir = tmp_path / "bin"
+    v1, v2 = tmp_path / "v1", tmp_path / "v2"
+    _make_package(v1, "apps/dispatch", name="agent-dispatch", version="1.0.0", marker="v1-old")
+    _make_package(v2, "apps/dispatch", name="agent-dispatch", version="2.0.0", marker="v2-new")
+
+    r1 = dual_layout.replace_domain_runtime(v1, "agent-dispatch", runtime_root, bin_dir)
+    assert r1.compatibility_marker_warning is None
+
+    # Inject a failure AFTER current-selection commits, simulating a concurrent lock-free
+    # reader observing the newly committed current-selection without holding .runtime-ops.lock!
+    real_replace = os.replace
+    concurrent_observed: dict[str, Any] = {}
+
+    def _read_selection_lock_free(root: Path) -> str | None:
+        raw = (root / dual_layout.SELECTION_MARKER).read_text(encoding="utf-8")
+        for line in raw.splitlines():
+            k, sep, v = line.partition("=")
+            if sep and k == "CURRENT_SLOT" and v.strip():
+                return v.strip()
+        return None
+
+    def failing_legacy_replace(src: Any, dst: Any) -> None:
+        dst_path = Path(dst)
+        if dst_path.name == failing_marker and dst_path.parent == runtime_root:
+            # Concurrent lock-free reader immediately reads current-selection!
+            selected = _read_selection_lock_free(runtime_root)
+            concurrent_observed["selected_slot"] = selected
+            if selected is not None:
+                selected_slot = runtime_root / "versions" / selected
+                receipt = dual_layout.read_slot_receipt(selected_slot)
+                concurrent_observed["receipt_present"] = receipt is not None
+                if receipt is not None:
+                    concurrent_observed["python_path"] = selected_slot / str(receipt["python_relpath"])
+                    concurrent_observed["python_exists_during_commit"] = concurrent_observed["python_path"].is_file()
+            raise PermissionError(f"simulated Windows lock on {failing_marker}")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", failing_legacy_replace)
+    r2 = dual_layout.replace_domain_runtime(v2, "agent-dispatch", runtime_root, bin_dir)
+    monkeypatch.undo()
+
+    # 1. Forward-only commit: current-selection, slot, and receipt MUST stay intact for concurrent reader!
+    assert concurrent_observed["selected_slot"] == r2.slot_id
+    assert concurrent_observed["receipt_present"] is True
+    assert concurrent_observed["python_exists_during_commit"] is True
+    assert concurrent_observed["python_path"].is_file(), "published slot disappeared after concurrent read!"
+    assert dual_layout.read_selection(runtime_root).current_slot == r2.slot_id
+    assert dual_layout.read_selection(runtime_root).rollback_slot == r1.slot_id
+    assert dual_layout.slot_is_complete(runtime_root, r2.slot_id)
+    assert r2.compatibility_marker_warning is not None
+    assert failing_marker in r2.compatibility_marker_warning
+
+    # Concurrent reader's selected slot executes cleanly right away!
+    proc = _run_host_binstub(bin_dir, "agent-dispatch")
+    assert proc.returncode == 0, proc.stderr
+    assert "v2-new:2.0.0" in proc.stdout
+
+    # 2. Separate reconciliation repairs the stale legacy marker to match current-selection!
+    warnings_after = dual_layout.reconcile_legacy_markers(runtime_root)
+    assert warnings_after == ()
+    assert (runtime_root / dual_layout.CURRENT_MARKER).read_text(encoding="utf-8").strip() == r2.slot_id
+    assert (runtime_root / dual_layout.ROLLBACK_MARKER).read_text(encoding="utf-8").strip() == r1.slot_id
+
+
+def test_dev_prerelease_versions_satisfy_unconstrained_and_bounded_requirements_on_packaging_25(
+    tmp_path: Path,
+) -> None:
+    """Round 10 Finding 5: already-selected local dev prereleases (e.g., agent-cli-core==0.1.0-dev1
+    or local dev wheels) MUST satisfy unconstrained and compatible bounded requirements via
+    SpecifierSet.contains(..., prereleases=True), while still failing incompatible bounds."""
+    # Part A: Local directory project agent-cli-core==0.1.0-dev1 + local dev wheel 0.1.0.dev1
+    # both required unconstrained (plus wheel depending on agent-cli-core unconstrained!).
+    repo = tmp_path / "repo-dev-ok"
+    core_dir = repo / "libs" / "cli-core"
+    (core_dir / "src" / "agent_cli_core").mkdir(parents=True)
+    (core_dir / "src" / "agent_cli_core" / "__init__.py").write_text(
+        'CORE_VER = "0.1.0-dev1"\n', encoding="utf-8",
+    )
+    (core_dir / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["hatchling"]\nbuild-backend = "hatchling.build"\n'
+        '[project]\nname = "agent-cli-core"\nversion = "0.1.0-dev1"\n'
+        '[tool.hatch.build.targets.wheel]\npackages = ["src/agent_cli_core"]\n',
+        encoding="utf-8",
+    )
+
+    whl_name = "dev_helper_whl-0.1.0.dev1-py3-none-any.whl"
+    _write_valid_wheel_with_metadata(
+        repo / "vendor" / whl_name,
+        dist_name="dev-helper-whl",
+        pkg_name="dev_helper_whl",
+        version="0.1.0.dev1",
+        body='WHL_VER = "0.1.0.dev1"\n',
+        requires_dist=("agent-cli-core",),
+    )
+
+    app = repo / "apps" / "dispatch"
+    (app / "src" / "agent_dispatch").mkdir(parents=True)
+    (app / "src" / "agent_dispatch" / "__init__.py").write_text(
+        "import agent_cli_core, dev_helper_whl\n"
+        "def main() -> int:\n"
+        '    print(f"dev-ok:{agent_cli_core.CORE_VER}:{dev_helper_whl.WHL_VER}")\n'
+        "    return 0\n",
+        encoding="utf-8",
+    )
+    (app / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["hatchling"]\nbuild-backend = "hatchling.build"\n'
+        '[project]\nname = "agent-dispatch"\nversion = "1.0.0"\n'
+        'dependencies = ["agent-cli-core", "dev-helper-whl"]\n'
+        '[project.scripts]\nagent-dispatch = "agent_dispatch:main"\n'
+        "[tool.uv.sources]\n"
+        'agent-cli-core = { path = "../../libs/cli-core", editable = true }\n'
+        f'dev-helper-whl = {{ path = "../../vendor/{whl_name}" }}\n'
+        '[tool.hatch.build.targets.wheel]\npackages = ["src/agent_dispatch"]\n',
+        encoding="utf-8",
+    )
+
+    rt_ok = tmp_path / "rt-dev-ok" / ".agent-dispatch"
+    bin_ok = tmp_path / "bin-dev-ok"
+    res = dual_layout.replace_domain_runtime(repo, "agent-dispatch", rt_ok, bin_ok)
+    assert dual_layout.slot_is_complete(rt_ok, res.slot_id)
+    proc = _run_host_binstub(bin_ok, "agent-dispatch")
+    assert proc.returncode == 0, proc.stderr
+    assert "dev-ok:0.1.0-dev1:0.1.0.dev1" in proc.stdout
+
+    # Part B: Incompatible lower bound (`agent-cli-core>=0.1.0` vs `0.1.0-dev1`) MUST still fail closed!
+    repo_bad = tmp_path / "repo-dev-bad"
+    shutil.copytree(repo, repo_bad)
+    (repo_bad / "apps" / "dispatch" / "pyproject.toml").write_text(
+        (repo_bad / "apps" / "dispatch" / "pyproject.toml").read_text(encoding="utf-8").replace(
+            'dependencies = ["agent-cli-core", "dev-helper-whl"]',
+            'dependencies = ["agent-cli-core>=0.1.0", "dev-helper-whl"]',
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="does not satisfy requirement"):
+        dual_layout.replace_domain_runtime(
+            repo_bad, "agent-dispatch", tmp_path / "rt-dev-bad" / ".agent-dispatch", tmp_path / "bin-dev-bad",
+        )
+
+
+
 
 

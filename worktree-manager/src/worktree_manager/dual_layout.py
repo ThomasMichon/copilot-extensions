@@ -75,12 +75,10 @@ from ._dual_layout_runtime import (
     SELECTION_MARKER,
     admit_binstub_targets,
     build_slot_runtime,
-    collect_local_dependency_closure,
     host_platform as _host_platform,
     is_attributable_binstub,
     load_versioned_runtime,
     protected_versioned_runtime_slots,
-    read_package_metadata as _read_package_metadata,
     render_domain_binstubs,
     render_stable_launcher,
     stage_local_dependencies,
@@ -91,16 +89,25 @@ from ._dual_layout_runtime import (
 from ._dual_layout_slots import (
     COMPLETE_MARKER,
     CURRENT_MARKER,
+    DualLayoutSource,
+    LayoutKind,
     ROLLBACK_MARKER,
     SLOT_RECEIPT_SCHEMA as _SLOT_RECEIPT_SCHEMA,
     SelectionState,
     allocate_fresh_slot_id as _allocate_fresh_slot_id,
+    command_name_for_domain,
     commit_selection as _commit_selection,
     find_reusable_slot as _find_reusable_slot,
     is_legacy_receipt as _is_legacy_receipt,
+    legacy_plugin_name,
+    make_slot_id,
+    normalize_domain_id,
     read_incumbent_selection,
     read_selection,
     read_slot_receipt,
+    reconcile_legacy_markers,
+    resolve_domain_source,
+    resolve_install_entrypoint,
     select_next_rollback as _select_next_rollback,
     slot_is_complete,
     slot_matches_source,
@@ -137,6 +144,7 @@ __all__ = [
     "prune_retired_slots",
     "read_selection",
     "read_slot_receipt",
+    "reconcile_legacy_markers",
     "render_domain_binstubs",
     "repair_domain_binstubs",
     "replace_domain_runtime",
@@ -150,39 +158,10 @@ __all__ = [
     "verify_slot_readiness",
 ]
 
-LayoutKind = Literal["app", "plugin", "service", "standalone"]
-
-_DOMAIN_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 _SLOT_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*")
-_SERVICE_DOMAIN_ALIASES: dict[str, str] = {"pr": "pull-requests"}
-_NON_AGENT_DOMAINS: frozenset[str] = frozenset({
-    "budget-guidance",
-    "context-handoff",
-    "customizing-copilot",
-    "efforts",
-    "harness-knowledge",
-    "visions",
-    "wsl-setup",
-})
 
 STAGING_DIR = "staging"
 _TRASH_DIR = ".cleanup-trash"
-
-
-@dataclass(frozen=True)
-class DualLayoutSource:
-    """Resolved runtime package source under dual layout."""
-
-    domain: str
-    layout: LayoutKind
-    path: Path
-    pyproject: Path
-    package_name: str
-    version: str
-    install_script: Path | None
-    source_digest: str
-    source_root: Path | None = None
-    local_dependencies: tuple[tuple[str, Path], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -199,6 +178,7 @@ class ReplacementResult:
     binstubs: tuple[Path, ...]
     predecessor_retired: bool
     predecessor_warning: str | None = None
+    compatibility_marker_warning: str | None = None
 
 
 @dataclass(frozen=True)
@@ -212,6 +192,7 @@ class RollbackResult:
     previous_slot: str | None
     slot: Path
     binstubs: tuple[Path, ...]
+    compatibility_marker_warning: str | None = None
 
 
 @dataclass(frozen=True)
@@ -223,165 +204,6 @@ class CleanupResult:
 
 
 RuntimeBuilder = Callable[[Path, DualLayoutSource, str, PlatformKind], BuiltRuntime]
-
-
-def normalize_domain_id(identifier: str) -> str:
-    """Normalize a domain, plugin, or service alias to its canonical domain ID."""
-    if not isinstance(identifier, str) or not _DOMAIN_RE.fullmatch(identifier):
-        raise ValueError(f"Invalid domain identifier: {identifier!r}")
-    bare = identifier.removeprefix("agent-")
-    return _SERVICE_DOMAIN_ALIASES.get(bare, bare)
-
-
-def legacy_plugin_name(identifier: str) -> str:
-    """Return the legacy ``plugins/<name>`` directory name for ``identifier``."""
-    domain = normalize_domain_id(identifier)
-    if identifier.startswith("agent-"):
-        return f"agent-{domain}"
-    if domain in _NON_AGENT_DOMAINS:
-        return domain
-    return f"agent-{domain}"
-
-
-def command_name_for_domain(identifier: str) -> str:
-    """Return the published CLI command name preserved across layout migration."""
-    return legacy_plugin_name(identifier)
-
-
-def make_slot_id(version: str, layout: LayoutKind, source_digest: str) -> str:
-    """Derive a collision-free slot ID keyed by ``(version, layout, source_digest)``."""
-    _validate_slot_id(version)
-    if not re.fullmatch(r"[0-9a-f]{12,64}", source_digest):
-        raise ValueError(f"Invalid source digest: {source_digest!r}")
-    return _validate_slot_id(f"{version}-{layout}-{source_digest[:12]}")
-
-
-def _find_entrypoint(directory: Path, *, platform_name: PlatformKind | None = None) -> Path | None:
-    plat = _host_platform() if platform_name is None else platform_name
-    ext = "ps1" if plat == "win32" else "sh"
-    for rel in (
-        Path("bin") / f"setup.{ext}",
-        Path("scripts") / f"install.{ext}",
-        Path(f"bootstrap.{ext}"),
-    ):
-        candidate = directory / rel
-        if not candidate.exists() and not is_link_or_reparse_point(candidate):
-            continue
-        check_ordinary_path(candidate, root=directory)
-        if candidate.is_file():
-            return candidate
-    return None
-
-
-def resolve_domain_source(
-    source_root: Path,
-    identifier: str,
-    *,
-    include_services: bool = False,
-    prefer_layout: Literal["app", "plugin"] | None = None,
-    platform_name: PlatformKind | None = None,
-) -> DualLayoutSource | None:
-    """Resolve a domain's runtime source under ``source_root`` with zero sibling-repo assumption."""
-    check_ordinary_path(source_root)
-    domain = normalize_domain_id(identifier)
-    legacy = legacy_plugin_name(identifier)
-
-    app_candidates: list[tuple[LayoutKind, Path]] = [("app", source_root / "apps" / domain)]
-    if identifier != domain:
-        app_candidates.append(("app", source_root / "apps" / identifier))
-
-    plugin_candidates: list[tuple[LayoutKind, Path]] = [("plugin", source_root / "plugins" / legacy)]
-    if identifier != legacy:
-        plugin_candidates.append(("plugin", source_root / "plugins" / identifier))
-
-    service_candidates: list[tuple[LayoutKind, Path]] = []
-    if include_services:
-        service_candidates.append(("service", source_root / "services" / domain))
-        for alias, target in _SERVICE_DOMAIN_ALIASES.items():
-            if target == domain:
-                service_candidates.append(("service", source_root / "services" / alias))
-
-    ordered: list[tuple[LayoutKind, Path]] = (
-        [*plugin_candidates, *app_candidates, *service_candidates]
-        if prefer_layout == "plugin"
-        else [*app_candidates, *plugin_candidates, *service_candidates]
-    )
-    ordered.append(("standalone", source_root))
-
-    seen: set[Path] = set()
-    for layout, candidate in ordered:
-        if candidate in seen:
-            continue
-        seen.add(candidate)
-        if not candidate.exists() and not is_link_or_reparse_point(candidate):
-            continue
-        check_ordinary_path(candidate, root=source_root)
-        if not candidate.is_dir():
-            continue
-        manifest = candidate / "pyproject.toml"
-        if not manifest.exists() and not is_link_or_reparse_point(manifest):
-            continue
-        check_ordinary_path(manifest, root=source_root)
-        if manifest.is_file():
-            pkg_name, version, _ = _read_package_metadata(manifest)
-            local_deps = collect_local_dependency_closure(candidate, boundary=source_root)
-            digest = hash_source_closure(
-                candidate,
-                local_deps,
-                ignore_dir_names=DEFAULT_IGNORE_DIRS,
-                ignore_suffixes=DEFAULT_IGNORE_SUFFIXES,
-            )
-            return DualLayoutSource(
-                domain=domain,
-                layout=layout,
-                path=candidate,
-                pyproject=manifest,
-                package_name=pkg_name,
-                version=version,
-                install_script=_find_entrypoint(candidate, platform_name=platform_name),
-                source_digest=digest,
-                source_root=source_root,
-                local_dependencies=local_deps,
-            )
-    return None
-
-
-def resolve_install_entrypoint(
-    source_root: Path,
-    identifier: str,
-    *,
-    platform_name: PlatformKind | None = None,
-) -> Path | None:
-    """Resolve the explicit setup/update entrypoint for ``identifier`` under dual layout."""
-    check_ordinary_path(source_root)
-    domain = normalize_domain_id(identifier)
-    legacy = legacy_plugin_name(identifier)
-    plat = _host_platform() if platform_name is None else platform_name
-    ext = "ps1" if plat == "win32" else "sh"
-
-    candidates = [
-        source_root / "apps" / domain / "bin" / f"setup.{ext}",
-        source_root / "apps" / domain / "scripts" / f"install.{ext}",
-        source_root / "install" / domain / f"bootstrap.{ext}",
-        source_root / "plugins" / legacy / "scripts" / f"install.{ext}",
-        source_root / "services" / domain / f"bootstrap.{ext}",
-    ]
-    for alias, target in _SERVICE_DOMAIN_ALIASES.items():
-        if target == domain:
-            candidates.append(source_root / "services" / alias / f"bootstrap.{ext}")
-            candidates.append(source_root / "install" / alias / f"bootstrap.{ext}")
-    candidates.extend([
-        source_root / "bin" / f"setup.{ext}",
-        source_root / "scripts" / f"install.{ext}",
-        source_root / f"bootstrap.{ext}",
-    ])
-    for candidate in candidates:
-        if not candidate.exists() and not is_link_or_reparse_point(candidate):
-            continue
-        check_ordinary_path(candidate, root=source_root)
-        if candidate.is_file():
-            return candidate
-    return None
 
 
 def _write_binstubs(
@@ -410,21 +232,20 @@ def _publish_binstubs_and_selection(
     slot_id: str,
     rollback_slot: str | None,
     platform_name: PlatformKind,
-) -> tuple[Path, ...]:
-    """Establish shims and commit selection markers; restore overwritten targets on failure."""
+) -> tuple[tuple[Path, ...], str | None]:
+    """Establish shims and commit ``current-selection`` (forward-only); restore pre-commit targets on failure."""
     admit_binstub_targets(command, runtime_root, bin_dir, platform_name=platform_name)
     targets = [
         runtime_root / LAUNCHER_SCRIPT,
         *(bin_dir / name for name in render_domain_binstubs(command, runtime_root, platform_name=platform_name)),
         runtime_root / SELECTION_MARKER,
-        runtime_root / CURRENT_MARKER,
-        runtime_root / ROLLBACK_MARKER,
     ]
     snapshot = _snapshot_files(targets)
     try:
         binstubs = _write_binstubs(command, runtime_root, bin_dir, platform_name=platform_name)
-        _commit_selection(runtime_root, slot_id, rollback_slot)
-        return binstubs
+        marker_warnings = _commit_selection(runtime_root, slot_id, rollback_slot)
+        warning = "; ".join(marker_warnings) if marker_warnings else None
+        return binstubs, warning
     except BaseException:
         _restore_launcher_targets(snapshot)
         raise
@@ -443,10 +264,16 @@ def repair_domain_binstubs(
         selection = read_selection(runtime_root)
         if selection.current_slot is None or not slot_is_complete(runtime_root, selection.current_slot):
             raise RuntimeError(f"Cannot repair binstubs for {command}: no complete active generation")
-        return _publish_binstubs_and_selection(
+        binstubs, marker_warning = _publish_binstubs_and_selection(
             command, runtime_root, bin_dir,
             slot_id=selection.current_slot, rollback_slot=selection.rollback_slot, platform_name=plat,
         )
+        if marker_warning is not None:
+            raise RuntimeError(
+                f"Repaired binstubs for {command} preserving {selection.current_slot}, "
+                f"but compatibility marker reconciliation failed: {marker_warning}"
+            )
+        return binstubs
 
 
 def _open_slot_lease_locked(runtime_root: Path, slot_id: str) -> tuple[OperationLock, Path]:
@@ -527,6 +354,7 @@ def replace_domain_runtime(
     slot = versions_dir / slot_id
     previous: str | None = None
     binstubs: tuple[Path, ...] = ()
+    compatibility_marker_warning: str | None = None
 
     if reuse_slot_id is not None and reuse_receipt is not None and reuse_lease is not None:
         reuse_lock, reuse_lease_path = reuse_lease
@@ -550,7 +378,7 @@ def replace_domain_runtime(
                             selection = read_incumbent_selection(runtime_root)
                             previous = selection.current_slot
                             next_rollback = _select_next_rollback(runtime_root, selection, reuse_slot_id)
-                            binstubs = _publish_binstubs_and_selection(
+                            binstubs, compatibility_marker_warning = _publish_binstubs_and_selection(
                                 command, runtime_root, bin_dir,
                                 slot_id=reuse_slot_id, rollback_slot=next_rollback, platform_name=plat,
                             )
@@ -647,7 +475,7 @@ def replace_domain_runtime(
                 previous = selection.current_slot
                 next_rollback = _select_next_rollback(runtime_root, selection, slot_id)
                 try:
-                    binstubs = _publish_binstubs_and_selection(
+                    binstubs, compatibility_marker_warning = _publish_binstubs_and_selection(
                         command, runtime_root, bin_dir,
                         slot_id=slot_id, rollback_slot=next_rollback, platform_name=plat,
                     )
@@ -701,6 +529,7 @@ def replace_domain_runtime(
         binstubs=binstubs,
         predecessor_retired=predecessor_retired,
         predecessor_warning=predecessor_warning,
+        compatibility_marker_warning=compatibility_marker_warning,
     )
 
 
@@ -774,7 +603,7 @@ def rollback_domain_runtime(
                     else receipt.get("runtime_version", candidate)
                 )
                 next_rollback = _select_next_rollback(runtime_root, latest_selection, candidate)
-                binstubs = _publish_binstubs_and_selection(
+                binstubs, compatibility_marker_warning = _publish_binstubs_and_selection(
                     command, runtime_root, bin_dir,
                     slot_id=candidate, rollback_slot=next_rollback, platform_name=plat,
                 )
@@ -786,6 +615,7 @@ def rollback_domain_runtime(
                     previous_slot=expected_current,
                     slot=slot,
                     binstubs=binstubs,
+                    compatibility_marker_warning=compatibility_marker_warning,
                 )
         finally:
             _close_slot_lease(lease_lock, lease_path)

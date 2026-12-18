@@ -562,3 +562,98 @@ def test_prose_only_guard_allows_promoted_flat_module_canonical_lib_and_rejects_
     assert "plugins/agent-machines/libs/rogue-flat/pyproject.toml" in capsys.readouterr().err
 
 
+def test_prose_only_guard_src_layout_manifest_drift_rejected_and_materializer_rewrite_allowed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    guard = _load_guard()
+    # Canonical sibling dependency: libs/agent-procutil
+    procutil = tmp_path / "libs/agent-procutil"
+    (procutil / "src/agent_procutil").mkdir(parents=True)
+    (procutil / "src/agent_procutil/__init__.py").write_text("PROC = 1\n", encoding="utf-8")
+    (procutil / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["setuptools>=83.0.0"]\nbuild-backend = "setuptools.build_meta"\n'
+        '[project]\nname = "agent-procutil"\nversion = "0.1.0"\n',
+        encoding="utf-8",
+    )
+
+    # Canonical src-layout lib referencing ../agent-procutil with editable = true.
+    canonical = tmp_path / "libs/ssh-manager"
+    (canonical / "src/ssh_manager").mkdir(parents=True)
+    (canonical / "src/ssh_manager/__init__.py").write_text("SSH = 1\n", encoding="utf-8")
+    canonical_manifest = (
+        '[build-system]\nrequires = ["setuptools>=83.0.0"]\nbuild-backend = "setuptools.build_meta"\n'
+        '[project]\nname = "agent-ssh-manager"\nversion = "0.1.0"\n'
+        'dependencies = ["agent-procutil"]\n'
+        "[tool.uv.sources]\n"
+        'agent-procutil = { path = "../agent-procutil", editable = true }\n'
+    )
+    (canonical / "pyproject.toml").write_text(canonical_manifest, encoding="utf-8")
+
+    plugin = tmp_path / "plugins/agent-dispatch"
+    (plugin / "src/agent_dispatch").mkdir(parents=True)
+    (plugin / "src/agent_dispatch/__init__.py").write_text("DISPATCH = 1\n", encoding="utf-8")
+    (plugin / "pyproject.toml").write_text(
+        '[project]\nname = "agent-dispatch"\nversion = "0.1.0"\n', encoding="utf-8",
+    )
+    baseline_path = tmp_path / "baseline.json"
+    guard.write_baseline(baseline_path, {
+        "plugins/agent-dispatch/pyproject.toml": "pyproject",
+        "plugins/agent-dispatch/src": "src",
+    })
+
+    promoted = plugin / "libs/ssh-manager"
+    shutil.copytree(canonical, promoted)
+    assert guard.main(["--root", str(tmp_path), "--baseline", str(baseline_path), "--no-base"]) == 0
+
+    # Materialization-owned rewrite dropping editable = true on canonical sibling path MUST pass.
+    (promoted / "pyproject.toml").write_text(
+        canonical_manifest.replace(
+            '{ path = "../agent-procutil", editable = true }',
+            '{ path = "../agent-procutil" }',
+        ),
+        encoding="utf-8",
+    )
+    assert guard.main(["--root", str(tmp_path), "--baseline", str(baseline_path), "--no-base"]) == 0
+
+    # Identical src/ bytes with changed [project].name MUST fail both manifest and src/.
+    (promoted / "pyproject.toml").write_text(
+        canonical_manifest.replace('name = "agent-ssh-manager"', 'name = "rogue-ssh-manager"'),
+        encoding="utf-8",
+    )
+    assert guard.main(["--root", str(tmp_path), "--baseline", str(baseline_path), "--no-base"]) == 1
+    err = capsys.readouterr().err
+    assert "plugins/agent-dispatch/libs/ssh-manager/pyproject.toml" in err
+    assert "plugins/agent-dispatch/libs/ssh-manager/src" in err
+
+    # Identical src/ bytes with changed [build-system].build-backend MUST fail both manifest and src/.
+    (promoted / "pyproject.toml").write_text(
+        canonical_manifest.replace('build-backend = "setuptools.build_meta"', 'build-backend = "hatchling.build"'),
+        encoding="utf-8",
+    )
+    assert guard.main(["--root", str(tmp_path), "--baseline", str(baseline_path), "--no-base"]) == 1
+    err = capsys.readouterr().err
+    assert "plugins/agent-dispatch/libs/ssh-manager/pyproject.toml" in err
+    assert "plugins/agent-dispatch/libs/ssh-manager/src" in err
+
+    # Rewriting [tool.uv.sources] to a different path MUST fail.
+    (promoted / "pyproject.toml").write_text(
+        canonical_manifest.replace(
+            '{ path = "../agent-procutil", editable = true }',
+            '{ path = "../rogue-lib" }',
+        ),
+        encoding="utf-8",
+    )
+    assert guard.main(["--root", str(tmp_path), "--baseline", str(baseline_path), "--no-base"]) == 1
+    err = capsys.readouterr().err
+    assert "plugins/agent-dispatch/libs/ssh-manager/pyproject.toml" in err
+    assert "plugins/agent-dispatch/libs/ssh-manager/src" in err
+
+    # Unrelated comment drift on a manifest with no materialization rewrite MUST fail.
+    (promoted / "pyproject.toml").write_text(canonical_manifest + "\n# drifted\n", encoding="utf-8")
+    assert guard.main(["--root", str(tmp_path), "--baseline", str(baseline_path), "--no-base"]) == 1
+    err = capsys.readouterr().err
+    assert "plugins/agent-dispatch/libs/ssh-manager/pyproject.toml" in err
+    assert "plugins/agent-dispatch/libs/ssh-manager/src" in err
+
+
+

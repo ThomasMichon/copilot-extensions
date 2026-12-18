@@ -6,24 +6,219 @@ import re
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from ._dual_layout_fs import (
     COMPLETE_MARKER as COMPLETE_MARKER,
+    DEFAULT_IGNORE_DIRS,
+    DEFAULT_IGNORE_SUFFIXES,
     check_ordinary_path,
+    hash_source_closure,
     is_link_or_reparse_point,
     write_atomic,
 )
 from ._dual_layout_runtime import (
+    PlatformKind,
     SELECTION_MARKER,
+    collect_local_dependency_closure,
+    host_platform as _host_platform,
     legacy_slot_python as _legacy_slot_python,
+    read_package_metadata as _read_package_metadata,
     validate_slot_id as _validate_slot_id,
 )
+
+LayoutKind = Literal["app", "plugin", "service", "standalone"]
 
 CURRENT_MARKER = "current-version"
 ROLLBACK_MARKER = "last-known-good"
 SLOT_RECEIPT_SCHEMA = "copilot-extensions.dual-layout-slot"
+_DOMAIN_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 _SLOT_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*")
+_SERVICE_DOMAIN_ALIASES: dict[str, str] = {"pr": "pull-requests"}
+_NON_AGENT_DOMAINS: frozenset[str] = frozenset({
+    "budget-guidance",
+    "context-handoff",
+    "customizing-copilot",
+    "efforts",
+    "harness-knowledge",
+    "visions",
+    "wsl-setup",
+})
+
+
+@dataclass(frozen=True)
+class DualLayoutSource:
+    """Resolved runtime package source under dual layout."""
+
+    domain: str
+    layout: LayoutKind
+    path: Path
+    pyproject: Path
+    package_name: str
+    version: str
+    install_script: Path | None
+    source_digest: str
+    source_root: Path | None = None
+    local_dependencies: tuple[tuple[str, Path], ...] = ()
+
+
+def normalize_domain_id(identifier: str) -> str:
+    """Normalize a domain, plugin, or service alias to its canonical domain ID."""
+    if not isinstance(identifier, str) or not _DOMAIN_RE.fullmatch(identifier):
+        raise ValueError(f"Invalid domain identifier: {identifier!r}")
+    bare = identifier.removeprefix("agent-")
+    return _SERVICE_DOMAIN_ALIASES.get(bare, bare)
+
+
+def legacy_plugin_name(identifier: str) -> str:
+    """Return the legacy ``plugins/<name>`` directory name for ``identifier``."""
+    domain = normalize_domain_id(identifier)
+    if identifier.startswith("agent-"):
+        return f"agent-{domain}"
+    if domain in _NON_AGENT_DOMAINS:
+        return domain
+    return f"agent-{domain}"
+
+
+def command_name_for_domain(identifier: str) -> str:
+    """Return the published CLI command name preserved across layout migration."""
+    return legacy_plugin_name(identifier)
+
+
+def make_slot_id(version: str, layout: LayoutKind, source_digest: str) -> str:
+    """Derive a collision-free slot ID keyed by ``(version, layout, source_digest)``."""
+    _validate_slot_id(version)
+    if not re.fullmatch(r"[0-9a-f]{12,64}", source_digest):
+        raise ValueError(f"Invalid source digest: {source_digest!r}")
+    return _validate_slot_id(f"{version}-{layout}-{source_digest[:12]}")
+
+
+def _find_entrypoint(directory: Path, *, platform_name: PlatformKind | None = None) -> Path | None:
+    plat = _host_platform() if platform_name is None else platform_name
+    ext = "ps1" if plat == "win32" else "sh"
+    for rel in (
+        Path("bin") / f"setup.{ext}",
+        Path("scripts") / f"install.{ext}",
+        Path(f"bootstrap.{ext}"),
+    ):
+        candidate = directory / rel
+        if not candidate.exists() and not is_link_or_reparse_point(candidate):
+            continue
+        check_ordinary_path(candidate, root=directory)
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def resolve_domain_source(
+    source_root: Path,
+    identifier: str,
+    *,
+    include_services: bool = False,
+    prefer_layout: Literal["app", "plugin"] | None = None,
+    platform_name: PlatformKind | None = None,
+) -> DualLayoutSource | None:
+    """Resolve a domain's runtime source under ``source_root`` with zero sibling-repo assumption."""
+    check_ordinary_path(source_root)
+    domain = normalize_domain_id(identifier)
+    legacy = legacy_plugin_name(identifier)
+
+    app_candidates: list[tuple[LayoutKind, Path]] = [("app", source_root / "apps" / domain)]
+    if identifier != domain:
+        app_candidates.append(("app", source_root / "apps" / identifier))
+
+    plugin_candidates: list[tuple[LayoutKind, Path]] = [("plugin", source_root / "plugins" / legacy)]
+    if identifier != legacy:
+        plugin_candidates.append(("plugin", source_root / "plugins" / identifier))
+
+    service_candidates: list[tuple[LayoutKind, Path]] = []
+    if include_services:
+        service_candidates.append(("service", source_root / "services" / domain))
+        for alias, target in _SERVICE_DOMAIN_ALIASES.items():
+            if target == domain:
+                service_candidates.append(("service", source_root / "services" / alias))
+
+    ordered: list[tuple[LayoutKind, Path]] = (
+        [*plugin_candidates, *app_candidates, *service_candidates]
+        if prefer_layout == "plugin"
+        else [*app_candidates, *plugin_candidates, *service_candidates]
+    )
+    ordered.append(("standalone", source_root))
+
+    seen: set[Path] = set()
+    for layout, candidate in ordered:
+        if candidate in seen:
+            continue
+        seen.add(candidate)
+        if not candidate.exists() and not is_link_or_reparse_point(candidate):
+            continue
+        check_ordinary_path(candidate, root=source_root)
+        if not candidate.is_dir():
+            continue
+        manifest = candidate / "pyproject.toml"
+        if not manifest.exists() and not is_link_or_reparse_point(manifest):
+            continue
+        check_ordinary_path(manifest, root=source_root)
+        if manifest.is_file():
+            pkg_name, version, _ = _read_package_metadata(manifest)
+            local_deps = collect_local_dependency_closure(candidate, boundary=source_root)
+            digest = hash_source_closure(
+                candidate,
+                local_deps,
+                ignore_dir_names=DEFAULT_IGNORE_DIRS,
+                ignore_suffixes=DEFAULT_IGNORE_SUFFIXES,
+            )
+            return DualLayoutSource(
+                domain=domain,
+                layout=layout,
+                path=candidate,
+                pyproject=manifest,
+                package_name=pkg_name,
+                version=version,
+                install_script=_find_entrypoint(candidate, platform_name=platform_name),
+                source_digest=digest,
+                source_root=source_root,
+                local_dependencies=local_deps,
+            )
+    return None
+
+
+def resolve_install_entrypoint(
+    source_root: Path,
+    identifier: str,
+    *,
+    platform_name: PlatformKind | None = None,
+) -> Path | None:
+    """Resolve the explicit setup/update entrypoint for ``identifier`` under dual layout."""
+    check_ordinary_path(source_root)
+    domain = normalize_domain_id(identifier)
+    legacy = legacy_plugin_name(identifier)
+    plat = _host_platform() if platform_name is None else platform_name
+    ext = "ps1" if plat == "win32" else "sh"
+
+    candidates = [
+        source_root / "apps" / domain / "bin" / f"setup.{ext}",
+        source_root / "apps" / domain / "scripts" / f"install.{ext}",
+        source_root / "install" / domain / f"bootstrap.{ext}",
+        source_root / "plugins" / legacy / "scripts" / f"install.{ext}",
+        source_root / "services" / domain / f"bootstrap.{ext}",
+    ]
+    for alias, target in _SERVICE_DOMAIN_ALIASES.items():
+        if target == domain:
+            candidates.append(source_root / "services" / alias / f"bootstrap.{ext}")
+            candidates.append(source_root / "install" / alias / f"bootstrap.{ext}")
+    candidates.extend([
+        source_root / "bin" / f"setup.{ext}",
+        source_root / "scripts" / f"install.{ext}",
+        source_root / f"bootstrap.{ext}",
+    ])
+    for candidate in candidates:
+        if not candidate.exists() and not is_link_or_reparse_point(candidate):
+            continue
+        check_ordinary_path(candidate, root=source_root)
+        if candidate.is_file():
+            return candidate
+    return None
 
 
 @dataclass(frozen=True)
@@ -105,8 +300,54 @@ def read_incumbent_selection(runtime_root: Path) -> SelectionState:
     return read_selection(runtime_root, allow_malformed=True)
 
 
-def commit_selection(runtime_root: Path, current_slot: str, rollback_slot: str | None) -> None:
-    """Atomically publish active + rollback slots and synchronize legacy selection markers."""
+def sync_legacy_markers(
+    runtime_root: Path, current_slot: str, rollback_slot: str | None,
+) -> tuple[str, ...]:
+    """Best-effort sync of legacy compatibility markers after authoritative ``current-selection`` commit."""
+    _validate_slot_id(current_slot)
+    if rollback_slot is not None:
+        _validate_slot_id(rollback_slot)
+    current_path = runtime_root / CURRENT_MARKER
+    rollback_path = runtime_root / ROLLBACK_MARKER
+    warnings: list[str] = []
+    try:
+        check_ordinary_path(current_path, root=runtime_root)
+        if current_path.exists() and not current_path.is_file():
+            raise ValueError(f"Selection marker target is not an ordinary file: {current_path}")
+        write_atomic(current_path, (current_slot + "\n").encode("utf-8"))
+    except (OSError, ValueError) as exc:
+        warnings.append(f"{CURRENT_MARKER}: {exc}")
+    try:
+        check_ordinary_path(rollback_path, root=runtime_root)
+        if rollback_path.exists() and not rollback_path.is_file():
+            raise ValueError(f"Selection marker target is not an ordinary file: {rollback_path}")
+        if rollback_slot is not None:
+            write_atomic(rollback_path, (rollback_slot + "\n").encode("utf-8"))
+        elif rollback_path.exists() and not is_link_or_reparse_point(rollback_path):
+            rollback_path.unlink(missing_ok=True)
+    except (OSError, ValueError) as exc:
+        warnings.append(f"{ROLLBACK_MARKER}: {exc}")
+    return tuple(warnings)
+
+
+def reconcile_legacy_markers(runtime_root: Path) -> tuple[str, ...]:
+    """Reconcile legacy compatibility markers from the authoritative ``current-selection`` file."""
+    selection = read_selection(runtime_root)
+    if selection.current_slot is None:
+        return ()
+    return sync_legacy_markers(runtime_root, selection.current_slot, selection.rollback_slot)
+
+
+def commit_selection(
+    runtime_root: Path, current_slot: str, rollback_slot: str | None,
+) -> tuple[str, ...]:
+    """Atomically commit authoritative ``current-selection`` (forward-only), then sync legacy markers.
+
+    Pre-commit path validation and the atomic ``current-selection`` replacement fail closed by
+    raising. Once ``current-selection`` is published, the commit is forward-only: subsequent
+    legacy compatibility-marker failures are returned as warning strings for separate reporting
+    and reconciliation rather than rolling back the live selection or deleting its slot.
+    """
     _validate_slot_id(current_slot)
     if rollback_slot is not None:
         _validate_slot_id(rollback_slot)
@@ -123,11 +364,7 @@ def commit_selection(runtime_root: Path, current_slot: str, rollback_slot: str |
     ]
     payload = ("\n".join(lines) + "\n").encode("utf-8")
     write_atomic(selection_path, payload)
-    write_atomic(current_path, (current_slot + "\n").encode("utf-8"))
-    if rollback_slot is not None:
-        write_atomic(rollback_path, (rollback_slot + "\n").encode("utf-8"))
-    elif rollback_path.exists() and not is_link_or_reparse_point(rollback_path):
-        rollback_path.unlink(missing_ok=True)
+    return sync_legacy_markers(runtime_root, current_slot, rollback_slot)
 
 
 def validate_legacy_receipt(data: object, slot_id: str) -> dict[str, Any] | None:

@@ -286,17 +286,98 @@ def _read_ordinary_file_bytes(path: Path) -> bytes | None:
         return None
 
 
-def _flat_module_parity(canonical_dir: Path, copy_dir: Path) -> bool:
-    """Verify byte parity for a canonical flat-module library (no ``src/``)."""
-    if (copy_dir / "src").exists() or _is_link_or_reparse(copy_dir / "src"):
+def _normalize_materialized_uv_sources(
+    canonical_sources: object,
+    copy_sources: object,
+    *,
+    canonical_libs_root: Path,
+) -> bool:
+    """True when ``copy_sources`` differs from ``canonical_sources`` only by materialization-owned rewrites."""
+    if not isinstance(canonical_sources, dict) or not isinstance(copy_sources, dict):
         return False
+    if set(canonical_sources) != set(copy_sources):
+        return False
+    changed = False
+    for name, c_entry in canonical_sources.items():
+        p_entry = copy_sources[name]
+        if c_entry == p_entry:
+            continue
+        if not isinstance(c_entry, dict) or not isinstance(p_entry, dict):
+            return False
+        raw_path = c_entry.get("path")
+        if not isinstance(raw_path, str) or c_entry.get("editable") is not True:
+            return False
+        path_parts = Path(raw_path).parts
+        if (
+            len(path_parts) != 2
+            or path_parts[0] != ".."
+            or _SAFE_LIB_NAME_RE.fullmatch(path_parts[1]) is None
+            or path_parts[1] in (".", "..")
+            or _is_link_or_reparse(canonical_libs_root / path_parts[1])
+            or not (canonical_libs_root / path_parts[1]).is_dir()
+        ):
+            return False
+        expected = {k: v for k, v in c_entry.items() if k != "editable"}
+        if p_entry != expected:
+            return False
+        changed = True
+    return changed
+
+
+def _materialized_manifest_matches(
+    canonical_dir: Path, copy_dir: Path,
+) -> dict[str, Any] | None:
+    """Return parsed canonical ``pyproject.toml`` iff copy matches it (modulo materializer rewrites)."""
     canonical_manifest = _read_ordinary_file_bytes(canonical_dir / "pyproject.toml")
     copy_manifest = _read_ordinary_file_bytes(copy_dir / "pyproject.toml")
-    if canonical_manifest is None or copy_manifest is None or canonical_manifest != copy_manifest:
-        return False
+    if canonical_manifest is None or copy_manifest is None:
+        return None
     try:
-        doc = tomllib.loads(canonical_manifest.decode("utf-8"))
+        canonical_doc = tomllib.loads(canonical_manifest.decode("utf-8"))
+        copy_doc = tomllib.loads(copy_manifest.decode("utf-8"))
     except (UnicodeError, tomllib.TOMLDecodeError):
+        return None
+    if canonical_manifest == copy_manifest:
+        return canonical_doc
+    if set(canonical_doc) != set(copy_doc):
+        return None
+    for key in canonical_doc:
+        if key == "tool":
+            continue
+        if canonical_doc[key] != copy_doc[key]:
+            return None
+    c_tool = canonical_doc.get("tool")
+    p_tool = copy_doc.get("tool")
+    if not isinstance(c_tool, dict) or not isinstance(p_tool, dict) or set(c_tool) != set(p_tool):
+        return None
+    for key in c_tool:
+        if key == "uv":
+            continue
+        if c_tool[key] != p_tool[key]:
+            return None
+    c_uv = c_tool.get("uv")
+    p_uv = p_tool.get("uv")
+    if not isinstance(c_uv, dict) or not isinstance(p_uv, dict) or set(c_uv) != set(p_uv):
+        return None
+    for key in c_uv:
+        if key == "sources":
+            continue
+        if c_uv[key] != p_uv[key]:
+            return None
+    if not _normalize_materialized_uv_sources(
+        c_uv.get("sources"),
+        p_uv.get("sources"),
+        canonical_libs_root=canonical_dir.parent,
+    ):
+        return None
+    return canonical_doc
+
+
+def _flat_module_parity(
+    canonical_dir: Path, copy_dir: Path, doc: dict[str, Any],
+) -> bool:
+    """Verify byte parity for a canonical flat-module library (no ``src/``)."""
+    if (copy_dir / "src").exists() or _is_link_or_reparse(copy_dir / "src"):
         return False
     tool = doc.get("tool")
     setuptools = tool.get("setuptools") if isinstance(tool, dict) else None
@@ -373,12 +454,15 @@ def _is_canonical_materialized_lib(
             and (copy_dir / "pyproject.toml").is_file()
             and not _is_link_or_reparse(copy_dir / "pyproject.toml")
         ):
-            if (canonical_dir / "src").exists() or _is_link_or_reparse(canonical_dir / "src"):
+            manifest_doc = _materialized_manifest_matches(canonical_dir, copy_dir)
+            if manifest_doc is None:
+                ok = False
+            elif (canonical_dir / "src").exists() or _is_link_or_reparse(canonical_dir / "src"):
                 canonical_src = _tree_file_bytes(canonical_dir / "src")
                 copy_src = _tree_file_bytes(copy_dir / "src")
                 ok = canonical_src is not None and copy_src is not None and canonical_src == copy_src
             else:
-                ok = _flat_module_parity(canonical_dir, copy_dir)
+                ok = _flat_module_parity(canonical_dir, copy_dir, manifest_doc)
     cache[key] = ok
     return ok
 
