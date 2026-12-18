@@ -5913,6 +5913,63 @@ def test_legacy_rollback_rejects_foreign_os_interpreter_slot(tmp_path: Path) -> 
     assert dual_layout.read_selection(runtime_root).current_slot == r2.slot_id
 
 
+# ── Review Round 19 regression (Finding 2) ───────────────────────────────
+
+
+def test_direct_slot_python_fails_closed_when_auto_lease_acquisition_fails(
+    tmp_path: Path,
+) -> None:
+    """Round 19 Finding 2: direct published-slot Python startup MUST fail closed (nonzero exit,
+    user code never executed) when auto-lease acquisition fails due to ops-lock timeout or
+    lease-file creation failure, rather than continuing unprotected."""
+    from worktree_manager import _dual_layout_deps
+
+    runtime_root = tmp_path / "runtime" / ".agent-dispatch"
+    bin_dir = tmp_path / "bin"
+    src = tmp_path / "v1"
+    _make_package(src, "apps/dispatch", name="agent-dispatch", version="1.0.0", marker="v1")
+    res = dual_layout.replace_domain_runtime(src, "agent-dispatch", runtime_root, bin_dir)
+    receipt = dual_layout.read_slot_receipt(res.slot)
+    assert receipt is not None
+    slot_python = res.slot / str(receipt["python_relpath"])
+
+    # Sanity check: healthy direct startup acquires auto-lease and runs cleanly.
+    ok_proc = subprocess.run(
+        [str(slot_python), "-c", "print('healthy-direct-ok')"],
+        capture_output=True, text=True, timeout=30,
+        env=_dual_layout_deps.clean_subprocess_env(), check=False,
+    )
+    assert ok_proc.returncode == 0, ok_proc.stderr
+    assert "healthy-direct-ok" in ok_proc.stdout
+
+    # Case 1: Hold runtime_operation_lock so auto-lease times out -> MUST fail closed!
+    timeout_env = _dual_layout_deps.clean_subprocess_env()
+    timeout_env["DUAL_LAYOUT_AUTO_LEASE_TIMEOUT"] = "0.2"
+    with dual_layout.runtime_operation_lock(runtime_root):
+        blocked = subprocess.run(
+            [str(slot_python), "-c", "print('SHOULD_NOT_RUN')"],
+            capture_output=True, text=True, timeout=30, env=timeout_env, check=False,
+        )
+    assert blocked.returncode != 0
+    assert "SHOULD_NOT_RUN" not in blocked.stdout
+    assert "dual-layout auto-lease failed" in blocked.stderr
+
+    # Case 2: Replace .leases with a regular file so lease creation fails -> MUST fail closed!
+    leases_path = runtime_root / dual_layout.LEASES_DIR
+    if leases_path.is_dir():
+        shutil.rmtree(leases_path)
+    leases_path.write_text("not-a-directory", encoding="utf-8")
+    broken = subprocess.run(
+        [str(slot_python), "-c", "print('SHOULD_NOT_RUN')"],
+        capture_output=True, text=True, timeout=30,
+        env=_dual_layout_deps.clean_subprocess_env(), check=False,
+    )
+    assert broken.returncode != 0
+    assert "SHOULD_NOT_RUN" not in broken.stdout
+    assert "dual-layout auto-lease failed" in broken.stderr
+
+
+
 
 
 

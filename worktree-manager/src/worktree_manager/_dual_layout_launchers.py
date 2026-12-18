@@ -187,6 +187,9 @@ def render_slot_auto_lease_module() -> str:
         "        if state is not None:\n"
         "            _close_inherited_lease(state[0])\n"
         "            _try_unlink_unheld_lease(state[1])\n\n\n"
+        "def _fail_auto_lease(slot_id: str, reason: object) -> None:\n"
+        '    sys.stderr.write(f"dual-layout auto-lease failed for slot {slot_id}: {reason}\\n")\n'
+        "    raise SystemExit(1)\n\n\n"
         "def _acquire_auto_lease() -> None:\n"
         "    global _LEASE_STATE, _ATEXIT_REGISTERED, _FORK_REGISTERED\n"
         "    if _LEASE_STATE is not None:\n"
@@ -199,7 +202,11 @@ def render_slot_auto_lease_module() -> str:
         "    runtime_root, slot_dir, slot_id = located\n"
         "    ops_path = runtime_root / _OPS_LOCK_NAME\n"
         "    if _is_link(ops_path):\n"
-        "        return\n"
+        '        _fail_auto_lease(slot_id, f"ops lock path is a link: {ops_path}")\n'
+        "    try:\n"
+        '        lock_timeout = max(0.05, float(os.environ.get("DUAL_LAYOUT_AUTO_LEASE_TIMEOUT", "30.0")))\n'
+        "    except ValueError:\n"
+        "        lock_timeout = 30.0\n"
         "    ops_stream = None\n"
         "    lease_stream = None\n"
         "    lease_path = None\n"
@@ -207,12 +214,12 @@ def render_slot_auto_lease_module() -> str:
         "    try:\n"
         "        ops_fd = os.open(str(ops_path), os.O_RDWR | os.O_CREAT, 0o600)\n"
         '        ops_stream = os.fdopen(ops_fd, "r+b", buffering=0)\n'
-        "        _os_lock(ops_stream, blocking=True)\n"
+        "        _os_lock(ops_stream, blocking=True, timeout=lock_timeout)\n"
         "        if not slot_dir.is_dir() or not (slot_dir / _COMPLETE_MARKER).is_file():\n"
-        "            return\n"
+        '            _fail_auto_lease(slot_id, "slot completion marker disappeared before lease acquisition")\n'
         "        leases_dir = runtime_root / _LEASES_DIR\n"
         "        if _is_link(leases_dir):\n"
-        "            return\n"
+        '            _fail_auto_lease(slot_id, f"leases directory is a link: {leases_dir}")\n'
         "        leases_dir.mkdir(parents=True, exist_ok=True)\n"
         '        lease_path = leases_dir / f"{slot_id}-pid-{pid}-{uuid.uuid4().hex[:8]}.lease"\n'
         "        lfd = os.open(str(lease_path), os.O_RDWR | os.O_CREAT, 0o600)\n"
@@ -230,7 +237,7 @@ def render_slot_auto_lease_module() -> str:
         "        if not _FORK_REGISTERED and hasattr(os, 'register_at_fork'):\n"
         "            os.register_at_fork(after_in_child=_after_fork_in_child)\n"
         "            _FORK_REGISTERED = True\n"
-        "    except OSError:\n"
+        "    except OSError as exc:\n"
         "        if lease_stream is not None:\n"
         "            _os_unlock(lease_stream)\n"
         "            try:\n"
@@ -242,6 +249,7 @@ def render_slot_auto_lease_module() -> str:
         "                lease_path.unlink(missing_ok=True)\n"
         "            except OSError:\n"
         "                pass\n"
+        "        _fail_auto_lease(slot_id, exc)\n"
         "    finally:\n"
         "        if ops_stream is not None:\n"
         "            _os_unlock(ops_stream)\n"
