@@ -79,6 +79,7 @@ def test_signed_approval_binding_rejects_mismatched_previous_or_candidate_digest
         komodo=FakeKomodoAdapter(events, journal_dir=tmp_path),
         journal_factory=_journal_factory(tmp_path),
         state=_admitted_state(prev_manifest),
+        state_path=tmp_path / "controller-state.json",
     )
 
     # Approval signed for WRONG previous_digest fails closed!
@@ -238,6 +239,7 @@ def test_timeout_recovery_keeps_fence_unknown_on_inconclusive_live_readback(tmp_
         komodo=komodo,
         journal_factory=_journal_factory(tmp_path),
         state=_admitted_state(prev_manifest),
+        state_path=tmp_path / "controller-state.json",
     )
     rep_1 = engine.reconcile(
         previous_manifest=prev_manifest,
@@ -477,8 +479,10 @@ def test_idempotent_noop_and_crash_after_flip_resume(tmp_path: Path) -> None:
     assert rep_resumed.outcomes[0].resumed_from_phase == "flipped_serving"
     assert rep_resumed.outcomes[0].generation == 2
     assert rep_resumed.outcomes[0].workload_id == "chat-gen-2-slot-b"
-    # Resumed directly at drain + ownership check + predecessor stop (NO re-stage, NO re-converge, NO duplicate flip!)
+    # Resumed directly at ownership pre-check + drain + post-drain ownership check + predecessor stop
+    # (NO re-stage, NO re-converge, NO duplicate flip!)
     assert events == [
+        "gateway.inspect_serving:chat",
         "gateway.drain_fence:chat:prev=1->g2",
         "gateway.inspect_serving:chat",
         "komodo.stop:chat:chat-gen-1-slot-a:preserve_volumes=True",
@@ -545,6 +549,7 @@ def test_deletion_retires_observed_lkg_after_failed_move_and_fences_via_journal(
         komodo=komodo,
         journal_factory=_journal_factory(tmp_path),
         state=state,
+        state_path=tmp_path / "controller-state.json",
     )
     rep = engine.reconcile(
         previous_manifest=prev_manifest,
@@ -642,6 +647,7 @@ def test_preflight_runs_before_deletions_and_enforces_digest_bound_override_comp
         komodo=komodo,
         journal_factory=_journal_factory(tmp_path),
         state=state,
+        state_path=tmp_path / "controller-state.json",
     )
 
     # Without digest-bound compatibility evidence for exact override @sha256, FAILS BEFORE deleting chat!
@@ -773,6 +779,7 @@ def test_deletion_fails_closed_when_prior_deploy_is_unresolved_unknown(tmp_path:
         komodo=komodo,
         journal_factory=_journal_factory(tmp_path),
         state=state,
+        state_path=tmp_path / "controller-state.json",
     )
     # Pass 1: Deploy times out -> leaves UNKNOWN fence in cde-1 NodeJournal
     rep_timeout = engine.reconcile(
@@ -833,6 +840,7 @@ def test_live_noop_detects_post_success_workload_and_route_drift_with_bounded_ca
         komodo=komodo,
         journal_factory=_journal_factory(tmp_path),
         state=_admitted_state(prev_manifest),
+        state_path=tmp_path / "controller-state.json",
         observation_cache_ttl_seconds=30.0,
         clock=lambda: now[0],
     )
@@ -3183,6 +3191,7 @@ def test_candidate_route_staging_timeout_returns_per_service_outcome_and_continu
         komodo=komodo,
         journal_factory=_journal_factory(tmp_path),
         state=_admitted_state(manifest),
+        state_path=tmp_path / "controller-state.json",
     )
 
     rep1 = engine.reconcile(
@@ -4705,6 +4714,7 @@ def test_live_admission_baseline_enforces_durable_admitted_manifest_digest(
         komodo=komodo,
         journal_factory=_journal_factory(digest_dir),
         state=ReconcileState(admitted_manifest_digest=str(m_cfg["canonical_digest"])),
+        state_path=digest_dir / "controller-state.json",
     )
     with pytest.raises(PlanError, match="admitted_manifest_digest"):
         digest_only_engine.reconcile(
@@ -4947,6 +4957,7 @@ def test_override_readiness_probe_only_change_updates_desired_digest_and_reconci
         komodo=komodo,
         journal_factory=_journal_factory(tmp_path),
         state=_admitted_state(m_empty),
+        state_path=tmp_path / "controller-state.json",
     )
 
     # 1. Converge gen 1 with probe_v1.

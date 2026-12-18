@@ -160,6 +160,8 @@ class ReconcileEngine:
                 "live reconcile execution requires explicitly wired GatewayRouteAdapter, "
                 "KomodoConvergenceAdapter, and journal_factory"
             )
+        if self._state_path is None:
+            raise PlanError("live reconcile requires a durable state_path")
         return self._gateway, self._komodo, self._journal_factory
 
     def _complete_cutover_from_checkpoint(
@@ -175,16 +177,10 @@ class ReconcileEngine:
         gateway, komodo, _ = self._require_live_adapters()
         self.invalidate_observation_cache(cp.service_name)
         return complete_cutover_from_checkpoint(
-            cp,
-            state=self.state,
-            gateway=gateway,
-            komodo=komodo,
-            host_states=host_states,
-            persist_state=self._persist_state,
-            verified_release=verified_release,
-            approved_rollback=approved_rollback,
-            resumed_from_phase=resumed_from_phase,
-            recovered_from_unknown=recovered_from_unknown,
+            cp, state=self.state, gateway=gateway, komodo=komodo,
+            host_states=host_states, persist_state=self._persist_state,
+            verified_release=verified_release, approved_rollback=approved_rollback,
+            resumed_from_phase=resumed_from_phase, recovered_from_unknown=recovered_from_unknown,
         )
 
     def _teardown_failed_candidate(
@@ -451,10 +447,11 @@ class ReconcileEngine:
             candidate_workload_id = resuming_staging_cp.candidate_workload_id
             workload_slot = "slot-b" if candidate_workload_id.endswith("-slot-b") else "slot-a"
         else:
-            next_gen = (
-                max(rec.prior_generation, lkg.generation if lkg is not None else 0, cp_prior_gen)
-                + 1
+            pending_gen = max(
+                (item.generation or 0 for item in self.state.pending_retirements if item.service_name == service_name),
+                default=0,
             )
+            next_gen = max(rec.prior_generation, lkg.generation if lkg else 0, cp_prior_gen, pending_gen) + 1
             candidate_workload_id, workload_slot = next_candidate_identity(
                 service_name, next_gen=next_gen, prior_lkg=lkg
             )
@@ -603,8 +600,10 @@ class ReconcileEngine:
             if not dry_run and self._state_path is not None and (
                 self._owns_state_path or Path(self._state_path).exists()
             ):
-                self.state = ReconcileState.load(self._state_path)
-                self.invalidate_observation_cache()
+                loaded_state = ReconcileState.load(self._state_path)
+                if loaded_state.as_dict() != self.state.as_dict():
+                    self.invalidate_observation_cache()
+                self.state = loaded_state
             return self._reconcile_locked(
                 candidate_manifest=candidate_manifest,
                 suite_release=suite_release,

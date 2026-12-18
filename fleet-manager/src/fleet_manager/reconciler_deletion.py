@@ -180,18 +180,6 @@ def reconcile_deletion(
         if lkg is not None
         else (cp.machine if cp is not None else (target_machines[0] if target_machines else "unknown"))
     )
-    if not reachable_machines:
-        return ServiceReconcileOutcome(
-            service_name=service_name,
-            machine=primary_machine,
-            action="delete",
-            status="unknown",
-            workload_id=lkg.workload_id if lkg else (cp.candidate_workload_id if cp else None),
-            volumes_preserved=True,
-            volumes_deleted=False,
-            reason="host-unreachable-never-treated-as-absent",
-        )
-
     gw = prev_service.get("gateway") if prev_service is not None else None
     slot = (
         lkg.slot
@@ -208,7 +196,7 @@ def reconcile_deletion(
         )
     )
     if dry_run:
-        if unreachable_machines:
+        if not reachable_machines or unreachable_machines:
             return ServiceReconcileOutcome(
                 service_name=service_name,
                 machine=primary_machine,
@@ -234,6 +222,37 @@ def reconcile_deletion(
         raise PlanError(
             "live reconcile execution requires explicitly wired GatewayRouteAdapter, "
             "KomodoConvergenceAdapter, and journal_factory"
+        )
+
+    if not reachable_machines:
+        try:
+            if cp is not None:
+                cleanup_candidate_route_for_checkpoint(
+                    gateway,
+                    service_name=service_name,
+                    cp=cp,
+                )
+            gateway.unroute_service(service_name, slot=slot, path_prefix=path_prefix)
+        except (KomodoTimeoutError, TimeoutError):
+            return ServiceReconcileOutcome(
+                service_name=service_name,
+                machine=primary_machine,
+                action="delete",
+                status="recovery_pending",
+                workload_id=lkg.workload_id if lkg else (cp.candidate_workload_id if cp else None),
+                volumes_preserved=True,
+                volumes_deleted=False,
+                reason="gateway-unroute-timeout-host-unreachable",
+            )
+        return ServiceReconcileOutcome(
+            service_name=service_name,
+            machine=primary_machine,
+            action="delete",
+            status="unknown",
+            workload_id=lkg.workload_id if lkg else (cp.candidate_workload_id if cp else None),
+            volumes_preserved=True,
+            volumes_deleted=False,
+            reason="host-unreachable-never-treated-as-absent",
         )
 
     for machine in reachable_machines:

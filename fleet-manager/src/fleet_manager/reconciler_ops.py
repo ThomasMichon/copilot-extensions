@@ -693,9 +693,20 @@ def complete_cutover_from_checkpoint(
         _sync_release_floor_for_activation()
         persist_state()
 
+    def _check_serving_ownership() -> ServiceReconcileOutcome | None:
+        return verify_serving_ownership_for_retirement(
+            current, gateway=gateway, route_matches=route_matches_checkpoint,
+            state=state, sync_release_floor=_sync_release_floor_for_activation,
+            persist_state=persist_state, resumed_from_phase=resumed_from_phase,
+            recovered_from_unknown=recovered_from_unknown,
+        )
+
     forced_cutoff_reason: str | None = None
     if current.phase == "flipped_serving":
         pending = _projected_predecessor_retirement()
+        if cp.phase == "flipped_serving":
+            if (pre_drain_blocker := _check_serving_ownership()) is not None:
+                return pre_drain_blocker
         predecessor_stopped = False
         try:
             gateway.drain_and_fence_predecessor(
@@ -705,39 +716,25 @@ def complete_cutover_from_checkpoint(
             )
         except (KomodoTimeoutError, TimeoutError):
             current, predecessor_stopped, cutoff_blocker = execute_predecessor_drain_cutoff(
-                current,
-                pending=pending,
-                state=state,
-                gateway=gateway,
-                komodo=komodo,
-                host_states=host_states,
-                route_matches=route_matches_checkpoint,
+                current, pending=pending, state=state, gateway=gateway, komodo=komodo,
+                host_states=host_states, route_matches=route_matches_checkpoint,
                 sync_release_floor=_sync_release_floor_for_activation,
-                persist_state=persist_state,
-                resumed_from_phase=resumed_from_phase,
+                persist_state=persist_state, resumed_from_phase=resumed_from_phase,
                 recovered_from_unknown=recovered_from_unknown,
             )
             if cutoff_blocker is not None:
                 return cutoff_blocker
             forced_cutoff_reason = "predecessor-drain-budget-expired-forced-cutoff"
         if pending is not None and not predecessor_stopped:
-            ownership_blocker = verify_serving_ownership_for_retirement(
-                current, gateway=gateway, route_matches=route_matches_checkpoint,
-                state=state, sync_release_floor=_sync_release_floor_for_activation,
-                persist_state=persist_state, resumed_from_phase=resumed_from_phase,
-                recovered_from_unknown=recovered_from_unknown,
-            )
-            if ownership_blocker is not None:
+            if (ownership_blocker := _check_serving_ownership()) is not None:
                 return ownership_blocker
             defer_retirement = False
             if host_states.get(pending.machine) == "reachable":
                 try:
                     komodo.stop_service(
-                        current.service_name,
-                        machine=pending.machine,
+                        current.service_name, machine=pending.machine,
                         resource=physical_resource_id(pending.machine, current.service_name),
-                        preserve_volumes=True,
-                        workload_id=pending.workload_id,
+                        preserve_volumes=True, workload_id=pending.workload_id,
                         stack_id=pending.stack_id,
                     )
                 except (KomodoTimeoutError, TimeoutError, KomodoConvergeError):
@@ -750,12 +747,9 @@ def complete_cutover_from_checkpoint(
                     _sync_release_floor_for_activation()
                     persist_state()
                     return ServiceReconcileOutcome(
-                        service_name=current.service_name,
-                        machine=current.machine,
-                        action="converge",
-                        status="recovery_pending",
-                        generation=current.generation,
-                        image=current.image,
+                        service_name=current.service_name, machine=current.machine,
+                        action="converge", status="recovery_pending",
+                        generation=current.generation, image=current.image,
                         workload_id=current.candidate_workload_id,
                         candidate_route_id=current.candidate_route_id,
                         serving_route_id=current.serving_route_id,

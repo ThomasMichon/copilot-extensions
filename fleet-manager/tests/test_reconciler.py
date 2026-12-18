@@ -55,6 +55,7 @@ def test_canary_stateless_service_rollout_exact_ordering(tmp_path: Path) -> None
         komodo=komodo,
         journal_factory=_journal_factory(tmp_path),
         state=_admitted_state(prev_manifest),
+        state_path=tmp_path / "controller-state.json",
     )
 
     report = engine.reconcile(
@@ -104,6 +105,7 @@ def test_fail_closed_before_any_gateway_or_komodo_call(tmp_path: Path) -> None:
         komodo=komodo,
         journal_factory=_journal_factory(tmp_path),
         state=_admitted_state(prev_manifest),
+        state_path=tmp_path / "controller-state.json",
     )
 
     # 1. Tampered signature fails closed before any call
@@ -358,6 +360,7 @@ def test_failed_candidate_readiness_tears_down_candidate_and_preserves_siblings(
         komodo=komodo,
         journal_factory=_journal_factory(tmp_path),
         state=state,
+        state_path=tmp_path / "controller-state.json",
     )
     report = engine.reconcile(
         previous_manifest=prev_manifest,
@@ -438,6 +441,7 @@ def test_unreachable_host_is_unknown_and_deletion_preserves_volumes(tmp_path: Pa
         journal_factory=_journal_factory(tmp_path),
         host_probe=FakeHostProbe(unreachable={"cde-2"}),
         state=state,
+        state_path=tmp_path / "controller-state.json",
     )
     report = engine.reconcile(
         previous_manifest=prev_manifest,
@@ -453,11 +457,13 @@ def test_unreachable_host_is_unknown_and_deletion_preserves_volumes(tmp_path: Pa
     assert by_service["chat"].status == "stopped_and_unrouted"
     assert by_service["chat"].volumes_preserved is True
     assert by_service["chat"].volumes_deleted is False
-    assert gw.unrouted == ["chat"]
+    assert gw.unrouted == ["chat", "index"]
     assert komodo.stopped_services == [("chat", "cde-1", "chat-gen-1-slot-a", True)]
 
     assert by_service["index"].status == "unknown"
-    assert "index" in gw.serving_routes
+    assert by_service["index"].volumes_preserved is True
+    assert by_service["index"].volumes_deleted is False
+    assert "index" not in gw.serving_routes
     assert "index" in state.last_known_good
     assert rel_v1["release_id"] == "v2026.12.1"
 
@@ -632,6 +638,7 @@ def test_state_schema_incompatibility_and_recovery_in_progress_fail_closed(tmp_p
         komodo=komodo,
         journal_factory=_journal_factory(tmp_path),
         state=_admitted_state(prev_manifest),
+        state_path=tmp_path / "controller-state.json",
     )
 
     with pytest.raises(PlanError, match="dirty"):
@@ -1302,6 +1309,7 @@ def test_preflight_rejects_signed_release_with_incompatible_protocol_range_befor
         komodo=komodo,
         journal_factory=_journal_factory(tmp_path),
         state=_admitted_state(empty_m),
+        state_path=tmp_path / "controller-state.json",
     )
     with pytest.raises(PlanError, match="API range"):
         engine.reconcile(
@@ -1728,6 +1736,7 @@ def test_deferred_retirement_and_flipped_serving_recheck_live_serving_ownership_
         predecessor_route_id="serving-chat-g1",
     )
     state2 = ReconcileState(active_cutovers={"chat": cp})
+    events.clear()
     out = complete_cutover_from_checkpoint(
         cp,
         state=state2,
@@ -1739,9 +1748,68 @@ def test_deferred_retirement_and_flipped_serving_recheck_live_serving_ownership_
     )
     assert out.status == "recovery_pending"
     assert out.reason == "serving-ownership-unconfirmed-before-retirement"
+    assert not any(ev.startswith("gateway.drain_fence:") for ev in events)
+    assert events == ["gateway.inspect_serving:chat"]
     assert komodo.stopped_services == []
     assert "chat" in state2.active_cutovers
     assert "chat" not in state2.last_known_good
+
+    # 3. Post-drain ownership check still blocks predecessor stop if Gateway switches back during drain!
+    class _SwitchBackDuringDrainGateway(FakeGatewayAdapter):
+        def drain_and_fence_predecessor(
+            self,
+            service_name: str,
+            *,
+            predecessor_generation: int | None,
+            active_generation: int,
+        ) -> None:
+            super().drain_and_fence_predecessor(
+                service_name,
+                predecessor_generation=predecessor_generation,
+                active_generation=active_generation,
+            )
+            self.serving_route_overrides[service_name] = LiveGatewayRouteState(
+                exists=True,
+                serving_route_id="serving-chat-g1",
+                generation=1,
+                workload_id="chat-gen-1-slot-a",
+                slot="chat-slot",
+                path_prefix="/chat",
+                readback_authoritative=True,
+            )
+
+    events_post: list[str] = []
+    gw_post = _SwitchBackDuringDrainGateway(events_post)
+    gw_post.serving_route_overrides["chat"] = LiveGatewayRouteState(
+        exists=True,
+        serving_route_id="serving-chat-g2",
+        generation=2,
+        workload_id="chat-gen-2-slot-b",
+        slot="chat-slot",
+        path_prefix="/chat",
+        readback_authoritative=True,
+    )
+    komodo_post = FakeKomodoAdapter(events_post, journal_dir=tmp_path)
+    state3 = ReconcileState(active_cutovers={"chat": cp})
+    out_post = complete_cutover_from_checkpoint(
+        cp,
+        state=state3,
+        gateway=gw_post,
+        komodo=komodo_post,
+        host_states={"cde-1": "reachable", "cde-2": "reachable"},
+        persist_state=lambda: None,
+        resumed_from_phase="flipped_serving",
+    )
+    assert out_post.status == "recovery_pending"
+    assert out_post.reason == "serving-ownership-unconfirmed-before-retirement"
+    assert events_post == [
+        "gateway.inspect_serving:chat",
+        "gateway.drain_fence:chat:prev=1->g2",
+        "gateway.inspect_serving:chat",
+    ]
+    assert komodo_post.stopped_services == []
+    assert "chat" in state3.active_cutovers
+    assert "chat" not in state3.last_known_good
 
 
 def test_unconfirmed_staging_pending_cleanup_retains_checkpoint_without_staging_key_lookup(
@@ -1887,6 +1955,306 @@ def test_unconfirmed_staging_pending_cleanup_retains_checkpoint_without_staging_
     assert out_rk.status == "stopped_and_unrouted"
     assert gw_rk.removed_by_key == [("chat", "staging-key-123")]
     assert "chat" not in state_rk.active_cutovers
+
+
+def test_readd_on_fresh_machine_avoids_reusing_pending_retirement_generation_and_workload_id(
+    tmp_path: Path,
+) -> None:
+    """Moving A->B while A is offline, deleting on B, and re-adding on fresh C never reuses A's gen/ID."""
+    from fleet_manager.reconciler_models import ReconcileState
+
+    rel_v1, lock_v1, trusted, priv, pub_b64 = _make_release("v2026.12.1", seed=1)
+    rel_v2, lock_v2, _, _, _ = _make_release("v2026.12.2", seed=2, priv_key=priv, pub_b64=pub_b64)
+    rel_v3, lock_v3, _, _, _ = _make_release("v2026.12.3", seed=3, priv_key=priv, pub_b64=pub_b64)
+    rel_v4, lock_v4, _, _, _ = _make_release("v2026.12.4", seed=4, priv_key=priv, pub_b64=pub_b64)
+
+    def _docs_with_c(release_lock: str, services: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        docs = _fleet_docs(release_lock=release_lock, services=[])
+        machine_c = copy.deepcopy(docs[1])
+        machine_c["metadata"]["name"] = "cde-3"
+        docs.append(machine_c)
+        docs.extend(services)
+        return docs
+
+    empty_m = compile_manifest_documents(_docs_with_c(lock_v1["suite_release_sha256"], []))
+    m_a = compile_manifest_documents(
+        _docs_with_c(
+            lock_v1["suite_release_sha256"],
+            [_service_doc("chat", service_ref="services/chat", machine="cde-1")],
+        )
+    )
+    m_b = compile_manifest_documents(
+        _docs_with_c(
+            lock_v2["suite_release_sha256"],
+            [_service_doc("chat", service_ref="services/chat", machine="cde-2")],
+        )
+    )
+    m_del = compile_manifest_documents(_docs_with_c(lock_v3["suite_release_sha256"], []))
+    m_c = compile_manifest_documents(
+        _docs_with_c(
+            lock_v4["suite_release_sha256"],
+            [_service_doc("chat", service_ref="services/chat", machine="cde-3")],
+        )
+    )
+
+    state_path = tmp_path / "abc-readd-state.json"
+    events: list[str] = []
+    gw = FakeGatewayAdapter(events)
+    komodo = FakeKomodoAdapter(events, journal_dir=tmp_path)
+    jf = _journal_factory(tmp_path)
+
+    # 1. Deploy chat on cde-1 (A) -> generation 1.
+    ReconcileEngine(
+        gateway=gw, komodo=komodo, journal_factory=jf,
+        state=_admitted_state(empty_m), state_path=state_path,
+    ).reconcile(
+        candidate_manifest=m_a, suite_release=rel_v1, suite_release_lock=lock_v1,
+        trusted_public_keys=trusted, source_revision=REV_2,
+    )
+    lkg_a = ReconcileState.load(state_path).last_known_good["chat"]
+    assert lkg_a.generation == 1
+    wid_a = lkg_a.workload_id
+
+    # 2. Move chat to cde-2 (B) while cde-1 is offline -> defers A's gen 1 to pending_retirements.
+    probe = FakeHostProbe(unreachable={"cde-1"})
+    ReconcileEngine(
+        gateway=gw, komodo=komodo, journal_factory=jf, host_probe=probe, state_path=state_path,
+    ).reconcile(
+        candidate_manifest=m_b, suite_release=rel_v2, suite_release_lock=lock_v2,
+        trusted_public_keys=trusted, source_revision=REV_2,
+    )
+    assert any(
+        item.machine == "cde-1" and item.workload_id == wid_a and item.generation == 1
+        for item in ReconcileState.load(state_path).pending_retirements
+    )
+
+    # 3. Delete chat on B while cde-1 is STILL offline -> stops B, keeps A's gen 1 deferred.
+    ReconcileEngine(
+        gateway=gw, komodo=komodo, journal_factory=jf, host_probe=probe, state_path=state_path,
+    ).reconcile(
+        candidate_manifest=m_del, suite_release=rel_v3, suite_release_lock=lock_v3,
+        trusted_public_keys=trusted, source_revision=REV_2,
+    )
+    assert "chat" not in ReconcileState.load(state_path).last_known_good
+
+    # 4. Re-add chat on fresh machine cde-3 (C) while cde-1 is STILL offline -> MUST NOT reuse gen 1!
+    rep_c = ReconcileEngine(
+        gateway=gw, komodo=komodo, journal_factory=jf, host_probe=probe, state_path=state_path,
+    ).reconcile(
+        candidate_manifest=m_c, suite_release=rel_v4, suite_release_lock=lock_v4,
+        trusted_public_keys=trusted, source_revision=REV_2,
+    )
+    assert rep_c.status == "converged"
+    lkg_c = ReconcileState.load(state_path).last_known_good["chat"]
+    assert lkg_c.machine == "cde-3"
+    assert lkg_c.generation > 1
+    assert lkg_c.workload_id != wid_a
+
+    # 5. cde-1 returns -> deferred retirement stops A cleanly without mistaking C's serving identity for A's!
+    probe.unreachable.discard("cde-1")
+    komodo.stopped_services.clear()
+    rep_return = ReconcileEngine(
+        gateway=gw, komodo=komodo, journal_factory=jf, host_probe=probe, state_path=state_path,
+    ).reconcile(
+        candidate_manifest=m_c, suite_release=rel_v4, suite_release_lock=lock_v4,
+        trusted_public_keys=trusted, source_revision=REV_2,
+    )
+    assert rep_return.status == "converged"
+    assert ("chat", "cde-1", wid_a, True) in komodo.stopped_services
+    assert all(wid != lkg_c.workload_id for _, _, wid, _ in komodo.stopped_services)
+    final_state = ReconcileState.load(state_path)
+    assert final_state.pending_retirements == []
+    assert final_state.last_known_good["chat"].workload_id == lkg_c.workload_id
+
+
+def test_live_reconcile_requires_durable_state_path_while_dry_run_allows_ephemeral(
+    tmp_path: Path,
+) -> None:
+    """Live reconcile fails closed without state_path; dry_run=True still permits ephemeral state."""
+    rel_v1, lock_v1, trusted, _priv, _pub = _make_release("v2026.12.1", seed=1)
+    prev_manifest = compile_manifest_documents(
+        _fleet_docs(release_lock=lock_v1["suite_release_sha256"], services=[])
+    )
+    cand_manifest = compile_manifest_documents(
+        _fleet_docs(
+            release_lock=lock_v1["suite_release_sha256"],
+            services=[_service_doc("chat", service_ref="services/chat", machine="cde-1")],
+        )
+    )
+    events: list[str] = []
+    gw = FakeGatewayAdapter(events)
+    komodo = FakeKomodoAdapter(events, journal_dir=tmp_path)
+    ephemeral_engine = ReconcileEngine(
+        gateway=gw,
+        komodo=komodo,
+        journal_factory=_journal_factory(tmp_path),
+        state=_admitted_state(prev_manifest),
+        state_path=None,
+    )
+    with pytest.raises(PlanError, match="durable state_path"):
+        ephemeral_engine.reconcile(
+            previous_manifest=prev_manifest,
+            candidate_manifest=cand_manifest,
+            suite_release=rel_v1,
+            suite_release_lock=lock_v1,
+            trusted_public_keys=trusted,
+            source_revision=REV_2,
+            dry_run=False,
+        )
+    assert events == []
+    assert gw.serving_routes == {}
+    assert komodo.converge_requests == []
+
+    dry_rep = ephemeral_engine.reconcile(
+        previous_manifest=prev_manifest,
+        candidate_manifest=cand_manifest,
+        suite_release=rel_v1,
+        suite_release_lock=lock_v1,
+        trusted_public_keys=trusted,
+        source_revision=REV_2,
+        dry_run=True,
+    )
+    assert dry_rep.status == "dry_run_ok"
+    assert events == []
+
+
+def test_live_delete_with_only_unreachable_host_revokes_gateway_routes_and_preserves_state(
+    tmp_path: Path,
+) -> None:
+    """Deleting a service on an unreachable sole host still revokes Gateway routes and preserves state/volumes."""
+    from fleet_manager.reconciler_models import (
+        CandidateRouteSpec,
+        CutoverCheckpoint,
+        ReconcileState,
+    )
+
+    rel_v1, lock_v1, trusted, priv, pub_b64 = _make_release("v2026.12.1", seed=1)
+    rel_v2, lock_v2, _, _, _ = _make_release("v2026.12.2", seed=2, priv_key=priv, pub_b64=pub_b64)
+    prev_manifest = compile_manifest_documents(
+        _fleet_docs(
+            release_lock=lock_v1["suite_release_sha256"],
+            services=[_service_doc("chat", service_ref="services/chat", machine="cde-1")],
+        )
+    )
+    del_manifest = compile_manifest_documents(
+        _fleet_docs(release_lock=lock_v2["suite_release_sha256"], services=[])
+    )
+    state_path = tmp_path / "unreachable-del.json"
+    seed_state = _admitted_state(
+        prev_manifest,
+        last_known_good={
+            "chat": LastKnownGood(
+                service_name="chat",
+                machine="cde-1",
+                generation=1,
+                image=rel_v1["services"]["services/chat"]["image"],
+                stack_id="stack-chat-gen-1-slot-a",
+                workload_id="chat-gen-1-slot-a",
+                serving_route_id="serving-chat-g1",
+                slot="chat-slot",
+                path_prefix="/chat",
+                state_schema_version=1,
+            )
+        },
+        active_cutovers={
+            "chat": CutoverCheckpoint(
+                service_name="chat",
+                phase="staged_candidate",
+                machine="cde-1",
+                generation=2,
+                candidate_workload_id="chat-gen-2-slot-b",
+                candidate_route_id="cand-chat-2",
+                image=rel_v2["services"]["services/chat"]["image"],
+                slot="chat-slot",
+                path_prefix="/chat",
+                state_schema_version=1,
+                compatible_from=1,
+                desired_digest="d" * 64,
+                suite_release_sha256=str(lock_v2["suite_release_sha256"]),
+            )
+        },
+    )
+    seed_state.save(state_path)
+
+    events: list[str] = []
+    gw = FakeGatewayAdapter(events)
+    gw.serving_routes["chat"] = ("serving-chat-g1", 1)
+    gw.candidate_routes["cand-chat-2"] = CandidateRouteSpec(
+        service_name="chat",
+        machine="cde-1",
+        generation=2,
+        workload_id="chat-gen-2-slot-b",
+        image=rel_v2["services"]["services/chat"]["image"],
+        slot="chat-slot",
+        path_prefix="/chat",
+        vault_grants=(),
+    )
+    komodo = FakeKomodoAdapter(events, journal_dir=tmp_path)
+    probe = FakeHostProbe(unreachable={"cde-1"})
+
+    # Dry-run must NOT mutate Gateway routes when host is unreachable.
+    dry_rep = ReconcileEngine(
+        gateway=gw, komodo=komodo, journal_factory=_journal_factory(tmp_path),
+        host_probe=probe, state=seed_state,
+    ).reconcile(
+        previous_manifest=prev_manifest, candidate_manifest=del_manifest,
+        suite_release=rel_v2, suite_release_lock=lock_v2,
+        trusted_public_keys=trusted, source_revision=REV_2, dry_run=True,
+    )
+    assert dry_rep.outcomes[0].status == "unknown"
+    assert gw.unrouted == []
+    assert gw.removed_candidates == []
+
+    # Live delete revokes BOTH candidate and serving routes even though cde-1 is unreachable,
+    # while retaining LKG + checkpoint for deferred stop and preserving volumes.
+    live_rep = ReconcileEngine(
+        gateway=gw, komodo=komodo, journal_factory=_journal_factory(tmp_path),
+        host_probe=probe, state_path=state_path,
+    ).reconcile(
+        previous_manifest=prev_manifest, candidate_manifest=del_manifest,
+        suite_release=rel_v2, suite_release_lock=lock_v2,
+        trusted_public_keys=trusted, source_revision=REV_2,
+    )
+    assert live_rep.status == "converged_with_unknown_hosts"
+    out = live_rep.outcomes[0]
+    assert out.status == "unknown"
+    assert out.reason == "host-unreachable-never-treated-as-absent"
+    assert out.volumes_preserved is True
+    assert out.volumes_deleted is False
+    assert ("chat", "cand-chat-2") in gw.removed_candidates
+    assert gw.unrouted == ["chat"]
+    assert "chat" not in gw.serving_routes
+    assert komodo.stopped_services == []
+    persisted = ReconcileState.load(state_path)
+    assert "chat" in persisted.last_known_good
+    assert "chat" in persisted.active_cutovers
+
+    # Gateway timeout during unreachable-host unroute returns recovery_pending cleanly.
+    class _TimeoutUnrouteGateway(FakeGatewayAdapter):
+        def unroute_service(self, service_name: str, *, slot: str | None, path_prefix: str | None) -> None:
+            raise TimeoutError("gateway unroute timed out")
+
+    to_dir = tmp_path / "timeout-unroute"
+    to_dir.mkdir()
+    to_state = to_dir / "state.json"
+    seed_state.save(to_state)
+    to_rep = ReconcileEngine(
+        gateway=_TimeoutUnrouteGateway([]),
+        komodo=FakeKomodoAdapter([], journal_dir=to_dir),
+        journal_factory=_journal_factory(to_dir),
+        host_probe=probe,
+        state_path=to_state,
+    ).reconcile(
+        previous_manifest=prev_manifest, candidate_manifest=del_manifest,
+        suite_release=rel_v2, suite_release_lock=lock_v2,
+        trusted_public_keys=trusted, source_revision=REV_2,
+    )
+    assert to_rep.status == "partial_failure"
+    assert to_rep.outcomes[0].status == "recovery_pending"
+    assert to_rep.outcomes[0].reason == "gateway-unroute-timeout-host-unreachable"
+    assert to_rep.outcomes[0].volumes_preserved is True
+    assert to_rep.outcomes[0].volumes_deleted is False
+
 
 
 
