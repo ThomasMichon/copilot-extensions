@@ -585,20 +585,23 @@ async def test_optional_defaults_do_not_guess_repo_trust_after_a_bounded_failure
     if trust_config == "dangling-link":
         native_file_symlink(config, tmp_path / "absent")
     elif trust_config == "deeply-nested":
-        config.write_text('{"ignored":' + "[" * 2000 + "0" + "]" * 2000 + "}", encoding="utf-8")
+        config.write_text('{"trustedFolders":' + "[" * 2000 + "0" + "]" * 2000 + "}", encoding="utf-8")
     else:
         config.write_text(
             json.dumps({"trustedFolders": [str(work_dir)]}) + " " * LOCAL_SETTINGS_MAX_BYTES,
             encoding="utf-8",
         )
-    monkeypatch.setattr("plugin_activation.resolve_active_plugins",
-                        lambda **_: pytest.fail("unknown trust must not fall back to global plugins"))
+    global_plugins = MagicMock(return_value=SimpleNamespace(
+        authority=None, active={"agent-index@fixture": object()},
+    ))
+    monkeypatch.setattr("plugin_activation.resolve_active_plugins", global_plugins)
     env = {"COPILOT_HOME": str(profile), SOURCE_ENV: "target-settings"}
     defaults = await local_launch_env.prepare_direct_launch_env_defaults(
         env, str(work_dir), [], SpawnTarget(type="local", env=env),
     )
     assert defaults[local_launch_env.EVENT_LOG_ROTATION_ENV]
     assert "USE_TGREP" not in defaults
+    global_plugins.assert_not_called()
 
 
 def test_unequal_caller_target_and_context_capability(monkeypatch: pytest.MonkeyPatch) -> None:

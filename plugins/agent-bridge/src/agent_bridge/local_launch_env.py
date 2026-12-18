@@ -52,7 +52,9 @@ def _path_trusted(copilot_home: Path, target: Path, *, max_bytes: int | None = N
         return None if max_bytes is not None else False
     folders = data.get("trustedFolders")
     if not isinstance(folders, list):
-        return False
+        return None if max_bytes is not None and "trustedFolders" in data else False
+    if max_bytes is not None and any(not isinstance(folder, str) for folder in folders):
+        return None
     try:
         norm_target = os.path.normcase(str(target.expanduser().resolve()))
     except OSError:
