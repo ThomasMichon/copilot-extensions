@@ -9,6 +9,7 @@ from typing import Any
 
 from .bridge_inventory import _scope_path, inventory
 from .bridge_merge import merge_rows
+from .bridge_native_activity import unlisted_live_candidate
 from .remote_errors import RemoteBridgeError
 
 MAX_HOSTS = 16
@@ -273,7 +274,7 @@ def _report(observations: dict[str, dict[str, Any]], **scope: Any) -> dict[str, 
         )
         seen.setdefault((*identity_scope, kind, identity), []).append(row)
     reconciled = [merge_rows(rows) for rows in seen.values()]
-    bridges = [
+    matching = [
         row
         for row, _conflict in reconciled
         if not any(
@@ -286,8 +287,14 @@ def _report(observations: dict[str, dict[str, Any]], **scope: Any) -> dict[str, 
             )
         )
         and (not scope.get("live") or row.get("live") is True)
-        and (not scope.get("active") or row.get("active") is True)
     ]
+    bridges = matching
+    unlisted_live = []
+    if scope.get("active"):
+        bridges = [row for row in matching if row.get("active") is True]
+        unlisted_live = [
+            candidate for row in matching if (candidate := unlisted_live_candidate(row))
+        ]
     return {
         "version": 1,
         "identity_version": 2,
@@ -296,6 +303,7 @@ def _report(observations: dict[str, dict[str, Any]], **scope: Any) -> dict[str, 
             result.get("activity_complete") is True for result in observations.values()
         ) and all(row.get("active") is not None for row, _conflict in reconciled),
         "bridges": bridges,
+        **({"unlisted_live": unlisted_live} if unlisted_live else {}),
         "complete": not any(conflict for _row, conflict in reconciled)
         and all(
             result["complete"] is True and result.get("identity_complete") is True

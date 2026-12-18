@@ -8,6 +8,7 @@ import time
 from types import SimpleNamespace
 from typing import Any
 
+import psutil
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -15,6 +16,195 @@ from fastapi.testclient import TestClient
 from test_potential_targets import placement_state as placement_state
 from test_worktree_metadata import metadata_boundary as metadata_boundary
 from test_worktree_native_resume import boundary as boundary
+
+
+@pytest.mark.parametrize("prior_unreadable", [False, True])
+@pytest.mark.asyncio
+async def test_native_observation_cannot_initially_pin_a_reused_receiver(
+    monkeypatch: pytest.MonkeyPatch, prior_unreadable: bool,
+) -> None:
+    from agent_bridge.live_delivery_state import DeliveryStateObservation, LiveDeliveryState
+
+    state = LiveDeliveryState()
+    value = DeliveryStateObservation(pid=123, process_started_at=10.5, generation="g")
+    row = {"session_id": "native", "machine": "local", **value.model_dump()}
+
+    if prior_unreadable:
+        def unavailable(pid: int) -> psutil.Process:
+            raise psutil.AccessDenied(pid)
+
+        with monkeypatch.context() as scoped:
+            scoped.setattr(psutil, "Process", unavailable)
+            await state.publish_local("native", value)
+
+    monkeypatch.setattr(psutil, "Process", lambda _: SimpleNamespace(
+        pid=123, exe=lambda: "copilot", create_time=lambda: 20.0,
+        status=lambda: psutil.STATUS_RUNNING, is_running=lambda: True,
+    ))
+    await state.publish_local("native", value)
+    assert not await state.observe_native_processes([row], "local")
+
+
+@pytest.mark.asyncio
+async def test_native_inventory_keeps_verified_rows_when_process_probe_budget_expires(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge import live_delivery_state as delivery
+
+    clock = 0.0
+    states: list[dict[str, Any]] = []
+    checked: list[int] = []
+
+    def probe(pid: int, started: float) -> delivery.NativeProcess:
+        nonlocal clock
+        checked.append(pid)
+        clock += 0.5
+        return delivery.NativeProcess(started, pid, started)
+
+    monkeypatch.setattr(delivery, "time", SimpleNamespace(monotonic=lambda: clock))
+    monkeypatch.setattr(delivery, "local_copilot_process", probe)
+    state = delivery.LiveDeliveryState()
+    for sid, pid in (("receiver-1", 1), ("receiver-2", 2), ("same-receiver", 1)):
+        value = delivery.DeliveryStateObservation(pid=pid, process_started_at=10.0, generation="g")
+        await state.publish_local(sid, value)
+        states.append({"session_id": sid, "machine": "local", **value.model_dump()})
+    checked.clear()
+    assert await state.observe_native_processes(states, "local") == {"receiver-1", "same-receiver"}
+    assert checked == [1]
+
+
+@pytest.mark.parametrize("sidecar", [False, True])
+@pytest.mark.asyncio
+async def test_native_observation_pins_renamed_windows_worker_through_its_receiver(
+    monkeypatch: pytest.MonkeyPatch, sidecar: bool,
+) -> None:
+    from agent_bridge.live_delivery_state import DeliveryStateObservation, LiveDeliveryState
+
+    monkeypatch.setattr("agent_bridge.live_delivery_state.sys", SimpleNamespace(platform="win32"))
+    worker = SimpleNamespace(
+        pid=61, exe=lambda: "copilot.exe.old-build", create_time=lambda: 10.0,
+        is_running=lambda: True, status=lambda: psutil.STATUS_RUNNING,
+    )
+    receiver = SimpleNamespace(
+        pid=81, exe=lambda: "node.exe", create_time=lambda: 13.0,
+        parent=lambda: worker, is_running=lambda: True, status=lambda: psutil.STATUS_RUNNING,
+    ) if sidecar else worker
+    monkeypatch.setattr(psutil, "Process", lambda _: receiver)
+    state = LiveDeliveryState()
+    value = DeliveryStateObservation(
+        pid=receiver.pid, process_started_at=receiver.create_time() + 0.25, generation="g",
+    )
+    row = {"session_id": "native", "machine": "local", **value.model_dump()}
+    await state.publish_local("native", value)
+    assert await state.observe_native_processes([row], "local") == {"native"}
+    worker.is_running = lambda: False
+    assert not await state.observe_native_processes([row], "local")
+
+
+@pytest.mark.asyncio
+async def test_active_fleet_preserves_observed_mux_and_explains_unconfirmed_candidate(
+    metadata_boundary: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge import bridge_fleet_inventory as fleet
+    from agent_bridge.bridge_inventory import inventory
+    from agent_bridge.live_delivery_state import (
+        DeliveryStateObservation, LiveDeliveryState, NativeProcess,
+    )
+    from agent_bridge.routes.live_delivery_state import publish_state
+    from test_bridge_inventory import sources, workspace
+
+    bound = metadata_boundary
+    state = bound.request.app.state
+    state.resolver = SimpleNamespace(agents={}, _local_machine=SimpleNamespace(key="host-a"))
+    state.live_delivery_state = LiveDeliveryState()
+    state.db = bound.db
+    mux = workspace(live=True)
+    mux["worktree"].update(
+        mux_session=True, last_session_id="native-a", session_lock_live=True,
+        live_session_ids=["native-a"],
+    )
+    mux["observation"] = {"freshness": "stale", "completeness": "incomplete"}
+    evidence = sources()
+    evidence["worktrees"] = mux["observation"]
+    bound.db.register_live_session(
+        "native-a", machine="host-a", cwd=mux["worktree"]["path"],
+        worktree_id="workspace-a", repo="demo", branch=None, pid=123, role=None,
+        process_started_at=10.5, now=time.time(),
+    )
+    actual_start = 10.0
+    monkeypatch.setattr(
+        "agent_bridge.live_delivery_state.local_copilot_process",
+        lambda pid, _reported: NativeProcess(actual_start, pid, actual_start) if pid == 123 else None,
+    )
+    include_workspace = True
+
+    async def workspaces(_request: Any) -> dict[str, Any]:
+        from agent_bridge.routes.worktree_entry import parse_worktree_list
+
+        (entry,) = parse_worktree_list(json.dumps({"worktrees": [mux["worktree"]]}), "demo")
+        return {
+            "groups": {"demo": [entry.to_dict()]} if include_workspace else {},
+            "discovery": evidence["worktrees"],
+        }
+
+    monkeypatch.setattr("agent_bridge.bridge_observations.local_worktrees", workspaces)
+    monkeypatch.setattr(
+        "agent_bridge.routes.worktree_refresh.worktree_sources",
+        lambda _resolver: {"demo": SimpleNamespace(project="demo")},
+    )
+    observation = DeliveryStateObservation(pid=123, process_started_at=10.5, generation="g")
+    await publish_state("native-a", observation, bound.request)
+
+    async def roster(
+        *other: tuple[str, dict[str, Any]],
+    ) -> dict[str, Any]:
+        local = await inventory(bound.request, local_only=True)
+        return fleet._report(
+            {"host-a": {**local, "identity_complete": True}, **dict(other)}, active=True,
+        )
+
+    positive = await inventory(bound.request, local_only=True)
+    result = await roster()
+    (row,) = result["bridges"]
+    assert row["session_id"] == "native-a"
+    assert (row["hosting"], row["active"], row["control"]) == ("mux", True, "registered")
+    assert result["complete"] is False
+    assert not result.get("unlisted_live")
+
+    include_workspace = False
+    (row,) = (await roster())["bridges"]
+    assert (row["session_id"], row["worktree_id"], row["active"]) == (
+        "native-a", "workspace-a", True,
+    )
+    include_workspace = True
+
+    evidence["worktrees"] = {"freshness": "fresh", "completeness": "complete"}
+    mux["worktree"].update(session_lock_live=False, live_session_ids=[])
+    local_active = await inventory(bound.request, local_only=True, active=True)
+    assert not local_active["bridges"]
+    assert local_active["unlisted_live"][0]["activity_reason"] == "native_activity_conflict"
+    assert (await roster())["unlisted_live"][0]["activity_reason"] == "native_activity_conflict"
+    disputed = await roster(("host-a-alias", {**positive, "identity_complete": True}))
+    assert not disputed["bridges"]
+    assert disputed["unlisted_live"][0]["activity_reason"] == "native_activity_conflict"
+    evidence["worktrees"] = mux["observation"]
+    mux["worktree"].update(session_lock_live=True, live_session_ids=["native-a"])
+
+    actual_start = 20.0  # Reused PID: the accepted native observation belongs to the old process.
+    await publish_state("native-a", observation, bound.request)
+    result = await roster()
+    assert result["bridges"] == []
+    assert result["activity_complete"] is False
+    assert result["unlisted_live"] == [{
+        "diagnostic": "unlisted-live", "host": "host-a", "project": "demo",
+        "handle": "workspace-a", "worktree_id": "workspace-a",
+        "activity_reason": "native_process_unconfirmed",
+    }]
+
+    include_workspace = False
+    result = await roster()
+    assert not result["bridges"]
+    assert result["unlisted_live"][0]["worktree_id"] == "workspace-a"
 
 
 @pytest.mark.parametrize(("supported", "empty_exclusion"), [

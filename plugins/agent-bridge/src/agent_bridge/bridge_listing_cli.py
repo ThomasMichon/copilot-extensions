@@ -54,6 +54,10 @@ def command(args: argparse.Namespace) -> None:
         result = {
             **result,
             "bridges": [row for row in result["bridges"] if row.get("worktree_id") == worktree_id],
+            **({"unlisted_live": [
+                candidate for candidate in result["unlisted_live"]
+                if candidate.get("worktree_id") == worktree_id
+            ]} if "unlisted_live" in result else {}),
         }
     if args.json:
         core._json_out(result)
@@ -73,7 +77,15 @@ def command(args: argparse.Namespace) -> None:
             f"control={row['control']}{project}"
             f"{' archived' if row.get('archived') else ''} {activity}".rstrip()
         )
-    if not result["bridges"] and not cross_project:
+    candidates = result.get("unlisted_live", [])
+    for candidate in candidates:
+        host = candidate["host"] or "unknown-host"
+        print(
+            f"[WARN] unlisted-live {host}/{candidate['handle']}: "
+            f"{candidate['activity_reason']}",
+            file=sys.stderr,
+        )
+    if not result["bridges"] and not candidates and not cross_project:
         print(
             f"[INFO] No bridges matched project {scope['project']!r} with these filters. "
             "Drop --project and use --all-projects (or --fleet) to see other projects "
