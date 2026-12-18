@@ -20,6 +20,7 @@ from .reconciler_deletion import (
     execute_predecessor_drain_cutoff,
     process_pending_retirements,
     reconcile_deletion,
+    verify_serving_ownership_for_retirement,
 )
 from .reconciler_journal import (
     RecoveryOutcome,
@@ -45,6 +46,7 @@ from .reconciler_models import (
 )
 from .reconciler_staging import (
     build_converge_bundle,
+    cleanup_candidate_route_for_checkpoint,
     resolve_candidate_route_id_for_cleanup,
 )
 from .suite_release import VerifiedSuiteRelease
@@ -383,24 +385,31 @@ def resolve_stale_checkpoint(
     is_staging_pending = cp.phase == "staging_pending"
     try:
         route_id_for_cleanup = resolve_candidate_route_id_for_cleanup(
-            gateway,
-            service_name=cp.service_name,
-            cp=cp,
+            gateway, service_name=cp.service_name, cp=cp,
         )
     except (KomodoTimeoutError, TimeoutError):
         return ServiceReconcileOutcome(
-            service_name=cp.service_name,
-            machine=cp.machine,
-            action="converge",
-            status="recovery_pending",
-            generation=cp.generation,
-            image=cp.image,
-            workload_id=cp.candidate_workload_id,
-            candidate_route_id=cp.candidate_route_id,
-            recovered_from_unknown=cp_rec.recovered_from_unknown,
-            resumed_from_phase=cp.phase,
+            service_name=cp.service_name, machine=cp.machine, action="converge",
+            status="recovery_pending", generation=cp.generation, image=cp.image,
+            workload_id=cp.candidate_workload_id, candidate_route_id=cp.candidate_route_id,
+            recovered_from_unknown=cp_rec.recovered_from_unknown, resumed_from_phase=cp.phase,
             reason="candidate-route-readback-timeout-before-teardown",
         )
+    if is_staging_pending and route_id_for_cleanup in (None, ""):
+        if route_id_for_cleanup is None and not cleanup_candidate_route_for_checkpoint(
+            gateway, service_name=cp.service_name, cp=cp,
+        ):
+            return ServiceReconcileOutcome(
+                service_name=cp.service_name, machine=cp.machine, action="converge",
+                status="recovery_pending", generation=cp.generation, image=cp.image,
+                workload_id=cp.candidate_workload_id, candidate_route_id=cp.candidate_route_id,
+                recovered_from_unknown=cp_rec.recovered_from_unknown, resumed_from_phase=cp.phase,
+                reason="candidate-route-cleanup-unconfirmed",
+            )
+        state.active_cutovers.pop(cp.service_name, None)
+        persist_state()
+        return None
+    assert route_id_for_cleanup is not None
     recovered_stack = (
         cp_rec.live_state.stack_id
         if cp_rec.live_state is not None and cp_rec.live_state.stack_id
@@ -622,34 +631,25 @@ def complete_cutover_from_checkpoint(
             serving_route_id = already_serving_route_id
         else:
             projected_lkg = LastKnownGood(
-                service_name=current.service_name,
-                machine=current.machine,
-                generation=current.generation,
-                image=current.image,
+                service_name=current.service_name, machine=current.machine,
+                generation=current.generation, image=current.image,
                 stack_id=current.candidate_stack_id or fallback_stack_id(current.candidate_workload_id),
                 serving_route_id=current.serving_route_id or current.candidate_route_id,
-                slot=current.slot,
-                path_prefix=current.path_prefix,
+                slot=current.slot, path_prefix=current.path_prefix,
                 state_schema_version=current.state_schema_version,
-                workload_id=current.candidate_workload_id,
-                deployment_digest=current.desired_digest,
+                workload_id=current.candidate_workload_id, deployment_digest=current.desired_digest,
                 suite_release_sha256=current.suite_release_sha256,
                 converge_digest=current.converge_digest,
                 external_exposure=copy.deepcopy(current.external_exposure),
             )
             if not state.can_accept_observed_service(current.service_name, lkg=projected_lkg):
                 return ServiceReconcileOutcome(
-                    service_name=current.service_name,
-                    machine=current.machine,
-                    action="converge",
-                    status="recovery_pending",
-                    generation=current.generation,
-                    image=current.image,
+                    service_name=current.service_name, machine=current.machine, action="converge",
+                    status="recovery_pending", generation=current.generation, image=current.image,
                     workload_id=current.candidate_workload_id,
                     candidate_route_id=current.candidate_route_id,
                     recovered_from_unknown=recovered_from_unknown,
-                    resumed_from_phase=resumed_from_phase,
-                    reason="observed-state-capacity-full",
+                    resumed_from_phase=resumed_from_phase, reason="observed-state-capacity-full",
                 )
             projected_pending = _projected_predecessor_retirement()
             if (
@@ -657,17 +657,12 @@ def complete_cutover_from_checkpoint(
                 and not state.can_accept_pending_retirement(projected_pending)
             ):
                 return ServiceReconcileOutcome(
-                    service_name=current.service_name,
-                    machine=current.machine,
-                    action="converge",
-                    status="recovery_pending",
-                    generation=current.generation,
-                    image=current.image,
+                    service_name=current.service_name, machine=current.machine, action="converge",
+                    status="recovery_pending", generation=current.generation, image=current.image,
                     workload_id=current.candidate_workload_id,
                     candidate_route_id=current.candidate_route_id,
                     recovered_from_unknown=recovered_from_unknown,
-                    resumed_from_phase=resumed_from_phase,
-                    reason="pending-retirement-backlog-full",
+                    resumed_from_phase=resumed_from_phase, reason="pending-retirement-backlog-full",
                 )
             try:
                 serving_route_id = gateway.flip_serving_route(
@@ -726,6 +721,14 @@ def complete_cutover_from_checkpoint(
                 return cutoff_blocker
             forced_cutoff_reason = "predecessor-drain-budget-expired-forced-cutoff"
         if pending is not None and not predecessor_stopped:
+            ownership_blocker = verify_serving_ownership_for_retirement(
+                current, gateway=gateway, route_matches=route_matches_checkpoint,
+                state=state, sync_release_floor=_sync_release_floor_for_activation,
+                persist_state=persist_state, resumed_from_phase=resumed_from_phase,
+                recovered_from_unknown=recovered_from_unknown,
+            )
+            if ownership_blocker is not None:
+                return ownership_blocker
             defer_retirement = False
             if host_states.get(pending.machine) == "reachable":
                 try:

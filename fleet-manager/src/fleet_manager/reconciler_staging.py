@@ -44,6 +44,7 @@ __all__ = [
     "build_converge_bundle",
     "build_converge_intended_effect",
     "candidate_staging_key",
+    "cleanup_candidate_route_for_checkpoint",
     "converge_candidate_with_journal",
     "inspect_candidate_route_by_key",
     "preflight_service_journal_evidence",
@@ -118,19 +119,43 @@ def resolve_candidate_route_id_for_cleanup(
     *,
     service_name: str,
     cp: CutoverCheckpoint,
-) -> str:
-    """Resolve the exact candidate route ID to remove, including lost-response staging keys."""
+) -> str | None:
+    """Resolve the exact candidate route ID to remove; returns None when lookup is unsupported."""
     if cp.phase == "staging_pending":
         key = cp.staging_key or cp.candidate_route_id
-        resolved = inspect_candidate_route_by_key(
-            gateway,
-            service_name=service_name,
-            staging_key=key,
-        )
-        if resolved is not None:
-            return resolved
-        return key
+        inspect_fn = getattr(gateway, "inspect_candidate_route", None)
+        if callable(inspect_fn):
+            found = inspect_fn(service_name, staging_key=key)
+            return found if isinstance(found, str) and found else ""
+        return None
     return cp.candidate_route_id
+
+
+def cleanup_candidate_route_for_checkpoint(
+    gateway: GatewayRouteAdapter,
+    *,
+    service_name: str,
+    cp: CutoverCheckpoint,
+) -> bool:
+    """Remove any candidate route for ``cp``; return False if staging_pending cleanup is unconfirmed."""
+    if cp.phase != "staging_pending":
+        gateway.remove_candidate_route(service_name, candidate_route_id=cp.candidate_route_id)
+        return True
+    key = cp.staging_key or cp.candidate_route_id
+    inspect_fn = getattr(gateway, "inspect_candidate_route", None)
+    remove_by_key_fn = getattr(gateway, "remove_candidate_route_by_staging_key", None)
+    if callable(inspect_fn):
+        found = inspect_fn(service_name, staging_key=key)
+        if isinstance(found, str) and found:
+            gateway.remove_candidate_route(service_name, candidate_route_id=found)
+            return True
+        if callable(remove_by_key_fn):
+            remove_by_key_fn(service_name, staging_key=key)
+        return True
+    if callable(remove_by_key_fn):
+        remove_by_key_fn(service_name, staging_key=key)
+        return True
+    return False
 
 
 def stage_or_resume_candidate_route(

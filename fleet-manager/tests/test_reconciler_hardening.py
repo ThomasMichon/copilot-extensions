@@ -446,6 +446,15 @@ def test_idempotent_noop_and_crash_after_flip_resume(tmp_path: Path) -> None:
     )
     crash_state_path = tmp_path / "crashed-state.json"
     crashed_state.save(crash_state_path)
+    gw.serving_routes["chat"] = ("serving-chat-g2", 2)
+    gw.serving_route_meta["chat"] = {
+        "serving_route_id": "serving-chat-g2",
+        "generation": 2,
+        "workload_id": "chat-gen-2-slot-b",
+        "slot": "chat-slot",
+        "path_prefix": "/chat",
+        "external_exposure": None,
+    }
 
     events.clear()
     resumed_engine = ReconcileEngine(
@@ -466,9 +475,10 @@ def test_idempotent_noop_and_crash_after_flip_resume(tmp_path: Path) -> None:
     assert rep_resumed.outcomes[0].resumed_from_phase == "flipped_serving"
     assert rep_resumed.outcomes[0].generation == 2
     assert rep_resumed.outcomes[0].workload_id == "chat-gen-2-slot-b"
-    # Resumed directly at drain + predecessor stop (NO re-stage, NO re-converge, NO duplicate flip!)
+    # Resumed directly at drain + ownership check + predecessor stop (NO re-stage, NO re-converge, NO duplicate flip!)
     assert events == [
         "gateway.drain_fence:chat:prev=1->g2",
+        "gateway.inspect_serving:chat",
         "komodo.stop:chat:chat-gen-1-slot-a:preserve_volumes=True",
     ]
     assert "chat" not in resumed_engine.state.active_cutovers

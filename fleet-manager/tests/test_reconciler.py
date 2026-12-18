@@ -1514,6 +1514,242 @@ def test_two_engines_sharing_journal_with_different_state_files_serialize_and_pr
     assert cand_route_id in gw.candidate_routes
 
 
+def test_move_then_delete_with_offline_predecessor_stops_reachable_and_retains_offline(
+    tmp_path: Path,
+) -> None:
+    """Deleting a moved service unroutes & stops reachable B while retaining offline A for retirement."""
+    from fleet_manager.reconciler_models import ReconcileState
+
+    rel_v1, lock_v1, trusted, priv, pub_b64 = _make_release("v2026.12.1", seed=1)
+    rel_v2, lock_v2, _, _, _ = _make_release("v2026.12.2", seed=2, priv_key=priv, pub_b64=pub_b64)
+    rel_v3, lock_v3, _, _, _ = _make_release("v2026.12.3", seed=3, priv_key=priv, pub_b64=pub_b64)
+    empty_m = compile_manifest_documents(
+        _fleet_docs(release_lock=lock_v1["suite_release_sha256"], services=[])
+    )
+    m_a = compile_manifest_documents(
+        _fleet_docs(
+            release_lock=lock_v1["suite_release_sha256"],
+            services=[_service_doc("chat", service_ref="services/chat", machine="cde-1")],
+        )
+    )
+    m_b = compile_manifest_documents(
+        _fleet_docs(
+            release_lock=lock_v2["suite_release_sha256"],
+            services=[_service_doc("chat", service_ref="services/chat", machine="cde-2")],
+        )
+    )
+    m_del = compile_manifest_documents(
+        _fleet_docs(release_lock=lock_v3["suite_release_sha256"], services=[])
+    )
+
+    state_path = tmp_path / "move-then-delete.json"
+    events: list[str] = []
+    gw = FakeGatewayAdapter(events)
+    komodo = FakeKomodoAdapter(events, journal_dir=tmp_path)
+    jf = _journal_factory(tmp_path)
+
+    # 1. Deploy on cde-1 (A).
+    ReconcileEngine(
+        gateway=gw, komodo=komodo, journal_factory=jf,
+        state=_admitted_state(empty_m), state_path=state_path,
+    ).reconcile(
+        candidate_manifest=m_a, suite_release=rel_v1, suite_release_lock=lock_v1,
+        trusted_public_keys=trusted, source_revision=REV_2,
+    )
+    wid_a = ReconcileState.load(state_path).last_known_good["chat"].workload_id
+
+    # 2. Move to cde-2 (B) while cde-1 is unreachable -> leaves deferred retirement for A.
+    probe = FakeHostProbe(unreachable={"cde-1"})
+    ReconcileEngine(
+        gateway=gw, komodo=komodo, journal_factory=jf, host_probe=probe, state_path=state_path,
+    ).reconcile(
+        candidate_manifest=m_b, suite_release=rel_v2, suite_release_lock=lock_v2,
+        trusted_public_keys=trusted, source_revision=REV_2,
+    )
+    wid_b = ReconcileState.load(state_path).last_known_good["chat"].workload_id
+    assert any(item.machine == "cde-1" and item.workload_id == wid_a for item in ReconcileState.load(state_path).pending_retirements)
+
+    # 3. Delete chat while cde-1 is STILL unreachable -> B MUST be unrouted & stopped immediately,
+    # while A's exact identity remains in pending_retirements and outcome reports unknown!
+    rep_del = ReconcileEngine(
+        gateway=gw, komodo=komodo, journal_factory=jf, host_probe=probe, state_path=state_path,
+    ).reconcile(
+        candidate_manifest=m_del, suite_release=rel_v3, suite_release_lock=lock_v3,
+        trusted_public_keys=trusted, source_revision=REV_2,
+    )
+    assert rep_del.outcomes[0].status == "unknown"
+    assert "chat" not in gw.serving_routes
+    assert any(wid == wid_b for _, _, wid, _ in komodo.stopped_services)
+    saved_del = ReconcileState.load(state_path)
+    assert "chat" not in saved_del.last_known_good
+    assert any(item.machine == "cde-1" and item.workload_id == wid_a for item in saved_del.pending_retirements)
+
+
+def test_deferred_retirement_and_flipped_serving_recheck_live_serving_ownership_on_rollback(
+    tmp_path: Path,
+) -> None:
+    """Deferred retirement and resumed flipped_serving never stop a workload Gateway is actively serving."""
+    from fleet_manager.reconciler_deletion import process_pending_retirements
+    from fleet_manager.reconciler_models import (
+        CutoverCheckpoint,
+        LiveGatewayRouteState,
+        PendingRetirement,
+        ReconcileState,
+    )
+    from fleet_manager.reconciler_ops import complete_cutover_from_checkpoint
+
+    events: list[str] = []
+    gw = FakeGatewayAdapter(events)
+    komodo = FakeKomodoAdapter(events, journal_dir=tmp_path)
+
+    # Simulate Gateway having rolled back to predecessor gen 1 (chat-gen-1-slot-a) during outage.
+    gw.serving_routes["chat"] = ("serving-chat-g1", 1)
+    gw.serving_route_overrides["chat"] = LiveGatewayRouteState(
+        exists=True,
+        serving_route_id="serving-chat-g1",
+        generation=1,
+        workload_id="chat-gen-1-slot-a",
+        slot="chat-slot",
+        path_prefix="/chat",
+        readback_authoritative=True,
+    )
+
+    # 1. process_pending_retirements sees Gateway serving chat-gen-1-slot-a -> MUST NOT stop it!
+    state = ReconcileState(
+        pending_retirements=[
+            PendingRetirement(
+                service_name="chat",
+                machine="cde-1",
+                workload_id="chat-gen-1-slot-a",
+                stack_id="stack-chat-gen-1-slot-a",
+                generation=1,
+                route_id="serving-chat-g1",
+            )
+        ]
+    )
+    completed = process_pending_retirements(
+        state=state,
+        komodo=komodo,
+        host_states={"cde-1": "reachable"},
+        persist_state=lambda: None,
+        gateway=gw,
+    )
+    assert completed == ()
+    assert len(state.pending_retirements) == 1
+    assert komodo.stopped_services == []
+
+    # 2. Resumed flipped_serving for gen 2 sees Gateway serving gen 1 -> MUST NOT stop gen 1 or commit gen 2!
+    cp = CutoverCheckpoint(
+        service_name="chat",
+        phase="flipped_serving",
+        machine="cde-2",
+        generation=2,
+        candidate_workload_id="chat-gen-2-slot-b",
+        candidate_route_id="cand-chat-2",
+        serving_route_id="serving-chat-g2",
+        image="ghcr.io/example/chat@sha256:" + ("a" * 64),
+        slot="chat-slot",
+        path_prefix="/chat",
+        state_schema_version=1,
+        compatible_from=1,
+        desired_digest="b" * 64,
+        suite_release_sha256="c" * 64,
+        predecessor_generation=1,
+        predecessor_machine="cde-1",
+        predecessor_workload_id="chat-gen-1-slot-a",
+        predecessor_stack_id="stack-chat-gen-1-slot-a",
+        predecessor_route_id="serving-chat-g1",
+    )
+    state2 = ReconcileState(active_cutovers={"chat": cp})
+    out = complete_cutover_from_checkpoint(
+        cp,
+        state=state2,
+        gateway=gw,
+        komodo=komodo,
+        host_states={"cde-1": "reachable", "cde-2": "reachable"},
+        persist_state=lambda: None,
+        resumed_from_phase="flipped_serving",
+    )
+    assert out.status == "recovery_pending"
+    assert out.reason == "serving-ownership-unconfirmed-before-retirement"
+    assert komodo.stopped_services == []
+    assert "chat" in state2.active_cutovers
+    assert "chat" not in state2.last_known_good
+
+
+def test_unconfirmed_staging_pending_cleanup_retains_checkpoint_without_staging_key_lookup(
+    tmp_path: Path,
+) -> None:
+    """Adapter without inspect/remove-by-staging-key retains staging_pending checkpoint instead of clearing it."""
+    from fleet_manager.reconciler_deletion import reconcile_deletion
+    from fleet_manager.reconciler_models import CutoverCheckpoint, ReconcileState
+
+    class _OpaqueRouteOnlyGateway:
+        def __init__(self) -> None:
+            self.removed: list[str] = []
+            self.unrouted: list[str] = []
+
+        def stage_candidate_route(self, spec: Any) -> str:
+            return "opaque-route-99"
+
+        def remove_candidate_route(self, service_name: str, *, candidate_route_id: str) -> None:
+            self.removed.append(candidate_route_id)
+
+        def flip_serving_route(self, service_name: str, **kwargs: Any) -> str:
+            return "serving-1"
+
+        def drain_and_fence_predecessor(self, service_name: str, **kwargs: Any) -> None:
+            return None
+
+        def unroute_service(self, service_name: str, **kwargs: Any) -> None:
+            self.unrouted.append(service_name)
+
+        def inspect_serving_route(self, service_name: str, **kwargs: Any) -> Any:
+            from fleet_manager.reconciler_models import LiveGatewayRouteState
+
+            return LiveGatewayRouteState(exists=False, readback_authoritative=True)
+
+    gw = _OpaqueRouteOnlyGateway()
+    events: list[str] = []
+    komodo = FakeKomodoAdapter(events, journal_dir=tmp_path)
+    cp = CutoverCheckpoint(
+        service_name="chat",
+        phase="staging_pending",
+        machine="cde-1",
+        generation=1,
+        candidate_workload_id="chat-gen-1-slot-a",
+        candidate_route_id="staging-key-123",
+        staging_key="staging-key-123",
+        image="ghcr.io/example/chat@sha256:" + ("a" * 64),
+        slot="chat-slot",
+        path_prefix="/chat",
+        state_schema_version=1,
+        compatible_from=1,
+        desired_digest="b" * 64,
+        suite_release_sha256="c" * 64,
+    )
+    state = ReconcileState(active_cutovers={"chat": cp})
+    out = reconcile_deletion(
+        "chat",
+        state=state,
+        prev_service=None,
+        host_states={"cde-1": "reachable"},
+        dry_run=False,
+        authority="fleet-controller",
+        principal="reconciler",
+        account="fleet",
+        gateway=cast(Any, gw),
+        komodo=komodo,
+        journal_factory=_journal_factory(tmp_path),
+        persist_state=lambda: None,
+    )
+    assert out.status == "recovery_pending"
+    assert out.reason == "candidate-route-cleanup-unconfirmed"
+    assert gw.removed == []  # Never passed staging key as opaque route ID!
+    assert "chat" in state.active_cutovers  # Checkpoint retained until cleanup is confirmed!
+
+
+
 
 
 

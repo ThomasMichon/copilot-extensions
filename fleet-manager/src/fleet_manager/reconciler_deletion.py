@@ -29,7 +29,7 @@ from .reconciler_models import (
 )
 from .reconciler_staging import (
     MAX_EXTERNAL_EVIDENCE_BYTES,
-    resolve_candidate_route_id_for_cleanup,
+    cleanup_candidate_route_for_checkpoint,
 )
 
 MAX_DELETE_WORKLOADS_PER_INTENT = 250
@@ -41,6 +41,7 @@ __all__ = [
     "execute_predecessor_drain_cutoff",
     "process_pending_retirements",
     "reconcile_deletion",
+    "verify_serving_ownership_for_retirement",
 ]
 
 
@@ -172,12 +173,14 @@ def reconcile_deletion(
         observed_targets[str(prev_service["placement"]["machine"])] = [(None, None)]
 
     target_machines = sorted(observed_targets)
+    reachable_machines = [m for m in target_machines if host_states.get(m) == "reachable"]
+    unreachable_machines = [m for m in target_machines if host_states.get(m) != "reachable"]
     primary_machine = (
         lkg.machine
         if lkg is not None
         else (cp.machine if cp is not None else (target_machines[0] if target_machines else "unknown"))
     )
-    if not target_machines or any(host_states.get(m) != "reachable" for m in target_machines):
+    if not reachable_machines:
         return ServiceReconcileOutcome(
             service_name=service_name,
             machine=primary_machine,
@@ -205,6 +208,17 @@ def reconcile_deletion(
         )
     )
     if dry_run:
+        if unreachable_machines:
+            return ServiceReconcileOutcome(
+                service_name=service_name,
+                machine=primary_machine,
+                action="delete",
+                status="unknown",
+                workload_id=lkg.workload_id if lkg else (cp.candidate_workload_id if cp else None),
+                volumes_preserved=True,
+                volumes_deleted=False,
+                reason="host-unreachable-never-treated-as-absent",
+            )
         return ServiceReconcileOutcome(
             service_name=service_name,
             machine=primary_machine,
@@ -222,7 +236,7 @@ def reconcile_deletion(
             "KomodoConvergenceAdapter, and journal_factory"
         )
 
-    for machine in target_machines:
+    for machine in reachable_machines:
         identifier(machine, "delete target machine")
         physical_resource_id(machine, service_name)
 
@@ -231,7 +245,7 @@ def reconcile_deletion(
     ] = {}
     recovered_any = False
     has_remaining_delete_batches = False
-    for machine in target_machines:
+    for machine in reachable_machines:
         resource = physical_resource_id(machine, service_name)
         journal = journal_factory(machine)
         try:
@@ -296,7 +310,7 @@ def reconcile_deletion(
             has_remaining_delete_batches = True
 
     fenced_intents: list[tuple[NodeJournal, Any, str, int]] = []
-    for machine in target_machines:
+    for machine in reachable_machines:
         journal, resource, prior_gen, remaining_for_machine, delete_effect = journals[machine]
         if not remaining_for_machine or delete_effect is None:
             continue
@@ -333,17 +347,17 @@ def reconcile_deletion(
             )
         fenced_intents.append((journal, intent, machine, next_gen))
 
+    candidate_cleanup_confirmed = True
     try:
         if cp is not None:
-            route_id_to_remove = resolve_candidate_route_id_for_cleanup(
+            candidate_cleanup_confirmed = cleanup_candidate_route_for_checkpoint(
                 gateway,
                 service_name=service_name,
                 cp=cp,
             )
-            gateway.remove_candidate_route(service_name, candidate_route_id=route_id_to_remove)
         gateway.unroute_service(service_name, slot=slot, path_prefix=path_prefix)
         seen_stops: set[tuple[str, str | None, str | None]] = set()
-        for machine in target_machines:
+        for machine in reachable_machines:
             _journal, resource, _prior_gen, remaining_for_machine, _effect = journals[machine]
             for wid, sid in remaining_for_machine:
                 stop_key = (machine, wid, sid)
@@ -384,12 +398,12 @@ def reconcile_deletion(
         )
         journal.reconcile(intent, done_receipt)
 
+    stopped_triples = {
+        (machine, wid, sid)
+        for machine in reachable_machines
+        for wid, sid in journals[machine][3]
+    }
     if has_remaining_delete_batches:
-        stopped_triples = {
-            (machine, wid, sid)
-            for machine in target_machines
-            for wid, sid in journals[machine][3]
-        }
         state.pending_retirements = [
             item
             for item in state.pending_retirements
@@ -411,13 +425,44 @@ def reconcile_deletion(
             reason="delete-retirement-batch-remaining",
         )
 
-    state.last_known_good.pop(service_name, None)
-    state.active_cutovers.pop(service_name, None)
+    reachable_set = set(reachable_machines)
+    if lkg is not None and lkg.machine in reachable_set:
+        state.last_known_good.pop(service_name, None)
+    if cp is not None and candidate_cleanup_confirmed:
+        pred_ok = not cp.predecessor_machine or cp.predecessor_machine in reachable_set
+        if cp.machine in reachable_set and pred_ok:
+            state.active_cutovers.pop(service_name, None)
     if matching_retirements:
         state.pending_retirements = [
-            item for item in state.pending_retirements if item.service_name != service_name
+            item
+            for item in state.pending_retirements
+            if not (item.service_name == service_name and item.machine in reachable_set)
         ]
     persist_state()
+    if unreachable_machines:
+        return ServiceReconcileOutcome(
+            service_name=service_name,
+            machine=primary_machine,
+            action="delete",
+            status="unknown",
+            workload_id=lkg.workload_id if lkg else (cp.candidate_workload_id if cp else None),
+            recovered_from_unknown=recovered_any,
+            volumes_preserved=True,
+            volumes_deleted=False,
+            reason="host-unreachable-never-treated-as-absent",
+        )
+    if not candidate_cleanup_confirmed:
+        return ServiceReconcileOutcome(
+            service_name=service_name,
+            machine=primary_machine,
+            action="delete",
+            status="recovery_pending",
+            workload_id=lkg.workload_id if lkg else (cp.candidate_workload_id if cp else None),
+            recovered_from_unknown=recovered_any,
+            volumes_preserved=True,
+            volumes_deleted=False,
+            reason="candidate-route-cleanup-unconfirmed",
+        )
     return ServiceReconcileOutcome(
         service_name=service_name,
         machine=primary_machine,
@@ -431,20 +476,108 @@ def reconcile_deletion(
     )
 
 
+def _live_route_matches_retirement(live_route: Any, item: PendingRetirement) -> bool:
+    """Return True if Gateway is currently serving the workload queued for deferred retirement."""
+    if not live_route.exists:
+        return False
+    if live_route.workload_id and live_route.workload_id == item.workload_id:
+        return True
+    if item.route_id and live_route.serving_route_id == item.route_id:
+        return True
+    if item.generation is not None and live_route.generation == item.generation:
+        return True
+    return False
+
+
+def verify_serving_ownership_for_retirement(
+    current: CutoverCheckpoint,
+    *,
+    gateway: GatewayRouteAdapter,
+    route_matches: Callable[[Any, CutoverCheckpoint], bool],
+    state: ReconcileState,
+    sync_release_floor: Callable[[], None],
+    persist_state: Callable[[], None],
+    resumed_from_phase: str | None,
+    recovered_from_unknown: bool,
+) -> ServiceReconcileOutcome | None:
+    """Confirm Gateway still serves ``current`` before stopping a predecessor workload."""
+    try:
+        live_route = gateway.inspect_serving_route(
+            current.service_name,
+            slot=current.slot,
+            path_prefix=current.path_prefix,
+        )
+    except (KomodoTimeoutError, TimeoutError):
+        state.active_cutovers[current.service_name] = current
+        sync_release_floor()
+        persist_state()
+        return ServiceReconcileOutcome(
+            service_name=current.service_name,
+            machine=current.machine,
+            action="converge",
+            status="recovery_pending",
+            generation=current.generation,
+            image=current.image,
+            workload_id=current.candidate_workload_id,
+            candidate_route_id=current.candidate_route_id,
+            serving_route_id=current.serving_route_id,
+            recovered_from_unknown=recovered_from_unknown,
+            resumed_from_phase=resumed_from_phase or current.phase,
+            reason="serving-ownership-readback-timeout-before-retirement",
+        )
+    if not live_route.readback_authoritative or not route_matches(live_route, current):
+        state.active_cutovers[current.service_name] = current
+        sync_release_floor()
+        persist_state()
+        return ServiceReconcileOutcome(
+            service_name=current.service_name,
+            machine=current.machine,
+            action="converge",
+            status="recovery_pending",
+            generation=current.generation,
+            image=current.image,
+            workload_id=current.candidate_workload_id,
+            candidate_route_id=current.candidate_route_id,
+            serving_route_id=current.serving_route_id,
+            recovered_from_unknown=recovered_from_unknown,
+            resumed_from_phase=resumed_from_phase or current.phase,
+            reason="serving-ownership-unconfirmed-before-retirement",
+        )
+    return None
+
+
 def process_pending_retirements(
     *,
     state: ReconcileState,
     komodo: KomodoConvergenceAdapter,
     host_states: Mapping[str, str],
     persist_state: Callable[[], None],
+    gateway: GatewayRouteAdapter | None = None,
 ) -> tuple[PendingRetirement, ...]:
-    """Retry deferred predecessor stops once their host returns; clear only on confirmed stop."""
+    """Retry deferred predecessor stops once their host returns; verify serving ownership first."""
     completed: list[PendingRetirement] = []
     remaining: list[PendingRetirement] = []
     for item in state.pending_retirements:
         if host_states.get(item.machine) != "reachable":
             remaining.append(item)
             continue
+        if gateway is not None:
+            lkg = state.last_known_good.get(item.service_name)
+            cp = state.active_cutovers.get(item.service_name)
+            slot = lkg.slot if lkg is not None else (cp.slot if cp is not None else None)
+            path_prefix = (
+                lkg.path_prefix if lkg is not None else (cp.path_prefix if cp is not None else None)
+            )
+            try:
+                live_route = gateway.inspect_serving_route(
+                    item.service_name, slot=slot, path_prefix=path_prefix
+                )
+            except (KomodoTimeoutError, TimeoutError):
+                remaining.append(item)
+                continue
+            if not live_route.readback_authoritative or _live_route_matches_retirement(live_route, item):
+                remaining.append(item)
+                continue
         try:
             komodo.stop_service(
                 item.service_name,

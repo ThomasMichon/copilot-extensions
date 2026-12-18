@@ -255,6 +255,11 @@ class FakeGatewayAdapter:
             f"gateway.drain_fence:{service_name}:prev={predecessor_generation}->g{active_generation}"
         )
 
+    def remove_candidate_route_by_staging_key(self, service_name: str, *, staging_key: str) -> None:
+        route_id = self.staging_key_to_route_id.pop(staging_key, None)
+        if route_id is not None:
+            self.remove_candidate_route(service_name, candidate_route_id=route_id)
+
     def remove_candidate_route(self, service_name: str, *, candidate_route_id: str) -> None:
         resolved_id = self.staging_key_to_route_id.pop(candidate_route_id, candidate_route_id)
         for key, rid in list(self.staging_key_to_route_id.items()):

@@ -825,12 +825,13 @@ class ReconcileEngine:
 
         # 6b. Retry any deferred predecessor retirements whose hosts are now reachable.
         if not dry_run and self.state.pending_retirements:
-            _, komodo, _ = self._require_live_adapters()
+            gateway, komodo, _ = self._require_live_adapters()
             process_pending_retirements(
                 state=self.state,
                 komodo=komodo,
                 host_states=host_states,
                 persist_state=self._persist_state,
+                gateway=gateway,
             )
 
         # 7. Converge declared services in dependency order with independent failure domains.
