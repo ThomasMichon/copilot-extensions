@@ -1,0 +1,17 @@
+{
+  "comment": "Preserve full snapshot query recovery history without blocking explicit recovery, distinguish pre-query credential refusal, and reduce degraded observation overhead",
+  "changes": [
+    {
+      "plugin": "agent-pull-requests",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    },
+    {
+      "plugin": "services/pr",
+      "type": "patch"
+    }
+  ]
+}

@@ -2,10 +2,6 @@
 
 from __future__ import annotations
 
-# Declare the real imported helper's type without hiding its admission decorator.
-daemon_entrypoint: Callable[..., Callable[[_Entry], _Entry]]
-from agent_procutil.daemon_instances import daemon_entrypoint
-
 import asyncio
 import json
 import logging
@@ -21,15 +17,18 @@ from typing import Any, Callable, TypedDict, TypeVar
 from agent_pull_requests.watch_service import WatchService
 from agent_pull_requests.watch_replay_store import ReplayStore
 from agent_pull_requests.workspace_operations import WorkspaceOperations
+from agent_procutil.daemon_instances import daemon_entrypoint as _daemon_entrypoint
 from fleet_manager.credential_references import load_service_credentials
 from fleet_manager.gateway_service_handler import RequestDisconnected
 
 from .config import HostConfig, WorkspaceConfig
 from .local_config import LocalHostConfig
+from .readiness import ready as ready
 
 ServiceConfig = HostConfig | LocalHostConfig
 
 _Entry = TypeVar("_Entry", bound=Callable[..., object])
+daemon_entrypoint: Callable[..., Callable[[_Entry], _Entry]] = _daemon_entrypoint
 
 
 class _NativeReadSelection(TypedDict, total=False):
@@ -111,32 +110,6 @@ def _publish(path: Path, status: dict[str, Any]) -> bool:
         return True
     finally:
         temporary.unlink(missing_ok=True)
-
-
-def ready(path: Path, *, now: float | None = None) -> bool:
-    """Read a bounded-age local observation, never an activation/ownership receipt."""
-    try:
-        if not path.is_absolute() or path.is_symlink():
-            return False
-        with path.open("rb") as stream:
-            raw = stream.read(4097)
-        if len(raw) > 4096:
-            return False
-        from agent_pull_requests.watch_replay_store import json_object
-
-        value = json_object(raw)
-        instant = time.time() if now is None else now
-        return bool(
-            value.get("schema") == "agent-pull-requests.service-status"
-            and type(value.get("version")) is int and value["version"] == 1
-            and value.get("ready") is True
-            and type(value.get("observed_at")) is int
-            and type(value.get("expires_at")) is int
-            and value["observed_at"] <= instant < value["expires_at"]
-            and 0 < value["expires_at"] - value["observed_at"] <= 3
-        )
-    except (OSError, ValueError, UnicodeError, RecursionError):
-        return False
 
 
 async def run(config: ServiceConfig, *, stop: asyncio.Event | None = None) -> None:

@@ -240,11 +240,18 @@ def test_credential_withdrawal_and_wrong_scope_never_send_or_lose_prior_members(
     calls = transport(monkeypatch, [envelope([7], total=2, after="next")])
     result = inventory.inventory("owner/repository", credential_source=Source(fail_at=2))
     assert result["numbers"] == [7] and result["outcome"] == "partial"
+    assert result["error"] == "credential-or-transport-unavailable"
     assert result["credential_acquisitions"] == 2 and len(calls) == 1
     result = inventory.inventory(
         "owner/repository", credential_source=Source(replace(Binding(), repository="other/project")),
     )
     assert result["outcome"] == "unavailable" and not result["numbers"] and len(calls) == 1
+    assert result["error"] == "no-query-launched"
+
+    calls = transport(monkeypatch, [subprocess.CompletedProcess([], 1, "", "")])
+    result = inventory.inventory("owner/repository", credential_source=Source())
+    assert len(calls) == 1
+    assert result["error"] == "credential-or-transport-unavailable"
 
 
 def test_invalid_page_does_not_clear_valid_exhaustion_evidence(monkeypatch: pytest.MonkeyPatch) -> None:

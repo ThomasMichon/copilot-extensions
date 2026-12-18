@@ -8,12 +8,17 @@ from typing import TYPE_CHECKING, Final, Literal, TypedDict
 import uuid
 
 from .snapshot_batch_state import SCOPE_FIELDS, STATE_FIELD, VERSION_FIELD, Document, _identity, _instant
+from .watch_replay_types import json_object
+from .watch_storage import _atomic_write_json
 
 if TYPE_CHECKING:
     from .watch_replay_store import ReplayStore
 
 RECOVERY_PROTOCOL = "agent-pull-requests.snapshot-query-recovery/v1"
 MAX_RECOVERIES = 64
+RECOVERY_ARCHIVE_FILE = "snapshot-query-recoveries.json"
+_ARCHIVE_BYTES = 64 * 1024
+_ARCHIVE_SCHEMA = "agent-pull-requests.snapshot-query-recovery-archive"
 MIN_STALE_PENDING_COOLDOWN_SECONDS: Final = 60
 MAX_STALE_PENDING_COOLDOWN_SECONDS: Final = 86_400
 DEFAULT_STALE_PENDING_BACKOFF_SECONDS: Final = 60
@@ -108,15 +113,40 @@ def _check_store(store: ReplayStore, selection: RecoverySelection) -> None:
         raise ValueError("selected snapshot batch owner and reader required")
 
 
+def _read_archive(store: ReplayStore, state: Document) -> list[RecoveryRecord]:
+    path = store.root / RECOVERY_ARCHIVE_FILE
+    if path.is_symlink() or path.exists() and not path.is_file():
+        raise ValueError("invalid snapshot query recovery archive path")
+    try:
+        with path.open("rb") as stream:
+            data = stream.read(_ARCHIVE_BYTES + 1)
+    except FileNotFoundError:
+        return []
+    if len(data) > _ARCHIVE_BYTES:
+        raise ValueError("snapshot query recovery archive exceeds its bound")
+    value = json_object(data)
+    if (
+        set(value) != {"schema", "namespace", "recoveries"}
+        or value["schema"] != _ARCHIVE_SCHEMA or value["namespace"] != store.namespace
+    ):
+        raise ValueError("snapshot query recovery archive owner mismatch")
+    rows = value["recoveries"]
+    validate_records(rows, {row["key"]: row for row in state["scopes"]})
+    return list(rows)
+
+
 def recover(
     store: ReplayStore, selection: RecoverySelection, *,
     lifecycle_checkpoint: Callable[[], None], expires_at: int,
     checkpoint: Callable[[], None] | None = None,
+    archive_full_history: bool = False,
 ) -> RecoveryRecord:
     """Release only the selected fence under the embedding owner's joined lifecycle."""
     _check_store(store, selection)
     if not callable(lifecycle_checkpoint) or checkpoint is not None and not callable(checkpoint):
         raise ValueError("snapshot query recovery requires current lifecycle authority")
+    if type(archive_full_history) is not bool:
+        raise ValueError("snapshot query recovery archive selection must be explicit")
     recorded_at: float | None = None
 
     def current() -> None:
@@ -130,8 +160,11 @@ def recover(
         nonlocal recorded_at
         state = document[STATE_FIELD]
         history = state.get("recoveries", [])
-        if any(row["recovery_id"] == selection.recovery_id for row in history):
+        archived = _read_archive(store, state)
+        if any(row["recovery_id"] == selection.recovery_id for row in (*history, *archived)):
             raise ValueError("recovery identity already recorded; use original readback")
+        if any((row["key"], row["pending"]) == (selection.key, selection.pending) for row in archived):
+            raise ValueError("snapshot query fence already archived")
         row = next((row for row in state["scopes"] if row["key"] == selection.key), None)
         if row is None or row["pending"] != selection.pending:
             raise ValueError("snapshot query fence differs from selected admission")
@@ -139,7 +172,23 @@ def recover(
         if not _instant(now) or now < row["observed_at"]:
             raise ValueError("invalid or backwards snapshot batch clock")
         if len(history) >= MAX_RECOVERIES:
-            raise ValueError("snapshot query recovery capacity exhausted")
+            if not archive_full_history:
+                raise ValueError("snapshot query recovery capacity exhausted")
+            if archived and archived != history:
+                raise ValueError("snapshot query recovery archive already contains a different history")
+            if not archived:
+                # Persist the original receipts before removing any from the active
+                # ledger. A failed second replacement leaves both copies intact.
+                _atomic_write_json(
+                    store.root / RECOVERY_ARCHIVE_FILE,
+                    {"schema": _ARCHIVE_SCHEMA, "namespace": store.namespace, "recoveries": history},
+                    before_replace=current, create_parent=False,
+                )
+                if _read_archive(store, state) != history:
+                    raise ValueError("snapshot query recovery archive did not round-trip")
+            history = []
+        elif archive_full_history:
+            raise ValueError("snapshot query recovery history is not full")
         recorded_at = now
         result: RecoveryRecord = {
             "key": selection.key,
@@ -170,13 +219,17 @@ def read_recovery(
     _check_store(store, selection)
 
     def read(document: Document) -> RecoveryRecord | None:
-        rows: list[RecoveryRecord] = document[STATE_FIELD].get("recoveries", [])
-        for row in rows:
+        state = document[STATE_FIELD]
+        rows: list[RecoveryRecord] = state.get("recoveries", [])
+        found: RecoveryRecord | None = None
+        for row in (*rows, *_read_archive(store, state)):
             if row["recovery_id"] == selection.recovery_id:
                 if row["key"] != selection.key or row["pending"] != selection.pending:
                     raise ValueError("snapshot query recovery readback selection differs")
-                return row
-        return None
+                if found is not None and found != row:
+                    raise ValueError("snapshot query recovery archive conflicts with active history")
+                found = row
+        return found
 
     return store._review_transaction(
         read, expires_at=expires_at, checkpoint=checkpoint, persist=False,

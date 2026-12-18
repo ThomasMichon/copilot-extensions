@@ -157,7 +157,7 @@ def test_unknown_query_preserves_original_pending_identity_across_restart(
     assert json.loads(store.path.read_bytes())["github_snapshot_batches"]["scopes"][0]["pending"] == pending
 
 
-@pytest.mark.parametrize("refusal", ["local", "prefix"])
+@pytest.mark.parametrize("refusal", ["local", "prefix", "credential"])
 def test_known_prelaunch_refusal_releases_only_its_unsent_reservation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native: Any, refusal: str,
 ) -> None:
@@ -165,9 +165,12 @@ def test_known_prelaunch_refusal_releases_only_its_unsent_reservation(
     if refusal == "local":
         control["not_started"] = True
     else:
+        acquisition = int(refusal == "credential")
         control["value"].update(
-            outcome="unavailable", error="owner-prelaunch-refused", numbers=[], pages=0,
-            total_count=None, quota=None, credential_acquisitions=0, query_attempts=0,
+            outcome="unavailable",
+            error="no-query-launched" if acquisition else "owner-prelaunch-refused",
+            numbers=[], pages=0, total_count=None, quota=None,
+            credential_acquisitions=acquisition, query_attempts=acquisition,
             validated_primary_points=0,
         )
     expires = int(time.time()) + 60
