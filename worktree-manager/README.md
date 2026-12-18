@@ -157,6 +157,13 @@ model = "gpt-6.2-sol"
 reasoning_effort = "high"
 context_tier = "long_context"
 
+[[model_slots]]
+id = "claude-sonnet-high"
+label = "Claude Sonnet 5.5 (High)"
+model = "claude-sonnet-5.5"
+reasoning_effort = "high"
+context_tier = "long_context"
+
 [role_models]
 fleet-monitor = "claude-sonnet-high"
 ```
