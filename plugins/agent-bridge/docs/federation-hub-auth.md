@@ -24,3 +24,21 @@ See the [Agent Bridge overview](../README.md) for runtime and deployment
 references. The launcher's credential service must authorize the hub's
 credential scope before delivering the record; this option is a consumption
 interface, not a way to gain Vault access.
+
+## Enroll one spoke through its configuration owner
+
+Create a reviewed YAML file containing the spoke stanza itself, not the root
+`federation:` mapping. Set an `endpoint` with verified HTTPS or WSS, an
+explicit `spoke_id`, and `token_command` as an argument list. The trusted
+command should resolve a credential from its owner at runtime; store only
+its reference, never a secret argument, an inline token or a token
+environment variable.
+
+Run `agent-bridge config federation --file spoke.yaml` to preview, then
+repeat with `--apply` to enroll. The command preserves unrelated local
+configuration and refuses to replace a different existing enrollment. It
+does not run the credential command or restart the daemon. After verifying
+the installed version and reviewing readiness, use the normal Bridge
+service lifecycle to load the new configuration. To roll back, add
+`--remove` with the same file, preview and apply, then converge the service
+through its normal lifecycle. Removal refuses if the enrollment has changed.

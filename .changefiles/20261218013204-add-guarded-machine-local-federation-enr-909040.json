@@ -1,0 +1,9 @@
+{
+  "comment": "Add guarded machine-local federation enrollment and rollback",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "minor"
+    }
+  ]
+}

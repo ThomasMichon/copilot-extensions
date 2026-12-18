@@ -167,6 +167,7 @@ def _cmd_doctor(args: argparse.Namespace) -> None:
 
 
 def register_config_commands(sub: argparse._SubParsersAction) -> None:
+    from .federation_config_cli import register as register_federation
     from .telemetry_cli import register as register_telemetry
 
     register_telemetry(sub)
@@ -176,6 +177,7 @@ def register_config_commands(sub: argparse._SubParsersAction) -> None:
 
     config_p = sub.add_parser("config", help="Manage configuration and topology profiles")
     config_sub = config_p.add_subparsers(dest="config_command")
+    register_federation(config_sub)
 
     mode_p = config_sub.add_parser(
         "session-mode", help="Read or explicitly set new-session mode preferences",
