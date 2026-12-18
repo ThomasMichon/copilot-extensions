@@ -78,6 +78,68 @@ def test_run_coordinator_confirms_successor_exit_without_incumbent(
     assert outcome["successor_exit_confirmed"] is expected_confirmed
 
 
+def test_real_no_incumbent_failed_cutover_clears_breadcrumb_for_restored_slot_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed no-incumbent cutover settles its owned terminal breadcrumb so a retry can start."""
+    from zdd import breadcrumb
+
+    root = tmp_path / "dispatch"
+    root.mkdir()
+    monkeypatch.setenv("AGENT_DISPATCH_INSTALL_DIR", str(root))
+    monkeypatch.setenv("AGENT_DISPATCH_ROUTING_DIR", str(root))
+    monkeypatch.setattr(source_start, "require_selected_source", lambda: root)
+
+    class _DyingHandle:
+        def __init__(self, pid: int) -> None:
+            self.pid = pid
+            self._rc: int | None = None
+
+        def poll(self) -> int | None:
+            return self._rc
+
+        def terminate(self) -> None:
+            self._rc = 1
+
+        def kill(self) -> None:
+            self._rc = 1
+
+        def wait(self, timeout: float | None = None) -> int:
+            self._rc = 1
+            return 1
+
+    attempt = 0
+
+    def spawn_dying(_port: int) -> _DyingHandle:
+        nonlocal attempt
+        attempt += 1
+        h = _DyingHandle(50000 + attempt)
+        h._rc = 1
+        return h
+
+    first = source_start.run_coordinator(
+        dispatch_config.Config(), root, token=None,
+        spawn_passive=spawn_dying,
+        pick_free_port=lambda: 43211,
+        timeout=0.5,
+    )
+    assert first["ok"] is False
+    assert first["rolled_back"] is True
+    assert first["successor_exit_confirmed"] is True
+    assert breadcrumb.read_breadcrumb(root) is None
+
+    # A subsequent retry (e.g. after restoring last-known-good) must NOT fail on a leftover breadcrumb.
+    second = source_start.run_coordinator(
+        dispatch_config.Config(), root, token=None,
+        spawn_passive=spawn_dying,
+        pick_free_port=lambda: 43212,
+        timeout=0.5,
+    )
+    assert second["rolled_back"] is True
+    assert second["successor_exit_confirmed"] is True
+    assert breadcrumb.read_breadcrumb(root) is None
+
+
 def test_dispatch_route_publication_serializes_with_publication_lease(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

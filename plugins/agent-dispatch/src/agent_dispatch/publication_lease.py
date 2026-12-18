@@ -54,3 +54,54 @@ class LeaseCoordinatedRouting:
         with publication_lease_for(install_root):
             self._verify_selected()
             return self._wrapped.publish_active_with_previous_guarded(*args, **kwargs)
+
+
+def confirm_rolled_back_exit_and_settle_breadcrumb(
+    routing_root: Path,
+    *,
+    handles: dict[int, Any],
+    expected_active: dict[str, Any] | None,
+    lock_timeout: float = 5.0,
+) -> bool:
+    """Confirm all spawned handles exited, route is unchanged, and owned terminal breadcrumb is cleared."""
+    import os
+    from zdd import breadcrumb, routing
+    from .single_instance import SingleInstance
+
+    try:
+        all_exited = all(
+            callable(getattr(handle, "poll", None)) and handle.poll() is not None
+            for handle in handles.values()
+        )
+        if not all_exited:
+            return False
+        spawned_pids = {
+            getattr(handle, "pid", None) for handle in handles.values()
+            if isinstance(getattr(handle, "pid", None), int)
+        }
+        import time
+        lock = SingleInstance(routing_root / "cutover.lock")
+        deadline = time.monotonic() + max(0.0, lock_timeout)
+        acquired = lock.acquire()
+        while not acquired and time.monotonic() < deadline:
+            time.sleep(0.05)
+            acquired = lock.acquire()
+        if not acquired:
+            return False
+        try:
+            active_now = (routing.read_table(routing_root, strict=True) or {}).get("active")
+            if active_now != expected_active:
+                return False
+            bc = breadcrumb.read_breadcrumb(routing_root)
+            if bc is not None:
+                if (
+                    bc.get("state") not in {"rolled_back", "failed"}
+                    or (bc.get("new_pid") is not None and bc.get("new_pid") not in spawned_pids)
+                ):
+                    return False
+                breadcrumb.clear_breadcrumb(routing_root)
+            return not os.path.lexists(breadcrumb.breadcrumb_path(routing_root))
+        finally:
+            lock.release()
+    except Exception:
+        return False

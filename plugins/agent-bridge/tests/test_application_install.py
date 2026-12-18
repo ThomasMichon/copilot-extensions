@@ -712,6 +712,19 @@ async def test_complete_source_start_serializes_route_publication_with_publicati
         )
     assert (routing.read_table(tmp_path) or {})["active"]["version"] == "old"
 
+    # Ordinary installed slot spelling (0.4.1-dev3) matches physical slot dir even when
+    # distribution metadata reports PEP 440 normalized __version__ (0.4.1.dev3).
+    ordinary_slot = tmp_path / "versions" / "0.4.1-dev3" / ".venv"
+    ordinary_slot.mkdir(parents=True)
+    (tmp_path / "current-version").write_text("0.4.1-dev3\n", encoding="utf-8")
+    monkeypatch.setattr(sys, "prefix", str(ordinary_slot))
+    monkeypatch.setattr(source_start, "_publication_lease_for", lambda _root: contextmanager(lambda: (yield))())
+    published_ordinary, _ = source_start._publish_selected_route(
+        tmp_path, tmp_path, bind="127.0.0.1", port=32003, pid=203,
+        version="0.4.1.dev3", require_selector=False,
+    )
+    assert published_ordinary.port == 32003
+
 
 def test_source_start_keeps_uncertain_when_candidate_publishes_exits_and_is_reaped(
     runtime: Runtime, monkeypatch: pytest.MonkeyPatch,

@@ -484,15 +484,14 @@ def run_coordinator(
         lock_timeout=5.0 if start_if_missing else min(5.0, timeout),
     ).to_dict()
     if outcome.get("ok") is not True and outcome.get("rolled_back") is True:
-        try:
-            active_now = (routing.read_table(routing_root, strict=True) or {}).get("active")
-            all_exited = all(
-                callable(getattr(handle, "poll", None)) and handle.poll() is not None
-                for handle in handles.values()
-            )
-            outcome["successor_exit_confirmed"] = bool(all_exited and active_now == raw)
-        except Exception:
-            outcome["successor_exit_confirmed"] = False
+        from .publication_lease import confirm_rolled_back_exit_and_settle_breadcrumb
+
+        outcome["successor_exit_confirmed"] = confirm_rolled_back_exit_and_settle_breadcrumb(
+            routing_root,
+            handles=handles,
+            expected_active=raw,
+            lock_timeout=5.0 if start_if_missing else min(5.0, timeout),
+        )
     return outcome
 
 

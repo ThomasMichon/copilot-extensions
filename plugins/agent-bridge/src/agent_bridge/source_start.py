@@ -157,6 +157,18 @@ def _publication_lease_for(root: Path) -> Iterator[None]:
         yield
 
 
+def _executing_slot_version(root: Path, fallback: str) -> str:
+    """Return this process's physical ``versions/<slot>`` name under *root*, or *fallback*."""
+    slot = Path(sys.prefix).parent if Path(sys.prefix).name == ".venv" else Path(sys.prefix)
+    if slot.parent.name == "versions":
+        try:
+            if slot.parent.parent.samefile(root):
+                return slot.name
+        except OSError:
+            pass
+    return fallback
+
+
 def _publish_selected_route(
     root: Path,
     cfg_dir: Path,
@@ -171,8 +183,10 @@ def _publish_selected_route(
     from .routing_state import publish_daemon_route_unless_forwarded
 
     with _publication_lease_for(root):
-        if require_selector or (root / "current-version").is_file():
+        if require_selector:
             _check_selection(root, version)
+        elif (root / "current-version").is_file():
+            _check_selection(root, _executing_slot_version(root, version))
         return publish_daemon_route_unless_forwarded(
             cfg_dir, bind=bind, port=port, pid=pid, version=version,
         )
