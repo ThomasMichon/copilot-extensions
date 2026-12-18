@@ -8,9 +8,6 @@ that pattern to this repository.
 
 ## Active effort index
 
-[Reach-first guidance](active/reach-first-guidance/README.md) (#16745)
-aligns authoring with Copilot's extended reach and current plugin formats.
-
 The [Native ADO Worker Credentials](active/native-ado-worker-credentials/README.md)
 plan addresses #16470 through the existing credential owner and native publication
 path, with immutable worker policy and separate rollout authorization.
@@ -211,6 +208,7 @@ new behavior, nor permission to resume held implementation or deployment.
 
 | Effort | Outcome | Coordination |
 |--------|---------|--------------|
+| [Reach-first guidance](2026/12/17%20reach-first-guidance/README.md) | Audited session copies and applied task-first guidance and current Copilot formats to customization authoring. | #16745, #16747, #16752 |
 | [Compact plugin discovery](2026/12/17%20compact-plugin-discovery/README.md) | All 25 plugins advertise a command or skill; rule sources reduced by 61%. | #16730, #16731, #16733 |
 | [Architecture, Vision, and CLI-Surface Simplification](2026/12/13%20architecture-and-cli-simplification/README.md) | Done; Phases 1–4 (`#16262`–`#16351`) promoted to `main` (`#16358`), 19 KillSwitch GUIDs (`1.02 ms` revert), `PATH`-first `[CLI-RELEARN]`, `libs/cli-core`, and 5 orchestration drills qualified across Windows and Linux | #16260; preserves #7028 (`source-managed-runtime-installs`) and #7947 (`reconstructible-runtime-state`) |
 | [Conflict-Free Submissions](2026/12/13%20conflict-free-submissions/README.md) | Done; derived unit packet, retired same-PR hash pins, contribution rule and weekly conflict-hotspot report merged | #15653; Phase 6 measurement in #15725 |

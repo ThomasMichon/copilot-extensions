@@ -10,8 +10,8 @@
 - **Repo:** copilot-extensions
 - **Branch(es):** reviewed changes to `dev`
 - **Created:** 2026-12-17
-- **Status:** Active
-- **Vision:** [Fabric](../../../visions/agent-fabric/README.md), [guidance](../../../visions/harness-guidance/README.md), [documentation](../../../visions/documentation/README.md)
+- **Status:** Done
+- **Vision:** [Fabric](../../../../visions/agent-fabric/README.md), [guidance](../../../../visions/harness-guidance/README.md), [documentation](../../../../visions/documentation/README.md)
 - **Umbrella issue:** #16745
 
 ## Guiding Intent
@@ -57,16 +57,16 @@ These answer different questions: what to prescribe and what actually loads.
 
 ### Authoring and review
 
-- [ ] Audit the customization procedures and correct conflicting recommendations.
+- [x] Audit the customization procedures and correct conflicting recommendations.
 
 ## Validation Plan
 
 - [x] Trace each reach dimension to an agent entrypoint and a replacement test.
 - [x] Compare live CLI coverage with the facts a session copy provides and
   name residual needs, failure behavior and migration evidence.
-- [ ] Check portable and Copilot-specific examples, navigation, skill discovery
+- [x] Check portable and Copilot-specific examples, navigation, skill discovery
   and rule budgets. Preserve existing package formats and user choices.
-- [ ] Complete normal review and checks. No unsafe writer removal, deployment,
+- [x] Complete normal review and checks. No unsafe writer removal, deployment,
   external benchmark or claim of model performance.
 
 ## Proposal
@@ -76,5 +76,6 @@ references, and make native replacement depend on user-visible equivalence.
 
 ## Journal
 
+- [2026-12-17: Delivery and evidence](journal/2026/12.17%20delivery.md)
 - [2026-12-17: Reviewed direction](journal/2026/12.17%20direction.md)
 - [2026-12-17: Source audit and decision matrix](journal/2026/12.17%20source-audit.md)
