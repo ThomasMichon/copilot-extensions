@@ -5,12 +5,15 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .bridge_inventory import _scope_path, inventory
 from .bridge_merge import merge_rows
 from .bridge_native_activity import unlisted_live_candidate
 from .remote_errors import RemoteBridgeError
+
+if TYPE_CHECKING:
+    from .bridge_fleet_coverage import CoverageRound
 
 MAX_HOSTS = 16
 HOST_CONCURRENCY = MAX_HOSTS
@@ -23,6 +26,9 @@ _UNREACHABLE_ERROR_CODES = frozenset({
     "carrier_unavailable",
     "remote_operation_timeout",
     "remote_bridge_unavailable",
+})
+_ANSWERED_ERROR_CODES = frozenset({
+    "remote_bridge_error", "unsupported_operation", "unsupported_version",
 })
 
 
@@ -137,7 +143,7 @@ def validate_report(value: Any) -> dict[str, Any]:
 async def _observe_hosts(
     request: Any,
     hosts: list[str],
-    *, deadline: float | None = None,
+    *, deadline: float | None = None, coverage: CoverageRound | None = None,
 ) -> dict[str, dict[str, Any]]:
     from .bridge_declared_fleet import is_local_route
     from .remote_operations import RemoteOperationService, validate_host
@@ -173,6 +179,10 @@ async def _observe_hosts(
                                 "complete": False,
                             }
                         claimed_probe = entry.probing
+                if coverage is not None:
+                    coverage.started[host] = time.monotonic()
+                    if local_route:
+                        coverage.observe_answer(host)
                 if local_route:
                     result = await asyncio.wait_for(
                         inventory(request, local_only=True), HOST_TIMEOUT
@@ -180,13 +190,15 @@ async def _observe_hosts(
                 else:
                     result = await asyncio.wait_for(service.bridge_inventory(host), HOST_TIMEOUT)
                 validated = validate_report(result)
+                if coverage is not None:
+                    coverage.observe_answer(host)
                 if not local_route and admissions is not None:
                     existing = admissions.pop(host, None)
                     if existing is not None:
                         existing.record_success()
                 return host, {
-                    "availability": "available",
                     **validated,
+                    "availability": "available",
                     "identity_complete": type(result.get("identity_version")) is int
                     and result["identity_version"] >= 2,
                     "activity_complete": result.get("activity_version") == 1
@@ -210,8 +222,19 @@ async def _observe_hosts(
                     if isinstance(error, RemoteBridgeError)
                     else type(error).__name__
                 )
+                answered = (
+                    isinstance(error, ValueError)
+                    or isinstance(error, RemoteBridgeError) and (
+                        error.code in _ANSWERED_ERROR_CODES
+                        or error.details.get("bridge_inventory_answered") is True
+                    )
+                )
+                if coverage is not None and answered:
+                    coverage.observe_answer(host)
                 if not local_route and admissions is not None:
-                    if _is_unreachable_error(error):
+                    if answered:
+                        admissions.pop(host, None)
+                    elif _is_unreachable_error(error):
                         _record_host_unreachable(admissions, host, reason)
                     elif claimed_probe and host in admissions:
                         admissions[host].cancel_probe()
@@ -241,7 +264,9 @@ async def _observe_hosts(
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
-def _report(observations: dict[str, dict[str, Any]], **scope: Any) -> dict[str, Any]:
+def _report(
+    observations: dict[str, dict[str, Any]], *, strict_complete: bool | None = None, **scope: Any,
+) -> dict[str, Any]:
     scoped_rows: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
     native_workspaces: dict[tuple[Any, ...], set[str]] = {}
     for host, result in observations.items():
@@ -295,23 +320,23 @@ def _report(observations: dict[str, dict[str, Any]], **scope: Any) -> dict[str, 
         unlisted_live = [
             candidate for row in matching if (candidate := unlisted_live_candidate(row))
         ]
+    activities_known = all(
+        result.get("activity_complete") is True for result in observations.values()
+    ) and all(row.get("active") is not None for row, _conflict in reconciled)
+    identities_agree = not any(conflict for _row, conflict in reconciled)
+    consistent = identities_agree and (not scope.get("active") or activities_known)
     return {
         "version": 1,
         "identity_version": 2,
         "activity_version": 1,
-        "activity_complete": all(
-            result.get("activity_complete") is True for result in observations.values()
-        ) and all(row.get("active") is not None for row, _conflict in reconciled),
+        "activity_complete": activities_known,
         "bridges": bridges,
         **({"unlisted_live": unlisted_live} if unlisted_live else {}),
-        "complete": not any(conflict for _row, conflict in reconciled)
-        and all(
+        "complete": consistent and all(
             result["complete"] is True and result.get("identity_complete") is True
             for result in observations.values()
-        ) and (not scope.get("active") or (
-            all(result.get("activity_complete") is True for result in observations.values())
-            and all(row.get("active") is not None for row, _conflict in reconciled)
-        )),
+        ),
+        **({"complete_strict": consistent and strict_complete} if strict_complete is not None else {}),
         "sources": {
             "hosts": {
                 host: {key: value for key, value in result.items() if key != "bridges"}
@@ -322,21 +347,88 @@ def _report(observations: dict[str, dict[str, Any]], **scope: Any) -> dict[str, 
 
 
 async def fleet_inventory(
-    request: Any, hosts: list[str], **scope: Any,
+    request: Any, hosts: list[str], *, coverage: bool = False, **scope: Any,
 ) -> dict[str, Any]:
+    from .bridge_fleet_coverage import CoverageRound
+
     if not hosts or len(hosts) > MAX_HOSTS:
         raise ValueError(f"select between 1 and {MAX_HOSTS} Bridge hosts")
-    return _report(await _observe_hosts(request, hosts), **scope)
+    round_ = CoverageRound(request.app.state)
+    observations = await _observe_hosts(request, hosts, coverage=round_)
+    return _fleet_report(observations, round_, report_coverage=coverage, **scope)
 
 
 async def declared_fleet_inventory(
-    request: Any, excluded: list[str], **scope: Any,
+    request: Any, excluded: list[str], *, coverage: bool = False, **scope: Any,
 ) -> dict[str, Any]:
     from .bridge_declared_fleet import declared_sources
+    from .bridge_fleet_coverage import CoverageRound
 
     hosts, unavailable, providers = declared_sources(request.app.state, excluded)
-    observations = await _observe_hosts(request, hosts, deadline=FLEET_TIMEOUT)
-    report = _report({**observations, **unavailable}, **scope)
-    report["sources"]["providers"] = providers
-    report["complete"] = report["complete"] and providers.get("complete") is True
+    round_ = CoverageRound(request.app.state)
+    observations = await _observe_hosts(request, hosts, deadline=FLEET_TIMEOUT, coverage=round_)
+    return _fleet_report(
+        {**observations, **unavailable}, round_, providers=providers,
+        report_coverage=coverage, **scope,
+    )
+
+
+def _fleet_report(
+    observations: dict[str, dict[str, Any]], coverage: CoverageRound,
+    *, providers: dict[str, Any] | None = None, report_coverage: bool, **scope: Any,
+) -> dict[str, Any]:
+    reached, unreachable, excluded, topology = (
+        coverage.partition(observations) if report_coverage
+        else (observations, {}, [], {})
+    )
+    discovered = (providers is None or providers.get("complete") is True) and not topology
+    strict = bool(observations) and discovered and not (
+        unreachable or excluded
+    ) and all(
+        result.get("complete") is True and result.get("identity_complete") is True
+        and result.get("complete_strict") is not False for result in reached.values()
+    )
+    suitable = {
+        host: {**result, "complete": result.get("complete_authoritative") is True}
+        if report_coverage and result.get("source_freshness_version") == 1
+        else result
+        for host, result in reached.items()
+    }
+    report = _report(suitable, strict_complete=strict, **scope)
+    if providers is not None:
+        report["sources"]["providers"] = providers
+    strict = bool(report.pop("complete_strict"))
+    current_hosts = 0
+    for host, evidence in report["sources"]["hosts"].items():
+        if not report_coverage and (
+            evidence.get("availability") != "available"
+            or evidence.get("source_freshness_version") != 1
+        ):
+            continue
+        fresh, strict_fresh = coverage.refresh_host(host, evidence)
+        strict = strict and strict_fresh is not False
+        evidence["complete"] = fresh and evidence.get("complete") is True and (
+            evidence.get("identity_complete") is True
+            and (not scope.get("active") or evidence.get("activity_complete") is True)
+        )
+        current_hosts += int(evidence["complete"])
+    if not report_coverage:
+        report["complete"] = strict
+        return report
+    report["activity_complete"] = bool(reached) and report["activity_complete"]
+    report["complete_strict"] = strict
+    report["complete"] = bool(reached) and report["complete"] and current_hosts == len(reached)
+    report["unreachable_hosts"] = unreachable
+    if excluded:
+        report["excluded_hosts"] = excluded
+    if topology:
+        report["sources"]["topology"] = topology
+    report["fleet_summary"] = {
+        "version": 1,
+        "reachable_count": len(reached),
+        "complete_count": current_hosts,
+        "unreachable_count": len(unreachable),
+        "excluded_count": len(excluded),
+        "discovery_complete": discovered,
+    }
     return report

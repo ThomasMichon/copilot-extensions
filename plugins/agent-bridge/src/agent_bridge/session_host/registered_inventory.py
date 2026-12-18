@@ -12,25 +12,33 @@ from agent_remote_driver.session_host.registered_inventory import (
     registered_hosts as _registered_hosts,
 )
 
+from ..inventory_freshness import Snapshot
+
 _Observation = tuple[list[dict[str, Any]], dict[str, Any]]
 _READ_WAIT_SECONDS = 5.0
+_FRESHNESS_BUDGET = 30.0
 
 
 def registered_hosts() -> _Observation:
     return _registered_hosts(observer=observe_instances, birth_reader=process_start_time)
 
 
-async def observe_registered_hosts(state: Any) -> _Observation:
+async def observe_registered_hosts(
+    state: Any,
+) -> tuple[list[dict[str, Any]], dict[str, Any], Snapshot]:
     """Keep one app-owned filesystem read alive when a caller stops waiting."""
     loop = asyncio.get_running_loop()
-    pending: asyncio.Future[_Observation] | None = getattr(state, "_registered_hosts_read", None)
-    if pending is None or pending.done():
-        pending = loop.create_future()
-        state._registered_hosts_read = pending
-        future = pending
+    active: tuple[asyncio.Future[_Observation], Snapshot] | None = getattr(
+        state, "_registered_hosts_read", None,
+    )
+    if active is None or active[0].done():
+        future: asyncio.Future[_Observation] = loop.create_future()
+        snapshot = Snapshot(_FRESHNESS_BUDGET)
+        active = state._registered_hosts_read = (future, snapshot)
 
         def publish(value: _Observation) -> None:
             if not future.done():
+                snapshot.finish(value[1])
                 future.set_result(value)
 
         def read() -> None:
@@ -47,9 +55,11 @@ async def observe_registered_hosts(state: Any) -> _Observation:
             threading.Thread(target=read, name="bridge-host-inventory", daemon=True).start()
         except RuntimeError:
             publish(([], {"availability": "unavailable", "reason": "host_observation_unavailable"}))
+    pending, timing = active
     if pending.get_loop() is not loop:
-        return [], {"availability": "unavailable", "reason": "host_observation_pending"}
+        return [], {"availability": "unavailable", "reason": "host_observation_pending"}, timing
     try:
-        return await asyncio.wait_for(asyncio.shield(pending), timeout=_READ_WAIT_SECONDS)
+        rows, evidence = await asyncio.wait_for(asyncio.shield(pending), timeout=_READ_WAIT_SECONDS)
+        return rows, evidence, timing
     except asyncio.TimeoutError:
-        return [], {"availability": "unavailable", "reason": "host_observation_pending"}
+        return [], {"availability": "unavailable", "reason": "host_observation_pending"}, timing
