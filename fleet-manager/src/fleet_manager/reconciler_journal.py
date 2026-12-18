@@ -40,6 +40,7 @@ class RecoveryOutcome:
     settled_delete_targets: tuple[tuple[str | None, str | None], ...] = ()
     prior_status: str | None = None
     prior_operation_id: str | None = None
+    timed_out: bool = False
 
 
 def physical_resource_id(machine: str, service_name: str) -> str:
@@ -264,12 +265,22 @@ def _recover_delete_operation(
     result_ref: str | None = None
 
     for wid, sid in targets:
-        live = komodo.inspect_resource(
-            resource,
-            machine=machine,
-            service_name=service_name,
-            workload_id=wid,
-        )
+        try:
+            live = komodo.inspect_resource(
+                resource,
+                machine=machine,
+                service_name=service_name,
+                workload_id=wid,
+            )
+        except (KomodoTimeoutError, TimeoutError):
+            return RecoveryOutcome(
+                prior_generation=prior_gen,
+                recovered_from_unknown=True,
+                blocker="komodo-delete-readback-timeout-fence-kept-unknown",
+                live_state=last_live,
+                intended_effect=intended_effect,
+                timed_out=True,
+            )
         last_live = live
         if live.in_progress:
             return RecoveryOutcome(
@@ -427,12 +438,21 @@ def recover_prior_operation(
             fallback_workload_id=expected_workload_id,
         )
 
-    live = komodo.inspect_resource(
-        resource,
-        machine=machine,
-        service_name=service_name,
-        workload_id=expected_workload_id,
-    )
+    try:
+        live = komodo.inspect_resource(
+            resource,
+            machine=machine,
+            service_name=service_name,
+            workload_id=expected_workload_id,
+        )
+    except (KomodoTimeoutError, TimeoutError):
+        return RecoveryOutcome(
+            prior_generation=prior_gen,
+            recovered_from_unknown=True,
+            blocker="komodo-readback-timeout-fence-kept-unknown",
+            intended_effect=intended_effect,
+            timed_out=True,
+        )
     if live.in_progress:
         return RecoveryOutcome(
             prior_generation=prior_gen,
@@ -521,12 +541,29 @@ def recover_staged_candidate_checkpoint(
         and active_cp.operation_id is not None
         and rec.prior_operation_id == active_cp.operation_id
     ):
-        live = komodo.inspect_resource(
-            resource,
-            machine=active_cp.machine,
-            service_name=active_cp.service_name,
-            workload_id=active_cp.candidate_workload_id,
-        )
+        try:
+            live = komodo.inspect_resource(
+                resource,
+                machine=active_cp.machine,
+                service_name=active_cp.service_name,
+                workload_id=active_cp.candidate_workload_id,
+            )
+        except (KomodoTimeoutError, TimeoutError):
+            return (
+                None,
+                ServiceReconcileOutcome(
+                    service_name=active_cp.service_name,
+                    machine=active_cp.machine,
+                    action="converge",
+                    status="recovery_pending",
+                    generation=active_cp.generation,
+                    image=active_cp.image,
+                    workload_id=active_cp.candidate_workload_id,
+                    candidate_route_id=active_cp.candidate_route_id,
+                    resumed_from_phase="staged_candidate",
+                    reason="komodo-staged-candidate-readback-timeout",
+                ),
+            )
         if live.in_progress or not live.readback_authoritative:
             return (
                 None,
@@ -577,6 +614,7 @@ class LiveObservationVerdict:
     matches: bool
     authoritative: bool = True
     reason: str | None = None
+    timed_out: bool = False
 
 
 def observe_live_serving_state(
@@ -588,12 +626,20 @@ def observe_live_serving_state(
     komodo: KomodoConvergenceAdapter,
 ) -> LiveObservationVerdict:
     """Verify current Komodo workload and Gateway serving route match LKG and remain healthy."""
-    live = komodo.inspect_resource(
-        resource,
-        machine=lkg.machine,
-        service_name=lkg.service_name,
-        workload_id=lkg.workload_id or None,
-    )
+    try:
+        live = komodo.inspect_resource(
+            resource,
+            machine=lkg.machine,
+            service_name=lkg.service_name,
+            workload_id=lkg.workload_id or None,
+        )
+    except (KomodoTimeoutError, TimeoutError):
+        return LiveObservationVerdict(
+            matches=False,
+            authoritative=False,
+            reason="komodo-observation-readback-timeout",
+            timed_out=True,
+        )
     if not live.readback_authoritative:
         return LiveObservationVerdict(
             matches=False, authoritative=False, reason="non-authoritative-komodo-observation"
@@ -622,11 +668,19 @@ def observe_live_serving_state(
             matches=False, authoritative=True, reason="live-workload-drifted-or-unhealthy"
         )
 
-    route = gateway.inspect_serving_route(
-        lkg.service_name,
-        slot=lkg.slot,
-        path_prefix=lkg.path_prefix,
-    )
+    try:
+        route = gateway.inspect_serving_route(
+            lkg.service_name,
+            slot=lkg.slot,
+            path_prefix=lkg.path_prefix,
+        )
+    except (KomodoTimeoutError, TimeoutError):
+        return LiveObservationVerdict(
+            matches=False,
+            authoritative=False,
+            reason="gateway-observation-readback-timeout",
+            timed_out=True,
+        )
     if not route.readback_authoritative:
         return LiveObservationVerdict(
             matches=False, authoritative=False, reason="non-authoritative-gateway-observation"
@@ -726,7 +780,7 @@ class LiveObservationCache:
                 service_name=lkg.service_name,
                 machine=lkg.machine,
                 action="noop",
-                status="unknown",
+                status="recovery_pending" if verdict.timed_out else "unknown",
                 generation=lkg.generation,
                 image=lkg.image,
                 workload_id=lkg.workload_id,

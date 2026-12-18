@@ -7,8 +7,6 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from .node_journal import NodeJournal
-from .operations import OperationIntent
-from .planning import digest
 from .reconciler_approvals import (
     CONFIG_MOUNTS,
     PreflightServicePlan,
@@ -19,7 +17,6 @@ from .reconciler_approvals import (
 from .reconciler_deletion import process_pending_retirements, reconcile_deletion
 from .reconciler_journal import (
     RecoveryOutcome,
-    intent_from_dict,
     physical_resource_id,
     recover_prior_operation,
     recover_staged_candidate_checkpoint,
@@ -30,7 +27,6 @@ from .reconciler_models import (
     HostProbeAdapter,
     KomodoConvergeError,
     KomodoConvergenceAdapter,
-    KomodoConvergeRequest,
     KomodoTimeoutError,
     LastKnownGood,
     LiveGatewayRouteState,
@@ -40,6 +36,10 @@ from .reconciler_models import (
     advance_release_floor,
     advance_release_floor_from_checkpoint,
     check_release_floor,
+)
+from .reconciler_staging import (
+    build_converge_bundle,
+    resolve_candidate_route_id_for_cleanup,
 )
 from .suite_release import VerifiedSuiteRelease
 
@@ -173,7 +173,7 @@ def recover_pending_activations(
                 slot=cp.slot,
                 path_prefix=cp.path_prefix,
             )
-        except TimeoutError:
+        except (KomodoTimeoutError, TimeoutError):
             route = LiveGatewayRouteState(exists=False, readback_authoritative=False)
         if not route.readback_authoritative:
             probe_state = ReconcileState(release_floor=state.release_floor)
@@ -269,11 +269,29 @@ def recover_uncertain_promotion(
       ``last_known_good`` + predecessor retirement (caller MUST NOT stop ``cp``).
     - ``(False, None)`` when authoritative readback proves ``cp`` is not serving (safe to tear down).
     """
-    route = gateway.inspect_serving_route(
-        cp.service_name,
-        slot=cp.slot,
-        path_prefix=cp.path_prefix,
-    )
+    try:
+        route = gateway.inspect_serving_route(
+            cp.service_name,
+            slot=cp.slot,
+            path_prefix=cp.path_prefix,
+        )
+    except (KomodoTimeoutError, TimeoutError):
+        return (
+            False,
+            ServiceReconcileOutcome(
+                service_name=cp.service_name,
+                machine=cp.machine,
+                action="converge",
+                status="recovery_pending",
+                generation=cp.generation,
+                image=cp.image,
+                workload_id=cp.candidate_workload_id,
+                candidate_route_id=cp.candidate_route_id,
+                recovered_from_unknown=recovered_from_unknown,
+                resumed_from_phase=cp.phase,
+                reason="serving-route-readback-timeout-before-teardown",
+            ),
+        )
     if not route.readback_authoritative:
         return (
             False,
@@ -356,18 +374,42 @@ def resolve_stale_checkpoint(
         if promoted:
             invalidate_cache(cp.service_name)
             return None
+    is_staging_pending = cp.phase == "staging_pending"
+    try:
+        route_id_for_cleanup = resolve_candidate_route_id_for_cleanup(
+            gateway,
+            service_name=cp.service_name,
+            cp=cp,
+        )
+    except (KomodoTimeoutError, TimeoutError):
+        return ServiceReconcileOutcome(
+            service_name=cp.service_name,
+            machine=cp.machine,
+            action="converge",
+            status="recovery_pending",
+            generation=cp.generation,
+            image=cp.image,
+            workload_id=cp.candidate_workload_id,
+            candidate_route_id=cp.candidate_route_id,
+            recovered_from_unknown=cp_rec.recovered_from_unknown,
+            resumed_from_phase=cp.phase,
+            reason="candidate-route-readback-timeout-before-teardown",
+        )
     recovered_stack = (
         cp_rec.live_state.stack_id
         if cp_rec.live_state is not None and cp_rec.live_state.stack_id
         else cp.candidate_stack_id
     )
-    proved_absent = (not cp.teardown_pending) and (
-        cp_rec.unsent_canceled
-        or (
-            cp_rec.settled_status == "failed"
-            and cp_rec.live_state is not None
-            and cp_rec.live_state.readback_authoritative
-            and not cp_rec.live_state.exists
+    proved_absent = is_staging_pending or (
+        (not cp.teardown_pending)
+        and (
+            cp_rec.unsent_canceled
+            or (
+                cp_rec.settled_status == "failed"
+                and cp_rec.live_state is not None
+                and cp_rec.live_state.readback_authoritative
+                and not cp_rec.live_state.exists
+            )
         )
     )
     invalidate_cache(cp.service_name)
@@ -380,7 +422,7 @@ def resolve_stale_checkpoint(
         machine=cp.machine,
         resource=physical_resource_id(cp.machine, cp.service_name),
         candidate_workload_id=cp.candidate_workload_id,
-        candidate_route_id=cp.candidate_route_id,
+        candidate_route_id=route_id_for_cleanup,
         stack_id=recovered_stack,
         stop_workload=not proved_absent,
         recovered_from_unknown=cp_rec.recovered_from_unknown,
@@ -419,13 +461,31 @@ def recover_cross_machine_checkpoint(
             ),
         )
     cp_resource = physical_resource_id(cp.machine, cp.service_name)
-    cp_rec = recover_prior_operation(
-        journal_factory(cp.machine),
-        komodo,
-        resource=cp_resource,
-        machine=cp.machine,
-        service_name=cp.service_name,
-    )
+    try:
+        cp_rec = recover_prior_operation(
+            journal_factory(cp.machine),
+            komodo,
+            resource=cp_resource,
+            machine=cp.machine,
+            service_name=cp.service_name,
+        )
+    except (KomodoTimeoutError, TimeoutError):
+        return (
+            0,
+            True,
+            ServiceReconcileOutcome(
+                service_name=cp.service_name,
+                machine=cp.machine,
+                action="converge",
+                status="recovery_pending",
+                generation=cp.generation,
+                image=plan_image,
+                workload_id=cp.candidate_workload_id,
+                candidate_route_id=cp.candidate_route_id,
+                recovered_from_unknown=True,
+                reason="komodo-readback-timeout-fence-kept-unknown",
+            ),
+        )
     if cp_rec.blocker is not None:
         return (
             0,
@@ -487,11 +547,26 @@ def complete_cutover_from_checkpoint(
     if current.phase == "verified_candidate":
         already_serving_route_id: str | None = None
         if resumed_from_phase == "verified_candidate":
-            live_route = gateway.inspect_serving_route(
-                current.service_name,
-                slot=current.slot,
-                path_prefix=current.path_prefix,
-            )
+            try:
+                live_route = gateway.inspect_serving_route(
+                    current.service_name,
+                    slot=current.slot,
+                    path_prefix=current.path_prefix,
+                )
+            except (KomodoTimeoutError, TimeoutError):
+                return ServiceReconcileOutcome(
+                    service_name=current.service_name,
+                    machine=current.machine,
+                    action="converge",
+                    status="recovery_pending",
+                    generation=current.generation,
+                    image=current.image,
+                    workload_id=current.candidate_workload_id,
+                    candidate_route_id=current.candidate_route_id,
+                    recovered_from_unknown=recovered_from_unknown,
+                    resumed_from_phase=resumed_from_phase,
+                    reason="serving-route-readback-timeout",
+                )
             if not live_route.readback_authoritative:
                 return ServiceReconcileOutcome(
                     service_name=current.service_name,
@@ -519,7 +594,7 @@ def complete_cutover_from_checkpoint(
                     slot=current.slot,
                     path_prefix=current.path_prefix,
                 )
-            except TimeoutError:
+            except (KomodoTimeoutError, TimeoutError):
                 return ServiceReconcileOutcome(
                     service_name=current.service_name,
                     machine=current.machine,
@@ -796,114 +871,3 @@ def verify_and_cutover(
         resumed_from_phase=resumed_from_phase,
         recovered_from_unknown=recovered_from_unknown,
     )
-
-
-def build_converge_bundle(
-    *,
-    plan: PreflightServicePlan,
-    verified_release: VerifiedSuiteRelease,
-    resource: str,
-    next_gen: int,
-    candidate_workload_id: str,
-    workload_slot: str,
-    candidate_route_id: str,
-    prior_lkg: LastKnownGood | None,
-    authority: str,
-    principal: str,
-    account: str,
-) -> tuple[CutoverCheckpoint, dict[str, Any], OperationIntent, KomodoConvergeRequest]:
-    """Build checkpoint, intended-effect evidence, OperationIntent, and KomodoConvergeRequest."""
-    external_exposure = copy.deepcopy(plan.external_exposure)
-    state_custody: dict[str, Any] = {
-        "mode": "fenced-handoff",
-        "state_mount_path": "/state",
-        "preserve_on_delete": True,
-        "candidate_workload_id": candidate_workload_id,
-        "predecessor_workload_id": (prior_lkg.workload_id or None) if prior_lkg is not None else None,
-        "volumes": [str(v["name"]) for v in plan.volumes],
-    }
-    intended_effect: dict[str, Any] = {
-        "action": "converge",
-        "service_name": plan.service_name,
-        "machine": plan.machine,
-        "resource": resource,
-        "workload_id": candidate_workload_id,
-        "workload_slot": workload_slot,
-        "generation": next_gen,
-        "image": plan.image,
-        "image_digest": plan.image_digest,
-        "release_id": verified_release.release_id,
-        "suite_release_sha256": verified_release.document_sha256,
-        "desired_digest": plan.desired_digest,
-        "external_exposure": external_exposure,
-        "config": plan.config,
-        "config_mounts": list(CONFIG_MOUNTS),
-        "volumes": list(plan.volumes),
-        "resources": plan.resources,
-        "state_mount_custody": state_custody,
-        "disable_auto_update": True,
-    }
-    dep_digest = digest(intended_effect)
-    operation_id = f"reconcile-{plan.service_name}-g{next_gen}-{dep_digest[:12]}"
-    checkpoint = CutoverCheckpoint(
-        service_name=plan.service_name,
-        phase="staged_candidate",
-        machine=plan.machine,
-        generation=next_gen,
-        candidate_workload_id=candidate_workload_id,
-        candidate_route_id=candidate_route_id,
-        image=plan.image,
-        slot=plan.slot,
-        path_prefix=plan.path_prefix,
-        state_schema_version=plan.state_schema,
-        compatible_from=plan.compatible_from,
-        desired_digest=plan.desired_digest,
-        suite_release_sha256=verified_release.document_sha256,
-        suite_release_id=verified_release.release_id,
-        suite_release_published_at=verified_release.published_at,
-        suite_release_git_commit=verified_release.git_commit,
-        operation_id=operation_id,
-        converge_digest=dep_digest,
-        predecessor_generation=prior_lkg.generation if prior_lkg is not None else None,
-        predecessor_machine=prior_lkg.machine if prior_lkg is not None else None,
-        predecessor_workload_id=(prior_lkg.workload_id or None) if prior_lkg is not None else None,
-        predecessor_stack_id=prior_lkg.stack_id if prior_lkg is not None else None,
-        predecessor_route_id=prior_lkg.serving_route_id if prior_lkg is not None else None,
-        external_exposure=external_exposure,
-    )
-    intent = intent_from_dict(
-        {
-            "schema": "fleet-manager.operation-intent",
-            "version": 1,
-            "operation": operation_id,
-            "authority": authority,
-            "principal": principal,
-            "account": account,
-            "target": plan.machine,
-            "generation": next_gen,
-            "command": "manager.converge",
-            "parameters": {"deployment": dep_digest},
-        }
-    )
-    converge_req = KomodoConvergeRequest(
-        service_name=plan.service_name,
-        machine=plan.machine,
-        resource=resource,
-        generation=next_gen,
-        image=plan.image,
-        image_digest=plan.image_digest,
-        config=plan.config,
-        volumes=plan.volumes,
-        resources=plan.resources,
-        operation_id=operation_id,
-        deployment_digest=dep_digest,
-        disable_auto_update=True,
-        workload_id=candidate_workload_id,
-        workload_slot=workload_slot,
-        config_mounts=CONFIG_MOUNTS,
-        state_mount_custody=state_custody,
-        readiness_probe=plan.readiness_probe,
-        suite_release_sha256=verified_release.document_sha256,
-        external_exposure=external_exposure,
-    )
-    return checkpoint, intended_effect, intent, converge_req

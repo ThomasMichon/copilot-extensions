@@ -25,6 +25,7 @@ from .reconciler_models import (
     ReconcileState,
     ServiceReconcileOutcome,
 )
+from .reconciler_staging import resolve_candidate_route_id_for_cleanup
 
 __all__ = ["process_pending_retirements", "reconcile_deletion"]
 
@@ -52,9 +53,11 @@ def reconcile_deletion(
     if lkg is not None:
         observed_targets.setdefault(lkg.machine, []).append((lkg.workload_id or None, lkg.stack_id))
     if cp is not None:
-        observed_targets.setdefault(cp.machine, []).append(
-            (cp.candidate_workload_id, cp.candidate_stack_id)
-        )
+        observed_targets.setdefault(cp.machine, [])
+        if cp.phase != "staging_pending":
+            observed_targets[cp.machine].append(
+                (cp.candidate_workload_id, cp.candidate_stack_id)
+            )
         if cp.predecessor_machine and cp.predecessor_workload_id:
             observed_targets.setdefault(cp.predecessor_machine, []).append(
                 (cp.predecessor_workload_id, cp.predecessor_stack_id)
@@ -123,9 +126,22 @@ def reconcile_deletion(
     for machine in target_machines:
         resource = physical_resource_id(machine, service_name)
         journal = journal_factory(machine)
-        rec = recover_prior_operation(
-            journal, komodo, resource=resource, machine=machine, service_name=service_name
-        )
+        try:
+            rec = recover_prior_operation(
+                journal, komodo, resource=resource, machine=machine, service_name=service_name
+            )
+        except (KomodoTimeoutError, TimeoutError):
+            return ServiceReconcileOutcome(
+                service_name=service_name,
+                machine=machine,
+                action="delete",
+                status="recovery_pending",
+                workload_id=lkg.workload_id if lkg else (cp.candidate_workload_id if cp else None),
+                recovered_from_unknown=True,
+                volumes_preserved=True,
+                volumes_deleted=False,
+                reason="komodo-readback-timeout-fence-kept-unknown",
+            )
         if rec.recovered_from_unknown:
             recovered_any = True
         if rec.blocker is not None:
@@ -133,9 +149,9 @@ def reconcile_deletion(
                 service_name=service_name,
                 machine=machine,
                 action="delete",
-                status="unknown",
+                status="recovery_pending" if rec.timed_out else "unknown",
                 generation=rec.prior_generation,
-                workload_id=lkg.workload_id if lkg else None,
+                workload_id=lkg.workload_id if lkg else (cp.candidate_workload_id if cp else None),
                 recovered_from_unknown=rec.recovered_from_unknown,
                 volumes_preserved=True,
                 volumes_deleted=False,
@@ -206,7 +222,12 @@ def reconcile_deletion(
 
     try:
         if cp is not None:
-            gateway.remove_candidate_route(service_name, candidate_route_id=cp.candidate_route_id)
+            route_id_to_remove = resolve_candidate_route_id_for_cleanup(
+                gateway,
+                service_name=service_name,
+                cp=cp,
+            )
+            gateway.remove_candidate_route(service_name, candidate_route_id=route_id_to_remove)
         gateway.unroute_service(service_name, slot=slot, path_prefix=path_prefix)
         seen_stops: set[tuple[str, str | None, str | None]] = set()
         for machine in target_machines:

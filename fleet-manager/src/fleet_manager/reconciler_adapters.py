@@ -52,6 +52,7 @@ class GatewayControlPlaneAdapter:
         remove_candidate_route: Callable[..., None],
         unroute_service: Callable[..., None],
         inspect_serving_route: Callable[..., LiveGatewayRouteState],
+        inspect_candidate_route: Callable[..., str | None] | None = None,
     ) -> None:
         for name, fn in (
             ("stage_candidate_route", stage_candidate_route),
@@ -63,15 +64,19 @@ class GatewayControlPlaneAdapter:
         ):
             if not callable(fn):
                 raise PlanError(f"GatewayControlPlaneAdapter requires callable {name}")
+        if inspect_candidate_route is not None and not callable(inspect_candidate_route):
+            raise PlanError("GatewayControlPlaneAdapter inspect_candidate_route must be callable")
         self._stage_candidate_route = stage_candidate_route
         self._flip_serving_route = flip_serving_route
         self._drain_and_fence_predecessor = drain_and_fence_predecessor
         self._remove_candidate_route = remove_candidate_route
         self._unroute_service = unroute_service
         self._inspect_serving_route = inspect_serving_route
+        self._inspect_candidate_route = inspect_candidate_route
 
     @classmethod
     def from_owner(cls, owner: GatewayRouteAdapter) -> GatewayControlPlaneAdapter:
+        inspect_cand = getattr(owner, "inspect_candidate_route", None)
         return cls(
             stage_candidate_route=owner.stage_candidate_route,
             flip_serving_route=owner.flip_serving_route,
@@ -79,7 +84,13 @@ class GatewayControlPlaneAdapter:
             remove_candidate_route=owner.remove_candidate_route,
             unroute_service=owner.unroute_service,
             inspect_serving_route=owner.inspect_serving_route,
+            inspect_candidate_route=inspect_cand if callable(inspect_cand) else None,
         )
+
+    def inspect_candidate_route(self, service_name: str, *, staging_key: str) -> str | None:
+        if self._inspect_candidate_route is None:
+            return None
+        return self._inspect_candidate_route(service_name, staging_key=staging_key)
 
     def stage_candidate_route(self, spec: CandidateRouteSpec) -> str:
         if not spec.candidate_only:

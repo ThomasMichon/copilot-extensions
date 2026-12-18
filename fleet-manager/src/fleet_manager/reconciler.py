@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import copy
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
@@ -18,9 +17,8 @@ from .reconciler_approvals import (
     verify_signed_approval, verify_signed_rollback_approval,
 )
 from .reconciler_journal import (
-    LiveObservationCache, build_terminal_receipt, controller_lifecycle_lease,
-    journal_accept_named_external, journal_begin_external,
-    journal_inspect_named_external, journal_retain_evidence,
+    LiveObservationCache, controller_lifecycle_lease,
+    journal_inspect_named_external,
     physical_resource_id, receipt_to_dict, recover_prior_operation,
 )
 from .reconciler_models import (
@@ -34,12 +32,17 @@ from .reconciler_models import (
     ReleaseFloor, ServiceReconcileOutcome, admit_manifest_transition,
 )
 from .reconciler_ops import (
-    PreflightServicePlan, advance_release_floor, build_converge_bundle,
+    PreflightServicePlan, advance_release_floor,
     check_release_floor, classify_host_states, complete_cutover_from_checkpoint,
     next_candidate_identity, preflight_service, process_pending_retirements,
     reconcile_deletion, recover_cross_machine_checkpoint, recover_pending_activations,
     recover_staged_candidate_checkpoint, resolve_stale_checkpoint,
     teardown_failed_candidate, topological_service_order, verify_and_cutover,
+)
+from .reconciler_staging import (
+    converge_candidate_with_journal,
+    stage_or_resume_candidate_route,
+    unready_dependencies_for_service,
 )
 from .suite_release import VerifiedSuiteRelease, resolve_locked_release
 
@@ -205,6 +208,7 @@ class ReconcileEngine:
         host_states: Mapping[str, str],
         dry_run: bool,
         recheck_release_floor: Callable[[], bool] | None = None,
+        unready_dependencies: tuple[str, ...] = (),
     ) -> ServiceReconcileOutcome:
         service_name = plan.service_name
         machine = plan.machine
@@ -320,6 +324,19 @@ class ReconcileEngine:
                 if noop_outcome is not None:
                     return noop_outcome
 
+        # Enforce dependsOn readiness BEFORE deploying or staging dependents.
+        if unready_dependencies:
+            return ServiceReconcileOutcome(
+                service_name=service_name,
+                machine=machine,
+                action="converge",
+                status="deferred_dependency",
+                image=plan.image,
+                volumes_preserved=True,
+                volumes_deleted=False,
+                reason=f"unready-dependencies:{','.join(unready_dependencies)}",
+            )
+
         # Recover any unsettled prior OperationIntent on destination BEFORE staging or retrying.
         rec = recover_prior_operation(
             journal, komodo, resource=resource, machine=machine, service_name=service_name
@@ -337,6 +354,7 @@ class ReconcileEngine:
             )
 
         # Resume pre-flip checkpoint if desired spec still matches and teardown is not pending.
+        resuming_staging_cp: CutoverCheckpoint | None = None
         if (
             active_cp is not None
             and not active_cp.teardown_pending
@@ -384,9 +402,11 @@ class ReconcileEngine:
                             rec.recovered_from_unknown or rec.settled_status == "succeeded"
                         ),
                     )
+            if active_cp.phase == "staging_pending":
+                resuming_staging_cp = active_cp
 
         # Clean up any stale unflipped candidate checkpoint (or promote if already serving!).
-        if active_cp is not None:
+        if active_cp is not None and resuming_staging_cp is None:
             blocker = resolve_stale_checkpoint(
                 active_cp,
                 cp_rec=rec,
@@ -409,41 +429,38 @@ class ReconcileEngine:
 
         self.invalidate_observation_cache(service_name)
         recovered_any = rec.recovered_from_unknown or cp_recovered
-        next_gen = max(rec.prior_generation, lkg.generation if lkg is not None else 0, cp_prior_gen) + 1
-        candidate_workload_id, workload_slot = next_candidate_identity(
-            service_name, next_gen=next_gen, prior_lkg=lkg
-        )
-
-        # Step A (AF-06): Stage candidate-only Gateway route + scoped Vault grants FIRST.
-        candidate_spec = CandidateRouteSpec(
-            service_name=service_name,
-            machine=machine,
-            slot=plan.slot,
-            path_prefix=plan.path_prefix,
-            generation=next_gen,
-            image=plan.image,
-            vault_grants=plan.vault_grants,
-            candidate_only=True,
-            workload_id=candidate_workload_id,
-            external_exposure=copy.deepcopy(plan.external_exposure),
-        )
-        try:
-            candidate_route_id = gateway.stage_candidate_route(candidate_spec)
-        except (TimeoutError, KomodoTimeoutError):
-            return ServiceReconcileOutcome(
-                service_name=service_name,
-                machine=machine,
-                action="converge",
-                status="gateway_timeout",
-                generation=next_gen,
-                image=plan.image,
-                workload_id=candidate_workload_id,
-                recovered_from_unknown=recovered_any,
-                reason="gateway-stage-candidate-timeout",
+        if resuming_staging_cp is not None:
+            next_gen = resuming_staging_cp.generation
+            candidate_workload_id = resuming_staging_cp.candidate_workload_id
+            workload_slot = "slot-b" if candidate_workload_id.endswith("-slot-b") else "slot-a"
+        else:
+            next_gen = (
+                max(rec.prior_generation, lkg.generation if lkg is not None else 0, cp_prior_gen)
+                + 1
+            )
+            candidate_workload_id, workload_slot = next_candidate_identity(
+                service_name, next_gen=next_gen, prior_lkg=lkg
             )
 
+        # Step A (AF-06): Persist deterministic staging key BEFORE staging candidate Gateway route.
+        candidate_route_id, staging_key, stage_blocker = stage_or_resume_candidate_route(
+            plan=plan,
+            verified_release=verified_release,
+            next_gen=next_gen,
+            candidate_workload_id=candidate_workload_id,
+            prior_lkg=lkg,
+            resuming_cp=resuming_staging_cp,
+            state=self.state,
+            gateway=gateway,
+            persist_state=self._persist_state,
+            recovered_any=recovered_any,
+        )
+        if stage_blocker is not None:
+            return stage_blocker
+        assert candidate_route_id is not None
+
         # Step B: Journal FULL intended effect BEFORE mutating Komodo; serialize per physical resource.
-        checkpoint, intended_effect, intent, converge_req = build_converge_bundle(
+        converged_cp, converge_outcome = converge_candidate_with_journal(
             plan=plan,
             verified_release=verified_release,
             resource=resource,
@@ -451,100 +468,22 @@ class ReconcileEngine:
             candidate_workload_id=candidate_workload_id,
             workload_slot=workload_slot,
             candidate_route_id=candidate_route_id,
+            staging_key=staging_key,
             prior_lkg=lkg,
             authority=self._authority,
             principal=self._principal,
             account=self._account,
+            state=self.state,
+            journal=journal,
+            gateway=gateway,
+            komodo=komodo,
+            persist_state=self._persist_state,
+            teardown_failed=self._teardown_failed_candidate,
+            recovered_any=recovered_any,
         )
-        self.state.active_cutovers[service_name] = checkpoint
-        self._persist_state()
-        journal_accept_named_external(journal, intent, resource=resource)
-        journal_retain_evidence(journal, intent, name="intended-effect", evidence=intended_effect)
-        if not journal_begin_external(journal, intent):
-            gateway.remove_candidate_route(service_name, candidate_route_id=candidate_route_id)
-            self.state.active_cutovers.pop(service_name, None)
-            self._persist_state()
-            return ServiceReconcileOutcome(
-                service_name=service_name,
-                machine=machine,
-                action="converge",
-                status="refused_blind_retry",
-                generation=next_gen,
-                image=plan.image,
-                workload_id=candidate_workload_id,
-                candidate_route_id=candidate_route_id,
-                recovered_from_unknown=recovered_any,
-                reason="journal-forbids-blind-retry",
-            )
-        try:
-            converge_res = komodo.converge_stack(converge_req)
-            if not converge_res.auto_update_disabled:
-                raise KomodoConvergeError("komodo-auto-update-not-disabled")
-        except (KomodoTimeoutError, TimeoutError):
-            # Retain UNKNOWN in NodeJournal, candidate-only route, and checkpoint so recovery can
-            # resume readiness/cutover or explicitly retire this exact candidate on the next pass.
-            return ServiceReconcileOutcome(
-                service_name=service_name,
-                machine=machine,
-                action="converge",
-                status="komodo_timeout",
-                generation=next_gen,
-                image=plan.image,
-                workload_id=candidate_workload_id,
-                candidate_route_id=candidate_route_id,
-                recovered_from_unknown=recovered_any,
-                reason="komodo-converge-timeout-left-unknown-for-recovery",
-            )
-        except (KomodoConvergeError, PlanError) as exc:
-            failed_receipt = build_terminal_receipt(
-                intent,
-                status="failed",
-                sequence=3,
-                result_ref=f"converge-failed-g{next_gen}",
-            )
-            journal.reconcile(intent, failed_receipt)
-            teardown_blocker = self._teardown_failed_candidate(
-                service_name=service_name,
-                machine=machine,
-                resource=resource,
-                candidate_workload_id=candidate_workload_id,
-                candidate_route_id=candidate_route_id,
-                recovered_from_unknown=recovered_any,
-            )
-            if teardown_blocker is not None:
-                return teardown_blocker
-            return ServiceReconcileOutcome(
-                service_name=service_name,
-                machine=machine,
-                action="converge",
-                status="rolled_back_candidate",
-                generation=next_gen,
-                image=plan.image,
-                workload_id=candidate_workload_id,
-                candidate_route_id=candidate_route_id,
-                recovered_from_unknown=recovered_any,
-                reason=str(exc) or "komodo-converge-failed",
-            )
-
-        # Persist converged_candidate checkpoint BEFORE settling terminal receipt so a crash
-        # between these writes resumes readiness rather than discarding the completed candidate.
-        converged_cp = CutoverCheckpoint(
-            **{
-                **checkpoint.as_dict(),
-                "phase": "converged_candidate",
-                "candidate_stack_id": converge_res.stack_id,
-            }
-        )
-        self.state.active_cutovers[service_name] = converged_cp
-        self._persist_state()
-
-        succeeded_receipt = build_terminal_receipt(
-            intent,
-            status="succeeded",
-            sequence=3,
-            result_ref=converge_res.result_ref,
-        )
-        journal.reconcile(intent, succeeded_receipt)
+        if converge_outcome is not None:
+            return converge_outcome
+        assert converged_cp is not None
 
         return self._verify_and_cutover(
             converged_cp,
@@ -772,8 +711,8 @@ class ReconcileEngine:
                 outcomes.append(pre_recovered_outcomes[svc_name])
                 continue
             self.invalidate_observation_cache(svc_name)
-            outcomes.append(
-                reconcile_deletion(
+            try:
+                del_outcome = reconcile_deletion(
                     svc_name,
                     state=self.state,
                     prev_service=prev_services.get(svc_name),
@@ -787,7 +726,26 @@ class ReconcileEngine:
                     journal_factory=self._journal_factory,
                     persist_state=self._persist_state,
                 )
-            )
+            except (KomodoTimeoutError, TimeoutError):
+                del_lkg = self.state.last_known_good.get(svc_name)
+                del_cp = self.state.active_cutovers.get(svc_name)
+                del_machine = (
+                    del_lkg.machine
+                    if del_lkg is not None
+                    else (del_cp.machine if del_cp is not None else "unknown")
+                )
+                del_outcome = ServiceReconcileOutcome(
+                    service_name=svc_name,
+                    machine=del_machine,
+                    action="delete",
+                    status="recovery_pending",
+                    workload_id=del_lkg.workload_id if del_lkg else (del_cp.candidate_workload_id if del_cp else None),
+                    recovered_from_unknown=True,
+                    volumes_preserved=True,
+                    volumes_deleted=False,
+                    reason="komodo-readback-timeout-fence-kept-unknown",
+                )
+            outcomes.append(del_outcome)
 
         # 6b. Retry any deferred predecessor retirements whose hosts are now reachable.
         if not dry_run and self.state.pending_retirements:
@@ -812,24 +770,54 @@ class ReconcileEngine:
                 approved_rollback = True
             return approved_rollback
 
+        outcomes_by_service: dict[str, ServiceReconcileOutcome] = {}
         for svc_name in topological_service_order(cand_services):
             if svc_name in pre_recovered_outcomes:
-                outcomes.append(pre_recovered_outcomes[svc_name])
+                svc_outcome = pre_recovered_outcomes[svc_name]
+                outcomes_by_service[svc_name] = svc_outcome
+                outcomes.append(svc_outcome)
                 continue
-            outcomes.append(
-                self._reconcile_service(
-                    preflight_plans[svc_name],
+            plan = preflight_plans[svc_name]
+            unready_deps: tuple[str, ...] = ()
+            if not dry_run and plan.depends_on:
+                gw_live, komodo_live, _ = self._require_live_adapters()
+                unready_deps = unready_dependencies_for_service(
+                    plan,
+                    outcomes_by_service=outcomes_by_service,
+                    state=self.state,
+                    host_states=host_states,
+                    gateway=gw_live,
+                    komodo=komodo_live,
+                )
+            try:
+                svc_outcome = self._reconcile_service(
+                    plan,
                     verified_release=verified_release,
                     approved_rollback=approved_rollback,
                     host_states=host_states,
                     dry_run=dry_run,
                     recheck_release_floor=_recheck_release_floor,
+                    unready_dependencies=unready_deps,
                 )
-            )
+            except (KomodoTimeoutError, TimeoutError):
+                svc_outcome = ServiceReconcileOutcome(
+                    service_name=plan.service_name,
+                    machine=plan.machine,
+                    action="converge",
+                    status="recovery_pending",
+                    image=plan.image,
+                    recovered_from_unknown=True,
+                    volumes_preserved=True,
+                    volumes_deleted=False,
+                    reason="komodo-readback-timeout",
+                )
+            outcomes_by_service[svc_name] = svc_outcome
+            outcomes.append(svc_outcome)
 
         bad_statuses = {
             "rolled_back_candidate", "komodo_timeout", "readiness_timeout",
             "gateway_timeout", "recovery_pending", "refused_blind_retry",
+            "deferred_dependency",
         }
         has_failure = any(item.status in bad_statuses for item in outcomes)
         has_unknown = any(item.status == "unknown" for item in outcomes)

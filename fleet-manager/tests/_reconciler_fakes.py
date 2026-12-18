@@ -127,9 +127,11 @@ def service_doc(
     machine: str = "cde-1",
     gateway: dict[str, Any] | None = None,
     secrets: dict[str, str] | None = None,
+    credentials: dict[str, Any] | None = None,
     config: dict[str, Any] | None = None,
     image: str | None = None,
     external_exposure: dict[str, Any] | bool | None = None,
+    depends_on: list[str] | None = None,
 ) -> dict[str, Any]:
     spec: dict[str, Any] = {
         "role": name,
@@ -155,12 +157,16 @@ def service_doc(
         spec["gateway"] = gateway
     if secrets is not None:
         spec["secrets"] = secrets
+    if credentials is not None:
+        spec["credentials"] = credentials
     if config is not None:
         spec["config"] = config
     if image is not None:
         spec["image"] = image
     if external_exposure is not None:
         spec["externalExposure"] = external_exposure
+    if depends_on is not None:
+        spec["dependsOn"] = depends_on
     return {
         "apiVersion": MANIFEST_API_VERSION,
         "kind": "ServiceDeployment",
@@ -181,6 +187,7 @@ class FakeGatewayAdapter:
     def __init__(self, events: list[str]) -> None:
         self.events = events
         self.candidate_routes: dict[str, CandidateRouteSpec] = {}
+        self.staging_key_to_route_id: dict[str, str] = {}
         self.serving_routes: dict[str, tuple[str, int]] = {}
         self.serving_route_meta: dict[str, dict[str, Any]] = {}
         self.serving_route_overrides: dict[str, LiveGatewayRouteState] = {}
@@ -188,11 +195,26 @@ class FakeGatewayAdapter:
         self.unrouted: list[str] = []
         self._counter = 0
 
+    def inspect_candidate_route(self, service_name: str, *, staging_key: str) -> str | None:
+        route_id = self.staging_key_to_route_id.get(staging_key)
+        if route_id is not None and route_id in self.candidate_routes:
+            spec = self.candidate_routes[route_id]
+            if spec.service_name == service_name:
+                return route_id
+        return None
+
     def stage_candidate_route(self, spec: CandidateRouteSpec) -> str:
         assert spec.candidate_only is True
+        if spec.staging_key:
+            existing_id = self.staging_key_to_route_id.get(spec.staging_key)
+            if existing_id is not None and existing_id in self.candidate_routes:
+                self.events.append(f"gateway.stage_candidate:{spec.service_name}:g{spec.generation}")
+                return existing_id
         self._counter += 1
         route_id = f"cand-{spec.service_name}-{self._counter}"
         self.candidate_routes[route_id] = spec
+        if spec.staging_key:
+            self.staging_key_to_route_id[spec.staging_key] = route_id
         self.events.append(f"gateway.stage_candidate:{spec.service_name}:g{spec.generation}")
         return route_id
 
@@ -232,9 +254,13 @@ class FakeGatewayAdapter:
         )
 
     def remove_candidate_route(self, service_name: str, *, candidate_route_id: str) -> None:
-        self.removed_candidates.append((service_name, candidate_route_id))
-        self.candidate_routes.pop(candidate_route_id, None)
-        self.events.append(f"gateway.remove_candidate:{service_name}:{candidate_route_id}")
+        resolved_id = self.staging_key_to_route_id.pop(candidate_route_id, candidate_route_id)
+        for key, rid in list(self.staging_key_to_route_id.items()):
+            if rid == resolved_id:
+                self.staging_key_to_route_id.pop(key, None)
+        self.removed_candidates.append((service_name, resolved_id))
+        self.candidate_routes.pop(resolved_id, None)
+        self.events.append(f"gateway.remove_candidate:{service_name}:{resolved_id}")
 
     def unroute_service(
         self,

@@ -28,6 +28,7 @@ RECONCILE_STATE_SCHEMA = "fleet-manager.reconcile-state"
 RECONCILE_STATE_VERSION = 1
 
 CUTOVER_PHASES: tuple[str, ...] = (
+    "staging_pending",
     "staged_candidate",
     "converged_candidate",
     "verified_candidate",
@@ -84,6 +85,9 @@ class CandidateRouteSpec:
     candidate_only: bool = True
     workload_id: str = ""
     external_exposure: Mapping[str, Any] = field(default_factory=_default_external_exposure)
+    staging_key: str = ""
+    secret_bindings: Mapping[str, str] = field(default_factory=dict)
+    credential_bindings: Mapping[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -145,6 +149,9 @@ class KomodoConvergeRequest:
     readiness_probe: Mapping[str, Any] | None = None
     suite_release_sha256: str = ""
     external_exposure: Mapping[str, Any] = field(default_factory=_default_external_exposure)
+    secret_bindings: Mapping[str, str] = field(default_factory=dict)
+    credential_bindings: Mapping[str, Any] = field(default_factory=dict)
+    depends_on: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -400,6 +407,7 @@ class CutoverCheckpoint:
     predecessor_route_id: str | None = None
     teardown_pending: bool = False
     external_exposure: dict[str, Any] | None = None
+    staging_key: str = ""
 
     def __post_init__(self) -> None:
         if self.phase not in CUTOVER_PHASES:
@@ -434,6 +442,7 @@ class CutoverCheckpoint:
             "predecessor_route_id": self.predecessor_route_id,
             "teardown_pending": self.teardown_pending,
             "external_exposure": copy.deepcopy(self.external_exposure),
+            "staging_key": self.staging_key,
         }
 
     @classmethod
@@ -494,6 +503,7 @@ class CutoverCheckpoint:
             ),
             teardown_pending=bool(raw.get("teardown_pending", False)),
             external_exposure=_load_optional_external_exposure(raw.get("external_exposure")),
+            staging_key=str(raw.get("staging_key", "")),
         )
 
 

@@ -10,7 +10,7 @@ import os
 import re
 import subprocess
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -485,6 +485,48 @@ def normalize_external_exposure(service: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def normalize_secret_bindings(service: Mapping[str, Any]) -> dict[str, str]:
+    """Return canonical sorted mapping of logical secret names to vault:// references."""
+    raw = service.get("secrets")
+    if not isinstance(raw, Mapping):
+        return {}
+    return {
+        str(key): str(uri)
+        for key, uri in sorted(raw.items())
+        if isinstance(key, str) and isinstance(uri, str)
+    }
+
+
+def normalize_credential_bindings(service: Mapping[str, Any]) -> dict[str, Any]:
+    """Return canonical non-secret credential reference bindings without plaintext material."""
+    raw = service.get("credentials")
+    if not isinstance(raw, Mapping):
+        return {}
+    result: dict[str, Any] = {}
+    gvb = raw.get("gatewayVaultBinding")
+    if isinstance(gvb, str) and gvb:
+        result["gatewayVaultBinding"] = gvb
+    for field_name in ("secretRef", "tokenRef"):
+        val = raw.get(field_name)
+        if isinstance(val, str) and val:
+            result[field_name] = val
+    raw_refs = raw.get("vaultRefs")
+    if isinstance(raw_refs, Mapping):
+        normalized_refs = {
+            str(k): str(v)
+            for k, v in sorted(raw_refs.items())
+            if isinstance(k, str) and isinstance(v, str)
+        }
+        if normalized_refs:
+            result["vaultRefs"] = normalized_refs
+    raw_scopes = raw.get("scopes")
+    if isinstance(raw_scopes, (list, tuple)):
+        scopes = sorted({str(s) for s in raw_scopes if isinstance(s, str) and s})
+        if scopes:
+            result["scopes"] = scopes
+    return result
+
+
 @dataclass(frozen=True)
 class PreflightServicePlan:
     """Validated pre-mutation plan for one desired service deployment."""
@@ -505,6 +547,9 @@ class PreflightServicePlan:
     config: dict[str, Any]
     resources: dict[str, Any]
     desired_digest: str
+    secret_bindings: dict[str, str] = field(default_factory=dict)
+    credential_bindings: dict[str, Any] = field(default_factory=dict)
+    depends_on: tuple[str, ...] = ()
 
 
 def topological_service_order(service_deployments: Mapping[str, Mapping[str, Any]]) -> list[str]:
@@ -602,6 +647,9 @@ def preflight_service(
     path_prefix = str(gw["path_prefix"]) if isinstance(gw, Mapping) else f"/{service_name}"
     external_exposure = normalize_external_exposure(service)
     vault_grants = vault_grants_for_service(service)
+    secret_bindings = normalize_secret_bindings(service)
+    credential_bindings = normalize_credential_bindings(service)
+    depends_on = tuple(sorted(str(dep) for dep in service.get("depends_on", ())))
     volumes = tuple(copy.deepcopy(v) for v in service["storage"]["volumes"])
     config = copy.deepcopy(dict(service.get("config", {})))
     resources = copy.deepcopy(dict(service["resources"]))
@@ -618,6 +666,9 @@ def preflight_service(
         "path_prefix": path_prefix,
         "external_exposure": external_exposure,
         "vault_grants": list(vault_grants),
+        "secret_bindings": secret_bindings,
+        "credential_bindings": credential_bindings,
+        "depends_on": list(depends_on),
         "config": config,
         "config_mounts": list(CONFIG_MOUNTS),
         "volumes": list(volumes),
@@ -641,4 +692,7 @@ def preflight_service(
         config=config,
         resources=resources,
         desired_digest=digest(desired_payload),
+        secret_bindings=secret_bindings,
+        credential_bindings=credential_bindings,
+        depends_on=depends_on,
     )
