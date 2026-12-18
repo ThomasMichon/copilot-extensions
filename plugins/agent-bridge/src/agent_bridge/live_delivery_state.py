@@ -143,7 +143,7 @@ class LiveDeliveryState:
                 key = observed.value.pid, observed.value.process_started_at
                 if key not in checked:
                     if time.monotonic() >= deadline:
-                        break
+                        continue
                     checked[key] = local_copilot_process(*key)
                 if checked[key] == observed.native_process:
                     verified.add(sid)

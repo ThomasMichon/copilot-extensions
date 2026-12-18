@@ -64,13 +64,12 @@ async def test_native_inventory_keeps_verified_rows_when_process_probe_budget_ex
     monkeypatch.setattr(delivery, "time", SimpleNamespace(monotonic=lambda: clock))
     monkeypatch.setattr(delivery, "local_copilot_process", probe)
     state = delivery.LiveDeliveryState()
-    for pid in (1, 2):
-        sid = f"receiver-{pid}"
+    for sid, pid in (("receiver-1", 1), ("receiver-2", 2), ("same-receiver", 1)):
         value = delivery.DeliveryStateObservation(pid=pid, process_started_at=10.0, generation="g")
         await state.publish_local(sid, value)
         states.append({"session_id": sid, "machine": "local", **value.model_dump()})
     checked.clear()
-    assert await state.observe_native_processes(states, "local") == {"receiver-1"}
+    assert await state.observe_native_processes(states, "local") == {"receiver-1", "same-receiver"}
     assert checked == [1]
 
 
