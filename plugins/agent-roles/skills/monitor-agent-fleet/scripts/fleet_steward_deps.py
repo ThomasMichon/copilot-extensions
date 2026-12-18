@@ -426,9 +426,9 @@ def solve_dependency_graph(
             if target_wt is not None and target_wt["disposition"] == "finalized":
                 reason = f"upstream worktree {ref} finalized"
         elif kind == "pr":
-            st = pr_states.get(_normalize_pr_key(ref))
-            if st in ("merged", "closed"):
-                reason = f"upstream PR {ref} is {st}"
+            pr_state = pr_states.get(_normalize_pr_key(ref))
+            if pr_state in ("merged", "closed"):
+                reason = f"upstream PR {ref} is {pr_state}"
         elif kind == "operator":
             gst = grant_status.get(ref.lower())
             if gst in ("lifted", "superseded", "expired"):
@@ -556,7 +556,7 @@ def solve_dependency_graph(
         )
     )
 
-    shared_blockers = [
+    shared_blockers: list[dict[str, Any]] = [
         {
             "dep_kind": kind,
             "dep_ref": ref,

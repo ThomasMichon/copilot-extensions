@@ -553,10 +553,10 @@ def main(argv: list[str] | None = None) -> int:
                         args.as_json,
                     )
                 elif args.sw_cmd == "latest":
-                    res = latest_sweep(conn)
-                    if res is None:
+                    latest_res = latest_sweep(conn)
+                    if latest_res is None:
                         raise LedgerError("No sweeps recorded yet", exit_code=1)
-                    _emit(res, args.as_json)
+                    _emit(latest_res, args.as_json)
                 elif args.sw_cmd == "history":
                     _emit(sweep_history(conn, limit=args.limit), args.as_json)
                 return 0

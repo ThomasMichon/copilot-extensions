@@ -113,7 +113,8 @@ def _extract_bridge_observations(payload: Any, default_project: str = "") -> tup
             wid = str(b.get("worktree_id") or "").strip()
             if not wid:
                 continue
-            disp = b.get("disposition") if isinstance(b.get("disposition"), dict) else {}
+            raw_disp = b.get("disposition")
+            disp: dict[str, Any] = raw_disp if isinstance(raw_disp, dict) else {}
             status = str(b.get("status") or "").strip().lower()
             live = b.get("live") is True or status in _RUNNING_STATES
             obs[wid] = {
@@ -206,7 +207,8 @@ def _extract_worktrees_observations(payload: Any, default_project: str = "") -> 
             norm = _normalize_pr_entry(p)
             if norm is not None:
                 prs.append(norm)
-        active_effort = w.get("active_effort") if isinstance(w.get("active_effort"), dict) else {}
+        raw_effort = w.get("active_effort")
+        active_effort: dict[str, Any] = raw_effort if isinstance(raw_effort, dict) else {}
         obs[wid] = {
             "worktree_id": wid,
             "short_id": derive_short_id(wid),
@@ -316,12 +318,12 @@ def sync_fleet_state(
                 # Live session exited: return to dormant queue unless structured open deps hold it.
                 new_disp = "required_wait" if wid in open_dep_wts else "dormant"
 
-            merged_prs = (
+            updated_prs: list[dict[str, Any]] | None = (
                 _merge_pr_lists(prev.get("active_prs") or [], item["open_prs"])
                 if item["open_prs"]
                 else None
             )
-            prs_changed = merged_prs is not None and merged_prs != (prev.get("active_prs") or [])
+            prs_changed = updated_prs is not None and updated_prs != (prev.get("active_prs") or [])
             brief_update = live_brief if (live_brief and live_brief != prev.get("brief")) else None
             effort_update = item["effort"] if (item["effort"] and not prev.get("effort_ref")) else None
             project_update = item["project"] if (item["project"] and not prev.get("project")) else None
@@ -333,7 +335,7 @@ def sync_fleet_state(
                     project=project_update,
                     effort_ref=effort_update,
                     disposition=new_disp,
-                    active_prs=merged_prs if prs_changed else None,
+                    active_prs=updated_prs if prs_changed else None,
                     last_delta_at=now if (new_disp is not None or prs_changed) else None,
                     brief=brief_update,
                     updated_at=now,
