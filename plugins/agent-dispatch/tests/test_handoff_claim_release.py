@@ -53,9 +53,9 @@ def native(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
 
     def capture(*args: Any, timeout: float) -> SimpleNamespace:
         calls.append(list(args))
-        if args[:2] == ("claims", "binding"):
+        if args[:4] == ("--project", "creator", "claims", "binding"):
             result = {"claim_binding": _task()["handoff_claim"]}
-        elif args[:2] == ("claims", "settle"):
+        elif args[:4] == ("--project", "creator", "claims", "settle"):
             result = {"worktree_id": "wt-9", "ref": "T1", "disposition": "released"}
         else:
             assert args[0] == "cancel-handoff"
@@ -70,9 +70,10 @@ def test_release_targets_recorded_project_and_both_incarnations(native: list[lis
     result = release._release_task_claim("T1", worktree="wt-9", task=_task())
     assert result == {"taskTerminal": True, "claimSettled": True}
     assert native == [
-        ["claims", "binding", "T1", "--owner-ref", "box-1/creator/wt-9", "--json"],
+        ["--project", "creator", "claims", "binding", "T1", "--owner-ref", "box-1/creator/wt-9", "--json"],
         [
-            "claims", "settle", "T1", "--owner-ref", "box-1/creator/wt-9", "--released",
+            "--project", "creator", "claims", "settle", "T1",
+            "--owner-ref", "box-1/creator/wt-9", "--released",
             "--expected-record-nonce", "record-one", "--expected-claim-nonce", "claim-one",
             "--expected-kind", "task", "--json",
         ],
@@ -128,7 +129,34 @@ def test_unavailable_or_prior_native_owner_is_explicitly_pending_without_write(m
     )
     result = release._release_task_claim("T1", worktree="wt-9", task=_task())
     assert result["taskTerminal"] and not result["claimSettled"] and result["claimNote"]
-    assert len(calls) == 1 and calls[0][:2] == ("claims", "binding")
+    assert len(calls) == 1 and calls[0][:4] == ("--project", "creator", "claims", "binding")
+
+
+def test_legacy_owner_reply_in_another_project_never_binds_or_settles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    queue = TaskQueue(tmp_path / "tasks.db")
+    task = queue.create(
+        "handoff", repo="https://github.com/example/project", status=Status.PROPOSED,
+        labels=["handoff"], target_worktree="wt-9", target_machine="box-1",
+    )
+    assert isinstance(task, Task)
+    queue.abandon(task.id, permitted=True)
+    calls: list[tuple[str, ...]] = []
+
+    def capture(*args: str, timeout: float) -> SimpleNamespace:
+        calls.append(args)
+        binding = {**_task()["handoff_claim"], "project": "coordinator", "ref": task.id}
+        return SimpleNamespace(returncode=0, stdout=json.dumps({"claim_binding": binding}), stderr="")
+
+    monkeypatch.setattr(procutil, "run_agent_worktrees_capture", capture)
+    with pytest.raises(TaskError, match="differs from the qualified owner"):
+        release.reconcile_claim(queue, task.id, owner_ref="box-1/creator/wt-9")
+    assert calls == [(
+        "--project", "creator", "claims", "binding", task.id,
+        "--owner-ref", "box-1/creator/wt-9", "--apply", "--json",
+    )]
+    assert required(queue.get(task.id)).handoff_claim is None
 
 
 @pytest.mark.parametrize("target,here,cancels", [

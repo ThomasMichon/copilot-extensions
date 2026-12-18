@@ -1,0 +1,13 @@
+{
+  "comment": "Route guarded creator claim reconciliation through its explicit native project.",
+  "changes": [
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
