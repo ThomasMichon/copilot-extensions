@@ -820,3 +820,365 @@ async def test_full_crawl_queues_behind_in_flight_local_only_refresh_and_observe
     finally:
         release_local.set()
         await cache.stop()
+
+
+@pytest.mark.asyncio
+async def test_local_inventory_accepts_uncustomized_raw_hostname_repo_and_rejects_foreign_spaces(
+    metadata_boundary: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+    from agent_bridge import agent_registry
+    from agent_bridge.agent_registry import AgentConfig, AgentResolver
+    from agent_bridge.bridge_inventory import BridgeSelectionError, select_bridge
+    from agent_bridge.routes import worktree_refresh, worktrees
+    from agent_bridge.topology import MachineConfig, SshEnvironment
+
+    bound = metadata_boundary
+    state = bound.request.app.state
+    host = "dev-box-1"
+    local_machine = MachineConfig(
+        key=host,
+        display_name="Dev Box 1",
+        hostname="WORKSTATION-01",
+        execution_platform="windows",
+        ssh_ready=True,
+        ssh_environments=[SshEnvironment(name="windows", alias="dev-box-1", shell="pwsh")],
+    )
+    foreign_wsl = MachineConfig(
+        key="dev-box-1-wsl",
+        display_name="Dev Box 1 WSL",
+        hostname="WORKSTATION-01",
+        execution_platform="wsl",
+        ssh_ready=True,
+        ssh_environments=[SshEnvironment(name="wsl", alias="dev-box-1-wsl", shell="bash")],
+    )
+    monkeypatch.setattr(
+        agent_registry, "_detect_local_machine", lambda *_args: (local_machine, "windows"),
+    )
+    resolver = AgentResolver(
+        {"local-main": AgentConfig(name="local-main", project="main-project")},
+        {host: local_machine, "dev-box-1-wsl": foreign_wsl},
+        inventory_sources={
+            "inventory:helper-repo": AgentConfig(
+                name="inventory:helper-repo", project="helper-repo",
+            ),
+        },
+    )
+    cache = worktrees.WorktreeDiscoveryCache(interval=0)
+    cache.start(resolver)
+    state.resolver = resolver
+    state.worktree_discovery_cache = cache
+
+    helper_context: dict[str, Any] = {
+        "version": 1,
+        "status": "resolved",
+        "hostname": "WORKSTATION-01",
+        "machine": "workstation-01",
+        "environment": "windows",
+        "execution_machine": "workstation-01",
+    }
+
+    def envelope(ctx: dict[str, Any], worktree_id: str) -> str:
+        return json.dumps({
+            "version": 1,
+            "ok": True,
+            "contract_version": 1,
+            "reporting_context": ctx,
+            "projection": {
+                "quality": "current",
+                "observed_at": time.time(),
+                "freshness": {"refreshed_age_s": 0.5, "bound_s": 90.0},
+            },
+            "worktrees": [{
+                "id": worktree_id,
+                "path": f"C:\\work\\{worktree_id}",
+                "status": "active",
+                "session_count": 1,
+                "last_session_id": f"native-{worktree_id}",
+            }],
+        })
+
+    async def fake_local_ex(
+        project: str, args: list[str] | None = None, *, timeout: float | None = None,
+    ) -> tuple[str | None, str]:
+        return envelope(
+            {
+                "version": 1,
+                "status": "resolved",
+                "hostname": "WORKSTATION-01",
+                "machine": host,
+                "environment": "windows",
+                "execution_machine": host,
+            },
+            "main-wt",
+        ), ""
+
+    async def fake_inventory_read(
+        project: str, args: list[str], *, timeout: float | None = None,
+    ) -> tuple[str | None, str]:
+        return envelope(helper_context, "helper-wt"), ""
+
+    from agent_bridge.routes import worktree_inventory
+
+    monkeypatch.setattr(worktrees, "_run_local_ex", fake_local_ex)
+    monkeypatch.setattr(worktree_inventory, "read", fake_inventory_read)
+    monkeypatch.setattr(worktree_refresh, "RETRY_SECONDS", 0.0)
+    try:
+        report = await inventory(bound.request, local_only=True)
+        wt_source = report["sources"]["worktrees"]
+        assert wt_source["completeness"] == "complete"
+        assert wt_source["freshness"] == "fresh"
+        assert wt_source["diagnostic"] is None
+        assert report["complete"] is True
+        by_id = {row["worktree_id"]: row for row in report["bridges"]}
+        assert set(by_id) == {"main-wt", "helper-wt"}
+        assert by_id["main-wt"]["machine"] == host
+        assert by_id["helper-wt"]["machine"] == host
+
+        with pytest.raises(BridgeSelectionError) as missing:
+            select_bridge(report, "nonexistent-worktree")
+        assert (missing.value.status, missing.value.reason) == (404, "bridge_not_found")
+
+        # Foreign execution spaces, wrong environments, different hosts, and withdrawals
+        # must still trigger execution_identity_mismatch.
+        for bad_context in (
+            {
+                "version": 1, "status": "resolved", "hostname": "WORKSTATION-01",
+                "machine": "dev-box-1-wsl", "environment": "wsl",
+                "execution_machine": "dev-box-1-wsl",
+            },
+            {
+                "version": 1, "status": "resolved", "hostname": "WORKSTATION-01",
+                "machine": "workstation-01", "environment": "wsl",
+                "execution_machine": "workstation-01",
+            },
+            {
+                "version": 1, "status": "resolved", "hostname": "OTHER-HOST",
+                "machine": "other-host", "environment": "windows",
+                "execution_machine": "other-host",
+            },
+            {"version": 1, "status": "unavailable"},
+        ):
+            helper_context = bad_context
+            await cache.crawl(resolver)
+            bad_report = await inventory(bound.request, local_only=True)
+            assert bad_report["sources"]["worktrees"]["completeness"] == "incomplete"
+            assert bad_report["sources"]["worktrees"]["diagnostic"] == "execution_identity_mismatch"
+            assert bad_report["complete"] is False
+    finally:
+        await cache.stop()
+
+
+@pytest.mark.asyncio
+async def test_local_worktrees_waits_for_refresh_when_warm_cache_expired(
+    metadata_boundary: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+    from agent_bridge import agent_registry
+    from agent_bridge.agent_registry import AgentConfig, AgentResolver
+    from agent_bridge.bridge_inventory import BridgeSelectionError, select_bridge
+    from agent_bridge.routes import worktree_refresh, worktrees
+    from agent_bridge.topology import MachineConfig, SshEnvironment
+
+    bound = metadata_boundary
+    state = bound.request.app.state
+    host = "expired-warm-host"
+    local_machine = MachineConfig(
+        key=host,
+        display_name="Expired Warm",
+        hostname="EXPIRED-WARM",
+        execution_platform="windows",
+        ssh_ready=True,
+        ssh_environments=[SshEnvironment(name="windows", alias="expired-warm", shell="pwsh")],
+    )
+    monkeypatch.setattr(
+        agent_registry, "_detect_local_machine", lambda *_args: (local_machine, "windows"),
+    )
+    resolver = AgentResolver(
+        {"local-demo": AgentConfig(name="local-demo", project="demo-project")},
+        {host: local_machine},
+    )
+    cache = worktrees.WorktreeDiscoveryCache(interval=0)
+    cache.start(resolver)
+    state.resolver = resolver
+    state.worktree_discovery_cache = cache
+
+    calls = 0
+
+    async def fake_local_ex(
+        project: str, args: list[str] | None = None, *, timeout: float | None = None,
+    ) -> tuple[str | None, str]:
+        nonlocal calls
+        calls += 1
+        return json.dumps({
+            "version": 1,
+            "ok": True,
+            "contract_version": 1,
+            "reporting_context": {
+                "version": 1, "status": "resolved", "hostname": "EXPIRED-WARM",
+                "machine": host, "environment": "windows", "execution_machine": host,
+            },
+            "projection": {
+                "quality": "current", "observed_at": time.time(),
+                "freshness": {"refreshed_age_s": 0.2, "bound_s": 90.0},
+            },
+            "worktrees": [{
+                "id": f"wt-gen-{calls}", "path": f"C:\\work\\wt-gen-{calls}",
+                "status": "active", "session_count": 1,
+                "last_session_id": f"native-wt-gen-{calls}",
+            }],
+        }), ""
+
+    monkeypatch.setattr(worktrees, "_run_local_ex", fake_local_ex)
+    monkeypatch.setattr(worktree_refresh, "RETRY_SECONDS", 0.0)
+    try:
+        first = await inventory(bound.request, local_only=True, project="demo-project")
+        assert first["complete"] is True
+        assert calls == 1
+
+        # Expire the warm cache past valid_until; next local_only read must wait
+        # briefly for the local refresh instead of returning stale 503.
+        source_ev = cache._refresh.sources["local-demo"]
+        assert source_ev.updated is not None
+        source_ev.updated -= 120.0
+        source_ev.valid_until = time.monotonic() - 1.0
+
+        refreshed = await inventory(bound.request, local_only=True, project="demo-project")
+        assert calls == 2
+        assert refreshed["sources"]["worktrees"]["freshness"] == "fresh"
+        assert refreshed["sources"]["worktrees"]["completeness"] == "complete"
+        assert refreshed["complete"] is True
+        assert [row["worktree_id"] for row in refreshed["bridges"]] == ["wt-gen-2"]
+
+        with pytest.raises(BridgeSelectionError) as missing:
+            select_bridge(refreshed, "missing-handle")
+        assert (missing.value.status, missing.value.reason) == (404, "bridge_not_found")
+    finally:
+        await cache.stop()
+
+
+@pytest.mark.asyncio
+async def test_local_only_refresh_runs_during_slow_remote_fleet_crawl_without_clobber(
+    metadata_boundary: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import time
+    from agent_bridge import agent_registry
+    from agent_bridge.agent_registry import AgentConfig, AgentResolver
+    from agent_bridge.routes import worktree_refresh, worktrees
+    from agent_bridge.topology import MachineConfig, SshEnvironment
+
+    bound = metadata_boundary
+    state = bound.request.app.state
+    host = "local-fast-host"
+    local_machine = MachineConfig(
+        key=host,
+        display_name="Local Fast",
+        hostname="LOCAL-FAST",
+        execution_platform="windows",
+        ssh_ready=True,
+        ssh_environments=[SshEnvironment(name="windows", alias="local-fast", shell="pwsh")],
+    )
+    remote_machine = MachineConfig(
+        key="remote-slow-host",
+        display_name="Remote Slow",
+        hostname="REMOTE-SLOW",
+        execution_platform="linux",
+        ssh_ready=True,
+        ssh_environments=[SshEnvironment(name="linux", alias="remote-slow", shell="bash")],
+    )
+    monkeypatch.setattr(
+        agent_registry, "_detect_local_machine", lambda *_args: (local_machine, "windows"),
+    )
+    resolver = AgentResolver(
+        {
+            "local-demo": AgentConfig(name="local-demo", project="demo-project"),
+            "remote-slow": AgentConfig(
+                name="remote-slow", project="demo-project", host="remote-slow-host",
+            ),
+        },
+        {host: local_machine, "remote-slow-host": remote_machine},
+    )
+    cache = worktrees.WorktreeDiscoveryCache(interval=0)
+    cache.start(resolver)
+    state.resolver = resolver
+    state.worktree_discovery_cache = cache
+
+    remote_started = asyncio.Event()
+    release_remote = asyncio.Event()
+    local_calls = 0
+
+    def payload(machine_key: str, worktree_id: str, observed_offset_s: float = 0.0) -> str:
+        return json.dumps({
+            "version": 1,
+            "ok": True,
+            "contract_version": 1,
+            "reporting_context": {
+                "version": 1, "status": "resolved", "hostname": machine_key.upper(),
+                "machine": machine_key, "environment": "windows", "execution_machine": machine_key,
+            },
+            "projection": {
+                "quality": "current",
+                "observed_at": time.time() - observed_offset_s,
+                "freshness": {"refreshed_age_s": observed_offset_s, "bound_s": 90.0},
+            },
+            "worktrees": [{
+                "id": worktree_id, "path": f"C:\\work\\{worktree_id}",
+                "status": "active", "session_count": 1,
+                "last_session_id": f"native-{worktree_id}",
+            }],
+        })
+
+    async def fake_local_ex(
+        project: str, args: list[str] | None = None, *, timeout: float | None = None,
+    ) -> tuple[str | None, str]:
+        nonlocal local_calls
+        local_calls += 1
+        # First call (part of slow full crawl) is older than the second call (local-only).
+        offset = 10.0 if local_calls == 1 else 0.1
+        return payload(host, f"local-wt-v{local_calls}", observed_offset_s=offset), ""
+
+    async def fake_ssh_ex(
+        host: str | None = None,
+        user: str | None = None,
+        project: str = "",
+        args: list[str] | None = None,
+        *,
+        timeout: float | None = None,
+        ssh_shell: str | None = None,
+    ) -> tuple[str | None, str]:
+        remote_started.set()
+        await release_remote.wait()
+        return payload("remote-slow-host", "remote-wt"), ""
+
+    monkeypatch.setattr(worktrees, "_run_local_ex", fake_local_ex)
+    monkeypatch.setattr(worktrees, "_run_ssh_ex", fake_ssh_ex)
+    monkeypatch.setattr(worktree_refresh, "RETRY_SECONDS", 0.0)
+    try:
+        full_task = asyncio.create_task(cache.crawl(resolver))
+        await asyncio.wait_for(remote_started.wait(), timeout=2.0)
+        assert not full_task.done()
+
+        # Local-only inventory must refresh immediately without waiting on remote-slow.
+        local_report = await asyncio.wait_for(
+            inventory(bound.request, local_only=True, project="demo-project"),
+            timeout=2.0,
+        )
+        assert not full_task.done()
+        assert local_report["complete"] is True
+        assert local_report["sources"]["worktrees"]["freshness"] == "fresh"
+        assert [row["worktree_id"] for row in local_report["bridges"]] == ["local-wt-v2"]
+
+        # When the slower full crawl finishes later with an older local observation,
+        # it must not clobber the fresher local-only rows.
+        release_remote.set()
+        await asyncio.wait_for(full_task, timeout=2.0)
+        after = cache.get_all()
+        assert [row.id for row in after["local-demo"]] == ["local-wt-v2"]
+        assert [row.id for row in after["remote-slow"]] == ["remote-wt"]
+    finally:
+        release_remote.set()
+        await cache.stop()

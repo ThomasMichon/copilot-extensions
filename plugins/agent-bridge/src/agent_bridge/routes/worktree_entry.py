@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .worktree_refresh import DiscoveryReadError, ObservedRows, inventory_window, passive_inventory_window
-from .worktree_reporting import reported_machine
+from .worktree_reporting import reported_context
 
 log = logging.getLogger("agent-bridge")
 
@@ -70,6 +70,8 @@ class WorktreeEntry:
     session_lock_live: bool | None = None
     head_yielded: bool | None = None
     live_session_ids: list[str] | None = None
+    reported_hostname: str | None = None
+    reported_environment: str | None = None
 
     def interactive_cli_state(self) -> str:
         """Classify interactive-CLI ownership from mux liveness.
@@ -141,9 +143,12 @@ def parse_worktree_list(raw: str, agent_name: str) -> list[WorktreeEntry]:
     if not isinstance(items, list):
         return []
     try:
-        reporter = reported_machine(data)
+        context = reported_context(data)
     except ValueError as exc:
         raise DiscoveryReadError("source-reporting-malformed") from exc
+    reporter = None if context is None else context[0]
+    reported_hostname = context[1] if context is not None and context[1] else None
+    reported_environment = context[2] if context is not None and context[2] else None
     entries = []
     for row in items:
         if not isinstance(row, dict):
@@ -193,6 +198,8 @@ def parse_worktree_list(raw: str, agent_name: str) -> list[WorktreeEntry]:
                 session_lock_live=_boolean_hint(row.get("session_lock_live")),
                 live_session_ids=native_ids,
                 head_yielded=_boolean_hint(row.get("head_yielded")),
+                reported_hostname=reported_hostname,
+                reported_environment=reported_environment,
             )
         )
     return entries

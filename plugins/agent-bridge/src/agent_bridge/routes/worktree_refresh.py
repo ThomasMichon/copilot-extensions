@@ -207,12 +207,15 @@ class WorktreeRefreshOwner:
         self._admissions: dict[str, ReaderAdmission] = {}
         self.task: asyncio.Task[None] | None = None
         self._live_task: asyncio.Task[None] | None = None
+        self._local_task: asyncio.Task[None] | None = None
         self._holder_epoch = 0
         self._queued_epoch = 0
+        self._local_epoch = 0
         self._queued_live = False
         self._holder_live = False
         self._holder_scope: frozenset[str] | None = None
         self._queued_scope: frozenset[str] | None = None
+        self._local_scope: frozenset[str] | None = None
         self.closed = False
         self.available = False
         self.initialized = False
@@ -325,7 +328,7 @@ class WorktreeRefreshOwner:
     def pending(self) -> bool:
         return any(
             task is not None and not task.done()
-            for task in (self.task, self._live_task)
+            for task in (self.task, self._live_task, self._local_task)
         )
 
     def current(self, epoch: int) -> bool:
@@ -336,7 +339,9 @@ class WorktreeRefreshOwner:
         return any(
             task is not None and not task.done() and epoch == self.epoch
             for task, epoch in (
-                (self.task, self._holder_epoch), (self._live_task, self._queued_epoch),
+                (self.task, self._holder_epoch),
+                (self._live_task, self._queued_epoch),
+                (self._local_task, self._local_epoch),
             )
         )
 
@@ -360,6 +365,14 @@ class WorktreeRefreshOwner:
             )
         )
 
+    def _active_local_scope_covers(self, requested: frozenset[str]) -> bool:
+        return (
+            self._local_task is not None
+            and not self._local_task.done()
+            and self._local_epoch == self.epoch
+            and self._scope_covers(self._local_scope, requested)
+        )
+
     def ensure(
         self,
         operation: Callable[[int], Coroutine[Any, Any, None]],
@@ -374,9 +387,17 @@ class WorktreeRefreshOwner:
             previous, epoch, requested_live, requested_scope = (
                 self._live_task, self._queued_epoch, self._queued_live, self._queued_scope,
             )
-        else:
+        elif self.task is not None and not self.task.done():
             previous, epoch, requested_live, requested_scope = (
                 self.task, self._holder_epoch, self._holder_live, self._holder_scope,
+            )
+        elif scope is None and self._local_task is not None and not self._local_task.done():
+            previous, epoch, requested_live, requested_scope = (
+                self._local_task, self._local_epoch, False, self._local_scope,
+            )
+        else:
+            previous, epoch, requested_live, requested_scope = (
+                None, self._holder_epoch, False, None,
             )
         if previous is not None and not previous.done():
             if (
@@ -486,7 +507,7 @@ class WorktreeRefreshOwner:
     ) -> bool:
         """Whether any local-only source is cold, failed, or due for proactive refresh."""
         scoped = frozenset(names)
-        if not scoped or self._active_scope_covers(scoped) or self.closed or not self.available:
+        if not scoped or self._active_local_scope_covers(scoped) or self.closed or not self.available:
             return False
         now = time.monotonic()
         if self._last_local_attempt is not None and now - self._last_local_attempt < RETRY_SECONDS:
@@ -511,11 +532,41 @@ class WorktreeRefreshOwner:
         *,
         scope: frozenset[str],
     ) -> asyncio.Task[None] | None:
+        """Run a single-flight local-only refresh independent of slow remote SSH crawls."""
         if self.closed or not self.available:
             return None
-        if not self._active_scope_covers(scope):
-            self._last_local_attempt = time.monotonic()
-        return self.ensure(operation, scope=scope)
+        if self._active_local_scope_covers(scope):
+            return self._local_task
+        self._last_local_attempt = time.monotonic()
+        epoch = self.epoch
+        previous = self._local_task if self._local_task is not None and not self._local_task.done() else None
+
+        async def run_local() -> None:
+            if previous is not None:
+                try:
+                    await asyncio.shield(previous)
+                except Exception:
+                    pass
+            if self.current(epoch):
+                await operation(epoch)
+
+        task = asyncio.create_task(run_local(), name="worktree-local-refresh")
+        self._local_task = task
+        self._local_epoch = epoch
+        self._local_scope = scope
+
+        def finished(holder: asyncio.Task[None]) -> None:
+            error = None if holder.cancelled() else holder.exception()
+            if error is not None:
+                log.error(
+                    "Local worktree refresh failed",
+                    exc_info=(type(error), error, error.__traceback__),
+                )
+            if self._local_task is holder:
+                self._local_task = None
+
+        task.add_done_callback(finished)
+        return task
 
     def warm(
         self, operation: Callable[[int], Coroutine[Any, Any, None]],
@@ -589,9 +640,18 @@ class WorktreeRefreshOwner:
                 if self.sources[name].updated is None and result:
                     updated[name] = result
                 continue
+            observed = getattr(result, "observed", None)
+            existing = self.sources.get(name)
+            if (
+                observed is not None
+                and existing is not None
+                and existing.updated is not None
+                and existing.diagnostic is None
+                and observed < existing.updated
+            ):
+                continue
             updated[name] = result
             errors[name] = None
-            observed = getattr(result, "observed", None)
             if observed is not None:
                 observations[name] = observed
             valid_until = getattr(result, "valid_until", None)
@@ -629,7 +689,7 @@ class WorktreeRefreshOwner:
         if self.pending:
             # Observation expiry neither cancels nor releases the holder.
             await asyncio.wait({
-                task for task in (self.task, self._live_task)
+                task for task in (self.task, self._live_task, self._local_task)
                 if task is not None and not task.done()
             }, timeout=SHUTDOWN_WAIT_SECONDS)
 
