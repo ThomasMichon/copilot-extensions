@@ -213,7 +213,12 @@ def _prepare_members(
                 any(_absent(member.worktree_path) for member in current)
                 and not receipt_path.exists()
             )
-            probed_snapshots = tuple(_legacy_probe_snapshot(m) for m in current) if needs_legacy_probe else None
+            needs_nonce_migration = any(not member.creation_nonce for member in current)
+            probed_snapshots = (
+                tuple(_legacy_probe_snapshot(m) for m in current)
+                if (needs_legacy_probe or needs_nonce_migration)
+                else None
+            )
         if needs_legacy_probe:
             # Perform Git and strict session probes outside the sidecar record locks
             # while lifecycle/launch/finalization leases remain held.
@@ -224,6 +229,23 @@ def _prepare_members(
                     f"then retry 'agent-worktrees cleanup --worktree-id {current[0].worktree_id} --paired'."
                 )
             legacy_retired = True
+        if needs_nonce_migration:
+            if receipt_path.exists():
+                raise ValueError("retained receipt cannot be rebound to new pair incarnations")
+            for idx, member in enumerate(current):
+                if member.status != "finalized":
+                    raise ValueError("joint cleanup requires both members finalized before native migration")
+                if legacy_retired and idx == 1:
+                    # Primary was already proven Git-retired by _legacy_retired_primary;
+                    # full companion cleanup-identity runs under _retained_scope once nonces exist.
+                    live = sessions.verify_worktree_active(member, strict=True)
+                    if live.active or not live.probes_ok or not live.mux_probe_ok:
+                        raise ValueError(f"{member.worktree_id}: execution is live or unknown")
+                    if Path(member.worktree_path).exists():
+                        if reason := procs.checkout_retirement_blocker(member.worktree_path):
+                            raise ValueError(f"{member.worktree_id}: {reason}")
+                else:
+                    _inactive(member)
         with ExitStack() as preparation:
             for path in sorted(paths):
                 preparation.enter_context(tracking._RecordLock(path, require_sidecar=True))
@@ -241,20 +263,8 @@ def _prepare_members(
             if any(not member.creation_nonce for member in current):
                 if receipt_path.exists():
                     raise ValueError("retained receipt cannot be rebound to new pair incarnations")
-                for idx, member in enumerate(current):
-                    if member.status != "finalized":
-                        raise ValueError("joint cleanup requires both members finalized before native migration")
-                    if legacy_retired and idx == 1:
-                        # Primary was already proven Git-retired by _legacy_retired_primary;
-                        # full companion cleanup-identity runs under _retained_scope once nonces exist.
-                        live = sessions.verify_worktree_active(member, strict=True)
-                        if live.active or not live.probes_ok or not live.mux_probe_ok:
-                            raise ValueError(f"{member.worktree_id}: execution is live or unknown")
-                        if Path(member.worktree_path).exists():
-                            if reason := procs.checkout_retirement_blocker(member.worktree_path):
-                                raise ValueError(f"{member.worktree_id}: {reason}")
-                    else:
-                        _inactive(member)
+                if not needs_nonce_migration:
+                    raise ValueError("pair state changed during legacy retirement verification; retry cleanup")
                 for member in current:
                     if not root_chain._ensure_creation_nonce(member, member.repo):
                         raise ValueError("native pair incarnation migration did not complete")
