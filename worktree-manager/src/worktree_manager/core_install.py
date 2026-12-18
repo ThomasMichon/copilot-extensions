@@ -91,7 +91,9 @@ def core_status(home: Path | None = None) -> CoreStatus:
 
 def _is_checkout(d: Path) -> bool:
     """True if ``d`` looks like a copilot-extensions checkout root."""
-    return (d / ".github" / "plugin" / "marketplace.json").is_file() and (d / "plugins").is_dir()
+    return (d / ".github" / "plugin" / "marketplace.json").is_file() and (
+        (d / "plugins").is_dir() or (d / "apps").is_dir()
+    )
 
 
 def resolve_checkout() -> Path | None:
@@ -113,22 +115,45 @@ def resolve_checkout() -> Path | None:
     return staging if _is_checkout(staging) else None
 
 
-def install_script(repo_root: Path | None = None) -> Path | None:
-    """Locate agent-worktrees' own installer for this OS. Requires a checkout
-    (resolved from cwd or the bootstrap staging clone when not given)."""
+def install_script(
+    repo_root: Path | None = None,
+    *,
+    platform_name: str | None = None,
+) -> Path | None:
+    """Locate agent-worktrees' own installer for this OS under dual layout.
+
+    Delegates to ``dual_layout.resolve_install_entrypoint`` so ``apps/worktrees/``
+    is preferred when present and legacy ``plugins/agent-worktrees/`` remains a
+    fallback. Requires a checkout (resolved from cwd or bootstrap staging when
+    not given).
+    """
+    from . import dual_layout
+
     root = repo_root or resolve_checkout()
     if root is None:
         return None
-    scripts = root / "plugins" / "agent-worktrees" / "scripts"
-    name = "install.ps1" if os.name == "nt" else "install.sh"
-    p = scripts / name
-    return p if p.is_file() else None
+    plat: dual_layout.PlatformKind | None = None
+    if platform_name == "win32":
+        plat = "win32"
+    elif platform_name == "linux":
+        plat = "linux"
+    elif platform_name is not None:
+        raise ValueError(f"Unsupported platform_name: {platform_name!r}")
+    return dual_layout.resolve_install_entrypoint(root, "agent-worktrees", platform_name=plat)
 
 
-def install_command(repo_root: Path | None = None) -> list[str] | None:
+def install_command(
+    repo_root: Path | None = None,
+    *,
+    platform_name: str | None = None,
+) -> list[str] | None:
     """The concrete command that drives the core install, or None if the real
     installer can't be located (no checkout)."""
-    script = install_script(repo_root)
+    script = (
+        install_script(repo_root)
+        if platform_name is None
+        else install_script(repo_root, platform_name=platform_name)
+    )
     if script is None:
         return None
     if script.suffix == ".ps1":

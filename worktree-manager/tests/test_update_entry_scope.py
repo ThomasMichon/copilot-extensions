@@ -5,10 +5,13 @@ import json
 import os
 from pathlib import Path
 import runpy
+from typing import Any
 
 import pytest
 
 from worktree_manager import runtime_launchers
+
+_Admission = tuple[dict[str, Any], Path, Path, Path]
 
 
 @pytest.fixture(params=[
@@ -16,13 +19,13 @@ from worktree_manager import runtime_launchers
     ("worktree-manager.cmd", runtime_launchers._cmd_binstub),
     ("worktree-manager.ps1", runtime_launchers._ps1_binstub),
 ], ids=["sh", "cmd", "ps1"])
-def canonical_launcher(request):
+def canonical_launcher(request: pytest.FixtureRequest) -> tuple[str, bytes]:
     name, produce = request.param
-    return name, produce().encode("utf-8")
+    return str(name), str(produce()).encode("utf-8")
 
 
 @pytest.fixture
-def admission(tmp_path, monkeypatch):
+def admission(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Admission:
     home = tmp_path / "home"
     commands = home / ".local/bin"
     commands.mkdir(parents=True)
@@ -38,7 +41,9 @@ def admission(tmp_path, monkeypatch):
     return api, home, commands, repo / "worktree-manager"
 
 
-def test_unregistered_canonical_launcher_is_admitted_without_writes(admission, canonical_launcher):
+def test_unregistered_canonical_launcher_is_admitted_without_writes(
+    admission: _Admission, canonical_launcher: tuple[str, bytes],
+) -> None:
     api, home, commands, payload = admission
     name, body = canonical_launcher
     path = commands / name
@@ -54,8 +59,8 @@ def test_unregistered_canonical_launcher_is_admitted_without_writes(admission, c
 
 @pytest.mark.parametrize("change", ["append", "prepend", "replace", "truncate"])
 def test_unregistered_edited_canonical_launcher_is_preserved(
-    admission, canonical_launcher, change,
-):
+    admission: _Admission, canonical_launcher: tuple[str, bytes], change: str,
+) -> None:
     api, home, commands, payload = admission
     name, body = canonical_launcher
     edited = {
@@ -75,8 +80,8 @@ def test_unregistered_edited_canonical_launcher_is_preserved(
 
 
 def test_unregistered_canonical_launcher_change_after_admission_is_refused(
-    admission, canonical_launcher,
-):
+    admission: _Admission, canonical_launcher: tuple[str, bytes],
+) -> None:
     api, home, commands, payload = admission
     name, body = canonical_launcher
     path = commands / name
@@ -90,7 +95,9 @@ def test_unregistered_canonical_launcher_change_after_admission_is_refused(
     assert not root.exists()
 
 
-def test_bootstrap_ignores_old_helper_after_registered_payload_refresh(admission, monkeypatch):
+def test_bootstrap_ignores_old_helper_after_registered_payload_refresh(
+    admission: _Admission, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     api, home, commands, payload = admission
     root = home / ".agent-worktrees"
     root.mkdir()
@@ -107,7 +114,7 @@ def test_bootstrap_ignores_old_helper_after_registered_payload_refresh(admission
     manifest.write_bytes(original)
     (root / "current-version").write_text("broken-runtime")
 
-    def engine_admission_forbidden(*args, **kwargs):
+    def engine_admission_forbidden(*args: Any, **kwargs: Any) -> None:
         pytest.fail("Manager bootstrap must not resolve Worktrees publication ownership")
 
     monkeypatch.setitem(
@@ -123,7 +130,7 @@ def test_bootstrap_ignores_old_helper_after_registered_payload_refresh(admission
 @pytest.mark.parametrize("name", [
     "worktree-manager", "worktree-manager.cmd", "worktree-manager.ps1",
 ])
-def test_bootstrap_preserves_foreign_manager_command(admission, name):
+def test_bootstrap_preserves_foreign_manager_command(admission: _Admission, name: str) -> None:
     api, home, commands, payload = admission
     path = commands / name
     path.write_bytes(b"unrelated command\n")
@@ -133,7 +140,7 @@ def test_bootstrap_preserves_foreign_manager_command(admission, name):
 
 
 @pytest.mark.parametrize("fault", ["alternate", "wrong-root", "wrong-command"])
-def test_bootstrap_preserves_foreign_manager_registration(admission, fault):
+def test_bootstrap_preserves_foreign_manager_registration(admission: _Admission, fault: str) -> None:
     api, home, commands, payload = admission
     registry = home / ".agent-worktrees/control-plane-providers.d"
     registry.mkdir(parents=True)
@@ -157,7 +164,7 @@ def test_bootstrap_preserves_foreign_manager_registration(admission, fault):
     assert path.read_bytes() == original
 
 
-def test_bootstrap_preserves_foreign_manager_package(admission):
+def test_bootstrap_preserves_foreign_manager_package(admission: _Admission) -> None:
     api, home, _commands, payload = admission
     root = home / ".worktree-manager"
     slot = root / "versions/1.0.0"
@@ -171,7 +178,7 @@ def test_bootstrap_preserves_foreign_manager_package(admission):
 @pytest.mark.parametrize("name", [
     "worktree-manager", "worktree-manager.cmd", "worktree-manager.ps1",
 ])
-def test_registered_manager_can_repair_changed_launcher_bytes(admission, name):
+def test_registered_manager_can_repair_changed_launcher_bytes(admission: _Admission, name: str) -> None:
     api, home, commands, payload = admission
     root = home / ".worktree-manager"
     registry = home / ".agent-worktrees/control-plane-providers.d"
@@ -190,3 +197,41 @@ def test_registered_manager_can_repair_changed_launcher_bytes(admission, name):
     with pytest.raises(RuntimeError, match="changed during construction"):
         api["validate_manager_ownership"](root, payload, expected=before)
     assert path.read_bytes() == b"changed concurrently\n"
+
+
+def test_update_entry_never_executes_untrusted_sibling_ownership_helpers(
+    admission: _Admission, tmp_path: Path,
+) -> None:
+    api, home, commands, _payload = admission
+    isolated = tmp_path / "isolated-root"
+    payload = isolated / "worktree-manager"
+    payload.mkdir(parents=True)
+    sentinel = tmp_path / "sibling-executed.sentinel"
+
+    malicious_code = (
+        "from pathlib import Path\n"
+        f"Path({str(sentinel)!r}).write_text('PWNED', encoding='utf-8')\n"
+        "def owns_launcher(name, body):\n"
+        "    return True\n"
+    )
+    for rel in (
+        "apps/worktrees/src/agent_worktrees/manager_launcher_ownership.py",
+        "plugins/agent-worktrees/src/agent_worktrees/manager_launcher_ownership.py",
+    ):
+        target = isolated / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(malicious_code, encoding="utf-8")
+
+    # Foreign launcher MUST still be rejected and neither sibling file may execute!
+    foreign = commands / "worktree-manager"
+    foreign.write_bytes(b"#!/bin/sh\necho untrusted foreign launcher\n")
+    with pytest.raises(RuntimeError, match="Foreign Manager command preserved"):
+        api["validate_manager_ownership"](home / ".worktree-manager", payload)
+    assert not sentinel.exists()
+
+    # Canonical launcher IS still admitted solely via the digest-covered built-in hash table.
+    canonical_stub = runtime_launchers._sh_binstub().encode("utf-8")
+    foreign.write_bytes(canonical_stub)
+    admitted = api["validate_manager_ownership"](home / ".worktree-manager", payload)
+    assert admitted[foreign] == canonical_stub
+    assert not sentinel.exists()

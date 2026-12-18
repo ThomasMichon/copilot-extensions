@@ -36,16 +36,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import shutil
+import stat
+import sys
 from pathlib import Path
 
-try:  # tomllib is stdlib on 3.11+; tomli backports it for this repo's
-    # 3.10 support floor -- mirrors tools/uv_editable_ref.py's own
-    # identical fallback (this module's hand-maintained-copy rationale
-    # applies to that import choice too, not just the expansion logic).
+if sys.version_info >= (3, 11):
     import tomllib
-except ModuleNotFoundError:  # pragma: no cover - exercised only on 3.10
+else:  # pragma: no cover - exercised only on 3.10
     import tomli as tomllib
 
 POINTER_NAME = "VENDOR_POINTER.json"
@@ -75,16 +75,35 @@ def _escapes_root(candidate: Path, root: Path) -> bool:
     return candidate_r != root_r and root_r not in candidate_r.parents
 
 
+def _is_link_or_reparse_point(path: Path) -> bool:
+    """True when ``path`` is a POSIX symlink or Windows junction/reparse point."""
+    if path.is_symlink():
+        return True
+    try:
+        info = path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 123:
+            normalized = Path(os.path.normpath(str(path)))
+            if normalized != path:
+                return _is_link_or_reparse_point(normalized)
+            return False
+        raise
+    return (
+        stat.S_ISLNK(info.st_mode)
+        or bool(getattr(info, "st_file_attributes", 0) & 0x400)
+    )
+
+
 def _find_symlinked_ancestor(path: Path, root: Path) -> Path | None:
-    """The first symlink among ``path`` itself and every ancestor directory
-    up to and including ``root``. ``is_symlink()`` is checked BEFORE the
-    resolved-path termination test, not after: a symlink whose target
-    happens to RESOLVE to ``root`` itself would otherwise short-circuit
-    the loop without ever inspecting that symlink itself."""
+    """The first symlink or Windows junction/reparse point among ``path`` itself
+    and every ancestor directory up to and including ``root``. Checked BEFORE
+    the resolved-path termination test so a link resolving to ``root`` is caught."""
     root_r = root.resolve()
     current = path
     while True:
-        if current.is_symlink():
+        if _is_link_or_reparse_point(current):
             return current
         if current.resolve() == root_r or current.parent == current:
             return None
@@ -101,24 +120,24 @@ def _resolve_within(canonical_root: Path, source_rel: str) -> Path | None:
 
 
 def _find_symlink(tree: Path) -> str | None:
-    """A path (relative to ``tree``, or ``"."`` when ``tree`` itself is the
-    symlink) under ``tree`` that is a symlink, or ``None`` if none is found."""
-    if tree.is_symlink():
+    """A path (relative to ``tree``, or ``"."`` when ``tree`` itself is linked)
+    under ``tree`` that is a symlink or reparse point, or ``None`` if none is found."""
+    if _is_link_or_reparse_point(tree):
         return "."
     if not tree.is_dir():
         return None
     for entry in sorted(tree.rglob("*")):
         if ".test-runs" in entry.relative_to(tree).parts:
             continue
-        if entry.is_symlink():
+        if _is_link_or_reparse_point(entry):
             return str(entry.relative_to(tree))
     return None
 
 
 def _remove_path(p: Path) -> None:
     """Remove ``p`` whatever it is -- a real directory, a real file, or a
-    symlink (including a dangling one)."""
-    if p.is_symlink():
+    symlink/reparse point (including a dangling one)."""
+    if _is_link_or_reparse_point(p):
         p.unlink()
     elif p.is_dir():
         shutil.rmtree(p)
@@ -263,11 +282,43 @@ def materialize_libs_dir(libs_dir: Path, *, canonical_root: Path) -> list[str]:
 # ``materialize_uv_editable_refs()`` (plural, whole-tree) counterpart here.
 
 
+_SERVICE_DOMAIN_ALIASES: dict[str, str] = {
+    "pr": "pull-requests",
+}
+
+
 def _is_safe_lib_name(lib: str) -> bool:
     """True when ``lib`` is a plain single path component -- mirrors
     ``uv_editable_ref.is_safe_lib_name``; see that function's docstring
     for the path-traversal hazard this guards against."""
     return bool(lib) and lib not in (".", "..") and Path(lib).name == lib
+
+
+def _resolve_canonical_source_relative(
+    source_consumer_dir: Path,
+    canonical_root_r: Path,
+    *,
+    name: str,
+    raw_path: str,
+    lib: str,
+) -> tuple[Path, bool]:
+    """Mirrors ``uv_editable_ref.resolve_canonical_source_relative`` -- admit
+    shared ``libs/<lib>`` for all consumers and dual-layout ``apps/<domain>``
+    or legacy ``plugins/agent-<domain>`` for a matching ``services/<service>``
+    wrapper only."""
+    source_abs = source_consumer_dir.absolute()
+    if (
+        source_abs.parent == canonical_root_r / "services"
+        and _is_safe_lib_name(source_abs.name)
+    ):
+        domain = _SERVICE_DOMAIN_ALIASES.get(source_abs.name, source_abs.name)
+        expected_pkg = f"agent-{domain}"
+        if name == expected_pkg:
+            if lib == domain and raw_path == f"../../apps/{domain}":
+                return Path("apps") / domain, True
+            if lib == expected_pkg and raw_path == f"../../plugins/{expected_pkg}":
+                return Path("plugins") / expected_pkg, True
+    return Path("libs") / lib, False
 
 
 def _has_canonical_python_sources(root: Path) -> bool:
@@ -661,13 +712,13 @@ def materialize_uv_editable_ref_into(
         return [f"SKIP {dest_consumer_dir}: {bad_ancestor} is a symlink -- refusing"]
     materialized_libs: set[str] = set()
     source_pyproject = source_consumer_dir / "pyproject.toml"
-    if source_pyproject.is_symlink():
+    if _is_link_or_reparse_point(source_pyproject):
         return [
             f"SKIP {dest_consumer_dir}: {source_pyproject} is a symlink -- "
             "refusing to trust it for uv-editable canonical-reference "
             "expansion"
         ]
-    if canonical_root.is_symlink():
+    if _is_link_or_reparse_point(canonical_root):
         return [f"SKIP {dest_consumer_dir}: {canonical_root} is a symlink -- refusing"]
     canonical_root_r = canonical_root.resolve()
     try:
@@ -692,15 +743,14 @@ def materialize_uv_editable_ref_into(
                 "name -- refusing"
             )
             continue
-        canonical_relative = Path("libs") / lib
-        if (source_consumer_dir.absolute() == canonical_root_r / "services" / "dispatch"
-                and name == lib == "agent-dispatch"
-                and raw_path == "../../plugins/agent-dispatch"):
+        canonical_relative, check_source_ancestors = _resolve_canonical_source_relative(
+            source_consumer_dir, canonical_root_r, name=name, raw_path=raw_path, lib=lib,
+        )
+        if check_source_ancestors:
             bad_source = _find_symlinked_ancestor(source_consumer_dir, canonical_root_r)
             if bad_source is not None:
                 log.append(f"SKIP {dest_consumer_dir}: {bad_source} is a symlink -- refusing")
                 continue
-            canonical_relative = Path("plugins") / "agent-dispatch"
         canonical_unresolved = canonical_root_r / canonical_relative
         bad_ancestor = _find_symlinked_ancestor(canonical_unresolved, canonical_root_r)
         if bad_ancestor is not None:

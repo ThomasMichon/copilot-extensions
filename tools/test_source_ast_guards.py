@@ -23,6 +23,7 @@ GUARDS = (
     "check-asyncio-timeout-handlers.py",
     "check-lifecycle-receivers.py",
     "check-state-machine-boundaries.py",
+    "check-prose-only-plugins.py",
 )
 
 
