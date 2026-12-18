@@ -103,6 +103,11 @@ def _merge_pr_lists(existing: list[dict[str, Any]], incoming: list[dict[str, Any
         key = (norm["repo"].lower(), str(norm["number"]))
         prev = by_key.get(key, {})
         merged = dict(prev)
+        prev_sha = str(prev.get("head_sha") or "").strip()
+        new_sha = str(norm.get("head_sha") or "").strip()
+        if prev_sha and new_sha and prev_sha != new_sha:
+            for stale_k in ("review_state", "checks_state", "merge_ready"):
+                merged.pop(stale_k, None)
         for k, v in norm.items():
             if k == "state":
                 prev_st = str(prev.get("state") or "").lower()
@@ -403,8 +408,12 @@ def _extract_pr_status_enrichment(payload: Any) -> dict[tuple[str, str], dict[st
         if num is None:
             continue
         repo = str(item.get("repo") or "").strip()
-        pr_state = str(item.get("pr_state") or item.get("state") or "open").strip().lower()
-        if item.get("merged") is True or item.get("mergedAt"):
+        raw_live = item.get("live")
+        live_block: dict[str, Any] = raw_live if isinstance(raw_live, dict) else {}
+        pr_state = str(
+            item.get("pr_state") or live_block.get("pr_state") or item.get("state") or live_block.get("state") or "open"
+        ).strip().lower()
+        if item.get("merged") is True or live_block.get("merged") is True or item.get("mergedAt"):
             pr_state = "merged"
 
         review_observed = False
@@ -412,22 +421,33 @@ def _extract_pr_status_enrichment(payload: Any) -> dict[tuple[str, str], dict[st
         if "review_state" in item:
             review_observed = True
             review_state = str(item.get("review_state") or "").strip().lower()
+        elif "verdict" in live_block:
+            review_observed = True
+            v_str = str(live_block.get("verdict") or "").strip().lower()
+            review_state = "changes_requested" if v_str == "request_changes" else v_str
         elif isinstance(item.get("reviewDecision"), str) and item["reviewDecision"].strip():
             review_observed = True
             review_state = item["reviewDecision"].strip().lower()
         elif isinstance(item.get("reviews"), list):
             review_observed = True
-            has_approved = False
-            for rv in item["reviews"]:
+            latest_by_reviewer: dict[str, str] = {}
+            for idx, rv in enumerate(item["reviews"]):
                 if not isinstance(rv, dict) or rv.get("dismissed") or rv.get("stale"):
                     continue
                 st = str(rv.get("state") or "").strip().lower()
-                if st in ("changes_requested", "request_changes"):
-                    review_state = "changes_requested"
-                    break
-                if st == "approved":
-                    has_approved = True
-            if not review_state and has_approved:
+                if st not in ("changes_requested", "request_changes", "approved"):
+                    continue
+                norm_st = "changes_requested" if st == "request_changes" else st
+                raw_author = rv.get("author") or rv.get("user")
+                reviewer = (
+                    str(raw_author.get("login") or "").strip().lower()
+                    if isinstance(raw_author, dict)
+                    else str(raw_author or f"anon:{idx}").strip().lower()
+                )
+                latest_by_reviewer[reviewer] = norm_st
+            if any(v == "changes_requested" for v in latest_by_reviewer.values()):
+                review_state = "changes_requested"
+            elif any(v == "approved" for v in latest_by_reviewer.values()):
                 review_state = "approved"
         elif "reviewDecision" in item:
             review_observed = True
@@ -438,6 +458,9 @@ def _extract_pr_status_enrichment(payload: Any) -> dict[tuple[str, str], dict[st
         if "checks_state" in item:
             checks_observed = True
             checks_state = str(item.get("checks_state") or "").strip().lower()
+        elif "checks_state" in live_block:
+            checks_observed = True
+            checks_state = str(live_block.get("checks_state") or "").strip().lower()
         rollup = item.get("statusCheckRollup")
         if isinstance(rollup, list) and rollup and not checks_observed:
             checks_observed = True
@@ -642,6 +665,11 @@ def sync_fleet_state(
         # Apply explicit PR-status enrichment across tracked worktrees.
         if pr_enrich:
             all_rows = [row_to_worktree(r) for r in conn.execute("SELECT * FROM worktrees WHERE disposition != 'finalized'").fetchall()]
+            repos_by_num: dict[str, set[str]] = {}
+            for wt in all_rows:
+                for pr in wt.get("active_prs") or []:
+                    if isinstance(pr, dict) and pr.get("number") is not None:
+                        repos_by_num.setdefault(str(pr["number"]), set()).add(str(pr.get("repo") or "").strip().lower())
             for wt in all_rows:
                 cur_prs = wt.get("active_prs") or []
                 if not cur_prs:
@@ -655,7 +683,9 @@ def sync_fleet_state(
                     repo_l = str(pr.get("repo") or "").strip().lower()
                     num_s = str(pr.get("number"))
                     match = pr_enrich.get((repo_l, num_s))
-                    if match is None and not repo_l:
+                    if match is None and ("", num_s) in pr_enrich and len(repos_by_num.get(num_s, set())) == 1:
+                        match = {**pr_enrich[("", num_s)], "repo": str(pr.get("repo") or "").strip()}
+                    elif match is None and not repo_l:
                         cands = [v for (rk, nk), v in pr_enrich.items() if nk == num_s]
                         if len(cands) == 1:
                             match = cands[0]
@@ -754,8 +784,16 @@ def record_guidance_refresh(
 
 def _git_behind_count(worktree_dir: Path) -> int | None:
     try:
+        sym = subprocess.run(
+            ["git", "-C", str(worktree_dir), "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        target_ref = sym.stdout.strip() if sym.returncode == 0 and sym.stdout.strip() else "@{u}"
         res = subprocess.run(
-            ["git", "-C", str(worktree_dir), "rev-list", "--count", "HEAD..@{u}"],
+            ["git", "-C", str(worktree_dir), "rev-list", "--count", f"HEAD..{target_ref}"],
             capture_output=True,
             text=True,
             timeout=10,

@@ -1426,3 +1426,52 @@ def test_review_hardening_agents_envelope_tristate_export_import_and_pr_status(
     assert cli.main(["--db", str(unreach_db), "tick", "digest", "--json"]) == 0
     assert "STALE FLEET SYNC:" in json.loads(capsys.readouterr().out)["markdown"]
 
+    # 8) Head SHA change clears stale head-specific PR flags; pr-status `live` block + per-reviewer latest review + repo-less match.
+    assert cli.main([
+        "--db", str(db), "worktree", "upsert", "host-a-wt-head1", "--host", "host-a",
+        "--disposition", "running",
+        "--active-prs", '[{"repo":"org/demo","number":88,"state":"open","head_sha":"aaa111","merge_ready":true,"review_state":"approved"}]',
+        "--json",
+    ]) == 0
+    capsys.readouterr()
+    head_bump = tmp_path / "head_bump.json"
+    head_bump.write_text(json.dumps({
+        "worktrees": [{"id": "host-a-wt-head1", "execution_machine": "host-a", "repo": "demo", "status": "active", "state": "active",
+                       "pr": {"repo": "org/demo", "number": 88, "state": "open", "head_sha": "bbb222"}}],
+    }), encoding="utf-8")
+    assert cli.main(["--db", str(db), "sync", "--worktrees-fleet", str(head_bump), "--json"]) == 0
+    capsys.readouterr()
+    assert cli.main(["--db", str(db), "worktree", "get", "host-a-wt-head1", "--json"]) == 0
+    pr88 = json.loads(capsys.readouterr().out)["active_prs"][0]
+    assert pr88["head_sha"] == "bbb222"
+    assert "merge_ready" not in pr88
+    assert "review_state" not in pr88
+
+    # Repo-less pr-status payload with `live` block + superseded review -> matches unambiguous PR #88.
+    pr_live = tmp_path / "pr_live.json"
+    pr_live.write_text(json.dumps([
+        {"number": 88, "state": "OPEN", "live": {"verdict": "REQUEST_CHANGES", "checks_state": "failure"}},
+    ]), encoding="utf-8")
+    assert cli.main(["--db", str(db), "sync", "--pr-status", str(pr_live), "--json"]) == 0
+    capsys.readouterr()
+    assert cli.main(["--db", str(db), "worktree", "get", "host-a-wt-head1", "--json"]) == 0
+    pr88_live = json.loads(capsys.readouterr().out)["active_prs"][0]
+    assert pr88_live["review_state"] == "changes_requested"
+    assert pr88_live["checks_state"] == "failure"
+
+    # Per-reviewer latest disposition: reviewer requests changes then later approves -> approved, not changes_requested.
+    pr_re = tmp_path / "pr_re.json"
+    pr_re.write_text(json.dumps([
+        {
+            "repo": "org/demo", "number": 88, "state": "OPEN", "reviewDecision": "",
+            "reviews": [
+                {"author": {"login": "rev1"}, "state": "CHANGES_REQUESTED"},
+                {"author": {"login": "rev1"}, "state": "APPROVED"},
+            ],
+        }
+    ]), encoding="utf-8")
+    assert cli.main(["--db", str(db), "sync", "--pr-status", str(pr_re), "--json"]) == 0
+    capsys.readouterr()
+    assert cli.main(["--db", str(db), "worktree", "get", "host-a-wt-head1", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["active_prs"][0]["review_state"] == "approved"
+

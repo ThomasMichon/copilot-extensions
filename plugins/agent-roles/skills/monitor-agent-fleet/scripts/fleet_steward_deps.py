@@ -190,7 +190,7 @@ def resolve_dependency(
                 ).fetchone()[0]
                 if rem == 0:
                     wt = conn.execute(
-                        "SELECT disposition FROM worktrees WHERE worktree_id = ?", (wid,)
+                        "SELECT disposition, wait_class FROM worktrees WHERE worktree_id = ?", (wid,)
                     ).fetchone()
                     if wt is not None and str(wt["disposition"]) == "required_wait":
                         upsert_worktree(
@@ -204,6 +204,18 @@ def resolve_dependency(
                             commit=False,
                         )
                         requeued.append(wid)
+                    elif wt is not None and str(wt["disposition"]) == "running":
+                        wc_tokens = [t.strip() for t in str(wt["wait_class"] or "").split(",") if t.strip()]
+                        if wc_tokens and all(t in VALID_DEP_KINDS for t in wc_tokens):
+                            upsert_worktree(
+                                conn,
+                                wid,
+                                wait_class="",
+                                blocker="",
+                                last_delta_at=now,
+                                updated_at=now,
+                                commit=False,
+                            )
         if manage_tx or commit:
             conn.commit()
     except Exception:
