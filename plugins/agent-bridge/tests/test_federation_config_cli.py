@@ -105,3 +105,15 @@ def test_refuses_to_change_another_enrollment(
     with pytest.raises(SystemExit, match="1"):
         _invoke(source, *flags)
     assert config.read_bytes() == before
+
+
+@pytest.mark.parametrize("flag", ["--dry-run", "-n"])
+def test_explicit_dry_run_never_removes_enrollment(paths: tuple[Path, Path], flag: str) -> None:
+    source, config = paths
+    _invoke(source, "--apply")
+    before = config.read_bytes()
+    _invoke(source, "--remove", flag)
+    assert config.read_bytes() == before
+    with pytest.raises(SystemExit, match="2"):
+        _invoke(source, "--apply", flag)
+    assert config.read_bytes() == before

@@ -86,6 +86,9 @@ def register(config_sub: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     parser.add_argument(
         "--file", type=Path, required=True, help="YAML spoke stanza without secret values",
     )
-    parser.add_argument("--apply", action="store_true", help="Persist instead of previewing")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--apply", action="store_true", help="Persist instead of previewing")
+    mode.add_argument("--dry-run", "-n", dest="apply", action="store_false", help="Preview only")
+    parser.set_defaults(apply=False)
     parser.add_argument("--remove", action="store_true", help="Remove only the matching stanza")
     parser.set_defaults(func=_run)
