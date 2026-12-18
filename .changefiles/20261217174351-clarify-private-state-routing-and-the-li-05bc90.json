@@ -1,0 +1,9 @@
+{
+  "comment": "Clarify private state routing and the limits of staged content in native output delivery.",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

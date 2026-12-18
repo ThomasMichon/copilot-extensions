@@ -72,6 +72,52 @@ location wins and the user may move delivered content afterward. Do not silently
 substitute Downloads for an explicitly required OneDrive destination.
 Changing defaults neither migrates old files nor grants permission to do so.
 
+## Stage, deliver, verify
+
+Use direct delivery when the selected provider can produce and verify the
+result safely. Otherwise separate preparation from transfer:
+
+1. **Resolve first.** Identify the intended account, destination, audience,
+   content and required result. Apply the storage owner's effective settings,
+   including supported user replacements, before generic defaults. Do not
+   run a second default export. Recheck the binding after a move or resume.
+2. **Stage only if needed.** Copilot may emit the selected deliverable into
+   its own session storage if the host supports that content and its size,
+   privacy, retention and sync rules permit it. Use an owned, distinct name.
+   A virtual session artifact is not a filesystem path; read it through
+   its owner and reject truncated or incomplete content. Do not stage
+   sensitive personal data or secrets in session state. Do not export the
+   session directory, checkpoint, transcript, prompts, credentials, private
+   working notes or framework-managed records. Keep build trees out.
+3. **Copy the finished selection.** Freeze the exact members, lengths and
+   content digests. Use the approved destination provider's supported
+   transfer protocol, scoped to the intended account and folder. Do not
+   follow links, overwrite existing items or widen access. For example,
+   where an authorized cloud provider is available, it can create a new
+   OneDrive item from the selected bytes without traversing a local sync
+   root. Staging changes the source, not destination admission.
+4. **Verify at the destination.** Use provider evidence for the exact item
+   and version: match the content by readback or a comparable trusted digest,
+   not just name, size or a successful request. Record a bounded receipt
+   with destination, time, content summary and verified scope. A local
+   sync-folder readback is local delivery only. Cloud acknowledgment and
+   visibility on a second machine need their own evidence when required.
+5. **Handle interruption.** Before transfer, retain the responsible owner,
+   operation identity and expected result in the existing work record.
+   On timeout or ambiguous success reconcile with that provider before
+   retrying. Preserve the obligation on partial, unverified or unavailable
+   delivery. Report what remains staged and its retention limits. A session
+   reference alone is not a cross-machine recovery plan. Do not delete the
+   staged copy as part of handover; its owner controls cleanup.
+
+**Capability boundary:** this is a procedure, not a cloud connector or a
+background sync service. Worktrees' native `output-*` producer is direct,
+local and byte-based. It does not accept session paths or follow cloud
+reparse points. If no admitted provider can satisfy a required destination,
+report the gap. Never route around a refusal, change accounts or silently
+use Downloads. A separate provider's receipt cannot settle a pending
+native allocation; reconcile that through the original owner.
+
 ## Register custody without growing a destination ledger
 
 Use the existing allocation/resource owner when available. Register a coherent
