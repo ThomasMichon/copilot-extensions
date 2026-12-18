@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from .federation_freshness_store import SpokeCoverage
+from .federation_wire import SnapshotCompleteness
 
 SpokeStatus = Literal["connected", "stale", "disconnected"]
 StreamKey = tuple[str, str]
@@ -48,6 +49,7 @@ class SpokeRecord:
     session_cursors: dict[str, int] = field(default_factory=dict)
     live_cursors: dict[str, int] = field(default_factory=dict)
     coverage: SpokeCoverage = field(default_factory=SpokeCoverage)
+    collection_completeness: SnapshotCompleteness | None = None
 
     def to_summary(self) -> dict[str, Any]:
         return {
@@ -65,6 +67,11 @@ class SpokeRecord:
             "snapshot_received": self.last_snapshot_at is not None,
             "disconnected_at": self.disconnected_at,
             "capabilities": dict(self.capabilities),
+            **(
+                {"collection_completeness": self.collection_completeness.model_dump()}
+                if self.collection_completeness is not None
+                else {}
+            ),
             "counts": {
                 "agents": len(self.agents),
                 "worktrees": len(self.worktrees),

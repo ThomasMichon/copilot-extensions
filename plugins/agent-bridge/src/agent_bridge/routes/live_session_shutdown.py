@@ -180,6 +180,7 @@ def _emit_ended_and_drop(
     reason: str,
     exit_code: int | None,
     source: str,
+    registered_at: float | None = None,
 ) -> None:
     ended_seq: int | None = None
     store = getattr(request.app.state, "live_event_store", None)
@@ -205,6 +206,7 @@ def _emit_ended_and_drop(
             exit_code=exit_code,
             source=source,
             seq=ended_seq,
+            registered_at=registered_at,
         )
 
 
@@ -275,6 +277,7 @@ def finish_live_session(
                 reason=reason,
                 exit_code=exit_code,
                 source=source,
+                registered_at=row.get("registered_at"),
             )
         return {"ok": True, "session_id": target_sid, "ended": bool(deleted)}
 
@@ -298,6 +301,7 @@ def finish_live_session(
             reason=reason,
             exit_code=exit_code,
             source=source,
+            registered_at=exact_row.get("registered_at") if is_exact and exact_row else None,
         )
     return {"ok": True, "session_id": session_id, "ended": bool(deleted)}
 
