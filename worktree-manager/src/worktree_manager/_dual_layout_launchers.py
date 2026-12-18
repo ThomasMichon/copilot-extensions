@@ -8,7 +8,13 @@ import sys
 from pathlib import Path
 from typing import Literal
 
-from ._dual_layout_fs import COMPLETE_MARKER, LEASE_SCHEMA, check_ordinary_path, is_link_or_reparse_point
+from ._dual_layout_fs import (
+    AST_VALIDATION_HELPERS_SRC,
+    COMPLETE_MARKER,
+    LEASE_SCHEMA,
+    check_ordinary_path,
+    is_link_or_reparse_point,
+)
 
 PlatformKind = Literal["linux", "win32"]
 
@@ -368,80 +374,8 @@ def render_slot_runner(
         "    if not callable(obj):\n"
         '        raise RuntimeError(f"Console-script target {spec!r} is not callable")\n'
         "    return obj\n\n\n"
-        "def _is_main_guard(test: ast.expr) -> bool:\n"
-        "    if not isinstance(test, ast.Compare) or len(test.ops) != 1 or not isinstance(test.ops[0], ast.Eq) or len(test.comparators) != 1:\n"
-        "        return False\n"
-        "    left, right = test.left, test.comparators[0]\n"
-        '    return ((isinstance(left, ast.Name) and left.id == "__name__" and isinstance(right, ast.Constant) and right.value == "__main__") or (isinstance(right, ast.Name) and right.id == "__name__" and isinstance(left, ast.Constant) and left.value == "__main__"))\n\n\n'
-        "def _resolve_bound_target(func: ast.expr, bound: dict[str, object]):\n"
-        "    if isinstance(func, ast.Name) and func.id in bound:\n"
-        "        return func.id, bound[func.id]\n"
-        "    if isinstance(func, ast.Attribute):\n"
-        "        parts = [func.attr]\n"
-        "        cur = func.value\n"
-        "        while isinstance(cur, ast.Attribute):\n"
-        "            parts.append(cur.attr)\n"
-        "            cur = cur.value\n"
-        "        if isinstance(cur, ast.Name) and cur.id in bound:\n"
-        "            obj = bound[cur.id]\n"
-        "            for attr in reversed(parts):\n"
-        "                if not hasattr(obj, attr):\n"
-        '                    raise RuntimeError(f"Executable module target {cur.id}.{attr} is missing")\n'
-        "                obj = getattr(obj, attr)\n"
-        '            return ".".join([cur.id, *reversed(parts)]), obj\n'
-        "    return None\n\n\n"
-        "def _bind_local_assign(target: ast.expr, value: ast.expr | None, bound: dict[str, object]) -> None:\n"
-        "    if not isinstance(target, ast.Name):\n"
-        "        return\n"
-        "    if isinstance(value, ast.Lambda):\n"
-        "        bound[target.id] = lambda: None\n"
-        "    elif isinstance(value, (ast.Constant, ast.List, ast.Dict, ast.Set, ast.Tuple)):\n"
-        "        bound[target.id] = 0\n"
-        "    elif value is not None:\n"
-        "        resolved = _resolve_bound_target(value, bound)\n"
-        "        if resolved is not None:\n"
-        "            bound[target.id] = resolved[1]\n"
-        "        else:\n"
-        "            bound.pop(target.id, None)\n\n\n"
-        "def _validate_ast_stmts(stmts, bound: dict[str, object], import_name: str) -> None:\n"
-        "    for node in stmts:\n"
-        "        if isinstance(node, ast.Import):\n"
-        "            for alias in node.names:\n"
-        '                bound[alias.asname or alias.name.split(".")[0]] = importlib.import_module(alias.name)\n'
-        "        elif isinstance(node, ast.ImportFrom):\n"
-        "            lvl = node.level or 0\n"
-        '            im = importlib.import_module(("." * lvl) + (node.module or ""), package=import_name) if lvl else (importlib.import_module(node.module) if node.module else None)\n'
-        "            if im is None:\n"
-        "                continue\n"
-        "            for alias in node.names:\n"
-        '                if alias.name == "*":\n'
-        "                    continue\n"
-        '                bound[alias.asname or alias.name] = getattr(im, alias.name) if hasattr(im, alias.name) else importlib.import_module(f"{im.__name__}.{alias.name}")\n'
-        "        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):\n"
-        "            bound[node.name] = lambda: None\n"
-        "        elif isinstance(node, ast.Assign):\n"
-        "            for target in node.targets:\n"
-        "                _bind_local_assign(target, node.value, bound)\n"
-        "        elif isinstance(node, ast.AnnAssign):\n"
-        "            _bind_local_assign(node.target, node.value, bound)\n"
-        "        elif isinstance(node, ast.If) and _is_main_guard(node.test):\n"
-        "            _validate_ast_stmts(node.body, bound, import_name)\n"
-        "        elif isinstance(node, ast.Raise):\n"
-        "            exc = node.exc\n"
-        "            is_sys_exit = (isinstance(exc, ast.Call) and isinstance(exc.func, ast.Name) and exc.func.id == 'SystemExit') or (isinstance(exc, ast.Name) and exc.id == 'SystemExit')\n"
-        "            if not is_sys_exit:\n"
-        '                raise RuntimeError(f"Executable module fallback {import_name}.__main__ unconditionally raises at top level")\n'
-        "            if isinstance(exc, ast.Call) and exc.args and isinstance(exc.args[0], ast.Call):\n"
-        "                resolved = _resolve_bound_target(exc.args[0].func, bound)\n"
-        "                if resolved is not None and not callable(resolved[1]):\n"
-        '                    raise RuntimeError(f"Executable module fallback {import_name}.__main__ target {resolved[0]!r} is not callable")\n'
-        "        elif isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):\n"
-        "            call = node.value\n"
-        "            target_call = call.args[0] if (isinstance(call.func, ast.Attribute) and call.func.attr == 'exit' and call.args and isinstance(call.args[0], ast.Call)) else call\n"
-        "            resolved = _resolve_bound_target(target_call.func, bound)\n"
-        "            if resolved is not None and not callable(resolved[1]):\n"
-        '                raise RuntimeError(f"Executable module fallback {import_name}.__main__ target {resolved[0]!r} is not callable")\n\n\n'
-        "def _validate_main_module(import_name: str) -> None:\n"
+        + AST_VALIDATION_HELPERS_SRC
+        + "def _validate_main_module(import_name: str) -> None:\n"
         '    main_spec = importlib.util.find_spec(f"{import_name}.__main__")\n'
         "    if main_spec is None or main_spec.loader is None:\n"
         '        raise RuntimeError(f"Executable module fallback {import_name}.__main__ is missing")\n'
@@ -453,7 +387,7 @@ def render_slot_runner(
         '        raise RuntimeError(f"Executable module fallback {import_name}.__main__ origin is missing: {origin}")\n'
         '    tree = ast.parse(origin_path.read_text(encoding="utf-8"), filename=origin)\n'
         '    compile(tree, origin, "exec")\n'
-        "    _validate_ast_stmts(tree.body, {}, import_name)\n\n\n"
+        '    _validate_ast_block(tree.body, {}, pkg=import_name, label=f"Executable module fallback {import_name}.__main__", reject_top_raise=True)\n\n\n'
         "def main(argv: list[str] | None = None) -> object:\n"
         "    args = list(sys.argv[1:] if argv is None else argv)\n"
         "    slot = Path(__file__).resolve().parent.parent\n"
@@ -572,7 +506,60 @@ def render_stable_launcher(command: str) -> str:
         '        "stderr": _stream_handle(sys.stderr),\n'
         '        "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),\n'
         "    }\n\n\n"
-        "def _resolve_slot_command(slot_dir: Path, args: list[str]) -> list[str]:\n"
+        "def _parse_windows_cmd_wrapper(cand: Path, slot_dir: Path, args: list[str]) -> tuple[list[str], dict[str, str]] | None:\n"
+        "    try:\n"
+        '        text = cand.read_text(encoding="utf-8")\n'
+        "    except (OSError, UnicodeError):\n"
+        "        return None\n"
+        '    env_vars: dict[str, str] = {"SLOT_DIR": str(slot_dir).replace("/", "\\\\")}\n'
+        '    dp0 = str(cand.parent).replace("/", "\\\\") + "\\\\"\n'
+        "    exec_lines: list[str] = []\n"
+        "    for raw in text.splitlines():\n"
+        "        line = raw.strip()\n"
+        "        low = line.lower()\n"
+        '        if not line or low.startswith(("@echo", "echo off", "rem ", "setlocal", "endlocal", "exit /b")):\n'
+        "            continue\n"
+        '        m_set = re.match(r\'(?i)^set\\s+"([^"=\\r\\n]+)=([^"\\r\\n]*)"$\', line)\n'
+        "        if m_set:\n"
+        '            val = m_set.group(2).replace("%~dp0", dp0)\n'
+        "            for k, v in env_vars.items():\n"
+        '                val = re.sub(rf"(?i)%{re.escape(k)}%", v.replace("\\\\", "\\\\\\\\"), val)\n'
+        '            env_vars[m_set.group(1)] = str(Path(val).resolve()) if m_set.group(1).upper() == "SLOT_DIR" else val\n'
+        "            continue\n"
+        "        exec_lines.append(line)\n"
+        "    if len(exec_lines) != 1:\n"
+        "        return None\n"
+        '    cmd_line = exec_lines[0].replace("%~dp0", dp0)\n'
+        "    for k, v in env_vars.items():\n"
+        '        cmd_line = re.sub(rf"(?i)%{re.escape(k)}%", v.replace("\\\\", "\\\\\\\\"), cmd_line)\n'
+        '    if not re.search(r"(?:^|\\s)%\\*$", cmd_line) or any(ch in cmd_line for ch in ("&", "|", "<", ">")):\n'
+        "        return None\n"
+        '    prefix = re.sub(r"(?:^|\\s)%\\*$", "", cmd_line).strip()\n'
+        "    try:\n"
+        "        import shlex as _shlex\n"
+        '        tokens = [t[1:-1] if len(t) >= 2 and t[0] == \'"\' and t[-1] == \'"\' else t for t in _shlex.split(prefix, posix=False)]\n'
+        "    except ValueError:\n"
+        "        return None\n"
+        "    if not tokens:\n"
+        "        return None\n"
+        "    exe = Path(tokens[0])\n"
+        '    if exe.suffix.lower() != ".exe" or not exe.is_file() or _is_link(exe):\n'
+        "        return None\n"
+        '    return [str(exe), *tokens[1:], *args], {k: v for k, v in env_vars.items() if k.upper() != "SLOT_DIR"}\n\n\n'
+        "def _build_safe_cmd_invocation(cand: Path, args: list[str]) -> tuple[list[str] | str, dict[str, str]]:\n"
+        '    comspec = os.environ.get("ComSpec", "cmd.exe")\n'
+        '    if not any(any(ch in a for ch in \'&|<>^%"!\\r\\n\') for a in args):\n'
+        '        return [comspec, "/d", "/c", str(cand), *args], {}\n'
+        '    if any("\\r" in a or "\\n" in a for a in args):\n'
+        '        raise ValueError("Refusing newline in legacy batch wrapper argument")\n'
+        '    extra_env: dict[str, str] = {"_DL_CMD": str(cand)}\n'
+        "    refs: list[str] = []\n"
+        "    for idx, arg in enumerate(args):\n"
+        '        extra_env[f"_DL_A{idx}"] = arg\n'
+        '        refs.append(f\'"!_DL_A{idx}!"\')\n'
+        '    inner = \'"!_DL_CMD!" \' + " ".join(refs)\n'
+        '    return f\'"{comspec}" /d /v:on /c "{inner}"\', extra_env\n\n\n'
+        "def _resolve_slot_command(slot_dir: Path, args: list[str]) -> tuple[list[str] | str, dict[str, str]]:\n"
         '    is_win = sys.platform == "win32"\n'
         '    py_rel = ".venv/Scripts/python.exe" if is_win else ".venv/bin/python"\n'
         "    py_exe = slot_dir / py_rel\n"
@@ -585,7 +572,7 @@ def render_stable_launcher(command: str) -> str:
         "        and py_exe.is_file()\n"
         "        and not _is_link(py_exe)\n"
         "    ):\n"
-        '        return [str(py_exe), "-I", str(runner), *args]\n'
+        '        return [str(py_exe), "-I", str(runner), *args], {}\n'
         "    # Retained legacy versioned-runtime bootstrap acquires its own .retention-leases lease.\n"
         '    legacy_bootstrap = bootstrap_dir / "runtime_launcher.py"\n'
         "    if (\n"
@@ -602,7 +589,7 @@ def render_stable_launcher(command: str) -> str:
         "                and (not is_win or not _is_link(py_cand))\n"
         "                and py_cand.is_file()\n"
         "            ):\n"
-        '                return [str(py_cand), "-I", "-S", "-B", "-X", "utf8", str(legacy_bootstrap), "-m", _IMPORT_FALLBACK, *args]\n'
+        '                return [str(py_cand), "-I", "-S", "-B", "-X", "utf8", str(legacy_bootstrap), "-m", _IMPORT_FALLBACK, *args], {}\n'
         "    # Legacy incumbent fallback when current-selection has not been committed yet.\n"
         "    legacy_candidates = (\n"
         '        [slot_dir / ".venv/Scripts" / f"{_COMMAND}.exe", slot_dir / ".venv/Scripts" / f"{_COMMAND}.cmd",\n'
@@ -613,11 +600,14 @@ def render_stable_launcher(command: str) -> str:
         "    for cand in legacy_candidates:\n"
         "        if cand.is_file() and not _is_link(cand):\n"
         '            if is_win and cand.suffix.lower() in {".cmd", ".bat"}:\n'
-        '                return [os.environ.get("ComSpec", "cmd.exe"), "/d", "/c", str(cand), *args]\n'
-        "            return [str(cand), *args]\n"
+        "                direct = _parse_windows_cmd_wrapper(cand, slot_dir, args)\n"
+        "                if direct is not None:\n"
+        "                    return direct\n"
+        "                return _build_safe_cmd_invocation(cand, args)\n"
+        "            return [str(cand), *args], {}\n"
         "    for py_cand in (py_exe, slot_dir / ('Scripts/python.exe' if is_win else 'bin/python')):\n"
         "        if py_cand.is_file() and not _is_link(py_cand):\n"
-        '            return [str(py_cand), "-I", "-m", _IMPORT_FALLBACK, *args]\n'
+        '            return [str(py_cand), "-I", "-m", _IMPORT_FALLBACK, *args], {}\n'
         '    raise RuntimeError(f"Selected runtime slot has no runnable entrypoint: {slot_dir}")\n\n\n'
         "def main(argv: list[str] | None = None) -> int:\n"
         "    args = list(sys.argv[1:] if argv is None else argv)\n"
@@ -627,7 +617,8 @@ def render_stable_launcher(command: str) -> str:
         '    ops_stream = os.fdopen(ops_fd, "r+b", buffering=0)\n'
         "    lease_path = None\n"
         "    lease_stream = None\n"
-        "    cmd: list[str] = []\n"
+        "    cmd: list[str] | str = []\n"
+        "    extra_env: dict[str, str] = {}\n"
         "    try:\n"
         "        _os_lock(ops_stream, blocking=True)\n"
         "        slot_id = _read_selected_slot(root)\n"
@@ -635,7 +626,7 @@ def render_stable_launcher(command: str) -> str:
         "        slot_dir = versions_dir / slot_id\n"
         "        if _is_link(versions_dir) or _is_link(slot_dir) or not slot_dir.is_dir():\n"
         '            raise RuntimeError(f"Selected runtime slot is missing or invalid: {slot_dir}")\n'
-        "        cmd = _resolve_slot_command(slot_dir, args)\n"
+        "        cmd, extra_env = _resolve_slot_command(slot_dir, args)\n"
         "        leases_dir = root / _LEASES_DIR\n"
         "        leases_dir.mkdir(parents=True, exist_ok=True)\n"
         '        lease_path = leases_dir / f"{slot_id}-{os.getpid()}-{uuid.uuid4().hex[:8]}.lease"\n'
@@ -671,6 +662,7 @@ def render_stable_launcher(command: str) -> str:
         '        child_env.pop("__PYVENV_LAUNCHER__", None)\n'
         '        child_env["PYTHONNOUSERSITE"] = "1"\n'
         '        child_env["PYTHONUTF8"] = "1"\n'
+        "        child_env.update(extra_env)\n"
         "        proc = subprocess.run(cmd, env=child_env, check=False, **_windows_launch_kwargs())\n"
         "        return int(proc.returncode)\n"
         "    finally:\n"

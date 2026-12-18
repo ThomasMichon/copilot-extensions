@@ -21,6 +21,112 @@ LEASE_SCHEMA = "copilot-extensions.dual-layout-lease"
 COMPLETE_MARKER = ".install-complete.json"
 STAGE_SLOT_MARKER = ".slot-id"
 
+AST_VALIDATION_HELPERS_SRC = (
+    "def _is_main_guard(test: ast.expr) -> bool:\n"
+    "    if not isinstance(test, ast.Compare) or len(test.ops) != 1 or not isinstance(test.ops[0], ast.Eq) or len(test.comparators) != 1:\n"
+    "        return False\n"
+    "    left, right = test.left, test.comparators[0]\n"
+    "    return (\n"
+    '        (isinstance(left, ast.Name) and left.id == "__name__" and isinstance(right, ast.Constant) and right.value == "__main__")\n'
+    '        or (isinstance(right, ast.Name) and right.id == "__name__" and isinstance(left, ast.Constant) and left.value == "__main__")\n'
+    "    )\n\n\n"
+    "def _resolve_call_target(func: ast.expr, bound: dict[str, object], *, require_defined: bool = False, label: str = 'Entrypoint'):\n"
+    "    import builtins\n"
+    "    if isinstance(func, ast.Name):\n"
+    "        if func.id in bound:\n"
+    "            return func.id, bound[func.id]\n"
+    "        if func.id in builtins.__dict__:\n"
+    "            return func.id, builtins.__dict__[func.id]\n"
+    "        if require_defined:\n"
+    '            raise RuntimeError(f"{label} references undefined target {func.id!r}")\n'
+    "        return None\n"
+    "    if isinstance(func, ast.Attribute):\n"
+    "        parts = [func.attr]\n"
+    "        cur = func.value\n"
+    "        while isinstance(cur, ast.Attribute):\n"
+    "            parts.append(cur.attr)\n"
+    "            cur = cur.value\n"
+    "        if isinstance(cur, ast.Name):\n"
+    "            if cur.id in bound:\n"
+    "                obj = bound[cur.id]\n"
+    "            elif cur.id in builtins.__dict__:\n"
+    "                obj = builtins.__dict__[cur.id]\n"
+    "            elif require_defined:\n"
+    '                raise RuntimeError(f"{label} references undefined target {cur.id!r}")\n'
+    "            else:\n"
+    "                return None\n"
+    "            for attr in reversed(parts):\n"
+    "                if not hasattr(obj, attr):\n"
+    '                    raise RuntimeError(f"{label} target {cur.id}.{attr} is missing")\n'
+    "                obj = getattr(obj, attr)\n"
+    '            return ".".join([cur.id, *reversed(parts)]), obj\n'
+    "    return None\n\n\n"
+    "def _bind_local_assign(target: ast.expr, value: ast.expr | None, bound: dict[str, object]) -> None:\n"
+    "    if not isinstance(target, ast.Name):\n"
+    "        return\n"
+    "    if isinstance(value, ast.Lambda):\n"
+    "        bound[target.id] = lambda: None\n"
+    "    elif isinstance(value, (ast.Constant, ast.List, ast.Dict, ast.Set, ast.Tuple)):\n"
+    "        bound[target.id] = 0\n"
+    "    elif value is not None:\n"
+    "        resolved = _resolve_call_target(value, bound)\n"
+    "        if resolved is not None:\n"
+    "            bound[target.id] = resolved[1]\n"
+    "        else:\n"
+    "            bound.pop(target.id, None)\n\n\n"
+    "def _validate_ast_block(stmts, bound: dict[str, object], *, pkg: str | None, label: str, reject_top_raise: bool = False) -> None:\n"
+    "    for n in stmts:\n"
+    "        if isinstance(n, ast.Import):\n"
+    "            for a in n.names:\n"
+    "                mod = importlib.import_module(a.name)\n"
+    "                if a.asname:\n"
+    "                    bound[a.asname] = mod\n"
+    "                else:\n"
+    '                    root_name = a.name.split(".", 1)[0]\n'
+    "                    bound[root_name] = sys.modules[root_name]\n"
+    "        elif isinstance(n, ast.ImportFrom):\n"
+    "            lvl = n.level or 0\n"
+    '            im = importlib.import_module(("." * lvl) + (n.module or ""), package=pkg) if lvl else (importlib.import_module(n.module) if n.module else None)\n'
+    "            if im is None:\n"
+    "                continue\n"
+    "            for a in n.names:\n"
+    '                if a.name == "*":\n'
+    "                    continue\n"
+    '                bound[a.asname or a.name] = getattr(im, a.name) if hasattr(im, a.name) else importlib.import_module(f"{im.__name__}.{a.name}")\n'
+    "        elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):\n"
+    "            bound[n.name] = lambda: None\n"
+    "        elif isinstance(n, ast.Assign):\n"
+    "            for target in n.targets:\n"
+    "                _bind_local_assign(target, n.value, bound)\n"
+    "        elif isinstance(n, ast.AnnAssign):\n"
+    "            _bind_local_assign(n.target, n.value, bound)\n"
+    "        elif isinstance(n, ast.If) and _is_main_guard(n.test):\n"
+    "            _validate_ast_block(n.body, bound, pkg=pkg, label=label, reject_top_raise=reject_top_raise)\n"
+    "        elif isinstance(n, ast.Raise):\n"
+    "            exc = n.exc\n"
+    "            is_sys_exit = (\n"
+    "                isinstance(exc, ast.Call)\n"
+    "                and isinstance(exc.func, ast.Name)\n"
+    '                and exc.func.id == "SystemExit"\n'
+    '            ) or (isinstance(exc, ast.Name) and exc.id == "SystemExit")\n'
+    "            if reject_top_raise and not is_sys_exit:\n"
+    '                raise RuntimeError(f"{label} unconditionally raises at top level")\n'
+    "            if isinstance(exc, ast.Call) and exc.args and isinstance(exc.args[0], ast.Call):\n"
+    "                resolved = _resolve_call_target(exc.args[0].func, bound, require_defined=True, label=label)\n"
+    "                if resolved is not None and not callable(resolved[1]):\n"
+    '                    raise RuntimeError(f"{label} target {resolved[0]!r} is not callable")\n'
+    "        elif isinstance(n, ast.Expr) and isinstance(n.value, ast.Call):\n"
+    "            call = n.value\n"
+    "            outer = _resolve_call_target(call.func, bound, require_defined=True, label=label)\n"
+    "            if outer is not None and not callable(outer[1]):\n"
+    '                raise RuntimeError(f"{label} target {outer[0]!r} is not callable")\n'
+    '            is_exit_call = ((isinstance(call.func, ast.Attribute) and call.func.attr == "exit") or (isinstance(call.func, ast.Name) and call.func.id == "exit"))\n'
+    "            if is_exit_call and call.args and isinstance(call.args[0], ast.Call):\n"
+    "                inner = _resolve_call_target(call.args[0].func, bound, require_defined=True, label=label)\n"
+    "                if inner is not None and not callable(inner[1]):\n"
+    '                    raise RuntimeError(f"{label} target {inner[0]!r} is not callable")\n\n\n'
+)
+
 DEFAULT_IGNORE_DIRS: frozenset[str] = frozenset({
     ".git",
     ".venv",

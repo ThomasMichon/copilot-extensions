@@ -5247,6 +5247,241 @@ def test_unguarded_main_call_does_not_execute_during_replacement_or_legacy_rollb
         dual_layout.rollback_domain_runtime("agent-dispatch", rt_b, bin_b)
 
 
+# ── Review Round 15 regressions (Findings 1–3) ───────────────────────────
+
+
+def test_undefined_main_target_rejected_preserving_incumbent_in_replacement_and_rollback(
+    tmp_path: Path,
+) -> None:
+    """Round 15 Finding 1: an undefined target in `if __name__ == '__main__': main()` MUST fail
+    readiness in both dual-layout replacement (preserving incumbent) and legacy rollback."""
+    import hashlib as _hashlib
+    import json as _json
+
+    runtime_root = tmp_path / "runtime" / ".agent-dispatch"
+    bin_dir = tmp_path / "bin"
+    v1_src = tmp_path / "v1"
+    _make_package(v1_src, "apps/dispatch", name="agent-dispatch", version="1.0.0", marker="incumbent-v1")
+    r1 = dual_layout.replace_domain_runtime(v1_src, "agent-dispatch", runtime_root, bin_dir)
+
+    # Part A: Replacement with undefined `main()` MUST fail and preserve incumbent r1!
+    bad_v2 = tmp_path / "bad-v2"
+    pkg_bad = bad_v2 / "apps" / "dispatch"
+    (pkg_bad / "src" / "agent_dispatch").mkdir(parents=True)
+    (pkg_bad / "src" / "agent_dispatch" / "__init__.py").write_text("OK = True\n", encoding="utf-8")
+    (pkg_bad / "src" / "agent_dispatch" / "__main__.py").write_text(
+        "if __name__ == '__main__':\n"
+        "    main()\n",
+        encoding="utf-8",
+    )
+    (pkg_bad / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["hatchling"]\nbuild-backend = "hatchling.build"\n'
+        '[project]\nname = "agent-dispatch"\nversion = "2.0.0"\n'
+        '[tool.hatch.build.targets.wheel]\npackages = ["src/agent_dispatch"]\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="undefined target"):
+        dual_layout.replace_domain_runtime(bad_v2, "agent-dispatch", runtime_root, bin_dir)
+    assert dual_layout.read_selection(runtime_root).current_slot == r1.slot_id
+
+    # Part B: Legacy rollback with undefined `main()` MUST also fail and keep incumbent!
+    rt_b = tmp_path / "rt-b" / ".agent-dispatch"
+    bin_b = tmp_path / "bin-b"
+    legacy_slot_id = "1.0.0"
+    legacy_slot = rt_b / "versions" / legacy_slot_id
+
+    ok_v1 = tmp_path / "legacy-ok"
+    pkg_ok = ok_v1 / "plugins" / "agent-dispatch"
+    (pkg_ok / "src" / "agent_dispatch").mkdir(parents=True)
+    (pkg_ok / "src" / "agent_dispatch" / "__init__.py").write_text("OK = True\n", encoding="utf-8")
+    (pkg_ok / "src" / "agent_dispatch" / "__main__.py").write_text(
+        "def main() -> int:\n    return 0\n"
+        "if __name__ == '__main__':\n    main()\n",
+        encoding="utf-8",
+    )
+    (pkg_ok / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["hatchling"]\nbuild-backend = "hatchling.build"\n'
+        '[project]\nname = "agent-dispatch"\nversion = "1.0.0"\n'
+        '[tool.hatch.build.targets.wheel]\npackages = ["src/agent_dispatch"]\n',
+        encoding="utf-8",
+    )
+    resolved_v1 = dual_layout.resolve_domain_source(ok_v1, "agent-dispatch")
+    assert resolved_v1 is not None
+    _dual_layout_fs.copy_ordinary_tree(resolved_v1.path, legacy_slot)
+    _dual_layout_runtime.build_slot_runtime(
+        legacy_slot, resolved_v1, "agent-dispatch", _dual_layout_runtime.host_platform(),
+    )
+    shutil.rmtree(legacy_slot / ".runtime-bootstrap", ignore_errors=True)
+    for hook in (legacy_slot / ".venv").rglob("_dual_layout_slot_lease.*"):
+        hook.unlink()
+    if os.name == "nt":
+        (legacy_slot / ".venv" / "Scripts" / "agent-dispatch.cmd").unlink(missing_ok=True)
+    (legacy_slot / "pyproject.toml").unlink()
+    (legacy_slot / dual_layout.COMPLETE_MARKER).write_text(
+        _json.dumps({
+            "version": legacy_slot_id,
+            "completed_at": "2026-01-01T00:00:00Z",
+            "pid": os.getpid(),
+            "payload_hash": _hashlib.sha256(b"undef-legacy-1.0.0").hexdigest(),
+        }),
+        encoding="utf-8",
+    )
+    (rt_b / dual_layout.CURRENT_MARKER).write_text(f"{legacy_slot_id}\n", encoding="utf-8")
+
+    r2 = dual_layout.replace_domain_runtime(v1_src, "agent-dispatch", rt_b, bin_b)
+    installed_pkgs = list((legacy_slot / ".venv").rglob("site-packages/agent_dispatch"))
+    assert installed_pkgs
+    (installed_pkgs[0] / "__main__.py").write_text(
+        "if __name__ == '__main__':\n    main()\n", encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="undefined target"):
+        dual_layout.rollback_domain_runtime("agent-dispatch", rt_b, bin_b)
+    assert dual_layout.read_selection(rt_b).current_slot == r2.slot_id
+
+
+def test_dotted_import_pkg_cli_entrypoint_passes_replacement_and_legacy_rollback(
+    tmp_path: Path,
+) -> None:
+    """Round 15 Finding 2: `import pkg.cli; if __name__ == '__main__': pkg.cli.main()` MUST
+    bind `pkg` to the root package (not `pkg.cli`) so replacement and legacy rollback succeed."""
+    import hashlib as _hashlib
+    import json as _json
+
+    src = tmp_path / "src-dotted"
+    pkg = src / "apps" / "dispatch"
+    (pkg / "src" / "agent_dispatch").mkdir(parents=True)
+    (pkg / "src" / "agent_dispatch" / "__init__.py").write_text("PACKAGE_OK = True\n", encoding="utf-8")
+    (pkg / "src" / "agent_dispatch" / "cli.py").write_text(
+        'def main() -> int:\n    print("dotted-import-ok")\n    return 0\n', encoding="utf-8",
+    )
+    (pkg / "src" / "agent_dispatch" / "__main__.py").write_text(
+        "import agent_dispatch.cli\n"
+        "if __name__ == '__main__':\n"
+        "    raise SystemExit(agent_dispatch.cli.main())\n",
+        encoding="utf-8",
+    )
+    (pkg / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["hatchling"]\nbuild-backend = "hatchling.build"\n'
+        '[project]\nname = "agent-dispatch"\nversion = "1.0.0"\n'
+        '[tool.hatch.build.targets.wheel]\npackages = ["src/agent_dispatch"]\n',
+        encoding="utf-8",
+    )
+
+    # Part A: Dual-layout replacement succeeds and runs cleanly.
+    rt_a = tmp_path / "rt-a" / ".agent-dispatch"
+    bin_a = tmp_path / "bin-a"
+    res_a = dual_layout.replace_domain_runtime(src, "agent-dispatch", rt_a, bin_a)
+    assert dual_layout.slot_is_complete(rt_a, res_a.slot_id)
+    proc_a = _run_host_binstub(bin_a, "agent-dispatch")
+    assert proc_a.returncode == 0, proc_a.stderr
+    assert "dotted-import-ok" in proc_a.stdout
+
+    # Part B: Legacy rollback also validates dotted import cleanly!
+    rt_b = tmp_path / "rt-b" / ".agent-dispatch"
+    bin_b = tmp_path / "bin-b"
+    legacy_slot_id = "1.0.0"
+    legacy_slot = rt_b / "versions" / legacy_slot_id
+    resolved = dual_layout.resolve_domain_source(src, "agent-dispatch")
+    assert resolved is not None
+    _dual_layout_fs.copy_ordinary_tree(resolved.path, legacy_slot)
+    _dual_layout_runtime.build_slot_runtime(
+        legacy_slot, resolved, "agent-dispatch", _dual_layout_runtime.host_platform(),
+    )
+    shutil.rmtree(legacy_slot / ".runtime-bootstrap", ignore_errors=True)
+    for hook in (legacy_slot / ".venv").rglob("_dual_layout_slot_lease.*"):
+        hook.unlink()
+    if os.name == "nt":
+        (legacy_slot / ".venv" / "Scripts" / "agent-dispatch.cmd").unlink(missing_ok=True)
+    (legacy_slot / "pyproject.toml").unlink()
+    (legacy_slot / dual_layout.COMPLETE_MARKER).write_text(
+        _json.dumps({
+            "version": legacy_slot_id,
+            "completed_at": "2026-01-01T00:00:00Z",
+            "pid": os.getpid(),
+            "payload_hash": _hashlib.sha256(b"dotted-legacy-1.0.0").hexdigest(),
+        }),
+        encoding="utf-8",
+    )
+    (rt_b / dual_layout.CURRENT_MARKER).write_text(f"{legacy_slot_id}\n", encoding="utf-8")
+
+    v2_src = tmp_path / "v2-src"
+    _make_package(v2_src, "apps/dispatch", name="agent-dispatch", version="2.0.0", marker="v2")
+    dual_layout.replace_domain_runtime(v2_src, "agent-dispatch", rt_b, bin_b)
+    rolled = dual_layout.rollback_domain_runtime("agent-dispatch", rt_b, bin_b)
+    assert rolled.restored_slot == legacy_slot_id
+
+
+def test_legacy_windows_cmd_wrapper_preserves_literal_metacharacter_and_env_argv(
+    tmp_path: Path,
+) -> None:
+    """Round 15 Finding 3: invoking a legacy Windows `.cmd` wrapper via `.runtime-launcher.py`
+    MUST preserve literal argv (including `a&echo INJECTED` and `%TEMP%`) without command
+    injection or environment-variable expansion."""
+    import json as _json
+
+    runtime_root = tmp_path / "runtime" / ".agent-dispatch"
+    runtime_root.mkdir(parents=True)
+    launcher = runtime_root / dual_layout.LAUNCHER_SCRIPT
+    launcher.write_text(_dual_layout_runtime.render_stable_launcher("agent-dispatch"), encoding="utf-8")
+
+    if os.name != "nt":
+        # On non-Windows hosts, verify the rendered launcher includes safe wrapper parsing & transport.
+        text = launcher.read_text(encoding="utf-8")
+        assert "_parse_windows_cmd_wrapper" in text and "_build_safe_cmd_invocation" in text
+        return
+
+    from worktree_manager import _dual_layout_deps
+
+    # Case 1: Legacy `.cmd` wrapper delegating `%*` to a Python executable -> direct CreateProcess!
+    slot1 = runtime_root / "versions" / "1.0.0-cmd-direct"
+    ep1 = slot1 / ".venv" / "Scripts" / "agent-dispatch.cmd"
+    ep1.parent.mkdir(parents=True)
+    helper1 = slot1 / "dump_argv.py"
+    helper1.write_text("import json, sys\nprint(json.dumps(sys.argv[1:]))\n", encoding="utf-8")
+    ep1.write_text(
+        "@echo off\r\n"
+        "setlocal\r\n"
+        'set "PYTHONUTF8=1"\r\n'
+        f'"{sys.executable}" -I "{helper1}" %*\r\n',
+        encoding="utf-8",
+    )
+    (runtime_root / dual_layout.SELECTION_MARKER).write_text(
+        "CURRENT_SLOT=1.0.0-cmd-direct\nROLLBACK_SLOT=\n", encoding="utf-8",
+    )
+    evil_args = ["a&echo INJECTED", "%TEMP%", "hello world", "a|b>c<d^e", "!BANG!"]
+    env = _dual_layout_deps.clean_subprocess_env()
+    env["BANG"] = "WRONG_EXPANSION"
+    proc1 = subprocess.run(
+        [sys.executable, "-I", str(launcher), *evil_args],
+        capture_output=True, text=True, timeout=60, env=env, check=False,
+    )
+    assert proc1.returncode == 0, f"stdout={proc1.stdout!r} stderr={proc1.stderr!r}"
+    assert "INJECTED" not in proc1.stdout.replace("a&echo INJECTED", "")
+    assert _json.loads(proc1.stdout.strip().splitlines()[-1]) == evil_args
+
+    # Case 2: Multi-statement pure-batch `.cmd` wrapper -> safe env/delayed-expansion transport!
+    slot2 = runtime_root / "versions" / "1.0.0-cmd-batch"
+    ep2 = slot2 / ".venv" / "Scripts" / "agent-dispatch.cmd"
+    ep2.parent.mkdir(parents=True)
+    ep2.write_text(
+        "@echo off\r\n"
+        "echo pre-step>nul\r\n"
+        f'"{sys.executable}" -I "{helper1}" %*\r\n',
+        encoding="utf-8",
+    )
+    (runtime_root / dual_layout.SELECTION_MARKER).write_text(
+        "CURRENT_SLOT=1.0.0-cmd-batch\nROLLBACK_SLOT=\n", encoding="utf-8",
+    )
+    batch_args = ["a&echo INJECTED", "%TEMP%", "hello world"]
+    proc2 = subprocess.run(
+        [sys.executable, "-I", str(launcher), *batch_args],
+        capture_output=True, text=True, timeout=60, env=env, check=False,
+    )
+    assert proc2.returncode == 0, f"stdout={proc2.stdout!r} stderr={proc2.stderr!r}"
+    assert _json.loads(proc2.stdout.strip().splitlines()[-1]) == batch_args
+
+
+
 
 
 
