@@ -5638,6 +5638,176 @@ def test_readiness_probe_succeeds_under_percent_fleet_dir_with_poisoned_env(
     assert "probe-pct-ok:1.0.0" in proc.stdout
 
 
+# ── Review Round 17 regressions (Findings 1–2) ───────────────────────────
+
+
+def test_in_package_dist_wheel_retained_in_closure_digest_and_frozen_staging(
+    tmp_path: Path,
+) -> None:
+    """Round 17 Finding 1: an explicitly referenced wheel inside a package's `dist/` (or
+    `build/`) directory MUST be retained in the dependency closure, included in `source_digest`,
+    and installed during frozen staging — and modifying its bytes MUST change `source_digest`."""
+    repo = tmp_path / "repo-dist-whl"
+    app = repo / "apps" / "dispatch"
+    whl_path = app / "dist" / "dist_embedded_lib-0.1.0-py3-none-any.whl"
+    _write_valid_wheel_with_metadata(
+        whl_path,
+        dist_name="dist-embedded-lib",
+        pkg_name="dist_embedded_lib",
+        version="0.1.0",
+        body='VAL = "dist-v1"\n',
+    )
+    (app / "src" / "agent_dispatch").mkdir(parents=True)
+    (app / "src" / "agent_dispatch" / "__init__.py").write_text(
+        "import dist_embedded_lib\n"
+        "def main() -> int:\n"
+        '    print(f"dist-whl:{dist_embedded_lib.VAL}")\n'
+        "    return 0\n",
+        encoding="utf-8",
+    )
+    (app / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["hatchling"]\nbuild-backend = "hatchling.build"\n'
+        '[project]\nname = "agent-dispatch"\nversion = "1.0.0"\n'
+        'dependencies = ["dist-embedded-lib"]\n'
+        '[project.scripts]\nagent-dispatch = "agent_dispatch:main"\n'
+        "[tool.uv.sources]\n"
+        'dist-embedded-lib = { path = "dist/dist_embedded_lib-0.1.0-py3-none-any.whl" }\n'
+        '[tool.hatch.build.targets.wheel]\npackages = ["src/agent_dispatch"]\n',
+        encoding="utf-8",
+    )
+
+    rt = tmp_path / "rt" / ".agent-dispatch"
+    bin_dir = tmp_path / "bin"
+    res1 = dual_layout.replace_domain_runtime(repo, "agent-dispatch", rt, bin_dir)
+    assert dual_layout.slot_is_complete(rt, res1.slot_id)
+    proc1 = _run_host_binstub(bin_dir, "agent-dispatch")
+    assert proc1.returncode == 0, proc1.stderr
+    assert "dist-whl:dist-v1" in proc1.stdout
+
+    # Modifying ONLY the wheel inside dist/ MUST change source_digest and build a new slot!
+    _write_valid_wheel_with_metadata(
+        whl_path,
+        dist_name="dist-embedded-lib",
+        pkg_name="dist_embedded_lib",
+        version="0.1.0",
+        body='VAL = "dist-v2"\n',
+    )
+    res2 = dual_layout.replace_domain_runtime(repo, "agent-dispatch", rt, bin_dir)
+    assert res2.source_digest != res1.source_digest
+    assert res2.slot_id != res1.slot_id
+    proc2 = _run_host_binstub(bin_dir, "agent-dispatch")
+    assert proc2.returncode == 0, proc2.stderr
+    assert "dist-whl:dist-v2" in proc2.stdout
+
+
+def test_conditional_platform_and_try_import_bindings_pass_replacement_and_legacy_rollback(
+    tmp_path: Path,
+) -> None:
+    """Round 17 Finding 2: module-only packages binding `main` via a platform-conditional
+    `if sys.platform == ...: ... else: ...` or `try: ... except ImportError: ...` MUST pass
+    readiness in both dual-layout replacement and legacy rollback without executing the CLI."""
+    import hashlib as _hashlib
+    import json as _json
+
+    sentinel = tmp_path / "cond-main-ran.sentinel"
+    active_mod = "win_cli" if sys.platform == "win32" else "posix_cli"
+
+    # Part A: Platform-conditional `if sys.platform == 'win32': ... else: ...` (only active mod exists!).
+    src_plat = tmp_path / "src-plat"
+    pkg_plat = src_plat / "apps" / "dispatch"
+    (pkg_plat / "src" / "agent_dispatch").mkdir(parents=True)
+    (pkg_plat / "src" / "agent_dispatch" / "__init__.py").write_text("OK = True\n", encoding="utf-8")
+    (pkg_plat / "src" / "agent_dispatch" / f"{active_mod}.py").write_text(
+        "from pathlib import Path\n"
+        f"SENTINEL = Path({str(sentinel)!r})\n"
+        "def main() -> int:\n"
+        "    SENTINEL.write_text('RAN', encoding='utf-8')\n"
+        f'    print("plat-cond-ok:{active_mod}")\n'
+        "    return 0\n",
+        encoding="utf-8",
+    )
+    (pkg_plat / "src" / "agent_dispatch" / "__main__.py").write_text(
+        "import sys\n"
+        "if sys.platform == 'win32':\n"
+        "    from agent_dispatch.win_cli import main\n"
+        "else:\n"
+        "    from agent_dispatch.posix_cli import main\n"
+        "if __name__ == '__main__':\n"
+        "    raise SystemExit(main())\n",
+        encoding="utf-8",
+    )
+    (pkg_plat / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["hatchling"]\nbuild-backend = "hatchling.build"\n'
+        '[project]\nname = "agent-dispatch"\nversion = "1.0.0"\n'
+        '[tool.hatch.build.targets.wheel]\npackages = ["src/agent_dispatch"]\n',
+        encoding="utf-8",
+    )
+
+    rt_a = tmp_path / "rt-a" / ".agent-dispatch"
+    bin_a = tmp_path / "bin-a"
+    res_a = dual_layout.replace_domain_runtime(src_plat, "agent-dispatch", rt_a, bin_a)
+    assert dual_layout.slot_is_complete(rt_a, res_a.slot_id)
+    assert not sentinel.exists(), "conditional probe executed main()"
+    proc_a = _run_host_binstub(bin_a, "agent-dispatch")
+    assert proc_a.returncode == 0, proc_a.stderr
+    assert f"plat-cond-ok:{active_mod}" in proc_a.stdout
+    assert sentinel.is_file()
+    sentinel.unlink()
+
+    # Part B: Legacy rollback with both platform-conditional and try/except ImportError bindings!
+    rt_b = tmp_path / "rt-b" / ".agent-dispatch"
+    bin_b = tmp_path / "bin-b"
+    legacy_slot_id = "1.0.0"
+    legacy_slot = rt_b / "versions" / legacy_slot_id
+    resolved = dual_layout.resolve_domain_source(src_plat, "agent-dispatch")
+    assert resolved is not None
+    _dual_layout_fs.copy_ordinary_tree(resolved.path, legacy_slot)
+    _dual_layout_runtime.build_slot_runtime(
+        legacy_slot, resolved, "agent-dispatch", _dual_layout_runtime.host_platform(),
+    )
+    shutil.rmtree(legacy_slot / ".runtime-bootstrap", ignore_errors=True)
+    for hook in (legacy_slot / ".venv").rglob("_dual_layout_slot_lease.*"):
+        hook.unlink()
+    if os.name == "nt":
+        (legacy_slot / ".venv" / "Scripts" / "agent-dispatch.cmd").unlink(missing_ok=True)
+    (legacy_slot / "pyproject.toml").unlink()
+    (legacy_slot / dual_layout.COMPLETE_MARKER).write_text(
+        _json.dumps({
+            "version": legacy_slot_id,
+            "completed_at": "2026-01-01T00:00:00Z",
+            "pid": os.getpid(),
+            "payload_hash": _hashlib.sha256(b"cond-legacy-1.0.0").hexdigest(),
+        }),
+        encoding="utf-8",
+    )
+    (rt_b / dual_layout.CURRENT_MARKER).write_text(f"{legacy_slot_id}\n", encoding="utf-8")
+
+    v2_src = tmp_path / "v2-src"
+    _make_package(v2_src, "apps/dispatch", name="agent-dispatch", version="2.0.0", marker="v2")
+    dual_layout.replace_domain_runtime(v2_src, "agent-dispatch", rt_b, bin_b)
+    rolled = dual_layout.rollback_domain_runtime("agent-dispatch", rt_b, bin_b)
+    assert rolled.restored_slot == legacy_slot_id
+    assert not sentinel.exists(), "legacy rollback conditional probe executed main()"
+
+    # Also verify `try: ... except ImportError: ...` conditional binding!
+    installed_pkgs = list((legacy_slot / ".venv").rglob("site-packages/agent_dispatch"))
+    assert installed_pkgs
+    (installed_pkgs[0] / "__main__.py").write_text(
+        "try:\n"
+        "    from agent_dispatch.nonexistent_fast_cli import main\n"
+        "except ImportError:\n"
+        f"    from agent_dispatch.{active_mod} import main\n"
+        "if __name__ == '__main__':\n"
+        "    raise SystemExit(main())\n",
+        encoding="utf-8",
+    )
+    dual_layout.replace_domain_runtime(v2_src, "agent-dispatch", rt_b, bin_b)
+    rolled_try = dual_layout.rollback_domain_runtime("agent-dispatch", rt_b, bin_b)
+    assert rolled_try.restored_slot == legacy_slot_id
+    assert not sentinel.exists()
+
+
+
 
 
 

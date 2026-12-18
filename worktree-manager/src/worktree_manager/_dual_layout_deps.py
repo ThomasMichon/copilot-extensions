@@ -166,7 +166,7 @@ def collect_local_dependency_closure(
                 visited.add(cand_resolved)
                 if is_pkg:
                     queue.append(cand_resolved)
-                if cand_resolved != pkg_resolved and pkg_resolved not in cand_resolved.parents:
+                if is_whl or (cand_resolved != pkg_resolved and pkg_resolved not in cand_resolved.parents):
                     rel_key = cand_resolved.relative_to(boundary_resolved).as_posix()
                     external[rel_key] = cand_resolved
 
@@ -649,6 +649,7 @@ def install_into_venv(
                 ctx_primary,
                 ignore_dir_names=DEFAULT_IGNORE_DIRS | {".local-deps", ".runtime-bootstrap"},
                 ignore_suffixes=DEFAULT_IGNORE_SUFFIXES,
+                dirs_exist_ok=True,
             )
             ctx_local_dirs, ctx_local_wheels = _materialize_build_closure(
                 build_root, ctx_primary, staged_closure,
