@@ -72,19 +72,67 @@ def _walk_relative_ordinary(base: Path, raw_path: str, *, boundary: Path) -> Pat
     return current
 
 
+def _discover_inherited_uv_config(
+    package_dir: Path, *, boundary: Path,
+) -> tuple[str, Path] | None:
+    """Return ``(rel_posix_from_boundary, resolved_path)`` for an inherited ancestor UV config.
+
+    Mirrors ``installer_dependency_config.config_inputs()``: walks upward from
+    ``package_dir`` to ``boundary`` (inclusive) stopping at the first ``uv.toml``
+    or ``pyproject.toml`` containing ``[tool.uv]``. Returns ``None`` when
+    ``package_dir`` itself owns the nearest config (already copied with the app)
+    or when no ancestor config exists within ``boundary``.
+    """
+    pkg_resolved = package_dir.resolve()
+    boundary_resolved = boundary.resolve()
+    if pkg_resolved == boundary_resolved or boundary_resolved not in pkg_resolved.parents:
+        return None
+    current = pkg_resolved
+    while True:
+        uv_toml = current / "uv.toml"
+        if uv_toml.exists() or is_link_or_reparse_point(uv_toml):
+            check_ordinary_path(uv_toml, root=boundary_resolved)
+            if uv_toml.is_file():
+                if current == pkg_resolved:
+                    return None
+                resolved = uv_toml.resolve()
+                return resolved.relative_to(boundary_resolved).as_posix(), resolved
+        manifest = current / "pyproject.toml"
+        if manifest.exists() or is_link_or_reparse_point(manifest):
+            check_ordinary_path(manifest, root=boundary_resolved)
+            if manifest.is_file():
+                data: dict[str, Any] = tomllib.loads(manifest.read_text(encoding="utf-8"))
+                tool = data.get("tool")
+                if isinstance(tool, dict) and "uv" in tool:
+                    if current == pkg_resolved:
+                        return None
+                    resolved = manifest.resolve()
+                    return resolved.relative_to(boundary_resolved).as_posix(), resolved
+        if current == boundary_resolved:
+            break
+        current = current.parent
+    return None
+
+
 def collect_local_dependency_closure(
     package_dir: Path, *, boundary: Path,
 ) -> tuple[tuple[str, Path], ...]:
-    """Discover external local ``[tool.uv.sources]`` dependencies under ``boundary``.
+    """Discover external local ``[tool.uv.sources]`` dependencies and inherited UV config under ``boundary``.
 
     Returns canonically sorted ``(rel_posix_from_boundary, resolved_path)`` pairs
-    for local package directories and wheels outside ``package_dir`` itself.
+    for local package directories, wheels, and inherited ancestor UV configuration
+    files outside ``package_dir`` itself.
     """
     pkg_resolved = package_dir.resolve()
     boundary_resolved = boundary.resolve()
     queue: list[Path] = [pkg_resolved]
     visited: set[Path] = {pkg_resolved}
     external: dict[str, Path] = {}
+
+    inherited_cfg = _discover_inherited_uv_config(pkg_resolved, boundary=boundary_resolved)
+    if inherited_cfg is not None:
+        cfg_rel, cfg_path = inherited_cfg
+        external[cfg_rel] = cfg_path
 
     while queue:
         current = queue.pop(0)
@@ -129,7 +177,7 @@ def stage_local_dependencies(
     staging_dir: Path,
     external_deps: tuple[tuple[str, Path], ...],
 ) -> tuple[tuple[str, Path], ...]:
-    """Copy admitted external local dependencies into ``staging_dir/.local-deps``.
+    """Copy admitted external local dependencies and inherited config into ``staging_dir/.local-deps``.
 
     Wheels are placed inside uniquely named subdirectories (``w<index>/<wheel.name>``)
     so their PEP 427 basenames remain intact.
@@ -146,6 +194,11 @@ def stage_local_dependencies(
             staged_whl.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(dep_path, staged_whl)
             staged.append((rel_key, staged_whl))
+        elif dep_path.is_file():
+            staged_file = local_deps_dir / f"f{index}" / dep_path.name
+            staged_file.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(dep_path, staged_file)
+            staged.append((rel_key, staged_file))
         elif dep_path.is_dir():
             staged_dir = local_deps_dir / f"d{index}-{dep_path.name}"
             copy_ordinary_tree(dep_path, staged_dir)
@@ -453,7 +506,7 @@ def _run_governed_build_install(
         wheel_info_by_path = inspect_local_wheels(
             ctx_local_wheels, wheel_inputs=wheel_inputs, deadline=deadline,
         )
-        projects, active_wheels, unclosed_reqs, project_requested_extras, wheel_requested_extras = (
+        projects, active_wheel_infos, unclosed_reqs, project_requested_extras, wheel_requested_extras = (
             collect_projects_and_validate_graph(
                 [ctx_primary, *ctx_local_dirs],
                 wheel_info_by_path,
@@ -465,16 +518,16 @@ def _run_governed_build_install(
         omitted_requires = rewrite_manifests_for_closed_wheels(
             [ctx_primary, *ctx_local_dirs],
             wheel_info_by_path,
-            active_wheels=active_wheels,
+            active_wheels=set(active_wheel_infos),
             target_env=target_env,
             build_root=build_root,
             policy=policy,
         )
-        for info in wheel_info_by_path.values():
-            if info.dist_name in active_wheels:
-                archives[info.path.name] = info.path
-                expected[info.path.name] = info.digest
-                active_wheel_infos[info.dist_name] = info
+        for info in active_wheel_infos.values():
+            if info.path.name in archives:
+                raise RuntimeError(f"Duplicate active local wheel filename in closure: {info.path.name}")
+            archives[info.path.name] = info.path
+            expected[info.path.name] = info.digest
 
     trusted_roots = tuple(sorted({
         ctx_primary.resolve(),

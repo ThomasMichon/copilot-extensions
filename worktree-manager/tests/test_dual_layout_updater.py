@@ -3555,4 +3555,217 @@ def test_inactive_platform_marker_wheel_preserves_requirement_for_index_fallback
     assert "fallback:fallback-index-1.5.0" in proc.stdout
 
 
+def test_platform_split_wheels_install_active_marker_and_reject_simultaneous_conflict(
+    tmp_path: Path,
+) -> None:
+    """Mutually exclusive platform wheels for the same distribution in [tool.uv.sources]
+    MUST install the active platform's wheel cleanly, while simultaneously active wheels
+    for the same distribution MUST still fail closed."""
+    dist_name = "round8-platform-wheel"
+    pkg_name = "round8_platform_wheel"
+    active_marker = "sys_platform == 'win32'" if sys.platform == "win32" else "sys_platform == 'linux'"
+    inactive_marker = "sys_platform == 'linux'" if sys.platform == "win32" else "sys_platform == 'win32'"
+
+    repo = tmp_path / "repo-split"
+    app = repo / "apps" / "dispatch"
+    whl_win = f"{pkg_name}-1.0.0-py3-none-any.whl"
+    whl_lin = f"{pkg_name}-2.0.0-py3-none-any.whl"
+    _write_valid_wheel_with_metadata(
+        app / "vendor" / "win" / whl_win,
+        dist_name=dist_name,
+        pkg_name=pkg_name,
+        version="1.0.0",
+        body='PLATFORM_TAG = "win32-wheel-1.0.0"\n',
+    )
+    _write_valid_wheel_with_metadata(
+        app / "vendor" / "linux" / whl_lin,
+        dist_name=dist_name,
+        pkg_name=pkg_name,
+        version="2.0.0",
+        body='PLATFORM_TAG = "linux-wheel-2.0.0"\n',
+    )
+    (app / "src" / "agent_dispatch").mkdir(parents=True)
+    (app / "src" / "agent_dispatch" / "__init__.py").write_text(
+        f"import {pkg_name}\n"
+        "def main() -> int:\n"
+        f'    print(f"selected:{{{pkg_name}.PLATFORM_TAG}}")\n'
+        "    return 0\n",
+        encoding="utf-8",
+    )
+    (app / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["hatchling"]\nbuild-backend = "hatchling.build"\n'
+        '[project]\nname = "agent-dispatch"\nversion = "1.0.0"\n'
+        f'dependencies = ["{dist_name}>=1.0"]\n'
+        '[project.scripts]\nagent-dispatch = "agent_dispatch:main"\n'
+        "[tool.uv.sources]\n"
+        f"{dist_name} = [\n"
+        f'  {{ path = "vendor/win/{whl_win}", marker = "sys_platform == \'win32\'" }},\n'
+        f'  {{ path = "vendor/linux/{whl_lin}", marker = "sys_platform == \'linux\'" }},\n'
+        "]\n"
+        '[tool.hatch.build.targets.wheel]\npackages = ["src/agent_dispatch"]\n',
+        encoding="utf-8",
+    )
+
+    rt_ok = tmp_path / "rt-split" / ".agent-dispatch"
+    bin_ok = tmp_path / "bin-split"
+    res = dual_layout.replace_domain_runtime(repo, "agent-dispatch", rt_ok, bin_ok)
+    assert dual_layout.slot_is_complete(rt_ok, res.slot_id)
+    receipt = dual_layout.read_slot_receipt(res.slot)
+    assert receipt is not None
+    proc = subprocess.run(
+        [str(res.slot / str(receipt["python_relpath"])), "-I", str(res.slot / str(receipt["runner_relpath"]))],
+        capture_output=True, text=True, timeout=60, check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    expected_tag = "win32-wheel-1.0.0" if sys.platform == "win32" else "linux-wheel-2.0.0"
+    assert f"selected:{expected_tag}" in proc.stdout
+
+    # Part B: Two simultaneously active wheels for the same distribution MUST be rejected!
+    repo_conflict = tmp_path / "repo-conflict"
+    app_c = repo_conflict / "apps" / "dispatch"
+    _write_valid_wheel_with_metadata(
+        app_c / "vendor" / "a" / whl_win,
+        dist_name=dist_name,
+        pkg_name=pkg_name,
+        version="1.0.0",
+        body='PLATFORM_TAG = "dup-a"\n',
+    )
+    _write_valid_wheel_with_metadata(
+        app_c / "vendor" / "b" / whl_lin,
+        dist_name=dist_name,
+        pkg_name=pkg_name,
+        version="2.0.0",
+        body='PLATFORM_TAG = "dup-b"\n',
+    )
+    (app_c / "src" / "agent_dispatch").mkdir(parents=True)
+    (app_c / "src" / "agent_dispatch" / "__init__.py").write_text(
+        "def main() -> int:\n    return 0\n", encoding="utf-8",
+    )
+    (app_c / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["hatchling"]\nbuild-backend = "hatchling.build"\n'
+        '[project]\nname = "agent-dispatch"\nversion = "1.0.0"\n'
+        f'dependencies = ["{dist_name}>=1.0"]\n'
+        '[project.scripts]\nagent-dispatch = "agent_dispatch:main"\n'
+        "[tool.uv.sources]\n"
+        f"{dist_name} = [\n"
+        f'  {{ path = "vendor/a/{whl_win}", marker = "{active_marker}" }},\n'
+        f'  {{ path = "vendor/b/{whl_lin}" }},\n'
+        f'  {{ path = "vendor/b/{whl_lin}", marker = "{inactive_marker}" }},\n'
+        "]\n"
+        '[tool.hatch.build.targets.wheel]\npackages = ["src/agent_dispatch"]\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="Duplicate active local wheel distribution"):
+        dual_layout.replace_domain_runtime(
+            repo_conflict, "agent-dispatch", tmp_path / "rt-conflict" / ".agent-dispatch", tmp_path / "bin-conflict",
+        )
+
+
+def test_inherited_source_root_uv_toml_preserved_through_slot_construction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An app inheriting source_root/uv.toml MUST retain that configuration through staging
+    and build-context installation so installer_dependency_config.config_inputs() discovers it,
+    while an app's own uv.toml retains precedence."""
+    from worktree_manager import _dual_layout_deps
+
+    empty_cfg = tmp_path / "empty-user-cfg"
+    empty_cfg.mkdir(parents=True)
+    monkeypatch.setenv("APPDATA", str(empty_cfg))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(empty_cfg))
+
+    repo = tmp_path / "repo"
+    repo.mkdir(parents=True)
+    (repo / "uv.toml").write_text(
+        'exclude-newer = "14 days"\n'
+        "system-certs = true\n",
+        encoding="utf-8",
+    )
+    app = repo / "apps" / "dispatch"
+    (app / "src" / "agent_dispatch").mkdir(parents=True)
+    (app / "src" / "agent_dispatch" / "__init__.py").write_text(
+        'def main() -> int:\n    print("inherited-uv-ok")\n    return 0\n',
+        encoding="utf-8",
+    )
+    (app / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["hatchling"]\nbuild-backend = "hatchling.build"\n'
+        '[project]\nname = "agent-dispatch"\nversion = "1.0.0"\n'
+        '[project.scripts]\nagent-dispatch = "agent_dispatch:main"\n'
+        '[tool.hatch.build.targets.wheel]\npackages = ["src/agent_dispatch"]\n',
+        encoding="utf-8",
+    )
+
+    real_policy = _dual_layout_deps.load_installer_dependency_policy()
+    observed_argv: list[str] = []
+    observed_config: dict[str, Any] = {}
+
+    class _InspectingPolicyProxy:
+        def __getattr__(self, name: str) -> Any:
+            return getattr(real_policy, name)
+
+        def run_uv_install(self, uv: str, args: list[str], **kwargs: Any) -> Any:
+            cwd = Path(kwargs["cwd"])
+            env = kwargs.get("env")
+            trusted = kwargs.get("trusted_source_roots", ())
+            with real_policy.retain_uv_install(
+                uv,
+                args,
+                env=env,
+                cwd=cwd,
+                trusted_source_roots=trusted,
+                non_editable=bool(kwargs.get("non_editable", False)),
+            ) as tx:
+                observed_argv.clear()
+                observed_argv.extend(tx.argv)
+                cfg_idx = tx.argv.index("--config-file")
+                cfg_path = Path(tx.argv[cfg_idx + 1])
+                observed_config.clear()
+                observed_config.update(tomllib.loads(cfg_path.read_text(encoding="utf-8")))
+                return subprocess.run(
+                    list(tx.argv),
+                    env=tx.environment,
+                    cwd=tx.cwd,
+                    capture_output=True,
+                    text=True,
+                    timeout=300,
+                    check=False,
+                )
+
+    monkeypatch.setattr(_dual_layout_deps, "load_installer_dependency_policy", lambda: _InspectingPolicyProxy())
+    runtime_root = tmp_path / "runtime" / ".agent-dispatch"
+    bin_dir = tmp_path / "bin"
+    res1 = dual_layout.replace_domain_runtime(repo, "agent-dispatch", runtime_root, bin_dir)
+    assert dual_layout.slot_is_complete(runtime_root, res1.slot_id)
+    assert "--exclude-newer" in observed_argv
+    cutoff_1 = observed_argv[observed_argv.index("--exclude-newer") + 1]
+    assert observed_config.get("exclude-newer") == "14 days"
+    assert observed_config.get("system-certs") is True
+
+    # Mutating source_root/uv.toml MUST change the admitted source digest and produce a new slot.
+    (repo / "uv.toml").write_text(
+        'exclude-newer = "21 days"\n'
+        "system-certs = true\n",
+        encoding="utf-8",
+    )
+    res2 = dual_layout.replace_domain_runtime(repo, "agent-dispatch", runtime_root, bin_dir)
+    assert res2.source_digest != res1.source_digest
+    assert res2.slot_id != res1.slot_id
+    cutoff_2 = observed_argv[observed_argv.index("--exclude-newer") + 1]
+    assert cutoff_2 < cutoff_1
+    assert observed_config.get("exclude-newer") == "21 days"
+
+    # App's own uv.toml takes precedence over source_root/uv.toml without being clobbered.
+    (app / "uv.toml").write_text(
+        'exclude-newer = "30 days"\n',
+        encoding="utf-8",
+    )
+    res3 = dual_layout.replace_domain_runtime(repo, "agent-dispatch", runtime_root, bin_dir)
+    assert res3.slot_id != res2.slot_id
+    cutoff_3 = observed_argv[observed_argv.index("--exclude-newer") + 1]
+    assert cutoff_3 < cutoff_2
+    assert observed_config.get("exclude-newer") == "30 days"
+    assert "system-certs" not in observed_config
+
+
+
 

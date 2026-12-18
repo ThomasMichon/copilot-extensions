@@ -479,3 +479,86 @@ def test_prose_only_guard_allows_promoted_materialized_canonical_libs_and_reject
     assert "plugins/brand-new/libs/agent-procutil/pyproject.toml" in err
     assert "plugins/brand-new/libs/agent-procutil/src" in err
 
+
+def test_prose_only_guard_allows_promoted_flat_module_canonical_lib_and_rejects_drift(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    guard = _load_guard()
+    # Canonical flat-module library (real libs/installation-context shape: [tool.setuptools].py-modules, no src/).
+    canonical = tmp_path / "libs/installation-context"
+    shutil.copytree(
+        REPO / "libs/installation-context",
+        canonical,
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".ruff_cache", "tests"),
+    )
+    assert not (canonical / "src").exists()
+
+    # Baselined legacy plugin: plugins/agent-machines
+    plugin = tmp_path / "plugins/agent-machines"
+    (plugin / "src/agent_machines").mkdir(parents=True)
+    (plugin / "src/agent_machines/__init__.py").write_text("MACHINES = 1\n", encoding="utf-8")
+    (plugin / "pyproject.toml").write_text(
+        '[project]\nname = "agent-machines"\nversion = "0.1.0"\n', encoding="utf-8",
+    )
+    baseline_path = tmp_path / "baseline.json"
+    guard.write_baseline(baseline_path, {
+        "plugins/agent-machines/pyproject.toml": "pyproject",
+        "plugins/agent-machines/src": "src",
+    })
+
+    # Promoted copy of libs/installation-context into plugins/agent-machines/libs/installation-context PASSES.
+    promoted = plugin / "libs/installation-context"
+    shutil.copytree(canonical, promoted)
+    assert guard.main(["--root", str(tmp_path), "--baseline", str(baseline_path), "--no-base"]) == 0
+    # Strict mode still refuses every pyproject.toml under plugins/.
+    assert guard.main(["--root", str(tmp_path), "--strict"]) == 1
+    capsys.readouterr()
+
+    # Drifting a declared flat module MUST be rejected.
+    (promoted / "installation_context.py").write_text("# drifted\n", encoding="utf-8")
+    assert guard.main(["--root", str(tmp_path), "--baseline", str(baseline_path), "--no-base"]) == 1
+    assert "plugins/agent-machines/libs/installation-context/pyproject.toml" in capsys.readouterr().err
+    shutil.copy2(canonical / "installation_context.py", promoted / "installation_context.py")
+    assert guard.main(["--root", str(tmp_path), "--baseline", str(baseline_path), "--no-base"]) == 0
+
+    # Drifting pyproject.toml MUST be rejected.
+    (promoted / "pyproject.toml").write_text(
+        (canonical / "pyproject.toml").read_text(encoding="utf-8") + "\n# drifted\n",
+        encoding="utf-8",
+    )
+    assert guard.main(["--root", str(tmp_path), "--baseline", str(baseline_path), "--no-base"]) == 1
+    assert "plugins/agent-machines/libs/installation-context/pyproject.toml" in capsys.readouterr().err
+    shutil.copy2(canonical / "pyproject.toml", promoted / "pyproject.toml")
+    assert guard.main(["--root", str(tmp_path), "--baseline", str(baseline_path), "--no-base"]) == 0
+
+    # Deleting a declared flat module MUST be rejected.
+    (promoted / "_installation_context_base.py").unlink()
+    assert guard.main(["--root", str(tmp_path), "--baseline", str(baseline_path), "--no-base"]) == 1
+    assert "plugins/agent-machines/libs/installation-context/pyproject.toml" in capsys.readouterr().err
+    shutil.copy2(
+        canonical / "_installation_context_base.py",
+        promoted / "_installation_context_base.py",
+    )
+
+    # Sneaking an unexpected src/ directory into a flat-module copy MUST be rejected.
+    (promoted / "src/sneaky").mkdir(parents=True)
+    (promoted / "src/sneaky/__init__.py").write_text("SNEAKY = True\n", encoding="utf-8")
+    assert guard.main(["--root", str(tmp_path), "--baseline", str(baseline_path), "--no-base"]) == 1
+    err = capsys.readouterr().err
+    assert "plugins/agent-machines/libs/installation-context/src" in err
+    shutil.rmtree(promoted / "src")
+    assert guard.main(["--root", str(tmp_path), "--baseline", str(baseline_path), "--no-base"]) == 0
+
+    # Uncanonical flat-module lib under plugins/agent-machines/libs/rogue-flat MUST be rejected.
+    rogue = plugin / "libs/rogue-flat"
+    rogue.mkdir(parents=True)
+    (rogue / "rogue_mod.py").write_text("ROGUE = True\n", encoding="utf-8")
+    (rogue / "pyproject.toml").write_text(
+        '[project]\nname = "rogue-flat"\nversion = "0.1.0"\n'
+        '[tool.setuptools]\npy-modules = ["rogue_mod"]\n',
+        encoding="utf-8",
+    )
+    assert guard.main(["--root", str(tmp_path), "--baseline", str(baseline_path), "--no-base"]) == 1
+    assert "plugins/agent-machines/libs/rogue-flat/pyproject.toml" in capsys.readouterr().err
+
+

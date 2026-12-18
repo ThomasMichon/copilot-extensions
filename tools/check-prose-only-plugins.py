@@ -26,10 +26,16 @@ import argparse
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Literal
+
+if sys.version_info >= (3, 11):
+    import tomllib
+else:
+    import tomli as tomllib
 
 REPO = Path(__file__).resolve().parent.parent
 BASELINE_PATH = REPO / "tools" / "prose-only-plugins-baseline.json"
@@ -37,6 +43,8 @@ BASELINE_PATH = REPO / "tools" / "prose-only-plugins-baseline.json"
 EntryKind = Literal["pyproject", "src"]
 _VALID_KINDS: frozenset[str] = frozenset({"pyproject", "src"})
 _SAFE_LIB_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+_FLAT_MODULE_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_REPARSE_POINT_FLAG = 0x400
 _PARITY_IGNORE_DIRS: frozenset[str] = frozenset({"__pycache__", ".pytest_cache", ".ruff_cache"})
 # Ignore only VCS and ephemeral tool/cache directories -- never blindly skip
 # tests/, build/, or dist/, which could otherwise hide real runtime packages.
@@ -253,6 +261,86 @@ def _tree_file_bytes(tree: Path) -> dict[str, bytes] | None:
     return files
 
 
+def _is_link_or_reparse(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    return (
+        stat.S_ISLNK(info.st_mode)
+        or bool(getattr(info, "st_file_attributes", 0) & _REPARSE_POINT_FLAG)
+    )
+
+
+def _read_ordinary_file_bytes(path: Path) -> bytes | None:
+    if _is_link_or_reparse(path):
+        return None
+    try:
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        return path.read_bytes()
+    except OSError:
+        return None
+
+
+def _flat_module_parity(canonical_dir: Path, copy_dir: Path) -> bool:
+    """Verify byte parity for a canonical flat-module library (no ``src/``)."""
+    if (copy_dir / "src").exists() or _is_link_or_reparse(copy_dir / "src"):
+        return False
+    canonical_manifest = _read_ordinary_file_bytes(canonical_dir / "pyproject.toml")
+    copy_manifest = _read_ordinary_file_bytes(copy_dir / "pyproject.toml")
+    if canonical_manifest is None or copy_manifest is None or canonical_manifest != copy_manifest:
+        return False
+    try:
+        doc = tomllib.loads(canonical_manifest.decode("utf-8"))
+    except (UnicodeError, tomllib.TOMLDecodeError):
+        return False
+    tool = doc.get("tool")
+    setuptools = tool.get("setuptools") if isinstance(tool, dict) else None
+    if not isinstance(setuptools, dict):
+        return False
+
+    checked_any = False
+    py_modules = setuptools.get("py-modules")
+    if py_modules is not None:
+        if (
+            not isinstance(py_modules, list)
+            or not py_modules
+            or len(set(py_modules)) != len(py_modules)
+        ):
+            return False
+        for mod in py_modules:
+            if not isinstance(mod, str) or _FLAT_MODULE_RE.fullmatch(mod) is None:
+                return False
+            c_bytes = _read_ordinary_file_bytes(canonical_dir / f"{mod}.py")
+            p_bytes = _read_ordinary_file_bytes(copy_dir / f"{mod}.py")
+            if c_bytes is None or p_bytes is None or c_bytes != p_bytes:
+                return False
+        checked_any = True
+
+    packages = setuptools.get("packages")
+    if isinstance(packages, list):
+        if not packages or len(set(packages)) != len(packages):
+            return False
+        for pkg in packages:
+            if not isinstance(pkg, str):
+                return False
+            pkg_parts = pkg.split(".")
+            if not pkg_parts or any(_FLAT_MODULE_RE.fullmatch(seg) is None for seg in pkg_parts):
+                return False
+            rel_pkg = Path(*pkg_parts)
+            c_tree = _tree_file_bytes(canonical_dir / rel_pkg)
+            p_tree = _tree_file_bytes(copy_dir / rel_pkg)
+            if c_tree is None or p_tree is None or c_tree != p_tree:
+                return False
+        checked_any = True
+
+    return checked_any
+
+
 def _is_canonical_materialized_lib(
     root: Path,
     rel: str,
@@ -276,18 +364,21 @@ def _is_canonical_materialized_lib(
         canonical_dir = root / "libs" / lib
         copy_dir = root / "plugins" / plugin / "libs" / lib
         if (
-            not canonical_dir.is_symlink()
+            not _is_link_or_reparse(canonical_dir)
             and canonical_dir.is_dir()
             and (canonical_dir / "pyproject.toml").is_file()
-            and not (canonical_dir / "pyproject.toml").is_symlink()
-            and not copy_dir.is_symlink()
+            and not _is_link_or_reparse(canonical_dir / "pyproject.toml")
+            and not _is_link_or_reparse(copy_dir)
             and copy_dir.is_dir()
             and (copy_dir / "pyproject.toml").is_file()
-            and not (copy_dir / "pyproject.toml").is_symlink()
+            and not _is_link_or_reparse(copy_dir / "pyproject.toml")
         ):
-            canonical_src = _tree_file_bytes(canonical_dir / "src")
-            copy_src = _tree_file_bytes(copy_dir / "src")
-            ok = canonical_src is not None and copy_src is not None and canonical_src == copy_src
+            if (canonical_dir / "src").exists() or _is_link_or_reparse(canonical_dir / "src"):
+                canonical_src = _tree_file_bytes(canonical_dir / "src")
+                copy_src = _tree_file_bytes(copy_dir / "src")
+                ok = canonical_src is not None and copy_src is not None and canonical_src == copy_src
+            else:
+                ok = _flat_module_parity(canonical_dir, copy_dir)
     cache[key] = ok
     return ok
 
