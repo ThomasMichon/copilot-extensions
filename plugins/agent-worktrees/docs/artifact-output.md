@@ -15,12 +15,15 @@ The CLI accepts text, not a path or session identifier. Do not reinterpret
 an artifact name as a file, submit partial reads, or use session storage
 as the native allocation root. The same destination checks still apply.
 
-If the destination requires a cloud protocol, select an authorized provider
-that supports that account, folder and verification **before** allocation.
-For example, staging locally cannot make a OneDrive reparse point admissible
-to this native writer. Version 1 does not implement a cloud upload or accept
-a foreign receipt. Keep any existing failed or uncertain allocation with
-its original owner. See the [delivery procedure](../../agent-conduct-guidance/docs/artifact-lifecycle.md#stage-deliver-verify).
+Choose the delivery method **before** allocation. For an authorized local
+OneDrive sync folder, [ordinary file copy](../../agent-conduct-guidance/docs/artifact-lifecycle.md#local-onedrive-copy)
+from a finished session file is a separate route. It does not invoke
+`output-produce` or require a cloud API. The reparse-point refusal below
+applies to this native allocator, not to every filesystem copy.
+
+If native production is required, its checks still apply. Version 1 does
+not accept a foreign receipt. Keep any failed or uncertain allocation
+with its original owner; never retry it through a different route.
 
 ## Negotiate, resolve, then produce
 

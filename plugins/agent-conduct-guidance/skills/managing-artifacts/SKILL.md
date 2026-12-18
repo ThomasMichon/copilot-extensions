@@ -20,8 +20,10 @@ custody/disposition, user-delivery receipts and finalization versus cleanup.
    Register custody through the existing owner; disclose missing enforcement
    rather than inventing a claim or path.
 3. For user output, [stage, deliver and verify](../../docs/artifact-lifecycle.md#stage-deliver-verify).
-   A staged file is not a receipt. Report the strongest result actually
-   verified and any unresolved sync requirement.
+   For a configured local OneDrive sync folder, copy the finished file
+   normally without overwriting, then verify the destination. Choose this
+   route before native allocation. The sync client handles upload; local
+   readback does not confirm cloud sync.
 4. Keep physical cleanup separate from logical completion. Existing scope and
    owner/retention/live-use checks still govern any removal.
 

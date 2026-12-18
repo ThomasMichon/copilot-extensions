@@ -90,12 +90,9 @@ result safely. Otherwise separate preparation from transfer:
    session directory, checkpoint, transcript, prompts, credentials, private
    working notes or framework-managed records. Keep build trees out.
 3. **Copy the finished selection.** Freeze the exact members, lengths and
-   content digests. Use the approved destination provider's supported
-   transfer protocol, scoped to the intended account and folder. Do not
-   follow links, overwrite existing items or widen access. For example,
-   where an authorized cloud provider is available, it can create a new
-   OneDrive item from the selected bytes without traversing a local sync
-   root. Staging changes the source, not destination admission.
+   content digests. For a [local OneDrive sync folder](#local-onedrive-copy),
+   use ordinary file copy. For other destinations use their authorized
+   transfer method. Do not follow redirects, overwrite items or widen access.
 4. **Verify at the destination.** Use provider evidence for the exact item
    and version: match the content by readback or a comparable trusted digest,
    not just name, size or a successful request. Record a bounded receipt
@@ -117,6 +114,39 @@ reparse points. If no admitted provider can satisfy a required destination,
 report the gap. Never route around a refusal, change accounts or silently
 use Downloads. A separate provider's receipt cannot settle a pending
 native allocation; reconcile that through the original owner.
+
+### Local OneDrive copy
+
+When the selected account has a confirmed local sync folder and ordinary
+copy is permitted, the filesystem is the transfer mechanism. Choose it
+**before** reserving a native output. No cloud API, extension or separate
+upload is required. OneDrive's client handles synchronization.
+
+Resolve the configured destination under that sync root. A known OneDrive
+Files On-Demand placeholder can carry the Windows reparse attribute; that
+attribute alone does not disqualify ordinary copy. This is **not** blanket
+permission to traverse reparse points. Reject symlinks, junctions, unknown
+redirections or an uncertain account or target. Do not change permissions,
+disable checks or use this route when policy requires the native producer.
+
+For a finished regular file in the current session's permitted `files/`
+area and a confirmed destination directory, use absolute paths to the two
+**files**. For example, in PowerShell after validating both paths:
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$expected = (Get-FileHash -LiteralPath $sourceFile -Algorithm SHA256 -ErrorAction Stop).Hash
+[System.IO.File]::Copy($sourceFile, $destinationFile, $false)
+if ((Get-FileHash -LiteralPath $destinationFile -Algorithm SHA256 -ErrorAction Stop).Hash -ne $expected) {
+    throw 'Destination content differs from the staged file'
+}
+```
+
+Run with terminating errors: a collision or failed copy is not delivery,
+even if a pre-existing file has the same digest. Copy, don't move. For
+virtual artifacts use the host's supported export to a real staged file
+first. Report the verified local path; do not claim remote availability
+without separate evidence.
 
 ## Register custody without growing a destination ledger
 
