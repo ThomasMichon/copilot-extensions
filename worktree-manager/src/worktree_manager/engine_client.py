@@ -621,7 +621,7 @@ def resolve_launch_plan(
     try:
         resolved_copilot_args = model_slots.validate_passthrough_args(copilot_args)
         if not resolved_copilot_args and model_slot:
-            slot = model_slots.resolve_slot(model_slot)
+            slot = model_slots.resolve_slot(model_slot, project=project)
             if slot is not None:
                 resolved_copilot_args = slot.copilot_args()
     except ValueError as exc:

@@ -1,4 +1,4 @@
-"""Tests for semantic model slots, New Worktree model picker, and CLI/remote forwarding."""
+"""Tests for consumer-harness semantic model slots, role models, and CLI/remote forwarding."""
 
 from __future__ import annotations
 
@@ -18,66 +18,103 @@ from worktree_manager import (
     model_slots,
     remote_terminal_launch,
 )
-from worktree_manager.production_picker import context
+from worktree_manager.production_picker import context, project_config
 from worktree_manager.production_picker.picker_tui.engine_dialogs import ScopeDlgScreen
 from worktree_manager.production_picker.picker_tui.engine_focus import FocusGroup
+
+_SAMPLE_CATALOG = (
+    '[[model_slots]]\n'
+    'id = "gpt-sol-high"\n'
+    'label = "GPT 6.2 Sol (High)"\n'
+    'model = "gpt-6.2-sol"\n'
+    'reasoning_effort = "high"\n'
+    'context_tier = "long_context"\n'
+    '\n'
+    '[[model_slots]]\n'
+    'id = "claude-sonnet-high"\n'
+    'label = "Claude Sonnet 5.5 (High)"\n'
+    'model = "claude-sonnet-5.5"\n'
+    'reasoning_effort = "high"\n'
+    'context_tier = "long_context"\n'
+    '\n'
+    '[[model_slots]]\n'
+    'id = "gpt-astra-high"\n'
+    'label = "GPT 6.3 Astra (High)"\n'
+    'model = "gpt-6.3-astra"\n'
+    'reasoning_effort = "high"\n'
+    'context_tier = "long_context"\n'
+    '\n'
+    '[[model_slots]]\n'
+    'id = "copilot-fusion-max"\n'
+    'label = "Copilot Fusion Max"\n'
+    'model = "auto"\n'
+    'fusion_tier = "max"\n'
+    'context_tier = "long_context"\n'
+    '\n'
+    '[role_models]\n'
+    'fleet-monitor = "claude-sonnet-high"\n'
+)
+
+
+def _write_harness_catalog(repo_root: Path, body: str = _SAMPLE_CATALOG) -> Path:
+    path = model_slots.harness_model_slots_path(repo_root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(body, encoding="utf-8")
+    return path
 
 
 @pytest.fixture(autouse=True)
 def _isolated_manager_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
-    monkeypatch.setenv("WORKTREE_MANAGER_ROOT", str(tmp_path))
+    manager_root = tmp_path / "manager"
+    manager_root.mkdir()
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    monkeypatch.setenv("WORKTREE_MANAGER_ROOT", str(manager_root))
+    monkeypatch.setattr(project_config, "_repo_dir", lambda _project: str(repo_root))
     context.set_project("demo")
-    yield tmp_path
+    yield repo_root
     context.reset()
 
 
-def test_default_model_slots_expose_four_semantic_slots() -> None:
-    cfg = manager_config.load_config()
-    ids = [slot.id for slot in cfg.model_slots]
-    labels = [slot.label for slot in cfg.model_slots]
+def test_default_model_slots_are_empty_until_consumer_harness_declares_them(
+    _isolated_manager_root: Path, tmp_path: Path,
+) -> None:
+    assert model_slots.DEFAULT_MODEL_SLOTS == ()
+    assert model_slots.configured_model_slots(project="demo") == ()
+    assert model_slots.resolve_slot("default", project="demo") is None
+    # User-local ~/.worktree-manager/config.toml never populates model slots.
+    (tmp_path / "manager" / "config.toml").write_text(_SAMPLE_CATALOG, encoding="utf-8")
+    manager_config.load_config(tmp_path / "manager")
+    assert model_slots.configured_model_slots(project="demo") == ()
+    with pytest.raises(ValueError, match="unknown model slot"):
+        model_slots.resolve_slot("gpt-sol-high", project="demo")
+
+
+def test_consumer_harness_catalog_loads_slots_and_role_models(
+    _isolated_manager_root: Path,
+) -> None:
+    _write_harness_catalog(_isolated_manager_root)
+    slots = model_slots.configured_model_slots(project="demo")
+    ids = [slot.id for slot in slots]
     assert ids == [
-        "copilot-fusion-max",
-        "gemini-neon-high",
+        "gpt-sol-high",
+        "claude-sonnet-high",
         "gpt-astra-high",
-        "gpt-sol-medium",
+        "copilot-fusion-max",
     ]
-    assert labels == [
-        "Copilot Fusion Max",
-        "Gemini Neon High",
-        "GPT Astra High",
-        "GPT Sol Medium",
-    ]
-    by_id = {slot.id: slot for slot in cfg.model_slots}
+    by_id = {slot.id: slot for slot in slots}
+    assert by_id["claude-sonnet-high"].copilot_args() == (
+        "--model", "claude-sonnet-5.5", "--reasoning-effort", "high", "--context", "long_context",
+    )
     assert by_id["copilot-fusion-max"].copilot_args() == (
         "--model", "auto", "--fusion-tier", "max", "--context", "long_context",
     )
-    assert by_id["gemini-neon-high"].copilot_args() == (
-        "--model", "gemini-4-neon", "--reasoning-effort", "high", "--context", "long_context",
-    )
-    assert by_id["gpt-astra-high"].copilot_args() == (
-        "--model", "gpt-6.2-astra", "--reasoning-effort", "high", "--context", "long_context",
-    )
-    assert by_id["gpt-sol-medium"].copilot_args() == (
-        "--model", "gpt-6.1-sol", "--reasoning-effort", "medium", "--context", "long_context",
-    )
-
-
-def test_config_toml_overrides_slot_pins(_isolated_manager_root: Path) -> None:
-    (_isolated_manager_root / "config.toml").write_text(
-        '[[model_slots]]\n'
-        'id = "gpt-astra-high"\n'
-        'label = "GPT Astra High"\n'
-        'model = "gpt-6.3-astra"\n'
-        'reasoning_effort = "xhigh"\n'
-        'context_tier = "long_context"\n',
-        encoding="utf-8",
-    )
-    cfg = manager_config.load_config(_isolated_manager_root)
-    assert len(cfg.model_slots) == 1
-    assert cfg.model_slots[0].model == "gpt-6.3-astra"
-    assert cfg.model_slots[0].copilot_args() == (
-        "--model", "gpt-6.3-astra", "--reasoning-effort", "xhigh", "--context", "long_context",
-    )
+    assert model_slots.configured_role_models(project="demo") == {
+        "fleet-monitor": "claude-sonnet-high",
+    }
+    role_slot = model_slots.resolve_role_slot("fleet-monitor", project="demo")
+    assert role_slot is not None and role_slot.model == "claude-sonnet-5.5"
+    assert model_slots.resolve_role_slot("unlisted-role", project="demo") is None
 
 
 @pytest.mark.parametrize(
@@ -90,23 +127,28 @@ def test_config_toml_overrides_slot_pins(_isolated_manager_root: Path) -> None:
         ),
         '[[model_slots]]\nid = "flag"\nlabel = "Bad"\nmodel = "--acp"\n',
         '[[model_slots]]\nid = "extra"\nlabel = "Bad"\nmodel = "x"\nunknown = "y"\n',
+        '[role_models]\nfleet-monitor = "missing-slot"\n',
+        '[unknown_section]\nfoo = "bar"\n',
     ],
 )
-def test_invalid_model_slots_config_rejected(
+def test_invalid_harness_model_slots_catalog_rejected(
     _isolated_manager_root: Path, toml_body: str,
 ) -> None:
-    (_isolated_manager_root / "config.toml").write_text(toml_body, encoding="utf-8")
-    with pytest.raises(manager_config.ManagerConfigError):
-        manager_config.load_config(_isolated_manager_root)
+    _write_harness_catalog(_isolated_manager_root, toml_body)
+    with pytest.raises((TypeError, ValueError)):
+        model_slots.load_harness_model_catalog(_isolated_manager_root)
 
 
-def test_new_worktree_dialog_selects_slot_and_records_decision() -> None:
+def test_new_worktree_dialog_selects_slot_and_records_decision(
+    _isolated_manager_root: Path,
+) -> None:
+    _write_harness_catalog(_isolated_manager_root)
+
     async def run() -> None:
         dlg: dict[str, Any] = {
             "target": ("target", "Win"),
             "section": 1,
             "opts": [{"label": "No Mux", "on": False}],
-            "model_slots": model_slots.DEFAULT_MODEL_SLOTS,
         }
         dialog = ScopeDlgScreen(
             dlg, show_prompt=True, launch_local=True, journal_enabled=False,
@@ -117,7 +159,7 @@ def test_new_worktree_dialog_selects_slot_and_records_decision() -> None:
             app.push_screen(dialog, outcomes.append)
             await pilot.pause()
             radio = dialog.query_one("#scope-model", RadioSet)
-            # Index 0 = Default; index 3 = GPT Astra High (3rd configured slot).
+            # Index 0 = Default; index 3 = GPT 6.3 Astra (High) (3rd harness slot).
             radio._nodes[3].value = True
             await pilot.pause()
             dialog.on_focus_group_activated(
@@ -129,7 +171,7 @@ def test_new_worktree_dialog_selects_slot_and_records_decision() -> None:
         opts = dialog.launch_decision["options"]
         assert opts["model_slot"] == "gpt-astra-high"
         assert opts["copilot_args"] == [
-            "--model", "gpt-6.2-astra",
+            "--model", "gpt-6.3-astra",
             "--reasoning-effort", "high",
             "--context", "long_context",
         ]
@@ -168,8 +210,9 @@ def test_manager_new_worktree_dispatch_retains_selected_model_arguments(
 
 
 def test_resolve_launch_plan_forwards_model_slot_to_engine(
-    monkeypatch: pytest.MonkeyPatch,
+    _isolated_manager_root: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    _write_harness_catalog(_isolated_manager_root)
     captured: list[list[str]] = []
 
     def fake_run_json(project: str, args: list[str], **_kwargs: Any) -> dict[str, Any]:
@@ -184,11 +227,11 @@ def test_resolve_launch_plan_forwards_model_slot_to_engine(
         lambda *_a, **_kw: None,
     )
 
-    plan = engine_client.resolve_launch_plan("demo", new=True, model_slot="gemini-neon-high")
+    plan = engine_client.resolve_launch_plan("demo", new=True, model_slot="claude-sonnet-high")
     assert plan.is_exec
     assert captured == [[
         "resolve", "--json", "--new", "--",
-        "--model", "gemini-4-neon", "--reasoning-effort", "high", "--context", "long_context",
+        "--model", "claude-sonnet-5.5", "--reasoning-effort", "high", "--context", "long_context",
     ]]
 
 
@@ -214,9 +257,9 @@ def test_remote_terminal_launch_forwards_copilot_args(
     plan = remote_terminal_launch.plan(
         "demo", "box", "Linux",
         worktree_id=None, new=True, base=False, bare_resume=False, no_mux=False, seed=None,
-        copilot_args=("--model", "gpt-6.2-astra", "--reasoning-effort", "high"),
+        copilot_args=("--model", "gpt-6.3-astra", "--reasoning-effort", "high"),
     )
-    assert "-- --model gpt-6.2-astra --reasoning-effort high" in plan["remote_command"]
+    assert "-- --model gpt-6.3-astra --reasoning-effort high" in plan["remote_command"]
 
 
 @pytest.mark.parametrize("mode", ["new", "base"])
@@ -240,19 +283,20 @@ def test_relocated_mux_launch_preserves_model_pins(
         worktree_id=None,
         mode=mode,
         model_slot="gpt-astra-high",
-        copilot_args=("--model", "gpt-6.2-astra", "--reasoning-effort", "high", "--context", "long_context"),
+        copilot_args=("--model", "gpt-6.3-astra", "--reasoning-effort", "high", "--context", "long_context"),
     )
     plan = SimpleNamespace(worktree_id="wt-1234", raw={})
     relocated_launch._run_relocated_mux_launch(req, plan, tmp_path / "launch-session.sh")
     assert len(captured) == 1
     assert captured[0][-7:] == [
-        "--", "--model", "gpt-6.2-astra", "--reasoning-effort", "high", "--context", "long_context",
+        "--", "--model", "gpt-6.3-astra", "--reasoning-effort", "high", "--context", "long_context",
     ]
 
 
 def test_resolve_launch_plan_base_retry_preserves_model_slot(
-    monkeypatch: pytest.MonkeyPatch,
+    _isolated_manager_root: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    _write_harness_catalog(_isolated_manager_root)
     calls: list[list[str]] = []
 
     def fake_run_json(_project: str, args: list[str], **_kwargs: Any) -> dict[str, Any]:
@@ -267,11 +311,11 @@ def test_resolve_launch_plan_base_retry_preserves_model_slot(
         lambda *_a, **_kw: None,
     )
 
-    plan = engine_client.resolve_launch_plan("demo", base=True, model_slot="gpt-sol-medium")
+    plan = engine_client.resolve_launch_plan("demo", base=True, model_slot="gpt-sol-high")
     assert plan.is_exec
     assert calls[-1] == [
         "resolve", "--base", "--no-mux", "--",
-        "--model", "gpt-6.1-sol", "--reasoning-effort", "medium", "--context", "long_context",
+        "--model", "gpt-6.2-sol", "--reasoning-effort", "high", "--context", "long_context",
     ]
 
 
