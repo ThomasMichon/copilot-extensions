@@ -17,6 +17,7 @@ import pytest
 from zdd import breadcrumb, routing
 from zdd.cutover_lock import CutoverLock
 
+from agent_worktrees import locks
 from agent_worktrees import runtime_monitor_preparation as preparation
 from agent_worktrees import runtime_monitor_replacement as replacement
 from agent_worktrees import status_monitor_cutover as cutover
@@ -71,7 +72,7 @@ def test_installer_retry_is_not_blocked_by_silent_occupied_listener(
     monkeypatch.setattr(runtime, "_aw_runtime_home", lambda: tmp_path)
     monkeypatch.setattr(runtime, "_status_monitor_enabled", lambda: True)
     monkeypatch.setattr(replacement, "active", lambda *args, **kwargs: None)
-    monkeypatch.setattr(cutover.locks, "read_lock", lambda _path: {"pid": 101})
+    monkeypatch.setattr(locks, "read_lock", lambda _path: {"pid": 101})
     monkeypatch.setattr(cutover, "load_or_create_control_token", lambda: "test-token")
     monkeypatch.setattr("zdd.diagnostics.process_start_time", lambda _pid: "1001")
 
