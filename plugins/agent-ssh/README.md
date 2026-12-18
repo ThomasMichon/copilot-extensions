@@ -660,9 +660,15 @@ Worktrees runtime also remains unavailable, so independent local profile
 inspection still runs. A present but incomplete explicit same-cell installation
 remains a refusal. An unresolved owning payload never selects a PATH substitute.
 
-The contributor deadline is **15 seconds**. Optional-peer resolution and
-execution share a **10-second** budget inside one interruptible
+The standalone contributor ceiling is **15 seconds**. An inherited
+`COPILOT_EXTENSIONS_GUIDANCE_DEADLINE` still shortens it, with seven seconds
+reserved for cleanup. The consolidated Worktrees `sessionStart` runner caps
+the SSH writer at ten seconds, leaving at most three seconds for a contributor;
+the standalone ceiling does not extend that hook. Optional-peer resolution and
+execution share a **10-second** ceiling inside one interruptible
 caller-owned worker, including inventory, receipt and filesystem resolution.
+If the contributor's effective deadline expires first, current snapshot
+evidence is unavailable; local profile delivery is not guaranteed in that case.
 Captured caller metadata only restricts fresh canonical validation in that
 worker; it cannot grant authority or select another owner. Both process boundaries
 retain caller-owned descendant cleanup. Snapshots perform no connection probes,
