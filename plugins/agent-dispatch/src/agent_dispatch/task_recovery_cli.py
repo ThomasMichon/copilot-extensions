@@ -71,7 +71,11 @@ def register_task_recovery_commands(
     parser.add_argument("task_id")
     parser.add_argument("--generation", type=int, required=True)
     parser.add_argument("--owner-ref", required=True, help="original machine/project/worktree")
-    parser.add_argument("--attest", action="store_true", help="explicit operator approval")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--attest", action="store_true", help="explicit operator approval")
+    mode.add_argument("--dry-run", "-n", action="store_true", help="read-only preview (default)")
+    parser.add_argument("--original-record-nonce", help="from the original waiter claim receipt")
+    parser.add_argument("--original-claim-nonce", help="from the original waiter claim receipt")
     parser.add_argument("--queue-identity")
     parser.add_argument("--expected-revision")
     parser.add_argument("--actor")
@@ -142,6 +146,12 @@ def _cmd_reconcile_wake(args: argparse.Namespace) -> int:
 
 def _cmd_legacy_waiter_closeout(args: argparse.Namespace) -> int:
     names = ("queue_identity", "expected_revision", "actor", "reason")
+    originals = ("original_record_nonce", "original_claim_nonce")
+    original = None
+    if args.attest or any(getattr(args, name) is not None for name in originals):
+        original = _validated_fields(args, *originals)
+        if original is None:
+            return 2
     if args.attest:
         fields = _validated_fields(args, *names)
         if fields is None:
@@ -153,6 +163,6 @@ def _cmd_legacy_waiter_closeout(args: argparse.Namespace) -> int:
         fields = None
     with _core()._client(args, ensure=False, allow_ssh_failover=False) as client:
         result = client.legacy_waiter_closeout(
-            args.task_id, args.generation, args.owner_ref, attestation=fields,
+            args.task_id, args.generation, args.owner_ref, attestation=fields, original=original,
         )
     return cast(int, _core()._emit(result))

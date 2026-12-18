@@ -48,6 +48,8 @@ class LegacyWaiterAttestation(BaseModel):
     owner_ref: str = Field(strict=True, min_length=1, max_length=386)
     queue_identity: str = Field(strict=True, pattern=r"^[a-f0-9]{32}$")
     expected_revision: str = Field(strict=True, pattern=r"^[a-f0-9]{64}$")
+    original_record_nonce: str = Field(strict=True, min_length=1, max_length=256)
+    original_claim_nonce: str = Field(strict=True, min_length=1, max_length=256)
     actor: str = Field(strict=True, min_length=1, max_length=256)
     reason: str = Field(strict=True, min_length=1, max_length=4096)
     operator_attestation: bool = Field(strict=True)
@@ -104,12 +106,17 @@ def register_task_recovery_routes(
     @app.get("/tasks/{task_id}/legacy-waiter-closeout/{generation}", dependencies=[Depends(control)])
     def waiter_closeout_status(
         task_id: str, generation: int, owner_ref: str = Query(min_length=1, max_length=386),
+        original_record_nonce: str | None = Query(default=None, max_length=256),
+        original_claim_nonce: str | None = Query(default=None, max_length=256),
     ) -> dict[str, Any]:
-        from .legacy_waiter_closeout import inspect
+        from .legacy_waiter_closeout import inspect, original_pins
         from .waiter_claim_owner import WorktreesWaiterClaims
 
         try:
-            return inspect(queue, task_id, generation, owner_ref, claims=WorktreesWaiterClaims())
+            return inspect(
+                queue, task_id, generation, owner_ref, claims=WorktreesWaiterClaims(),
+                pins=original_pins(original_record_nonce, original_claim_nonce),
+            )
         except TaskError as exc:
             raise HTTPException(409, detail=str(exc)) from exc
 
@@ -117,12 +124,20 @@ def register_task_recovery_routes(
     def attest_waiter_closeout(
         task_id: str, generation: int, body: LegacyWaiterAttestation,
     ) -> dict[str, Any]:
-        from .legacy_waiter_closeout import attest
+        from .legacy_waiter_closeout import attest, original_pins
         from .waiter_claim_owner import WorktreesWaiterClaims
 
-        if not getattr(app.state, "legacy_waiter_closeout_enabled", False) or app.state.drain_gate.draining:
-            raise HTTPException(503, detail="coordinator cleanup drainer is not configured")
+        gate = app.state.drain_gate
         try:
-            return attest(queue, task_id, generation, **body.model_dump(), claims=WorktreesWaiterClaims())
+            with gate.track_claim():
+                if not getattr(app.state, "legacy_waiter_closeout_enabled", False) or gate.draining:
+                    raise HTTPException(503, detail="coordinator cleanup drainer is not accepting work")
+                return attest(
+                    queue, task_id, generation,
+                    **body.model_dump(exclude={"original_record_nonce", "original_claim_nonce"}),
+                    claims=WorktreesWaiterClaims(),
+                    pins=original_pins(body.original_record_nonce, body.original_claim_nonce),
+                    check_current=lambda: not gate.draining,
+                )
         except TaskError as exc:
             raise HTTPException(409, detail=str(exc)) from exc

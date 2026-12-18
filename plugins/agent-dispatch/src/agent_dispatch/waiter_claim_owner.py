@@ -6,6 +6,7 @@ import json
 import re
 import shlex
 import shutil
+import sys
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -15,7 +16,11 @@ from .queue_records import TaskError
 
 OWNER_PART = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 NONCE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:@-]{0,255}")
-HELD = frozenset({"active", "held"})
+HELD = frozenset({"active", "at-rest"})
+
+
+class ClaimOwnerUnavailable(TaskError):
+    """The original owner could not be contacted; a read can be retried."""
 
 
 @dataclass(frozen=True)
@@ -42,6 +47,10 @@ class ClaimEvidence:
     claim_nonce: str
     state: str
 
+    @property
+    def pins(self) -> tuple[str, str]:
+        return self.record_nonce, self.claim_nonce
+
 
 class WaiterClaimProvider(Protocol):
     def observe(self, host: str, owner: ClaimOwner, ref: str) -> ClaimEvidence: ...
@@ -59,25 +68,31 @@ class WorktreesWaiterClaims:
         try:
             local = remote_dispatch.local_machine()
             if not local:
-                raise TaskError("local coordinator route is unknown")
+                raise ClaimOwnerUnavailable("local coordinator route is unknown")
             if host.casefold() == local.casefold():
                 result = run_agent_worktrees_capture(*argv, timeout=8)
             else:
+                # The Dispatch compatibility SSH runner does not own Windows
+                # ProxyCommand/ProxyJump descendants through a broker.
+                if sys.platform == "win32":
+                    raise TaskError("remote claim closeout requires a non-Windows coordinator")
                 ssh = shutil.which("ssh")
                 if not ssh:
-                    raise TaskError("original workspace owner is unavailable")
+                    raise ClaimOwnerUnavailable("original workspace owner is unavailable")
                 command = shlex.join(["agent-worktrees", *argv])
                 result = run_ssh_capture(
                     [ssh, "-o", "BatchMode=yes", "-o", "ConnectTimeout=3", host, command],
                     timeout=8,
                 )
-            if result is None or result.returncode:
+            if result is None or result.returncode == 255:
+                raise ClaimOwnerUnavailable("original workspace owner is unavailable")
+            if result.returncode:
                 raise TaskError("original workspace owner did not confirm the requested operation")
             value = json.loads(result.stdout)
         except (OSError, ValueError, RuntimeError) as exc:
             if isinstance(exc, TaskError):
                 raise
-            raise TaskError("original workspace owner is unavailable") from exc
+            raise ClaimOwnerUnavailable("original workspace owner is unavailable") from exc
         if not isinstance(value, dict) or value.get("error") or value.get("deferred"):
             raise TaskError("original workspace owner returned unqualified evidence")
         return value

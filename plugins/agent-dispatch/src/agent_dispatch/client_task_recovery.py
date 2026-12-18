@@ -161,18 +161,19 @@ class TaskRecoveryClientMixin:
 
     def legacy_waiter_closeout(
         self, task_id: str, generation: int, owner_ref: str,
-        *, attestation: dict[str, str] | None = None,
+        *, attestation: dict[str, str] | None = None, original: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """Preview, observe, or explicitly attest without a legacy mutation fallback."""
         self._require_task_recovery("legacy_waiter_closeout")
         route = f"/tasks/{task_id}/legacy-waiter-closeout/{generation}"
         headers = self._control_headers()
+        selectors = {**(original or {}), "owner_ref": owner_ref}
         if attestation is None:
             response = self._http.get(
-                route, params={"owner_ref": owner_ref}, headers=headers, timeout=30.0,
+                route, params=selectors, headers=headers, timeout=30.0,
             )
         else:
             response = self._http.post(route, json={
-                **attestation, "owner_ref": owner_ref, "operator_attestation": True,
+                **attestation, **selectors, "operator_attestation": True,
             }, headers=headers, timeout=30.0)
         return cast(dict[str, Any], self._unwrap(response))

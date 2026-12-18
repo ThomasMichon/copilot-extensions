@@ -7,12 +7,19 @@ import json
 import re
 import sqlite3
 from collections.abc import Callable
-from dataclasses import asdict, replace
+from dataclasses import asdict
 from typing import TYPE_CHECKING, Any, cast
 
 from .queue_records import SpawnState, Status, TaskError
 from .queue_task_recovery import _captured, _encoded, reconciliation_revision
-from .waiter_claim_owner import HELD, ClaimEvidence, ClaimOwner, WaiterClaimProvider
+from .waiter_claim_owner import (
+    HELD,
+    NONCE,
+    ClaimEvidence,
+    ClaimOwner,
+    ClaimOwnerUnavailable,
+    WaiterClaimProvider,
+)
 from .wake_recovery_target import HISTORY_LIMIT
 
 if TYPE_CHECKING:
@@ -29,12 +36,13 @@ def migrate(conn: sqlite3.Connection) -> None:
         "CREATE TABLE IF NOT EXISTS legacy_waiter_closeouts ("
         "task_id TEXT NOT NULL, waiter_generation INTEGER NOT NULL,"
         "request TEXT NOT NULL, basis TEXT NOT NULL, state TEXT NOT NULL,"
-        "created_at REAL NOT NULL, updated_at REAL NOT NULL, reason TEXT,"
+        "created_at REAL NOT NULL, updated_at REAL NOT NULL, retry_at REAL NOT NULL, reason TEXT,"
         "PRIMARY KEY(task_id, waiter_generation))"
     )
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_legacy_waiter_closeout_pending"
-        " ON legacy_waiter_closeouts(created_at, task_id, waiter_generation) WHERE state='pending'"
+        " ON legacy_waiter_closeouts(retry_at, task_id, waiter_generation)"
+        " WHERE state IN ('pending', 'attempted')"
     )
 
 
@@ -123,6 +131,16 @@ def _revision(snapshot: dict[str, Any], evidence: ClaimEvidence) -> str:
     }).encode()).hexdigest()
 
 
+def original_pins(record_nonce: str | None, claim_nonce: str | None) -> tuple[str, str] | None:
+    if record_nonce is None and claim_nonce is None:
+        return None
+    if not record_nonce or not claim_nonce or not all(
+        NONCE.fullmatch(value) for value in (record_nonce, claim_nonce)
+    ):
+        raise TaskError("supply both incarnation pins from the original claim receipt")
+    return record_nonce, claim_nonce
+
+
 def _read_receipt(conn: sqlite3.Connection, task_id: str, generation: int) -> sqlite3.Row | None:
     return cast(sqlite3.Row | None, conn.execute(
         "SELECT * FROM legacy_waiter_closeouts WHERE task_id=? AND waiter_generation=?",
@@ -137,14 +155,11 @@ def _readback(
     owner_state = "unconfirmed"
     try:
         evidence = claims.observe(basis["host"], owner, basis["claim_ref"])
-        if replace(evidence, state=expected.state) == expected:
+        if evidence.pins == expected.pins:
             owner_state = evidence.state
     except TaskError:
         pass
-    # Dispatch's attempted receipt and the matching owner observation both
-    # survive a lost reply. Another operator settling it is not proof of who
-    # made the write; this reports disposition, not action attribution.
-    complete = row["state"] in {"attempted", "settled"} and owner_state == "released"
+    complete = row["state"] == "settled" and owner_state == "released"
     return {
         "protocol": PROTOCOL, "task_id": row["task_id"],
         "waiter_generation": row["waiter_generation"],
@@ -156,7 +171,7 @@ def _readback(
 
 def inspect(
     queue: TaskQueue, task_id: str, generation: int, owner_ref: str,
-    *, claims: WaiterClaimProvider,
+    *, claims: WaiterClaimProvider, pins: tuple[str, str] | None = None,
 ) -> dict[str, Any]:
     owner = _selector(task_id, generation, owner_ref)
     with queue._connect() as conn:
@@ -168,13 +183,22 @@ def inspect(
             basis = json.loads(row["basis"])
             if basis["owner_ref"] != owner.ref or basis["queue_identity"] != _queue_identity(conn):
                 raise TaskError("closeout receipt belongs to a different owner or queue")
+            if pins is not None and ClaimEvidence(**basis["claim"]).pins != pins:
+                raise TaskError("closeout receipt belongs to a different historical claim")
     if row is not None:
         return _readback(row, basis, owner, claims)
     evidence = None
+    if pins is None:
+        snapshot["reasons"].append("original workspace and claim receipt pins are required")
     if not snapshot["reasons"]:
         try:
             evidence = claims.observe(snapshot["host"], owner, snapshot["claim_ref"])
-            if evidence.state not in HELD:
+            if evidence.pins != pins:
+                snapshot["reasons"].append(
+                    "current owner does not match the original claim receipt"
+                )
+                evidence = None
+            elif evidence.state not in HELD:
                 snapshot["reasons"].append("original claim is not held")
         except TaskError as exc:
             snapshot["reasons"].append(str(exc))
@@ -191,7 +215,8 @@ def inspect(
 def attest(
     queue: TaskQueue, task_id: str, generation: int, *, owner_ref: str, queue_identity: str,
     expected_revision: str, actor: str, reason: str, operator_attestation: bool,
-    claims: WaiterClaimProvider,
+    claims: WaiterClaimProvider, pins: tuple[str, str] | None,
+    check_current: Callable[[], bool] = lambda: True,
 ) -> dict[str, Any]:
     owner = _selector(task_id, generation, owner_ref)
     if (
@@ -204,7 +229,7 @@ def attest(
         )
     request = _encoded({
         "owner_ref": owner.ref, "queue_identity": queue_identity,
-        "revision": expected_revision, "actor": actor, "reason": reason,
+        "revision": expected_revision, "actor": actor, "reason": reason, "original_pins": pins,
     })
     with queue._connect() as conn:
         conn.execute("BEGIN")
@@ -219,9 +244,15 @@ def attest(
         return _readback(row, json.loads(row["basis"]), owner, claims)
     if snapshot["reasons"]:
         raise TaskError("; ".join(snapshot["reasons"]))
+    if pins is None:
+        raise TaskError("original workspace and claim receipt pins are required")
     evidence = claims.observe(snapshot["host"], owner, snapshot["claim_ref"])
+    if evidence.pins != pins:
+        raise TaskError("current owner does not match the original claim receipt")
     if evidence.state not in HELD or _revision(snapshot, evidence) != expected_revision:
         raise TaskError("preview revision or held claim changed")
+    if not check_current():
+        raise TaskError("coordinator is draining; attestation was not recorded")
     with queue._connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
         current = _snapshot(queue, conn, task_id, generation, owner)
@@ -236,9 +267,9 @@ def attest(
             basis = _encoded({**snapshot, "claim": asdict(evidence)})
             conn.execute(
                 "INSERT INTO legacy_waiter_closeouts"
-                " (task_id, waiter_generation, request, basis, state, created_at, updated_at)"
-                " VALUES (?, ?, ?, ?, 'pending', ?, ?)",
-                (task_id, generation, request, basis, ts, ts),
+                " (task_id, waiter_generation, request, basis, state, created_at, updated_at,"
+                " retry_at) VALUES (?, ?, ?, ?, 'pending', ?, ?, ?)",
+                (task_id, generation, request, basis, ts, ts, ts),
             )
             queue._audit(
                 conn, task_id, ts=ts, from_status=snapshot["task_status"],
@@ -254,14 +285,37 @@ def attest(
 
 
 def _record_result(
-    queue: TaskQueue, task_id: str, generation: int, state: str, reason: str | None,
+    queue: TaskQueue, task_id: str, generation: int, before: str,
+    state: str, reason: str | None, *, delay: float = 0,
 ) -> None:
     with queue._connect() as conn:
+        ts = queue._now(None)
         conn.execute(
-            "UPDATE legacy_waiter_closeouts SET state=?, reason=?, updated_at=?"
-            " WHERE task_id=? AND waiter_generation=? AND state='attempted'",
-            (state, reason, queue._now(None), task_id, generation),
+            "UPDATE legacy_waiter_closeouts SET state=?, reason=?, updated_at=?, retry_at=?"
+            " WHERE task_id=? AND waiter_generation=? AND state=?",
+            (state, reason, ts, ts + delay, task_id, generation, before),
         )
+
+
+def _observe_attempt(
+    queue: TaskQueue, claims: WaiterClaimProvider, task_id: str, generation: int,
+    basis: dict[str, Any], owner: ClaimOwner, expected: ClaimEvidence,
+    *, check_current: Callable[[], bool],
+) -> None:
+    try:
+        observed = claims.observe(basis["host"], owner, basis["claim_ref"])
+    except TaskError:
+        observed = None
+    if not check_current():
+        return
+    settled = (
+        observed is not None and observed.pins == expected.pins and observed.state == "released"
+    )
+    _record_result(
+        queue, task_id, generation, "attempted", "settled" if settled else "attempted",
+        None if settled else "settlement unconfirmed; only the original owner is observed",
+        delay=60,
+    )
 
 
 def drain_one(
@@ -270,15 +324,24 @@ def drain_one(
     """Consume one admission at most once. Never dequeue an uncertain attempt again."""
     with queue._connect() as conn:
         row = conn.execute(
-            "SELECT * FROM legacy_waiter_closeouts WHERE state='pending'"
-            " ORDER BY created_at, task_id, waiter_generation LIMIT 1"
+            "SELECT * FROM legacy_waiter_closeouts WHERE state IN ('pending', 'attempted')"
+            " AND retry_at<=? ORDER BY retry_at,task_id,waiter_generation LIMIT 1",
+            (queue._now(None),),
         ).fetchone()
+        if row is not None and json.loads(row["basis"])["queue_identity"] != _queue_identity(conn):
+            raise TaskError("closeout belongs to a different queue")
     if row is None or not check_current():
         return False
     task_id, generation = row["task_id"], row["waiter_generation"]
     basis = json.loads(row["basis"])
     owner = ClaimOwner.parse(basis["owner_ref"])
     expected = ClaimEvidence(**basis.pop("claim"))
+    if row["state"] == "attempted":
+        _observe_attempt(
+            queue, claims, task_id, generation, basis, owner, expected,
+            check_current=check_current,
+        )
+        return True
     try:
         evidence = claims.observe(basis["host"], owner, basis["claim_ref"])
         if evidence != expected:
@@ -290,22 +353,23 @@ def drain_one(
             if _snapshot(queue, conn, task_id, generation, owner) != basis:
                 raise TaskError("task or waiter evidence changed before cleanup")
             cur = conn.execute(
-                "UPDATE legacy_waiter_closeouts SET state='attempted', updated_at=?"
+                "UPDATE legacy_waiter_closeouts SET state='attempted', updated_at=?, retry_at=?"
                 " WHERE task_id=? AND waiter_generation=? AND state='pending'",
-                (queue._now(None), task_id, generation),
+                (queue._now(None), queue._now(None) + 60, task_id, generation),
             )
             if not cur.rowcount:
                 return False
+    except ClaimOwnerUnavailable:
+        _record_result(queue, task_id, generation, "pending", "pending",
+                       "original workspace owner is temporarily unavailable", delay=60)
+        return True
     except TaskError as exc:
-        with queue._connect() as conn:
-            conn.execute(
-                "UPDATE legacy_waiter_closeouts SET state='blocked', reason=?, updated_at=?"
-                " WHERE task_id=? AND waiter_generation=? AND state='pending'",
-                (str(exc), queue._now(None), task_id, generation),
-            )
+        _record_result(queue, task_id, generation, "pending", "blocked", str(exc))
         return True
     if not check_current():
-        _record_result(queue, task_id, generation, "blocked", "coordinator authority changed")
+        # This invocation knows it has not issued a Worktrees write.
+        _record_result(queue, task_id, generation, "attempted", "pending",
+                       "coordinator authority changed before claim settlement")
         return True
     try:
         claims.settle(basis["host"], owner, basis["claim_ref"], expected)
@@ -313,13 +377,7 @@ def drain_one(
         # A timeout or refusal is never permission to write again. Read the
         # exact owner's disposition even if its acknowledgement was lost.
         pass
-    try:
-        observed = claims.observe(basis["host"], owner, basis["claim_ref"])
-    except TaskError:
-        observed = None
-    settled = observed == ClaimEvidence(expected.record_nonce, expected.claim_nonce, "released")
-    _record_result(
-        queue, task_id, generation, "settled" if settled else "attempted",
-        None if settled else "settlement unconfirmed; observe the original owner without replay",
+    _observe_attempt(
+        queue, claims, task_id, generation, basis, owner, expected, check_current=check_current,
     )
     return True

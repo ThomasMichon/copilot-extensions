@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
@@ -164,20 +165,29 @@ async def drain_operator_waiter_closeouts(
     queue: TaskQueue, gate: DrainGate, is_active: WakeActive | None,
 ) -> None:
     """Keep operator cleanup's bounded provider I/O off the wake delivery lane."""
+    stopped = threading.Event()
     while True:
-        await asyncio.to_thread(_drain_operator_closeout, queue, gate, is_active)
+        work = asyncio.create_task(
+            asyncio.to_thread(_drain_operator_closeout, queue, gate, is_active, stopped)
+        )
+        try:
+            await asyncio.shield(work)
+        except asyncio.CancelledError:
+            stopped.set()
+            await work
+            raise
         await asyncio.sleep(5)
 
 
 def _drain_operator_closeout(
-    queue: TaskQueue, gate: DrainGate, is_active: WakeActive | None,
+    queue: TaskQueue, gate: DrainGate, is_active: WakeActive | None, stopped: threading.Event,
 ) -> None:
     from .legacy_waiter_closeout import drain_one
     from .waiter_claim_owner import WorktreesWaiterClaims
 
     def current() -> bool:
         try:
-            return not gate.draining and (is_active is None or is_active())
+            return not stopped.is_set() and not gate.draining and (is_active is None or is_active())
         except Exception:
             return False
 
@@ -187,3 +197,24 @@ def _drain_operator_closeout(
             drain_one(queue, WorktreesWaiterClaims(), check_current=current)
         except Exception:
             log.exception("operator waiter closeout unavailable; admitted attempt will not replay")
+
+
+class WaiterDrainers:
+    """Own delivery and operator cleanup independently through coordinator shutdown."""
+
+    def __init__(
+        self, queue: TaskQueue, gate: DrainGate, *, interval: float, is_active: WakeActive | None,
+        release_claim: ReleaseClaim, execution_incarnation: str,
+    ) -> None:
+        self.wakes = asyncio.create_task(drain_run_waiter_wakes(
+            queue, interval=interval, is_active=is_active, release_claim=release_claim,
+            execution_incarnation=execution_incarnation,
+        ))
+        self.closeouts = asyncio.create_task(drain_operator_waiter_closeouts(queue, gate, is_active))
+
+    async def close(self) -> None:
+        self.wakes.cancel()
+        self.closeouts.cancel()
+        for result in await asyncio.gather(self.wakes, self.closeouts, return_exceptions=True):
+            if isinstance(result, Exception):
+                log.error("waiter drainer failed", exc_info=result)

@@ -205,6 +205,12 @@ Per-wake `reconcile_supported` and refusal reasons use these same queue-only
 identity, state and adapter checks. A retained identity blob alone is not
 reconciliation support. Transport availability is still checked when invoked.
 
+Missing/corrupt/conflicting receipts, unavailable/old providers, represented CLI
+or restricted targets without this adapter, and legacy attempted sends without
+qualified original custody remain explicitly unresolved. An empty history
+cannot produce `not_sent`. No force-clear, new wake, replacement conversation,
+second queue or automatic replay is introduced.
+
 ## Operator-attested legacy waiter claim closeout
 
 Use this only for a terminal task whose exact legacy detached process waiter
@@ -216,11 +222,16 @@ Protocol-based waiters retain their own lifecycle.
 
 Both operations require the coordinator's configured control bearer; a
 data or task token is not sufficient. Preview takes the fully qualified
-original Worktrees owner. It returns an opaque revision covering the retained
-Dispatch facts and the current Worktrees record and claim incarnations:
+original Worktrees owner. To qualify for cleanup, recover the original
+Worktrees receipt from when this generation journaled its claim (the
+`suspended.claim.claim_binding` returned by `run --detach`, if retained).
+Use its `creation_nonce` and `claim_nonce` together with its owner; do not
+substitute a new claim binding read during incident investigation. Preview
+without historical pins still shows Dispatch's retained evidence but cannot
+issue a cleanup revision:
 
 ```text
-agent-dispatch legacy-waiter-closeout <task-id> --generation <generation> --owner-ref <machine/project/worktree>
+agent-dispatch legacy-waiter-closeout <task-id> --generation <generation> --owner-ref <machine/project/worktree> --dry-run --original-record-nonce <record-nonce> --original-claim-nonce <claim-nonce>
 ```
 
 Only after reviewing the evidence and independently approving this exact
@@ -228,7 +239,7 @@ claim, supply the preview's queue identity and revision and a named actor
 and audit reason:
 
 ```text
-agent-dispatch legacy-waiter-closeout <task-id> --generation <generation> --owner-ref <machine/project/worktree> --attest --queue-identity <queue-identity> --expected-revision <revision> --actor <actor> --reason "<reason>"
+agent-dispatch legacy-waiter-closeout <task-id> --generation <generation> --owner-ref <machine/project/worktree> --attest --original-record-nonce <record-nonce> --original-claim-nonce <claim-nonce> --queue-identity <queue-identity> --expected-revision <revision> --actor <actor> --reason "<reason>"
 ```
 
 The actor is an audit label asserted by the authenticated control caller,
@@ -237,33 +248,32 @@ not proof that its current claim is the original one. Review the
 incarnations before attesting. If the selected Worktrees owner cannot
 identify the existing claim and record incarnation, the operation refuses
 without binding or changing them. Its owner lookup is on the retained
-waiter's original venue, not a scan of unrelated hosts.
+waiter's original venue, not a scan of unrelated hosts. A Windows coordinator
+can close out local claims only; remote lookup refuses rather than launching
+an unbrokered Windows SSH proxy process.
 
 An accepted attestation records a distinct cleanup-only disposition in
 Dispatch. It does not record a send outcome, change task status, replay
 delivery, retire a process, or finalize a workspace. The coordinator's
 waiter cleanup drainer rechecks the revision and the exact held claim, then
 uses Worktrees' owner-qualified settlement with both incarnation pins.
-`pending` is not a completed release. Observe with the first command: only
+`pending` is not a completed release. Observe with the preview command (the
+historical flags may be omitted when reading an existing admission). Only
 `settled: true`, backed by Dispatch's receipt and a matching Worktrees
 read-back, confirms disposition. A lost response retains the original
-attempt; observe it instead of submitting another release. Even an exact
-attestation retry never repeats the provider write.
+attempt; the drainer may retry owner reads to record the final disposition,
+but never repeats the provider write. Observe instead of submitting another
+release.
 
 `GET` and `POST /tasks/{task_id}/legacy-waiter-closeout/{generation}` expose
-the same operations. GET takes `owner_ref`; POST requires `owner_ref`,
+the same operations. GET takes `owner_ref` and optional
+`original_record_nonce` and `original_claim_nonce`. POST requires all three,
 `queue_identity`, `expected_revision`, `actor`, `reason`, and
 `operator_attestation: true`. Clients require the running receiver's
 `task_recovery/v1` `legacy_waiter_closeout` operation; older coordinators do
 not get a generic release fallback.
 
-Missing/corrupt/conflicting receipts, unavailable/old providers, represented CLI
-or restricted targets without this adapter, and legacy attempted sends without
-qualified original custody remain explicitly unresolved. An empty history
-cannot produce `not_sent`. No force-clear, new wake, replacement conversation,
-second queue or automatic replay is introduced.
-
-### Explicit original-key settlement
+## Explicit original-key settlement
 
 Passive reconciliation remains the default. Separately authorized recovery may
 select `--settle-native-send` on that same command. Python `reconcile_wake` and

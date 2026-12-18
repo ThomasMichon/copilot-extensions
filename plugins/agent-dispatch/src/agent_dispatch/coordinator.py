@@ -261,7 +261,7 @@ def create_app(
         from .verification_drain import drain_verification_requests
         from .periodic_relevance import PeriodicRelevanceMaintenance
         from .wake import drain_wake_outbox
-        from .run_waiter_wake import drain_operator_waiter_closeouts, drain_run_waiter_wakes
+        from .run_waiter_wake import WaiterDrainers
 
         governance = LoopGovernance()
         verification_stop_event = asyncio.Event()
@@ -342,16 +342,11 @@ def create_app(
             if verification_interval > 0
             else None
         )
-        run_waiter_wake_task = (
-            asyncio.gather(
-                drain_run_waiter_wakes(
-                    queue,
-                    interval=wake_interval,
-                    is_active=wake_is_active,
-                    release_claim=hibernation_claims.release_hibernation_claim_for_host_worktree,
-                    execution_incarnation=coordinator_incarnation(app),
-                ),
-                drain_operator_waiter_closeouts(queue, _app.state.drain_gate, wake_is_active),
+        waiter_drainers = (
+            WaiterDrainers(
+                queue, _app.state.drain_gate, interval=wake_interval, is_active=wake_is_active,
+                release_claim=hibernation_claims.release_hibernation_claim_for_host_worktree,
+                execution_incarnation=coordinator_incarnation(app),
             )
             if wake_interval > 0
             else None
@@ -854,12 +849,8 @@ def create_app(
                             await verification_task
                         except asyncio.CancelledError:
                             pass
-                if run_waiter_wake_task is not None:
-                    run_waiter_wake_task.cancel()
-                    try:
-                        await run_waiter_wake_task
-                    except asyncio.CancelledError:
-                        pass
+                if waiter_drainers is not None:
+                    await waiter_drainers.close()
                 if self_retire_task is not None:
                     self_retire_task.cancel()
                     try:

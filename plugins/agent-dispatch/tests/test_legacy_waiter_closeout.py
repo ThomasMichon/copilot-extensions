@@ -8,6 +8,7 @@ import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
+from threading import Event
 from typing import Any
 
 import pytest
@@ -19,11 +20,16 @@ from agent_dispatch.coordinator import create_app
 from agent_dispatch.coordinator_loops import DrainGate
 from agent_dispatch.queue_records import TaskError
 from agent_dispatch.queue_task_recovery import _captured
-from agent_dispatch.run_waiter_wake import drain_operator_waiter_closeouts, drain_run_waiter_wakes
-from agent_dispatch.waiter_claim_owner import ClaimEvidence, ClaimOwner
+from agent_dispatch.run_waiter_wake import (
+    WaiterDrainers,
+    drain_operator_waiter_closeouts,
+    drain_run_waiter_wakes,
+)
+from agent_dispatch.waiter_claim_owner import ClaimEvidence, ClaimOwner, ClaimOwnerUnavailable
 from tests._helpers import RepoDefaultingQueue as TaskQueue
 
 OWNER = "host-a/project-a/wt-1"
+ORIGINAL = ("record-1", "claim-1")
 SCHEME = "Bear" + "er "
 AUTH = {"Authorization": SCHEME + "fixture-control"}
 DATA_AUTH = {"Authorization": SCHEME + "fixture-data"}
@@ -31,13 +37,16 @@ DATA_AUTH = {"Authorization": SCHEME + "fixture-data"}
 
 class FixtureClaims:
     def __init__(self) -> None:
-        self.claim = ClaimEvidence("record-1", "claim-1", "active")
+        self.claim = ClaimEvidence(*ORIGINAL, "active")
         self.writes = 0
         self.observe_error = ""
         self.unknown = False
+        self.unavailable = False
 
     def observe(self, host: str, owner: ClaimOwner, ref: str) -> ClaimEvidence:
         assert host == "host-a" and owner.ref == OWNER and ref.endswith(":1")
+        if self.unavailable:
+            raise ClaimOwnerUnavailable("owner transport unavailable")
         if self.observe_error:
             raise TaskError(self.observe_error)
         return self.claim
@@ -76,9 +85,12 @@ def history(tmp_path: Path) -> History:
     return queue, task.id, FixtureClaims()
 
 
-def _preview(history: History, *, owner: str = OWNER, generation: int = 1) -> dict[str, Any]:
+def _preview(
+    history: History, *, owner: str = OWNER, generation: int = 1,
+    pins: tuple[str, str] | None = ORIGINAL,
+) -> dict[str, Any]:
     queue, task, claims = history
-    return closeout.inspect(queue, task, generation, owner, claims=claims)
+    return closeout.inspect(queue, task, generation, owner, claims=claims, pins=pins)
 
 
 def _approve(
@@ -90,6 +102,7 @@ def _approve(
         "owner_ref": OWNER, "expected_revision": view["revision"],
         "queue_identity": view["queue_identity"], "actor": "operator",
         "reason": "verified exact retired waiter", "operator_attestation": True,
+        "pins": ORIGINAL,
         **changes,
     }
     return closeout.attest(queue, task, 1, **request, claims=claims)
@@ -107,6 +120,8 @@ def test_preview_is_read_only_and_unapproved_claim_stays_held(history: History) 
     assert preview["eligible"] and preview["missing_qualified_send_receipt"]
     assert preview["claim"]["state"] == "active"
     assert preview["wake_history"][0]["status"] == "stale"
+    unqualified = _preview(history, pins=None)
+    assert not unqualified["eligible"] and unqualified["revision"] is None
     with pytest.raises(TaskError, match="explicit operator attestation"):
         _approve(history, preview, operator_attestation=False)
     assert not closeout.drain_one(queue, claims, check_current=lambda: True)
@@ -168,7 +183,7 @@ def test_wrong_generation_active_or_changed_legacy_evidence_refuses(history: His
         closeout.attest(
             queue, task, 2, owner_ref=OWNER, queue_identity=preview["queue_identity"],
             expected_revision=preview["revision"], operator_attestation=True,
-            actor="operator", reason="fixture", claims=claims,
+            actor="operator", reason="fixture", claims=claims, pins=ORIGINAL,
         )
     with queue._connect() as conn:
         conn.execute("UPDATE run_waiters SET state='active' WHERE task_id=?", (task,))
@@ -202,6 +217,42 @@ def test_new_claim_incarnation_after_attestation_is_not_released(history: Histor
     assert claims.writes == 0
 
 
+def test_replacement_before_first_preview_has_no_revision(history: History) -> None:
+    queue, _task, claims = history
+    claims.claim = ClaimEvidence("replacement-record", "replacement-claim", "active")
+    preview = _preview(history)
+    assert not preview["eligible"] and preview["revision"] is None
+    assert "current owner does not match the original claim receipt" in preview["reasons"]
+    assert not closeout.drain_one(queue, claims, check_current=lambda: True)
+    assert claims.writes == 0
+
+
+def test_read_outage_before_any_write_can_recover(
+    history: History, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    queue, _task, claims = history
+    _approve(history)
+    claims.unavailable = True
+    assert closeout.drain_one(queue, claims, check_current=lambda: True)
+    assert _preview(history)["dispatch"] == "pending"
+    assert claims.writes == 0
+    claims.unavailable = False
+    assert not closeout.drain_one(queue, claims, check_current=lambda: True)
+    ts = queue._now(None)
+    monkeypatch.setattr(queue, "_now", lambda _now: ts + 61)
+    assert closeout.drain_one(queue, claims, check_current=lambda: True)
+    assert _preview(history)["settled"] and claims.writes == 1
+
+
+def test_route_changes_before_provider_write_leave_pending_closeout(history: History) -> None:
+    queue, _task, claims = history
+    _approve(history)
+    active = iter([True, True, False])
+    assert closeout.drain_one(queue, claims, check_current=lambda: next(active))
+    assert _preview(history)["dispatch"] == "pending"
+    assert claims.writes == 0
+
+
 def test_changed_dispatch_history_during_cleanup_is_fenced(history: History) -> None:
     queue, task, claims = history
     _approve(history)
@@ -223,7 +274,9 @@ def test_inactive_drainer_does_not_consume_admitted_cleanup(history: History) ->
     assert claims.writes == 0
 
 
-def test_lost_reply_keeps_exact_receipt_and_never_resends_on_restart(history: History) -> None:
+def test_lost_reply_keeps_exact_receipt_and_never_resends_on_restart(
+    history: History, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     queue, task, claims = history
     preview = _preview(history)
     _approve(history, preview)
@@ -237,6 +290,10 @@ def test_lost_reply_keeps_exact_receipt_and_never_resends_on_restart(history: Hi
     claims.claim = replace(original, claim_nonce="replacement", state="released")
     assert not _preview(history)["settled"]
     claims.claim = replace(original, state="released")
+    assert not _preview(history)["settled"]
+    ts = history[0]._now(None)
+    monkeypatch.setattr(history[0], "_now", lambda _now: ts + 61)
+    assert closeout.drain_one(history[0], claims, check_current=lambda: True)
     assert _preview(history)["settled"] and _approve(history, preview)["settled"]
     assert claims.writes == 1
 
@@ -284,9 +341,13 @@ def test_http_requires_control_authority_and_explicit_operator_attestation(
     route = f"/tasks/{task}/legacy-waiter-closeout/1"
     with TestClient(app) as client:
         assert client.get(route, params={"owner_ref": OWNER}, headers=DATA_AUTH).status_code == 403
-        preview = client.get(route, params={"owner_ref": OWNER}, headers=AUTH).json()
+        selectors = {
+            "owner_ref": OWNER, "original_record_nonce": ORIGINAL[0],
+            "original_claim_nonce": ORIGINAL[1],
+        }
+        preview = client.get(route, params=selectors, headers=AUTH).json()
         request = {
-            "owner_ref": OWNER, "queue_identity": preview["queue_identity"],
+            **selectors, "queue_identity": preview["queue_identity"],
             "expected_revision": preview["revision"], "actor": "operator", "reason": "fixture",
         }
         assert client.post(route, json=request, headers=AUTH).status_code == 422
@@ -295,6 +356,45 @@ def test_http_requires_control_authority_and_explicit_operator_attestation(
         response = client.post(route, json=body, headers=AUTH)
         assert response.status_code == 200 and not response.json()["settled"]
         assert claims.writes == 0
+
+
+def test_shutdown_waits_for_the_original_owner_call(
+    history: History, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    queue, _task, claims = history
+    _approve(history)
+    entered, finish = Event(), Event()
+    original = claims.settle
+
+    def blocked_settle(
+        host: str, owner: ClaimOwner, ref: str, expected: ClaimEvidence,
+    ) -> None:
+        entered.set()
+        assert finish.wait(3)
+        original(host, owner, ref, expected)
+
+    monkeypatch.setattr(claims, "settle", blocked_settle)
+    monkeypatch.setattr(waiter_claim_owner, "WorktreesWaiterClaims", lambda: claims)
+
+    async def run() -> None:
+        drainers = WaiterDrainers(
+            queue, DrainGate(), interval=0.01, is_active=None, release_claim=lambda *_: None,
+            execution_incarnation="fixture",
+        )
+        try:
+            assert await asyncio.to_thread(entered.wait, 2)
+            shutdown = asyncio.create_task(drainers.close())
+            await asyncio.sleep(0)
+            assert not shutdown.done()
+        finally:
+            finish.set()
+        await asyncio.wait_for(shutdown, timeout=3)
+
+    asyncio.run(run())
+    assert claims.writes == 1
+    outcome = _preview(history)
+    assert outcome["dispatch"] in {"attempted", "settled"}
+    assert outcome["workspace_claim"] == "released"
 
 
 def test_worktrees_adapter_uses_pinned_owner_verbs(monkeypatch: pytest.MonkeyPatch) -> None:
