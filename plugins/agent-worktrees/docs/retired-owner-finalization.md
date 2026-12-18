@@ -87,7 +87,8 @@ parent"). Use the separate doctor repair:
 
 Without `--fix`, the repair only reports its evidence. It requires an
 unpaired, local child with no receiving allocation metadata and an exact
-qualified worktree owner (no session suffix). The owner's machine label must
+qualified worktree owner (`<machine>/<project>/<parent-id>` or
+`<machine>/<project>/<parent-id>#<session-id>`). The owner's machine label must
 name the current execution space; a historical alias label (such as a legacy
 WSL record naming the physical host) is accepted only when the shared legacy
 record-locality resolver maps that label, in the child's own receiving
@@ -111,8 +112,9 @@ local configuration. The repair refuses if any of these is present:
 - the `worktree/<parent-id>` branch
 - a Git worktree registration for the parent
 - a live or unobservable parent terminal session
-- a child `parent_session` or active controller session that session liveness
-  does not report as `dead` (a live or unknown state refuses)
+- a child `parent_session`, session-qualified `owner_ref` session, or active
+  controller session that session liveness does not report as `dead` (a live or
+  unknown state refuses)
 - an active controller relation that does not name the missing owner itself
   (its machine, project and worktree ID), including a session-only relation,
   or controller metadata the record loader marked opaque; ended relations are
@@ -150,9 +152,9 @@ original bytes to a private `<id>.yaml.orphaned-owner-<digest>.bak`, plus a
 an interrupted repair reuses an existing audit file only when its version,
 action, worktree ID and backup name match; the timestamp may differ. The repair
 never touches the checkout, branch, other records or session state, and never
-creates a parent record. Afterwards, the normal finalization gates apply to
-the unowned child, including the content, publication and session checks. The
-repair cannot be combined with other doctor passes.
+creates a parent record. Afterwards, the normal finalization or cleanup gates
+apply to the unowned child, including the content, publication and session
+checks. The repair cannot be combined with other doctor passes.
 
 Finalization does not accept such a child directly. Keeping the gate strict
 means one explicit, inspectable and audited step proves the parent is gone,

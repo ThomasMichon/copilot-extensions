@@ -11,6 +11,10 @@ on Copilot CLI 1.0.122; re-verify before relying on a newer runtime change.
 
 ## Discovery
 
+These paths describe the suite's **legacy Copilot** packages. In Agent
+Plugins, Copilot CLI rules instead live under `com.github.copilot/rules/`;
+see [plugin formats](../../../references/plugin-formats.md).
+
 - `plugin.json` may declare `rules` as a string, array or object of paths.
   When the field is absent or empty, the runtime scans `<plugin-root>/rules/`.
   Declared paths must stay inside the plugin root.
@@ -86,8 +90,10 @@ validator and consistent with other always-on text:
 | Content | Home |
 |---------|------|
 | Static plugin-owned standing policy every session needs | `rules/<topic>.mdc` with `alwaysApply: true` |
-| A fact computed at session start (resolved command, readiness, local state) | Output-free `sessionStart` exact-session writer |
-| Task-time procedure, reference or trigger-driven detail | The owning skill and its `references/` |
+| Current readiness, configuration or topology | Static command hint and a bounded, read-only query when needed |
+| Required launch-only evidence or existing machine binding | Bounded output-free `sessionStart` writer until equivalent recovery is proven |
+| Task-time procedure | The owning skill; optional detail in `references/` |
+| Explanation or inventory | Domain documentation, not another trigger |
 | Occurrence-specific intervention | A circumstantial hook (see [circumstantial-hooks](circumstantial-hooks.md)) |
 
 Do not duplicate the same policy text in a rule and a writer. There is no

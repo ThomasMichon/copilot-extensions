@@ -1,12 +1,8 @@
 ---
 name: reviewing-customizations
 description: >
-  Run a structured review pass over a harness's Copilot CLI customization
-  surfaces -- skills, sub-agents, AGENTS.md / custom instructions, hooks, and MCP
-  configs. Combines a design critique (a rubber-duck-style review sub-agent) with
-  a conformance check against the authoring-skills, defining-subagents,
-  registering-mcp-servers, and installing-plugins skills. Use before trusting new
-  or changed customizations, or to audit an existing harness.
+  Audit Copilot skills, agents, instructions, hooks and MCP configuration
+  with a mechanical scan and independent design critique.
   Trigger phrases include:
   - 'review my skills'
   - 'review my customizations'
@@ -110,12 +106,18 @@ check. Actual deadline margin, cleanup and semantic correctness still require re
 
 ### Static plugin policy: plugin rules only
 
+First identify the [manifest format](../../references/plugin-formats.md).
+The suite's structural checks target its existing legacy layout. Inspect
+namespaced components with the intended Copilot build. Do not add legacy
+fields to a portable manifest to satisfy an incomplete scanner.
+
 Static, plugin-owned policy ships as always-applied plugin rules
 (`rules/<topic>.mdc` with `alwaysApply: true`), loaded natively with the
 plugin. There is no static instruction projection: a plugin does not declare
 templates to copy into consumer checkouts, and a consumer does not keep
-checked-in selector, fallback or lock copies of plugin guidance. Facts that
-must be computed at session start use the exact-session writers described in
+checked-in selector, fallback or lock copies of plugin guidance. Prefer a
+small read-only owner CLI for current facts. Indispensable launch records
+use the exact-session writers described in
 `docs/patterns/session-scoped-dynamic-guidance.md`.
 
 When reviewing a consumer repository, report any checked-in file that still
@@ -167,8 +169,8 @@ It has two modes:
 - **adopting repository** -- update payloads, disable the retired authority at
   repository precedence, remove its config, remove retired checked-in
   projections, scan the settings-derived roster, and run blind launch probes;
-- **plugin suite** -- classify every marketplace plugin, migrate dynamic
-  guidance to exact-session writers, preserve static-only/output-free hooks,
+- **plugin suite** -- classify every marketplace plugin, prefer on-demand
+  reads, preserve indispensable launch records and operational hooks,
   remove retired machinery, and enforce the complete roster mechanically.
 
 The runbook also owns the later native-host transition gate. It never treats a
@@ -357,13 +359,20 @@ equivalent independent reviewer. Ask it for **bugs and design flaws, not style**
 
 - ambiguous, overlapping, or colliding **trigger phrases** across skills;
 - **duplicate or redundant** skills that should merge (context-budget waste);
-- **ambient-guidance skills that restate standing rules one-shot** instead of
-  respecting the authoritative owner — a skill whose body *is* a
-  persona/style/safety rule meant to hold for the rest of the session decays
-  after its turn. Repository-owned invariants stay in `AGENTS.md`; plugin-owned
-  policy should be injected by the plugin as a concise context kernel; detailed
-  procedures stay in the skill (see `customizing-copilot:authoring-skills`
-  § *sessionStart context injection*);
+- **unnecessary instructions**: what decision, constraint or observable
+  outcome would be lost without this paragraph? Prefer the client's own
+  help, a domain reference or an existing owner over another tutorial.
+  A topic or synonym is not a distinct task. Keep operator instructions,
+  contributor design and agent execution separate;
+- **lost reach**: can an agent find and use the enabled capability without
+  already knowing its name? Check the relevant repository, machine, agent,
+  harness and surface boundaries. A native primitive is not a replacement
+  until use, verification and recovery are equally accessible;
+- **unnecessary session copies**: use plugin rules for standing constraints,
+  short CLI reads for current facts, and skills for procedures. Require
+  the reason a live query cannot serve each writer. Trace launch-only
+  bindings, machine readers, freshness, failure and fallback before removal.
+  Count catalog metadata and follow-up reads as well as upfront text;
 - **contradictory rules** between `AGENTS.md`, skills, and hooks;
 - hook or plugin designs without explicit context ownership and composition;
 - Task-capable sub-agents missing the agent-specific **anti-recursion** guard,

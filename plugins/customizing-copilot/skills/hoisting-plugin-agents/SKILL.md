@@ -1,12 +1,8 @@
 ---
 name: hoisting-plugin-agents
 description: >
-  Hoist enabled directory-marketplace plugin agents into a repo-local
-  `.github/agents/` fallback so delegated/background sub-agents and freshly
-  spawned nested `copilot` processes can still reach them, working around a
-  Copilot CLI limitation where those surfaces cannot resolve
-  marketplace/plugin-defined custom agents. Generate, verify, and retire the
-  hoisted copies.
+  Generate, verify or retire a repository fallback when delegated or nested
+  Copilot sessions cannot discover enabled directory-marketplace agents.
   Trigger phrases include:
   - 'hoist plugin agents'
   - 'delegated agent cannot reach my plugin agent'
@@ -101,6 +97,5 @@ this workaround.
 
 ## Reference
 
-Pairs with **`reviewing-customizations`** (the mechanical scan / instruction-
-projection manager for the same class of Copilot CLI limitations) and
+Pairs with **`reviewing-customizations`** (the mechanical scan) and
 **`defining-subagents`** (how to author the agents this script hoists).

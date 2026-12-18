@@ -1,18 +1,10 @@
 ---
 name: evaluating-guidance-changes
 description: >
-  Runs a controlled A/B evaluation to show that a change to agent guidance
-  (an instruction file, AGENTS.md, a skill, a hook's injected context, or an
-  agent definition) does not make the agent worse: fixed, sandboxed scenarios
-  with observable pass criteria, a baseline run on the unchanged guidance, a
-  rerun on the changed guidance with everything else held constant, and an
-  outcome-based comparison with repetitions, variance, cost limits, and
-  recorded provenance. Use when asked to prove, measure, A/B test, regression
-  test, or benchmark a guidance or skill change, to design scenarios for one,
-  or to judge whether a before/after result is a real difference. Not for
-  unit-testing code, static linting of skill files (see authoring-skills and
-  reviewing-customizations), model or vendor benchmarking, or any evaluation
-  that would have to run against live, consequential systems.
+  Use when designing or judging a controlled A/B test of instructions,
+  hooks, skills or agents. Not for static lint, unit tests, model comparisons
+  or live consequential systems.
+  Trigger phrases include: - 'evaluate a guidance change' - 'benchmark a skill change' - 'regression test guidance' - 'prove a skill change'
 ---
 
 # Evaluating Guidance Changes
@@ -30,6 +22,12 @@ stateless: the scenarios and the runner live in the operator's own harness or
 knowledge repository, and so do the results -- this skill defines neither.
 
 ## When to evaluate
+
+For guidance slimming, test whether the agent still discovers the capability,
+chooses the right scope and stops correctly when it is unavailable. Include
+an unfamiliar task. Count extra lookups, retries and total cost per accepted
+outcome. Keep startup metadata, invoked text and measured model input
+separate. Do not infer behavioral parity from a smaller source file.
 
 - **Do** evaluate a change to always-on guidance (instructions loaded every
   session), a skill whose trigger or procedure changed materially, a change

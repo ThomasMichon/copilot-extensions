@@ -1,11 +1,8 @@
 ---
 name: authoring-harness-plugins
 description: >
-  Ship an operator-harness plugin for a repo -- the <repo>-harness standard. A
-  payload-only plugin, authored by a repo's owner, that provides the skills to
-  consume that repo safely, with optional source-maintenance procedures, portable to any control repo that
-  enables it. Use when a repo should ship its own operator skills instead of
-  every consumer hand-writing a per-repo narrative.
+  Package a repository's reusable operator skills as a harness plugin.
+  Separate consuming the product from optional source maintenance.
   Trigger phrases include:
   - 'harness plugin'
   - '<repo>-harness'
@@ -117,16 +114,16 @@ status). Substance in the plugin; keep the narrative thin.
    must remain active throughout a session, ship static text as a plugin rule
    (`rules/<topic>.mdc` with `alwaysApply: true`; see
    `customizing-copilot:authoring-skills` § *Plugin rules*) and reserve a
-   config-backed `sessionStart` context kernel for values computed at session
-   start. Leave repository identity, local invariants, and minimal
+   bounded `sessionStart` writer for indispensable launch evidence.
+   For current facts prefer a small read-only owner command. Leave
+   repository identity, local invariants, and minimal
    safety/publication fail-safes in the
    target repository's lean `AGENTS.md`; keep detailed procedures in skills.
    The dividing line between the two surfaces is not "static vs. dynamic" by
    itself -- it's audience and resolvability: `AGENTS.md` is the universal
    visitor contract, correct for any agent regardless of home base, while
-   `.github/instructions/*.instructions.md` is where a harness resolves facts
-   that are only correct *this session* (a resolved config value, current
-   branch-protection state, a live topology fact). See
+   live branch protection or topology should be queried at decision time,
+   not frozen in repository instructions. See
    [`docs/patterns/agents-md-vs-instructions-split.md`](../../../../docs/patterns/agents-md-vs-instructions-split.md)
    for the full heuristic and a worked precedent.
    Hard-gate the hook by resolved cwd/config applicability, treat source as
@@ -135,10 +132,11 @@ status). Substance in the plugin; keep the narrative thin.
    launch paths do not load plugin hooks, and over the **ACP transport**
    repo-scoped plugin hooks are folder-trust-gated (they fire for
    worktree-manager-trusted sessions, but not an untrusted ACP `cwd`), while repo
-   `.github/hooks` never load over ACP at all. Do not remove or shrink a fuller
-   static policy until the plugin's stable marked fallback is installed and
-   every known hook-less or trust-gated launch path is validated. Follow
-   `customizing-copilot:authoring-skills` § *sessionStart context injection*.
+   `.github/hooks` cannot be assumed to run over ACP. Verify critical
+   boundaries on hookless and trust-gated paths. Never project plugin policy
+   into a consumer. Retain repository-owned safety and publication fail-safes
+   where plugins may not load. Do not shrink protection without verified
+   equivalence. Follow `authoring-skills` § *sessionStart dynamic guidance*.
 
 ## README & documentation standard (every plugin)
 
@@ -185,23 +183,30 @@ can't fully see.
 
 ## Structure
 
+This suite requires the legacy Copilot layout for its current rule,
+hook, agent and connector checks; keep it until tooling supports parity.
+For a new portable package choose the [format](../../references/plugin-formats.md)
+before using a template. Do not add the Agent Plugins schema to this layout.
+
 ```
 plugins/<repo>-harness/
   plugin.json                                  # payload-only manifest
   README.md                                    # overview + the <repo>-harness standard note
   rules/
-    <topic>.mdc                                # optional static standing policy (alwaysApply: true)
+    <topic>.mdc                                # concise discovery and essential policy (alwaysApply: true)
   skills/
     diagnosing-<repo>/SKILL.md                 # symptom -> cause -> action for its deployed artifacts
 
 plugins/<repo>-maintainer/                     # optional, defaultEnabled: false
   plugin.json
   README.md
+  rules/
+    <topic>.mdc                                # maintainer entrypoint, not authority to contribute
   skills/
     contributing-to-<repo>/SKILL.md             # assigned source changes and required delivery
 ```
 
-`plugin.json` mirrors any payload-only plugin — `name`, `description`,
+The suite's `plugin.json` uses `name`, `description`,
 `version`, and `"skills": "skills/"` (skills auto-discover from the folder). See
 `authoring-skills` for `SKILL.md` frontmatter and the folder convention.
 

@@ -2379,6 +2379,10 @@ per the target repository's policy and restores valid attribution on description
 rewrites; pass `--no-attribution` before or within `<gh arguments...>` to opt
 out explicitly.
 
+On the project-independent route, attribution discovers the source worktree
+from the invocation directory. The explicit GitHub destination still selects
+the account and publication policy; it does not select the source worktree.
+
 **Windows PowerShell with a `.ps1` entry:** quote comma-joined values such as
 `--json 'number,title'` and `--label 'bug,triaged'`. PowerShell evaluates an
 unquoted literal `number,title` as an array before the script starts; forwarding

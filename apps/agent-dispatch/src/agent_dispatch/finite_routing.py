@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING
 
 from .admission_holds import inhibited
@@ -18,15 +19,44 @@ if TYPE_CHECKING:
     from .queue import TaskQueue
 
 
+def read_routing_task(conn: sqlite3.Connection, task_id: str) -> Task | None:
+    row = conn.execute(
+        "SELECT id, substr(title,1,120) AS title, status, kind, repo, requires, excludes, labels, "
+        "target_machine, target_worktree, source, exclusive_key, dedup_key, owner, "
+        "producer_fence IS NOT NULL AS fenced, "
+        "owner_session_id, not_before, updated_at, generation, hold_reason IS NOT NULL AS held, "
+        "awaiting_steer, standing_charter, standing_revision, standing_parent_id "
+        "FROM tasks WHERE id = ?", (task_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    return Task(
+        id=row["id"], title=row["title"], prompt="", status=row["status"], kind=row["kind"],
+        repo=row["repo"], requires=json.loads(row["requires"] or "[]"),
+        excludes=json.loads(row["excludes"] or "[]"), labels=json.loads(row["labels"] or "[]"),
+        target_machine=row["target_machine"], target_worktree=row["target_worktree"],
+        source=row["source"], exclusive_key=row["exclusive_key"], dedup_key=row["dedup_key"],
+        producer_fence={} if row["fenced"] else None, owner=row["owner"],
+        owner_session_id=row["owner_session_id"], not_before=row["not_before"],
+        updated_at=row["updated_at"], generation=row["generation"],
+        hold_reason="held" if row["held"] else None, awaiting_steer=bool(row["awaiting_steer"]),
+        standing_charter=json.loads(row["standing_charter"]) if row["standing_charter"] else None,
+        standing_revision=row["standing_revision"], standing_parent_id=row["standing_parent_id"],
+    )
+
+
 def finite_available(
     queue: TaskQueue, conn: sqlite3.Connection, task: Task, now: float,
+    *, holds: frozenset[str] | None = None,
 ) -> bool:
     if (
         task.kind != "finite" or task.status != Status.QUEUED or task.not_before > now
         or task.owner is not None or task.hold_reason is not None or task.awaiting_steer
         or task.exclusive_key is not None or task.dedup_key is not None
         or task.source == "ci-repair" or task.producer_fence is not None
-        or inhibited(pool=None, instance=None, labels=task.labels, kind=task.kind, agents=())
+        or inhibited(
+            pool=None, instance=None, labels=task.labels, kind=task.kind, agents=(), holds=holds,
+        )
     ):
         return False
     if (
@@ -41,7 +71,10 @@ def finite_available(
         ).fetchone()
     ):
         return False
-    row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task.id,)).fetchone()
+    row = conn.execute(
+        "SELECT id, status, repo, source, labels, producer_fence, producer_request_hash "
+        "FROM tasks WHERE id = ?", (task.id,),
+    ).fetchone()
     if row is None or queue._claim_fence_rejection(conn, row) is not None:
         return False
     return latest_relationship(conn, task.id) is None
@@ -56,6 +89,7 @@ def linked_child_available(
     machine: str,
     worktree: str,
     now: float,
+    holds: frozenset[str] | None = None,
 ) -> bool:
     if parent.repo is None or child.repo != parent.repo or child.standing_parent_id != parent.id:
         return False
@@ -70,5 +104,5 @@ def linked_child_available(
         set(child.requires) <= proven
         and machine_matches(child.target_machine, machine)
         and child.target_worktree in (None, worktree)
-        and finite_available(queue, conn, child, now)
+        and finite_available(queue, conn, child, now, holds=holds)
     )

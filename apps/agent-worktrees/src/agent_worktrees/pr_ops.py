@@ -627,7 +627,6 @@ def create_pr(
     )
     try:
         from .providers.attribution import validate_effective_head
-        # Both physical metadata and execution owners can identify the source.
         validate_effective_head(
             feature_branch,
             worktree_id=worktree_id,
@@ -635,7 +634,8 @@ def create_pr(
                 config.machine, record.machine if record else "",
                 record.execution_machine if record else "",
             ),
-            source_attribution=effective_attribution,
+            source_attribution=effective_attribution, record=record,
+            source_attribution_configured=prcfg.source_attribution_configured,
         )
     except ValueError as exc:
         return {**base, "error": str(exc)}

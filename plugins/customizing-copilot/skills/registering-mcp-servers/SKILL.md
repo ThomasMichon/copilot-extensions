@@ -1,11 +1,8 @@
 ---
 name: registering-mcp-servers
 description: >
-  Register MCP servers for the Copilot CLI -- the per-agent / project / global
-  registration hierarchy, config formats (.mcp.json / .github/mcp.json vs the
-  VS Code file), environment-variable substitution, the MCP CLI commands, and
-  writing a server in Python. Use when adding, configuring, or debugging an MCP
-  server, or wiring one into an agent or repo.
+  Register or diagnose an MCP server in Copilot CLI. Choose the right
+  agent, project, plugin or user scope and verify tool availability.
   Trigger phrases include:
   - 'MCP server'
   - 'register an MCP'
@@ -34,7 +31,7 @@ Reference: https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copi
    skill.
 2. **Project** (`.mcp.json` or `.github/mcp.json`) -- for servers the **main
    agent** uses directly. Available session-wide after the directory is trusted.
-3. **Plugin** (`plugin.json` `mcpServers` path/object) -- for a server a plugin
+3. **Plugin** (format-specific, below) -- for a server a plugin
    intentionally contributes to the main agent whenever that plugin is enabled.
    Use sparingly; a domain MCP server usually belongs inside the sub-agent that
    owns it.
@@ -101,13 +98,19 @@ server is built in and need not be configured here.
 
 ### Plugin-contributed MCP
 
-A plugin can set `mcpServers` in `plugin.json` to an inline server map or a path
+Select the [plugin format](../../references/plugin-formats.md) first.
+Agent Plugins uses root `mcp.json` with a matching MCP schema. It does
+not use a component path in `plugin.json`. For stdio use `${PLUGIN_ROOT}`
+and `${PLUGIN_DATA}` in arguments, environment values or `cwd`. Remote
+configuration is literal, not a placeholder expansion surface.
+
+A legacy Copilot plugin can set `mcpServers` in `plugin.json` to an inline server map or a path
 such as `.mcp.json` / `.github/mcp.json` inside the plugin. These servers load
 when the plugin is enabled and are useful only when the plugin is deliberately
 adding main-agent tools; for domain-specific tools, prefer the per-agent
 `mcp-servers` block so the tools stay scoped to the sub-agent.
 
-For a plugin-backed stdio server, locate code with `${PLUGIN_ROOT}` in config or
+For a legacy plugin-backed stdio server, locate code with `${PLUGIN_ROOT}` in config or
 `COPILOT_PLUGIN_ROOT` in the child. The plugin loader defaults `cwd` to the
 plugin root even when it is omitted, while the runtime injects the current
 session as `COPILOT_AGENT_SESSION_ID`. It does **not** inject Copilot's target
@@ -119,14 +122,17 @@ caveats are in
 
 ## Environment-variable syntax
 
-All MCP configs support `$VAR`, `${VAR}`, and `${VAR:-default}` substitution in
-string fields. Coding-agent contexts also support `${{ secrets.VAR }}` and
+For [workspace MCP](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-mcp-servers#adding-per-repository-mcp-servers)
+use documented references like `${VAR}`, not literal secrets. Check support
+for other substitutions in the specific client and format. Do not assume
+expansion in remote Agent Plugins configurations. Coding-agent contexts
+also support `${{ secrets.VAR }}` and
 `${{ vars.VAR }}` (secrets must be prefixed `COPILOT_MCP_`).
 
 ## CLI commands
 
-Interactive: `/mcp add` (setup wizard), `/mcp show [NAME]` (list/details),
-`/mcp edit NAME`, `/mcp delete NAME`, `/mcp enable|disable NAME`.
+Interactive: `/mcp add`, `/mcp list`, `/mcp get NAME`, `/mcp edit NAME`,
+`/mcp remove NAME`, `/mcp enable|disable NAME`.
 
 Terminal: `copilot mcp add`, `copilot mcp list`, `copilot mcp get NAME`, and
 `copilot mcp remove NAME` manage user-level servers in

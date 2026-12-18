@@ -5,8 +5,10 @@ Return to [`reviewing-customizations`](../SKILL.md#session-guidance-conformance)
 Use this runbook to migrate an adopting repository or a plugin-suite repository
 to the current ambient-guidance contract:
 
-1. **Current reliable path:** always-applied plugin pointer rule plus a
-   plugin-owned exact-session guidance file.
+1. **Current facts:** a static rule naming the owning CLI and purpose.
+   Prefer a narrow, non-mutating query at decision time. For a launch-only
+   fact or existing machine reader, preserve the pointer and bounded
+   exact-session record until equivalent delivery is verified.
 2. **Static-only policy:** always-applied plugin rule (`rules/<topic>.mdc`)
    with no dynamic hook.
 3. **Output-free operational hook:** bootstrap, registration, or another
@@ -90,8 +92,9 @@ open without a fabricated value.
 ### 1. Inventory the complete marketplace roster
 
 Derive the plugin list from the marketplace catalog. Do not maintain an
-adopter-specific allowlist. For every plugin with `sessionStart`, classify each
-hook as:
+adopter-specific allowlist. Trace registration, including delegated writers:
+an empty hook array does not prove that a plugin has no writer. Separate
+current facts available by CLI from launch records. Classify each contribution:
 
 - exact-session guidance writer;
 - static-only policy;
@@ -102,7 +105,11 @@ Unclassified and legacy-direct hooks fail the migration.
 
 ### 2. Conform dynamic guidance plugins
 
-Use this shape only for facts computed at session start. Remove a writer whose
+Require a named consumer and explain why a scoped CLI read cannot serve it.
+Compare fresh, resumed, untrusted, disabled and stripped-PATH fixtures;
+check missing and stale data and preserve launcher, binding, activation
+and recovery behavior. Do not retire machine input on evidence that prose
+is redundant. Remove a writer whose
 output is entirely static: keep standing policy and critical safeguards in a
 plugin rule (§3), and move task-specific reference material
 (definitions, trigger phrases, procedures, plugin-internal paths) into the
@@ -111,10 +118,11 @@ owning skill.
 A dynamic guidance plugin ships:
 
 - a minimal always-applied `rules/session-guidance.mdc` pointer rule;
-- an output-free `sessionStart` wrapper;
+- a route through the owning output-free `sessionStart` path (not a
+  redundant hook when an existing launcher invokes the writer);
 - a bounded, atomic, path-contained writer using the hook payload's
   `sessionId` and `cwd`;
-- plugin-owned emitters invoked fresh by that writer; and
+- plugin-owned facts with explicit source, scope and freshness; and
 - tests for malformed input, containment, stale replacement, byte budget,
   cross-platform wrappers, hook registration, and the pointer rule.
 
