@@ -368,7 +368,6 @@ async def inventory(
 ) -> dict[str, Any]:
     """Return addressable targets and honest, independent source observations."""
     from .bridge_observations import local_machine
-    from .live_delivery_state import is_local_native_registration
     from .routes import worktrees
     from .routes.live_sessions import _to_info
     from .routes.sessions import _session_info
@@ -449,14 +448,15 @@ async def inventory(
     try:
         registrations = manager.db.list_live_sessions(include_dead=False)
         delivery_state = getattr(request.app.state, "live_delivery_state", None)
-        host = local_machine(resolver)
+        observed_processes = (
+            await delivery_state.observe_native_processes(registrations, local_machine(resolver))
+            if delivery_state is not None else set()
+        )
         for row in registrations:
             targets.append({
                 "kind": "live", "handle": row["session_id"], "sources": ["extension"],
                 "registration": _to_info(row).model_dump(mode="json"),
-                **({"native_process_observed": True} if delivery_state is not None
-                   and is_local_native_registration(row, host)
-                   and delivery_state.observes_native_process(row) else {}),
+                **({"native_process_observed": True} if row["session_id"] in observed_processes else {}),
             })
         sources["extension"] = {"availability": "available"}
     except sqlite3.Error as exc:

@@ -56,10 +56,11 @@ async def publish_state(
         raise HTTPException(409, "native extension incarnation changed")
     host = local_machine(getattr(request.app.state, "resolver", None))
     try:
-        request.app.state.live_delivery_state.publish(
-            session_id, body,
-            local_native=is_local_native_registration(row, host),
-        )
+        state = request.app.state.live_delivery_state
+        if is_local_native_registration(row, host):
+            await state.publish_local(session_id, body)
+        else:
+            state.publish(session_id, body)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
     return {"ok": True}

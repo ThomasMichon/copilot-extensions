@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import PurePath
@@ -19,6 +20,7 @@ OBSERVATION_TTL = 15.0
 MAX_OBSERVATIONS = 1024
 _RECEIVER_START_TOLERANCE = 2.0
 _MAX_RECEIVER_ANCESTORS = 4
+_INVENTORY_PROBE_BUDGET = 0.25
 
 
 def is_local_native_registration(row: dict[str, Any], host: str | None) -> bool:
@@ -84,18 +86,26 @@ class LiveDeliveryState:
     def __init__(self) -> None:
         self._observations: OrderedDict[str, _Observed] = OrderedDict()
 
-    def publish(
-        self, session_id: str, value: DeliveryStateObservation, *, local_native: bool = False,
+    def publish(self, session_id: str, value: DeliveryStateObservation) -> None:
+        self._publish(session_id, value, None)
+
+    async def publish_local(self, session_id: str, value: DeliveryStateObservation) -> None:
+        if len(set(value.pending)) != len(value.pending):
+            raise ValueError("duplicate pending-input category")
+        before = self._observations.get(session_id)
+        previous = self._matching_observation(session_id, value.pid, value.process_started_at)
+        if previous is not None and previous.native_process is not None:
+            self._publish(session_id, value, previous.native_process)
+            return
+        native = await asyncio.to_thread(local_copilot_process, value.pid, value.process_started_at)
+        if self._observations.get(session_id) is before:
+            self._publish(session_id, value, native)
+
+    def _publish(
+        self, session_id: str, value: DeliveryStateObservation, native: NativeProcess | None,
     ) -> None:
         if len(set(value.pending)) != len(value.pending):
             raise ValueError("duplicate pending-input category")
-        previous = self._matching_observation(session_id, value.pid, value.process_started_at)
-        # Pin the OS birth time independently of the extension's clock/uptime
-        # estimate. A later observation must not rebind the same incarnation.
-        native = (
-            previous.native_process if previous and previous.native_process is not None
-            else local_copilot_process(value.pid, value.process_started_at)
-        ) if local_native else None
         self._observations[session_id] = _Observed(value, time.monotonic(), native)
         self._observations.move_to_end(session_id)
         while len(self._observations) > MAX_OBSERVATIONS:
@@ -109,18 +119,45 @@ class LiveDeliveryState:
             return observed
         return None
 
-    def observes_native_process(self, row: dict[str, Any]) -> bool:
-        observed = self._matching_observation(
-            row["session_id"], row.get("pid"), row.get("process_started_at"),
-        )
-        return bool(
-            observed
-            and observed.native_process is not None
-            and time.monotonic() - observed.observed_at <= OBSERVATION_TTL
-            and local_copilot_process(
-                observed.value.pid, observed.value.process_started_at,
-            ) == observed.native_process
-        )
+    async def observe_native_processes(
+        self, rows: list[dict[str, Any]], host: str | None,
+    ) -> set[str]:
+        now = time.monotonic()
+        candidates = [
+            (row["session_id"], observed)
+            for row in rows
+            if is_local_native_registration(row, host)
+            and (observed := self._matching_observation(
+                row["session_id"], row.get("pid"), row.get("process_started_at"),
+            )) is not None and observed.native_process is not None
+            and now - observed.observed_at <= OBSERVATION_TTL
+        ]
+        if not candidates:
+            return set()
+
+        def verify() -> set[str]:
+            checked: dict[tuple[int, float], NativeProcess | None] = {}
+            verified: set[str] = set()
+            deadline = time.monotonic() + _INVENTORY_PROBE_BUDGET
+            for sid, observed in candidates:
+                key = observed.value.pid, observed.value.process_started_at
+                if key not in checked:
+                    if time.monotonic() >= deadline:
+                        break
+                    checked[key] = local_copilot_process(*key)
+                if checked[key] == observed.native_process:
+                    verified.add(sid)
+            return verified
+
+        verified = await asyncio.to_thread(verify)
+        now = time.monotonic()
+        return {
+            sid for sid, observed in candidates if sid in verified
+            and now - observed.observed_at <= OBSERVATION_TTL
+            and (current := self._matching_observation(
+                sid, observed.value.pid, observed.value.process_started_at,
+            )) is not None and current.native_process == observed.native_process
+        }
 
     def inspect(self, row: dict[str, Any] | None) -> dict[str, Any]:
         unknown = {"availability": "unavailable", "state": "unknown", "reasons": []}

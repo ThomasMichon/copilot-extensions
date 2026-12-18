@@ -154,7 +154,12 @@ Rows add `active: true|false|null` and `activity_reason`; existing `status` and
 IDs or a matching native execution owner can establish activity. When owner
 process evidence is unavailable, the serving host can corroborate an exact,
 recent native delivery observation against the original local Copilot process
-incarnation. A registration, warm mux or cached process hint alone cannot
+incarnation. Local process probes run off the event loop: new receiver
+incarnations pin once successfully verified, and inventory rechecks only
+recent pinned observations, once per receiver in a bounded batch. If the
+250 ms batch budget is exhausted, unverified candidates retain their unknown
+activity. No process or SSH command is launched by this check.
+A registration, warm mux or cached process hint alone cannot
 establish activity. Unknown native activity is `null`, not inactive. The active
 filter omits unknown rows but sets `activity_complete: false` and
 `complete: false`. Known live or mux candidates with unconfirmed activity are

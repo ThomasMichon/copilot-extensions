@@ -19,14 +19,15 @@ from test_worktree_native_resume import boundary as boundary
 
 
 @pytest.mark.parametrize("prior_unreadable", [False, True])
-def test_native_observation_cannot_initially_pin_a_reused_receiver(
+@pytest.mark.asyncio
+async def test_native_observation_cannot_initially_pin_a_reused_receiver(
     monkeypatch: pytest.MonkeyPatch, prior_unreadable: bool,
 ) -> None:
     from agent_bridge.live_delivery_state import DeliveryStateObservation, LiveDeliveryState
 
     state = LiveDeliveryState()
     value = DeliveryStateObservation(pid=123, process_started_at=10.5, generation="g")
-    row = {"session_id": "native", "pid": value.pid, "process_started_at": value.process_started_at}
+    row = {"session_id": "native", "machine": "local", **value.model_dump()}
 
     if prior_unreadable:
         def unavailable(pid: int) -> psutil.Process:
@@ -34,18 +35,48 @@ def test_native_observation_cannot_initially_pin_a_reused_receiver(
 
         with monkeypatch.context() as scoped:
             scoped.setattr(psutil, "Process", unavailable)
-            state.publish("native", value, local_native=True)
+            await state.publish_local("native", value)
 
     monkeypatch.setattr(psutil, "Process", lambda _: SimpleNamespace(
         pid=123, exe=lambda: "copilot", create_time=lambda: 20.0,
         status=lambda: psutil.STATUS_RUNNING, is_running=lambda: True,
     ))
-    state.publish("native", value, local_native=True)
-    assert not state.observes_native_process(row)
+    await state.publish_local("native", value)
+    assert not await state.observe_native_processes([row], "local")
+
+
+@pytest.mark.asyncio
+async def test_native_inventory_keeps_verified_rows_when_process_probe_budget_expires(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge import live_delivery_state as delivery
+
+    clock = 0.0
+    states: list[dict[str, Any]] = []
+    checked: list[int] = []
+
+    def probe(pid: int, started: float) -> delivery.NativeProcess:
+        nonlocal clock
+        checked.append(pid)
+        clock += 0.5
+        return delivery.NativeProcess(started, pid, started)
+
+    monkeypatch.setattr(delivery, "time", SimpleNamespace(monotonic=lambda: clock))
+    monkeypatch.setattr(delivery, "local_copilot_process", probe)
+    state = delivery.LiveDeliveryState()
+    for pid in (1, 2):
+        sid = f"receiver-{pid}"
+        value = delivery.DeliveryStateObservation(pid=pid, process_started_at=10.0, generation="g")
+        await state.publish_local(sid, value)
+        states.append({"session_id": sid, "machine": "local", **value.model_dump()})
+    checked.clear()
+    assert await state.observe_native_processes(states, "local") == {"receiver-1"}
+    assert checked == [1]
 
 
 @pytest.mark.parametrize("sidecar", [False, True])
-def test_native_observation_pins_renamed_windows_worker_through_its_receiver(
+@pytest.mark.asyncio
+async def test_native_observation_pins_renamed_windows_worker_through_its_receiver(
     monkeypatch: pytest.MonkeyPatch, sidecar: bool,
 ) -> None:
     from agent_bridge.live_delivery_state import DeliveryStateObservation, LiveDeliveryState
@@ -64,11 +95,11 @@ def test_native_observation_pins_renamed_windows_worker_through_its_receiver(
     value = DeliveryStateObservation(
         pid=receiver.pid, process_started_at=receiver.create_time() + 0.25, generation="g",
     )
-    row = {"session_id": "native", "pid": value.pid, "process_started_at": value.process_started_at}
-    state.publish("native", value, local_native=True)
-    assert state.observes_native_process(row)
+    row = {"session_id": "native", "machine": "local", **value.model_dump()}
+    await state.publish_local("native", value)
+    assert await state.observe_native_processes([row], "local") == {"native"}
     worker.is_running = lambda: False
-    assert not state.observes_native_process(row)
+    assert not await state.observe_native_processes([row], "local")
 
 
 @pytest.mark.asyncio
