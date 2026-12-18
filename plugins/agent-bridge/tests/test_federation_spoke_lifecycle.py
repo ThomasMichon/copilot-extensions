@@ -6,13 +6,16 @@ import asyncio
 import json
 import os
 from contextlib import asynccontextmanager
+from importlib import import_module
 from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
 from fastapi import FastAPI
+from federation_snapshot_fixture import agents, worktrees
 
+from agent_bridge import federation_spoke_runtime as spoke_runtime
 from agent_bridge.app_lifecycle import _watch_passive_federation_promotion
 from agent_bridge.core_v2.facade import CoreV2SessionFacade
 from agent_bridge.db import Database
@@ -36,6 +39,12 @@ from agent_bridge.federation_wire import (
 )
 from agent_bridge.models import ServiceConfig
 from agent_bridge.session_runtime import session_manager_from_config
+
+
+@pytest.fixture(autouse=True)
+def stub_local_snapshot_owners(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(spoke_runtime, "local_agents", agents)
+    monkeypatch.setattr(spoke_runtime, "local_owned_worktrees", worktrees)
 
 
 class _InMemoryWs:
@@ -98,6 +107,7 @@ def _make_app(
     app.state.shutting_down = False
     app.state.session_manager = session_manager
     app.state.live_event_store = _SimpleLiveStore(live_logs or {})
+    app.state.snapshot_fixture = data
 
     @app.get("/api/v1/agents")
     async def get_agents() -> Any:
@@ -567,8 +577,9 @@ async def test_replacement_startup_waits_for_initial_ownership_before_connecting
 @pytest.mark.asyncio
 async def test_disconnect_after_enqueue_still_replays_ending_session_and_ws_blocks_redirects() -> None:
     """Disconnect after enqueueing ending frames must replay on reconnect; WS must refuse redirects."""
-    from websockets.exceptions import InvalidStatus  # type: ignore[import-not-found]
-    from websockets.http11 import Response  # type: ignore[import-not-found]
+    Headers = import_module("websockets.datastructures").Headers
+    InvalidStatus = import_module("websockets.exceptions").InvalidStatus
+    Response = import_module("websockets.http11").Response
 
     live_log = EventLog(session_id="live-1", worktree_id="wt-live")
     app, data = _make_app(live_logs={"live-1": live_log})
@@ -581,7 +592,9 @@ async def test_disconnect_after_enqueue_still_replays_ending_session_and_ws_bloc
         rpc_handler=lambda req: asyncio.sleep(0, result=RpcResponseFrame(rpc_id=req.rpc_id, status_code=200)),
     )
     ws_ctx = bare_client._open_ws_context("wss://hub.example.test/api/v1/federation/ws", {"Authorization": "Bear" + "er tok"})
-    redirect_exc = InvalidStatus(Response(302, "Found", {"Location": "wss://evil.example.net/steal"}))
+    redirect_exc = InvalidStatus(Response(
+        302, "Found", Headers({"Location": "wss://other.example.test/redirect"}),
+    ))
     assert ws_ctx.process_redirect(redirect_exc) is redirect_exc
 
     # 2. Verify disconnect AFTER enqueueing ending frames still replays on reconnect

@@ -909,7 +909,12 @@ async def test_hub_snapshot_readiness_tied_omnibox_and_windows_tree_teardown(
 ) -> None:
     from agent_bridge import decision_client as dc_mod
     from agent_bridge.federation_store import FederationHubStore
-    from agent_bridge.federation_wire import HelloFrame, SnapshotFrame
+    from agent_bridge.federation_wire import (
+        COLLECTION_SNAPSHOTS,
+        HelloFrame,
+        SnapshotCompleteness,
+        SnapshotFrame,
+    )
 
     # 1. FederationHubStore: hello-before-snapshot & new-epoch reset must stay incomplete
     store = FederationHubStore()
@@ -934,10 +939,35 @@ async def test_hub_snapshot_readiness_tied_omnibox_and_windows_tree_teardown(
     assert snap_ready.inventory_complete is True
     assert snap_ready.inventory_freshness == "fresh"
 
-    store.register_spoke(HelloFrame(spoke_id="spoke-1", epoch="e2"), now=now + 2.0)
+    store.register_spoke(HelloFrame(
+        spoke_id="spoke-1", epoch="e2", capabilities={COLLECTION_SNAPSHOTS: 1},
+    ), now=now + 2.0)
     snap_new_epoch = FleetSnapshotProvider().build_from_app(hub_app, now=now + 2.0)
     assert snap_new_epoch.inventory_complete is False
     assert snap_new_epoch.inventory_freshness == "unknown"
+
+    partial = SnapshotCompleteness(
+        agents="complete", worktrees="incomplete", sessions="complete", live_sessions="complete",
+    )
+    assert store.apply_snapshot(
+        SnapshotFrame(spoke_id="spoke-1", epoch="e2", completeness=partial), now=now + 3.0,
+    )
+    snap_partial = FleetSnapshotProvider().build_from_app(hub_app, now=now + 3.0)
+    assert not snap_partial.inventory_complete
+    assert snap_partial.inventory_freshness != "fresh"
+
+    assert store.apply_snapshot(SnapshotFrame(
+        spoke_id="spoke-1", epoch="e2",
+        worktrees=[{"id": "wt-rem-1234", "repo": "r", "title": "Remote"}],
+        completeness=partial.model_copy(update={"worktrees": "complete"}),
+    ), now=now + 4.0)
+    assert FleetSnapshotProvider().build_from_app(hub_app, now=now + 4.0).inventory_complete
+    assert store.apply_snapshot(
+        SnapshotFrame(spoke_id="spoke-1", epoch="e2", completeness=partial), now=now + 5.0,
+    )
+    retained = FleetSnapshotProvider().build_from_app(hub_app, now=now + 5.0)
+    assert store.list_worktrees()[0]["id"] == "wt-rem-1234"
+    assert not retained.inventory_complete and retained.inventory_freshness == "stale"
 
     # 2. Tied omnibox_outcome fails closed instead of choosing spawn vs queue arbitrarily
     cfg = DecisionRouterConfig(shadow_log_path="")

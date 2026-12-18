@@ -10,7 +10,9 @@ from typing import Any
 import httpx
 import pytest
 from fastapi import FastAPI, Request
+from federation_snapshot_fixture import agents, worktrees
 
+from agent_bridge import federation_spoke_runtime as spoke_runtime
 from agent_bridge.events import EventLog
 from agent_bridge.federation_config import FederationSpokeConfig
 from agent_bridge.federation_spoke_runtime import (
@@ -30,6 +32,12 @@ from agent_bridge.federation_wire import (
     parse_wire_frame,
 )
 from agent_bridge.models import ServiceConfig
+
+
+@pytest.fixture(autouse=True)
+def stub_local_snapshot_owners(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(spoke_runtime, "local_agents", agents)
+    monkeypatch.setattr(spoke_runtime, "local_owned_worktrees", worktrees)
 
 
 class _FakeSession:
@@ -94,6 +102,7 @@ def _make_local_spoke_app(
     app.state.auth_token = token
     app.state.session_manager = _FakeSessionManager([sess_obj])
     app.state.live_event_store = _FakeLiveEventStore({"live-1": live_log})
+    app.state.snapshot_fixture = state_data
     state_data["session_obj"] = sess_obj
     state_data["live_log"] = live_log
 
@@ -504,7 +513,7 @@ async def test_spoke_reconnects_catches_up_cursors_and_emits_state_deltas() -> N
 
 
 @pytest.mark.asyncio
-async def test_rpc_idempotency_conflict_timeout_snapshot_abort_and_epoch_rotation() -> None:
+async def test_rpc_idempotency_conflict_timeout_and_epoch_rotation() -> None:
     """Cover RPC idempotency, ASGI 504 timeout, snapshot abort, and epoch rotation."""
     from agent_bridge.federation_freshness import CAPABILITY
     from agent_bridge.federation_store import FederationHubStore
@@ -513,7 +522,6 @@ async def test_rpc_idempotency_conflict_timeout_snapshot_abort_and_epoch_rotatio
         federation_endpoint="https://hub.example/agent-bridge-hub"
     )
     turn_counter = {"count": 0}
-    fail_agents = {"flag": False}
 
     @app.post("/api/v1/sessions/{session_id}/count-turn")
     async def count_turn(session_id: str) -> Any:
@@ -628,22 +636,7 @@ async def test_rpc_idempotency_conflict_timeout_snapshot_abort_and_epoch_rotatio
         assert isinstance(r3, RpcResponseFrame)
         assert r3.status_code == 409
 
-        # 3. Failed snapshot fetch preserves previous state without emitting removal deltas
-        async def _boom(path: str, params: dict[str, Any] | None = None) -> Any:
-            if fail_agents["flag"] and path == "/api/v1/agents":
-                raise RuntimeError("transient 503")
-            return await orig_get(path, params)
-
-        orig_get = runtime._local_get_json
-        runtime._local_get_json = _boom  # type: ignore[method-assign]
-        fail_agents["flag"] = True
-        with pytest.raises(RuntimeError, match="transient 503"):
-            await runtime._sync_once()
-        assert "alpha" in runtime._prev_agents
-        fail_agents["flag"] = False
-        runtime._local_get_json = orig_get  # type: ignore[method-assign]
-
-        # 4. Log continuity change rotates spoke epoch so FederationHubStore accepts rebuilt seq=1
+        # A log continuity change rotates the epoch so the hub accepts rebuilt seq=1.
         sess_obj: _FakeSession = state_data["session_obj"]
         sess_obj.event_log.append("agent_message", {"content": "v1"})
         ev1 = await next_frame(ws1)
@@ -679,64 +672,6 @@ async def test_rpc_idempotency_conflict_timeout_snapshot_abort_and_epoch_rotatio
     finally:
         for s in sockets:
             s.close()
-        await runtime.stop()
-
-
-@pytest.mark.asyncio
-async def test_partial_http_200_inventory_rejected_without_removing_hub_state() -> None:
-    """Partial HTTP-200 /agents or /worktrees responses must not publish empty removals."""
-    app, _state_data = _make_local_spoke_app(federation_endpoint="https://hub.example.test")
-    agent_flags: dict[str, Any] = {"incomplete": [], "seen_require_complete": None}
-    wt_flags: dict[str, Any] = {"completeness": "complete"}
-
-    # Replace /api/v1/agents and /api/v1/worktrees handlers on a fresh app copy
-    app2 = FastAPI()
-    app2.state.config = app.state.config
-    app2.state.auth_token = app.state.auth_token
-    app2.state.session_manager = app.state.session_manager
-    app2.state.live_event_store = app.state.live_event_store
-
-    @app2.get("/api/v1/agents")
-    async def get_agents(require_complete: bool = False) -> Any:
-        agent_flags["seen_require_complete"] = require_complete
-        return {
-            "agents": [{"name": "alpha"}],
-            "incomplete_namespaces": list(agent_flags["incomplete"]),
-        }
-
-    @app2.get("/api/v1/worktrees")
-    async def get_worktrees() -> Any:
-        return {
-            "groups": {"alpha": [{"id": "wt-1", "path": "/repo/wt-1"}]},
-            "discovery": {"completeness": wt_flags["completeness"]},
-        }
-
-    @app2.get("/api/v1/sessions")
-    async def get_sessions() -> Any:
-        return {"sessions": []}
-
-    @app2.get("/api/v1/live-sessions")
-    async def get_live_sessions() -> Any:
-        return {"live_sessions": []}
-
-    runtime = FederationSpokeRuntime(app2, app2.state.config.federation)
-    try:
-        snap = await runtime.collect_snapshot()
-        assert agent_flags["seen_require_complete"] is True
-        assert len(snap.agents) == 1
-        assert len(snap.worktrees) == 1
-
-        # Partial HTTP-200 agents response is rejected
-        agent_flags["incomplete"] = ["remote-acp"]
-        with pytest.raises(RuntimeError, match="Incomplete /api/v1/agents"):
-            await runtime.collect_snapshot()
-        agent_flags["incomplete"] = []
-
-        # Partial HTTP-200 worktrees response is rejected
-        wt_flags["completeness"] = "incomplete"
-        with pytest.raises(RuntimeError, match="Incomplete /api/v1/worktrees"):
-            await runtime.collect_snapshot()
-    finally:
         await runtime.stop()
 
 

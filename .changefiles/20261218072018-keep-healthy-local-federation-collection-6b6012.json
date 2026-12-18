@@ -1,0 +1,9 @@
+{
+  "comment": "Keep healthy local federation collections visible during incomplete discovery",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

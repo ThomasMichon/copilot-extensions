@@ -13,7 +13,13 @@ from typing import Any
 from pydantic import ValidationError
 
 from .events import EventLog, SseEvent
-from .federation_freshness import CAPABILITY, EVENT, VERSION, CoveragePublication, supports_freshness
+from .federation_freshness import (
+    CAPABILITY,
+    EVENT,
+    VERSION,
+    CoveragePublication,
+    supports_freshness,
+)
 from .federation_freshness_store import RetainedCoverage
 from .federation_store_models import (
     AmbiguousTargetError,
@@ -26,14 +32,24 @@ from .federation_store_models import (
 )
 from .federation_store_queries import _FederationHubQueriesMixin
 from .federation_wire import (
+    COLLECTION_SNAPSHOTS,
+    COLLECTION_SNAPSHOTS_VERSION,
     HelloAckFrame,
     HelloFrame,
     LiveSessionEventFrame,
     SessionEventFrame,
+    SnapshotCompleteness,
     SnapshotFrame,
     StateDeltaFrame,
     sanitize_represented_event,
+    supports_collection_snapshots,
 )
+
+
+def _snapshot_rows(
+    rows: list[dict[str, Any]], keys: tuple[str, ...],
+) -> dict[str, dict[str, Any]]:
+    return {key: dict(row) for row in rows if (key := _item_key(row, keys)) is not None}
 
 
 class FederationHubStore(_FederationHubQueriesMixin):
@@ -239,6 +255,7 @@ class FederationHubStore(_FederationHubQueriesMixin):
         """Register or reconnect a spoke and return ingested cursor watermarks."""
         ts = time.time() if now is None else now
         negotiated = supports_freshness(hello.capabilities)
+        collections_negotiated = supports_collection_snapshots(hello.capabilities)
         with self._acquire_spoke_lock(hello.spoke_id, create=True):
             with self._lock:
                 existing = self._spokes.get(hello.spoke_id)
@@ -272,6 +289,7 @@ class FederationHubStore(_FederationHubQueriesMixin):
                         existing.epoch = hello.epoch
                         existing.coverage.revision = 0
                         existing.last_snapshot_at = None
+                        existing.collection_completeness = None
                         existing.agents.clear()
                         existing.worktrees.clear()
                         existing.sessions.clear()
@@ -282,6 +300,15 @@ class FederationHubStore(_FederationHubQueriesMixin):
                         existing.live_cursors.clear()
                         self._purge_spoke_streams_locked(hello.spoke_id)
                     spoke = existing
+                if collections_negotiated and spoke.collection_completeness is None:
+                    spoke.collection_completeness = SnapshotCompleteness(
+                        agents="incomplete",
+                        worktrees="incomplete",
+                        sessions="incomplete",
+                        live_sessions="incomplete",
+                    )
+                elif not collections_negotiated:
+                    spoke.collection_completeness = None
                 known_cursors = dict(spoke.session_cursors) if same_epoch else {}
                 live_cursors = dict(spoke.live_cursors) if same_epoch else {}
                 self._rebuild_indexes_locked()
@@ -297,11 +324,17 @@ class FederationHubStore(_FederationHubQueriesMixin):
                 heartbeat_interval_s=self.heartbeat_interval_s,
                 known_cursors=known_cursors,
                 live_cursors=live_cursors,
-                capabilities={CAPABILITY: VERSION} if negotiated else None,
+                capabilities={
+                    **({CAPABILITY: VERSION} if negotiated else {}),
+                    **(
+                        {COLLECTION_SNAPSHOTS: COLLECTION_SNAPSHOTS_VERSION}
+                        if collections_negotiated else {}
+                    ),
+                } or None,
             )
 
     def apply_snapshot(self, frame: SnapshotFrame, *, now: float | None = None) -> bool:
-        """Atomically replace a spoke's cached fleet state for its active epoch."""
+        """Replace only authoritative collections for the spoke's active epoch."""
         ts = time.time() if now is None else now
         with self._acquire_spoke_lock(frame.spoke_id, create=False) as acquired:
             if not acquired:
@@ -309,6 +342,11 @@ class FederationHubStore(_FederationHubQueriesMixin):
             with self._lock:
                 spoke = self._spokes.get(frame.spoke_id)
                 if spoke is None or spoke.epoch != frame.epoch:
+                    return False
+                completeness = frame.completeness
+                if completeness is not None and not supports_collection_snapshots(
+                    spoke.capabilities,
+                ):
                     return False
                 recovered = spoke.status != "connected"
                 spoke.status = "connected"
@@ -319,26 +357,15 @@ class FederationHubStore(_FederationHubQueriesMixin):
                 old_sessions = set(spoke.sessions)
                 old_live_sessions = set(spoke.live_sessions)
 
-                spoke.agents = {
-                    key: dict(row)
-                    for row in frame.agents
-                    if (key := _item_key(row, ("name",))) is not None
-                }
-                spoke.worktrees = {
-                    key: dict(row)
-                    for row in frame.worktrees
-                    if (key := _item_key(row, ("id", "worktree_id"))) is not None
-                }
-                spoke.sessions = {
-                    key: dict(row)
-                    for row in frame.sessions
-                    if (key := _item_key(row, ("session_id", "id"))) is not None
-                }
-                spoke.live_sessions = {
-                    key: dict(row)
-                    for row in frame.live_sessions
-                    if (key := _item_key(row, ("session_id", "id"))) is not None
-                }
+                spoke.collection_completeness = completeness
+                if completeness is None or completeness.agents == "complete":
+                    spoke.agents = _snapshot_rows(frame.agents, ("name",))
+                if completeness is None or completeness.worktrees == "complete":
+                    spoke.worktrees = _snapshot_rows(frame.worktrees, ("id", "worktree_id"))
+                if completeness is None or completeness.sessions == "complete":
+                    spoke.sessions = _snapshot_rows(frame.sessions, ("session_id", "id"))
+                if completeness is None or completeness.live_sessions == "complete":
+                    spoke.live_sessions = _snapshot_rows(frame.live_sessions, ("session_id", "id"))
                 for sid in old_sessions - set(spoke.sessions):
                     self._retire_session_stream_locked(frame.spoke_id, sid)
                 for sid in spoke.sessions:
@@ -349,14 +376,15 @@ class FederationHubStore(_FederationHubQueriesMixin):
                 for sid in spoke.live_sessions:
                     self._retired_live_logs.pop((frame.spoke_id, sid), None)
                     self._retired_live_watermarks.pop((frame.spoke_id, spoke.epoch, sid), None)
-                spoke.pending_questions = {
-                    sid: [dict(q) for q in items]
-                    for sid, items in frame.pending_questions.items()
-                }
-                spoke.pending_prompts = {
-                    sid: [dict(p) for p in items]
-                    for sid, items in frame.pending_prompts.items()
-                }
+                if completeness is None:
+                    spoke.pending_questions = {
+                        sid: [dict(q) for q in items]
+                        for sid, items in frame.pending_questions.items()
+                    }
+                    spoke.pending_prompts = {
+                        sid: [dict(p) for p in items]
+                        for sid, items in frame.pending_prompts.items()
+                    }
                 # Intentionally do NOT advance session_cursors/live_cursors from
                 # snapshot watermarks: replay acknowledgements must reflect only
                 # events actually ingested into the hub's event logs.
@@ -367,7 +395,13 @@ class FederationHubStore(_FederationHubQueriesMixin):
 
             self._emit_fleet(
                 "spoke_snapshot",
-                {"spoke_id": frame.spoke_id, "epoch": frame.epoch, "counts": summary["counts"]},
+                {
+                    "spoke_id": frame.spoke_id, "epoch": frame.epoch, "counts": summary["counts"],
+                    **(
+                        {"collection_completeness": completeness.model_dump()}
+                        if completeness is not None else {}
+                    ),
+                },
             )
             return True
 

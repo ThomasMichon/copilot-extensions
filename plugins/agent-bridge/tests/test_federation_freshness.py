@@ -298,7 +298,8 @@ async def test_spoke_negotiates_and_publishes_without_a_complete_broad_snapshot(
             assert all(0 < source["remaining_s"] <= 29.0 for source in item["item"]["sources"])
             assert "irrelevant" not in str(item) and "_coverage_sampled_at" not in item
         else:
-            assert item["type"] == "snapshot"
+            assert item["type"] == "state_delta"
+            assert item["kind"] in {"session", "live_session"} and item["action"] == "upsert"
             assert not observed.is_set()
     finally:
         await runtime.stop()

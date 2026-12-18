@@ -365,6 +365,12 @@ class FleetSnapshotProvider:
                 elif not snap_received:
                     hub_all_ready = False
                     hub_freshness_list.append("unknown")
+                elif "collection_completeness" in spoke and (
+                    not isinstance(collections := spoke["collection_completeness"], dict)
+                    or collections.get("worktrees") != "complete"
+                ):
+                    hub_all_ready = False
+                    hub_freshness_list.append("stale")
                 elif isinstance(snap_ts, (int, float)):
                     spoke_age = max(0.0, current - float(snap_ts))
                     snapshot_age = max(snapshot_age, spoke_age)
