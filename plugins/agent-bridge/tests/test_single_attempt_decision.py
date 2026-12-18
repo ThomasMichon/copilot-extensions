@@ -15,7 +15,7 @@ from fastapi.testclient import TestClient
 from agent_bridge import decision_client
 from agent_bridge.decision_client import DecisionRpcError, PersistentDecisionClient
 from agent_bridge.decision_config import DecisionRouterConfig
-from agent_bridge.routes.decisions import router
+from agent_bridge.routes.decisions import close_decision_runtime, router
 
 
 @pytest.mark.parametrize(("kind", "status"), [
@@ -226,6 +226,39 @@ async def test_process_table_cleanup_does_not_block_the_bridge_loop(
     finally:
         release.set()
         await closing
+
+
+@pytest.mark.asyncio
+async def test_shutdown_joins_the_original_pending_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app = FastAPI()
+    client = PersistentDecisionClient(DecisionRouterConfig())
+    app.state.decision_client = client
+    client._proc = SimpleNamespace(returncode=0)  # type: ignore[assignment]
+    entered, release = asyncio.Event(), asyncio.Event()
+    cleanup_calls = 0
+
+    async def cleanup() -> None:
+        nonlocal cleanup_calls
+        cleanup_calls += 1
+        entered.set()
+        await release.wait()
+        client._proc = None
+
+    monkeypatch.setattr(client, "_settle_process", cleanup)
+    async with client._io_lock:
+        original = client._start_cleanup_locked()
+    assert original is not None
+    await asyncio.wait_for(entered.wait(), timeout=1.0)
+    shutdown = asyncio.create_task(close_decision_runtime(app))
+    try:
+        await asyncio.sleep(0)
+        assert not shutdown.done() and cleanup_calls == 1
+    finally:
+        release.set()
+        await shutdown
+    assert original.done() and client._proc is None
 
 
 @pytest.mark.asyncio
