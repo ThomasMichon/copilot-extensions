@@ -173,7 +173,7 @@ async def prepare_direct_launch_env_defaults(
 
     try:
         return await run_local_profile_io(
-            prepare, timeout=stage_policy(ConnectStage.LAUNCH_ACP).default_timeout,
+            prepare, timeout=stage_policy(ConnectStage.LAUNCH_ACP).default_timeout, optional=True,
         )
     except LocalProfileIOError:
         env.setdefault(EVENT_LOG_ROTATION_ENV, DEFAULT_EVENT_LOG_ROTATION_BYTES)

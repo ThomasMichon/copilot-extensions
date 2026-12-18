@@ -50,6 +50,7 @@ load. Any requested model or effort still has to be verified by ACP.
 Profile reads and the launch-default plugin lookup run off the event loop with
 bounded admission and deadlines before spawn. If the optional plugin lookup
 cannot finish, event-log defaults still apply without changing `USE_TGREP`.
+Stalled optional probes do not occupy required preference-read slots.
 An unreadable or malformed preference profile refuses a fresh launch, even
 with an explicit request. This path does not
 interpret Worktrees-managed wrappers or identify the user or profile of an

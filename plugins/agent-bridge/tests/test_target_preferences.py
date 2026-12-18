@@ -297,7 +297,9 @@ def test_connection_propagates_host_authority(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("selection", ["settings", "override", "failed-readback", "bad-settings"])
+@pytest.mark.parametrize("selection", [
+    "settings", "override", "failed-readback", "bad-settings", "optional-saturated",
+])
 async def test_same_user_isolated_non_repo_launch(
     session_manager: SessionManager, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     selection: str, real_process_table: None,
@@ -305,7 +307,7 @@ async def test_same_user_isolated_non_repo_launch(
     from agent_procutil._interpreter import physical_executable
     from agent_remote_driver.session_host.child_io import CHILD_ENV_UNSET_ENV
 
-    from agent_bridge import local_launch_env
+    from agent_bridge import local_acp_preferences, local_launch_env
     from agent_bridge.session_host import spawner
 
     caller_home, target_home, target_dir = (tmp_path / name for name in (
@@ -326,6 +328,7 @@ async def test_same_user_isolated_non_repo_launch(
 
     def observe_launch_probe(*args: Any, **kwargs: Any) -> bool:
         assert threading.current_thread() is not test_thread
+        assert selection != "optional-saturated"
         return enabled(*args, **kwargs)
 
     monkeypatch.setattr(local_launch_env, "_agent_index_enabled", observe_launch_probe)
@@ -383,6 +386,11 @@ for line in sys.stdin:
     request = cast(Request, SimpleNamespace(app=app, headers={}))
     explicit = selection == "override"
     profile_key = "Copilot_Home" if sys.platform == "win32" else "COPILOT_HOME"
+    optional_slots = threading.BoundedSemaphore(1)
+    if selection == "optional-saturated":
+        assert optional_slots.acquire(blocking=False)
+        monkeypatch.setattr(local_acp_preferences, "_OPTIONAL_READ_SLOTS", optional_slots)
+        monkeypatch.setattr(local_acp_preferences, "_MAX_WAITERS", 0)
     try:
         response = await start_session(StartSessionRequest(
             target_dir=str(target_dir), plugin_policy="isolated",
@@ -425,6 +433,8 @@ for line in sys.stdin:
                 {"model": "target", "reasoning_effort": "medium"}
             )
     finally:
+        if selection == "optional-saturated":
+            optional_slots.release()
         for session in session_manager.list_sessions():
             if session.client is not None:
                 host = cast(SessionHostClient | None, getattr(session.client, "session_host_client", None))

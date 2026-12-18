@@ -21,9 +21,10 @@ from agent_remote_driver.session_preferences import (
 
 _MAX_SETTINGS_BYTES = 256 * 1024
 _READ_SLOTS = threading.BoundedSemaphore(4)
+_OPTIONAL_READ_SLOTS = threading.BoundedSemaphore(2)
 _MAX_WAITERS = 4
 _ADMISSION_LOCK = threading.Lock()
-_WAITERS: dict[asyncio.Future[None], asyncio.AbstractEventLoop] = {}
+_WAITERS: dict[asyncio.Future[None], tuple[asyncio.AbstractEventLoop, threading.BoundedSemaphore]] = {}
 _T = TypeVar("_T")
 
 
@@ -39,7 +40,9 @@ def _notify(waiter: asyncio.Future[None]) -> None:
 def _release(slots: threading.BoundedSemaphore) -> None:
     with _ADMISSION_LOCK:
         slots.release()
-        waiters = tuple(_WAITERS.items())
+        waiters = tuple(
+            (waiter, loop) for waiter, (loop, pool) in _WAITERS.items() if pool is slots
+        )
     for waiter, loop in waiters:
         with contextlib.suppress(RuntimeError):
             loop.call_soon_threadsafe(_notify, waiter)
@@ -51,10 +54,10 @@ async def _admit(slots: threading.BoundedSemaphore, deadline: float) -> None:
         with _ADMISSION_LOCK:
             if slots.acquire(blocking=False):
                 return
-            if len(_WAITERS) >= _MAX_WAITERS:
+            if sum(pool is slots for _, pool in _WAITERS.values()) >= _MAX_WAITERS:
                 raise LocalProfileIOError("settings-read-busy")
             waiter: asyncio.Future[None] = loop.create_future()
-            _WAITERS[waiter] = loop
+            _WAITERS[waiter] = (loop, slots)
         try:
             await asyncio.wait_for(waiter, timeout=remaining)
         except asyncio.TimeoutError:
@@ -138,11 +141,13 @@ def local_execution_preferences(argv: list[str], env: dict[str, str]) -> dict[st
     return {"status": status, "values": values, "sources": sources, "provider_selected": provider}
 
 
-async def run_local_profile_io(operation: Callable[[], _T], *, timeout: float) -> _T:
-    """Bound settings users, including the launch-time plugin projection."""
+async def run_local_profile_io(
+    operation: Callable[[], _T], *, timeout: float, optional: bool = False,
+) -> _T:
+    """Bound settings I/O without optional probes occupying required-read capacity."""
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
-    slots = _READ_SLOTS
+    slots = _OPTIONAL_READ_SLOTS if optional else _READ_SLOTS
     await _admit(slots, deadline)
     result: asyncio.Future[_T] = loop.create_future()
 
