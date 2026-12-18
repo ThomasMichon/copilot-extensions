@@ -13,7 +13,7 @@ from .planning import PlanError, identifier
 from .reconciler_approvals import (
     EXPLICIT_APPROVALS_SCHEMA, EXPLICIT_APPROVALS_VERSION,
     ROLLBACK_APPROVAL_SCHEMA, ROLLBACK_APPROVAL_VERSION,
-    OverrideCompatibilityEvidence, parse_override_compatibility,
+    OverrideCompatibilityEvidence, fallback_stack_id, parse_override_compatibility,
     sign_explicit_approval, sign_rollback_approval,
     verify_signed_approval, verify_signed_rollback_approval,
 )
@@ -444,6 +444,38 @@ class ReconcileEngine:
                 service_name, next_gen=next_gen, prior_lkg=lkg
             )
 
+        # Step A (AF-06): Check observed-state capacity BEFORE any Gateway/Komodo effects.
+        projected_lkg = LastKnownGood(
+            service_name=service_name,
+            machine=machine,
+            generation=next_gen,
+            image=plan.image,
+            stack_id=fallback_stack_id(candidate_workload_id),
+            serving_route_id=f"serving-{service_name}-g{next_gen}",
+            slot=plan.slot,
+            path_prefix=plan.path_prefix,
+            state_schema_version=plan.state_schema,
+            workload_id=candidate_workload_id,
+            deployment_digest=plan.desired_digest,
+            suite_release_sha256=verified_release.document_sha256,
+            converge_digest=plan.desired_digest,
+            external_exposure=copy.deepcopy(plan.external_exposure),
+        )
+        if not self.state.can_accept_observed_service(
+            service_name, lkg=projected_lkg, require_cutover_slot=True
+        ):
+            return ServiceReconcileOutcome(
+                service_name=service_name,
+                machine=machine,
+                action="converge",
+                status="recovery_pending",
+                generation=next_gen,
+                image=plan.image,
+                workload_id=candidate_workload_id,
+                recovered_from_unknown=recovered_any,
+                reason="observed-state-capacity-full",
+            )
+
         # Step A (AF-06): Persist deterministic staging key BEFORE staging candidate Gateway route.
         candidate_route_id, staging_key, stage_blocker = stage_or_resume_candidate_route(
             plan=plan,
@@ -547,7 +579,9 @@ class ReconcileEngine:
 
         lock_path = self._resolve_lifecycle_lock_path(dry_run=dry_run)
         with controller_lifecycle_lease(lock_path, timeout_seconds=self._lock_timeout_seconds):
-            if not dry_run and self._owns_state_path and self._state_path is not None:
+            if not dry_run and self._state_path is not None and (
+                self._owns_state_path or Path(self._state_path).exists()
+            ):
                 self.state = ReconcileState.load(self._state_path)
                 self.invalidate_observation_cache()
             return self._reconcile_locked(

@@ -617,6 +617,36 @@ def complete_cutover_from_checkpoint(
         if already_serving_route_id is not None:
             serving_route_id = already_serving_route_id
         else:
+            projected_lkg = LastKnownGood(
+                service_name=current.service_name,
+                machine=current.machine,
+                generation=current.generation,
+                image=current.image,
+                stack_id=current.candidate_stack_id or fallback_stack_id(current.candidate_workload_id),
+                serving_route_id=current.serving_route_id or current.candidate_route_id,
+                slot=current.slot,
+                path_prefix=current.path_prefix,
+                state_schema_version=current.state_schema_version,
+                workload_id=current.candidate_workload_id,
+                deployment_digest=current.desired_digest,
+                suite_release_sha256=current.suite_release_sha256,
+                converge_digest=current.converge_digest,
+                external_exposure=copy.deepcopy(current.external_exposure),
+            )
+            if not state.can_accept_observed_service(current.service_name, lkg=projected_lkg):
+                return ServiceReconcileOutcome(
+                    service_name=current.service_name,
+                    machine=current.machine,
+                    action="converge",
+                    status="recovery_pending",
+                    generation=current.generation,
+                    image=current.image,
+                    workload_id=current.candidate_workload_id,
+                    candidate_route_id=current.candidate_route_id,
+                    recovered_from_unknown=recovered_from_unknown,
+                    resumed_from_phase=resumed_from_phase,
+                    reason="observed-state-capacity-full",
+                )
             projected_pending = _projected_predecessor_retirement()
             if (
                 projected_pending is not None

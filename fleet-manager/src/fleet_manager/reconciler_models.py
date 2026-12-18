@@ -572,16 +572,24 @@ def _no_dup_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
 
 
 MAX_PENDING_RETIREMENTS = 4096
+MAX_OBSERVED_SERVICES = 4096
+
+
+def _validate_observed_mapping(raw: object, *, label: str) -> None:
+    if not isinstance(raw, Mapping) or len(raw) > MAX_OBSERVED_SERVICES:
+        raise PlanError(f"{label} mapping exceeds bounds")
+    for key, item in raw.items():
+        if not isinstance(key, str) or len(key.encode("utf-8")) > 256:
+            raise PlanError(f"{label} key exceeds bounds")
+        canonical(item)
 
 
 def _validate_snapshot_bounds(payload: Mapping[str, Any]) -> None:
-    canonical(
-        {
-            k: v
-            for k, v in payload.items()
-            if k not in ("admitted_manifest", "pending_retirements")
-        }
-    )
+    excluded = ("admitted_manifest", "pending_retirements", "last_known_good", "active_cutovers")
+    canonical({k: v for k, v in payload.items() if k not in excluded})
+    for label in ("last_known_good", "active_cutovers"):
+        if label in payload:
+            _validate_observed_mapping(payload[label], label=label)
     if "pending_retirements" in payload:
         raw_retirements = payload["pending_retirements"]
         if not isinstance(raw_retirements, list) or len(raw_retirements) > MAX_PENDING_RETIREMENTS:
@@ -634,6 +642,14 @@ class ReconcileState:
             payload["admitted_manifest"] = copy.deepcopy(self.admitted_manifest)
         return payload
 
+    def _snapshot_fits_bounds(self, payload: Mapping[str, Any]) -> bool:
+        try:
+            _validate_snapshot_bounds(payload)
+        except PlanError:
+            return False
+        rendered = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        return len(rendered) <= MAX_PLAN_BYTES
+
     def can_accept_pending_retirement(self, pending: PendingRetirement) -> bool:
         """Return whether persisting one more deferred predecessor retirement fits state bounds."""
         if pending in self.pending_retirements:
@@ -642,12 +658,25 @@ class ReconcileState:
             return False
         payload = self.snapshot_dict()
         payload["pending_retirements"] = [*payload["pending_retirements"], pending.as_dict()]
-        try:
-            _validate_snapshot_bounds(payload)
-        except PlanError:
-            return False
-        rendered = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
-        return len(rendered) <= MAX_PLAN_BYTES
+        return self._snapshot_fits_bounds(payload)
+
+    def can_accept_observed_service(
+        self, service_name: str, *, checkpoint: CutoverCheckpoint | None = None,
+        lkg: LastKnownGood | None = None, require_cutover_slot: bool = False,
+    ) -> bool:
+        """Return whether persisting observed cutover/LKG records for service fits state bounds."""
+        if (checkpoint is not None or require_cutover_slot) and service_name not in self.active_cutovers:
+            if len(self.active_cutovers) + 1 > MAX_OBSERVED_SERVICES:
+                return False
+        if lkg is not None and service_name not in self.last_known_good:
+            if len(self.last_known_good) + 1 > MAX_OBSERVED_SERVICES:
+                return False
+        payload = self.snapshot_dict()
+        if checkpoint is not None:
+            payload["active_cutovers"] = {**payload["active_cutovers"], service_name: checkpoint.as_dict()}
+        if lkg is not None:
+            payload["last_known_good"] = {**payload["last_known_good"], service_name: lkg.as_dict()}
+        return self._snapshot_fits_bounds(payload)
 
     def save(self, path: Path) -> None:
         """Atomically persist controller state next to target path."""
@@ -926,37 +955,28 @@ def advance_release_floor(
 
 
 def advance_release_floor_from_checkpoint(
-    state: ReconcileState,
-    cp: CutoverCheckpoint,
-    *,
-    verified_release: VerifiedSuiteRelease | None = None,
-    approved_rollback: bool = False,
+    state: ReconcileState, cp: CutoverCheckpoint, *,
+    verified_release: VerifiedSuiteRelease | None = None, approved_rollback: bool = False,
 ) -> bool:
     """Advance release floor using either the matching release or the checkpoint's verified metadata."""
     if verified_release is not None and cp.suite_release_sha256 == verified_release.document_sha256:
-        return advance_release_floor(
-            state, verified_release, approved_rollback=approved_rollback
-        )
+        return advance_release_floor(state, verified_release, approved_rollback=approved_rollback)
     if (
-        cp.suite_release_sha256
-        and cp.suite_release_id
-        and cp.suite_release_published_at is not None
-        and cp.suite_release_git_commit
+        cp.suite_release_sha256 and cp.suite_release_id
+        and cp.suite_release_published_at is not None and cp.suite_release_git_commit
     ):
         return advance_release_floor_metadata(
-            state,
-            release_id=cp.suite_release_id,
+            state, release_id=cp.suite_release_id,
             suite_release_sha256=cp.suite_release_sha256,
             published_at=cp.suite_release_published_at,
-            git_commit=cp.suite_release_git_commit,
-            approved_rollback=False,
+            git_commit=cp.suite_release_git_commit, approved_rollback=False,
         )
     return False
 
 
 __all__ = [
     "CUTOVER_PHASES", "EXPLICIT_APPROVALS_SCHEMA", "EXPLICIT_APPROVALS_VERSION",
-    "MAX_PENDING_RETIREMENTS", "RECONCILE_REPORT_SCHEMA", "RECONCILE_REPORT_VERSION",
+    "MAX_OBSERVED_SERVICES", "MAX_PENDING_RETIREMENTS", "RECONCILE_REPORT_SCHEMA", "RECONCILE_REPORT_VERSION",
     "RECONCILE_STATE_SCHEMA", "RECONCILE_STATE_VERSION", "ROLLBACK_APPROVAL_SCHEMA",
     "ROLLBACK_APPROVAL_VERSION",
     "AdmissionTransitionResult", "CandidateRouteSpec", "CutoverCheckpoint",

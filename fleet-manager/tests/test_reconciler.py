@@ -824,3 +824,167 @@ def test_reconciler_257th_pending_retirement_persists_and_full_backlog_blocks_be
     assert len(ReconcileState.load(state_path).pending_retirements) == 257
 
 
+def test_reconciler_reloads_authoritative_state_under_lease_when_state_and_state_path_both_supplied(
+    tmp_path: Path,
+) -> None:
+    """Two engines initialized with state + state_path before either runs must reload durable state under lease."""
+    from fleet_manager.reconciler_models import ReconcileState
+
+    rel_v1, lock_v1, trusted, priv, pub_b64 = _make_release("v2026.12.1", seed=1)
+    rel_v2, lock_v2, _, _, _ = _make_release("v2026.12.2", seed=2, priv_key=priv, pub_b64=pub_b64)
+    empty_manifest = compile_manifest_documents(
+        _fleet_docs(release_lock=lock_v1["suite_release_sha256"], services=[])
+    )
+    manifest_v1 = compile_manifest_documents(
+        _fleet_docs(
+            release_lock=lock_v1["suite_release_sha256"],
+            services=[_service_doc("chat", service_ref="services/chat", machine="cde-1")],
+        )
+    )
+    manifest_v2 = compile_manifest_documents(
+        _fleet_docs(
+            release_lock=lock_v2["suite_release_sha256"],
+            services=[_service_doc("chat", service_ref="services/chat", machine="cde-1")],
+        )
+    )
+    state_path = tmp_path / "shared-state.json"
+    events_1: list[str] = []
+    events_2: list[str] = []
+    gw_1, komodo_1 = FakeGatewayAdapter(events_1), FakeKomodoAdapter(events_1, journal_dir=tmp_path)
+    gw_2, komodo_2 = FakeGatewayAdapter(events_2), FakeKomodoAdapter(events_2, journal_dir=tmp_path)
+    jf = _journal_factory(tmp_path)
+
+    # Both engines are constructed with both state and state_path BEFORE either runs.
+    engine_1 = ReconcileEngine(
+        gateway=gw_1, komodo=komodo_1, journal_factory=jf,
+        state=_admitted_state(empty_manifest), state_path=state_path,
+    )
+    engine_2 = ReconcileEngine(
+        gateway=gw_2, komodo=komodo_2, journal_factory=jf,
+        state=_admitted_state(empty_manifest), state_path=state_path,
+    )
+
+    rep_v2 = engine_1.reconcile(
+        candidate_manifest=manifest_v2,
+        suite_release=rel_v2,
+        suite_release_lock=lock_v2,
+        trusted_public_keys=trusted,
+        source_revision=REV_2,
+    )
+    assert rep_v2.status == "converged"
+    assert ReconcileState.load(state_path).release_floor is not None
+    assert ReconcileState.load(state_path).release_floor.release_id == "v2026.12.2"  # type: ignore[union-attr]
+
+    # Engine 2 still holds the pre-R2 in-memory snapshot; under the lease it must reload R2
+    # from state_path and reject R1 without rollback approval, performing zero side effects.
+    with pytest.raises(PlanError, match="rollback|floor"):
+        engine_2.reconcile(
+            candidate_manifest=manifest_v1,
+            suite_release=rel_v1,
+            suite_release_lock=lock_v1,
+            trusted_public_keys=trusted,
+            source_revision=REV_2,
+        )
+    assert events_2 == []
+    persisted = ReconcileState.load(state_path)
+    assert persisted.release_floor is not None
+    assert persisted.release_floor.release_id == "v2026.12.2"
+    assert persisted.last_known_good["chat"].suite_release_sha256 == lock_v2["suite_release_sha256"]
+
+
+def test_reconciler_257th_observed_service_persists_and_full_observed_capacity_blocks_before_effects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Retained deletions > 256 LKG entries persist cleanly; true capacity blocks before effects."""
+    from fleet_manager import reconciler_models
+    from fleet_manager.reconciler_models import ReconcileState
+
+    rel_v1, lock_v1, trusted, priv, pub_b64 = _make_release("v2026.12.1", seed=1)
+    rel_v2, lock_v2, _, _, _ = _make_release("v2026.12.2", seed=2, priv_key=priv, pub_b64=pub_b64)
+    empty_manifest = compile_manifest_documents(
+        _fleet_docs(release_lock=lock_v1["suite_release_sha256"], services=[])
+    )
+    cand_v1 = compile_manifest_documents(
+        _fleet_docs(
+            release_lock=lock_v1["suite_release_sha256"],
+            services=[_service_doc("chat", service_ref="services/chat", machine="cde-1")],
+        )
+    )
+    cand_v2 = compile_manifest_documents(
+        _fleet_docs(
+            release_lock=lock_v2["suite_release_sha256"],
+            services=[
+                _service_doc("chat", service_ref="services/chat", machine="cde-1"),
+                _service_doc("index", service_ref="services/index", machine="cde-1"),
+            ],
+        )
+    )
+    state_path = tmp_path / "observed-state.json"
+    seeded = _admitted_state(empty_manifest)
+    # Seed 256 retained LKG entries on an unreachable host (simulating retained failed deletions).
+    for i in range(1, 257):
+        seeded.last_known_good[f"retained-{i}"] = LastKnownGood(
+            service_name=f"retained-{i}",
+            machine="offline-node",
+            generation=1,
+            image=f"ghcr.io/example/retained-{i}@sha256:{'a' * 64}",
+            stack_id=f"stack-retained-{i}",
+            serving_route_id=f"serving-retained-{i}-g1",
+            slot=f"retained-{i}",
+            path_prefix=f"/retained-{i}",
+            state_schema_version=1,
+            workload_id=f"retained-{i}-gen-1-slot-a",
+            deployment_digest="b" * 64,
+            suite_release_sha256=lock_v1["suite_release_sha256"],
+            converge_digest="c" * 64,
+        )
+    seeded.save(state_path)
+    assert len(ReconcileState.load(state_path).last_known_good) == 256
+
+    events: list[str] = []
+    gw = FakeGatewayAdapter(events)
+    komodo = FakeKomodoAdapter(events, journal_dir=tmp_path)
+    host_probe = FakeHostProbe(unreachable={"offline-node"})
+    engine = ReconcileEngine(
+        gateway=gw,
+        komodo=komodo,
+        journal_factory=_journal_factory(tmp_path),
+        host_probe=host_probe,
+        state_path=state_path,
+    )
+
+    # Reconciling a 257th service ("chat") persists cleanly without hitting 256-item canonical cap.
+    rep_257 = engine.reconcile(
+        candidate_manifest=cand_v1,
+        suite_release=rel_v1,
+        suite_release_lock=lock_v1,
+        trusted_public_keys=trusted,
+        source_revision=REV_2,
+    )
+    outcomes_257 = {o.service_name: o for o in rep_257.outcomes}
+    assert outcomes_257["chat"].status == "converged"
+    reloaded = ReconcileState.load(state_path)
+    assert len(reloaded.last_known_good) == 257
+    assert "chat" in reloaded.last_known_good
+
+    # At true MAX_OBSERVED_SERVICES capacity, introducing a new service ("index") is refused
+    # BEFORE any Gateway/Komodo mutations, while existing "chat" still upgrades cleanly.
+    events.clear()
+    monkeypatch.setattr(reconciler_models, "MAX_OBSERVED_SERVICES", 257)
+    rep_full = engine.reconcile(
+        candidate_manifest=cand_v2,
+        suite_release=rel_v2,
+        suite_release_lock=lock_v2,
+        trusted_public_keys=trusted,
+        source_revision=REV_2,
+    )
+    outcomes_full = {o.service_name: o for o in rep_full.outcomes}
+    assert outcomes_full["chat"].status == "converged"
+    assert outcomes_full["index"].status == "recovery_pending"
+    assert outcomes_full["index"].reason == "observed-state-capacity-full"
+    assert not any("index" in ev for ev in events if not ev.startswith("komodo.inspect:"))
+    assert "index" not in gw.serving_routes
+    assert len(ReconcileState.load(state_path).last_known_good) == 257
+
+
+
