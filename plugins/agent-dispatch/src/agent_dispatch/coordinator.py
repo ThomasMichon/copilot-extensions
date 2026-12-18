@@ -965,8 +965,6 @@ def create_app(
             status_code=status,
             content=jsonable_encoder({"detail": safe_errors}),
         )
-
-
     register_status_routes(
         app, queue, bus, control_token=control_token,
         data_auth_required=token is not None,
