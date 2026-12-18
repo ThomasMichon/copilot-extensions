@@ -92,7 +92,10 @@ and requires HTTPS except for a literal loopback address. Each mapped field
 must be nonempty visible ASCII. The caller cannot supply a conflicting
 header. All required fields must resolve before curl starts, and the same
 argument, subprocess environment, and response screening applies to every
-resolved field.
+resolved field. Before adding such a binding, verify
+`authenticated-curl-custom-headers-v1` in the executing runtime's
+`invocation-contract --json`; older runtimes reject policy containing this
+scheme.
 
 Basic permits an empty username or password (but not both), supporting API-key
 conventions. With an empty password, the username value is protected as the
