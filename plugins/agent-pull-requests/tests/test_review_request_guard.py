@@ -159,6 +159,62 @@ def test_github_request_review_blocks_duplicate_same_head() -> None:
         srv.close()
 
 
+def test_github_request_review_paginates_past_first_page_to_detect_existing_review() -> None:
+    posted_reviewers: list[list[str]] = []
+    seen_cursors: list[str | None] = []
+
+    def _handler(method: str, path: str, raw: bytes) -> tuple[int, Any]:
+        if method == "POST" and path == "/api/graphql":
+            req = json.loads(raw.decode("utf-8"))
+            cursor = (req.get("variables") or {}).get("cursor")
+            seen_cursors.append(cursor)
+            if cursor is None:
+                return 200, {"data": {"repository": {"pullRequest": {
+                    "headRefOid": "gh_head_paged",
+                    "reviews": {
+                        "pageInfo": {"hasNextPage": True, "endCursor": "cursor-page-2"},
+                        "nodes": [{
+                            "state": "COMMENTED",
+                            "commit": {"oid": "gh_head_paged"},
+                            "author": {"login": "other-reviewer"},
+                        }],
+                    },
+                }}}}
+            return 200, {"data": {"repository": {"pullRequest": {
+                "headRefOid": "gh_head_paged",
+                "reviews": {
+                    "pageInfo": {"hasNextPage": False, "endCursor": None},
+                    "nodes": [{
+                        "state": "APPROVED",
+                        "commit": {"oid": "gh_head_paged"},
+                        "author": {"login": "copilot-pull-request-reviewer"},
+                    }],
+                },
+            }}}}
+        if method == "POST" and path.endswith("/requested_reviewers"):
+            posted_reviewers.append(json.loads(raw.decode("utf-8"))["reviewers"])
+            return 201, {"requested_reviewers": []}
+        return 404, {"message": f"unexpected {method} {path}"}
+
+    srv = _LoopbackServer(_handler)
+    try:
+        cfg = ResolvedRepoConfig(
+            repo="octo/demo", protocol="github", perspective="author",
+            api_base=srv.base_url, reviewer="copilot",
+        )
+        tok = ResolvedToken(value="gh-tok", auth_kind="bearer")
+        drv = GitHubProtocolDriver()
+
+        blocked = drv.request_review("octo/demo", 8, config=cfg, token=tok)
+        assert seen_cursors == [None, "cursor-page-2"]
+        assert blocked["requested"] is False
+        assert blocked["already_reviewed"] is True
+        assert blocked["existing_review_state"] == "APPROVED"
+        assert posted_reviewers == []
+    finally:
+        srv.close()
+
+
 @pytest.mark.parametrize("decision", ["", "COMMENTED", "CHANGES_REQUESTED", "APPROVED"])
 def test_consent_mode_never_requires_approval_or_review_status(decision: str) -> None:
     cfg = ResolvedRepoConfig(

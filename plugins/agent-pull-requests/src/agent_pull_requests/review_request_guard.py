@@ -9,14 +9,21 @@ approvals to ``official: false``).
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
+from .protocol_base import ProtocolError
+
 GITHUB_CURRENT_HEAD_REVIEWS_QUERY = """
-query($owner: String!, $name: String!, $number: Int!) {
+query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
       headRefOid
-      reviews(last: 100) {
+      reviews(first: 100, after: $cursor) {
+        pageInfo {
+          hasNextPage
+          endCursor
+        }
         nodes {
           state
           commit { oid }
@@ -131,10 +138,15 @@ def github_duplicate_review_refusal(
     reviewer: str,
 ) -> dict[str, Any] | None:
     """Return a refusal payload if *reviewer* already reviewed the current head on GitHub."""
-    root = graphql_payload.get("data") if isinstance(graphql_payload.get("data"), dict) else graphql_payload
-    pr_node = ((root.get("repository") or {}).get("pullRequest")) or {}
+    raw_data = graphql_payload.get("data")
+    root: dict[str, Any] = raw_data if isinstance(raw_data, dict) else graphql_payload
+    repo_node = root.get("repository")
+    pr_node = repo_node.get("pullRequest") if isinstance(repo_node, dict) else None
+    if not isinstance(pr_node, dict):
+        return None
     head_sha = str(pr_node.get("headRefOid") or "").strip()
-    rev_nodes = ((pr_node.get("reviews") or {}).get("nodes")) or []
+    reviews_conn = pr_node.get("reviews")
+    rev_nodes = reviews_conn.get("nodes") if isinstance(reviews_conn, dict) else None
     if not head_sha or not isinstance(rev_nodes, list):
         return None
     for rev in rev_nodes:
@@ -143,10 +155,12 @@ def github_duplicate_review_refusal(
         state = str(rev.get("state") or "").upper()
         if state not in _GITHUB_SUBMITTED_STATES:
             continue
-        commit_oid = str((rev.get("commit") or {}).get("oid") or "").strip()
+        commit = rev.get("commit")
+        commit_oid = str(commit.get("oid") or "").strip() if isinstance(commit, dict) else ""
         if not commit_oid or commit_oid.casefold() != head_sha.casefold():
             continue
-        actor = str((rev.get("author") or {}).get("login") or "")
+        author = rev.get("author")
+        actor = str(author.get("login") or "") if isinstance(author, dict) else ""
         if reviewer_logins_match(actor, reviewer):
             return _refusal_payload(
                 repo=repo,
@@ -157,3 +171,39 @@ def github_duplicate_review_refusal(
                 provider="github",
             )
     return None
+
+
+def check_github_duplicate_review(
+    fetch_page: Callable[[str | None], dict[str, Any]],
+    *,
+    repo: str,
+    number: int,
+    reviewer: str,
+    max_pages: int = 50,
+) -> dict[str, Any] | None:
+    """Paginate GitHub PR reviews until a matching current-head review is found or exhausted."""
+    cursor: str | None = None
+    for _ in range(max_pages):
+        payload = fetch_page(cursor)
+        refusal = github_duplicate_review_refusal(
+            payload, repo=repo, number=number, reviewer=reviewer,
+        )
+        if refusal is not None:
+            return refusal
+        raw_data = payload.get("data")
+        root: dict[str, Any] = raw_data if isinstance(raw_data, dict) else payload
+        repo_node = root.get("repository")
+        pr_node = repo_node.get("pullRequest") if isinstance(repo_node, dict) else None
+        reviews_conn = pr_node.get("reviews") if isinstance(pr_node, dict) else None
+        page_info = reviews_conn.get("pageInfo") if isinstance(reviews_conn, dict) else None
+        if not isinstance(page_info, dict) or not page_info.get("hasNextPage"):
+            return None
+        next_cursor = str(page_info.get("endCursor") or "").strip()
+        if not next_cursor or next_cursor == cursor:
+            raise ProtocolError(
+                f"GitHub PR #{number} reviews pagination failed to advance cursor"
+            )
+        cursor = next_cursor
+    raise ProtocolError(
+        f"GitHub PR #{number} reviews pagination exceeded {max_pages} pages"
+    )

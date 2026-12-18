@@ -55,7 +55,7 @@ from .protocol_base import (
 )
 from .review_request_guard import (
     GITHUB_CURRENT_HEAD_REVIEWS_QUERY,
-    github_duplicate_review_refusal,
+    check_github_duplicate_review,
     no_reviewer_payload,
     normalize_reviewer_login,
     requested_review_payload,
@@ -960,13 +960,13 @@ class GitHubProtocolDriver:
         login = _AUTOMATED_REVIEWER_LOGINS.get(chosen.lower(), chosen)
         owner, name = parse_repo_slug(repo)
         tok = self._token(config, token)
-        rev_payload = self._graphql(
-            GITHUB_CURRENT_HEAD_REVIEWS_QUERY,
-            {"owner": owner, "name": name, "number": number},
-            config=config, token=tok,
-        )
-        refusal = github_duplicate_review_refusal(
-            rev_payload, repo=repo, number=number, reviewer=login,
+        refusal = check_github_duplicate_review(
+            lambda cursor: self._graphql(
+                GITHUB_CURRENT_HEAD_REVIEWS_QUERY,
+                {"owner": owner, "name": name, "number": number, "cursor": cursor},
+                config=config, token=tok,
+            ),
+            repo=repo, number=number, reviewer=login,
         )
         if refusal is not None:
             return refusal
