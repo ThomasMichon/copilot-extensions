@@ -799,7 +799,7 @@ def _run(
         raise ApplicationCommandFailed(result.returncode)
 
 
-def _active_route_names_slot(root: Path, slot_name: str) -> bool:
+def _active_route_names_slot(_installer: ModuleType, root: Path, slot_name: str) -> bool:
     """True (fail-closed) if ``active.json`` names *slot_name* or is unreadable."""
     active_file = root / "active.json"
     try:
@@ -808,10 +808,10 @@ def _active_route_names_slot(root: Path, slot_name: str) -> bool:
         return False
     except OSError:
         return True
-    if not stat.S_ISREG(info.st_mode) or active_file.is_symlink() or info.st_size > 262144:
+    if not _installer.stat.S_ISREG(info.st_mode) or active_file.is_symlink() or info.st_size > 262144:
         return True
     try:
-        data = json.loads(active_file.read_text(encoding="utf-8"))
+        data = _installer.json.loads(active_file.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, ValueError):
         return True
     active = data.get("active") if isinstance(data, dict) else None
@@ -850,7 +850,7 @@ def _rollback_failed_startup(
             if (
                 _installer._read(attempt_marker) == attempt_token
                 and not (slot / "install-success.json").exists()
-                and not _active_route_names_slot(root, slot.name)
+                and not _active_route_names_slot(_installer, root, slot.name)
                 and _installer._read(selectors[0]) in selector_forms
                 and _installer._read(selectors[1]) == selector_before[selectors[1]]
                 and all(_installer._read(path) == content for path, content in written.items())
