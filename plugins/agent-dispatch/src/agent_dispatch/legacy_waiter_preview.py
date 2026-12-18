@@ -9,7 +9,6 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .hibernation_claims import waiter_claim_key
 from .queue_records import SpawnState, Status, TaskError
-from .queue_task_recovery import _captured
 from .wake_recovery_target import HISTORY_LIMIT
 
 if TYPE_CHECKING:
@@ -19,7 +18,7 @@ _Text = Annotated[str, Field(strict=True, min_length=1, max_length=386)]
 _Count = Annotated[int, Field(strict=True, ge=0, le=2**63 - 1)]
 _Nonce = Annotated[str, Field(strict=True, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,255}$")]
 _PART = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}"
-OWNER_PATTERN = rf"^{_PART}/{_PART}/{_PART}$"
+OWNER_PATTERN = rf"^{_PART}/{_PART}/[^#\s\\\x00-\x1f\x7f]{{1,256}}$"
 
 
 class OriginalWaiterClaim(BaseModel):
@@ -74,19 +73,25 @@ class OriginalWaiterClaim(BaseModel):
                 "original detached launch has no qualified waiter claim receipt",
             ) from error
 
+    def process_match(self, waiter: dict[str, Any]) -> str:
+        if self.waiter_pid <= 0:
+            return "mismatch"
+        if waiter["pid"] == 0 and waiter["start_token"] in (None, ""):
+            return "never_armed"
+        if waiter["pid"] == self.waiter_pid and waiter["start_token"]:
+            return "pid_matches_incarnation_unverified"
+        return "mismatch"
+
     def matches(self, waiter: dict[str, Any], owner_ref: str) -> bool:
-        machine, _project, worktree = owner_ref.split("/")
+        machine, _project, worktree = owner_ref.split("/", 2)
         legacy_owner = f"{machine}/{worktree}"
-        never_armed = waiter["pid"] == 0 and waiter["start_token"] in (None, "")
-        armed = waiter["pid"] == self.waiter_pid and bool(waiter["start_token"])
         return (
             self.task_id == waiter["task_id"]
             and self.waiter_generation == waiter["generation"]
             and self.task_generation == waiter["task_generation"]
             and self.waiter_owner == waiter["owner"]
-            and self.waiter_owner in {legacy_owner, owner_ref}
             and self.owner_session_id == waiter["owner_session_id"]
-            and self.waiter_pid > 0 and (never_armed or armed)
+            and self.process_match(waiter) != "mismatch"
             and self.resume_worktree == waiter["resume_worktree"]
             and self.resume_worktree in {worktree, legacy_owner, owner_ref}
             and waiter["host"] == machine
@@ -105,28 +110,49 @@ def preview(
         raise TaskError("the original positive waiter generation is required")
     with queue._connect() as conn:
         conn.execute("BEGIN")
-        captured = _captured(queue, conn, task_id)
+        task = queue._fetch(conn, task_id)
+        if task is None:
+            raise TaskError("no such task")
+        exact = conn.execute(
+            "SELECT task_id,generation,task_generation,owner,owner_session_id,host,"
+            " pid,start_token,resume_worktree,kind,state FROM run_waiters"
+            " WHERE task_id=? AND generation=? LIMIT 2", (task_id, generation),
+        ).fetchall()
+        active = conn.execute(
+            "SELECT 1 FROM run_waiters WHERE task_id=?"
+            " AND state IN ('preparing','active') LIMIT 1",
+            (task_id,),
+        ).fetchone()
+        states = sorted(SpawnState.ACTIVE)
+        placeholders = ",".join("?" for _ in states)
+        reservation = conn.execute(
+            f"SELECT 1 FROM spawn_reservations WHERE task_id=? AND (state IN ({placeholders})"  # noqa: S608
+            " OR native_release_pending OR cooling_token IS NOT NULL) LIMIT 1",
+            (task_id, *states),
+        ).fetchone()
+        wakes = conn.execute(
+            "SELECT id,status,attempts,execution_send_state,"
+            " (execution_scope_key IS NOT NULL OR execution_send IS NOT NULL"
+            " OR execution_send_state IS NOT NULL"
+            " OR COALESCE(execution_send_detail,'') != '') AS has_custody"
+            " FROM run_waiter_wakes WHERE task_id=? AND waiter_generation=? ORDER BY id LIMIT ?",
+            (task_id, generation, HISTORY_LIMIT + 1),
+        ).fetchall()
         queue_row = conn.execute(
             "SELECT identity FROM workspace_queue_identity WHERE singleton = 1",
         ).fetchone()
     queue_identity = queue_row["identity"] if queue_row is not None else None
     if not isinstance(queue_identity, str) or not re.fullmatch(r"[a-f0-9]{32}", queue_identity):
         raise TaskError("queue incarnation is not qualified")
-    if any(len(value) > HISTORY_LIMIT for key, value in captured.items() if key != "task"):
-        raise TaskError("retained history exceeds the bounded preview")
-    task = captured["task"]
-    waiters = captured["waiters"]
-    exact = [row for row in waiters if row["generation"] == generation]
-    waiter = exact[0] if len(exact) == 1 else None
+    if len(wakes) > HISTORY_LIMIT:
+        raise TaskError("selected waiter wakes exceed the bounded preview")
+    waiter = dict(exact[0]) if len(exact) == 1 else None
     reasons = []
-    if task["status"] not in Status.TERMINAL or task["hold_reason"] is not None:
+    if task.status not in Status.TERMINAL or task.hold_reason is not None:
         reasons.append("task is not terminal or has an independent hold")
-    if any(row["state"] in {"preparing", "active"} for row in waiters):
+    if active is not None:
         reasons.append("a retained waiter is still active")
-    if any(
-        row["state"] in SpawnState.ACTIVE or row["native_release_pending"]
-        or row["cooling_token"] is not None for row in captured["reservations"]
-    ):
+    if reservation is not None:
         reasons.append("an independent native execution reservation remains unsettled")
     retired = waiter is not None and waiter["state"] == "retired" and waiter["kind"] == "process"
     if not retired:
@@ -139,24 +165,24 @@ def preview(
         reasons.append("original detached launch claim receipt is missing")
     elif not matches:
         reasons.append("original launch receipt does not match the retained waiter and owner")
-    wakes = [
-        row for row in captured["run_waiter_wakes"] if row["waiter_generation"] == generation
-    ]
-    missing_receipt = not any(
-        row["execution_send"] is not None or row["execution_send_state"] is not None
-        or row.get("execution_send_detail") for row in wakes
-    )
-    if not missing_receipt:
-        reasons.append("qualified or unresolved execution custody requires its original owner")
+    has_custody = any(row["has_custody"] for row in wakes)
+    if has_custody:
+        reasons.append("recorded execution custody must be verified by its original owner")
     if any(row["status"] not in {"stale", "failed"} for row in wakes):
         reasons.append("a waiter wake is not stale or failed")
+    process_evidence = original.process_match(waiter) if waiter and original else "unavailable"
     return {
         "protocol": "legacy-waiter-preview/v1", "queue_identity": queue_identity,
-        "task_id": task_id, "task_status": task["status"],
+        "task_id": task_id, "task_status": task.status,
         "waiter_generation": generation, "waiter_state": waiter["state"] if waiter else None,
         "owner_ref": owner_ref, "claim_ref": waiter_claim_key(task_id, generation),
-        "original_receipt_matches": matches, "missing_qualified_send_receipt": missing_receipt,
-        "wake_history": [{"id": row["id"], "status": row["status"], "attempts": row["attempts"]}
-                         for row in wakes],
+        "original_receipt_matches": matches,
+        "process_evidence": process_evidence,
+        "execution_custody": "recorded_unverified" if has_custody else "not_recorded",
+        "wake_history": [
+            {"id": row["id"], "status": row["status"], "attempts": row["attempts"],
+             "recorded_send_state": row["execution_send_state"]}
+            for row in wakes
+        ],
         "dispatch_refusals": reasons, "workspace_claim": "unobserved",
     }

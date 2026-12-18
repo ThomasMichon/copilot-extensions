@@ -61,11 +61,16 @@ class TaskRecoveryClientMixin:
         _control_headers: Callable[[], dict[str, str]]
         health: Callable[[], dict[str, Any]]
 
-    def _require_task_recovery(self, operation: str | None = None) -> None:
+    def _require_task_recovery(
+        self, operation: str | None = None, *, headers: dict[str, str] | None = None,
+    ) -> None:
         # Probe each call: an earlier advertisement cannot authorize a rolled-back
         # or replaced running provider.
         try:
-            health = self.health()
+            health = (
+                self.health() if headers is None
+                else self._unwrap(self._http.get("/health", headers=headers))
+            )
         except (DispatchError, httpx.TransportError, ValueError) as exc:
             raise DispatchUpgradeRequired(
                 f"cannot confirm running coordinator {TASK_RECOVERY_PROTOCOL} support: {exc}"
@@ -164,9 +169,10 @@ class TaskRecoveryClientMixin:
         *, original: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Read Dispatch evidence without contacting the retained workspace owner."""
-        self._require_task_recovery("legacy_waiter_preview")
+        headers = self._control_headers()
+        self._require_task_recovery("legacy_waiter_preview", headers=headers)
         return cast(dict[str, Any], self._unwrap(self._http.post(
             f"/tasks/{task_id}/legacy-waiter-preview/{generation}",
             json={"owner_ref": owner_ref, "original": original},
-            headers=self._control_headers(),
+            headers=headers,
         )))

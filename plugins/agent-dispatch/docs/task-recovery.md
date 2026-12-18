@@ -216,12 +216,15 @@ second queue or automatic replay is introduced.
 agent-dispatch legacy-waiter-preview <task-id> --generation <generation> --owner-ref <machine/project/worktree> --original-receipt <retained-launch.json>
 ```
 
-This command reports Dispatch's retained waiter and wake evidence, including
-missing qualified execution custody and any Dispatch refusal reasons. With a
+This command reports Dispatch's retained waiter, recorded wake custody, and
+any refusal reasons without interpreting the recorded send state as a qualified
+receipt. With a
 retained original `run --detach` JSON result, the CLI sends only its task,
 waiter, and claim identity fields. Dispatch compares them to its retired
-waiter record. Omit the receipt to see the retained evidence without claiming
-a match. Do not reconstruct a launch receipt from a current Worktrees claim.
+waiter record. A matching PID does not verify the process incarnation;
+the launch result does not carry the process start token. Omit the receipt to
+see the retained evidence without claiming a match. Do not reconstruct a
+launch receipt from a current Worktrees claim.
 
 The control-authenticated `POST /tasks/{task_id}/legacy-waiter-preview/{generation}`
 route is read-only. It takes `owner_ref` and an optional normalized `original`

@@ -252,7 +252,9 @@ def _emit(value: Any) -> int:
     return 0
 
 
-def _resolve_client_target(args: argparse.Namespace, *, read_only: bool = False) -> tuple[str, str | None]:
+def _resolve_client_target(
+    args: argparse.Namespace, *, read_only: bool = False, control_only: bool = False,
+) -> tuple[str, str | None]:
     """Resolve the ordinary fleet client's coordinator and bearer.
 
     Explicit local/central authority never changes with reachability.
@@ -267,9 +269,9 @@ def _resolve_client_target(args: argparse.Namespace, *, read_only: bool = False)
     url = getattr(args, "url", None)
     token = getattr(args, "token", None)
     if url:
-        return url, (token or client_token())
+        return url, None if control_only else (token or client_token())
     if authority == "local":
-        return client_url(local=True), (token or client_token())
+        return client_url(local=True), None if control_only else (token or client_token())
     if authority == "central":
         surl = shared_url()
         if not surl:
@@ -279,6 +281,8 @@ def _resolve_client_target(args: argparse.Namespace, *, read_only: bool = False)
                 file=sys.stderr,
             )
             raise SystemExit(2)
+        if control_only:
+            return surl, None
         bearer = token or (
             os.environ.get("AGENT_DISPATCH_SHARED_TOKEN") if read_only else shared_token()
         )
@@ -290,8 +294,8 @@ def _resolve_client_target(args: argparse.Namespace, *, read_only: bool = False)
     # single-machine case pays nothing and behaves exactly as before.
     surl = shared_url()
     if surl and not has_live_local_coordinator():
-        return surl, (token or shared_token())
-    return client_url(), (token or client_token())
+        return surl, None if control_only else (token or shared_token())
+    return client_url(), None if control_only else (token or client_token())
 
 
 def _should_ssh_failover(args: argparse.Namespace) -> str | None:
@@ -321,13 +325,15 @@ def _should_ssh_failover(args: argparse.Namespace) -> str | None:
 
 def _client(
     args: argparse.Namespace, *, ensure: bool = True,
-    allow_ssh_failover: bool = True, read_only: bool = False,
+    allow_ssh_failover: bool = True, read_only: bool = False, control_only: bool = False,
 ) -> DispatchClient:
     from .task_worker_cli import task_worker
 
     worker = task_worker(args)
     if worker is not None:
         return worker.client()
+    if control_only:
+        ensure = allow_ssh_failover = False
     if ensure and not read_only:
         _ensure_local_coordinator(args)
     # SSH-transport failover: local coordinator down + a peer configured -> open
@@ -353,7 +359,9 @@ def _client(
             tunnel=tunnel,
         )
     url, token = (
-        _resolve_client_target(args, read_only=True) if read_only else _resolve_client_target(args)
+        _resolve_client_target(args, control_only=True) if control_only
+        else _resolve_client_target(args, read_only=True) if read_only
+        else _resolve_client_target(args)
     )
     from .client_authority import client_authority
 

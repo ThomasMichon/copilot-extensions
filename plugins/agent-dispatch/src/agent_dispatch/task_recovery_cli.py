@@ -155,7 +155,7 @@ def _cmd_legacy_waiter_preview(args: argparse.Namespace) -> int:
             print("agent-dispatch: original detached launch receipt is unavailable or invalid",
                   file=sys.stderr)
             return 2
-    with _core()._client(args, ensure=False, allow_ssh_failover=False) as client:
+    with _core()._client(args, control_only=True) as client:
         result = client.legacy_waiter_preview(
             args.task_id, args.generation, args.owner_ref, original=original,
         )

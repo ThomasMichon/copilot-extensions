@@ -2,20 +2,26 @@
 
 from __future__ import annotations
 
+from argparse import Namespace
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from agent_dispatch import __main__ as cli
+from agent_dispatch.client import DispatchClient
 from agent_dispatch.coordinator import create_app
 from agent_dispatch.legacy_waiter_preview import OriginalWaiterClaim
 from agent_dispatch.queue_task_recovery import _captured
+from agent_dispatch.task_recovery_cli import _cmd_legacy_waiter_preview
 from tests._helpers import RepoDefaultingQueue as TaskQueue
 from tests.test_task_scope_auth import CONTROL_TOKEN, TOKEN, _auth
 
-OWNER = "host-a/project-a/workspace"
-WORKER = "host-a/workspace"
+OWNER = "host-a/project-a/workspace+adopted"
+WORKER = "headless-real-owner"
+WORKSPACE = "host-a/workspace+adopted"
 
 
 def _retired(queue: TaskQueue, *, armed: bool) -> tuple[str, OriginalWaiterClaim]:
@@ -26,7 +32,7 @@ def _retired(queue: TaskQueue, *, armed: bool) -> tuple[str, OriginalWaiterClaim
     if armed:
         waiter = queue.register_run_waiter(
             task.id, pid=101, host="host-a", start_token="original-start",
-            resume_worktree=WORKER, command=["fixture"],
+            resume_worktree=WORKSPACE, command=["fixture"],
         )
         queue.recover_dead_run_waiter(
             task.id, generation=1, reason="fixture", message="original prompt", sender="fixture",
@@ -34,18 +40,18 @@ def _retired(queue: TaskQueue, *, armed: bool) -> tuple[str, OriginalWaiterClaim
     else:
         waiter = queue.prepare_run_waiter(
             task.id, worker_id=WORKER, host="host-a", reason="fixture",
-            resume_worktree=WORKER, command=["fixture"],
+            resume_worktree=WORKSPACE, command=["fixture"],
         )
         queue.cancel_preparing_run_waiter(task.id, generation=1, reason="fixture")
     queue.complete(task.id, WORKER, result_ref="fixture result")
     assert queue.claim_due_run_waiter_wake() is None
     binding = {
-        "ref": f"{task.id}:1", "kind": "task", "worktree_id": "workspace",
+        "ref": f"{task.id}:1", "kind": "task", "worktree_id": "workspace+adopted",
         "machine": "host-a", "project": "project-a", "creation_nonce": "record-1",
         "claim_nonce": "claim-1", "contract": "context-handoff-creator-claim/v1",
     }
     original = OriginalWaiterClaim.from_launch({
-        "detached": True, "pid": 101, "resume_worktree": WORKER,
+        "detached": True, "pid": 101, "resume_worktree": WORKSPACE,
         "waiter": {**waiter, "state": "preparing"},
         "suspended": {
             "generation": waiter["task_generation"], "waiter_generation": 1,
@@ -76,7 +82,11 @@ def test_preview_matches_only_historical_evidence_and_never_mutates(
         response = client.post(route, json=body, headers=_auth(CONTROL_TOKEN))
         assert response.status_code == 200, response.text
         matched = response.json()
-        assert matched["original_receipt_matches"] and matched["missing_qualified_send_receipt"]
+        assert matched["original_receipt_matches"]
+        assert matched["execution_custody"] == "not_recorded"
+        assert matched["process_evidence"] == (
+            "pid_matches_incarnation_unverified" if armed else "never_armed"
+        )
         with queue._connect() as conn:
             identity = conn.execute("SELECT identity FROM workspace_queue_identity").fetchone()
         assert matched["queue_identity"] == identity["identity"]
@@ -84,7 +94,7 @@ def test_preview_matches_only_historical_evidence_and_never_mutates(
         assert not {"revision", "settled", "eligible", "argv"} & matched.keys()
         assert len(matched["wake_history"]) == int(armed)
         for owner, receipt in (
-            (OWNER, None), ("host-a/other-project/workspace", original.model_dump()),
+            (OWNER, None), ("host-a/other-project/workspace+adopted", original.model_dump()),
         ):
             refused = client.post(
                 route, json={"owner_ref": owner, "original": receipt},
@@ -92,3 +102,61 @@ def test_preview_matches_only_historical_evidence_and_never_mutates(
             ).json()
             assert not refused["original_receipt_matches"] and refused["dispatch_refusals"]
     assert _state(queue, task) == before
+
+
+def test_preview_does_not_interpret_pending_or_unqualified_settlement_as_a_receipt(
+    tmp_path: Path,
+) -> None:
+    queue = TaskQueue(tmp_path / "tasks.db")
+    task, original = _retired(queue, armed=True)
+    route = f"/tasks/{task}/legacy-waiter-preview/1"
+    body = {"owner_ref": OWNER, "original": original.model_dump()}
+    with queue._connect() as conn:
+        for index in range(101):
+            queue._audit(
+                conn, task, ts=float(index), from_status="completed", to_status="completed",
+                worker=WORKER, note="unrelated history",
+            )
+        conn.execute(
+            "UPDATE task_events SET task_relationship='{}' WHERE task_id=?", (task,),
+        )
+    with TestClient(create_app(queue, token=TOKEN, control_token=CONTROL_TOKEN)) as client:
+        for state in ("pending", "not_sent"):
+            with queue._connect() as conn:
+                conn.execute(
+                    "UPDATE run_waiter_wakes SET execution_send_state=?, execution_send='{}'"
+                    " WHERE task_id=?", (state, task),
+                )
+            response = client.post(route, json=body, headers=_auth(CONTROL_TOKEN))
+            assert response.status_code == 200, response.text
+            result = response.json()
+            assert result["execution_custody"] == "recorded_unverified"
+            assert result["wake_history"][0]["recorded_send_state"] == state
+            assert "recorded execution custody must be verified" in result["dispatch_refusals"][0]
+
+
+def test_control_only_cli_uses_same_authority_for_discovery_and_preview(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    queue = TaskQueue(tmp_path / "tasks.db")
+    task, _original = _retired(queue, armed=True)
+    monkeypatch.setattr(cli, "shared_url", lambda: "http://testserver")
+    monkeypatch.setattr(cli, "shared_token", lambda: pytest.fail("ordinary data token fetched"))
+    with TestClient(create_app(queue, token=TOKEN, control_token=CONTROL_TOKEN)) as server:
+        monkeypatch.setenv("AGENT_DISPATCH_TASK_AUTHORITY", "central")
+
+        def send(request: httpx.Request) -> httpx.Response:
+            return server.request(
+                request.method, str(request.url), headers=request.headers, content=request.content,
+            )
+
+        def client(url: str, **kwargs: Any) -> DispatchClient:
+            assert url == "http://testserver" and kwargs["token"] is None
+            return DispatchClient(url, transport=httpx.MockTransport(send), **kwargs)
+
+        monkeypatch.setattr(cli, "DispatchClient", client)
+        assert _cmd_legacy_waiter_preview(Namespace(
+            task_id=task, generation=1, owner_ref=OWNER, original_receipt=None,
+            control_token=CONTROL_TOKEN,
+        )) == 0
+    assert '"execution_custody": "not_recorded"' in capsys.readouterr().out
