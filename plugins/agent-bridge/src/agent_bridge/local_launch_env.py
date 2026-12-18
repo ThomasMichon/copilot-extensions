@@ -41,14 +41,14 @@ def _path_trusted(copilot_home: Path, target: Path, *, max_bytes: int | None = N
     from plugin_activation import PluginStateError, read_json_object
 
     config_path = copilot_home / "config.json"
-    if not config_path.is_file():
-        return False
     try:
+        if not config_path.is_file():
+            return None if max_bytes is not None and config_path.is_symlink() else False
         _, data = read_json_object(
             config_path, jsonc_header=True,
             **({"max_bytes": max_bytes} if max_bytes is not None else {}),
         )
-    except (OSError, PluginStateError):
+    except (OSError, PluginStateError, RecursionError):
         return None if max_bytes is not None else False
     folders = data.get("trustedFolders")
     if not isinstance(folders, list):

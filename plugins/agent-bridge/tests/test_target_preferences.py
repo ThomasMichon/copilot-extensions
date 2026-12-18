@@ -569,8 +569,10 @@ async def test_optional_launch_defaults_keep_profile_worker_failure_local(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("trust_config", ["oversized", "deeply-nested", "dangling-link"])
 async def test_optional_defaults_do_not_guess_repo_trust_after_a_bounded_failure(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trust_config: str,
+    native_file_symlink: Callable[[Path, Path], None],
 ) -> None:
     from agent_bridge import local_launch_env
     from agent_bridge.local_acp_preferences import LOCAL_SETTINGS_MAX_BYTES
@@ -579,10 +581,16 @@ async def test_optional_defaults_do_not_guess_repo_trust_after_a_bounded_failure
     work_dir.mkdir()
     profile = tmp_path / "profile"
     profile.mkdir()
-    (profile / "config.json").write_text(
-        json.dumps({"trustedFolders": [str(work_dir)]}) + " " * LOCAL_SETTINGS_MAX_BYTES,
-        encoding="utf-8",
-    )
+    config = profile / "config.json"
+    if trust_config == "dangling-link":
+        native_file_symlink(config, tmp_path / "absent")
+    elif trust_config == "deeply-nested":
+        config.write_text('{"ignored":' + "[" * 2000 + "0" + "]" * 2000 + "}", encoding="utf-8")
+    else:
+        config.write_text(
+            json.dumps({"trustedFolders": [str(work_dir)]}) + " " * LOCAL_SETTINGS_MAX_BYTES,
+            encoding="utf-8",
+        )
     monkeypatch.setattr("plugin_activation.resolve_active_plugins",
                         lambda **_: pytest.fail("unknown trust must not fall back to global plugins"))
     env = {"COPILOT_HOME": str(profile), SOURCE_ENV: "target-settings"}
