@@ -78,4 +78,5 @@ def test_deadline_prevents_a_late_observation_or_success(
     assert embody_receipt.run(argparse.Namespace(wait_session_timeout=0.5), operation) == 3
     result = json.loads(capfd.readouterr().out)
     assert result["session_wait"] == "timeout" and not result["session_verified"]
+    assert result["state"] == ("unknown" if observations_cross_deadline else "starting")
     assert samples == ([0.0] if observations_cross_deadline else [0.0, 0.3])

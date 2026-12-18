@@ -121,6 +121,7 @@ def run(args: argparse.Namespace, operation: Callable[[dict[str, Any]], int]) ->
                "session_reason": state,
                "native_process": None, "session_wait": "not-requested"}
     if action in ("reuse", "resume", "create"):
+        receipt.update(state="unknown", session_reason="registration-unavailable")
         deadline = time.monotonic() + (timeout if not rc else 0)
         bindings: dict[Any, Any] = {}
         waiting = bool(timeout and not rc)
