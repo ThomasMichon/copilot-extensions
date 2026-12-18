@@ -2,9 +2,12 @@
 
 import asyncio
 import base64
+import contextlib
 import copy
 import json
-from collections.abc import Awaitable
+import sys
+import threading
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -234,8 +237,18 @@ def test_golden_unsealed_settings_are_not_accepted_as_authority() -> None:
     asyncio.run(scenario())
 
 
-def test_connection_propagates_host_authority(tmp_path: Path) -> None:
+@pytest.mark.parametrize("managed_local", [False, True])
+def test_connection_propagates_host_authority(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, managed_local: bool,
+) -> None:
+    from agent_bridge.session_host.spawner import LocalSpawner
     from agent_bridge.session_host_connection import _SessionHostConnectionMixin
+
+    monkeypatch.setattr("agent_bridge.local_acp_preferences.local_execution_preferences",
+                        lambda *_: pytest.fail("not an ordinary direct same-user launch"))
+    monkeypatch.setattr("agent_bridge.transport.resolve_local_launch",
+                        AsyncMock(return_value=(["worktree-launch"], str(tmp_path), {})))
+    monkeypatch.setattr("agent_bridge.local_static_preparation.prepare_for_launch", AsyncMock())
 
     class HostConnectionHarness(_SessionHostConnectionMixin):
         _db: MagicMock
@@ -251,7 +264,9 @@ def test_connection_propagates_host_authority(tmp_path: Path) -> None:
         receipt = {"version": 1, "child_pid": 123, "status": "unsupported",
                    "values": {}, "sources": {}}
         spawned = SimpleNamespace(local_port=1, child_pid=123, nonce="nonce", boundary="test")
-        spawner = SimpleNamespace(boundary="test", spawn=AsyncMock(return_value=spawned))
+        spawn = AsyncMock(return_value=spawned)
+        monkeypatch.setattr(LocalSpawner, "spawn", spawn)
+        spawner = LocalSpawner() if managed_local else SimpleNamespace(boundary="test", spawn=spawn)
         sock = SimpleNamespace(attach=AsyncMock(return_value=SimpleNamespace(
             preference_receipt=receipt,
         )), close=AsyncMock())
@@ -269,14 +284,324 @@ def test_connection_propagates_host_authority(tmp_path: Path) -> None:
             patch("agent_bridge.session_manager.AcpClient", return_value=fake_client) as factory,
         ):
             await manager._connect_via_session_host(
-                SpawnTarget(type="local", cwd=str(tmp_path), env={SOURCE_ENV: "target-settings"}),
+                SpawnTarget(type="local", cwd=str(tmp_path), env={SOURCE_ENV: "target-settings"},
+                            project="fixture" if managed_local else None),
                 tracker=MagicMock(), session_id="session", on_acp_event=lambda *_: None,
-                permission_callback=None, spawner=spawner, remote_child_argv=["copilot"],
-                remote_cwd="workspace",
+                permission_callback=None, spawner=spawner,
+                remote_child_argv=None if managed_local else ["copilot"],
+                remote_cwd=None if managed_local else "workspace",
             )
             assert factory.call_args.kwargs["preference_source"] == "target-settings"
             assert factory.call_args.kwargs["target_preferences"] == receipt
     asyncio.run(scenario())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("selection", [
+    "settings", "override", "failed-readback", "bad-settings", "optional-saturated",
+])
+async def test_same_user_isolated_non_repo_launch(
+    session_manager: SessionManager, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    selection: str, real_process_table: None,
+) -> None:
+    from agent_procutil._interpreter import physical_executable
+    from agent_remote_driver.session_host.child_io import CHILD_ENV_UNSET_ENV
+
+    from agent_bridge import local_acp_preferences, local_launch_env
+    from agent_bridge.session_host import spawner
+
+    caller_home, target_home, target_dir = (tmp_path / name for name in (
+        "caller-profile", "target-profile", "target-directory",
+    ))
+    for path in (caller_home, target_home, target_dir):
+        path.mkdir()
+    (caller_home / "settings.json").write_text('{"model":"saved"}', encoding="utf-8")
+    (target_home / "settings.json").write_text(
+        "{" if selection == "bad-settings" else '{"model":"target","effortLevel":"medium"}',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("COPILOT_HOME", str(caller_home))
+    monkeypatch.setenv("COPILOT_EXTENSIONS_TEST_CONTAINED", "1")
+    monkeypatch.delenv("USE_TGREP", raising=False)
+    test_thread = threading.current_thread()
+    enabled = local_launch_env._agent_index_enabled
+
+    def observe_launch_probe(*args: Any, **kwargs: Any) -> bool:
+        assert threading.current_thread() is not test_thread
+        assert selection != "optional-saturated"
+        return enabled(*args, **kwargs)
+
+    monkeypatch.setattr(local_launch_env, "_agent_index_enabled", observe_launch_probe)
+    interpreter = physical_executable(getattr(sys, "_base_executable", sys.executable))
+    assert interpreter is not None
+    audit = tmp_path / "acp.jsonl"
+    peer = """
+import json, os, sys
+from pathlib import Path
+
+audit, selection = sys.argv[1:3]
+choices = {"model": ["native", "target", "local", "requested"], "reasoning_effort": ["low", "medium", "high"]}
+current = {"model": "native", "reasoning_effort": "low"}
+
+def options():
+    return [{"id": key, "name": key, "type": "select", "currentValue": current[key],
+             "options": [{"value": value, "name": value} for value in values]}
+            for key, values in choices.items()]
+
+for line in sys.stdin:
+    request = json.loads(line)
+    if "id" not in request:
+        continue
+    method, params = request["method"], request.get("params", {})
+    if method == "initialize":
+        result = {"protocolVersion": 1, "agentCapabilities": {}}
+    elif method == "session/new":
+        with Path(audit).open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps([os.getcwd(), params["cwd"], os.getenv("COPILOT_HOME"),
+                                     os.getenv("COPILOT_MODEL")]) + "\\n")
+        result = {"sessionId": "fixture-acp", "configOptions": options()}
+    elif method == "session/set_config_option":
+        if not (selection == "failed-readback" and params["configId"] == "model"):
+            current[params["configId"]] = params["value"]
+        result = {"configOptions": options()}
+    else:
+        raise AssertionError(method)
+    print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
+"""
+    handles = []
+    launch = spawner.launch_session_host
+
+    def launch_fixture(args: list[str], **kwargs: Any) -> Any:
+        assert args[1:3] == ["--acp", "--stdio"]
+        handle = launch(
+            [interpreter, "-u", "-c", peer, str(audit), selection, *args[1:]],
+            state_dir=tmp_path / "host-state", **kwargs,
+        )
+        handles.append(handle)
+        return handle
+
+    monkeypatch.setattr("agent_bridge.transport._find_copilot", lambda *_a, **_kw: interpreter)
+    monkeypatch.setattr(spawner, "launch_session_host", launch_fixture)
+    app = SimpleNamespace(state=SimpleNamespace(session_manager=session_manager, agent_resolver=None))
+    request = cast(Request, SimpleNamespace(app=app, headers={}))
+    explicit = selection == "override"
+    profile_key = "Copilot_Home" if sys.platform == "win32" else "COPILOT_HOME"
+    optional_slots = threading.BoundedSemaphore(1)
+    if selection == "optional-saturated":
+        assert optional_slots.acquire(blocking=False)
+        monkeypatch.setattr(local_acp_preferences, "_OPTIONAL_READ_SLOTS", optional_slots)
+        monkeypatch.setattr(local_acp_preferences, "_MAX_WAITERS", 0)
+    try:
+        response = await start_session(StartSessionRequest(
+            target_dir=str(target_dir), plugin_policy="isolated",
+            preference_source="target-settings", env={
+                profile_key: str(target_home), "HOME": str(tmp_path),
+                "COPILOT_MODEL": "saved", "COPILOT_OFFLINE": "true",
+                CHILD_ENV_UNSET_ENV: '["COPILOT_MODEL", "COPILOT_OFFLINE"]',
+            },
+            caller_session_id="fixture-caller",
+            caller_owner_ref="fixture-machine/fixture-project/fixture-worktree",
+            copilot_args=["--model=local", "--reasoning-effort=high"] if explicit else None,
+            model="requested" if explicit or selection == "bad-settings" else None,
+        ), request)
+        session = session_manager.get_session(response.session_id)
+        assert session is not None
+        assert response.caller_session_id == "fixture-caller"
+        assert session.target.caller_owner_ref == "fixture-machine/fixture-project/fixture-worktree"
+        assert session.target.worktree_id is None and session.target.plugin_policy == "isolated"
+        events = session_manager.db.get_events(response.session_id)
+        application = next(event["data"] for event in events
+                           if event["event_type"] == "preference_application")
+        if selection == "bad-settings":
+            assert response.status == SessionStatus.FAILED
+            assert application["status"] == "error"
+            assert application["requested"] == {"model": "requested"}
+            assert not handles and not audit.exists()
+            return
+        cwd, acp_cwd, home, model_env = json.loads(audit.read_text(encoding="utf-8"))
+        assert Path(cwd) == Path(acp_cwd) == target_dir
+        assert Path(home) == target_home and model_env is None
+        if selection == "failed-readback":
+            assert response.status == SessionStatus.FAILED
+            assert application["status"] == "error"
+            assert application["failures"][0]["reason"] == "not-confirmed"
+            assert not any(event["event_type"] == "preference_selected" for event in events)
+        else:
+            assert response.status == SessionStatus.IDLE
+            assert application["effective"] == application["requested"] == (
+                {"model": "requested", "reasoning_effort": "high"} if explicit else
+                {"model": "target", "reasoning_effort": "medium"}
+            )
+    finally:
+        if selection == "optional-saturated":
+            optional_slots.release()
+        for session in session_manager.list_sessions():
+            if session.client is not None:
+                host = cast(SessionHostClient | None, getattr(session.client, "session_host_client", None))
+                if host is not None:
+                    with contextlib.suppress(ConnectionError):
+                        await host.terminate()
+                await session.client.shutdown()
+        for handle in handles:
+            await asyncio.to_thread(handle.proc.wait, timeout=10)
+
+
+def test_unconfigured_local_profile_requires_a_restorable_native_selection() -> None:
+    value, events = client(
+        target_preferences={"status": "missing", "values": {}}, local_target_settings=True,
+    )
+    run(value._apply_model_config(options()))
+    assert value.confirmed_preferences["model"] == "native"
+    assert value._preferences_ready
+    assert next(data for kind, data in events if kind == "preference_application")[
+        "status"
+    ] == "native-default"
+    restored, _ = client(confirmed_preferences=value.confirmed_preferences)
+    run(restored._apply_model_config(options(), resuming=True))
+    assert restored._preferences_ready
+
+    value, events = client(
+        target_preferences={"status": "missing", "values": {}}, local_target_settings=True,
+    )
+    with pytest.raises(PreferenceApplicationError):
+        run(value._apply_model_config(options()[1:]))
+    assert not value._preferences_ready
+    assert not calls(value)
+    application = next(data for kind, data in events if kind == "preference_application")
+    assert application["failures"][0]["reason"] == "native-default-unconfirmed"
+
+
+def test_unsupported_local_context_is_nonfatal_but_not_applied() -> None:
+    value, events = client(
+        target_preferences={"status": "resolved", "values": {"context": "long_context"}},
+        local_target_settings=True,
+    )
+    run(value._apply_model_config(options()))
+    assert value._preferences_ready and not calls(value)
+    application = next(data for kind, data in events if kind == "preference_application")
+    assert application["status"] == "unsupported"
+    assert application["context_failures"][0]["reason"] == "not-advertised"
+
+
+@pytest.mark.parametrize("invalid", ["oversized", "directory", "broken-link"])
+def test_invalid_local_profile_is_not_missing(
+    tmp_path: Path, invalid: str, native_file_symlink: Callable[[Path, Path], None],
+) -> None:
+    from agent_bridge.local_acp_preferences import local_execution_preferences
+
+    settings = tmp_path / "settings.json"
+    if invalid == "directory":
+        settings.mkdir()
+    elif invalid == "broken-link":
+        native_file_symlink(settings, tmp_path / "absent")
+    else:
+        settings.write_bytes(b"{}" + b" " * (256 * 1024))
+    receipt = local_execution_preferences(["copilot"], {"COPILOT_HOME": str(tmp_path)})
+    assert receipt == {"status": "error", "reason": "settings-unavailable"}
+
+
+def test_local_preferences_use_child_home_without_a_profile_override(tmp_path: Path) -> None:
+    from agent_bridge.local_acp_preferences import local_execution_preferences
+
+    profile = tmp_path / ".copilot"
+    profile.mkdir()
+    (profile / "settings.json").write_text('{"model":"target"}', encoding="utf-8")
+    key = "USERPROFILE" if sys.platform == "win32" else "HOME"
+    receipt = local_execution_preferences(["copilot"], {key: str(tmp_path)})
+    assert receipt["values"] == {"model": "target"}
+
+
+@pytest.mark.asyncio
+async def test_timed_out_profile_read_keeps_its_worker_slot(monkeypatch: pytest.MonkeyPatch) -> None:
+    from agent_bridge import local_acp_preferences as preference_reader
+
+    slots = threading.BoundedSemaphore(1)
+    started, release = threading.Event(), threading.Event()
+
+    def blocked_read(*_args: Any) -> dict[str, Any]:
+        assert threading.current_thread().daemon
+        started.set()
+        assert release.wait(5)
+        return {"status": "missing"}
+
+    monkeypatch.setattr(preference_reader, "_READ_SLOTS", slots)
+    monkeypatch.setattr(preference_reader, "_MAX_WAITERS", 1)
+    monkeypatch.setattr(preference_reader, "_PROFILE_READ_TIMEOUT_SECONDS", 0.1)
+    monkeypatch.setattr(preference_reader, "local_execution_preferences", blocked_read)
+    read = preference_reader.read_local_execution_preferences
+    try:
+        initial = asyncio.create_task(preference_reader.require_local_execution_preferences(
+            ["copilot"], {}, timeout=240, on_event=lambda *_: None, requested={},
+        ))
+        assert await asyncio.to_thread(started.wait, 2)
+        with pytest.raises(PreferenceApplicationError, match="settings-read-timeout"):
+            await asyncio.wait_for(initial, timeout=2)
+        waiting = asyncio.create_task(read(["copilot"], {}, timeout=2))
+        await asyncio.sleep(0)
+        assert (await read(["copilot"], {}, timeout=1))["reason"] == "settings-read-busy"
+        release.set()
+        assert (await waiting)["status"] == "missing"
+    finally:
+        release.set()
+        assert await asyncio.to_thread(slots.acquire, True, 2)
+        slots.release()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("elevated", [False, True])
+async def test_optional_launch_defaults_keep_profile_worker_failure_local(
+    monkeypatch: pytest.MonkeyPatch, elevated: bool,
+) -> None:
+    from agent_bridge import local_acp_preferences, local_launch_env
+
+    profile_io = AsyncMock(side_effect=local_acp_preferences.LocalProfileIOError("settings-read-busy"))
+    monkeypatch.setattr(local_acp_preferences, "run_local_profile_io", profile_io)
+    monkeypatch.setattr(local_launch_env, "_agent_index_enabled", lambda *a, **kw: True)
+    target = SpawnTarget(type="local", elevated=elevated, env={SOURCE_ENV: "target-settings"})
+    environment = await local_launch_env.prepare_direct_launch_env_defaults({}, None, [], target)
+    assert environment[local_launch_env.EVENT_LOG_ROTATION_ENV]
+    if elevated:
+        profile_io.assert_not_called()
+        assert environment["USE_TGREP"] == "false"
+    else:
+        profile_io.assert_awaited_once()
+        assert "USE_TGREP" not in environment
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("trust_config", ["oversized", "deeply-nested", "dangling-link"])
+async def test_optional_defaults_do_not_guess_repo_trust_after_a_bounded_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trust_config: str,
+    native_file_symlink: Callable[[Path, Path], None],
+) -> None:
+    from agent_bridge import local_launch_env
+    from agent_bridge.local_acp_preferences import LOCAL_SETTINGS_MAX_BYTES
+
+    work_dir = tmp_path / "checkout"
+    work_dir.mkdir()
+    profile = tmp_path / "profile"
+    profile.mkdir()
+    config = profile / "config.json"
+    if trust_config == "dangling-link":
+        native_file_symlink(config, tmp_path / "absent")
+    elif trust_config == "deeply-nested":
+        config.write_text('{"trustedFolders":' + "[" * 2000 + "0" + "]" * 2000 + "}", encoding="utf-8")
+    else:
+        config.write_text(
+            json.dumps({"trustedFolders": [str(work_dir)]}) + " " * LOCAL_SETTINGS_MAX_BYTES,
+            encoding="utf-8",
+        )
+    global_plugins = MagicMock(return_value=SimpleNamespace(
+        authority=None, active={"agent-index@fixture": object()},
+    ))
+    monkeypatch.setattr("plugin_activation.resolve_active_plugins", global_plugins)
+    env = {"COPILOT_HOME": str(profile), SOURCE_ENV: "target-settings"}
+    defaults = await local_launch_env.prepare_direct_launch_env_defaults(
+        env, str(work_dir), [], SpawnTarget(type="local", env=env),
+    )
+    assert defaults[local_launch_env.EVENT_LOG_ROTATION_ENV]
+    assert "USE_TGREP" not in defaults
+    global_plugins.assert_not_called()
 
 
 def test_unequal_caller_target_and_context_capability(monkeypatch: pytest.MonkeyPatch) -> None:

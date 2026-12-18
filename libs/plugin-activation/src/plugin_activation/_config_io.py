@@ -66,6 +66,8 @@ class _SettingsLoad:
 
 def _load_json_object_with_stat(
     path: Path,
+    *,
+    max_bytes: int | None = None,
 ) -> tuple[ScanAuthority, dict[str, Any], list[Finding], os.stat_result | None]:
     cache_key = os.path.normcase(os.path.abspath(str(path)))
     use_cache = _cache_enabled()
@@ -80,7 +82,10 @@ def _load_json_object_with_stat(
             return ScanAuthority.ABSENT, {}, [], None
         except OSError:
             st_pre = None
-        if st_pre is not None and stat.S_ISREG(st_pre.st_mode):
+        if (
+            st_pre is not None and stat.S_ISREG(st_pre.st_mode)
+            and (max_bytes is None or st_pre.st_size <= max_bytes)
+        ):
             stat_key = _yaml_stat_key(st_pre)
             if _is_settled(st_pre, now_ns):
                 cached_val: dict[str, Any] | None = None
@@ -98,7 +103,10 @@ def _load_json_object_with_stat(
     elif not path.exists():
         return ScanAuthority.ABSENT, {}, [], None
     try:
-        _, data, st = read_json_object_with_stat(path)
+        _, data, st = (
+            read_json_object_with_stat(path) if max_bytes is None
+            else read_json_object_with_stat(path, max_bytes=max_bytes)
+        )
     except PluginStateError as exc:
         if use_cache:
             with _json_cache_lock:
@@ -146,8 +154,10 @@ def _load_json_object_with_stat(
     return ScanAuthority.COMPLETE, data, [], st
 
 
-def _load_json_object(path: Path) -> tuple[ScanAuthority, dict[str, Any], list[Finding]]:
-    authority, data, findings, _st = _load_json_object_with_stat(path)
+def _load_json_object(
+    path: Path, *, max_bytes: int | None = None,
+) -> tuple[ScanAuthority, dict[str, Any], list[Finding]]:
+    authority, data, findings, _st = _load_json_object_with_stat(path, max_bytes=max_bytes)
     return authority, data, findings
 
 
@@ -156,6 +166,7 @@ def _read_settings(
     rels: tuple[tuple[str, ...], ...],
     *,
     plugin_names: tuple[str, ...] | None = None,
+    max_bytes: int | None = None,
 ) -> _SettingsLoad:
     enabled: dict[str, bool] = {}
     marketplaces: dict[str, dict[str, Any]] = {}
@@ -167,7 +178,7 @@ def _read_settings(
 
     for rel in rels:
         path = base.joinpath(*rel)
-        authority, data, read_findings = _load_json_object(path)
+        authority, data, read_findings = _load_json_object(path, max_bytes=max_bytes)
         authorities.append(authority)
         findings.extend(read_findings)
         if authority is not ScanAuthority.COMPLETE:
@@ -250,12 +261,13 @@ def _read_settings(
 
 
 def _user_settings(
-    copilot_home: Path, *, plugin_names: tuple[str, ...] | None = None
+    copilot_home: Path, *, plugin_names: tuple[str, ...] | None = None, max_bytes: int | None = None,
 ) -> _SettingsLoad:
     return _read_settings(
         copilot_home,
         (("settings.json",), ("settings.local.json",)),
         plugin_names=plugin_names,
+        max_bytes=max_bytes,
     )
 
 

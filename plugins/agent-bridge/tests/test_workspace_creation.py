@@ -773,6 +773,77 @@ async def test_keyed_v2_replay_ignores_automatic_plugin_drift(tmp_path: Path, le
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("prior", [
+    "admitted", "unknown_interrupted", "pending_receipt", "missing-prompt", "missing-native",
+])
+async def test_keyed_v2_local_target_settings_replays_only_recorded_effects(
+    tmp_path: Path, prior: str,
+) -> None:
+    from types import SimpleNamespace
+
+    from agent_bridge.core_v2.facade_compat import _FacadeCompatMixin
+    from agent_bridge.core_v2.facade_prompts import _FacadePromptsMixin
+    from agent_bridge.core_v2.session_view import SessionRegistryStore, canonical_payload_hash, serialize_spawn_target
+    from agent_remote_driver.session_preferences import SOURCE_ENV
+
+    target = SpawnTarget(type="local", cwd=str(tmp_path), env={SOURCE_ENV: "target-settings"})
+    payload = {
+        "target": serialize_spawn_target(target), "agent_name": None, "caller_id": "fixture-key",
+        "caller_session_id": None, "caller_owner_ref": None, "model": None, "effort": None,
+        "mcp_servers": None, "copilot_args": None, "env_overrides": None,
+        "creation_prompt_present": True, "creation_prompt": "saved prompt",
+    }
+    store = SessionRegistryStore(tmp_path / "core-v2.db")
+    try:
+        native = None if prior == "missing-native" else "fixture-native"
+        store.upsert(
+            session_id="fixture-session", venue_id="local", secret_hex="00", cwd=str(tmp_path),
+            launch_id="fixture-launch", acp_session_id=native,
+        )
+        store.resolve_create_key("fixture-key", canonical_payload_hash(payload), "fixture-session")
+        if prior in {"admitted", "unknown_interrupted", "pending_receipt"}:
+            store.allocate_turn_index(
+                "fixture-session", prompt="saved prompt", dedup_key="creation-prompt:fixture-key",
+                payload_hash=canonical_payload_hash({"prompt": "saved prompt"}),
+                initial_status="dispatched" if prior == "unknown_interrupted" else prior,
+            )
+            if prior == "unknown_interrupted":
+                store.update_turn_status("fixture-session", 0, prior)
+        facade: Any = SimpleNamespace(
+            _registry=store,
+            get_session=lambda _sid: SimpleNamespace(acp_session_id=native),
+        )
+        facade._peek_existing_turn_key = lambda *args: _FacadePromptsMixin._peek_existing_turn_key(
+            facade, *args,
+        )
+        with pytest.raises(AcquisitionRefused) as conflict:
+            await _FacadeCompatMixin.start_keyed_v2_session(
+                facade, target, creation_key="fixture-key", creation_prompt="different prompt",
+            )
+        assert conflict.value.code == "creation_conflict"
+        if prior in {"admitted", "unknown_interrupted"}:
+            _, outcome = await _FacadeCompatMixin.start_keyed_v2_session(
+                facade, target, creation_key="fixture-key", creation_prompt="saved prompt",
+            )
+            assert outcome["replayed"] and outcome["status"] == "complete"
+            assert outcome["native_session_id"] == native and outcome["turn_index"] == 0
+        else:
+            with pytest.raises(AcquisitionRefused) as refused:
+                await _FacadeCompatMixin.start_keyed_v2_session(
+                    facade, target, creation_key="fixture-key", creation_prompt="saved prompt",
+                )
+            assert refused.value.code == "creation_outcome_unconfirmed"
+            assert refused.value.effect is None
+
+        with pytest.raises(KeyError):
+            store.resolve_create_key("absent", canonical_payload_hash(payload), "fixture-session",
+                                     must_exist=True)
+        assert store.lookup_create_key("absent") is None
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
 async def test_workspace_key_bound_before_plugin_normalization_still_replays(
     creation_rig: Any, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

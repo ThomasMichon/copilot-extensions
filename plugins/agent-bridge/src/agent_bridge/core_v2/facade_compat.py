@@ -25,6 +25,7 @@ log = logging.getLogger("agent-bridge.core-v2.compat")
 
 def resolve_keyed_create_id(
     registry: Any, creation_key: str, create_payload: Mapping[str, Any], candidate_id: str,
+    *, must_exist: bool = False,
 ) -> str:
     """Resolve one create key by its raw payload hash. Unless the drift KillSwitch is tripped,
     the normalized hash retained beside it also replays automatic plugin argument drift."""
@@ -36,6 +37,7 @@ def resolve_keyed_create_id(
     )
     resolved: str = registry.resolve_create_key(
         creation_key, canonical_payload_hash(create_payload), candidate_id, normalized_payload_hash=normalized,
+        **({"must_exist": True} if must_exist else {}),
     )
     return resolved
 
@@ -810,6 +812,7 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
     ) -> tuple[Any, dict[str, Any]]:
         """Idempotently create/reuse a ``core_v2`` session for ``/sessions/workspace-creations``."""
         from agent_bridge.acquisition_contract import AcquisitionRefused
+        from agent_remote_driver.session_preferences import SOURCE_ENV
         from .operations import OperationConflictError
         from .session_view import canonical_payload_hash, serialize_spawn_target
 
@@ -840,16 +843,28 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
         }
         existing_id = facade._registry.lookup_create_key(creation_key)
         replayed = existing_id is not None
+        observe_only = target.type == "local" and target.env.get(SOURCE_ENV) == "target-settings"
+
+        def unconfirmed() -> AcquisitionRefused:
+            return AcquisitionRefused(
+                "creation_outcome_unconfirmed", "Original keyed target-settings outcome is unconfirmed",
+            )
+        if observe_only and existing_id is None:
+            raise unconfirmed()
 
         if existing_id is not None:
             # Verify payload matches stored creation key (409 on any mismatch).
             try:
-                resolve_keyed_create_id(
-                    facade._registry, creation_key, create_payload, existing_id,
+                existing_id = resolve_keyed_create_id(
+                    facade._registry, creation_key, create_payload, existing_id, must_exist=observe_only,
                 )
+            except KeyError as exc:
+                raise unconfirmed() from exc
             except (ValueError, OperationConflictError) as exc:
                 raise AcquisitionRefused("creation_conflict", str(exc)) from exc
             existing_rec = facade._registry.get(existing_id)
+            if observe_only and (existing_rec is None or not existing_rec.acp_session_id):
+                raise unconfirmed()
             if existing_rec is not None and (
                 existing_rec.launch_id is not None
                 or existing_rec.acp_session_id is not None
@@ -862,9 +877,16 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
                 prompt_queued = False
                 if prompt_present and creation_prompt is not None:
                     p_key = f"creation-prompt:{creation_key}"
-                    existing_turn = facade._peek_existing_turn_key(
-                        sid, p_key, canonical_payload_hash({"prompt": creation_prompt})
-                    )
+                    try:
+                        existing_turn = facade._peek_existing_turn_key(
+                            sid, p_key, canonical_payload_hash({"prompt": creation_prompt})
+                        )
+                    except OperationConflictError as exc:
+                        raise AcquisitionRefused("creation_conflict", str(exc)) from exc
+                    if observe_only and (
+                        existing_turn is None or not facade._registry.has_admitted_turn(sid, existing_turn)
+                    ):
+                        raise unconfirmed()
                     if existing_turn is not None:
                         turn_index = existing_turn
                     elif existing_rec.state is not SessionState.STOPPED:

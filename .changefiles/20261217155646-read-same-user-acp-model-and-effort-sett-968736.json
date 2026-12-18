@@ -1,0 +1,9 @@
+{
+  "comment": "Read same-user ACP model and effort settings from the local launch profile without executable attestation.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}
