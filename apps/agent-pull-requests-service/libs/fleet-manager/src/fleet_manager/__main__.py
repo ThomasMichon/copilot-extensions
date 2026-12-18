@@ -157,6 +157,57 @@ def main(argv: Sequence[str] | None = None) -> int:
     admit_cmd.add_argument("--previous", type=Path, help="Previous compiled or raw fleet manifest")
     admit_cmd.add_argument("--source-revision", required=True)
     admit_cmd.add_argument("--dirty", action="store_true")
+    reconcile_cmd = commands.add_parser(
+        "reconcile",
+        help="Verify signed suite-release + lock, admit manifest diff, and plan/drive fleet reconciliation",
+    )
+    reconcile_cmd.add_argument("--manifest", type=Path, help="Compiled or raw fleet manifest file")
+    reconcile_cmd.add_argument(
+        "--manifest-repo",
+        type=Path,
+        help="Reviewed knowledge-repo path for git-anchored manifest loading",
+    )
+    reconcile_cmd.add_argument(
+        "--manifest-path",
+        help="Repository-relative manifest path inside --manifest-repo",
+    )
+    reconcile_cmd.add_argument("--release", type=Path, required=True)
+    reconcile_cmd.add_argument("--lock", type=Path, required=True)
+    reconcile_cmd.add_argument("--pubkey", type=Path, required=True)
+    reconcile_cmd.add_argument(
+        "--approver-pubkey",
+        type=Path,
+        help="Optional Ed25519 approver keyset for signed admission/rollback approvals (defaults to --pubkey)",
+    )
+    reconcile_cmd.add_argument("--previous", type=Path, help="Previous compiled or raw fleet manifest")
+    reconcile_cmd.add_argument(
+        "--approvals",
+        type=Path,
+        help="Ed25519-signed explicit approval JSON for elevated deltas",
+    )
+    reconcile_cmd.add_argument(
+        "--rollback-approval",
+        type=Path,
+        help="Ed25519-signed release rollback approval JSON bound to (from_release_sha256, to_release_sha256)",
+    )
+    reconcile_cmd.add_argument(
+        "--override-compat",
+        type=Path,
+        help="Digest-bound override state compatibility evidence JSON",
+    )
+    reconcile_cmd.add_argument("--journal", type=Path, help="NodeJournal state directory")
+    reconcile_cmd.add_argument("--state-file", type=Path, help="Controller durable state JSON path")
+    reconcile_cmd.add_argument(
+        "--manifest-revision",
+        help="Reviewed knowledge-repo hex commit SHA (required; never substituted from release git_commit)",
+    )
+    reconcile_cmd.add_argument(
+        "--source-revision",
+        help="Alias for --manifest-revision (reviewed knowledge-repo hex commit SHA)",
+    )
+    reconcile_cmd.add_argument("--dirty", action="store_true")
+    reconcile_cmd.add_argument("--dry-run", action="store_true")
+    reconcile_cmd.add_argument("--json", action="store_true")
     inspection = commands.add_parser("inspect", help="Inspect explicit release snapshots; never probe or install")
     inspection.add_argument("--release", type=Path, required=True)
     inspection.add_argument("--observation", type=Path, help="Explicit installation observation; absent means unknown")
@@ -649,6 +700,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 source_revision=args.source_revision,
                 source_dirty=args.dirty,
             ).as_dict()
+        elif args.command == "reconcile":
+            from .reconciler_adapters import run_cli_reconcile
+
+            result = run_cli_reconcile(args, read_json=read)
         elif args.command == "design":
             from .loadouts import design_loadout
 
@@ -680,6 +735,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     if args.command == "admit-manifest":
         return 0 if result["status"] == "admitted_standing" else 2
+    if args.command == "reconcile":
+        return 0 if result["status"] in ("dry_run_ok", "converged", "converged_with_unknown_hosts") else 2
     if args.command == "inspect":
         return 0 if result["status"] in ("installed", "ready") else 2
     return 2 if result["blockers"] else 0

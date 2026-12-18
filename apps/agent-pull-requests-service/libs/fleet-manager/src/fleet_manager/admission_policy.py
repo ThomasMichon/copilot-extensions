@@ -811,6 +811,11 @@ def evaluate_admission(
     )
 
 
+def validate_compiled_manifest(raw: Mapping[str, object], label: str = "manifest") -> dict[str, Any]:
+    """Cryptographically validate a compiled fleet manifest object and its canonical_digest."""
+    return _validate_compiled_manifest(raw, label)
+
+
 def load_or_compile_manifest(raw: str | bytes) -> dict[str, Any]:
     """Accept either an already-compiled manifest JSON or a raw YAML/JSON fleet manifest."""
     raw_bytes = raw.encode("utf-8") if isinstance(raw, str) else raw
