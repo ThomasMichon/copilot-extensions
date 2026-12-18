@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import subprocess
@@ -20,8 +21,11 @@ from fleet_steward_schema import (
 )
 from fleet_steward_store import upsert_worktree
 
-_TERMINAL_STATES = frozenset({"finalized", "completed", "complete", "archived"})
-_RUNNING_STATES = frozenset({"running", "active"})
+# Finalization comes from explicit lifecycle status, never derived git state "completed".
+_FINALIZED_LIFECYCLE = frozenset({"finalized", "archived"})
+_LIVE_STATES = frozenset({"running", "active", "live"})
+_INACTIVE_SNAPSHOT_STATES = frozenset({"dormant", "inactive", "exited", "stopped"})
+_INACTIVE_WORKTREE_STATES = frozenset({"idle", "dormant", "merged", "completed", "complete"})
 _ACTIONABLE_REVIEW_STATES = frozenset({"changes_requested", "request_changes"})
 
 
@@ -96,8 +100,28 @@ def _merge_pr_lists(existing: list[dict[str, Any]], incoming: list[dict[str, Any
     return [by_key[k] for k in sorted(by_key)]
 
 
+def _parse_epoch_or_iso(raw: Any) -> datetime | None:
+    if isinstance(raw, (int, float)) and raw > 0:
+        try:
+            return datetime.fromtimestamp(float(raw), tz=timezone.utc)
+        except (OSError, OverflowError, ValueError):
+            return None
+    if isinstance(raw, str):
+        return _parse_iso_utc(raw)
+    return None
+
+
+def _combine_liveness(a: str, b: str) -> str:
+    """Combine tri-state liveness ('live' > 'inactive' > 'unknown')."""
+    if a == "live" or b == "live":
+        return "live"
+    if a == "inactive" or b == "inactive":
+        return "inactive"
+    return "unknown"
+
+
 def _extract_bridge_observations(payload: Any, default_project: str = "") -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
-    """Extract normalized worktree observations from ``agent-bridge list --fleet`` or ``/api/v1/fleet-snapshot``."""
+    """Extract normalized observations from ``agent-bridge list --fleet`` or ``/api/v1/fleet-snapshot``."""
     obs: dict[str, dict[str, Any]] = {}
     meta: dict[str, Any] = {}
     if not isinstance(payload, dict):
@@ -105,8 +129,17 @@ def _extract_bridge_observations(payload: Any, default_project: str = "") -> tup
 
     if "bridges" in payload and isinstance(payload["bridges"], list):
         meta["source"] = "agent-bridge-fleet"
-        meta["fleet_summary"] = payload.get("fleet_summary")
+        raw_fs = payload.get("fleet_summary")
+        fleet_summary: dict[str, Any] = raw_fs if isinstance(raw_fs, dict) else {}
+        meta["fleet_summary"] = fleet_summary or None
         meta["unreachable_hosts"] = payload.get("unreachable_hosts") or []
+        reachable_count = fleet_summary.get("reachable_count")
+        meta["usable"] = (
+            reachable_count > 0 if isinstance(reachable_count, int) else len(payload["bridges"]) > 0
+        )
+        observed_dt = _parse_epoch_or_iso(payload.get("observed_at") or payload.get("generated_at"))
+        if observed_dt is not None:
+            meta["observed_at"] = observed_dt.replace(microsecond=0).isoformat()
         for b in payload["bridges"]:
             if not isinstance(b, dict):
                 continue
@@ -116,14 +149,20 @@ def _extract_bridge_observations(payload: Any, default_project: str = "") -> tup
             raw_disp = b.get("disposition")
             disp: dict[str, Any] = raw_disp if isinstance(raw_disp, dict) else {}
             status = str(b.get("status") or "").strip().lower()
-            live = b.get("live") is True or status in _RUNNING_STATES
+            live_flag = b.get("live")
+            if live_flag is True or status in _LIVE_STATES:
+                liveness = "live"
+            elif status == "dormant" and live_flag is False:
+                liveness = "inactive"
+            else:
+                liveness = "unknown"
             obs[wid] = {
                 "worktree_id": wid,
                 "short_id": derive_short_id(wid),
                 "host": str(b.get("machine") or "").strip(),
                 "project": str(b.get("project") or default_project).strip(),
-                "live_running": live,
-                "finalized": status in _TERMINAL_STATES,
+                "liveness": liveness,
+                "finalized": status in _FINALIZED_LIFECYCLE,
                 "title": str(b.get("title") or "").strip(),
                 "activity": str(disp.get("activity") or "").strip(),
                 "summary": str(disp.get("summary") or "").strip(),
@@ -131,48 +170,69 @@ def _extract_bridge_observations(payload: Any, default_project: str = "") -> tup
                 "open_prs": [],
                 "pending_question": "",
             }
-    elif "worktrees" in payload and isinstance(payload["worktrees"], list):
-        meta["source"] = payload.get("source") or "fleet-snapshot"
-        meta["inventory_freshness"] = payload.get("inventory_freshness")
-        for item in payload["worktrees"]:
-            if not isinstance(item, dict):
-                continue
-            wid = str(item.get("worktree_id") or item.get("id") or "").strip()
-            if not wid:
-                continue
-            state = str(item.get("state") or item.get("status") or "").strip().lower()
-            prs = [
-                p for p in (_normalize_pr_entry(x) for x in (item.get("open_prs") or []))
-                if p is not None
-            ]
-            obs[wid] = {
-                "worktree_id": wid,
-                "short_id": derive_short_id(wid),
-                "host": str(item.get("machine") or item.get("host") or "").strip(),
-                "project": str(item.get("repo") or item.get("project") or default_project).strip(),
-                "live_running": state in _RUNNING_STATES,
-                "finalized": state in _TERMINAL_STATES,
-                "title": str(item.get("title") or "").strip(),
-                "activity": str(item.get("activity") or item.get("recent_activity") or "").strip(),
-                "summary": str(item.get("summary") or "").strip(),
-                "effort": str(item.get("effort") or "").strip(),
-                "open_prs": prs,
-                "pending_question": str(item.get("pending_question") or "").strip(),
-            }
+    else:
+        raw_items = payload.get("agents") if isinstance(payload.get("agents"), list) else payload.get("worktrees")
+        if isinstance(raw_items, list):
+            meta["source"] = payload.get("source") or "fleet-snapshot"
+            freshness = str(payload.get("inventory_freshness") or "").strip().lower()
+            meta["inventory_freshness"] = freshness or None
+            meta["usable"] = freshness != "unavailable" and (len(raw_items) > 0 or freshness == "fresh")
+            snap_dt = _parse_epoch_or_iso(payload.get("snapshot_at") or payload.get("observed_at"))
+            if snap_dt is not None:
+                meta["observed_at"] = snap_dt.replace(microsecond=0).isoformat()
+            for item in raw_items:
+                if not isinstance(item, dict):
+                    continue
+                wid = str(item.get("worktree_id") or item.get("id") or "").strip()
+                if not wid:
+                    continue
+                state = str(item.get("state") or item.get("status") or "").strip().lower()
+                if state in _LIVE_STATES:
+                    liveness = "live"
+                elif state in _INACTIVE_SNAPSHOT_STATES:
+                    liveness = "inactive"
+                else:
+                    liveness = "unknown"
+                prs = [
+                    p for p in (_normalize_pr_entry(x) for x in (item.get("open_prs") or []))
+                    if p is not None
+                ]
+                obs[wid] = {
+                    "worktree_id": wid,
+                    "short_id": derive_short_id(wid),
+                    "host": str(item.get("machine") or item.get("host") or "").strip(),
+                    "project": str(item.get("repo") or item.get("project") or default_project).strip(),
+                    "liveness": liveness,
+                    "finalized": state in _FINALIZED_LIFECYCLE,
+                    "title": str(item.get("title") or "").strip(),
+                    "activity": str(item.get("activity") or item.get("recent_activity") or "").strip(),
+                    "summary": str(item.get("summary") or "").strip(),
+                    "effort": str(item.get("effort") or "").strip(),
+                    "open_prs": prs,
+                    "pending_question": str(item.get("pending_question") or "").strip(),
+                }
     return obs, meta
 
 
 def _extract_worktrees_observations(payload: Any, default_project: str = "") -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
     """Extract normalized observations from ``agent-worktrees fleet --json`` or ``list --passive --json``."""
     obs: dict[str, dict[str, Any]] = {}
-    meta: dict[str, Any] = {"source": "agent-worktrees-cache"}
+    meta: dict[str, Any] = {"source": "agent-worktrees-cache", "usable": False}
     rows_with_host: list[tuple[str, dict[str, Any]]] = []
+    source_dts: list[datetime] = []
 
     if isinstance(payload, list):
         rows_with_host = [("", r) for r in payload if isinstance(r, dict)]
+        meta["usable"] = True
     elif isinstance(payload, dict):
+        raw_proj = payload.get("projection")
+        proj: dict[str, Any] = raw_proj if isinstance(raw_proj, dict) else {}
+        pdt = _parse_epoch_or_iso(proj.get("observed_at") or payload.get("observed_at"))
+        if pdt is not None:
+            source_dts.append(pdt)
         if isinstance(payload.get("hosts"), list):
             unreachable: list[str] = []
+            reachable_hosts = 0
             for host_entry in payload["hosts"]:
                 if not isinstance(host_entry, dict):
                     continue
@@ -181,14 +241,25 @@ def _extract_worktrees_observations(payload: Any, default_project: str = "") -> 
                     if hname:
                         unreachable.append(hname)
                     continue
+                reachable_hosts += 1
+                raw_hproj = host_entry.get("projection")
+                hproj: dict[str, Any] = raw_hproj if isinstance(raw_hproj, dict) else {}
+                hdt = _parse_epoch_or_iso(hproj.get("observed_at") or host_entry.get("observed_at"))
+                if hdt is not None:
+                    source_dts.append(hdt)
                 for w in host_entry.get("worktrees") or []:
                     if isinstance(w, dict):
                         rows_with_host.append((hname, w))
             meta["unreachable_hosts"] = unreachable
+            meta["usable"] = reachable_hosts > 0
         elif isinstance(payload.get("worktrees"), list):
+            meta["usable"] = True
             for w in payload["worktrees"]:
                 if isinstance(w, dict):
                     rows_with_host.append(("", w))
+
+    if source_dts:
+        meta["observed_at"] = min(source_dts).replace(microsecond=0).isoformat()
 
     for fallback_host, w in rows_with_host:
         wid = str(w.get("id") or w.get("worktree_id") or "").strip()
@@ -197,16 +268,30 @@ def _extract_worktrees_observations(payload: Any, default_project: str = "") -> 
         lifecycle = str(w.get("status") or "").strip().lower()
         derived = str(w.get("state") or "").strip().lower()
         host = str(w.get("execution_machine") or w.get("machine") or w.get("host") or fallback_host).strip()
+
+        lock_live = w.get("session_lock_live")
+        raw_sids = w.get("live_session_ids")
+        live_sids: list[Any] = raw_sids if isinstance(raw_sids, list) else []
+        if derived in _LIVE_STATES or lock_live is True or len(live_sids) > 0:
+            liveness = "live"
+        elif derived in _INACTIVE_WORKTREE_STATES and lock_live is not True and len(live_sids) == 0:
+            liveness = "inactive"
+        else:
+            liveness = "unknown"
+
         prs: list[dict[str, Any]] = []
         raw_pr = w.get("pr")
         if isinstance(raw_pr, dict) and raw_pr.get("number") is not None:
             norm = _normalize_pr_entry(raw_pr)
             if norm is not None:
                 prs.append(norm)
-        for p in w.get("open_prs") or []:
-            norm = _normalize_pr_entry(p)
-            if norm is not None:
-                prs.append(norm)
+        for key in ("prs", "open_prs"):
+            raw_list = w.get(key)
+            if isinstance(raw_list, list):
+                for p in raw_list:
+                    norm = _normalize_pr_entry(p)
+                    if norm is not None:
+                        prs.append(norm)
         raw_effort = w.get("active_effort")
         active_effort: dict[str, Any] = raw_effort if isinstance(raw_effort, dict) else {}
         obs[wid] = {
@@ -214,8 +299,8 @@ def _extract_worktrees_observations(payload: Any, default_project: str = "") -> 
             "short_id": derive_short_id(wid),
             "host": host,
             "project": str(w.get("repo") or w.get("project") or default_project).strip(),
-            "live_running": derived == "active",
-            "finalized": lifecycle in _TERMINAL_STATES or derived in _TERMINAL_STATES,
+            "liveness": liveness,
+            "finalized": lifecycle in _FINALIZED_LIFECYCLE,
             "title": str(w.get("title") or "").strip(),
             "activity": str(w.get("activity") or "").strip(),
             "summary": str(w.get("summary") or "").strip(),
@@ -226,21 +311,102 @@ def _extract_worktrees_observations(payload: Any, default_project: str = "") -> 
     return obs, meta
 
 
+def _extract_pr_status_enrichment(payload: Any) -> dict[tuple[str, str], dict[str, Any]]:
+    """Parse ``agent-pull-requests status --json`` / ``pr-status --json`` / ``gh pr view --json``."""
+    entries: list[dict[str, Any]] = []
+    if isinstance(payload, dict):
+        if isinstance(payload.get("prs"), list):
+            entries = [x for x in payload["prs"] if isinstance(x, dict)]
+        elif isinstance(payload.get("items"), list):
+            entries = [x for x in payload["items"] if isinstance(x, dict)]
+        else:
+            entries = [payload]
+    elif isinstance(payload, list):
+        entries = [x for x in payload if isinstance(x, dict)]
+
+    by_key: dict[tuple[str, str], dict[str, Any]] = {}
+    for item in entries:
+        num = item.get("pr") if item.get("pr") is not None else item.get("number")
+        if num is None:
+            continue
+        repo = str(item.get("repo") or "").strip()
+        pr_state = str(item.get("pr_state") or item.get("state") or "open").strip().lower()
+        if item.get("merged") is True or item.get("mergedAt"):
+            pr_state = "merged"
+
+        review_state = str(item.get("review_state") or "").strip().lower()
+        if not review_state and isinstance(item.get("reviews"), list):
+            for rv in reversed(item["reviews"]):
+                if not isinstance(rv, dict) or rv.get("dismissed") or rv.get("stale"):
+                    continue
+                st = str(rv.get("state") or "").strip().lower()
+                if st in ("changes_requested", "request_changes", "approved"):
+                    review_state = "changes_requested" if st == "request_changes" else st
+                    break
+        if not review_state and isinstance(item.get("reviewDecision"), str) and item["reviewDecision"]:
+            review_state = item["reviewDecision"].strip().lower()
+
+        checks_state = str(item.get("checks_state") or "").strip().lower()
+        raw_merge = item.get("merge")
+        merge_info: dict[str, Any] = raw_merge if isinstance(raw_merge, dict) else {}
+        merge_ready = bool(item.get("merge_ready") or merge_info.get("ready_for_direct_merge"))
+
+        rollup = item.get("statusCheckRollup")
+        if isinstance(rollup, list) and rollup:
+            check_map: dict[str, str] = {}
+            for c in rollup:
+                if not isinstance(c, dict):
+                    continue
+                cname = str(c.get("name") or c.get("context") or "").strip().lower()
+                cstate = str(c.get("conclusion") or c.get("state") or "").strip().lower()
+                if cname:
+                    check_map[cname] = cstate
+            if any(v in ("failure", "error", "timed_out") for v in check_map.values()) and not checks_state:
+                checks_state = "failure"
+            elif check_map and not checks_state:
+                checks_state = "success"
+            if (
+                not merge_ready
+                and pr_state == "open"
+                and review_state not in _ACTIONABLE_REVIEW_STATES
+                and check_map.get("pr gate (required check)") == "success"
+                and check_map.get("maintainer-approval") == "success"
+            ):
+                merge_ready = True
+
+        enriched: dict[str, Any] = {
+            "repo": repo,
+            "number": int(num) if str(num).isdigit() else num,
+            "state": pr_state,
+        }
+        if review_state:
+            enriched["review_state"] = review_state
+        if checks_state:
+            enriched["checks_state"] = checks_state
+        if merge_ready:
+            enriched["merge_ready"] = True
+        by_key[(repo.lower(), str(enriched["number"]))] = enriched
+    return by_key
+
+
 def sync_fleet_state(
     conn: sqlite3.Connection,
     *,
     bridge_payload: Any = None,
     worktrees_payload: Any = None,
+    pr_status_payload: Any = None,
     default_project: str = "",
     now_iso: str | None = None,
 ) -> dict[str, Any]:
-    """Reconcile live fleet status cache snapshots into the steward ledger."""
-    if bridge_payload is None and worktrees_payload is None:
-        raise LedgerError("Provide --bridge-fleet and/or --worktrees-fleet input", exit_code=2)
+    """Reconcile live fleet status cache snapshots and optional PR-status payloads into the ledger."""
+    if bridge_payload is None and worktrees_payload is None and pr_status_payload is None:
+        raise LedgerError("Provide --bridge-fleet, --worktrees-fleet, and/or --pr-status input", exit_code=2)
 
     now = now_iso or utc_now()
+    now_dt = _parse_iso_utc(now) or datetime.now(timezone.utc)
     b_obs, b_meta = _extract_bridge_observations(bridge_payload, default_project)
     w_obs, w_meta = _extract_worktrees_observations(worktrees_payload, default_project)
+    pr_enrich = _extract_pr_status_enrichment(pr_status_payload)
 
     combined: dict[str, dict[str, Any]] = {}
     for wid in sorted(set(b_obs) | set(w_obs)):
@@ -252,7 +418,7 @@ def sync_fleet_state(
             "short_id": b.get("short_id") or w.get("short_id") or derive_short_id(wid),
             "host": w.get("host") or b.get("host") or "unknown",
             "project": w.get("project") or b.get("project") or default_project,
-            "live_running": bool(b.get("live_running") or w.get("live_running")),
+            "liveness": _combine_liveness(str(b.get("liveness") or "unknown"), str(w.get("liveness") or "unknown")),
             "finalized": bool(w.get("finalized") or b.get("finalized")),
             "title": b.get("title") or w.get("title") or "",
             "activity": b.get("activity") or w.get("activity") or "",
@@ -262,31 +428,59 @@ def sync_fleet_state(
             "pending_question": b.get("pending_question") or "",
         }
 
-    existing_rows = {
-        str(r["worktree_id"]): row_to_worktree(r)
-        for r in conn.execute("SELECT * FROM worktrees").fetchall()
-    }
-    open_dep_wts = {
-        str(r["worktree_id"])
-        for r in conn.execute(
-            "SELECT DISTINCT worktree_id FROM worktree_dependencies WHERE status = 'open'"
-        ).fetchall()
-    }
-
     inserted: list[str] = []
     updated: list[str] = []
     transitions: list[dict[str, str]] = []
     newly_finalized: list[str] = []
+    effective_sync_at: str | None = None
 
     conn.execute("BEGIN IMMEDIATE")
     try:
+        existing_rows = {
+            str(r["worktree_id"]): row_to_worktree(r)
+            for r in conn.execute("SELECT * FROM worktrees").fetchall()
+        }
+        open_dep_wts = {
+            str(r["worktree_id"])
+            for r in conn.execute(
+                "SELECT DISTINCT worktree_id FROM worktree_dependencies WHERE status = 'open'"
+            ).fetchall()
+        }
+        referenced_upstreams = {
+            str(r["dep_ref"])
+            for r in conn.execute(
+                "SELECT DISTINCT dep_ref FROM worktree_dependencies WHERE status = 'open' AND dep_kind = 'worktree'"
+            ).fetchall()
+        }
+
         for wid, item in combined.items():
             prev = existing_rows.get(wid)
             live_brief = item["activity"] or item["summary"] or item["title"]
             if prev is None:
                 if item["finalized"]:
-                    continue  # do not flood ledger with historical already-finalized worktrees
-                disp = "running" if item["live_running"] else "dormant"
+                    if wid not in referenced_upstreams:
+                        continue
+                    upsert_worktree(
+                        conn,
+                        wid,
+                        short_id=item["short_id"],
+                        host=item["host"],
+                        project=item["project"],
+                        root_goal=item["title"],
+                        root_source="agent-stated" if item["title"] else "missing",
+                        effort_ref=item["effort"],
+                        disposition="finalized",
+                        triage_status="aligned",
+                        active_prs=item["open_prs"],
+                        last_delta_at=now,
+                        brief=live_brief,
+                        updated_at=now,
+                        commit=False,
+                    )
+                    inserted.append(wid)
+                    newly_finalized.append(wid)
+                    continue
+                disp = "running" if item["liveness"] == "live" else ("dormant" if item["liveness"] == "inactive" else "unknown")
                 upsert_worktree(
                     conn,
                     wid,
@@ -309,14 +503,24 @@ def sync_fleet_state(
 
             prev_disp = prev["disposition"]
             new_disp: str | None = None
-            if item["finalized"] and prev_disp != "finalized":
-                new_disp = "finalized"
-                newly_finalized.append(wid)
-            elif item["live_running"] and prev_disp not in ("running", "productive_wait", "waste"):
+            clear_wait_fields = False
+            if item["finalized"]:
+                if prev_disp != "finalized":
+                    new_disp = "finalized"
+                    newly_finalized.append(wid)
+            elif prev_disp == "finalized":
+                # Do not oscillate an already-finalized row back to running on stale session info.
+                new_disp = None
+            elif item["liveness"] == "live" and prev_disp not in ("running", "productive_wait", "waste"):
                 new_disp = "running"
-            elif not item["live_running"] and not item["finalized"] and prev_disp == "running":
-                # Live session exited: return to dormant queue unless structured open deps hold it.
-                new_disp = "required_wait" if wid in open_dep_wts else "dormant"
+            elif item["liveness"] == "inactive" and prev_disp == "running":
+                # Confirmed inactive: retain required_wait if open structured deps or explicit blocker exist; else requeue.
+                has_blocker = bool((prev.get("blocker") or "").strip())
+                if wid in open_dep_wts or has_blocker:
+                    new_disp = "required_wait"
+                else:
+                    new_disp = "dormant"
+                    clear_wait_fields = True
 
             updated_prs: list[dict[str, Any]] | None = (
                 _merge_pr_lists(prev.get("active_prs") or [], item["open_prs"])
@@ -335,6 +539,8 @@ def sync_fleet_state(
                     project=project_update,
                     effort_ref=effort_update,
                     disposition=new_disp,
+                    wait_class="" if clear_wait_fields else None,
+                    blocker="" if clear_wait_fields else None,
                     active_prs=updated_prs if prs_changed else None,
                     last_delta_at=now if (new_disp is not None or prs_changed) else None,
                     brief=brief_update,
@@ -345,15 +551,65 @@ def sync_fleet_state(
                 if new_disp is not None:
                     transitions.append({"worktree_id": wid, "from": prev_disp, "to": new_disp})
 
+        # Apply explicit PR-status enrichment across tracked worktrees.
+        if pr_enrich:
+            all_rows = [row_to_worktree(r) for r in conn.execute("SELECT * FROM worktrees WHERE disposition != 'finalized'").fetchall()]
+            for wt in all_rows:
+                cur_prs = wt.get("active_prs") or []
+                if not cur_prs:
+                    continue
+                new_prs: list[dict[str, Any]] = []
+                changed = False
+                for pr in cur_prs:
+                    if not isinstance(pr, dict) or pr.get("number") is None:
+                        new_prs.append(pr)
+                        continue
+                    repo_l = str(pr.get("repo") or "").strip().lower()
+                    num_s = str(pr.get("number"))
+                    match = pr_enrich.get((repo_l, num_s))
+                    if match is None and not repo_l:
+                        cands = [v for (rk, nk), v in pr_enrich.items() if nk == num_s]
+                        if len(cands) == 1:
+                            match = cands[0]
+                    if match is not None:
+                        merged_pr = {**pr, **match}
+                        if merged_pr != pr:
+                            changed = True
+                        new_prs.append(merged_pr)
+                    else:
+                        new_prs.append(pr)
+                if changed:
+                    upsert_worktree(
+                        conn,
+                        wt["worktree_id"],
+                        active_prs=new_prs,
+                        last_delta_at=now,
+                        updated_at=now,
+                        commit=False,
+                    )
+                    if wt["worktree_id"] not in updated:
+                        updated.append(wt["worktree_id"])
+
+        sources = [m for m in (b_meta, w_meta) if m]
+        usable_sources = [m for m in sources if m.get("usable")]
+        source_obs_dts = [
+            dt for dt in (_parse_iso_utc(str(m.get("observed_at") or "")) for m in usable_sources) if dt is not None
+        ]
+        _meta_set(conn, "last_fleet_sync_attempt_at", now, commit=False)
+        if usable_sources:
+            eff_dt = min(now_dt, min(source_obs_dts)) if source_obs_dts else now_dt
+            effective_sync_at = eff_dt.replace(microsecond=0).isoformat()
+            _meta_set(conn, "last_fleet_sync_at", effective_sync_at, commit=False)
+
         sync_summary = {
-            "synced_at": now,
+            "attempted_at": now,
+            "synced_at": effective_sync_at,
             "observed_count": len(combined),
             "inserted_count": len(inserted),
             "updated_count": len(updated),
             "transitions": transitions,
-            "sources": [m for m in (b_meta, w_meta) if m],
+            "sources": sources,
         }
-        _meta_set(conn, "last_fleet_sync_at", now, commit=False)
         _meta_set(conn, "last_fleet_sync_summary_json", json.dumps(sync_summary, sort_keys=True), commit=False)
         conn.commit()
     except Exception:
@@ -364,7 +620,8 @@ def sync_fleet_state(
     # Automatically solve the dependency graph after syncing so finalized worktrees / merged PRs unblock dependents.
     solver = solve_dependency_graph(conn, now_iso=now, apply=True)
     return {
-        "synced_at": now,
+        "attempted_at": now,
+        "synced_at": effective_sync_at,
         "observed_count": len(combined),
         "inserted": inserted,
         "updated": updated,
@@ -422,16 +679,28 @@ def _git_behind_count(worktree_dir: Path) -> int | None:
     return None
 
 
-def _dir_newest_mtime(directory: Path) -> float | None:
+def _dir_content_digest(directory: Path) -> str | None:
+    """Compute a deterministic SHA-256 digest of relative file paths and bytes under *directory*."""
     if not directory.is_dir():
         return None
-    newest: float | None = None
-    for p in directory.rglob("*"):
-        if p.is_file() and "__pycache__" not in p.parts:
-            mt = p.stat().st_mtime
-            if newest is None or mt > newest:
-                newest = mt
-    return newest
+    hasher = hashlib.sha256()
+    files = sorted(
+        (
+            p
+            for p in directory.rglob("*")
+            if p.is_file() and "__pycache__" not in p.parts and p.suffix != ".pyc"
+        ),
+        key=lambda p: p.relative_to(directory).as_posix(),
+    )
+    for p in files:
+        rel = p.relative_to(directory).as_posix().encode("utf-8")
+        hasher.update(rel + b"\0")
+        try:
+            hasher.update(p.read_bytes())
+        except OSError:
+            return None
+        hasher.update(b"\0")
+    return hasher.hexdigest()
 
 
 def check_guidance_freshness(
@@ -486,12 +755,18 @@ def check_guidance_freshness(
 
     live_plugin_drift = False
     if installed_plugin_dir and promoted_plugin_dir:
-        inst_mt = _dir_newest_mtime(Path(installed_plugin_dir).expanduser())
-        prom_mt = _dir_newest_mtime(Path(promoted_plugin_dir).expanduser())
-        if inst_mt is not None and prom_mt is not None and prom_mt > inst_mt + 60.0:
+        inst_digest = _dir_content_digest(Path(installed_plugin_dir).expanduser())
+        prom_digest = _dir_content_digest(Path(promoted_plugin_dir).expanduser())
+        if inst_digest is None or prom_digest is None:
             live_plugin_drift = True
             reasons.append(
-                "installed-plugins payload is older than local-promoted-footprint "
+                "installed-plugins or local-promoted-footprint path unavailable "
+                "(cannot verify plugin convergence)"
+            )
+        elif inst_digest != prom_digest:
+            live_plugin_drift = True
+            reasons.append(
+                "installed-plugins payload content differs from local-promoted-footprint "
                 "(invoke promoted scripts & escalate to 4h maintainer)"
             )
 

@@ -674,8 +674,14 @@ def render_tick_digest(
             f"- STEER #{st['id']} `{st['worktree_id']}` [{st['issue_key']}] "
             f"stage=`{st['delivery_stage']}` revisit={st['revisit_at'] or 'next-sweep'}"
         )
+    open_dep_wt_ids = {
+        str(r["worktree_id"])
+        for r in conn.execute(
+            "SELECT DISTINCT worktree_id FROM worktree_dependencies WHERE status = 'open'"
+        ).fetchall()
+    }
     rotation_ready: list[dict[str, Any]] = sorted(
-        snap["rotation_ready"],
+        (w for w in snap["rotation_ready"] if w["worktree_id"] not in open_dep_wt_ids),
         key=lambda w: (-blocks_map.get(w["worktree_id"], 0), w["host"], w["short_id"], w["worktree_id"]),
     )
     if rotation_ready:

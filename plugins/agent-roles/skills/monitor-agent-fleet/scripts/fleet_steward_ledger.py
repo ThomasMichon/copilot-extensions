@@ -336,9 +336,10 @@ def build_parser() -> argparse.ArgumentParser:
     dp_sol.add_argument("--apply", action="store_true", help="Persist auto-satisfied edges and move unblocked worktrees back to dormant queue")
     dp_sol.add_argument("--now", default=None, help="Override UTC ISO-8601 evaluation time")
 
-    sy = sub.add_parser("sync", parents=[common], help="Reconcile live fleet status cache JSON (bridge/worktrees) into the ledger")
+    sy = sub.add_parser("sync", parents=[common], help="Reconcile live fleet status cache JSON (bridge/worktrees/pr-status) into the ledger")
     sy.add_argument("--bridge-fleet", default=None, help="Path or '-' for `agent-bridge list --fleet --json` or `/api/v1/fleet-snapshot` JSON")
     sy.add_argument("--worktrees-fleet", default=None, help="Path or '-' for `agent-worktrees fleet --json` or `list --passive --json` JSON")
+    sy.add_argument("--pr-status", default=None, help="Path or '-' for `agent-pull-requests status --json` / `gh pr view --json` enrichment")
     sy.add_argument("--project", default="", help="Fallback project name for rows omitting project/repo")
 
     gd = sub.add_parser("guidance", help="Track and enforce <=4h steward guidance & plugin freshness")
@@ -649,15 +650,29 @@ def main(argv: list[str] | None = None) -> int:
                     )
                 return 0
             if args.command == "sync":
-                if args.bridge_fleet == "-" and args.worktrees_fleet == "-":
-                    raise LedgerError("At most one of --bridge-fleet / --worktrees-fleet may read from '-'", exit_code=2)
+                stdin_flags = [
+                    name
+                    for name, val in (
+                        ("--bridge-fleet", args.bridge_fleet),
+                        ("--worktrees-fleet", args.worktrees_fleet),
+                        ("--pr-status", args.pr_status),
+                    )
+                    if val == "-"
+                ]
+                if len(stdin_flags) > 1:
+                    raise LedgerError(
+                        f"At most one sync input may read from '-' (got {', '.join(stdin_flags)})",
+                        exit_code=2,
+                    )
                 b_payload = _read_json_source(args.bridge_fleet) if args.bridge_fleet else None
                 w_payload = _read_json_source(args.worktrees_fleet) if args.worktrees_fleet else None
+                pr_payload = _read_json_source(args.pr_status) if args.pr_status else None
                 _emit(
                     sync_fleet_state(
                         conn,
                         bridge_payload=b_payload,
                         worktrees_payload=w_payload,
+                        pr_status_payload=pr_payload,
                         default_project=args.project,
                     ),
                     args.as_json,

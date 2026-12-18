@@ -152,29 +152,60 @@ def resolve_dependency(
         clauses.append("lower(dep_ref) = lower(?)")
         params.append(ref_clean)
 
-    rows = conn.execute(
-        f"SELECT * FROM worktree_dependencies WHERE {' AND '.join(clauses)} ORDER BY id ASC",
-        params,
-    ).fetchall()
     now = now_iso or utc_now()
-    resolved_ids = [int(r["id"]) for r in rows]
-    affected_worktrees = sorted({str(r["worktree_id"]) for r in rows})
-    if resolved_ids:
-        placeholders = ",".join("?" for _ in resolved_ids)
-        conn.execute(
-            f"""
-            UPDATE worktree_dependencies
-            SET status = ?, resolved_at = ?, resolution_note = ?
-            WHERE id IN ({placeholders})
-            """,
-            [status, now, note.strip(), *resolved_ids],
-        )
-        if commit:
+    manage_tx = commit and not conn.in_transaction
+    if manage_tx:
+        conn.execute("BEGIN IMMEDIATE")
+    requeued: list[str] = []
+    try:
+        rows = conn.execute(
+            f"SELECT * FROM worktree_dependencies WHERE {' AND '.join(clauses)} ORDER BY id ASC",
+            params,
+        ).fetchall()
+        resolved_ids = [int(r["id"]) for r in rows]
+        affected_worktrees = sorted({str(r["worktree_id"]) for r in rows})
+        if resolved_ids:
+            placeholders = ",".join("?" for _ in resolved_ids)
+            conn.execute(
+                f"""
+                UPDATE worktree_dependencies
+                SET status = ?, resolved_at = ?, resolution_note = ?
+                WHERE id IN ({placeholders})
+                """,
+                [status, now, note.strip(), *resolved_ids],
+            )
+            for wid in affected_worktrees:
+                rem = conn.execute(
+                    "SELECT COUNT(*) FROM worktree_dependencies WHERE worktree_id = ? AND status = 'open'",
+                    (wid,),
+                ).fetchone()[0]
+                if rem == 0:
+                    wt = conn.execute(
+                        "SELECT disposition FROM worktrees WHERE worktree_id = ?", (wid,)
+                    ).fetchone()
+                    if wt is not None and str(wt["disposition"]) == "required_wait":
+                        upsert_worktree(
+                            conn,
+                            wid,
+                            disposition="dormant",
+                            wait_class="",
+                            blocker="",
+                            last_delta_at=now,
+                            updated_at=now,
+                            commit=False,
+                        )
+                        requeued.append(wid)
+        if manage_tx or commit:
             conn.commit()
+    except Exception:
+        if manage_tx and conn.in_transaction:
+            conn.rollback()
+        raise
     return {
         "resolved_count": len(resolved_ids),
         "resolved_ids": resolved_ids,
         "affected_worktrees": affected_worktrees,
+        "requeued_worktrees": requeued,
         "status": status,
     }
 
@@ -367,87 +398,107 @@ def solve_dependency_graph(
     now = now_iso or utc_now()
     now_dt = _parse_iso_utc(now) or datetime.now(timezone.utc)
 
-    all_wt_rows = [row_to_worktree(r) for r in conn.execute("SELECT * FROM worktrees").fetchall()]
-    wt_by_id = {w["worktree_id"]: w for w in all_wt_rows}
-    active_wts = {wid: w for wid, w in wt_by_id.items() if w["disposition"] != "finalized"}
-
-    # Index tracked PR states and PR owners across all worktrees.
-    pr_states: dict[str, str] = {}
-    pr_owners: dict[str, str] = {}
-    for w in all_wt_rows:
-        for pr in w.get("active_prs") or []:
-            if not isinstance(pr, dict):
-                continue
-            num = pr.get("number")
-            repo = str(pr.get("repo") or "").strip()
-            st = str(pr.get("state") or "").strip().lower()
-            keys = []
-            if num is not None:
-                if repo:
-                    keys.append(_normalize_pr_key(f"{repo}#{num}"))
-                keys.append(_normalize_pr_key(str(num)))
-            for key in keys:
-                if st:
-                    pr_states[key] = st
-                if w["disposition"] != "finalized":
-                    pr_owners.setdefault(key, w["worktree_id"])
-
-    grant_status = {
-        str(r["id"]).lower(): str(r["status"]).lower()
-        for r in conn.execute("SELECT id, status FROM grants_holds").fetchall()
-    }
-
-    open_dep_rows = [
-        dict(r)
-        for r in conn.execute(
-            "SELECT * FROM worktree_dependencies WHERE status = 'open' ORDER BY id ASC"
-        ).fetchall()
-    ]
-
-    auto_satisfied: list[dict[str, Any]] = []
-    remaining_open_by_wt: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    had_dep_wt_ids: set[str] = set()
-
-    for dep in open_dep_rows:
-        wid = str(dep["worktree_id"])
-        if wid not in active_wts:
-            continue
-        had_dep_wt_ids.add(wid)
-        kind = str(dep["dep_kind"])
-        ref = str(dep["dep_ref"])
-        reason: str | None = None
-
-        if kind == "time":
-            target_dt = _parse_iso_utc(ref)
-            if target_dt is not None and target_dt <= now_dt:
-                reason = f"time deadline {ref} reached"
-        elif kind == "worktree":
-            target_wt = wt_by_id.get(ref)
-            if target_wt is not None and target_wt["disposition"] == "finalized":
-                reason = f"upstream worktree {ref} finalized"
-        elif kind == "pr":
-            pr_state = pr_states.get(_normalize_pr_key(ref))
-            if pr_state in ("merged", "closed"):
-                reason = f"upstream PR {ref} is {pr_state}"
-        elif kind == "operator":
-            gst = grant_status.get(ref.lower())
-            if gst in ("lifted", "superseded", "expired"):
-                reason = f"operator hold/grant {ref} is {gst}"
-
-        if reason is not None:
-            auto_satisfied.append({**dep, "resolution_note": reason})
-        else:
-            remaining_open_by_wt[wid].append(dep)
-
-    unblocked_worktrees: list[dict[str, Any]] = []
-    for wid in sorted(had_dep_wt_ids):
-        wt = active_wts[wid]
-        if not remaining_open_by_wt.get(wid) and wt["disposition"] == "required_wait":
-            unblocked_worktrees.append(wt)
-
-    if apply and (auto_satisfied or unblocked_worktrees):
+    manage_tx = apply and not conn.in_transaction
+    if manage_tx:
         conn.execute("BEGIN IMMEDIATE")
-        try:
+    try:
+        all_wt_rows = [row_to_worktree(r) for r in conn.execute("SELECT * FROM worktrees").fetchall()]
+        wt_by_id = {w["worktree_id"]: w for w in all_wt_rows}
+        active_wts = {wid: w for wid, w in wt_by_id.items() if w["disposition"] != "finalized"}
+
+        # Index tracked PR states and owners; only index bare PR numbers when unambiguous across repos.
+        pr_states: dict[str, str] = {}
+        pr_owners: dict[str, str] = {}
+        bare_pr_repos: dict[str, set[str]] = defaultdict(set)
+        bare_pr_candidates: dict[str, tuple[str, str | None]] = {}
+        for w in all_wt_rows:
+            for pr in w.get("active_prs") or []:
+                if not isinstance(pr, dict):
+                    continue
+                num = pr.get("number")
+                if num is None:
+                    continue
+                repo = str(pr.get("repo") or "").strip()
+                st = str(pr.get("state") or "").strip().lower()
+                owner_wid = w["worktree_id"] if w["disposition"] != "finalized" else None
+                if repo:
+                    qkey = _normalize_pr_key(f"{repo}#{num}")
+                    if st:
+                        pr_states[qkey] = st
+                    if owner_wid:
+                        pr_owners.setdefault(qkey, owner_wid)
+                bkey = _normalize_pr_key(str(num))
+                bare_pr_repos[bkey].add(repo.lower())
+                bare_pr_candidates[bkey] = (st, owner_wid)
+
+        for bkey, repos in bare_pr_repos.items():
+            if len(repos) == 1:
+                st, owner_wid = bare_pr_candidates[bkey]
+                if st:
+                    pr_states[bkey] = st
+                if owner_wid:
+                    pr_owners.setdefault(bkey, owner_wid)
+
+        grant_status = {
+            str(r["id"]).lower(): str(r["status"]).lower()
+            for r in conn.execute("SELECT id, status FROM grants_holds").fetchall()
+        }
+
+        all_dep_rows = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM worktree_dependencies ORDER BY id ASC"
+            ).fetchall()
+        ]
+        open_dep_rows = [d for d in all_dep_rows if str(d["status"]) == "open"]
+        resolved_structured_wts = {
+            str(d["worktree_id"])
+            for d in all_dep_rows
+            if str(d["status"]) in ("satisfied", "waived")
+        }
+
+        auto_satisfied: list[dict[str, Any]] = []
+        remaining_open_by_wt: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        had_dep_wt_ids: set[str] = set()
+
+        for dep in open_dep_rows:
+            wid = str(dep["worktree_id"])
+            if wid not in active_wts:
+                continue
+            had_dep_wt_ids.add(wid)
+            kind = str(dep["dep_kind"])
+            ref = str(dep["dep_ref"])
+            reason: str | None = None
+
+            if kind == "time":
+                target_dt = _parse_iso_utc(ref)
+                if target_dt is not None and target_dt <= now_dt:
+                    reason = f"time deadline {ref} reached"
+            elif kind == "worktree":
+                target_wt = wt_by_id.get(ref)
+                if target_wt is not None and target_wt["disposition"] == "finalized":
+                    reason = f"upstream worktree {ref} finalized"
+            elif kind == "pr":
+                pr_state = pr_states.get(_normalize_pr_key(ref))
+                if pr_state in ("merged", "closed"):
+                    reason = f"upstream PR {ref} is {pr_state}"
+            elif kind == "operator":
+                gst = grant_status.get(ref.lower())
+                if gst in ("lifted", "superseded", "expired"):
+                    reason = f"operator hold/grant {ref} is {gst}"
+
+            if reason is not None:
+                auto_satisfied.append({**dep, "resolution_note": reason})
+            else:
+                remaining_open_by_wt[wid].append(dep)
+
+        unblocked_worktrees: list[dict[str, Any]] = []
+        for wid in sorted(had_dep_wt_ids | (resolved_structured_wts & set(active_wts))):
+            wt = active_wts[wid]
+            if not remaining_open_by_wt.get(wid) and wt["disposition"] == "required_wait":
+                unblocked_worktrees.append(wt)
+
+        if apply and (auto_satisfied or unblocked_worktrees):
             for dep in auto_satisfied:
                 conn.execute(
                     """
@@ -471,11 +522,12 @@ def solve_dependency_graph(
                 active_wts[wt["worktree_id"]]["disposition"] = "dormant"
                 active_wts[wt["worktree_id"]]["wait_class"] = ""
                 active_wts[wt["worktree_id"]]["blocker"] = ""
+        if manage_tx:
             conn.commit()
-        except Exception:
-            if conn.in_transaction:
-                conn.rollback()
-            raise
+    except Exception:
+        if manage_tx and conn.in_transaction:
+            conn.rollback()
+        raise
 
     # Build directed dependency graph: dependent -> upstream worktree(s).
     dep_graph: dict[str, set[str]] = {wid: set() for wid in active_wts}

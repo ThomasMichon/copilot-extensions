@@ -137,8 +137,8 @@ def parse_json_arg(name: str, raw: str, expected_type: type[Any]) -> Any:
     elif raw.startswith("@") and len(raw) > 1:
         file_path = Path(raw[1:]).expanduser()
         try:
-            text = file_path.read_text(encoding="utf-8")
-        except OSError as exc:
+            text = file_path.read_text(encoding="utf-8-sig")
+        except (OSError, UnicodeDecodeError) as exc:
             raise LedgerError(
                 f"Failed to read JSON file for {name} ({file_path}): {exc}",
                 exit_code=2,
