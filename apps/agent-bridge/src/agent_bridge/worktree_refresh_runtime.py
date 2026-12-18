@@ -62,7 +62,7 @@ def _validate(value: object) -> dict[str, Any]:
 def capture_refresh(owner: WorktreeRefreshOwner) -> dict[str, Any]:
     if (
         type(owner) not in (WorktreeRefreshOwner, FrozenRefresh)
-        or any(task is not None for task in (owner.task, owner._live_task))
+        or any(task is not None for task in (owner.task, owner._live_task, owner._local_task))
         or owner._warm_callbacks
         or (owner._warm_holder is not None and not owner._warm_holder.done())
     ):
@@ -104,6 +104,9 @@ class FrozenRefresh(WorktreeRefreshOwner):
         raise PrivateIPCError(Refusal.AUTHORITY)
 
     def ensure(self, *args: Any, **kwargs: Any) -> NoReturn:
+        raise PrivateIPCError(Refusal.AUTHORITY)
+
+    def ensure_local(self, *args: Any, **kwargs: Any) -> NoReturn:
         raise PrivateIPCError(Refusal.AUTHORITY)
 
     def warm(self, *args: Any, **kwargs: Any) -> NoReturn:

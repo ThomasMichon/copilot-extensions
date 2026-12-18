@@ -205,14 +205,19 @@ class WorktreeRefreshOwner:
         self.token: tuple[Any, ...] | None = None
         self.sources: dict[str, SourceEvidence] = {}
         self._admissions: dict[str, ReaderAdmission] = {}
+        self._source_read_started: dict[str, float] = {}
+        self._task_had_error: dict[asyncio.Task[Any], bool] = {}
         self.task: asyncio.Task[None] | None = None
         self._live_task: asyncio.Task[None] | None = None
+        self._local_task: asyncio.Task[None] | None = None
         self._holder_epoch = 0
         self._queued_epoch = 0
+        self._local_epoch = 0
         self._queued_live = False
         self._holder_live = False
         self._holder_scope: frozenset[str] | None = None
         self._queued_scope: frozenset[str] | None = None
+        self._local_scope: frozenset[str] | None = None
         self.closed = False
         self.available = False
         self.initialized = False
@@ -266,6 +271,7 @@ class WorktreeRefreshOwner:
         self.epoch += 1
         self.sources = {name: SourceEvidence() for name in names}
         self._admissions = {}
+        self._source_read_started = {}
         self.available = available
         self.initialized = False
         self.last_attempt = None
@@ -325,7 +331,7 @@ class WorktreeRefreshOwner:
     def pending(self) -> bool:
         return any(
             task is not None and not task.done()
-            for task in (self.task, self._live_task)
+            for task in (self.task, self._live_task, self._local_task)
         )
 
     def current(self, epoch: int) -> bool:
@@ -336,7 +342,9 @@ class WorktreeRefreshOwner:
         return any(
             task is not None and not task.done() and epoch == self.epoch
             for task, epoch in (
-                (self.task, self._holder_epoch), (self._live_task, self._queued_epoch),
+                (self.task, self._holder_epoch),
+                (self._live_task, self._queued_epoch),
+                (self._local_task, self._local_epoch),
             )
         )
 
@@ -360,6 +368,14 @@ class WorktreeRefreshOwner:
             )
         )
 
+    def _active_local_scope_covers(self, requested: frozenset[str]) -> bool:
+        return (
+            self._local_task is not None
+            and not self._local_task.done()
+            and self._local_epoch == self.epoch
+            and self._scope_covers(self._local_scope, requested)
+        )
+
     def ensure(
         self,
         operation: Callable[[int], Coroutine[Any, Any, None]],
@@ -374,9 +390,17 @@ class WorktreeRefreshOwner:
             previous, epoch, requested_live, requested_scope = (
                 self._live_task, self._queued_epoch, self._queued_live, self._queued_scope,
             )
-        else:
+        elif self.task is not None and not self.task.done():
             previous, epoch, requested_live, requested_scope = (
                 self.task, self._holder_epoch, self._holder_live, self._holder_scope,
+            )
+        elif scope is None and self._local_task is not None and not self._local_task.done():
+            previous, epoch, requested_live, requested_scope = (
+                self._local_task, self._local_epoch, False, self._local_scope,
+            )
+        else:
+            previous, epoch, requested_live, requested_scope = (
+                None, self._holder_epoch, False, None,
             )
         if previous is not None and not previous.done():
             if (
@@ -399,6 +423,10 @@ class WorktreeRefreshOwner:
                             operation, epoch=epoch, live=live, scope=scope,
                         )
                         await asyncio.shield(holder)
+                        if self.last_outcome == "partial":
+                            current = asyncio.current_task()
+                            if current is not None and current in self._task_had_error:
+                                self._task_had_error[current] = True
 
                 queued = asyncio.create_task(
                     after_previous_read(), name="worktree-refresh-wait",
@@ -431,7 +459,10 @@ class WorktreeRefreshOwner:
         return task
 
     def _observe(self, task: asyncio.Task[None], *, epoch: int, started: float) -> None:
+        self._task_had_error[task] = False
+
         def finished(holder: asyncio.Task[None]) -> None:
+            batch_had_error = self._task_had_error.pop(holder, False)
             # Retrieve failures even if every request abandoned its wait.
             error = None if holder.cancelled() else holder.exception()
             if error is not None:
@@ -446,7 +477,8 @@ class WorktreeRefreshOwner:
                     self.last_outcome = "failed"
                 else:
                     self.last_outcome = (
-                        "partial" if any(s.diagnostic for s in self.sources.values())
+                        "partial"
+                        if batch_had_error or any(s.diagnostic for s in self.sources.values())
                         else "complete"
                     )
             # Only actual task completion permits the next admission.
@@ -486,7 +518,7 @@ class WorktreeRefreshOwner:
     ) -> bool:
         """Whether any local-only source is cold, failed, or due for proactive refresh."""
         scoped = frozenset(names)
-        if not scoped or self._active_scope_covers(scoped) or self.closed or not self.available:
+        if not scoped or self._active_local_scope_covers(scoped) or self.closed or not self.available:
             return False
         now = time.monotonic()
         if self._last_local_attempt is not None and now - self._last_local_attempt < RETRY_SECONDS:
@@ -511,11 +543,41 @@ class WorktreeRefreshOwner:
         *,
         scope: frozenset[str],
     ) -> asyncio.Task[None] | None:
+        """Run a single-flight local-only refresh independent of slow remote SSH crawls."""
         if self.closed or not self.available:
             return None
-        if not self._active_scope_covers(scope):
-            self._last_local_attempt = time.monotonic()
-        return self.ensure(operation, scope=scope)
+        if self._active_local_scope_covers(scope):
+            return self._local_task
+        self._last_local_attempt = time.monotonic()
+        epoch = self.epoch
+        previous = self._local_task if self._local_task is not None and not self._local_task.done() else None
+
+        async def run_local() -> None:
+            if previous is not None:
+                try:
+                    await asyncio.shield(previous)
+                except Exception:
+                    pass
+            if self.current(epoch):
+                await operation(epoch)
+
+        task = asyncio.create_task(run_local(), name="worktree-local-refresh")
+        self._local_task = task
+        self._local_epoch = epoch
+        self._local_scope = scope
+
+        def finished(holder: asyncio.Task[None]) -> None:
+            error = None if holder.cancelled() else holder.exception()
+            if error is not None:
+                log.error(
+                    "Local worktree refresh failed",
+                    exc_info=(type(error), error, error.__traceback__),
+                )
+            if self._local_task is holder:
+                self._local_task = None
+
+        task.add_done_callback(finished)
+        return task
 
     def warm(
         self, operation: Callable[[int], Coroutine[Any, Any, None]],
@@ -563,6 +625,7 @@ class WorktreeRefreshOwner:
     def update_results(
         self, epoch: int, rows: dict[str, list[_Row]], names: list[str],
         results: list[list[_Row] | BaseException],
+        *, read_started: dict[str, float] | float | None = None,
     ) -> dict[str, list[_Row]]:
         """Publish one completed source batch under its existing epoch."""
         if not self.current(epoch):
@@ -571,33 +634,85 @@ class WorktreeRefreshOwner:
         errors: dict[str, str | None] = {}
         observations: dict[str, float] = {}
         windows: dict[str, float] = {}
+        batch_had_error = False
         for name, result in zip(names, results, strict=True):
+            if isinstance(result, BaseException) or getattr(result, "diagnostic", None) is not None:
+                batch_had_error = True
+            source_started = (
+                read_started.get(name) if isinstance(read_started, dict) else read_started
+            )
+            prev_started = self._source_read_started.get(name)
+            if (
+                source_started is not None
+                and prev_started is not None
+                and source_started < prev_started
+            ):
+                # A newer refresh (e.g. local-only) already observed this source;
+                # never overwrite it with a buffered failure, degraded read, or stale rows.
+                continue
             if isinstance(result, BaseException):
                 # The buffered log renders exception objects as type placeholders.
                 reason = (
                     str(result) if isinstance(result, DiscoveryReadError) else "source-read-failed"
                 )
+                existing = self.sources.get(name)
+                if (
+                    reason == "source-circuit-open"
+                    and not self.source_suppressed(name)
+                    and existing is not None
+                    and existing.updated is not None
+                    and existing.diagnostic is None
+                ):
+                    # A concurrent recovery probe succeeded and closed the circuit;
+                    # do not replace recovered healthy evidence with an in-flight probe refusal.
+                    continue
                 log.warning(
                     "Worktree discovery failed for %s: %s (%s)",
                     name, reason, type(result).__name__,
                 )
                 errors[name] = reason
+                # An admission refusal performed no read and must never advance
+                # the read-start watermark ahead of an in-flight recovery probe.
+                if source_started is not None and reason != "source-circuit-open":
+                    self._source_read_started[name] = source_started
                 continue
             diagnostic = getattr(result, "diagnostic", None)
             if diagnostic is not None:
                 errors[name] = diagnostic
                 if self.sources[name].updated is None and result:
                     updated[name] = result
+                if source_started is not None:
+                    self._source_read_started[name] = source_started
+                continue
+            observed = getattr(result, "observed", None)
+            existing = self.sources.get(name)
+            if (
+                source_started is None
+                and observed is not None
+                and existing is not None
+                and existing.updated is not None
+                and existing.diagnostic is None
+                and observed < existing.updated
+            ):
                 continue
             updated[name] = result
             errors[name] = None
-            observed = getattr(result, "observed", None)
+            if source_started is not None:
+                self._source_read_started[name] = source_started
             if observed is not None:
                 observations[name] = observed
             valid_until = getattr(result, "valid_until", None)
             if valid_until is not None:
                 windows[name] = valid_until
-        self.published(epoch, errors, observed=observations, valid_until=windows)
+        if batch_had_error:
+            try:
+                current = asyncio.current_task()
+            except RuntimeError:
+                current = None
+            if current is not None and current in self._task_had_error:
+                self._task_had_error[current] = True
+        if errors or not names:
+            self.published(epoch, errors, observed=observations, valid_until=windows)
         return updated
 
     async def wait(self, task: asyncio.Task[None] | None) -> dict[str, Any]:
@@ -629,7 +744,7 @@ class WorktreeRefreshOwner:
         if self.pending:
             # Observation expiry neither cancels nor releases the holder.
             await asyncio.wait({
-                task for task in (self.task, self._live_task)
+                task for task in (self.task, self._live_task, self._local_task)
                 if task is not None and not task.done()
             }, timeout=SHUTDOWN_WAIT_SECONDS)
 
