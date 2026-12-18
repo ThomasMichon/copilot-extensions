@@ -816,7 +816,12 @@ def test_real_native_writer_avoids_slow_shell_and_refreshes_external_snapshot(
         / "scripts"
         / ("emit-mesh-pointer.ps1" if os.name == "nt" else "emit-mesh-pointer.sh")
     )
-    shell_script.write_text("Start-Sleep -Seconds 11\n" if os.name == "nt" else "sleep 11\n")
+    slow_shell_seconds = writer._SUBPROCESS_TIMEOUT_S + 1
+    shell_script.write_text(
+        f"Start-Sleep -Seconds {slow_shell_seconds}\n"
+        if os.name == "nt"
+        else f"sleep {slow_shell_seconds}\n"
+    )
     new_argv = writer._contributor_argv
     shell = (
         (shutil.which("pwsh") or shutil.which("powershell.exe"))
