@@ -68,9 +68,11 @@ from ._dual_layout_runtime import (
     LEASES_DIR,
     PlatformKind,
     SELECTION_MARKER,
+    admit_binstub_targets,
     build_slot_runtime,
     collect_local_dependency_closure,
     host_platform as _host_platform,
+    is_attributable_binstub,
     load_versioned_runtime_leases,
     read_package_metadata as _read_package_metadata,
     render_domain_binstubs,
@@ -112,11 +114,13 @@ __all__ = [
     "STAGING_DIR",
     "SelectionState",
     "acquire_slot_lease",
+    "admit_binstub_targets",
     "assert_tree_has_no_links",
     "build_slot_runtime",
     "check_ordinary_path",
     "command_name_for_domain",
     "hash_ordinary_tree",
+    "is_attributable_binstub",
     "is_link_or_reparse_point",
     "legacy_plugin_name",
     "make_slot_id",
@@ -377,8 +381,7 @@ def _write_binstubs(
     *,
     platform_name: PlatformKind | None = None,
 ) -> tuple[Path, ...]:
-    check_ordinary_path(runtime_root)
-    check_ordinary_path(bin_dir)
+    admit_binstub_targets(command, runtime_root, bin_dir, platform_name=platform_name)
     launcher_path = runtime_root / LAUNCHER_SCRIPT
     write_atomic(launcher_path, render_stable_launcher(command).encode("utf-8"))
     written: list[Path] = []
@@ -399,6 +402,7 @@ def _publish_binstubs_and_selection(
     platform_name: PlatformKind,
 ) -> tuple[Path, ...]:
     """Establish shims and commit selection markers; restore overwritten targets on failure."""
+    admit_binstub_targets(command, runtime_root, bin_dir, platform_name=platform_name)
     targets = [
         runtime_root / LAUNCHER_SCRIPT,
         *(bin_dir / name for name in render_domain_binstubs(command, runtime_root, platform_name=platform_name)),
@@ -424,13 +428,15 @@ def repair_domain_binstubs(
     platform_name: PlatformKind | None = None,
 ) -> tuple[Path, ...]:
     """Write or repair ``PATH`` binstubs and reconcile selection markers under shared lock."""
+    plat = _host_platform() if platform_name is None else platform_name
     with runtime_operation_lock(runtime_root):
         selection = read_selection(runtime_root)
         if selection.current_slot is None or not slot_is_complete(runtime_root, selection.current_slot):
             raise RuntimeError(f"Cannot repair binstubs for {command}: no complete active generation")
-        written = _write_binstubs(command, runtime_root, bin_dir, platform_name=platform_name)
-        _commit_selection(runtime_root, selection.current_slot, selection.rollback_slot)
-        return written
+        return _publish_binstubs_and_selection(
+            command, runtime_root, bin_dir,
+            slot_id=selection.current_slot, rollback_slot=selection.rollback_slot, platform_name=plat,
+        )
 
 
 def _open_slot_lease_locked(runtime_root: Path, slot_id: str) -> tuple[OperationLock, Path]:
@@ -535,6 +541,7 @@ def replace_domain_runtime(
             f"No dual-layout runtime source found for {identifier!r} under {source_root}"
         )
     command = command_name_for_domain(resolved.domain)
+    admit_binstub_targets(command, runtime_root, bin_dir, platform_name=plat)
     base_slot_id = make_slot_id(resolved.version, resolved.layout, resolved.source_digest)
     versions_dir = runtime_root / "versions"
     staging_root = runtime_root / STAGING_DIR
@@ -631,6 +638,7 @@ def replace_domain_runtime(
             built = builder(staging, resolved, command, plat)
             verify_slot_readiness(staging, built=built, platform_name=plat, extra_probe=readiness_check)
             with runtime_operation_lock(runtime_root):
+                admit_binstub_targets(command, runtime_root, bin_dir, platform_name=plat)
                 slot_id = _allocate_fresh_slot_id(versions_dir, base_slot_id)
                 slot = versions_dir / slot_id
                 check_ordinary_path(slot, root=runtime_root)

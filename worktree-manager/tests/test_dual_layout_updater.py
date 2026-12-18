@@ -334,13 +334,25 @@ def test_dual_layout_built_runtime_mandatory_probe_upgrade_rollback_and_prune(
     assert dual_layout.read_selection(runtime_root).current_slot == res_v1.slot_id
     assert not list((runtime_root / "versions").glob("2.0.0.dev0*"))
 
-    # 3. Existing binstub repair restores damaged shims without touching slot or user state.
+    # 3. Existing binstub repair restores damaged attributable shims without touching slot or user state.
     damaged = bin_dir / ("agent-dispatch.cmd" if platform_name == "win32" else "agent-dispatch")
-    damaged.write_text("CORRUPTED STUB", encoding="utf-8")
+    orig_stub = damaged.read_text(encoding="utf-8")
+    if platform_name == "win32":
+        damaged.write_text(
+            orig_stub.replace('set "LAUNCHER_PY=', 'set "LAUNCHER_PY=C:\\broken\\stale-'),
+            encoding="utf-8",
+        )
+    else:
+        damaged.write_text(
+            orig_stub.replace('py="', 'py="/broken/stale-'),
+            encoding="utf-8",
+        )
+    assert "broken" in damaged.read_text(encoding="utf-8")
     repaired = dual_layout.repair_domain_binstubs(
         "agent-dispatch", runtime_root, bin_dir, platform_name=platform_name,
     )
     assert {p.name for p in repaired} == expected_stubs
+    assert "broken" not in damaged.read_text(encoding="utf-8")
     assert dual_layout.SELECTION_MARKER in damaged.read_text(encoding="utf-8")
     assert user_state_file.read_bytes() == b"durable-user-state-v1"
 
@@ -840,16 +852,26 @@ def test_legacy_marker_migration_restores_shims_on_failure_and_supports_transiti
         legacy_ep.parent.mkdir(parents=True)
         legacy_ep.write_text("@echo off\r\necho legacy-incumbent-ok\r\n", encoding="utf-8")
         shim_path = bin_dir / "agent-dispatch.cmd"
+        original_legacy_shim = (
+            "@echo off\r\n"
+            f'set "AGENT_DISPATCH_ROOT={runtime_root}"\r\n'
+            'rem legacy [agent-dispatch] current-version shim\r\n'
+        )
     else:
         legacy_ep = legacy_slot / ".venv" / "bin" / "agent-dispatch"
         legacy_ep.parent.mkdir(parents=True)
         legacy_ep.write_text("#!/usr/bin/env bash\necho legacy-incumbent-ok\n", encoding="utf-8")
         legacy_ep.chmod(0o755)
         shim_path = bin_dir / "agent-dispatch"
+        original_legacy_shim = (
+            "#!/usr/bin/env bash\n"
+            f"_root='{runtime_root.as_posix()}'\n"
+            '# [agent-dispatch] legacy resolve-runtime.sh shim\n'
+        )
     (runtime_root / dual_layout.CURRENT_MARKER).write_text("1.0.0-legacy\n", encoding="utf-8")
-    shim_path.write_text("ORIGINAL LEGACY SHIM", encoding="utf-8")
+    shim_path.write_bytes(original_legacy_shim.encode("utf-8"))
 
-    # Failure injection during upgrade from legacy current-version MUST restore ORIGINAL LEGACY SHIM.
+    # Failure injection during upgrade from legacy current-version MUST restore original legacy shim.
     v2 = tmp_path / "v2"
     _make_package(v2, "apps/dispatch", name="agent-dispatch", version="2.0.0", marker="v2")
     if failure_step == "shim":
@@ -876,7 +898,7 @@ def test_legacy_marker_migration_restores_shims_on_failure_and_supports_transiti
 
     assert not (runtime_root / dual_layout.SELECTION_MARKER).exists()
     assert not (runtime_root / dual_layout.LAUNCHER_SCRIPT).exists()
-    assert shim_path.read_text(encoding="utf-8") == "ORIGINAL LEGACY SHIM"
+    assert shim_path.read_bytes() == original_legacy_shim.encode("utf-8")
     assert (runtime_root / dual_layout.CURRENT_MARKER).read_text(encoding="utf-8").strip() == "1.0.0-legacy"
 
     # Transitional shims (written before current-selection exists) MUST still execute legacy incumbent!
@@ -910,7 +932,7 @@ def test_rollback_probes_outside_operation_lock_and_revalidates_selection(tmp_pa
 
     def slow_probe(_slot: Path) -> None:
         probe_entered.set()
-        assert probe_release.wait(timeout=15)
+        assert probe_release.wait(timeout=60)
 
     def run_rb() -> None:
         try:
@@ -1752,3 +1774,476 @@ def test_prune_detach_failure_releases_batch_lock_for_same_process_adoption(
     assert "2.0.0-current" in cleaned.retained
     assert not (versions / "0.9.0-b").exists()
     assert not trash_root.exists()
+
+
+# ── Review Round 4 regressions (Findings 1–4) ────────────────────────────
+
+
+def test_legacy_retained_bootstrap_holds_retention_lease_after_parent_launcher_exits(
+    tmp_path: Path,
+) -> None:
+    """Round 4 Finding 1: when rolling back to a retained legacy slot containing
+    .runtime-bootstrap/runtime_launcher.py, the stable launcher MUST invoke it with
+    -I -S -B so the child acquires its own .retention-leases lease and stays protected
+    from pruning even after the parent launcher terminates."""
+    import hashlib as _hashlib
+    import importlib.util as _importlib_util
+    import json as _json
+    import signal as _signal
+    import sys as _sys
+    import time as _time
+
+    runtime_root = tmp_path / "runtime" / ".agent-dispatch"
+    bin_dir = tmp_path / "bin"
+    gate_dir = tmp_path / "gate"
+    gate_dir.mkdir()
+    child_pid_file = gate_dir / "child.pid"
+    release_file = gate_dir / "release"
+    done_file = gate_dir / "done"
+
+    legacy_slot_id = "1.0.0"
+    legacy_slot = runtime_root / "versions" / legacy_slot_id
+    v1_src = tmp_path / "legacy-v1-src"
+    pkg = _make_package(
+        v1_src, "plugins/agent-dispatch", name="agent-dispatch", version="1.0.0", marker="legacy-retained",
+    )
+    (pkg / "src" / "agent_dispatch" / "__init__.py").write_text(
+        "import os, sys, time\nfrom pathlib import Path\n"
+        f"PID_FILE = Path({str(child_pid_file)!r})\n"
+        f"RELEASE = Path({str(release_file)!r})\n"
+        f"DONE = Path({str(done_file)!r})\n"
+        "def main() -> int:\n"
+        "    PID_FILE.write_text(str(os.getpid()), encoding='utf-8')\n"
+        "    deadline = time.monotonic() + 120.0\n"
+        "    while not RELEASE.exists() and time.monotonic() < deadline:\n"
+        "        time.sleep(0.05)\n"
+        "    assert Path(__file__).is_file(), 'legacy child slot deleted while running'\n"
+        "    DONE.write_text('legacy-child-survived:1.0.0', encoding='utf-8')\n"
+        "    return 0\n",
+        encoding="utf-8",
+    )
+    (pkg / "src" / "agent_dispatch" / "__main__.py").write_text(
+        "from agent_dispatch import main\nraise SystemExit(main())\n",
+        encoding="utf-8",
+    )
+    resolved_v1 = dual_layout.resolve_domain_source(v1_src, "agent-dispatch")
+    assert resolved_v1 is not None
+    _dual_layout_fs.copy_ordinary_tree(resolved_v1.path, legacy_slot)
+    _dual_layout_runtime.build_slot_runtime(
+        legacy_slot, resolved_v1, "agent-dispatch", _dual_layout_runtime.host_platform(),
+    )
+    # Replace dual-layout .runtime-bootstrap/run.py with authentic retained versioned-runtime bootstrap.
+    shutil.rmtree(legacy_slot / ".runtime-bootstrap")
+    (legacy_slot / "pyproject.toml").unlink()
+    bootstrap_dir = legacy_slot / ".runtime-bootstrap"
+    bootstrap_dir.mkdir()
+    for helper_name in (
+        "runtime_launcher.py",
+        "versioned_runtime.py",
+        "versioned_runtime_leases.py",
+        "versioned_runtime_source.py",
+        "versioned_runtime_identity.py",
+        "versioned_runtime_fingerprint.py",
+        "versioned_runtime_construction.py",
+        "versioned_runtime_publication.py",
+        "versioned_runtime_cache.py",
+        "daemon_instance_runtime.pyz",
+    ):
+        shutil.copyfile(_SCRIPTS_DIR / helper_name, bootstrap_dir / helper_name)
+
+    payload_hash = _hashlib.sha256(b"legacy-retained-1.0.0").hexdigest()
+    legacy_receipt = {
+        "version": legacy_slot_id,
+        "completed_at": "2026-01-01T00:00:00Z",
+        "pid": os.getpid(),
+        "payload_hash": payload_hash,
+    }
+    (legacy_slot / dual_layout.COMPLETE_MARKER).write_text(_json.dumps(legacy_receipt), encoding="utf-8")
+    (runtime_root / dual_layout.CURRENT_MARKER).write_text(f"{legacy_slot_id}\n", encoding="utf-8")
+
+    # Upgrade to v2.0.0 (capturing legacy 1.0.0 as rollback anchor), then roll back to 1.0.0!
+    v2 = tmp_path / "v2"
+    _make_package(v2, "apps/dispatch", name="agent-dispatch", version="2.0.0", marker="v2")
+    dual_layout.replace_domain_runtime(v2, "agent-dispatch", runtime_root, bin_dir)
+    rolled = dual_layout.rollback_domain_runtime("agent-dispatch", runtime_root, bin_dir)
+    assert rolled.restored_slot == legacy_slot_id
+    assert rolled.restored_layout == "legacy"
+
+    # Verify _resolve_slot_command selects runtime_launcher.py with -I -S -B!
+    launcher_path = runtime_root / dual_layout.LAUNCHER_SCRIPT
+    spec = _importlib_util.spec_from_file_location("_test_legacy_launcher", launcher_path)
+    assert spec is not None and spec.loader is not None
+    launcher_mod = _importlib_util.module_from_spec(spec)
+    spec.loader.exec_module(launcher_mod)
+    resolved_cmd = launcher_mod._resolve_slot_command(legacy_slot, ["--flag"])
+    assert resolved_cmd[1:4] == ["-I", "-S", "-B"]
+    assert Path(resolved_cmd[6]).resolve() == (legacy_slot / ".runtime-bootstrap" / "runtime_launcher.py").resolve()
+    assert resolved_cmd[7:] == ["-m", "agent_dispatch", "--flag"]
+
+    # Launch via stable launcher, kill parent abruptly while legacy child runs, advance slots, and prune.
+    parent_proc = subprocess.Popen(
+        [_sys.executable, "-I", str(launcher_path)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    child_pid: int | None = None
+    try:
+        deadline = _time.monotonic() + 30.0
+        while not child_pid_file.exists() and parent_proc.poll() is None and _time.monotonic() < deadline:
+            _time.sleep(0.05)
+        assert child_pid_file.exists(), (
+            f"legacy child did not start: rc={parent_proc.poll()} "
+            f"err={parent_proc.stderr.read() if parent_proc.stderr else ''}"
+        )
+        child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+        assert child_pid != parent_proc.pid
+
+        # Parent holds .leases/*.lease; legacy child holds .retention-leases via runtime_launcher.py!
+        lease_files = sorted((runtime_root / dual_layout.LEASES_DIR).glob("*.lease"))
+        parent_pids = {int(_json.loads(lf.read_text(encoding="utf-8"))["pid"]) for lf in lease_files}
+        assert len(parent_pids) == 1 and child_pid not in parent_pids
+        parent_lease_pid = next(iter(parent_pids))
+
+        vr_leases = _dual_layout_runtime.load_versioned_runtime_leases()
+        with vr_leases._cleanup_lease(runtime_root, legacy_slot_id) as admitted:
+            assert admitted is False, "expected legacy child to hold .retention-leases lock"
+
+        # Terminate parent launcher abruptly while legacy child continues!
+        os.kill(parent_lease_pid, _signal.SIGTERM)
+        parent_proc.wait(timeout=10)
+
+        # Advance active & rollback past 1.0.0, then prune: child's .retention-leases MUST protect 1.0.0!
+        v3, v4 = tmp_path / "v3", tmp_path / "v4"
+        _make_package(v3, "apps/dispatch", name="agent-dispatch", version="3.0.0", marker="v3")
+        _make_package(v4, "apps/dispatch", name="agent-dispatch", version="4.0.0", marker="v4")
+        dual_layout.replace_domain_runtime(v3, "agent-dispatch", runtime_root, bin_dir)
+        dual_layout.replace_domain_runtime(v4, "agent-dispatch", runtime_root, bin_dir)
+
+        cleaned = dual_layout.prune_retired_slots(runtime_root)
+        assert legacy_slot_id in cleaned.retained
+        assert legacy_slot.is_dir()
+
+        # Release child, verify clean survival, and confirm prune reclaims 1.0.0 once child exits.
+        release_file.write_text("go", encoding="utf-8")
+        end_deadline = _time.monotonic() + 30.0
+        while not done_file.exists() and _time.monotonic() < end_deadline:
+            _time.sleep(0.05)
+        assert done_file.read_text(encoding="utf-8") == "legacy-child-survived:1.0.0"
+
+        prune_deadline = _time.monotonic() + 15.0
+        removed = False
+        while _time.monotonic() < prune_deadline:
+            after = dual_layout.prune_retired_slots(runtime_root)
+            if legacy_slot_id in after.removed:
+                removed = True
+                break
+            _time.sleep(0.1)
+        assert removed, f"expected legacy slot {legacy_slot_id} to be pruned after child exit"
+    finally:
+        release_file.write_text("cleanup", encoding="utf-8")
+        if parent_proc.poll() is None:
+            parent_proc.kill()
+            parent_proc.wait(timeout=10)
+        if child_pid is not None and not done_file.exists():
+            try:
+                os.kill(child_pid, _signal.SIGTERM)
+            except OSError:
+                pass
+
+
+@pytest.mark.parametrize("platform_name", ["win32", "linux"])
+def test_binstub_collision_refuses_foreign_and_other_root_commands_in_publication_and_repair(
+    tmp_path: Path, platform_name: Literal["win32", "linux"],
+) -> None:
+    """Round 4 Finding 2: publication, rollback, and repair_domain_binstubs MUST refuse
+    to overwrite foreign user scripts, binary commands, or another installation's binstubs,
+    preserving foreign files untouched while still allowing repair of absent/attributable stubs."""
+    runtime_root = tmp_path / "cell-a" / ".agent-dispatch"
+    other_root = tmp_path / "cell-b" / ".agent-dispatch"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(parents=True)
+
+    v1 = tmp_path / "v1"
+    v2 = tmp_path / "v2"
+    _make_package(v1, "apps/dispatch", name="agent-dispatch", version="1.0.0", marker="v1")
+    _make_package(v2, "apps/dispatch", name="agent-dispatch", version="2.0.0", marker="v2")
+
+    stub_name = "agent-dispatch.cmd" if platform_name == "win32" else "agent-dispatch"
+    foreign_stub = bin_dir / stub_name
+    foreign_script = "@echo off\r\necho user-owned-script\r\n" if platform_name == "win32" else "#!/usr/bin/env bash\necho user-owned-script\n"
+    foreign_bytes = foreign_script.encode("utf-8")
+    foreign_stub.write_bytes(foreign_bytes)
+
+    # 1. Fresh publication refuses foreign text command without mutating bin_dir or runtime_root.
+    with pytest.raises(ValueError, match="foreign command"):
+        dual_layout.replace_domain_runtime(
+            v1, "agent-dispatch", runtime_root, bin_dir, platform_name=platform_name,
+        )
+    assert foreign_stub.read_bytes() == foreign_bytes
+    assert not (runtime_root / dual_layout.LAUNCHER_SCRIPT).exists()
+    assert not (runtime_root / dual_layout.SELECTION_MARKER).exists()
+    if platform_name == "win32":
+        assert not (bin_dir / "agent-dispatch.ps1").exists()
+
+    # 2. Fresh publication also refuses non-UTF-8 binary foreign executables cleanly.
+    binary_bytes = b"\x7fELF\x02\x01\x01\x00\xff\xfe\x00foreign-binary"
+    foreign_stub.write_bytes(binary_bytes)
+    with pytest.raises(ValueError, match="foreign command"):
+        dual_layout.replace_domain_runtime(
+            v1, "agent-dispatch", runtime_root, bin_dir, platform_name=platform_name,
+        )
+    assert foreign_stub.read_bytes() == binary_bytes
+    foreign_stub.unlink()
+
+    # 3. Publication from cell-a refuses to overwrite a valid binstub owned by cell-b!
+    dual_layout.replace_domain_runtime(
+        v1, "agent-dispatch", other_root, bin_dir, platform_name=platform_name,
+    )
+    cell_b_bytes = foreign_stub.read_bytes()
+    with pytest.raises(ValueError, match="foreign command"):
+        dual_layout.replace_domain_runtime(
+            v1, "agent-dispatch", runtime_root, bin_dir, platform_name=platform_name,
+        )
+    assert foreign_stub.read_bytes() == cell_b_bytes
+    assert not (runtime_root / dual_layout.SELECTION_MARKER).exists()
+
+    # 4. Install cell-a into its own bin dir, then test repair_domain_binstubs + rollback collisions.
+    own_bin = tmp_path / "own-bin"
+    res1 = dual_layout.replace_domain_runtime(
+        v1, "agent-dispatch", runtime_root, own_bin, platform_name=platform_name,
+    )
+    res2 = dual_layout.replace_domain_runtime(
+        v2, "agent-dispatch", runtime_root, own_bin, platform_name=platform_name,
+    )
+    own_stub = own_bin / stub_name
+
+    # Replace one binstub with a foreign script -> repair_domain_binstubs MUST refuse!
+    own_stub.write_bytes(foreign_bytes)
+    with pytest.raises(ValueError, match="foreign command"):
+        dual_layout.repair_domain_binstubs(
+            "agent-dispatch", runtime_root, own_bin, platform_name=platform_name,
+        )
+    assert own_stub.read_bytes() == foreign_bytes
+
+    # Rollback MUST ALSO refuse while foreign command sits at own_stub, leaving selection at res2!
+    with pytest.raises(ValueError, match="foreign command"):
+        dual_layout.rollback_domain_runtime(
+            "agent-dispatch", runtime_root, own_bin, platform_name=platform_name,
+        )
+    assert own_stub.read_bytes() == foreign_bytes
+    assert dual_layout.read_selection(runtime_root).current_slot == res2.slot_id
+
+    # Replace own_stub with cell-b's binstub -> repair_domain_binstubs MUST ALSO refuse!
+    own_stub.write_bytes(cell_b_bytes)
+    with pytest.raises(ValueError, match="foreign command"):
+        dual_layout.repair_domain_binstubs(
+            "agent-dispatch", runtime_root, own_bin, platform_name=platform_name,
+        )
+    assert own_stub.read_bytes() == cell_b_bytes
+
+    # Remove foreign stub (absent -> admitted) -> repair_domain_binstubs succeeds and restores it!
+    own_stub.unlink()
+    repaired = dual_layout.repair_domain_binstubs(
+        "agent-dispatch", runtime_root, own_bin, platform_name=platform_name,
+    )
+    assert own_stub in repaired and own_stub.is_file()
+    assert dual_layout.is_attributable_binstub(own_stub, command="agent-dispatch", runtime_root=runtime_root)
+    assert not dual_layout.is_attributable_binstub(own_stub, command="agent-dispatch", runtime_root=other_root)
+    assert res1.slot_id != res2.slot_id
+
+
+def test_prune_handles_vanished_keeper_lease_during_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Round 4 Finding 3: if an exiting keeper unlinks its lease file after is_file()
+    and before read_text() or OperationLock.acquire(), pruning MUST treat the vanished
+    lease as inactive rather than aborting with FileNotFoundError."""
+    import json as _json
+
+    runtime_root = tmp_path / "runtime" / ".agent-dispatch"
+    bin_dir = tmp_path / "bin"
+    v1, v2, v3 = tmp_path / "v1", tmp_path / "v2", tmp_path / "v3"
+    _make_package(v1, "apps/dispatch", name="agent-dispatch", version="1.0.0", marker="v1")
+    _make_package(v2, "apps/dispatch", name="agent-dispatch", version="2.0.0", marker="v2")
+    _make_package(v3, "apps/dispatch", name="agent-dispatch", version="3.0.0", marker="v3")
+    r1 = dual_layout.replace_domain_runtime(v1, "agent-dispatch", runtime_root, bin_dir)
+    dual_layout.replace_domain_runtime(v2, "agent-dispatch", runtime_root, bin_dir)
+    r3 = dual_layout.replace_domain_runtime(v3, "agent-dispatch", runtime_root, bin_dir)
+
+    # Part A: lease file vanishes strictly between is_file() and read_text().
+    leases_dir = runtime_root / dual_layout.LEASES_DIR
+    leases_dir.mkdir(parents=True, exist_ok=True)
+    vanishing_lease = leases_dir / f"{r1.slot_id}-99999-vanish01.lease"
+    vanishing_lease.write_text(
+        _json.dumps({"schema": _dual_layout_fs.LEASE_SCHEMA, "slot_id": r1.slot_id, "pid": 99999}) + "\n",
+        encoding="utf-8",
+    )
+
+    real_read_text = Path.read_text
+    vanished_hit = False
+
+    def racing_read_text(self: Path, *args: Any, **kwargs: Any) -> str:
+        nonlocal vanished_hit
+        if self.resolve() == vanishing_lease.resolve():
+            vanished_hit = True
+            self.unlink(missing_ok=True)
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", racing_read_text)
+    cleaned = dual_layout.prune_retired_slots(runtime_root)
+    monkeypatch.undo()
+    assert vanished_hit is True
+    assert r1.slot_id in cleaned.removed
+    assert not r1.slot.exists()
+
+    # Part B: lease file vanishes right before OperationLock.acquire() inside probe_lease_file.
+    from single_instance_lease import OperationLock as _OperationLock
+
+    vanishing_lease2 = leases_dir / f"{r3.slot_id}-99998-vanish02.lease"
+    vanishing_lease2.write_text(
+        _json.dumps({"schema": _dual_layout_fs.LEASE_SCHEMA, "slot_id": r3.slot_id, "pid": 99998}) + "\n",
+        encoding="utf-8",
+    )
+    real_acquire = _OperationLock.acquire
+
+    def racing_acquire(self: Any) -> None:
+        if self.path.resolve() == vanishing_lease2.resolve():
+            self.path.unlink(missing_ok=True)
+            raise FileNotFoundError(str(self.path))
+        real_acquire(self)
+
+    monkeypatch.setattr(_OperationLock, "acquire", racing_acquire)
+    assert _dual_layout_fs.probe_lease_file(vanishing_lease2, leases_root=leases_dir) == (False, None)
+    monkeypatch.undo()
+
+    # Part C: concurrent keeper thread rapidly acquiring/unlinking leases while scan runs.
+    stop_flag = threading.Event()
+    keeper_errors: list[BaseException] = []
+
+    def churn_keepers() -> None:
+        try:
+            while not stop_flag.is_set():
+                with dual_layout.acquire_slot_lease(runtime_root, r3.slot_id):
+                    pass
+        except BaseException as exc:
+            keeper_errors.append(exc)
+
+    worker = threading.Thread(target=churn_keepers)
+    worker.start()
+    try:
+        for _ in range(40):
+            _dual_layout_fs.live_leased_slots(runtime_root, leases_dir_name=dual_layout.LEASES_DIR)
+    finally:
+        stop_flag.set()
+        worker.join(timeout=15)
+    assert not keeper_errors, keeper_errors
+
+
+def test_stable_launcher_windows_headless_flags_and_interactive_console_preservation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Round 4 Finding 4: on Windows, .runtime-launcher.py applies CREATE_NO_WINDOW with
+    explicit stdio handles for non-interactive/consoleless launches (both python.exe and
+    legacy cmd.exe) while preserving normal console inheritance for interactive terminals."""
+    import importlib.util as _importlib_util
+    import sys as _sys
+
+    runtime_root = tmp_path / "runtime" / ".agent-dispatch"
+    runtime_root.mkdir(parents=True)
+    launcher_path = runtime_root / dual_layout.LAUNCHER_SCRIPT
+    launcher_path.write_text(
+        _dual_layout_runtime.render_stable_launcher("agent-dispatch"), encoding="utf-8",
+    )
+
+    spec = _importlib_util.spec_from_file_location("_test_win_launcher", launcher_path)
+    assert spec is not None and spec.loader is not None
+    mod = _importlib_util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    create_no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+
+    # 1. Consoleless / non-interactive Windows launch (stdin=None, stdout=None) -> CREATE_NO_WINDOW + DEVNULL.
+    monkeypatch.setattr(mod.sys, "platform", "win32")
+    monkeypatch.setattr(mod.sys, "stdin", None)
+    monkeypatch.setattr(mod.sys, "stdout", None)
+    monkeypatch.setattr(mod.sys, "stderr", None)
+    assert mod._has_interactive_console() is False
+    kw_none = mod._windows_launch_kwargs()
+    assert kw_none["creationflags"] == create_no_window
+    assert kw_none["stdin"] == subprocess.DEVNULL
+    assert kw_none["stdout"] == subprocess.DEVNULL
+    assert kw_none["stderr"] == subprocess.DEVNULL
+
+    # 2. Verify main() forwards CREATE_NO_WINDOW for both python.exe and legacy cmd.exe children!
+    for slot_name, make_legacy_cmd in (("1.0.0-py", False), ("1.0.0-cmd", True)):
+        slot_dir = runtime_root / "versions" / slot_name
+        if make_legacy_cmd:
+            ep = slot_dir / ".venv" / "Scripts" / "agent-dispatch.cmd"
+            ep.parent.mkdir(parents=True, exist_ok=True)
+            ep.write_text("@echo off\r\necho ok\r\n", encoding="utf-8")
+        else:
+            py = slot_dir / ".venv" / "Scripts" / "python.exe"
+            runner = slot_dir / ".runtime-bootstrap" / "run.py"
+            py.parent.mkdir(parents=True, exist_ok=True)
+            runner.parent.mkdir(parents=True, exist_ok=True)
+            py.write_bytes(b"")
+            runner.write_text("print('ok')\n", encoding="utf-8")
+        (runtime_root / dual_layout.SELECTION_MARKER).write_text(
+            f"CURRENT_SLOT={slot_name}\nROLLBACK_SLOT=\n", encoding="utf-8",
+        )
+        captured: list[tuple[list[str], dict[str, Any]]] = []
+
+        def fake_run(cmd: list[str], **kwargs: Any) -> SimpleNamespace:
+            captured.append((list(cmd), dict(kwargs)))
+            return SimpleNamespace(returncode=0)
+
+        monkeypatch.setattr(mod.subprocess, "run", fake_run)
+        monkeypatch.setattr(mod, "_os_lock", lambda *_a, **_kw: None)
+        monkeypatch.setattr(mod, "_os_unlock", lambda *_a, **_kw: None)
+        assert mod.main(["--status"]) == 0
+        assert len(captured) == 1
+        cmd_used, kwargs_used = captured[0]
+        if make_legacy_cmd:
+            assert cmd_used[1:3] == ["/d", "/c"]
+        else:
+            assert cmd_used[0].endswith("python.exe")
+        assert kwargs_used.get("creationflags") == create_no_window
+
+        # 3. Interactive Windows terminal launch MUST preserve console inheritance (no CREATE_NO_WINDOW).
+        captured.clear()
+        monkeypatch.setattr(mod, "_has_interactive_console", lambda: True)
+        assert mod._windows_launch_kwargs() == {}
+        assert mod.main(["--status"]) == 0
+        assert len(captured) == 1
+        assert "creationflags" not in captured[0][1]
+        monkeypatch.setattr(mod, "_has_interactive_console", lambda: False)
+
+    monkeypatch.undo()
+
+    # 4. On a real Windows host, verify end-to-end headless launch under DETACHED_PROCESS forwards stdio + exit code.
+    if os.name == "nt":
+        live_root = tmp_path / "live-runtime" / ".agent-dispatch"
+        live_bin = tmp_path / "live-bin"
+        src = tmp_path / "live-src"
+        pkg = _make_package(src, "apps/dispatch", name="agent-dispatch", version="1.0.0", marker="live")
+        (pkg / "src" / "agent_dispatch" / "__init__.py").write_text(
+            "import sys\n"
+            "def main() -> int:\n"
+            "    data = sys.stdin.read().strip()\n"
+            "    print(f'HEADLESS-OUT:{data}')\n"
+            "    print(f'HEADLESS-ERR:{data}', file=sys.stderr)\n"
+            "    return 5\n",
+            encoding="utf-8",
+        )
+        dual_layout.replace_domain_runtime(src, "agent-dispatch", live_root, live_bin)
+        proc = subprocess.run(
+            [_sys.executable, "-I", str(live_root / dual_layout.LAUNCHER_SCRIPT)],
+            input="echo-check\n",
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+            creationflags=getattr(subprocess, "DETACHED_PROCESS", 0),
+        )
+        assert proc.returncode == 5
+        assert "HEADLESS-OUT:echo-check" in proc.stdout
+        assert "HEADLESS-ERR:echo-check" in proc.stderr

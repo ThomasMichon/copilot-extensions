@@ -7,11 +7,12 @@ import sys
 from pathlib import Path
 from typing import Literal
 
-from ._dual_layout_fs import LEASE_SCHEMA
+from ._dual_layout_fs import LEASE_SCHEMA, check_ordinary_path, is_link_or_reparse_point
 
 PlatformKind = Literal["linux", "win32"]
 
 _DOMAIN_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+_MAX_BINSTUB_BYTES = 262_144
 
 SELECTION_MARKER = "current-selection"
 LEGACY_CURRENT_MARKER = "current-version"
@@ -237,13 +238,76 @@ def render_stable_launcher(command: str) -> str:
         '    if not slot or not _SLOT_ID_RE.fullmatch(slot) or slot.endswith("."):\n'
         '        raise RuntimeError("No active runtime selected")\n'
         "    return slot\n\n\n"
+        "def _has_interactive_console() -> bool:\n"
+        '    if sys.platform != "win32":\n'
+        "        return True\n"
+        "    if sys.stdin is None or sys.stdout is None:\n"
+        "        return False\n"
+        "    try:\n"
+        "        if not (sys.stdin.isatty() and sys.stdout.isatty()):\n"
+        "            return False\n"
+        "    except (AttributeError, OSError, ValueError):\n"
+        "        return False\n"
+        "    try:\n"
+        "        import ctypes\n"
+        "        k32 = ctypes.windll.kernel32\n"
+        "        if not k32.GetConsoleCP():\n"
+        "            return False\n"
+        "        mode = ctypes.c_uint32()\n"
+        "        in_h = k32.GetStdHandle(-10)\n"
+        "        out_h = k32.GetStdHandle(-11)\n"
+        "        return bool(k32.GetConsoleMode(in_h, ctypes.byref(mode)) and k32.GetConsoleMode(out_h, ctypes.byref(mode)))\n"
+        "    except (AttributeError, OSError):\n"
+        "        return False\n\n\n"
+        "def _stream_handle(stream):\n"
+        "    if stream is None:\n"
+        "        return subprocess.DEVNULL\n"
+        "    try:\n"
+        "        return stream.fileno()\n"
+        "    except (AttributeError, OSError, ValueError):\n"
+        "        return subprocess.DEVNULL\n\n\n"
+        "def _windows_launch_kwargs() -> dict[str, object]:\n"
+        '    if sys.platform != "win32":\n'
+        "        return {}\n"
+        "    if _has_interactive_console():\n"
+        "        return {}\n"
+        "    return {\n"
+        '        "stdin": _stream_handle(sys.stdin),\n'
+        '        "stdout": _stream_handle(sys.stdout),\n'
+        '        "stderr": _stream_handle(sys.stderr),\n'
+        '        "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),\n'
+        "    }\n\n\n"
         "def _resolve_slot_command(slot_dir: Path, args: list[str]) -> list[str]:\n"
         '    is_win = sys.platform == "win32"\n'
         '    py_rel = ".venv/Scripts/python.exe" if is_win else ".venv/bin/python"\n'
         "    py_exe = slot_dir / py_rel\n"
-        '    runner = slot_dir / ".runtime-bootstrap" / "run.py"\n'
-        "    if runner.is_file() and not _is_link(runner) and py_exe.is_file() and not _is_link(py_exe):\n"
+        '    bootstrap_dir = slot_dir / ".runtime-bootstrap"\n'
+        '    runner = bootstrap_dir / "run.py"\n'
+        "    if (\n"
+        "        not _is_link(bootstrap_dir)\n"
+        "        and runner.is_file()\n"
+        "        and not _is_link(runner)\n"
+        "        and py_exe.is_file()\n"
+        "        and not _is_link(py_exe)\n"
+        "    ):\n"
         '        return [str(py_exe), "-I", str(runner), *args]\n'
+        "    # Retained legacy versioned-runtime bootstrap acquires its own .retention-leases lease.\n"
+        '    legacy_bootstrap = bootstrap_dir / "runtime_launcher.py"\n'
+        "    if (\n"
+        '        slot_dir.name != "dev"\n'
+        "        and not _is_link(bootstrap_dir)\n"
+        "        and legacy_bootstrap.is_file()\n"
+        "        and not _is_link(legacy_bootstrap)\n"
+        "    ):\n"
+        "        for py_cand in (py_exe, slot_dir / ('Scripts/python.exe' if is_win else 'bin/python')):\n"
+        "            env_root = py_cand.parent.parent\n"
+        "            if (\n"
+        "                not _is_link(env_root)\n"
+        "                and not _is_link(py_cand.parent)\n"
+        "                and (not is_win or not _is_link(py_cand))\n"
+        "                and py_cand.is_file()\n"
+        "            ):\n"
+        '                return [str(py_cand), "-I", "-S", "-B", "-X", "utf8", str(legacy_bootstrap), "-m", _IMPORT_FALLBACK, *args]\n'
         "    # Legacy incumbent fallback when current-selection has not been committed yet.\n"
         "    legacy_candidates = (\n"
         '        [slot_dir / ".venv/Scripts" / f"{_COMMAND}.exe", slot_dir / ".venv/Scripts" / f"{_COMMAND}.cmd",\n'
@@ -309,9 +373,10 @@ def render_stable_launcher(command: str) -> str:
         "            pass\n"
         "    try:\n"
         "        child_env = dict(os.environ)\n"
+        '        child_env.pop("__PYVENV_LAUNCHER__", None)\n'
         '        child_env["PYTHONNOUSERSITE"] = "1"\n'
         '        child_env["PYTHONUTF8"] = "1"\n'
-        "        proc = subprocess.run(cmd, env=child_env, check=False)\n"
+        "        proc = subprocess.run(cmd, env=child_env, check=False, **_windows_launch_kwargs())\n"
         "        return int(proc.returncode)\n"
         "    finally:\n"
         "        if lease_stream is not None:\n"
@@ -383,3 +448,164 @@ def render_domain_binstubs(
         f"{command}.ps1": ps1_body,
         command: sh_body,
     }
+
+
+def _normalize_root_str(raw: str) -> str:
+    expanded = raw.strip()
+    home = str(Path.home())
+    userprofile = os.environ.get("USERPROFILE") or home
+    for token, repl in (
+        ("${HOME}", home),
+        ("$HOME", home),
+        ("%USERPROFILE%", userprofile),
+        ("$env:USERPROFILE", userprofile),
+    ):
+        if expanded.startswith(token):
+            expanded = repl + expanded[len(token):]
+            break
+    if expanded == "~" or expanded.startswith(("~/", "~\\")):
+        expanded = home + expanded[1:]
+    if expanded.startswith("\\\\?\\UNC\\"):
+        expanded = "\\\\" + expanded[8:]
+    elif expanded.startswith("\\\\?\\"):
+        expanded = expanded[4:]
+    posix = expanded.replace("\\", "/")
+    if posix.startswith("/") or (len(posix) >= 3 and posix[1] == ":" and posix[2] == "/"):
+        posix = os.path.normpath(posix).replace("\\", "/")
+    posix = posix.rstrip("/")
+    return posix.lower() if os.name == "nt" else posix
+
+
+def _same_runtime_root(candidate: str, runtime_root: Path) -> bool:
+    if not candidate.strip():
+        return False
+    expected = {
+        _normalize_root_str(str(runtime_root)),
+        _normalize_root_str(os.path.abspath(runtime_root)),
+        _normalize_root_str(str(runtime_root.resolve())),
+    }
+    return _normalize_root_str(candidate) in expected
+
+
+def _extract_embedded_root(text: str, *, env_var: str, suffix: str) -> str | None:
+    if suffix == ".cmd":
+        match = re.search(
+            rf'(?im)^(?:if\s+"%{re.escape(env_var)}%"==""\s+)?set\s+"(?:{re.escape(env_var)}|_ROOT)=([^"\r\n]+)"',
+            text,
+        )
+        return match.group(1) if match else None
+    if suffix == ".ps1":
+        dual = re.search(
+            rf"\$root\s*=\s*if\s*\(\$env:{re.escape(env_var)}\)\s*\{{\s*\$env:{re.escape(env_var)}\s*\}}\s*else\s*\{{\s*'([^'\r\n]+)'\s*\}}",
+            text,
+        )
+        if dual:
+            return dual.group(1)
+        legacy = re.search(r"""(?m)^\$_root\s*=\s*(?:'([^'\r\n]+)'|"([^"\r\n]+)")\s*$""", text)
+        return (legacy.group(1) or legacy.group(2)) if legacy else None
+    dual_sh = re.search(rf'(?m)^root="\$\{{{re.escape(env_var)}:-([^"\r\n]+)\}}"', text)
+    if dual_sh:
+        return dual_sh.group(1)
+    legacy_sh = re.search(r"""(?m)^_root=(?:'([^'\r\n]+)'|"([^"\r\n]+)")\s*$""", text)
+    return (legacy_sh.group(1) or legacy_sh.group(2)) if legacy_sh else None
+
+
+def is_attributable_binstub(
+    target: Path,
+    *,
+    command: str,
+    runtime_root: Path,
+    _depth: int = 0,
+) -> bool:
+    """True only when ``target`` is a generated binstub attributable to ``(command, runtime_root)``."""
+    if _depth > 1 or not _DOMAIN_RE.fullmatch(command):
+        return False
+    if is_link_or_reparse_point(target) or not target.is_file():
+        return False
+    try:
+        if target.stat().st_size > _MAX_BINSTUB_BYTES:
+            return False
+        raw = target.read_bytes()
+    except OSError:
+        return False
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    if "\x00" in text:
+        return False
+
+    suffix = target.suffix.lower()
+    env_var = command.upper().replace("-", "_") + "_ROOT"
+    import_name = command.replace("-", "_")
+
+    # 1. Dual-layout binstub generated for this exact (command, runtime_root).
+    dual_marker = f"REM {command} dual-layout binstub (" if suffix == ".cmd" else f"# {command} dual-layout binstub ("
+    if dual_marker in text:
+        embedded = _extract_embedded_root(text, env_var=env_var, suffix=suffix)
+        return embedded is not None and _same_runtime_root(embedded, runtime_root)
+
+    # 2. Legacy worktree-manager versioned binstubs targeting this runtime_root.
+    if command == "worktree-manager":
+        if suffix == ".cmd" and 'set "WORKTREE_MANAGER_ROOT=%USERPROFILE%\\.worktree-manager"' in text and LEGACY_CURRENT_MARKER in text:
+            return _same_runtime_root("%USERPROFILE%/.worktree-manager", runtime_root)
+        if suffix == ".ps1" and "# worktree-manager binstub (versioned)" in text and 'Join-Path $env:USERPROFILE ".worktree-manager"' in text:
+            return _same_runtime_root("$env:USERPROFILE/.worktree-manager", runtime_root)
+        if suffix == "" and "# worktree-manager binstub (versioned)" in text and 'root="${root:-$HOME/.worktree-manager}"' in text:
+            return _same_runtime_root("$HOME/.worktree-manager", runtime_root)
+
+    # 3. Legacy installer-engine .cmd wrapper delegating strictly to its attributable sibling .ps1.
+    if suffix == ".cmd" and f"echo [{command}] binstub not found:" in text:
+        ps1_match = re.search(r'(?im)^set\s+"_PS1=([^"\r\n]+)"\s*$', text)
+        if ps1_match:
+            raw_ps1 = ps1_match.group(1).replace("%~dp0", str(target.parent) + "\\")
+            sibling = target.with_suffix(".ps1")
+            if _same_runtime_root(raw_ps1, sibling):
+                return is_attributable_binstub(
+                    sibling, command=command, runtime_root=runtime_root, _depth=_depth + 1,
+                )
+        return False
+
+    # 4. Legacy installer-engine sh / ps1 / cmd binstubs referencing this exact runtime_root.
+    has_legacy_dispatch = (
+        ("resolve-runtime.ps1" in text or LEGACY_CURRENT_MARKER in text)
+        if suffix == ".ps1"
+        else ("resolve-runtime" in text or LEGACY_CURRENT_MARKER in text)
+    )
+    has_command_identity = (
+        f"[{command}]" in text
+        or f"-m {import_name}" in text
+        or f'"{command}"' in text
+        or f"'{command}'" in text
+        or f"{env_var}" in text
+    )
+    if has_legacy_dispatch and has_command_identity:
+        embedded = _extract_embedded_root(text, env_var=env_var, suffix=suffix)
+        return embedded is not None and _same_runtime_root(embedded, runtime_root)
+    return False
+
+
+def admit_binstub_targets(
+    command: str,
+    runtime_root: Path,
+    bin_dir: Path,
+    *,
+    platform_name: PlatformKind | None = None,
+) -> None:
+    """Fail closed unless every target command path in ``bin_dir`` is absent or owned by this runtime."""
+    if not _DOMAIN_RE.fullmatch(command):
+        raise ValueError(f"Invalid command name: {command!r}")
+    check_ordinary_path(runtime_root)
+    check_ordinary_path(bin_dir)
+    for name in render_domain_binstubs(command, runtime_root, platform_name=platform_name):
+        target = bin_dir / name
+        if not target.exists() and not is_link_or_reparse_point(target):
+            continue
+        check_ordinary_path(target)
+        if not target.is_file():
+            raise ValueError(f"Dual-layout target path is not an ordinary file: {target}")
+        if not is_attributable_binstub(target, command=command, runtime_root=runtime_root):
+            raise ValueError(
+                f"Refusing to overwrite foreign command at {target}: "
+                f"not attributable to {command} under {runtime_root}"
+            )

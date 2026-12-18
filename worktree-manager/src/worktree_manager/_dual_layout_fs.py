@@ -458,6 +458,10 @@ def restore_files(snapshot: list[tuple[Path, bytes | None, int]]) -> None:
             pass
 
 
+def _is_windows_delete_pending(exc: PermissionError) -> bool:
+    return os.name == "nt" and getattr(exc, "winerror", None) == 5
+
+
 def live_leased_slots(
     runtime_root: Path,
     *,
@@ -477,15 +481,28 @@ def live_leased_slots(
     active: set[str] = set()
     for entry in sorted(leases.iterdir()):
         check_ordinary_path(entry, root=leases)
-        if entry.is_file():
+        try:
+            is_file = entry.is_file()
+            is_dir = False if is_file else entry.is_dir()
+        except FileNotFoundError:
+            continue
+        except PermissionError as exc:
+            if _is_windows_delete_pending(exc):
+                continue
+            raise
+        if is_file:
             is_live, slot_id = probe_lease_file(entry, leases_root=leases)
             if is_live:
                 if slot_id and slot_re.fullmatch(slot_id):
                     active.add(slot_id)
                 active.add(entry.stem)
             else:
-                entry.unlink(missing_ok=True)
-        elif entry.is_dir():
+                try:
+                    entry.unlink(missing_ok=True)
+                except PermissionError as exc:
+                    if not _is_windows_delete_pending(exc):
+                        raise
+        elif is_dir:
             active.add(entry.name)
     return active
 
@@ -518,14 +535,22 @@ def probe_lease_file(lease_path: Path, *, leases_root: Path) -> tuple[bool, str 
 
     Returns ``(is_live, slot_id)``:
     * Fails closed (raises ``ValueError``) if ``lease_path`` is a link/reparse point.
+    * Treats a lease that vanished while an exiting keeper unlinked it as inactive.
     * For OS-locked keeper lease files (``LEASE_SCHEMA``), probes ``OperationLock``:
       returns ``(True, slot_id)`` while held, ``(False, None)`` once dead/unlocked.
     * For plain-text static lease pins, returns ``(True, text)`` conservatively.
     """
     check_ordinary_path(lease_path, root=leases_root)
-    if not lease_path.is_file():
+    try:
+        if not lease_path.is_file():
+            return False, None
+        raw = lease_path.read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
         return False, None
-    raw = lease_path.read_text(encoding="utf-8").strip()
+    except PermissionError as exc:
+        if _is_windows_delete_pending(exc):
+            return False, None
+        raise
     if not raw:
         return False, None
     try:
@@ -534,11 +559,19 @@ def probe_lease_file(lease_path: Path, *, leases_root: Path) -> tuple[bool, str 
         parsed = None
     if isinstance(parsed, dict) and parsed.get("schema") == LEASE_SCHEMA:
         slot_id = parsed.get("slot_id")
+        if not lease_path.exists():
+            return False, None
         probe = OperationLock(lease_path.resolve())
         try:
             probe.acquire()
         except OperationLockedError:
             return True, str(slot_id) if isinstance(slot_id, str) and slot_id else None
+        except FileNotFoundError:
+            return False, None
+        except PermissionError as exc:
+            if _is_windows_delete_pending(exc):
+                return False, None
+            raise
         else:
             probe.release()
             return False, None
