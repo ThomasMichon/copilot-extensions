@@ -344,7 +344,7 @@ def test_dual_layout_built_runtime_mandatory_probe_upgrade_rollback_and_prune(
         )
     else:
         damaged.write_text(
-            orig_stub.replace('py="', 'py="/broken/stale-'),
+            orig_stub.replace("\npy=", "\npy=/broken/stale-"),
             encoding="utf-8",
         )
     assert "broken" in damaged.read_text(encoding="utf-8")
@@ -1832,8 +1832,10 @@ def test_legacy_retained_bootstrap_holds_retention_lease_after_parent_launcher_e
     _dual_layout_runtime.build_slot_runtime(
         legacy_slot, resolved_v1, "agent-dispatch", _dual_layout_runtime.host_platform(),
     )
-    # Replace dual-layout .runtime-bootstrap/run.py with authentic retained versioned-runtime bootstrap.
+    # Replace dual-layout .runtime-bootstrap/run.py and auto-lease hook with authentic retained versioned-runtime bootstrap.
     shutil.rmtree(legacy_slot / ".runtime-bootstrap")
+    for hook in (legacy_slot / ".venv").rglob("_dual_layout_slot_lease.*"):
+        hook.unlink()
     (legacy_slot / "pyproject.toml").unlink()
     bootstrap_dir = legacy_slot / ".runtime-bootstrap"
     bootstrap_dir.mkdir()
@@ -2677,6 +2679,8 @@ def test_legacy_rollback_rejects_broken_cli_or_broken_retained_bootstrap_despite
         legacy_slot, resolved_v1, "agent-dispatch", _dual_layout_runtime.host_platform(),
     )
     shutil.rmtree(legacy_slot / ".runtime-bootstrap", ignore_errors=True)
+    for hook in (legacy_slot / ".venv").rglob("_dual_layout_slot_lease.*"):
+        hook.unlink()
     (legacy_slot / "pyproject.toml").unlink()
     payload_hash = _hashlib.sha256(b"legacy-cli-1.0.0").hexdigest()
     legacy_receipt = {
@@ -2760,4 +2764,473 @@ def test_legacy_rollback_rejects_broken_cli_or_broken_retained_bootstrap_despite
     proc = _run_host_binstub(bin_dir, "agent-dispatch")
     assert proc.returncode == 0, proc.stderr
     assert "legacy-cli:1.0.0" in proc.stdout
+
+
+# ── Review Round 6 regressions (Findings 1–5) ────────────────────────────
+
+
+def _write_valid_wheel_with_metadata(
+    dest: Path,
+    *,
+    dist_name: str,
+    pkg_name: str,
+    version: str,
+    body: str,
+    provides_extras: tuple[str, ...] = (),
+    requires_dist: tuple[str, ...] = (),
+) -> Path:
+    import base64 as _base64
+    import hashlib as _hashlib
+    import zipfile as _zipfile
+
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dist_info = f"{pkg_name}-{version}.dist-info"
+    meta_lines = [
+        "Metadata-Version: 2.1",
+        f"Name: {dist_name}",
+        f"Version: {version}",
+        *(f"Provides-Extra: {extra}" for extra in provides_extras),
+        *(f"Requires-Dist: {req}" for req in requires_dist),
+    ]
+    members = {
+        f"{pkg_name}/__init__.py": body.encode("utf-8"),
+        f"{dist_info}/METADATA": ("\n".join(meta_lines) + "\n").encode("utf-8"),
+        f"{dist_info}/WHEEL": (
+            "Wheel-Version: 1.0\nGenerator: dual-layout-test\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
+        ).encode("utf-8"),
+    }
+    record_lines: list[str] = []
+    for name, payload in members.items():
+        digest = _base64.urlsafe_b64encode(_hashlib.sha256(payload).digest()).rstrip(b"=").decode("ascii")
+        record_lines.append(f"{name},sha256={digest},{len(payload)}\n")
+    record_lines.append(f"{dist_info}/RECORD,,\n")
+    members[f"{dist_info}/RECORD"] = "".join(record_lines).encode("utf-8")
+
+    with _zipfile.ZipFile(dest, "w", compression=_zipfile.ZIP_DEFLATED) as zf:
+        for name, payload in members.items():
+            zf.writestr(name, payload)
+    return dest
+
+
+def test_local_wheel_preserves_version_constraints_extras_markers_and_package_metadata(
+    tmp_path: Path,
+) -> None:
+    """Round 6 Finding 1: local wheel installs MUST validate PEP 440 version constraints,
+    requested extras, and PEP 508 markers fail-closed, install extra-gated dependencies,
+    and preserve the built package's original Requires-Dist metadata."""
+    import json as _json
+
+    # Part A: constrained version mismatch (helper[feature]>=2 vs wheel 1.0.0) MUST fail closed!
+    repo_mismatch = tmp_path / "repo-mismatch"
+    whl_v1 = "helper_wheel-1.0.0-py3-none-any.whl"
+    _write_valid_wheel_with_metadata(
+        repo_mismatch / "vendor" / whl_v1,
+        dist_name="helper-wheel",
+        pkg_name="helper_wheel",
+        version="1.0.0",
+        body='TAG = "v1"\n',
+        provides_extras=("feature",),
+    )
+    app_mismatch = repo_mismatch / "apps" / "dispatch"
+    (app_mismatch / "src" / "agent_dispatch").mkdir(parents=True)
+    (app_mismatch / "src" / "agent_dispatch" / "__init__.py").write_text(
+        "def main() -> int:\n    return 0\n", encoding="utf-8",
+    )
+    (app_mismatch / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["hatchling"]\nbuild-backend = "hatchling.build"\n'
+        '[project]\nname = "agent-dispatch"\nversion = "1.0.0"\n'
+        'dependencies = ["helper-wheel[feature]>=2"]\n'
+        '[project.scripts]\nagent-dispatch = "agent_dispatch:main"\n'
+        f'[tool.uv.sources]\nhelper-wheel = {{ path = "../../vendor/{whl_v1}" }}\n'
+        '[tool.hatch.build.targets.wheel]\npackages = ["src/agent_dispatch"]\n',
+        encoding="utf-8",
+    )
+    rt_mismatch = tmp_path / "rt-mismatch" / ".agent-dispatch"
+    bin_mismatch = tmp_path / "bin-mismatch"
+    with pytest.raises(RuntimeError, match="does not satisfy requirement"):
+        dual_layout.replace_domain_runtime(repo_mismatch, "agent-dispatch", rt_mismatch, bin_mismatch)
+    assert dual_layout.read_selection(rt_mismatch).current_slot is None
+
+    # Part B: unknown requested extra (helper-wheel[missing]>=2 vs wheel without 'missing') MUST fail closed!
+    repo_bad_extra = tmp_path / "repo-bad-extra"
+    whl_v2 = "helper_wheel-2.0.0-py3-none-any.whl"
+    _write_valid_wheel_with_metadata(
+        repo_bad_extra / "vendor" / whl_v2,
+        dist_name="helper-wheel",
+        pkg_name="helper_wheel",
+        version="2.0.0",
+        body='TAG = "v2"\n',
+        provides_extras=("feature",),
+    )
+    app_bad_extra = repo_bad_extra / "apps" / "dispatch"
+    (app_bad_extra / "src" / "agent_dispatch").mkdir(parents=True)
+    (app_bad_extra / "src" / "agent_dispatch" / "__init__.py").write_text(
+        "def main() -> int:\n    return 0\n", encoding="utf-8",
+    )
+    (app_bad_extra / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["hatchling"]\nbuild-backend = "hatchling.build"\n'
+        '[project]\nname = "agent-dispatch"\nversion = "1.0.0"\n'
+        'dependencies = ["helper-wheel[missing]>=2"]\n'
+        '[project.scripts]\nagent-dispatch = "agent_dispatch:main"\n'
+        f'[tool.uv.sources]\nhelper-wheel = {{ path = "../../vendor/{whl_v2}" }}\n'
+        '[tool.hatch.build.targets.wheel]\npackages = ["src/agent_dispatch"]\n',
+        encoding="utf-8",
+    )
+    rt_bad_extra = tmp_path / "rt-bad-extra" / ".agent-dispatch"
+    bin_bad_extra = tmp_path / "bin-bad-extra"
+    with pytest.raises(RuntimeError, match="does not provide requested extra"):
+        dual_layout.replace_domain_runtime(repo_bad_extra, "agent-dispatch", rt_bad_extra, bin_bad_extra)
+
+    # Part C: compatible wheel with requested extra installs extra-gated dependency, honors
+    # marker-false wheel requirements without installing dead wheels, and preserves METADATA!
+    repo_ok = tmp_path / "repo-ok"
+    extra_whl = "feature_extra_lib-1.2.0-py3-none-any.whl"
+    dead_whl = "dead_os_wheel-1.0.0-py3-none-any.whl"
+    _write_valid_wheel_with_metadata(
+        repo_ok / "vendor" / extra_whl,
+        dist_name="feature-extra-lib",
+        pkg_name="feature_extra_lib",
+        version="1.2.0",
+        body='EXTRA_VALUE = "extra-gated-installed"\n',
+    )
+    _write_valid_wheel_with_metadata(
+        repo_ok / "vendor" / dead_whl,
+        dist_name="dead-os-wheel",
+        pkg_name="dead_os_wheel",
+        version="1.0.0",
+        body='DEAD = True\n',
+    )
+    _write_valid_wheel_with_metadata(
+        repo_ok / "vendor" / whl_v2,
+        dist_name="helper-wheel",
+        pkg_name="helper_wheel",
+        version="2.0.0",
+        body='TAG = "helper-v2"\n',
+        provides_extras=("feature",),
+        requires_dist=('feature-extra-lib>=1.0; extra == "feature"',),
+    )
+    app_ok = repo_ok / "apps" / "dispatch"
+    (app_ok / "src" / "agent_dispatch").mkdir(parents=True)
+    (app_ok / "src" / "agent_dispatch" / "__init__.py").write_text(
+        "import importlib.metadata, json\n"
+        "import helper_wheel, feature_extra_lib\n"
+        "def main() -> int:\n"
+        "    reqs = importlib.metadata.requires('agent-dispatch') or []\n"
+        "    try:\n"
+        "        import dead_os_wheel  # noqa: F401\n"
+        "        dead_present = True\n"
+        "    except ModuleNotFoundError:\n"
+        "        dead_present = False\n"
+        "    print(json.dumps({'tag': helper_wheel.TAG, 'extra': feature_extra_lib.EXTRA_VALUE, 'reqs': reqs, 'dead': dead_present}))\n"
+        "    return 0\n",
+        encoding="utf-8",
+    )
+    (app_ok / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["hatchling"]\nbuild-backend = "hatchling.build"\n'
+        '[project]\nname = "agent-dispatch"\nversion = "1.0.0"\n'
+        'dependencies = [\n'
+        '    "helper-wheel[feature]>=2",\n'
+        '    "dead-os-wheel>=9; sys_platform == \'nonexistent_os\'",\n'
+        ']\n'
+        '[project.scripts]\nagent-dispatch = "agent_dispatch:main"\n'
+        '[tool.uv.sources]\n'
+        f'helper-wheel = {{ path = "../../vendor/{whl_v2}" }}\n'
+        f'feature-extra-lib = {{ path = "../../vendor/{extra_whl}" }}\n'
+        f'dead-os-wheel = {{ path = "../../vendor/{dead_whl}" }}\n'
+        '[tool.hatch.build.targets.wheel]\npackages = ["src/agent_dispatch"]\n',
+        encoding="utf-8",
+    )
+
+    rt_ok = tmp_path / "rt-ok" / ".agent-dispatch"
+    bin_ok = tmp_path / "bin-ok"
+    res_ok = dual_layout.replace_domain_runtime(repo_ok, "agent-dispatch", rt_ok, bin_ok)
+    assert dual_layout.slot_is_complete(rt_ok, res_ok.slot_id)
+    proc = _run_host_binstub(bin_ok, "agent-dispatch")
+    assert proc.returncode == 0, proc.stderr
+    payload = _json.loads(proc.stdout.strip().splitlines()[-1])
+    assert payload["tag"] == "helper-v2"
+    assert payload["extra"] == "extra-gated-installed"
+    assert payload["dead"] is False
+    assert "helper-wheel[feature]>=2" in payload["reqs"]
+    assert "dead-os-wheel>=9; sys_platform == 'nonexistent_os'" in payload["reqs"]
+
+
+def test_stage_lock_acquired_under_runtime_operation_lock_prevents_prune_unlink_race(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Round 6 Finding 2: stage lock acquisition MUST happen under runtime_operation_lock so a
+    concurrent prune cannot probe+unlink the new lock file before acquisition, while copying
+    and building stay outside runtime_operation_lock."""
+    from single_instance_lease import OperationLock, OperationLockedError
+
+    runtime_root = tmp_path / "runtime" / ".agent-dispatch"
+    bin_dir = tmp_path / "bin"
+    src = tmp_path / "src"
+    _make_package(src, "apps/dispatch", name="agent-dispatch", version="1.0.0", marker="stage-race")
+
+    real_acquire_stage_lock = _dual_layout_fs.acquire_stage_lock
+    real_builder = _dual_layout_runtime.build_slot_runtime
+    ops_lock_path = runtime_root.resolve() / _dual_layout_runtime.OPS_LOCK_NAME
+
+    race_started = threading.Event()
+    prune_done = threading.Event()
+    prune_results: list[dual_layout.CleanupResult] = []
+    prune_errors: list[BaseException] = []
+    stage_lock_file_holder: list[Path] = []
+    stage_name_holder: list[str] = []
+
+    def racing_prune() -> None:
+        try:
+            assert race_started.wait(timeout=30)
+            prune_results.append(dual_layout.prune_retired_slots(runtime_root))
+        except BaseException as exc:
+            prune_errors.append(exc)
+        finally:
+            prune_done.set()
+
+    prune_thread = threading.Thread(target=racing_prune)
+    prune_thread.start()
+
+    def instrumented_acquire_stage_lock(staging_root: Path, stage_name: str) -> Any:
+        # 1. Verify runtime_operation_lock IS currently held when acquiring stage lock!
+        probe = OperationLock(ops_lock_path)
+        with pytest.raises(OperationLockedError):
+            probe.acquire()
+        # 2. Pre-create the lock file BEFORE locking it and launch concurrent prune!
+        lock_file = staging_root.resolve() / f"{stage_name}.lock"
+        lock_file.touch()
+        stage_lock_file_holder.append(lock_file)
+        stage_name_holder.append(stage_name)
+        race_started.set()
+        # Concurrent prune MUST stay blocked on runtime_operation_lock (cannot probe or unlink yet).
+        assert not prune_done.wait(timeout=0.2), "prune raced ahead of runtime_operation_lock!"
+        assert lock_file.exists(), "stage lock file was unlinked before acquisition!"
+        return real_acquire_stage_lock(staging_root, stage_name)
+
+    def checking_builder(
+        staging: Path, resolved: dual_layout.DualLayoutSource, command: str, plat: dual_layout.PlatformKind,
+    ) -> dual_layout.BuiltRuntime:
+        # Copying/building MUST run OUTSIDE runtime_operation_lock!
+        with dual_layout.runtime_operation_lock(runtime_root, timeout=1.0):
+            pass
+        # Wait for the racing prune to finish and verify it did NOT unlink our active stage lock!
+        assert prune_done.wait(timeout=30), "racing prune did not finish after ops lock released"
+        assert stage_lock_file_holder and stage_lock_file_holder[0].exists()
+        # A subsequent prune while building MUST retain our active staging directory!
+        second_prune = dual_layout.prune_retired_slots(runtime_root)
+        assert stage_name_holder[0] in second_prune.retained
+        assert staging.is_dir()
+        return real_builder(staging, resolved, command, plat)
+
+    monkeypatch.setattr(dual_layout, "acquire_stage_lock", instrumented_acquire_stage_lock)
+    try:
+        res = dual_layout.replace_domain_runtime(
+            src, "agent-dispatch", runtime_root, bin_dir, runtime_builder=checking_builder,
+        )
+    finally:
+        prune_thread.join(timeout=30)
+    monkeypatch.undo()
+
+    assert not prune_errors, prune_errors
+    assert len(prune_results) == 1
+    assert dual_layout.slot_is_complete(runtime_root, res.slot_id)
+
+
+def test_surviving_direct_python_m_child_holds_independent_slot_lease_across_upgrades_and_prune(
+    tmp_path: Path,
+) -> None:
+    """Round 6 Finding 3: a direct self-spawned `[slot_python, '-m', 'agent_dispatch', ...]`
+    worker bypassing both keeper-aware launchers MUST hold its own independent slot lease,
+    surviving two subsequent upgrades and prune_retired_slots(), and be pruned cleanly once
+    the worker exits."""
+    import time as _time
+
+    runtime_root = tmp_path / "runtime" / ".agent-dispatch"
+    bin_dir = tmp_path / "bin"
+    gate = tmp_path / "gate"
+    gate.mkdir()
+    ready_file = gate / "ready.pid"
+    release_file = gate / "release"
+    done_file = gate / "done.txt"
+
+    v1, v2, v3 = tmp_path / "v1", tmp_path / "v2", tmp_path / "v3"
+    pkg1 = _make_package(v1, "apps/dispatch", name="agent-dispatch", version="1.0.0", marker="v1")
+    (pkg1 / "src" / "agent_dispatch" / "__main__.py").write_text(
+        "import os, time\nfrom pathlib import Path\n"
+        f"READY = Path({str(ready_file)!r})\n"
+        f"RELEASE = Path({str(release_file)!r})\n"
+        f"DONE = Path({str(done_file)!r})\n"
+        "READY.write_text(str(os.getpid()), encoding='utf-8')\n"
+        "deadline = time.monotonic() + 120.0\n"
+        "while not RELEASE.exists() and time.monotonic() < deadline:\n"
+        "    time.sleep(0.05)\n"
+        "assert Path(__file__).is_file(), 'direct child slot deleted while running'\n"
+        "DONE.write_text('direct-child-survived', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    _make_package(v2, "apps/dispatch", name="agent-dispatch", version="2.0.0", marker="v2")
+    _make_package(v3, "apps/dispatch", name="agent-dispatch", version="3.0.0", marker="v3")
+
+    r1 = dual_layout.replace_domain_runtime(v1, "agent-dispatch", runtime_root, bin_dir)
+    slot1_receipt = dual_layout.read_slot_receipt(r1.slot)
+    assert slot1_receipt is not None
+    slot1_python = r1.slot / str(slot1_receipt["python_relpath"])
+    assert slot1_python.is_file()
+
+    # Launch direct `[slot_python, '-m', 'agent_dispatch']` child bypassing BOTH launchers!
+    from worktree_manager import _dual_layout_deps
+
+    child = subprocess.Popen(
+        [str(slot1_python), "-m", "agent_dispatch"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=_dual_layout_deps.clean_subprocess_env(),
+    )
+    try:
+        deadline = _time.monotonic() + 30.0
+        while not ready_file.exists() and _time.monotonic() < deadline:
+            assert child.poll() is None, f"direct child exited early: {child.communicate()}"
+            _time.sleep(0.05)
+        assert ready_file.exists(), "direct child did not reach ready gate"
+        child_pid = int(ready_file.read_text(encoding="utf-8").strip())
+        assert child_pid > 0
+        # Confirm the direct child acquired an independent locked lease for r1.slot_id with its own PID!
+        live_slots = _dual_layout_fs.live_leased_slots(runtime_root, leases_dir_name=dual_layout.LEASES_DIR)
+        assert r1.slot_id in live_slots
+        lease_files = list((runtime_root / dual_layout.LEASES_DIR).glob(f"{r1.slot_id}-pid-{child_pid}-*.lease"))
+        assert lease_files, "expected auto-lease file created by direct python -m child"
+
+        # Upgrade twice so BOTH current_slot (v3) and rollback_slot (v2) move past v1!
+        r2 = dual_layout.replace_domain_runtime(v2, "agent-dispatch", runtime_root, bin_dir)
+        r3 = dual_layout.replace_domain_runtime(v3, "agent-dispatch", runtime_root, bin_dir)
+        sel = dual_layout.read_selection(runtime_root)
+        assert sel.current_slot == r3.slot_id
+        assert sel.rollback_slot == r2.slot_id
+
+        # Prune while direct child is still running -> v1 MUST be preserved!
+        cleaned_live = dual_layout.prune_retired_slots(runtime_root)
+        assert r1.slot_id in cleaned_live.retained
+        assert r1.slot_id not in cleaned_live.removed
+        assert r1.slot.is_dir()
+
+        # Release child and verify clean exit with intact files.
+        release_file.write_text("go\n", encoding="utf-8")
+        out, err = child.communicate(timeout=30)
+        assert child.returncode == 0, f"stdout={out!r} stderr={err!r}"
+        assert done_file.read_text(encoding="utf-8") == "direct-child-survived"
+    finally:
+        if child.poll() is None:
+            child.terminate()
+            child.wait(timeout=10)
+
+    # After direct child exits, v1 MUST be pruned cleanly with no lingering lease!
+    cleaned_after = dual_layout.prune_retired_slots(runtime_root)
+    assert r1.slot_id in cleaned_after.removed
+    assert not r1.slot.exists()
+    leases_dir = runtime_root / dual_layout.LEASES_DIR
+    if leases_dir.is_dir():
+        assert not [p for p in leases_dir.iterdir() if p.name.startswith(f"{r1.slot_id}-")]
+
+
+def test_posix_binstub_shell_quotes_dollar_backtick_and_space_paths_without_expansion(
+    tmp_path: Path,
+) -> None:
+    """Round 6 Finding 4: POSIX PATH shims MUST emit shlex-quoted literal assignments
+    separately from the env override so `$fleet`, backticks, quotes, and spaces never expand
+    under `set -euo pipefail`, and attribution/repair MUST still recognize them."""
+    import shlex as _shlex
+
+    runtime_root = tmp_path / "opt" / "$fleet" / "dir `id` space" / "O'Brien" / ".agent-dispatch"
+    fake_py = tmp_path / "py $unset_var" / "O'Brien" / "python3"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+
+    stubs = dual_layout.render_domain_binstubs(
+        "agent-dispatch", runtime_root, platform_name="linux", launcher_python=fake_py,
+    )
+    sh_text = stubs["agent-dispatch"]
+    assert f"default_root={_shlex.quote(runtime_root.as_posix())}\n" in sh_text
+    assert 'root="${AGENT_DISPATCH_ROOT:-$default_root}"\n' in sh_text
+    assert f"py={_shlex.quote(fake_py.as_posix())}\n" in sh_text
+    assert f'root="${{AGENT_DISPATCH_ROOT:-{runtime_root.as_posix()}}}"' not in sh_text
+    assert f'py="{fake_py.as_posix()}"' not in sh_text
+
+    stub_path = bin_dir / "agent-dispatch"
+    stub_path.write_text(sh_text, encoding="utf-8")
+    assert dual_layout.is_attributable_binstub(
+        stub_path, command="agent-dispatch", runtime_root=runtime_root,
+    )
+    assert not dual_layout.is_attributable_binstub(
+        stub_path, command="agent-dispatch", runtime_root=tmp_path / "other",
+    )
+
+    # On POSIX hosts with bash, evaluate the assignment lines under `set -euo pipefail`
+    # with `fleet` and `unset_var` unset to prove zero shell expansion occurs!
+    if os.name != "nt" and shutil.which("bash"):
+        assign_lines = "\n".join(sh_text.splitlines()[1:6])
+        probe = subprocess.run(
+            [
+                "bash", "-c",
+                f"unset AGENT_DISPATCH_ROOT fleet unset_var\n{assign_lines}\nprintf '%s\\n%s\\n' \"$root\" \"$py\"",
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        assert probe.returncode == 0, probe.stderr
+        out_lines = probe.stdout.splitlines()
+        assert out_lines == [runtime_root.as_posix(), fake_py.as_posix()]
+
+
+def test_powershell_binstub_escapes_single_quotes_for_execution_and_attribution(
+    tmp_path: Path,
+) -> None:
+    """Round 6 Finding 5: PowerShell `.ps1` shims MUST double embedded single quotes (`'` -> `''`)
+    in both `$root` and `$py`, decode them during attribution/repair, and execute cleanly on Windows."""
+    user_dir = tmp_path / "Users" / "O'Brien"
+    runtime_root = user_dir / ".agent-dispatch"
+    bin_dir = user_dir / "bin"
+    fake_py = user_dir / "python" / "python.exe"
+
+    # 1. Verify quoting and attribution for single quotes in BOTH $root and $py.
+    stubs = dual_layout.render_domain_binstubs(
+        "agent-dispatch", runtime_root, platform_name="win32", launcher_python=fake_py,
+    )
+    ps1_text = stubs["agent-dispatch.ps1"]
+    assert "O''Brien" in ps1_text
+    assert str(runtime_root).replace("/", "\\").replace("'", "''") in ps1_text
+    assert str(fake_py).replace("/", "\\").replace("'", "''") in ps1_text
+
+    bin_dir.mkdir(parents=True)
+    ps1_path = bin_dir / "agent-dispatch.ps1"
+    ps1_path.write_text(ps1_text, encoding="utf-8")
+    assert dual_layout.is_attributable_binstub(
+        ps1_path, command="agent-dispatch", runtime_root=runtime_root,
+    )
+    assert not dual_layout.is_attributable_binstub(
+        ps1_path, command="agent-dispatch", runtime_root=tmp_path / "Users" / "Other" / ".agent-dispatch",
+    )
+
+    # 2. Full install + repair under `O'Brien` runtime root and bin dir!
+    src = tmp_path / "src"
+    _make_package(src, "apps/dispatch", name="agent-dispatch", version="1.0.0", marker="obrien-ok")
+    res = dual_layout.replace_domain_runtime(
+        src, "agent-dispatch", runtime_root, bin_dir, platform_name="win32",
+    )
+    assert dual_layout.slot_is_complete(runtime_root, res.slot_id)
+    repaired = dual_layout.repair_domain_binstubs(
+        "agent-dispatch", runtime_root, bin_dir, platform_name="win32",
+    )
+    assert ps1_path in repaired
+
+    # 3. On Windows, execute the generated `.ps1` shim live via PowerShell!
+    if os.name == "nt":
+        pwsh = shutil.which("pwsh") or shutil.which("powershell")
+        assert pwsh is not None
+        proc = subprocess.run(
+            [pwsh, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ps1_path)],
+            capture_output=True, text=True, timeout=60, check=False,
+        )
+        assert proc.returncode == 0, f"stdout={proc.stdout!r} stderr={proc.stderr!r}"
+        assert "obrien-ok:1.0.0" in proc.stdout
+
 

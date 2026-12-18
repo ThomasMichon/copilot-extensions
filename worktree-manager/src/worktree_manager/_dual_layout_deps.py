@@ -5,7 +5,6 @@ import hashlib
 import importlib.util
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -24,15 +23,22 @@ from ._dual_layout_fs import (
     hash_ordinary_tree,
     is_link_or_reparse_point,
 )
+from ._dual_layout_wheels import (
+    LocalWheelInfo,
+    collect_projects_and_validate_graph,
+    inspect_local_wheels,
+    restore_preserved_requires_dist,
+    rewrite_manifests_for_closed_wheels,
+    target_marker_env,
+    venv_site_packages,
+    verify_installed_wheel_graph,
+)
 from .runtime_identity import running_payload_dir, runtime_scripts
 
 if sys.version_info >= (3, 11):
     import tomllib
 else:
     import tomli as tomllib
-
-_DIST_NAME_RE = re.compile(r"[-_.]+")
-_REQ_NAME_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
 
 
 def clean_subprocess_env() -> dict[str, str]:
@@ -258,10 +264,6 @@ def load_versioned_runtime_leases() -> Any:
     )
 
 
-def _normalize_dist_name(name: str) -> str:
-    return _DIST_NAME_RE.sub("-", name.strip()).lower()
-
-
 def _materialize_build_closure(
     build_root: Path,
     ctx_primary: Path,
@@ -306,108 +308,6 @@ def _materialize_build_closure(
             if ctx_dep.suffix == ".whl":
                 ctx_local_wheels.append(ctx_dep)
     return ctx_local_dirs, ctx_local_wheels
-
-
-def _inspect_local_wheels(
-    wheel_paths: list[Path], *, deadline: float,
-) -> tuple[dict[Path, str], dict[str, Path], dict[str, str], list[str]]:
-    wheel_inputs, _ = _load_wheel_modules()
-    limits = wheel_inputs.WheelLimits(64 << 20, 256 << 20, 64 << 20, 4 << 20, 20_000, 100, 1 << 20)
-    name_by_path: dict[Path, str] = {}
-    archives: dict[str, Path] = {}
-    expected: dict[str, str] = {}
-    extra_reqs: list[str] = []
-    for whl in wheel_paths:
-        check_ordinary_path(whl)
-        if not whl.is_file() or whl.suffix != ".whl":
-            raise RuntimeError(f"Expected ordinary wheel archive: {whl}")
-        if whl.name in archives:
-            raise RuntimeError(f"Duplicate local wheel filename in closure: {whl.name}")
-        with whl.open("rb") as stream:
-            facts = wheel_inputs.inspect_archive(stream, limits=limits, deadline=deadline)
-        digest = "sha256:" + hashlib.sha256(whl.read_bytes()).hexdigest()
-        dist_name = _normalize_dist_name(facts.name)
-        name_by_path[whl.resolve()] = dist_name
-        archives[whl.name] = whl
-        expected[whl.name] = digest
-        for req in facts.requires_dist:
-            if isinstance(req, str) and not (";" in req and "extra ==" in req):
-                extra_reqs.append(req)
-    return name_by_path, archives, expected, extra_reqs
-
-
-def _filter_wheel_reqs(reqs: list[Any], drop_names: set[str]) -> list[Any]:
-    return [
-        req for req in reqs
-        if not (
-            isinstance(req, str)
-            and (m := _REQ_NAME_RE.match(req)) is not None
-            and _normalize_dist_name(m.group(1)) in drop_names
-        )
-    ]
-
-
-def _rewrite_manifests_for_closed_wheels(
-    project_dirs: list[Path],
-    wheel_name_by_path: dict[Path, str],
-    *,
-    build_root: Path,
-    policy: Any,
-) -> None:
-    closed_names = set(wheel_name_by_path.values())
-    for proj_dir in project_dirs:
-        manifest = proj_dir / "pyproject.toml"
-        if not manifest.is_file():
-            continue
-        data: dict[str, Any] = tomllib.loads(manifest.read_text(encoding="utf-8"))
-        changed = False
-        tool = data.get("tool")
-        uv_table = tool.get("uv") if isinstance(tool, dict) else None
-        sources = uv_table.get("sources") if isinstance(uv_table, dict) else None
-        stripped_names: set[str] = set()
-        if isinstance(sources, dict):
-            for key in list(sources):
-                raw_decl = sources[key]
-                entries = raw_decl if isinstance(raw_decl, list) else [raw_decl]
-                kept: list[Any] = []
-                for entry in entries:
-                    raw_path = entry.get("path") if isinstance(entry, dict) else None
-                    if isinstance(raw_path, str) and raw_path.strip():
-                        cand = _walk_relative_ordinary(proj_dir, raw_path, boundary=build_root)
-                        if cand is not None and cand.resolve() in wheel_name_by_path:
-                            expected_dist = wheel_name_by_path[cand.resolve()]
-                            if _normalize_dist_name(key) != expected_dist:
-                                raise RuntimeError(
-                                    f"Local wheel source {key!r} does not match wheel distribution {expected_dist!r}"
-                                )
-                            stripped_names.add(expected_dist)
-                            changed = True
-                            continue
-                    kept.append(entry)
-                if len(kept) != len(entries):
-                    if not kept:
-                        del sources[key]
-                    else:
-                        sources[key] = kept if isinstance(raw_decl, list) else kept[0]
-        project = data.get("project")
-        if isinstance(project, dict) and (stripped_names or closed_names):
-            drop_names = stripped_names | closed_names
-            deps = project.get("dependencies")
-            if isinstance(deps, list):
-                new_deps = _filter_wheel_reqs(deps, drop_names)
-                if new_deps != deps:
-                    project["dependencies"] = new_deps
-                    changed = True
-            opt_deps = project.get("optional-dependencies")
-            if isinstance(opt_deps, dict):
-                for group_key, group_reqs in list(opt_deps.items()):
-                    if isinstance(group_reqs, list):
-                        new_reqs = _filter_wheel_reqs(group_reqs, drop_names)
-                        if new_reqs != group_reqs:
-                            opt_deps[group_key] = new_reqs
-                            changed = True
-        if changed:
-            policy._write_toml(manifest, data)
 
 
 def _install_closed_wheels(
@@ -465,31 +365,60 @@ def _run_governed_build_install(
     deadline = time.monotonic() + 300.0
     archives: dict[str, Path] = {}
     expected: dict[str, str] = {}
+    active_wheel_infos: dict[str, LocalWheelInfo] = {}
     unclosed_reqs: list[str] = []
+    omitted_requires: dict[str, list[str]] = {}
+    project_requested_extras: dict[str, set[str]] = {}
+    wheel_requested_extras: dict[str, set[str]] = {}
+    target_env = target_marker_env()
+    project_dist_by_path: dict[Path, str] = {}
+
     if ctx_local_wheels:
-        wheel_names, archives, expected, extra_reqs = _inspect_local_wheels(
-            ctx_local_wheels, deadline=deadline,
+        wheel_inputs, _ = _load_wheel_modules()
+        wheel_info_by_path = inspect_local_wheels(
+            ctx_local_wheels, wheel_inputs=wheel_inputs, deadline=deadline,
         )
-        _rewrite_manifests_for_closed_wheels(
-            [ctx_primary, *ctx_local_dirs], wheel_names, build_root=build_root, policy=policy,
+        projects, active_wheels, unclosed_reqs, project_requested_extras, wheel_requested_extras = (
+            collect_projects_and_validate_graph(
+                [ctx_primary, *ctx_local_dirs],
+                wheel_info_by_path,
+                build_root=build_root,
+                target_env=target_env,
+            )
         )
-        admitted_names = set(wheel_names.values())
-        unclosed_reqs = [
-            req for req in extra_reqs
-            if (m := _REQ_NAME_RE.match(req)) is None
-            or _normalize_dist_name(m.group(1)) not in admitted_names
-        ]
+        project_dist_by_path = {proj.path.resolve(): proj.dist_name for proj in projects}
+        omitted_requires = rewrite_manifests_for_closed_wheels(
+            [ctx_primary, *ctx_local_dirs],
+            wheel_info_by_path,
+            build_root=build_root,
+            policy=policy,
+        )
+        for info in wheel_info_by_path.values():
+            if info.dist_name in active_wheels:
+                archives[info.path.name] = info.path
+                expected[info.path.name] = info.digest
+                active_wheel_infos[info.dist_name] = info
+
     trusted_roots = tuple(sorted({
         ctx_primary.resolve(),
         *(dep.resolve() for dep in ctx_local_dirs),
     }))
+    dir_specs: list[str] = []
+    for dep in ctx_local_dirs:
+        dep_dist = project_dist_by_path.get(dep.resolve(), "")
+        dep_extras = sorted(project_requested_extras.get(dep_dist, ()))
+        dir_specs.append(f"{dep}[{','.join(dep_extras)}]" if dep_extras else str(dep))
+    primary_dist = project_dist_by_path.get(ctx_primary.resolve(), "")
+    primary_extras = sorted(project_requested_extras.get(primary_dist, ()))
+    primary_spec = f"{ctx_primary}[{','.join(primary_extras)}]" if primary_extras else str(ctx_primary)
+
     args = [
         "--python", str(venv_python),
         "--link-mode", "copy",
         *extra_flags,
         *unclosed_reqs,
-        *(str(dep) for dep in ctx_local_dirs),
-        str(ctx_primary),
+        *dir_specs,
+        primary_spec,
     ]
     result = policy.run_uv_install(
         uv,
@@ -512,6 +441,16 @@ def _run_governed_build_install(
         _install_closed_wheels(
             uv, venv_python, archives, expected, env=env, policy=policy, deadline=deadline,
         )
+    if omitted_requires or active_wheel_infos:
+        site_packages = venv_site_packages(venv_python)
+        restore_preserved_requires_dist(site_packages, omitted_requires)
+        if active_wheel_infos:
+            verify_installed_wheel_graph(
+                site_packages,
+                active_wheel_infos,
+                wheel_requested_extras=wheel_requested_extras,
+                target_env=target_env,
+            )
 
 
 def load_staged_closure(staging_dir: Path) -> tuple[str | None, tuple[tuple[str, Path], ...]]:

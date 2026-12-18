@@ -3,11 +3,12 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import sys
 from pathlib import Path
 from typing import Literal
 
-from ._dual_layout_fs import LEASE_SCHEMA, check_ordinary_path, is_link_or_reparse_point
+from ._dual_layout_fs import COMPLETE_MARKER, LEASE_SCHEMA, check_ordinary_path, is_link_or_reparse_point
 
 PlatformKind = Literal["linux", "win32"]
 
@@ -23,6 +24,158 @@ LEASES_DIR = ".leases"
 
 def host_platform() -> PlatformKind:
     return "win32" if os.name == "nt" else "linux"
+
+
+def render_slot_auto_lease_module() -> str:
+    """Render stdlib-only site-packages auto-lease module protecting direct ``python -m`` workers.
+
+    Loaded automatically by ``_dual_layout_slot_lease.pth`` for every Python process
+    executing out of a published dual-layout slot's ``.venv`` interpreter (including
+    self-spawned ``[python, '-m', '<pkg>', ...]`` children that bypass launchers).
+    """
+    return (
+        '"""Automatic per-process keeper lease for published dual-layout slot venv processes."""\n'
+        "from __future__ import annotations\n\n"
+        "import atexit\nimport json\nimport os\nimport stat\nimport sys\nimport time\nimport uuid\n"
+        "from pathlib import Path\n\n"
+        f"_LEASE_SCHEMA = {LEASE_SCHEMA!r}\n"
+        f"_OPS_LOCK_NAME = {OPS_LOCK_NAME!r}\n"
+        f"_LEASES_DIR = {LEASES_DIR!r}\n"
+        f"_COMPLETE_MARKER = {COMPLETE_MARKER!r}\n"
+        "_WIN_LOCK_OFFSET = 1 << 30\n"
+        "_REPARSE_FLAG = 0x400\n"
+        "_LEASE_STATE: tuple[object, Path] | None = None\n\n\n"
+        "def _is_link(path: Path) -> bool:\n"
+        "    if path.is_symlink():\n"
+        "        return True\n"
+        "    try:\n"
+        "        info = path.lstat()\n"
+        "    except (FileNotFoundError, NotADirectoryError):\n"
+        "        return False\n"
+        "    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, 'st_file_attributes', 0) & _REPARSE_FLAG)\n\n\n"
+        "def _os_lock(stream, *, blocking: bool, timeout: float = 30.0) -> None:\n"
+        "    deadline = time.monotonic() + timeout\n"
+        "    delay = 0.005\n"
+        "    while True:\n"
+        "        try:\n"
+        '            if sys.platform == "win32":\n'
+        "                import msvcrt\n"
+        "                stream.seek(_WIN_LOCK_OFFSET)\n"
+        "                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)\n"
+        "                stream.seek(0)\n"
+        "            else:\n"
+        "                import fcntl\n"
+        "                fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+        "            return\n"
+        "        except OSError:\n"
+        "            if not blocking or time.monotonic() >= deadline:\n"
+        "                raise\n"
+        "            time.sleep(min(delay, max(0.005, deadline - time.monotonic())))\n"
+        "            delay = min(delay * 2.0, 0.1)\n\n\n"
+        "def _os_unlock(stream) -> None:\n"
+        "    try:\n"
+        '        if sys.platform == "win32":\n'
+        "            import msvcrt\n"
+        "            stream.seek(_WIN_LOCK_OFFSET)\n"
+        "            msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)\n"
+        "        else:\n"
+        "            import fcntl\n"
+        "            fcntl.flock(stream.fileno(), fcntl.LOCK_UN)\n"
+        "    except OSError:\n"
+        "        pass\n\n\n"
+        "def _locate_published_slot() -> tuple[Path, Path, str] | None:\n"
+        "    current = Path(__file__).resolve().parent\n"
+        "    venv_dir = None\n"
+        "    for cand in (current, *current.parents):\n"
+        '        if cand.name == ".venv":\n'
+        "            venv_dir = cand\n"
+        "            break\n"
+        "    if venv_dir is None:\n"
+        "        return None\n"
+        "    slot_dir = venv_dir.parent\n"
+        "    versions_dir = slot_dir.parent\n"
+        '    if versions_dir.name != "versions":\n'
+        "        return None\n"
+        "    runtime_root = versions_dir.parent\n"
+        "    if _is_link(runtime_root) or _is_link(versions_dir) or _is_link(slot_dir):\n"
+        "        return None\n"
+        "    if not (slot_dir / _COMPLETE_MARKER).is_file():\n"
+        "        return None\n"
+        "    return runtime_root, slot_dir, slot_dir.name\n\n\n"
+        "def _release_lease() -> None:\n"
+        "    global _LEASE_STATE\n"
+        "    state = _LEASE_STATE\n"
+        "    _LEASE_STATE = None\n"
+        "    if state is None:\n"
+        "        return\n"
+        "    stream, lease_path = state\n"
+        "    _os_unlock(stream)\n"
+        "    try:\n"
+        "        stream.close()\n"
+        "    except OSError:\n"
+        "        pass\n"
+        "    try:\n"
+        "        lease_path.unlink(missing_ok=True)\n"
+        "    except OSError:\n"
+        "        pass\n\n\n"
+        "def _acquire_auto_lease() -> None:\n"
+        "    global _LEASE_STATE\n"
+        "    if _LEASE_STATE is not None:\n"
+        "        return\n"
+        '    if os.environ.get("DUAL_LAYOUT_DISABLE_AUTO_LEASE") == "1":\n'
+        "        return\n"
+        "    located = _locate_published_slot()\n"
+        "    if located is None:\n"
+        "        return\n"
+        "    runtime_root, slot_dir, slot_id = located\n"
+        "    ops_path = runtime_root / _OPS_LOCK_NAME\n"
+        "    if _is_link(ops_path):\n"
+        "        return\n"
+        "    ops_stream = None\n"
+        "    lease_stream = None\n"
+        "    lease_path = None\n"
+        "    try:\n"
+        "        ops_fd = os.open(str(ops_path), os.O_RDWR | os.O_CREAT, 0o600)\n"
+        '        ops_stream = os.fdopen(ops_fd, "r+b", buffering=0)\n'
+        "        _os_lock(ops_stream, blocking=True)\n"
+        "        if not slot_dir.is_dir() or not (slot_dir / _COMPLETE_MARKER).is_file():\n"
+        "            return\n"
+        "        leases_dir = runtime_root / _LEASES_DIR\n"
+        "        if _is_link(leases_dir):\n"
+        "            return\n"
+        "        leases_dir.mkdir(parents=True, exist_ok=True)\n"
+        '        lease_path = leases_dir / f"{slot_id}-pid-{os.getpid()}-{uuid.uuid4().hex[:8]}.lease"\n'
+        "        lfd = os.open(str(lease_path), os.O_RDWR | os.O_CREAT, 0o600)\n"
+        '        lease_stream = os.fdopen(lfd, "r+b", buffering=0)\n'
+        '        payload = (json.dumps({"schema": _LEASE_SCHEMA, "slot_id": slot_id, "pid": os.getpid()}) + "\\n").encode("utf-8")\n'
+        "        lease_stream.seek(0)\n"
+        "        lease_stream.write(payload)\n"
+        "        lease_stream.flush()\n"
+        "        os.fsync(lease_stream.fileno())\n"
+        "        _os_lock(lease_stream, blocking=False)\n"
+        "        _LEASE_STATE = (lease_stream, lease_path)\n"
+        "        atexit.register(_release_lease)\n"
+        "    except OSError:\n"
+        "        if lease_stream is not None:\n"
+        "            _os_unlock(lease_stream)\n"
+        "            try:\n"
+        "                lease_stream.close()\n"
+        "            except OSError:\n"
+        "                pass\n"
+        "        if lease_path is not None:\n"
+        "            try:\n"
+        "                lease_path.unlink(missing_ok=True)\n"
+        "            except OSError:\n"
+        "                pass\n"
+        "    finally:\n"
+        "        if ops_stream is not None:\n"
+        "            _os_unlock(ops_stream)\n"
+        "            try:\n"
+        "                ops_stream.close()\n"
+        "            except OSError:\n"
+        "                pass\n\n\n"
+        "_acquire_auto_lease()\n"
+    )
 
 
 def render_slot_runner(
@@ -452,12 +605,15 @@ def render_domain_binstubs(
     root_posix = runtime_root.as_posix()
     py_path = _default_base_python() if launcher_python is None else launcher_python
     py_posix = py_path.as_posix()
+    root_sh = shlex.quote(root_posix)
+    py_sh = shlex.quote(py_posix)
     sh_body = (
         "#!/usr/bin/env bash\n"
         f"# {command} dual-layout binstub ({SELECTION_MARKER} via locked {LAUNCHER_SCRIPT})\n"
         "set -euo pipefail\n"
-        f'root="${{{env_var}:-{root_posix}}}"\n'
-        f'py="{py_posix}"\n'
+        f"default_root={root_sh}\n"
+        f'root="${{{env_var}:-$default_root}}"\n'
+        f"py={py_sh}\n"
         'if [ ! -x "$py" ]; then py="$(command -v python3 || command -v python)"; fi\n'
         f'exec "$py" -I "$root/{LAUNCHER_SCRIPT}" "$@"\n'
     )
@@ -465,6 +621,8 @@ def render_domain_binstubs(
         return {command: sh_body}
     root_win = str(runtime_root).replace("/", "\\")
     py_win = str(py_path).replace("/", "\\")
+    root_ps1 = root_win.replace("'", "''")
+    py_ps1 = py_win.replace("'", "''")
     cmd_body = (
         "@echo off\r\n"
         "setlocal\r\n"
@@ -479,8 +637,8 @@ def render_domain_binstubs(
     ps1_body = (
         f"# {command} dual-layout binstub ({SELECTION_MARKER} via locked {LAUNCHER_SCRIPT})\n"
         "$env:PYTHONUTF8 = '1'\n"
-        f"$root = if ($env:{env_var}) {{ $env:{env_var} }} else {{ '{root_win}' }}\n"
-        f"$py = '{py_win}'\n"
+        f"$root = if ($env:{env_var}) {{ $env:{env_var} }} else {{ '{root_ps1}' }}\n"
+        f"$py = '{py_ps1}'\n"
         "if (-not (Test-Path -LiteralPath $py)) { $py = 'python' }\n"
         f"& $py -I (Join-Path $root '{LAUNCHER_SCRIPT}') @args\n"
         "exit $LASTEXITCODE\n"
@@ -538,17 +696,26 @@ def _extract_embedded_root(text: str, *, env_var: str, suffix: str) -> str | Non
         return match.group(1) if match else None
     if suffix == ".ps1":
         dual = re.search(
-            rf"\$root\s*=\s*if\s*\(\$env:{re.escape(env_var)}\)\s*\{{\s*\$env:{re.escape(env_var)}\s*\}}\s*else\s*\{{\s*'([^'\r\n]+)'\s*\}}",
+            rf"\$root\s*=\s*if\s*\(\$env:{re.escape(env_var)}\)\s*\{{\s*\$env:{re.escape(env_var)}\s*\}}\s*else\s*\{{\s*'((?:[^'\r\n]|'')+)'\s*\}}",
             text,
         )
         if dual:
-            return dual.group(1)
-        legacy = re.search(r"""(?m)^\$_root\s*=\s*(?:'([^'\r\n]+)'|"([^"\r\n]+)")\s*$""", text)
-        return (legacy.group(1) or legacy.group(2)) if legacy else None
-    dual_sh = re.search(rf'(?m)^root="\$\{{{re.escape(env_var)}:-([^"\r\n]+)\}}"', text)
+            return dual.group(1).replace("''", "'")
+        legacy = re.search(r"""(?m)^\$_root\s*=\s*(?:'((?:[^'\r\n]|'')+)'|"([^"\r\n]+)")\s*$""", text)
+        if legacy:
+            return legacy.group(1).replace("''", "'") if legacy.group(1) is not None else legacy.group(2)
+        return None
+    default_sh = re.search(r"(?m)^default_root=([^\r\n]+)\r?$", text)
+    if default_sh:
+        try:
+            parts = shlex.split(default_sh.group(1), posix=True)
+        except ValueError:
+            return None
+        return parts[0] if len(parts) == 1 else None
+    dual_sh = re.search(rf'(?m)^root="\$\{{{re.escape(env_var)}:-([^"\r\n]+)\}}"\r?$', text)
     if dual_sh:
         return dual_sh.group(1)
-    legacy_sh = re.search(r"""(?m)^_root=(?:'([^'\r\n]+)'|"([^"\r\n]+)")\s*$""", text)
+    legacy_sh = re.search(r"""(?m)^_root=(?:'([^'\r\n]+)'|"([^"\r\n]+)")\s*\r?$""", text)
     return (legacy_sh.group(1) or legacy_sh.group(2)) if legacy_sh else None
 
 

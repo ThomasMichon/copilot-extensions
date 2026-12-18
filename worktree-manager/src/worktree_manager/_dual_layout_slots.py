@@ -6,14 +6,18 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ._dual_layout_fs import check_ordinary_path, is_link_or_reparse_point, write_atomic
+from ._dual_layout_fs import (
+    COMPLETE_MARKER as COMPLETE_MARKER,
+    check_ordinary_path,
+    is_link_or_reparse_point,
+    write_atomic,
+)
 from ._dual_layout_runtime import (
     SELECTION_MARKER,
     legacy_slot_python as _legacy_slot_python,
     validate_slot_id as _validate_slot_id,
 )
 
-COMPLETE_MARKER = ".install-complete.json"
 CURRENT_MARKER = "current-version"
 ROLLBACK_MARKER = "last-known-good"
 SLOT_RECEIPT_SCHEMA = "copilot-extensions.dual-layout-slot"

@@ -40,9 +40,11 @@ from ._dual_layout_launchers import (
     host_platform as host_platform,
     is_attributable_binstub as is_attributable_binstub,
     render_domain_binstubs as render_domain_binstubs,
+    render_slot_auto_lease_module as _render_slot_auto_lease_module,
     render_slot_runner as _render_slot_runner,
     render_stable_launcher as render_stable_launcher,
 )
+from ._dual_layout_wheels import venv_site_packages as _venv_site_packages
 
 if sys.version_info >= (3, 11):
     import tomllib
@@ -170,6 +172,16 @@ def build_slot_runtime(
         local_targets,
         primary_rel=primary_rel,
         staged_closure=staged_closure,
+    )
+
+    site_packages = _venv_site_packages(venv_python, root=staging_dir)
+    write_atomic(
+        site_packages / "_dual_layout_slot_lease.py",
+        _render_slot_auto_lease_module().encode("utf-8"),
+    )
+    write_atomic(
+        site_packages / "_dual_layout_slot_lease.pth",
+        b"import _dual_layout_slot_lease\n",
     )
 
     runner_rel = ".runtime-bootstrap/run.py"

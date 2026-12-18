@@ -605,8 +605,11 @@ def replace_domain_runtime(
     if not published:
         stage_name = f"stage-{base_slot_id}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
         staging = staging_root / stage_name
-        stage_lock = acquire_stage_lock(staging_root, stage_name)
-        stage_lock_path = staging_root.resolve() / f"{stage_name}.lock"
+        with runtime_operation_lock(runtime_root):
+            check_ordinary_path(staging_root, root=runtime_root)
+            staging_root.mkdir(parents=True, exist_ok=True)
+            stage_lock_path = staging_root.resolve() / f"{stage_name}.lock"
+            stage_lock = acquire_stage_lock(staging_root, stage_name)
         try:
             copy_ordinary_tree(resolved.path, staging)
             staged_deps = stage_local_dependencies(staging, resolved.local_dependencies)

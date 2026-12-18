@@ -18,6 +18,7 @@ _REPARSE_POINT_FLAG = 0x400  # Windows FILE_ATTRIBUTE_REPARSE_POINT
 _OPS_LOCK_NAME = ".runtime-ops.lock"
 _LIFECYCLE_LOCK_NAME = ".runtime-lifecycle.lock"
 LEASE_SCHEMA = "copilot-extensions.dual-layout-lease"
+COMPLETE_MARKER = ".install-complete.json"
 
 DEFAULT_IGNORE_DIRS: frozenset[str] = frozenset({
     ".git",
