@@ -6,11 +6,13 @@ import argparse
 import asyncio
 import json
 from collections.abc import AsyncIterator
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import httpx
 import pytest
+from zdd import routing
 
 from agent_dispatch import standing_next_cli as next_cli
 from agent_dispatch.queue import TaskQueue
@@ -152,6 +154,41 @@ def test_streaming_fragments_are_cancelled_at_the_absolute_deadline() -> None:
             timeout_s=0.05, transport=httpx.MockTransport(get),
         ))
     assert calls == 1 and closed
+
+
+def test_local_transport_reads_routes_without_probing_and_defers_malformed_auth(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    routes: list[Path] = []
+
+    def read_active(path: Path, *, verify_listener: bool) -> Any:
+        assert not verify_listener
+        routes.append(path)
+        return SimpleNamespace(base_url="http://coordinator.example")
+
+    monkeypatch.delenv("AGENT_BRIDGE_BASE_URL", raising=False)
+    monkeypatch.setattr(routing, "read_active_endpoint", read_active)
+    monkeypatch.setattr(next_cli, "routing_dir", lambda: tmp_path)
+    monkeypatch.setattr(next_cli, "client_control_token", lambda: "control")
+    monkeypatch.setattr(next_cli, "resolve_bridge_config_dir", lambda _: tmp_path)
+    (tmp_path / "auth.yaml").write_text("[")
+    assert next_cli._control_target(argparse.Namespace(local=True))[0].endswith(".example")
+    result = next_cli.recommend_next(
+        snapshot, next_cli._ask, task_id="original-parent",
+        repo="example/tools", model=next_cli.MODELS[0],
+    )
+    assert result["reason"] == "decision_bridge_unavailable"
+    assert routes == [tmp_path, tmp_path]
+
+
+def test_explicit_tie_defers_despite_high_probability() -> None:
+    response = choose()
+    response["answers"][0]["tied"] = True
+    result = next_cli.recommend_next(
+        snapshot, lambda _: response, task_id="original-parent",
+        repo="example/tools", model=next_cli.MODELS[0],
+    )
+    assert result["status"] == "defer" and result["selected"] is None
 
 
 def test_advisory_accepts_the_live_contract_of_the_isolated_coordinator(

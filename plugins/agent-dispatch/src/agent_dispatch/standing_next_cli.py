@@ -15,7 +15,7 @@ import httpx
 
 from .client_authority import client_authority
 from .client_errors import DispatchError
-from .config import client_control_token, client_url, shared_control_token, shared_url
+from .config import client_control_token, routing_dir, shared_control_token, shared_url
 from .core_v2.bridge_adapter import (
     _discover_bridge_connection,
     build_authorization_header,
@@ -105,7 +105,10 @@ def _ranking(response: object, options: set[str]) -> list[tuple[str, float]]:
     if not isinstance(answers, list) or len(answers) != 1 or not isinstance(answers[0], dict):
         return []
     answer = answers[0]
-    if answer.get("name") != "dispatch_target" or answer.get("kind") != "choice":
+    if (
+        answer.get("name") != "dispatch_target" or answer.get("kind") != "choice"
+        or ("tied" in answer and answer["tied"] is not False)
+    ):
         return []
     raw = answer.get("probabilities")
     if not isinstance(raw, list) or len(raw) != len(options):
@@ -210,7 +213,9 @@ async def _read_json(
 
 
 def _ask(request: dict[str, Any]) -> object:
-    url, token = _discover_bridge_connection(resolve_bridge_config_dir(None))
+    url, token = _discover_bridge_connection(
+        resolve_bridge_config_dir(None), verify_listener=False,
+    )
     return asyncio.run(_read_json(
         "POST", f"{url}/api/v1/decisions/ask-once", token=token, data=request,
     ))
@@ -224,7 +229,13 @@ def _control_target(args: argparse.Namespace) -> tuple[str, str]:
     elif authority == "central":
         url, token = shared_url(), explicit or shared_control_token()
     elif authority == "local":
-        url, token = client_url(local=True), explicit or client_control_token()
+        from zdd.routing import read_active_endpoint
+
+        endpoint = read_active_endpoint(routing_dir(), verify_listener=False)
+        url, token = (
+            endpoint.base_url if endpoint is not None else None,
+            (explicit or client_control_token()) if endpoint is not None else None,
+        )
     else:
         raise ValueError("the advisory requires a selected coordinator authority")
     if not url or not token:
