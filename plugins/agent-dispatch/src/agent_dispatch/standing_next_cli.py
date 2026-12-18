@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import math
 import time
@@ -12,7 +13,9 @@ from urllib.parse import quote
 
 import httpx
 
+from .client_authority import client_authority
 from .client_errors import DispatchError
+from .config import client_control_token, client_url, shared_control_token, shared_url
 from .core_v2.bridge_adapter import (
     _discover_bridge_connection,
     build_authorization_header,
@@ -20,7 +23,6 @@ from .core_v2.bridge_adapter import (
 )
 from .core_v2.models import BridgeAdapterError
 from .identity import canonicalize_remote
-from .loop_commands import _resolve_cli_module
 
 MODELS = ("microsoft-decision-1-1", "gpt-6-luna-decisions")
 MAX_OPTIONS = 9
@@ -29,7 +31,8 @@ MIN_MARGIN = 0.20
 MAX_AGE_S = 15.0
 MAX_BODY = 64 * 1024
 _READ_ERRORS = (
-    DispatchError, BridgeAdapterError, httpx.HTTPError, OSError, ValueError, RecursionError,
+    DispatchError, BridgeAdapterError, httpx.HTTPError, OSError, ValueError,
+    RecursionError, asyncio.TimeoutError,
 )
 
 
@@ -179,48 +182,67 @@ def recommend_next(
     return {**result, "status": "suggested", "selected": targets[top]["id"]}
 
 
-def _bounded_json(response: httpx.Response) -> object:
-    response.raise_for_status()
-    expires = time.monotonic() + 3.5
-    body = bytearray()
-    for chunk in response.iter_bytes(chunk_size=8192):
-        if time.monotonic() >= expires or len(body) + len(chunk) > MAX_BODY:
-            raise ValueError("decision preview response exceeded its read budget")
-        body.extend(chunk)
-    return json.loads(body)
+async def _read_json(
+    method: str, url: str, *, token: str | None,
+    params: dict[str, str] | None = None, data: dict[str, Any] | None = None,
+    timeout_s: float = 3.5, transport: httpx.AsyncBaseTransport | None = None,
+) -> object:
+    async def fetch() -> object:
+        headers = {"Accept-Encoding": "identity"}
+        if token:
+            headers["Authorization"] = build_authorization_header(token)
+        async with httpx.AsyncClient(
+            transport=transport or httpx.AsyncHTTPTransport(retries=0, trust_env=False),
+            timeout=timeout_s, trust_env=False, follow_redirects=False, headers=headers,
+        ) as client:
+            async with client.stream(method, url, params=params, json=data) as response:
+                response.raise_for_status()
+                if response.headers.get("Content-Encoding", "identity") != "identity":
+                    raise ValueError("decision preview needs unencoded JSON")
+                body = bytearray()
+                async for chunk in response.aiter_bytes():
+                    if len(body) + len(chunk) > MAX_BODY:
+                        raise ValueError("decision preview response exceeded its read budget")
+                    body.extend(chunk)
+                return json.loads(body)
+
+    return await asyncio.wait_for(fetch(), timeout=timeout_s)
 
 
 def _ask(request: dict[str, Any]) -> object:
     url, token = _discover_bridge_connection(resolve_bridge_config_dir(None))
-    headers = {"Authorization": build_authorization_header(token), "Accept-Encoding": "identity"}
-    with httpx.Client(
-        timeout=3.5, trust_env=False, follow_redirects=False, headers=headers,
-    ) as client:
-        with client.stream("POST", f"{url}/api/v1/decisions/ask-once", json=request) as response:
-            return _bounded_json(response)
+    return asyncio.run(_read_json(
+        "POST", f"{url}/api/v1/decisions/ask-once", token=token, data=request,
+    ))
+
+
+def _control_target(args: argparse.Namespace) -> tuple[str, str]:
+    authority = client_authority(args)
+    explicit = getattr(args, "control_token", None)
+    if authority == "pinned_url":
+        url, token = args.url, explicit
+    elif authority == "central":
+        url, token = shared_url(), explicit or shared_control_token()
+    elif authority == "local":
+        url, token = client_url(local=True), explicit or client_control_token()
+    else:
+        raise ValueError("the advisory requires a selected coordinator authority")
+    if not url or not token:
+        raise ValueError("the coordinator's control credential is required")
+    return url.rstrip("/"), token
 
 
 def run_next(args: argparse.Namespace) -> int:
-    core = _resolve_cli_module()
     try:
         if not _text(args.task_id, 128) or not (repo := canonicalize_remote(args.repo)):
             raise ValueError("an exact task and repository lane are required")
-        with core._client(
-            args, ensure=False, allow_ssh_failover=False, read_only=True, control_read=True,
-        ) as client:
-            authority = client._control_headers()
-            if not authority:
-                raise ValueError("the coordinator's control credential is required")
+        url, token = _control_target(args)
+        path = f"/standing-charters/{quote(args.task_id, safe='')}/next-candidates"
 
-            def read() -> object:
-                with client._http.stream(
-                    "GET", f"/standing-charters/{quote(args.task_id, safe='')}/next-candidates",
-                    params={"repo": repo},
-                    headers={**authority, "Accept-Encoding": "identity"}, timeout=3.5,
-                ) as response:
-                    return _bounded_json(response)
+        def read() -> object:
+            return asyncio.run(_read_json("GET", url + path, token=token, params={"repo": repo}))
 
-            result = recommend_next(read, _ask, task_id=args.task_id, repo=repo, model=args.model)
+        result = recommend_next(read, _ask, task_id=args.task_id, repo=repo, model=args.model)
     except _READ_ERRORS:
         result = {
             "advisory": True, "status": "defer", "reason": "preview_configuration_unavailable",

@@ -3,16 +3,16 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
+from collections.abc import AsyncIterator
 from types import SimpleNamespace
 from typing import Any
 
 import httpx
 import pytest
 
-from agent_dispatch import __main__ as cli
 from agent_dispatch import standing_next_cli as next_cli
-from agent_dispatch.client import DispatchClient
 from agent_dispatch.queue import TaskQueue
 from agent_dispatch.queue_common import Task
 from tests.test_standing_admission import accept
@@ -99,27 +99,24 @@ def test_cli_uses_explicit_control_and_never_starts_or_tunnels(
 ) -> None:
     methods: list[str] = []
 
-    def resolve(args: argparse.Namespace, *, read_only: bool) -> tuple[str, str]:
-        assert read_only
-        return "http://coordinator.example", "data"
+    def get(request: httpx.Request) -> httpx.Response:
+        methods.append(request.method)
+        assert request.url.host == "coordinator.example"
+        assert request.headers["Authorization"] == CONTROL["Authorization"]
+        return httpx.Response(200, json=snapshot())
 
-    def client(url: str, **kwargs: Any) -> DispatchClient:
-        def get(request: httpx.Request) -> httpx.Response:
-            methods.append(request.method)
-            assert request.headers["Authorization"] == CONTROL["Authorization"]
-            return httpx.Response(200, json=snapshot())
+    original = next_cli._read_json
 
-        return DispatchClient(url, transport=httpx.MockTransport(get), **kwargs)
+    async def instrument(method: str, url: str, **kwargs: Any) -> object:
+        return await original(method, url, transport=httpx.MockTransport(get), **kwargs)
 
-    def forbidden(_: object) -> None:
-        pytest.fail("a read-only advisory must never start or tunnel")
-
-    monkeypatch.setattr(next_cli, "_resolve_cli_module", lambda: cli)
-    monkeypatch.setattr(cli, "_resolve_client_target", resolve)
-    monkeypatch.setattr(cli, "DispatchClient", client)
-    monkeypatch.setattr(cli, "_ensure_local_coordinator", forbidden)
-    monkeypatch.setattr(cli, "_should_ssh_failover", forbidden)
-    monkeypatch.setattr(cli, "client_control_token", lambda: "control" if configured else None)
+    monkeypatch.setenv("AGENT_DISPATCH_TASK_AUTHORITY", "central")
+    monkeypatch.delenv("AGENT_DISPATCH_SHARED_TOKEN", raising=False)
+    monkeypatch.setattr(next_cli, "shared_url", lambda: "http://coordinator.example")
+    monkeypatch.setattr(
+        next_cli, "shared_control_token", lambda: "control" if configured else None,
+    )
+    monkeypatch.setattr(next_cli, "_read_json", instrument)
     monkeypatch.setattr(next_cli, "_ask", lambda _: choose())
 
     assert next_cli.run_next(argparse.Namespace(
@@ -128,6 +125,33 @@ def test_cli_uses_explicit_control_and_never_starts_or_tunnels(
     result = json.loads(capsys.readouterr().out)
     assert result["status"] == ("suggested" if configured else "defer")
     assert methods == (["GET", "GET"] if configured else [])
+
+
+def test_streaming_fragments_are_cancelled_at_the_absolute_deadline() -> None:
+    calls = 0
+    closed = False
+
+    class Trickle(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            while True:
+                yield b" "
+                await asyncio.sleep(0.001)
+
+        async def aclose(self) -> None:
+            nonlocal closed
+            closed = True
+
+    def get(_: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(200, stream=Trickle())
+
+    with pytest.raises(asyncio.TimeoutError):
+        asyncio.run(next_cli._read_json(
+            "GET", "https://coordinator.example", token=None,
+            timeout_s=0.05, transport=httpx.MockTransport(get),
+        ))
+    assert calls == 1 and closed
 
 
 def test_advisory_accepts_the_live_contract_of_the_isolated_coordinator(
