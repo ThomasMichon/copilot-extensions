@@ -52,6 +52,11 @@ invocation. Do not copy a resolved `versions/<slot>/.../python.exe` path into
 service configuration: a later Vault update can retire that slot while
 ordinary Dispatch reads continue to succeed.
 
+`-ExecutionPolicy RemoteSigned` is scoped to the helper's PowerShell process
+and lets it load the locally generated launcher without changing machine or
+user settings. It does not override Group Policy; stop if the selected
+service user's effective policy refuses the launcher.
+
 1. As the native coordinator's service user, verify that the two executable
    paths in the example resolve to the intended Windows PowerShell executable
    and installed Vault launcher. Run the same launcher prefix with

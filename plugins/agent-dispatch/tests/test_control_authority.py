@@ -69,10 +69,11 @@ def _settled(authority: ControlAuthority) -> str | None:
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows service command and PowerShell")
 def test_windows_vault_service_command_follows_stable_launcher_across_slot_change(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from agent_dispatch.install_paths import coordinator_service_environment
 
+    monkeypatch.setenv("PSExecutionPolicyPreference", "Restricted")
     example = (
         Path(__file__).resolve().parents[1]
         / "docs" / "examples" / "windows-vault-control.env.example"
