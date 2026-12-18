@@ -14,7 +14,7 @@ def attribution_project(cwd: Path) -> str | None:
 
     try:
         return metadata_project(None, cwd=cwd, require_unique=True)
-    except (OSError, ValueError, RuntimeError, YAMLError):
+    except (OSError, TypeError, ValueError, RuntimeError, YAMLError):
         return None
 
 

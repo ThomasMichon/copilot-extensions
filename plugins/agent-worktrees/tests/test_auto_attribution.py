@@ -223,6 +223,8 @@ def test_restore_or_preserve_description_repairs_omitted_and_mangled_markers() -
         ("conflicting-anchor", "no managed worktree record"),
         ("malformed-git-marker", "no managed worktree record"),
         ("anonymous-malformed-git-marker", None),
+        ("malformed-anchor", "no managed worktree record"),
+        ("anonymous-malformed-anchor", None),
         ("missing-key", "no shared identity key"),
     ],
 )
@@ -246,6 +248,10 @@ def test_gh_issue_create_binds_source_project_from_checkout(
     if mode == "conflicting-anchor":
         monkeypatch.setattr(projects_registry, "read_projects_registry", lambda *a, **k: {
             "projects": {"control-repo": {"anchor": str(tmp_path / "different-anchor")}},
+        })
+    if mode.endswith("malformed-anchor"):
+        monkeypatch.setattr(projects_registry, "read_projects_registry", lambda *a, **k: {
+            "projects": {"control-repo": {"anchor": 123}},
         })
     if mode != "explicit":
         def no_project(*args: object, **kwargs: object) -> cfg.Config:
