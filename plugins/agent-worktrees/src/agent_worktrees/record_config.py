@@ -30,6 +30,7 @@ def _mapping(path: Path) -> dict[str, Any]:
 
 def metadata_project(
     explicit: str | None, *, cwd: Path | None = None, absolute_only: bool = False,
+    require_unique: bool = False,
 ) -> str | None:
     """Resolve the metadata project from an explicit name or Git marker files."""
     if explicit:
@@ -38,6 +39,8 @@ def metadata_project(
     from .configuration_identity import registered_project_for_anchor as _reverse_lookup_project
 
     def lookup(anchor: Path) -> str | None:
+        if require_unique:
+            return _reverse_lookup_project(anchor, absolute_only=absolute_only, require_unique=True)
         if absolute_only:
             return _reverse_lookup_project(anchor, absolute_only=True)
         return _reverse_lookup_project(anchor)

@@ -656,7 +656,7 @@ function Invoke-Policy {
     } else {
         $Kernel += "Disclosure turns on who this specific contribution addresses, not on who owns the repository: a self-authored PR/issue with no other party's content or participation yet, or an inline reply to an automated review bot's own comment thread (not a PR-level review/verdict), may omit disclosure; everything else -- a comment, reply, review, or verdict on a PR, issue, or thread another party authored or participates in, including one that also engages with bot findings -- requires a prominent one-line italicized AI-assistance disclosure at the top, in every repository, public or private, including one the operator owns. "
     }
-    $Kernel += 'Every public artifact must remain persona-neutral, use first-person singular and target-repo conventions, and be scrubbed of private/internal identifiers, credentials, paths, hosts, accounts, record IDs, and private rationale; use generic placeholders. Audit the live published surface after publication. '
+    $Kernel += 'Every public artifact must remain persona-neutral, use first-person singular and target-repo conventions, and be scrubbed of private/internal identifiers, credentials, paths, hosts, accounts, private record IDs, and private rationale. Legacy worktree IDs with machine names stay private; an approved public codename with its allocation suffix may equal the stored worktree ID. Audit the live published surface after publication. '
 
     if (-not $Account) {
         $Kernel += 'Ownership for the session-start repository is unresolved; treat any contribution there as addressing another party until verified otherwise. '

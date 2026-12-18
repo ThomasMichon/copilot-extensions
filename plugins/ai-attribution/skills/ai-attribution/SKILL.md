@@ -141,6 +141,11 @@ Inspect both prose and generated/attached material for:
 - private issue links, rationale, customer/employer context, topology, logs, and
   screenshots.
 
+Remove legacy worktree IDs that encode a machine name. An approved public
+codename with its allocation suffix may equal the stored worktree ID; that
+equality is not a disclosure. Raw attribution fields, private custom names,
+and any separately private host or deployment metadata stay private.
+
 Keep the `Copilot-Session: <GUID>` commit trailer. The bare Copilot session
 GUID is pseudonymous attribution, not a credential. This does not make
 session contents, private links, or access-bearing identifiers public.

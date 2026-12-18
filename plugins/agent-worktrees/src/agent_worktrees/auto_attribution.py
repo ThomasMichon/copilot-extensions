@@ -275,10 +275,10 @@ def _find_cwd_worktree(
     if active_cfg is not None:
         proj = active_cfg.repo_name or None
     else:
-        try:
-            proj = cfg.load_config().repo_name or None
-        except Exception:
-            proj = None
+        from .record_config import metadata_project
+
+        proj = metadata_project(None, cwd=cwd, require_unique=True)
+        fallback_project = None
     seen: list[str] = []
     for cand in (proj, fallback_project):
         if cand and cand not in seen:
@@ -420,6 +420,8 @@ def resolve_source_and_agent_records(
     cwd_record, cwd_project = _find_cwd_worktree(
         resolved_cwd, config, fallback_project=target_project
     )
+    if not this_machine and cwd_project:
+        this_machine = _resolve_local_machine(_load_project_cfg(cwd_project))
 
     pr_owner, matched_pr = _find_target_pr_and_owner(
         target_project,

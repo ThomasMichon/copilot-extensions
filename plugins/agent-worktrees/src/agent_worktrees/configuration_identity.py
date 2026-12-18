@@ -10,7 +10,9 @@ if TYPE_CHECKING:
     from .config import Config
 
 
-def registered_project_for_anchor(anchor: Path, *, absolute_only: bool = False) -> str | None:
+def registered_project_for_anchor(
+    anchor: Path, *, absolute_only: bool = False, require_unique: bool = False,
+) -> str | None:
     """Resolve membership through the native readers, without CLI imports."""
     from . import config as cfg, git_ops, repos, registry_paths
     from .projects_registry import project_for_anchor, read_projects_registry
@@ -19,11 +21,13 @@ def registered_project_for_anchor(anchor: Path, *, absolute_only: bool = False) 
         anchor,
         read_projects=lambda: read_projects_registry(
             registry_paths.registry_path("projects.yaml", legacy_root=cfg.install_dir()),
+            strict=require_unique,
         ),
-        read_repos=repos.read_registry,
+        read_repos=lambda: repos.read_registry(strict=True) if require_unique else repos.read_registry(),
         platform=cfg.detect_platform,
         normalize=git_ops._normalize_wt_path,
         absolute_only=absolute_only,
+        require_unique=require_unique,
     )
 
 
