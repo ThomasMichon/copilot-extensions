@@ -213,7 +213,7 @@ second queue or automatic replay is introduced.
 ### Preview a legacy detached waiter
 
 ```text
-agent-dispatch legacy-waiter-preview <task-id> --generation <generation> --owner-ref <machine/project/worktree> --original-receipt <retained-launch.json>
+agent-dispatch --shared legacy-waiter-preview <task-id> --generation <generation> --owner-ref <machine/project/worktree> --original-receipt <retained-launch.json>
 ```
 
 This command reports Dispatch's retained waiter, recorded wake custody, and
@@ -238,12 +238,11 @@ route is read-only. It takes `owner_ref` and an optional normalized `original`
 receipt in the body, rather than a command or argv. It cannot certify current
 workspace ownership, issue a cleanup revision, attest, release a claim, replay
 a wake, or start a process. `workspace_claim: unobserved` is not an absence or
-settlement claim. The preview honors an explicitly configured coordinator
-URL. It uses configured shared credentials for the shared coordinator and
-local credentials for discovered literal loopback targets in local or legacy
-mode. Other targets and explicit local endpoint overrides require explicit
-control credentials. Legacy discovery does not probe a shared fallback, and
-preview traffic does not use ambient HTTP proxies.
+settlement claim. Target the configured shared coordinator with `--shared`,
+or name a coordinator with `--url` (or `AGENT_DISPATCH_URL` in legacy mode).
+A pinned URL other than the configured shared coordinator requires explicit
+control credentials. Preview does not discover a local endpoint, probe
+fallback listeners, or use ambient HTTP proxies.
 
 ## Explicit original-key settlement
 

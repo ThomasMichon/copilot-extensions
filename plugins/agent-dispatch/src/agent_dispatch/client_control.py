@@ -12,12 +12,11 @@ most once, on the first request that actually needs control authority.
 
 from __future__ import annotations
 
-import ipaddress
+import argparse
 import os
 import threading
 from collections.abc import Callable
 from typing import Any, cast
-from urllib.parse import urlsplit
 
 from .client_errors import DispatchError
 
@@ -46,35 +45,37 @@ def control_token_source(
     return resolve()
 
 
-def preview_control_source(
-    args: object, url: str, *, authority: str, shared_url: str | None,
-    local: Callable[[], str | None], shared: Callable[[], str | None],
-) -> ControlTokenSource:
-    """Resolve the control credential only for its configured destination."""
-    if authority == "central" or (
-        authority != "local" and shared_url and url.rstrip("/") == shared_url.rstrip("/")
-    ):
-        return control_token_source(args, shared, shared=True)
+def preview_control_target(
+    args: argparse.Namespace, *, shared_url: str | None, shared: Callable[[], str | None],
+) -> tuple[str, ControlTokenSource]:
+    """Bind preview to a named destination; never probe or guess a local listener."""
+    from .client_authority import client_authority
+    from .client_transport import validate_task_url
+    from .task_worker_cli import task_worker
+
+    if task_worker(args) is not None:
+        raise DispatchError(403, "task authority cannot request a legacy waiter preview")
+    authority = client_authority(args)
+    if authority == "central":
+        url = shared_url
+    elif authority == "pinned_url":
+        url = args.url
+    elif authority == "legacy":
+        url = os.environ.get("AGENT_DISPATCH_URL")
+    else:
+        url = None
+    if not url:
+        raise DispatchError(400, "preview requires an explicit coordinator URL or --shared")
+    try:
+        validate_task_url(url)
+    except ValueError:
+        raise DispatchError(400, "preview requires a valid HTTP coordinator URL") from None
+    if shared_url and url.rstrip("/") == shared_url.rstrip("/"):
+        return url, control_token_source(args, shared, shared=True)
     explicit = getattr(args, "control_token", None)
-    if isinstance(explicit, str) and explicit:
-        return explicit
-    has_discovery_override = bool(os.environ.get("AGENT_DISPATCH_ENDPOINT")) or (
-        authority == "legacy" and bool(os.environ.get("AGENT_DISPATCH_URL"))
-    )
-    if authority in {"local", "legacy"} and not has_discovery_override:
-        try:
-            target = urlsplit(url)
-            loopback = (
-                target.scheme in {"http", "https"} and target.username is None
-                and ipaddress.ip_address(target.hostname or "").is_loopback
-            )
-        except ValueError:
-            loopback = False
-        if loopback:
-            return control_token_source(args, local)
-    raise DispatchError(
-        403, "a nonlocal or pinned preview URL requires explicit control credentials",
-    )
+    if not isinstance(explicit, str) or not explicit:
+        raise DispatchError(403, "a pinned preview URL requires explicit control credentials")
+    return url, explicit
 
 
 class LazyControlTokenMixin:

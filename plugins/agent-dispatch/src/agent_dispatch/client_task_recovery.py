@@ -187,7 +187,14 @@ class TaskRecoveryClientMixin:
         headers = self._control_headers()
         if not headers:
             raise DispatchError(403, "preview requires configured control credentials")
-        proof = self._unwrap(self._http.get(CONTROL_READINESS_PATH, headers=headers))
+        try:
+            proof = self._unwrap(self._http.get(CONTROL_READINESS_PATH, headers=headers))
+        except DispatchError as error:
+            if error.status_code != 404:
+                raise
+            raise DispatchUpgradeRequired("running coordinator lacks control readiness") from error
+        except ValueError as error:
+            raise DispatchError(502, "coordinator returned malformed control readiness") from error
         if (
             not isinstance(proof, dict) or proof.get("schema") != CONTROL_READINESS_SCHEMA
             or proof.get("ready") is not True or proof.get("authorized") is not True

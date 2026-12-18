@@ -139,6 +139,9 @@ def _cmd_reconcile_wake(args: argparse.Namespace) -> int:
 
 
 def _cmd_legacy_waiter_preview(args: argparse.Namespace) -> int:
+    import httpx
+
+    from .client_control import preview_control_target
     from .legacy_waiter_preview import OriginalWaiterClaim, validate_subject
     from .queue_records import TaskError
 
@@ -160,7 +163,13 @@ def _cmd_legacy_waiter_preview(args: argparse.Namespace) -> int:
             print("agent-dispatch: original detached launch receipt is unavailable or invalid",
                   file=sys.stderr)
             return 2
-    with _core()._client(args, control_only=True) as client:
+    cli = _core()
+    url, control = preview_control_target(
+        args, shared_url=cli.shared_url(), shared=cli.shared_control_token,
+    )
+    with cli.DispatchClient(
+        url, token=None, control_token=control, transport=httpx.HTTPTransport(trust_env=False),
+    ) as client:
         result = client.legacy_waiter_preview(
             args.task_id, args.generation, args.owner_ref, original=original,
         )

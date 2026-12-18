@@ -142,7 +142,7 @@ def test_preview_does_not_interpret_pending_or_unqualified_settlement_as_a_recei
             assert "recorded execution custody must be verified" in result["dispatch_refusals"][0]
 
 
-@pytest.mark.parametrize("authority", ["central", "legacy", "legacy-override", "shared-override"])
+@pytest.mark.parametrize("authority", ["central", "pinned", "legacy-override", "shared-override"])
 def test_control_only_cli_uses_same_authority_for_discovery_and_preview(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
     authority: str,
@@ -150,18 +150,16 @@ def test_control_only_cli_uses_same_authority_for_discovery_and_preview(
     queue = TaskQueue(tmp_path / "tasks.db")
     task, _original = _retired(queue, armed=True)
     shared = "http://central.invalid"
-    local = "http://127.0.0.1:9847"
     override = "http://127.0.0.1:19847"
     endpoints = {
-        "central": shared, "legacy": local, "legacy-override": override, "shared-override": shared,
+        "central": shared, "pinned": override, "legacy-override": override,
+        "shared-override": shared,
     }
     expected_url = endpoints[authority]
     monkeypatch.setattr(cli, "shared_url", lambda: shared)
     if authority in {"legacy-override", "shared-override"}:
         monkeypatch.setenv("AGENT_DISPATCH_URL", expected_url + "/")
         expected_url += "/"
-    else:
-        monkeypatch.setattr(cli, "client_url", lambda **_kwargs: local)
     monkeypatch.setattr(cli, "shared_token", lambda: pytest.fail("ordinary data token fetched"))
     monkeypatch.setattr(
         cli, "has_live_local_coordinator", lambda: pytest.fail("ordinary local health probe used"),
@@ -171,8 +169,6 @@ def test_control_only_cli_uses_same_authority_for_discovery_and_preview(
         monkeypatch.setattr(
             cli, "client_control_token", lambda: pytest.fail("local control credential fetched"),
         )
-    if authority == "legacy":
-        monkeypatch.setattr(cli, "client_control_token", lambda: CONTROL_TOKEN)
     with TestClient(create_app(queue, token=TOKEN, control_token=CONTROL_TOKEN)) as server:
         authority_env = "central" if authority == "central" else ""
         monkeypatch.setenv("AGENT_DISPATCH_TASK_AUTHORITY", authority_env)
@@ -190,42 +186,38 @@ def test_control_only_cli_uses_same_authority_for_discovery_and_preview(
 
         monkeypatch.setattr(cli, "DispatchClient", client)
         if authority == "legacy-override":
-            with pytest.raises(DispatchError, match="nonlocal or pinned preview URL"):
+            with pytest.raises(DispatchError, match="pinned preview URL"):
                 _cmd_legacy_waiter_preview(Namespace(
                     task_id=task, generation=1, owner_ref=OWNER, original_receipt=None,
                 ))
         assert _cmd_legacy_waiter_preview(Namespace(
             task_id=task, generation=1, owner_ref=OWNER, original_receipt=None,
-            control_token=None if authority in {"shared-override", "legacy"} else CONTROL_TOKEN,
+            control_token=None if authority == "shared-override" else CONTROL_TOKEN,
+            url=override if authority == "pinned" else None,
         )) == 0
         with pytest.raises(DispatchError) as rejected:
             _cmd_legacy_waiter_preview(Namespace(
                 task_id=task, generation=1, owner_ref=OWNER, original_receipt=None,
                 control_token="wrong-control",
+                url=override if authority == "pinned" else None,
             ))
         assert rejected.value.status_code == 401
     assert '"execution_custody": "not_recorded"' in capsys.readouterr().out
 
 
-@pytest.mark.parametrize(
-    "local,target,overridden",
-    [
-        (False, "http://nonlocal.invalid", False), (True, "http://nonlocal.invalid", False),
-        (False, "http://127.0.0.1:19847", True), (True, "http://127.0.0.1:19847", True),
-    ],
-)
-def test_preview_never_resolves_local_credentials_for_untrusted_target(
-    monkeypatch: pytest.MonkeyPatch, local: bool, target: str, overridden: bool,
+@pytest.mark.parametrize("local", [False, True])
+def test_preview_never_discovers_or_uses_implicit_local_endpoint(
+    monkeypatch: pytest.MonkeyPatch, local: bool,
 ) -> None:
     def forbidden(*_args: Any, **_kwargs: Any) -> Any:
         pytest.fail("preview resolved credentials or opened a client for an untrusted target")
 
-    if overridden:
-        monkeypatch.setenv("AGENT_DISPATCH_ENDPOINT", target)
-    monkeypatch.setattr(cli, "client_url", lambda **_kwargs: target)
+    monkeypatch.delenv("AGENT_DISPATCH_URL", raising=False)
+    monkeypatch.setenv("AGENT_DISPATCH_ENDPOINT", "tcp://127.0.0.1:9847")
+    monkeypatch.setattr(cli, "client_url", forbidden)
     monkeypatch.setattr(cli, "client_control_token", forbidden)
     monkeypatch.setattr(cli, "DispatchClient", forbidden)
-    with pytest.raises(DispatchError, match="nonlocal or pinned preview URL"):
+    with pytest.raises(DispatchError, match="explicit coordinator URL"):
         _cmd_legacy_waiter_preview(Namespace(
             task_id="a" * 32, generation=1, owner_ref=OWNER, original_receipt=None, local=local,
         ))
@@ -281,3 +273,17 @@ def test_preview_checks_control_authorization_before_uploading_receipt(tmp_path:
         ) as client, pytest.raises(DispatchError) as rejected:
             client.legacy_waiter_preview(task, 1, OWNER, original=original.model_dump())
         assert rejected.value.status_code == 403
+
+
+@pytest.mark.parametrize(("code", "expected"), [(404, 426), (200, 502)])
+def test_preview_rejects_missing_or_malformed_control_readiness(code: int, expected: int) -> None:
+    def readiness(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET" and request.url.path == "/control-readiness"
+        return httpx.Response(code, text="not a readiness receipt")
+
+    with DispatchClient(
+        "http://testserver", control_token=CONTROL_TOKEN,
+        transport=httpx.MockTransport(readiness),
+    ) as client, pytest.raises(DispatchError) as rejected:
+        client.legacy_waiter_preview("a" * 32, 1, OWNER)
+    assert rejected.value.status_code == expected
