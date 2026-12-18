@@ -366,6 +366,20 @@ test("only unambiguous current user evidence yields monthly figures", async () =
     raw.providerQuotas.push({ ...state, quotaId: "other" });
     assert.deepEqual((await f.read()).monthly, { status: "unavailable" });
     assert.deepEqual((await f.read({ providerId: "example", quotaId: "plan" })).monthly, expected);
+    const fractional = {
+        ...state, availableQuantity: 0.2,
+        budgetMetadata: { ...state.budgetMetadata, entitlement: 0.3, consumed: 0.1 },
+        monthlyUsage: { ...state.monthlyUsage, consumedQuantity: 0.1 },
+    };
+    raw.providerQuotas = [fractional];
+    assert.deepEqual((await f.read()).monthly, { ...expected, entitlement: 0.3, consumed: 0.1 });
+    fractional.availableQuantity = 0.21;
+    assert.deepEqual((await f.read()).monthly, { status: "unavailable" });
+    raw.providerQuotas = [{ ...state, hasQuota: "false" }];
+    const invalid = await f.read();
+    assert.equal(invalid.status, "captured");
+    assert.deepEqual(invalid.monthly, { status: "unavailable" });
+    withheld(await f.read({ providerId: "example" }), "quota-projection-invalid");
     for (const patch of [
         { observedAt: stamp(-301000) }, { observedAt: stamp(60000) }, { accessState: "denied" },
         { monthlyUsage: { ...state.monthlyUsage, consumedQuantity: 1 } },

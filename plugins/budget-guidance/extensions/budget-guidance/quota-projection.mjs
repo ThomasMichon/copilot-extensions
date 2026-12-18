@@ -135,6 +135,26 @@ const monthlyFields = {
     consumedQuantity: "quantity", cycleStart: "instant", queriedAt: "instant", resetOn: "instant",
 };
 
+function projectProvider(item) {
+    if (!identifier(item.provider?.id)) throw new CaptureError("quota-projection-invalid");
+    const selected = { provider: { id: item.provider.id }, ...fields(item, providerFields) };
+    for (const [key, schema] of [
+        ["budgetMetadata", metadataFields], ["monthlyUsage", monthlyFields],
+    ]) {
+        if (item[key] !== undefined) {
+            selected[key] = item[key] === null ? null : fields(item[key], schema);
+        }
+    }
+    return selected;
+}
+
+function agreesWithBalance(available, entitlement, consumed) {
+    if (available == null) return true;
+    // Allow subtraction roundoff, never a discrepancy of a whole unit.
+    const tolerance = Math.min(1e-9, Number.EPSILON * Math.max(entitlement, consumed));
+    return Math.abs(available - (entitlement - consumed)) <= tolerance;
+}
+
 export function monthlyQuota(raw, projection, { category, providerId }, now) {
     const unavailable = { status: "unavailable" };
     const candidates = providerId === undefined
@@ -142,10 +162,16 @@ export function monthlyQuota(raw, projection, { category, providerId }, now) {
             .filter((item) => item?.compatibilityKey === category)
         : projection.providerQuotas;
     if (candidates.length !== 1) return unavailable;
-    const state = candidates[0];
+    let state;
+    try {
+        state = providerId === undefined ? projectProvider(candidates[0]) : candidates[0];
+    } catch (error) {
+        if (error instanceof CaptureError) return unavailable;
+        throw error;
+    }
     const usage = state.monthlyUsage;
     const budget = state.budgetMetadata;
-    if (!identifier(state.provider?.id) || !identifier(state.quotaId)
+    if (!identifier(state.quotaId)
         || state.acquisitionStatus !== "succeeded" || state.observationKind !== "account_snapshot"
         || state.quantityKind !== "authoritative_budget" || state.accessState !== "allowed"
         || !["available", "exhausted"].includes(state.capacityState) || state.hasQuota === false
@@ -157,7 +183,7 @@ export function monthlyQuota(raw, projection, { category, providerId }, now) {
     if (![entitlement, consumed].every((n) => scalar(n, "quantity") && n >= 0)
         || usage.consumedQuantity !== consumed
         || (state.entitledQuantity != null && state.entitledQuantity !== entitlement)
-        || (state.availableQuantity != null && state.availableQuantity !== entitlement - consumed)
+        || !agreesWithBalance(state.availableQuantity, entitlement, consumed)
         || ![state.observedAt, usage.queriedAt, usage.cycleStart, usage.resetOn]
             .every((s) => scalar(s, "instant"))
         || Date.parse(usage.resetOn) !== resetAtEpochMs || resetAtEpochMs <= now) return unavailable;
@@ -202,17 +228,7 @@ export function projectQuota(raw, { category, providerId, quotaId }) {
             object(item) && object(item.provider) && item.provider.id === providerId
             && (quotaId === undefined || item.quotaId === quotaId));
         if (candidates.length > 1) throw new CaptureError("provider-quota-ambiguous");
-        projection.providerQuotas = candidates.map((item) => {
-            const selected = { provider: { id: providerId }, ...fields(item, providerFields) };
-            for (const [key, schema] of [
-                ["budgetMetadata", metadataFields], ["monthlyUsage", monthlyFields],
-            ]) {
-                if (item[key] !== undefined) {
-                    selected[key] = item[key] === null ? null : fields(item[key], schema);
-                }
-            }
-            return selected;
-        });
+        projection.providerQuotas = candidates.map(projectProvider);
     }
     return projection;
 }
