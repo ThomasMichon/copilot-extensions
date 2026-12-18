@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from hashlib import sha256
 from typing import TYPE_CHECKING, Any, Literal
 
 from .assignment_workspace import AssignmentWorkspace
 from .queue_records import TaskError
 from .queue_standing_charters import _encoded
-from .queue_standing_recovery import recovery_binding
+from .standing_park import ParkedPairing, inspect_park
 
 if TYPE_CHECKING:
     import sqlite3
@@ -43,44 +42,18 @@ def retain_steering_event(
     Neither action contains answer fields, sends a prompt or grants a wake.
     """
 
-    def inspect(conn: sqlite3.Connection) -> tuple[Task, dict[str, Any], int, dict[str, Any]]:
-        task = queue._fetch(conn, task_id)
-        if task is None or task.kind != "standing-charter":
-            raise TaskError("operation requires a standing charter task")
-        queue._require_standing_admission_open(conn, task, queue._now(None))
-        relationship = queue._standing_relationship(conn, task, event.workspace)
-        binding: dict[str, Any] = recovery_binding(task, relationship)
-        participant = relationship.get("native_participant")
-        park = (task.standing_charter or {}).get("idle_park")
-        if (
-            task.generation != event.expected_generation
-            or task.owner_session_id != event.owner_session_id
-            or binding["accepted_materialization"]["head"]["revision"]
-            != event.expected_head_revision
-            or not isinstance(park, dict)
-            or type(park.get("version")) is not int
-            or park["version"] != 1
-            or park.get("binding") != binding
-            or type(park.get("revision")) is not int
-            or not 1 <= park["revision"] < task.standing_revision
-            or relationship["request"]["authority"] != "local"
-            or not isinstance(participant, dict)
-            or participant.get("native_session_id") != event.owner_session_id
-        ):
-            raise TaskError("standing wake requires its exact logically parked native pairing")
-        return task, binding, park["revision"], participant
+    def inspect(conn: sqlite3.Connection) -> ParkedPairing:
+        return inspect_park(
+            queue, conn, task_id, event.workspace,
+            generation=event.expected_generation, session_id=event.owner_session_id,
+            head_revision=event.expected_head_revision,
+        )
 
     with queue._connect() as conn:
         conn.execute("BEGIN")
-        task, binding, park_revision, participant = inspect(conn)
-    participant_digest = sha256(_encoded(participant).encode()).hexdigest()
-    identity = {
-        "version": 1,
-        "binding": binding,
-        "park_revision": park_revision,
-        "card_id": event.card_id,
-        "participant_digest": participant_digest,
-    }
+        observed = inspect(conn)
+    task = observed.task
+    identity = {**observed.identity(), "card_id": event.card_id}
 
     def retained_for_park(task: Task) -> dict[str, Any] | None:
         retained = (task.standing_charter or {}).get("steering_wake")
@@ -90,7 +63,7 @@ def retain_steering_event(
             if key not in {"card_id", "participant_digest"}
         ):
             return None
-        if retained.get("participant_digest") != participant_digest:
+        if retained.get("participant_digest") != identity["participant_digest"]:
             raise TaskError("standing wake retains a different original native participant")
         return retained
 
@@ -141,13 +114,10 @@ def retain_steering_event(
 
     with queue._connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        current, current_binding, current_park_revision, current_participant = inspect(conn)
-        if (current_binding, current_park_revision, current_participant) != (
-            binding,
-            park_revision,
-            participant,
-        ):
+        latest = inspect(conn)
+        if latest.identity() != observed.identity():
             raise TaskError("standing park changed during wake event observation")
+        current = latest.task
         standing = dict(current.standing_charter or {})
         retained = retained_for_park(current)
         if replay(retained):
