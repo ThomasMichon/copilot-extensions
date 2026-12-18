@@ -27,18 +27,49 @@ class SelectionState:
     rollback_slot: str | None
 
 
-def _read_legacy_marker(runtime_root: Path, marker_name: str) -> str | None:
+def _read_legacy_marker(
+    runtime_root: Path, marker_name: str, *, allow_malformed: bool = False,
+) -> str | None:
     marker = runtime_root / marker_name
     if not marker.exists() and not is_link_or_reparse_point(marker):
         return None
     check_ordinary_path(marker, root=runtime_root)
     if not marker.is_file():
-        return None
-    value = marker.read_text(encoding="utf-8").strip()
-    return _validate_slot_id(value) if value else None
+        raise ValueError(f"Legacy marker is not an ordinary file: {marker}")
+    try:
+        value = marker.read_text(encoding="utf-8").strip()
+        return _validate_slot_id(value) if value else None
+    except (UnicodeError, ValueError):
+        if allow_malformed:
+            return None
+        raise
 
 
-def read_selection(runtime_root: Path) -> SelectionState:
+def _parse_selection_text(text: str, marker: Path) -> SelectionState:
+    current: str | None = None
+    rollback: str | None = None
+    seen_current = False
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        key, sep, raw = line.partition("=")
+        if not sep or key not in {"CURRENT_SLOT", "ROLLBACK_SLOT"}:
+            raise ValueError(f"Malformed selection marker line in {marker}: {raw_line!r}")
+        value = raw.strip()
+        if key == "CURRENT_SLOT":
+            if not value:
+                raise ValueError(f"Empty CURRENT_SLOT in selection marker: {marker}")
+            current = _validate_slot_id(value)
+            seen_current = True
+        elif key == "ROLLBACK_SLOT" and value:
+            rollback = _validate_slot_id(value)
+    if not seen_current:
+        raise ValueError(f"Selection marker missing CURRENT_SLOT: {marker}")
+    return SelectionState(current_slot=current, rollback_slot=rollback)
+
+
+def read_selection(runtime_root: Path, *, allow_malformed: bool = False) -> SelectionState:
     """Read the authoritative single-file selection (falling back to legacy markers)."""
     check_ordinary_path(runtime_root)
     selection_file = runtime_root / SELECTION_MARKER
@@ -46,35 +77,50 @@ def read_selection(runtime_root: Path) -> SelectionState:
         check_ordinary_path(selection_file, root=runtime_root)
         if not selection_file.is_file():
             raise ValueError(f"Selection marker is not an ordinary file: {selection_file}")
-        current: str | None = None
-        rollback: str | None = None
-        for line in selection_file.read_text(encoding="utf-8").splitlines():
-            key, sep, raw = line.partition("=")
-            if not sep:
-                continue
-            value = raw.strip()
-            if key == "CURRENT_SLOT" and value:
-                current = _validate_slot_id(value)
-            elif key == "ROLLBACK_SLOT" and value:
-                rollback = _validate_slot_id(value)
-        return SelectionState(current_slot=current, rollback_slot=rollback)
+        try:
+            text = selection_file.read_text(encoding="utf-8")
+            return _parse_selection_text(text, selection_file)
+        except (UnicodeError, ValueError):
+            if allow_malformed:
+                return SelectionState(current_slot=None, rollback_slot=None)
+            raise
     return SelectionState(
-        current_slot=_read_legacy_marker(runtime_root, CURRENT_MARKER),
-        rollback_slot=_read_legacy_marker(runtime_root, ROLLBACK_MARKER),
+        current_slot=_read_legacy_marker(runtime_root, CURRENT_MARKER, allow_malformed=allow_malformed),
+        rollback_slot=_read_legacy_marker(runtime_root, ROLLBACK_MARKER, allow_malformed=allow_malformed),
     )
 
 
+def read_incumbent_selection(runtime_root: Path) -> SelectionState:
+    """Read incumbent selection for reuse/rollback while treating corrupt content as unavailable.
+
+    Path-safety checks (links, reparse points, non-ordinary files) still fail closed.
+    """
+    return read_selection(runtime_root, allow_malformed=True)
+
+
 def commit_selection(runtime_root: Path, current_slot: str, rollback_slot: str | None) -> None:
-    """Atomically publish active + rollback slots in ONE temp+fsync+replace file."""
+    """Atomically publish active + rollback slots and synchronize legacy selection markers."""
     _validate_slot_id(current_slot)
-    lines = [f"CURRENT_SLOT={current_slot}"]
     if rollback_slot is not None:
         _validate_slot_id(rollback_slot)
-        lines.append(f"ROLLBACK_SLOT={rollback_slot}")
-    else:
-        lines.append("ROLLBACK_SLOT=")
+    selection_path = runtime_root / SELECTION_MARKER
+    current_path = runtime_root / CURRENT_MARKER
+    rollback_path = runtime_root / ROLLBACK_MARKER
+    for marker_path in (selection_path, current_path, rollback_path):
+        check_ordinary_path(marker_path, root=runtime_root)
+        if marker_path.exists() and not marker_path.is_file():
+            raise ValueError(f"Selection marker target is not an ordinary file: {marker_path}")
+    lines = [
+        f"CURRENT_SLOT={current_slot}",
+        f"ROLLBACK_SLOT={rollback_slot or ''}",
+    ]
     payload = ("\n".join(lines) + "\n").encode("utf-8")
-    write_atomic(runtime_root / SELECTION_MARKER, payload)
+    write_atomic(selection_path, payload)
+    write_atomic(current_path, (current_slot + "\n").encode("utf-8"))
+    if rollback_slot is not None:
+        write_atomic(rollback_path, (rollback_slot + "\n").encode("utf-8"))
+    elif rollback_path.exists() and not is_link_or_reparse_point(rollback_path):
+        rollback_path.unlink(missing_ok=True)
 
 
 def validate_legacy_receipt(data: object, slot_id: str) -> dict[str, Any] | None:

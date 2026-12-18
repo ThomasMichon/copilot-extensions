@@ -180,6 +180,54 @@ def test_prose_only_guard_enforces_base_to_head_shrink_only(
     assert guard.main(["--root", str(tmp_path), "--baseline", str(baseline_path), "--base", "base-ref"]) == 0
 
 
+@pytest.mark.parametrize("with_git", [False, True])
+def test_prose_only_guard_detects_nested_manifests_and_src_inside_baselined_src(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], with_git: bool,
+) -> None:
+    guard = _load_guard()
+    (tmp_path / "plugins/legacy/src/legacy").mkdir(parents=True)
+    (tmp_path / "plugins/legacy/src/legacy/__init__.py").write_text("X = 1\n", encoding="utf-8")
+    (tmp_path / "plugins/legacy/pyproject.toml").write_text('[project]\nname = "legacy"\n', encoding="utf-8")
+    baseline_path = tmp_path / "baseline.json"
+    guard.write_baseline(baseline_path, {
+        "plugins/legacy/pyproject.toml": "pyproject",
+        "plugins/legacy/src": "src",
+    })
+    if with_git:
+        _git(tmp_path, "init")
+        _git(tmp_path, "config", "user.email", "test@example.com")
+        _git(tmp_path, "config", "user.name", "Test")
+        _git(tmp_path, "add", ".")
+        _git(tmp_path, "commit", "-m", "base")
+
+    assert guard.main(["--root", str(tmp_path), "--baseline", str(baseline_path), "--no-base"]) == 0
+
+    # Adding a nested pyproject.toml inside a baselined src/ tree MUST fail!
+    nested_manifest = tmp_path / "plugins/legacy/src/extra/pyproject.toml"
+    nested_manifest.parent.mkdir(parents=True)
+    nested_manifest.write_text('[project]\nname = "extra"\n', encoding="utf-8")
+    if with_git:
+        _git(tmp_path, "add", str(nested_manifest.relative_to(tmp_path)))
+        tracked = guard._scan_git_tracked(tmp_path)
+        assert tracked["plugins/legacy/src"] == "src"
+        assert tracked["plugins/legacy/src/extra/pyproject.toml"] == "pyproject"
+    assert guard.main(["--root", str(tmp_path), "--baseline", str(baseline_path), "--no-base"]) == 1
+    assert "plugins/legacy/src/extra/pyproject.toml" in capsys.readouterr().err
+
+    # Removing the nested manifest and adding a nested src/ inside baselined src/ MUST also fail!
+    nested_manifest.unlink()
+    nested_src_file = tmp_path / "plugins/legacy/src/extra/src/mod.py"
+    nested_src_file.parent.mkdir(parents=True)
+    nested_src_file.write_text("Y = 2\n", encoding="utf-8")
+    if with_git:
+        _git(tmp_path, "add", "-A")
+        tracked_src = guard._scan_git_tracked(tmp_path)
+        assert tracked_src["plugins/legacy/src"] == "src"
+        assert tracked_src["plugins/legacy/src/extra/src"] == "src"
+    assert guard.main(["--root", str(tmp_path), "--baseline", str(baseline_path), "--no-base"]) == 1
+    assert "plugins/legacy/src/extra/src" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize("service_dir", ["services/pr", "services/pull-requests"])
 @pytest.mark.parametrize("target_layout", ["apps/pull-requests", "plugins/agent-pull-requests"])
 def test_paired_service_references_unified_across_validators_and_materializer(

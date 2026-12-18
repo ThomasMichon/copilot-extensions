@@ -73,9 +73,6 @@ def render_slot_runner(
         "        pass\n\n\n"
         "@contextmanager\n"
         "def _keeper_lease(slot: Path):\n"
-        '    if os.environ.get("DUAL_LAYOUT_LEASE_HELD") == "1":\n'
-        "        yield None\n"
-        "        return\n"
         "    slot_id = slot.name\n"
         "    runtime_root = slot.parent.parent\n"
         "    ops_path = runtime_root / _OPS_LOCK_NAME\n"
@@ -135,12 +132,11 @@ def render_slot_runner(
         "        mod = importlib.import_module(_IMPORT_NAME)\n"
         "        if _SCRIPT_TARGET is not None:\n"
         "            _resolve_script_callable(_SCRIPT_TARGET)\n"
-        "        else:\n"
+        '        elif getattr(mod, "__path__", None) is not None:\n'
         '            main_spec = importlib.util.find_spec(f"{_IMPORT_NAME}.__main__")\n'
-        '            if main_spec is None and getattr(mod, "__path__", None) is not None:\n'
+        "            if main_spec is None:\n"
         '                raise RuntimeError(f"Executable module fallback {_IMPORT_NAME}.__main__ is missing")\n'
-        "            if main_spec is not None:\n"
-        '                importlib.import_module(f"{_IMPORT_NAME}.__main__")\n'
+        '            importlib.import_module(f"{_IMPORT_NAME}.__main__")\n'
         '        print(json.dumps({"ok": True, "slot": slot.name, "package": _PACKAGE, "version": _VERSION, "module_file": getattr(mod, "__file__", None), "script_target": _SCRIPT_TARGET}))\n'
         "        return 0\n"
         "    with _keeper_lease(slot):\n"
@@ -313,7 +309,6 @@ def render_stable_launcher(command: str) -> str:
         "            pass\n"
         "    try:\n"
         "        child_env = dict(os.environ)\n"
-        '        child_env["DUAL_LAYOUT_LEASE_HELD"] = "1"\n'
         '        child_env["PYTHONNOUSERSITE"] = "1"\n'
         '        child_env["PYTHONUTF8"] = "1"\n'
         "        proc = subprocess.run(cmd, env=child_env, check=False)\n"

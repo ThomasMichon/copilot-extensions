@@ -504,6 +504,15 @@ def try_acquire_trash_batch_lock(trash_root: Path, batch_name: str) -> tuple[Ope
     return lock, lock_path
 
 
+def release_trash_batch_lock(lock: OperationLock, lock_path: Path, batch_dir: Path) -> None:
+    """Release a cleanup batch lock and unlink its lock file once ``batch_dir`` is gone."""
+    try:
+        lock.release()
+    finally:
+        if not batch_dir.exists():
+            lock_path.unlink(missing_ok=True)
+
+
 def probe_lease_file(lease_path: Path, *, leases_root: Path) -> tuple[bool, str | None]:
     """Inspect a lease file under ``leases_root``.
 

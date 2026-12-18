@@ -83,10 +83,10 @@ def _scan_git_tracked(root: Path) -> dict[str, EntryKind]:
             continue
         if any(part in _IGNORED_DIRS for part in parts[:-1]):
             continue
-        if "src" in parts[1:-1]:
-            src_idx = parts.index("src", 1)
-            found["/".join(parts[: src_idx + 1])] = "src"
-        elif parts[-1] == "pyproject.toml":
+        for idx in range(1, len(parts) - 1):
+            if parts[idx] == "src":
+                found["/".join(parts[: idx + 1])] = "src"
+        if parts[-1] == "pyproject.toml":
             found[rel] = "pyproject"
     return found
 
@@ -107,8 +107,6 @@ def scan_plugins(root: Path) -> dict[str, EntryKind]:
             rel = entry_path.relative_to(root).as_posix()
             if dirname == "src":
                 found[rel] = "src"
-                # Do not recurse inside an already-recorded src/ tree.
-                continue
             kept.append(dirname)
         dirnames[:] = kept
         if "pyproject.toml" in filenames:

@@ -286,25 +286,38 @@ def _collect_local_install_targets(staging_dir: Path, source: object) -> list[Pa
     return targets
 
 
-def _load_installer_dependency_policy() -> Any:
-    """Load the governed ``installer_dependency_policy`` module from runtime scripts."""
+def _load_runtime_script_module(script_name: str, mod_name: str) -> Any:
+    """Load a governed runtime script module from ``runtime_scripts``."""
     scripts_dir = runtime_scripts(Path(__file__).resolve().parent, running_payload_dir)
-    policy_path = scripts_dir / "installer_dependency_policy.py"
-    if not policy_path.is_file():
-        raise RuntimeError(f"Governed installer dependency policy is unavailable: {policy_path}")
-    mod_name = "_dual_layout_installer_dependency_policy"
+    script_path = scripts_dir / script_name
+    if not script_path.is_file():
+        raise RuntimeError(f"Governed runtime script is unavailable: {script_path}")
     existing = sys.modules.get(mod_name)
     existing_file = getattr(existing, "__file__", None)
     if existing is not None and isinstance(existing_file, str):
-        if Path(existing_file).resolve() == policy_path.resolve():
+        if Path(existing_file).resolve() == script_path.resolve():
             return existing
-    spec = importlib.util.spec_from_file_location(mod_name, policy_path)
+    spec = importlib.util.spec_from_file_location(mod_name, script_path)
     if spec is None or spec.loader is None:
-        raise RuntimeError(f"Cannot load installer dependency policy from {policy_path}")
+        raise RuntimeError(f"Cannot load runtime script from {script_path}")
     module = importlib.util.module_from_spec(spec)
     sys.modules[mod_name] = module
     spec.loader.exec_module(module)
     return module
+
+
+def _load_installer_dependency_policy() -> Any:
+    """Load the governed ``installer_dependency_policy`` module from runtime scripts."""
+    return _load_runtime_script_module(
+        "installer_dependency_policy.py", "_dual_layout_installer_dependency_policy",
+    )
+
+
+def load_versioned_runtime_leases() -> Any:
+    """Load the governed ``versioned_runtime_leases`` module from runtime scripts."""
+    return _load_runtime_script_module(
+        "versioned_runtime_leases.py", "_dual_layout_versioned_runtime_leases",
+    )
 
 
 def _load_staged_closure(staging_dir: Path) -> tuple[str | None, tuple[tuple[str, Path], ...]]:

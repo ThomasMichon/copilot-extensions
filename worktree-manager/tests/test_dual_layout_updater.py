@@ -23,6 +23,7 @@ import pytest
 from worktree_manager import (
     _dual_layout_fs,
     _dual_layout_runtime,
+    _dual_layout_slots,
     core_install,
     dual_layout,
     runtime_launchers,
@@ -1355,3 +1356,399 @@ def test_prune_detaches_under_short_lock_and_deletes_outside_ops_lock(
     assert len(results) == 1
     assert r1.slot_id in results[0].removed
     assert not (runtime_root / ".cleanup-trash").exists()
+
+
+# ── Review Round 3 regressions (Findings 1–7) ────────────────────────────
+
+
+def test_child_runtime_holds_own_keeper_lease_after_parent_launcher_exits(tmp_path: Path) -> None:
+    """Round 3 Finding 1: spawned child runtime acquires its own independent keeper lease so
+    terminating the parent launcher while the child runs does NOT expose the child's slot to pruning."""
+    import json as _json
+    import signal as _signal
+    import sys as _sys
+    import time as _time
+
+    runtime_root = tmp_path / "runtime" / ".agent-dispatch"
+    bin_dir = tmp_path / "bin"
+    gate_dir = tmp_path / "gate"
+    gate_dir.mkdir()
+    child_pid_file = gate_dir / "child.pid"
+    release_file = gate_dir / "release"
+    done_file = gate_dir / "done"
+
+    v1 = tmp_path / "v1"
+    pkg = _make_package(v1, "apps/dispatch", name="agent-dispatch", version="1.0.0", marker="v1")
+    (pkg / "src" / "agent_dispatch" / "__init__.py").write_text(
+        "import os, time\nfrom pathlib import Path\n"
+        f"PID_FILE = Path({str(child_pid_file)!r})\n"
+        f"RELEASE = Path({str(release_file)!r})\n"
+        f"DONE = Path({str(done_file)!r})\n"
+        "def main() -> int:\n"
+        "    PID_FILE.write_text(str(os.getpid()), encoding='utf-8')\n"
+        "    deadline = time.monotonic() + 120.0\n"
+        "    while not RELEASE.exists() and time.monotonic() < deadline:\n"
+        "        time.sleep(0.05)\n"
+        "    assert Path(__file__).is_file(), 'child slot deleted while running'\n"
+        "    DONE.write_text('child-survived:1.0.0', encoding='utf-8')\n"
+        "    return 0\n",
+        encoding="utf-8",
+    )
+    r1 = dual_layout.replace_domain_runtime(v1, "agent-dispatch", runtime_root, bin_dir)
+
+    launcher_cmd = [_sys.executable, "-I", str(runtime_root / dual_layout.LAUNCHER_SCRIPT)]
+    parent_proc = subprocess.Popen(
+        launcher_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    child_pid: int | None = None
+    try:
+        deadline = _time.monotonic() + 30.0
+        while not child_pid_file.exists() and parent_proc.poll() is None and _time.monotonic() < deadline:
+            _time.sleep(0.05)
+        assert child_pid_file.exists(), (
+            f"child did not start: rc={parent_proc.poll()} "
+            f"err={parent_proc.stderr.read() if parent_proc.stderr else ''}"
+        )
+        child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+        assert child_pid != parent_proc.pid
+
+        # BOTH parent launcher AND child runtime hold distinct lease files for r1.slot_id.
+        # (On Windows, sys.executable inside a venv may be a venvlauncher shim whose child
+        # runs .runtime-launcher.py, so locate the parent launcher PID from its lease record.)
+        lease_files = sorted((runtime_root / dual_layout.LEASES_DIR).glob("*.lease"))
+        lease_pids = {
+            int(_json.loads(lf.read_text(encoding="utf-8"))["pid"])
+            for lf in lease_files
+        }
+        assert child_pid in lease_pids
+        parent_lease_pids = lease_pids - {child_pid}
+        assert len(parent_lease_pids) == 1, f"expected distinct parent + child leases, got {lease_pids}"
+        parent_lease_pid = next(iter(parent_lease_pids))
+
+        # Kill parent launcher abruptly while child continues running!
+        os.kill(parent_lease_pid, _signal.SIGTERM)
+        parent_proc.wait(timeout=10)
+
+        # Advance active & rollback past r1, then prune: child's own lease MUST protect r1!
+        v2, v3 = tmp_path / "v2", tmp_path / "v3"
+        _make_package(v2, "apps/dispatch", name="agent-dispatch", version="2.0.0", marker="v2")
+        _make_package(v3, "apps/dispatch", name="agent-dispatch", version="3.0.0", marker="v3")
+        dual_layout.replace_domain_runtime(v2, "agent-dispatch", runtime_root, bin_dir)
+        dual_layout.replace_domain_runtime(v3, "agent-dispatch", runtime_root, bin_dir)
+
+        cleaned = dual_layout.prune_retired_slots(runtime_root)
+        assert r1.slot_id in cleaned.retained
+        assert r1.slot.is_dir()
+        remaining_lease_pids = {
+            int(_json.loads(lf.read_text(encoding="utf-8"))["pid"])
+            for lf in (runtime_root / dual_layout.LEASES_DIR).glob("*.lease")
+        }
+        assert remaining_lease_pids == {child_pid}
+
+        # Release child and confirm it survived cleanly and exited, releasing its lease.
+        release_file.write_text("go", encoding="utf-8")
+        end_deadline = _time.monotonic() + 30.0
+        while not done_file.exists() and _time.monotonic() < end_deadline:
+            _time.sleep(0.05)
+        assert done_file.read_text(encoding="utf-8") == "child-survived:1.0.0"
+
+        # Wait briefly for child process teardown to release OS lease, then prune removes r1.
+        prune_deadline = _time.monotonic() + 15.0
+        removed = False
+        while _time.monotonic() < prune_deadline:
+            after = dual_layout.prune_retired_slots(runtime_root)
+            if r1.slot_id in after.removed:
+                removed = True
+                break
+            _time.sleep(0.1)
+        assert removed, f"expected {r1.slot_id} to be pruned after child exit"
+    finally:
+        release_file.write_text("cleanup", encoding="utf-8")
+        if parent_proc.poll() is None:
+            parent_proc.kill()
+            parent_proc.wait(timeout=10)
+        if child_pid is not None and not done_file.exists():
+            try:
+                os.kill(child_pid, _signal.SIGTERM)
+            except OSError:
+                pass
+
+
+def test_dual_layout_maintains_current_version_and_supports_dispatch_self_spawn(
+    tmp_path: Path,
+) -> None:
+    """Round 3 Finding 2: dual-layout publication maintains current-version alongside
+    current-selection (including repair and rollback), and real Dispatch procutil
+    resolve_own_runtime_python() self-spawns cleanly after install AND after upgrade."""
+    import sys as _sys
+
+    repo_root = Path(__file__).resolve().parents[2]
+    dispatch_src = repo_root / "plugins" / "agent-dispatch" / "src"
+    procutil_src = repo_root / "libs" / "agent-procutil" / "src"
+    assert (dispatch_src / "agent_dispatch" / "procutil.py").is_file()
+
+    runtime_root = tmp_path / "runtime" / ".agent-dispatch"
+    bin_dir = tmp_path / "bin"
+    v1, v2 = tmp_path / "v1", tmp_path / "v2"
+    _make_package(v1, "apps/dispatch", name="agent-dispatch", version="1.0.0", marker="dispatch-v1")
+    _make_package(v2, "apps/dispatch", name="agent-dispatch", version="2.0.0", marker="dispatch-v2")
+
+    # 1. Fresh dual-layout install populates BOTH current-selection AND current-version.
+    r1 = dual_layout.replace_domain_runtime(v1, "agent-dispatch", runtime_root, bin_dir)
+    assert (runtime_root / dual_layout.CURRENT_MARKER).read_text(encoding="utf-8").strip() == r1.slot_id
+
+    py_rel = ".venv/Scripts/python.exe" if os.name == "nt" else ".venv/bin/python"
+    v1_py = r1.slot / py_rel
+    probe_script = (
+        "import subprocess, sys\n"
+        "from pathlib import Path\n"
+        f"sys.path.insert(0, {str(dispatch_src)!r})\n"
+        f"sys.path.insert(0, {str(procutil_src)!r})\n"
+        "from agent_dispatch import procutil\n"
+        "procutil.__file__ = str(Path(sys.prefix) / 'lib' / 'agent_dispatch' / 'procutil.py')\n"
+        "selected = procutil.resolve_own_runtime_python()\n"
+        "child = subprocess.run([selected, '-I', '-c', 'import agent_dispatch; print(agent_dispatch.LAYOUT_MARKER)'], "
+        "capture_output=True, text=True, check=True)\n"
+        "print(selected + '|' + child.stdout.strip())\n"
+    )
+    out1 = subprocess.run([str(v1_py), "-I", "-c", probe_script], capture_output=True, text=True, check=True)
+    resolved1, marker1 = out1.stdout.strip().split("|", 1)
+    assert Path(resolved1).resolve() == v1_py.resolve()
+    assert marker1 == "dispatch-v1"
+
+    # 2. Upgrade to v2 updates BOTH current-selection and current-version (plus last-known-good);
+    # running resolve_own_runtime_python() inside the OLD v1 venv now self-spawns v2!
+    r2 = dual_layout.replace_domain_runtime(v2, "agent-dispatch", runtime_root, bin_dir)
+    v2_py = r2.slot / py_rel
+    assert (runtime_root / dual_layout.CURRENT_MARKER).read_text(encoding="utf-8").strip() == r2.slot_id
+    assert (runtime_root / dual_layout.ROLLBACK_MARKER).read_text(encoding="utf-8").strip() == r1.slot_id
+    out2 = subprocess.run([str(v1_py), "-I", "-c", probe_script], capture_output=True, text=True, check=True)
+    resolved2, marker2 = out2.stdout.strip().split("|", 1)
+    assert Path(resolved2).resolve() == v2_py.resolve()
+    assert marker2 == "dispatch-v2"
+
+    # 3. Even if current-version is missing, Dispatch procutil resolves via current-selection,
+    # and repair_domain_binstubs reconciles current-version cleanly.
+    (runtime_root / dual_layout.CURRENT_MARKER).unlink()
+    out3 = subprocess.run([str(v1_py), "-I", "-c", probe_script], capture_output=True, text=True, check=True)
+    resolved3, marker3 = out3.stdout.strip().split("|", 1)
+    assert Path(resolved3).resolve() == v2_py.resolve()
+    assert marker3 == "dispatch-v2"
+
+    dual_layout.repair_domain_binstubs("agent-dispatch", runtime_root, bin_dir)
+    assert (runtime_root / dual_layout.CURRENT_MARKER).read_text(encoding="utf-8").strip() == r2.slot_id
+
+    # 4. Rollback updates BOTH current-selection and current-version back to r1.
+    dual_layout.rollback_domain_runtime("agent-dispatch", runtime_root, bin_dir)
+    assert (runtime_root / dual_layout.CURRENT_MARKER).read_text(encoding="utf-8").strip() == r1.slot_id
+    assert _sys.executable  # keep import used cleanly
+
+
+def test_prune_honors_legacy_retention_leases_and_runtime_references(tmp_path: Path) -> None:
+    """Round 3 Finding 3: pruning honors legacy .retention-leases locks, durable
+    runtime-references.json pins, and fails closed on invalid reference records."""
+    vr_leases = _dual_layout_runtime.load_versioned_runtime_leases()
+    runtime_root = tmp_path / "runtime" / ".agent-dispatch"
+    versions = runtime_root / "versions"
+    for name in ("1.0.0-leased", "1.0.0-referenced", "1.0.0-unprotected", "2.0.0-current"):
+        (versions / name).mkdir(parents=True)
+        (versions / name / "sentinel.txt").write_text(name, encoding="utf-8")
+    _dual_layout_slots.commit_selection(runtime_root, "2.0.0-current", None)
+
+    # Pin 1.0.0-referenced through durable runtime-references.json.
+    vr_leases.replace_runtime_references(
+        runtime_root, "legacy/consumer", ["1.0.0-referenced"], expected=[],
+    )
+
+    # Hold a live shared legacy retention lease on 1.0.0-leased while pruning!
+    with vr_leases._kernel_lease(runtime_root, "1.0.0-leased", kind="retention", shared=True):
+        cleaned = dual_layout.prune_retired_slots(runtime_root)
+        assert "1.0.0-leased" in cleaned.retained
+        assert "1.0.0-referenced" in cleaned.retained
+        assert "2.0.0-current" in cleaned.retained
+        assert "1.0.0-unprotected" in cleaned.removed
+        assert (versions / "1.0.0-leased").is_dir()
+        assert (versions / "1.0.0-referenced").is_dir()
+        assert not (versions / "1.0.0-unprotected").exists()
+
+    # After releasing the legacy retention lease, 1.0.0-leased is pruned while 1.0.0-referenced stays.
+    cleaned2 = dual_layout.prune_retired_slots(runtime_root)
+    assert "1.0.0-leased" in cleaned2.removed
+    assert "1.0.0-referenced" in cleaned2.retained
+    assert not (versions / "1.0.0-leased").exists()
+    assert (versions / "1.0.0-referenced").is_dir()
+
+    # A pending reference transaction (or malformed runtime-references.json) MUST fail closed!
+    tx = vr_leases.begin_runtime_reference_transaction(runtime_root, "legacy/consumer")
+    with pytest.raises(ValueError, match="pending"):
+        dual_layout.prune_retired_slots(runtime_root)
+    assert (versions / "1.0.0-referenced").is_dir()
+
+    # Clearing the reference lets pruning reclaim 1.0.0-referenced cleanly.
+    vr_leases.commit_runtime_reference_transaction(
+        runtime_root,
+        "legacy/consumer",
+        tx["token"],
+        {"legacy/consumer": []},
+        expected={"legacy/consumer": ["1.0.0-referenced"]},
+    )
+    cleaned3 = dual_layout.prune_retired_slots(runtime_root)
+    assert "1.0.0-referenced" in cleaned3.removed
+    assert not (versions / "1.0.0-referenced").exists()
+
+
+def test_single_file_module_without_console_script_passes_readiness_and_runs(tmp_path: Path) -> None:
+    """Round 3 Finding 5: single-file module src/foo.py without [project.scripts] MUST pass
+    mandatory readiness (never calling find_spec('foo.__main__')) and execute via runpy."""
+    repo = tmp_path / "repo"
+    app = repo / "apps" / "singlefile"
+    (app / "src").mkdir(parents=True)
+    (app / "src" / "agent_singlefile.py").write_text(
+        'VALUE = "singlefile-ok"\n'
+        'if __name__ == "__main__":\n'
+        '    print(VALUE)\n',
+        encoding="utf-8",
+    )
+    (app / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["hatchling"]\nbuild-backend = "hatchling.build"\n'
+        '[project]\nname = "agent-singlefile"\nversion = "1.0.0"\n'
+        '[tool.hatch.build.targets.wheel]\n'
+        'only-include = ["src/agent_singlefile.py"]\n'
+        'sources = ["src"]\n',
+        encoding="utf-8",
+    )
+
+    runtime_root = tmp_path / "runtime" / ".agent-singlefile"
+    bin_dir = tmp_path / "bin"
+    res = dual_layout.replace_domain_runtime(repo, "agent-singlefile", runtime_root, bin_dir)
+    assert dual_layout.slot_is_complete(runtime_root, res.slot_id)
+    proc = _run_host_binstub(bin_dir, "agent-singlefile")
+    assert proc.returncode == 0, proc.stderr
+    assert "singlefile-ok" in proc.stdout
+
+    # Contrast: a package directory (has __path__) with neither console script nor __main__.py MUST fail!
+    pkg_repo = tmp_path / "pkg-repo"
+    pkg_app = pkg_repo / "apps" / "noentry"
+    (pkg_app / "src" / "agent_noentry").mkdir(parents=True)
+    (pkg_app / "src" / "agent_noentry" / "__init__.py").write_text("X = 1\n", encoding="utf-8")
+    (pkg_app / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["hatchling"]\nbuild-backend = "hatchling.build"\n'
+        '[project]\nname = "agent-noentry"\nversion = "1.0.0"\n'
+        '[tool.hatch.build.targets.wheel]\npackages = ["src/agent_noentry"]\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="Readiness entrypoint probe failed"):
+        dual_layout.replace_domain_runtime(
+            pkg_repo, "agent-noentry", tmp_path / "runtime" / ".agent-noentry", bin_dir,
+        )
+
+
+def test_malformed_incumbent_selection_repaired_while_symlink_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Round 3 Finding 6: ordinary malformed current-selection or legacy current-version MUST
+    be repairable by installing an intact runtime, while pruning stays conservative and
+    symlink/reparse-point markers still fail closed."""
+    runtime_root = tmp_path / "runtime" / ".agent-dispatch"
+    bin_dir = tmp_path / "bin"
+    v1, v2 = tmp_path / "v1", tmp_path / "v2"
+    _make_package(v1, "apps/dispatch", name="agent-dispatch", version="1.0.0", marker="v1")
+    _make_package(v2, "apps/dispatch", name="agent-dispatch", version="2.0.0", marker="v2")
+
+    r1 = dual_layout.replace_domain_runtime(v1, "agent-dispatch", runtime_root, bin_dir)
+
+    def _corrupt_traversal_selection() -> None:
+        (runtime_root / dual_layout.SELECTION_MARKER).write_text("CURRENT_SLOT=../broken\n", encoding="utf-8")
+
+    def _corrupt_json_selection() -> None:
+        (runtime_root / dual_layout.SELECTION_MARKER).write_text('{"broken": true}\n', encoding="utf-8")
+
+    def _corrupt_legacy_marker() -> None:
+        (runtime_root / dual_layout.SELECTION_MARKER).unlink(missing_ok=True)
+        (runtime_root / dual_layout.CURRENT_MARKER).write_text("../broken\n", encoding="utf-8")
+
+    for label, corrupt_setup in (
+        ("traversal-selection", _corrupt_traversal_selection),
+        ("corrupt-json-selection", _corrupt_json_selection),
+        ("traversal-legacy-marker", _corrupt_legacy_marker),
+    ):
+        corrupt_setup()
+        # Conservative cleanup refuses to prune while selection marker is corrupt!
+        with pytest.raises(ValueError):
+            dual_layout.prune_retired_slots(runtime_root)
+        assert r1.slot.is_dir(), f"{label}: conservative prune must not delete existing slot"
+
+        # Installing intact incoming runtime succeeds and repairs selection cleanly!
+        repaired = dual_layout.replace_domain_runtime(v2, "agent-dispatch", runtime_root, bin_dir)
+        assert repaired.previous_slot is None
+        sel = dual_layout.read_selection(runtime_root)
+        assert sel.current_slot == repaired.slot_id
+        assert (runtime_root / dual_layout.CURRENT_MARKER).read_text(encoding="utf-8").strip() == repaired.slot_id
+
+    # Path-safety check: a reparse point on current-selection MUST still fail closed!
+    sel_path = runtime_root / dual_layout.SELECTION_MARKER
+    real_lstat = Path.lstat
+
+    class _FakeReparse:
+        def __init__(self, wrapped: Any) -> None:
+            self.st_mode = wrapped.st_mode
+            self.st_file_attributes = 0x400
+
+    def fake_lstat(self: Path) -> Any:
+        st = real_lstat(self)
+        if self.absolute() == sel_path.absolute():
+            return _FakeReparse(st)
+        return st
+
+    monkeypatch.setattr(Path, "lstat", fake_lstat)
+    with pytest.raises(ValueError, match="reparse point"):
+        dual_layout.replace_domain_runtime(v2, "agent-dispatch", runtime_root, bin_dir)
+
+
+def test_prune_detach_failure_releases_batch_lock_for_same_process_adoption(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Round 3 Finding 7: an exception during detachment (e.g., Windows sharing violation
+    in replace_dir_atomic) MUST release all acquired batch locks so a later prune in the
+    same process can adopt and delete the abandoned batch cleanly."""
+    runtime_root = tmp_path / "runtime" / ".agent-dispatch"
+    versions = runtime_root / "versions"
+    for name in ("0.8.0-a", "0.9.0-b", "2.0.0-current"):
+        (versions / name).mkdir(parents=True)
+        (versions / name / "file.txt").write_text(name, encoding="utf-8")
+    _dual_layout_slots.commit_selection(runtime_root, "2.0.0-current", None)
+
+    # Also seed a pre-existing stale batch so adoption is exercised too.
+    trash_root = runtime_root / ".cleanup-trash"
+    preexisting_stale = trash_root / "batch-preexisting-stale"
+    preexisting_stale.mkdir(parents=True)
+    (preexisting_stale / "leftover.txt").write_text("stale", encoding="utf-8")
+
+    real_replace_dir = _dual_layout_fs.replace_dir_atomic
+    calls = 0
+
+    def flaky_replace_dir(src: Path, dst: Path, *, timeout: float = 3.0) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise PermissionError("simulated Windows sharing violation during detach")
+        real_replace_dir(src, dst, timeout=timeout)
+
+    monkeypatch.setattr(dual_layout, "replace_dir_atomic", flaky_replace_dir)
+    with pytest.raises(PermissionError, match="sharing violation"):
+        dual_layout.prune_retired_slots(runtime_root)
+
+    # First slot was detached into the abandoned batch; second slot remained in versions/.
+    assert not (versions / "0.8.0-a").exists()
+    assert (versions / "0.9.0-b").is_dir()
+    abandoned_batches = [p for p in trash_root.iterdir() if p.is_dir() and p != preexisting_stale]
+    assert len(abandoned_batches) == 1
+
+    # Restore replace_dir_atomic and retry pruning in the SAME process:
+    # MUST adopt and delete BOTH the abandoned batch AND preexisting stale batch cleanly!
+    monkeypatch.undo()
+    cleaned = dual_layout.prune_retired_slots(runtime_root)
+    assert "0.9.0-b" in cleaned.removed
+    assert "2.0.0-current" in cleaned.retained
+    assert not (versions / "0.9.0-b").exists()
+    assert not trash_root.exists()

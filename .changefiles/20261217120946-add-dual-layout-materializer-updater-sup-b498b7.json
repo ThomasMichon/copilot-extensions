@@ -8,6 +8,10 @@
     {
       "plugin": "agent-worktrees",
       "type": "minor"
+    },
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
     }
   ]
 }

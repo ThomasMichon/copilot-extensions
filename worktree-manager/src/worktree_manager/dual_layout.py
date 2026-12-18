@@ -32,7 +32,7 @@ import re
 import shutil
 import uuid
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -52,6 +52,7 @@ from ._dual_layout_fs import (
     is_link_or_reparse_point,
     live_leased_slots as _fs_live_leased_slots,
     open_slot_lease_locked as _fs_open_slot_lease_locked,
+    release_trash_batch_lock,
     remove_ordinary_tree,
     replace_dir_atomic,
     restore_files as _restore_launcher_targets,
@@ -70,6 +71,7 @@ from ._dual_layout_runtime import (
     build_slot_runtime,
     collect_local_dependency_closure,
     host_platform as _host_platform,
+    load_versioned_runtime_leases,
     read_package_metadata as _read_package_metadata,
     render_domain_binstubs,
     render_stable_launcher,
@@ -86,6 +88,7 @@ from ._dual_layout_slots import (
     SelectionState,
     commit_selection as _commit_selection,
     is_legacy_receipt as _is_legacy_receipt,
+    read_incumbent_selection,
     read_selection,
     read_slot_receipt,
     slot_is_complete,
@@ -395,10 +398,13 @@ def _publish_binstubs_and_selection(
     rollback_slot: str | None,
     platform_name: PlatformKind,
 ) -> tuple[Path, ...]:
-    """Establish shims and commit ``current-selection``; restore overwritten shims on pre-commit failure."""
+    """Establish shims and commit selection markers; restore overwritten targets on failure."""
     targets = [
         runtime_root / LAUNCHER_SCRIPT,
         *(bin_dir / name for name in render_domain_binstubs(command, runtime_root, platform_name=platform_name)),
+        runtime_root / SELECTION_MARKER,
+        runtime_root / CURRENT_MARKER,
+        runtime_root / ROLLBACK_MARKER,
     ]
     snapshot = _snapshot_files(targets)
     try:
@@ -417,12 +423,14 @@ def repair_domain_binstubs(
     *,
     platform_name: PlatformKind | None = None,
 ) -> tuple[Path, ...]:
-    """Write or repair ``PATH`` binstubs for a complete, selected generation under shared lock."""
+    """Write or repair ``PATH`` binstubs and reconcile selection markers under shared lock."""
     with runtime_operation_lock(runtime_root):
         selection = read_selection(runtime_root)
         if selection.current_slot is None or not slot_is_complete(runtime_root, selection.current_slot):
             raise RuntimeError(f"Cannot repair binstubs for {command}: no complete active generation")
-        return _write_binstubs(command, runtime_root, bin_dir, platform_name=platform_name)
+        written = _write_binstubs(command, runtime_root, bin_dir, platform_name=platform_name)
+        _commit_selection(runtime_root, selection.current_slot, selection.rollback_slot)
+        return written
 
 
 def _open_slot_lease_locked(runtime_root: Path, slot_id: str) -> tuple[OperationLock, Path]:
@@ -457,7 +465,7 @@ def _find_reusable_slot(
     runtime_root: Path, base_slot_id: str, source: DualLayoutSource,
 ) -> str | None:
     """Find an existing complete slot matching ``source`` (preferring the active generation)."""
-    selection = read_selection(runtime_root)
+    selection = read_incumbent_selection(runtime_root)
     candidates: list[str] = []
     if selection.current_slot is not None and (
         selection.current_slot == base_slot_id
@@ -571,7 +579,7 @@ def replace_domain_runtime(
             if reuse_ready:
                 with runtime_operation_lock(runtime_root):
                     if slot_matches_source(runtime_root, reuse_slot_id, resolved):
-                        selection = read_selection(runtime_root)
+                        selection = read_incumbent_selection(runtime_root)
                         previous = selection.current_slot
                         next_rollback = _select_next_rollback(runtime_root, selection, reuse_slot_id)
                         binstubs = _publish_binstubs_and_selection(
@@ -647,7 +655,7 @@ def replace_domain_runtime(
                     (json.dumps(receipt, indent=2, sort_keys=True) + "\n").encode("utf-8"),
                 )
                 replace_dir_atomic(staging, slot)
-                selection = read_selection(runtime_root)
+                selection = read_incumbent_selection(runtime_root)
                 previous = selection.current_slot
                 next_rollback = _select_next_rollback(runtime_root, selection, slot_id)
                 binstubs = _publish_binstubs_and_selection(
@@ -778,102 +786,127 @@ def prune_retired_slots(runtime_root: Path) -> CleanupResult:
     retained: list[str] = []
     detached_targets: list[tuple[str, Path]] = []
     batch_dir: Path | None = None
-    batch_lock: OperationLock | None = None
-    batch_lock_path: Path | None = None
-    stale_batches: list[tuple[Path, OperationLock, Path]] = []
+    stale_batches: list[Path] = []
+    vr_leases = load_versioned_runtime_leases()
 
-    with runtime_operation_lock(runtime_root):
-        versions_dir = runtime_root / "versions"
-        staging_root = runtime_root / STAGING_DIR
-        for root_dir in (versions_dir, staging_root, trash_root):
-            if root_dir.exists() or is_link_or_reparse_point(root_dir):
-                check_ordinary_path(root_dir, root=runtime_root)
-                if not root_dir.is_dir():
-                    raise ValueError(f"Prune root is not an ordinary directory: {root_dir}")
-
-        protected = _fs_live_leased_slots(runtime_root, leases_dir_name=LEASES_DIR)
-        selection = read_selection(runtime_root)
-        if selection.current_slot is not None:
-            protected.add(selection.current_slot)
-        if selection.rollback_slot is not None:
-            protected.add(selection.rollback_slot)
-
-        to_detach: list[tuple[str, Path, Path | None]] = []
-        if versions_dir.is_dir():
-            for entry in sorted(versions_dir.iterdir()):
-                check_ordinary_path(entry, root=versions_dir)
-                if entry.name in protected:
-                    retained.append(entry.name)
-                    continue
-                if entry.is_dir():
-                    to_detach.append((entry.name, entry, None))
-
-        if staging_root.is_dir():
-            for entry in sorted(staging_root.iterdir()):
-                check_ordinary_path(entry, root=staging_root)
-                if entry.name.endswith(".lock"):
-                    stage_name = entry.name.removesuffix(".lock")
-                    if stage_lock_is_active(staging_root, stage_name):
-                        continue
-                    if not (staging_root / stage_name).exists():
-                        entry.unlink(missing_ok=True)
-                    continue
-                if stage_lock_is_active(staging_root, entry.name):
-                    retained.append(entry.name)
-                    continue
-                if entry.is_dir():
-                    to_detach.append((entry.name, entry, staging_root / f"{entry.name}.lock"))
-
-        if to_detach:
+    with ExitStack() as lock_stack:
+        def _ensure_batch_dir() -> Path:
+            nonlocal batch_dir
+            if batch_dir is not None:
+                return batch_dir
             batch_name = f"batch-{os.getpid()}-{uuid.uuid4().hex[:8]}"
             acquired = try_acquire_trash_batch_lock(trash_root, batch_name)
             if acquired is None:
                 raise RuntimeError(f"Failed to acquire cleanup batch lock: {batch_name}")
-            batch_lock, batch_lock_path = acquired
-            batch_dir = trash_root / batch_name
-            batch_dir.mkdir(parents=True, exist_ok=False)
-            for idx, (orig_name, entry_path, stage_lock_file) in enumerate(to_detach):
-                detached_path = batch_dir / f"{idx}-{orig_name}"
-                replace_dir_atomic(entry_path, detached_path, timeout=0.05)
-                if stage_lock_file is not None:
-                    stage_lock_file.unlink(missing_ok=True)
-                detached_targets.append((orig_name, detached_path))
+            b_lock, b_lock_path = acquired
+            candidate_dir = trash_root / batch_name
+            lock_stack.callback(release_trash_batch_lock, b_lock, b_lock_path, candidate_dir)
+            candidate_dir.mkdir(parents=True, exist_ok=False)
+            batch_dir = candidate_dir
+            return batch_dir
 
-        if trash_root.is_dir():
-            for entry in sorted(trash_root.iterdir()):
-                check_ordinary_path(entry, root=trash_root)
-                if entry.name.endswith(".lock"):
-                    stale_name = entry.name.removesuffix(".lock")
-                    if not (trash_root / stale_name).exists():
-                        probe = try_acquire_trash_batch_lock(trash_root, stale_name)
-                        if probe is not None:
-                            probe[0].release()
-                            probe[1].unlink(missing_ok=True)
-                    continue
-                if batch_dir is not None and entry == batch_dir:
-                    continue
-                if entry.is_dir():
-                    adopted = try_acquire_trash_batch_lock(trash_root, entry.name)
-                    if adopted is not None:
-                        stale_batches.append((entry, adopted[0], adopted[1]))
+        with runtime_operation_lock(runtime_root):
+            versions_dir = runtime_root / "versions"
+            staging_root = runtime_root / STAGING_DIR
+            for root_dir in (versions_dir, staging_root, trash_root):
+                if root_dir.exists() or is_link_or_reparse_point(root_dir):
+                    check_ordinary_path(root_dir, root=runtime_root)
+                    if not root_dir.is_dir():
+                        raise ValueError(f"Prune root is not an ordinary directory: {root_dir}")
 
-    removed: list[str] = []
-    if batch_dir is not None and batch_lock is not None and batch_lock_path is not None:
-        try:
+            protected = _fs_live_leased_slots(runtime_root, leases_dir_name=LEASES_DIR)
+            selection = read_selection(runtime_root)
+            if selection.current_slot is not None:
+                protected.add(selection.current_slot)
+            if selection.rollback_slot is not None:
+                protected.add(selection.rollback_slot)
+            references = vr_leases.read_runtime_references(runtime_root)
+            protected_lower = {slot.lower() for slot in protected} | {
+                slot.lower() for slots in references.values() for slot in slots
+            }
+
+            detach_idx = 0
+            if versions_dir.is_dir():
+                for entry in sorted(versions_dir.iterdir()):
+                    check_ordinary_path(entry, root=versions_dir)
+                    if not entry.is_dir():
+                        continue
+                    if (
+                        entry.name in protected
+                        or entry.name.lower() in protected_lower
+                        or not _SLOT_ID_RE.fullmatch(entry.name)
+                        or entry.name.endswith(".")
+                    ):
+                        retained.append(entry.name)
+                        continue
+                    with vr_leases._cleanup_lease(runtime_root, entry.name) as admitted:
+                        if not admitted:
+                            retained.append(entry.name)
+                            continue
+                        live_refs = vr_leases.read_runtime_references(runtime_root)
+                        live_ref_lower = {
+                            slot.lower() for slots in live_refs.values() for slot in slots
+                        }
+                        if entry.name.lower() in live_ref_lower:
+                            retained.append(entry.name)
+                            continue
+                        target_batch = _ensure_batch_dir()
+                        detached_path = target_batch / f"{detach_idx}-{entry.name}"
+                        detach_idx += 1
+                        replace_dir_atomic(entry, detached_path, timeout=0.05)
+                        detached_targets.append((entry.name, detached_path))
+
+            if staging_root.is_dir():
+                for entry in sorted(staging_root.iterdir()):
+                    check_ordinary_path(entry, root=staging_root)
+                    if entry.name.endswith(".lock"):
+                        stage_name = entry.name.removesuffix(".lock")
+                        if stage_lock_is_active(staging_root, stage_name):
+                            continue
+                        if not (staging_root / stage_name).exists():
+                            entry.unlink(missing_ok=True)
+                        continue
+                    if stage_lock_is_active(staging_root, entry.name):
+                        retained.append(entry.name)
+                        continue
+                    if entry.is_dir():
+                        target_batch = _ensure_batch_dir()
+                        detached_path = target_batch / f"{detach_idx}-{entry.name}"
+                        detach_idx += 1
+                        replace_dir_atomic(entry, detached_path, timeout=0.05)
+                        (staging_root / f"{entry.name}.lock").unlink(missing_ok=True)
+                        detached_targets.append((entry.name, detached_path))
+
+            if trash_root.is_dir():
+                for entry in sorted(trash_root.iterdir()):
+                    check_ordinary_path(entry, root=trash_root)
+                    if entry.name.endswith(".lock"):
+                        stale_name = entry.name.removesuffix(".lock")
+                        if not (trash_root / stale_name).exists():
+                            probe = try_acquire_trash_batch_lock(trash_root, stale_name)
+                            if probe is not None:
+                                probe[0].release()
+                                probe[1].unlink(missing_ok=True)
+                        continue
+                    if batch_dir is not None and entry == batch_dir:
+                        continue
+                    if entry.is_dir():
+                        adopted = try_acquire_trash_batch_lock(trash_root, entry.name)
+                        if adopted is not None:
+                            lock_stack.callback(
+                                release_trash_batch_lock, adopted[0], adopted[1], entry,
+                            )
+                            stale_batches.append(entry)
+
+        removed: list[str] = []
+        if batch_dir is not None:
             for orig_name, detached_path in detached_targets:
                 remove_ordinary_tree(detached_path, root=batch_dir)
                 removed.append(orig_name)
             remove_ordinary_tree(batch_dir, root=trash_root)
-        finally:
-            batch_lock.release()
-            batch_lock_path.unlink(missing_ok=True)
 
-    for stale_dir, stale_lock, stale_lock_path in stale_batches:
-        try:
+        for stale_dir in stale_batches:
             remove_ordinary_tree(stale_dir, root=trash_root)
-        finally:
-            stale_lock.release()
-            stale_lock_path.unlink(missing_ok=True)
 
     if trash_root.is_dir():
         try:
