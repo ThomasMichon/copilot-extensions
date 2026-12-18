@@ -166,7 +166,18 @@ def collect_local_dependency_closure(
                 visited.add(cand_resolved)
                 if is_pkg:
                     queue.append(cand_resolved)
-                if is_whl or (cand_resolved != pkg_resolved and pkg_resolved not in cand_resolved.parents):
+                is_ignored_in_pkg = (
+                    pkg_resolved in cand_resolved.parents
+                    and any(
+                        part in DEFAULT_IGNORE_DIRS or part.endswith(".egg-info")
+                        for part in cand_resolved.relative_to(pkg_resolved).parts
+                    )
+                )
+                if (
+                    is_whl
+                    or is_ignored_in_pkg
+                    or (cand_resolved != pkg_resolved and pkg_resolved not in cand_resolved.parents)
+                ):
                     rel_key = cand_resolved.relative_to(boundary_resolved).as_posix()
                     external[rel_key] = cand_resolved
 

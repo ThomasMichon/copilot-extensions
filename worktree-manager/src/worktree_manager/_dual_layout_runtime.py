@@ -535,7 +535,11 @@ def verify_legacy_slot_readiness(
 
     host_is_win = host_platform() == "win32"
     py_matches_host = (py_exe.suffix.lower() == ".exe") == host_is_win
-    use_win_layout = host_is_win if py_matches_host else (platform_name == "win32")
+    if not py_matches_host:
+        raise RuntimeError(
+            f"Legacy rollback slot interpreter {py_exe} is incompatible with host platform {host_platform()!r}"
+        )
+    use_win_layout = host_is_win
 
     mode = "bootstrap" if use_bootstrap else "module"
     probe_py = py_exe

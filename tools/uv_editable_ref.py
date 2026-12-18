@@ -111,7 +111,9 @@ def _is_link_or_reparse_point(path: Path) -> bool:
     )
 
 
-def resolve_dual_layout_consumer(root: Path, identifier: str) -> Path | None:
+def resolve_dual_layout_consumer(
+    root: Path, identifier: str, *, skip_published_apps: bool = False,
+) -> Path | None:
     """Locate a runtime consumer under ``root`` preferring ``apps/<domain>`` over ``plugins/<name>``."""
     if not isinstance(identifier, str) or not _DOMAIN_IDENTIFIER_RE.fullmatch(identifier):
         return None
@@ -136,9 +138,14 @@ def resolve_dual_layout_consumer(root: Path, identifier: str) -> Path | None:
         candidate = root / rel
         if candidate not in candidates:
             candidates.append(candidate)
+    apps_dir = root / "apps"
     for candidate in candidates:
         if _is_link_or_reparse_point(candidate) or _is_link_or_reparse_point(candidate.parent):
             continue
+        if skip_published_apps and candidate.parent == apps_dir:
+            published_marker = candidate / "runtime-source.json"
+            if published_marker.exists() or published_marker.is_symlink():
+                continue
         manifest = candidate / "pyproject.toml"
         if not _is_link_or_reparse_point(manifest) and manifest.is_file():
             return candidate

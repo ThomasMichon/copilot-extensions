@@ -841,6 +841,56 @@ def test_prose_only_guard_rejects_self_referential_and_cyclic_packaged_asset_src
     assert guard.main(["--root", str(tmp_path), "--baseline", str(baseline_path), "--no-base"]) == 0
 
 
+def test_prepare_runtime_source_skips_published_main_app_and_falls_back_to_raw_plugin(
+    tmp_path: Path,
+) -> None:
+    """On a promoted main snapshot carrying BOTH a generated published `apps/agent-dispatch`
+    (with `runtime-source.json`) AND raw `plugins/agent-dispatch`, prepare_runtime_source
+    MUST skip the published app and materialize the raw plugin cleanly."""
+    snapshot = tmp_path / "promoted-main"
+    shutil.copytree(
+        REPO / "libs/installer-engine",
+        snapshot / "libs/installer-engine",
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "tests"),
+    )
+    shutil.copytree(
+        REPO / "libs/agent-procutil/src/agent_procutil",
+        snapshot / "libs/agent-procutil/src/agent_procutil",
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "tests"),
+    )
+    # Generated published application under apps/agent-dispatch (with reserved runtime-source.json).
+    published_app = snapshot / "apps/agent-dispatch"
+    (published_app / "src/agent_dispatch").mkdir(parents=True)
+    (published_app / "src/agent_dispatch/__init__.py").write_text("PUBLISHED = True\n", encoding="utf-8")
+    (published_app / "pyproject.toml").write_text(
+        '[project]\nname = "agent-dispatch"\nversion = "1.0.0"\n', encoding="utf-8",
+    )
+    (published_app / "runtime-source.json").write_text('{"schema": 1}\n', encoding="utf-8")
+
+    # Raw plugin consumer under plugins/agent-dispatch (no runtime-source.json).
+    raw_plugin = snapshot / "plugins/agent-dispatch"
+    (raw_plugin / "src/agent_dispatch").mkdir(parents=True)
+    (raw_plugin / "src/agent_dispatch/__init__.py").write_text("RAW_PLUGIN = True\n", encoding="utf-8")
+    (raw_plugin / "pyproject.toml").write_text(
+        '[project]\nname = "agent-dispatch"\nversion = "1.0.0"\n', encoding="utf-8",
+    )
+    (raw_plugin / "scripts").mkdir(parents=True)
+    (raw_plugin / "scripts/install.ps1").write_text(
+        ". (Join-Path $PSScriptRoot '..\\..\\..\\libs\\installer-engine\\installer-engine.ps1')\n",
+        encoding="utf-8",
+    )
+    (raw_plugin / "scripts/install.sh").write_text(
+        '. "$SCRIPT_DIR/../../../libs/installer-engine/installer-engine.sh"\n',
+        encoding="utf-8",
+    )
+
+    prepared = tmp_path / "prepared-dispatch"
+    prs._materialize(snapshot, "agent-dispatch", prepared)
+    assert "RAW_PLUGIN = True" in (prepared / "src/agent_dispatch/__init__.py").read_text(encoding="utf-8")
+    assert not (prepared / "runtime-source.json").exists()
+
+
+
 
 
 

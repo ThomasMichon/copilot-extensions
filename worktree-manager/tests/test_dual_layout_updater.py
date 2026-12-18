@@ -1883,7 +1883,8 @@ def test_legacy_retained_bootstrap_holds_retention_lease_after_parent_launcher_e
     assert spec is not None and spec.loader is not None
     launcher_mod = _importlib_util.module_from_spec(spec)
     spec.loader.exec_module(launcher_mod)
-    resolved_cmd = launcher_mod._resolve_slot_command(legacy_slot, ["--flag"])
+    resolved_cmd, resolved_env = launcher_mod._resolve_slot_command(legacy_slot, ["--flag"])
+    assert resolved_env == {}
     assert resolved_cmd[1:4] == ["-I", "-S", "-B"]
     assert Path(resolved_cmd[6]).resolve() == (legacy_slot / ".runtime-bootstrap" / "runtime_launcher.py").resolve()
     assert resolved_cmd[7:] == ["-m", "agent_dispatch", "--flag"]
@@ -5805,6 +5806,112 @@ def test_conditional_platform_and_try_import_bindings_pass_replacement_and_legac
     rolled_try = dual_layout.rollback_domain_runtime("agent-dispatch", rt_b, bin_b)
     assert rolled_try.restored_slot == legacy_slot_id
     assert not sentinel.exists()
+
+
+# ── Review Round 18 regressions (Findings 2–3) ───────────────────────────
+
+
+def test_in_package_build_dir_dependency_retained_in_closure_digest_and_frozen_staging(
+    tmp_path: Path,
+) -> None:
+    """Round 18 Finding 2: an explicit local directory dependency under an ignored directory
+    such as `build/helper` inside the primary package MUST be retained in the dependency closure,
+    included in `source_digest`, and installed during frozen staging."""
+    repo = tmp_path / "repo-build-dir-dep"
+    app = repo / "apps" / "dispatch"
+    helper_dir = app / "build" / "helper"
+    (helper_dir / "src" / "build_helper_pkg").mkdir(parents=True)
+    (helper_dir / "src" / "build_helper_pkg" / "__init__.py").write_text(
+        'HELPER_TAG = "build-helper-v1"\n', encoding="utf-8",
+    )
+    (helper_dir / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["hatchling"]\nbuild-backend = "hatchling.build"\n'
+        '[project]\nname = "build-helper-pkg"\nversion = "0.1.0"\n'
+        '[tool.hatch.build.targets.wheel]\npackages = ["src/build_helper_pkg"]\n',
+        encoding="utf-8",
+    )
+
+    (app / "src" / "agent_dispatch").mkdir(parents=True)
+    (app / "src" / "agent_dispatch" / "__init__.py").write_text(
+        "import build_helper_pkg\n"
+        "def main() -> int:\n"
+        '    print(f"build-dep:{build_helper_pkg.HELPER_TAG}")\n'
+        "    return 0\n",
+        encoding="utf-8",
+    )
+    (app / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["hatchling"]\nbuild-backend = "hatchling.build"\n'
+        '[project]\nname = "agent-dispatch"\nversion = "1.0.0"\n'
+        'dependencies = ["build-helper-pkg"]\n'
+        '[project.scripts]\nagent-dispatch = "agent_dispatch:main"\n'
+        "[tool.uv.sources]\n"
+        'build-helper-pkg = { path = "build/helper", editable = true }\n'
+        '[tool.hatch.build.targets.wheel]\npackages = ["src/agent_dispatch"]\n',
+        encoding="utf-8",
+    )
+
+    rt = tmp_path / "rt" / ".agent-dispatch"
+    bin_dir = tmp_path / "bin"
+    res1 = dual_layout.replace_domain_runtime(repo, "agent-dispatch", rt, bin_dir)
+    assert dual_layout.slot_is_complete(rt, res1.slot_id)
+    proc1 = _run_host_binstub(bin_dir, "agent-dispatch")
+    assert proc1.returncode == 0, proc1.stderr
+    assert "build-dep:build-helper-v1" in proc1.stdout
+
+    # Mutating build/helper MUST change source_digest and build a distinct slot!
+    (helper_dir / "src" / "build_helper_pkg" / "__init__.py").write_text(
+        'HELPER_TAG = "build-helper-v2"\n', encoding="utf-8",
+    )
+    res2 = dual_layout.replace_domain_runtime(repo, "agent-dispatch", rt, bin_dir)
+    assert res2.source_digest != res1.source_digest
+    assert res2.slot_id != res1.slot_id
+    proc2 = _run_host_binstub(bin_dir, "agent-dispatch")
+    assert proc2.returncode == 0, proc2.stderr
+    assert "build-dep:build-helper-v2" in proc2.stdout
+
+
+def test_legacy_rollback_rejects_foreign_os_interpreter_slot(tmp_path: Path) -> None:
+    """Round 18 Finding 3: a legacy slot containing ONLY a foreign-OS interpreter
+    (`bin/python` on Windows or `Scripts/python.exe` on POSIX) MUST be rejected by
+    rollback readiness instead of publishing an unlaunchable generation."""
+    import hashlib as _hashlib
+    import json as _json
+
+    runtime_root = tmp_path / "runtime" / ".agent-dispatch"
+    bin_dir = tmp_path / "bin"
+    legacy_slot_id = "1.0.0"
+    legacy_slot = runtime_root / "versions" / legacy_slot_id
+
+    # Create ONLY the opposite-OS interpreter inside the legacy slot.
+    foreign_py = (
+        legacy_slot / ".venv" / "bin" / "python"
+        if os.name == "nt"
+        else legacy_slot / ".venv" / "Scripts" / "python.exe"
+    )
+    foreign_py.parent.mkdir(parents=True)
+    foreign_py.write_bytes(b"#!/bin/sh\n" if os.name == "nt" else b"MZ\x00\x00")
+    (legacy_slot / dual_layout.COMPLETE_MARKER).write_text(
+        _json.dumps({
+            "version": legacy_slot_id,
+            "completed_at": "2026-01-01T00:00:00Z",
+            "pid": os.getpid(),
+            "payload_hash": _hashlib.sha256(b"foreign-legacy").hexdigest(),
+        }),
+        encoding="utf-8",
+    )
+    (runtime_root / dual_layout.CURRENT_MARKER).write_text(f"{legacy_slot_id}\n", encoding="utf-8")
+
+    # Upgrade to a healthy v2 so the foreign legacy slot becomes the rollback anchor.
+    v2_src = tmp_path / "v2"
+    _make_package(v2_src, "apps/dispatch", name="agent-dispatch", version="2.0.0", marker="v2-ok")
+    r2 = dual_layout.replace_domain_runtime(v2_src, "agent-dispatch", runtime_root, bin_dir)
+    assert dual_layout.read_selection(runtime_root).rollback_slot == legacy_slot_id
+
+    # Rollback MUST reject the foreign-OS interpreter and keep r2 active!
+    with pytest.raises(RuntimeError, match="incompatible with host platform"):
+        dual_layout.rollback_domain_runtime("agent-dispatch", runtime_root, bin_dir)
+    assert dual_layout.read_selection(runtime_root).current_slot == r2.slot_id
+
 
 
 
