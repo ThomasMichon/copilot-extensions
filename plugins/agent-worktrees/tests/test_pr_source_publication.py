@@ -162,10 +162,20 @@ def test_final_local_admission_rechecks_source_and_caller_after_transport_prepar
 def test_real_pre_push_refusal_preserves_remote(publication):
     p = publication
     hook = p.workspace / ".git" / "hooks" / "pre-push"
-    hook.write_text("#!/bin/sh\necho 'source hook refused' >&2\nexit 1\n", encoding="utf-8")
+    hook.write_text(
+        "#!/bin/sh\necho 'source hook refused'\necho 'advisory on stderr' >&2\n"
+        "echo 'Authorization: Basic fixture-basic' >&2\nexit 1\n",
+        encoding="utf-8",
+    )
     hook.chmod(0o700)
     result = publish(p)
     assert not result["ok"] and "source hook refused" in result["error"]
+    assert "advisory on stderr" in result["error"]
+    assert result["diagnostics"]["stdout"] == "source hook refused"
+    assert "advisory on stderr" in result["diagnostics"]["stderr"]
+    assert result["diagnostics"]["returncode"] == 1
+    assert "fixture-basic" not in repr(result)
+    assert result["publication_state"] == "unknown"
     assert not remote_head(p)
 
 

@@ -1,0 +1,72 @@
+"""Bounded, redacted diagnostics for an unsuccessful source publication."""
+
+from __future__ import annotations
+
+import re
+from typing import Protocol
+
+
+class PushFailure(Protocol):
+    """Transport result whose exit status is unknown before Git execution."""
+
+    stdout: str
+    stderr: str
+    returncode: int | None
+
+
+_LIMIT = 4096
+_ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
+_CONTROLS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
+_SENSITIVE_LINE = re.compile(
+    r"""(?ix)
+    \b(?:http\.[^\s=]*extraheader|credential[._-]helper|
+       [\w.-]*(?:authorization|cookie|password|passwd|token|secret|api[_-]?key)[\w.-]*|
+       signature|sig)["']?\s*[:=]
+    """
+)
+_URL = re.compile(r"""(?i)\b[a-z][a-z0-9+.-]*://[^\s<>'"]+""")
+_CREDENTIAL = re.compile(
+    r"(?i)\b(?:bearer|basic)\s+\S+|"
+    r"\b(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]+|"
+    r"[A-Za-z0-9_./+~=-]{32,}"
+)
+
+
+def _stream(text: str) -> tuple[str, bool]:
+    text = _CONTROLS.sub("", _ANSI.sub("", text.replace("\r\n", "\n").replace("\r", "\n")))
+    lines = []
+    folded = private_key = False
+    for line in text.splitlines():
+        if "-----BEGIN " in line and "PRIVATE KEY-----" in line:
+            private_key = True
+        sensitive = private_key or bool(_SENSITIVE_LINE.search(line))
+        continuation = folded and bool(line[:1].isspace())
+        lines.append("[REDACTED]" if sensitive or continuation else line)
+        folded = sensitive or continuation
+        if "-----END " in line and "PRIVATE KEY-----" in line:
+            private_key = False
+    safe = _CREDENTIAL.sub("[REDACTED]", _URL.sub("[REDACTED URL]", "\n".join(lines))).strip()
+    truncated = len(safe) > _LIMIT
+    if truncated:
+        marker = "\n[... truncated ...]\n"
+        half = (_LIMIT - len(marker)) // 2
+        safe = safe[:half] + marker + safe[-half:]
+    return safe, truncated
+
+
+def source_push_failure(pushed: PushFailure) -> dict[str, object]:
+    """Keep both streams, redacting before truncation and legacy error rendering."""
+    stdout, stdout_truncated = _stream(pushed.stdout)
+    stderr, stderr_truncated = _stream(pushed.stderr)
+    detail = "\n".join(
+        f"git ({name}): {value}" for name, value in (("stdout", stdout), ("stderr", stderr)) if value
+    )
+    return {
+        "error": detail or "Source push failed",
+        "diagnostics": {
+            "schema": "agent-worktrees.source-push-diagnostics", "version": 1,
+            "stage": "push", "returncode": pushed.returncode,
+            "stdout": stdout, "stderr": stderr,
+            "stdout_truncated": stdout_truncated, "stderr_truncated": stderr_truncated,
+        },
+    }
