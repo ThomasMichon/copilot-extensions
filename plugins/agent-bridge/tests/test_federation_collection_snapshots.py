@@ -34,6 +34,7 @@ def snapshot_app(
         "worktrees_complete": True, "sessions_available": True, "live_available": True,
         "rows": [], "loopback_rows": [], "loopback_cold": False, "warm_calls": [],
         "live_count": 5, "inventory_rows": [], "expected_owners": {"local-0", "local-1"},
+        "live_registered_at": 100.0,
     }
     candidates = {
         f"local-{i}": SimpleNamespace(
@@ -120,7 +121,8 @@ def snapshot_app(
         if not data["live_available"]:
             raise HTTPException(503)
         return {"live_sessions": [
-            {"session_id": f"live-{i}"} for i in range(data["live_count"])
+            {"session_id": f"live-{i}", "registered_at": data["live_registered_at"]}
+            for i in range(data["live_count"])
         ]}
 
     @app.get("/api/v1/worktrees")
@@ -379,6 +381,37 @@ async def test_shutdown_between_replay_batches_does_not_restore_live_registratio
         await runtime._sync_once()
     assert ended and not runtime._snapshot_pending
     assert store.list_spokes()[0]["counts"]["live_sessions"] == 299
+
+
+@pytest.mark.asyncio
+async def test_same_id_can_register_again_after_terminal_delivery_without_reconnect(
+    snapshot_app: tuple[FastAPI, dict[str, Any]],
+) -> None:
+    app, data = snapshot_app
+    data.update(worktrees_complete=False, live_count=1)
+    runtime = _runtime(app)
+    store = FederationHubStore()
+    ack = store.register_spoke(runtime.client._build_hello())
+    runtime.client._connected_event.set()
+    await runtime._handle_connected(ack.model_copy(update={
+        "capabilities": {COLLECTION_SNAPSHOTS: 1},
+    }))
+    frame = parse_wire_frame(runtime.client._outbound.get_nowait())
+    assert isinstance(frame, SnapshotFrame) and store.apply_snapshot(frame)
+
+    runtime.notify_live_session_ended("live-0", registered_at=100.0)
+    ended = parse_wire_frame(runtime.client._outbound.get_nowait())
+    removed = parse_wire_frame(runtime.client._outbound.get_nowait())
+    assert isinstance(ended, LiveSessionEventFrame) and ended.event == "session_ended"
+    assert isinstance(removed, StateDeltaFrame) and store.apply_delta(removed)
+    assert (await runtime.collect_snapshot()).live_sessions == []
+
+    data["live_registered_at"] = 101.0
+    await runtime._sync_once()
+    restored = parse_wire_frame(runtime.client._outbound.get_nowait())
+    assert isinstance(restored, StateDeltaFrame) and restored.action == "upsert"
+    assert store.apply_delta(restored) and restored.epoch == frame.epoch
+    assert [row["registered_at"] for row in store.list_live_sessions()] == [101.0]
 
 
 @pytest.mark.asyncio

@@ -18,7 +18,11 @@ from .federation_config import FederationSpokeConfig, build_federation_auth_head
 from .federation_freshness import supports_freshness
 from .federation_freshness_publisher import CoveragePublisher
 from .federation_local_snapshot import local_agents, local_owned_worktrees
-from .federation_snapshot_replay import LegacySnapshotReplay, collection_deltas
+from .federation_snapshot_replay import (
+    LegacySnapshotReplay,
+    collection_deltas,
+    live_registration_visible,
+)
 from .federation_spoke_client import FederationSpokeClient
 from .federation_wire import (
     CollectionStatus,
@@ -400,6 +404,7 @@ class FederationSpokeRuntime:
         exit_code: int | None = None,
         source: str = "live_sessions",
         seq: int | None = None,
+        registered_at: float | None = None,
     ) -> None:
         """Retain ending log across outages, drain pending output, then push session_ended."""
         live_store = getattr(self._app.state, "live_event_store", None)
@@ -407,8 +412,8 @@ class FederationSpokeRuntime:
         existing = self._ending_live_sessions.get(session_id)
         if ev_log is None and isinstance(existing, dict):
             ev_log = existing.get("ev_log")
+        row = self._prev_live_sessions.get(session_id)
         if worktree_id is None:
-            row = self._prev_live_sessions.get(session_id)
             row_wt = row.get("worktree_id") if isinstance(row, dict) else None
             if isinstance(row_wt, str):
                 worktree_id = row_wt
@@ -422,6 +427,9 @@ class FederationSpokeRuntime:
             "terminal_seq": None,
             "ended_emitted": False,
             "enqueued_all": False,
+            "registered_at": registered_at if registered_at is not None else (row or {}).get(
+                "registered_at",
+            ),
         }
         if len(self._ending_live_sessions) >= 256 and session_id not in self._ending_live_sessions:
             oldest = next(iter(self._ending_live_sessions))
@@ -628,7 +636,10 @@ class FederationSpokeRuntime:
             sessions=sessions,
             live_sessions=[
                 row for row in live_sessions
-                if _item_key(row, ("session_id", "id")) not in self._ending_live_sessions
+                if live_registration_visible(
+                    row,
+                    self._ending_live_sessions.get(_item_key(row, ("session_id", "id")) or ""),
+                )
             ],
             cursors=dict(self._session_cursors),
             live_cursors=dict(self._live_cursors),
@@ -875,7 +886,7 @@ class FederationSpokeRuntime:
         live_store = getattr(self._app.state, "live_event_store", None)
         if live_store is not None:
             for sid, row in list(self._prev_live_sessions.items()):
-                if sid in self._ending_live_sessions:
+                if not live_registration_visible(row, self._ending_live_sessions.get(sid)):
                     continue
                 ev_log = live_store.get(sid)
                 if ev_log is None:

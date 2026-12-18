@@ -53,6 +53,18 @@ class LegacySnapshotReplay:
         self._removals.clear()
 
 
+def live_registration_visible(row: dict[str, Any], ending: dict[str, Any] | None) -> bool:
+    if ending is None:
+        return True
+    ended_at, registered_at = ending.get("registered_at"), row.get("registered_at")
+    return bool(
+        ending.get("enqueued_all")
+        and isinstance(ended_at, (int, float)) and not isinstance(ended_at, bool)
+        and isinstance(registered_at, (int, float)) and not isinstance(registered_at, bool)
+        and registered_at > ended_at
+    )
+
+
 def collection_deltas(
     spoke_id: str, epoch: str, kind: DeltaKind,
     previous: dict[str, dict[str, Any]], current: dict[str, dict[str, Any]],
