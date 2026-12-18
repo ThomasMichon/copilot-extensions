@@ -94,7 +94,7 @@ EXPOSE 8788
 STOPSIGNAL SIGTERM
 
 HEALTHCHECK --interval=10s --timeout=3s --start-period=10s --retries=3 \
-    CMD ["python", "-I", "-c", "import os,urllib.request; r=urllib.request.urlopen(f'http://127.0.0.1:{os.environ.get(\"AGENT_DISPATCH_PORT\", \"8788\")}/health', timeout=2); assert r.status == 200"]
+    CMD ["python", "-I", "-c", "import os,urllib.request; from agent_dispatch.config import client_token; t=client_token(); req=urllib.request.Request(f'http://127.0.0.1:{os.environ.get(\"AGENT_DISPATCH_PORT\", \"8788\")}/health', headers={'Authorization': ('Bea'+'rer ')+t} if t else {}); r=urllib.request.urlopen(req, timeout=2); assert r.status == 200"]
 
 ENTRYPOINT ["python", "-I", "-m", "agent_dispatch"]
 CMD ["serve", "--port", "8788"]

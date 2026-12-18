@@ -45,6 +45,21 @@ RUN set -eu; \
         uv build --no-cache --exclude-newer "${CUTOFF}" --wheel --out-dir /wheels "${pkg}"; \
     done; \
     printf '%s\n' \
+        'import pathlib' \
+        'w = pathlib.Path("/wheels")' \
+        'specs = [' \
+        '    ("agent-procutil", "agent_procutil"),' \
+        '    ("agent-configuration-layers", "agent_configuration_layers"),' \
+        '    ("agent-dropin-registry", "agent_dropin_registry"),' \
+        '    ("agent-single-instance-lease", "agent_single_instance_lease"),' \
+        '    ("agent-zdd", "agent_zdd"),' \
+        '    ("fleet-manager[auth]", "fleet_manager"),' \
+        '    ("agent-index[store,server,fleet]", "agent_index"),' \
+        ']' \
+        'lines = [f"{s} @ " + sorted(w.glob(p + "-[0-9]*.whl"))[0].as_uri() for s, p in specs]' \
+        'pathlib.Path("/tmp/wheel-overrides.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")' \
+        | python -I -; \
+    printf '%s\n' \
         'agent-procutil @ file:///src/libs/agent-procutil' \
         'agent-configuration-layers @ file:///src/libs/configuration-layers' \
         'agent-dropin-registry @ file:///src/plugins/agent-index/libs/dropin-registry' \
@@ -72,9 +87,10 @@ RUN set -eu; \
     uv venv /opt/venv; \
     for wheel in /wheels/agent_index_service-*.whl; do \
         uv pip install --offline --no-index --find-links /wheels --only-binary :all: \
+            --override /tmp/wheel-overrides.txt \
             --no-cache --no-editable --python /opt/venv/bin/python "${wheel}[fleet]"; \
     done; \
-    rm -f /tmp/overrides.txt /wheels/requirements.lock
+    rm -f /tmp/overrides.txt /tmp/wheel-overrides.txt /wheels/requirements.lock
 
 FROM ${PYTHON_BASE}
 ARG SOURCE_COMMIT=unknown

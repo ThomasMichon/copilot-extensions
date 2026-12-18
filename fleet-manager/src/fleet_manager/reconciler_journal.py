@@ -14,12 +14,14 @@ from .node_journal import NodeJournal
 from .operations import OperationIntent, TargetReceipt
 from .planning import PlanError, identifier
 from .reconciler_models import (
+    CutoverCheckpoint,
     GatewayRouteAdapter,
     KomodoConvergeError,
     KomodoConvergenceAdapter,
     KomodoTimeoutError,
     LastKnownGood,
     LiveKomodoState,
+    ReconcileState,
     ServiceReconcileOutcome,
 )
 
@@ -36,6 +38,8 @@ class RecoveryOutcome:
     intended_effect: Mapping[str, Any] | None = None
     unsent_canceled: bool = False
     settled_delete_targets: tuple[tuple[str | None, str | None], ...] = ()
+    prior_status: str | None = None
+    prior_operation_id: str | None = None
 
 
 def physical_resource_id(machine: str, service_name: str) -> str:
@@ -363,7 +367,13 @@ def recover_prior_operation(
     prior_gen = int(receipt_dict["generation"])
     status = str(receipt_dict["status"])
     if status in ("succeeded", "failed"):
-        return RecoveryOutcome(prior_generation=prior_gen, recovered_from_unknown=False)
+        op_id = receipt_dict.get("operation")
+        return RecoveryOutcome(
+            prior_generation=prior_gen,
+            recovered_from_unknown=False,
+            prior_status=status,
+            prior_operation_id=str(op_id) if isinstance(op_id, str) and op_id else None,
+        )
 
     prior_intent = read_external_owner_intent(journal, resource=resource)
     receipt_check_intent(prior_receipt, prior_intent)
@@ -479,6 +489,85 @@ def recover_prior_operation(
         live_state=live,
         intended_effect=intended_effect,
     )
+
+
+def recover_staged_candidate_checkpoint(
+    active_cp: CutoverCheckpoint,
+    *,
+    rec: RecoveryOutcome,
+    resource: str,
+    komodo: KomodoConvergenceAdapter,
+    state: ReconcileState,
+    persist_state: Callable[[], None],
+) -> tuple[CutoverCheckpoint | None, ServiceReconcileOutcome | None]:
+    """Promote a staged checkpoint to converged_candidate when journal/Komodo proves completion."""
+    if (
+        rec.settled_status == "succeeded"
+        and rec.live_state is not None
+        and rec.live_state.stack_id is not None
+    ):
+        converged_cp = CutoverCheckpoint(
+            **{
+                **active_cp.as_dict(),
+                "phase": "converged_candidate",
+                "candidate_stack_id": rec.live_state.stack_id,
+            }
+        )
+        state.active_cutovers[active_cp.service_name] = converged_cp
+        persist_state()
+        return converged_cp, None
+    if (
+        rec.prior_status == "succeeded"
+        and active_cp.operation_id is not None
+        and rec.prior_operation_id == active_cp.operation_id
+    ):
+        live = komodo.inspect_resource(
+            resource,
+            machine=active_cp.machine,
+            service_name=active_cp.service_name,
+            workload_id=active_cp.candidate_workload_id,
+        )
+        if live.in_progress or not live.readback_authoritative:
+            return (
+                None,
+                ServiceReconcileOutcome(
+                    service_name=active_cp.service_name,
+                    machine=active_cp.machine,
+                    action="converge",
+                    status="recovery_pending",
+                    generation=active_cp.generation,
+                    image=active_cp.image,
+                    workload_id=active_cp.candidate_workload_id,
+                    candidate_route_id=active_cp.candidate_route_id,
+                    resumed_from_phase="staged_candidate",
+                    reason="inconclusive-staged-candidate-readback",
+                ),
+            )
+        if (
+            live.exists
+            and live.stack_id
+            and not live.auto_update_enabled
+            and live.generation == active_cp.generation
+            and live.workload_id == active_cp.candidate_workload_id
+            and (live.operation_id is None or live.operation_id == active_cp.operation_id)
+            and (
+                not active_cp.converge_digest
+                or live.deployment_digest is None
+                or live.deployment_digest == active_cp.converge_digest
+            )
+            and (live.running_image is None or live.running_image == active_cp.image)
+        ):
+            converged_cp = CutoverCheckpoint(
+                **{
+                    **active_cp.as_dict(),
+                    "phase": "converged_candidate",
+                    "candidate_stack_id": live.stack_id,
+                }
+            )
+            state.active_cutovers[active_cp.service_name] = converged_cp
+            persist_state()
+            return converged_cp, None
+    return None, None
 
 
 @dataclass(frozen=True)

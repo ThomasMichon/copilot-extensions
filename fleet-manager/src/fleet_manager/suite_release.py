@@ -196,7 +196,7 @@ def _validate_readiness_probe(
             "start_period_seconds",
             "retries",
         },
-        {"scheme", "port", "path", "command"},
+        {"scheme", "port", "path", "command", "credential_source"},
     )
     probe_type = probe["type"]
     if probe_type not in ("http", "tcp", "exec"):
@@ -251,10 +251,28 @@ def _validate_readiness_probe(
                 raise PlanError(f"{label}.command entries must be non-empty bounded strings")
             cmd.append(token)
         result["command"] = cmd
+    if "credential_source" in probe:
+        cred = fields(probe["credential_source"], {"kind", "name"})
+        cred_kind = cred["kind"]
+        if cred_kind not in ("env", "file", "vault_grant"):
+            raise PlanError(f"{label}.credential_source.kind must be env, file, or vault_grant")
+        cred_name = cred["name"]
+        if (
+            not isinstance(cred_name, str)
+            or not cred_name
+            or len(cred_name) > 256
+            or any(ch.isspace() for ch in cred_name)
+        ):
+            raise PlanError(f"{label}.credential_source.name must be a non-empty bounded reference")
+        if not result["auth_required"]:
+            raise PlanError(f"{label}.credential_source requires auth_required=true")
+        result["credential_source"] = {"kind": cred_kind, "name": cred_name}
 
     if probe_type == "http":
         if "scheme" not in result or "port" not in result or "path" not in result:
             raise PlanError(f"{label} http probe requires scheme, port, and path")
+        if result["auth_required"] and "credential_source" not in result:
+            raise PlanError(f"{label} authenticated http probe requires credential_source")
     elif probe_type == "tcp":
         if "port" not in result:
             raise PlanError(f"{label} tcp probe requires port")

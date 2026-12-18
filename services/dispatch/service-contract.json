@@ -14,7 +14,11 @@
     "scheme": "http",
     "port": 8788,
     "path": "/health",
-    "auth_required": false,
+    "auth_required": true,
+    "credential_source": {
+      "kind": "env",
+      "name": "AGENT_DISPATCH_TOKEN"
+    },
     "interval_seconds": 10,
     "timeout_seconds": 3,
     "start_period_seconds": 10,

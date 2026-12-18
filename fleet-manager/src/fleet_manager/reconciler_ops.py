@@ -14,7 +14,6 @@ from .reconciler_approvals import (
     preflight_service,
     topological_service_order,
     vault_grants_for_service,
-    verify_signed_rollback_approval,
 )
 from .reconciler_journal import (
     RecoveryOutcome,
@@ -25,6 +24,7 @@ from .reconciler_journal import (
     journal_retain_evidence,
     physical_resource_id,
     recover_prior_operation,
+    recover_staged_candidate_checkpoint,
 )
 from .reconciler_models import (
     CutoverCheckpoint,
@@ -37,8 +37,10 @@ from .reconciler_models import (
     LiveGatewayRouteState,
     PendingRetirement,
     ReconcileState,
-    ReleaseFloor,
     ServiceReconcileOutcome,
+    advance_release_floor,
+    advance_release_floor_from_checkpoint,
+    check_release_floor,
 )
 from .suite_release import VerifiedSuiteRelease
 
@@ -46,6 +48,7 @@ __all__ = [
     "CONFIG_MOUNTS",
     "PreflightServicePlan",
     "advance_release_floor",
+    "advance_release_floor_from_checkpoint",
     "build_converge_bundle",
     "check_release_floor",
     "complete_cutover_from_checkpoint",
@@ -54,6 +57,7 @@ __all__ = [
     "process_pending_retirements",
     "reconcile_deletion",
     "recover_cross_machine_checkpoint",
+    "recover_staged_candidate_checkpoint",
     "recover_uncertain_promotion",
     "resolve_stale_checkpoint",
     "route_matches_checkpoint",
@@ -77,76 +81,6 @@ def next_candidate_identity(
     else:
         slot_label = "slot-a" if next_gen % 2 == 1 else "slot-b"
     return f"{service_name}-gen-{next_gen}-{slot_label}", slot_label
-
-
-def check_release_floor(
-    state: ReconcileState,
-    verified_release: VerifiedSuiteRelease,
-    *,
-    source_revision: str,
-    rollback_approval: Mapping[str, object] | None,
-    trusted_approver_keys: Mapping[str, str | bytes],
-) -> bool:
-    """Enforce persisted monotonic release floor; return True if this is an approved rollback."""
-    floor = state.release_floor
-    if floor is None or verified_release.document_sha256 == floor.suite_release_sha256:
-        return False
-    is_downgrade = (
-        verified_release.published_at < floor.published_at
-        or (
-            verified_release.published_at == floor.published_at
-            and verified_release.document_sha256 != floor.suite_release_sha256
-        )
-        or verified_release.document_sha256 in floor.superseded_release_sha256s
-    )
-    if not is_downgrade:
-        return False
-    if rollback_approval is None:
-        raise PlanError(
-            "release downgrade/rollback rejected by persisted release_floor; "
-            "signed rollback approval bound to (from_release_sha256, to_release_sha256) is required"
-        )
-    verify_signed_rollback_approval(
-        rollback_approval,
-        trusted_approver_keys=trusted_approver_keys,
-        expected_from_release_sha256=floor.suite_release_sha256,
-        expected_to_release_sha256=verified_release.document_sha256,
-        expected_source_revision=source_revision,
-    )
-    return True
-
-
-def advance_release_floor(
-    state: ReconcileState,
-    verified_release: VerifiedSuiteRelease,
-    *,
-    approved_rollback: bool,
-) -> bool:
-    """Update monotonic release floor in state; returns True when state changed."""
-    floor = state.release_floor
-    if floor is None:
-        superseded: tuple[str, ...] = ()
-    elif floor.suite_release_sha256 == verified_release.document_sha256:
-        return False
-    elif approved_rollback:
-        superseded = tuple(
-            sorted(
-                (set(floor.superseded_release_sha256s) - {verified_release.document_sha256})
-                | {floor.suite_release_sha256}
-            )
-        )
-    else:
-        superseded = tuple(
-            sorted(set(floor.superseded_release_sha256s) | {floor.suite_release_sha256})
-        )
-    state.release_floor = ReleaseFloor(
-        release_id=verified_release.release_id,
-        suite_release_sha256=verified_release.document_sha256,
-        published_at=verified_release.published_at,
-        git_commit=verified_release.git_commit,
-        superseded_release_sha256s=superseded,
-    )
-    return True
 
 
 def reconcile_deletion(
@@ -456,8 +390,14 @@ def recover_uncertain_promotion(
         }
     )
     state.active_cutovers[cp.service_name] = promoted_cp
+    advance_release_floor_from_checkpoint(
+        state,
+        promoted_cp,
+        verified_release=verified_release,
+        approved_rollback=approved_rollback,
+    )
     persist_state()
-    complete_cutover_from_checkpoint(
+    outcome = complete_cutover_from_checkpoint(
         promoted_cp,
         state=state,
         gateway=gateway,
@@ -469,6 +409,8 @@ def recover_uncertain_promotion(
         resumed_from_phase="verified_candidate",
         recovered_from_unknown=recovered_from_unknown,
     )
+    if outcome.status != "converged":
+        return (False, outcome)
     return (True, None)
 
 
@@ -486,7 +428,7 @@ def resolve_stale_checkpoint(
     approved_rollback: bool,
 ) -> ServiceReconcileOutcome | None:
     """Promote an already-serving verified candidate or safely tear down a settled stale one."""
-    if cp.phase == "verified_candidate":
+    if cp.phase == "verified_candidate" and not cp.teardown_pending:
         promoted, blocker = recover_uncertain_promotion(
             cp,
             state=state,
@@ -508,14 +450,17 @@ def resolve_stale_checkpoint(
         if cp_rec.live_state is not None and cp_rec.live_state.stack_id
         else cp.candidate_stack_id
     )
-    proved_absent = cp_rec.unsent_canceled or (
-        cp_rec.settled_status == "failed"
-        and cp_rec.live_state is not None
-        and cp_rec.live_state.readback_authoritative
-        and not cp_rec.live_state.exists
+    proved_absent = (not cp.teardown_pending) and (
+        cp_rec.unsent_canceled
+        or (
+            cp_rec.settled_status == "failed"
+            and cp_rec.live_state is not None
+            and cp_rec.live_state.readback_authoritative
+            and not cp_rec.live_state.exists
+        )
     )
     invalidate_cache(cp.service_name)
-    teardown_failed_candidate(
+    return teardown_failed_candidate(
         state=state,
         gateway=gateway,
         komodo=komodo,
@@ -527,8 +472,8 @@ def resolve_stale_checkpoint(
         candidate_route_id=cp.candidate_route_id,
         stack_id=recovered_stack,
         stop_workload=not proved_absent,
+        recovered_from_unknown=cp_rec.recovered_from_unknown,
     )
-    return None
 
 
 def recover_cross_machine_checkpoint(
@@ -621,13 +566,12 @@ def complete_cutover_from_checkpoint(
     current = cp
 
     def _sync_release_floor_for_activation() -> None:
-        if (
-            verified_release is not None
-            and current.suite_release_sha256 == verified_release.document_sha256
-        ):
-            advance_release_floor(
-                state, verified_release, approved_rollback=approved_rollback
-            )
+        advance_release_floor_from_checkpoint(
+            state,
+            current,
+            verified_release=verified_release,
+            approved_rollback=approved_rollback,
+        )
 
     if current.phase == "verified_candidate":
         already_serving_route_id: str | None = None
@@ -686,11 +630,30 @@ def complete_cutover_from_checkpoint(
         persist_state()
 
     if current.phase == "flipped_serving":
-        gateway.drain_and_fence_predecessor(
-            current.service_name,
-            predecessor_generation=current.predecessor_generation,
-            active_generation=current.generation,
-        )
+        try:
+            gateway.drain_and_fence_predecessor(
+                current.service_name,
+                predecessor_generation=current.predecessor_generation,
+                active_generation=current.generation,
+            )
+        except (KomodoTimeoutError, TimeoutError):
+            state.active_cutovers[current.service_name] = current
+            _sync_release_floor_for_activation()
+            persist_state()
+            return ServiceReconcileOutcome(
+                service_name=current.service_name,
+                machine=current.machine,
+                action="converge",
+                status="recovery_pending",
+                generation=current.generation,
+                image=current.image,
+                workload_id=current.candidate_workload_id,
+                candidate_route_id=current.candidate_route_id,
+                serving_route_id=current.serving_route_id,
+                recovered_from_unknown=recovered_from_unknown,
+                resumed_from_phase=resumed_from_phase or current.phase,
+                reason="predecessor-drain-timeout-checkpoint-retained",
+            )
         if (
             current.predecessor_workload_id
             and current.predecessor_workload_id != current.candidate_workload_id
@@ -775,20 +738,52 @@ def teardown_failed_candidate(
     candidate_route_id: str,
     stack_id: str | None = None,
     stop_workload: bool = True,
-) -> None:
-    """Stop failed candidate workload (preserving volumes) and remove its candidate route."""
-    if stop_workload:
-        komodo.stop_service(
-            service_name,
+    recovered_from_unknown: bool = False,
+) -> ServiceReconcileOutcome | None:
+    """Stop failed candidate workload (preserving volumes) and remove its candidate route.
+
+    Returns a per-service ``recovery_pending`` outcome retaining the checkpoint on timeout so
+    independent sibling services continue reconciling instead of aborting the pass.
+    """
+    existing_cp = state.active_cutovers.get(service_name)
+    try:
+        if stop_workload:
+            komodo.stop_service(
+                service_name,
+                machine=machine,
+                resource=resource,
+                preserve_volumes=True,
+                workload_id=candidate_workload_id,
+                stack_id=stack_id,
+            )
+        gateway.remove_candidate_route(service_name, candidate_route_id=candidate_route_id)
+    except (KomodoTimeoutError, TimeoutError):
+        if existing_cp is not None:
+            retained_cp = CutoverCheckpoint(
+                **{
+                    **existing_cp.as_dict(),
+                    "candidate_stack_id": stack_id or existing_cp.candidate_stack_id,
+                    "teardown_pending": True,
+                }
+            )
+            state.active_cutovers[service_name] = retained_cp
+            persist_state()
+        return ServiceReconcileOutcome(
+            service_name=service_name,
             machine=machine,
-            resource=resource,
-            preserve_volumes=True,
+            action="converge",
+            status="recovery_pending",
+            generation=existing_cp.generation if existing_cp is not None else None,
+            image=existing_cp.image if existing_cp is not None else None,
             workload_id=candidate_workload_id,
-            stack_id=stack_id,
+            candidate_route_id=candidate_route_id,
+            recovered_from_unknown=recovered_from_unknown,
+            resumed_from_phase=existing_cp.phase if existing_cp is not None else None,
+            reason="candidate-teardown-stop-timeout-checkpoint-retained",
         )
-    gateway.remove_candidate_route(service_name, candidate_route_id=candidate_route_id)
     state.active_cutovers.pop(service_name, None)
     persist_state()
+    return None
 
 
 def process_pending_retirements(
@@ -883,6 +878,9 @@ def build_converge_bundle(
         compatible_from=plan.compatible_from,
         desired_digest=plan.desired_digest,
         suite_release_sha256=verified_release.document_sha256,
+        suite_release_id=verified_release.release_id,
+        suite_release_published_at=verified_release.published_at,
+        suite_release_git_commit=verified_release.git_commit,
         operation_id=operation_id,
         converge_digest=dep_digest,
         predecessor_generation=prior_lkg.generation if prior_lkg is not None else None,

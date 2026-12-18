@@ -18,7 +18,9 @@ from .reconciler_approvals import (
     ROLLBACK_APPROVAL_SCHEMA,
     ROLLBACK_APPROVAL_VERSION,
     verify_signed_approval,
+    verify_signed_rollback_approval,
 )
+from .suite_release import VerifiedSuiteRelease
 
 RECONCILE_REPORT_SCHEMA = "fleet-manager.reconcile-report"
 RECONCILE_REPORT_VERSION = 1
@@ -329,6 +331,9 @@ class CutoverCheckpoint:
     compatible_from: int
     desired_digest: str
     suite_release_sha256: str
+    suite_release_id: str = ""
+    suite_release_published_at: int | None = None
+    suite_release_git_commit: str = ""
     candidate_stack_id: str | None = None
     serving_route_id: str | None = None
     operation_id: str | None = None
@@ -338,6 +343,7 @@ class CutoverCheckpoint:
     predecessor_workload_id: str | None = None
     predecessor_stack_id: str | None = None
     predecessor_route_id: str | None = None
+    teardown_pending: bool = False
 
     def __post_init__(self) -> None:
         if self.phase not in CUTOVER_PHASES:
@@ -358,6 +364,9 @@ class CutoverCheckpoint:
             "compatible_from": self.compatible_from,
             "desired_digest": self.desired_digest,
             "suite_release_sha256": self.suite_release_sha256,
+            "suite_release_id": self.suite_release_id,
+            "suite_release_published_at": self.suite_release_published_at,
+            "suite_release_git_commit": self.suite_release_git_commit,
             "candidate_stack_id": self.candidate_stack_id,
             "serving_route_id": self.serving_route_id,
             "operation_id": self.operation_id,
@@ -367,6 +376,7 @@ class CutoverCheckpoint:
             "predecessor_workload_id": self.predecessor_workload_id,
             "predecessor_stack_id": self.predecessor_stack_id,
             "predecessor_route_id": self.predecessor_route_id,
+            "teardown_pending": self.teardown_pending,
         }
 
     @classmethod
@@ -385,6 +395,13 @@ class CutoverCheckpoint:
             compatible_from=int(raw["compatible_from"]),
             desired_digest=str(raw["desired_digest"]),
             suite_release_sha256=str(raw["suite_release_sha256"]),
+            suite_release_id=str(raw.get("suite_release_id", "")),
+            suite_release_published_at=(
+                int(raw["suite_release_published_at"])
+                if raw.get("suite_release_published_at") is not None
+                else None
+            ),
+            suite_release_git_commit=str(raw.get("suite_release_git_commit", "")),
             candidate_stack_id=(
                 str(raw["candidate_stack_id"]) if raw.get("candidate_stack_id") is not None else None
             ),
@@ -418,6 +435,7 @@ class CutoverCheckpoint:
                 if raw.get("predecessor_route_id") is not None
                 else None
             ),
+            teardown_pending=bool(raw.get("teardown_pending", False)),
         )
 
 
@@ -680,6 +698,130 @@ def admit_manifest_transition(
     )
 
 
+def check_release_floor(
+    state: ReconcileState,
+    verified_release: VerifiedSuiteRelease,
+    *,
+    source_revision: str,
+    rollback_approval: Mapping[str, object] | None,
+    trusted_approver_keys: Mapping[str, str | bytes],
+) -> bool:
+    """Enforce persisted monotonic release floor; return True if this is an approved rollback."""
+    floor = state.release_floor
+    if floor is None or verified_release.document_sha256 == floor.suite_release_sha256:
+        return False
+    is_downgrade = (
+        verified_release.published_at < floor.published_at
+        or (
+            verified_release.published_at == floor.published_at
+            and verified_release.document_sha256 != floor.suite_release_sha256
+        )
+        or verified_release.document_sha256 in floor.superseded_release_sha256s
+    )
+    if not is_downgrade:
+        return False
+    if rollback_approval is None:
+        raise PlanError(
+            "release downgrade/rollback rejected by persisted release_floor; "
+            "signed rollback approval bound to (from_release_sha256, to_release_sha256) is required"
+        )
+    verify_signed_rollback_approval(
+        rollback_approval,
+        trusted_approver_keys=trusted_approver_keys,
+        expected_from_release_sha256=floor.suite_release_sha256,
+        expected_to_release_sha256=verified_release.document_sha256,
+        expected_source_revision=source_revision,
+    )
+    return True
+
+
+def advance_release_floor_metadata(
+    state: ReconcileState,
+    *,
+    release_id: str,
+    suite_release_sha256: str,
+    published_at: int,
+    git_commit: str,
+    approved_rollback: bool,
+) -> bool:
+    """Update monotonic release floor in state; returns True when state changed."""
+    floor = state.release_floor
+    if floor is None:
+        superseded: tuple[str, ...] = ()
+    elif floor.suite_release_sha256 == suite_release_sha256:
+        return False
+    elif approved_rollback:
+        superseded = tuple(
+            sorted(
+                (set(floor.superseded_release_sha256s) - {suite_release_sha256})
+                | {floor.suite_release_sha256}
+            )
+        )
+    else:
+        if (
+            published_at < floor.published_at
+            or suite_release_sha256 in floor.superseded_release_sha256s
+        ):
+            return False
+        superseded = tuple(
+            sorted(set(floor.superseded_release_sha256s) | {floor.suite_release_sha256})
+        )
+    state.release_floor = ReleaseFloor(
+        release_id=release_id,
+        suite_release_sha256=suite_release_sha256,
+        published_at=published_at,
+        git_commit=git_commit,
+        superseded_release_sha256s=superseded,
+    )
+    return True
+
+
+def advance_release_floor(
+    state: ReconcileState,
+    verified_release: VerifiedSuiteRelease,
+    *,
+    approved_rollback: bool,
+) -> bool:
+    """Update monotonic release floor from a verified suite release."""
+    return advance_release_floor_metadata(
+        state,
+        release_id=verified_release.release_id,
+        suite_release_sha256=verified_release.document_sha256,
+        published_at=verified_release.published_at,
+        git_commit=verified_release.git_commit,
+        approved_rollback=approved_rollback,
+    )
+
+
+def advance_release_floor_from_checkpoint(
+    state: ReconcileState,
+    cp: CutoverCheckpoint,
+    *,
+    verified_release: VerifiedSuiteRelease | None = None,
+    approved_rollback: bool = False,
+) -> bool:
+    """Advance release floor using either the matching release or the checkpoint's verified metadata."""
+    if verified_release is not None and cp.suite_release_sha256 == verified_release.document_sha256:
+        return advance_release_floor(
+            state, verified_release, approved_rollback=approved_rollback
+        )
+    if (
+        cp.suite_release_sha256
+        and cp.suite_release_id
+        and cp.suite_release_published_at is not None
+        and cp.suite_release_git_commit
+    ):
+        return advance_release_floor_metadata(
+            state,
+            release_id=cp.suite_release_id,
+            suite_release_sha256=cp.suite_release_sha256,
+            published_at=cp.suite_release_published_at,
+            git_commit=cp.suite_release_git_commit,
+            approved_rollback=False,
+        )
+    return False
+
+
 __all__ = [
     "CUTOVER_PHASES",
     "EXPLICIT_APPROVALS_SCHEMA",
@@ -710,4 +852,8 @@ __all__ = [
     "ReleaseFloor",
     "ServiceReconcileOutcome",
     "admit_manifest_transition",
+    "advance_release_floor",
+    "advance_release_floor_from_checkpoint",
+    "advance_release_floor_metadata",
+    "check_release_floor",
 ]

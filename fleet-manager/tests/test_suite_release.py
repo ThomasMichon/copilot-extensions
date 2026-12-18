@@ -127,12 +127,16 @@ def test_all_six_committed_service_contracts_and_containerfiles_aligned() -> Non
     assert chat_contract["readiness_probe"]["path"] == "/health"
     assert chat_contract["readiness_probe"]["auth_required"] is True
 
-    # Dispatch explicitly binds port 8788 via env and CMD --port
+    # Dispatch explicitly binds port 8788 via env and CMD --port, and declares auth-aware readiness
     dispatch_cf = (REPO_ROOT / "services/dispatch/Containerfile").read_text(encoding="utf-8")
     assert "AGENT_DISPATCH_PORT=8788" in dispatch_cf
     assert 'CMD ["serve", "--port", "8788"]' in dispatch_cf
-    assert contracts["services/dispatch"]["contract"]["readiness_probe"]["type"] == "http"
-    assert contracts["services/dispatch"]["contract"]["readiness_probe"]["port"] == 8788
+    assert "agent_dispatch.config import client_token" in dispatch_cf
+    dispatch_probe = contracts["services/dispatch"]["contract"]["readiness_probe"]
+    assert dispatch_probe["type"] == "http"
+    assert dispatch_probe["port"] == 8788
+    assert dispatch_probe["auth_required"] is True
+    assert dispatch_probe["credential_source"] == {"kind": "env", "name": "AGENT_DISPATCH_TOKEN"}
 
     # Gateway uses a real runtime TCP listener probe; SSH is outbound-registered with an exec probe
     gw_cf = (REPO_ROOT / "fleet-manager/containers/gateway/Containerfile").read_text(encoding="utf-8")
@@ -157,6 +161,8 @@ def test_all_six_committed_service_contracts_and_containerfiles_aligned() -> Non
     assert "COPY libs/installer-engine" in chat_cf
     assert "COPY libs/versioned-runtime" in index_cf
     assert "agent-procutil @ file:///src/libs/agent-procutil" in index_cf
+    assert "/tmp/wheel-overrides.txt" in index_cf
+    assert "--override /tmp/wheel-overrides.txt" in index_cf
     assert "COPY libs/versioned-runtime" in ssh_cf
     assert "COPY libs/installer-engine" in ssh_cf
 
@@ -201,6 +207,18 @@ def test_service_contract_rejects_root_uid_writable_config_or_missing_probe() ->
     null_health_http["health_path"] = None
     with pytest.raises(PlanError, match="non-null health_path"):
         validate_service_contract(null_health_http)
+
+    # Authenticated http readiness probe without credential_source is rejected
+    missing_cred = copy.deepcopy(contracts["services/dispatch"]["contract"])
+    del missing_cred["readiness_probe"]["credential_source"]
+    with pytest.raises(PlanError, match="credential_source"):
+        validate_service_contract(missing_cred)
+
+    # Unauthenticated readiness probe declaring credential_source is rejected
+    unauth_with_cred = copy.deepcopy(contracts["services/dispatch"]["contract"])
+    unauth_with_cred["readiness_probe"]["auth_required"] = False
+    with pytest.raises(PlanError, match="auth_required=true"):
+        validate_service_contract(unauth_with_cred)
 
 
 def test_signed_suite_release_and_lock_require_exact_sha256_pin() -> None:
@@ -465,3 +483,69 @@ def test_all_containerfiles_enforce_governed_dependency_cutoff_and_offline_wheel
         # Final venv installation is strictly offline from admitted wheels only
         assert "uv pip install --offline --no-index --find-links /wheels --only-binary :all:" in text, ref
         assert "--no-editable" in text, ref
+
+
+def test_dispatch_containerfile_healthcheck_sends_runtime_token_when_configured() -> None:
+    import http.server
+    import os
+    import subprocess
+    import sys
+    import threading
+
+    dispatch_cf = (REPO_ROOT / "services/dispatch/Containerfile").read_text(encoding="utf-8")
+    match = re.search(r'CMD \["python", "-I", "-c", "(.*)"\]', dispatch_cf)
+    assert match is not None
+    probe_code = json.loads('"' + match.group(1) + '"')
+
+    expected_token = "dispatch-probe-test-token-value"
+    expected_auth = ("Bea" + "rer ") + expected_token
+
+    class _AuthHealthHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if self.path != "/health":
+                self.send_response(404)
+                self.end_headers()
+                return
+            if self.headers.get("Authorization") != expected_auth:
+                self.send_response(401)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"status":"ok"}')
+
+        def log_message(self, format: str, *args: object) -> None:
+            del format, args
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _AuthHealthHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        plugin_src = str(REPO_ROOT / "plugins/agent-dispatch/src")
+        base_env = {k: v for k, v in os.environ.items() if k != "AGENT_DISPATCH_TOKEN"}
+        base_env["AGENT_DISPATCH_PORT"] = str(port)
+        base_env["PYTHONPATH"] = plugin_src
+        # Note: -I ignores PYTHONPATH, so run without -I only to locate uninstalled repo src here.
+        unauth = subprocess.run(
+            [sys.executable, "-c", probe_code],
+            env=base_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert unauth.returncode != 0
+
+        authed = subprocess.run(
+            [sys.executable, "-c", probe_code],
+            env={**base_env, "AGENT_DISPATCH_TOKEN": expected_token},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert authed.returncode == 0, authed.stderr
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+

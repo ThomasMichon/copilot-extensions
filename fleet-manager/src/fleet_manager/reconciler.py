@@ -36,8 +36,8 @@ from .reconciler_ops import (
     PreflightServicePlan, advance_release_floor, build_converge_bundle,
     check_release_floor, complete_cutover_from_checkpoint, next_candidate_identity,
     preflight_service, process_pending_retirements, reconcile_deletion,
-    recover_cross_machine_checkpoint, resolve_stale_checkpoint,
-    teardown_failed_candidate, topological_service_order,
+    recover_cross_machine_checkpoint, recover_staged_candidate_checkpoint,
+    resolve_stale_checkpoint, teardown_failed_candidate, topological_service_order,
 )
 from .suite_release import VerifiedSuiteRelease, resolve_locked_release
 
@@ -175,10 +175,11 @@ class ReconcileEngine:
         candidate_route_id: str,
         stack_id: str | None = None,
         stop_workload: bool = True,
-    ) -> None:
+        recovered_from_unknown: bool = False,
+    ) -> ServiceReconcileOutcome | None:
         gateway, komodo, _ = self._require_live_adapters()
         self.invalidate_observation_cache(service_name)
-        teardown_failed_candidate(
+        return teardown_failed_candidate(
             state=self.state,
             gateway=gateway,
             komodo=komodo,
@@ -190,6 +191,7 @@ class ReconcileEngine:
             candidate_route_id=candidate_route_id,
             stack_id=stack_id,
             stop_workload=stop_workload,
+            recovered_from_unknown=recovered_from_unknown,
         )
 
     def _reconcile_service(
@@ -200,6 +202,7 @@ class ReconcileEngine:
         approved_rollback: bool,
         host_states: Mapping[str, str],
         dry_run: bool,
+        recheck_release_floor: Callable[[], bool] | None = None,
     ) -> ServiceReconcileOutcome:
         service_name = plan.service_name
         machine = plan.machine
@@ -260,8 +263,10 @@ class ReconcileEngine:
                 approved_rollback=approved_rollback,
                 resumed_from_phase=active_cp.phase,
             )
-            if active_cp.desired_digest == plan.desired_digest:
+            if active_cp.desired_digest == plan.desired_digest or resumed.status != "converged":
                 return resumed
+            if recheck_release_floor is not None:
+                approved_rollback = recheck_release_floor() or approved_rollback
             # Refresh LKG/active_cp if desired spec moved forward after completing prior flip.
             lkg = self.state.last_known_good.get(service_name)
             active_cp = self.state.active_cutovers.get(service_name)
@@ -285,6 +290,8 @@ class ReconcileEngine:
             )
             if cp_blocker is not None:
                 return cp_blocker
+            if recheck_release_floor is not None:
+                approved_rollback = recheck_release_floor() or approved_rollback
             lkg = self.state.last_known_good.get(service_name)
             active_cp = self.state.active_cutovers.get(service_name)
 
@@ -327,8 +334,12 @@ class ReconcileEngine:
                 reason=rec.blocker,
             )
 
-        # Resume pre-flip checkpoint if desired spec still matches.
-        if active_cp is not None and active_cp.desired_digest == plan.desired_digest:
+        # Resume pre-flip checkpoint if desired spec still matches and teardown is not pending.
+        if (
+            active_cp is not None
+            and not active_cp.teardown_pending
+            and active_cp.desired_digest == plan.desired_digest
+        ):
             if active_cp.phase == "verified_candidate":
                 return self._complete_cutover_from_checkpoint(
                     active_cp,
@@ -348,30 +359,29 @@ class ReconcileEngine:
                     resumed_from_phase="converged_candidate",
                     recovered_from_unknown=rec.recovered_from_unknown,
                 )
-            if (
-                active_cp.phase == "staged_candidate"
-                and rec.settled_status == "succeeded"
-                and rec.live_state is not None
-                and rec.live_state.stack_id is not None
-            ):
-                converged_cp = CutoverCheckpoint(
-                    **{
-                        **active_cp.as_dict(),
-                        "phase": "converged_candidate",
-                        "candidate_stack_id": rec.live_state.stack_id,
-                    }
-                )
-                self.state.active_cutovers[service_name] = converged_cp
-                self._persist_state()
-                return self._verify_and_cutover(
-                    converged_cp,
+            if active_cp.phase == "staged_candidate":
+                converged_cp, staged_blocker = recover_staged_candidate_checkpoint(
+                    active_cp,
+                    rec=rec,
                     resource=resource,
-                    host_states=host_states,
-                    verified_release=verified_release,
-                    approved_rollback=approved_rollback,
-                    resumed_from_phase="staged_candidate",
-                    recovered_from_unknown=True,
+                    komodo=komodo,
+                    state=self.state,
+                    persist_state=self._persist_state,
                 )
+                if staged_blocker is not None:
+                    return staged_blocker
+                if converged_cp is not None:
+                    return self._verify_and_cutover(
+                        converged_cp,
+                        resource=resource,
+                        host_states=host_states,
+                        verified_release=verified_release,
+                        approved_rollback=approved_rollback,
+                        resumed_from_phase="staged_candidate",
+                        recovered_from_unknown=(
+                            rec.recovered_from_unknown or rec.settled_status == "succeeded"
+                        ),
+                    )
 
         # Clean up any stale unflipped candidate checkpoint (or promote if already serving!).
         if active_cp is not None:
@@ -389,6 +399,8 @@ class ReconcileEngine:
             )
             if blocker is not None:
                 return blocker
+            if recheck_release_floor is not None:
+                approved_rollback = recheck_release_floor() or approved_rollback
             cp_prior_gen = max(cp_prior_gen, active_cp.generation)
             lkg = self.state.last_known_good.get(service_name)
             active_cp = self.state.active_cutovers.get(service_name)
@@ -475,13 +487,16 @@ class ReconcileEngine:
                 result_ref=f"converge-failed-g{next_gen}",
             )
             journal.reconcile(intent, failed_receipt)
-            self._teardown_failed_candidate(
+            teardown_blocker = self._teardown_failed_candidate(
                 service_name=service_name,
                 machine=machine,
                 resource=resource,
                 candidate_workload_id=candidate_workload_id,
                 candidate_route_id=candidate_route_id,
+                recovered_from_unknown=recovered_any,
             )
+            if teardown_blocker is not None:
+                return teardown_blocker
             return ServiceReconcileOutcome(
                 service_name=service_name,
                 machine=machine,
@@ -495,14 +510,8 @@ class ReconcileEngine:
                 reason=str(exc) or "komodo-converge-failed",
             )
 
-        succeeded_receipt = build_terminal_receipt(
-            intent,
-            status="succeeded",
-            sequence=3,
-            result_ref=converge_res.result_ref,
-        )
-        journal.reconcile(intent, succeeded_receipt)
-
+        # Persist converged_candidate checkpoint BEFORE settling terminal receipt so a crash
+        # between these writes resumes readiness rather than discarding the completed candidate.
         converged_cp = CutoverCheckpoint(
             **{
                 **checkpoint.as_dict(),
@@ -512,6 +521,14 @@ class ReconcileEngine:
         )
         self.state.active_cutovers[service_name] = converged_cp
         self._persist_state()
+
+        succeeded_receipt = build_terminal_receipt(
+            intent,
+            status="succeeded",
+            sequence=3,
+            result_ref=converge_res.result_ref,
+        )
+        journal.reconcile(intent, succeeded_receipt)
 
         return self._verify_and_cutover(
             converged_cp,
@@ -561,14 +578,17 @@ class ReconcileEngine:
                 reason="candidate-readiness-timeout-checkpoint-retained",
             )
         if not readiness.ready or not readiness.state_compatible:
-            self._teardown_failed_candidate(
+            teardown_blocker = self._teardown_failed_candidate(
                 service_name=cp.service_name,
                 machine=cp.machine,
                 resource=resource,
                 candidate_workload_id=cp.candidate_workload_id,
                 candidate_route_id=cp.candidate_route_id,
                 stack_id=cp.candidate_stack_id,
+                recovered_from_unknown=recovered_from_unknown,
             )
+            if teardown_blocker is not None:
+                return teardown_blocker
             fail_reason = (
                 readiness.reason
                 if readiness.reason
@@ -809,6 +829,18 @@ class ReconcileEngine:
             )
 
         # 7. Converge declared services in dependency order with independent failure domains.
+        def _recheck_release_floor() -> bool:
+            nonlocal approved_rollback
+            if check_release_floor(
+                self.state,
+                verified_release,
+                source_revision=admission.decision.source_revision,
+                rollback_approval=rollback_approval,
+                trusted_approver_keys=approver_keys,
+            ):
+                approved_rollback = True
+            return approved_rollback
+
         for svc_name in topological_service_order(cand_services):
             outcomes.append(
                 self._reconcile_service(
@@ -817,6 +849,7 @@ class ReconcileEngine:
                     approved_rollback=approved_rollback,
                     host_states=host_states,
                     dry_run=dry_run,
+                    recheck_release_floor=_recheck_release_floor,
                 )
             )
 
@@ -894,29 +927,16 @@ def reconcile_fleet(
     account: str = "controller",
 ) -> ReconcileReport:
     """Convenience entry point running one ReconcileEngine cycle."""
-    engine = ReconcileEngine(
-        gateway=gateway,
-        komodo=komodo,
-        journal_factory=journal_factory,
-        host_probe=host_probe,
-        authority=authority,
-        principal=principal,
-        account=account,
-        state=state,
-        state_path=state_path,
-    )
-    return engine.reconcile(
-        candidate_manifest=candidate_manifest,
-        suite_release=suite_release,
-        suite_release_lock=suite_release_lock,
-        trusted_public_keys=trusted_public_keys,
-        source_revision=source_revision,
-        previous_manifest=previous_manifest,
-        source_dirty=source_dirty,
-        explicit_approvals=explicit_approvals,
-        trusted_approver_keys=trusted_approver_keys,
-        rollback_approval=rollback_approval,
-        override_compatibility=override_compatibility,
-        detached_signature=detached_signature,
+    return ReconcileEngine(
+        gateway=gateway, komodo=komodo, journal_factory=journal_factory,
+        host_probe=host_probe, authority=authority, principal=principal,
+        account=account, state=state, state_path=state_path,
+    ).reconcile(
+        candidate_manifest=candidate_manifest, suite_release=suite_release,
+        suite_release_lock=suite_release_lock, trusted_public_keys=trusted_public_keys,
+        source_revision=source_revision, previous_manifest=previous_manifest,
+        source_dirty=source_dirty, explicit_approvals=explicit_approvals,
+        trusted_approver_keys=trusted_approver_keys, rollback_approval=rollback_approval,
+        override_compatibility=override_compatibility, detached_signature=detached_signature,
         dry_run=dry_run,
     )
