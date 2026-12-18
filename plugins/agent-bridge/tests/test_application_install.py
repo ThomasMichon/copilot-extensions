@@ -668,7 +668,7 @@ async def test_complete_source_start_serializes_route_publication_with_publicati
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Rollback under the publication lease prevents a racing candidate from publishing."""
-    from contextlib import contextmanager
+    from contextlib import contextmanager, nullcontext
     from collections.abc import Iterator
     from agent_bridge import runtime_version, source_start
     from zdd import routing
@@ -718,7 +718,7 @@ async def test_complete_source_start_serializes_route_publication_with_publicati
     ordinary_slot.mkdir(parents=True)
     (tmp_path / "current-version").write_text("0.4.1-dev3\n", encoding="utf-8")
     monkeypatch.setattr(sys, "prefix", str(ordinary_slot))
-    monkeypatch.setattr(source_start, "_publication_lease_for", lambda _root: contextmanager(lambda: (yield))())
+    monkeypatch.setattr(source_start, "_publication_lease_for", lambda _root: nullcontext())
     published_ordinary, _ = source_start._publish_selected_route(
         tmp_path, tmp_path, bind="127.0.0.1", port=32003, pid=203,
         version="0.4.1.dev3", require_selector=False,
