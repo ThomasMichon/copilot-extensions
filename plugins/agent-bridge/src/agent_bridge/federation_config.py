@@ -181,7 +181,8 @@ class FederationHubConfig(BaseModel):
     host: str = "0.0.0.0"
     port: int = Field(default=9285, ge=0, le=65535)
     hub_id: str = Field(default="hub-default", min_length=1)
-    caller_token: str | None = None
+    caller_token: str | None = Field(default=None, repr=False)
+    caller_tokens: dict[str, str] = Field(default_factory=dict, repr=False)
     spoke_token: str | None = None
     spoke_tokens: dict[str, str] = Field(default_factory=dict)
     heartbeat_timeout_s: float = Field(default=45.0, gt=0.0, allow_inf_nan=False)
@@ -195,27 +196,46 @@ class FederationHubConfig(BaseModel):
         """Fail closed unless both caller and spoke auth are configured."""
         if self.allow_insecure_no_auth:
             return
-        if not (self.caller_token and self.caller_token.strip()):
+        caller_secrets = self._caller_secrets()
+        if not caller_secrets:
             raise ValueError(
-                "Federation hub requires caller_token (or AGENT_BRIDGE_HUB_CALLER_TOKEN)"
+                "Federation hub requires caller_token or caller_tokens"
             )
-        has_spoke_secret = bool(self.spoke_token and self.spoke_token.strip()) or any(
-            v.strip() for v in self.spoke_tokens.values()
-        )
-        if not has_spoke_secret:
+        if any(not name.strip() or not token.strip() for name, token in self.caller_tokens.items()):
+            raise ValueError("Federation hub caller_tokens requires non-empty names and tokens")
+        if len(set(caller_secrets)) != len(caller_secrets):
+            raise ValueError("Federation hub caller credentials must be distinct")
+        spoke_secrets = {
+            token.strip()
+            for token in (self.spoke_token or "", *self.spoke_tokens.values())
+            if token.strip()
+        }
+        if not spoke_secrets:
             raise ValueError(
                 "Federation hub requires spoke_token or spoke_tokens "
                 "(or AGENT_BRIDGE_HUB_SPOKE_TOKEN)"
             )
+        if spoke_secrets.intersection(caller_secrets):
+            raise ValueError("Federation hub caller and spoke credentials must be distinct")
+
+    def _caller_secrets(self) -> tuple[str, ...]:
+        return tuple(
+            token.strip()
+            for token in (self.caller_token or "", *self.caller_tokens.values())
+            if token.strip()
+        )
 
     def authorize_caller(self, provided_token: str) -> bool:
         """Verify a caller token in constant time."""
         if self.allow_insecure_no_auth:
             return True
-        expected = (self.caller_token or "").strip()
-        if not expected or not provided_token:
+        if not provided_token:
             return False
-        return hmac.compare_digest(provided_token, expected)
+        provided = provided_token.encode()
+        matched = False
+        for expected in self._caller_secrets():
+            matched |= hmac.compare_digest(provided, expected.encode())
+        return matched
 
     def authorize_spoke(self, provided_token: str, *, spoke_id: str | None = None) -> bool:
         """Verify a spoke token against per-spoke and shared tokens in constant time."""

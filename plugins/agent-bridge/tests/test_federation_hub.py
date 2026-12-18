@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import sys
 import threading
 from pathlib import Path
+from collections.abc import Callable, Iterator
 from typing import Any
 
 import pytest
@@ -79,6 +82,132 @@ def test_hub_health_and_caller_auth_boundaries() -> None:
         )
         assert ok.status_code == 200
         assert ok.json()["agents"] == []
+
+
+@pytest.mark.parametrize("removed", [None, "canary", "dashboard"])
+def test_hub_named_caller_credentials_can_be_removed_independently(removed: str | None) -> None:
+    callers = {"canary": "canary-example", "dashboard": "dashboard-example"}
+    app = create_hub_app(
+        _make_hub_config(
+            caller_token=None,
+            caller_tokens={name: value for name, value in callers.items() if name != removed},
+        )
+    )
+    with TestClient(app) as client:
+        for name, value in callers.items():
+            response = client.get("/api/v1/agents", headers=build_federation_auth_headers(value))
+            assert response.status_code == (403 if name == removed else 200)
+        assert client.get(
+            "/api/v1/agents", headers=build_federation_auth_headers("spoke-a-tok")
+        ).status_code == 403
+
+
+@pytest.mark.parametrize(
+    ("tokens", "error"),
+    [
+        ({"dashboard": " caller-tok-123 "}, "caller credentials must be distinct"),
+        ({"dashboard": "spoke-a-tok"}, "caller and spoke credentials must be distinct"),
+        ({"dashboard": ""}, "requires non-empty names and tokens"),
+    ],
+)
+def test_hub_rejects_ambiguous_named_caller_credentials(tokens: dict[str, str], error: str) -> None:
+    with pytest.raises(ValueError, match=error):
+        create_hub_app(_make_hub_config(caller_tokens=tokens))
+
+
+@pytest.fixture
+def credential_pipe(monkeypatch: pytest.MonkeyPatch) -> Iterator[Callable[[bytes], None]]:
+    reader, writer = os.pipe()
+    with os.fdopen(reader, encoding="utf-8") as stdin, os.fdopen(writer, "wb") as out:
+        def inject(record: bytes) -> None:
+            monkeypatch.setattr(sys, "stdin", stdin)
+            out.write(record)
+            out.close()
+
+        yield inject
+
+
+def test_hub_cli_admits_credentials_from_stdin_without_persisting_them(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    credential_pipe: Callable[[bytes], None],
+) -> None:
+    from agent_bridge import federation_hub_app
+
+    argv = ["hub", "--credentials-stdin"]
+    record = {
+        "caller_tokens": {"operator": "operator-example", "dashboard": "dashboard-example"},
+        "spoke_token": "spoke-example",
+    }
+    credential_pipe(json.dumps(record).encode() + b"\n")
+    workdir = tmp_path / "hub-workdir"
+    workdir.mkdir()
+    monkeypatch.chdir(workdir)
+    admitted: list[FederationHubConfig] = []
+
+    def run(config: FederationHubConfig, *, log_level: str) -> None:
+        admitted.append(config)
+
+    monkeypatch.setattr(federation_hub_app, "run_hub_server", run)
+    parsed = build_parser().parse_args(argv)
+    parsed.func(parsed)
+    assert not list(workdir.iterdir())
+    output = capsys.readouterr()
+    for token in ("operator-example", "dashboard-example", "spoke-example"):
+        assert token not in " ".join(argv)
+        reached_env = any(token in value for value in os.environ.values())
+        assert not reached_env
+        assert token not in output.out + output.err
+    assert admitted[0].authorize_caller("dashboard-example")
+    assert admitted[0].authorize_spoke("spoke-example")
+    assert not admitted[0].authorize_caller("spoke-example")
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        b'{"caller_tokens":{"dashboard":"private-example","dashboard":"duplicate"},"spoke_token":"spoke"}\n',
+        b'{"caller_tokens":{"dashboard":"private-example"}}\n',
+        b"x" * 257,
+    ],
+)
+def test_hub_cli_invalid_stdin_never_starts_or_discloses_input(
+    record: bytes,
+    monkeypatch: pytest.MonkeyPatch,
+    credential_pipe: Callable[[bytes], None],
+) -> None:
+    from agent_bridge import federation_hub_app, federation_hub_credentials
+
+    def refused(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("Hub started before credential admission")
+
+    monkeypatch.setattr(federation_hub_credentials, "_MAX_CREDENTIAL_BYTES", 256)
+    credential_pipe(record)
+    monkeypatch.setattr(federation_hub_app, "run_hub_server", refused)
+    parsed = build_parser().parse_args(["hub", "--credentials-stdin"])
+    with pytest.raises(SystemExit, match="Hub credential stdin admission refused") as exc:
+        parsed.func(parsed)
+    assert "private-example" not in str(exc.value)
+
+
+def test_hub_cli_refuses_credential_file_redirect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fixture = tmp_path / "synthetic-credentials"
+    fixture.write_text('{"caller_tokens":{"gui":"demo"},"spoke_token":"spoke"}\n')
+    with fixture.open(encoding="utf-8") as file:
+        monkeypatch.setattr(sys, "stdin", file)
+        parsed = build_parser().parse_args(["hub", "--credentials-stdin"])
+        with pytest.raises(SystemExit, match="Hub credential stdin admission refused"):
+            parsed.func(parsed)
+
+
+def test_hub_cli_stdin_mode_refuses_legacy_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AGENT_BRIDGE_HUB_CALLER_TOKEN", "old-example")
+    parsed = build_parser().parse_args(["hub", "--credentials-stdin"])
+    with pytest.raises(SystemExit, match="cannot be combined with legacy authentication"):
+        parsed.func(parsed)
 
 
 def test_spoke_ws_auth_and_impersonation_refusal() -> None:
