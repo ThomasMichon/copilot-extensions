@@ -10,9 +10,8 @@ A repo commonly carries two different kinds of agent-facing guidance in two
 different files, and it is easy to put the wrong content in the wrong one:
 
 - **`AGENTS.md`** at a repo's root.
-- **`.github/instructions/*.instructions.md`** files (static, or projected by
-  a plugin's `sessionStart` hook per
-  [`session-scoped-dynamic-guidance.md`](session-scoped-dynamic-guidance.md)).
+- **`.github/instructions/*.instructions.md`** files for scoped repository
+  guidance. Neither location is a target for plugin projection.
 
 Without a stated rule, content drifts into whichever file a contributor
 happens to be editing. This repo hit a real incident from exactly that drift:
@@ -29,22 +28,18 @@ live from config, not restated as static prose in the visitor contract.
 > conventions, PR/merge policy, review rules, build steps, repo-specific
 > safety rules, etc.).
 >
-> `.github/instructions/*.instructions.md` is the surface for a **harness**
-> to configure its own session-scoped behavior when operating **from** that
-> repo as its home base -- dynamic, plugin-computed guidance (the pattern
-> `dotfiles-harness`/`ai-attribution`/`agent-worktrees`'s own session-context
-> work already use via a plugin-rule pointer + a `sessionStart` guidance
-> writer, per [`session-scoped-dynamic-guidance.md`](session-scoped-dynamic-guidance.md)).
-> Static plugin-owned policy ships as plugin rules, not as files copied into
-> the repository.
+> Keep scoped repository policy in repository instructions, static plugin
+> policy in plugin rules and current facts behind scoped owner queries.
+> [Exact-session records](session-scoped-dynamic-guidance.md) are for
+> indispensable launch evidence, never a copy in the checkout.
 
 The distinction is not "static vs. dynamic" by itself -- it is **who the
 guidance is for** and **whether it is resolvable at review time**:
 
-| | `AGENTS.md` | `.github/instructions/*.instructions.md` |
+| | `AGENTS.md` | Harness-specific facts |
 |---|---|---|
 | Audience | any agent visiting this repo, from any home base | a harness operating with this repo as its own home base |
-| Authored | by hand, reviewed like any other doc | often projected by a plugin's `sessionStart` hook from live config |
+| Authored | by hand, reviewed like any other doc | resolved at decision time; retain necessary launch evidence separately |
 | Content | durable facts a human can state once and keep true: identity, conventions, safety rules, the repo's own contribution flow | facts that are only correct *this session*, resolved from config/state a static file can't safely restate (current branch-protection state, a resolved PR-merge profile, a live topology fact) |
 | Failure mode when misplaced | a live/derivable fact goes stale in prose (the fabrikam-harness review-count incident) | a universally-true rule is hidden from a visiting agent whose home base is elsewhere (it never gets a plugin-computed session file) |
 
@@ -63,8 +58,7 @@ For any paragraph of agent-facing guidance, ask:
    count, a currently-bound knowledge repo -- these drift independently of
    the document describing them. Restating them as static `AGENTS.md` prose
    creates exactly the fabrikam-harness incident's failure mode. Prefer a
-   dynamic, plugin-computed exact-session guidance file (or a pointer
-   to the live command that resolves it) over a hardcoded restatement.
+   pointer to the live command that resolves it over a hardcoded restatement.
 3. **Is it a repo-owned policy decision that will not go stale on its own**
    (a review-count *rule*, not the review count itself; a stated safety
    invariant; "never do X in this repo")? That is legitimate `AGENTS.md`
@@ -89,9 +83,8 @@ For any paragraph of agent-facing guidance, ask:
 
 A misplacement in either direction is a defect:
 
-- **Static restatement of a derivable fact** (drift risk) -- move it to a
-  `sessionStart`-written exact-session guidance file, or replace it with a
-  pointer to the live command that resolves it.
+- **Static restatement of a derivable fact** (drift risk) -- replace it with
+  a pointer to the live command that resolves it.
 - **Harness-only guidance hidden from a universal visitor** (a rule that
   should apply to *any* agent touching the repo, but only appears in a
   plugin's session-scoped guidance reachable by one particular harness) --

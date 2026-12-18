@@ -2439,8 +2439,10 @@ buys -- not a gap to close.
 **Branch-name leak class.** The hidden marker isn't the only surface that can
 leak a private identifier -- the PR head's branch name is public too.
 Whenever `source_attribution` isn't exactly `true`, `create-pr` hard-blocks
-(never just warns) publishing a branch name that embeds the raw worktree id
-or machine name; `attribution-audit` checks a repo's configured
+(never just warns) publishing a branch name that embeds a private worktree ID
+or machine name. A codename-only ID can be used as a public alias when the
+record's codename and publication provenance qualify. Machine names and
+legacy machine-named IDs remain blocked. `attribution-audit` checks a repo's configured
 `head_pattern` for this risk ahead of time. See `docs/config-reference.md`
 (`head_pattern`, `source_attribution`) and `docs/cli-reference.md`
 (`resolve`, `embody`, `create`, `list`) for the field- and flag-level

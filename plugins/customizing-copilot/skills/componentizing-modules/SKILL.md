@@ -1,16 +1,8 @@
 ---
 name: componentizing-modules
 description: >
-  Runbook for splitting an oversized or growing source module (or test file)
-  into smaller, single-responsibility pieces -- proactively, not only when
-  tools/check-module-size.py fails. Covers finding natural seams, the CLI/route
-  registration-table pattern, splitting a compatibility root many siblings
-  already reverse-import (the __main__.py "_core()"/monkeypatch-safe
-  cross-call idiom), extracting a module safely with tests intact, landing on
-  a fast-moving base branch, refreshing the shrink-only module-size baseline,
-  splitting large test modules by behavioral contract with
-  @pytest.mark.contract attribution, and using tools/rank-module-size.py to
-  prioritize which already-grandfathered files to tackle first.
+  Split a growing source or test module by responsibility, preserve caller
+  and test contracts, or prioritize files against a shrink-only size baseline.
   Trigger phrases include:
   - 'split this module'
   - 'break this file up'

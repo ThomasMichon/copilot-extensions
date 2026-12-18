@@ -9,7 +9,7 @@
 - **Scope:** branch (a cross-cutting capability that spans the fabric, the
   installer/control-plane, and the picker)
 - **Status:** Active
-- **Last revised:** 2026-10-08
+- **Last revised:** 2026-12-17
 - **Reality docs:** [`docs/architecture.md`](../../docs/architecture.md) ·
   [`plugins/agent-worktrees/docs/architecture.md`](../../plugins/agent-worktrees/docs/architecture.md)
 
@@ -42,6 +42,21 @@ canonical session identity rather than a shadow copy; and every convergence step
 is **staged and gated** so it never removes a capability and never binds the
 harness to a construct that is not yet released and stable. Convergence is a
 subtraction of *duplication*, never a subtraction of *capability*.
+
+### Replacement test
+
+Reusing a native primitive and retiring a user capability are different
+decisions. Before retiring the latter, demonstrate that an agent can
+discover, use, verify and recover the same outcome in supported Copilot
+without bespoke glue or a harder setup. Preserve trust, identity, state,
+ownership, review and failure behavior, including across interruptions.
+Partial support warrants composition, not removal.
+
+Apply that test to the [five dimensions of reach](../agent-fabric/README.md#five-dimensions-of-reach)
+both independently and together. A working Agent Host Protocol (AHP)
+connection proves a transport path, not full replacement. The suite as
+a whole is replaceable only when every concept is readily available in
+Copilot itself, not merely expressible by a protocol implementer.
 
 ## Concepts & Components
 

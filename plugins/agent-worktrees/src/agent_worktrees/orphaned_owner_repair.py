@@ -32,6 +32,7 @@ if TYPE_CHECKING:
     from .tracking_claims import ClaimRef
 
 _OWNER_LINE = re.compile(r"(?m)^owner_ref: [^\r\n]*(?:\r?\n|$)")
+_SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 _OTHER_PASSES = (
     "recovery_report", "repair_machine_record", "from_machine", "to_machine",
     "guest_distribution", "repair_creation", "seed_id", "repair_record",
@@ -175,7 +176,7 @@ def _no_live_evidence(record: tracking.WorktreeRecord, owner: ClaimRef) -> None:
         raise OrphanedOwnerRefused("parent still has a live terminal session")
     if record.controller_metadata_opaque:
         raise OrphanedOwnerRefused("child controller metadata is opaque")
-    session_ids = {getattr(record, "parent_session", None)}
+    session_ids: set[str | None] = {getattr(record, "parent_session", None), owner.session}
     owner_key = (owner.machine, owner.project, owner.worktree_id)
     for relation in record.controllers or ():
         if relation.state != "active":
@@ -187,7 +188,12 @@ def _no_live_evidence(record: tracking.WorktreeRecord, owner: ClaimRef) -> None:
             raise OrphanedOwnerRefused(
                 "an active controller relation names something other than the missing owner"
             )
+        if controller.session is not None and (
+            not _SAFE_ID.fullmatch(controller.session) or ".." in controller.session
+        ):
+            raise OrphanedOwnerRefused("active controller relation has an invalid session identifier")
         session_ids.add(relation.controller_session_id)
+        session_ids.add(controller.session)
     from . import session_liveness
 
     for session_id in sorted(filter(None, session_ids)):
@@ -260,7 +266,7 @@ def prove(record_id: str) -> dict[str, Any]:
 
     if (
         not isinstance(record_id, str)
-        or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", record_id) or ".." in record_id
+        or not _SAFE_ID.fullmatch(record_id) or ".." in record_id
     ):
         raise OrphanedOwnerRefused("repair requires an exact worktree ID, not a path")
     project = cfg.project_name()
@@ -282,11 +288,15 @@ def prove(record_id: str) -> dict[str, Any]:
     owner = _parse_claim_ref(record.owner_ref)
     if (
         owner is None or not owner.machine or not owner.project
-        or owner.session or owner.is_anchor
+        or owner.is_anchor
         or not cfg._PROJECT_NAME_RE.fullmatch(owner.project)
         or Path(owner.worktree_id).name != owner.worktree_id
         or owner.worktree_id in {"", ".", ".."}
         or "/" in owner.worktree_id or "\\" in owner.worktree_id
+        or (
+            owner.session is not None
+            and (not _SAFE_ID.fullmatch(owner.session) or ".." in owner.session)
+        )
     ):
         raise OrphanedOwnerRefused("owner reference is not an ordinary qualified worktree owner")
     if record.is_paired or record.pair_ref:
@@ -328,18 +338,21 @@ def prove(record_id: str) -> dict[str, Any]:
     before.pop("owner_ref", None)
     if strict_mapping(fixed) != before:
         raise OrphanedOwnerRefused("owner_ref removal would change other fields")
+    evidence: dict[str, Any] = {
+        "owner_ref": record.owner_ref, "parent_project": owner.project,
+        "parent_worktree_id": owner.worktree_id,
+        "parent_record": f"absent from {records}",
+        "residual_parent_artifacts": residuals,
+        "parent_checkout": f"absent at {checkout}", "parent_branch": f"absent ({branch})",
+        "git_registration": "absent", "live_evidence": "none",
+        "owner_locality": owner_locality,
+    }
+    if owner.session:
+        evidence["owner_session"] = f"dead ({owner.session})"
     return {
         "path": path, "observed": observed, "fixed": fixed, "project": project,
         "parent_path": records / f"{owner.worktree_id}.yaml",
-        "evidence": {
-            "owner_ref": record.owner_ref, "parent_project": owner.project,
-            "parent_worktree_id": owner.worktree_id,
-            "parent_record": f"absent from {records}",
-            "residual_parent_artifacts": residuals,
-            "parent_checkout": f"absent at {checkout}", "parent_branch": f"absent ({branch})",
-            "git_registration": "absent", "live_evidence": "none",
-            "owner_locality": owner_locality,
-        },
+        "evidence": evidence,
     }
 
 
@@ -436,7 +449,7 @@ def targeted_doctor(args: argparse.Namespace) -> int:
         for key, value in report["evidence"].items():
             print(f"  {key}: {value}")
         output.ok(f"Record {record_id}: " + (
-            "owner_ref removed; plain finalize now applies" if report["repaired"]
+            "owner_ref removed; plain finalize or cleanup now applies" if report["repaired"]
             else "owner is proven gone; rerun with --fix to remove owner_ref"
         ))
     return 1 if report["error"] else 0

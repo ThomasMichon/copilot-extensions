@@ -5,24 +5,47 @@
   worktrees, SSH machines, containers, and GitHub Codespaces.
 - **Scope:** branch (links per-plugin and capability child visions)
 - **Status:** Active
-- **Last revised:** 2026-12-12
+- **Last revised:** 2026-12-17
 - **Reality docs:** [`docs/architecture.md`](../../docs/architecture.md) ·
   [`docs/harness-runbook.md`](../../docs/harness-runbook.md) ·
   [`docs/INVARIANTS.md`](../../docs/INVARIANTS.md)
 
 ## Purpose & Intent
 
-A single Copilot session works one directory at a time. The **agent fabric**
-lets many sessions across local worktrees, remote SSH hosts, containers, and
-Codespaces be allocated, addressed, delegated tasks, handed off, and observed as
-one coherent system—without minting separate accounts per agent or clobbering
-shared checkouts.
+**copilot-extensions exists to extend the reach of Copilot.** A capable
+agent should discover what it can reach, choose how to work and verify
+the outcome without learning an operator's entire setup first. Minimize
+the guidance needed to use a capability, not the capability itself.
 
 Each capability is an independent layer (*derive, don't duplicate*): lower layers
 work passively with zero required daemons, and higher layers compose over lower
 layers' authoritative state without maintaining shadow copies.
 
 ## Concepts & Components
+
+### Five dimensions of reach
+
+| Reach | Outcome an agent should be able to obtain |
+|---|---|
+| Multi-repo | Find the owning project, follow its contribution rules and deliver across repositories without clobbering shared checkouts. |
+| Multi-machine | Distinguish a known machine from a reachable execution venue, use its authorized identity and verify the result there. |
+| Multi-agent | Find a live collaborator or assign durable work, preserve ownership through interruption and reconcile the result without duplicate effects. |
+| Multi-harness | Reuse capabilities from independently configured harnesses without leaking policy, credentials or private state between them. |
+| Multi-surface | Observe, steer and resume the same work through supported interactive and headless surfaces without creating a second owner. |
+
+These dimensions compose. Different harnesses may use the same surface;
+different surfaces may present the same harness. Neither changes the
+authority of a session or requires an account per agent.
+
+### Native replacement without lost reach
+
+Adopt native primitives where they help. The Agent Host Protocol (AHP)
+can supply a [hosting backend](../session-hosting/README.md); reaching a
+session alone does not replace the work around it. Until Copilot makes
+full replacements for **every** concept readily usable through its built-in
+capabilities, the suite must continue to supply the missing reach. Apply
+the [replacement test](../native-convergence/README.md#replacement-test)
+to each proposed retirement, including combinations across boundaries.
 
 ### Composable capability stack
 

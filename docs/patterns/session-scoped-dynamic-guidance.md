@@ -5,6 +5,21 @@ behaviors `resilient-safety-boundary`, `ambient-delivery-fails-open`).
 
 ## Problem
 
+**First decide whether anything needs to be written.** For current facts
+prefer a compact static rule naming a scoped, read-only owner command.
+For example, `agent-worktrees get execution-identity` reports configured
+identity, not live connectivity; `agent-worktrees related resolve <name>`
+answers where one project belongs. Do not run every command on every turn.
+Expose source, scope, freshness and unavailable states without mutation,
+provisioning, secrets or a startup network dependency.
+
+Use this file-based pattern only when a later lookup cannot recover the
+launch fact or an existing machine reader depends on the record. Trace
+consumers before removal: `worktree-changed.mjs` reads a selected binding,
+not just a command name. Compare fresh, resumed, disabled, untrusted and
+missing-PATH paths. Preserve registration, ownership and recovery separately
+from the choice to show explanatory prose. No new aggregation service.
+
 `sessionStart` `additionalContext` aggregation across multiple hooks is
 **empirically unreliable** in current Copilot CLI releases. This is a distinct,
 harder failure than the
@@ -60,7 +75,7 @@ performed only a file-write side effect. Across repeated runs:
 
 ## Standard approach
 
-Prefer **file-based delivery the agent is instructed to read** over
+For those remaining records prefer **file-based delivery** over
 **hook-emitted `additionalContext` the host must aggregate**. This inverts
 which side does the unreliable work: composition across independent hooks is
 where delivery is observed to fail; a single agent-initiated file read,
@@ -85,10 +100,11 @@ they ship a static `rules/session-guidance.mdc` plugin rule referencing
 `instructions/<plugin>/session-guidance.instructions.md` and the consolidated
 session launcher directory `.local/bin/<cmd>` (with `PATH` fallback). A single
 `agent-worktrees` `sessionStart` pass (`session_catalog_consolidator.py`)
-materializes both `.local/bin/` launchers and the static command-catalog files
-in process with zero extra shell or Python spawns.
+materializes `.local/bin/` launchers and a consolidated command index.
+Default PATH-first mode skips the seven individual static catalog files;
+the rollback path can still emit them. A pointer is not proof of a write.
 
-Every plugin that needs to deliver genuinely dynamic per-session guidance ships an
+Every plugin that needs an indispensable exact-session record ships an
 ordinary static fail-safe pointer as a plugin rule, `rules/<topic>.mdc` with
 `alwaysApply: true`, which the host loads whenever the plugin is enabled (see
 `plugins/customizing-copilot/skills/authoring-skills/references/plugin-rules.md`).
@@ -178,13 +194,10 @@ be reviewed or diffed as checked-in guidance.
 
 The rule: the session-folder file carries **only** the values that had to be
 computed this session -- resolved paths, current bindings, a live command's
-`argv`, a config-derived summary. Everything else -- what a field means, why
-it's bounded/curated rather than exhaustive, and which live commands to run
-for the complete picture -- is a second, ordinary static plugin rule (its own
-`rules/<topic>.mdc` with `alwaysApply: true`), checked in and reviewed like any
-other static fail-safe. Both files load independently and automatically; there is no
-ordering dependency between them, and either can be absent without breaking
-the other.
+`argv`, a config-derived summary. Keep only a necessary decision cue in
+the static rule. Route detailed field meanings to reference and the
+procedure to a skill. The rule loads independently; a successful write
+does not establish that an agent read the file.
 
 `agent-worktrees` is the reference example: its session-folder file carries
 only the current checkout's `Checkout:`/`State:`/`Related:` facts (resolved

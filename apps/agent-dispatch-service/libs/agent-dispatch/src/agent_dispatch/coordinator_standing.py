@@ -173,6 +173,15 @@ def register_standing_routes(
         emit_task(f"task.standing_{action}", result)
         return result
 
+    @app.get("/standing-charters/{task_id}/next-candidates", dependencies=control)
+    def next_candidates(task_id: str, repo: str) -> dict[str, Any]:
+        from .standing_next_snapshot import read_next_snapshot
+
+        try:
+            return dict(read_next_snapshot(queue, task_id, repo))
+        except TaskError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
     @app.post("/standing-charters", dependencies=control)
     def reconcile(body: StandingReconcileBody) -> dict[str, Any]:
         try:

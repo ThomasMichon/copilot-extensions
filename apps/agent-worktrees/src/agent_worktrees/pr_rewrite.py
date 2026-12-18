@@ -90,6 +90,7 @@ def _validate(worktree_id: str, config: Config, record: tracking.WorktreeRecord 
         pr.branch, worktree_id=worktree_id,
         machine=(config.machine, record.machine, record.execution_machine),
         source_attribution=repo.pr.source_attribution,
+        record=record, source_attribution_configured=repo.pr.source_attribution_configured,
     )
     return pr
 
