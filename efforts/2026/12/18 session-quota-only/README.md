@@ -8,8 +8,9 @@
 - **Repo:** copilot-extensions
 - **Branch(es):** reviewed slices into `dev`
 - **Created:** 2026-12-18
-- **Status:** Active
-- **Vision:** [On-demand monthly quota](../../../visions/harness-guidance/README.md#on-demand-monthly-quota)
+- **Status:** Done
+- **Completed:** 2026-12-18
+- **Vision:** [On-demand monthly quota](../../../../visions/harness-guidance/README.md#on-demand-monthly-quota)
 - **Umbrella issue:** #16810
 
 ## Guiding Intent
@@ -28,7 +29,7 @@ No stale advice or quota checks in the path of unrelated work.
 One owner drives dependent PRs through review. Preserve public compatibility
 notes, evidence and remaining obligations in the issue and journal.
 For `budget-guidance`, this direction supersedes the conflicting product
-requirements in [budget-aware model routing](../budget-aware-model-routing/README.md).
+requirements in [budget-aware model routing](../../../active/budget-aware-model-routing/README.md).
 It does not close that effort or change independent routing gates.
 
 ## Context
@@ -73,7 +74,7 @@ example runtime. Context auditing already belongs to `customizing-copilot`.
 - [x] Verify no budget startup writer, no active CLI or runtime dependency,
   and source and packaged extension discovery. Retain coverage of other
   products and supported predecessor transitions.
-- [ ] Check package, documentation and release contracts; complete review
+- [x] Check package, documentation and release contracts; complete review
   and record results. No live quota call or claim of deployment.
 
 ## Proposal
@@ -87,3 +88,8 @@ their lifecycle owners. Removing a catalog entry point is not an uninstall.
 
 - [2026-12-18: Inventory](journal/2026/12.18%20inventory.md)
 - [2026-12-18: Payload and compatibility](journal/2026/12.18%20payload.md)
+- 2026-12-18: #16815 merged into `dev` at `0318c8a537`. Review fixes
+  covered malformed default evidence, fractional balances and the smaller
+  installer portfolio. The strict type ratchet and all required checks
+  passed. The unchanged machine-gate fixture drift is tracked in #16816.
+  This closes source delivery, not promotion or live-session verification.
