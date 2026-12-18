@@ -4,8 +4,6 @@ from dataclasses import asdict
 from types import SimpleNamespace
 from typing import Any
 
-import pytest
-
 from agent_dispatch.queue import TaskQueue
 from agent_dispatch.queue_common import Task
 from tests.test_local_standing_admission import local as local
@@ -68,43 +66,41 @@ def test_linked_work_record_is_durable_and_does_not_claim_or_retarget(
     assert not local.recovery_calls
 
 
-@pytest.mark.parametrize(
-    "case", ["unlinked", "stale", "held", "wrong-target", "exclusive", "pending-conclusion"],
-)
 def test_linked_work_record_refuses_ineligible_child(
-    local: SimpleNamespace, parked: Task, case: str,
+    local: SimpleNamespace, parked: Task,
 ) -> None:
     queue: TaskQueue = local.queue
-    exclusive_key = "same-lane" if case == "exclusive" else None
-    child = queue.create(
-        "Candidate", repo=parked.repo,
-        standing_parent_id=None if case == "unlinked" else parked.id,
-        target_worktree="different-worktree" if case == "wrong-target" else None,
-        exclusive_key=exclusive_key,
-    )
-    assert isinstance(child, Task)
-    if case == "held":
-        queue.set_hold(child.id, reason="Await review", actor="operator")
-        refreshed = queue.get(child.id)
-        assert refreshed is not None
-        child = refreshed
-    if case == "pending-conclusion":
-        reservation, created = queue.reserve_spawn(child.id, reserved_by="legacy")
-        assert created
-        queue.fail_spawn(reservation.key, conclusion_state="pending")
-        pending = queue.get_reservation(reservation.key)
-        assert pending is not None and not pending.native_release_pending
-        assert pending.state == "failed" and pending.conclusion_state == "pending"
-        refreshed = queue.get(child.id)
-        assert refreshed is not None and refreshed.status == "queued"
-        child = refreshed
-    body = request(local, parked, child)
-    if case == "stale":
-        body["child_updated_at"] -= 1.0
     with app(queue) as api:
-        response = api.post(endpoint(parked), json=body, headers=CONTROL)
-        assert response.status_code == 409, response.text
-        assert "currently eligible finite child" in response.text
-    assert queue.get(parked.id) == parked
-    assert queue.get(child.id) == child
+        for case in (
+            "unlinked", "stale", "held", "wrong-target", "exclusive", "pending-conclusion",
+            "reservation-history", "dedup",
+        ):
+            child = queue.create(
+                f"Candidate {case}", repo=parked.repo,
+                standing_parent_id=None if case == "unlinked" else parked.id,
+                target_worktree="different-worktree" if case == "wrong-target" else None,
+                exclusive_key="same-lane" if case == "exclusive" else None,
+                dedup_key="same-work" if case == "dedup" else None,
+            )
+            assert isinstance(child, Task)
+            if case == "held":
+                queue.set_hold(child.id, reason="Await review", actor="operator")
+            if case in ("pending-conclusion", "reservation-history"):
+                reservation, created = queue.reserve_spawn(child.id, reserved_by="legacy")
+                assert created
+                conclusion = "pending" if case == "pending-conclusion" else None
+                queue.fail_spawn(reservation.key, conclusion_state=conclusion)
+                pending = queue.get_reservation(reservation.key)
+                assert pending is not None and not pending.native_release_pending
+                assert pending.state == "failed" and pending.conclusion_state == conclusion
+            current = queue.get(child.id)
+            assert current is not None and current.status == "queued"
+            body = request(local, parked, current)
+            if case == "stale":
+                body["child_updated_at"] -= 1.0
+            response = api.post(endpoint(parked), json=body, headers=CONTROL)
+            assert response.status_code == 409, (case, response.text)
+            assert "currently eligible finite child" in response.text
+            assert queue.get(parked.id) == parked
+            assert queue.get(child.id) == current
     assert not local.recovery_calls

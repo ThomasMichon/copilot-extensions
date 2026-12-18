@@ -375,8 +375,9 @@ finite-task wake.
 `workspace`, `expected_revision`, `expected_generation`, `owner_session_id`,
 `expected_head_revision`, `child_id`, and `child_updated_at`. The named child
 must be linked to this charter in the same repository lane, eligible for the
-exact logically parked worktree, and not held or reserved. Exclusively keyed
-children remain with the normal queue owner. Dispatch checks
+exact logically parked worktree, and not held. This preview admits only fresh
+children without reservation history, exclusive keys, or deduplication keys;
+work with prior or related custody stays with the normal queue owner. Dispatch checks
 both tasks in one transaction and retains the child ID, revision, generation
 and latest queue event, not its prompt.
 

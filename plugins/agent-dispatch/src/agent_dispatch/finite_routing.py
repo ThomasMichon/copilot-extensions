@@ -8,8 +8,8 @@ from .admission_holds import inhibited
 from .core_v2.bridge_sync import has_retained_core_v2_resources
 from .queue_common import Task, machine_matches
 from .queue_execution_handoff import closed_execution
-from .queue_pool_placement import pool_assignment, require_historical_exclusivity
-from .queue_records import SpawnState, Status, TaskError
+from .queue_pool_placement import pool_assignment
+from .queue_records import Status
 from .queue_task_relationships import latest_relationship
 
 if TYPE_CHECKING:
@@ -24,6 +24,7 @@ def finite_available(
     if (
         task.kind != "finite" or task.status != Status.QUEUED or task.not_before > now
         or task.owner is not None or task.hold_reason is not None or task.awaiting_steer
+        or task.exclusive_key is not None or task.dedup_key is not None
         or task.source == "ci-repair" or task.producer_fence is not None
         or inhibited(pool=None, instance=None, labels=task.labels, kind=task.kind, agents=())
     ):
@@ -36,25 +37,14 @@ def finite_available(
         or has_retained_core_v2_resources(conn, task.id)
         or pool_assignment(conn, task.id, include_released=True) is not None
         or conn.execute(
-            "SELECT 1 FROM spawn_reservations WHERE task_id = ? "
-            "AND (state IN (?, ?, ?, ?) OR conclusion_state = 'pending') LIMIT 1",
-            (
-                task.id,
-                SpawnState.RESERVING, SpawnState.SPAWNED, SpawnState.COLD, SpawnState.RELEASING,
-            ),
+            "SELECT 1 FROM spawn_reservations WHERE task_id = ? LIMIT 1", (task.id,),
         ).fetchone()
     ):
         return False
     row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task.id,)).fetchone()
     if row is None or queue._claim_fence_rejection(conn, row) is not None:
         return False
-    if latest_relationship(conn, task.id) is not None:
-        return False
-    try:
-        require_historical_exclusivity(conn, task)
-    except TaskError:
-        return False
-    return True
+    return latest_relationship(conn, task.id) is None
 
 
 def linked_child_available(
@@ -67,10 +57,7 @@ def linked_child_available(
     worktree: str,
     now: float,
 ) -> bool:
-    if (
-        parent.repo is None or child.repo != parent.repo or child.standing_parent_id != parent.id
-        or child.exclusive_key is not None
-    ):
+    if parent.repo is None or child.repo != parent.repo or child.standing_parent_id != parent.id:
         return False
     proven = {f"machine:{machine}", f"worktree:{worktree}", f"repo:{parent.repo}"}
     for exclusion in child.excludes:
