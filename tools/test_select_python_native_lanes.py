@@ -132,7 +132,6 @@ def test_github_actions_and_own_workflow_still_fail_closed() -> None:
 def test_shared_cross_lane_test_files_fail_closed_to_all() -> None:
     for path in (
         "libs/payload-invocation/tests/test_bridge_service_source.py",
-        "libs/payload-invocation/tests/test_budget_index_source.py",
         "libs/payload-invocation/tests/test_codespaces_installer_bootstrap.py",
         "libs/payload-invocation/tests/test_logger_installer_bootstrap.py",
         "libs/payload-invocation/tests/test_vault_windows_service_source.py",

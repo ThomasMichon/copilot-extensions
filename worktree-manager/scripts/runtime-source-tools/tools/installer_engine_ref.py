@@ -60,12 +60,12 @@ PYTHON_ADOPTERS = (
     "agent-worktrees", "agent-vault", "agent-pull-requests", "agent-ssh",
     "agent-codespaces", "agent-logger", "agent-bridge",
     "agent-dispatch", "agent-mcp", "agent-index",
-    "budget-guidance", "agent-machines", "agent-containers",
+    "agent-machines", "agent-containers",
 )
 STANDALONE_PYTHON_ADOPTERS = ("worktree-manager", "libs/update-driver")
 STANDALONE_NATIVE_ADOPTERS = (
     "libs/update-driver", "plugins/agent-mcp", "plugins/agent-machines",
-    "plugins/agent-containers", "plugins/budget-guidance", "plugins/agent-worktrees",
+    "plugins/agent-containers", "plugins/agent-worktrees",
 )
 STANDALONE_NATIVE_FILES = (*FILES, *SUPPORT_FILES)
 STANDALONE_NATIVE_EXTRA_FILES = {
@@ -83,13 +83,8 @@ STANDALONE_NATIVE_EXTRA_FILES = {
         "runtime_launcher.py", "native_capture.sh", "bootstrap-capture.ps1", "bootstrap-capture.exe",
         "installer_pip_index.py",
     ),
-    "plugins/budget-guidance": (
-        "bootstrap_uv_capture.py",
-    ),
 }
-NATIVE_SOURCE_ALIASES = {
-    "plugins/budget-guidance": {"pip-index-config": "installer_pip_index.py"},
-}
+NATIVE_SOURCE_ALIASES: dict[str, dict[str, str]] = {}
 NATIVE_SUPPORT_FILES = {
     "plugins/agent-pull-requests": (
         "bootstrap-uv.sh", "native_owned.sh", "native_capture.sh",
@@ -206,7 +201,6 @@ HUMAN_STANDALONE_ENTRYPOINTS = {
     "agent-containers": "init.ps1",
     "agent-mcp": "init.ps1",
     "agent-machines": "init.ps1",
-    "budget-guidance": "install.ps1",
 }
 
 

@@ -415,7 +415,6 @@ Invoke-Hidden -FilePath {_quote(sys.executable)} `
     ("agent-bridge", "copy"),
     ("agent-ssh", "hash"),
     ("agent-pull-requests", "hash"),
-    ("budget-guidance", "hash"),
 ])
 def test_native_source_wrapper_reports_completed_hash_and_copy_work(
     tmp_path: Path, plugin: str, phase: str,

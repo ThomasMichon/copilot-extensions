@@ -333,8 +333,7 @@ global binstub's first-use `provision` fallback, and provides the
   for Codespaces delegation and `agent-ssh session-snapshot --json` for local
   profile evidence on demand. Neither populates a session instruction file.
   `agent-index` serves warm starts from `<runtime-root>/dynamic-guidance-cache/` with zero
-  subprocesses; live-state plugins (`agent-dispatch`, `ai-attribution`,
-  `budget-guidance`) bypass the outer cache. Handoff continuity uses
+  subprocesses; live-state plugins (`agent-dispatch`, `ai-attribution`) bypass the outer cache. Handoff continuity uses
   plugin rules, not a sibling writer.
 - **Helper publication parity:** every script deployed into
   `~/.agent-worktrees/bin/` must stay synchronized across `install.ps1`,

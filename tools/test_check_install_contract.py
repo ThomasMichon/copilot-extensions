@@ -999,7 +999,7 @@ def test_shipped_payload_hash_helpers_fail_closed(tmp_path: Path, tools: str) ->
             failures.append(f"{name}: hashing failed but returned {line!r}")
     assert {path.parent.parent.name for path in checked} == {
         "agent-codespaces", "agent-logger", "agent-mcp", "agent-ssh",
-        "agent-worktrees", "budget-guidance",
+        "agent-worktrees",
     }
     assert {path.parent.parent.name for path in delegated} == {
         "agent-bridge", "agent-dispatch", "agent-index", "agent-machines",

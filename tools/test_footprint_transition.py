@@ -127,7 +127,7 @@ def test_move_fails_when_the_private_successor_is_not_listening(
 
 
 def test_move_refuses_a_selection_that_did_not_change(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    run = _harness(tmp_path, monkeypatch, name="budget-guidance", kind="command-only")
+    run = _harness(tmp_path, monkeypatch, name="agent-logger", kind="command-only")
     monkeypatch.setattr(run, "_install", lambda *, stage, applications=None: None, raising=False)
 
     with pytest.raises(AssertionError, match="expected B"):
@@ -276,8 +276,8 @@ def test_previous_main_is_the_last_release_that_changed_the_app(
 
     monkeypatch.setattr(transition, "git", git)
 
-    assert transition.previous_main(tmp_path, "b" * 40, "budget-guidance") == "a" * 40
-    path = "apps/budget-guidance/runtime-source.json"
+    assert transition.previous_main(tmp_path, "b" * 40, "agent-logger") == "a" * 40
+    path = "apps/agent-logger/runtime-source.json"
     assert calls == [("rev-list", "--first-parent", "-n", "1", "b" * 40, "--", path),
                      ("rev-list", "--first-parent", "-n", "1", "a" * 40 + "^", "--", path)]
 
@@ -289,7 +289,7 @@ def test_previous_main_searches_before_the_release_supplying_b(
     answers = {"t": "s" * 40, "s" * 40 + "^": "r" * 40}
     monkeypatch.setattr(transition, "git", lambda cwd, *args, **_: answers[args[4]])
 
-    assert transition.previous_main(tmp_path, "t", "budget-guidance") == "r" * 40
+    assert transition.previous_main(tmp_path, "t", "agent-logger") == "r" * 40
 
 
 def test_transition_requires_exactly_one_application(tmp_path: Path) -> None:
@@ -315,7 +315,7 @@ def test_the_toolchain_source_reaches_both_sides_and_b_is_logged_before_a_refuse
     run = object.__new__(transition.Transition)
     run.args = argparse.Namespace(tree=str(tmp_path), main=False, commit="HEAD", cold_cache=False, a_main=None,
                                   b_footprint=None, toolchain_source="seasoned-public")
-    run.sources, run.work, run.apps, run.case = {"A": None, "B": None}, tmp_path, ["budget-guidance"], "update"
+    run.sources, run.work, run.apps, run.case = {"A": None, "B": None}, tmp_path, ["agent-logger"], "update"
     run.deadline, run.real_env = time.monotonic() + 60, {}
 
     with pytest.raises(conformance.StepRefused, match="A predates"):
@@ -333,7 +333,7 @@ def test_the_public_toolchain_is_refused_for_transitions_off_github_hosted_runne
     work = tmp_path / "work"
 
     with pytest.raises(SystemExit, match="only for GitHub-hosted runners"):
-        conformance.main(["transition", "--case", "update", "--app", "budget-guidance", "--work-root", str(work),
+        conformance.main(["transition", "--case", "update", "--app", "agent-logger", "--work-root", str(work),
                           "--toolchain-source", "seasoned-public"])
     assert not work.exists()
 
@@ -369,7 +369,7 @@ def sample_defect(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.mark.parametrize(("changes", "expected"), [
     ({}, SAMPLE_DEFECT),
     ({"case": "update"}, None),
-    ({"apps": ["budget-guidance"]}, None),
+    ({"apps": ["agent-logger"]}, None),
     ({"verdict": "incomplete"}, None),
     ({"unsettled_native_cleanup": 1}, None),
     # The same step failing for another reason, or any second failure, is not the known defect.

@@ -94,13 +94,6 @@
       "summary": "Enable agent-index [DATA] --format streaming, [PROC] --dry-run plans, noun-verb routing, and MIGRATION_MAP re-learning"
     },
     {
-      "guid": "1b6d4e92-8c35-4a70-9f14-3e8a2c5d7b01",
-      "component": "budget-guidance",
-      "introduced_on": "2026-12-14",
-      "bake_days": 14,
-      "summary": "Enable budget-guidance [DATA] --format streaming, noun-verb routing, and MIGRATION_MAP re-learning"
-    },
-    {
       "guid": "9a4c7e18-3b52-4d81-8f26-6e1a0c9d3b74",
       "component": "agent-codespaces",
       "introduced_on": "2026-12-14",

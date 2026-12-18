@@ -168,7 +168,7 @@ def test_undeclared_source_line_is_declared_and_materialized(tmp_path: Path) -> 
 
 
 @pytest.mark.parametrize("plugin", (
-    "agent-mcp", "agent-machines", "agent-containers", "budget-guidance", "agent-worktrees",
+    "agent-mcp", "agent-machines", "agent-containers", "agent-worktrees",
 ))
 def test_native_cleanup_ships_its_engine_and_finite_process_supervisor(plugin: str, tmp_path: Path) -> None:
     contract = sync_installer_engine.ier
@@ -344,7 +344,7 @@ def test_installer_action_identity_uses_existing_progress_helpers(
     expected = []
     states = []
     for plugin in (
-        "agent-dispatch", "agent-vault", "agent-pull-requests", "agent-ssh", "budget-guidance",
+        "agent-dispatch", "agent-vault", "agent-pull-requests", "agent-ssh",
         "agent-bridge", "agent-index", "agent-logger",
         "agent-containers", "agent-mcp", "agent-machines",
         "agent-worktrees", "agent-codespaces",
@@ -361,7 +361,7 @@ def test_installer_action_identity_uses_existing_progress_helpers(
         source_lines = source.splitlines()
         actions = ["install", "update"] if plugin in {"agent-dispatch", "agent-vault"} \
             else ["install"] if plugin in {
-                "agent-pull-requests", "agent-ssh", "budget-guidance",
+                "agent-pull-requests", "agent-ssh",
             } else []
         cases = [(state, f"{plugin} {action}") for action in actions
                  for state in ("running", "done")]
@@ -370,10 +370,7 @@ def test_installer_action_identity_uses_existing_progress_helpers(
             "agent-worktrees", "agent-codespaces",
         }:
             deferred = "explicit setup" if plugin == "agent-index" else "first use"
-            message = (
-                "budget-guidance stamp; explicit runtime provision required" if plugin == "budget-guidance"
-                else f"{plugin} stamp; runtime deferred to {deferred}"
-            )
+            message = f"{plugin} stamp; runtime deferred to {deferred}"
             cases.append(("running", message))
         if initializer:
             cases.append(("running", f"{plugin} init"))
@@ -777,7 +774,7 @@ def test_whole_payload_human_contract(
         report = materialize_main.build(destination, source_root=source_root)
     assert not [line for line in report if line.startswith("SKIP")], report
     supports = _human_admission()
-    assert len(names) == 13
+    assert len(names) == 12
     for name in names:
         script = contract.human_output_entrypoint(destination / "plugins" / name)
         assert supports(script), name
@@ -843,8 +840,7 @@ def test_promotion_refreshes_declared_human_helper_preimages(
 @pytest.mark.parametrize(
     ("plugin", "entrypoint"),
     [("agent-bridge", "install.ps1"), ("agent-containers", "init.ps1"),
-     ("agent-mcp", "init.ps1"), ("agent-machines", "init.ps1"),
-     ("budget-guidance", "install.ps1")],
+     ("agent-mcp", "init.ps1"), ("agent-machines", "init.ps1")],
 )
 @pytest.mark.parametrize("asset", ["entrypoint", "declaration", "initializer"])
 def test_same_root_invalid_human_source_fails_before_any_rewrite(
@@ -1390,7 +1386,7 @@ def test_promotion_materializes_all_declared_installer_consumers_without_source_
     shutil.copytree(source, candidate)
     log = materializer.materialize_refs(candidate, canonical_root=source)
     assert not any(line.startswith("SKIP") for line in log), log
-    assert len(consumers) == 15
+    assert len(consumers) == 14
     for consumer in consumers:
         actual = candidate / consumer.relative_to(source) / "scripts" / "installer_engine_commands.py"
         assert actual.read_bytes() == before[Path("libs/installer-engine/installer_engine_commands.py")]

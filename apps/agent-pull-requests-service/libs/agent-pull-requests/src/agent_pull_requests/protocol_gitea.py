@@ -27,6 +27,12 @@ from .protocol_base import (
     resolve_driver_token,
     strip_wip_title,
 )
+from .review_request_guard import (
+    gitea_duplicate_review_refusal,
+    no_reviewer_payload,
+    normalize_reviewer_login,
+    requested_review_payload,
+)
 from .repo_config import Protocol, ResolvedRepoConfig, _validate_api_base
 from .watch_contract import PRSnapshot
 
@@ -948,47 +954,32 @@ class GiteaProtocolDriver:
         )
 
     def request_review(
-        self,
-        repo: str,
-        number: int,
-        *,
-        reviewer: str = "",
-        config: ResolvedRepoConfig,
-        token: ResolvedToken | None = None,
+        self, repo: str, number: int, *, reviewer: str = "",
+        config: ResolvedRepoConfig, token: ResolvedToken | None = None,
     ) -> dict[str, Any]:
-        chosen = (reviewer or config.reviewer).strip()
+        chosen = normalize_reviewer_login(reviewer or config.reviewer)
         if not chosen:
-            return {
-                "repo": repo,
-                "number": number,
-                "supported": False,
-                "requested": False,
-                "reviewer": "",
-                "detail": "no reviewer configured for repository",
-                "provider": "gitea",
-            }
+            return no_reviewer_payload(repo, number, "gitea")
         tok = self._token(config, token)
+        head = (self._fetch_pr_raw(repo, number, config=config, token=tok)).get("head") or {}
+        head_sha = str(head.get("sha") or "").strip() if isinstance(head, dict) else ""
+        if head_sha:
+            refusal = gitea_duplicate_review_refusal(
+                self._all_reviews(repo, number, config=config, token=tok),
+                repo=repo, number=number, head_sha=head_sha, reviewer=chosen,
+            )
+            if refusal is not None:
+                return refusal
         status, data = self._request(
-            "POST",
-            f"{self._repo_path(repo)}/pulls/{number}/requested_reviewers",
-            config=config,
-            token=tok,
-            json_body={"reviewers": [chosen]},
+            "POST", f"{self._repo_path(repo)}/pulls/{number}/requested_reviewers",
+            config=config, token=tok, json_body={"reviewers": [chosen]},
         )
         if status not in (200, 201):
             raise ProtocolError(
                 f"Gitea review request failed (HTTP {status}): {_error_detail(data)}",
-                transient=is_transient_status(status),
-                http_status=status,
+                transient=is_transient_status(status), http_status=status,
             )
-        return {
-            "repo": repo,
-            "number": number,
-            "supported": True,
-            "requested": True,
-            "reviewer": chosen,
-            "provider": "gitea",
-        }
+        return requested_review_payload(repo, number, chosen, "gitea")
 
 
 __all__ = ["GiteaProtocolDriver"]

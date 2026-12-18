@@ -473,7 +473,7 @@ after inspecting the report.
 
 The Tier-P/F1 `budget-guidance-solo` scenario requires no Copilot or forge
 authentication. It requires Python 3.10+, Node.js 20+, and the standard Bash
-utilities declared in its manifest; version gates run before installation.
+utilities declared in its manifest; version gates run before composition.
 From the candidate repository root:
 
 ```bash
@@ -482,13 +482,9 @@ bash tools/clean-room/run.sh --scenario budget-guidance-solo \
 ```
 
 Use a unique suffix when another run may be active. The candidate is mounted
-read-only and copied into disposable container storage. The scenario stamps
-the payload, removes only that container-local original source copy, proves
-first-use installation, checks installed identity/static/unavailable posture,
-and exercises the installed snapshot's extension with candidate-owned fake-SDK
-fixtures (tests are intentionally not installed). It does not create
-a live Copilot session, acquire account data, or update a host runtime.
-Its Bash proof does not replace native Windows acceptance.
+read-only and copied into disposable container storage. The scenario copies the declared SDK
+adapter and runs the quota extension against a fake session. It never
+installs a runtime or reads a live account.
 
 ### Windows arm — `run.ps1 -Os windows`
 

@@ -31,7 +31,7 @@ _START_CALLBACKS = {
 }
 _NO_CALLBACKS = {
     "agent-logger", "agent-machines", "agent-ssh",
-    "budget-guidance", "fleet-manager", "agent-remote-driver",
+    "fleet-manager", "agent-remote-driver",
     "agent-pull-requests-service",
     "agent-chat-service",
     "agent-index", "agent-index-service", "agent-index-engine",

@@ -55,7 +55,7 @@ def test_ownership_census_receives_its_full_allowance(
 
 
 @pytest.mark.parametrize("plugin", ("agent-bridge", "agent-dispatch", "agent-vault",
-                                  "budget-guidance", "agent-mcp", "agent-logger"))
+                                  "agent-mcp", "agent-logger"))
 def test_non_index_global_comments_do_not_authorize_removal(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, plugin: str,
 ) -> None:

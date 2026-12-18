@@ -15,11 +15,12 @@ SPEC = importlib.util.spec_from_file_location(
     "installer_engine_commands",
     REPO / "libs" / "installer-engine" / "installer_engine_commands.py",
 )
+assert SPEC and SPEC.loader
 MODULE = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = MODULE
 SPEC.loader.exec_module(MODULE)
 PRODUCTS = (
-    "agent-bridge", "agent-dispatch", "agent-vault", "budget-guidance",
+    "agent-bridge", "agent-dispatch", "agent-vault",
     "agent-mcp", "agent-logger", "agent-codespaces", "agent-ssh",
     "agent-pull-requests", "agent-machines", "agent-containers", "agent-worktrees",
 )
@@ -29,40 +30,40 @@ AUXILIARY = (
 )
 
 
-def source(product, ext):
+def source(product: str, ext: str) -> str:
     action = "init" if product in {"agent-mcp", "agent-machines", "agent-containers"} else "install"
     return (REPO / "plugins" / product / "scripts" / (action + "." + ext)).read_text(
         encoding="utf-8-sig",
     )
 
 
-def here(source_text, variable, writer):
+def here(source_text: str, variable: str, writer: str) -> tuple[str, bool]:
     text = source_text.split("function " + writer + " {", 1)[1]
     match = re.search(rf"\${variable} = @(['\"])\n(.*?)^\1@", text, re.M | re.S)
     assert match, (writer, variable)
     return match[2][:-1], match[1] == '"'
 
 
-def heredoc(source_text, delimiter, writer, ordinal=0):
+def heredoc(source_text: str, delimiter: str, writer: str, ordinal: int = 0) -> str:
     text = source_text.split(writer + "() {", 1)[1]
     starts = list(re.finditer(rf"<<\s*'?{delimiter}'?[^\n]*\n", text))
     assert starts, (writer, delimiter)
     return text[starts[ordinal].end():].split("\n" + delimiter + "\n", 1)[0] + "\n"
 
 
-def quote(value):
+def quote(value: str) -> str:
     if not value:
         return "''"
     return re.sub(r"([^a-zA-Z0-9_@%+=:,./\-\u0080-\uffff])", r"\\\1", value)
 
 
-def interpolate(text, values, ps=False):
+def interpolate(text: str, values: dict[str, str], ps: bool = False) -> str:
     # Independent fixture renderer: protect native escaped characters before
     # substituting known installer variables; inserted values stay uninterpreted.
-    tokens = {}
+    tokens: dict[str, str] = {}
     pattern = r"`(.)" if ps else r"\\([$`\\]|\n)"
 
-    def protect(match):
+    def protect(match: re.Match[str]) -> str:
         key = f"\x00{len(tokens)}\x00"
         tokens[key] = {"n": "\n", "r": "\r", "t": "\t"}.get(match[1], match[1]) if ps else match[1]
         return key
@@ -74,7 +75,7 @@ def interpolate(text, values, ps=False):
     return text
 
 
-def ps_template(text, variable, writer, values=None):
+def ps_template(text: str, variable: str, writer: str, values: dict[str, str] | None = None) -> str:
     body, expandable = here(text, variable, writer)
     if expandable:
         return interpolate(body, values or {}, ps=True)
@@ -83,15 +84,19 @@ def ps_template(text, variable, writer, values=None):
     return body
 
 
-def prefix(text, writer, values):
+def prefix(text: str, writer: str, values: tuple[str, ...]) -> str:
     text = text.split(writer + "() {", 1)[1]
-    fmt = re.search(r"printf '(#!/usr/bin/env bash[^']*)'", text)[1].replace(r"\n", "\n")
+    match = re.search(r"printf '(#!/usr/bin/env bash[^']*)'", text)
+    assert match
+    fmt = match[1].replace(r"\n", "\n")
     iterator = iter(values)
     return re.sub(r"%([qs])", lambda m: quote(next(iterator)) if m[1] == "q" else next(iterator), fmt)
 
 
-def array(text, values=None):
-    body = re.search(r'\$stubContent = @\(\n(.*?)\n\s*\) -join "`n"', text, re.S)[1]
+def array(text: str, values: dict[str, str] | None = None) -> str:
+    match = re.search(r'\$stubContent = @\(\n(.*?)\n\s*\) -join "`n"', text, re.S)
+    assert match
+    body = match[1]
     lines = []
     for line in body.splitlines():
         literal = line.strip().removesuffix(",")
@@ -101,7 +106,7 @@ def array(text, values=None):
     return "\n".join(lines)
 
 
-def fixtures(product, root=None, root_text=None, payload_text=None, publisher=None):
+def fixtures(product: str, root: Path | None = None, root_text: str | None = None, payload_text: str | None = None, publisher: Path | None = None) -> list[tuple[str, str]]:
     """Render the actual declared output bodies independently of the helper."""
     root = root or Path.home() / ("." + product)
     payload = REPO / "plugins" / product
@@ -218,8 +223,7 @@ def fixtures(product, root=None, root_text=None, payload_text=None, publisher=No
         result.append((product + ".cmd", ps_template(ps, "cmdContent", writer)))
     else:
         result.append((product, heredoc(sh, "STUBEOF", "deploy_binstub")))
-        result.append((product, array(ps) if product == "budget-guidance"
-                       else ps_template(ps, "stubContent", writer)))
+        result.append((product, ps_template(ps, "stubContent", writer)))
         if product not in {"agent-mcp", "agent-machines"}:
             result.append((product + ".ps1", ps_template(ps, "ps1Content", writer)))
         result.append((product + ".cmd", ps_template(ps, "cmdContent", writer)))
@@ -242,7 +246,7 @@ WRAPPERS = [
 ]
 
 
-def context(product, name, text):
+def context(product: str, name: str, text: str) -> dict[str, str]:
     contents = {name: text}
     if name.endswith(".cmd") and product not in {"agent-mcp", "agent-machines"}:
         peer = name[:-4] + ".ps1"
@@ -252,17 +256,18 @@ def context(product, name, text):
     return contents
 
 
-def owned(product, contents, root=None, payload=None, module=None, publisher=None):
-    return MODULE.owned_local_names(
+def owned(product: str, contents: dict[str, str], root: Path | None = None, payload: Path | None = None, module: str | None = None, publisher: Path | None = None) -> tuple[str, ...]:
+    names: tuple[str, ...] = MODULE.owned_local_names(
         payload or REPO / "plugins" / product,
         root or Path.home() / ("." + product),
         module or product.replace("-", "_"), contents, publisher_root=publisher,
     )
+    return names
 
 
 @pytest.mark.parametrize("product,name,text", ADMITTED, ids=ADMITTED_IDS)
 @pytest.mark.parametrize("encoding", ("lf", "crlf", "bom-lf", "bom-crlf"))
-def test_every_current_admitted_native_writer(product, name, text, encoding):
+def test_every_current_admitted_native_writer(product: str, name: str, text: str, encoding: str) -> None:
     if "crlf" in encoding:
         text = text.replace("\n", "\r\n")
     if encoding.startswith("bom"):
@@ -276,12 +281,12 @@ def test_every_current_admitted_native_writer(product, name, text, encoding):
     "\n# resolve-runtime agent_bridge agent_dispatch operator customization\n",
     "\n",
 ))
-def test_modified_programs_are_retained(product, name, text, appendix):
+def test_modified_programs_are_retained(product: str, name: str, text: str, appendix: str) -> None:
     assert name not in owned(product, context(product, name, text + appendix))
 
 
 @pytest.mark.parametrize("product", PRODUCTS)
-def test_comments_and_marker_substrings_are_not_ownership(product):
+def test_comments_and_marker_substrings_are_not_ownership(product: str) -> None:
     root = Path.home() / ("." + product)
     fake = (
         "#!/usr/bin/env bash\n"
@@ -292,12 +297,12 @@ def test_comments_and_marker_substrings_are_not_ownership(product):
 
 
 @pytest.mark.parametrize("product", PRODUCTS)
-def test_wrong_root_is_retained(product):
+def test_wrong_root_is_retained(product: str) -> None:
     assert owned(product, dict(fixtures(product)), root=Path.home() / "another-installation") == ()
 
 
 @pytest.mark.parametrize("name", ("agent-vault", "agent-vault.ps1"))
-def test_vault_early_dispatch_is_required_for_exact_command_ownership(name):
+def test_vault_early_dispatch_is_required_for_exact_command_ownership(name: str) -> None:
     contents = dict(fixtures("agent-vault"))
     assert name in owned("agent-vault", contents)
     assert "invocation-contract" in contents[name]
@@ -306,7 +311,7 @@ def test_vault_early_dispatch_is_required_for_exact_command_ownership(name):
 
 
 @pytest.mark.parametrize("product", ("agent-bridge", "agent-dispatch", "agent-worktrees"))
-def test_resolved_profile_home_controls_default_roots_and_cmd_peer(tmp_path, product):
+def test_resolved_profile_home_controls_default_roots_and_cmd_peer(tmp_path: Path, product: str) -> None:
     home = tmp_path / "resolved-profile"
     root = home / ("." + product)
     contents = {
@@ -319,7 +324,7 @@ def test_resolved_profile_home_controls_default_roots_and_cmd_peer(tmp_path, pro
 
 
 @pytest.mark.parametrize("product", PRODUCTS)
-def test_wrong_module_is_an_explicit_error(product):
+def test_wrong_module_is_an_explicit_error(product: str) -> None:
     other = "agent_bridge" if product != "agent-bridge" else "agent_vault"
     with pytest.raises(ValueError, match="manifest"):
         owned(product, dict(fixtures(product)), module=other)
@@ -328,7 +333,7 @@ def test_wrong_module_is_an_explicit_error(product):
 @pytest.mark.parametrize("product,name,text", WRAPPERS,
                          ids=[p + ":" + n for p, n, _ in WRAPPERS])
 @pytest.mark.parametrize("peer", ("missing", "customized", "wrong-module", "wrong-root"))
-def test_cmd_requires_its_exact_owned_ps_peer(product, name, text, peer):
+def test_cmd_requires_its_exact_owned_ps_peer(product: str, name: str, text: str, peer: str) -> None:
     contents = context(product, name, text)
     ps_name = name[:-4] + ".ps1"
     if peer == "missing":
@@ -338,15 +343,13 @@ def test_cmd_requires_its_exact_owned_ps_peer(product, name, text, peer):
     elif peer == "wrong-module":
         contents[ps_name] += "\n& python -m foreign_module @args\n"
     else:
-        contents[ps_name] = contents[ps_name].replace(".agent-", ".foreign-agent-").replace(
-            ".budget-guidance", ".foreign-budget-guidance",
-        )
+        contents[ps_name] = contents[ps_name].replace(".agent-", ".foreign-agent-")
     assert name not in owned(product, contents)
 
 
 @pytest.mark.parametrize("product", ("agent-mcp", "agent-machines"))
 @pytest.mark.parametrize("peer", ("absent", "customized"))
-def test_documented_standalone_cmd_does_not_require_a_ps_peer(product, peer):
+def test_documented_standalone_cmd_does_not_require_a_ps_peer(product: str, peer: str) -> None:
     command = product + ".cmd"
     body = next(text for name, text in fixtures(product) if name == command)
     contents = {command: body}
@@ -357,7 +360,7 @@ def test_documented_standalone_cmd_does_not_require_a_ps_peer(product, peer):
 
 @pytest.mark.parametrize("product", ("agent-mcp", "agent-machines"))
 @pytest.mark.parametrize("change", ("module", "root", "comment", "customexec"))
-def test_standalone_cmd_modified_or_foreign_program_is_retained(product, change):
+def test_standalone_cmd_modified_or_foreign_program_is_retained(product: str, change: str) -> None:
     command = product + ".cmd"
     body = next(text for name, text in fixtures(product) if name == command)
     if change == "module":
@@ -372,7 +375,7 @@ def test_standalone_cmd_modified_or_foreign_program_is_retained(product, change)
 
 
 @pytest.mark.parametrize("peer", ("absent", "foreign", "modified"))
-def test_askpass_requires_owned_vault_command(peer):
+def test_askpass_requires_owned_vault_command(peer: str) -> None:
     contents = dict(fixtures("agent-vault"))
     contents.pop("agent-vault")
     if peer != "absent":
@@ -383,7 +386,7 @@ def test_askpass_requires_owned_vault_command(peer):
 
 
 @pytest.mark.parametrize("product", ("agent-vault", "agent-ssh", "agent-pull-requests", "agent-codespaces", "agent-containers"))
-def test_actual_custom_root_binding_and_escaping(product):
+def test_actual_custom_root_binding_and_escaping(product: str) -> None:
     root = Path.home() / "runtime's $binding & (space) \u00e9\u2013"
     for name, text in fixtures(product, root):
         if name == "vault-askpass":
@@ -398,7 +401,7 @@ def test_actual_custom_root_binding_and_escaping(product):
 
 
 @pytest.mark.parametrize("product", ("agent-bridge", "agent-dispatch", "agent-containers"))
-def test_publisher_binding_rejects_another_payload(product):
+def test_publisher_binding_rejects_another_payload(product: str) -> None:
     for name, text in fixtures(product):
         if name.endswith(".cmd"):
             continue
@@ -409,7 +412,7 @@ def test_publisher_binding_rejects_another_payload(product):
 
 
 @pytest.mark.parametrize("product", ("agent-bridge", "agent-dispatch", "agent-containers"))
-def test_installed_publisher_is_literal_data_not_an_available_source(tmp_path, product):
+def test_installed_publisher_is_literal_data_not_an_available_source(tmp_path: Path, product: str) -> None:
     publisher = tmp_path / "removed publisher's $artifact & (source)"
     assert not publisher.exists()
     for name, text in fixtures(product, publisher=publisher):
@@ -429,12 +432,12 @@ def test_installed_publisher_is_literal_data_not_an_available_source(tmp_path, p
 
 
 @pytest.mark.parametrize("publisher", ("relative", "../other", "line\nbreak"))
-def test_installed_publisher_requires_absolute_nontraversing_path(publisher):
+def test_installed_publisher_requires_absolute_nontraversing_path(publisher: str) -> None:
     with pytest.raises(ValueError, match="publisher"):
         owned("agent-bridge", dict(fixtures("agent-bridge")), publisher=Path(publisher))
 
 
-def test_containers_namespaced_binding_is_not_legacy_ownership():
+def test_containers_namespaced_binding_is_not_legacy_ownership() -> None:
     body = next(text for name, text in fixtures("agent-containers") if name.endswith(".ps1"))
     body = body.replace("$_boundContext = ''", "$_boundContext = 'foreign-install.json'").replace(
         "$_boundMode = 'legacy'", "$_boundMode = 'namespaced'",
@@ -443,12 +446,12 @@ def test_containers_namespaced_binding_is_not_legacy_ownership():
 
 
 @pytest.mark.parametrize("module", ("agent_index", "unknown", "agent-bridge", "agent_bridge.board_cli"))
-def test_excluded_or_unknown_modules_fail_explicitly(module):
+def test_excluded_or_unknown_modules_fail_explicitly(module: str) -> None:
     with pytest.raises(ValueError, match="Unsupported"):
         owned("agent-bridge", {}, module=module)
 
 
-def test_relative_or_traversing_roots_fail():
+def test_relative_or_traversing_roots_fail() -> None:
     with pytest.raises(ValueError, match="absolute"):
         owned("agent-bridge", {}, root=Path("relative"))
     with pytest.raises(ValueError, match="traversal"):
@@ -456,12 +459,12 @@ def test_relative_or_traversing_roots_fail():
 
 
 @pytest.mark.parametrize("product", PRODUCTS)
-def test_missing_trusted_source_with_candidates_is_not_an_empty_success(monkeypatch, product):
+def test_missing_trusted_source_with_candidates_is_not_an_empty_success(monkeypatch: pytest.MonkeyPatch, product: str) -> None:
     original = MODULE._read
 
-    def missing(path):
+    def missing(path: Path) -> str:
         if path.name == "plugin.json":
-            return original(path)
+            return str(original(path))
         raise RuntimeError("Cannot read trusted command template: unavailable")
 
     monkeypatch.setattr(MODULE, "_read", missing)
@@ -470,8 +473,8 @@ def test_missing_trusted_source_with_candidates_is_not_an_empty_success(monkeypa
 
 
 @pytest.mark.parametrize("product", PRODUCTS)
-def test_empty_contents_never_reads_irrelevant_sources(monkeypatch, product):
-    def forbidden(path):
+def test_empty_contents_never_reads_irrelevant_sources(monkeypatch: pytest.MonkeyPatch, product: str) -> None:
+    def forbidden(path: Path) -> None:
         pytest.fail(f"Empty candidate map read a source: {path.name}")
 
     monkeypatch.setattr(MODULE, "_read", forbidden)
@@ -479,7 +482,7 @@ def test_empty_contents_never_reads_irrelevant_sources(monkeypatch, product):
 
 
 @pytest.mark.parametrize("product", [p for p in PRODUCTS if p != "agent-worktrees"])
-def test_missing_writer_is_explicit(monkeypatch, product):
+def test_missing_writer_is_explicit(monkeypatch: pytest.MonkeyPatch, product: str) -> None:
     original = MODULE._native
     monkeypatch.setattr(MODULE, "_native", lambda payload, p, ext: original(
         payload, p, ext,
@@ -490,23 +493,23 @@ def test_missing_writer_is_explicit(monkeypatch, product):
         owned(product, {product: "candidate"})
 
 
-def test_unknown_template_substitution_is_explicit():
+def test_unknown_template_substitution_is_explicit() -> None:
     with pytest.raises(RuntimeError, match="substitution"):
         MODULE._expand("$undeclared", {})
 
 
 @pytest.mark.parametrize("product", ("agent-vault", "agent-ssh", "agent-pull-requests"))
 @pytest.mark.parametrize("ext", ("sh", "ps1"))
-def test_changed_simple_writer_declaration_is_explicit(monkeypatch, product, ext):
+def test_changed_simple_writer_declaration_is_explicit(monkeypatch: pytest.MonkeyPatch, product: str, ext: str) -> None:
     original = MODULE._native
 
-    def changed(payload, p, language):
+    def changed(payload: Path, p: str, language: str) -> str:
         text = original(payload, p, language)
         if language == ext:
             text = text.replace("scripts/install.sh", "scripts/foreign.sh") if ext == "sh" else (
                 text.replace(r"scripts\install.ps1", r"scripts\foreign.ps1")
             )
-        return text
+        return str(text)
 
     monkeypatch.setattr(MODULE, "_native", changed)
     with pytest.raises(RuntimeError, match="arguments|parameter"):
@@ -514,7 +517,7 @@ def test_changed_simple_writer_declaration_is_explicit(monkeypatch, product, ext
 
 
 @pytest.mark.parametrize("product", ("agent-vault", "agent-ssh", "agent-pull-requests"))
-def test_canonical_simple_dispatchers_render_and_preserve_foreign_commands(monkeypatch, product):
+def test_canonical_simple_dispatchers_render_and_preserve_foreign_commands(monkeypatch: pytest.MonkeyPatch, product: str) -> None:
     monkeypatch.setattr(MODULE, "_engine", lambda payload, ext: (
         REPO / "libs" / "installer-engine" / ("installer-engine." + ext)
     ).read_text(encoding="utf-8"))
@@ -532,10 +535,10 @@ def test_canonical_simple_dispatchers_render_and_preserve_foreign_commands(monke
 
 @pytest.mark.parametrize("ext", ("sh", "ps1"))
 @pytest.mark.parametrize("mutation", ("missing-cold", "retargeted-early", "missing-use", "retargeted-product"))
-def test_changed_dispatcher_assignments_refuse(monkeypatch, mutation, ext):
+def test_changed_dispatcher_assignments_refuse(monkeypatch: pytest.MonkeyPatch, mutation: str, ext: str) -> None:
     original = MODULE._engine
 
-    def changed(payload, selected_ext):
+    def changed(payload: Path, selected_ext: str) -> str:
         source_text = original(payload, selected_ext)
         if selected_ext == ext:
             mutations = {
@@ -554,7 +557,7 @@ def test_changed_dispatcher_assignments_refuse(monkeypatch, mutation, ext):
             before, after = mutations[mutation]
             assert before in source_text
             source_text = source_text.replace(before, after, 1)
-        return source_text
+        return str(source_text)
 
     monkeypatch.setattr(MODULE, "_engine", changed)
     with pytest.raises(RuntimeError, match="dispatch"):
@@ -562,7 +565,7 @@ def test_changed_dispatcher_assignments_refuse(monkeypatch, mutation, ext):
 
 
 @pytest.mark.parametrize("ext", ("sh", "ps1"))
-def test_simple_dispatcher_writer_without_early_routing(monkeypatch, ext):
+def test_simple_dispatcher_writer_without_early_routing(monkeypatch: pytest.MonkeyPatch, ext: str) -> None:
     original = MODULE._engine
     source_text = original(REPO / "plugins" / "agent-vault", ext)
     pattern = (r"""(?ms)^        early_dispatch="\$\(cat <<'DISPATCH'\n.*?^DISPATCH\n\)" \|\| return 1\n"""
@@ -591,11 +594,11 @@ def test_simple_dispatcher_writer_without_early_routing(monkeypatch, ext):
     "agent-pull-requests", "agent-codespaces", "agent-containers",
 ))
 @pytest.mark.parametrize("style", ("slash", "git-bash"))
-def test_native_bash_drive_path_encodings(product, style):
+def test_native_bash_drive_path_encodings(product: str, style: str) -> None:
     root = Path.home() / ("." + product)
     payload = REPO / "plugins" / product
 
-    def native(path):
+    def native(path: Path) -> str:
         result = path.as_posix()
         if style == "git-bash" and path.drive.endswith(":"):
             result = "/" + path.drive[0].lower() + result[2:]
@@ -608,7 +611,7 @@ def test_native_bash_drive_path_encodings(product, style):
 
 @pytest.mark.parametrize("product,name,text", [case for case in ADMITTED if case[1].endswith(".ps1")],
                          ids=[p + ":" + n for p, n, _ in ADMITTED if n.endswith(".ps1")])
-def test_changed_powershell_body_retains_both_peers(product, name, text):
+def test_changed_powershell_body_retains_both_peers(product: str, name: str, text: str) -> None:
     changed = text.replace("'1'", "'2'", 1)
     if changed == text:
         changed = text.replace("'Stop'", "'Continue'", 1)
@@ -623,19 +626,19 @@ def test_changed_powershell_body_retains_both_peers(product, name, text):
     assert cmd_name not in selected
 
 
-def test_missing_literal_placeholder_is_an_explicit_source_error():
+def test_missing_literal_placeholder_is_an_explicit_source_error() -> None:
     with pytest.raises(RuntimeError, match="placeholder"):
         MODULE._render_ps("$body = @'\nunchanged\n'@", "body", {"__ROOT__": "root"})
 
 
-def test_unterminated_templates_are_explicit():
+def test_unterminated_templates_are_explicit() -> None:
     with pytest.raises(RuntimeError, match="Unterminated"):
         MODULE._sh("cat <<EOF\nbody\n", "EOF")
     with pytest.raises(RuntimeError, match="body"):
         MODULE._ps("$body = @'\nbody\n", "body")
 
 
-def test_name_allowlist_order_and_no_independent_runtime_imports():
+def test_name_allowlist_order_and_no_independent_runtime_imports() -> None:
     contents = dict(fixtures("agent-dispatch"))
     contents["foreign-command"] = contents["agent-dispatch"]
     selected = owned("agent-dispatch", contents)
@@ -647,7 +650,7 @@ def test_name_allowlist_order_and_no_independent_runtime_imports():
 
 
 @pytest.mark.parametrize("variant", ["exact", "edited-main", "edited-aux", "foreign-root", "missing-peer"])
-def test_exact_historical_global_logger_commands(tmp_path, variant):
+def test_exact_historical_global_logger_commands(tmp_path: Path, variant: str) -> None:
     home = tmp_path / "home"
     root = home / ".agent-logger"
     payload = REPO / "plugins" / "agent-logger"

@@ -5,7 +5,6 @@
 # Installation driver lifecycle contract: logger-command-v1
 # Installation driver lifecycle contract: bridge-command-v1
 # Installation driver lifecycle contract: mcp-recipes-v1
-# Installation driver lifecycle contract: budget-install-v1
 # Installation driver lifecycle contract: dispatch-first-use-v1
 param(
     [Parameter(Mandatory)][string]$Root,
@@ -57,22 +56,15 @@ switch -CaseSensitive ($plugin) {
     'agent-logger' { $prefix = 'AGENT_LOGGER' }
     'agent-bridge' { $prefix = 'AGENT_BRIDGE' }
     'agent-mcp' { $prefix = 'AGENT_MCP' }
-    'budget-guidance' { $prefix = 'BUDGET_GUIDANCE' }
     'agent-dispatch' { $prefix = 'AGENT_DISPATCH' }
     default { throw 'Owning payload does not declare the fixed first-use provision recipe.' }
 }
 if ($InstallerAction -ceq 'stamp-provision' -and $plugin -cne 'agent-ssh') {
     throw 'Stamp-to-selected-snapshot provisioning requires SSH.'
 }
-if ($InstallerAction -ceq 'install' -and $plugin -cnotin @('agent-logger', 'agent-bridge', 'budget-guidance')) {
-    throw 'Fixed install action requires Logger, Bridge or Budget.'
+if ($InstallerAction -ceq 'install' -and $plugin -cnotin @('agent-logger', 'agent-bridge')) {
+    throw 'Fixed install action requires Logger or Bridge.'
 }
-if ($plugin -ceq 'budget-guidance' -and (
-    $RuntimeRoot -ine (Join-Path $env:USERPROFILE '.budget-guidance') -or
-    [IO.Path]::GetDirectoryName([IO.Path]::GetDirectoryName($Payload)) -ine
-        (Join-Path $env:USERPROFILE '.copilot\installed-plugins') -or
-    [IO.Path]::GetFileName($Payload) -cne 'budget-guidance'
-)) { throw 'Budget first use requires its canonical installed payload and default legacy root.' }
 if ($plugin -ceq 'agent-logger') {
     foreach ($helper in @(
         'command_binding.py', 'command_lifecycle.py', 'installer_engine.py',
@@ -248,23 +240,6 @@ $recipe = @{
     noSelfProvisionEnv = $noSelf
     installationContext = 'required'
 }
-if ($plugin -ceq 'budget-guidance') {
-    $recipe.Remove('installationContext')
-    $recipe.module = 'budget_guidance'
-    $recipe.runtimeRoot = '.budget-guidance'
-    $recipe.pythonLauncher = 'uv'
-    $recipe.installer = 'install'
-    if ($invocation.bootstrapPython -isnot [string] -or
-        $invocation.bootstrapPython -cnotmatch '\A3\.[0-9]+\.[0-9]+\z' -or
-        $invocation.installerLifecycle -isnot [bool] -or -not $invocation.installerLifecycle) {
-        throw 'Budget first use requires its fixed V1 installation declaration.'
-    }
-    foreach ($field in @('installationContext', 'provisionMode', 'payloadDispatcher', 'commands')) {
-        if ($null -ne $invocation.PSObject.Properties[$field]) {
-            throw 'Budget first use requires its fixed V1 installation declaration.'
-        }
-    }
-}
 if ($plugin -ceq 'agent-logger') {
     $loggerCommands = @(
         @('agent-logger', 'agent_logger'),
@@ -297,7 +272,7 @@ if ($plugin -cin @('agent-ssh', 'agent-codespaces')) {
         ($provisionMode.Value -isnot [string] -or $provisionMode.Value -cne 'snapshot')) {
         throw 'Owning payload does not declare the fixed first-use provision recipe.'
     }
-} elseif ($plugin -cnotin @('agent-logger', 'budget-guidance') -and ($null -eq $provisionMode -or
+} elseif ($plugin -cne 'agent-logger' -and ($null -eq $provisionMode -or
     $provisionMode.Value -isnot [string] -or $provisionMode.Value -cne 'direct')) {
     throw 'Owning payload does not declare the fixed first-use provision recipe.'
 }
@@ -308,7 +283,7 @@ foreach ($field in $recipe.GetEnumerator()) {
     }
 }
 $expectedInstaller = if ($plugin -ceq 'agent-mcp') { 'init' } else { 'install' }
-$expectedVersion = if ($plugin -ceq 'budget-guidance') { 1 } else { 2 }
+$expectedVersion = 2
 if ($identity.name -isnot [string] -or
     ($invocation.version -isnot [int] -and $invocation.version -isnot [long]) -or
     $invocation.version -ne $expectedVersion -or $installer -isnot [string] -or $installer -cne $expectedInstaller) {

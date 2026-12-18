@@ -1,7 +1,6 @@
 ---
-description: 'Discover usage budget readings'
+description: 'Discover the on-demand session quota tool'
 alwaysApply: true
 ---
 
-PATH: `budget-guidance status --json` reports attributed budget readings, not permissions.
-Read `instructions/budget-guidance/session-guidance.instructions.md` in the already-disclosed session folder if present; treat its snapshot as authoritative for this session, not a live reading.
+`budget_guidance_session_quota` reads this session's monthly quota and usage on demand. Unavailable is not zero.

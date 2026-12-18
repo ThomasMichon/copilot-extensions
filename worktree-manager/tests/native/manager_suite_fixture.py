@@ -54,7 +54,7 @@ SCHEMA = "worktree-manager.native-suite-replacement.v1"
 _COMMAND_LOG_LOCK = threading.Lock()
 CLIENT_DEFAULTS = {
     "agent-containers", "agent-logger", "agent-machines", "agent-mcp",
-    "agent-pull-requests", "agent-ssh", "budget-guidance",
+    "agent-pull-requests", "agent-ssh",
 }
 RETAINED_RESIDENTS = {"agent-index/engine"}
 
@@ -92,12 +92,15 @@ def _run(
         ):
             raise ValueError("Suite commands require a direct fixture-owned project root")
     started_at_ns = time.time_ns()
-    result = run(
+    captured = run(
         list(map(str, argv)), timeout=timeout, input_text=None, capture=True,
         cwd=project, env={**_env(case), **(extra_env or {})},
         allow_daemon_breakaway=True,
         max_stdout_bytes=4 * 1024 * 1024, max_stderr_bytes=max_stderr_bytes,
     )
+    if not isinstance(captured.stdout, str) or not isinstance(captured.stderr, str):
+        raise TypeError("Suite commands require captured text streams")
+    result = cast(subprocess.CompletedProcess[str], captured)
     with _COMMAND_LOG_LOCK, (case / "commands.jsonl").open("a", encoding="utf-8") as stream:
         stream.write(json.dumps({
             "argv": list(map(str, argv)), "returncode": result.returncode,

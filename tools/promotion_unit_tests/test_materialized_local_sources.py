@@ -134,7 +134,7 @@ def test_copied_installer_consumer_binds_its_declared_library_preimage(tmp_path:
 
 def test_native_standalone_sdk_support_uses_current_canonical_bytes(tmp_path: Path) -> None:
     source, candidate = tmp_path / "source", tmp_path / "candidate"
-    owners = ("agent-containers", "agent-machines", "budget-guidance")
+    owners = ("agent-containers", "agent-machines")
     names = set((*contract.PYTHON_FILES, *contract.SUPPORT_FILES, *contract.STANDALONE_NATIVE_FILES))
     for owner in owners:
         names.update(contract.native_files(source / "plugins" / owner, source))
