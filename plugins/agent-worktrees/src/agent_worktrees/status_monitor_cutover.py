@@ -833,7 +833,9 @@ def activate_after_update(
             return summary
         prepared_health = None
         successor_capabilities: set[str] = set()
-        preparation = Preparation(health_timeout, retry_bind=asynchronous_retirement and sys.platform == "linux", clock=time.monotonic)
+        preparation = Preparation(
+            health_timeout, retry_bind=asynchronous_retirement and sys.platform == "linux", clock=time.monotonic,
+        )
 
         def spawn(port: int) -> Any:
             nonlocal prepared_health

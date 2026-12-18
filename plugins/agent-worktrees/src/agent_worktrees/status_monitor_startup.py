@@ -8,12 +8,13 @@ from typing import TYPE_CHECKING, Any
 
 from zdd.cutover import CutoverError
 
-from .status_monitor_health import HealthSurface, prepared_check
+from . import status_monitor_health
 
 if TYPE_CHECKING:
     from zdd.cutover_result import CutoverResult
 
     from .status_monitor_cutover import ControlClient
+    from .status_monitor_health import HealthSurface
 
 PREPARED_PORT_BUSY_EXIT = 75
 _BUSY_SUCCESSOR_PORT = "status monitor successor exited before binding: address already in use"
@@ -50,7 +51,7 @@ class Preparation:
         def preparation_client(url: str) -> HealthSurface:
             return _PreparationClient(make_client(url), self._remaining)
 
-        check = prepared_check(
+        check = status_monitor_health.prepared_check(
             handle, directory, preparation_client if self.retry_bind else make_client,
             supported_capabilities=capabilities,
         )
