@@ -64,6 +64,20 @@ def register_task_recovery_commands(
     _recovery_flags(parser, request_id=False)
     parser.set_defaults(func=_core()._cmd_reconcile_wake)
 
+    parser = sub.add_parser(
+        "legacy-waiter-closeout", allow_abbrev=False,
+        help="preview or observe exact legacy waiter claim cleanup; --attest admits cleanup",
+    )
+    parser.add_argument("task_id")
+    parser.add_argument("--generation", type=int, required=True)
+    parser.add_argument("--owner-ref", required=True, help="original machine/project/worktree")
+    parser.add_argument("--attest", action="store_true", help="explicit operator approval")
+    parser.add_argument("--queue-identity")
+    parser.add_argument("--expected-revision")
+    parser.add_argument("--actor")
+    parser.add_argument("--reason")
+    parser.set_defaults(func=_cmd_legacy_waiter_closeout)
+
 
 def _validated_fields(args: argparse.Namespace, *names: str) -> dict[str, str] | None:
     fields = {name: getattr(args, name, None) for name in names}
@@ -123,4 +137,22 @@ def _cmd_reconcile_wake(args: argparse.Namespace) -> int:
     options = {"settle_native_send": True} if args.settle_native_send else {}
     with _core()._client(args, ensure=False, allow_ssh_failover=False) as client:
         result = client.reconcile_wake(args.task_id, **fields, **options)
+    return cast(int, _core()._emit(result))
+
+
+def _cmd_legacy_waiter_closeout(args: argparse.Namespace) -> int:
+    names = ("queue_identity", "expected_revision", "actor", "reason")
+    if args.attest:
+        fields = _validated_fields(args, *names)
+        if fields is None:
+            return 2
+    elif any(getattr(args, name) is not None for name in names):
+        print("agent-dispatch: attestation fields require --attest", file=sys.stderr)
+        return 2
+    else:
+        fields = None
+    with _core()._client(args, ensure=False, allow_ssh_failover=False) as client:
+        result = client.legacy_waiter_closeout(
+            args.task_id, args.generation, args.owner_ref, attestation=fields,
+        )
     return cast(int, _core()._emit(result))

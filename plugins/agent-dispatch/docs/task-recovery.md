@@ -107,6 +107,7 @@ whether coordinator recovery control is configured without exposing its value.
 | `hold` / `unhold` | Independent operator hold, not physical stopping or unknown-send settlement |
 | `release` / `rearm` | Existing suspended-task or exact failed-reservation owners, not universal recovery shortcuts |
 | `reconcile-wake` | Observe the original transport's receipt; never send or authorize replay |
+| `legacy-waiter-closeout` | Observe or explicitly attest cleanup of one retired legacy waiter's workspace claim, without settling its wake |
 
 Reset and assignment detachment refuse unresolved native bindings, active
 reservations/cooling/exclusive custody, active waiters and unproven attempted
@@ -203,6 +204,58 @@ an accepted settlement is observational; it does not repeat delivery.
 Per-wake `reconcile_supported` and refusal reasons use these same queue-only
 identity, state and adapter checks. A retained identity blob alone is not
 reconciliation support. Transport availability is still checked when invoked.
+
+## Operator-attested legacy waiter claim closeout
+
+Use this only for a terminal task whose exact legacy detached process waiter
+is retired but still owns its generation-scoped Worktrees task claim. The
+task's old wake attempts must be stale or failed and lack a qualified send
+receipt. A pending attempt, recorded execution custody, independent task
+hold, active waiter, or ambiguous original owner is not eligible.
+Protocol-based waiters retain their own lifecycle.
+
+Both operations require the coordinator's configured control bearer; a
+data or task token is not sufficient. Preview takes the fully qualified
+original Worktrees owner. It returns an opaque revision covering the retained
+Dispatch facts and the current Worktrees record and claim incarnations:
+
+```text
+agent-dispatch legacy-waiter-closeout <task-id> --generation <generation> --owner-ref <machine/project/worktree>
+```
+
+Only after reviewing the evidence and independently approving this exact
+claim, supply the preview's queue identity and revision and a named actor
+and audit reason:
+
+```text
+agent-dispatch legacy-waiter-closeout <task-id> --generation <generation> --owner-ref <machine/project/worktree> --attest --queue-identity <queue-identity> --expected-revision <revision> --actor <actor> --reason "<reason>"
+```
+
+The actor is an audit label asserted by the authenticated control caller,
+not a second credential. A worktree name, age, or missing wake receipt is
+not proof that its current claim is the original one. Review the
+incarnations before attesting. If the selected Worktrees owner cannot
+identify the existing claim and record incarnation, the operation refuses
+without binding or changing them. Its owner lookup is on the retained
+waiter's original venue, not a scan of unrelated hosts.
+
+An accepted attestation records a distinct cleanup-only disposition in
+Dispatch. It does not record a send outcome, change task status, replay
+delivery, retire a process, or finalize a workspace. The coordinator's
+waiter cleanup drainer rechecks the revision and the exact held claim, then
+uses Worktrees' owner-qualified settlement with both incarnation pins.
+`pending` is not a completed release. Observe with the first command: only
+`settled: true`, backed by Dispatch's receipt and a matching Worktrees
+read-back, confirms disposition. A lost response retains the original
+attempt; observe it instead of submitting another release. Even an exact
+attestation retry never repeats the provider write.
+
+`GET` and `POST /tasks/{task_id}/legacy-waiter-closeout/{generation}` expose
+the same operations. GET takes `owner_ref`; POST requires `owner_ref`,
+`queue_identity`, `expected_revision`, `actor`, `reason`, and
+`operator_attestation: true`. Clients require the running receiver's
+`task_recovery/v1` `legacy_waiter_closeout` operation; older coordinators do
+not get a generic release fallback.
 
 Missing/corrupt/conflicting receipts, unavailable/old providers, represented CLI
 or restricted targets without this adapter, and legacy attempted sends without

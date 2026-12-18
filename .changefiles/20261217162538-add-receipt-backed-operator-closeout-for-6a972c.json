@@ -1,0 +1,9 @@
+{
+  "comment": "Add receipt-backed operator closeout for exact retired legacy waiter claims",
+  "changes": [
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    }
+  ]
+}

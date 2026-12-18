@@ -1,0 +1,313 @@
+"""Use disposable queues and a fake native claim owner; never launch a waiter."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import subprocess
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+
+import pytest
+from fastapi.testclient import TestClient
+
+from agent_dispatch import legacy_waiter_closeout as closeout
+from agent_dispatch import waiter_claim_owner
+from agent_dispatch.coordinator import create_app
+from agent_dispatch.coordinator_loops import DrainGate
+from agent_dispatch.queue_records import TaskError
+from agent_dispatch.run_waiter_wake import drain_operator_waiter_closeouts, drain_run_waiter_wakes
+from agent_dispatch.waiter_claim_owner import ClaimEvidence, ClaimOwner
+from tests._helpers import RepoDefaultingQueue as TaskQueue
+
+OWNER = "host-a/project-a/wt-1"
+SCHEME = "Bear" + "er "
+AUTH = {"Authorization": SCHEME + "fixture-control"}
+DATA_AUTH = {"Authorization": SCHEME + "fixture-data"}
+
+
+class FixtureClaims:
+    def __init__(self) -> None:
+        self.claim = ClaimEvidence("record-1", "claim-1", "active")
+        self.writes = 0
+        self.observe_error = ""
+        self.unknown = False
+
+    def observe(self, host, owner, ref):
+        assert host == "host-a" and owner.ref == OWNER and ref.endswith(":1")
+        if self.observe_error:
+            raise TaskError(self.observe_error)
+        return self.claim
+
+    def settle(self, host, owner, ref, expected):
+        assert expected == self.observe(host, owner, ref)
+        self.writes += 1
+        if self.unknown:
+            raise TaskError("lost reply")
+        self.claim = replace(self.claim, state="released")
+
+
+@pytest.fixture
+def history(tmp_path):
+    queue = TaskQueue(tmp_path / "tasks.db")
+    task = queue.create("fixture")
+    worker = "host-a/wt-1"
+    queue.claim_one(worker, task_id=task.id)
+    queue.start(task.id, worker, owner_session_id="fixture-session")
+    queue.suspend(task.id, worker, reason="fixture")
+    waiter = queue.register_run_waiter(
+        task.id, pid=101, host="host-a", start_token="fixture-start",
+        resume_worktree=worker, command=["fixture-command"],
+    )
+    assert waiter["generation"] == 1
+    queue.recover_dead_run_waiter(
+        task.id, generation=1, reason="fixture retirement", message="original prompt",
+        sender="fixture-wake",
+    )
+    queue.complete(task.id, worker, result_ref="fixture result")
+    assert queue.claim_due_run_waiter_wake() is None
+    assert queue.list_run_waiter_wakes(task.id)[0].status == "stale"
+    return queue, task.id, FixtureClaims()
+
+
+def _preview(history, *, owner=OWNER, generation=1):
+    queue, task, claims = history
+    return closeout.inspect(queue, task, generation, owner, claims=claims)
+
+
+def _approve(history, view=None, **changes):
+    queue, task, claims = history
+    view = _preview(history) if view is None else view
+    request = {
+        "owner_ref": OWNER, "expected_revision": view["revision"],
+        "queue_identity": view["queue_identity"], "actor": "operator",
+        "reason": "verified exact retired waiter", "operator_attestation": True,
+        **changes,
+    }
+    return closeout.attest(queue, task, 1, **request, claims=claims)
+
+
+def _preserved(queue, task_id):
+    with queue._connect() as conn:
+        return closeout._captured(queue, conn, task_id)
+
+
+def test_preview_is_read_only_and_unapproved_claim_stays_held(history):
+    queue, task, claims = history
+    before = _preserved(queue, task)
+    preview = _preview(history)
+    assert preview["eligible"] and preview["missing_qualified_send_receipt"]
+    assert preview["claim"]["state"] == "active"
+    assert preview["wake_history"][0]["status"] == "stale"
+    with pytest.raises(TaskError, match="explicit operator attestation"):
+        _approve(history, preview, operator_attestation=False)
+    assert not closeout.drain_one(queue, claims, check_current=lambda: True)
+    assert _preserved(queue, task) == before
+    assert claims.writes == 0
+
+
+def test_exact_attestation_has_a_distinct_receipt_and_drains_at_most_once(history):
+    queue, task, claims = history
+    preview = _preview(history)
+    before = _preserved(queue, task)
+    assert _approve(history, preview)["dispatch"] == "pending"
+    # Concurrent consumers cannot both inherit the same cleanup right.
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        attempts = workers.map(
+            lambda _: closeout.drain_one(queue, claims, check_current=lambda: True), range(2),
+        )
+        assert sum(attempts) >= 1
+    assert _preview(history)["settled"]
+    replay = _approve(history, preview)
+    assert replay["dispatch"] == "settled" and replay["workspace_claim"] == "released"
+    assert claims.writes == 1
+    assert _preserved(queue, task) == before
+    with queue._connect() as conn:
+        [event] = conn.execute(
+            "SELECT worker,note FROM task_events WHERE task_id=?"
+            " AND note LIKE 'operator-attested%'",
+            (task,),
+        )
+        assert event["worker"] == "operator"
+        assert "verified exact retired waiter" in event["note"]
+
+
+@pytest.mark.parametrize(("field", "value", "message"), [
+    ("queue_identity", "0" * 32, "queue incarnation"),
+    ("owner_ref", "host-a/project-a/wt-2", "original workspace owner"),
+    ("expected_revision", "0" * 64, "preview revision"),
+    ("reason", "   ", "explicit operator attestation"),
+])
+def test_wrong_queue_workspace_or_revision_refuses(history, field, value, message):
+    queue, _task, claims = history
+    preview = _preview(history)
+    with pytest.raises(TaskError, match=message):
+        _approve(history, preview, **{field: value})
+    assert not closeout.drain_one(queue, claims, check_current=lambda: True)
+    assert claims.writes == 0
+    assert _preview(history)["revision"] == preview["revision"]
+
+
+def test_wrong_generation_active_or_changed_legacy_evidence_refuses(history):
+    queue, task, claims = history
+    preview = _preview(history)
+    assert not _preview(history, generation=2)["eligible"]
+    with pytest.raises(TaskError, match="retired legacy"):
+        closeout.attest(
+            queue, task, 2, owner_ref=OWNER, queue_identity=preview["queue_identity"],
+            expected_revision=preview["revision"], operator_attestation=True,
+            actor="operator", reason="fixture", claims=claims,
+        )
+    with queue._connect() as conn:
+        conn.execute("UPDATE run_waiters SET state='active' WHERE task_id=?", (task,))
+    assert not _preview(history)["eligible"]
+    with pytest.raises(TaskError, match="still active"):
+        _approve(history, preview)
+    assert claims.writes == 0
+
+
+@pytest.mark.parametrize("reason", [
+    "workspace owner is unavailable", "original claim owner is missing or ambiguous",
+])
+def test_missing_or_multiple_original_owners_refuse(history, reason):
+    queue, _task, claims = history
+    preview = _preview(history)
+    claims.observe_error = reason
+    assert not _preview(history)["eligible"]
+    with pytest.raises(TaskError, match=reason):
+        _approve(history, preview)
+    assert not closeout.drain_one(queue, claims, check_current=lambda: True)
+    assert claims.writes == 0
+
+
+def test_new_claim_incarnation_after_attestation_is_not_released(history):
+    queue, _task, claims = history
+    _approve(history)
+    claims.claim = replace(claims.claim, claim_nonce="replacement")
+    assert closeout.drain_one(queue, claims, check_current=lambda: True)
+    result = _preview(history)
+    assert result["dispatch"] == "blocked" and not result["settled"]
+    assert claims.writes == 0
+
+
+def test_changed_dispatch_history_during_cleanup_is_fenced(history):
+    queue, task, claims = history
+    _approve(history)
+    with queue._connect() as conn:
+        conn.execute(
+            "UPDATE run_waiter_wakes SET execution_send_state='unknown' WHERE task_id=?", (task,),
+        )
+    assert closeout.drain_one(queue, claims, check_current=lambda: True)
+    result = _preview(history)
+    assert result["dispatch"] == "blocked" and not result["settled"]
+    assert claims.writes == 0
+
+
+def test_inactive_drainer_does_not_consume_admitted_cleanup(history):
+    queue, _task, claims = history
+    _approve(history)
+    assert not closeout.drain_one(queue, claims, check_current=lambda: False)
+    assert _preview(history)["dispatch"] == "pending"
+    assert claims.writes == 0
+
+
+def test_lost_reply_keeps_exact_receipt_and_never_resends_on_restart(history):
+    queue, task, claims = history
+    preview = _preview(history)
+    _approve(history, preview)
+    claims.unknown = True
+    assert closeout.drain_one(queue, claims, check_current=lambda: True)
+    history = TaskQueue(queue.db_path), task, claims
+    observed = _approve(history, preview)
+    assert observed["dispatch"] == "attempted" and not observed["settled"]
+    assert not closeout.drain_one(history[0], claims, check_current=lambda: True)
+    original = claims.claim
+    claims.claim = replace(original, claim_nonce="replacement", state="released")
+    assert not _preview(history)["settled"]
+    claims.claim = replace(original, state="released")
+    assert _preview(history)["settled"] and _approve(history, preview)["settled"]
+    assert claims.writes == 1
+
+
+def test_real_drainer_uses_only_cleanup_owner_and_preserves_wake_history(history, monkeypatch):
+    queue, task, claims = history
+    _approve(history)
+    before = _preserved(queue, task)
+    monkeypatch.setattr(waiter_claim_owner, "WorktreesWaiterClaims", lambda: claims)
+
+    def forbidden(*_args):
+        pytest.fail("cleanup attempted a wake or the unqualified legacy release")
+
+    async def run():
+        drainer = asyncio.gather(
+            drain_run_waiter_wakes(
+                queue, interval=0.01, deliver=forbidden, release_claim=forbidden,
+            ),
+            drain_operator_waiter_closeouts(queue, DrainGate(), None),
+        )
+        try:
+            async with asyncio.timeout(3):
+                while not _preview(history)["settled"]:
+                    await asyncio.sleep(0.01)
+        finally:
+            drainer.cancel()
+            await asyncio.gather(drainer, return_exceptions=True)
+
+    asyncio.run(run())
+    assert _preserved(queue, task) == before
+    assert claims.writes == 1
+
+
+def test_http_requires_control_authority_and_explicit_operator_attestation(history, monkeypatch):
+    queue, task, claims = history
+    monkeypatch.setattr(waiter_claim_owner, "WorktreesWaiterClaims", lambda: claims)
+    app = create_app(queue, token="fixture-data", control_token="fixture-control")
+    app.state.legacy_waiter_closeout_enabled = True
+    route = f"/tasks/{task}/legacy-waiter-closeout/1"
+    with TestClient(app) as client:
+        assert client.get(route, params={"owner_ref": OWNER}, headers=DATA_AUTH).status_code == 403
+        preview = client.get(route, params={"owner_ref": OWNER}, headers=AUTH).json()
+        request = {
+            "owner_ref": OWNER, "queue_identity": preview["queue_identity"],
+            "expected_revision": preview["revision"], "actor": "operator", "reason": "fixture",
+        }
+        assert client.post(route, json=request, headers=AUTH).status_code == 422
+        body = {**request, "operator_attestation": True}
+        assert client.post(route, json=body, headers=DATA_AUTH).status_code == 403
+        response = client.post(route, json=body, headers=AUTH)
+        assert response.status_code == 200 and not response.json()["settled"]
+        assert claims.writes == 0
+
+
+def test_worktrees_adapter_uses_existing_pinned_owner_verbs(monkeypatch):
+    calls = []
+    binding = {
+        "contract": "context-handoff-creator-claim/v1", "machine": "host-a",
+        "project": "project-a", "worktree_id": "wt-1", "creation_nonce": "workspace-nonce",
+        "claim_nonce": "claim-nonce", "kind": "task", "ref": "fixture:1",
+    }
+
+    def capture(*args, timeout):
+        calls.append(args)
+        verb = args[3]
+        if verb == "binding":
+            payload = {"claim_binding": binding}
+        elif verb == "owner":
+            payload = {"kind": "task", "ref": "fixture:1",
+                       "owners": [{"owner_ref": OWNER, "state": "active"}]}
+        else:
+            payload = {"worktree_id": "wt-1", "ref": "fixture:1", "disposition": "released"}
+        return subprocess.CompletedProcess(args, 0, json.dumps(payload))
+
+    monkeypatch.setattr(waiter_claim_owner.remote_dispatch, "local_machine", lambda: "host-a")
+    monkeypatch.setattr(waiter_claim_owner, "run_agent_worktrees_capture", capture)
+    adapter = waiter_claim_owner.WorktreesWaiterClaims()
+    owner = ClaimOwner.parse(OWNER)
+    evidence = adapter.observe("host-a", owner, "fixture:1")
+    assert evidence == ClaimEvidence("workspace-nonce", "claim-nonce", "active")
+    adapter.settle("host-a", owner, "fixture:1", evidence)
+    assert calls[-1] == (
+        "--project", "project-a", "claims", "settle", "fixture:1", "--owner-ref", OWNER,
+        "--released", "--expected-record-nonce", "workspace-nonce",
+        "--expected-claim-nonce", "claim-nonce", "--expected-kind", "task", "--json",
+    )

@@ -202,11 +202,14 @@ def _action(reasons: list[str], *, command: str) -> dict[str, Any]:
 class TaskRecoveryMixin:
     @staticmethod
     def _migrate_task_recovery(conn: sqlite3.Connection) -> None:
+        from .legacy_waiter_closeout import migrate
+
         conn.execute(
             "CREATE TABLE IF NOT EXISTS task_recovery_receipts ("
             "task_id TEXT NOT NULL, request_id TEXT NOT NULL, request_json TEXT NOT NULL,"
             "result_json TEXT NOT NULL, PRIMARY KEY(task_id, request_id))"
         )
+        migrate(conn)
 
     def task_diagnostics(self: Any, task_id: str) -> dict[str, Any]:
         """One queue snapshot; no Bridge call, prompt, process action or repair."""

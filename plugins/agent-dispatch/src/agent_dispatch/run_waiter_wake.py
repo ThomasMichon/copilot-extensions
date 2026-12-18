@@ -5,11 +5,15 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Callable
+from typing import TYPE_CHECKING
 
 from .queue import TaskError, TaskQueue
 from .coordinator_execution_wakes import deliver_execution_wake
 from .queue_execution_custody import ExecutionSendUnresolved, PoolLaneUnavailable
 from .queue_run_waiter_transition_cleanup import CLAIM_RELEASE_SENDER
+
+if TYPE_CHECKING:
+    from .coordinator_loops import DrainGate
 
 DeliverWake = Callable[[str, str, str, str, str, str | None], bool]
 ReleaseClaim = Callable[[str, str | None, str, str | None], object | None]
@@ -153,3 +157,32 @@ async def drain_run_waiter_wakes(
         except TaskError:
             log.info("run-waiter wake delivery ownership changed for %s", wake.id)
             continue
+
+
+async def drain_operator_waiter_closeouts(
+    queue: TaskQueue, gate: DrainGate, is_active: WakeActive | None,
+) -> None:
+    """Keep operator cleanup's bounded provider I/O off the wake delivery lane."""
+    while True:
+        await asyncio.to_thread(_drain_operator_closeout, queue, gate, is_active)
+        await asyncio.sleep(5)
+
+
+def _drain_operator_closeout(
+    queue: TaskQueue, gate: DrainGate, is_active: WakeActive | None,
+) -> None:
+    from .legacy_waiter_closeout import drain_one
+    from .waiter_claim_owner import WorktreesWaiterClaims
+
+    def current() -> bool:
+        try:
+            return not gate.draining and (is_active is None or is_active())
+        except Exception:
+            return False
+
+    # Keep the physical writer counted even if its asyncio waiter is cancelled.
+    with gate.track_claim():
+        try:
+            drain_one(queue, WorktreesWaiterClaims(), check_current=current)
+        except Exception:
+            log.exception("operator waiter closeout unavailable; admitted attempt will not replay")

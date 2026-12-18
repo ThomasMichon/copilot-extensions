@@ -1,0 +1,325 @@
+"""Operator-attested claim cleanup, separate from all wake-send custody."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import sqlite3
+from collections.abc import Callable
+from dataclasses import asdict, replace
+from typing import TYPE_CHECKING, Any
+
+from .queue_records import SpawnState, Status, TaskError
+from .queue_task_recovery import _captured, _encoded, reconciliation_revision
+from .waiter_claim_owner import HELD, ClaimEvidence, ClaimOwner, WorktreesWaiterClaims
+from .wake_recovery_target import HISTORY_LIMIT
+
+if TYPE_CHECKING:
+    from .queue import TaskQueue
+
+PROTOCOL = "operator-attested-legacy-waiter-closeout/v1"
+MAX_GENERATION = 2**63 - 1
+
+
+def migrate(conn: sqlite3.Connection) -> None:
+    # This receipt doubles as a cleanup-only outbox. Older drainer versions
+    # cannot mistake its rows for prompts because they never read this table.
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS legacy_waiter_closeouts ("
+        "task_id TEXT NOT NULL, waiter_generation INTEGER NOT NULL,"
+        "request TEXT NOT NULL, basis TEXT NOT NULL, state TEXT NOT NULL,"
+        "created_at REAL NOT NULL, updated_at REAL NOT NULL, reason TEXT,"
+        "PRIMARY KEY(task_id, waiter_generation))"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_legacy_waiter_closeout_pending"
+        " ON legacy_waiter_closeouts(created_at, task_id, waiter_generation) WHERE state='pending'"
+    )
+
+
+def _queue_identity(conn: sqlite3.Connection) -> str:
+    row = conn.execute(
+        "SELECT identity FROM workspace_queue_identity WHERE singleton=1"
+    ).fetchone()
+    if row is None or not re.fullmatch(r"[a-f0-9]{32}", row["identity"] or ""):
+        raise TaskError("queue incarnation is not qualified")
+    return str(row["identity"])
+
+
+def _selector(task_id: str, generation: int, owner_ref: str) -> ClaimOwner:
+    if not re.fullmatch(r"[a-f0-9]{32}", task_id):
+        raise TaskError("the original task ID is required")
+    if type(generation) is not int or not 1 <= generation <= MAX_GENERATION:
+        raise TaskError("the original positive waiter generation is required")
+    return ClaimOwner.parse(owner_ref)
+
+
+def _snapshot(
+    queue: TaskQueue, conn: sqlite3.Connection, task_id: str, generation: int, owner: ClaimOwner,
+) -> dict[str, Any]:
+    captured = _captured(queue, conn, task_id)
+    if any(len(value) > HISTORY_LIMIT for key, value in captured.items() if key != "task"):
+        raise TaskError("retained history exceeds the bounded closeout view")
+    task = captured["task"]
+    waiters = captured["waiters"]
+    matches = [row for row in waiters if row["generation"] == generation]
+    reasons = []
+    if task["status"] not in Status.TERMINAL:
+        reasons.append("task is not terminal")
+    if task["hold_reason"] is not None:
+        reasons.append("task has an independent hold")
+    if any(row["state"] in {"preparing", "active"} for row in waiters):
+        reasons.append("a retained waiter is still active")
+    if any(
+        row["state"] in SpawnState.ACTIVE or row["native_release_pending"]
+        or row["cooling_token"] is not None
+        for row in captured["reservations"]
+    ):
+        reasons.append("an independent native execution reservation remains unsettled")
+    waiter = matches[0] if len(matches) == 1 else None
+    host = None
+    if waiter is None or waiter["state"] != "retired" or waiter["kind"] != "process":
+        reasons.append("exact retired legacy process waiter is unavailable")
+    else:
+        host = waiter["host"]
+        selected = f"{owner.machine}/{owner.worktree}"
+        if (
+            not isinstance(host, str) or host.casefold() != owner.machine.casefold()
+            or waiter["owner"] not in {selected, owner.ref}
+            or waiter["resume_worktree"] not in {owner.worktree, selected, owner.ref}
+            or type(waiter["task_generation"]) is not int
+            or waiter["task_generation"] < 0
+            or waiter["task_generation"] > task["generation"]
+        ):
+            reasons.append("retained waiter does not qualify the original workspace owner")
+    wakes = [
+        row for row in captured["run_waiter_wakes"] if row["waiter_generation"] == generation
+    ]
+    missing_receipt = not any(
+        row["execution_send"] is not None or row["execution_send_state"] is not None
+        or row.get("execution_send_detail") for row in wakes
+    )
+    if not missing_receipt:
+        reasons.append("qualified or unresolved execution custody requires its original owner")
+    if any(row["status"] not in {"stale", "failed"} for row in wakes):
+        reasons.append("a waiter wake is not stale or failed")
+    return {
+        "queue_identity": _queue_identity(conn),
+        "task_id": task_id, "task_status": task["status"], "task_generation": task["generation"],
+        "waiter_generation": generation, "waiter_state": waiter["state"] if waiter else None,
+        "waiter_task_generation": waiter["task_generation"] if waiter else None,
+        "owner_ref": owner.ref, "host": host,
+        "claim_ref": f"{task_id}:{generation}", "missing_qualified_send_receipt": missing_receipt,
+        "wake_history": [{"id": row["id"], "status": row["status"], "attempts": row["attempts"]}
+                         for row in wakes],
+        "reasons": reasons, "dispatch_revision": reconciliation_revision(captured),
+    }
+
+
+def _revision(snapshot: dict[str, Any], evidence: ClaimEvidence) -> str:
+    return hashlib.sha256(_encoded({
+        "protocol": PROTOCOL, "dispatch": snapshot, "claim": asdict(evidence),
+    }).encode()).hexdigest()
+
+
+def _read_receipt(conn: sqlite3.Connection, task_id: str, generation: int) -> sqlite3.Row | None:
+    return conn.execute(
+        "SELECT * FROM legacy_waiter_closeouts WHERE task_id=? AND waiter_generation=?",
+        (task_id, generation),
+    ).fetchone()
+
+
+def _readback(
+    row: sqlite3.Row, basis: dict[str, Any], owner: ClaimOwner, claims: WorktreesWaiterClaims,
+) -> dict[str, Any]:
+    expected = ClaimEvidence(**basis["claim"])
+    owner_state = "unconfirmed"
+    try:
+        evidence = claims.observe(basis["host"], owner, basis["claim_ref"])
+        if replace(evidence, state=expected.state) == expected:
+            owner_state = evidence.state
+    except TaskError:
+        pass
+    # Dispatch's attempted receipt and the matching owner observation both
+    # survive a lost reply. Another operator settling it is not proof of who
+    # made the write; this reports disposition, not action attribution.
+    complete = row["state"] in {"attempted", "settled"} and owner_state == "released"
+    return {
+        "protocol": PROTOCOL, "task_id": row["task_id"],
+        "waiter_generation": row["waiter_generation"],
+        "queue_identity": basis["queue_identity"], "owner_ref": owner.ref,
+        "claim_ref": basis["claim_ref"], "dispatch": row["state"],
+        "workspace_claim": owner_state, "settled": complete, "reason": row["reason"],
+    }
+
+
+def inspect(
+    queue: TaskQueue, task_id: str, generation: int, owner_ref: str,
+    *, claims: WorktreesWaiterClaims,
+) -> dict[str, Any]:
+    owner = _selector(task_id, generation, owner_ref)
+    with queue._connect() as conn:
+        conn.execute("BEGIN")
+        row = _read_receipt(conn, task_id, generation)
+        if row is None:
+            snapshot = _snapshot(queue, conn, task_id, generation, owner)
+        else:
+            basis = json.loads(row["basis"])
+            if basis["owner_ref"] != owner.ref or basis["queue_identity"] != _queue_identity(conn):
+                raise TaskError("closeout receipt belongs to a different owner or queue")
+    if row is not None:
+        return _readback(row, basis, owner, claims)
+    evidence = None
+    if not snapshot["reasons"]:
+        try:
+            evidence = claims.observe(snapshot["host"], owner, snapshot["claim_ref"])
+            if evidence.state not in HELD:
+                snapshot["reasons"].append("original claim is not held")
+        except TaskError as exc:
+            snapshot["reasons"].append(str(exc))
+    allowed = evidence is not None and not snapshot["reasons"]
+    return {
+        "protocol": PROTOCOL, **{k: v for k, v in snapshot.items() if k != "dispatch_revision"},
+        "claim": asdict(evidence) if evidence is not None else None,
+        "eligible": allowed,
+        "revision": _revision(snapshot, evidence) if allowed and evidence else None,
+        "settled": False,
+    }
+
+
+def attest(
+    queue: TaskQueue, task_id: str, generation: int, *, owner_ref: str, queue_identity: str,
+    expected_revision: str, actor: str, reason: str, operator_attestation: bool,
+    claims: WorktreesWaiterClaims,
+) -> dict[str, Any]:
+    owner = _selector(task_id, generation, owner_ref)
+    if (
+        operator_attestation is not True or not actor.strip() or not reason.strip()
+        or len(actor) > 256 or len(reason) > 4096
+        or not re.fullmatch(r"[a-f0-9]{64}", expected_revision)
+    ):
+        raise TaskError(
+            "explicit operator attestation, actor, reason and preview revision are required"
+        )
+    request = _encoded({
+        "owner_ref": owner.ref, "queue_identity": queue_identity,
+        "revision": expected_revision, "actor": actor, "reason": reason,
+    })
+    with queue._connect() as conn:
+        conn.execute("BEGIN")
+        if queue_identity != _queue_identity(conn):
+            raise TaskError("queue incarnation changed")
+        row = _read_receipt(conn, task_id, generation)
+        if row is None:
+            snapshot = _snapshot(queue, conn, task_id, generation, owner)
+        elif row["request"] != request:
+            raise TaskError("an attestation already exists for a different request")
+    if row is not None:
+        return _readback(row, json.loads(row["basis"]), owner, claims)
+    if snapshot["reasons"]:
+        raise TaskError("; ".join(snapshot["reasons"]))
+    evidence = claims.observe(snapshot["host"], owner, snapshot["claim_ref"])
+    if evidence.state not in HELD or _revision(snapshot, evidence) != expected_revision:
+        raise TaskError("preview revision or held claim changed")
+    with queue._connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        current = _snapshot(queue, conn, task_id, generation, owner)
+        if current != snapshot:
+            raise TaskError("task or waiter evidence changed during owner observation")
+        row = _read_receipt(conn, task_id, generation)
+        if row is not None:
+            if row["request"] != request:
+                raise TaskError("an attestation already exists for a different request")
+        else:
+            ts = queue._now(None)
+            basis = _encoded({**snapshot, "claim": asdict(evidence)})
+            conn.execute(
+                "INSERT INTO legacy_waiter_closeouts"
+                " (task_id, waiter_generation, request, basis, state, created_at, updated_at)"
+                " VALUES (?, ?, ?, ?, 'pending', ?, ?)",
+                (task_id, generation, request, basis, ts, ts),
+            )
+            queue._audit(
+                conn, task_id, ts=ts, from_status=snapshot["task_status"],
+                to_status=snapshot["task_status"], worker=actor,
+                note=f"operator-attested legacy waiter claim cleanup ({generation}): {reason}",
+            )
+    if row is not None:
+        return _readback(row, json.loads(row["basis"]), owner, claims)
+    return {
+        "protocol": PROTOCOL, "task_id": task_id, "waiter_generation": generation,
+        "queue_identity": queue_identity, "dispatch": "pending", "settled": False,
+    }
+
+
+def _record_result(
+    queue: TaskQueue, task_id: str, generation: int, state: str, reason: str | None,
+) -> None:
+    with queue._connect() as conn:
+        conn.execute(
+            "UPDATE legacy_waiter_closeouts SET state=?, reason=?, updated_at=?"
+            " WHERE task_id=? AND waiter_generation=? AND state='attempted'",
+            (state, reason, queue._now(None), task_id, generation),
+        )
+
+
+def drain_one(
+    queue: TaskQueue, claims: WorktreesWaiterClaims, *, check_current: Callable[[], bool],
+) -> bool:
+    """Consume one admission at most once. Never dequeue an uncertain attempt again."""
+    with queue._connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM legacy_waiter_closeouts WHERE state='pending'"
+            " ORDER BY created_at, task_id, waiter_generation LIMIT 1"
+        ).fetchone()
+    if row is None or not check_current():
+        return False
+    task_id, generation = row["task_id"], row["waiter_generation"]
+    basis = json.loads(row["basis"])
+    owner = ClaimOwner.parse(basis["owner_ref"])
+    expected = ClaimEvidence(**basis.pop("claim"))
+    try:
+        evidence = claims.observe(basis["host"], owner, basis["claim_ref"])
+        if evidence != expected:
+            raise TaskError("original owner's held claim changed before cleanup")
+        if not check_current():
+            return False
+        with queue._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if _snapshot(queue, conn, task_id, generation, owner) != basis:
+                raise TaskError("task or waiter evidence changed before cleanup")
+            cur = conn.execute(
+                "UPDATE legacy_waiter_closeouts SET state='attempted', updated_at=?"
+                " WHERE task_id=? AND waiter_generation=? AND state='pending'",
+                (queue._now(None), task_id, generation),
+            )
+            if not cur.rowcount:
+                return False
+    except TaskError as exc:
+        with queue._connect() as conn:
+            conn.execute(
+                "UPDATE legacy_waiter_closeouts SET state='blocked', reason=?, updated_at=?"
+                " WHERE task_id=? AND waiter_generation=? AND state='pending'",
+                (str(exc), queue._now(None), task_id, generation),
+            )
+        return True
+    if not check_current():
+        _record_result(queue, task_id, generation, "blocked", "coordinator authority changed")
+        return True
+    try:
+        claims.settle(basis["host"], owner, basis["claim_ref"], expected)
+    except TaskError:
+        # A timeout or refusal is never permission to write again. Read the
+        # exact owner's disposition even if its acknowledgement was lost.
+        pass
+    try:
+        observed = claims.observe(basis["host"], owner, basis["claim_ref"])
+    except TaskError:
+        observed = None
+    settled = observed == ClaimEvidence(expected.record_nonce, expected.claim_nonce, "released")
+    _record_result(
+        queue, task_id, generation, "settled" if settled else "attempted",
+        None if settled else "settlement unconfirmed; observe the original owner without replay",
+    )
+    return True
