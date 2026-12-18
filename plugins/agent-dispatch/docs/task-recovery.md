@@ -232,9 +232,10 @@ receipt in the body, rather than a command or argv. It cannot certify current
 workspace ownership, issue a cleanup revision, attest, release a claim, replay
 a wake, or start a process. `workspace_claim: unobserved` is not an absence or
 settlement claim. The preview honors an explicitly configured coordinator
-URL. If it names the configured shared coordinator, the preview uses shared
-control credentials; another pinned URL requires explicit control credentials.
-Otherwise the legacy default uses local Dispatch without probing a shared fallback.
+URL. It uses configured shared credentials for the shared coordinator and
+local credentials for literal loopback targets in local or legacy mode. Other
+targets require explicit control credentials. Legacy discovery does not probe
+a shared fallback, and preview traffic does not use ambient HTTP proxies.
 
 ## Explicit original-key settlement
 

@@ -375,7 +375,9 @@ def _client(
             args, url, authority=authority, shared_url=shared_url(),
             local=client_control_token, shared=shared_control_token,
         )
-        return DispatchClient(url, token=None, control_token=control)
+        return DispatchClient(
+            url, token=None, control_token=control, transport=httpx.HTTPTransport(trust_env=False),
+        )
     use_shared_control = bool(getattr(args, "shared", False)) or authority == "central" or (
         authority == "legacy" and shared_url() is not None and url == shared_url()
     )

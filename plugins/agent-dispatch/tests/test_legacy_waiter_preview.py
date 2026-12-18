@@ -145,7 +145,7 @@ def test_control_only_cli_uses_same_authority_for_discovery_and_preview(
     queue = TaskQueue(tmp_path / "tasks.db")
     task, _original = _retired(queue, armed=True)
     shared = "http://central.invalid"
-    local = "http://local.invalid"
+    local = "http://127.0.0.1:9847"
     override = "http://pinned.invalid"
     endpoints = {
         "central": shared, "legacy": local, "legacy-override": override, "shared-override": shared,
@@ -166,6 +166,8 @@ def test_control_only_cli_uses_same_authority_for_discovery_and_preview(
         monkeypatch.setattr(
             cli, "client_control_token", lambda: pytest.fail("local control credential fetched"),
         )
+    if authority == "legacy":
+        monkeypatch.setattr(cli, "client_control_token", lambda: CONTROL_TOKEN)
     with TestClient(create_app(queue, token=TOKEN, control_token=CONTROL_TOKEN)) as server:
         authority_env = "central" if authority == "central" else ""
         monkeypatch.setenv("AGENT_DISPATCH_TASK_AUTHORITY", authority_env)
@@ -178,17 +180,18 @@ def test_control_only_cli_uses_same_authority_for_discovery_and_preview(
         def client(url: str, **kwargs: Any) -> DispatchClient:
             assert url == expected_url
             assert kwargs["token"] is None
+            kwargs.pop("transport").close()
             return DispatchClient(url, transport=httpx.MockTransport(send), **kwargs)
 
         monkeypatch.setattr(cli, "DispatchClient", client)
         if authority == "legacy-override":
-            with pytest.raises(DispatchError, match="pinned preview URL"):
+            with pytest.raises(DispatchError, match="nonlocal or pinned preview URL"):
                 _cmd_legacy_waiter_preview(Namespace(
                     task_id=task, generation=1, owner_ref=OWNER, original_receipt=None,
                 ))
         assert _cmd_legacy_waiter_preview(Namespace(
             task_id=task, generation=1, owner_ref=OWNER, original_receipt=None,
-            control_token=None if authority == "shared-override" else CONTROL_TOKEN,
+            control_token=None if authority in {"shared-override", "legacy"} else CONTROL_TOKEN,
         )) == 0
         with pytest.raises(DispatchError) as rejected:
             _cmd_legacy_waiter_preview(Namespace(
@@ -197,6 +200,22 @@ def test_control_only_cli_uses_same_authority_for_discovery_and_preview(
             ))
         assert rejected.value.status_code == 401
     assert '"execution_custody": "not_recorded"' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("local", [False, True])
+def test_preview_never_resolves_local_credentials_for_nonloopback_target(
+    monkeypatch: pytest.MonkeyPatch, local: bool,
+) -> None:
+    def forbidden(*_args: Any, **_kwargs: Any) -> Any:
+        pytest.fail("preview resolved credentials or opened a client for an untrusted target")
+
+    monkeypatch.setattr(cli, "client_url", lambda **_kwargs: "http://nonlocal.invalid")
+    monkeypatch.setattr(cli, "client_control_token", forbidden)
+    monkeypatch.setattr(cli, "DispatchClient", forbidden)
+    with pytest.raises(DispatchError, match="nonlocal or pinned preview URL"):
+        _cmd_legacy_waiter_preview(Namespace(
+            task_id="a" * 32, generation=1, owner_ref=OWNER, original_receipt=None, local=local,
+        ))
 
 
 @pytest.mark.parametrize("task,generation", [("invalid/id", 1), ("a" * 32, 0), ("a" * 32, True)])

@@ -12,10 +12,12 @@ most once, on the first request that actually needs control authority.
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import threading
 from collections.abc import Callable
 from typing import Any, cast
+from urllib.parse import urlsplit
 
 from .client_errors import DispatchError
 
@@ -53,14 +55,23 @@ def preview_control_source(
         authority != "local" and shared_url and url.rstrip("/") == shared_url.rstrip("/")
     ):
         return control_token_source(args, shared, shared=True)
-    if authority == "local" or (
-        authority == "legacy" and not os.environ.get("AGENT_DISPATCH_URL")
-    ):
-        return control_token_source(args, local)
     explicit = getattr(args, "control_token", None)
     if isinstance(explicit, str) and explicit:
         return explicit
-    raise DispatchError(403, "a pinned preview URL requires an explicit control credential")
+    if authority in {"local", "legacy"}:
+        try:
+            target = urlsplit(url)
+            loopback = (
+                target.scheme in {"http", "https"} and target.username is None
+                and ipaddress.ip_address(target.hostname or "").is_loopback
+            )
+        except ValueError:
+            loopback = False
+        if loopback:
+            return control_token_source(args, local)
+    raise DispatchError(
+        403, "a nonlocal or pinned preview URL requires explicit control credentials",
+    )
 
 
 class LazyControlTokenMixin:
