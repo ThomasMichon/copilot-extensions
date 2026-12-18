@@ -1173,6 +1173,42 @@ def test_install_callback_budgets_reach_actual_subprocess_boundary(
     assert (fixture.slot / "install-success.json").is_file()
 
 
+def test_worktree_manager_declared_start_timeout_reaches_self_install_and_outer_budget(
+    install_transaction: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import tomllib
+
+    repo_root = Path(__file__).resolve().parents[1]
+    metadata = tomllib.loads((repo_root / "worktree-manager" / "pyproject.toml").read_text(encoding="utf-8"))
+    setup, start = install_callbacks("worktree-manager", metadata=metadata)
+    assert (setup, start) == ([], [])
+    budgets = metadata["tool"]["copilot-extensions"]["application"]["callback_timeout_seconds"]
+    assert budgets == {"start": 600}
+
+    fixture = install_transaction
+    fixture.record.update(
+        name="worktree-manager", module="worktree_manager", commands=["worktree-manager"],
+        root_environment="WORKTREE_MANAGER_ROOT", default_directory=".worktree-manager",
+        setup=setup, start=start, callback_timeout_seconds=budgets,
+    )
+    (fixture.slot / "application.json").write_text(json.dumps(fixture.record), encoding="utf-8")
+    assert runtime_application_install.application_install_timeout(fixture.record) == 1260
+
+    invocations: list[tuple[list[str], dict[str, Any]]] = []
+
+    def run(argv: list[str], **options: Any) -> SimpleNamespace:
+        invocations.append((argv, options))
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    result = runtime_application_install.install(fixture.slot, stage=False)
+    assert result == {"state": "installed", "slot": str(fixture.slot)}
+    assert len(invocations) == 1
+    argv, options = invocations[0]
+    assert argv[-2:] == ["self-install", "--apply"]
+    assert options["timeout"] == 600
+
+
 @pytest.mark.parametrize("explicit", [False, True])
 def test_install_cli_selects_publication_without_changing_callbacks_or_default_commands(
     install_transaction: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, explicit: bool,
