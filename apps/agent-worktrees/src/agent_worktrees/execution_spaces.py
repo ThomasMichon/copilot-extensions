@@ -428,7 +428,15 @@ def require_record_mutation(record: Any, config: Any, *, recover_receiving: bool
                     and retained_checkout.resolve_retired_finalized_owner(owner, config, child=record) is not None
                 )
                 if not (retired_owner_authorized or authorizes_retired_parent(record, config) or retired_finalized_parent):
-                    if getattr(record, "is_paired", False):
+                    is_paired_companion_link = (
+                        getattr(record, "is_paired", False)
+                        and (
+                            getattr(record, "pair_role", None) != "harness"
+                            or record.owner_ref == getattr(record, "pair_ref", None)
+                            or (getattr(record, "pair_claim_ref", None) is not None and owner == record.pair_claim_ref)
+                        )
+                    )
+                    if is_paired_companion_link:
                         guidance = (
                             "Next step: inspect the paired worktree state and run "
                             "'agent-worktrees --project <harness-repo> cleanup --worktree-id <harness-id> --paired' "
