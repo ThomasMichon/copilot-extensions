@@ -506,6 +506,7 @@ async def test_spoke_reconnects_catches_up_cursors_and_emits_state_deltas() -> N
 @pytest.mark.asyncio
 async def test_rpc_idempotency_conflict_timeout_snapshot_abort_and_epoch_rotation() -> None:
     """Cover RPC idempotency, ASGI 504 timeout, snapshot abort, and epoch rotation."""
+    from agent_bridge.federation_freshness import CAPABILITY
     from agent_bridge.federation_store import FederationHubStore
 
     app, state_data = _make_local_spoke_app(
@@ -581,9 +582,18 @@ async def test_rpc_idempotency_conflict_timeout_snapshot_abort_and_epoch_rotatio
         await ws1.to_spoke.put(ack1.model_dump_json())
         assert await runtime.client.wait_connected(timeout=3.0)
 
+        async def next_frame(socket: _InMemoryWs) -> Any:
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + 3.0
+            while True:
+                raw = await asyncio.wait_for(socket.to_hub.get(), deadline - loop.time())
+                frame = parse_wire_frame(json.loads(raw))
+                if not isinstance(frame, StateDeltaFrame) or frame.kind != CAPABILITY:
+                    return frame
+                assert store.apply_delta(frame)
+
         # Drain initial snapshot into real FederationHubStore
-        raw_snap = await asyncio.wait_for(ws1.to_hub.get(), timeout=3.0)
-        snap1 = parse_wire_frame(json.loads(raw_snap))
+        snap1 = await next_frame(ws1)
         assert isinstance(snap1, SnapshotFrame)
         assert store.apply_snapshot(snap1)
 
@@ -595,13 +605,13 @@ async def test_rpc_idempotency_conflict_timeout_snapshot_abort_and_epoch_rotatio
             body={"n": 1},
         )
         await ws1.to_spoke.put(req_once.model_dump_json())
-        r1 = parse_wire_frame(json.loads(await asyncio.wait_for(ws1.to_hub.get(), timeout=3.0)))
+        r1 = await next_frame(ws1)
         assert isinstance(r1, RpcResponseFrame)
         assert r1.status_code == 200
         assert r1.body["count"] == 1
 
         await ws1.to_spoke.put(req_once.model_dump_json())
-        r2 = parse_wire_frame(json.loads(await asyncio.wait_for(ws1.to_hub.get(), timeout=3.0)))
+        r2 = await next_frame(ws1)
         assert isinstance(r2, RpcResponseFrame)
         assert r2.status_code == 200
         assert r2.body["count"] == 1
@@ -614,7 +624,7 @@ async def test_rpc_idempotency_conflict_timeout_snapshot_abort_and_epoch_rotatio
             body={"n": 999},
         )
         await ws1.to_spoke.put(conflict_req.model_dump_json())
-        r3 = parse_wire_frame(json.loads(await asyncio.wait_for(ws1.to_hub.get(), timeout=3.0)))
+        r3 = await next_frame(ws1)
         assert isinstance(r3, RpcResponseFrame)
         assert r3.status_code == 409
 
@@ -636,8 +646,7 @@ async def test_rpc_idempotency_conflict_timeout_snapshot_abort_and_epoch_rotatio
         # 4. Log continuity change rotates spoke epoch so FederationHubStore accepts rebuilt seq=1
         sess_obj: _FakeSession = state_data["session_obj"]
         sess_obj.event_log.append("agent_message", {"content": "v1"})
-        raw_ev1 = await asyncio.wait_for(ws1.to_hub.get(), timeout=3.0)
-        ev1 = parse_wire_frame(json.loads(raw_ev1))
+        ev1 = await next_frame(ws1)
         assert isinstance(ev1, SessionEventFrame)
         assert store.ingest_session_event(ev1) is not None
 
@@ -656,8 +665,7 @@ async def test_rpc_idempotency_conflict_timeout_snapshot_abort_and_epoch_rotatio
 
         rebuilt_ingested = False
         for _ in range(5):
-            raw_f = await asyncio.wait_for(ws2.to_hub.get(), timeout=3.0)
-            frame = parse_wire_frame(json.loads(raw_f))
+            frame = await next_frame(ws2)
             if isinstance(frame, SnapshotFrame):
                 store.apply_snapshot(frame)
             elif (
