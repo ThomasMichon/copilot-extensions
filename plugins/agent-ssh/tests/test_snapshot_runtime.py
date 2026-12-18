@@ -867,13 +867,13 @@ def test_real_native_writer_avoids_slow_shell_and_refreshes_external_snapshot(
         captured.append(value["captured_at"])
         machines.write_text(machines.read_text().replace("host-a", "host-b"))
     assert captured[0] != captured[1]
-    assert writer._SUBPROCESS_TIMEOUT_S == 10
+    assert writer._SUBPROCESS_TIMEOUT_S == 15
     old_python = _older_snapshot_slot()
     empty = run_caller_owned(
         [str(old_python), "-I", "-X", "utf8", "-m", "agent_ssh.session_snapshot"],
         cwd=repo,
         env=dict(os.environ),
-        timeout=10,
+        timeout=15,
         max_stdout_bytes=8192,
         max_stderr_bytes=8192,
     )
@@ -1016,7 +1016,7 @@ def test_explicit_native_owner_and_foreign_context_refusal(
             cwd=cwd,
             env=environment,
             input_text=json.dumps(own),
-            timeout=60 if _functional_profile() else 10,
+            timeout=60 if _functional_profile() else 15,
             max_stdout_bytes=8192,
             max_stderr_bytes=8192,
         )
@@ -1043,7 +1043,7 @@ def test_explicit_native_owner_and_foreign_context_refusal(
                     "cache": "not-controlled",
                     "state_root": "bound",
                     "parent": "completed-ssh-runtime",
-                    "outer_observer_seconds": 60 if _functional_profile() else 10,
+                    "outer_observer_seconds": 60 if _functional_profile() else 15,
                     "optional_peer_deadline_seconds": 30 if _functional_profile() else 10,
                     **_evidence_profile(),
                 }
@@ -1237,7 +1237,7 @@ def test_native_configured_external_state_source_consumer(
                     "contributors": "actual",
                     "topology": "available",
                     "same_session_refreshed": True,
-                    "contributor_deadline_seconds": 60 if _functional_profile() else 10,
+                    "contributor_deadline_seconds": 60 if _functional_profile() else 15,
                     "optional_peer_deadline_seconds": 30 if _functional_profile() else 10,
                     "composed_two_second_gate": "unqualified",
                     **_evidence_profile(),

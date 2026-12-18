@@ -92,8 +92,8 @@ caps and aggregate bounds described above. No load probe or quiet host is requir
 Qualification has separate gates: native functional assertions (including
 zero surfaced windows/focus transitions and refreshed external-state reads),
 strict production-deadline degradation/cleanup controls, and latency evidence.
-The strict controls still require actual `TimeoutExpired` at the original
-5-second optional-peer and 10-second contributor limits; optional-peer resolution
+The strict controls still require actual `TimeoutExpired` at the production
+10-second optional-peer and 15-second contributor limits; optional-peer resolution
 and execution descendants must both be reaped. An unrelated error or a missing
 PID is not timeout/cleanup evidence. Those controls are never widened by the
 functional driver.
@@ -104,7 +104,8 @@ original-budget availability, cold/tail latency or the composed two-second
 target. Keep those unresolved under the existing latency objective
 [#7935](https://github.com/ThomasMichon/copilot-extensions/issues/7935), retain
 failed standard-budget results, and report each gate separately. Production
-5/10-second deadlines, ordinary runs, required CI and fresh review are unchanged.
+10/15-second deadlines, ordinary runs, required CI and fresh review are unchanged
+by the functional test profile.
 
 `tools/promotion_unit_tests/test_client_guardian_resources.py` exercises the real
 client-to-guardian caller boundary with process/native-import value doubles and the actual

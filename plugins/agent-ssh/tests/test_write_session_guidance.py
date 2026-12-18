@@ -639,7 +639,7 @@ def test_powershell_wrapper_skips_mesh_pointer_without_valid_payload_cwd(
     assert "## SSH snapshot unavailable" not in content
 
 
-@pytest.mark.parametrize("remaining,expected", [(30, 10), (10, 3), (7, None), (0, None)])
+@pytest.mark.parametrize("remaining,expected", [(30, 15), (10, 3), (7, None), (0, None)])
 def test_contributor_inherits_outer_deadline_and_cleanup_reserve(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, remaining: int, expected: int | None,
 ) -> None:
@@ -656,6 +656,45 @@ def test_contributor_inherits_outer_deadline_and_cleanup_reserve(
     result = writer._run_contributor(tmp_path, "emit-command-catalog", b"{}", cwd=tmp_path)
     assert result == ("" if expected is None else "context")
     assert observed == ([] if expected is None else [expected])
+
+
+def test_stalled_optional_peer_preserves_local_profiles_within_contributor_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from test_session_snapshot import fragment
+
+    config_d = fragment(tmp_path)
+    before = {path: path.read_bytes() for path in config_d.iterdir()}
+    peer_pid = tmp_path / "peer.pid"
+    worker = (
+        "import os,time\nfrom pathlib import Path\n"
+        f"Path({str(peer_pid)!r}).write_text(str(os.getpid()))\n"
+        "time.sleep(60)\n"
+    )
+    program = (
+        "import json,sys\nfrom pathlib import Path\n"
+        f"sys.path.insert(0,{str(_PLUGIN / 'src')!r})\n"
+        "from agent_ssh import _worktrees,session_snapshot\n"
+        "run=_worktrees.run_caller_owned\n"
+        "def stalled(argv,**kwargs):\n"
+        " assert kwargs['timeout']==10\n"
+        f" return run([sys.executable,'-I','-c',{worker!r}],**kwargs)\n"
+        "_worktrees.run_caller_owned=stalled\n"
+        f"value=session_snapshot.capture(config_d=Path({str(config_d)!r}))\n"
+        "print(json.dumps({'additionalContext':session_snapshot.guidance(value)}))\n"
+    )
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.delenv("COPILOT_EXTENSIONS_GUIDANCE_DEADLINE", raising=False)
+    monkeypatch.setattr(writer, "_contributor_argv", lambda *_: [sys.executable, "-I", "-c", program])
+    started = time.monotonic()
+    context = writer._run_contributor(_PLUGIN, "emit-mesh-pointer", b"{}", cwd=tmp_path)
+    assert time.monotonic() - started < 15
+    value = json.loads(context.split("```json\n", 1)[1].split("\n```", 1)[0])
+    assert value["state_root"] == value["topology"]["status"] == "unavailable"
+    assert value["profiles"]["status"] == "complete"
+    assert value["profiles"]["validation"] == "non-executing-structure-and-source"
+    assert before == {path: path.read_bytes() for path in config_d.iterdir()}
+    assert peer_pid.is_file() and not _pid_running(int(peer_pid.read_text()))
 
 
 @pytest.mark.parametrize("deadline", ["invalid", "nan", "inf"])

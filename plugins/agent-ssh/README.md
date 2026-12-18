@@ -660,8 +660,8 @@ Worktrees runtime also remains unavailable, so independent local profile
 inspection still runs. A present but incomplete explicit same-cell installation
 remains a refusal. An unresolved owning payload never selects a PATH substitute.
 
-The contributor deadline remains **10 seconds**. Optional-peer resolution and
-execution share the original **5-second** budget inside one interruptible
+The contributor deadline is **15 seconds**. Optional-peer resolution and
+execution share a **10-second** budget inside one interruptible
 caller-owned worker, including inventory, receipt and filesystem resolution.
 Captured caller metadata only restricts fresh canonical validation in that
 worker; it cannot grant authority or select another owner. Both process boundaries
