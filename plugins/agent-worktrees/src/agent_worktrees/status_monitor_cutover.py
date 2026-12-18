@@ -28,6 +28,7 @@ from .status_monitor_drain import DrainTrace
 from .status_monitor_python import direct_monitor_python
 from .status_monitor_control_frames import handle_control_request
 from .status_monitor_health import env_timeout as _env_timeout
+from .status_monitor_startup import Preparation
 
 _BIND = "127.0.0.1"
 _READ_TIMEOUT_S = 5.0
@@ -832,6 +833,9 @@ def activate_after_update(
             return summary
         prepared_health = None
         successor_capabilities: set[str] = set()
+        preparation = Preparation(
+            health_timeout, retry_bind=asynchronous_retirement and sys.platform == "linux", clock=time.monotonic,
+        )
 
         def spawn(port: int) -> Any:
             nonlocal prepared_health
@@ -840,11 +844,7 @@ def activate_after_update(
                 spawned_handles.append(handle)
                 print(f"Monitor transition: passive spawned pid={getattr(handle, 'pid', None)} port={port}", flush=True)
             if asynchronous_retirement:
-                from .status_monitor_health import prepared_check
-
-                prepared_health = prepared_check(
-                    handle, routing_dir(), make_client, supported_capabilities=successor_capabilities,
-                )
+                prepared_health = preparation.check(handle, routing_dir(), make_client, successor_capabilities)
             return handle
 
         published_successor = None
@@ -884,9 +884,7 @@ def activate_after_update(
         if spawned_handles is not None:
             print("Monitor transition: entering native cutover", flush=True)
         run_kwargs: dict[str, Any] = {"held_lock": publication_guard} if asynchronous_retirement else {}
-        result = orch.run(
-            health_timeout=health_timeout, drain_timeout=drain_timeout, force=False, **run_kwargs,
-        )
+        result = preparation.run(orch.run, drain_timeout, **run_kwargs)
         if reserved and retirement_predecessor is not None:
             if not result.committed and not result.publication_uncertain:
                 retirements.cancel(smr._aw_runtime_home(), retirement_predecessor)
