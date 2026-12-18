@@ -7,6 +7,7 @@ import contextlib
 import json
 import os
 import stat
+import sys
 import threading
 from pathlib import Path
 from typing import Any
@@ -47,7 +48,7 @@ def _profile_home(env: dict[str, str]) -> Path:
         if not home.is_absolute():
             raise ValueError("COPILOT_HOME must be absolute")
         return home
-    if os.name == "nt":
+    if sys.platform == "win32":
         user_home = env.get("USERPROFILE") or env.get("HOMEDRIVE", "") + env.get("HOMEPATH", "")
     else:
         user_home = env.get("HOME") or ""
@@ -65,7 +66,7 @@ def local_execution_preferences(argv: list[str], env: dict[str, str]) -> dict[st
     # Match the Host's two environment overlays and its case-insensitive
     # Windows variable lookup, then apply its explicit child-only removals.
     effective = {**os.environ, **env}
-    if os.name == "nt":
+    if sys.platform == "win32":
         effective = {name.upper(): value for name, value in effective.items()}
     take_child_options(effective)
 
