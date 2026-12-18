@@ -697,3 +697,40 @@ test("full-transcript verification prunes sidecar when completion occurred befor
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("session reset cancels pending persist timer and never deletes the next session's sidecar", async () => {
+  const root = mkdtempSync(join(tmpdir(), "ab-q-reset-timer-"));
+  const sidA = "native-sess-a";
+  const sidB = "native-sess-b";
+  mkdirSync(join(root, sidA), { recursive: true });
+  mkdirSync(join(root, sidB), { recursive: true });
+  const sidecarB = join(root, sidB, PENDING_QUESTIONS_SIDECAR);
+  writeFileSync(
+    sidecarB,
+    JSON.stringify({
+      schema_version: 1,
+      session_id: sidB,
+      updated_at: Date.now() / 1000,
+      requests: [{
+        family: "elicitation", request_id: "req-b", tool_call_id: "tool-b",
+        message: "Keep B", requested_schema: null, choices: null, allow_freeform: true,
+        answerable: true, reason: null,
+      }],
+      resolved_request_ids: [],
+    }),
+    "utf-8",
+  );
+  try {
+    const q = new PendingQuestions({ stateRoot: root });
+    await q.ensureHydrated(sidA);
+    q.observe({ type: "tool.execution_start", data: { toolCallId: "tool-a", toolName: "ask_user" } }, sidA);
+    q.observe({ type: "elicitation.requested", data: { requestId: "req-a", toolCallId: "tool-a", message: "A" } }, sidA);
+    // Immediately switch to sidB before sidA's 0ms timer fires.
+    q.reset(sidB);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    await q.ensureHydrated(sidB);
+    assert.deepEqual([...q.pending.keys()], ["req-b"]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

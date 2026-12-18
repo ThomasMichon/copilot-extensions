@@ -384,6 +384,10 @@ export class PendingQuestions {
   }
 
   reset(sessionId) {
+    if (this._persistTimer !== null) {
+      clearTimeout(this._persistTimer);
+      this._persistTimer = null;
+    }
     this.sessionId = sessionId;
     this.generation = randomUUID();
     this.pending = new Map();
@@ -429,8 +433,10 @@ export class PendingQuestions {
       return;
     }
     if (this._persistTimer !== null) return;
+    const scheduledSid = this.sessionId;
     this._persistTimer = setTimeout(() => {
       this._persistTimer = null;
+      if (this.sessionId !== scheduledSid || this._hydratedSessionId !== scheduledSid) return;
       this.persist().catch(() => {});
     }, 0);
     this._persistTimer.unref?.();
@@ -452,6 +458,7 @@ export class PendingQuestions {
         const answerable = [...this.pending.values()].filter((q) => q.answerable);
         const resolvedIds = [...this.resolved];
         const isEmpty = answerable.length === 0 && resolvedIds.length === 0;
+        if (isEmpty && this._hydratedSessionId !== sid) return;
         const payload = isEmpty ? null : JSON.stringify({
           schema_version: PENDING_QUESTIONS_SCHEMA_VERSION,
           session_id: sid,
@@ -604,7 +611,11 @@ export class PendingQuestions {
         return;
       }
       for (const toolCallId of uncertainTruncatedToolCalls) {
-        if (!scan.verified || !scan.openToolCallIds.has(toolCallId)) {
+        if (!scan.verified) {
+          // Do not advertise unverified requests, and do not erase their
+          // durable sidecar record solely due to the scan size bound.
+          sidecarByToolCall.delete(toolCallId);
+        } else if (!scan.openToolCallIds.has(toolCallId)) {
           sidecarByToolCall.delete(toolCallId);
           mutated = true;
         }
