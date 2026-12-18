@@ -8,6 +8,9 @@ that pattern to this repository.
 
 ## Active effort index
 
+[Session quota only](active/session-quota-only/README.md) (#16810)
+retains the Copilot extension tool and retires the budget runtime.
+
 The [Native ADO Worker Credentials](active/native-ado-worker-credentials/README.md)
 plan addresses #16470 through the existing credential owner and native publication
 path, with immutable worker policy and separate rollout authorization.
