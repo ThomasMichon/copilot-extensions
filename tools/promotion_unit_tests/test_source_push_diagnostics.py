@@ -97,6 +97,9 @@ def test_credentials_never_escape_through_either_stream_or_legacy_error(
     '"client_secret":\n"fixture-client-secret"',
     '"credentials": {\n"value": "fixture-nested-secret"\n}',
     'client_secret="first\\"line\nfixture-tail"',
+    '{"token":"x","credentials":{\n"value":"fixture-nested-secret"\n}}',
+    '{"token":"x","credentials":[\n"fixture-nested-secret"\n]}',
+    '{"token":"x","client_secret":\n"fixture-nested-secret"}',
 ])
 def test_wrapped_and_multiline_credentials_remain_redacted(stream: str, secret: str) -> None:
     result = diagnostics(
@@ -157,6 +160,12 @@ def test_long_non_assignment_key_is_processed_without_backtracking() -> None:
     assert value["stdout_truncated"] and len(value["stdout"]) <= 4096
     assert value["stdout"].startswith("validation: failed\nvalidate-token-")
     assert value["stdout"].endswith("\nend of check")
+
+
+def test_many_scalar_assignments_do_not_hide_a_multiline_credential() -> None:
+    text = "token=x;" * 4096 + '"credentials":{\n"value":"fixture-nested-secret"\n}'
+    result = diagnostics(text, text)
+    assert "fixture" not in repr(result)
 
 
 @pytest.mark.parametrize("stdout,stderr", [("", ""), (" \n", "\t")])

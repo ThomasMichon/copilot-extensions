@@ -22,6 +22,7 @@ _ANSI = re.compile(
 )
 _CONTROLS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 _ASSIGNMENTS = re.compile(r"""([\w.-]+)(["']?[ \t]*[:=])?""")
+_VALUE_START = re.compile(r"\S|$")
 _SENSITIVE_KEYS = (
     "authorization", "cookie", "password", "passwd", "token", "secret",
     "api-key", "api_key", "apikey", "credential", "extraheader", "signature",
@@ -52,13 +53,16 @@ def _unclosed_quote(text: str) -> bool:
 
 
 def _sensitive(line: str) -> tuple[bool, bool]:
+    sensitive = False
     for token in _ASSIGNMENTS.finditer(line):
         if token.group(2):
             key = token.group(1).lower()
             if key == "sig" or any(name in key for name in _SENSITIVE_KEYS):
-                value = line[token.end():].strip()
-                return True, not value or value.startswith(("{", "[")) or _unclosed_quote(line)
-    return False, False
+                sensitive = True
+                value = _VALUE_START.search(line, token.end())
+                if value is None or value.group() in ("", "{", "["):
+                    return True, True
+    return sensitive, sensitive and _unclosed_quote(line)
 
 
 def _stream(text: str) -> tuple[str, bool]:
