@@ -214,6 +214,22 @@ Reads one GitHub pull request and reports:
 
 ## `create`
 
+For a tracked local source, native `create` uses the Worktrees owner's
+read-only `attribution-prepare` operation before pushing. The PR client
+still publishes through its configured provider. Supply the description
+without a source marker. Public codename mode never falls back to private
+fields. Disabled attribution and unmanaged default-mode checkouts do not
+require that peer.
+
+For closed systems using `pr.source_attribution: true`, the opening body
+must carry a plaintext worktree, machine and opening commit, plus session
+when available. Native creation requires a matching registered destination,
+managed source and verified checkout head; `--no-attribution` is not a
+substitute. A reused PR keeps its original marker. If the source cannot be
+verified, reconcile through its owner or use the explicitly bound
+`--worktrees-command` route, including for delegated `--head` creation.
+Never infer the source from branch text or copy raw markers across hosts.
+
 ```text
 agent-pull-requests create --repo <owner/repo> --head <branch> [--base <branch>] --title <t> [--body <b>] [--draft] [--claimant-dir <abs-path>] [--json]
 ```

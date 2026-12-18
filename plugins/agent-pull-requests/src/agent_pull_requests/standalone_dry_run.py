@@ -71,7 +71,7 @@ def find_reusable_open_pr(
             cand_head_repo and cand_head_repo.casefold() != repo.casefold()
         ):
             continue
-        return dict(item)
+        return {**item, "body": cand_status.get("body")}
     return None
 
 
