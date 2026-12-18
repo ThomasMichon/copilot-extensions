@@ -187,6 +187,15 @@ def register_pool_catalog_routes(
         )
     )
 
+    @app.get("/pool-catalog/fit/{task_id}", dependencies=[control])
+    def task_fit(task_id: str, repo: str) -> dict[str, object]:
+        from .pool_fit_snapshot import read_pool_fit
+
+        try:
+            return dict(read_pool_fit(queue, task_id, repo))
+        except TaskError as exc:
+            raise refused("task-fit", exc) from exc
+
     @app.get("/pool-catalog", dependencies=[control])
     def catalog(request: Request) -> dict[str, object]:
         """Read every retained scope in one transaction without renewing freshness."""
