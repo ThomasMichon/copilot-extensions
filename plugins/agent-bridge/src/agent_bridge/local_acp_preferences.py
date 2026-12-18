@@ -20,6 +20,7 @@ from agent_remote_driver.session_preferences import (
 )
 
 _MAX_SETTINGS_BYTES = 256 * 1024
+_PROFILE_READ_TIMEOUT_SECONDS = 5.0
 _READ_SLOTS = threading.BoundedSemaphore(4)
 _OPTIONAL_READ_SLOTS = threading.BoundedSemaphore(2)
 _MAX_WAITERS = 4
@@ -202,7 +203,9 @@ async def require_local_execution_preferences(
     argv: list[str], env: dict[str, str], *, timeout: float,
     on_event: Callable[[str, dict[str, Any]], None], requested: dict[str, str | None],
 ) -> dict[str, Any]:
-    preferences = await read_local_execution_preferences(argv, env, timeout=timeout)
+    preferences = await read_local_execution_preferences(
+        argv, env, timeout=min(timeout, _PROFILE_READ_TIMEOUT_SECONDS),
+    )
     if preferences["status"] != "error":
         return preferences
     reason = preferences["reason"]

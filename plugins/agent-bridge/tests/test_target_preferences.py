@@ -526,12 +526,16 @@ async def test_timed_out_profile_read_keeps_its_worker_slot(monkeypatch: pytest.
 
     monkeypatch.setattr(preference_reader, "_READ_SLOTS", slots)
     monkeypatch.setattr(preference_reader, "_MAX_WAITERS", 1)
+    monkeypatch.setattr(preference_reader, "_PROFILE_READ_TIMEOUT_SECONDS", 0.1)
     monkeypatch.setattr(preference_reader, "local_execution_preferences", blocked_read)
     read = preference_reader.read_local_execution_preferences
     try:
-        initial = asyncio.create_task(read(["copilot"], {}, timeout=0.1))
+        initial = asyncio.create_task(preference_reader.require_local_execution_preferences(
+            ["copilot"], {}, timeout=240, on_event=lambda *_: None, requested={},
+        ))
         assert await asyncio.to_thread(started.wait, 2)
-        assert (await initial)["reason"] == "settings-read-timeout"
+        with pytest.raises(PreferenceApplicationError, match="settings-read-timeout"):
+            await asyncio.wait_for(initial, timeout=2)
         waiting = asyncio.create_task(read(["copilot"], {}, timeout=2))
         await asyncio.sleep(0)
         assert (await read(["copilot"], {}, timeout=1))["reason"] == "settings-read-busy"

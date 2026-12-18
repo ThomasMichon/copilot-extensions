@@ -15,6 +15,7 @@ EVENT_LOG_ROTATION_ENV = "COPILOT_SESSION_EVENT_LOG_ROTATION_BYTES"
 DEFAULT_EVENT_LOG_ROTATION_BYTES = str(100 * 1024 * 1024)
 USE_TGREP_ENV = "USE_TGREP"
 DEFAULT_USE_TGREP = "false"
+_OPTIONAL_PROFILE_LOOKUP_SECONDS = 2.0
 
 
 def is_ordinary_direct_target(target: SpawnTarget) -> bool:
@@ -163,7 +164,6 @@ async def prepare_direct_launch_env_defaults(
         apply_local_launch_env_defaults(env, work_dir, plugin_args=plugin_args)
         return env
 
-    from .connect import ConnectStage, stage_policy
     from .local_acp_preferences import LocalProfileIOError, run_local_profile_io
 
     def prepare() -> dict[str, str]:
@@ -173,7 +173,7 @@ async def prepare_direct_launch_env_defaults(
 
     try:
         return await run_local_profile_io(
-            prepare, timeout=stage_policy(ConnectStage.LAUNCH_ACP).default_timeout, optional=True,
+            prepare, timeout=_OPTIONAL_PROFILE_LOOKUP_SECONDS, optional=True,
         )
     except LocalProfileIOError:
         env.setdefault(EVENT_LOG_ROTATION_ENV, DEFAULT_EVENT_LOG_ROTATION_BYTES)

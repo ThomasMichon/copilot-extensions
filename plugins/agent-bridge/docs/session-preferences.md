@@ -48,7 +48,9 @@ If the profile is missing or has no model configured, the session can keep its
 native model when ACP advertises a current model that can be saved for later
 load. Any requested model or effort still has to be verified by ACP.
 Profile reads and the launch-default plugin lookup run off the event loop with
-bounded admission and deadlines before spawn. If the optional plugin lookup
+bounded admission and deadlines before spawn: up to two seconds for optional
+plugin lookup and five seconds for preference resolution (or less if the
+configured ACP startup timeout is shorter). If the optional plugin lookup
 cannot finish, event-log defaults still apply without changing `USE_TGREP`.
 Stalled optional probes do not occupy required preference-read slots.
 An unreadable or malformed preference profile refuses a fresh launch, even
