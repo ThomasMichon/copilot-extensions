@@ -162,6 +162,30 @@ def _healthy_selected(
     )
 
 
+def _route_published_for_candidate(core: ModuleType, version: str, pid: int | None) -> bool:
+    """True when the raw active route already names this candidate (even if exited)."""
+    from .config import config_dir
+
+    try:
+        endpoint: Endpoint | None = core._active_endpoint()
+    except Exception:
+        return True
+    if endpoint is not None and (
+        endpoint.version == version or (pid is not None and endpoint.pid == pid)
+    ):
+        return True
+    try:
+        table = routing.read_table(config_dir())
+    except Exception:
+        return True
+    active = table.get("active") if isinstance(table, dict) else None
+    if isinstance(active, dict) and (
+        active.get("version") == version or (pid is not None and active.get("pid") == pid)
+    ):
+        return True
+    return False
+
+
 STARTUP_ROLLED_BACK_EXIT_CODE = 78
 
 
@@ -213,7 +237,11 @@ def start_selected_source(
                     f"(pid={pid}, port={port}, exit_code={exit_code}, elapsed={elapsed:.1f}s)",
                     file=sys.stderr,
                 )
-                if definite_exit_holder is not None and _selected_endpoint(core, __version__) is None:
+                if (
+                    definite_exit_holder is not None
+                    and pid is not None
+                    and not _route_published_for_candidate(core, __version__, pid)
+                ):
                     definite_exit_holder.append(exit_code)
                 return False
             time.sleep(0.25)

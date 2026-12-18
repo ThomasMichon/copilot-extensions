@@ -30,26 +30,28 @@ def _app(**state: Any) -> FastAPI:
     return app
 
 
-@pytest.mark.parametrize("ready", [True, False])
+@pytest.mark.parametrize("exit_code", [0, 1, 78])
 def test_application_start_uses_installed_callback_and_retains_failure(
-    monkeypatch: pytest.MonkeyPatch, ready: bool,
+    monkeypatch: pytest.MonkeyPatch, exit_code: int,
 ) -> None:
     calls = []
 
-    def start() -> bool:
+    def start_exit_code() -> int:
         calls.append("start")
-        return ready
+        return exit_code
 
     monkeypatch.setitem(
-        sys.modules, "agent_bridge.source_start", SimpleNamespace(start_installed_slot=start),
+        sys.modules,
+        "agent_bridge.source_start",
+        SimpleNamespace(start_installed_slot_exit_code=start_exit_code),
     )
     arguments = main.build_parser().parse_args(["__source-start"])
-    if ready:
+    if exit_code == 0:
         arguments.func(arguments)
     else:
         with pytest.raises(SystemExit) as error:
             arguments.func(arguments)
-        assert error.value.code == 1
+        assert error.value.code == exit_code
     assert calls == ["start"]
 
 
@@ -251,6 +253,15 @@ def test_source_start_fails_fast_when_spawned_child_exits_early(
     definite_exit: list[int] = []
     assert not source_start.start_selected_source(definite_exit_holder=definite_exit)
     assert definite_exit == [1]
+
+    # If the child published its route and then died between polls, do NOT signal 78.
+    state.endpoint = Endpoint(
+        bind="127.0.0.1", port=32122, pid=22, generation=2,
+        version=GENERATION, process_start_time="dead-pid",
+    )
+    published_then_exited: list[int] = []
+    assert not source_start.start_selected_source(definite_exit_holder=published_then_exited)
+    assert published_then_exited == []
 
     monkeypatch.setattr(
         source_start, "start_installed_slot",

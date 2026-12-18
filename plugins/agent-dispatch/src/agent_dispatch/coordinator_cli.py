@@ -733,7 +733,11 @@ def _cmd_cutover(
                 _emit(source_result)
             else:
                 result_sink(source_result)
-            return 0 if source_result.get("ok") is True else 1
+            if source_result.get("ok") is True:
+                return 0
+            if source_replacement and source_result.get("rolled_back") is True:
+                return 78
+            return 1
         _pre_recovery_breadcrumb = breadcrumb.read_breadcrumb(captured_routing_dir)
         recovery = breadcrumb.recover_stale_cutover(
             captured_routing_dir, make_client, health_check=liveness_check
@@ -794,11 +798,7 @@ def _cmd_cutover(
             print(f"[WARN] Cutover rolled back: {result.error}", file=sys.stderr)
         else:
             print(f"[FAIL] Cutover failed: {result.error}", file=sys.stderr)
-    if result.ok:
-        return 0
-    if source_replacement and result.rolled_back:
-        return 78
-    return 1
+    return 0 if result.ok else 1
 
 
 def _resolve_serve_host(args: argparse.Namespace, base: _config.Config) -> str:
