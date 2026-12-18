@@ -3,7 +3,9 @@
 `agent-bridge hub --credentials-stdin` accepts one UTF-8 JSON record from a
 private pipe attached by the credential-owning launcher. It must not be used
 with a terminal, credential-bearing shell arguments, environment variables,
-or a credential file.
+or a credential file. Terminate the record with a newline or close the write
+end of the pipe before waiting for readiness. Otherwise the hub is still
+waiting for the record to finish and has not started listening.
 
 The record contains a `caller_tokens` object keyed by local principal name,
 plus `spoke_token`, `spoke_tokens` (keyed by spoke ID), or both. Each caller
