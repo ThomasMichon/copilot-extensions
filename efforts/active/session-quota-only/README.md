@@ -27,6 +27,9 @@ No stale advice or quota checks in the path of unrelated work.
 
 One owner drives dependent PRs through review. Preserve public compatibility
 notes, evidence and remaining obligations in the issue and journal.
+For `budget-guidance`, this direction supersedes the conflicting product
+requirements in [budget-aware model routing](../budget-aware-model-routing/README.md).
+It does not close that effort or change independent routing gates.
 
 ## Context
 
@@ -45,6 +48,11 @@ example runtime. Context auditing already belongs to `customizing-copilot`.
 ## Plan
 
 ### Quota tool
+- [ ] Reconcile the predecessor plan and validation with its owner: retire
+  adapter, projection, pacing, CLI and launch-cue obligations; transfer
+  session attribution, units, raw reset, freshness, absence semantics and
+  packaged extension qualification here. Preserve prior evidence, native
+  deferrals, rollout limits and unrelated work.
 - [ ] Preserve session checks and explicit selectors. Expose unambiguous
   monthly data or an honest unavailable result; no pacing or inference.
 - [ ] Remove startup budget publication and stale guidance. Preserve
@@ -54,6 +62,9 @@ example runtime. Context auditing already belongs to `customizing-copilot`.
 - [ ] Remove Python runtime, configuration, setup, advisory and installer
   surfaces from the active payload. Reconcile release and test consumers.
 - [ ] Document upgrade behavior and remaining historical compatibility.
+- [ ] Check upgrade from the Python-bearing plugin separately from a fresh
+  extension install. Preserve current selections, sessions, user state and
+  pending operations; never infer old-runtime cleanup from tool readiness.
 
 ## Validation Plan
 
