@@ -307,3 +307,130 @@ def test_stale_pid1_readiness_marker_rejected_across_container_restart_until_rer
     assert preserved["pid"] == other_pid
     assert preserved["connected"] is True
 
+
+def test_fresh_state_volume_same_directory_readiness_and_ownership_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+    import time
+
+    from agent_ssh_service.config import SSHServiceError
+    from fleet_manager.private_state import private_directory
+
+    if TYPE_CHECKING:
+        from services.ssh.tests.conftest import document
+    else:
+        from conftest import document
+
+    monkeypatch.setattr(
+        hosting,
+        "load_service_credentials",
+        lambda **_: SimpleNamespace(access_token=None, proof_key=None),
+    )
+
+    # 1. Fresh empty /state volume with Containerfile's /state/ssh-readiness.json layout
+    #    starts cleanly without unowned-service-data-directory, registers, and reports ready.
+    state_dir = tmp_path / "state"
+    private_directory(state_dir)
+    readiness_file = state_dir / "ssh-readiness.json"
+    config_file = tmp_path / "ssh-service.json"
+    config_file.write_text(json.dumps(document(state_dir)), encoding="utf-8")
+    assert not readiness_file.exists()
+
+    observed_fresh: dict[str, Any] = {}
+
+    class FreshConnector:
+        def __init__(self, **_: Any) -> None:
+            self.connected = asyncio.Event()
+
+        async def run(self, stop: asyncio.Event) -> None:
+            before = json.loads(readiness_file.read_text(encoding="utf-8"))
+            observed_fresh["before_connected"] = before["connected"]
+            observed_fresh["before_ready"] = main(["--check-ready", str(readiness_file)])
+            self.connected.set()
+            for _ in range(40):
+                if main(["--check-ready", str(readiness_file)]) == 0:
+                    observed_fresh["after_ready"] = 0
+                    break
+                await asyncio.sleep(0.02)
+            stop.set()
+
+    monkeypatch.setattr(hosting, "ServiceConnector", FreshConnector)
+    assert main(["--config", str(config_file), "--readiness-file", str(readiness_file)]) == 0
+    assert (state_dir / "directory.sqlite3").is_file()
+    assert observed_fresh["before_connected"] is False
+    assert observed_fresh["before_ready"] == 1
+    assert observed_fresh.get("after_ready") == 0
+    assert main(["--check-ready", str(readiness_file)]) == 1
+
+    # 2. Restart on the initialized /state volume with a stale connected=True marker
+    #    invalidates it immediately until re-registered.
+    current_pid = os.getpid()
+    current_identity = hosting._process_identity(current_pid)
+    assert current_identity is not None
+    stale_marker = {
+        "schema": hosting._READINESS_SCHEMA,
+        "version": hosting._READINESS_VERSION,
+        "pid": current_pid,
+        "process_start_time": f"{current_identity}-previous-incarnation",
+        "slot": "ssh",
+        "gateway_origin": "https://gateway.example.test",
+        "connected": True,
+        "updated_at": time.time(),
+    }
+    readiness_file.write_text(json.dumps(stale_marker), encoding="utf-8")
+    observed_restart: dict[str, Any] = {}
+
+    class RestartConnector:
+        def __init__(self, **_: Any) -> None:
+            self.connected = asyncio.Event()
+
+        async def run(self, stop: asyncio.Event) -> None:
+            before = json.loads(readiness_file.read_text(encoding="utf-8"))
+            observed_restart["before_connected"] = before["connected"]
+            observed_restart["before_identity"] = before["process_start_time"]
+            observed_restart["before_ready"] = main(["--check-ready", str(readiness_file)])
+            self.connected.set()
+            for _ in range(40):
+                if main(["--check-ready", str(readiness_file)]) == 0:
+                    observed_restart["after_ready"] = 0
+                    break
+                await asyncio.sleep(0.02)
+            stop.set()
+
+    monkeypatch.setattr(hosting, "ServiceConnector", RestartConnector)
+    assert main(["--config", str(config_file), "--readiness-file", str(readiness_file)]) == 0
+    assert observed_restart["before_connected"] is False
+    assert observed_restart["before_identity"] == current_identity
+    assert observed_restart["before_ready"] == 1
+    assert observed_restart.get("after_ready") == 0
+    assert main(["--check-ready", str(readiness_file)]) == 1
+
+    # 3. Unrelated foreign file in an uninitialized /state STILL fails with
+    #    unowned-service-data-directory and does not create ssh-readiness.json.
+    foreign_state = tmp_path / "foreign-state"
+    private_directory(foreign_state)
+    (foreign_state / "unrelated.txt").write_text("do-not-claim", encoding="utf-8")
+    foreign_readiness = foreign_state / "ssh-readiness.json"
+    foreign_cfg = ServiceConfig.from_dict(document(foreign_state))
+    with pytest.raises(SSHServiceError, match="unowned-service-data-directory"):
+        asyncio.run(hosting.run(foreign_cfg, readiness_file=foreign_readiness))
+    assert not foreign_readiness.exists()
+
+    foreign_config_file = tmp_path / "foreign-service.json"
+    foreign_config_file.write_text(json.dumps(document(foreign_state)), encoding="utf-8")
+    assert main(["--config", str(foreign_config_file), "--readiness-file", str(foreign_readiness)]) == 1
+    assert not foreign_readiness.exists()
+
+    # 4. A foreign non-readiness file specifically named ssh-readiness.json in an
+    #    uninitialized /state is NOT overwritten and STILL fails ownership check.
+    spoof_state = tmp_path / "spoof-state"
+    private_directory(spoof_state)
+    spoof_readiness = spoof_state / "ssh-readiness.json"
+    spoof_readiness.write_text('{"unrelated": true}\n', encoding="utf-8")
+    spoof_cfg = ServiceConfig.from_dict(document(spoof_state))
+    with pytest.raises(SSHServiceError, match="unowned-service-data-directory"):
+        asyncio.run(hosting.run(spoof_cfg, readiness_file=spoof_readiness))
+    assert spoof_readiness.read_text(encoding="utf-8") == '{"unrelated": true}\n'
+
+

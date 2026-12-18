@@ -83,30 +83,50 @@ def _write_readiness(
     os.replace(tmp, target)
 
 
+def _read_owned_readiness_marker(path: Path) -> tuple[bool, dict[str, Any] | None]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False, None
+    if isinstance(data, dict) and data.get("schema") == _READINESS_SCHEMA:
+        return True, data
+    return False, None
+
+
 def invalidate_readiness(
-    path: Path, *, slot: str = "", gateway_origin: str = "", force: bool = False
+    path: Path,
+    *,
+    slot: str = "",
+    gateway_origin: str = "",
+    force: bool = False,
+    create: bool = False,
 ) -> None:
     """Clear any stale readiness marker at foreground startup without clobbering another live owner."""
+    target = absolute(str(path))
     if not force:
-        try:
-            data = json.loads(Path(path).read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            data = None
-        if isinstance(data, dict):
-            other_pid = data.get("pid")
-            recorded_start = data.get("process_start_time")
-            if (
-                isinstance(other_pid, int)
-                and not isinstance(other_pid, bool)
-                and other_pid > 0
-                and other_pid != os.getpid()
-                and isinstance(recorded_start, str)
-                and recorded_start
-                and pid_alive(other_pid)
-                and _process_identity(other_pid) == recorded_start
-            ):
+        if not target.exists():
+            if not create:
                 return
-    _write_readiness(path, slot=slot, gateway_origin=gateway_origin, connected=False)
+        else:
+            is_marker, data = _read_owned_readiness_marker(target)
+            if not is_marker:
+                if not create:
+                    return
+            elif data is not None:
+                other_pid = data.get("pid")
+                recorded_start = data.get("process_start_time")
+                if (
+                    isinstance(other_pid, int)
+                    and not isinstance(other_pid, bool)
+                    and other_pid > 0
+                    and other_pid != os.getpid()
+                    and isinstance(recorded_start, str)
+                    and recorded_start
+                    and pid_alive(other_pid)
+                    and _process_identity(other_pid) == recorded_start
+                ):
+                    return
+    _write_readiness(target, slot=slot, gateway_origin=gateway_origin, connected=False)
 
 
 def check_readiness(path: Path, *, max_age_seconds: float = 30.0) -> bool:
@@ -359,14 +379,15 @@ async def run(config: ServiceConfig, *, stop: asyncio.Event | None = None,
     if stop.is_set():
         return
     selected = config.to_dict()
+    root = absolute(selected["data_dir"])
+    private_directory(root)
     if readiness_file is not None:
         invalidate_readiness(
             readiness_file,
             slot=str(selected["slot"]),
             gateway_origin=str(selected["gateway_origin"]),
+            create=False,
         )
-    root = absolute(selected["data_dir"])
-    private_directory(root)
     lease_path = absolute(str(root / _LEASE))
     if os.name == "nt":
         for name in ("directory.sqlite3", "directory.sqlite3-journal",
@@ -400,13 +421,6 @@ async def run(config: ServiceConfig, *, stop: asyncio.Event | None = None,
             os.close(descriptor)
     if lifecycle is None:
         lease.acquire()
-        if readiness_file is not None:
-            invalidate_readiness(
-                readiness_file,
-                slot=str(selected["slot"]),
-                gateway_origin=str(selected["gateway_origin"]),
-                force=True,
-            )
     service = None
     relay = None
     previous: dict[signal.Signals, SignalHandler] = {}
@@ -437,6 +451,14 @@ async def run(config: ServiceConfig, *, stop: asyncio.Event | None = None,
                 return await _fenced_access(lifecycle.writer, original_access)
 
             credentials_access = current_access
+        if readiness_file is not None:
+            invalidate_readiness(
+                readiness_file,
+                slot=str(selected["slot"]),
+                gateway_origin=str(selected["gateway_origin"]),
+                force=True,
+                create=True,
+            )
         if "relay" in selected:
             from .relay import NativeRelay
 

@@ -5462,6 +5462,180 @@ def test_reconcile_state_round_trips_12_level_admitted_manifest_boundary(
         ReconcileState.load(bad_path)
 
 
+def test_persistent_container_deltas_fail_closed_before_baseline_or_effects(
+    tmp_path: Path,
+) -> None:
+    from fleet_manager.manifest_compiler import MANIFEST_API_VERSION
+
+    def _container_doc(name: str, *, digest_char: str) -> dict[str, Any]:
+        return {
+            "apiVersion": MANIFEST_API_VERSION,
+            "kind": "PersistentContainer",
+            "metadata": {"name": name},
+            "spec": {
+                "placement": {"machine": "cde-1"},
+                "image": f"ghcr.io/example-user/{name}@sha256:{digest_char * 64}",
+                "policyClass": "unprivileged-approved",
+                "privileged": False,
+                "externalExposure": False,
+                "volumes": [
+                    {
+                        "name": f"{name}-vol",
+                        "mountPath": "/data",
+                        "retentionPolicy": "preserve-on-delete",
+                        "deleteOnRemove": False,
+                    }
+                ],
+                "resources": {
+                    "requests": {"cpuMillis": 500, "memoryMiB": 512, "diskGiB": 10},
+                    "limits": {"cpuMillis": 1000, "memoryMiB": 1024, "diskGiB": 20},
+                },
+            },
+        }
+
+    rel_v1, lock_v1, trusted, priv, pub_b64 = _make_release("v2026.12.1", seed=1)
+    rel_v2, lock_v2, _, _, _ = _make_release("v2026.12.2", seed=2, priv_key=priv, pub_b64=pub_b64)
+    lock_sha1 = str(lock_v1["suite_release_sha256"])
+    lock_sha2 = str(lock_v2["suite_release_sha256"])
+
+    m_chat_only = compile_manifest_documents(
+        _fleet_docs(
+            release_lock=lock_sha1,
+            services=[_service_doc("chat", service_ref="services/chat", machine="cde-1")],
+        )
+    )
+    m_with_container_v1 = compile_manifest_documents(
+        _fleet_docs(
+            release_lock=lock_sha2,
+            services=[_container_doc("worker-a", digest_char="a")],
+        )
+    )
+    m_with_container_v2 = compile_manifest_documents(
+        _fleet_docs(
+            release_lock=lock_sha2,
+            services=[_container_doc("worker-a", digest_char="b")],
+        )
+    )
+    m_empty = compile_manifest_documents(
+        _fleet_docs(release_lock=lock_sha2, services=[])
+    )
+
+    # 1. Bootstrap with a PersistentContainer fails closed in both dry-run and live mode,
+    #    with zero Gateway/Komodo effects and without persisting admitted_manifest_digest.
+    bootstrap_state_path = tmp_path / "bootstrap-state.json"
+    events: list[str] = []
+    gw = FakeGatewayAdapter(events)
+    komodo = FakeKomodoAdapter(events, journal_dir=tmp_path)
+    bootstrap_engine = ReconcileEngine(
+        gateway=gw,
+        komodo=komodo,
+        journal_factory=_journal_factory(tmp_path),
+        state_path=bootstrap_state_path,
+    )
+    for dry_run in (True, False):
+        with pytest.raises(PlanError, match="PersistentContainer reconciliation is not yet supported"):
+            bootstrap_engine.reconcile(
+                previous_manifest=None,
+                candidate_manifest=m_with_container_v1,
+                suite_release=rel_v2,
+                suite_release_lock=lock_v2,
+                trusted_public_keys=trusted,
+                source_revision=REV_2,
+                dry_run=dry_run,
+            )
+    assert events == []
+    assert not bootstrap_state_path.exists()
+    assert bootstrap_engine.state.admitted_manifest_digest is None
+
+    # 2. Adding a PersistentContainer (even alongside removing `chat`) fails closed BEFORE
+    #    recording admitted_manifest_digest or deleting `chat`!
+    add_state_path = tmp_path / "add-state.json"
+    ReconcileState(
+        admitted_manifest_digest=str(m_chat_only["canonical_digest"]),
+        admitted_manifest=m_chat_only,
+        last_known_good={
+            "chat": LastKnownGood(
+                service_name="chat",
+                machine="cde-1",
+                generation=1,
+                image=rel_v1["services"]["services/chat"]["image"],
+                stack_id="stack-chat-gen-1-slot-a",
+                workload_id="chat-gen-1-slot-a",
+                serving_route_id="serving-chat-g1",
+                slot="chat-slot",
+                path_prefix="/chat",
+                state_schema_version=1,
+            )
+        },
+    ).save(add_state_path)
+    add_engine = ReconcileEngine(
+        gateway=gw,
+        komodo=komodo,
+        journal_factory=_journal_factory(tmp_path),
+        state_path=add_state_path,
+    )
+    for dry_run in (True, False):
+        with pytest.raises(PlanError, match="PersistentContainer reconciliation is not yet supported"):
+            add_engine.reconcile(
+                previous_manifest=m_chat_only,
+                candidate_manifest=m_with_container_v1,
+                suite_release=rel_v2,
+                suite_release_lock=lock_v2,
+                trusted_public_keys=trusted,
+                source_revision=REV_2,
+                dry_run=dry_run,
+            )
+    assert events == []
+    assert gw.unrouted == []
+    assert komodo.stopped_services == []
+    reloaded_add = ReconcileState.load(add_state_path)
+    assert reloaded_add.admitted_manifest_digest == m_chat_only["canonical_digest"]
+    assert "chat" in reloaded_add.last_known_good
+
+    # 3. Updating a PersistentContainer fails closed with zero effects and unchanged baseline.
+    upd_state_path = tmp_path / "update-state.json"
+    _seed_admitted_state(upd_state_path, m_with_container_v1)
+    upd_engine = ReconcileEngine(
+        gateway=gw,
+        komodo=komodo,
+        journal_factory=_journal_factory(tmp_path),
+        state_path=upd_state_path,
+    )
+    for dry_run in (True, False):
+        with pytest.raises(PlanError, match="PersistentContainer reconciliation is not yet supported"):
+            upd_engine.reconcile(
+                previous_manifest=m_with_container_v1,
+                candidate_manifest=m_with_container_v2,
+                suite_release=rel_v2,
+                suite_release_lock=lock_v2,
+                trusted_public_keys=trusted,
+                source_revision=REV_2,
+                dry_run=dry_run,
+            )
+    assert events == []
+    assert ReconcileState.load(upd_state_path).admitted_manifest_digest == (
+        m_with_container_v1["canonical_digest"]
+    )
+
+    # 4. Removing a PersistentContainer fails closed with zero effects and unchanged baseline.
+    for dry_run in (True, False):
+        with pytest.raises(PlanError, match="PersistentContainer reconciliation is not yet supported"):
+            upd_engine.reconcile(
+                previous_manifest=m_with_container_v1,
+                candidate_manifest=m_empty,
+                suite_release=rel_v2,
+                suite_release_lock=lock_v2,
+                trusted_public_keys=trusted,
+                source_revision=REV_2,
+                dry_run=dry_run,
+            )
+    assert events == []
+    assert ReconcileState.load(upd_state_path).admitted_manifest_digest == (
+        m_with_container_v1["canonical_digest"]
+    )
+
+
+
 
 
 

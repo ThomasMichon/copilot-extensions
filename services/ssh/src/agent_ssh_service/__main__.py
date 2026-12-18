@@ -90,7 +90,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.readiness_file is not None:
             from .hosting import invalidate_readiness
 
-            invalidate_readiness(args.readiness_file)
+            invalidate_readiness(args.readiness_file, create=False)
         return asyncio.run(
             _foreground(ServiceConfig.load(args.config), readiness_file=args.readiness_file)
         )

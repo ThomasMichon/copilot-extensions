@@ -644,6 +644,20 @@ class ReconcileEngine:
         fleet_name = str(compiled_candidate["fleet"]["name"])
         candidate_digest = str(compiled_candidate["canonical_digest"])
 
+        # 3b. Fail closed on unsupported PersistentContainer deltas BEFORE admission-blocked
+        # returns, baseline advance, or any Gateway/Komodo mutation or deletion.
+        cand_containers: dict[str, Any] = dict(compiled_candidate.get("persistent_containers") or {})
+        prev_containers: dict[str, Any] = (
+            dict(compiled_previous.get("persistent_containers") or {})
+            if compiled_previous is not None
+            else {}
+        )
+        if (compiled_previous is None and cand_containers) or cand_containers != prev_containers:
+            raise PlanError(
+                "PersistentContainer reconciliation is not yet supported; "
+                "remove unsupported PersistentContainer deltas before reconciling"
+            )
+
         if not admission.admitted:
             reasons = sorted({code for item in admission.unapproved_items for code in item.reasons})
             return ReconcileReport(
