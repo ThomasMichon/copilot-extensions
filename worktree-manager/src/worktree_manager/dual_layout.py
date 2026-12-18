@@ -9,10 +9,12 @@ applies the authoritative runtime replacement contract from
 * Key slots by admitted source identity ``(version, layout, source_digest)``
   under ``<runtime_root>/versions/<slot_id>/``; never reuse a slot whose
   receipt differs from the admitted identity.
-* Stage into an OS-locked ``<runtime_root>/staging/<stage_id>/`` directory,
-  build a real isolated runtime environment with a runnable entrypoint
-  executable, and run mandatory import + entrypoint readiness probes before
-  publication (never ``uv run`` deferral).
+* Reserve a fresh immutable ``<runtime_root>/versions/<slot_id>/`` directory
+  protected by an OS-locked ``<runtime_root>/staging/<stage_id>/`` stage lock,
+  build a real isolated ``.venv`` directly at its final immutable slot path so
+  all primary and secondary console-script launchers carry permanent interpreter
+  paths, and run mandatory import + entrypoint readiness probes before writing
+  the completion receipt and publishing (never ``uv run`` deferral).
 * Establish stable ``PATH`` shims BEFORE committing the single atomic selection
   file (``<runtime_root>/current-selection``) via write-temp + fsync +
   ``os.replace`` so a shim write or selection commit failure never mutates the
@@ -42,7 +44,9 @@ from single_instance_lease import OperationLock
 from ._dual_layout_fs import (
     DEFAULT_IGNORE_DIRS,
     DEFAULT_IGNORE_SUFFIXES,
+    STAGE_SLOT_MARKER,
     acquire_stage_lock,
+    active_stage_slot_ids,
     assert_tree_has_no_links,
     check_ordinary_path,
     close_slot_lease as _close_slot_lease,
@@ -90,11 +94,14 @@ from ._dual_layout_slots import (
     ROLLBACK_MARKER,
     SLOT_RECEIPT_SCHEMA as _SLOT_RECEIPT_SCHEMA,
     SelectionState,
+    allocate_fresh_slot_id as _allocate_fresh_slot_id,
     commit_selection as _commit_selection,
+    find_reusable_slot as _find_reusable_slot,
     is_legacy_receipt as _is_legacy_receipt,
     read_incumbent_selection,
     read_selection,
     read_slot_receipt,
+    select_next_rollback as _select_next_rollback,
     slot_is_complete,
     slot_matches_source,
 )
@@ -470,56 +477,6 @@ def _built_from_receipt(receipt: dict[str, Any]) -> BuiltRuntime:
     )
 
 
-def _find_reusable_slot(
-    runtime_root: Path, base_slot_id: str, source: DualLayoutSource,
-) -> str | None:
-    """Find an existing complete slot matching ``source`` (preferring the active generation)."""
-    selection = read_incumbent_selection(runtime_root)
-    candidates: list[str] = []
-    if selection.current_slot is not None and (
-        selection.current_slot == base_slot_id
-        or selection.current_slot.startswith(f"{base_slot_id}-g")
-    ):
-        candidates.append(selection.current_slot)
-    if base_slot_id not in candidates:
-        candidates.append(base_slot_id)
-    versions_dir = runtime_root / "versions"
-    if versions_dir.is_dir() and not is_link_or_reparse_point(versions_dir):
-        for entry in sorted(versions_dir.iterdir()):
-            if (
-                entry.name.startswith(f"{base_slot_id}-g")
-                and entry.name not in candidates
-                and _SLOT_ID_RE.fullmatch(entry.name)
-            ):
-                candidates.append(entry.name)
-    for cand in candidates:
-        if slot_matches_source(runtime_root, cand, source):
-            return cand
-    return None
-
-
-def _allocate_fresh_slot_id(versions_dir: Path, base_slot_id: str) -> str:
-    """Allocate a fresh non-colliding slot ID without ever displacing an existing slot directory."""
-    base_path = versions_dir / base_slot_id
-    if not base_path.exists() and not is_link_or_reparse_point(base_path):
-        return base_slot_id
-    while True:
-        candidate = _validate_slot_id(f"{base_slot_id}-g{uuid.uuid4().hex[:8]}")
-        cand_path = versions_dir / candidate
-        if not cand_path.exists() and not is_link_or_reparse_point(cand_path):
-            return candidate
-
-
-def _select_next_rollback(
-    runtime_root: Path, selection: SelectionState, next_slot_id: str,
-) -> str | None:
-    """Capture the incumbent slot as rollback anchor when complete (dual-layout or legacy)."""
-    previous = selection.current_slot
-    if previous is not None and previous != next_slot_id and slot_is_complete(runtime_root, previous):
-        return previous
-    return selection.rollback_slot
-
-
 def replace_domain_runtime(
     source_root: Path,
     identifier: str,
@@ -606,16 +563,34 @@ def replace_domain_runtime(
     if not published:
         stage_name = f"stage-{base_slot_id}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
         staging = staging_root / stage_name
+        slot_reserved = False
+        receipt_committed = False
         with runtime_operation_lock(runtime_root):
+            check_ordinary_path(versions_dir, root=runtime_root)
             check_ordinary_path(staging_root, root=runtime_root)
+            versions_dir.mkdir(parents=True, exist_ok=True)
             staging_root.mkdir(parents=True, exist_ok=True)
             stage_lock_path = staging_root.resolve() / f"{stage_name}.lock"
             stage_lock = acquire_stage_lock(staging_root, stage_name)
+            try:
+                slot_id = _allocate_fresh_slot_id(versions_dir, base_slot_id)
+                slot = versions_dir / slot_id
+                check_ordinary_path(slot, root=runtime_root)
+                staging.mkdir(parents=True, exist_ok=False)
+                write_atomic(staging / STAGE_SLOT_MARKER, (slot_id + "\n").encode("utf-8"))
+                slot.mkdir(parents=False, exist_ok=False)
+                slot_reserved = True
+            except BaseException:
+                if staging.exists():
+                    shutil.rmtree(staging, ignore_errors=True)
+                stage_lock.release()
+                stage_lock_path.unlink(missing_ok=True)
+                raise
         try:
-            copy_ordinary_tree(resolved.path, staging)
-            staged_deps = stage_local_dependencies(staging, resolved.local_dependencies)
+            copy_ordinary_tree(resolved.path, slot, dirs_exist_ok=True)
+            staged_deps = stage_local_dependencies(slot, resolved.local_dependencies)
             staged_digest = hash_source_closure(
-                staging,
+                slot,
                 staged_deps,
                 ignore_dir_names=DEFAULT_IGNORE_DIRS | {".local-deps"},
                 ignore_suffixes=DEFAULT_IGNORE_SUFFIXES,
@@ -634,20 +609,18 @@ def replace_domain_runtime(
                 closure_doc = {
                     "primary_rel": primary_rel,
                     "entries": [
-                        {"rel": rel_key, "staged": staged_path.relative_to(staging).as_posix()}
+                        {"rel": rel_key, "staged": staged_path.relative_to(slot).as_posix()}
                         for rel_key, staged_path in staged_deps
                     ],
                 }
                 write_atomic(
-                    staging / ".local-deps" / ".closure.json",
+                    slot / ".local-deps" / ".closure.json",
                     (json.dumps(closure_doc, indent=2, sort_keys=True) + "\n").encode("utf-8"),
                 )
-            built = builder(staging, resolved, command, plat)
-            verify_slot_readiness(staging, built=built, platform_name=plat, extra_probe=readiness_check)
+            built = builder(slot, resolved, command, plat)
+            verify_slot_readiness(slot, built=built, platform_name=plat, extra_probe=readiness_check)
             with runtime_operation_lock(runtime_root):
                 admit_binstub_targets(command, runtime_root, bin_dir, platform_name=plat)
-                slot_id = _allocate_fresh_slot_id(versions_dir, base_slot_id)
-                slot = versions_dir / slot_id
                 check_ordinary_path(slot, root=runtime_root)
                 receipt = {
                     "schema": _SLOT_RECEIPT_SCHEMA,
@@ -666,22 +639,36 @@ def replace_domain_runtime(
                     if resolved.path != source_root else ".",
                 }
                 write_atomic(
-                    staging / COMPLETE_MARKER,
+                    slot / COMPLETE_MARKER,
                     (json.dumps(receipt, indent=2, sort_keys=True) + "\n").encode("utf-8"),
                 )
-                replace_dir_atomic(staging, slot)
+                receipt_committed = True
                 selection = read_incumbent_selection(runtime_root)
                 previous = selection.current_slot
                 next_rollback = _select_next_rollback(runtime_root, selection, slot_id)
-                binstubs = _publish_binstubs_and_selection(
-                    command, runtime_root, bin_dir,
-                    slot_id=slot_id, rollback_slot=next_rollback, platform_name=plat,
-                )
+                try:
+                    binstubs = _publish_binstubs_and_selection(
+                        command, runtime_root, bin_dir,
+                        slot_id=slot_id, rollback_slot=next_rollback, platform_name=plat,
+                    )
+                    published = True
+                except BaseException:
+                    (slot / COMPLETE_MARKER).unlink(missing_ok=True)
+                    receipt_committed = False
+                    raise
         except BaseException:
-            if staging.exists():
-                shutil.rmtree(staging, ignore_errors=True)
+            if slot_reserved and not published and not receipt_committed and slot.exists():
+                try:
+                    remove_ordinary_tree(slot, root=versions_dir)
+                except Exception:
+                    shutil.rmtree(slot, ignore_errors=True)
             raise
         finally:
+            if staging.exists():
+                try:
+                    remove_ordinary_tree(staging, root=staging_root)
+                except Exception:
+                    shutil.rmtree(staging, ignore_errors=True)
             stage_lock.release()
             stage_lock_path.unlink(missing_ok=True)
 
@@ -840,6 +827,7 @@ def prune_retired_slots(runtime_root: Path) -> CleanupResult:
                         raise ValueError(f"Prune root is not an ordinary directory: {root_dir}")
 
             protected = _fs_live_leased_slots(runtime_root, leases_dir_name=LEASES_DIR)
+            protected |= active_stage_slot_ids(staging_root)
             selection = read_selection(runtime_root)
             if selection.current_slot is not None:
                 protected.add(selection.current_slot)

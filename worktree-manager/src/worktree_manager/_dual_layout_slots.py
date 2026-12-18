@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import re
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -21,6 +23,7 @@ from ._dual_layout_runtime import (
 CURRENT_MARKER = "current-version"
 ROLLBACK_MARKER = "last-known-good"
 SLOT_RECEIPT_SCHEMA = "copilot-extensions.dual-layout-slot"
+_SLOT_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*")
 
 
 @dataclass(frozen=True)
@@ -227,3 +230,53 @@ def slot_matches_source(runtime_root: Path, slot_id: str, source: Any) -> bool:
         and receipt.get("runtime_version") == source.version
         and receipt.get("source_digest") == source.source_digest
     )
+
+
+def find_reusable_slot(
+    runtime_root: Path, base_slot_id: str, source: Any,
+) -> str | None:
+    """Find an existing complete slot matching ``source`` (preferring the active generation)."""
+    selection = read_incumbent_selection(runtime_root)
+    candidates: list[str] = []
+    if selection.current_slot is not None and (
+        selection.current_slot == base_slot_id
+        or selection.current_slot.startswith(f"{base_slot_id}-g")
+    ):
+        candidates.append(selection.current_slot)
+    if base_slot_id not in candidates:
+        candidates.append(base_slot_id)
+    versions_dir = runtime_root / "versions"
+    if versions_dir.is_dir() and not is_link_or_reparse_point(versions_dir):
+        for entry in sorted(versions_dir.iterdir()):
+            if (
+                entry.name.startswith(f"{base_slot_id}-g")
+                and entry.name not in candidates
+                and _SLOT_ID_RE.fullmatch(entry.name)
+            ):
+                candidates.append(entry.name)
+    for cand in candidates:
+        if slot_matches_source(runtime_root, cand, source):
+            return cand
+    return None
+
+
+def allocate_fresh_slot_id(versions_dir: Path, base_slot_id: str) -> str:
+    """Allocate a fresh non-colliding slot ID without ever displacing an existing slot directory."""
+    base_path = versions_dir / base_slot_id
+    if not base_path.exists() and not is_link_or_reparse_point(base_path):
+        return base_slot_id
+    while True:
+        candidate = _validate_slot_id(f"{base_slot_id}-g{uuid.uuid4().hex[:8]}")
+        cand_path = versions_dir / candidate
+        if not cand_path.exists() and not is_link_or_reparse_point(cand_path):
+            return candidate
+
+
+def select_next_rollback(
+    runtime_root: Path, selection: SelectionState, next_slot_id: str,
+) -> str | None:
+    """Capture the incumbent slot as rollback anchor when complete (dual-layout or legacy)."""
+    previous = selection.current_slot
+    if previous is not None and previous != next_slot_id and slot_is_complete(runtime_root, previous):
+        return previous
+    return selection.rollback_slot

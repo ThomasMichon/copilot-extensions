@@ -500,41 +500,51 @@ def _run_governed_build_install(
     wheel_requested_extras: dict[str, set[str]] = {}
     target_env = target_marker_env()
     project_dist_by_path: dict[Path, str] = {}
+    active_dir_paths: list[Path] = []
 
-    if ctx_local_wheels:
-        wheel_inputs, _ = _load_wheel_modules()
-        wheel_info_by_path = inspect_local_wheels(
-            ctx_local_wheels, wheel_inputs=wheel_inputs, deadline=deadline,
-        )
-        projects, active_wheel_infos, unclosed_reqs, project_requested_extras, wheel_requested_extras = (
-            collect_projects_and_validate_graph(
-                [ctx_primary, *ctx_local_dirs],
-                wheel_info_by_path,
-                build_root=build_root,
-                target_env=target_env,
+    if ctx_local_dirs or ctx_local_wheels:
+        wheel_info_by_path: dict[Path, LocalWheelInfo] = {}
+        if ctx_local_wheels:
+            wheel_inputs, _ = _load_wheel_modules()
+            wheel_info_by_path = inspect_local_wheels(
+                ctx_local_wheels, wheel_inputs=wheel_inputs, deadline=deadline,
             )
-        )
-        project_dist_by_path = {proj.path.resolve(): proj.dist_name for proj in projects}
-        omitted_requires = rewrite_manifests_for_closed_wheels(
+        graph = collect_projects_and_validate_graph(
             [ctx_primary, *ctx_local_dirs],
             wheel_info_by_path,
-            active_wheels=set(active_wheel_infos),
-            target_env=target_env,
             build_root=build_root,
-            policy=policy,
+            target_env=target_env,
         )
-        for info in active_wheel_infos.values():
-            if info.path.name in archives:
-                raise RuntimeError(f"Duplicate active local wheel filename in closure: {info.path.name}")
-            archives[info.path.name] = info.path
-            expected[info.path.name] = info.digest
+        active_dir_paths = list(graph.active_dir_paths)
+        active_wheel_infos = graph.active_wheel_infos
+        unclosed_reqs = list(graph.unclosed_reqs)
+        project_requested_extras = graph.project_requested_extras
+        wheel_requested_extras = graph.wheel_requested_extras
+        project_dist_by_path = {
+            proj.path.resolve(): proj.dist_name for proj in graph.active_projects
+        }
+        if wheel_info_by_path:
+            omitted_requires = rewrite_manifests_for_closed_wheels(
+                [ctx_primary, *ctx_local_dirs],
+                wheel_info_by_path,
+                active_wheels=set(active_wheel_infos),
+                active_project_paths=set(project_dist_by_path),
+                target_env=target_env,
+                build_root=build_root,
+                policy=policy,
+            )
+            for info in active_wheel_infos.values():
+                if info.path.name in archives:
+                    raise RuntimeError(f"Duplicate active local wheel filename in closure: {info.path.name}")
+                archives[info.path.name] = info.path
+                expected[info.path.name] = info.digest
 
     trusted_roots = tuple(sorted({
         ctx_primary.resolve(),
         *(dep.resolve() for dep in ctx_local_dirs),
     }))
     dir_specs: list[str] = []
-    for dep in ctx_local_dirs:
+    for dep in active_dir_paths:
         dep_dist = project_dist_by_path.get(dep.resolve(), "")
         dep_extras = sorted(project_requested_extras.get(dep_dist, ()))
         dir_specs.append(f"{dep}[{','.join(dep_extras)}]" if dep_extras else str(dep))
@@ -681,31 +691,8 @@ def install_into_venv(
             )
         return
 
-    trusted_roots = tuple(sorted({
-        staging_dir.resolve(),
-        *(target.resolve() for target in local_dirs),
-    }))
-    args = [
-        "--python", str(venv_python),
-        "--link-mode", "copy",
-        *extra_flags,
-        *(str(target) for target in local_dirs),
-        str(staging_dir),
-    ]
-    result = policy.run_uv_install(
-        uv,
-        args,
-        env=env,
-        cwd=staging_dir,
-        trusted_source_roots=trusted_roots,
-        non_editable=True,
-        capture_output=True,
-        text=True,
-        timeout=300,
-        check=False,
+    staging_r = staging_dir.resolve()
+    _run_governed_build_install(
+        uv, venv_python, staging_r, staging_r, local_dirs, [],
+        extra_flags=extra_flags, env=env, policy=policy,
     )
-    if result.returncode != 0:
-        raise RuntimeError(
-            f"Failed to install runtime dependencies into slot venv: "
-            f"{(result.stderr or result.stdout).strip()}"
-        )

@@ -19,6 +19,7 @@ _OPS_LOCK_NAME = ".runtime-ops.lock"
 _LIFECYCLE_LOCK_NAME = ".runtime-lifecycle.lock"
 LEASE_SCHEMA = "copilot-extensions.dual-layout-lease"
 COMPLETE_MARKER = ".install-complete.json"
+STAGE_SLOT_MARKER = ".slot-id"
 
 DEFAULT_IGNORE_DIRS: frozenset[str] = frozenset({
     ".git",
@@ -210,6 +211,7 @@ def copy_ordinary_tree(
     *,
     ignore_dir_names: frozenset[str] = DEFAULT_IGNORE_DIRS,
     ignore_suffixes: tuple[str, ...] = DEFAULT_IGNORE_SUFFIXES,
+    dirs_exist_ok: bool = False,
 ) -> None:
     """Pre-validate zero links/reparse points across ``source``, then copy into ``dest``."""
     check_ordinary_path(source)
@@ -235,7 +237,7 @@ def copy_ordinary_tree(
                 ignored.add(name)
         return ignored
 
-    shutil.copytree(source, dest, ignore=_ignore, symlinks=False)
+    shutil.copytree(source, dest, ignore=_ignore, symlinks=False, dirs_exist_ok=dirs_exist_ok)
 
 
 def _unlink_link_only(link_path: Path) -> None:
@@ -413,6 +415,37 @@ def stage_lock_is_active(staging_root: Path, stage_name: str) -> bool:
     else:
         probe.release()
         return False
+
+
+def active_stage_slot_ids(
+    staging_root: Path,
+    *,
+    slot_id_pattern: str = r"[A-Za-z0-9][A-Za-z0-9._+-]*",
+) -> set[str]:
+    """Return slot IDs reserved by active OS-locked staging directories."""
+    import re as _re
+
+    if not staging_root.exists() and not is_link_or_reparse_point(staging_root):
+        return set()
+    check_ordinary_path(staging_root)
+    if not staging_root.is_dir():
+        return set()
+    slot_re = _re.compile(slot_id_pattern)
+    active: set[str] = set()
+    for entry in sorted(staging_root.iterdir()):
+        check_ordinary_path(entry, root=staging_root)
+        if not entry.is_dir() or not stage_lock_is_active(staging_root, entry.name):
+            continue
+        marker = entry / STAGE_SLOT_MARKER
+        if not marker.exists() and not is_link_or_reparse_point(marker):
+            continue
+        check_ordinary_path(marker, root=staging_root)
+        if not marker.is_file():
+            continue
+        slot_id = marker.read_text(encoding="utf-8").strip()
+        if slot_id and slot_re.fullmatch(slot_id) and not slot_id.endswith("."):
+            active.add(slot_id)
+    return active
 
 
 def open_slot_lease_locked(runtime_root: Path, slot_id: str, *, leases_dir_name: str = ".leases") -> tuple[OperationLock, Path]:

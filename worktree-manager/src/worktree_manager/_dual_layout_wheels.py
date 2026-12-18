@@ -12,7 +12,7 @@ import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, NoReturn
 
 from agent_procutil import no_window_kwargs
 from packaging.markers import InvalidMarker, Marker, default_environment
@@ -47,11 +47,13 @@ class LocalWheelInfo:
 
 
 @dataclass(frozen=True)
-class WheelSourceBinding:
-    wheel_dist: str
-    wheel_path: Path
+class LocalSourceBinding:
+    dist_name: str
+    target_path: Path
+    kind: Literal["wheel", "dir"]
     marker: str | None
     extra: str | None
+    group: str | None = None
 
 
 @dataclass(frozen=True)
@@ -61,7 +63,17 @@ class LocalProjectInfo:
     version: Version
     dependencies: tuple[str, ...]
     optional_dependencies: dict[str, tuple[str, ...]]
-    wheel_bindings: dict[str, tuple[WheelSourceBinding, ...]]
+    source_bindings: dict[str, tuple[LocalSourceBinding, ...]]
+
+
+@dataclass(frozen=True)
+class ResolvedLocalGraph:
+    active_projects: tuple[LocalProjectInfo, ...]
+    active_dir_paths: tuple[Path, ...]
+    active_wheel_infos: dict[str, LocalWheelInfo]
+    unclosed_reqs: tuple[str, ...]
+    project_requested_extras: dict[str, set[str]]
+    wheel_requested_extras: dict[str, set[str]]
 
 
 def _clean_env() -> dict[str, str]:
@@ -190,14 +202,17 @@ def _format_optional_requires_dist(raw_req: str, group_key: str) -> str:
     return f"{base}; {extra_clause}"
 
 
-def _matching_wheel_paths(
-    bindings: tuple[WheelSourceBinding, ...],
+def _matching_source_bindings(
+    bindings: tuple[LocalSourceBinding, ...],
     *,
     current_extra: str,
     env: dict[str, str],
-) -> list[Path]:
-    matched: list[Path] = []
+) -> list[LocalSourceBinding]:
+    matched: list[LocalSourceBinding] = []
+    seen: set[tuple[str, Path]] = set()
     for binding in bindings:
+        if binding.group is not None:
+            continue
         if binding.extra is not None and normalize_dist_name(binding.extra) != current_extra:
             continue
         if binding.marker is not None:
@@ -206,20 +221,33 @@ def _matching_wheel_paths(
                     continue
             except InvalidMarker as exc:
                 raise RuntimeError(
-                    f"Invalid tool.uv.sources marker {binding.marker!r} for {binding.wheel_dist}: {exc}"
+                    f"Invalid tool.uv.sources marker {binding.marker!r} for {binding.dist_name}: {exc}"
                 ) from exc
-        if binding.wheel_path not in matched:
-            matched.append(binding.wheel_path)
+        key = (binding.kind, binding.target_path)
+        if key not in seen:
+            seen.add(key)
+            matched.append(binding)
     return matched
 
 
+def _raise_conflicting_sources(dep_name: str, matched: list[LocalSourceBinding]) -> NoReturn:
+    kinds = {b.kind for b in matched}
+    if kinds == {"wheel"}:
+        raise RuntimeError(f"Duplicate active local wheel distribution in closure: {dep_name}")
+    if kinds == {"dir"}:
+        raise RuntimeError(f"Duplicate active local directory distribution in closure: {dep_name}")
+    raise RuntimeError(
+        f"Conflicting active local wheel and directory sources for distribution: {dep_name}"
+    )
+
+
 def _binding_matches_context(
-    bindings: tuple[WheelSourceBinding, ...],
+    bindings: tuple[LocalSourceBinding, ...],
     *,
     current_extra: str,
     env: dict[str, str],
 ) -> bool:
-    return bool(_matching_wheel_paths(bindings, current_extra=current_extra, env=env))
+    return bool(_matching_source_bindings(bindings, current_extra=current_extra, env=env))
 
 
 def collect_projects_and_validate_graph(
@@ -228,18 +256,21 @@ def collect_projects_and_validate_graph(
     *,
     build_root: Path,
     target_env: dict[str, str],
-) -> tuple[
-    list[LocalProjectInfo],
-    dict[str, LocalWheelInfo],
-    list[str],
-    dict[str, set[str]],
-    dict[str, set[str]],
-]:
+) -> ResolvedLocalGraph:
+    if not project_dirs:
+        raise RuntimeError("No primary project directory supplied for local graph resolution")
     wheels_by_name: dict[str, list[LocalWheelInfo]] = {}
     for info in wheel_info_by_path.values():
         wheels_by_name.setdefault(info.dist_name, []).append(info)
-    projects: list[LocalProjectInfo] = []
+
+    raw_projects: list[
+        tuple[Path, Path, str, Version, tuple[str, ...], dict[str, tuple[str, ...]], dict[str, Any]]
+    ] = []
+    seen_proj_paths: set[Path] = set()
     for proj_dir in project_dirs:
+        proj_resolved = proj_dir.resolve()
+        if proj_resolved in seen_proj_paths:
+            continue
         manifest = proj_dir / "pyproject.toml"
         if not manifest.is_file():
             continue
@@ -263,7 +294,15 @@ def collect_projects_and_validate_graph(
                     opt_deps[normalize_dist_name(grp_key)] = tuple(
                         r for r in grp_reqs if isinstance(r, str)
                     )
-        bindings: dict[str, list[WheelSourceBinding]] = {}
+        seen_proj_paths.add(proj_resolved)
+        raw_projects.append((proj_dir, proj_resolved, dist_name, version, deps, opt_deps, data))
+
+    known_project_dirs: dict[Path, str] = {
+        proj_resolved: dist_name for _, proj_resolved, dist_name, *_ in raw_projects
+    }
+    projects_by_path: dict[Path, LocalProjectInfo] = {}
+    for proj_dir, proj_resolved, dist_name, version, deps, opt_deps, data in raw_projects:
+        bindings: dict[str, list[LocalSourceBinding]] = {}
         tool = data.get("tool")
         uv_table = tool.get("uv") if isinstance(tool, dict) else None
         sources = uv_table.get("sources") if isinstance(uv_table, dict) else None
@@ -277,107 +316,163 @@ def collect_projects_and_validate_graph(
                     if not isinstance(raw_path, str) or not raw_path.strip():
                         continue
                     cand = _walk_relative_ordinary(proj_dir, raw_path, boundary=build_root)
-                    if cand is not None and cand.resolve() in wheel_info_by_path:
-                        cand_resolved = cand.resolve()
+                    if cand is None:
+                        continue
+                    cand_resolved = cand.resolve()
+                    marker_val = entry.get("marker")
+                    extra_val = entry.get("extra")
+                    group_val = entry.get("group")
+                    marker = marker_val if isinstance(marker_val, str) else None
+                    extra = extra_val if isinstance(extra_val, str) else None
+                    group = group_val if isinstance(group_val, str) else None
+                    if cand_resolved in wheel_info_by_path:
                         whl_info = wheel_info_by_path[cand_resolved]
                         if normalize_dist_name(key) != whl_info.dist_name:
                             raise RuntimeError(
                                 f"Local wheel source {key!r} does not match wheel distribution {whl_info.dist_name!r}"
                             )
-                        marker_val = entry.get("marker")
-                        extra_val = entry.get("extra")
                         bindings.setdefault(whl_info.dist_name, []).append(
-                            WheelSourceBinding(
-                                wheel_dist=whl_info.dist_name,
-                                wheel_path=cand_resolved,
-                                marker=marker_val if isinstance(marker_val, str) else None,
-                                extra=extra_val if isinstance(extra_val, str) else None,
+                            LocalSourceBinding(
+                                dist_name=whl_info.dist_name,
+                                target_path=cand_resolved,
+                                kind="wheel",
+                                marker=marker,
+                                extra=extra,
+                                group=group,
                             )
                         )
-        projects.append(
-            LocalProjectInfo(
-                path=proj_dir,
-                dist_name=dist_name,
-                version=version,
-                dependencies=deps,
-                optional_dependencies=opt_deps,
-                wheel_bindings={k: tuple(v) for k, v in bindings.items()},
-            )
+                    elif cand_resolved in known_project_dirs:
+                        dep_dist = known_project_dirs[cand_resolved]
+                        if normalize_dist_name(key) != dep_dist:
+                            raise RuntimeError(
+                                f"Local directory source {key!r} does not match project distribution {dep_dist!r}"
+                            )
+                        bindings.setdefault(dep_dist, []).append(
+                            LocalSourceBinding(
+                                dist_name=dep_dist,
+                                target_path=cand_resolved,
+                                kind="dir",
+                                marker=marker,
+                                extra=extra,
+                                group=group,
+                            )
+                        )
+        projects_by_path[proj_resolved] = LocalProjectInfo(
+            path=proj_dir,
+            dist_name=dist_name,
+            version=version,
+            dependencies=deps,
+            optional_dependencies=opt_deps,
+            source_bindings={k: tuple(v) for k, v in bindings.items()},
         )
 
-    projects_by_name = {proj.dist_name: proj for proj in projects}
+    primary_resolved = project_dirs[0].resolve()
+    if primary_resolved not in projects_by_path:
+        raise RuntimeError(
+            f"Primary project manifest is missing [project].name or [project].version: {project_dirs[0]}"
+        )
+    primary_proj = projects_by_path[primary_resolved]
     python_ver = _target_python_version()
-    queue: list[tuple[str, str, str]] = [("project", proj.dist_name, "") for proj in projects]
-    visited: set[tuple[str, str, str]] = set()
+    queue: list[tuple[Literal["project", "wheel"], Path | str, str]] = [("project", primary_resolved, "")]
+    visited: set[tuple[str, Path | str, str]] = set()
+    active_dir_projects: dict[str, LocalProjectInfo] = {primary_proj.dist_name: primary_proj}
+    active_dir_paths: list[Path] = []
+    active_dir_seen: set[Path] = {primary_resolved}
     active_wheel_infos: dict[str, LocalWheelInfo] = {}
     wheel_requested_extras: dict[str, set[str]] = {}
     project_requested_extras: dict[str, set[str]] = {}
     extra_install_reqs: list[str] = []
     seen_extra_reqs: set[str] = set()
 
-    def _select_active_wheel(
+    def _select_active_source(
         dep_name: str,
         *,
-        kind: str,
-        node_name: str,
+        kind: Literal["project", "wheel"],
+        node_key: Path | str,
         extra_name: str,
-    ) -> LocalWheelInfo | None:
-        if dep_name not in wheels_by_name:
-            return None
-        if kind == "project":
-            proj_bindings = projects_by_name[node_name].wheel_bindings.get(dep_name)
+    ) -> tuple[Literal["wheel", "dir"], Path] | None:
+        if kind == "project" and isinstance(node_key, Path):
+            proj_bindings = projects_by_path[node_key].source_bindings.get(dep_name)
             if proj_bindings is not None:
-                matched = _matching_wheel_paths(
+                matched = _matching_source_bindings(
                     proj_bindings, current_extra=extra_name, env=target_env,
                 )
                 if not matched:
                     return None
                 if len(matched) > 1:
-                    raise RuntimeError(
-                        f"Duplicate active local wheel distribution in closure: {dep_name}"
-                    )
-                return wheel_info_by_path[matched[0]]
-        if dep_name in active_wheel_infos:
-            return active_wheel_infos[dep_name]
-        all_bindings = tuple(
-            binding
-            for project in projects
-            for binding in project.wheel_bindings.get(dep_name, ())
-        )
-        if all_bindings:
-            matched = _matching_wheel_paths(all_bindings, current_extra="", env=target_env)
-            if not matched:
+                    _raise_conflicting_sources(dep_name, matched)
+                return matched[0].kind, matched[0].target_path
+
+        declaring_active = [
+            proj for proj in active_dir_projects.values() if dep_name in proj.source_bindings
+        ]
+        if declaring_active:
+            matched_active: list[LocalSourceBinding] = []
+            seen_active: set[tuple[str, Path]] = set()
+            for proj in declaring_active:
+                extras_ctx = ["", *sorted(project_requested_extras.get(proj.dist_name, ()))]
+                for ctx_extra in extras_ctx:
+                    for item in _matching_source_bindings(
+                        proj.source_bindings[dep_name], current_extra=ctx_extra, env=target_env,
+                    ):
+                        item_key = (item.kind, item.target_path)
+                        if item_key not in seen_active:
+                            seen_active.add(item_key)
+                            matched_active.append(item)
+            if not matched_active:
                 return None
-            if len(matched) > 1:
-                raise RuntimeError(
-                    f"Duplicate active local wheel distribution in closure: {dep_name}"
-                )
-            return wheel_info_by_path[matched[0]]
-        candidates = wheels_by_name[dep_name]
-        if len(candidates) > 1:
+            if len(matched_active) > 1:
+                _raise_conflicting_sources(dep_name, matched_active)
+            return matched_active[0].kind, matched_active[0].target_path
+
+        if dep_name in active_wheel_infos:
+            return "wheel", active_wheel_infos[dep_name].path.resolve()
+        if dep_name in active_dir_projects:
+            return "dir", active_dir_projects[dep_name].path.resolve()
+
+        if any(dep_name in proj.source_bindings for proj in projects_by_path.values()):
+            return None
+
+        unmapped_wheels = wheels_by_name.get(dep_name, [])
+        unmapped_dirs = [
+            proj for proj in projects_by_path.values() if proj.dist_name == dep_name
+        ]
+        if unmapped_wheels and unmapped_dirs:
             raise RuntimeError(
-                f"Duplicate active local wheel distribution in closure: {dep_name}"
+                f"Conflicting active local wheel and directory sources for distribution: {dep_name}"
             )
-        return candidates[0]
+        if len(unmapped_wheels) > 1:
+            raise RuntimeError(f"Duplicate active local wheel distribution in closure: {dep_name}")
+        if unmapped_wheels:
+            return "wheel", unmapped_wheels[0].path.resolve()
+        if len(unmapped_dirs) > 1:
+            raise RuntimeError(f"Duplicate active local directory distribution in closure: {dep_name}")
+        if unmapped_dirs:
+            return "dir", unmapped_dirs[0].path.resolve()
+        return None
 
     while queue:
-        kind, node_name, extra_name = queue.pop(0)
-        if (kind, node_name, extra_name) in visited:
+        kind, node_key, extra_name = queue.pop(0)
+        if (kind, node_key, extra_name) in visited:
             continue
-        visited.add((kind, node_name, extra_name))
+        visited.add((kind, node_key, extra_name))
         if kind == "project":
-            proj = projects_by_name[node_name]
+            if not isinstance(node_key, Path):
+                continue
+            proj = projects_by_path[node_key]
             if extra_name:
                 if extra_name not in proj.optional_dependencies:
                     raise RuntimeError(
-                        f"Local project {node_name!r} does not provide requested extra {extra_name!r}"
+                        f"Local project {proj.dist_name!r} does not provide requested extra {extra_name!r}"
                     )
                 raw_reqs = proj.optional_dependencies[extra_name]
             else:
                 raw_reqs = proj.dependencies
             eval_env = target_env
         else:
-            whl = active_wheel_infos[node_name]
+            if not isinstance(node_key, str):
+                continue
+            whl = active_wheel_infos[node_key]
             raw_reqs = whl.requires_dist
             eval_env = {**target_env, "extra": extra_name}
 
@@ -388,10 +483,15 @@ def collect_projects_and_validate_graph(
             dep_name = normalize_dist_name(req.name)
             req_extras = sorted({normalize_dist_name(e) for e in req.extras})
 
-            selected_whl = _select_active_wheel(
-                dep_name, kind=kind, node_name=node_name, extra_name=extra_name,
+            selected = _select_active_source(
+                dep_name, kind=kind, node_key=node_key, extra_name=extra_name,
             )
-            if selected_whl is not None:
+            if selected is not None and selected[0] == "wheel":
+                if dep_name in active_dir_projects:
+                    raise RuntimeError(
+                        f"Conflicting active local wheel and directory sources for distribution: {dep_name}"
+                    )
+                selected_whl = wheel_info_by_path[selected[1]]
                 prior_whl = active_wheel_infos.get(dep_name)
                 if prior_whl is not None and prior_whl.path.resolve() != selected_whl.path.resolve():
                     raise RuntimeError(
@@ -426,14 +526,28 @@ def collect_projects_and_validate_graph(
                 queue.append(("wheel", dep_name, ""))
                 for req_extra in req_extras:
                     queue.append(("wheel", dep_name, req_extra))
-            elif dep_name in projects_by_name:
-                dep_proj = projects_by_name[dep_name]
+            elif selected is not None and selected[0] == "dir":
+                if dep_name in active_wheel_infos:
+                    raise RuntimeError(
+                        f"Conflicting active local wheel and directory sources for distribution: {dep_name}"
+                    )
+                dir_resolved = selected[1]
+                dep_proj = projects_by_path[dir_resolved]
+                prior_proj = active_dir_projects.get(dep_name)
+                if prior_proj is not None and prior_proj.path.resolve() != dir_resolved:
+                    raise RuntimeError(
+                        f"Duplicate active local directory distribution in closure: {dep_name}"
+                    )
                 if dep_proj.version not in req.specifier:
                     raise RuntimeError(
                         f"Local project {dep_proj.dist_name}=={dep_proj.version} does not satisfy "
                         f"requirement {req_str!r}"
                     )
-                queue.append(("project", dep_name, ""))
+                active_dir_projects[dep_name] = dep_proj
+                if dir_resolved not in active_dir_seen:
+                    active_dir_seen.add(dir_resolved)
+                    active_dir_paths.append(dep_proj.path)
+                queue.append(("project", dir_resolved, ""))
                 for req_extra in req_extras:
                     if req_extra not in dep_proj.optional_dependencies:
                         raise RuntimeError(
@@ -441,11 +555,11 @@ def collect_projects_and_validate_graph(
                             f"{req_extra!r} from requirement {req_str!r}"
                         )
                     project_requested_extras.setdefault(dep_name, set()).add(req_extra)
-                    queue.append(("project", dep_name, req_extra))
+                    queue.append(("project", dir_resolved, req_extra))
             elif kind == "wheel":
                 if req.url:
                     raise RuntimeError(
-                        f"Local wheel {node_name} declares unsupported direct URL dependency: {req_str!r}"
+                        f"Local wheel {node_key} declares unsupported direct URL dependency: {req_str!r}"
                     )
                 extras_part = f"[{','.join(sorted(req.extras))}]" if req.extras else ""
                 clean_req = f"{req.name}{extras_part}{req.specifier}"
@@ -453,14 +567,21 @@ def collect_projects_and_validate_graph(
                     seen_extra_reqs.add(clean_req)
                     extra_install_reqs.append(clean_req)
 
-    return projects, active_wheel_infos, extra_install_reqs, project_requested_extras, wheel_requested_extras
+    return ResolvedLocalGraph(
+        active_projects=tuple(active_dir_projects.values()),
+        active_dir_paths=tuple(active_dir_paths),
+        active_wheel_infos=active_wheel_infos,
+        unclosed_reqs=tuple(extra_install_reqs),
+        project_requested_extras=project_requested_extras,
+        wheel_requested_extras=wheel_requested_extras,
+    )
 
 
 def _should_drop_wheel_req(
     dep_name: str,
     *,
     active_wheels: set[str],
-    proj_bindings_map: dict[str, tuple[WheelSourceBinding, ...]],
+    proj_bindings_map: dict[str, tuple[LocalSourceBinding, ...]],
     current_extra: str,
     target_env: dict[str, str],
 ) -> bool:
@@ -478,7 +599,7 @@ def _split_wheel_reqs(
     reqs: list[Any],
     *,
     active_wheels: set[str],
-    proj_bindings_map: dict[str, tuple[WheelSourceBinding, ...]],
+    proj_bindings_map: dict[str, tuple[LocalSourceBinding, ...]],
     current_extra: str,
     target_env: dict[str, str],
 ) -> tuple[list[Any], list[str]]:
@@ -507,6 +628,7 @@ def rewrite_manifests_for_closed_wheels(
     wheel_info_by_path: dict[Path, LocalWheelInfo],
     *,
     active_wheels: set[str],
+    active_project_paths: set[Path],
     target_env: dict[str, str],
     build_root: Path,
     policy: Any,
@@ -522,7 +644,7 @@ def rewrite_manifests_for_closed_wheels(
         tool = data.get("tool")
         uv_table = tool.get("uv") if isinstance(tool, dict) else None
         sources = uv_table.get("sources") if isinstance(uv_table, dict) else None
-        proj_bindings: dict[str, list[WheelSourceBinding]] = {}
+        proj_bindings: dict[str, list[LocalSourceBinding]] = {}
         if isinstance(sources, dict):
             for key in list(sources):
                 raw_decl = sources[key]
@@ -541,12 +663,15 @@ def rewrite_manifests_for_closed_wheels(
                                 )
                             marker_val = entry.get("marker") if isinstance(entry, dict) else None
                             extra_val = entry.get("extra") if isinstance(entry, dict) else None
+                            group_val = entry.get("group") if isinstance(entry, dict) else None
                             proj_bindings.setdefault(expected_dist, []).append(
-                                WheelSourceBinding(
-                                    wheel_dist=expected_dist,
-                                    wheel_path=cand_resolved,
+                                LocalSourceBinding(
+                                    dist_name=expected_dist,
+                                    target_path=cand_resolved,
+                                    kind="wheel",
                                     marker=marker_val if isinstance(marker_val, str) else None,
                                     extra=extra_val if isinstance(extra_val, str) else None,
+                                    group=group_val if isinstance(group_val, str) else None,
                                 )
                             )
                             changed = True
@@ -558,7 +683,11 @@ def rewrite_manifests_for_closed_wheels(
                     else:
                         sources[key] = kept if isinstance(raw_decl, list) else kept[0]
         project = data.get("project")
-        if isinstance(project, dict) and active_wheels:
+        if (
+            isinstance(project, dict)
+            and active_wheels
+            and proj_dir.resolve() in active_project_paths
+        ):
             raw_proj_name = project.get("name")
             proj_dist = normalize_dist_name(raw_proj_name) if isinstance(raw_proj_name, str) else ""
             proj_bindings_map = {k: tuple(v) for k, v in proj_bindings.items()}

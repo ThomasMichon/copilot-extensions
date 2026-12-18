@@ -3767,5 +3767,296 @@ def test_inherited_source_root_uv_toml_preserved_through_slot_construction(
     assert "system-certs" not in observed_config
 
 
+def test_platform_split_directory_sources_select_active_roots_and_reject_conflicts(
+    tmp_path: Path,
+) -> None:
+    """Platform-split local directory sources in [tool.uv.sources] MUST retain the full frozen
+    closure for admission/digest while installing ONLY active roots selected by requirements,
+    markers, and requested extras — and rejecting simultaneously active conflicts."""
+    import json as _json
+
+    active_marker = "sys_platform == 'win32'" if sys.platform == "win32" else "sys_platform == 'linux'"
+    inactive_marker = "sys_platform == 'linux'" if sys.platform == "win32" else "sys_platform == 'win32'"
+    dist_name = "round9-platform-dir-lib"
+    pkg_name = "round9_platform_dir_lib"
+
+    def _write_dir_pkg(
+        dest: Path,
+        *,
+        name: str,
+        mod: str,
+        version: str,
+        body: str,
+        deps: tuple[str, ...] = (),
+        opt_deps: dict[str, tuple[str, ...]] | None = None,
+        sources_toml: str = "",
+    ) -> Path:
+        (dest / "src" / mod).mkdir(parents=True, exist_ok=True)
+        (dest / "src" / mod / "__init__.py").write_text(body, encoding="utf-8")
+        deps_lit = ", ".join(f'"{d}"' for d in deps)
+        opt_section = ""
+        if opt_deps:
+            opt_lines = ["[project.optional-dependencies]"]
+            for grp, reqs in opt_deps.items():
+                req_lit = ", ".join(f'"{r}"' for r in reqs)
+                opt_lines.append(f"{grp} = [{req_lit}]")
+            opt_section = "\n".join(opt_lines) + "\n"
+        (dest / "pyproject.toml").write_text(
+            '[build-system]\nrequires = ["hatchling"]\nbuild-backend = "hatchling.build"\n'
+            f'[project]\nname = "{name}"\nversion = "{version}"\n'
+            f"dependencies = [{deps_lit}]\n"
+            f"{opt_section}"
+            f"{sources_toml}"
+            f'[tool.hatch.build.targets.wheel]\npackages = ["src/{mod}"]\n',
+            encoding="utf-8",
+        )
+        return dest
+
+    repo = tmp_path / "repo-dir-split"
+    # Inactive platform dir deliberately requires an unresolvable package so accidental install fails!
+    win_deps = () if sys.platform == "win32" else ("nonexistent-win-only-dep>=99",)
+    lin_deps = () if sys.platform != "win32" else ("nonexistent-linux-only-dep>=99",)
+    win_dir = _write_dir_pkg(
+        repo / "libs" / "win-platform-dir",
+        name=dist_name,
+        mod=pkg_name,
+        version="1.0.0",
+        body='PLATFORM_TAG = "win32-dir-1.0.0"\n',
+        deps=win_deps,
+    )
+    lin_dir = _write_dir_pkg(
+        repo / "libs" / "linux-platform-dir",
+        name=dist_name,
+        mod=pkg_name,
+        version="2.0.0",
+        body='PLATFORM_TAG = "linux-dir-2.0.0"\n',
+        deps=lin_deps,
+    )
+    _write_dir_pkg(
+        repo / "libs" / "feat-extra-dir",
+        name="round9-feat-extra-dir",
+        mod="round9_feat_extra_dir",
+        version="1.0.0",
+        body='EXTRA_TAG = "feat-extra-ok"\n',
+    )
+    _write_dir_pkg(
+        repo / "libs" / "unused-extra-dir",
+        name="round9-unused-extra-dir",
+        mod="round9_unused_extra_dir",
+        version="1.0.0",
+        body="UNUSED = True\n",
+        deps=("nonexistent-unused-extra-dep>=99",),
+    )
+    _write_dir_pkg(
+        repo / "libs" / "mid-dir",
+        name="round9-mid-dir",
+        mod="round9_mid_dir",
+        version="1.0.0",
+        body='MID_TAG = "mid-ok"\n',
+        opt_deps={
+            "feat": ("round9-feat-extra-dir>=1.0",),
+            "unused": ("round9-unused-extra-dir>=1.0",),
+        },
+        sources_toml=(
+            "[tool.uv.sources]\n"
+            'round9-feat-extra-dir = { path = "../feat-extra-dir", extra = "feat" }\n'
+            'round9-unused-extra-dir = { path = "../unused-extra-dir", extra = "unused" }\n'
+        ),
+    )
+
+    app = repo / "apps" / "dispatch"
+    (app / "src" / "agent_dispatch").mkdir(parents=True)
+    (app / "src" / "agent_dispatch" / "__init__.py").write_text(
+        f"import json, {pkg_name}, round9_mid_dir, round9_feat_extra_dir\n"
+        "def main() -> int:\n"
+        "    try:\n"
+        "        import round9_unused_extra_dir  # noqa: F401\n"
+        "        unused_present = True\n"
+        "    except ModuleNotFoundError:\n"
+        "        unused_present = False\n"
+        "    print(json.dumps({\n"
+        f"        'platform': {pkg_name}.PLATFORM_TAG,\n"
+        "        'mid': round9_mid_dir.MID_TAG,\n"
+        "        'extra': round9_feat_extra_dir.EXTRA_TAG,\n"
+        "        'unused': unused_present,\n"
+        "    }))\n"
+        "    return 0\n",
+        encoding="utf-8",
+    )
+    (app / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["hatchling"]\nbuild-backend = "hatchling.build"\n'
+        '[project]\nname = "agent-dispatch"\nversion = "1.0.0"\n'
+        f'dependencies = ["{dist_name}>=1.0", "round9-mid-dir[feat]>=1.0"]\n'
+        '[project.scripts]\nagent-dispatch = "agent_dispatch:main"\n'
+        "[tool.uv.sources]\n"
+        f"{dist_name} = [\n"
+        '  { path = "../../libs/win-platform-dir", marker = "sys_platform == \'win32\'" },\n'
+        '  { path = "../../libs/linux-platform-dir", marker = "sys_platform == \'linux\'" },\n'
+        "]\n"
+        'round9-mid-dir = { path = "../../libs/mid-dir" }\n'
+        '[tool.hatch.build.targets.wheel]\npackages = ["src/agent_dispatch"]\n',
+        encoding="utf-8",
+    )
+
+    # Full frozen closure MUST retain both platform dirs and unrequested extra dirs for admission.
+    resolved_before = dual_layout.resolve_domain_source(repo, "agent-dispatch")
+    assert resolved_before is not None
+    closure_keys = {rel for rel, _ in resolved_before.local_dependencies}
+    assert "libs/win-platform-dir" in closure_keys
+    assert "libs/linux-platform-dir" in closure_keys
+    assert "libs/unused-extra-dir" in closure_keys
+
+    rt_ok = tmp_path / "rt-dir-split" / ".agent-dispatch"
+    bin_ok = tmp_path / "bin-dir-split"
+    res = dual_layout.replace_domain_runtime(repo, "agent-dispatch", rt_ok, bin_ok)
+    assert dual_layout.slot_is_complete(rt_ok, res.slot_id)
+    receipt = dual_layout.read_slot_receipt(res.slot)
+    assert receipt is not None
+    proc = subprocess.run(
+        [str(res.slot / str(receipt["python_relpath"])), "-I", str(res.slot / str(receipt["runner_relpath"]))],
+        capture_output=True, text=True, timeout=60, check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    payload = _json.loads(proc.stdout.strip().splitlines()[-1])
+    expected_tag = "win32-dir-1.0.0" if sys.platform == "win32" else "linux-dir-2.0.0"
+    assert payload == {
+        "platform": expected_tag,
+        "mid": "mid-ok",
+        "extra": "feat-extra-ok",
+        "unused": False,
+    }
+
+    # Mutating the inactive platform directory MUST still change the admitted closure digest.
+    inactive_dir = lin_dir if sys.platform == "win32" else win_dir
+    (inactive_dir / "src" / pkg_name / "__init__.py").write_text(
+        'PLATFORM_TAG = "mutated-inactive"\n', encoding="utf-8",
+    )
+    resolved_after = dual_layout.resolve_domain_source(repo, "agent-dispatch")
+    assert resolved_after is not None
+    assert resolved_after.source_digest != resolved_before.source_digest
+
+    # Part B: Two simultaneously active local directory sources for the same dist MUST fail closed.
+    repo_conflict = tmp_path / "repo-dir-conflict"
+    _write_dir_pkg(
+        repo_conflict / "libs" / "dup-a",
+        name=dist_name,
+        mod=pkg_name,
+        version="1.0.0",
+        body='PLATFORM_TAG = "dup-a"\n',
+    )
+    _write_dir_pkg(
+        repo_conflict / "libs" / "dup-b",
+        name=dist_name,
+        mod=pkg_name,
+        version="2.0.0",
+        body='PLATFORM_TAG = "dup-b"\n',
+    )
+    app_c = repo_conflict / "apps" / "dispatch"
+    (app_c / "src" / "agent_dispatch").mkdir(parents=True)
+    (app_c / "src" / "agent_dispatch" / "__init__.py").write_text(
+        "def main() -> int:\n    return 0\n", encoding="utf-8",
+    )
+    (app_c / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["hatchling"]\nbuild-backend = "hatchling.build"\n'
+        '[project]\nname = "agent-dispatch"\nversion = "1.0.0"\n'
+        f'dependencies = ["{dist_name}>=1.0"]\n'
+        '[project.scripts]\nagent-dispatch = "agent_dispatch:main"\n'
+        "[tool.uv.sources]\n"
+        f"{dist_name} = [\n"
+        f'  {{ path = "../../libs/dup-a", marker = "{active_marker}" }},\n'
+        '  { path = "../../libs/dup-b" },\n'
+        f'  {{ path = "../../libs/dup-b", marker = "{inactive_marker}" }},\n'
+        "]\n"
+        '[tool.hatch.build.targets.wheel]\npackages = ["src/agent_dispatch"]\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="Duplicate active local directory distribution"):
+        dual_layout.replace_domain_runtime(
+            repo_conflict, "agent-dispatch", tmp_path / "rt-dir-conflict" / ".agent-dispatch", tmp_path / "bin-dir-conflict",
+        )
+
+
+def test_secondary_console_script_executes_after_publication_and_abandoned_slot_prunes(
+    tmp_path: Path,
+) -> None:
+    """Building .venv directly at its final immutable slot path MUST produce valid launchers
+    for secondary console scripts after publication and staging cleanup, while abandoned
+    incomplete slot directories without an active stage lock are reclaimed by pruning."""
+    from worktree_manager import _dual_layout_deps
+
+    repo = tmp_path / "repo-secondary-cli"
+    app = repo / "apps" / "dispatch"
+    (app / "src" / "agent_dispatch").mkdir(parents=True)
+    (app / "src" / "agent_dispatch" / "__init__.py").write_text(
+        'def main() -> int:\n    print("primary-ok:1.0.0")\n    return 0\n\n'
+        'def aux_main() -> int:\n    print("demo-aux-ok:1.0.0")\n    return 0\n',
+        encoding="utf-8",
+    )
+    (app / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["hatchling"]\nbuild-backend = "hatchling.build"\n'
+        '[project]\nname = "agent-dispatch"\nversion = "1.0.0"\n'
+        "[project.scripts]\n"
+        'agent-dispatch = "agent_dispatch:main"\n'
+        'demo-aux = "agent_dispatch:aux_main"\n'
+        '[tool.hatch.build.targets.wheel]\npackages = ["src/agent_dispatch"]\n',
+        encoding="utf-8",
+    )
+
+    runtime_root = tmp_path / "runtime" / ".agent-dispatch"
+    bin_dir = tmp_path / "bin"
+    res = dual_layout.replace_domain_runtime(repo, "agent-dispatch", runtime_root, bin_dir)
+    assert dual_layout.slot_is_complete(runtime_root, res.slot_id)
+    assert not list((runtime_root / dual_layout.STAGING_DIR).glob("stage-*"))
+
+    aux_rel = ".venv/Scripts/demo-aux.exe" if sys.platform == "win32" else ".venv/bin/demo-aux"
+    aux_exe = res.slot / aux_rel
+    assert aux_exe.is_file(), f"expected secondary console script at {aux_exe}"
+    if sys.platform != "win32":
+        first_line = aux_exe.read_text(encoding="utf-8").splitlines()[0]
+        assert str(res.slot.resolve()) in first_line
+        assert dual_layout.STAGING_DIR not in first_line
+
+    aux_proc = subprocess.run(
+        [str(aux_exe)],
+        capture_output=True,
+        text=True,
+        env=_dual_layout_deps.clean_subprocess_env(),
+        timeout=60,
+        check=False,
+    )
+    assert aux_proc.returncode == 0, aux_proc.stderr
+    assert "demo-aux-ok:1.0.0" in aux_proc.stdout
+
+    # Simulate an abandoned incomplete slot + unlocked staging marker from a crashed installer.
+    abandoned_slot_id = "9.9.9-app-deadbeefcafe"
+    abandoned_slot = runtime_root / "versions" / abandoned_slot_id
+    abandoned_slot.mkdir(parents=True)
+    (abandoned_slot / "partial.txt").write_text("incomplete", encoding="utf-8")
+    abandoned_stage = runtime_root / dual_layout.STAGING_DIR / "stage-9.9.9-abandoned"
+    abandoned_stage.mkdir(parents=True)
+    (abandoned_stage / _dual_layout_fs.STAGE_SLOT_MARKER).write_text(
+        abandoned_slot_id + "\n", encoding="utf-8",
+    )
+
+    cleaned = dual_layout.prune_retired_slots(runtime_root)
+    assert abandoned_slot_id in cleaned.removed
+    assert "stage-9.9.9-abandoned" in cleaned.removed
+    assert not abandoned_slot.exists()
+    assert not abandoned_stage.exists()
+    assert res.slot_id in cleaned.retained
+
+    # Secondary console script continues running cleanly after pruning.
+    aux_after = subprocess.run(
+        [str(aux_exe)],
+        capture_output=True,
+        text=True,
+        env=_dual_layout_deps.clean_subprocess_env(),
+        timeout=60,
+        check=False,
+    )
+    assert aux_after.returncode == 0, aux_after.stderr
+    assert "demo-aux-ok:1.0.0" in aux_after.stdout
+
+
 
 
