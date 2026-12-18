@@ -100,6 +100,10 @@ def test_credentials_never_escape_through_either_stream_or_legacy_error(
     '{"token":"x","credentials":{\n"value":"fixture-nested-secret"\n}}',
     '{"token":"x","credentials":[\n"fixture-nested-secret"\n]}',
     '{"token":"x","client_secret":\n"fixture-nested-secret"}',
+    "hook couldn't authenticate; client_secret='first-line\nfixture-secret-tail'",
+    'hook saw a " character; client_secret="first-line\nfixture-secret-tail"',
+    "client_secret: |\n  first-line\n\n  fixture-secret-tail",
+    "client_secret: >-\n  first-line\n\n  fixture-secret-tail",
 ])
 def test_wrapped_and_multiline_credentials_remain_redacted(stream: str, secret: str) -> None:
     result = diagnostics(

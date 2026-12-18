@@ -80,7 +80,7 @@ not classify paths, Git refs, commit SHAs or identifiers as secrets.
 Detection removes ANSI/C1 terminal sequences and
 recognizes Git's `remote: ` wrapper on folded headers. An unfinished or
 structured secret value, including an unclosed quoted value or shell-traced
-assignment, conservatively masks the rest of that stream.
+assignment or a YAML block scalar, conservatively masks the rest of that stream.
 These are diagnostic excerpts, not raw-log exports
 or a guarantee that arbitrary application output is safe to publish.
 Review excerpts before sharing them outside their authorized audience.

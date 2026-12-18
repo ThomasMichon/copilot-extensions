@@ -36,10 +36,11 @@ _CREDENTIAL = re.compile(
 )
 
 
-def _unclosed_quote(text: str) -> bool:
+def _unclosed_quote(text: str, start: int) -> bool:
     quote = ""
     escaped = False
-    for char in text:
+    for index in range(start, len(text)):
+        char = text[index]
         if escaped:
             escaped = False
         elif char == "\\" and quote != "'":
@@ -49,6 +50,8 @@ def _unclosed_quote(text: str) -> bool:
                 quote = ""
         elif char in ("'", '"'):
             quote = char
+        elif char.isspace() or char in ",;}":
+            break
     return bool(quote)
 
 
@@ -60,9 +63,15 @@ def _sensitive(line: str) -> tuple[bool, bool]:
             if key == "sig" or any(name in key for name in _SENSITIVE_KEYS):
                 sensitive = True
                 value = _VALUE_START.search(line, token.end())
-                if value is None or value.group() in ("", "{", "["):
+                if value is None or value.group() in ("", "{", "[", "|", ">"):
                     return True, True
-    return sensitive, sensitive and _unclosed_quote(line)
+                start = value.start()
+                before = line[token.start() - 1] if token.start() else ""
+                if before in ("'", '"') and not token.group(2).startswith(before):
+                    start = token.start() - 1
+                if _unclosed_quote(line, start):
+                    return True, True
+    return sensitive, False
 
 
 def _stream(text: str) -> tuple[str, bool]:
