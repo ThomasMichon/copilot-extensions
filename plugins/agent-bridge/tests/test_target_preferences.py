@@ -390,7 +390,8 @@ for line in sys.stdin:
     finally:
         for session in session_manager.list_sessions():
             if session.client is not None:
-                if host := session.client.session_host_client:
+                host = cast(SessionHostClient | None, getattr(session.client, "session_host_client", None))
+                if host is not None:
                     with contextlib.suppress(ConnectionError):
                         await host.terminate()
                 await session.client.shutdown()
