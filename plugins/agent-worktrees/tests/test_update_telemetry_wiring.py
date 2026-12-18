@@ -340,11 +340,34 @@ def test_legacy_native_bytes_and_file_arguments_pass_through(shell: str, tmp_pat
     assert result.stderr.count(b"retaining inherited installer streams") == 1
 
 
+def _stage_native_support(source: Path, payload: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = source.parents[1]
+    monkeypatch.syspath_prepend(str(root / "tools"))
+    import installer_engine_ref as contract
+    import materialize_installer_engine as materializer
+
+    results = materializer.materialize_derived_files(
+        payload, canonical_root=root, copied_consumer=(source, payload),
+        file_names=frozenset(contract.native_files(source, root)),
+    )
+    assert results and not any(line.startswith("SKIP") for line in results), results
+    if source.name == "agent-machines":
+        # Resolve the prepared interpreter store before the fixture replaces HOME.
+        store = subprocess.check_output(
+            ["uv", "python", "dir"], text=True, timeout=10,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        ).strip()
+        monkeypatch.setenv("UV_PYTHON_INSTALL_DIR", store)
+        monkeypatch.setenv("UV_PYTHON_DOWNLOADS", "never")
+
+
 @pytest.mark.parametrize("shell", ["powershell", "pwsh"])
 @pytest.mark.parametrize(
     "plugin", ["agent-worktrees", "agent-containers", "agent-mcp", "agent-machines"],
 )
-def test_real_unrequested_entrypoint_smoke_needs_no_output_helper(shell: str, plugin: str, tmp_path: Path) -> None:
+def test_real_unrequested_entrypoint_smoke_needs_no_output_helper(
+    shell: str, plugin: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from agent_worktrees.installer_capabilities import HUMAN_UTF8_ENV
 
     if os.name != "nt":
@@ -362,6 +385,7 @@ def test_real_unrequested_entrypoint_smoke_needs_no_output_helper(shell: str, pl
         ignore=shutil.ignore_patterns("installer-human-output.ps1", "__pycache__"),
     )
     if plugin == "agent-machines":
+        _stage_native_support(source, payload, monkeypatch)
         shutil.copyfile(source / "payload-invocation.json", payload / "payload-invocation.json")
     shutil.copyfile(source / "plugin.json", payload / "plugin.json")
     home = tmp_path / "home"
@@ -402,7 +426,9 @@ def test_real_unrequested_entrypoint_smoke_needs_no_output_helper(shell: str, pl
 @pytest.mark.parametrize("shell", ["powershell", "pwsh"])
 @pytest.mark.parametrize("plugin", ["agent-containers", "agent-mcp", "agent-machines"])
 @pytest.mark.real_installer_processes
-def test_real_standalone_first_stamp_uses_declared_human_adapter(shell: str, plugin: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_real_standalone_first_stamp_uses_declared_human_adapter(
+    shell: str, plugin: str, tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from agent_worktrees.installer_capabilities import powershell_human_utf8_supported
     from update_telemetry.human import HumanOperation
 
@@ -425,6 +451,8 @@ def test_real_standalone_first_stamp_uses_declared_human_adapter(shell: str, plu
         source / "scripts", scripts, dirs_exist_ok=True,
         ignore=shutil.ignore_patterns("__pycache__"),
     )
+    if plugin in {"agent-machines", "agent-mcp"}:
+        _stage_native_support(source, payload, monkeypatch)
     if plugin == "agent-containers":
         shutil.copyfile(source / "plugin.json", payload / "plugin.json")
     if plugin == "agent-machines":
