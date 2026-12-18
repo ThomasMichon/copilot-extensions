@@ -20,14 +20,45 @@ export function formatIntentOutline(data = {}) {
   const canonical = goal.goal || goal.excerpt;
   const text = canonical || firstOperator?.text;
   const recovery = goal.recovery ?? {};
+  const degraded = data.status === "cached-unqualified"
+    || data.status === "unavailable"
+    || data.status === "incomplete"
+    || Boolean(data.pendingInputs)
+    || goal.status === "unqualified"
+    || goal.status === "unavailable"
+    || goal.status === "oversized";
+  const hasLaterHistory = (data.corpus?.count ?? 0) > 1 || Boolean(data.references?.length);
+  const fromCurrentSession = Boolean(
+    data.sessionId && firstOperator?.sessionId && firstOperator.sessionId === data.sessionId,
+  );
+  const priorSessionHistory = !canonical && Boolean(firstOperator) && !fromCurrentSession;
+  const freshSingleInput = !degraded && !canonical && !hasLaterHistory && fromCurrentSession;
+  const goalLabel = canonical
+    ? "source excerpt"
+    : degraded
+      ? "original request excerpt; current goal unqualified"
+      : (hasLaterHistory || priorSessionHistory)
+        ? "original request excerpt; prior or later inputs may amend or cancel it"
+        : "original request excerpt";
+  const defaultLimits = degraded
+    ? "Not summarized; confirm current authorization and holds before affected effects."
+    : freshSingleInput
+      ? "Not separately summarized; follow the full current request and standard charter/safety gates."
+      : "Not separately summarized; check retained inputs for amendments or holds before Tier 1 effects.";
+  const defaultObligations = degraded
+    ? "Not summarized; do not assume there are no active flows or external responsibilities."
+    : "None recorded in this outline; check active worktree or effort state when relevant.";
+  const defaultNextAction = (degraded || hasLaterHistory || priorSessionHistory)
+    ? "Check relevant retained inputs for current intent, then proceed within your charter."
+    : "Proceed directly with the current request within your charter.";
   const lines = [
     text
-      ? `Goal (${canonical ? "source excerpt" : "original request excerpt; current goal unqualified"}): ${line(text, 512)}`
+      ? `Goal (${goalLabel}): ${line(text, 512)}`
       : "Goal: Not summarized. Use the source pointers to recover the current objective when needed.",
     "",
-    `Limits/holds: ${line(recovery.limits, 256) || "Not summarized; confirm current authorization and holds before affected effects."}`,
-    `Live obligations: ${line(recovery.obligations, 256) || "Not summarized; do not assume there are no active flows or external responsibilities."}`,
-    `Next action: ${line(recovery.nextAction, 256) || "Choose the current next step within the existing completion gate and authority."}`,
+    `Limits/holds: ${line(recovery.limits, 256) || defaultLimits}`,
+    `Live obligations: ${line(recovery.obligations, 256) || defaultObligations}`,
+    `Next action: ${line(recovery.nextAction, 256) || defaultNextAction}`,
     "",
     "Sources (on demand):",
   ];
