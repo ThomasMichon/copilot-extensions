@@ -15,6 +15,7 @@ from ._dual_layout_fs import (
     check_ordinary_path,
     hash_source_closure,
     is_link_or_reparse_point,
+    runtime_operation_lock,
     write_atomic,
 )
 from ._dual_layout_runtime import (
@@ -332,11 +333,12 @@ def sync_legacy_markers(
 
 
 def reconcile_legacy_markers(runtime_root: Path) -> tuple[str, ...]:
-    """Reconcile legacy compatibility markers from the authoritative ``current-selection`` file."""
-    selection = read_selection(runtime_root)
-    if selection.current_slot is None:
-        return ()
-    return sync_legacy_markers(runtime_root, selection.current_slot, selection.rollback_slot)
+    """Reconcile legacy compatibility markers from authoritative ``current-selection`` under ops lock."""
+    with runtime_operation_lock(runtime_root):
+        selection = read_selection(runtime_root)
+        if selection.current_slot is None:
+            return ()
+        return sync_legacy_markers(runtime_root, selection.current_slot, selection.rollback_slot)
 
 
 def publish_authoritative_selection(

@@ -50,3 +50,25 @@ def test_resolve_own_and_runtime_python_prefer_current_selection_with_legacy_fal
     (root / "current-selection").unlink()
     assert procutil.resolve_runtime_python(root) == v1
     assert procutil.resolve_own_runtime_python() == str(v1)
+
+
+def test_resolve_runtime_python_prefers_selection_rollback_before_stale_legacy_marker(
+    tmp_path: Path,
+) -> None:
+    """When authoritative current-selection names unavailable slot C and available rollback B,
+    while stale legacy current-version still names slot A, resolve_runtime_python MUST pick B."""
+    root = tmp_path / "app"
+    slot_a = _make_slot(root, "1.0.0-app-aaaa1111bbbb", nested=True)
+    slot_b = _make_slot(root, "2.0.0-app-cccc2222dddd", nested=True)
+    # Slot C has no interpreter (missing/unavailable).
+    (root / "versions" / "3.0.0-app-eeee3333ffff").mkdir(parents=True, exist_ok=True)
+    assert slot_a.is_file() and slot_b.is_file()
+
+    (root / "current-selection").write_text(
+        "CURRENT_SLOT=3.0.0-app-eeee3333ffff\nROLLBACK_SLOT=2.0.0-app-cccc2222dddd\n",
+        encoding="utf-8",
+    )
+    (root / "current-version").write_text("1.0.0-app-aaaa1111bbbb\n", encoding="utf-8")
+
+    assert procutil.resolve_runtime_python(root) == slot_b
+

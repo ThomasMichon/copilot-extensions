@@ -4789,6 +4789,187 @@ def test_slot_runner_preserves_sys_exit_semantics_for_console_script_return_valu
     assert p_two.returncode == 2
 
 
+# ── Review Round 12 regressions (Findings 2–3) ───────────────────────────
+
+
+def test_reconcile_legacy_markers_holds_operation_lock_against_concurrent_update(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Round 12 Finding 2: reconcile_legacy_markers MUST hold runtime_operation_lock across
+    reading current-selection and syncing legacy markers so a concurrent v2 update cannot
+    commit in between and then have its legacy markers clobbered back to v1."""
+    from single_instance_lease import OperationLock, OperationLockedError
+
+    runtime_root = tmp_path / "runtime" / ".agent-dispatch"
+    bin_dir = tmp_path / "bin"
+    v1, v2 = tmp_path / "v1", tmp_path / "v2"
+    _make_package(v1, "apps/dispatch", name="agent-dispatch", version="1.0.0", marker="v1")
+    _make_package(v2, "apps/dispatch", name="agent-dispatch", version="2.0.0", marker="v2")
+
+    r1 = dual_layout.replace_domain_runtime(v1, "agent-dispatch", runtime_root, bin_dir)
+    # Simulate stale/missing current-version before reconciliation.
+    (runtime_root / dual_layout.CURRENT_MARKER).unlink()
+
+    ops_lock_path = runtime_root.resolve() / _dual_layout_runtime.OPS_LOCK_NAME
+    reconcile_entered = threading.Event()
+    reconcile_release = threading.Event()
+    reconcile_errors: list[BaseException] = []
+    update_results: list[dual_layout.ReplacementResult] = []
+    update_errors: list[BaseException] = []
+    real_sync = _dual_layout_slots.sync_legacy_markers
+
+    def gated_sync(root: Path, current_slot: str, rollback_slot: str | None) -> tuple[str, ...]:
+        if current_slot == r1.slot_id and not reconcile_entered.is_set():
+            # Prove runtime_operation_lock IS held inside reconcile_legacy_markers!
+            probe = OperationLock(ops_lock_path)
+            with pytest.raises(OperationLockedError):
+                probe.acquire()
+            reconcile_entered.set()
+            assert reconcile_release.wait(timeout=30)
+        return real_sync(root, current_slot, rollback_slot)
+
+    monkeypatch.setattr(_dual_layout_slots, "sync_legacy_markers", gated_sync)
+
+    def run_reconcile() -> None:
+        try:
+            assert dual_layout.reconcile_legacy_markers(runtime_root) == ()
+        except BaseException as exc:
+            reconcile_errors.append(exc)
+
+    def run_update() -> None:
+        try:
+            update_results.append(
+                dual_layout.replace_domain_runtime(v2, "agent-dispatch", runtime_root, bin_dir),
+            )
+        except BaseException as exc:
+            update_errors.append(exc)
+
+    t_reconcile = threading.Thread(target=run_reconcile)
+    t_update = threading.Thread(target=run_update)
+    t_reconcile.start()
+    assert reconcile_entered.wait(timeout=30)
+    t_update.start()
+    # Give update time to build v2 and block waiting for runtime_operation_lock, then release reconcile.
+    threading.Event().wait(0.25)
+    reconcile_release.set()
+    t_reconcile.join(timeout=30)
+    t_update.join(timeout=120)
+    monkeypatch.undo()
+
+    assert not reconcile_errors, reconcile_errors
+    assert not update_errors, update_errors
+    assert len(update_results) == 1
+    r2 = update_results[0]
+    assert dual_layout.read_selection(runtime_root).current_slot == r2.slot_id
+    assert (runtime_root / dual_layout.CURRENT_MARKER).read_text(encoding="utf-8").strip() == r2.slot_id
+    assert (runtime_root / dual_layout.ROLLBACK_MARKER).read_text(encoding="utf-8").strip() == r1.slot_id
+
+
+def test_guarded_main_non_callable_target_rejected_in_replacement_and_legacy_rollback(
+    tmp_path: Path,
+) -> None:
+    """Round 12 Finding 3: a guarded `if __name__ == '__main__': raise SystemExit(main())`
+    referencing a non-callable imported `main` MUST fail readiness in BOTH dual-layout
+    replacement AND legacy rollback without executing the CLI body."""
+    import hashlib as _hashlib
+    import json as _json
+
+    # Part A: Dual-layout replacement (no console_scripts -> module fallback __main__.py).
+    bad_src = tmp_path / "bad-guarded"
+    pkg = bad_src / "apps" / "dispatch"
+    (pkg / "src" / "agent_dispatch").mkdir(parents=True)
+    (pkg / "src" / "agent_dispatch" / "__init__.py").write_text("PACKAGE_OK = True\n", encoding="utf-8")
+    (pkg / "src" / "agent_dispatch" / "cli.py").write_text("main = 123  # non-callable\n", encoding="utf-8")
+    (pkg / "src" / "agent_dispatch" / "__main__.py").write_text(
+        "from agent_dispatch.cli import main\n"
+        "if __name__ == '__main__':\n"
+        "    raise SystemExit(main())\n",
+        encoding="utf-8",
+    )
+    (pkg / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["hatchling"]\nbuild-backend = "hatchling.build"\n'
+        '[project]\nname = "agent-dispatch"\nversion = "1.0.0"\n'
+        '[tool.hatch.build.targets.wheel]\npackages = ["src/agent_dispatch"]\n',
+        encoding="utf-8",
+    )
+    rt_a = tmp_path / "rt-a" / ".agent-dispatch"
+    bin_a = tmp_path / "bin-a"
+    with pytest.raises(RuntimeError, match="not callable"):
+        dual_layout.replace_domain_runtime(bad_src, "agent-dispatch", rt_a, bin_a)
+    assert dual_layout.read_selection(rt_a).current_slot is None
+
+    # Part B: Legacy rollback with healthy package + guarded __main__.py calling non-callable main!
+    rt_b = tmp_path / "rt-b" / ".agent-dispatch"
+    bin_b = tmp_path / "bin-b"
+    legacy_slot_id = "1.0.0"
+    legacy_slot = rt_b / "versions" / legacy_slot_id
+
+    ok_v1 = tmp_path / "legacy-ok"
+    pkg_ok = ok_v1 / "plugins" / "agent-dispatch"
+    (pkg_ok / "src" / "agent_dispatch").mkdir(parents=True)
+    (pkg_ok / "src" / "agent_dispatch" / "__init__.py").write_text("PACKAGE_OK = True\n", encoding="utf-8")
+    (pkg_ok / "src" / "agent_dispatch" / "cli.py").write_text(
+        'def main() -> int:\n    print("legacy-mod-ok")\n    return 0\n', encoding="utf-8",
+    )
+    (pkg_ok / "src" / "agent_dispatch" / "__main__.py").write_text(
+        "from agent_dispatch.cli import main\n"
+        "if __name__ == '__main__':\n"
+        "    raise SystemExit(main())\n",
+        encoding="utf-8",
+    )
+    (pkg_ok / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["hatchling"]\nbuild-backend = "hatchling.build"\n'
+        '[project]\nname = "agent-dispatch"\nversion = "1.0.0"\n'
+        '[tool.hatch.build.targets.wheel]\npackages = ["src/agent_dispatch"]\n',
+        encoding="utf-8",
+    )
+    resolved_v1 = dual_layout.resolve_domain_source(ok_v1, "agent-dispatch")
+    assert resolved_v1 is not None
+    _dual_layout_fs.copy_ordinary_tree(resolved_v1.path, legacy_slot)
+    _dual_layout_runtime.build_slot_runtime(
+        legacy_slot, resolved_v1, "agent-dispatch", _dual_layout_runtime.host_platform(),
+    )
+    shutil.rmtree(legacy_slot / ".runtime-bootstrap", ignore_errors=True)
+    for hook in (legacy_slot / ".venv").rglob("_dual_layout_slot_lease.*"):
+        hook.unlink()
+    if os.name == "nt":
+        (legacy_slot / ".venv" / "Scripts" / "agent-dispatch.cmd").unlink(missing_ok=True)
+    (legacy_slot / "pyproject.toml").unlink()
+    (legacy_slot / dual_layout.COMPLETE_MARKER).write_text(
+        _json.dumps({
+            "version": legacy_slot_id,
+            "completed_at": "2026-01-01T00:00:00Z",
+            "pid": os.getpid(),
+            "payload_hash": _hashlib.sha256(b"legacy-mod-1.0.0").hexdigest(),
+        }),
+        encoding="utf-8",
+    )
+    (rt_b / dual_layout.CURRENT_MARKER).write_text(f"{legacy_slot_id}\n", encoding="utf-8")
+
+    # Upgrade to v2 so legacy 1.0.0 becomes rollback anchor.
+    v2_src = tmp_path / "v2-src"
+    _make_package(v2_src, "apps/dispatch", name="agent-dispatch", version="2.0.0", marker="v2")
+    r2 = dual_layout.replace_domain_runtime(v2_src, "agent-dispatch", rt_b, bin_b)
+    assert dual_layout.read_selection(rt_b).rollback_slot == legacy_slot_id
+
+    # Replace cli.main with non-callable while keeping __init__.py & guarded __main__.py importable!
+    installed_pkgs = list((legacy_slot / ".venv").rglob("site-packages/agent_dispatch"))
+    assert installed_pkgs
+    cli_py = installed_pkgs[0] / "cli.py"
+    orig_cli = cli_py.read_text(encoding="utf-8")
+    cli_py.write_text("main = 123  # non-callable\n", encoding="utf-8")
+
+    with pytest.raises(RuntimeError, match="not callable"):
+        dual_layout.rollback_domain_runtime("agent-dispatch", rt_b, bin_b)
+    assert dual_layout.read_selection(rt_b).current_slot == r2.slot_id
+
+    # Restore callable main -> legacy rollback succeeds!
+    cli_py.write_text(orig_cli, encoding="utf-8")
+    rolled = dual_layout.rollback_domain_runtime("agent-dispatch", rt_b, bin_b)
+    assert rolled.restored_slot == legacy_slot_id
+
+
+
 
 
 

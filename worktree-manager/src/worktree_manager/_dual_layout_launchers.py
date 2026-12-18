@@ -334,20 +334,30 @@ def render_slot_runner(
         "    if not callable(obj):\n"
         '        raise RuntimeError(f"Console-script target {spec!r} is not callable")\n'
         "    return obj\n\n\n"
-        "def _validate_main_module(import_name: str) -> None:\n"
-        '    main_spec = importlib.util.find_spec(f"{import_name}.__main__")\n'
-        "    if main_spec is None or main_spec.loader is None:\n"
-        '        raise RuntimeError(f"Executable module fallback {import_name}.__main__ is missing")\n'
-        "    origin = main_spec.origin\n"
-        '    if not origin or origin in {"built-in", "frozen"}:\n'
-        "        return\n"
-        "    origin_path = Path(origin)\n"
-        "    if not origin_path.is_file():\n"
-        '        raise RuntimeError(f"Executable module fallback {import_name}.__main__ origin is missing: {origin}")\n'
-        '    tree = ast.parse(origin_path.read_text(encoding="utf-8"), filename=origin)\n'
-        '    compile(tree, origin, "exec")\n'
-        "    bound = {}\n"
-        "    for node in tree.body:\n"
+        "def _is_main_guard(test: ast.expr) -> bool:\n"
+        "    if not isinstance(test, ast.Compare) or len(test.ops) != 1 or not isinstance(test.ops[0], ast.Eq) or len(test.comparators) != 1:\n"
+        "        return False\n"
+        "    left, right = test.left, test.comparators[0]\n"
+        '    return ((isinstance(left, ast.Name) and left.id == "__name__" and isinstance(right, ast.Constant) and right.value == "__main__") or (isinstance(right, ast.Name) and right.id == "__name__" and isinstance(left, ast.Constant) and left.value == "__main__"))\n\n\n'
+        "def _resolve_bound_target(func: ast.expr, bound: dict[str, object]):\n"
+        "    if isinstance(func, ast.Name) and func.id in bound:\n"
+        "        return func.id, bound[func.id]\n"
+        "    if isinstance(func, ast.Attribute):\n"
+        "        parts = [func.attr]\n"
+        "        cur = func.value\n"
+        "        while isinstance(cur, ast.Attribute):\n"
+        "            parts.append(cur.attr)\n"
+        "            cur = cur.value\n"
+        "        if isinstance(cur, ast.Name) and cur.id in bound:\n"
+        "            obj = bound[cur.id]\n"
+        "            for attr in reversed(parts):\n"
+        "                if not hasattr(obj, attr):\n"
+        '                    raise RuntimeError(f"Executable module target {cur.id}.{attr} is missing")\n'
+        "                obj = getattr(obj, attr)\n"
+        '            return ".".join([cur.id, *reversed(parts)]), obj\n'
+        "    return None\n\n\n"
+        "def _validate_ast_stmts(stmts, bound: dict[str, object], import_name: str) -> None:\n"
+        "    for node in stmts:\n"
         "        if isinstance(node, ast.Import):\n"
         "            for alias in node.names:\n"
         '                bound[alias.asname or alias.name.split(".")[0]] = importlib.import_module(alias.name)\n'
@@ -360,18 +370,39 @@ def render_slot_runner(
         '                if alias.name == "*":\n'
         "                    continue\n"
         '                bound[alias.asname or alias.name] = getattr(im, alias.name) if hasattr(im, alias.name) else importlib.import_module(f"{im.__name__}.{alias.name}")\n'
-        "        elif isinstance(node, ast.Raise) and isinstance(node.exc, ast.Call) and node.exc.args:\n"
-        "            arg0 = node.exc.args[0]\n"
-        "            if isinstance(arg0, ast.Call) and isinstance(arg0.func, ast.Name) and arg0.func.id in bound and not callable(bound[arg0.func.id]):\n"
-        '                raise RuntimeError(f"Executable module fallback {import_name}.__main__ target {arg0.func.id!r} is not callable")\n'
+        "        elif isinstance(node, ast.If) and _is_main_guard(node.test):\n"
+        "            _validate_ast_stmts(node.body, bound, import_name)\n"
+        "        elif isinstance(node, ast.Raise) and isinstance(node.exc, ast.Call) and node.exc.args and isinstance(node.exc.args[0], ast.Call):\n"
+        "            resolved = _resolve_bound_target(node.exc.args[0].func, bound)\n"
+        "            if resolved is not None and not callable(resolved[1]):\n"
+        '                raise RuntimeError(f"Executable module fallback {import_name}.__main__ target {resolved[0]!r} is not callable")\n'
         "        elif isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):\n"
         "            call = node.value\n"
-        "            if isinstance(call.func, ast.Name) and call.func.id in bound and not callable(bound[call.func.id]):\n"
-        '                raise RuntimeError(f"Executable module fallback {import_name}.__main__ target {call.func.id!r} is not callable")\n'
-        "            if isinstance(call.func, ast.Attribute) and call.func.attr == 'exit' and call.args:\n"
-        "                arg0 = call.args[0]\n"
-        "                if isinstance(arg0, ast.Call) and isinstance(arg0.func, ast.Name) and arg0.func.id in bound and not callable(bound[arg0.func.id]):\n"
-        '                    raise RuntimeError(f"Executable module fallback {import_name}.__main__ target {arg0.func.id!r} is not callable")\n\n\n'
+        "            target_call = call.args[0] if (isinstance(call.func, ast.Attribute) and call.func.attr == 'exit' and call.args and isinstance(call.args[0], ast.Call)) else call\n"
+        "            resolved = _resolve_bound_target(target_call.func, bound)\n"
+        "            if resolved is not None and not callable(resolved[1]):\n"
+        '                raise RuntimeError(f"Executable module fallback {import_name}.__main__ target {resolved[0]!r} is not callable")\n\n\n'
+        "def _validate_main_module(import_name: str) -> None:\n"
+        '    main_spec = importlib.util.find_spec(f"{import_name}.__main__")\n'
+        "    if main_spec is None or main_spec.loader is None:\n"
+        '        raise RuntimeError(f"Executable module fallback {import_name}.__main__ is missing")\n'
+        "    origin = main_spec.origin\n"
+        '    if not origin or origin in {"built-in", "frozen"}:\n'
+        "        return\n"
+        "    origin_path = Path(origin)\n"
+        "    if not origin_path.is_file():\n"
+        '        raise RuntimeError(f"Executable module fallback {import_name}.__main__ origin is missing: {origin}")\n'
+        '    tree = ast.parse(origin_path.read_text(encoding="utf-8"), filename=origin)\n'
+        '    compile(tree, origin, "exec")\n'
+        "    top_exit = any((isinstance(n, ast.Raise) and isinstance(n.exc, ast.Call) and isinstance(n.exc.func, ast.Name) and n.exc.func.id == 'SystemExit') or (isinstance(n, ast.Expr) and isinstance(n.value, ast.Call) and isinstance(n.value.func, ast.Attribute) and n.value.func.attr == 'exit') for n in tree.body)\n"
+        "    if not top_exit:\n"
+        '        main_mod = importlib.import_module(f"{import_name}.__main__")\n'
+        "        mod_bound = dict(vars(main_mod))\n"
+        "        for node in tree.body:\n"
+        "            if isinstance(node, ast.If) and _is_main_guard(node.test):\n"
+        "                _validate_ast_stmts(node.body, mod_bound, import_name)\n"
+        "        return\n"
+        "    _validate_ast_stmts(tree.body, {}, import_name)\n\n\n"
         "def main(argv: list[str] | None = None) -> object:\n"
         "    args = list(sys.argv[1:] if argv is None else argv)\n"
         "    slot = Path(__file__).resolve().parent.parent\n"

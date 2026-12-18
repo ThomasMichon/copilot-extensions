@@ -258,8 +258,8 @@ def resolve_runtime_python(root: Path) -> Path | None:
     """
     for slot in (
         _read_selection_field(root, "CURRENT_SLOT"),
-        _read_marker(root, "current-version"),
         _read_selection_field(root, "ROLLBACK_SLOT"),
+        _read_marker(root, "current-version"),
         _read_marker(root, "last-known-good"),
     ):
         p = _slot_python(root, slot or "")
