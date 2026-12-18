@@ -175,7 +175,7 @@ def _route_published_for_candidate(core: ModuleType, version: str, pid: int | No
     ):
         return True
     try:
-        table = routing.read_table(config_dir())
+        table = routing.read_table(config_dir(), strict=True)
     except Exception:
         return True
     active = table.get("active") if isinstance(table, dict) else None

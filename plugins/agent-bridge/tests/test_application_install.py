@@ -263,6 +263,13 @@ def test_source_start_fails_fast_when_spawned_child_exits_early(
     assert not source_start.start_selected_source(definite_exit_holder=published_then_exited)
     assert published_then_exited == []
 
+    # Corrupt active.json must also stay uncertain (no 78 rollback).
+    state.endpoint = None
+    (Path(core._INSTALL_DIR) / "active.json").write_text("{corrupt", encoding="utf-8")
+    corrupt_active: list[int] = []
+    assert not source_start.start_selected_source(definite_exit_holder=corrupt_active)
+    assert corrupt_active == []
+
     monkeypatch.setattr(
         source_start, "start_installed_slot",
         lambda *, definite_exit_holder=None: (definite_exit_holder.append(70), False)[1]

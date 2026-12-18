@@ -476,10 +476,21 @@ def run_coordinator(
         require_predecessor_retirement=manual_retirement,
         **orchestrator_options,
     )
-    return orchestrator.run(
+    outcome = orchestrator.run(
         health_timeout=timeout, drain_timeout=timeout,
         lock_timeout=5.0 if start_if_missing else min(5.0, timeout),
     ).to_dict()
+    if outcome.get("ok") is not True and outcome.get("rolled_back") is True:
+        try:
+            active_now = (routing.read_table(routing_root, strict=True) or {}).get("active")
+            all_exited = all(
+                callable(getattr(handle, "poll", None)) and handle.poll() is not None
+                for handle in handles.values()
+            )
+            outcome["successor_exit_confirmed"] = bool(all_exited and active_now == raw)
+        except Exception:
+            outcome["successor_exit_confirmed"] = False
+    return outcome
 
 
 @dataclass(frozen=True)

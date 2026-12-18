@@ -735,7 +735,11 @@ def _cmd_cutover(
                 result_sink(source_result)
             if source_result.get("ok") is True:
                 return 0
-            if source_replacement and source_result.get("rolled_back") is True:
+            if (
+                source_replacement
+                and source_result.get("rolled_back") is True
+                and source_result.get("successor_exit_confirmed") is True
+            ):
                 return 78
             return 1
         _pre_recovery_breadcrumb = breadcrumb.read_breadcrumb(captured_routing_dir)
