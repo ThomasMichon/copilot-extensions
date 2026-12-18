@@ -289,6 +289,15 @@ _exec_copilot_backend() {
     exec "$@" ${COPILOT_ARGS[@]+"${COPILOT_ARGS[@]}"}
 }
 
+_native_user_copilot() {
+    local release=""
+    if [[ -r /proc/sys/kernel/osrelease ]]; then
+        IFS= read -r release </proc/sys/kernel/osrelease || return 1
+    fi
+    [[ -n "${WSL_DISTRO_NAME:-}" || "$release" == *[Mm]icrosoft* ]] \
+        && [[ -f "$HOME/.local/bin/copilot" && -x "$HOME/.local/bin/copilot" ]]
+}
+
 if [[ -n "$COPILOT_PATH_OVERRIDE" ]]; then
     if command -v "$COPILOT_PATH_OVERRIDE" &>/dev/null; then
         _log_copilot_invoked
@@ -297,6 +306,9 @@ if [[ -n "$COPILOT_PATH_OVERRIDE" ]]; then
         echo "ERROR: Configured Copilot executable not found: $COPILOT_PATH_OVERRIDE" >&2
         exit 1
     fi
+elif _native_user_copilot; then
+    _log_copilot_invoked
+    _exec_copilot_backend "$HOME/.local/bin/copilot"
 elif command -v copilot &>/dev/null; then
     _log_copilot_invoked
     _exec_copilot_backend copilot
