@@ -236,9 +236,10 @@ workspace ownership, issue a cleanup revision, attest, release a claim, replay
 a wake, or start a process. `workspace_claim: unobserved` is not an absence or
 settlement claim. The preview honors an explicitly configured coordinator
 URL. It uses configured shared credentials for the shared coordinator and
-local credentials for literal loopback targets in local or legacy mode. Other
-targets require explicit control credentials. Legacy discovery does not probe
-a shared fallback, and preview traffic does not use ambient HTTP proxies.
+local credentials for discovered literal loopback targets in local or legacy
+mode. Other targets and explicit local endpoint overrides require explicit
+control credentials. Legacy discovery does not probe a shared fallback, and
+preview traffic does not use ambient HTTP proxies.
 
 ## Explicit original-key settlement
 

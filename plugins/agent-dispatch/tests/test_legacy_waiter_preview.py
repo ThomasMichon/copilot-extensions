@@ -148,7 +148,7 @@ def test_control_only_cli_uses_same_authority_for_discovery_and_preview(
     task, _original = _retired(queue, armed=True)
     shared = "http://central.invalid"
     local = "http://127.0.0.1:9847"
-    override = "http://pinned.invalid"
+    override = "http://127.0.0.1:19847"
     endpoints = {
         "central": shared, "legacy": local, "legacy-override": override, "shared-override": shared,
     }
@@ -204,14 +204,22 @@ def test_control_only_cli_uses_same_authority_for_discovery_and_preview(
     assert '"execution_custody": "not_recorded"' in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("local", [False, True])
-def test_preview_never_resolves_local_credentials_for_nonloopback_target(
-    monkeypatch: pytest.MonkeyPatch, local: bool,
+@pytest.mark.parametrize(
+    "local,target,overridden",
+    [
+        (False, "http://nonlocal.invalid", False), (True, "http://nonlocal.invalid", False),
+        (False, "http://127.0.0.1:19847", True), (True, "http://127.0.0.1:19847", True),
+    ],
+)
+def test_preview_never_resolves_local_credentials_for_untrusted_target(
+    monkeypatch: pytest.MonkeyPatch, local: bool, target: str, overridden: bool,
 ) -> None:
     def forbidden(*_args: Any, **_kwargs: Any) -> Any:
         pytest.fail("preview resolved credentials or opened a client for an untrusted target")
 
-    monkeypatch.setattr(cli, "client_url", lambda **_kwargs: "http://nonlocal.invalid")
+    if overridden:
+        monkeypatch.setenv("AGENT_DISPATCH_ENDPOINT", target)
+    monkeypatch.setattr(cli, "client_url", lambda **_kwargs: target)
     monkeypatch.setattr(cli, "client_control_token", forbidden)
     monkeypatch.setattr(cli, "DispatchClient", forbidden)
     with pytest.raises(DispatchError, match="nonlocal or pinned preview URL"):

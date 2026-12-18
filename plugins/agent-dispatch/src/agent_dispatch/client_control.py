@@ -58,7 +58,10 @@ def preview_control_source(
     explicit = getattr(args, "control_token", None)
     if isinstance(explicit, str) and explicit:
         return explicit
-    if authority in {"local", "legacy"}:
+    has_discovery_override = bool(os.environ.get("AGENT_DISPATCH_ENDPOINT")) or (
+        authority == "legacy" and bool(os.environ.get("AGENT_DISPATCH_URL"))
+    )
+    if authority in {"local", "legacy"} and not has_discovery_override:
         try:
             target = urlsplit(url)
             loopback = (
