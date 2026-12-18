@@ -20,7 +20,7 @@ from .reconciler_approvals import (
 )
 from .reconciler_journal import (
     LiveObservationCache, controller_lifecycle_lease,
-    journal_inspect_named_external,
+    enforce_journal_state_binding, journal_inspect_named_external,
     physical_resource_id, receipt_to_dict, recover_prior_operation,
 )
 from .reconciler_models import (
@@ -121,19 +121,32 @@ class ReconcileEngine:
         """Invalidate cached healthy live observations for one service or all services."""
         self._obs_cache.invalidate(service_name)
 
-    def _resolve_lifecycle_lock_paths(self, *, dry_run: bool) -> tuple[Path, ...]:
+    def _resolve_lifecycle_lock_paths(
+        self, *, dry_run: bool
+    ) -> tuple[tuple[Path, ...], Path | None]:
         if dry_run:
-            return ()
+            return ((), None)
         paths: set[Path] = set()
+        binding_path: Path | None = None
+        journal_dir = getattr(self._journal_factory, "journal_dir", None)
+        if isinstance(journal_dir, (str, Path)):
+            jdir = Path(journal_dir).resolve()
+            paths.add(jdir / ".reconcile.lock")
+            binding_path = jdir / ".controller-state-binding.json"
         if self._lock_path is not None:
-            paths.add(Path(self._lock_path).resolve())
+            lpath = Path(self._lock_path).resolve()
+            paths.add(lpath)
+            if binding_path is None:
+                binding_path = lpath.with_name(f".{lpath.name}.state-binding.json")
+        if binding_path is None:
+            raise PlanError(
+                "live reconcile requires a journal_factory with a journal_dir attribute "
+                "or an explicit shared lock_path"
+            )
         if self._state_path is not None:
             target = Path(self._state_path).resolve()
             paths.add(target.with_name(f".{target.name}.reconcile.lock"))
-        journal_dir = getattr(self._journal_factory, "journal_dir", None)
-        if isinstance(journal_dir, (str, Path)):
-            paths.add(Path(journal_dir).resolve() / ".reconcile.lock")
-        return tuple(sorted(paths, key=lambda p: str(p)))
+        return (tuple(sorted(paths, key=lambda p: str(p))), binding_path)
 
     def _persist_state(self) -> None:
         if self._state_path is not None:
@@ -579,12 +592,14 @@ class ReconcileEngine:
         if not dry_run:
             self._require_live_adapters()
 
-        lock_paths = self._resolve_lifecycle_lock_paths(dry_run=dry_run)
+        lock_paths, binding_path = self._resolve_lifecycle_lock_paths(dry_run=dry_run)
         with ExitStack() as stack:
             for lock_path in lock_paths:
                 stack.enter_context(
                     controller_lifecycle_lease(lock_path, timeout_seconds=self._lock_timeout_seconds)
                 )
+            if not dry_run and binding_path is not None:
+                enforce_journal_state_binding(binding_path, self._state_path)
             if not dry_run and self._state_path is not None and (
                 self._owns_state_path or Path(self._state_path).exists()
             ):

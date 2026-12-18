@@ -1458,9 +1458,76 @@ def test_two_engines_sharing_journal_with_different_state_files_serialize_and_pr
         state=_admitted_state(empty_m), state_path=state_b,
     )
     # Both engines resolve the SAME shared journal lock path despite different state files.
-    locks_a = set(engine_a._resolve_lifecycle_lock_paths(dry_run=False))
-    locks_b = set(engine_b._resolve_lifecycle_lock_paths(dry_run=False))
-    assert (tmp_path.resolve() / ".reconcile.lock") in (locks_a & locks_b)
+    locks_a, bind_a = engine_a._resolve_lifecycle_lock_paths(dry_run=False)
+    locks_b, bind_b = engine_b._resolve_lifecycle_lock_paths(dry_run=False)
+    assert (tmp_path.resolve() / ".reconcile.lock") in (set(locks_a) & set(locks_b))
+    assert bind_a == bind_b == (tmp_path.resolve() / ".controller-state-binding.json")
+
+    # Plain-callable journal_factory without journal_dir or explicit lock_path fails closed!
+    plain_engine = ReconcileEngine(
+        gateway=gw,
+        komodo=komodo,
+        journal_factory=lambda machine: jf(machine),
+        state=_admitted_state(empty_m),
+        state_path=tmp_path / "plain-state.json",
+    )
+    with pytest.raises(PlanError, match="journal_dir|lock_path"):
+        plain_engine.reconcile(
+            candidate_manifest=m_v1,
+            suite_release=rel_v1,
+            suite_release_lock=lock_v1,
+            trusted_public_keys=trusted,
+            source_revision=REV_2,
+        )
+
+    # Sequential two-engine test: engine A completes R2 on state-a.json -> binds journal dir to
+    # state-a.json -> engine B attempting to use state-b.json against the same journal dir is
+    # rejected BEFORE reading stale state, admitting R1, or deploying with prior_lkg=None!
+    rel_v2, lock_v2, _, _, _ = _make_release("v2026.12.2", seed=2, priv_key=_priv, pub_b64=_pub)
+    m_v2 = compile_manifest_documents(
+        _fleet_docs(
+            release_lock=lock_v2["suite_release_sha256"],
+            services=[_service_doc("chat", service_ref="services/chat", machine="cde-1")],
+        )
+    )
+    seq_dir = tmp_path / "seq-shared"
+    seq_dir.mkdir()
+    seq_jf = _journal_factory(seq_dir)
+    seq_events_a: list[str] = []
+    seq_events_b: list[str] = []
+    seq_a = ReconcileEngine(
+        gateway=FakeGatewayAdapter(seq_events_a),
+        komodo=FakeKomodoAdapter(seq_events_a, journal_dir=seq_dir),
+        journal_factory=seq_jf,
+        state=_admitted_state(empty_m),
+        state_path=seq_dir / "state-a.json",
+    )
+    seq_b = ReconcileEngine(
+        gateway=FakeGatewayAdapter(seq_events_b),
+        komodo=FakeKomodoAdapter(seq_events_b, journal_dir=seq_dir),
+        journal_factory=seq_jf,
+        state=_admitted_state(empty_m),
+        state_path=seq_dir / "state-b.json",
+    )
+    assert (
+        seq_a.reconcile(
+            candidate_manifest=m_v2,
+            suite_release=rel_v2,
+            suite_release_lock=lock_v2,
+            trusted_public_keys=trusted,
+            source_revision=REV_2,
+        ).status
+        == "converged"
+    )
+    with pytest.raises(PlanError, match="conflicting state_path"):
+        seq_b.reconcile(
+            candidate_manifest=m_v1,
+            suite_release=rel_v1,
+            suite_release_lock=lock_v1,
+            trusted_public_keys=trusted,
+            source_revision=REV_2,
+        )
+    assert seq_events_b == []
 
     # Even if an engine encounters an already-started duplicate intent in the shared journal,
     # converge_candidate_with_journal refuses blind retry WITHOUT removing the live candidate route.

@@ -444,7 +444,9 @@ def test_idempotent_noop_and_crash_after_flip_resume(tmp_path: Path) -> None:
             )
         },
     )
-    crash_state_path = tmp_path / "crashed-state.json"
+    crash_dir = tmp_path / "crash-resume"
+    crash_dir.mkdir()
+    crash_state_path = crash_dir / "crashed-state.json"
     crashed_state.save(crash_state_path)
     gw.serving_routes["chat"] = ("serving-chat-g2", 2)
     gw.serving_route_meta["chat"] = {
@@ -460,7 +462,7 @@ def test_idempotent_noop_and_crash_after_flip_resume(tmp_path: Path) -> None:
     resumed_engine = ReconcileEngine(
         gateway=gw,
         komodo=komodo,
-        journal_factory=_journal_factory(tmp_path),
+        journal_factory=_journal_factory(crash_dir),
         state_path=crash_state_path,
     )
     rep_resumed = resumed_engine.reconcile(
@@ -2131,6 +2133,7 @@ def test_converged_checkpoint_persisted_before_terminal_receipt_and_resumes_read
         komodo=komodo_a,
         journal_factory=lambda m: cast(NodeJournal, _CrashOnSucceededReceipt(base_factory_a(m))),
         state_path=state_a,
+        lock_path=jdir_a / ".reconcile.lock",
     )
     with pytest.raises(RuntimeError, match="simulated crash"):
         crash_engine.reconcile(
@@ -4695,10 +4698,12 @@ def test_live_admission_baseline_enforces_durable_admitted_manifest_digest(
     assert ReconcileState.load(state_path).admitted_manifest_digest == m_cfg["canonical_digest"]
 
     # (f) Digest-only state without snapshot fails closed when previous_manifest is omitted.
+    digest_dir = tmp_path / "digest-only"
+    digest_dir.mkdir()
     digest_only_engine = ReconcileEngine(
         gateway=gw,
         komodo=komodo,
-        journal_factory=jfactory,
+        journal_factory=_journal_factory(digest_dir),
         state=ReconcileState(admitted_manifest_digest=str(m_cfg["canonical_digest"])),
     )
     with pytest.raises(PlanError, match="admitted_manifest_digest"):
@@ -5559,7 +5564,9 @@ def test_persistent_container_deltas_fail_closed_before_baseline_or_effects(
 
     # 2. Adding a PersistentContainer (even alongside removing `chat`) fails closed BEFORE
     #    recording admitted_manifest_digest or deleting `chat`!
-    add_state_path = tmp_path / "add-state.json"
+    add_dir = tmp_path / "pc-add"
+    add_dir.mkdir()
+    add_state_path = add_dir / "add-state.json"
     ReconcileState(
         admitted_manifest_digest=str(m_chat_only["canonical_digest"]),
         admitted_manifest=m_chat_only,
@@ -5581,7 +5588,7 @@ def test_persistent_container_deltas_fail_closed_before_baseline_or_effects(
     add_engine = ReconcileEngine(
         gateway=gw,
         komodo=komodo,
-        journal_factory=_journal_factory(tmp_path),
+        journal_factory=_journal_factory(add_dir),
         state_path=add_state_path,
     )
     for dry_run in (True, False):
@@ -5603,12 +5610,14 @@ def test_persistent_container_deltas_fail_closed_before_baseline_or_effects(
     assert "chat" in reloaded_add.last_known_good
 
     # 3. Updating a PersistentContainer fails closed with zero effects and unchanged baseline.
-    upd_state_path = tmp_path / "update-state.json"
+    upd_dir = tmp_path / "pc-upd"
+    upd_dir.mkdir()
+    upd_state_path = upd_dir / "update-state.json"
     _seed_admitted_state(upd_state_path, m_with_container_v1)
     upd_engine = ReconcileEngine(
         gateway=gw,
         komodo=komodo,
-        journal_factory=_journal_factory(tmp_path),
+        journal_factory=_journal_factory(upd_dir),
         state_path=upd_state_path,
     )
     for dry_run in (True, False):

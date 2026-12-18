@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import os
 import sqlite3
 import time
 from collections.abc import Callable, Iterator, Mapping
@@ -843,3 +845,41 @@ def controller_lifecycle_lease(
         yield
     finally:
         lock.release()
+
+
+_STATE_BINDING_SCHEMA = "fleet-manager.controller-state-binding"
+
+
+def enforce_journal_state_binding(binding_path: Path, state_path: Path | None) -> None:
+    """Bind one shared journal/lease scope to a single canonical controller-state file."""
+    target = Path(binding_path).resolve()
+    canonical_state = str(Path(state_path).resolve()) if state_path is not None else None
+    if target.exists():
+        try:
+            raw = json.loads(target.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise PlanError("controller state binding file could not be parsed") from exc
+        if (
+            not isinstance(raw, Mapping)
+            or raw.get("schema") != _STATE_BINDING_SCHEMA
+            or raw.get("version") != 1
+            or not isinstance(raw.get("state_path"), str)
+            or not raw["state_path"]
+        ):
+            raise PlanError("invalid controller state binding record")
+        bound = raw["state_path"]
+        if canonical_state is None or canonical_state != bound:
+            raise PlanError(
+                "conflicting state_path bound to shared journal scope; "
+                "all engines sharing a journal must use the same controller-state file"
+            )
+        return
+    if canonical_state is not None:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(
+            {"schema": _STATE_BINDING_SCHEMA, "version": 1, "state_path": canonical_state},
+            sort_keys=True,
+        ).encode("utf-8") + b"\n"
+        tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+        tmp.write_bytes(payload)
+        os.replace(tmp, target)
