@@ -206,6 +206,100 @@ def _application_profiles(
     return result
 
 
+def _root_declared_python_projects(checkout: Path) -> frozenset[str]:
+    """Return any extra Python project names declared in the target root ``pyproject.toml``."""
+    from . import source_config
+
+    manifest = checkout / "pyproject.toml"
+    if manifest.is_symlink() or not manifest.is_file():
+        return frozenset()
+    try:
+        data = source_config.tomllib.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError):
+        return frozenset()
+    if not isinstance(data, dict):
+        return frozenset()
+    tool = data.get("tool")
+    if not isinstance(tool, dict):
+        return frozenset()
+    settings = tool.get("copilot-extensions")
+    if not isinstance(settings, dict):
+        return frozenset()
+    locations = settings.get("python-projects")
+    if not isinstance(locations, dict):
+        return frozenset()
+    return frozenset(name for name in locations if isinstance(name, str))
+
+
+def _is_retired_plugin_runtime(
+    plugins_root: Path,
+    name: str,
+    *,
+    declared_python_projects: frozenset[str] = frozenset(),
+) -> bool:
+    """True when ``name`` exists in ``plugins_root`` as a payload-only plugin without a Python runtime."""
+    if name == "agent-worktrees" or name in declared_python_projects:
+        return False
+    plugin_dir = plugins_root / name
+    if plugin_dir.is_symlink() or not plugin_dir.is_dir():
+        return False
+    pyproject = plugin_dir / "pyproject.toml"
+    if pyproject.exists() or pyproject.is_symlink():
+        return False
+    manifest = plugin_dir / "plugin.json"
+    if manifest.is_symlink() or not manifest.is_file():
+        return False
+    try:
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    scope = data.get("runtimeScope")
+    return scope is None or scope == "none"
+
+
+def _active_source_targets(names: list[str], checkout: Path) -> list[str]:
+    """Drop non-engine inventory entries whose Python runtime was retired in ``checkout``."""
+    plugins_root = checkout / "plugins"
+    if plugins_root.is_symlink() or not plugins_root.is_dir():
+        return names
+    declared = _root_declared_python_projects(checkout)
+    return [
+        name for name in names
+        if not _is_retired_plugin_runtime(plugins_root, name, declared_python_projects=declared)
+    ]
+
+
+def _active_local_promotion_targets(
+    names: list[str], leased_target: Path, metadata: dict[str, Any],
+) -> list[str]:
+    """Drop non-engine inventory entries whose Python runtime was retired in a local-promotion footprint."""
+    from . import promoted_footprint as _pf
+
+    manifest = metadata.get("manifest")
+    applications = manifest.get("applications") if isinstance(manifest, dict) else None
+    available_apps = (
+        frozenset(key for key in applications if isinstance(key, str))
+        if isinstance(applications, dict) else frozenset()
+    )
+    try:
+        marketplace_dir = _pf.promoted_marketplace_dir(leased_target, metadata)
+    except _pf.PromotedFootprintError:
+        marketplace_dir = None
+    if marketplace_dir is None:
+        return names
+    plugins_root = marketplace_dir / "plugins"
+    if plugins_root.is_symlink() or not plugins_root.is_dir():
+        return names
+    return [
+        name for name in names
+        if not _is_retired_plugin_runtime(
+            plugins_root, name, declared_python_projects=available_apps,
+        )
+    ]
+
+
 def _local_main_seed(
     leased_target: Path,
     snapshots: dict[str, Path],
@@ -332,18 +426,25 @@ def prepare_suite(
                     manifest = metadata["manifest"]
                     expected_commit = manifest["source_commit"]
                     expected_tree = manifest["source_tree"]
+                    prepared_names = _active_local_promotion_targets(names, leased_target, metadata)
+                    prepared_extras = {
+                        name: value for name, value in extras_map.items() if name in prepared_names
+                    }
                     snapshots = prepare_local_applications(
                         tool,
                         leased_target,
-                        tuple(names),
+                        tuple(prepared_names),
                         output,
                         commit=expected_commit,
                         deadline=deadline,
                         environment=environment,
-                        extras=extras_map,
+                        extras=prepared_extras,
                     )
                     main_seed = _local_main_seed(leased_target, snapshots, manifest, expected_commit)
-                    records = {name: {"snapshot": str(snapshots[name]), "profile": profiles[name]} for name in names}
+                    records = {
+                        name: {"snapshot": str(snapshots[name]), "profile": profiles[name]}
+                        for name in prepared_names
+                    }
                     packet = json.dumps({
                         "schema": SCHEMA,
                         "version": CONTRACT,
@@ -365,10 +466,14 @@ def prepare_suite(
     with (nullcontext(runtime_source) if runtime_source is not None else acquire(
         effective, environment=environment, deadline=deadline,
     )) as resolved:
+        prepared_names = _active_source_targets(names, resolved.checkout)
+        prepared_extras = {
+            name: value for name, value in extras_map.items() if name in prepared_names
+        }
         snapshots = prepare_applications(
-            tool, resolved, tuple(names), output, deadline=deadline,
+            tool, resolved, tuple(prepared_names), output, deadline=deadline,
             environment=environment,
-            extras=extras_map,
+            extras=prepared_extras,
         )
         if (
             _on_profile_new_footprint()
@@ -377,7 +482,7 @@ def prepare_suite(
             and (environment or os.environ).get("COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT_DISABLE") != "1"
         ):
             payload_marketplace = main_marketplace.sync_main_marketplace(resolved, deadline=deadline)
-    records = {name: {"snapshot": str(snapshots[name]), "profile": profiles[name]} for name in names}
+    records = {name: {"snapshot": str(snapshots[name]), "profile": profiles[name]} for name in prepared_names}
     packet = json.dumps({
         "schema": SCHEMA, "version": CONTRACT,
         "source": {"commit": resolved.commit, "tree": resolved.tree, "main_seed": resolved.main_head},

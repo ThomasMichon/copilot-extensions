@@ -1021,3 +1021,150 @@ def test_e22_repair_application_engine_uses_1800s_budget(
     res = update_bootstrap._repair_application_engine(SimpleNamespace(), {})  # type: ignore[arg-type]
     assert res.exit_code == 0
     assert captured == {"prepare": 3800.0, "install": 3800.0}
+
+
+def test_prepare_suite_skips_retired_runtime_plugins_in_target_checkout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Upgrading across a runtime retirement omits payload-only plugins from prepare_applications."""
+    enable()
+    checkout = tmp_path / "checkout"
+    for name, has_pyproject, scope in (
+        ("agent-worktrees", True, "universal"),
+        ("agent-bridge", True, "universal"),
+        ("budget-guidance", False, None),
+        ("retired-explicit-none", False, "none"),
+        ("broken-universal-no-pyproject", False, "universal"),
+    ):
+        plugin_dir = checkout / "plugins" / name
+        plugin_dir.mkdir(parents=True)
+        manifest: dict[str, Any] = {"name": name, "version": "1.0.0"}
+        if scope is not None:
+            manifest["runtimeScope"] = scope
+        (plugin_dir / "plugin.json").write_text(json.dumps(manifest), encoding="utf-8")
+        if has_pyproject:
+            (plugin_dir / "pyproject.toml").write_text("[project]\nname = 'pkg'\n", encoding="utf-8")
+
+    # Root-declared extra Python project is preserved even without plugins/<name>/pyproject.toml.
+    (checkout / "pyproject.toml").write_text(
+        '[tool.copilot-extensions.python-projects]\n"custom-app" = "apps/custom-app"\n',
+        encoding="utf-8",
+    )
+    custom_plugin = checkout / "plugins" / "custom-app"
+    custom_plugin.mkdir(parents=True)
+    (custom_plugin / "plugin.json").write_text(json.dumps({"name": "custom-app"}), encoding="utf-8")
+
+    doc = inventory(
+        "agent-worktrees",
+        "agent-bridge",
+        "budget-guidance",
+        "retired-explicit-none",
+        "broken-universal-no-pyproject",
+        "custom-app",
+        "unknown-plugin",
+    )
+    doc["runtime_sources"]["application_profiles"] = {
+        "budget-guidance": {
+            "selection": {
+                "schema": "copilot-extensions.runtime-application-profile",
+                "version": 1,
+                "plugin": "budget-guidance",
+                "runtime_root": str(tmp_path / "apps" / "budget-guidance"),
+                "profile": "default",
+                "extras": ["retired-extra"],
+            },
+        },
+    }
+    monkeypatch.setattr(ec, "engine_base_command", lambda: ["selected-engine"])
+    monkeypatch.setattr(ec, "run_json", lambda *_a, **_kw: doc)
+    monkeypatch.setattr(update, "_preparer", lambda: tmp_path / "trusted-preparer")
+
+    @contextmanager
+    def fake_acquire(selection: config.RuntimeSource, **_kw: Any) -> Iterator[ResolvedSource]:
+        yield ResolvedSource(selection, checkout, "a" * 40, "b" * 40, "a" * 40, "e" * 40)
+
+    seen_names: list[tuple[str, ...]] = []
+    seen_extras: list[dict[str, tuple[str, ...]]] = []
+
+    def fake_prepare(
+        _tool: Path, _resolved: ResolvedSource, names: tuple[str, ...], output: Path, **kwargs: Any,
+    ) -> dict[str, Path]:
+        seen_names.append(names)
+        seen_extras.append(dict(kwargs["extras"]))
+        return {name: output / "profiles" / name / "snapshot" for name in names}
+
+    monkeypatch.setattr(update, "acquire", fake_acquire)
+    monkeypatch.setattr(update, "prepare_applications", fake_prepare)
+
+    prepared = update.prepare_suite(None, [])
+    expected = (
+        "agent-bridge",
+        "agent-worktrees",
+        "broken-universal-no-pyproject",
+        "custom-app",
+        "unknown-plugin",
+    )
+    assert seen_names == [expected]
+    assert seen_extras == [{}]
+    packet = json.loads(prepared.arguments[prepared.arguments.index("--runtime-sources") + 1])
+    assert tuple(sorted(packet["sources"])) == expected
+    assert "budget-guidance" not in packet["sources"]
+    assert "retired-explicit-none" not in packet["sources"]
+
+
+def test_prepare_suite_local_promotion_skips_retired_runtime_plugins(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Local-promotion upgrades also omit plugins whose runtime was retired in the promoted marketplace."""
+    enable()
+    leased_target = tmp_path / "local-promotion"
+    mp = leased_target / "marketplace"
+    for name, scope in (("agent-worktrees", "universal"), ("agent-bridge", "universal"), ("budget-guidance", None)):
+        plugin_dir = mp / "plugins" / name
+        plugin_dir.mkdir(parents=True)
+        manifest: dict[str, Any] = {"name": name, "version": "1.0.0"}
+        if scope is not None:
+            manifest["runtimeScope"] = scope
+        (plugin_dir / "plugin.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    metadata = {
+        "kind": "local-promotion",
+        "manifest": {
+            "source_commit": "a" * 40,
+            "source_tree": "b" * 40,
+            "main_seed": "e" * 40,
+            "marketplace_dir": "marketplace",
+            "applications": {
+                "agent-worktrees": {"component": "agent-worktrees"},
+                "agent-bridge": {"component": "agent-bridge"},
+            },
+        },
+    }
+
+    @contextmanager
+    def fake_lease(*_a: Any, **_kw: Any) -> Iterator[tuple[Path, dict[str, Any], Path]]:
+        yield leased_target, metadata, leased_target
+
+    doc = inventory("agent-worktrees", "agent-bridge", "budget-guidance")
+    monkeypatch.setattr(ec, "engine_base_command", lambda: ["selected-engine"])
+    monkeypatch.setattr(ec, "run_json", lambda *_a, **_kw: doc)
+    monkeypatch.setattr(update, "_preparer", lambda: tmp_path / "trusted-preparer")
+    monkeypatch.setattr(update, "resolve_leased_promoted_override", fake_lease)
+    monkeypatch.setattr("worktree_manager.promoted_footprint.promoted_marketplace_dir", lambda _d, _m: mp)
+
+    seen_names: list[tuple[str, ...]] = []
+
+    def fake_prepare_local(
+        _tool: Path, _target: Path, names: tuple[str, ...], output: Path, **_kw: Any,
+    ) -> dict[str, Path]:
+        seen_names.append(names)
+        return {name: output / "profiles" / name / "snapshot" for name in names}
+
+    monkeypatch.setattr(update, "prepare_local_applications", fake_prepare_local)
+
+    prepared = update.prepare_suite(None, [])
+    assert seen_names == [("agent-bridge", "agent-worktrees")]
+    packet = json.loads(prepared.arguments[prepared.arguments.index("--runtime-sources") + 1])
+    assert tuple(sorted(packet["sources"])) == ("agent-bridge", "agent-worktrees")
+    assert "budget-guidance" not in packet["sources"]
+
