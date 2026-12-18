@@ -26,9 +26,6 @@ def _publication_body(plugin: str, suffix: str) -> str:
     if plugin == "agent-containers":
         start = text.index("# -- 5. Write deploy manifest")
         return text[start:text.index("# -- Machine-local", start)]
-    if plugin == "budget-guidance":
-        start = text.index("$manifest = [ordered]@{")
-        return text[start:text.index("\n$prevEAP =", start)]
     marker = "$sourcePublication =" if suffix == "ps1" else 'SOURCE_FIELDS=""'
     end = "\n$prevEAP =" if suffix == "ps1" else "\necho ''"
     start = text.index(marker)
@@ -36,7 +33,7 @@ def _publication_body(plugin: str, suffix: str) -> str:
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows native manifest producers")
-@pytest.mark.parametrize("plugin", ["agent-containers", "budget-guidance"])
+@pytest.mark.parametrize("plugin", ["agent-containers"])
 def test_native_wheel_manifest_publishes_completed_construction_hash(tmp_path, monkeypatch, plugin):
     monkeypatch.syspath_prepend(str(ROOT / "libs" / "versioned-runtime"))
     monkeypatch.syspath_prepend(str(ROOT / "libs" / "installer-engine"))

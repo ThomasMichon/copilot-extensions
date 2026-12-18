@@ -23,7 +23,7 @@ def test_native_construction_cleanup_only_uses_loaded_functions(tmp_path, host, 
     for name in (
         "agent-bridge", "agent-codespaces", "agent-dispatch", "agent-index",
         "agent-logger", "agent-pull-requests", "agent-ssh", "agent-vault",
-        "agent-worktrees", "budget-guidance",
+        "agent-worktrees",
     ):
         source = (REPO / "plugins" / name / "scripts" / "install.ps1").read_text(encoding="utf-8")
         matches = re.findall(

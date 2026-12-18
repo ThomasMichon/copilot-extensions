@@ -340,7 +340,7 @@ def test_legacy_native_bytes_and_file_arguments_pass_through(shell, tmp_path):
 
 @pytest.mark.parametrize("shell", ["powershell", "pwsh"])
 @pytest.mark.parametrize(
-    "plugin", ["agent-worktrees", "agent-containers", "agent-mcp", "budget-guidance", "agent-machines"],
+    "plugin", ["agent-worktrees", "agent-containers", "agent-mcp", "agent-machines"],
 )
 def test_real_unrequested_entrypoint_smoke_needs_no_output_helper(shell, plugin, tmp_path):
     from agent_worktrees.installer_capabilities import HUMAN_UTF8_ENV
@@ -354,7 +354,7 @@ def test_real_unrequested_entrypoint_smoke_needs_no_output_helper(shell, plugin,
     payload = tmp_path / "payload"
     scripts = payload / "scripts"
     scripts.mkdir(parents=True)
-    entrypoint = "install.ps1" if plugin in {"agent-worktrees", "budget-guidance"} else "init.ps1"
+    entrypoint = "install.ps1" if plugin == "agent-worktrees" else "init.ps1"
     shutil.copytree(
         source / "scripts", scripts, dirs_exist_ok=True,
         ignore=shutil.ignore_patterns("installer-human-output.ps1", "__pycache__"),
@@ -398,7 +398,7 @@ def test_real_unrequested_entrypoint_smoke_needs_no_output_helper(shell, plugin,
 
 
 @pytest.mark.parametrize("shell", ["powershell", "pwsh"])
-@pytest.mark.parametrize("plugin", ["agent-containers", "agent-mcp", "budget-guidance", "agent-machines"])
+@pytest.mark.parametrize("plugin", ["agent-containers", "agent-mcp", "agent-machines"])
 @pytest.mark.real_installer_processes
 def test_real_standalone_first_stamp_uses_declared_human_adapter(shell, plugin, tmp_path, capsys):
     from agent_worktrees.installer_capabilities import powershell_human_utf8_supported
@@ -414,11 +414,11 @@ def test_real_standalone_first_stamp_uses_declared_human_adapter(shell, plugin, 
     home.mkdir()
     payload = (
         home / ".copilot" / "installed-plugins" / "fixture" / plugin
-        if plugin in {"budget-guidance", "agent-machines"} else tmp_path / "payload"
+        if plugin == "agent-machines" else tmp_path / "payload"
     )
     scripts = payload / "scripts"
     scripts.mkdir(parents=True)
-    entrypoint = "install.ps1" if plugin == "budget-guidance" else "init.ps1"
+    entrypoint = "init.ps1"
     shutil.copytree(
         source / "scripts", scripts, dirs_exist_ok=True,
         ignore=shutil.ignore_patterns("__pycache__"),
@@ -428,13 +428,6 @@ def test_real_standalone_first_stamp_uses_declared_human_adapter(shell, plugin, 
     if plugin == "agent-machines":
         shutil.copyfile(source / "plugin.json", payload / "plugin.json")
         shutil.copyfile(source / "payload-invocation.json", payload / "payload-invocation.json")
-    if plugin == "budget-guidance":
-        shutil.copyfile(source / "plugin.json", payload / "plugin.json")
-        dependency = payload / "libs" / "agent-procutil"
-        dependency.mkdir(parents=True)
-        (dependency / "pyproject.toml").write_text(
-            '[project]\nname = "agent-procutil"\nversion = "1.0.0"\n', encoding="ascii",
-        )
     (payload / "pyproject.toml").write_text('version = "1.0.0"\n', encoding="ascii")
     root = home / ".agent-machines" if plugin == "agent-machines" else tmp_path / "runtime caf\u00e9"
     script = scripts / entrypoint

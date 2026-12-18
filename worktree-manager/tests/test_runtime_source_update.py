@@ -715,7 +715,7 @@ def test_e22_prepare_suite_scales_preparation_budget_for_new_footprint_portfolio
     non_ssh = (
         "agent-bridge", "agent-codespaces", "agent-containers", "agent-dispatch",
         "agent-index", "agent-logger", "agent-machines", "agent-mcp",
-        "agent-pull-requests", "agent-vault", "agent-worktrees", "budget-guidance",
+        "agent-pull-requests", "agent-vault", "agent-worktrees",
     )
     entries = [
         {"id": name, "title": name, "kind": "universal", "enabled": "yes", "installed": True,

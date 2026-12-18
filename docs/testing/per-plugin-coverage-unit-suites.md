@@ -107,10 +107,8 @@
 - **agent-conduct-guidance:** scoped conduct and projection tests and explicit
   assignment discovery. Actual projection consumers omit the retired ambient
   delegation strategy.
-- **budget-guidance:** current usage/quota attribution, field freshness and
-  contradictions, monthly pace estimates, optional economy suggestions and
-  real CLI/session-cue consumers. Budget information neither selects models
-  or delegates nor blocks requested work.
+- **budget-guidance:** fake-SDK registration, session identity, current
+  monthly quota, unavailable and conflicting evidence, and packaged discovery.
 - **customizing-copilot:** payload-only scanner and plugin-state helper tests
   covering installed inventory vs. user/repository activation, dry-run-safe
   user deactivation, loaded-plugin

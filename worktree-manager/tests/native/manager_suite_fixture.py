@@ -54,7 +54,7 @@ SCHEMA = "worktree-manager.native-suite-replacement.v1"
 _COMMAND_LOG_LOCK = threading.Lock()
 CLIENT_DEFAULTS = {
     "agent-containers", "agent-logger", "agent-machines", "agent-mcp",
-    "agent-pull-requests", "agent-ssh", "budget-guidance",
+    "agent-pull-requests", "agent-ssh",
 }
 RETAINED_RESIDENTS = {"agent-index/engine"}
 

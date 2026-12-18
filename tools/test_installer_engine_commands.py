@@ -19,7 +19,7 @@ MODULE = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = MODULE
 SPEC.loader.exec_module(MODULE)
 PRODUCTS = (
-    "agent-bridge", "agent-dispatch", "agent-vault", "budget-guidance",
+    "agent-bridge", "agent-dispatch", "agent-vault",
     "agent-mcp", "agent-logger", "agent-codespaces", "agent-ssh",
     "agent-pull-requests", "agent-machines", "agent-containers", "agent-worktrees",
 )
@@ -218,8 +218,7 @@ def fixtures(product, root=None, root_text=None, payload_text=None, publisher=No
         result.append((product + ".cmd", ps_template(ps, "cmdContent", writer)))
     else:
         result.append((product, heredoc(sh, "STUBEOF", "deploy_binstub")))
-        result.append((product, array(ps) if product == "budget-guidance"
-                       else ps_template(ps, "stubContent", writer)))
+        result.append((product, ps_template(ps, "stubContent", writer)))
         if product not in {"agent-mcp", "agent-machines"}:
             result.append((product + ".ps1", ps_template(ps, "ps1Content", writer)))
         result.append((product + ".cmd", ps_template(ps, "cmdContent", writer)))
@@ -338,9 +337,7 @@ def test_cmd_requires_its_exact_owned_ps_peer(product, name, text, peer):
     elif peer == "wrong-module":
         contents[ps_name] += "\n& python -m foreign_module @args\n"
     else:
-        contents[ps_name] = contents[ps_name].replace(".agent-", ".foreign-agent-").replace(
-            ".budget-guidance", ".foreign-budget-guidance",
-        )
+        contents[ps_name] = contents[ps_name].replace(".agent-", ".foreign-agent-")
     assert name not in owned(product, contents)
 
 

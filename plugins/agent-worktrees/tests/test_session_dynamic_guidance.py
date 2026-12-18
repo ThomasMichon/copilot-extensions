@@ -110,7 +110,7 @@ def test_dynamic_guidance_runs_caches_isolates_and_respects_flags(
     _make_dynamic_plugin(plugins_root, "context-handoff", counter_file=c_ch)
     _make_dynamic_plugin(plugins_root, "agent-dispatch", counter_file=c_dispatch)
     _make_dynamic_plugin(plugins_root, "agent-ssh", counter_file=c_ssh)
-    _make_dynamic_plugin(plugins_root, "budget-guidance", counter_file=c_budget, has_own_hook=True)
+    _make_dynamic_plugin(plugins_root, "budget-guidance", counter_file=c_budget)
     _make_dynamic_plugin(plugins_root, "agent-index", counter_file=c_idx)
     _make_dynamic_plugin(plugins_root, "ai-attribution", counter_file=c_attr, crash=True)
 
@@ -124,7 +124,7 @@ def test_dynamic_guidance_runs_caches_isolates_and_respects_flags(
     assert first is not None
     assert first.cache_hits == ()
     assert first.executed == ("agent-dispatch",)
-    assert "budget-guidance" in first.skipped
+    assert "budget-guidance" not in mod.DYNAMIC_PLUGIN_NAMES
     assert "agent-index" in first.skipped
     assert first.failed == ("ai-attribution",)
     assert not c_cs.exists()
@@ -418,7 +418,7 @@ def test_over_4k_owner_read_silent_exit_preemption_inventory_and_context_isolati
             {
                 "enabledPlugins": {
                     "agent-dispatch@copilot-extensions": True,
-                    "budget-guidance@copilot-extensions": True,
+                    "ai-attribution@copilot-extensions": True,
                 }
             }
         ),
@@ -430,18 +430,18 @@ def test_over_4k_owner_read_silent_exit_preemption_inventory_and_context_isolati
     (malformed_dir / "hooks.json").write_text("[]", encoding="utf-8")
     (malformed_dir / "scripts" / "write_session_guidance.py").write_text("print('{}')\n", encoding="utf-8")
 
-    # budget-guidance records the handed-off COPILOT_EXTENSIONS_GUIDANCE_DEADLINE for perf_counter verification.
+    # ai-attribution records the handed-off COPILOT_EXTENSIONS_GUIDANCE_DEADLINE for perf_counter verification.
     deadline_probe = tmp_path / "observed-deadline.txt"
-    bg_dir = plugins_root / "budget-guidance"
-    (bg_dir / "scripts").mkdir(parents=True)
-    (bg_dir / "hooks.json").write_text(json.dumps({"version": 1, "hooks": {"sessionStart": []}}), encoding="utf-8")
-    (bg_dir / "scripts" / "write_session_guidance.py").write_text(
+    attr_dir = plugins_root / "ai-attribution"
+    (attr_dir / "scripts").mkdir(parents=True)
+    (attr_dir / "hooks.json").write_text(json.dumps({"version": 1, "hooks": {"sessionStart": []}}), encoding="utf-8")
+    (attr_dir / "scripts" / "write_session_guidance.py").write_text(
         "import json, os, sys\nfrom pathlib import Path\n"
         "p = json.loads(sys.stdin.read() or '{}')\n"
         f"Path({str(deadline_probe)!r}).write_text(os.environ.get('COPILOT_EXTENSIONS_GUIDANCE_DEADLINE', ''), encoding='utf-8')\n"
-        "out = Path.home() / '.copilot' / 'session-state' / p['sessionId'] / 'instructions' / 'budget-guidance' / 'session-guidance.instructions.md'\n"
+        "out = Path.home() / '.copilot' / 'session-state' / p['sessionId'] / 'instructions' / 'ai-attribution' / 'session-guidance.instructions.md'\n"
         "out.parent.mkdir(parents=True, exist_ok=True)\n"
-        "out.write_text('# budget ok\\n', encoding='utf-8')\n"
+        "out.write_text('# attribution ok\\n', encoding='utf-8')\n"
         "print('{}')\n",
         encoding="utf-8",
     )
@@ -454,10 +454,10 @@ def test_over_4k_owner_read_silent_exit_preemption_inventory_and_context_isolati
     )
     t_after = _time.perf_counter()
     assert res_hc is not None
-    assert "budget-guidance" in res_hc.executed
+    assert "ai-attribution" in res_hc.executed
     observed = float(deadline_probe.read_text(encoding="utf-8"))
-    # Must be a perf_counter deadline bounded by writer's timeout (6s), NOT Unix epoch (~1.7e9).
-    assert t_before < observed <= t_after + 6.5
+    # Must be a perf_counter deadline bounded by writer's timeout (8s), NOT Unix epoch (~1.7e9).
+    assert t_before < observed <= t_after + 8.5
 
 
 def test_stalled_separate_session_contributor_cleaned_before_outer_cutoff(

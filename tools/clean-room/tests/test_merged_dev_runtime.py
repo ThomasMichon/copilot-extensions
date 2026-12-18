@@ -20,7 +20,6 @@ SCENARIO = Path(__file__).resolve().parents[1] / "scenarios" / "merged-dev-runti
     ("agent-machines", "init.sh", "provision"),
     ("agent-ssh", "install.sh", "provision"),
     ("agent-pull-requests", "install.sh", "provision"),
-    ("budget-guidance", "install.sh", "provision"),
     ("agent-worktrees", "install.sh", "provision"),
     ("agent-dispatch", "install.sh", "install"),
     ("agent-index", "install.sh", "install"),

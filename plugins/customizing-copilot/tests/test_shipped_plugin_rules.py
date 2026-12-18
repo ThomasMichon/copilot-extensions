@@ -46,6 +46,10 @@ def test_each_enabled_plugin_advertises_its_own_entrypoint(plugin: dict[str, str
     elif plugin["name"] == "agent-remote-driver":
         # The independent Session Host application, not the connector, installs this CLI.
         scripts = ["agent-remote-driver"]
+    elif plugin["name"] == "budget-guidance":
+        assert (root / "extensions/budget-guidance/extension.mjs").is_file()
+        assert any("`budget_guidance_session_quota`" in body for body in bodies)
+        return
     if scripts:
         for name in scripts:
             assert any("PATH" in body and re.search(rf"`{re.escape(name)}(?:`| )", body)

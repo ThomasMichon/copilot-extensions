@@ -155,7 +155,6 @@ directories). On unmigrated **legacy-footprint** machines, the legacy
 | `~/.agent-logger/config.yaml` (legacy root; `apps/agent-logger/` on new footprint) | Session-logging config (store dir, sync target) | `install` / you |
 | `~/.context-handoff/config.yaml` | User-global default context-handoff policy for payload-only sessions (lower priority than a repo's `.context-handoff/config.yaml`) | you |
 | `~/.agent-mcp/bridges/<name>` (legacy root; `apps/agent-mcp/` on new footprint) | A **personal / cross-repo** agent-mcp bridge config | you (per the `agent-mcp:agent-mcp` skill) |
-| `~/.budget-guidance/config.json` (or `$BUDGET_GUIDANCE_CONFIG`) | Inert, per-user current budget readings and source authority (independent of runtime footprint) | you / `budget-guidance-setup` |
 | `~/.copilot-extensions/installation-mode.json` (retired) | Historical marketplace-cell opt-in flag; marketplace installation cells are a [retired paradigm](COMPATIBILITY.md#2-explicitly-retired-paradigms-do-not-extend-or-re-introduce) (do not enable for new setups) | historical / migration only |
 
 The table is an ownership map, not a requirement to create every file.

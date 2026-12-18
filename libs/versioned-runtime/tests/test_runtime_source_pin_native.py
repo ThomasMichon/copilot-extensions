@@ -14,7 +14,7 @@ REPOSITORY = LIBRARY.parents[1]
 PLUGINS = (
     "agent-worktrees", "agent-bridge", "agent-codespaces", "agent-containers",
     "agent-dispatch", "agent-index", "agent-logger", "agent-machines", "agent-mcp",
-    "agent-pull-requests", "agent-ssh", "agent-vault", "budget-guidance",
+    "agent-pull-requests", "agent-ssh", "agent-vault",
 )
 
 

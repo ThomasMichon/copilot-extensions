@@ -20,8 +20,8 @@ see [plugin formats](../../../references/plugin-formats.md).
   Declared paths must stay inside the plugin root.
 - Only files ending in `.mdc` are rules. Other files in the directory are
   ignored. A symlinked rule must resolve inside the rules directory.
-- Each rule's id is `<plugin-name>:<file stem>`; `rules/posture-boundary.mdc`
-  in plugin `budget-guidance` is `budget-guidance:posture-boundary`. Renaming
+- Each rule's id is `<plugin-name>:<file stem>`; `rules/session-guidance.mdc`
+  in plugin `budget-guidance` is `budget-guidance:session-guidance`. Renaming
   the file changes the id and any user enable/disable state keyed on it.
 
 ## Frontmatter

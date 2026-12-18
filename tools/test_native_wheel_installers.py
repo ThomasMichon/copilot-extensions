@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import hashlib
-import importlib
 import json
 import os
 import shutil
@@ -24,7 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 @pytest.mark.skipif(os.name != "nt", reason="native PowerShell installer arguments")
 @pytest.mark.parametrize("plugin,entry,action", [
     (name, "install.ps1", "update") for name in (
-        "budget-guidance", "agent-ssh", "agent-bridge", "agent-codespaces",
+        "agent-ssh", "agent-bridge", "agent-codespaces",
         "agent-dispatch", "agent-vault", "agent-index", "agent-pull-requests",
         "agent-logger", "agent-worktrees",
     )
@@ -64,7 +63,7 @@ def test_incomplete_wheel_input_refuses_before_native_effects(
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows native bootstrap readiness")
 @pytest.mark.parametrize("plugin", [
-    "agent-ssh", "budget-guidance", "agent-bridge", "agent-codespaces",
+    "agent-ssh", "agent-bridge", "agent-codespaces",
     "agent-dispatch", "agent-logger", "agent-pull-requests",
 ])
 def test_native_bootstrap_validates_evidence_but_keeps_ordinary_presence(
@@ -75,7 +74,7 @@ def test_native_bootstrap_validates_evidence_but_keeps_ordinary_presence(
 
 def assert_native_bootstrap(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, plugin: str, *,
-    shell: str | None = None, managed_available: bool = True, powershell: bool = False,
+    shell: str | None = None, powershell: bool = False,
 ) -> None:
     monkeypatch.syspath_prepend(str(ROOT / "libs" / "versioned-runtime"))
     monkeypatch.syspath_prepend(str(ROOT / "libs" / "installer-engine"))
@@ -117,24 +116,6 @@ def assert_native_bootstrap(
         HOME=str(home), USERPROFILE=str(home), COPILOT_EXTENSIONS_TEST_CONTAINED="1",
         **{no_self_provision: "1"},
     )
-    if plugin == "budget-guidance":
-        monkeypatch.syspath_prepend(str(ROOT / "plugins/budget-guidance/tests"))
-        importlib.import_module("cue_fixture").prepare_cue_assets(payload)
-        resolver = payload / "libs/agent-procutil/src/agent_procutil/daemon_instances.ps1"
-        resolver.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(ROOT / "libs/agent-procutil/src/agent_procutil/daemon_instances.ps1", resolver)
-        uv = shutil.which("uv")
-        assert uv, "managed readiness requires prepared uv"
-        storage = subprocess.run(
-            [uv, "python", "dir"], capture_output=True, text=True, timeout=10,
-            **no_window_kwargs(),
-        )
-        assert storage.returncode == 0, storage.stderr
-        environment.update(
-            UV_PYTHON_INSTALL_DIR=(
-                storage.stdout.strip() if managed_available else str(tmp_path / "empty-managed-python")
-            ),
-        )
     for fault in (None, "completion", "binding", "ordinary", "different-generation", "same-version-rollback"):
         generation = version if fault in {"ordinary", "same-version-rollback"} else native_version
         slot = root / "versions" / generation
@@ -173,8 +154,6 @@ def assert_native_bootstrap(
             **no_window_kwargs(),
         )
         invalid = fault in {"completion", "binding", "different-generation", "same-version-rollback"}
-        if plugin == "budget-guidance" and not managed_available and fault != "ordinary":
-            invalid = True
         expected = 3 if invalid and publication_guard else 0
         message = "reconcile admission reached" if publication_guard else "bootstrap deferred"
         assert result.returncode == expected, result.stdout + result.stderr

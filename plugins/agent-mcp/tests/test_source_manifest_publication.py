@@ -21,7 +21,7 @@ SPEC.loader.exec_module(native)
 pytestmark = pytest.mark.guard
 PLUGINS = (
     "agent-codespaces", "agent-mcp", "agent-containers", "agent-ssh",
-    "agent-machines", "agent-pull-requests", "budget-guidance",
+    "agent-machines", "agent-pull-requests",
 )
 SHARED = ("agent-codespaces", "agent-ssh", "agent-pull-requests")
 
@@ -116,9 +116,6 @@ def _writer(plugin: str, language: str) -> str:
             "$sourceFields = Get-SourceManifestFields",
         )
         end = text.index('\necho ""' if language == "sh" else "\n    $prevEAP =", start)
-    elif plugin == "budget-guidance":
-        start = text.index('KIND="$(_source_kind "$PLUGIN_DIR")"' if language == "sh" else "$kind = Get-SourceKind")
-        end = text.index("\necho ''" if language == "sh" else "\n$prevEAP =", start)
     else:
         start = text.index("# -- 5. Deploy manifest" if language == "sh" else "# -- 5. Write deploy manifest")
         end_marker = (
