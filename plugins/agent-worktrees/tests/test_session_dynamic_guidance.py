@@ -78,6 +78,7 @@ def test_dynamic_guidance_runs_caches_isolates_and_respects_flags(
     wt_home.mkdir()
     monkeypatch.setenv("COPILOT_HOME", str(copilot))
     monkeypatch.setenv("AGENT_WORKTREES_HOME", str(wt_home))
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
     monkeypatch.delenv("AGENT_WORKTREES_DYNAMIC_GUIDANCE_CACHE_TTL_S", raising=False)
     monkeypatch.delenv("AGENT_WORKTREES_DYNAMIC_GUIDANCE_REFRESH", raising=False)
 
@@ -87,6 +88,7 @@ def test_dynamic_guidance_runs_caches_isolates_and_respects_flags(
                 "enabledPlugins": {
                     "agent-codespaces@copilot-extensions": True,
                     "context-handoff@copilot-extensions": True,
+                    "agent-dispatch@copilot-extensions": True,
                     "agent-ssh@copilot-extensions": True,
                     "ai-attribution@copilot-extensions": True,
                     "agent-index@copilot-extensions": False,
@@ -98,16 +100,19 @@ def test_dynamic_guidance_runs_caches_isolates_and_respects_flags(
 
     c_cs = tmp_path / "count-codespaces.txt"
     c_ch = tmp_path / "count-handoff.txt"
+    c_dispatch = tmp_path / "count-dispatch.txt"
     c_ssh = tmp_path / "count-ssh.txt"
     c_idx = tmp_path / "count-index.txt"
     c_attr = tmp_path / "count-attr.txt"
     _make_dynamic_plugin(plugins_root, "agent-codespaces", counter_file=c_cs)
     _make_dynamic_plugin(plugins_root, "context-handoff", counter_file=c_ch)
+    _make_dynamic_plugin(plugins_root, "agent-dispatch", counter_file=c_dispatch)
     _make_dynamic_plugin(plugins_root, "agent-ssh", counter_file=c_ssh, has_own_hook=True)
     _make_dynamic_plugin(plugins_root, "agent-index", counter_file=c_idx)
     _make_dynamic_plugin(plugins_root, "ai-attribution", counter_file=c_attr, crash=True)
 
-    # First session: cache miss for agent-codespaces, fresh run for context-handoff,
+    # An older handoff payload can still contain a writer. Never launch it.
+    # First session: cache miss for agent-codespaces, fresh run for agent-dispatch,
     # agent-ssh skipped (has own hook), agent-index skipped (disabled), ai-attribution isolated failure.
     first = mod.materialize_dynamic_session_guidance(
         {"sessionId": "sess-one", "cwd": str(tmp_path / "repo-a")},
@@ -116,17 +121,19 @@ def test_dynamic_guidance_runs_caches_isolates_and_respects_flags(
     )
     assert first is not None
     assert first.cache_hits == ()
-    assert set(first.executed) == {"agent-codespaces", "context-handoff"}
+    assert set(first.executed) == {"agent-codespaces", "agent-dispatch"}
     assert "agent-ssh" in first.skipped
     assert "agent-index" in first.skipped
     assert first.failed == ("ai-attribution",)
     assert c_cs.read_text(encoding="utf-8") == "1"
-    assert c_ch.read_text(encoding="utf-8") == "1"
+    assert c_dispatch.read_text(encoding="utf-8") == "1"
+    assert not c_ch.exists()
+    assert not (copilot / "session-state" / "sess-one" / "instructions" / "context-handoff").exists()
     assert not c_ssh.exists()
     assert not c_idx.exists()
 
     # Second session in same cwd: agent-codespaces served from cache (0 subprocesses!),
-    # while non-cacheable context-handoff runs fresh.
+    # while non-cacheable agent-dispatch runs fresh.
     second = mod.materialize_dynamic_session_guidance(
         {"sessionId": "sess-two", "cwd": str(tmp_path / "repo-a")},
         home=home,
@@ -134,9 +141,9 @@ def test_dynamic_guidance_runs_caches_isolates_and_respects_flags(
     )
     assert second is not None
     assert second.cache_hits == ("agent-codespaces",)
-    assert second.executed == ("context-handoff",)
+    assert second.executed == ("agent-dispatch",)
     assert c_cs.read_text(encoding="utf-8") == "1"
-    assert c_ch.read_text(encoding="utf-8") == "2"
+    assert c_dispatch.read_text(encoding="utf-8") == "2"
     cached_out = (
         copilot
         / "session-state"
@@ -169,6 +176,8 @@ def test_dynamic_guidance_runs_caches_isolates_and_respects_flags(
     )
     assert fourth is not None
     assert fourth.cache_hits == ("agent-codespaces",)
+    assert not c_ch.exists()
+    assert c_dispatch.read_text(encoding="utf-8") == "4"
     assert c_cs.read_text(encoding="utf-8") == "2"
     refreshed_out = (
         home
