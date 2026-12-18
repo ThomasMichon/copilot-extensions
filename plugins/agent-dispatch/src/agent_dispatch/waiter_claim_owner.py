@@ -7,7 +7,7 @@ import re
 import shlex
 import shutil
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Protocol
 
 from . import remote_dispatch
 from .procutil import run_agent_worktrees_capture, run_ssh_capture
@@ -41,6 +41,14 @@ class ClaimEvidence:
     record_nonce: str
     claim_nonce: str
     state: str
+
+
+class WaiterClaimProvider(Protocol):
+    def observe(self, host: str, owner: ClaimOwner, ref: str) -> ClaimEvidence: ...
+
+    def settle(
+        self, host: str, owner: ClaimOwner, ref: str, expected: ClaimEvidence,
+    ) -> None: ...
 
 
 class WorktreesWaiterClaims:

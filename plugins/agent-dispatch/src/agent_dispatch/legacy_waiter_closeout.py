@@ -8,11 +8,11 @@ import re
 import sqlite3
 from collections.abc import Callable
 from dataclasses import asdict, replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from .queue_records import SpawnState, Status, TaskError
 from .queue_task_recovery import _captured, _encoded, reconciliation_revision
-from .waiter_claim_owner import HELD, ClaimEvidence, ClaimOwner, WorktreesWaiterClaims
+from .waiter_claim_owner import HELD, ClaimEvidence, ClaimOwner, WaiterClaimProvider
 from .wake_recovery_target import HISTORY_LIMIT
 
 if TYPE_CHECKING:
@@ -124,14 +124,14 @@ def _revision(snapshot: dict[str, Any], evidence: ClaimEvidence) -> str:
 
 
 def _read_receipt(conn: sqlite3.Connection, task_id: str, generation: int) -> sqlite3.Row | None:
-    return conn.execute(
+    return cast(sqlite3.Row | None, conn.execute(
         "SELECT * FROM legacy_waiter_closeouts WHERE task_id=? AND waiter_generation=?",
         (task_id, generation),
-    ).fetchone()
+    ).fetchone())
 
 
 def _readback(
-    row: sqlite3.Row, basis: dict[str, Any], owner: ClaimOwner, claims: WorktreesWaiterClaims,
+    row: sqlite3.Row, basis: dict[str, Any], owner: ClaimOwner, claims: WaiterClaimProvider,
 ) -> dict[str, Any]:
     expected = ClaimEvidence(**basis["claim"])
     owner_state = "unconfirmed"
@@ -156,7 +156,7 @@ def _readback(
 
 def inspect(
     queue: TaskQueue, task_id: str, generation: int, owner_ref: str,
-    *, claims: WorktreesWaiterClaims,
+    *, claims: WaiterClaimProvider,
 ) -> dict[str, Any]:
     owner = _selector(task_id, generation, owner_ref)
     with queue._connect() as conn:
@@ -191,7 +191,7 @@ def inspect(
 def attest(
     queue: TaskQueue, task_id: str, generation: int, *, owner_ref: str, queue_identity: str,
     expected_revision: str, actor: str, reason: str, operator_attestation: bool,
-    claims: WorktreesWaiterClaims,
+    claims: WaiterClaimProvider,
 ) -> dict[str, Any]:
     owner = _selector(task_id, generation, owner_ref)
     if (
@@ -265,7 +265,7 @@ def _record_result(
 
 
 def drain_one(
-    queue: TaskQueue, claims: WorktreesWaiterClaims, *, check_current: Callable[[], bool],
+    queue: TaskQueue, claims: WaiterClaimProvider, *, check_current: Callable[[], bool],
 ) -> bool:
     """Consume one admission at most once. Never dequeue an uncertain attempt again."""
     with queue._connect() as conn:

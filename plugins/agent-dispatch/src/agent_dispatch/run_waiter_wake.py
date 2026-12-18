@@ -7,9 +7,10 @@ import logging
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
-from .queue import TaskError, TaskQueue
+from .queue import TaskQueue
 from .coordinator_execution_wakes import deliver_execution_wake
 from .queue_execution_custody import ExecutionSendUnresolved, PoolLaneUnavailable
+from .queue_records import TaskError
 from .queue_run_waiter_transition_cleanup import CLAIM_RELEASE_SENDER
 
 if TYPE_CHECKING:
