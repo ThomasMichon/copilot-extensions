@@ -773,26 +773,12 @@ def _cmd_cutover(
                 file=sys.stderr,
             )
 
-        from .publication_lease import LeaseCoordinatedRouting, ordinary_selection_matches
-
-        def _verify_ordinary_selected() -> Path:
-            matched, effective = ordinary_selection_matches(policy_root, __version__)
-            if not matched:
-                raise RuntimeError(
-                    f"coordinator version {__version__!r} is no longer selected "
-                    f"(selected={effective!r}); refusing route publication"
-                )
-            return policy_root
-
+        from .publication_lease import ordinary_coordinated_routing
         orch = CutoverOrchestrator(
-            captured_routing_dir,
-            bind=routing_bind,
-            version=__version__,
-            spawn_passive=spawn_passive,
-            health_check=health_check,
-            make_client=make_client,
-            pick_free_port=pick_free_port,
-            routing_mod=LeaseCoordinatedRouting(routing, _verify_ordinary_selected),
+            captured_routing_dir, bind=routing_bind, version=__version__,
+            spawn_passive=spawn_passive, health_check=health_check,
+            make_client=make_client, pick_free_port=pick_free_port,
+            routing_mod=ordinary_coordinated_routing(routing, policy_root, __version__),
         )
         result = orch.run(
             health_timeout=args.health_timeout,

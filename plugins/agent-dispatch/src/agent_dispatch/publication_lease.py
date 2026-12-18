@@ -56,6 +56,20 @@ class LeaseCoordinatedRouting:
             return self._wrapped.publish_active_with_previous_guarded(*args, **kwargs)
 
 
+def ordinary_coordinated_routing(wrapped: Any, install_root: Path, version: str) -> LeaseCoordinatedRouting:
+    """Wrap *wrapped* so ordinary deploy/cutover checks canonical selection under the lease."""
+    def _verify() -> Path:
+        matched, effective = ordinary_selection_matches(install_root, version)
+        if not matched:
+            raise RuntimeError(
+                f"coordinator version {version!r} is no longer selected "
+                f"(selected={effective!r}); refusing route publication"
+            )
+        return install_root
+
+    return LeaseCoordinatedRouting(wrapped, _verify)
+
+
 def _normalized_version(value: str) -> str:
     """Normalize PEP 440 prerelease separators while keeping local suffixes exact."""
     import re
