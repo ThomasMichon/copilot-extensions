@@ -1226,6 +1226,9 @@ async def prepare_command_launch(target: SpawnTarget) -> tuple[list[str], dict[s
     copilot_args = list(target.copilot_args)
     env.pop(_CONTAINERS_POLICY_CONTEXT_ENV, None)
     env.pop(_CONTAINERS_EXEC_SUBDIR_ENV, None)
+    if _is_agent_containers_target(target):
+        from ._container_provider_env import apply_container_provider_env
+        apply_container_provider_env(target.venue, env)
     if _is_agent_containers_target(target) and _declares_driver_exec_policy(target):
         from .portable_policy import selected_context
         from .venue_plugins import prepare_driver_exec_plugins

@@ -469,11 +469,29 @@ def _is_trusted_driver_exec_venue(venue: Any) -> bool:
     return True
 
 
+def _candidate_repo_info(candidate: SpawnTarget) -> tuple[bool, str | None]:
+    """Return ``(handled, repo)`` when *candidate* already carries its trust/repo outcome."""
+    for meta in (candidate.container, candidate.venue):
+        if not isinstance(meta, dict):
+            continue
+        if (
+            meta.get("security_profile") == "restricted"
+            or meta.get("effective_security_profile") == "restricted"
+        ):
+            return True, None
+        repo = meta.get("repo")
+        if isinstance(repo, str) and repo.strip():
+            return True, repo.strip()
+    return False, None
+
+
 async def resolve_namespace_with_plugins(
     owner: AgentResolver, resolver: NamespaceResolver, name: str, *,
     repo: str | None = None, repo_remote: str | None = None,
 ) -> SpawnTarget:
     """Revalidate before plugin staging and before publishing the final target."""
+    import inspect
+
     from .admin_resolver import AdminResolver
 
     if isinstance(resolver, AdminResolver):
@@ -484,11 +502,25 @@ async def resolve_namespace_with_plugins(
         resolver, name, extra_plugins=[], repo=repo, repo_remote=repo_remote,
     )
     await require_target_hosting(candidate)
-    extra = await owner._related_plugins_for(resolver, name)
-    target = await owner._call_resolver(
-        resolver, name, extra_plugins=extra, repo=repo, repo_remote=repo_remote,
-    )
-    await require_target_hosting(target)
+    handled, candidate_repo = _candidate_repo_info(candidate)
+    if handled:
+        extra = []
+        if candidate_repo:
+            try:
+                from .related_plugins import related_plugins_for_repo
+                extra = related_plugins_for_repo(candidate_repo)
+            except Exception:  # pragma: no cover - defensive
+                extra = []
+    else:
+        extra = await owner._related_plugins_for(resolver, name)
+    accepts_extra = "extra_plugins" in inspect.signature(resolver.resolve).parameters
+    if extra and accepts_extra:
+        target = await owner._call_resolver(
+            resolver, name, extra_plugins=extra, repo=repo, repo_remote=repo_remote,
+        )
+        await require_target_hosting(target)
+    else:
+        target = candidate
     metadata = target.codespace or target.container
     if metadata is None and _is_trusted_driver_exec_venue(target.venue):
         metadata = target.venue

@@ -334,6 +334,8 @@ def build_venue_transport(session_id: str, metadata: Mapping[str, Any]) -> Venue
     merged_env.pop(_CONTAINERS_EXEC_SUBDIR_ENV, None)
     driver_exec_target: SpawnTarget | None = None
     if target.spawn_command and _is_agent_containers_target(target):
+        from .._container_provider_env import apply_container_provider_env
+        apply_container_provider_env(target.venue, merged_env)
         extra_args = _extra_copilot_args(target, metadata)
         if extra_args:
             merged_env[_CONTAINERS_COPILOT_ARGS_ENV] = json.dumps(extra_args)
