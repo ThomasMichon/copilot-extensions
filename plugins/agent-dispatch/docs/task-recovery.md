@@ -221,7 +221,10 @@ any refusal reasons without interpreting the recorded send state as a qualified
 receipt. With a
 retained original `run --detach` JSON result, the CLI sends only its task,
 waiter, and claim identity fields. Dispatch compares them to its retired
-waiter record. A matching PID does not verify the process incarnation;
+waiter record. `retained_waiter_fields_match` reports agreement with Dispatch's
+record, not validation of the supplied project, record nonce, or claim nonce
+by their workspace owner. `original_claim_binding` is always `unverified`.
+A matching PID does not verify the process incarnation;
 the launch result does not carry the process start token. Omit the receipt to
 see the retained evidence without claiming a match. Do not reconstruct a
 launch receipt from a current Worktrees claim.

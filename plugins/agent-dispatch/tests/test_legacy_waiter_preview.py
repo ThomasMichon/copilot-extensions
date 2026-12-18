@@ -83,7 +83,8 @@ def test_preview_matches_only_historical_evidence_and_never_mutates(
         response = client.post(route, json=body, headers=_auth(CONTROL_TOKEN))
         assert response.status_code == 200, response.text
         matched = response.json()
-        assert matched["original_receipt_matches"]
+        assert matched["retained_waiter_fields_match"]
+        assert matched["original_claim_binding"] == "unverified"
         assert matched["execution_custody"] == "not_recorded"
         assert matched["process_evidence"] == (
             "pid_matches_incarnation_unverified" if armed else "never_armed"
@@ -101,7 +102,8 @@ def test_preview_matches_only_historical_evidence_and_never_mutates(
                 route, json={"owner_ref": owner, "original": receipt},
                 headers=_auth(CONTROL_TOKEN),
             ).json()
-            assert not refused["original_receipt_matches"] and refused["dispatch_refusals"]
+            assert not refused["retained_waiter_fields_match"] and refused["dispatch_refusals"]
+            assert refused["original_claim_binding"] == "unverified"
             assert refused["process_evidence"] == "unavailable"
     assert _state(queue, task) == before
 

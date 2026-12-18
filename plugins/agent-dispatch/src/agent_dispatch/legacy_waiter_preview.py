@@ -188,7 +188,8 @@ def preview(
         "task_id": task_id, "task_status": task.status,
         "waiter_generation": generation, "waiter_state": waiter["state"] if waiter else None,
         "owner_ref": owner_ref, "claim_ref": waiter_claim_key(task_id, generation),
-        "original_receipt_matches": matches,
+        "retained_waiter_fields_match": matches,
+        "original_claim_binding": "unverified",
         "process_evidence": process_evidence,
         "execution_custody": "recorded_unverified" if has_custody else "not_recorded",
         "wake_history": [
