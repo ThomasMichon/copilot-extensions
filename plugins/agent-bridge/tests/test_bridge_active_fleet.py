@@ -201,6 +201,7 @@ async def test_active_fleet_preserves_observed_mux_and_explains_unconfirmed_cand
     assert result["unlisted_live"] == [{
         "diagnostic": "unlisted-live", "host": "host-a", "project": "demo",
         "handle": "workspace-a", "worktree_id": "workspace-a",
+        "hosting": "mux",
         "activity_reason": "native_process_unconfirmed",
     }]
 

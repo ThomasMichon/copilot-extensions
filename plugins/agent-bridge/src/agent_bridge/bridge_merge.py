@@ -146,7 +146,7 @@ def merge_rows(rows: list[dict[str, Any]]) -> tuple[dict[str, Any], bool]:
                 row.get("activity_reason") for row in matching if row.get("active") is False
             ), "process-exited") if confirmed is False
             else "native_activity_conflict" if conflicted
-            else "native_identity_unconfirmed" if ambiguous
+            else "native_identity_unconfirmed" if ambiguous or native is None
             else next(iter(unknown_reasons), "native_process_unconfirmed")
         )
     routes = []

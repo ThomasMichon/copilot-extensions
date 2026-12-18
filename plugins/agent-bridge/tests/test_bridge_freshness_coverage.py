@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Any
@@ -119,6 +120,62 @@ async def test_advisory_alias_cannot_degrade_a_local_authority_then_it_expires(
     assert expired["completeness"] == "complete"
     assert expired["diagnostic"] == "local_cache_stale"
     assert expired["legacy_diagnostic"] == "local_cache_incomplete"
+
+
+@pytest.mark.asyncio
+async def test_registered_inventory_only_sources_do_not_gate_negotiated_coverage(
+    metadata_boundary: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bound = metadata_boundary
+    state = bound.request.app.state
+    resolver = state.resolver
+    resolver._local_machine = SimpleNamespace(key=bound.entry.machine)
+    authority = resolver.agents["example"]
+    authority.worktree_discovery, authority.host, authority.provider = True, None, None
+    cached_source = "inventory:local-checkout"
+    missing_source = "inventory:not-published"
+    resolver.inventory_sources = {
+        cached_source: SimpleNamespace(**{**vars(authority), "project": "local-checkout"}),
+        missing_source: SimpleNamespace(**{**vars(authority), "project": "not-published"}),
+    }
+    cache = state.worktree_discovery_cache
+    owner = cache._refresh
+    owner.bind(("registered sources",), ["example", cached_source, missing_source], available=True)
+    cache._cache = {
+        "example": [bound.entry],
+        cached_source: [replace(
+            bound.entry, id="cached-advisory", path=bound.entry.path + "-local",
+            last_session_id="native-advisory", session_count=1, session_lock_live=False,
+        )],
+    }
+    owner.published(owner.epoch, {
+        "example": None, cached_source: None, missing_source: "source-degraded",
+    })
+    warmed: list[set[str]] = []
+    monkeypatch.setattr(cache, "warm_local_if_stale", warmed.append)
+
+    peer = await inventory(bound.request, local_only=True)
+    assert "cached-advisory" in {row["worktree_id"] for row in peer["bridges"]}
+    evidence = peer["sources"]["worktrees"]
+    assert evidence["diagnostic"] is None
+    assert evidence["sources"][missing_source]["authoritative"] is False
+    assert evidence["sources"][missing_source]["legacy_counted"] is True
+    assert peer["complete_authoritative"] is True
+    assert peer["complete_strict"] is False
+    assert warmed == [{"example", cached_source, missing_source}]
+    with pytest.raises(BridgeSelectionError) as refused:
+        select_bridge(peer, "not-observed")
+    assert refused.value.status == 503
+
+    async def remote(_host: str) -> dict[str, Any]:
+        return peer
+
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(
+        resolver=SimpleNamespace(_local_machine=None),
+        remote_operations=SimpleNamespace(bridge_inventory=remote),
+    )))
+    assert (await fleet_inventory(request, ["host"], coverage=True))["complete"]
+    assert not (await fleet_inventory(request, ["host"]))["complete"]
 
 
 @pytest.mark.parametrize("old_result", [
