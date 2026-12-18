@@ -1,10 +1,9 @@
 ---
 name: managing-artifacts
 description: >
-  Classifies agent-created artifacts and resolves their placement, custody and
-  closeout. Use when saving test/spike output, staging files, retaining plans or
-  agendas, publishing knowledge, delivering reports or mockups, choosing scratch
-  versus reusable caches, or preparing artifact cleanup.
+  Choose storage, stage and deliver a report or mockup, publish knowledge,
+  or reconcile artifact custody and cleanup.
+  Trigger phrases include: - 'OneDrive artifact' - 'save this report' - 'stage a deliverable' - 'artifact cleanup'
 ---
 
 # Managing artifacts
@@ -13,12 +12,16 @@ Read the [artifact lifecycle guide](../../docs/artifact-lifecycle.md) for the
 current task. It is the single guide for classification, configurable defaults,
 custody/disposition, user-delivery receipts and finalization versus cleanup.
 
-1. Classify the output before writing; honor explicit destinations and the
-   existing knowledge/machine/storage owner.
-2. Resolve a supported location and register custody through its existing owner;
-   disclose missing enforcement rather than inventing a claim or path.
-3. Perform only the authorized write/delivery/disposition, verify its actual
-   outcome and retain the appropriate history.
+1. Identify who needs the result, in which sessions and on which machines.
+   Resolve the owner's effective preferences before using a generic default.
+   Honor supported explicit destinations. Never duplicate into a second home
+   for convenience or put private state in a shared harness.
+2. Confirm account, authorized provider, content scope and retention.
+   Register custody through the existing owner; disclose missing enforcement
+   rather than inventing a claim or path.
+3. For user output, [stage, deliver and verify](../../docs/artifact-lifecycle.md#stage-deliver-verify).
+   A staged file is not a receipt. Report the strongest result actually
+   verified and any unresolved sync requirement.
 4. Keep physical cleanup separate from logical completion. Existing scope and
    owner/retention/live-use checks still govern any removal.
 
