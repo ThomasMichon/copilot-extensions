@@ -20,7 +20,8 @@ PUBLIC = "<!-- agent-worktrees:source codename=blue-gear-1234 -->"
 @pytest.fixture
 def checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _FakeDriver:
     driver = _FakeDriver("gitea")
-    _isolate_env(tmp_path, monkeypatch, {"gitea": driver})
+    _isolate_env(tmp_path, monkeypatch, {"gitea": driver, "github": driver})
+    monkeypatch.setattr(driver, "is_private_repository", lambda repo, **kw: repo == "org/app", raising=False)
     root = tmp_path / "checkout"
     (root / ".git").mkdir(parents=True)
     (root / ".git/config").write_text('[remote "origin"]\nurl = https://gitea.example.test/org/app.git\n')
@@ -56,7 +57,7 @@ def _prepare(monkeypatch: pytest.MonkeyPatch, marker: str) -> None:
             "version": 1, "attributed": True, "marker": marker,
         }))
 
-    monkeypatch.setattr(create_attribution, "run_command", run)
+    monkeypatch.setattr(create_attribution, "run_observation_command", run)
 
 
 def test_create_stamps_before_provider_write_and_key_replay(
@@ -109,3 +110,29 @@ def test_disabled_policy_needs_no_source_peer(checkout: _FakeDriver, tmp_path: P
     (tmp_path / "home/.app/config.yaml").write_text("pr:\n  source_attribution: false\n")
     assert cli.main(["create", "--title", "Change", "--body", "Original", "--json"]) == 0
     assert [call["body"] for op, call in checkout.calls if op == "create_pull"] == ["Original"]
+
+
+@pytest.mark.parametrize("host,provider", [("github.com", "github"), ("forge.example.test", "gitea")])
+def test_registered_destination_inherits_global_policy(
+    checkout: _FakeDriver, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, host: str, provider: str,
+) -> None:
+    home = tmp_path / "home"
+    url = f"https://{host}/org/app.git"
+    Path(".git/config").write_text(f'[remote "origin"]\nurl = {url}\n')
+    (home / ".app/config.yaml").write_text("{}")
+    (home / ".agent-worktrees/repos.yaml").write_text(f"repos:\n  app:\n    remote: {url}\n")
+    (home / ".agent-worktrees/config.yaml").write_text(
+        f"pr:\n  provider: {provider}\n  api_base: https://{host}\n  source_attribution: true\n",
+    )
+    monkeypatch.setattr(standalone_create_merge, "_effective_push_urls", lambda _, **kw: [url])
+    _prepare(monkeypatch, RAW)
+    assert cli.main(["create", "--title", "Change", "--json"]) == 0
+    assert [call["body"] for op, call in checkout.calls if op == "create_pull"] == [RAW + "\n"]
+
+
+def test_private_policy_does_not_authorize_public_destination(
+    checkout: _FakeDriver, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(checkout, "is_private_repository", lambda *a, **kw: False)
+    monkeypatch.setattr(standalone_create_merge, "git_push_branch", lambda *a, **kw: pytest.fail("pushed"))
+    assert cli.main(["create", "--title", "Change", "--json"]) == 2

@@ -652,7 +652,7 @@ def run_create(
                 eff_body = attributed_body(
                     args, config, cwd=cwd, worktree_id=worktree_id, head=source_head_sha,
                     body=eff_body, existing=existing_pr,
-                    peer_prefix=peer_prefix,
+                    peer_prefix=peer_prefix, driver=driver,
                 )
             except (ValueError, RuntimeError, OSError):
                 if ledger is not None:

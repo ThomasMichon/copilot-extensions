@@ -117,6 +117,8 @@ def update(provider: Any, repo: str, number: int, *,
         if description is not None:
             from .. import auto_attribution
 
+            # Only the verified base repository describes the publication audience.
+            private = initial["base"]["repo"].get("private")
             sanitized_cur, eff_fb = auto_attribution.prepare_native_metadata_current_and_fallback(
                 initial.get("body") or "",
                 description,
@@ -127,10 +129,13 @@ def update(provider: Any, repo: str, number: int, *,
                 fallback_marker=fallback_marker,
                 attribution_override=attribution_override,
                 config=policy_config,
+                visibility="internal" if private is True else "public" if private is False else None,
             )
             desired["description"] = restore_or_preserve_description(
                 sanitized_cur, description, fallback_marker=eff_fb
             )
+            if private is False and "worktree=" in (marker_snapshot(desired["description"])[1]):
+                raise ProviderError("Cannot publish private source attribution to a public Gitea repository")
     except _FAILURES as exc:
         result["error"] = str(exc)
         return result
@@ -146,6 +151,8 @@ def update(provider: Any, repo: str, number: int, *,
                 _title_safe(before["title"], value, before["draft"], wip_title_prefixes)
             elif marker_snapshot(before.get("body") or "") != marker_snapshot(initial.get("body") or ""):
                 raise ProviderError("Original source attribution changed; reconcile before updating")
+            elif before["base"]["repo"].get("private") is not initial["base"]["repo"].get("private"):
+                raise ProviderError("Gitea destination visibility changed; reconcile before updating")
             if before.get(field) == value:
                 actions[key] = {"status": "confirmed", "changed": False}
                 continue

@@ -223,12 +223,16 @@ require that peer.
 
 For closed systems using `pr.source_attribution: true`, the opening body
 must carry a plaintext worktree, machine and opening commit, plus session
-when available. Native creation requires a matching registered destination,
+when available. Native private creation requires a matching registered
+destination, positive repository privacy evidence from GitHub or Gitea,
 managed source and verified checkout head; `--no-attribution` is not a
 substitute. A reused PR keeps its original marker. If the source cannot be
 verified, reconcile through its owner or use the explicitly bound
 `--worktrees-command` route, including for delegated `--head` creation.
 Never infer the source from branch text or copy raw markers across hosts.
+Worktrees-backed Gitea description updates use the verified base repository's
+visibility to preserve a permitted opening marker, not the editor's identity
+or a fork's visibility. A visibility change during the edit requires reconciliation.
 
 ```text
 agent-pull-requests create --repo <owner/repo> --head <branch> [--base <branch>] --title <t> [--body <b>] [--draft] [--claimant-dir <abs-path>] [--json]

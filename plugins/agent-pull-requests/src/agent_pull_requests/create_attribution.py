@@ -9,10 +9,12 @@ import subprocess
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
-from .native_command import run_command
+from .native_command import run_observation_command
+from .protocol_base import PRProtocolDriver
 from .repo_config import ResolvedRepoConfig, _find_git_root, _read_git_origin_url, parse_remote_slug_and_protocol
-from .standalone_worktree import find_local_worktree_record
+from .standalone_worktree import canonical_provider_authority, find_local_worktree_record
 from .worktree_author import resolve_worktrees_prefix
 
 _RAW = re.compile(
@@ -29,7 +31,7 @@ _PUBLIC = re.compile(
 def attributed_body(
     args: argparse.Namespace, config: ResolvedRepoConfig, *, cwd: Path,
     worktree_id: str | None, head: str, body: str, existing: dict[str, Any] | None,
-    peer_prefix: Callable[[], list[str]] | None,
+    peer_prefix: Callable[[], list[str]] | None, driver: PRProtocolDriver,
 ) -> str:
     mode = config.source_attribution
     if mode is False:
@@ -50,11 +52,18 @@ def attributed_body(
     if mode is True:
         # A provider override or a same-slug checkout on another host is not
         # permission to send a private marker there.
-        slug, protocol, api = parse_remote_slug_and_protocol(_read_git_origin_url(root))
-        if (config.source not in {"project", "inrepo-committed"}
+        host = urlsplit(config.api_base).hostname
+        hosts = frozenset({host}) if host and config.protocol == "gitea" else frozenset()
+        slug, protocol, api = parse_remote_slug_and_protocol(_read_git_origin_url(root), gitea_hosts=hosts)
+        if (config.source not in {"project", "inrepo-committed", "global"}
                 or not config.project or not slug or slug.casefold() != config.repo.casefold()
-                or protocol != config.protocol or not api or api.rstrip("/") != config.api_base.rstrip("/")):
+                or protocol != config.protocol
+                or canonical_provider_authority(protocol, api)
+                != canonical_provider_authority(config.protocol, config.api_base)):
             raise ValueError("private attribution needs a matching registered destination; use --worktrees-command")
+        private = getattr(driver, "is_private_repository", None)
+        if private is None or private(config.repo, config=config) is not True:
+            raise ValueError("private attribution needs affirmative destination visibility; use --worktrees-command")
 
     if existing is not None:
         # The opening head is immutable; do not restamp an existing PR as a new creation.
@@ -72,7 +81,7 @@ def attributed_body(
     if config.project:
         prefix.extend(["--project", config.project])
     try:
-        result = run_command([*prefix, "attribution-prepare", "--json"], cwd=root, timeout=30)
+        result = run_observation_command([*prefix, "attribution-prepare", "--json"], cwd=root, timeout=30)
         prepared = json.loads(result.stdout) if result.returncode == 0 else None
     except (subprocess.SubprocessError, ValueError, OSError) as exc:
         raise ValueError("unable to prepare source attribution; no PR was published") from exc

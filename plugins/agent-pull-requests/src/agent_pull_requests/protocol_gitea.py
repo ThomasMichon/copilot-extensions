@@ -185,6 +185,13 @@ class GiteaProtocolDriver:
         owner, name = parse_repo_slug(repo)
         return f"/repos/{quote(owner, safe='')}/{quote(name, safe='')}"
 
+    def is_private_repository(self, repo: str, *, config: ResolvedRepoConfig) -> bool:
+        status, data = self._request(
+            "GET", self._repo_path(repo), config=config, token=self._token(config, None), retries=2,
+        )
+        return (status == 200 and isinstance(data, dict) and data.get("private") is True
+                and str(data.get("full_name")).casefold() == repo.casefold())
+
     def _all_reviews(
         self, repo: str, number: int, *, config: ResolvedRepoConfig, token: ResolvedToken,
     ) -> list[dict[str, Any]]:
