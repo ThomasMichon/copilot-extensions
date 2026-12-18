@@ -62,8 +62,11 @@ agent-worktrees get pr-profile   # direct | pr-human-merge | pr-agent-merge | pr
 agent-pull-requests create --title "Concise PR title" --body-file <path> --json
 # (or: <repo> pull-requests create --title "..." --body-file <path> --json)
 
-# 3. Wait for review / CI transitions (run in background for long waits)
-agent-pull-requests wait --until any --timeout 0 --json
+# 3. Capture the baseline, then check for work already pending (see below)
+agent-pull-requests cursor
+agent-pull-requests status --threads --json
+# If waiting, run in a background shell that wakes this session on exit
+agent-pull-requests wait --since <cursor> --until any --timeout 600 --json
 
 # 4. Peek at live state or check status anytime (one-shot, non-blocking)
 agent-pull-requests status --json
@@ -81,6 +84,41 @@ agent-pull-requests merge --now --json  # pr-self-merge: direct merge once revie
 agent-pull-requests complete --json
 agent-worktrees finalize --json
 ```
+
+## Keep the next action covered
+
+**Do the work that is ready now.** Authors own the same PR through review,
+CI, real conflicts, replies, re-review, consent where applicable and verified
+merge. A push, approval or merge request is not landing. Respect holds and
+human gates. If closed unmerged, preserve the work and report the disposition;
+don't mark the change delivered.
+
+**Assigned reviewers** verify the candidate, post and confirm the verdict
+within their charter. Retain findings for replies and revisions. Never edit
+the author's branch, supply their consent or infer merge authority from review.
+A round-bound reviewer returns its result to the supervising owner as directed;
+that owner keeps follow-up coverage through landing or accepted transfer.
+Revisit changed evidence, not an identical verdict on a timer.
+
+1. For each PR, use the same target, provider and perspective for `cursor`,
+   `status` and `wait`. Use the last handled event's **opaque cursor**. If
+   none exists, capture one **before** reading live state, then handle anything
+   already actionable. Don't take a new baseline after a push and assume
+   nothing happened in between. A terminal result needs no new watch.
+2. Confirm the wait is running with a completion notification or consume its
+   immediate result. Cover the next relevant events, including closure.
+   For a durable callback use the existing owner's `watch subscribe` with
+   an authorized wake consumer and verify registration. Its default events
+   are merge and closure, **not** feedback. Use supported review, head,
+   thread or check transitions as needed; the flags differ from `wait`.
+   A status snapshot, subscriber ID alone or detached process without a
+   return route cannot wake you. Don't race an existing supervisor.
+3. On wake, reconcile the live head, threads, checks, holds and merge state
+   before acting. Re-arm after each nonterminal result, including a finite
+   timeout, within the owner's limits. On failed or uncertain registration,
+   reconcile before retrying; use bounded recovery or escalate with the PR,
+   cursor, owner and next action. Never silently drop coverage. Transfer
+   pending events and verify successor coverage before retiring owned watches.
 
 ## Command Reference
 

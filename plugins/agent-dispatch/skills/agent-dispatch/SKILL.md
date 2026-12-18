@@ -630,9 +630,17 @@ place before giving up and resuming anyway with an explicit "never resolved"
 message -- see the plugin README (**Hibernate the wait**).
 
 ```bash
-agent-dispatch run --resume <machine/worktree> --task <id> -- agent-worktrees pr-watch 42 # marketplace-isolation: allow agent-worktrees-management
-agent-dispatch run --detach --resume <machine/worktree> -- agent-worktrees pr-watch 42 # marketplace-isolation: allow agent-worktrees-management
+agent-dispatch run --resume <machine/worktree> --task <id> -- agent-pull-requests wait --repo <owner/repo> --number <n> --since <cursor> --until any --timeout 600 --json
+agent-dispatch run --detach --resume <machine/worktree> -- <blocking-event-command>
 ```
+
+Use the actual owner and the last handled cursor for that entity. Follow
+`agent-pull-requests:pull-requests` for PR event selection. For another
+dependency use its own event source. Confirm the waiter or supervisor owns
+delivery to the intended task before idling. `suspend --no-cooldown` needs
+another verified wake route; suspension itself is not a subscription.
+Respect supervisor-owned idle transitions instead of suspending twice.
+On wake, recheck the condition, act, then re-arm if still pending.
 
 Everything after `--` is the wait command. `--detach` runs it as a fully detached,
 cheap OS-level waiter (no agent, no tokens) so the expensive worker session can be
