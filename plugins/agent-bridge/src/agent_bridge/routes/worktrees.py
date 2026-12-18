@@ -227,7 +227,9 @@ class WorktreeDiscoveryCache:
         if self._resolver is not None:
             self.render_snapshot()
 
-    def warm_local_if_stale(self, names: Collection[str]) -> asyncio.Task[None] | None:
+    def warm_local_if_stale(
+        self, names: Collection[str], *, transport_free: bool = False,
+    ) -> asyncio.Task[None] | None:
         """Start a single-flight local-only background refresh without touching remotes."""
         resolver = self._resolver
         if resolver is None or not names:
@@ -243,6 +245,7 @@ class WorktreeDiscoveryCache:
         return self._refresh.ensure_local(
             lambda epoch: self._do_crawl(
                 resolver, classify=False, epoch=epoch, only_sources=scoped,
+                **({"transport_free": True} if transport_free else {}),
             ),
             scope=scoped,
         )
@@ -349,6 +352,7 @@ class WorktreeDiscoveryCache:
         self, resolver: AgentResolver | None, *, epoch: int,
         classify: bool = True, fresh: bool = False,
         only_sources: Collection[str] | None = None,
+        transport_free: bool = False,
     ) -> None:
         """Crawl all eligible agents concurrently (the actual work).
 
@@ -406,7 +410,11 @@ class WorktreeDiscoveryCache:
         order_token = _CRAWL_READ_ORDER.set(read_order)
         try:
             results = await asyncio.gather(
-                *(self._crawl_agent(name, cfg, resolver, epoch=epoch, classify=classify, **({"fresh": True} if fresh else {}))
+                *(self._crawl_agent(
+                    name, cfg, resolver, epoch=epoch, classify=classify,
+                    **({"fresh": True} if fresh else {}),
+                    **({"transport_free": True} if transport_free else {}),
+                )
                   for name, cfg in eligible),
                 return_exceptions=True,
             )
@@ -439,6 +447,7 @@ class WorktreeDiscoveryCache:
         epoch: int | None = None,
         classify: bool = True,
         fresh: bool = False,
+        transport_free: bool = False,
     ) -> list[_WorktreeEntry]:
         """List worktrees for a single agent via subprocess or SSH.
 
@@ -476,6 +485,10 @@ class WorktreeDiscoveryCache:
             else:
                 host = target.host or config.host
                 user = target.user or config.ssh_user
+        if transport_free and not is_local:
+            if (order := _CRAWL_READ_ORDER.get()) is not None:
+                order[agent_name] = self._refresh.next_read_order()
+            raise DiscoveryReadError("source-unavailable")
 
         inventory_only = agent_name in (getattr(resolver, "inventory_sources", None) or {})
         read_started = time.monotonic()

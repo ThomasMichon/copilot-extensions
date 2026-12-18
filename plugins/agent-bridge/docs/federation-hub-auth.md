@@ -58,4 +58,7 @@ connected scope starts incomplete until it supplies its first observation.
 An authenticated epoch change still withdraws the previous epoch's ownership.
 An older hub gets the legacy complete snapshot or existing state deltas for
 healthy collections; it never receives a partial replacement frame and
-cannot expose the new completeness indicators.
+cannot expose the new completeness indicators. During partial legacy
+publication, a bounded same-epoch set of observed removals is replayed on
+reconnect or queue overflow. A complete legacy snapshot reconciles any
+remaining removals.

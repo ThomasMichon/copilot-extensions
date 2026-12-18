@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from fastapi import FastAPI, HTTPException
 
-from agent_bridge import bridge_observations
+from agent_bridge.agent_registry import AgentConfig, AgentResolver
 from agent_bridge.federation_config import FederationSpokeConfig
 from agent_bridge.federation_spoke_runtime import FederationSpokeRuntime
 from agent_bridge.federation_store import FederationHubStore
@@ -19,7 +20,8 @@ from agent_bridge.federation_wire import (
     StateDeltaFrame,
     parse_wire_frame,
 )
-from agent_bridge.routes import worktree_refresh
+from agent_bridge.routes import worktree_refresh, worktrees
+from agent_bridge.routes.worktree_refresh import DiscoveryReadError
 
 
 @pytest.fixture
@@ -28,49 +30,82 @@ def snapshot_app(
 ) -> tuple[FastAPI, dict[str, Any]]:
     app = FastAPI()
     data: dict[str, Any] = {
-        "worktrees_complete": True, "sessions_available": True, "live_available": True, "rows": [],
+        "worktrees_complete": True, "sessions_available": True, "live_available": True,
+        "rows": [], "loopback_rows": [], "loopback_cold": False, "warm_calls": [],
+        "live_count": 5,
     }
     candidates = {
         f"local-{i}": SimpleNamespace(
-            name=f"local-{i}", host=None, provider=None, spawnable_as_target=True,
+            name=f"local-{i}", host="local" if i == 1 else None, provider=None,
+            spawnable_as_target=True, project="example", worktree_discovery=i <= 1,
         )
         for i in range(8)
     }
     candidates["remote"] = SimpleNamespace(
         name="remote", host="other.example.test", provider=None, spawnable_as_target=True,
+        project="foreign", worktree_discovery=True,
+    )
+    candidates["carrier"] = SimpleNamespace(
+        name="carrier", host="carrier.example.test", provider=None, spawnable_as_target=False,
+        project="example", worktree_discovery=True,
     )
     app.state.resolver = SimpleNamespace(
         agents=candidates,
+        _local_machine=SimpleNamespace(key="local"),
         _agent_to_dict=lambda config: {"name": config.name, "env": {"FIXTURE": "unused"}},
+        _is_local_loopback_agent=lambda cfg: cfg.host in {"local", "carrier.example.test"},
+        resolve=lambda name: SimpleNamespace(
+            host=candidates[name].host, execution_space_key=None,
+        ),
+        is_local_transport=lambda host, *, execution_space_key: host == "local",
     )
     monkeypatch.setattr(worktree_refresh, "worktree_sources", lambda resolver: candidates)
 
-    async def scoped(_request: Any, *, transport_free: bool) -> dict[str, Any]:
-        assert transport_free
-        if not data["worktrees_complete"]:
-            return {
-                "groups": {
-                    f"remote-{group}": [
-                        {"id": f"wt-{i}"} for i in range(group, 319, 6)
-                    ]
-                    for group in range(6)
-                },
-                "discovery": {
-                    "completeness": "incomplete", "freshness": "stale",
-                    "sources": {f"remote-{n}": {"completeness": "incomplete"} for n in range(6)},
-                },
-            }
-        return {
-            "groups": {"local-0": data["rows"], "remote": [{"id": "not-owned"}]},
-            "discovery": {
-                "completeness": "complete", "freshness": "fresh",
-                "sources": {
-                    "local-0": {"authoritative": True}, "remote": {"authoritative": False},
-                },
-            },
-        }
+    class LocalCache:
+        def warm_local_if_stale(
+            self, owners: set[str], *, transport_free: bool,
+        ) -> asyncio.Task[None] | None:
+            assert transport_free and owners == {"local-0", "local-1"}
+            data["warm_calls"].append(set(owners))
+            if not data["loopback_cold"]:
+                return None
 
-    monkeypatch.setattr(bridge_observations, "local_worktrees", scoped)
+            async def warm() -> None:
+                data["loopback_cold"] = False
+
+            return asyncio.create_task(warm())
+
+        def get_all(self) -> dict[str, Any]:
+            foreign = {
+                f"remote-{group}": [{"id": f"wt-{i}"} for i in range(group, 319, 6)]
+                for group in range(6)
+            }
+            return {
+                owner: [
+                    SimpleNamespace(
+                        id=row["id"], machine="local" if owner.startswith("local-") else "remote",
+                        to_dict=lambda row=row: dict(row),
+                    )
+                    for row in rows
+                ]
+                for owner, rows in {
+                    **foreign, "local-0": data["rows"], "local-1": data["loopback_rows"],
+                }.items()
+            }
+
+    def metadata() -> dict[str, Any]:
+        fresh = {"completeness": "complete", "freshness": "fresh"}
+        missing = {"completeness": "incomplete", "freshness": "stale"}
+        return {"sources": {
+            **{f"remote-{n}": missing for n in range(6)},
+            "carrier": missing,
+            "local-0": fresh if data["worktrees_complete"] else missing,
+            "local-1": missing if data["loopback_cold"] else fresh,
+        }}
+
+    cache = LocalCache()
+    monkeypatch.setattr(cache, "_refresh", SimpleNamespace(metadata=metadata), raising=False)
+    monkeypatch.setattr(worktrees, "cache_for_app", lambda _app: cache)
 
     @app.get("/api/v1/sessions")
     async def managed() -> dict[str, Any]:
@@ -82,7 +117,9 @@ def snapshot_app(
     async def live() -> dict[str, Any]:
         if not data["live_available"]:
             raise HTTPException(503)
-        return {"live_sessions": [{"session_id": f"live-{i}"} for i in range(5)]}
+        return {"live_sessions": [
+            {"session_id": f"live-{i}"} for i in range(data["live_count"])
+        ]}
 
     @app.get("/api/v1/worktrees")
     @app.get("/api/v1/agents")
@@ -121,6 +158,7 @@ async def test_partial_worktrees_dont_suppress_local_agents_or_registrations(
         "sessions": "complete", "live_sessions": "complete",
     }
     assert all("env" not in row for row in frame.agents)
+    assert "local-1" in {row["name"] for row in frame.agents}
 
 
 @pytest.mark.asyncio
@@ -149,6 +187,31 @@ async def test_unavailable_buckets_keep_last_good_state_until_authoritative_reco
     assert store.apply_snapshot(await runtime.collect_snapshot())
     assert not store.list_worktrees()
     assert store.list_spokes()[0]["collection_completeness"]["worktrees"] == "complete"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("loopback,cold", [(True, False), (True, True), (False, False)])
+async def test_loopback_warming_projects_and_deduplicates_only_native_owners(
+    snapshot_app: tuple[FastAPI, dict[str, Any]], loopback: bool, cold: bool,
+) -> None:
+    app, data = snapshot_app
+    if not loopback:
+        app.state.resolver.agents["local-1"].host = None
+    data.update(
+        loopback_cold=cold,
+        rows=[{"id": "same", "path": "/repo/same"}],
+        loopback_rows=[
+            {"id": "same", "path": "/repo/same"},
+            {"id": "loopback-only", "path": "/repo/loopback"},
+        ],
+    )
+    frame = await _runtime(app).collect_snapshot()
+    assert frame.completeness and frame.completeness.worktrees == "complete"
+    assert data["warm_calls"] == [{"local-0", "local-1"}]
+    assert not data["loopback_cold"]
+    assert {row["id"]: row["agent"] for row in frame.worktrees} == {
+        "same": "local-0", "loopback-only": "local-1",
+    }
 
 
 @pytest.mark.asyncio
@@ -193,3 +256,63 @@ async def test_legacy_hub_gets_safe_deltas_not_destructive_partial_snapshots(
         sent.append(frame)
     assert {frame.kind for frame in sent} == {"agent", "session", "live_session"}
     assert all(frame.action == "upsert" for frame in sent)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interruption", ["queue_overflow", "disconnect"])
+async def test_legacy_replays_unconfirmed_removal_with_a_different_collection_incomplete(
+    snapshot_app: tuple[FastAPI, dict[str, Any]], interruption: str,
+) -> None:
+    app, data = snapshot_app
+    data["worktrees_complete"] = False
+    runtime = _runtime(app)
+    store = FederationHubStore()
+    hello = runtime.client._build_hello().model_copy(update={"capabilities": {}})
+    ack = store.register_spoke(hello)
+
+    def apply_delivered() -> None:
+        while not runtime.client._outbound.empty():
+            frame = parse_wire_frame(runtime.client._outbound.get_nowait())
+            assert isinstance(frame, StateDeltaFrame)
+            assert store.apply_delta(frame)
+
+    await runtime._handle_connected(ack)
+    apply_delivered()
+    assert store.list_spokes()[0]["counts"]["live_sessions"] == 5
+
+    data["live_count"] = 4
+    original_queue = runtime.client._outbound
+    if interruption == "queue_overflow":
+        runtime.client._outbound = asyncio.Queue(maxsize=1)
+        runtime.client._outbound.put_nowait({"type": "sentinel"})
+    runtime._publish_collection_deltas(await runtime.collect_snapshot())
+    if interruption == "queue_overflow":
+        assert runtime.client.consume_overflow_flag()
+        runtime.client._outbound = original_queue
+    else:
+        runtime.client._clear_outbound()
+    assert store.list_spokes()[0]["counts"]["live_sessions"] == 5
+
+    await runtime._handle_connected(ack)
+    apply_delivered()
+    assert store.list_spokes()[0]["counts"]["live_sessions"] == 4
+
+
+@pytest.mark.asyncio
+async def test_transport_free_crawl_refuses_ssh_if_owner_changes_after_selection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def ssh(*args: Any, **kwargs: Any) -> Any:
+        pytest.fail("transport-free worktree observation attempted SSH")
+
+    monkeypatch.setattr(worktrees, "_run_ssh_ex", ssh)
+    cache = worktrees.WorktreeDiscoveryCache()
+    config = AgentConfig(name="formerly-local", project="example", host="other.example.test")
+    resolver = cast(AgentResolver, SimpleNamespace(
+        resolve=lambda name: SimpleNamespace(
+            host="other.example.test", user=None, execution_space_key=None,
+        ),
+        is_local_transport=lambda host, *, execution_space_key: False,
+    ))
+    with pytest.raises(DiscoveryReadError, match="source-unavailable"):
+        await cache._crawl_agent("formerly-local", config, resolver, transport_free=True)

@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 from contextlib import asynccontextmanager
+from importlib import import_module
 from pathlib import Path
 from typing import Any
 
@@ -576,9 +577,9 @@ async def test_replacement_startup_waits_for_initial_ownership_before_connecting
 @pytest.mark.asyncio
 async def test_disconnect_after_enqueue_still_replays_ending_session_and_ws_blocks_redirects() -> None:
     """Disconnect after enqueueing ending frames must replay on reconnect; WS must refuse redirects."""
-    from websockets.datastructures import Headers
-    from websockets.exceptions import InvalidStatus
-    from websockets.http11 import Response
+    Headers = import_module("websockets.datastructures").Headers
+    InvalidStatus = import_module("websockets.exceptions").InvalidStatus
+    Response = import_module("websockets.http11").Response
 
     live_log = EventLog(session_id="live-1", worktree_id="wt-live")
     app, data = _make_app(live_logs={"live-1": live_log})
