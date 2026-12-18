@@ -799,6 +799,25 @@ def _run(
         raise ApplicationCommandFailed(result.returncode)
 
 
+def _active_route_names_slot(root: Path, slot_name: str) -> bool:
+    """True (fail-closed) if ``active.json`` names *slot_name* or is unreadable."""
+    active_file = root / "active.json"
+    try:
+        info = active_file.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    if not stat.S_ISREG(info.st_mode) or active_file.is_symlink() or info.st_size > 262144:
+        return True
+    try:
+        data = json.loads(active_file.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return True
+    active = data.get("active") if isinstance(data, dict) else None
+    return isinstance(active, dict) and active.get("version") == slot_name
+
+
 def _rollback_failed_startup(
     _installer: ModuleType,
     error: Exception,
@@ -813,6 +832,8 @@ def _rollback_failed_startup(
     replacements: dict[Path, bytes],
     written: dict[Path, bytes],
     previous: dict[Path, bytes | None],
+    attempt_marker: Path,
+    attempt_token: bytes | None,
 ) -> None:
     """Restore previous verified selection when start definitely failed before cutover."""
     prior_selector = selector_before[selectors[0]]
@@ -821,12 +842,16 @@ def _rollback_failed_startup(
         or prior_selector is None
         or prior_selector != selector_before[selectors[1]]
         or prior_selector in selector_forms
+        or attempt_token is None
     ):
         return
     try:
         with runtime._publication_lease(root), publication.target_leases(root, list(replacements)):
             if (
-                _installer._read(selectors[0]) in selector_forms
+                _installer._read(attempt_marker) == attempt_token
+                and not (slot / "install-success.json").exists()
+                and not _active_route_names_slot(root, slot.name)
+                and _installer._read(selectors[0]) in selector_forms
                 and _installer._read(selectors[1]) == selector_before[selectors[1]]
                 and all(_installer._read(path) == content for path, content in written.items())
             ):
@@ -837,6 +862,7 @@ def _rollback_failed_startup(
                     else:
                         _installer._write(path, original)
                 _installer._write(selectors[0], prior_selector)
+                attempt_marker.unlink(missing_ok=True)
                 restored = prior_selector.decode("utf-8", errors="replace").strip()
                 raise _installer.ApplicationStartupRolledBack(slot, restored) from error
     except _installer.ApplicationStartupRolledBack:

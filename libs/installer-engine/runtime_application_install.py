@@ -797,6 +797,10 @@ def install(
             raise RuntimeError("application publication requires canonical completed construction")
         selector_content = (slot.name + "\n").encode("utf-8")
         selector_forms = (selector_content, (slot.name + "\r\n").encode("utf-8"))
+        attempt_marker = root / ".startup-attempt"
+        attempt_token = (
+            f"{slot.name}:{os.urandom(16).hex()}\n".encode("ascii") if start else None
+        )
         success_content = json.dumps({
             "state": "installed", "version": slot.name,
         }, sort_keys=True).encode("utf-8") + b"\n"
@@ -816,6 +820,8 @@ def install(
                 publication.publish_selectors(
                     root, slot.name, None, lambda home, version: None,
                 )
+                if attempt_token is not None:
+                    _write(attempt_marker, attempt_token)
                 if not start:
                     _write(root / "last-known-good", selector_content)
                     _write(slot / "install-success.json", success_content)
@@ -863,6 +869,8 @@ def install(
                     raise RuntimeError("application launcher changed before startup completion")
                 _write(root / "last-known-good", selector_content)
                 _write(slot / "install-success.json", success_content)
+                if attempt_token is not None and _read(attempt_marker) == attempt_token:
+                    attempt_marker.unlink(missing_ok=True)
         except BaseException as error:
             if not start_completed and isinstance(error, Exception):
                 _qualification()._rollback_failed_startup(
@@ -871,6 +879,7 @@ def install(
                     selectors=selectors, selector_before=selector_before,
                     selector_forms=selector_forms, replacements=replacements,
                     written=written, previous=previous,
+                    attempt_marker=attempt_marker, attempt_token=attempt_token,
                 )
             uncertain = ApplicationStartupUncertain(slot)
             if isinstance(error, Exception):

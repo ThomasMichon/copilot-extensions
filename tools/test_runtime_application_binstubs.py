@@ -3251,6 +3251,22 @@ def test_definite_pre_ready_startup_failure_rolls_back_upgrade_to_last_known_goo
     assert (root / "last-known-good").read_text().strip() == slot.name
     assert not (incoming / "install-success.json").exists()
 
+    # Overlapping startup attempt (newer .startup-attempt token or active.json for slot)
+    # must prevent the first installer from rolling back underneath the newer startup.
+    def failing_start_78_after_overlapping_attempt(
+        record: dict[str, Any], command: list[str], run_root: Path, run_slot: Path, *, timeout: float = 180,
+    ) -> None:
+        if command == record["start"]:
+            (run_root / ".startup-attempt").write_text(f"{run_slot.name}:newer-attempt\n", encoding="ascii")
+            raise qualification.ApplicationCommandFailed(installer.STARTUP_ROLLED_BACK_EXIT_CODE)
+        real_run(record, command, run_root, run_slot, timeout=timeout)
+
+    monkeypatch.setattr(installer, "_run", failing_start_78_after_overlapping_attempt)
+    with pytest.raises(installer.ApplicationStartupUncertain):
+        installer.install(incoming, stage=False, global_bin=root / "global")
+    assert (root / "current-version").read_text().strip() == incoming.name
+    assert (root / "last-known-good").read_text().strip() == slot.name
+
     # Generic exit code 1 (uncertain outcome) must still raise ApplicationStartupUncertain.
     def failing_start_1(
         record: dict[str, Any], command: list[str], run_root: Path, run_slot: Path, *, timeout: float = 180,
