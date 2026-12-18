@@ -105,7 +105,7 @@ def _run_relocated_mux_launch(req: Any, plan: Any, script: Path | str) -> int:
         )
         slot_id = getattr(req, "model_slot", None)
         if not resolved_copilot_args and slot_id:
-            slot = model_slots.resolve_slot(slot_id)
+            slot = model_slots.resolve_slot(slot_id, project=getattr(req, "project", None))
             if slot is not None:
                 resolved_copilot_args = slot.copilot_args()
     except ValueError as error:
