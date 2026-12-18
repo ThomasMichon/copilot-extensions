@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import yaml
 
@@ -40,12 +39,14 @@ def metadata_project(
 
     def lookup(anchor: Path) -> str | None:
         if require_unique:
-            return _reverse_lookup_project(anchor, absolute_only=absolute_only, require_unique=True)
+            from .project_anchor_lookup import unique_project_for_anchor
+
+            return unique_project_for_anchor(anchor, absolute_only=absolute_only)
         if absolute_only:
             return _reverse_lookup_project(anchor, absolute_only=True)
         return _reverse_lookup_project(anchor)
 
-    cwd = cwd if cwd is not None else cast(Callable[[], Path | None], _safe_cwd)()
+    cwd = cwd if cwd is not None else _safe_cwd()
     if cwd is None:
         return None
     for root in (cwd, *cwd.parents):

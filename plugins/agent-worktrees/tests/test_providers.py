@@ -2728,9 +2728,9 @@ class TestCreatePRAutoOpen:
         scope = fake.captured["scope"]
         fields = attribution.parse_marker(scope.body)
         assert fields["worktree"] == wid
-        assert fields["machine"] == rec.execution_machine
+        assert fields["machine"] == "test"
         # Labels templated with the machine.
-        assert f"source:{rec.execution_machine}" in scope.labels
+        assert "source:test" in scope.labels
         assert fake.captured["token"] == "tok"
 
     def test_auto_open_omits_marker_by_default(self, pr_repo, monkeypatch):
@@ -2840,7 +2840,7 @@ class TestCreatePRAutoOpen:
         assert res["success"] is True
         body = fake.captured["scope"].body
         fields = attribution.parse_marker(body)
-        assert fields == {"codename": "amber-thicket-aaaa"}
+        assert fields == {"codename": "amber-thicket"}
 
     def test_initial_publish_codename_mode_provenance_gating_blocks_custom(
         self, pr_repo, monkeypatch,

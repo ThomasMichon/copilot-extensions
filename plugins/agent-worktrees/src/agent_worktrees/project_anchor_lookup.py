@@ -2,55 +2,53 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
-if TYPE_CHECKING:
-    from .repos import ReposRegistry
+from yaml import YAMLError
 
 
-def project_for_anchor(
-    anchor: Path, *, read_projects: Callable[[], dict[str, Any]],
-    read_repos: Callable[[], ReposRegistry], platform: Callable[[], str],
-    normalize: Callable[[str], str], absolute_only: bool = False, require_unique: bool = False,
-) -> str | None:
-    """Resolve registered membership without importing a command dispatcher."""
-    target = normalize(str(anchor))
+def attribution_project(cwd: Path) -> str | None:
+    """A missing producer must not block publication with optional attribution."""
+    from .record_config import metadata_project
+
     try:
-        projects: dict[str, Any] = read_projects().get("projects", {})
-    except Exception:
-        if require_unique:
-            raise
-        projects = {}
+        return metadata_project(None, cwd=cwd, require_unique=True)
+    except (OSError, ValueError, RuntimeError, YAMLError):
+        return None
+
+
+def unique_project_for_anchor(anchor: Path, *, absolute_only: bool = False) -> str | None:
+    """Return no match only for absence, never ambiguity or conflicting ownership."""
+    from . import config as cfg, git_ops, registry_paths, repos
+    from .projects_registry import read_projects_registry
+
+    normalize = git_ops._normalize_wt_path
+    target = normalize(str(anchor))
+    projects: dict[str, Any] = read_projects_registry(
+        registry_paths.registry_path("projects.yaml", legacy_root=cfg.install_dir()), strict=True,
+    ).get("projects", {})
     matches: set[str] = set()
     for name, entry in projects.items():
         path = entry.get("anchor") if isinstance(entry, dict) else None
         if path and absolute_only and not Path(path).is_absolute():
             raise ValueError("resident project discovery requires an absolute registered anchor")
         if path and normalize(str(Path(path))) == target:
-            if not require_unique:
-                return name
             matches.add(name)
-    try:
-        registry = read_repos()
-        selected_platform = platform()
-        for name, entry in registry.repos.items():
-            path = entry.local_path(selected_platform)
-            if path and absolute_only and not Path(path).is_absolute():
-                raise ValueError("resident project discovery requires an absolute registered path")
-            registered = normalize(str(Path(path))) if path else None
-            adoption = projects.get(name)
-            legacy = adoption.get("anchor") if isinstance(adoption, dict) else None
-            if require_unique and registered and legacy and (
-                registered == target or name in matches
-            ) and registered != normalize(str(Path(legacy))):
-                return None
-            if registered == target:
-                if not require_unique:
-                    return name
-                matches.add(name)
-    except Exception:
-        if require_unique:
-            raise
-    return next(iter(matches)) if len(matches) == 1 else None
+    selected_platform = cfg.detect_platform()
+    for name, entry in repos.read_registry(strict=True).repos.items():
+        path = entry.local_path(selected_platform)
+        if path and absolute_only and not Path(path).is_absolute():
+            raise ValueError("resident project discovery requires an absolute registered path")
+        registered = normalize(str(Path(path))) if path else None
+        adoption = projects.get(name)
+        legacy = adoption.get("anchor") if isinstance(adoption, dict) else None
+        if registered and legacy and (registered == target or name in matches) and (
+            registered != normalize(str(Path(legacy)))
+        ):
+            raise ValueError("Project and repository registrations disagree on the source anchor")
+        if registered == target:
+            matches.add(name)
+    if len(matches) > 1:
+        raise ValueError("Multiple registrations own the source anchor")
+    return next(iter(matches), None)

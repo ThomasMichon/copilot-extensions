@@ -275,9 +275,9 @@ def _find_cwd_worktree(
     if active_cfg is not None:
         proj = active_cfg.repo_name or None
     else:
-        from .record_config import metadata_project
+        from .project_anchor_lookup import attribution_project
 
-        proj = metadata_project(None, cwd=cwd, require_unique=True)
+        proj = attribution_project(cwd)
         fallback_project = None
     seen: list[str] = []
     for cand in (proj, fallback_project):

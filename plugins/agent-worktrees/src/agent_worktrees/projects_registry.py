@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .repos import ReposRegistry
 
 from dropin_registry import ScanAuthority
 
 from . import config_acquisition as acquisition
 from .acquisition_report import failed, observe
-from .project_anchor_lookup import project_for_anchor as project_for_anchor
 
 
 def load_projects_document(content: str) -> object:
@@ -122,3 +125,34 @@ def read_projects_registry(path: Path, *, strict: bool = False) -> dict[str, Any
 
 
 _ORIGINAL_PROJECTS_READER = read_projects_registry
+
+
+def project_for_anchor(
+    anchor: Path, *, read_projects: Callable[[], dict[str, Any]],
+    read_repos: Callable[[], ReposRegistry], platform: Callable[[], str],
+    normalize: Callable[[str], str], absolute_only: bool = False,
+) -> str | None:
+    """Resolve registered membership without importing a command dispatcher."""
+    target = normalize(str(anchor))
+    try:
+        projects: dict[str, Any] = read_projects().get("projects", {})
+    except Exception:
+        projects = {}
+    for name, entry in projects.items():
+        path = entry.get("anchor") if isinstance(entry, dict) else None
+        if path and absolute_only and not Path(path).is_absolute():
+            raise ValueError("resident project discovery requires an absolute registered anchor")
+        if path and normalize(str(Path(path))) == target:
+            return name
+    try:
+        registry = read_repos()
+        selected_platform = platform()
+        for name in registry.repos:
+            path = registry.repos[name].local_path(selected_platform)
+            if path and absolute_only and not Path(path).is_absolute():
+                raise ValueError("resident project discovery requires an absolute registered path")
+            if path and normalize(str(Path(path))) == target:
+                return name
+    except Exception:
+        pass
+    return None

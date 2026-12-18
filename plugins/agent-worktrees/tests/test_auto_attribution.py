@@ -221,6 +221,8 @@ def test_restore_or_preserve_description_repairs_omitted_and_mangled_markers() -
         ("unmanaged", "no managed worktree record"),
         ("ambiguous", "no managed worktree record"),
         ("conflicting-anchor", "no managed worktree record"),
+        ("malformed-git-marker", "no managed worktree record"),
+        ("anonymous-malformed-git-marker", None),
         ("missing-key", "no shared identity key"),
     ],
 )
@@ -235,12 +237,12 @@ def test_gh_issue_create_binds_source_project_from_checkout(
     git_dir = common / "worktrees" / "issuer"
     git_dir.mkdir(parents=True)
     (git_dir / "commondir").write_text("../..\n", encoding="utf-8")
-    (agent_cwd / ".git").write_text(f"gitdir: {git_dir.as_posix()}\n", encoding="utf-8")
+    git_marker = "invalid\n" if mode.endswith("malformed-git-marker") else f"gitdir: {git_dir.as_posix()}\n"
+    (agent_cwd / ".git").write_text(git_marker, encoding="utf-8")
     if mode == "ambiguous":
         registry = repos.read_registry()
-        registry.repos["other-producer"] = repos.RepoEntry(
-            name="other-producer", paths=registry.repos["control-repo"].paths,
-        )
+        for owner in ("producer-one", "producer-two"):
+            registry.repos[owner] = repos.RepoEntry(name=owner, paths={"linux": str(common)})
     if mode == "conflicting-anchor":
         monkeypatch.setattr(projects_registry, "read_projects_registry", lambda *a, **k: {
             "projects": {"control-repo": {"anchor": str(tmp_path / "different-anchor")}},
@@ -250,6 +252,8 @@ def test_gh_issue_create_binds_source_project_from_checkout(
             raise RuntimeError("no active project in repos gh")
 
         monkeypatch.setattr(cfg, "load_config", no_project)
+    if mode.startswith("anonymous-"):
+        cfg.load_project_config("target-repo").default_repo.pr.source_attribution = False
     monkeypatch.setattr(cfg, "detect_platform", lambda: "linux")
     monkeypatch.setattr(identity_marker, "load_identity_key", lambda: None if mode == "missing-key" else b"k" * 32)
     monkeypatch.setenv("AGENT_WORKTREES_REQUIRE_ENCRYPTED_IDENTITY", "1")
@@ -273,6 +277,9 @@ def test_gh_issue_create_binds_source_project_from_checkout(
     assert env["GH_REPO"] == "example/target-repo"
     assert len(files) == 1
     marker = published_marker(files[0].read_text(encoding="utf-8"))
+    if mode.startswith("anonymous-"):
+        assert marker is None
+        return
     assert marker and "codename=steady-relay-1a2b" in marker and "enc=" in marker
     assert "machine=" not in marker and "worktree=" not in marker
 
