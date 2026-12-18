@@ -329,9 +329,10 @@ global binstub's first-use `provision` fallback, and provides the
   the remaining hook budget using launch-private staging, lock-serialized
   publication, launch-owner verification, strict source-qualified
   `enabledPlugins` + `trustedFolders` activation, `perf_counter()` outer-cutoff
-  deadlines, and identity-checked process-tree cleanup. Stable
-  repo/machine-scoped plugins (`agent-codespaces`, `agent-index`, `agent-ssh`)
-  serve warm starts from `<runtime-root>/dynamic-guidance-cache/` with zero
+  deadlines, and identity-checked process-tree cleanup. Use `related resolve`
+  for Codespaces delegation and `agent-ssh session-snapshot --json` for local
+  profile evidence on demand. Neither populates a session instruction file.
+  `agent-index` serves warm starts from `<runtime-root>/dynamic-guidance-cache/` with zero
   subprocesses; live-state plugins (`agent-dispatch`, `ai-attribution`,
   `budget-guidance`) bypass the outer cache. Handoff continuity uses
   plugin rules, not a sibling writer.

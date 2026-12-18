@@ -176,12 +176,13 @@ Across `copilot-extensions`, `agent-worktrees` owns the **single** runtime
    zero extra shell or Python spawns.
 4. **Consolidated, cached dynamic session guidance & 16 KiB budget.**
    `plugins/agent-worktrees/scripts/session_dynamic_guidance.py` runs
-   post-lifecycle within the remaining hook budget, executing the six eligible
+   post-lifecycle within the remaining hook budget, executing the four eligible
    writers concurrently via `sys.executable -B` (`CREATE_NO_WINDOW` on Windows)
    into launch-private staging with lock-serialized publication, launch-owner
    verification, `perf_counter()` deadline handoff strictly inside the outer
-   cutoff, and identity-checked process-tree cleanup. Stable repo/machine-scoped
-   outputs (`agent-codespaces`, `agent-index`, `agent-ssh`) are served from an
+   cutoff, and identity-checked process-tree cleanup. Codespaces delegation
+   and SSH profile evidence are queried when needed, not copied at startup.
+   The stable repo-scoped output (`agent-index`) is served from an
    input-keyed per-(plugin, version, cwd) disk TTL cache with zero subprocesses
    on warm starts (`AGENT_WORKTREES_DYNAMIC_GUIDANCE_REFRESH=1` forces refresh);
    live-state writers (`agent-dispatch`, `ai-attribution`, `budget-guidance`)

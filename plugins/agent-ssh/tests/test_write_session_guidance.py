@@ -679,6 +679,7 @@ def test_hook_and_rule_contracts() -> None:
     assert pointer.startswith("---\ndescription: '")
     assert "\nalwaysApply: true\n---\n" in pointer
     assert "](" not in pointer
-    assert "already-disclosed session folder" in pointer
-    assert "instructions/agent-ssh/session-guidance.instructions.md" in pointer
+    assert "agent-ssh session-snapshot --json" in pointer
+    assert "AGENT_SSH_NO_SELFPROVISION=1" in pointer
+    assert "session-guidance.instructions.md" not in pointer
     assert "~/.copilot/session-state" not in pointer

@@ -90,6 +90,7 @@ def test_dynamic_guidance_runs_caches_isolates_and_respects_flags(
                     "context-handoff@copilot-extensions": True,
                     "agent-dispatch@copilot-extensions": True,
                     "agent-ssh@copilot-extensions": True,
+                    "budget-guidance@copilot-extensions": True,
                     "ai-attribution@copilot-extensions": True,
                     "agent-index@copilot-extensions": False,
                 }
@@ -101,19 +102,20 @@ def test_dynamic_guidance_runs_caches_isolates_and_respects_flags(
     c_cs = tmp_path / "count-codespaces.txt"
     c_ch = tmp_path / "count-handoff.txt"
     c_dispatch = tmp_path / "count-dispatch.txt"
+    c_budget = tmp_path / "count-budget.txt"
     c_ssh = tmp_path / "count-ssh.txt"
     c_idx = tmp_path / "count-index.txt"
     c_attr = tmp_path / "count-attr.txt"
     _make_dynamic_plugin(plugins_root, "agent-codespaces", counter_file=c_cs)
     _make_dynamic_plugin(plugins_root, "context-handoff", counter_file=c_ch)
     _make_dynamic_plugin(plugins_root, "agent-dispatch", counter_file=c_dispatch)
-    _make_dynamic_plugin(plugins_root, "agent-ssh", counter_file=c_ssh, has_own_hook=True)
+    _make_dynamic_plugin(plugins_root, "agent-ssh", counter_file=c_ssh)
+    _make_dynamic_plugin(plugins_root, "budget-guidance", counter_file=c_budget, has_own_hook=True)
     _make_dynamic_plugin(plugins_root, "agent-index", counter_file=c_idx)
     _make_dynamic_plugin(plugins_root, "ai-attribution", counter_file=c_attr, crash=True)
 
-    # An older handoff payload can still contain a writer. Never launch it.
-    # First session: cache miss for agent-codespaces, fresh run for agent-dispatch,
-    # agent-ssh skipped (has own hook), agent-index skipped (disabled), ai-attribution isolated failure.
+    # Older payloads can still contain venue and handoff writers. Exercise
+    # the production defaults before enabling the remaining cacheable owner.
     first = mod.materialize_dynamic_session_guidance(
         {"sessionId": "sess-one", "cwd": str(tmp_path / "repo-a")},
         home=home,
@@ -121,39 +123,48 @@ def test_dynamic_guidance_runs_caches_isolates_and_respects_flags(
     )
     assert first is not None
     assert first.cache_hits == ()
-    assert set(first.executed) == {"agent-codespaces", "agent-dispatch"}
-    assert "agent-ssh" in first.skipped
+    assert first.executed == ("agent-dispatch",)
+    assert "budget-guidance" in first.skipped
     assert "agent-index" in first.skipped
     assert first.failed == ("ai-attribution",)
-    assert c_cs.read_text(encoding="utf-8") == "1"
+    assert not c_cs.exists()
+    assert not c_budget.exists()
     assert c_dispatch.read_text(encoding="utf-8") == "1"
     assert not c_ch.exists()
     assert not (copilot / "session-state" / "sess-one" / "instructions" / "context-handoff").exists()
     assert not c_ssh.exists()
     assert not c_idx.exists()
 
-    # Second session in same cwd: agent-codespaces served from cache (0 subprocesses!),
-    # while non-cacheable agent-dispatch runs fresh.
+    settings = copilot / "settings.json"
+    config = json.loads(settings.read_text(encoding="utf-8"))
+    config["enabledPlugins"]["agent-index@copilot-extensions"] = True
+    settings.write_text(json.dumps(config), encoding="utf-8")
+    cold = mod.materialize_dynamic_session_guidance(
+        {"sessionId": "sess-index", "cwd": str(tmp_path / "repo-a")},
+        home=home, plugins_root=plugins_root,
+    )
+    assert cold is not None and set(cold.executed) == {"agent-index", "agent-dispatch"}
+    assert c_idx.read_text(encoding="utf-8") == "1"
     second = mod.materialize_dynamic_session_guidance(
         {"sessionId": "sess-two", "cwd": str(tmp_path / "repo-a")},
         home=home,
         plugins_root=plugins_root,
     )
     assert second is not None
-    assert second.cache_hits == ("agent-codespaces",)
+    assert second.cache_hits == ("agent-index",)
     assert second.executed == ("agent-dispatch",)
-    assert c_cs.read_text(encoding="utf-8") == "1"
-    assert c_dispatch.read_text(encoding="utf-8") == "2"
+    assert c_idx.read_text(encoding="utf-8") == "1"
+    assert c_dispatch.read_text(encoding="utf-8") == "3"
     cached_out = (
         copilot
         / "session-state"
         / "sess-two"
         / "instructions"
-        / "agent-codespaces"
+        / "agent-index"
         / "session-guidance.instructions.md"
     )
     assert cached_out.is_file()
-    assert "agent-codespaces guidance run=1" in cached_out.read_text(encoding="utf-8")
+    assert "agent-index guidance run=1" in cached_out.read_text(encoding="utf-8")
 
     # Force refresh bypasses cache read AND updates the cache so a subsequent
     # normal launch sees run=2 rather than reverting to stale run=1.
@@ -165,8 +176,8 @@ def test_dynamic_guidance_runs_caches_isolates_and_respects_flags(
     )
     assert third is not None
     assert third.cache_hits == ()
-    assert "agent-codespaces" in third.executed
-    assert c_cs.read_text(encoding="utf-8") == "2"
+    assert "agent-index" in third.executed
+    assert c_idx.read_text(encoding="utf-8") == "2"
 
     monkeypatch.delenv("AGENT_WORKTREES_DYNAMIC_GUIDANCE_REFRESH", raising=False)
     fourth = mod.materialize_dynamic_session_guidance(
@@ -175,20 +186,22 @@ def test_dynamic_guidance_runs_caches_isolates_and_respects_flags(
         plugins_root=plugins_root,
     )
     assert fourth is not None
-    assert fourth.cache_hits == ("agent-codespaces",)
+    assert fourth.cache_hits == ("agent-index",)
     assert not c_ch.exists()
-    assert c_dispatch.read_text(encoding="utf-8") == "4"
-    assert c_cs.read_text(encoding="utf-8") == "2"
+    assert not c_cs.exists()
+    assert not c_ssh.exists()
+    assert c_dispatch.read_text(encoding="utf-8") == "5"
+    assert c_idx.read_text(encoding="utf-8") == "2"
     refreshed_out = (
         home
         / ".copilot"
         / "session-state"
         / "sess-four"
         / "instructions"
-        / "agent-codespaces"
+        / "agent-index"
         / "session-guidance.instructions.md"
     )
-    assert "agent-codespaces guidance run=2" in refreshed_out.read_text(encoding="utf-8")
+    assert "agent-index guidance run=2" in refreshed_out.read_text(encoding="utf-8")
 
 
 def test_hook_client_16k_budget_preserves_6k_guidance_and_gracefully_trims_overflow() -> None:
@@ -310,6 +323,11 @@ def test_over_4k_owner_read_silent_exit_preemption_inventory_and_context_isolati
     monkeypatch.setenv("AGENT_WORKTREES_HOME", str(tmp_path / "wt-home"))
     monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
 
+    # Exercise legacy writers explicitly, independent of the default roster.
+    legacy = (
+        dyn.DynamicPluginSpec("agent-ssh", cacheable=True, cache_ttl_s=120.0, timeout_s=10.0),
+        dyn.DynamicPluginSpec("agent-codespaces", cacheable=True, cache_ttl_s=120.0, timeout_s=8.0),
+    )
     silent_dir = plugins_root / "agent-ssh"
     (silent_dir / "scripts").mkdir(parents=True)
     (silent_dir / "plugin.json").write_text(json.dumps({"name": "agent-ssh", "version": "1.0.0"}), encoding="utf-8")
@@ -322,7 +340,7 @@ def test_over_4k_owner_read_silent_exit_preemption_inventory_and_context_isolati
         encoding="utf-8",
     )
     inv_res = dyn.materialize_dynamic_session_guidance(
-        {"sessionId": "session-inv", "cwd": str(tmp_path)}, home=home, plugins_root=plugins_root
+        {"sessionId": "session-inv", "cwd": str(tmp_path)}, home=home, plugins_root=plugins_root, specs=legacy
     )
     assert inv_res is not None and "agent-ssh" in inv_res.skipped
 
@@ -335,7 +353,7 @@ def test_over_4k_owner_read_silent_exit_preemption_inventory_and_context_isolati
     stale.parent.mkdir(parents=True)
     stale.write_text("# stale\n", encoding="utf-8")
     silent_res = dyn.materialize_dynamic_session_guidance(
-        {"sessionId": "session-silent", "cwd": str(tmp_path)}, home=home, plugins_root=plugins_root
+        {"sessionId": "session-silent", "cwd": str(tmp_path)}, home=home, plugins_root=plugins_root, specs=legacy
     )
     assert silent_res is not None
     assert "agent-ssh" in silent_res.failed
@@ -356,6 +374,7 @@ def test_over_4k_owner_read_silent_exit_preemption_inventory_and_context_isolati
 
     preempted = dyn.materialize_dynamic_session_guidance(
         {"sessionId": "session-preempt", "cwd": str(tmp_path)},
+        specs=legacy,
         home=home,
         plugins_root=plugins_root,
         is_current_owner=lambda: not c_cs.exists(),
@@ -364,9 +383,9 @@ def test_over_4k_owner_read_silent_exit_preemption_inventory_and_context_isolati
     assert preempted is None
     assert newer_file.read_text(encoding="utf-8") == "# newer launch wins\n"
 
-    # 4b. Deadline-degraded guidance is never cached, and agent-ssh stays within outer cutoff.
-    assert spec_by_name["agent-ssh"].timeout_s == 10.0
-    assert not hasattr(spec_by_name["agent-ssh"], "inner_reserve_s")
+    # 4b. A retired writer must not receive a launch deadline or be cached.
+    assert "agent-ssh" not in spec_by_name
+    assert "agent-codespaces" not in spec_by_name
     assert dyn._is_cacheable_guidance("# Agent SSH\n\nGuidance unavailable for this session.\n") is False
     assert dyn._is_cacheable_guidance("# Agent SSH\n\n## agent-ssh session command catalog\n") is True
 
@@ -379,7 +398,7 @@ def test_over_4k_owner_read_silent_exit_preemption_inventory_and_context_isolati
     )
     assert ctx_res is not None
     assert ctx_res.executed == ()
-    assert "agent-codespaces" in ctx_res.skipped
+    assert set(ctx_res.skipped) == set(spec_by_name)
     monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
 
     # 6. Leading // comment header in config.json is stripped, malformed sibling hooks.json shape

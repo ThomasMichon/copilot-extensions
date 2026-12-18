@@ -1,0 +1,9 @@
+{
+  "comment": "Point to current non-provisioning local profile evidence instead of a startup file.",
+  "changes": [
+    {
+      "plugin": "agent-ssh",
+      "type": "patch"
+    }
+  ]
+}

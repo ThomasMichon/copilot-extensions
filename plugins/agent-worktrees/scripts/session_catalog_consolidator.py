@@ -40,10 +40,8 @@ _OWNED_MANIFEST_NAME = ".owned-artifacts.json"
 _MARKETPLACE_NAME = "copilot-extensions"
 _DYNAMIC_GUIDANCE_PLUGINS: frozenset[str] = frozenset(
     {
-        "agent-codespaces",
         "agent-dispatch",
         "agent-index",
-        "agent-ssh",
         "ai-attribution",
         "budget-guidance",
     }

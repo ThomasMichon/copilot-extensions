@@ -171,16 +171,20 @@ def test_wrapper_writes_exact_session_file(tmp_path: Path) -> None:
     home = tmp_path / "home"
     home.mkdir()
     env = {**os.environ, "HOME": str(home), "USERPROFILE": str(home),
-           "COPILOT_PLUGIN_ROOT": str(PLUGIN)}
+           "COPILOT_PLUGIN_ROOT": str(PLUGIN), "UV_OFFLINE": "1"}
+    # The contained runner prepares managed Python before isolating HOME.
+    base = Path(str(getattr(sys, "_base_executable", sys.executable))).resolve()
+    env.setdefault("UV_PYTHON_INSTALL_DIR", str(base.parents[1 if os.name == "nt" else 2]))
     for name in ("PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV", "COPILOT_HOME"):
         env.pop(name, None)
     result = subprocess.run(
         command, input='{"sessionId":"session-1"}', text=True,
-        capture_output=True, env=env,
+        capture_output=True, env=env, cwd=tmp_path, timeout=45,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     assert result.returncode == 0
     assert result.stdout == "{}"
-    assert _target(home).is_file()
+    assert _target(home).is_file(), result.stderr
 
 
 def test_hook_and_rule_contracts() -> None:
@@ -200,5 +204,7 @@ def test_hook_and_rule_contracts() -> None:
     assert pointer.startswith("---\ndescription: '")
     assert "\nalwaysApply: true\n---\n" in pointer
     assert "](" not in pointer
-    assert "already-disclosed session folder" in pointer
-    assert "instructions/agent-codespaces/session-guidance.instructions.md" in pointer
+    assert "agent-worktrees related resolve <name>" in pointer
+    assert "AGENT_WORKTREES_NO_SELFPROVISION=1" in pointer
+    assert "no local checkout" in pointer
+    assert "session-guidance.instructions.md" not in pointer
