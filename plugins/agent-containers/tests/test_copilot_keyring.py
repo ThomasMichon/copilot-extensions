@@ -2,13 +2,84 @@
 
 from __future__ import annotations
 
+import ctypes
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from agent_containers import _copilot_keyring as keyring
 from agent_containers.resolver import host_copilot_cli_token
+
+
+def test_read_windows_generic_credential_reads_blob_and_frees_pointer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sys, "platform", "win32")
+    raw_blob = "gho_native_secret".encode("utf-16-le")
+    freed: list[int] = []
+    allocated_refs: list[Any] = []
+
+    class _FakeFunc:
+        argtypes: Any = None
+        restype: Any = None
+
+        def __init__(self, impl: Any) -> None:
+            self._impl = impl
+
+        def __call__(self, *args: Any) -> Any:
+            return self._impl(*args)
+
+    def _make_dll(blob: bytes | None, *, found: bool) -> Any:
+        def _cred_read(target: str, cred_type: int, flags: int, out_ptr: Any) -> int:
+            assert cred_type == 1 and flags == 0
+            if not found:
+                return 0
+            cred_ptr_type = out_ptr._obj.__class__
+            cred_struct_type = cred_ptr_type._type_
+            cred = cred_struct_type()
+            cred.TargetName = target
+            if blob:
+                buf = (ctypes.c_ubyte * len(blob))(*blob)
+                cred.CredentialBlobSize = len(blob)
+                cred.CredentialBlob = ctypes.cast(buf, ctypes.POINTER(ctypes.c_ubyte))
+                allocated_refs.append(buf)
+            else:
+                cred.CredentialBlobSize = 0
+                cred.CredentialBlob = ctypes.POINTER(ctypes.c_ubyte)()
+            allocated_refs.append(cred)
+            ptr_val = ctypes.pointer(cred)
+            allocated_refs.append(ptr_val)
+            ctypes.memmove(
+                ctypes.addressof(out_ptr._obj),
+                ctypes.addressof(ptr_val),
+                ctypes.sizeof(ctypes.c_void_p),
+            )
+            return 1
+
+        def _cred_free(ptr: Any) -> None:
+            freed.append(ctypes.cast(ptr, ctypes.c_void_p).value or 0)
+
+        class _FakeAdvapi32:
+            CredReadW = _FakeFunc(_cred_read)
+            CredFree = _FakeFunc(_cred_free)
+
+        return lambda name, use_last_error=False: _FakeAdvapi32()
+
+    monkeypatch.setattr(ctypes, "WinDLL", _make_dll(raw_blob, found=True), raising=False)
+    assert keyring._read_windows_generic_credential("https://github.com:alice:github.copilot-cli") == raw_blob
+    assert len(freed) == 1 and freed[0] != 0
+
+    freed.clear()
+    monkeypatch.setattr(ctypes, "WinDLL", _make_dll(None, found=False), raising=False)
+    assert keyring._read_windows_generic_credential("https://github.com:missing:github.copilot-cli") is None
+    assert freed == []
+
+    freed.clear()
+    monkeypatch.setattr(ctypes, "WinDLL", _make_dll(b"", found=True), raising=False)
+    assert keyring._read_windows_generic_credential("https://github.com:empty:github.copilot-cli") is None
+    assert len(freed) == 1 and freed[0] != 0
 
 
 def test_decode_credential_blob_handles_utf16le_and_utf8() -> None:

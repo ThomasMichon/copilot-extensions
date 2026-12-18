@@ -40,15 +40,18 @@ def extract_container_provider_env(venue: Mapping[str, Any] | None) -> dict[str,
 def apply_container_provider_env(
     venue: Mapping[str, Any] | None,
     env: dict[str, str],
-) -> None:
-    """Apply ``runtime_proxy.provider_environment`` onto *env* for direct venv exec spawns."""
+) -> list[str]:
+    """Apply ``runtime_proxy.provider_environment`` onto *env* and return keys to unset."""
     scope = extract_container_provider_env(venue)
     if scope is None:
-        return
-    for key in ("PYTHONPATH", "PYTHONHOME"):
+        return []
+    unset: list[str] = ["PYTHONPATH", "PYTHONHOME"]
+    for key in unset:
         env.pop(key, None)
     for key, value in scope.items():
         if value is None:
             env.pop(key, None)
+            unset.append(key)
         else:
             env[key] = value
+    return unset

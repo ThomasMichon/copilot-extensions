@@ -40,8 +40,11 @@ def _read_windows_generic_credential(target_name: str) -> bytes | None:
             ("UserName", wt.LPWSTR),
         ]
 
+    win_dll = getattr(ctypes, "WinDLL", None)
+    if win_dll is None:
+        return None
     try:
-        advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+        advapi32 = win_dll("advapi32", use_last_error=True)
         advapi32.CredReadW.argtypes = [
             wt.LPCWSTR, wt.DWORD, wt.DWORD, ctypes.POINTER(ctypes.POINTER(_CredentialW)),
         ]

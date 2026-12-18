@@ -92,6 +92,10 @@ async def test_prepare_command_launch_rejects_invalid_provider_environment(
 def test_core_v2_transport_builder_forwards_container_provider_environment(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv("AGENT_CONTAINERS_STATE_DIR", "/inherited/state")
+    monkeypatch.setenv("AGENT_CONTAINERS_CONFIG", "/inherited/config.yaml")
+    monkeypatch.setenv("PYTHONPATH", "/inherited/pythonpath")
+    monkeypatch.setenv("PYTHONHOME", "/inherited/pythonhome")
     monkeypatch.setattr(
         "agent_bridge.core_v2.transport_builder.supports_core_v2_target",
         lambda _target: True,
@@ -112,9 +116,12 @@ def test_core_v2_transport_builder_forwards_container_provider_environment(
         "sess-1",
         {"cwd": "/tmp", "target": json.loads(target.to_json()), "env_overrides": {"AGENT_CONTAINERS_STATE_DIR": "/stale"}},
     )
-    base_env = getattr(transport, "_base_env", None) or {}
-    assert base_env["AGENT_CONTAINERS_HOME"] == "/apps/agent-containers"
-    assert "AGENT_CONTAINERS_STATE_DIR" not in base_env
+    final_env = transport._subprocess_env({"AGENT_CONTAINERS_CONFIG": "/caller-stale"})  # type: ignore[attr-defined]
+    assert final_env["AGENT_CONTAINERS_HOME"] == "/apps/agent-containers"
+    assert "AGENT_CONTAINERS_STATE_DIR" not in final_env
+    assert "AGENT_CONTAINERS_CONFIG" not in final_env
+    assert "PYTHONPATH" not in final_env
+    assert "PYTHONHOME" not in final_env
 
 
 @pytest.mark.asyncio
