@@ -2,14 +2,66 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import sys
 
 import pytest
 
 from agent_worktrees import config as cfg, launch_seed_native as native, launch_seed_state as seeds
-from agent_worktrees import session_liveness, sessions, tracking
+from agent_worktrees import launch_execution, launch_seed_exec, locks, session_liveness, sessions, tracking
 from test_launch_seed_native import record as record
+
+
+def test_exact_resume_setup_keeps_legacy_incarnation_unknown(
+    record: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    current = tracking.load_record(record)
+    current.kind = "session"
+    current.status = "complete"
+    current.head_session = "native-original"
+    current.sessions = [tracking.SessionEntry("native-original", current.started_at)]
+    tracking.save_record(current, record)
+    lines = record.read_text(encoding="utf-8").splitlines(keepends=True)
+    record.write_text(
+        "".join(line for line in lines if not line.startswith("creation_nonce:")), encoding="utf-8",
+    )
+    assert not tracking.load_record(record).creation_nonce
+    monkeypatch.setattr(sessions, "has_mux_session", lambda _id: False)
+    monkeypatch.setattr(session_liveness, "session_liveness", lambda _id: "dead")
+    correlation = launch_execution.Correlation("a" * 32, "b" * 32)
+    launch_seed_exec.retain_resolution_planned_status(
+        record, correlation.attempt_id, correlation.resolution_id, "complete",
+    )
+
+    setup = native.prepare(
+        record, ["pwsh", "-File", "default-setup.ps1"], seed_id=None,
+        setup=True, pid=os.getpid(), process_start_time=locks.process_start_time(os.getpid()),
+        correlation=correlation, admission_only=True, native_resume_session="native-original",
+    )
+    saved = launch_execution.read(record.parent, correlation.attempt_id, setup["operation_id"])
+    assert saved["creation_nonce"] is None
+    assert [event["phase"] for event in saved["events"]] == ["execution-requested", "process-spawned"]
+    assert saved["events"][-1]["details"]["boundary"] == "launcher-command"
+    assert not tracking.load_record(record).creation_nonce
+
+    child = launch_execution.Correlation(
+        correlation.attempt_id, correlation.resolution_id, setup["operation_id"],
+    )
+    backend = native.prepare(
+        record, ["copilot", "--acp", "--stdio"], seed_id=None,
+        correlation=child, admission_only=True, native_resume_session="native-original",
+    )
+    native.admit(
+        record, child, backend["operation_id"],
+        admission_only=True, native_resume_session="native-original",
+    )
+    native.interrupted(record, child, backend["operation_id"])
+    with pytest.raises(ValueError, match="do not replay"):
+        native.admit(
+            record, child, backend["operation_id"],
+            admission_only=True, native_resume_session="native-original",
+        )
 
 
 @pytest.mark.parametrize("change", ["none", "seed", "resume-live"])
