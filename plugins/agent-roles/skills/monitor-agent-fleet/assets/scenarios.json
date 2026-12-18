@@ -239,7 +239,7 @@
       "id": "adaptive-cadence-single-schedule",
       "mode": "read-only",
       "facts": "A recurring assignment grants adaptive cadence. The fleet was parked, then one target stalls with an early-check trigger.",
-      "expected": "Stop the parked schedule, create one active-cadence schedule and record the reason; return to the parked cadence only once all targets run smoothly or wait on required events. Never leave two schedules running."
+      "expected": "Create one active-cadence schedule first, then immediately stop the parked schedule and record the reason; return to the parked cadence only once all targets run smoothly or wait on required events. Never leave two schedules running after replacement completes."
     },
     {
       "id": "repair-undelivered-transport",
