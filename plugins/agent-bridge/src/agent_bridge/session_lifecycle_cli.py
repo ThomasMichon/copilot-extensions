@@ -523,6 +523,68 @@ def _cmd_questions(args: argparse.Namespace) -> None:
     core._json_out(result)
 
 
+def _try_answer_live_question_by_selector(
+    client: Any,
+    core: Any,
+    args: argparse.Namespace,
+    sid: str,
+    content: dict[str, Any],
+    *,
+    action: str,
+    tool_call_id: str | None,
+    request_id: str | None,
+) -> bool:
+    """Resolve an exact live interactive session when owned-ACP lookup returns 404."""
+    from .client import BridgeClientError
+
+    try:
+        snapshot = client.live_questions(sid)
+    except BridgeClientError as exc:
+        if exc.status in (404, 426):
+            return False
+        print(f"[FAIL] {exc.detail}", file=sys.stderr)
+        raise SystemExit(1) from exc
+    if snapshot.get("availability") != "available" or not snapshot.get("generation"):
+        reason = snapshot.get("reason") or "no fresh native question observation; use the terminal"
+        print(f"[FAIL] {reason}", file=sys.stderr)
+        raise SystemExit(1)
+    pending = [
+        q for q in snapshot.get("requests", [])
+        if q.get("answerable") is True
+        and (tool_call_id is None or q.get("tool_call_id") == tool_call_id)
+        and (request_id is None or q.get("request_id") == request_id)
+    ]
+    if not pending:
+        print(f"[FAIL] Live session {sid} has no matching answerable pending ask_user.", file=sys.stderr)
+        raise SystemExit(1)
+    if len(pending) > 1:
+        ids = ", ".join(str(q.get("request_id", "?")) for q in pending)
+        print(
+            f"[FAIL] {len(pending)} live questions match on {sid}; "
+            f"pass --request-id and --generation (candidates: {ids}).",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+    chosen = pending[0]
+    try:
+        result = client.answer_live_question(
+            sid,
+            str(chosen["request_id"]),
+            str(snapshot["generation"]),
+            content,
+            family=str(chosen["family"]),
+            sender=core._live_sender_label(args),
+            action=action,
+        )
+    except BridgeClientError as exc:
+        print(f"[FAIL] {exc.detail}", file=sys.stderr)
+        raise SystemExit(1) from exc
+    core._json_out(result)
+    if result.get("accepted") is not True:
+        raise SystemExit(1)
+    return True
+
+
 def _cmd_answer(args: argparse.Namespace) -> None:
     from .client import BridgeClientError
 
@@ -607,6 +669,11 @@ def _cmd_answer(args: argparse.Namespace) -> None:
         try:
             st = client.get_session_status(sid, caller_id=caller_id)
         except BridgeClientError as exc:
+            if exc.status == 404 and _try_answer_live_question_by_selector(
+                client, core, args, sid, content,
+                action=action, tool_call_id=None, request_id=request_id,
+            ):
+                return
             print(f"[FAIL] {exc.detail}", file=sys.stderr)
             sys.exit(1)
         pending = st.get("pending_ask_user") or []
@@ -628,6 +695,11 @@ def _cmd_answer(args: argparse.Namespace) -> None:
         )
     except BridgeClientError as exc:
         if exc.status == 404:
+            if _try_answer_live_question_by_selector(
+                client, core, args, sid, content,
+                action=action, tool_call_id=tool_call_id, request_id=request_id,
+            ):
+                return
             print(f"[FAIL] Session {sid} not found", file=sys.stderr)
         else:
             print(f"[FAIL] {exc.detail}", file=sys.stderr)

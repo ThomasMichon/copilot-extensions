@@ -8,12 +8,39 @@ from fastapi import APIRouter, HTTPException, Request
 
 from ..attention_current import (
     CurrentAttention,
+    _one_line,
     current_owned_attention,
     current_represented_attention,
 )
 from ..live_backfill import backfill
+from ..models import AttentionReason
 
 router = APIRouter()
+
+
+def _live_question_attention(
+    request: Request,
+    row: dict[str, object],
+    session_ref: str,
+) -> CurrentAttention | None:
+    """Fresh live-extension question observation, independent of in-memory history."""
+    live_questions = getattr(request.app.state, "live_questions", None)
+    if live_questions is None:
+        return None
+    observed = live_questions.current(str(row["session_id"]), row)
+    if observed is None or not observed.requests:
+        return None
+    latest = observed.requests[-1]
+    return CurrentAttention(
+        requested_ref=session_ref,
+        registry="live",
+        session_id=str(row["session_id"]),
+        worktree_id=str(row["worktree_id"]) if row.get("worktree_id") is not None else None,
+        reason=AttentionReason.INPUT_REQUIRED,
+        availability="available",
+        fidelity="reduced",
+        detail=_one_line(latest.message),
+    )
 
 
 @router.get("/{session_ref}/attention/current", response_model=CurrentAttention)
@@ -44,7 +71,10 @@ def get_current_attention(session_ref: str, request: Request) -> CurrentAttentio
     if row is None:
         raise HTTPException(status_code=404, detail=f"Session or worktree {session_ref} not found")
     log, _history = _result_history(request, row["session_id"])
+    live_question = _live_question_attention(request, row, session_ref)
     if log is None:
+        if live_question is not None:
+            return live_question
         # A durable registration outlives this generation's in-memory history
         # (a bridge restart): no history is not evidence of no open request.
         return CurrentAttention(
@@ -61,7 +91,13 @@ def get_current_attention(session_ref: str, request: Request) -> CurrentAttentio
         max_items=1, retired_ids=frozenset(db.live_session_aliases_to(row["session_id"])),
         tail=tail,
     )
-    return current_represented_attention(
+    current = current_represented_attention(
         snapshot, registration, session_ref,
         tail=tail, replayed_before=backfill(request.app.state).started_at,
     )
+    if live_question is not None and current.reason not in (
+        AttentionReason.INPUT_REQUIRED,
+        AttentionReason.PERMISSION_REQUIRED,
+    ):
+        return live_question
+    return current
