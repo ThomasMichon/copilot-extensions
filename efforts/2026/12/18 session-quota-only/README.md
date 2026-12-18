@@ -88,8 +88,4 @@ their lifecycle owners. Removing a catalog entry point is not an uninstall.
 
 - [2026-12-18: Inventory](journal/2026/12.18%20inventory.md)
 - [2026-12-18: Payload and compatibility](journal/2026/12.18%20payload.md)
-- 2026-12-18: #16815 merged into `dev` at `0318c8a537`. Review fixes
-  covered malformed default evidence, fractional balances and the smaller
-  installer portfolio. The strict type ratchet and all required checks
-  passed. The unchanged machine-gate fixture drift is tracked in #16816.
-  This closes source delivery, not promotion or live-session verification.
+- [2026-12-18: Source completion](journal/2026/12.18%20completion.md)
