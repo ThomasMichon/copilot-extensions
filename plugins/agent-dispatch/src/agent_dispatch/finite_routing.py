@@ -22,7 +22,8 @@ if TYPE_CHECKING:
 def read_routing_task(conn: sqlite3.Connection, task_id: str) -> Task | None:
     row = conn.execute(
         "SELECT id, substr(title,1,120) AS title, status, kind, repo, requires, excludes, labels, "
-        "target_machine, target_worktree, source, exclusive_key, dedup_key, owner, "
+        "target_machine, target_worktree, source, exclusive_key, dedup_key, owner, affinity, "
+        "execution_mode, origin_ref IS NOT NULL AS sourced, "
         "producer_fence IS NOT NULL AS fenced, "
         "owner_session_id, not_before, updated_at, generation, hold_reason IS NOT NULL AS held, "
         "awaiting_steer, standing_charter, standing_revision, standing_parent_id "
@@ -35,6 +36,8 @@ def read_routing_task(conn: sqlite3.Connection, task_id: str) -> Task | None:
         repo=row["repo"], requires=json.loads(row["requires"] or "[]"),
         excludes=json.loads(row["excludes"] or "[]"), labels=json.loads(row["labels"] or "[]"),
         target_machine=row["target_machine"], target_worktree=row["target_worktree"],
+        affinity=json.loads(row["affinity"] or "{}"), execution_mode=row["execution_mode"],
+        origin_ref="sourced" if row["sourced"] else None,
         source=row["source"], exclusive_key=row["exclusive_key"], dedup_key=row["dedup_key"],
         producer_fence={} if row["fenced"] else None, owner=row["owner"],
         owner_session_id=row["owner_session_id"], not_before=row["not_before"],
