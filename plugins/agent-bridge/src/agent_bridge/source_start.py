@@ -181,13 +181,27 @@ def _normalized_ordinary_version(value: str) -> str:
 def _slot_is_usable(root: Path, name: str) -> bool:
     import json
 
-    slot = root / "versions" / name
-    marker = slot / ".install-complete.json"
-    python = slot / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-    if not slot.is_dir() or not marker.is_file() or not python.is_file():
+    slot = Path(sys.prefix).parent if Path(sys.prefix).name == ".venv" else Path(sys.prefix)
+    for candidate in (
+        slot / "runtime" / "versioned_runtime.py",
+        slot / ".runtime-bootstrap" / "versioned_runtime.py",
+        root / "scripts" / "versioned_runtime.py",
+    ):
+        if candidate.is_file():
+            spec = importlib.util.spec_from_file_location("_bridge_versioned_runtime_check", candidate)
+            if spec is not None and spec.loader is not None:
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                return bool(mod.is_complete(root, name))
+    target = root / "versions" / name
+    marker = target / ".install-complete.json"
+    rel_py = "Scripts/python.exe" if os.name == "nt" else "bin/python"
+    has_python = (target / ".venv" / rel_py).is_file() or (target / rel_py).is_file()
+    if not target.is_dir() or not marker.is_file() or not has_python:
         return False
     try:
-        return isinstance(json.loads(marker.read_text(encoding="utf-8")), dict)
+        data = json.loads(marker.read_text(encoding="utf-8"))
+        return isinstance(data, dict) and data.get("version") == name
     except (OSError, UnicodeError, ValueError):
         return False
 

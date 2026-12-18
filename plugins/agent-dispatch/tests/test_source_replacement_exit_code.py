@@ -224,7 +224,9 @@ def test_dispatch_route_publication_serializes_with_publication_lease(
     lkg_python = lkg_slot / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     lkg_python.parent.mkdir(parents=True)
     lkg_python.write_bytes(b"")
-    (lkg_slot / ".install-complete.json").write_text("{}", encoding="utf-8")
+    (lkg_slot / ".install-complete.json").write_text(
+        '{"version": "0.4.1-dev3"}', encoding="utf-8",
+    )
     (install_root / "current-version").write_text("0.4.1-dev3\n", encoding="utf-8")
     assert publication_lease.ordinary_selection_matches(install_root, "0.4.1.dev3") == (True, "0.4.1-dev3")
     corrupt_slot = install_root / "versions" / "0.4.2-dev1"
