@@ -47,8 +47,9 @@ executable to provide provenance or a Host attestation.
 If the profile is missing or has no model configured, the session can keep its
 native model when ACP advertises a current model that can be saved for later
 load. Any requested model or effort still has to be verified by ACP.
-Profile reads are bounded before spawn. An unreadable or malformed profile
-refuses launch, even with an explicit request. This path does not
+Profile reads and the launch-default plugin lookup run off the event loop with
+bounded admission and deadlines before spawn. An unreadable or malformed
+profile refuses launch, even with an explicit request. This path does not
 interpret Worktrees-managed wrappers or identify the user or profile of an
 elevated, remote or opaque provider command. It does not change launch
 authorization or workspace custody.

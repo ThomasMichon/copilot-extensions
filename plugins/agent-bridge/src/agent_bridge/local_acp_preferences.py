@@ -15,7 +15,8 @@ from typing import Any, TypeVar
 
 from agent_remote_driver.session_host.child_io import take_child_options
 from agent_remote_driver.session_preferences import (
-    KEYS, clean, launch_preferences, native_provider_requested, strip_comments,
+    KEYS, PreferenceApplicationError, clean, launch_preferences, native_provider_requested,
+    strip_comments,
 )
 
 _MAX_SETTINGS_BYTES = 256 * 1024
@@ -190,3 +191,24 @@ async def read_local_execution_preferences(
         return {"status": "error", "reason": str(error)}
     except ValueError:
         return {"status": "error", "reason": "invalid-child-environment"}
+
+
+async def require_local_execution_preferences(
+    argv: list[str], env: dict[str, str], *, timeout: float,
+    on_event: Callable[[str, dict[str, Any]], None], requested: dict[str, str | None],
+) -> dict[str, Any]:
+    preferences = await read_local_execution_preferences(argv, env, timeout=timeout)
+    if preferences["status"] != "error":
+        return preferences
+    reason = preferences["reason"]
+    on_event("preference_resolution", {
+        "source": "target-settings", "status": "error", "reason": reason,
+    })
+    on_event("preference_application", {
+        "status": "error", "effective": {},
+        "requested": {key: value for key, value in requested.items() if value},
+        "failures": [{"reason": reason}],
+    })
+    raise PreferenceApplicationError(
+        f"target-settings error: local profile could not be resolved ({reason})"
+    )
