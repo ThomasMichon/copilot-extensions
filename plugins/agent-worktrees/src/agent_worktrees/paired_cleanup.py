@@ -139,7 +139,6 @@ def _legacy_retired_primary(
         or not _absent(primary.worktree_path) or _absent(sibling.worktree_path)
         or primary.status != "finalized" or sibling.status != "finalized"
         or not primary.checkout_managed or not sibling.checkout_managed
-        or not primary.creation_nonce or not sibling.creation_nonce
         or is_dehydrated(primary) or is_dehydrated(sibling)
     ):
         return False
@@ -242,10 +241,20 @@ def _prepare_members(
             if any(not member.creation_nonce for member in current):
                 if receipt_path.exists():
                     raise ValueError("retained receipt cannot be rebound to new pair incarnations")
-                for member in current:
+                for idx, member in enumerate(current):
                     if member.status != "finalized":
                         raise ValueError("joint cleanup requires both members finalized before native migration")
-                    _inactive(member)
+                    if legacy_retired and idx == 1:
+                        # Primary was already proven Git-retired by _legacy_retired_primary;
+                        # full companion cleanup-identity runs under _retained_scope once nonces exist.
+                        live = sessions.verify_worktree_active(member, strict=True)
+                        if live.active or not live.probes_ok or not live.mux_probe_ok:
+                            raise ValueError(f"{member.worktree_id}: execution is live or unknown")
+                        if Path(member.worktree_path).exists():
+                            if reason := procs.checkout_retirement_blocker(member.worktree_path):
+                                raise ValueError(f"{member.worktree_id}: {reason}")
+                    else:
+                        _inactive(member)
                 for member in current:
                     if not root_chain._ensure_creation_nonce(member, member.repo):
                         raise ValueError("native pair incarnation migration did not complete")

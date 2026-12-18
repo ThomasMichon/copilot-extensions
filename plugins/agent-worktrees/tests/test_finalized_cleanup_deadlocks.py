@@ -301,6 +301,63 @@ def test_paired_cleanup_removes_orphaned_finalized_companion_after_harness_git_r
     assert code2 == 0 and report2["already_retired"] and not report2["removed"], json.dumps(report2)
 
 
+def test_paired_cleanup_removes_pre_nonce_orphaned_finalized_companion_after_harness_git_retired(
+    existing_pair: SimpleNamespace, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Historical pre-nonce finalized pairs whose harness was Git-retired mint nonces and clean up cleanly."""
+    parent, child = _make_finalized_pair(existing_pair)
+    _git_retire_checkout(existing_pair.anchors["harness"], parent.worktree_path, parent.branch)
+    for member in (parent, child):
+        doc = yaml.safe_load(member.yaml_path.read_text(encoding="utf-8"))
+        doc.pop("creation_nonce", None)
+        doc.pop("receiving_allocation", None)
+        member.yaml_path.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+
+    code, report = _joint_cli(tracking.load_record(parent.yaml_path), capsys)
+    assert code == 0 and report["removed"], json.dumps(report)
+    assert not Path(child.worktree_path).exists()
+    assert not git_ops.local_branch_exists(child.branch, cwd=existing_pair.anchors["knowledge"])
+    for member in (parent, child):
+        retained = tracking.load_record(member.yaml_path)
+        assert retained.creation_nonce
+        assert retained.status == "finalized" and retained.reaped_at
+
+
+def test_paired_harness_with_orphaned_external_owner_repairs_then_cleans_up_jointly(
+    existing_pair: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Paired harness with permanently gone external owner_ref gives actionable guidance, repairs via doctor, then cleans up."""
+    from agent_worktrees import orphaned_owner_repair, output, session_liveness
+
+    parent, child = _make_finalized_pair(existing_pair)
+    doc = yaml.safe_load(parent.yaml_path.read_text(encoding="utf-8"))
+    doc["owner_ref"] = f"{parent.execution_machine}/{parent.repo}/gone-creator-9999#00000000-0000-4000-8000-000000000077"
+    doc.pop("receiving_allocation", None)
+    parent.yaml_path.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+
+    # Guidance should point to doctor --repair-orphaned-owner, not loop back to --paired.
+    loaded_parent = tracking.load_record(parent.yaml_path)
+    parent_cfg = execution_spaces.project_record_config(loaded_parent)
+    with pytest.raises(execution_spaces.OwnedChildParentUnprovenError, match="--repair-orphaned-owner"):
+        execution_spaces.require_record_mutation(loaded_parent, parent_cfg)
+
+    monkeypatch.setattr(sessions, "has_mux_session", lambda *a, **k: False)
+    monkeypatch.setattr(session_liveness, "session_liveness", lambda _sid: "dead")
+    monkeypatch.setattr(cfg, "project_name", lambda: parent.repo)
+    monkeypatch.setattr(cfg, "tracking_dir", lambda project=None: parent.yaml_path.parent)
+    args = argparse.Namespace(repair_orphaned_owner=parent.worktree_id, fix=True, json=True)
+    with output.capture_json_output() as stream:
+        rc = orphaned_owner_repair.targeted_doctor(args)
+    assert rc == 0, stream.getvalue()
+    rep = json.loads(stream.getvalue())
+    assert rep["repaired"] and rep["error"] is None
+
+    code, report = _joint_cli(tracking.load_record(parent.yaml_path), capsys)
+    assert code == 0 and report["removed"], json.dumps(report)
+    assert not Path(parent.worktree_path).exists()
+    assert not Path(child.worktree_path).exists()
+
+
 def test_paired_cleanup_handles_combined_class_a_and_b_retired_grandparent(
     existing_pair: SimpleNamespace, capsys: pytest.CaptureFixture[str],
 ) -> None:
