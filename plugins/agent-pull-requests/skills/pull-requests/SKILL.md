@@ -34,8 +34,13 @@ description: >
 Invoke `agent-pull-requests` directly on `PATH` (`~/.local/bin`, with
 `.local/bin/agent-pull-requests` in the session folder available when `PATH`
 was not inherited). Worktrees remains the single owner of repository bindings,
-account resolution, worktree tracking, and PR claims; `agent-pull-requests`
-delegates through that peer automatically with internal-peer suppression.
+account resolution, worktree tracking, and PR claims. For live provider
+research and local worktree reconciliation, select the Worktrees peer
+explicitly. In the examples, `<path-to-agent-worktrees>` means the trusted
+launcher path (`command -v agent-worktrees` in Bash or
+`(Get-Command agent-worktrees.ps1).Source` in PowerShell). Standalone
+`agent-pull-requests subscriptions resolve-config --json` reports local
+configuration, **not** live branch protection or permission.
 
 ## Two Addressing Modes
 
@@ -58,7 +63,7 @@ the configured provider binding, attribution, tracking, or claim obligations.
 # 1. From the source worktree root, check the tracked branch and target policy
 agent-pull-requests --help     # also: agent-pull-requests <verb> --help
 agent-worktrees get pr-profile   # direct | pr-human-merge | pr-agent-merge | pr-self-merge
-agent-pull-requests research --json   # live settings where supported; not a grant
+agent-pull-requests research --worktrees-command <path-to-agent-worktrees> --json
 
 # 2. Open a PR from the current worktree (squashes, pushes head, opens & records PR)
 agent-pull-requests create --title "Concise PR title" --body-file <path> --json
@@ -83,7 +88,7 @@ agent-pull-requests merge --json        # pr-agent-merge: signals merge consent 
 agent-pull-requests merge --now --json  # pr-self-merge: direct merge once review + required CI pass
 
 # 7. Reconcile the worktree after merge, then finalize when the objective is done
-agent-pull-requests complete --json
+agent-pull-requests complete --worktrees-command <path-to-agent-worktrees> --json
 agent-worktrees finalize --json
 ```
 
@@ -151,7 +156,7 @@ before acting; registration alone is not proof of delivery.
 | `review` | Submit a review verdict (`--approve` / `--request-changes` / `--comment`, `--body`) |
 | `abandon` | Two-step confirmed closure of a superseded PR (`--reason`, `--confirm`) or unpublished creation cancellation |
 | `set` | Record PR metadata (`--url`, `--number`, `--state`, `--branch`) on a worktree |
-| `research` | Read-only inspection of a repository's provider settings -> PR policy matrix |
+| `research` | Inspect live provider settings where supported; requires `--worktrees-command` |
 | `bar` / `rounds` | Evaluate merge-bar clauses or review-round convergence |
 | `associations` | Read tracked PRs and claimed cross-repo PR obligations for a worktree |
 | `attribution` | Parse, sweep, or decode source-attribution markers (`parse` / `sweep` / `decode`) |

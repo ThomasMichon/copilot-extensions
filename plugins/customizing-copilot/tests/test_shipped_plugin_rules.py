@@ -66,7 +66,9 @@ def test_each_enabled_plugin_advertises_its_own_entrypoint(plugin: dict[str, str
 def test_suite_discovery_keeps_distinct_routes_and_a_bounded_footprint() -> None:
     for plugin, hints in {
         "agent-worktrees": ("related list", "related resolve", "get execution-identity"),
-        "agent-pull-requests": ("create --title", "status --json", "wait --since", "merge --now"),
+        "agent-pull-requests": (
+            "research --worktrees-command", "create --title", "status --json", "wait --since", "merge --now",
+        ),
         "agent-machines": ("agent-machines plan", "doctor"),
         "agent-bridge": ("machines", "list --fleet", "send"),
         "agent-dispatch": ("tasks", "card show"),
