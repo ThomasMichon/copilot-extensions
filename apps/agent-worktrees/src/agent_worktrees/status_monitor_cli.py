@@ -5,6 +5,7 @@ from __future__ import annotations
 from agent_procutil.daemon_instances import daemon_entrypoint
 
 import argparse
+import errno
 import os
 import sys
 from collections.abc import Callable
@@ -18,6 +19,7 @@ from .status_monitor_idle import (
 )
 from .status_monitor_presentation import PresentationProgress, passive_presentation_snapshot, run_monitor_sweep
 from .status_monitor_roster_demand import RosterPublishCadence, scheduled_roster_projects
+from .status_monitor_startup import PREPARED_PORT_BUSY_EXIT
 from .status_monitor_content import monitor_content_refresher
 from .status_monitor_wake import _kind_wakes_sweep, _wake_interruptible_wait
 from .checkout_hydration_resident import DehydrationMaintenance
@@ -545,11 +547,20 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
     from . import configuration_resident, status_monitor_recovery_contract as guarded_recovery
 
     configuration_ready = configuration_resident.prepare()
-    control_server = status_monitor_cutover.ControlServer(
-        lambda action, payload: _handle_control(action, payload),
-        port=getattr(args, "control_port", None),
-        stream_handle=worktrees_runtime.stream,
-    )
+    try:
+        control_server = status_monitor_cutover.ControlServer(
+            lambda action, payload: _handle_control(action, payload),
+            port=getattr(args, "control_port", None),
+            stream_handle=worktrees_runtime.stream,
+        )
+    except OSError as error:
+        if (
+            sys.platform == "linux" and passive_mode and os.environ.get(preparation.ENV)
+            and error.errno == errno.EADDRINUSE
+        ):
+            print(f"Status monitor successor could not bind: {error}", file=sys.stderr, flush=True)
+            return PREPARED_PORT_BUSY_EXIT
+        raise
     empty_strikes = 0
     idle_guard = None
     max_empty_strikes = 3
