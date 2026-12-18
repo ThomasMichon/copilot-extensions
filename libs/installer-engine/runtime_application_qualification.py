@@ -894,7 +894,7 @@ def _rollback_failed_startup(
                 and not _active_route_names_slot(_installer, root, slot)
                 and _installer._read(selectors[0]) in selector_forms
                 and _installer._read(selectors[1]) == selector_before[selectors[1]]
-                and all(_installer._read(path) == content for path, content in written.items())
+                and all(_installer._read(path) == content for path, content in replacements.items())
             ):
                 for path in written:
                     original = previous[path]

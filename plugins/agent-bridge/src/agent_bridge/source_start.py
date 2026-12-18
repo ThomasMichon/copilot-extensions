@@ -192,7 +192,7 @@ def _slot_is_usable(root: Path, name: str) -> bool:
             if spec is not None and spec.loader is not None:
                 mod = importlib.util.module_from_spec(spec)
                 spec.loader.exec_module(mod)
-                return bool(mod.is_complete(root, name))
+                return bool(mod.is_complete(root, name) and mod.slot_python(root, name).is_file())
     target = root / "versions" / name
     marker = target / ".install-complete.json"
     rel_py = "Scripts/python.exe" if os.name == "nt" else "bin/python"
