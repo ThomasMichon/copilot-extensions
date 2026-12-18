@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import threading
+import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -385,10 +386,25 @@ def test_short_timeout_reserves_query_budget_and_non_cold_retry_preserves_hint_s
     assert exc_info.value.refresh_hint_sent is True
 
 
+@pytest.mark.parametrize("verb", ["status", "wait"])
+@pytest.mark.parametrize(
+    ("timeout_at", "attempts", "error", "hint_sent"),
+    [
+        (None, ["query", "refresh-hint", "query", "query"], "master_inventory_incomplete", True),
+        ("initial-query", ["query"], "master_timeout", False),
+        ("refresh-hint", ["query", "refresh-hint"], "master_inventory_incomplete", False),
+        ("recovery-query", ["query", "refresh-hint", "query"], "master_timeout", True),
+    ],
+)
 def test_cli_status_and_wait_json_surface_exhausted_recovery_diagnostics(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    verb: str,
+    timeout_at: str | None,
+    attempts: list[str],
+    error: str,
+    hint_sent: bool,
 ) -> None:
     from agent_pull_requests import standalone_cli
     from agent_pull_requests.__main__ import build_parser
@@ -405,7 +421,7 @@ def test_cli_status_and_wait_json_surface_exhausted_recovery_diagnostics(
         "inventory": {"outcome": "incomplete", "observed_at": server.now},
         "pulls": [],
     }
-    server.query_responses = [dict(incomplete_resp) for _ in range(10)]
+    server.query_responses = [incomplete_resp] * 3
     try:
         cfg_path = tmp_path / "master.json"
         cfg_path.write_text(
@@ -421,30 +437,40 @@ def test_cli_status_and_wait_json_surface_exhausted_recovery_diagnostics(
         state_dir.mkdir()
         monkeypatch.setattr("time.time", lambda: float(server.now))
         monkeypatch.setattr("time.sleep", lambda _s: None)
-        parser = build_parser()
+        original_opener = MasterClient._opener
+        requests: list[str] = []
 
-        status_args = parser.parse_args([
-            "status", "--repo", "owner/sample", "--number", "99",
+        def _opener(client: MasterClient, config: MasterConfig | None = None) -> Any:
+            opener = original_opener(client, config)
+            original_open = opener.open
+
+            def _open(request: Any, **kwargs: Any) -> Any:
+                operation = request.selector.rsplit("/", 1)[-1]
+                if operation in {"query", "refresh-hint"}:
+                    stage = operation
+                    if operation == "query":
+                        stage = "recovery-query" if requests else "initial-query"
+                    requests.append(operation)
+                    if stage == timeout_at:
+                        raise urllib.error.URLError(TimeoutError("timed out"))
+                return original_open(request, **kwargs)
+
+            monkeypatch.setattr(opener, "open", _open)
+            return opener
+
+        monkeypatch.setattr(MasterClient, "_opener", _opener)
+        args = build_parser().parse_args([
+            verb, "--repo", "owner/sample", "--number", "99",
             "--master-config", str(cfg_path), "--json",
         ])
-        assert standalone_cli.run_status(status_args, state_root=state_dir) == 1
-        status_err = json.loads(capsys.readouterr().out)
-        assert "master_inventory_incomplete" in status_err["error"]
-        assert status_err["retryable"] is True
-        assert status_err["refresh_hint_sent"] is True
-        assert status_err["repo"] == "owner/sample"
-        assert status_err["number"] == 99
-
-        wait_args = parser.parse_args([
-            "wait", "--repo", "owner/sample", "--number", "99",
-            "--master-config", str(cfg_path), "--timeout", "1", "--interval", "0", "--json",
-        ])
-        assert standalone_cli.run_wait(wait_args, state_root=state_dir) == 1
-        wait_err = json.loads(capsys.readouterr().out)
-        assert "master_inventory_incomplete" in wait_err["error"]
-        assert wait_err["retryable"] is True
-        assert wait_err["refresh_hint_sent"] is True
-        assert wait_err["repo"] == "owner/sample"
-        assert wait_err["number"] == 99
+        run = standalone_cli.run_status if verb == "status" else standalone_cli.run_wait
+        assert run(args, state_root=state_dir) == 1
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["error"].split(":", 1)[0] == error
+        assert payload["retryable"] is True
+        assert payload["refresh_hint_sent"] is hint_sent
+        assert payload["repo"] == "owner/sample"
+        assert payload["number"] == 99
+        assert requests == attempts
     finally:
         server.close()
