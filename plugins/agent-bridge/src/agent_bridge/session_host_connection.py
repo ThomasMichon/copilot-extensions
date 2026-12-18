@@ -15,6 +15,7 @@ from .acp_diagnostics import AcpConnectionClosedError, capture_acp_parse_errors,
 from .committed_cleanup import finish_committed
 from .connect import ConnectError, ConnectStage
 from .hosted_transport_prepare import HostedLaunch, _HostedTransportMixin, child_exit_handler, spawner_stderr_tail
+from .local_launch_env import is_ordinary_direct_target
 from .session_manager import _AcpLaunchTiming, _default_cwd, log
 from .session_host_launch_custody import UnownedLaunch, _SessionHostLaunchCustodyMixin
 from .session_host_launch_fence import LaunchFencePendingError, _SessionHostLaunchFenceMixin
@@ -221,12 +222,9 @@ class _SessionHostConnectionMixin(
         read_local_settings = (
             preference_options["preference_source"] == "target-settings"
             and not (load_session_id or preference_options.get("confirmed_preferences"))
-            and type(spawner) is LocalSpawner and target.type == "local"
+            and type(spawner) is LocalSpawner and is_ordinary_direct_target(target)
             and hosted_launch is None and remote_child_argv is None
-            and privileged_session is None and not target.uses_worktree_owner and not (
-                target.elevated or target.user or target.spawn_command
-                or target.codespace or target.container
-            )
+            and privileged_session is None
         )
         from .container_preference_launch import (
             bind_launch_purpose, verify_launch_receipt, verify_selected_instance,

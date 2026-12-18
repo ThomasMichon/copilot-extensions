@@ -48,8 +48,10 @@ If the profile is missing or has no model configured, the session can keep its
 native model when ACP advertises a current model that can be saved for later
 load. Any requested model or effort still has to be verified by ACP.
 Profile reads and the launch-default plugin lookup run off the event loop with
-bounded admission and deadlines before spawn. An unreadable or malformed
-profile refuses launch, even with an explicit request. This path does not
+bounded admission and deadlines before spawn. If the optional plugin lookup
+cannot finish, event-log defaults still apply without changing `USE_TGREP`.
+An unreadable or malformed preference profile refuses a fresh launch, even
+with an explicit request. This path does not
 interpret Worktrees-managed wrappers or identify the user or profile of an
 elevated, remote or opaque provider command. It does not change launch
 authorization or workspace custody.

@@ -533,6 +533,27 @@ async def test_timed_out_profile_read_keeps_its_worker_slot(monkeypatch: pytest.
         slots.release()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("elevated", [False, True])
+async def test_optional_launch_defaults_keep_profile_worker_failure_local(
+    monkeypatch: pytest.MonkeyPatch, elevated: bool,
+) -> None:
+    from agent_bridge import local_acp_preferences, local_launch_env
+
+    profile_io = AsyncMock(side_effect=local_acp_preferences.LocalProfileIOError("settings-read-busy"))
+    monkeypatch.setattr(local_acp_preferences, "run_local_profile_io", profile_io)
+    monkeypatch.setattr(local_launch_env, "_agent_index_enabled", lambda *a, **kw: True)
+    target = SpawnTarget(type="local", elevated=elevated, env={SOURCE_ENV: "target-settings"})
+    environment = await local_launch_env.prepare_direct_launch_env_defaults({}, None, [], target)
+    assert environment[local_launch_env.EVENT_LOG_ROTATION_ENV]
+    if elevated:
+        profile_io.assert_not_called()
+        assert environment["USE_TGREP"] == "false"
+    else:
+        profile_io.assert_awaited_once()
+        assert "USE_TGREP" not in environment
+
+
 def test_unequal_caller_target_and_context_capability(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("agent_bridge.acp_client.resolve_acp_model_config",
                         lambda: pytest.fail("target mode must not read caller settings"))

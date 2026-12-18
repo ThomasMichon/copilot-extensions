@@ -610,7 +610,7 @@ async def resolve_local_launch(
                 target.cwd = work_dir
     if not target.uses_worktree_owner:
         # Project launches receive these defaults from agent-worktrees' launch env.
-        env = await prepare_direct_launch_env_defaults(env, work_dir, native_args, target.env)
+        env = await prepare_direct_launch_env_defaults(env, work_dir, native_args, target)
     elif target.prepared_plugins is not None:
         _apply_local_launch_env_defaults(
             env, work_dir, plugin_args=native_args, include_rotation=False,

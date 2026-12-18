@@ -6,11 +6,22 @@ from collections.abc import Sequence
 import json
 import os
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .spawn_target import SpawnTarget
 
 EVENT_LOG_ROTATION_ENV = "COPILOT_SESSION_EVENT_LOG_ROTATION_BYTES"
 DEFAULT_EVENT_LOG_ROTATION_BYTES = str(100 * 1024 * 1024)
 USE_TGREP_ENV = "USE_TGREP"
 DEFAULT_USE_TGREP = "false"
+
+
+def is_ordinary_direct_target(target: SpawnTarget) -> bool:
+    return target.type == "local" and not (
+        target.uses_worktree_owner or target.elevated or target.user
+        or target.spawn_command or target.codespace or target.container
+    )
 
 
 def _copilot_home_from_env(env: dict[str, str]) -> Path:
@@ -141,22 +152,29 @@ def apply_local_launch_env_defaults(
 
 async def prepare_direct_launch_env_defaults(
     env: dict[str, str], work_dir: str | None, plugin_args: Sequence[str],
-    target_env: dict[str, str],
+    target: SpawnTarget,
 ) -> dict[str, str]:
     from agent_remote_driver.session_preferences import SOURCE_ENV
 
-    if target_env.get(SOURCE_ENV) != "target-settings" or USE_TGREP_ENV in env:
+    if (
+        target.env.get(SOURCE_ENV) != "target-settings" or USE_TGREP_ENV in env
+        or not is_ordinary_direct_target(target)
+    ):
         apply_local_launch_env_defaults(env, work_dir, plugin_args=plugin_args)
         return env
 
     from .connect import ConnectStage, stage_policy
-    from .local_acp_preferences import run_local_profile_io
+    from .local_acp_preferences import LocalProfileIOError, run_local_profile_io
 
     def prepare() -> dict[str, str]:
         candidate = env.copy()
         apply_local_launch_env_defaults(candidate, work_dir, plugin_args=plugin_args)
         return candidate
 
-    return await run_local_profile_io(
-        prepare, timeout=stage_policy(ConnectStage.LAUNCH_ACP).default_timeout,
-    )
+    try:
+        return await run_local_profile_io(
+            prepare, timeout=stage_policy(ConnectStage.LAUNCH_ACP).default_timeout,
+        )
+    except LocalProfileIOError:
+        env.setdefault(EVENT_LOG_ROTATION_ENV, DEFAULT_EVENT_LOG_ROTATION_BYTES)
+        return env
