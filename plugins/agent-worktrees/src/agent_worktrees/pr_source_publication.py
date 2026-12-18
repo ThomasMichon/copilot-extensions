@@ -187,6 +187,10 @@ def publish_source(worktree_id: str, config: cfg.Config, *, target_repo: str,
             branch, worktree_id=worktree_id,
             machine=(config.machine, caller.machine, caller.execution_machine),
             source_attribution=repo.pr.source_attribution,
+            record=caller, source_attribution_configured=(
+                config.default_repo.pr.source_attribution == "codename"
+                and config.default_repo.pr.source_attribution_configured
+            ),
         )
         with pr_publish.publish_lock(str(workspace), push_timeout_seconds=timeout), \
                 pr_publish.metadata_lock(worktree_id, project=config.repo_name,

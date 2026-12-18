@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 import json
 import subprocess
 from pathlib import Path
 
 import pytest
 
-from agent_worktrees import auto_attribution, pr_author_cli, repos, tracking
+from agent_worktrees import auto_attribution, identity_marker, pr_author_cli, projects_registry, repos, tracking
 from agent_worktrees import config as cfg
+from agent_worktrees.providers.attribution import BranchLeakError, validate_effective_head
 from agent_worktrees.providers.attribution_body import (
     published_marker,
     restore_or_preserve_description,
@@ -209,6 +211,125 @@ def test_restore_or_preserve_description_repairs_omitted_and_mangled_markers() -
     assert published_marker(composed) == valid
     assert "`<!-- agent-worktrees:source codename=example-only -->`" in composed
     assert "codename=fenced-example" in composed
+
+
+@pytest.mark.parametrize(
+    ("mode", "error"),
+    [
+        ("implicit", None),
+        ("explicit", None),
+        ("unmanaged", "no managed worktree record"),
+        ("ambiguous", "no managed worktree record"),
+        ("conflicting-anchor", "no managed worktree record"),
+        ("conflicting-anchor-forms", "no managed worktree record"),
+        ("malformed-git-marker", "no managed worktree record"),
+        ("anonymous-malformed-git-marker", None),
+        ("malformed-anchor", "no managed worktree record"),
+        ("anonymous-malformed-anchor", None),
+        ("missing-key", "no shared identity key"),
+    ],
+)
+def test_gh_issue_create_binds_source_project_from_checkout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, error: str | None,
+) -> None:
+    agent_cwd, _ = _setup_agent_and_source_worktrees(tmp_path, monkeypatch)
+    if mode == "unmanaged":
+        agent_cwd = tmp_path / "unmanaged"
+        agent_cwd.mkdir()
+    common = tmp_path / "control-anchor" / ".git"
+    git_dir = common / "worktrees" / "issuer"
+    git_dir.mkdir(parents=True)
+    (git_dir / "commondir").write_text("../..\n", encoding="utf-8")
+    git_marker = "invalid\n" if mode.endswith("malformed-git-marker") else f"gitdir: {git_dir.as_posix()}\n"
+    (agent_cwd / ".git").write_text(git_marker, encoding="utf-8")
+    if mode in {"ambiguous", "conflicting-anchor-forms"}:
+        registry = repos.read_registry()
+        owners = ("producer-one", "producer-two") if mode == "ambiguous" else ("producer-one",)
+        for owner in owners:
+            registry.repos[owner] = repos.RepoEntry(name=owner, paths={"linux": str(common)})
+    if mode == "conflicting-anchor":
+        monkeypatch.setattr(projects_registry, "read_projects_registry", lambda *a, **k: {
+            "projects": {"control-repo": {"anchor": str(tmp_path / "different-anchor")}},
+        })
+    if mode.endswith("malformed-anchor"):
+        monkeypatch.setattr(projects_registry, "read_projects_registry", lambda *a, **k: {
+            "projects": {"control-repo": {"anchor": 123}},
+        })
+    if mode != "explicit":
+        def no_project(*args: object, **kwargs: object) -> cfg.Config:
+            raise RuntimeError("no active project in repos gh")
+
+        monkeypatch.setattr(cfg, "load_config", no_project)
+    if mode.startswith("anonymous-"):
+        read_project = cfg.load_project_config
+
+        def anonymous_destination(name: str) -> cfg.Config:
+            config = read_project(name)
+            if name != "target-repo":
+                return config
+            repo = config.default_repo
+            return replace(config, repos={name: replace(repo, pr=replace(repo.pr, source_attribution=False))})
+
+        monkeypatch.setattr(cfg, "load_project_config", anonymous_destination)
+    monkeypatch.setattr(cfg, "detect_platform", lambda: "linux")
+    monkeypatch.setattr(identity_marker, "load_identity_key", lambda: None if mode == "missing-key" else b"k" * 32)
+    monkeypatch.setenv("AGENT_WORKTREES_REQUIRE_ENCRYPTED_IDENTITY", "1")
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    monkeypatch.setattr("tempfile.tempdir", str(tmp_path))
+    cwd = agent_cwd
+    env = {"GH_HOST": "github.com", "GH_REPO": "example/target-repo"}
+    argv = ["issue", "create", "--title=Example issue", "--body=Example body"]
+
+    def no_gh(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        pytest.fail("issue-create preparation must not execute gh")
+
+    if error is not None:
+        with pytest.raises(ValueError, match=error):
+            auto_attribution.prepare_gh_invocation("gh", "example/target-repo", argv, env=env, cwd=cwd, runner=no_gh)
+        return
+    prepared, files = auto_attribution.prepare_gh_invocation(
+        "gh", "example/target-repo", argv, env=env, cwd=cwd, runner=no_gh,
+    )
+    assert prepared[:2] == ["issue", "create"]
+    assert env["GH_REPO"] == "example/target-repo"
+    assert len(files) == 1
+    marker = published_marker(files[0].read_text(encoding="utf-8"))
+    if mode.startswith("anonymous-"):
+        assert marker is None
+        return
+    assert marker and "codename=steady-relay-1a2b" in marker and "enc=" in marker
+    assert "machine=" not in marker and "worktree=" not in marker
+
+
+@pytest.mark.parametrize(
+    ("worktree_id", "codename", "source", "allowed"),
+    [
+        ("steady-relay-1a2b", "steady-relay", "built-in", True),
+        ("steady-relay-1a2b", "steady-relay", "custom", False),
+        ("steady-relay-1a2b", "other-alias", "built-in", False),
+        ("example-host-win-20260101-120000-1a2b", "example-host-win-20260101-120000", "built-in", False),
+    ],
+)
+def test_branch_allows_only_public_worktree_alias(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    worktree_id: str, codename: str, source: str, allowed: bool,
+) -> None:
+    _setup_agent_and_source_worktrees(tmp_path, monkeypatch)
+    record = tracking.load_record_by_id("steady-relay-1a2b", tracking_path=cfg.tracking_dir("control-repo"))
+    assert record is not None
+    record = replace(record, worktree_id=worktree_id, codename=codename, codename_source=source)
+
+    def validate() -> None:
+        validate_effective_head(
+            f"pr/{worktree_id}", worktree_id=worktree_id, machine="example-host",
+            source_attribution="codename", record=record,
+        )
+
+    if allowed:
+        validate()
+    else:
+        with pytest.raises(BranchLeakError, match="raw worktree id"):
+            validate()
 
 
 def test_repos_gh_stamps_pr_create_edit_issue_create_edit_and_comments_from_both_worktrees(

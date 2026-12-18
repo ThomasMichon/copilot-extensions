@@ -278,6 +278,7 @@ def preflight_push_attribution(
             feature, worktree_id=worktree_id,
             machine=(config.machine, record.machine, record.execution_machine),
             source_attribution=prcfg.source_attribution,
+            record=record, source_attribution_configured=prcfg.source_attribution_configured,
         )
     except BranchLeakError as exc:
         return str(exc)

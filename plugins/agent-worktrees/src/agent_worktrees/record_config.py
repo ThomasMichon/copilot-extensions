@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import yaml
 
@@ -30,6 +29,7 @@ def _mapping(path: Path) -> dict[str, Any]:
 
 def metadata_project(
     explicit: str | None, *, cwd: Path | None = None, absolute_only: bool = False,
+    require_unique: bool = False,
 ) -> str | None:
     """Resolve the metadata project from an explicit name or Git marker files."""
     if explicit:
@@ -38,11 +38,15 @@ def metadata_project(
     from .configuration_identity import registered_project_for_anchor as _reverse_lookup_project
 
     def lookup(anchor: Path) -> str | None:
+        if require_unique:
+            from .project_anchor_lookup import unique_project_for_anchors
+
+            return unique_project_for_anchors(anchor, absolute_only=absolute_only)
         if absolute_only:
             return _reverse_lookup_project(anchor, absolute_only=True)
         return _reverse_lookup_project(anchor)
 
-    cwd = cwd if cwd is not None else cast(Callable[[], Path | None], _safe_cwd)()
+    cwd = cwd if cwd is not None else _safe_cwd()
     if cwd is None:
         return None
     for root in (cwd, *cwd.parents):
@@ -66,6 +70,10 @@ def metadata_project(
             if not common_text:
                 raise ValueError("Empty Git common-directory marker")
             common = (git_dir / common_text).resolve()
+            if require_unique:
+                from .project_anchor_lookup import unique_project_for_anchors
+
+                return unique_project_for_anchors(common, common.parent, absolute_only=absolute_only)
             return lookup(common) or lookup(common.parent)
     return None
 
