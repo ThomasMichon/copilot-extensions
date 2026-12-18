@@ -51,7 +51,7 @@ def make_http_client(
     return ConnectRetryClient(
         base_url=base_url.rstrip("/"), headers=headers, timeout=timeout,
         transport=transport, verify=not base_url.lower().startswith("http://"),
-        trust_env=task_token is None, follow_redirects=False,
+        trust_env=task_token is None and transport is None, follow_redirects=False,
     )
 
 

@@ -61,12 +61,22 @@ class TaskRecoveryClientMixin:
         _control_headers: Callable[[], dict[str, str]]
         health: Callable[[], dict[str, Any]]
 
-    def _require_task_recovery(self, operation: str | None = None) -> None:
+    def _require_task_recovery(
+        self, operation: str | None = None, *, headers: dict[str, str] | None = None,
+    ) -> None:
         # Probe each call: an earlier advertisement cannot authorize a rolled-back
         # or replaced running provider.
         try:
-            health = self.health()
+            health = (
+                self.health() if headers is None
+                else self._unwrap(self._http.get("/health", headers=headers))
+            )
         except (DispatchError, httpx.TransportError, ValueError) as exc:
+            if (
+                headers is not None and isinstance(exc, DispatchError)
+                and exc.status_code in {401, 403}
+            ):
+                raise
             raise DispatchUpgradeRequired(
                 f"cannot confirm running coordinator {TASK_RECOVERY_PROTOCOL} support: {exc}"
             ) from exc
@@ -158,3 +168,46 @@ class TaskRecoveryClientMixin:
                 headers=self._control_headers(),
             ))
         )
+
+    def legacy_waiter_preview(
+        self, task_id: str, generation: int, owner_ref: str,
+        *, original: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Read Dispatch evidence with an explicit transport, never ambient proxies."""
+        from .control_readiness import CONTROL_READINESS_PATH, CONTROL_READINESS_SCHEMA
+        from .legacy_waiter_preview import OriginalWaiterClaim, validate_subject
+
+        validate_subject(task_id, generation)
+        try:
+            projected = (
+                OriginalWaiterClaim.model_validate(original) if original is not None else None
+            )
+        except ValueError:
+            raise ValueError("preview requires a normalized original waiter receipt") from None
+        if self._http.trust_env:
+            raise DispatchError(403, "preview requires an explicit proxy-free transport")
+        headers = self._control_headers()
+        if not headers:
+            raise DispatchError(403, "preview requires configured control credentials")
+        try:
+            proof = self._unwrap(self._http.get(CONTROL_READINESS_PATH, headers=headers))
+        except DispatchError as error:
+            if error.status_code != 404:
+                raise
+            raise DispatchUpgradeRequired("running coordinator lacks control readiness") from error
+        except ValueError as error:
+            raise DispatchError(502, "coordinator returned malformed control readiness") from error
+        if (
+            not isinstance(proof, dict) or proof.get("schema") != CONTROL_READINESS_SCHEMA
+            or proof.get("ready") is not True or proof.get("authorized") is not True
+            or proof.get("read_only") is not True
+        ):
+            raise DispatchError(403, "preview control authority could not be verified")
+        self._require_task_recovery("legacy_waiter_preview", headers=headers)
+        return cast(dict[str, Any], self._unwrap(self._http.post(
+            f"/tasks/{task_id}/legacy-waiter-preview/{generation}",
+            json={
+                "owner_ref": owner_ref, "original": projected.model_dump() if projected else None,
+            },
+            headers=headers,
+        )))

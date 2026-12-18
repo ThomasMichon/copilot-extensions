@@ -13,7 +13,6 @@ try:
 except ModuleNotFoundError:  # pragma: no cover - Python 3.10 only
     tomllib = importlib.import_module("tomli")
 
-from .model_slots import DEFAULT_MODEL_SLOTS, ModelSlot, parse_model_slots
 from .source_config import config_path
 
 
@@ -49,7 +48,6 @@ class ManagerConfig:
     ahp: AhpConfig = AhpConfig()
     restart_recovery: RestartRecoveryConfig = RestartRecoveryConfig()
     maintenance: MaintenanceConfig = MaintenanceConfig()
-    model_slots: tuple[ModelSlot, ...] = DEFAULT_MODEL_SLOTS
 
 
 def _load(path: Path) -> dict[str, Any]:
@@ -135,14 +133,9 @@ def load_config(root: Path | None = None) -> ManagerConfig:
         raise ManagerConfigError(
             "ahp.protocol_versions must be a non-empty string array"
         )
-    try:
-        slots = parse_model_slots(data)
-    except (TypeError, ValueError) as exc:
-        raise ManagerConfigError(str(exc)) from exc
     return ManagerConfig(
         restart_recovery=_restart_recovery(data),
         maintenance=_maintenance(data),
-        model_slots=slots,
         ahp=AhpConfig(
             endpoint_url=endpoint.strip(),
             account=account.strip(),

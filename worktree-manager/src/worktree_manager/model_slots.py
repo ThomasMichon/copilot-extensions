@@ -1,18 +1,26 @@
-"""Semantic model slots and slot-to-pin mapping for Worktree Manager.
+"""Consumer-harness semantic model slots and role overrides for Worktree Manager.
 
-Exposes semantic model slots (configured in ``~/.worktree-manager/config.toml``
-via ``[[model_slots]]``, or using the built-in 4-slot defaults) so the New
-Worktree dialog and launch APIs let operators choose a semantic slot while the
-underlying Copilot CLI model/effort/Fusion/context pins can float in config.
+Built-in defaults expose only the implicit ``default`` option (inheriting target
+machine defaults). Consumer harness repositories opt in to explicit semantic
+model slots and sparing role overrides by committing
+``.copilot-extensions/worktree-manager/model-slots.toml`` with ``[[model_slots]]``
+and optional ``[role_models]`` tables. User-local Manager settings do not define
+model slots.
 """
 
 from __future__ import annotations
 
+import importlib
 import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+try:
+    tomllib: Any = importlib.import_module("tomllib")
+except ModuleNotFoundError:  # pragma: no cover - Python 3.10 only
+    tomllib = importlib.import_module("tomli")
 
 _ALLOWED_SLOT_KEYS = frozenset({
     "id",
@@ -34,6 +42,7 @@ _REJECTED_COPILOT_FLAGS = frozenset({
 })
 
 DEFAULT_SLOT_ID = "default"
+HARNESS_MODEL_SLOTS_RELPATH = Path(".copilot-extensions") / "worktree-manager" / "model-slots.toml"
 
 
 @dataclass(frozen=True)
@@ -85,36 +94,7 @@ class ModelSlot:
         }
 
 
-DEFAULT_MODEL_SLOTS: tuple[ModelSlot, ...] = (
-    ModelSlot(
-        id="copilot-fusion-max",
-        label="Copilot Fusion Max",
-        model="auto",
-        fusion_tier="max",
-        context_tier="long_context",
-    ),
-    ModelSlot(
-        id="gemini-neon-high",
-        label="Gemini Neon High",
-        model="gemini-4-neon",
-        reasoning_effort="high",
-        context_tier="long_context",
-    ),
-    ModelSlot(
-        id="gpt-astra-high",
-        label="GPT Astra High",
-        model="gpt-6.2-astra",
-        reasoning_effort="high",
-        context_tier="long_context",
-    ),
-    ModelSlot(
-        id="gpt-sol-medium",
-        label="GPT Sol Medium",
-        model="gpt-6.1-sol",
-        reasoning_effort="medium",
-        context_tier="long_context",
-    ),
-)
+DEFAULT_MODEL_SLOTS: tuple[ModelSlot, ...] = ()
 
 
 def _clean_field(
@@ -134,7 +114,7 @@ def _clean_field(
 
 
 def parse_model_slots(data: Mapping[str, Any]) -> tuple[ModelSlot, ...]:
-    """Parse ``[[model_slots]]`` from ``config.toml``, defaulting to :data:`DEFAULT_MODEL_SLOTS`."""
+    """Parse ``[[model_slots]]`` from a harness catalog, defaulting to ``()``."""
     if "model_slots" not in data:
         return DEFAULT_MODEL_SLOTS
     raw = data["model_slots"]
@@ -168,33 +148,158 @@ def parse_model_slots(data: Mapping[str, Any]) -> tuple[ModelSlot, ...]:
     return tuple(slots)
 
 
-def configured_model_slots(root: Path | None = None) -> tuple[ModelSlot, ...]:
-    """Load operator-configured model slots, falling back to defaults if config is unreadable."""
-    from . import manager_config
+def parse_role_models(
+    data: Mapping[str, Any], slots: Sequence[ModelSlot],
+) -> dict[str, str]:
+    """Parse optional ``[role_models]`` role-to-slot overrides from a harness catalog."""
+    if "role_models" not in data:
+        return {}
+    raw = data["role_models"]
+    if not isinstance(raw, Mapping):
+        raise TypeError("role_models must be a TOML table")
+    valid_ids = {slot.id for slot in slots}
+    mapping: dict[str, str] = {}
+    for raw_role, raw_slot in raw.items():
+        if not isinstance(raw_role, str) or not raw_role.strip():
+            raise ValueError("role_models keys must be non-empty strings")
+        if not isinstance(raw_slot, str) or not raw_slot.strip():
+            raise ValueError(f"role_models.{raw_role} must be a non-empty string")
+        role = raw_role.strip()
+        target = raw_slot.strip()
+        if target.lower() != DEFAULT_SLOT_ID and target not in valid_ids:
+            raise ValueError(f"role_models.{role} references unknown model slot: {target!r}")
+        mapping[role] = DEFAULT_SLOT_ID if target.lower() == DEFAULT_SLOT_ID else target
+    return mapping
 
+
+def harness_model_slots_path(repo_root: Path) -> Path:
+    """Return the consumer-harness model-slots catalog path for *repo_root*."""
+    return repo_root / HARNESS_MODEL_SLOTS_RELPATH
+
+
+def load_harness_model_catalog(
+    repo_root: Path | None,
+) -> tuple[tuple[ModelSlot, ...], dict[str, str]]:
+    """Load ``(model_slots, role_models)`` from *repo_root*'s harness catalog."""
+    if repo_root is None:
+        return DEFAULT_MODEL_SLOTS, {}
+    path = harness_model_slots_path(repo_root)
+    if not path.is_file():
+        return DEFAULT_MODEL_SLOTS, {}
     try:
-        return manager_config.load_config(root).model_slots
-    except manager_config.ManagerConfigError as exc:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, tomllib.TOMLDecodeError) as exc:
+        raise ValueError(f"could not read {path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"{path} must contain TOML tables")
+    unknown_sections = set(data) - {"model_slots", "role_models"}
+    if unknown_sections:
+        raise ValueError(f"unknown model-slots catalog section: {min(unknown_sections)}")
+    slots = parse_model_slots(data)
+    roles = parse_role_models(data, slots)
+    return slots, roles
+
+
+def _resolve_project_repo_root(
+    project: str | None = None, *, repo_root: Path | None = None,
+) -> Path | None:
+    if repo_root is not None:
+        return repo_root
+    target = (project or "").strip()
+    if not target:
+        try:
+            from .production_picker import context
+
+            target = context.project()
+        except Exception:
+            return None
+    try:
+        from .production_picker import project_config
+
+        resolved = project_config._repo_dir(target).strip()
+        if resolved:
+            return Path(resolved)
+    except Exception:
+        return None
+    return None
+
+
+def configured_model_slots(
+    project: str | None = None, *, repo_root: Path | None = None,
+) -> tuple[ModelSlot, ...]:
+    """Load consumer-harness model slots for *project* / *repo_root*, falling back to ``()``."""
+    root = _resolve_project_repo_root(project, repo_root=repo_root)
+    if root is None:
+        return DEFAULT_MODEL_SLOTS
+    try:
+        slots, _roles = load_harness_model_catalog(root)
+        return slots
+    except (TypeError, ValueError) as exc:
         logging.getLogger(__name__).warning(
-            "Falling back to default model slots due to Manager configuration error: %s", exc,
+            "Falling back to default-only model selector due to harness catalog error: %s", exc,
         )
         return DEFAULT_MODEL_SLOTS
 
 
+def configured_role_models(
+    project: str | None = None, *, repo_root: Path | None = None,
+) -> dict[str, str]:
+    """Load consumer-harness ``[role_models]`` overrides for *project* / *repo_root*."""
+    root = _resolve_project_repo_root(project, repo_root=repo_root)
+    if root is None:
+        return {}
+    try:
+        _slots, roles = load_harness_model_catalog(root)
+        return roles
+    except (TypeError, ValueError) as exc:
+        logging.getLogger(__name__).warning(
+            "Ignoring unreadable harness role_models catalog: %s", exc,
+        )
+        return {}
+
+
 def resolve_slot(
-    slot_id: str | None, slots: Sequence[ModelSlot] | None = None,
+    slot_id: str | None,
+    slots: Sequence[ModelSlot] | None = None,
+    *,
+    project: str | None = None,
+    repo_root: Path | None = None,
 ) -> ModelSlot | None:
-    """Resolve a semantic slot ID to its :class:`ModelSlot`, or ``None`` for facility default."""
+    """Resolve a semantic slot ID to its :class:`ModelSlot`, or ``None`` for default."""
     if slot_id is None:
         return None
     cleaned = slot_id.strip()
     if not cleaned or cleaned.lower() == DEFAULT_SLOT_ID:
         return None
-    catalog = tuple(slots) if slots is not None else configured_model_slots()
+    catalog = (
+        tuple(slots)
+        if slots is not None
+        else configured_model_slots(project=project, repo_root=repo_root)
+    )
     for slot in catalog:
         if slot.id == cleaned:
             return slot
     raise ValueError(f"unknown model slot: {cleaned!r}")
+
+
+def resolve_role_slot(
+    role: str,
+    *,
+    project: str | None = None,
+    repo_root: Path | None = None,
+) -> ModelSlot | None:
+    """Resolve a named agent role to its consumer-harness :class:`ModelSlot`, or ``None``."""
+    cleaned = role.strip()
+    if not cleaned:
+        return None
+    root = _resolve_project_repo_root(project, repo_root=repo_root)
+    if root is None:
+        return None
+    slots, roles = load_harness_model_catalog(root)
+    slot_id = roles.get(cleaned)
+    if not slot_id or slot_id == DEFAULT_SLOT_ID:
+        return None
+    return resolve_slot(slot_id, slots=slots)
 
 
 def validate_passthrough_args(copilot_args: Sequence[str] | None) -> tuple[str, ...]:

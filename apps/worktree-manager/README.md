@@ -143,26 +143,37 @@ The command reports desired installation, not whether a service is running.
 
 The New Worktree dialog and `resolve_launch_plan()` expose semantic model
 slots mapped to explicit Copilot CLI launch flags (`--model`,
-`--reasoning-effort`, `--fusion-tier`, `--context`). Four default slots are
-provided out of the box (**Copilot Fusion Max**, **Gemini Neon High**,
-**GPT Astra High**, and **GPT Sol Medium**), alongside **Default** (facility
-settings).
-
-Operators can override or float the underlying model pins in
-`~/.worktree-manager/config.toml` via `[[model_slots]]`:
+`--reasoning-effort`, `--fusion-tier`, `--context`). Out of the box, Worktree
+Manager ships **no hardcoded vendor model list** and ignores user-local
+settings: only **Default** (inheriting target machine defaults) is available
+unless the active consumer harness repository commits a catalog at
+`.copilot-extensions/worktree-manager/model-slots.toml`:
 
 ```toml
 [[model_slots]]
-id = "gpt-astra-high"
-label = "GPT Astra High"
-model = "gpt-6.2-astra"
+id = "gpt-sol-high"
+label = "GPT 6.2 Sol (High)"
+model = "gpt-6.2-sol"
 reasoning_effort = "high"
 context_tier = "long_context"
+
+[[model_slots]]
+id = "claude-sonnet-high"
+label = "Claude Sonnet 5.5 (High)"
+model = "claude-sonnet-5.5"
+reasoning_effort = "high"
+context_tier = "long_context"
+
+[role_models]
+fleet-monitor = "claude-sonnet-high"
 ```
 
-Setting `model_slots = []` hides the slot selector in the New Worktree dialog.
-Selected slot flags are forwarded to `agent-worktrees resolve --new` (both
-local and remote SSH handoffs) and seed the new worktree's initial model state.
+When the consumer harness omits `model-slots.toml` (or declares
+`model_slots = []`), only **Default** is used and the slot selector is hidden
+in the New Worktree dialog. Optional `[role_models]` entries map role names to
+a declared slot ID (or `"default"`). Selected slot flags are forwarded to
+`agent-worktrees resolve --new` (both local and remote SSH handoffs) and seed
+the new worktree's initial model state.
 
 To inspect what a particular worktree needs, invoke
 `python -m worktree_manager.repository_suite_roster` with the staged Manager's

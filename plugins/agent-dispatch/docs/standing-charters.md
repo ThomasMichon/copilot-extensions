@@ -56,6 +56,13 @@ providers yield a deferral. A suggestion requires a second matching read and
 never claims, starts, retargets or wakes work. The optional `--model` selects
 one supported model; there is no retry or fallback.
 
+`GET /pool-catalog/fit/{task-id}?repo=<lane>` is a separate control-only
+preview for fresh manual work. It uses the configured publication and
+allocator compatibility predicates and returns exact task and catalog
+revisions. Oversized or unconfirmed inputs defer rather than truncate.
+`capacity_checked: false` is deliberate: the view describes configuration
+fit, not a live slot, a reservation, or permission to place a task.
+
 | Operation | Effect |
 |-----------|--------|
 | `reconcile` | Upsert one declared lane; never retires, accepts or launches |
