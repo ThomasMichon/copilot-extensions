@@ -11,6 +11,8 @@ from urllib.parse import urlsplit
 
 from . import config
 
+SUPPORTED_HTTP_METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"})
+
 
 class BindingError(ValueError):
     """A secret-free request or binding refusal."""
@@ -31,6 +33,7 @@ class HttpBinding:
     scheme: str
     headers: tuple[tuple[str, str], ...] = ()
     exact_path: bool = False
+    allowed_methods: frozenset[str] | None = None
 
 
 def destination(url: str, *, prefix: bool = False) -> Destination:
@@ -113,6 +116,17 @@ def _credential_headers(value: object, target: Destination) -> tuple[tuple[str, 
     return tuple(headers.items())
 
 
+def _allowed_methods(value: object) -> frozenset[str]:
+    if not isinstance(value, list) or not 1 <= len(value) <= len(SUPPORTED_HTTP_METHODS):
+        raise BindingError("allowed_methods must be a nonempty list of supported HTTP methods")
+    methods: set[str] = set()
+    for method in value:
+        if not isinstance(method, str) or method not in SUPPORTED_HTTP_METHODS or method in methods:
+            raise BindingError("allowed_methods requires distinct, uppercase supported HTTP methods")
+        methods.add(method)
+    return frozenset(methods)
+
+
 def read_bindings(path: Path) -> list[HttpBinding]:
     try:
         raw = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_object)
@@ -134,7 +148,8 @@ def read_bindings(path: Path) -> list[HttpBinding]:
         custom = isinstance(item, dict) and item.get("scheme") == "headers"
         if (
             not isinstance(item, dict)
-            or set(item) - {"exact_path"} != (base_keys | {"headers"} if custom else base_keys)
+            or set(item) - {"exact_path", "allowed_methods"}
+            != (base_keys | {"headers"} if custom else base_keys)
             or type(item.get("allow_injection")) is not bool
             or type(item.get("exact_path", False)) is not bool
             or not _text(item.get("entry"))
@@ -148,15 +163,19 @@ def read_bindings(path: Path) -> list[HttpBinding]:
             )
         target = destination(item["url_prefix"], prefix=True)
         headers = _credential_headers(item["headers"], target) if custom else ()
+        methods = _allowed_methods(item["allowed_methods"]) if "allowed_methods" in item else None
         if item["allow_injection"]:
             bindings.append(HttpBinding(
                 target, item["entry"], item["scheme"], headers,
                 exact_path=item.get("exact_path", False),
+                allowed_methods=methods,
             ))
     return bindings
 
 
-def select_binding(url: str, bindings: list[HttpBinding]) -> HttpBinding:
+def select_binding(
+    url: str, bindings: list[HttpBinding], *, method: str | None = None,
+) -> HttpBinding:
     target = destination(url)
     matches: list[HttpBinding] = []
     for binding in bindings:
@@ -171,7 +190,12 @@ def select_binding(url: str, bindings: list[HttpBinding]) -> HttpBinding:
         raise BindingError(f"no binding for {target.host}")
     if len(matches) != 1:
         raise BindingError(f"ambiguous binding for {target.host}")
-    return matches[0]
+    binding = matches[0]
+    if binding.allowed_methods is not None and (
+        method is None or method not in binding.allowed_methods
+    ):
+        raise BindingError("HTTP request method not allowed by binding")
+    return binding
 
 
 def _path_matches(path: str, binding: HttpBinding) -> bool:
