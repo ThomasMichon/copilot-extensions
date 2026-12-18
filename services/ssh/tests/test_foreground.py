@@ -540,4 +540,34 @@ def test_passwd_home_separated_from_guarded_data_dir_without_registry_override(
     assert main(["--check-ready", str(readiness_file)]) == 1
 
 
+def test_windows_readiness_sharing_violation_retries_and_cleans_temp_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Windows sharing violations (winerror 5/32) during rename return False and clean up temp files."""
+    import os
+
+    readiness_file = tmp_path / "ssh-readiness.json"
+    assert hosting._write_readiness(
+        readiness_file, slot="ssh", gateway_origin="https://gateway.example", connected=True
+    ) is True
+    prior_content = readiness_file.read_text(encoding="utf-8")
+
+    class _WinSharingError(PermissionError):
+        winerror = 32
+
+    err = _WinSharingError(13, "sharing violation")
+    monkeypatch.setattr(hosting.os, "name", "nt")
+    monkeypatch.setattr(
+        hosting.os, "replace", lambda _src, _dst: (_ for _ in ()).throw(err)
+    )
+    assert hosting._write_readiness(
+        readiness_file, slot="ssh", gateway_origin="https://gateway.example", connected=True
+    ) is False
+    # Prior marker remains intact and no orphan .tmp file is left behind.
+    assert readiness_file.read_text(encoding="utf-8") == prior_content
+    assert list(tmp_path.glob("*.tmp")) == []
+    assert os.path.isfile(readiness_file)
+
+
+
 

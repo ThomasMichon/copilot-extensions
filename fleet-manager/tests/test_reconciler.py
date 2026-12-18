@@ -2256,6 +2256,75 @@ def test_live_delete_with_only_unreachable_host_revokes_gateway_routes_and_prese
     assert to_rep.outcomes[0].volumes_deleted is False
 
 
+def test_unknown_delete_recovery_identity_mismatch_retains_unknown_without_stopping_replacement(
+    tmp_path: Path,
+) -> None:
+    """UNKNOWN delete recovery rejects mismatched replacement readback and never stops the replacement."""
+    from fleet_manager.planning import digest
+    from fleet_manager.reconciler_approvals import delete_operation_id
+    from fleet_manager.reconciler_journal import (
+        intent_from_dict,
+        journal_accept_named_external,
+        journal_begin_external,
+        journal_retain_evidence,
+        physical_resource_id,
+        recover_prior_operation,
+    )
+
+    jf = _journal_factory(tmp_path)
+    journal = jf("cde-1")
+    resource = physical_resource_id("cde-1", "chat")
+    delete_effect = {
+        "action": "delete",
+        "service_name": "chat",
+        "machine": "cde-1",
+        "resource": resource,
+        "generation": 2,
+        "workloads": [{"workload_id": "chat-gen-1-slot-a", "stack_id": "stack-chat-gen-1-slot-a"}],
+        "slot": "chat-slot",
+        "path_prefix": "/chat",
+        "preserve_volumes": True,
+        "disable_auto_update": True,
+    }
+    dep_digest = digest(delete_effect)
+    op_id = delete_operation_id("chat", generation=2, deployment_digest=dep_digest)
+    intent = intent_from_dict(
+        {
+            "schema": "fleet-manager.operation-intent",
+            "version": 1,
+            "operation": op_id,
+            "authority": "fleet-controller",
+            "principal": "reconciler",
+            "account": "fleet",
+            "target": "cde-1",
+            "generation": 2,
+            "command": "manager.converge",
+            "parameters": {"deployment": dep_digest},
+        }
+    )
+    journal_accept_named_external(journal, intent, resource=resource)
+    journal_retain_evidence(journal, intent, name="intended-effect", evidence=delete_effect)
+    assert journal_begin_external(journal, intent) is True
+
+    # Simulate readback returning a newer replacement workload/stack identity.
+    events: list[str] = []
+    komodo = FakeKomodoAdapter(events, journal_dir=tmp_path)
+    komodo.live_state["chat-gen-1-slot-a"] = LiveKomodoState(
+        exists=True,
+        workload_id="chat-gen-3-slot-b",
+        stack_id="stack-chat-gen-3-slot-b",
+        generation=3,
+        readback_authoritative=True,
+    )
+    rec = recover_prior_operation(
+        journal, komodo, resource=resource, machine="cde-1", service_name="chat"
+    )
+    assert rec.blocker == "delete-recovery-identity-mismatch-fence-kept-unknown"
+    assert rec.settled_status is None
+    assert komodo.stopped_services == []
+
+
+
 
 
 

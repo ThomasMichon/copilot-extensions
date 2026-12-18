@@ -296,7 +296,31 @@ def _recover_delete_operation(
                 intended_effect=intended_effect,
             )
         if live.exists:
-            remaining_running.append((wid, live.stack_id or sid))
+            workload_mismatch = (
+                wid is not None
+                and live.workload_id is not None
+                and live.workload_id != wid
+            )
+            stack_mismatch = (
+                sid is not None
+                and live.stack_id is not None
+                and live.stack_id != sid
+            )
+            unverified_stack_override = (
+                wid is not None
+                and sid is None
+                and live.stack_id is not None
+                and live.workload_id != wid
+            )
+            if workload_mismatch or stack_mismatch or unverified_stack_override:
+                return RecoveryOutcome(
+                    prior_generation=prior_gen,
+                    recovered_from_unknown=True,
+                    blocker="delete-recovery-identity-mismatch-fence-kept-unknown",
+                    live_state=live,
+                    intended_effect=intended_effect,
+                )
+            remaining_running.append((wid, sid if sid is not None else live.stack_id))
         elif live.result_ref and result_ref is None:
             result_ref = live.result_ref
 

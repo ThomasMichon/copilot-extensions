@@ -10,6 +10,7 @@ from pathlib import Path
 import signal
 import subprocess
 import time
+import uuid
 from types import FrameType
 from collections.abc import Coroutine, Callable
 from typing import Any, Protocol, TYPE_CHECKING, cast
@@ -64,7 +65,7 @@ def _process_identity(pid: int) -> str | None:
 
 def _write_readiness(
     path: Path, *, slot: str, gateway_origin: str, connected: bool
-) -> None:
+) -> bool:
     target = absolute(str(path))
     target.parent.mkdir(parents=True, exist_ok=True)
     pid = os.getpid()
@@ -78,9 +79,20 @@ def _write_readiness(
         "connected": connected,
         "updated_at": time.time(),
     }
-    tmp = target.with_name(f".{target.name}.{pid}.tmp")
-    tmp.write_text(json.dumps(payload, sort_keys=True) + "\n", encoding="utf-8")
-    os.replace(tmp, target)
+    tmp = target.with_name(f".{target.name}.{pid}.{uuid.uuid4().hex}.tmp")
+    try:
+        tmp.write_text(json.dumps(payload, sort_keys=True) + "\n", encoding="utf-8")
+        try:
+            os.replace(tmp, target)
+        except PermissionError as exc:
+            if os.name != "nt" or getattr(exc, "winerror", None) not in {5, 32}:
+                raise
+            # A Windows --check-ready reader can briefly deny delete/rename sharing;
+            # leave the prior marker in place and retry on the next tick.
+            return False
+        return True
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def _read_owned_readiness_marker(path: Path) -> tuple[bool, dict[str, Any] | None]:
