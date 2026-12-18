@@ -49,14 +49,18 @@ class PoolFitSnapshot(TypedDict):
 def _bounded_catalog_metadata(conn: sqlite3.Connection) -> bool:
     sizes = conn.execute(
         "SELECT length(cast(definitions AS blob)) AS definitions_size, "
-        "length(cast(request AS blob)) AS request_size FROM pool_publication_scopes LIMIT ?",
+        "length(cast(request AS blob)) AS request_size, length(cast(machine AS blob)), "
+        "length(cast(env AS blob)), length(cast(publisher_id AS blob)), "
+        "length(cast(state AS blob)), length(cast(input_revision AS blob)), "
+        "length(cast(reason AS blob)) FROM pool_publication_scopes LIMIT ?",
         (MAX_SCOPES + 1,),
     ).fetchall()
     if len(sizes) > MAX_SCOPES:
         return False
     clock = conn.execute(
         "SELECT length(cast(cohort_observation AS blob)) AS observation_size, "
-        "length(cast(cohort_request AS blob)) AS request_size "
+        "length(cast(cohort_request AS blob)) AS request_size, "
+        "length(cast(cohort_last_complete AS blob)) "
         "FROM pool_catalog_clock WHERE singleton = 1",
     ).fetchone()
     return clock is not None and sum(

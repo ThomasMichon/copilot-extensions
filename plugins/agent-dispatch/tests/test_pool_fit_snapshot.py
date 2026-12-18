@@ -1,5 +1,6 @@
 """The opt-in fit snapshot uses the actual published pool predicates."""
 
+from agent_dispatch.pool_fit_snapshot import MAX_METADATA_BYTES
 from agent_dispatch.queue import TaskQueue
 from agent_dispatch.queue_common import Task
 from agent_dispatch.registrar import Filters
@@ -55,3 +56,30 @@ def test_pool_fit_refuses_an_oversized_catalog_instead_of_truncating(q: TaskQueu
         assert response.status_code == 200, response.text
         assert response.json()["unavailable"] == "candidate_set_too_large"
         assert response.json()["candidates"] == []
+
+
+def test_pool_fit_bounds_task_selectors_and_all_loaded_catalog_text(q: TaskQueue) -> None:
+    publish(q, pool("docs"))
+    task = q.create("Candidate", repo="example/tools")
+    large_task = q.create("Oversized", repo="example/tools", labels=["x" * 40_000])
+    assert isinstance(task, Task) and isinstance(large_task, Task)
+    params = {"repo": "example/tools"}
+    with app(q) as api:
+        response = api.get(f"/pool-catalog/fit/{large_task.id}", params=params, headers=CONTROL)
+        assert response.status_code == 409, response.text
+        assert "routing metadata exceeds" in response.text
+        with q._connect() as conn:
+            conn.execute(
+                "UPDATE pool_publication_scopes SET publisher_id = ?",
+                ("x" * (MAX_METADATA_BYTES + 1),),
+            )
+        response = api.get(f"/pool-catalog/fit/{task.id}", params=params, headers=CONTROL)
+        assert response.json()["unavailable"] == "catalog_scope_too_large"
+        with q._connect() as conn:
+            conn.execute("UPDATE pool_publication_scopes SET publisher_id = 'publisher-0'")
+            conn.execute(
+                "UPDATE pool_catalog_clock SET cohort_last_complete = ?",
+                ("x" * (MAX_METADATA_BYTES + 1),),
+            )
+        response = api.get(f"/pool-catalog/fit/{task.id}", params=params, headers=CONTROL)
+        assert response.json()["unavailable"] == "catalog_scope_too_large"
