@@ -8,6 +8,9 @@ that pattern to this repository.
 
 ## Active effort index
 
+[Reach-first guidance](active/reach-first-guidance/README.md) (#16745)
+aligns authoring with Copilot's extended reach and current plugin formats.
+
 The [Native ADO Worker Credentials](active/native-ado-worker-credentials/README.md)
 plan addresses #16470 through the existing credential owner and native publication
 path, with immutable worker policy and separate rollout authorization.

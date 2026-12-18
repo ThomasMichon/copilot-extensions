@@ -1,5 +1,11 @@
 # Visions — copilot-extensions
 
+**Extend Copilot's reach: multi-repo, multi-machine, multi-agent,
+multi-harness and multi-surface.** The [agent fabric](agent-fabric/README.md)
+defines those outcomes. [Native convergence](native-convergence/README.md)
+removes duplication, not reach. [Harness guidance](harness-guidance/README.md)
+should make that reach discoverable without deciding the agent's strategy.
+
 The **standing north star** for this repo: what its plugins, services, and
 shared systems are *ultimately meant to be*. A vision is pure **should-be**,
 revised **in place** (Git is the history), and **intent-level** — it states

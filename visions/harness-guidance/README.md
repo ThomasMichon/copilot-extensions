@@ -3,10 +3,16 @@
 - **Subject:** Ambient guidance across repositories, plugins, skills, and operator policy
 - **Scope:** leaf
 - **Status:** Active
-- **Last revised:** 2026-11-25
+- **Last revised:** 2026-12-17
 - **Reality docs:** `docs/patterns/session-scoped-dynamic-guidance.md`, `docs/patterns/worktree-scoped-dynamic-guidance.md`, `docs/harness-runbook.md`
 
 ## Purpose & Intent
+
+**Expose reach, not a predetermined strategy.** Give the agent the outcome,
+available capabilities, constraints and feedback needed to choose its own
+approach. Prescribe a method only when a real contract, risk or demonstrated
+failure requires it. A shorter prompt that hides a capability or forces a
+search for an essential boundary is a regression.
 
 Harness guidance should reach an agent from the authority that owns it, at the
 scope where it applies, without turning every repository instruction file into a
@@ -103,22 +109,14 @@ require an explicit operator charter and named destinations.
 
 ### concise-context-kernel
 
-Plugin-owned ambient policy should reach every applicable session as a concise
-kernel containing only what must remain active, with detailed mechanics
-available on demand. **`sessionStart` `additionalContext` composition across
-multiple hooks is empirically unreliable** — observed sessions deliver no
-contributor's output at all, not merely a last-writer-wins loss. Ambient session
-guidance a harness depends on should therefore reach the agent through a
-creation/startup-projected pointer instruction plus a hook-written session-scoped file
-the agent is directed to read (see
-`docs/patterns/session-scoped-dynamic-guidance.md`), not through
-`additionalContext` aggregation alone. When the host natively composes every
-independent hook output and that behavior is proven at the supported version
-floor, direct plugin-owned `additionalContext` should become the preferred
-perfectly dynamic path. Until then, projected pointers plus exact-session
-guidance files should provide the normal delivery path. Offline recovery
-should use periodically synchronized, non-automatically-loaded fallback bodies,
-not a second automatic copy of the same policy.
+Each enabled plugin should identify its purpose and usable entrypoint
+before the agent needs to know its name. Distinguish a command expected
+on the search path from an available skill or extension. Discovery is
+not installation, readiness or permission. Use host-native rules for
+standing plugin guidance, not consumer copies or startup narration.
+Prefer one small owner command for current facts. Keep the
+[five dimensions of reach](../agent-fabric/README.md#five-dimensions-of-reach)
+discoverable without a central catalog in every prompt.
 
 ### circumstance-based-intervention
 
@@ -219,7 +217,7 @@ publication or retention duties.
 
 ### maintenance-aware-tool-unavailability
 
-Normally projected `agent-conduct-guidance` should tell an agent to inspect the
+The `agent-conduct-guidance` rule should tell an agent to inspect the
 retained local maintenance banner when a command advertised by an `agent-*`
 catalog appears missing. An explained active hold means preserve work and
 obligations, report its responsible session, and refrain from self-repair,
@@ -299,9 +297,20 @@ trust rather than a second runtime authentication layer. A plugin update
 reaches a running session after a restart or new context. Loading a file
 should remain distinct from proving model admission.
 
-Only computed per-session facts should use exact-session guidance writers.
+### live-facts-before-session-copies
+
+Point from a short static rule to a cheap, scoped, read-only query. Return
+the source, applicable scope, freshness and explicit gaps at the decision
+that needs them. A session folder should not be a documentation cache.
+Computation alone does not justify a writer. Retain a bounded launch record
+only for information that cannot be recovered later or a demonstrated
+bootstrap, recovery or machine-reader dependency. Separate that contract
+from optional prose and preserve it until the replacement is verified.
+Never replay an old authorization as a current decision.
+
 Copies left by earlier releases should be removed by their former owner without
 touching tracked files or anything outside that owner's namespace.
+
 ### strategy-neutral-task-guidance
 
 Generic guidance should not impose coordinator-first, driver/worker,
@@ -369,7 +378,7 @@ should retain their limits rather than become general improvement claims.
 
 Candidate guidance should be selected locally for each trial, leaving the
 control, unrelated harness capabilities and global installation unchanged.
-Existing plugin-selection and projection owners should make that selection
+Existing plugin-selection and guidance owners should make that selection
 inspectable and reversible, preserve it through preparation, and finish the
 intended guidance delivery before the agent begins. An unavailable candidate
 should remain visible rather than silently testing the ordinary installed copy.
@@ -386,9 +395,9 @@ authority or universal gate for every guidance edit.
 
 ### generated-output-is-disposable-source-is-not
 
-Local static guidance should occupy a clearly designated, ignored generated
-namespace. Existing untracked outputs there should be freely replaceable,
-without requiring per-file ownership proofs. Tracked repository content should
+Generated session facts should occupy a dedicated owner-scoped location,
+never a second static policy source. Replace outputs only under their owner's
+current write and cleanup contract. Tracked repository content should
 never be overwritten by this publication, even when an ignore rule or forced
 refresh is present. Publication should refuse unsafe destinations before
 changing the batch and report the actual conflict.
@@ -406,8 +415,10 @@ policy should not require synchronized edits across every adopting repository.
 
 ### task-detail-on-demand
 
-Detailed procedures should enter context when their task requires them and
-should remain discoverable from the concise ambient kernel.
+Skills should enable a distinct action, decision or diagnosis with a
+checkable result. A topic, synonym or reference alone should not consume a
+skill slot. Explain concepts in the owning documentation, separate use from
+maintenance and count discovery metadata as well as loaded instructions.
 
 ### resilient-safety-boundary
 
@@ -418,7 +429,7 @@ ship as plugin rules that load with the plugin itself, so it does not depend on
 a startup hook, a preparation step or a copied file. There should be no second
 offline copy of plugin policy to keep synchronized or to choose between.
 
-Computed per-session facts depend on session-start writers. Their pointer rules
+Necessary launch records may depend on session-start writers. Their pointer rules
 should treat a missing exact-session file as a no-op, and a failed writer should
 be reported explicitly rather than hidden or mistaken for successful delivery.
 A restart is sufficient to let a running session load updated plugin rules.
@@ -629,6 +640,11 @@ not recreate a second composition runtime beside the host.
 - Reality docs: `docs/patterns/session-scoped-dynamic-guidance.md`, `docs/patterns/worktree-scoped-dynamic-guidance.md`, `docs/harness-runbook.md`
 
 ## Provenance
+
+- **2026-12-17** - [Freehand](https://github.com/microsoft/FreeHand) and
+  [its evaluation](https://arxiv.org/abs/2612.02442v2) motivate leaving
+  strategy to the model. Results vary by model; neither a single-tool
+  interface nor removal of safety or approval gates is a suite requirement.
 
 - **2026-12-07** - Retired model-routing intent. Model selection stays with the
   host; harness guidance no longer carries purpose-to-model grounding, routing
