@@ -45,18 +45,20 @@ def test_atomic_state_replace_preserves_an_open_reader_snapshot(tmp_path: Path, 
     assert read_json_object(path) == ("", {"generation": "new"})
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX named pipes")
 def test_bounded_settings_read_rejects_pipe_substituted_at_open(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    if sys.platform == "win32":
+        pytest.skip("POSIX named pipes")
     path = tmp_path / "settings.json"
     path.write_text("{}", encoding="utf-8")
     fifo = tmp_path / "replacement"
     os.mkfifo(fifo)
     original_open = os.open
+    nonblocking = os.O_NONBLOCK
 
     def replace_before_open(name: str, flags: int) -> int:
-        assert flags & os.O_NONBLOCK, "bounded read must not block opening a substituted pipe"
+        assert flags & nonblocking, "bounded read must not block opening a substituted pipe"
         os.replace(fifo, path)
         return original_open(name, flags)
 
