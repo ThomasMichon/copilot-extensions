@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
 from dataclasses import dataclass
@@ -28,6 +29,7 @@ class HttpBinding:
     destination: Destination
     entry: str
     scheme: str
+    headers: tuple[tuple[str, str], ...] = ()
 
 
 def destination(url: str, *, prefix: bool = False) -> Destination:
@@ -89,6 +91,27 @@ def _text(value: object) -> bool:
     )
 
 
+def _credential_headers(value: object, target: Destination) -> tuple[tuple[str, str], ...]:
+    if target.scheme != "https":
+        try:
+            local = ipaddress.ip_address(target.host).is_loopback
+        except ValueError:
+            local = False
+        if not local:
+            raise BindingError("Custom credential headers require HTTPS or literal loopback")
+    if not isinstance(value, dict) or not 1 <= len(value) <= 4:
+        raise BindingError("Custom credentials require one to four header mappings")
+    headers: dict[str, str] = {}
+    for name, field in value.items():
+        if (
+            not isinstance(name, str) or not re.fullmatch(r"x-api-[a-z0-9-]{1,48}", name.lower())
+            or name.lower() in headers or field not in ("username", "password")
+        ):
+            raise BindingError("Invalid or duplicate custom credential header mapping")
+        headers[name.lower()] = field
+    return tuple(headers.items())
+
+
 def read_bindings(path: Path) -> list[HttpBinding]:
     try:
         raw = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_object)
@@ -106,22 +129,25 @@ def read_bindings(path: Path) -> list[HttpBinding]:
         raise BindingError("HTTP binding document must use version 1 and a bindings list")
     bindings: list[HttpBinding] = []
     for item in raw["bindings"]:
+        base_keys = {"url_prefix", "entry", "scheme", "allow_injection"}
+        custom = isinstance(item, dict) and item.get("scheme") == "headers"
         if (
             not isinstance(item, dict)
-            or set(item) != {"url_prefix", "entry", "scheme", "allow_injection"}
+            or set(item) != (base_keys | {"headers"} if custom else base_keys)
             or type(item.get("allow_injection")) is not bool
             or not _text(item.get("entry"))
             or "/" not in item["entry"]
             or item["entry"] != item["entry"].strip()
             or not isinstance(item.get("scheme"), str)
-            or item.get("scheme") not in {"token", "bearer", "basic"}
+            or item.get("scheme") not in {"token", "bearer", "basic", "headers"}
         ):
             raise BindingError(
                 "Each HTTP binding needs a full entry path, scheme and boolean allow_injection"
             )
         target = destination(item["url_prefix"], prefix=True)
+        headers = _credential_headers(item["headers"], target) if custom else ()
         if item["allow_injection"]:
-            bindings.append(HttpBinding(target, item["entry"], item["scheme"]))
+            bindings.append(HttpBinding(target, item["entry"], item["scheme"], headers))
     return bindings
 
 

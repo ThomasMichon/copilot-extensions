@@ -43,6 +43,7 @@ _AUTH_HEADERS = {
     "host",
     "cookie",
     "x-api-key",
+    "x-api-secret",
     "x-auth-token",
     "private-token",
     "x-access-token",
@@ -55,9 +56,10 @@ class CurlArguments:
     argv: list[str]
     discard_errors: bool = False
     write_out: str = ""
+    header_names: frozenset[str] = frozenset()
 
 
-def _header(value: str) -> None:
+def _header(value: str) -> str:
     name, separator, _ = value.partition(":")
     if (
         not separator
@@ -66,6 +68,7 @@ def _header(value: str) -> None:
         or any(ord(character) < 32 or ord(character) == 127 for character in value)
     ):
         raise BindingError("Caller authentication, Host and file-based headers are not allowed")
+    return name.lower()
 
 
 def _seconds(value: str) -> None:
@@ -83,6 +86,7 @@ def parse_arguments(arguments: list[str]) -> CurlArguments:
     values = list(arguments[1:])
     forwarded: list[str] = []
     urls: list[str] = []
+    header_names: set[str] = set()
     discard = False
     write_out = ""
     index = 0
@@ -127,7 +131,7 @@ def parse_arguments(arguments: list[str]) -> CurlArguments:
             write_out = value
         else:
             if operation == "--header":
-                _header(value)
+                header_names.add(_header(value))
             elif operation == "--request" and value.upper() not in {
                 "GET",
                 "HEAD",
@@ -150,4 +154,4 @@ def parse_arguments(arguments: list[str]) -> CurlArguments:
     if len(urls) != 1:
         raise BindingError("Exactly one target URL is required")
     destination(urls[0])
-    return CurlArguments(urls[0], forwarded, discard, write_out)
+    return CurlArguments(urls[0], forwarded, discard, write_out, frozenset(header_names))

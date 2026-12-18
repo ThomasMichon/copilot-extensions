@@ -274,10 +274,12 @@ def test_native_payload_configuration_root_keeps_caller_paths(tmp_path: Path, en
     )
     assert metadata.returncode == 0, metadata.stdout + metadata.stderr
     capabilities = json.loads(metadata.stdout)["capabilities"]
+    assert capabilities.pop() == "repository-scope-selectors-v1"
     assert capabilities.pop() == "native-default-owner-v1"
     assert capabilities == [
         "configuration-root-v1", "batch-get-v1", "ssh-key-install-pin-v1",
         "authenticated-curl-v1", "daemon-bind-default-v1", "preserved-cache-recovery-v1",
+        "authenticated-curl-custom-headers-v1",
         "credential-read-require-running-v1",
         "prepared-application-no-service-v1",
         "windows-machine-cache-v1",
@@ -585,11 +587,13 @@ def test_native_user_shortcut_preserves_cold_scope_and_read_only_contract(tmp_pa
         assert json.loads(result.stdout)["group"] == "selected"
     if prepared and operation == "contract":
         capabilities = json.loads(result.stdout)["capabilities"]
+        assert capabilities.pop() == "repository-scope-selectors-v1"
         assert capabilities.pop() == "native-default-owner-v1"
         assert capabilities == [
             "configuration-root-v1", "batch-get-v1", "ssh-key-install-pin-v1",
             "authenticated-curl-v1", "daemon-bind-default-v1",
-            "preserved-cache-recovery-v1", "credential-read-require-running-v1",
+            "preserved-cache-recovery-v1", "authenticated-curl-custom-headers-v1",
+            "credential-read-require-running-v1",
             "prepared-application-no-service-v1",
             "windows-machine-cache-v1",
             "repository-cache-targets-v1",
@@ -1590,7 +1594,10 @@ function Start-ScheduledTask { throw 'task-only must not start task' }
 function powershell.exe { throw 'task-only must not ensure service' }
 function Stop-ScheduledTask { throw 'task-only must not stop task' }
 function New-ScheduledTaskAction { param($Execute,$Argument,$WorkingDirectory) @{} }
-function New-ScheduledTaskTrigger { param([switch]$AtLogOn,$User) [pscustomobject]@{Delay=''} }
+function New-ScheduledTaskTrigger {
+    param([switch]$AtLogOn,[switch]$AtStartup,$User) [pscustomobject]@{Delay=''}
+}
+function New-ScheduledTaskPrincipal { param($UserId,$LogonType,$RunLevel) @{} }
 function New-ScheduledTaskSettingsSet { param([switch]$AllowStartIfOnBatteries,[switch]$DontStopIfGoingOnBatteries,
     [switch]$StartWhenAvailable,$ExecutionTimeLimit,$MultipleInstances,$RestartCount,$RestartInterval) @{} }
 function Register-ScheduledTask { param($TaskName,$Action,$Trigger,$Settings,$Description) $script:registered++ }
