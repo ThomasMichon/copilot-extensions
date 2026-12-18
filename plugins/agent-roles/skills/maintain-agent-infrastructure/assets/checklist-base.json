@@ -30,14 +30,14 @@
     {
       "check_id": "harness_full_update",
       "name": "Full repository update currency",
-      "description": "Verify promoted release currency and run the authorized full repository update (<repo> update --auto for unattended cadence runs).",
+      "description": "Verify promoted release and installed-plugin payload currency (<=4h ceiling) and run the authorized full repository update (<repo> update --auto for unattended cadence runs).",
       "plugin_gate": "agent-worktrees",
       "os_gate": "all",
       "mode": "grant-gated",
       "tier": 2,
       "base_interval_s": 7200,
       "min_interval_s": 1800,
-      "max_interval_s": 43200
+      "max_interval_s": 14400
     },
     {
       "check_id": "machines_visibility",
