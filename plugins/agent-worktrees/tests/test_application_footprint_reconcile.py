@@ -394,6 +394,7 @@ def _write_pluginless_prepared_app_snapshot(
     runtime_scope: str | None = "universal",
     version: str = "0.8.41-dev1",
     scriptless: bool = False,
+    extras: tuple[str, ...] = (),
 ) -> Path:
     """Create a PreparedApplication snapshot with NO plugin.json anywhere."""
     import importlib.util
@@ -462,7 +463,7 @@ def _write_pluginless_prepared_app_snapshot(
             },
             "runtime_version": slot_ver,
             "payload_hash": "e" * 64,
-            "extras": [],
+            "extras": list(extras),
             "local_packages": [],
         },
     }
@@ -1045,6 +1046,7 @@ def test_prepared_application_without_scripts_uses_bundled_runtime_helpers(
     monkeypatch.setattr(update_runtime_application, "_is_indirect", lambda _p: False)
     from agent_worktrees import update_runtime_target
 
+    real_application_profile = update_runtime_target.application_profile
     monkeypatch.setattr(update_runtime_target, "application_profile", lambda *_a, **_kw: None)
     mixed_snap = _write_pluginless_prepared_app_snapshot(
         tmp_path / "mixed-layout", "agent-bridge", runtime_scope="universal", scriptless=True,
@@ -1074,15 +1076,277 @@ def test_prepared_application_without_scripts_uses_bundled_runtime_helpers(
     import subprocess as _subprocess
 
     invoked: list[object] = []
-    monkeypatch.setattr(
-        _subprocess,
-        "run",
-        lambda *args, **kwargs: invoked.append((args, kwargs)),
-    )
-    monkeypatch.setattr(update_runtime_application, "_is_indirect", lambda p: p == sibling_provider)
-    with pytest.raises(ValueError, match="must not be linked"):
-        mixed_app.validate(mixed_payload, tmp_path / "mixed-app-root", {})
+    with monkeypatch.context() as scoped:
+        scoped.setattr(
+            _subprocess,
+            "run",
+            lambda *args, **kwargs: invoked.append((args, kwargs)),
+        )
+        scoped.setattr(update_runtime_application, "_is_indirect", lambda p: p == sibling_provider)
+        with pytest.raises(ValueError, match="must not be linked"):
+            mixed_app.validate(mixed_payload, tmp_path / "mixed-app-root", {})
     assert not invoked
+
+    # Scriptless agent-vault and agent-index prepared apps fall back to the local marketplace payload
+    # for activation helpers on selector=new, refuse linked helpers, and refuse scriptless sources on legacy.
+    monkeypatch.setattr(update_runtime_application, "_is_indirect", lambda _p: False)
+    monkeypatch.setattr(update_runtime_plan, "_machine_gate_blocks", lambda *_a, **_kw: False)
+
+    # 1. Planner-level agent-vault regression with multiple repository contexts.
+    vault_snap = _write_pluginless_prepared_app_snapshot(
+        tmp_path / "vault-act", "agent-vault", runtime_scope="universal", scriptless=True,
+    )
+    vault_app = update_runtime_application.PreparedApplication(vault_snap, "agent-vault", "null")
+    vault_source = update_runtime_source.PreparedRuntimeSource(vault_app.payload, vault_app.identity, vault_app)
+    vault_fallback = tmp_path / "vault-marketplace" / "plugins" / "agent-vault"
+    (vault_fallback / "scripts").mkdir(parents=True)
+    vault_calls = tmp_path / "vault-calls.log"
+    repo_inactive = tmp_path / "repo-vault-inactive"
+    repo_active = tmp_path / "repo-vault-active"
+    repo_inactive.mkdir()
+    repo_active.mkdir()
+    (vault_fallback / "scripts" / "runtime-activation.py").write_text(
+        "import argparse, json, pathlib, sys\n"
+        "p = argparse.ArgumentParser()\n"
+        "p.add_argument('--cwd'); p.add_argument('--invocation-cwd')\n"
+        "a = p.parse_args()\n"
+        f"with open({str(vault_calls)!r}, 'a', encoding='utf-8') as f: f.write(a.cwd + '\\n')\n"
+        f"active = pathlib.Path(a.cwd).resolve() == pathlib.Path({str(repo_active)!r}).resolve()\n"
+        "state = 'configured' if active else 'configuration-empty'\n"
+        "print(json.dumps({'schema': 'copilot-extensions.module-readiness', 'version': 1, "
+        "'module': 'agent-vault/runtime', 'state': state}))\n"
+        "raise SystemExit(0 if active else 2)\n",
+        encoding="utf-8",
+    )
+    vault_step = update_runtime_plan.plan_module(
+        "agent-vault",
+        vault_fallback,
+        "windows",
+        force=True,
+        source=vault_source,
+        repository_contexts=(repo_inactive, repo_active),
+    )
+    assert vault_step.blocked is False, vault_step.status
+    assert vault_step.eligible is True
+    assert vault_step.project_root == repo_active.resolve()
+    logged_vault_cwds = [Path(line).resolve() for line in vault_calls.read_text(encoding="utf-8").splitlines()]
+    assert logged_vault_cwds == [repo_inactive.resolve(), repo_active.resolve()]
+
+    # Linked activation helper fails closed.
+    monkeypatch.setattr(
+        update_runtime_application,
+        "_is_indirect",
+        lambda p: p == vault_fallback / "scripts" / "runtime-activation.py",
+    )
+    linked_vault_step = update_runtime_plan.plan_module(
+        "agent-vault",
+        vault_fallback,
+        "windows",
+        force=True,
+        source=vault_source,
+        repository_contexts=(repo_inactive, repo_active),
+    )
+    assert linked_vault_step.blocked is True
+    assert "must not be linked" in linked_vault_step.status
+
+    # Legacy footprint refuses the scriptless Vault source rather than using the fallback.
+    monkeypatch.setattr(update_runtime_application, "_is_indirect", lambda _p: False)
+    _set_selector(tmp_path, "legacy")
+    legacy_vault_step = update_runtime_plan.plan_module(
+        "agent-vault",
+        vault_fallback,
+        "windows",
+        force=True,
+        source=vault_source,
+        repository_contexts=(repo_inactive, repo_active),
+    )
+    assert legacy_vault_step.blocked is True
+    _set_selector(tmp_path, "new")
+
+    # 2. Planner-level agent-index regression with multiple repository contexts.
+    index_snap = _write_pluginless_prepared_app_snapshot(
+        tmp_path / "index-act", "agent-index", runtime_scope="universal", scriptless=True,
+    )
+    index_app = update_runtime_application.PreparedApplication(index_snap, "agent-index", "null")
+    index_source = update_runtime_source.PreparedRuntimeSource(index_app.payload, index_app.identity, index_app)
+    index_fallback = tmp_path / "index-marketplace" / "plugins" / "agent-index"
+    (index_fallback / "scripts").mkdir(parents=True)
+    index_calls = tmp_path / "index-calls.log"
+    repo_client = tmp_path / "repo-index-client"
+    repo_host = tmp_path / "repo-index-host"
+    repo_client.mkdir()
+    repo_host.mkdir()
+    (index_fallback / "scripts" / "resolve-activation-role.py").write_text(
+        "import argparse, pathlib\n"
+        "p = argparse.ArgumentParser()\n"
+        "p.add_argument('--repo'); p.add_argument('--machine')\n"
+        "a = p.parse_args()\n"
+        f"with open({str(index_calls)!r}, 'a', encoding='utf-8') as f: f.write(a.repo + '\\n')\n"
+        f"is_host = pathlib.Path(a.repo).resolve() == pathlib.Path({str(repo_host)!r}).resolve()\n"
+        "print('host' if is_host else 'client')\n",
+        encoding="utf-8",
+    )
+    index_step = update_runtime_plan.plan_module(
+        "agent-index",
+        index_fallback,
+        "windows",
+        force=True,
+        source=index_source,
+        repository_contexts=(repo_client, repo_host),
+    )
+    assert index_step.blocked is False, index_step.status
+    assert index_step.eligible is True
+    assert index_step.project_root == repo_host.resolve()
+    assert index_step.environment.get("AGENT_INDEX_REPO") == str(repo_host.resolve())
+    logged_index_repos = [Path(line).resolve() for line in index_calls.read_text(encoding="utf-8").splitlines()]
+    assert logged_index_repos == [repo_client.resolve(), repo_host.resolve()]
+
+    # Legacy footprint refuses the scriptless Index source rather than using the fallback.
+    _set_selector(tmp_path, "legacy")
+    legacy_index_step = update_runtime_plan.plan_module(
+        "agent-index",
+        index_fallback,
+        "windows",
+        force=True,
+        source=index_source,
+        repository_contexts=(repo_client, repo_host),
+    )
+    assert legacy_index_step.blocked is True
+    _set_selector(tmp_path, "new")
+
+    # 3. Planner-to-executor regression for scriptless agent-containers with NO incumbent slot,
+    # using the REAL application_profile reader (not mocked) and verifying execution revalidation
+    # preserves profile_owner and reaches installation with selected extras intact.
+    from types import SimpleNamespace as _SimpleNamespace
+    from agent_worktrees import update_runtime
+
+    containers_root = tmp_path / ".copilot-extensions" / "apps" / "agent-containers"
+    containers_profile = {
+        "schema": "copilot-extensions.runtime-application-profile",
+        "version": 1,
+        "plugin": "agent-containers",
+        "runtime_root": str(containers_root),
+        "profile": "provider-exec",
+        "extras": ["provider-exec"],
+    }
+    containers_snap = _write_pluginless_prepared_app_snapshot(
+        tmp_path / "containers-act",
+        "agent-containers",
+        runtime_scope="universal",
+        scriptless=True,
+        extras=("provider-exec",),
+    )
+    containers_app = update_runtime_application.PreparedApplication(
+        containers_snap, "agent-containers", json.dumps(containers_profile, sort_keys=True),
+    )
+    containers_source = update_runtime_source.PreparedRuntimeSource(
+        containers_app.payload, containers_app.identity, containers_app,
+    )
+    containers_fallback = tmp_path / "containers-marketplace" / "plugins" / "agent-containers"
+    (containers_fallback / "scripts").mkdir(parents=True)
+    (containers_fallback / "runtime-source-target.json").write_text(
+        json.dumps({
+            "schema": "copilot-extensions.runtime-source-target-provider",
+            "version": 1,
+            "planner": "scripts/runtime_profile.py",
+        }),
+        encoding="utf-8",
+    )
+    (containers_fallback / "scripts" / "runtime_profile.py").write_text(
+        "import json\n"
+        f"print(json.dumps({containers_profile!r}, sort_keys=True))\n",
+        encoding="utf-8",
+    )
+    executed_commands: list[list[str]] = []
+
+    def _fake_human_installer(cmd: list[str], **_kwargs: object) -> object:
+        executed_commands.append(list(cmd))
+        return _SimpleNamespace(status="OK", receipt_complete=True, diagnostics=None)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(update_runtime_target, "application_profile", real_application_profile)
+        scoped.setattr(update_runtime, "_run_human_installer", _fake_human_installer)
+        containers_step = update_runtime_plan.plan_module(
+            "agent-containers",
+            containers_fallback,
+            "windows",
+            force=True,
+            source=containers_source,
+        )
+        assert containers_step.blocked is False, containers_step.status
+        assert containers_step.profile_owner == containers_fallback
+        assert json.loads(containers_app.selection)["extras"] == ["provider-exec"]
+        exec_status = update_runtime._execute_runtime_installer_step(containers_step)
+        assert exec_status == "OK", exec_status
+        assert len(executed_commands) == 1
+        assert str(containers_app.helper("install_source.py")) in executed_commands[0]
+        # Linked profile provider declaration fails closed.
+        scoped.setattr(
+            update_runtime_application,
+            "_is_indirect",
+            lambda p: p == containers_fallback / "runtime-source-target.json",
+        )
+        with pytest.raises(ValueError, match="must not be linked"):
+            containers_app.validate(
+                containers_app.payload, containers_root, {}, profile_owner=containers_fallback,
+            )
+
+    # 4. Containers installed-slot fallback with NEITHER owner NOR profile_owner having a
+    # runtime-source-target.json declaration: verifies selected slot reaches reader, changed
+    # profiles are refused, and linked or escaping selectors never invoke the reader.
+    slot_root = tmp_path / "slot-fallback-root"
+    slot_dir = slot_root / "versions" / "0.5.0-test"
+    slot_dir.mkdir(parents=True)
+    (slot_root / "current-version").write_text("0.5.0-test\n", encoding="utf-8")
+    empty_fallback = tmp_path / "empty-containers-marketplace"
+    empty_fallback.mkdir()
+    slot_profile = {
+        "schema": "copilot-extensions.runtime-application-profile",
+        "version": 1,
+        "plugin": "agent-containers",
+        "runtime_root": str(slot_root),
+        "profile": "provider-exec",
+        "extras": ["provider-exec"],
+    }
+    slot_app = update_runtime_application.PreparedApplication(
+        containers_snap, "agent-containers", json.dumps(slot_profile, sort_keys=True),
+    )
+    seen_slots: list[Path] = []
+    returned_profile: dict[str, object] = dict(slot_profile)
+
+    def _capture_installed_profile(
+        _name: str, _root: Path, slot: Path, _env: object,
+    ) -> dict[str, object]:
+        seen_slots.append(slot)
+        return dict(returned_profile)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(update_runtime_target, "application_profile", real_application_profile)
+        scoped.setattr(update_runtime_target, "installed_application_profile", _capture_installed_profile)
+        slot_app.validate(slot_app.payload, slot_root, {}, profile_owner=empty_fallback)
+        assert seen_slots == [slot_dir]
+
+        # Changed profile returned by installed slot is refused.
+        returned_profile = {**slot_profile, "profile": "base", "extras": []}
+        with pytest.raises(ValueError, match="Application profile changed after preparation"):
+            slot_app.validate(slot_app.payload, slot_root, {}, profile_owner=empty_fallback)
+
+        # Escaping current-version selector never invokes installed_application_profile.
+        seen_slots.clear()
+        returned_profile = dict(slot_profile)
+        (slot_root / "current-version").write_text("../escape\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="Containers application profile owner is unavailable"):
+            slot_app.validate(slot_app.payload, slot_root, {}, profile_owner=empty_fallback)
+        assert not seen_slots
+
+        # Linked current-version, versions dir, or slot dir never invokes installed_application_profile.
+        (slot_root / "current-version").write_text("0.5.0-test\n", encoding="utf-8")
+        for linked_target in (slot_root / "current-version", slot_root / "versions", slot_dir):
+            seen_slots.clear()
+            scoped.setattr(update_runtime_application, "_is_indirect", lambda p, t=linked_target: p == t)
+            with pytest.raises(ValueError, match="Containers application profile owner is unavailable"):
+                slot_app.validate(slot_app.payload, slot_root, {}, profile_owner=empty_fallback)
+            assert not seen_slots
 
 
 def test_corrupt_deploy_manifest_and_tampered_app_slot_fail_closed(
