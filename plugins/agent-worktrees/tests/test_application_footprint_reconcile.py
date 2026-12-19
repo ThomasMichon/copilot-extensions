@@ -549,6 +549,18 @@ def test_prepared_application_plans_without_plugin_json_or_installed_plugins(
     assert guidance_step.argv
     assert guidance_step.payload == app.payload
 
+    # Mixed-version fallback: prepared app without runtime_scope alongside a guidance-only checkout
+    # still resolves scope from the checkout while persisting app.payload as the runtime owner.
+    mixed_snap = _write_pluginless_prepared_app_snapshot(tmp_path / "mixed-guidance", "agent-logger", runtime_scope=None)
+    mixed_app = update_runtime_application.PreparedApplication(mixed_snap, "agent-logger", "null")
+    mixed_source = update_runtime_source.PreparedRuntimeSource(mixed_app.payload, mixed_app.identity, mixed_app)
+    mixed_step = update_runtime_plan.plan_registered(
+        "agent-logger", "windows", force=True, gate_context=guidance_repo, source=mixed_source,
+    )
+    assert mixed_step.blocked is False, mixed_step.status
+    assert mixed_step.eligible is True
+    assert mixed_step.payload == mixed_app.payload
+
     # Machine-gated app declared in application.json still enforces the machine gate
     # AND retains its prepared source so check_source_coverage() does not abort the update.
     gated_snap = _write_pluginless_prepared_app_snapshot(tmp_path, "agent-bridge", runtime_scope="machine-gated")

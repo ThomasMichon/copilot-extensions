@@ -96,7 +96,9 @@ def target_plan(
     )
 
 
-def _installed_application_inventory(name: str) -> tuple[str, str] | None:
+def _installed_application_inventory(
+    name: str, fallback_payload: Path | None = None,
+) -> tuple[str, str] | None:
     """Return ``(selected_version, runtime_scope)`` from an installed app-footprint slot, if any."""
     import os
     from .update_runtime_application import selected_version
@@ -120,6 +122,13 @@ def _installed_application_inventory(name: str) -> tuple[str, str] | None:
     scope = decl.get("runtime_scope")
     if isinstance(scope, str) and scope in ("universal", "machine-gated"):
         return version, scope
+    if fallback_payload is not None:
+        try:
+            fallback_scope = _target_scope(fallback_payload)
+        except (OSError, ValueError):
+            fallback_scope = None
+        if fallback_scope in ("universal", "machine-gated"):
+            return version, fallback_scope
     return None
 
 
@@ -231,7 +240,7 @@ def _inventory_scoped() -> dict[str, Any]:
             "running": "unknown", "source": f"{name}@{reconcile.MARKETPLACE}",
             "kind": "unknown", "updatable": False, "limitation": "",
         }
-        app_info = _installed_application_inventory(name)
+        app_info = _installed_application_inventory(name, fallback_payload=payload)
         if app_info is not None:
             app_ver, app_scope = app_info
             row.update(

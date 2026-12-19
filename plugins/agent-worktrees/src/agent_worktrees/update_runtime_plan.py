@@ -191,6 +191,7 @@ def _select_inputs(
     try:
         app = _prepared_application(source)
         is_app_managed = getattr(reconcile, "is_application_footprint_managed", None)
+        scope_fallback = step.payload
         owner_payload = (
             app.payload
             if (
@@ -211,7 +212,7 @@ def _select_inputs(
 
             environment.pop(PIN_ENV, None)
             environment.pop(TARGET_ENV, None)
-            scope = _source_runtime_scope(source, step.payload)
+            scope = _source_runtime_scope(source, scope_fallback)
             if scope not in {"universal", "machine-gated"}:
                 raise ValueError("Prepared payload does not declare an installable runtime scope")
             if step.name == "agent-index":
@@ -238,7 +239,7 @@ def _select_inputs(
             candidates = tuple(dict.fromkeys(p.resolve() for p in repository_contexts or (install_project,)))
             if _multi_repository(step.name, repository_contexts):
                 if source is not None and _prepared_application(source) is not None:
-                    app_scope = _source_runtime_scope(source, step.payload)
+                    app_scope = _source_runtime_scope(source, scope_fallback)
                     scopes = {app_scope} if app_scope is not None else set()
                 else:
                     raw_scopes = {
