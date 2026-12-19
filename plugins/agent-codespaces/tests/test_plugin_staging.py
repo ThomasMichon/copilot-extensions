@@ -213,6 +213,111 @@ def test_host_payload_dir_rejects_absolute_marketplace_outside_repo(tmp_path: Pa
     )
 
 
+def _make_promoted_main_marketplace(suite_root: Path, name: str = "agent-worktrees") -> Path:
+    suite_root.mkdir(parents=True, exist_ok=True)
+    (suite_root / "install-footprint").write_text("new\n", encoding="utf-8")
+    market = suite_root / "main-marketplace"
+    (market / ".github" / "plugin").mkdir(parents=True)
+    (market / ".github" / "release-pipeline-state.json").write_text(
+        '{"last_promotion": {"dev_head": "' + ("a" * 40) + '"}}',
+        encoding="utf-8",
+    )
+    (market / ".github" / "plugin" / "marketplace.json").write_text(
+        '{"name": "copilot-extensions", "plugins": '
+        '[{"name": "%s", "source": "plugins/%s"}]}' % (name, name),
+        encoding="utf-8",
+    )
+    plugin = market / "plugins" / name
+    plugin.mkdir(parents=True)
+    (plugin / "plugin.json").write_text('{"name": "%s"}' % name, encoding="utf-8")
+    return market
+
+
+def test_host_payload_dir_accepts_host_promoted_overlay_without_warning(
+    tmp_path: Path, monkeypatch, caplog,
+):
+    from plugin_resolve import promoted_override as po
+
+    suite_root = tmp_path / "suite"
+    market = _make_promoted_main_marketplace(suite_root, "agent-worktrees")
+    monkeypatch.setattr(po, "default_override_root", lambda: suite_root)
+    monkeypatch.delenv("COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT", raising=False)
+    monkeypatch.delenv("COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT_DISABLE", raising=False)
+
+    repo = tmp_path / "repo"
+    settings = repo / ".github" / "copilot"
+    settings.mkdir(parents=True)
+    (settings / "settings.json").write_text(
+        '{"extraKnownMarketplaces": {"copilot-extensions": {"source": '
+        '{"source": "github", "repo": "ThomasMichon/copilot-extensions"}}}}',
+        encoding="utf-8",
+    )
+    (settings / "settings.local.json").write_text(
+        '{"extraKnownMarketplaces": {"copilot-extensions": {"source": '
+        '{"source": "directory", "path": "%s"}}}}' % market.as_posix(),
+        encoding="utf-8",
+    )
+
+    caplog.set_level("WARNING", logger="agent-codespaces")
+    got = ps.host_payload_dir(
+        "agent-worktrees@copilot-extensions",
+        copilot_home=tmp_path / "home",
+        repo_roots=[repo],
+    )
+    assert got == (market / "plugins" / "agent-worktrees").resolve()
+    assert "Refusing local marketplace copilot-extensions" not in caplog.text
+
+
+def test_host_payload_dir_still_refuses_committed_external_copilot_extensions_and_broken_override(
+    tmp_path: Path, monkeypatch,
+):
+    from plugin_resolve import promoted_override as po
+
+    suite_root = tmp_path / "suite"
+    market = _make_promoted_main_marketplace(suite_root, "agent-worktrees")
+    monkeypatch.setattr(po, "default_override_root", lambda: suite_root)
+    monkeypatch.delenv("COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT", raising=False)
+    monkeypatch.delenv("COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT_DISABLE", raising=False)
+
+    stale = _make_payload(tmp_path / "home", "copilot-extensions", "agent-worktrees")
+    assert stale.is_dir()
+
+    # 1. Committed settings.json pointing outside repo is still refused (no fallback).
+    committed_repo = tmp_path / "committed-repo"
+    (committed_repo / ".github" / "copilot").mkdir(parents=True)
+    (committed_repo / ".github" / "copilot" / "settings.json").write_text(
+        '{"extraKnownMarketplaces": {"copilot-extensions": {"source": '
+        '{"source": "directory", "path": "%s"}}}}' % market.as_posix(),
+        encoding="utf-8",
+    )
+    assert (
+        ps.host_payload_dir(
+            "agent-worktrees@copilot-extensions",
+            copilot_home=tmp_path / "home",
+            repo_roots=[committed_repo],
+        )
+        is None
+    )
+
+    # 2. Broken promoted override in settings.local.json fails closed (no stale fallback).
+    (market / ".local-promotion-in-progress.json").write_text("{}", encoding="utf-8")
+    local_repo = tmp_path / "local-repo"
+    (local_repo / ".github" / "copilot").mkdir(parents=True)
+    (local_repo / ".github" / "copilot" / "settings.local.json").write_text(
+        '{"extraKnownMarketplaces": {"copilot-extensions": {"source": '
+        '{"source": "directory", "path": "%s"}}}}' % market.as_posix(),
+        encoding="utf-8",
+    )
+    assert (
+        ps.host_payload_dir(
+            "agent-worktrees@copilot-extensions",
+            copilot_home=tmp_path / "home",
+            repo_roots=[local_repo],
+        )
+        is None
+    )
+
+
 def test_build_stage_command_roundtrips(tmp_path: Path):
     payload = _make_payload(tmp_path, "mkt", "p")
     dest = ps.dest_dir("p@mkt")

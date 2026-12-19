@@ -98,10 +98,14 @@ def _local_payload_result(
     name, marketplace = parsed
     try:
         from plugin_resolve import (
+            PromotedOverrideError,
+            is_host_promoted_overlay,
             load_marketplace,
             local_marketplace_path,
+            marketplace_manifest_name,
             plugin_dir,
             read_repo_settings,
+            resolve_promoted_marketplace_override,
         )
         from plugin_resolve.conventions import LOCAL_MARKETPLACE_SOURCE_KINDS
     except ImportError as exc:
@@ -147,6 +151,33 @@ def _local_payload_result(
     marketplace_root = marketplace_root.resolve()
     repo_root = Path(winning_root).resolve()
     if not marketplace_root.is_relative_to(repo_root):
+        if is_host_promoted_overlay(marketplace, winning_root, winning_settings):
+            try:
+                override = resolve_promoted_marketplace_override()
+            except (PromotedOverrideError, OSError) as exc:
+                log.warning(
+                    "Promoted-footprint override for %s failed validation: %s",
+                    marketplace,
+                    exc,
+                )
+                return True, None
+            if override is None:
+                return True, None
+            manifest = load_marketplace(override.marketplace_dir)
+            expected_name = marketplace_manifest_name(marketplace, winning_settings)
+            if manifest is None or manifest.name != expected_name:
+                log.warning(
+                    "Promoted-footprint marketplace identity mismatch for %s: %s",
+                    marketplace,
+                    override.marketplace_dir,
+                )
+                return True, None
+            payload = override.plugin_dir(name)
+            if payload is not None:
+                payload = payload.resolve()
+                if payload.is_relative_to(override.marketplace_dir.resolve()) and _has_plugin_manifest(payload):
+                    return True, payload
+            return True, None
         log.warning(
             "Refusing local marketplace %s outside declaring repo %s: %s",
             marketplace,
