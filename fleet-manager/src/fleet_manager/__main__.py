@@ -275,9 +275,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     enroll_cmd.add_argument("--dry-run", action="store_true")
     from .komodo_reconcile_cli import register_komodo_reconcile_cli
     from .vault_token_fetch import register_vault_token_fetch_cli
+    from .workstation_opt_in_cli import register_workstation_opt_in_cli
 
     register_komodo_reconcile_cli(commands)
     register_vault_token_fetch_cli(commands)
+    register_workstation_opt_in_cli(commands)
     inspection = commands.add_parser("inspect", help="Inspect explicit release snapshots; never probe or install")
     inspection.add_argument("--release", type=Path, required=True)
     inspection.add_argument("--observation", type=Path, help="Explicit installation observation; absent means unknown")
@@ -891,6 +893,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             from .komodo_reconcile_cli import run_komodo_reconcile_cli
 
             result = run_komodo_reconcile_cli(args)
+        elif args.command in ("workstation-opt-in", "gateway-tunnel-conduit"):
+            from .workstation_opt_in_cli import run_workstation_opt_in_cli
+
+            result = run_workstation_opt_in_cli(args, read_json=read)
         elif args.command == "design":
             from .loadouts import design_loadout
 
@@ -928,6 +934,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         "enroll-komodo-server",
         "komodo-reconcile",
         "render-reconcile-timer",
+        "workstation-opt-in",
+        "gateway-tunnel-conduit",
     ):
         return 0
     if args.command == "admit-manifest":
