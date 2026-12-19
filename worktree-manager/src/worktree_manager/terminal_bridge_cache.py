@@ -46,7 +46,13 @@ def _target_lock(target: tuple[str, str, str]) -> threading.Lock:
 
 def _default_open_coord_db() -> Path:
     override = os.environ.get("WORKTREE_MANAGER_HOME", "").strip()
-    base = Path(override).expanduser() if override else (harness_state.home() / ".worktree-manager")
+    # Keep operation-key generation DB shared across footprints so mixed-version
+    # Manager clients calling the same terminal service never diverge generations.
+    base = (
+        Path(override).expanduser()
+        if override
+        else (harness_state.home() / ".worktree-manager")  # footprint-path: allow shared-operation-key-gen-db
+    )
     return base / "terminal-bridge-cache" / "open-coordination.sqlite3"
 
 
@@ -218,7 +224,11 @@ def default_title_cache_path(project: str, *, home_dir: Path | None = None) -> P
     if not _SAFE_PROJECT_RE.fullmatch(safe_project):
         raise ValueError(f"invalid project: {project!r}")
     override = os.environ.get("WORKTREE_MANAGER_HOME", "").strip()
-    base = Path(override).expanduser() if override else ((home_dir or harness_state.home()) / ".worktree-manager")
+    base = (
+        Path(override).expanduser()
+        if override
+        else (home_dir or harness_state.home()) / ".worktree-manager"  # footprint-path: allow wezterm-lua-reader-compat
+    )
     return base / "terminal-bridge-cache" / f"{safe_project}.json"
 
 

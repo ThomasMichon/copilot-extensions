@@ -64,7 +64,9 @@ def ownership_policy_path(home: Path | None = None) -> Path:
     if root:
         return Path(root).expanduser() / "automatic-updates.json"
     base = home or Path(os.environ.get("USERPROFILE") or Path.home())
-    return base.expanduser() / ".worktree-manager" / "automatic-updates.json"
+    # Keep aligned with manager_selection and suite_update_transaction until
+    # policy writer, lock root, and Manager discovery move together.
+    return base.expanduser() / ".worktree-manager" / "automatic-updates.json"  # footprint-path: allow manager-selection-and-policy-compat
 
 
 def suite_update_transaction(home: Path | None = None) -> CutoverLock:
@@ -136,9 +138,7 @@ def _check_missing_policy_location(path: Path) -> None:
             candidate.stat()
 
 
-def read_update_ownership(home: Path | None = None) -> UpdateOwnership:
-    """Absent means standalone; unreadable or invalid never means absent."""
-    path = ownership_policy_path(home)
+def _read_ownership_file(path: Path) -> UpdateOwnership:
     try:
         text = path.read_text(encoding="utf-8")
     except FileNotFoundError:
@@ -165,3 +165,8 @@ def read_update_ownership(home: Path | None = None) -> UpdateOwnership:
         return UpdateOwnership(
             "refused", path, f"automatic-update policy refused at {path}: {exc}"
         )
+
+
+def read_update_ownership(home: Path | None = None) -> UpdateOwnership:
+    """Absent means standalone; unreadable or invalid never means absent."""
+    return _read_ownership_file(ownership_policy_path(home))

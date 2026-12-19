@@ -34,11 +34,14 @@ if ($env:COPILOT_PLUGIN_ROOT) {
         )
     } catch { }
 }
+. (Join-Path $PSScriptRoot 'footprint-paths.ps1')
+$_awRoot = if ($env:AGENT_RT_ROOT) { $env:AGENT_RT_ROOT } else { Resolve-CopilotExtensionRoot -Name 'agent-worktrees' }
+$_awRegistry = Resolve-CopilotExtensionsRegistry
 if (-not $ProducerVersion) {
     try {
         $ProducerVersion = (
             Get-Content -Raw -LiteralPath (
-                Join-Path $env:USERPROFILE '.agent-worktrees\current-version'
+                Join-Path $_awRoot 'current-version'
             )
         ).Trim()
     } catch { }
@@ -109,7 +112,7 @@ function Get-LaunchKey([string]$InputPayload, [string]$Version) {
     }
 }
 $LaunchKey = Get-LaunchKey $Payload $ProducerVersion
-$ContextDir = Join-Path $env:USERPROFILE '.agent-worktrees\.session-context'
+$ContextDir = Join-Path $_awRoot '.session-context'
 $ContextFile = $null
 if ($LaunchKey) {
     $ContextFile = Join-Path $ContextDir "register-nudge-$LaunchKey.json"
@@ -180,13 +183,13 @@ if (-not $name) { Emit-Empty }
 
 # Already registered? (heuristic: the repo name is a project key in
 # projects.yaml.) If so, stay silent.
-$projects = Join-Path $env:USERPROFILE '.agent-worktrees\projects.yaml'
+$projects = Join-Path $_awRegistry 'projects.yaml'
 if (Test-Path $projects) {
     if (Select-String -Path $projects -Pattern "^\s+$([regex]::Escape($name)):\s*$" -Quiet) { Emit-Empty }
 }
 
-# Once-per-repo gating.
-$markerDir = Join-Path $env:USERPROFILE '.agent-worktrees\.register-nudged'
+# Once-per-repo gating (stored under the app runtime root to match Python nudge path).
+$markerDir = Join-Path $_awRoot '.register-nudged'
 $sha = [System.Security.Cryptography.SHA1]::Create()
 $key = -join ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($top)) | ForEach-Object { $_.ToString('x2') })
 $marker = Join-Path $markerDir $key
