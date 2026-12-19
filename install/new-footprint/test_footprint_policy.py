@@ -180,6 +180,34 @@ Write-Output 'E19_OK'
     assert (tmp_path / "probe-repo" / ".git").is_dir()
 
 
+@pytest.mark.parametrize("host", HOSTS)
+@pytest.mark.parametrize("remote", [
+    "https://example.visualstudio.com/DefaultCollection/project/_git/records",
+    "https://example.visualstudio.com/DefaultCollection/project/_git/_optimized/records",
+    "https://example.visualstudio.com/project/_git/_optimized/records",
+    "https://dev.azure.com/example/project/_git/_optimized/records",
+])
+def test_bootstrap_preflight_accepts_azure_repos_defaultcollection_and_optimized_urls(
+    tmp_path: Path, host: str, remote: str,
+) -> None:
+    result = invoke(host, tmp_path, force=True, extra_env={"HARNESS_REPO": remote})
+    assert result.returncode and "Git could not read" in result.stderr
+    assert (tmp_path / "entered").exists()
+
+
+@pytest.mark.parametrize("host", HOSTS)
+@pytest.mark.parametrize("bad_remote", [
+    "https://example.visualstudio.com/OtherCollection/project/_git/records",
+    "https://dev.azure.com/DefaultCollection/example/project/_git/records",
+    "https://dev.azure.com/example/project/_git/other/records",
+])
+def test_bootstrap_preflight_rejects_invalid_azure_repos_urls(
+    tmp_path: Path, host: str, bad_remote: str,
+) -> None:
+    result = invoke(host, tmp_path, force=True, extra_env={"HARNESS_REPO": bad_remote})
+    assert result.returncode and not (tmp_path / "entered").exists()
+
+
 def _invoke_with_stub_uv(
     host: str, home: Path, *, extra_args: list[str], extra_env: dict[str, str | None] | None = None,
     cwd: Path | None = None,
