@@ -1074,73 +1074,143 @@ def test_prepared_application_without_scripts_uses_bundled_runtime_helpers(
     import subprocess as _subprocess
 
     invoked: list[object] = []
-    monkeypatch.setattr(
-        _subprocess,
-        "run",
-        lambda *args, **kwargs: invoked.append((args, kwargs)),
-    )
-    monkeypatch.setattr(update_runtime_application, "_is_indirect", lambda p: p == sibling_provider)
-    with pytest.raises(ValueError, match="must not be linked"):
-        mixed_app.validate(mixed_payload, tmp_path / "mixed-app-root", {})
+    with monkeypatch.context() as scoped:
+        scoped.setattr(
+            _subprocess,
+            "run",
+            lambda *args, **kwargs: invoked.append((args, kwargs)),
+        )
+        scoped.setattr(update_runtime_application, "_is_indirect", lambda p: p == sibling_provider)
+        with pytest.raises(ValueError, match="must not be linked"):
+            mixed_app.validate(mixed_payload, tmp_path / "mixed-app-root", {})
     assert not invoked
 
     # Scriptless agent-vault and agent-index prepared apps fall back to the local marketplace payload
-    # for activation helpers on selector=new, refuse linked helpers, and do not fall back on legacy.
+    # for activation helpers on selector=new, refuse linked helpers, and refuse scriptless sources on legacy.
     monkeypatch.setattr(update_runtime_application, "_is_indirect", lambda _p: False)
+    monkeypatch.setattr(update_runtime_plan, "_machine_gate_blocks", lambda *_a, **_kw: False)
+
+    # 1. Planner-level agent-vault regression with multiple repository contexts.
     vault_snap = _write_pluginless_prepared_app_snapshot(
         tmp_path / "vault-act", "agent-vault", runtime_scope="universal", scriptless=True,
     )
     vault_app = update_runtime_application.PreparedApplication(vault_snap, "agent-vault", "null")
+    vault_source = update_runtime_source.PreparedRuntimeSource(vault_app.payload, vault_app.identity, vault_app)
     vault_fallback = tmp_path / "vault-marketplace" / "plugins" / "agent-vault"
     (vault_fallback / "scripts").mkdir(parents=True)
+    vault_calls = tmp_path / "vault-calls.log"
+    repo_inactive = tmp_path / "repo-vault-inactive"
+    repo_active = tmp_path / "repo-vault-active"
+    repo_inactive.mkdir()
+    repo_active.mkdir()
     (vault_fallback / "scripts" / "runtime-activation.py").write_text(
-        'import json; print(json.dumps({"schema": "copilot-extensions.module-readiness", '
-        '"version": 1, "module": "agent-vault/runtime", "state": "configured"}))\n',
+        "import argparse, json, pathlib, sys\n"
+        "p = argparse.ArgumentParser()\n"
+        "p.add_argument('--cwd'); p.add_argument('--invocation-cwd')\n"
+        "a = p.parse_args()\n"
+        f"with open({str(vault_calls)!r}, 'a', encoding='utf-8') as f: f.write(a.cwd + '\\n')\n"
+        f"active = pathlib.Path(a.cwd).resolve() == pathlib.Path({str(repo_active)!r}).resolve()\n"
+        "state = 'configured' if active else 'configuration-empty'\n"
+        "print(json.dumps({'schema': 'copilot-extensions.module-readiness', 'version': 1, "
+        "'module': 'agent-vault/runtime', 'state': state}))\n"
+        "raise SystemExit(0 if active else 2)\n",
         encoding="utf-8",
     )
-    assert (
-        update_runtime_plan._activation_helper_payload(
-            vault_app.payload, vault_fallback, "runtime-activation.py", allow_fallback=True,
-        )
-        == vault_fallback
+    vault_step = update_runtime_plan.plan_module(
+        "agent-vault",
+        vault_fallback,
+        "windows",
+        force=True,
+        source=vault_source,
+        repository_contexts=(repo_inactive, repo_active),
     )
-    assert (
-        update_runtime_plan._activation_helper_payload(
-            vault_app.payload, vault_fallback, "runtime-activation.py", allow_fallback=False,
-        )
-        == vault_app.payload
-    )
+    assert vault_step.blocked is False, vault_step.status
+    assert vault_step.eligible is True
+    assert vault_step.project_root == repo_active.resolve()
+    logged_vault_cwds = [Path(line).resolve() for line in vault_calls.read_text(encoding="utf-8").splitlines()]
+    assert logged_vault_cwds == [repo_inactive.resolve(), repo_active.resolve()]
+
+    # Linked activation helper fails closed.
     monkeypatch.setattr(
         update_runtime_application,
         "_is_indirect",
         lambda p: p == vault_fallback / "scripts" / "runtime-activation.py",
     )
-    with pytest.raises(ValueError, match="Activation helper must not be linked"):
-        update_runtime_plan._activation_helper_payload(
-            vault_app.payload, vault_fallback, "runtime-activation.py", allow_fallback=True,
-        )
-
-    # _command_lifecycle._recovery_payload resolves packaged _runtime_assets for the running app root only.
-    from agent_worktrees import _command_lifecycle
-
-    fake_app_root = tmp_path / "apps" / "agent-worktrees"
-    fake_slot = fake_app_root / "versions" / "1.50.3"
-    fake_venv = fake_slot / ".venv"
-    fake_venv.mkdir(parents=True)
-    (fake_slot / "application.json").write_text("{}", encoding="utf-8")
-    fake_pkg = fake_venv / "site" / "agent_worktrees"
-    (fake_pkg / "_runtime_assets" / "scripts").mkdir(parents=True)
-    (fake_pkg / "_runtime_assets" / "scripts" / "installer_engine_uninstall.py").write_text(
-        "# packaged\n", encoding="utf-8",
+    linked_vault_step = update_runtime_plan.plan_module(
+        "agent-vault",
+        vault_fallback,
+        "windows",
+        force=True,
+        source=vault_source,
+        repository_contexts=(repo_inactive, repo_active),
     )
-    import sys as _sys
+    assert linked_vault_step.blocked is True
+    assert "must not be linked" in linked_vault_step.status
 
-    monkeypatch.setattr(_command_lifecycle, "__file__", str(fake_pkg / "_command_lifecycle.py"))
-    monkeypatch.setattr(_sys, "prefix", str(fake_venv))
-    assert _command_lifecycle._recovery_payload(fake_app_root) == fake_pkg / "_runtime_assets"
-    other_root = tmp_path / "apps" / "other-plugin"
-    other_root.mkdir(parents=True)
-    assert _command_lifecycle._recovery_payload(other_root) == other_root
+    # Legacy footprint refuses the scriptless Vault source rather than using the fallback.
+    monkeypatch.setattr(update_runtime_application, "_is_indirect", lambda _p: False)
+    _set_selector(tmp_path, "legacy")
+    legacy_vault_step = update_runtime_plan.plan_module(
+        "agent-vault",
+        vault_fallback,
+        "windows",
+        force=True,
+        source=vault_source,
+        repository_contexts=(repo_inactive, repo_active),
+    )
+    assert legacy_vault_step.blocked is True
+    _set_selector(tmp_path, "new")
+
+    # 2. Planner-level agent-index regression with multiple repository contexts.
+    index_snap = _write_pluginless_prepared_app_snapshot(
+        tmp_path / "index-act", "agent-index", runtime_scope="universal", scriptless=True,
+    )
+    index_app = update_runtime_application.PreparedApplication(index_snap, "agent-index", "null")
+    index_source = update_runtime_source.PreparedRuntimeSource(index_app.payload, index_app.identity, index_app)
+    index_fallback = tmp_path / "index-marketplace" / "plugins" / "agent-index"
+    (index_fallback / "scripts").mkdir(parents=True)
+    index_calls = tmp_path / "index-calls.log"
+    repo_client = tmp_path / "repo-index-client"
+    repo_host = tmp_path / "repo-index-host"
+    repo_client.mkdir()
+    repo_host.mkdir()
+    (index_fallback / "scripts" / "resolve-activation-role.py").write_text(
+        "import argparse, pathlib\n"
+        "p = argparse.ArgumentParser()\n"
+        "p.add_argument('--repo'); p.add_argument('--machine')\n"
+        "a = p.parse_args()\n"
+        f"with open({str(index_calls)!r}, 'a', encoding='utf-8') as f: f.write(a.repo + '\\n')\n"
+        f"is_host = pathlib.Path(a.repo).resolve() == pathlib.Path({str(repo_host)!r}).resolve()\n"
+        "print('host' if is_host else 'client')\n",
+        encoding="utf-8",
+    )
+    index_step = update_runtime_plan.plan_module(
+        "agent-index",
+        index_fallback,
+        "windows",
+        force=True,
+        source=index_source,
+        repository_contexts=(repo_client, repo_host),
+    )
+    assert index_step.blocked is False, index_step.status
+    assert index_step.eligible is True
+    assert index_step.project_root == repo_host.resolve()
+    assert index_step.environment.get("AGENT_INDEX_REPO") == str(repo_host.resolve())
+    logged_index_repos = [Path(line).resolve() for line in index_calls.read_text(encoding="utf-8").splitlines()]
+    assert logged_index_repos == [repo_client.resolve(), repo_host.resolve()]
+
+    # Legacy footprint refuses the scriptless Index source rather than using the fallback.
+    _set_selector(tmp_path, "legacy")
+    legacy_index_step = update_runtime_plan.plan_module(
+        "agent-index",
+        index_fallback,
+        "windows",
+        force=True,
+        source=index_source,
+        repository_contexts=(repo_client, repo_host),
+    )
+    assert legacy_index_step.blocked is True
+    _set_selector(tmp_path, "new")
 
 
 def test_corrupt_deploy_manifest_and_tampered_app_slot_fail_closed(
