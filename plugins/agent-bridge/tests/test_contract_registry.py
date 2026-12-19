@@ -673,6 +673,7 @@ def test_health_fixture_matches_route_serialization(
         "remote_native_result": 1,
         "remote_native_prompt": 1,
         "remote_exact_live_prompt": 1,
+        "remote_acp_interactive": 1,
         "worktree_metadata_hydration": 2,
         "worktree_exact_resume": 1,
         "managed_exact_stop_reader": 1,
