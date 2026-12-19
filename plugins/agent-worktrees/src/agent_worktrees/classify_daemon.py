@@ -56,7 +56,7 @@ SUBSCRIBER_TTL_SECONDS = 45.0
 
 
 def start_server(
-    compute: Callable[[str, dict], dict],
+    compute: Callable[[str, dict[str, Any]], dict[str, Any]],
     *,
     on_idle: Callable[[], None] | None = None,
 ) -> CoalescingServer:
@@ -69,7 +69,7 @@ def start_server(
     )
 
 
-def rendezvous_fields(server: CoalescingServer) -> dict:
+def rendezvous_fields(server: CoalescingServer) -> dict[str, Any]:
     """Rendezvous fields namespaced so they never collide with the resident
     status-monitor's existing ``HookIpcServer`` fields in the same lock file
     (see ``hook_ipc.HookIpcServer.rendezvous``)."""
@@ -82,7 +82,7 @@ def rendezvous_fields(server: CoalescingServer) -> dict:
     }
 
 
-def endpoint_from_rendezvous(data: dict | None) -> tuple[str, int, str] | None:
+def endpoint_from_rendezvous(data: dict[str, Any] | None) -> tuple[str, int, str] | None:
     """Parse this module's rendezvous fields out of an already-read lock dict.
 
     Returns ``None`` for anything malformed or absent -- the caller's own
@@ -106,16 +106,16 @@ def endpoint_from_rendezvous(data: dict | None) -> tuple[str, int, str] | None:
 
 def classify_with_boot(
     *,
-    read_lock_data: Callable[[], dict | None],
+    read_lock_data: Callable[[], dict[str, Any] | None],
     ensure_monitor: Callable[[], bool] | None,
     key: str,
-    payload: dict,
-    fallback: Callable[[], dict],
+    payload: dict[str, Any],
+    fallback: Callable[[], dict[str, Any]],
     request_deadline_s: float = REQUEST_DEADLINE_S,
     boot_wait_s: float = BOOT_WAIT_S,
     poll_interval_s: float = 0.1,
     deadline: Any = None,
-) -> dict:
+) -> dict[str, Any]:
     """The full Phase 4d production sequence: dial, boot-and-wait if no
     resident monitor is currently publishing a classify endpoint, then send
     one coalesced request carrying a fresh per-call client id (so the
@@ -194,13 +194,13 @@ def classify_with_boot(
 
 
 def classify_via_daemon(
-    lock_data: dict | None,
+    lock_data: dict[str, Any] | None,
     *,
     key: str,
-    payload: dict,
-    fallback: Callable[[], dict],
+    payload: dict[str, Any],
+    fallback: Callable[[], dict[str, Any]],
     request_deadline_s: float = REQUEST_DEADLINE_S,
-) -> dict:
+) -> dict[str, Any]:
     """Try a live daemon (per ``lock_data``'s rendezvous fields) first, else
     run ``fallback`` immediately.
 
