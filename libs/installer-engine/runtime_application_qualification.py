@@ -799,13 +799,32 @@ def _run(
         raise ApplicationCommandFailed(result.returncode)
 
 
+_ROLLBACK_SAFE_START_APPLICATIONS = frozenset({"agent-bridge", "agent-dispatch"})
+
+
 def _normalized_route_version(_installer: ModuleType, value: str) -> str:
-    """Normalize PEP 440 prerelease separators (e.g. ``0.4.1-dev3`` -> ``0.4.1.dev3``)."""
+    """Normalize PEP 440 prerelease separators (e.g. ``0.4.1-dev3`` -> ``0.4.1.dev3``, ``1.2.3-rc1`` -> ``1.2.3rc1``)."""
     base, plus, local = value.strip().partition("+")
     normalized = _installer.re.sub(
-        r"[-_](?=(?:dev|post|rc|a|b)\d+$)", ".", base, flags=_installer.re.IGNORECASE,
+        r"[-_](?=(?:dev|post)\d+$)", ".", base, flags=_installer.re.IGNORECASE,
+    )
+    normalized = _installer.re.sub(
+        r"[-_.](?=(?:rc|a|b)\d+$)", "", normalized, flags=_installer.re.IGNORECASE,
     ).lower()
     return f"{normalized}+{local}" if plus else normalized
+
+
+def _startup_rollback_admitted(_installer: ModuleType, slot: Path) -> bool:
+    """True only for applications that implement the exit-78 + publication-lease contract."""
+    try:
+        app_record = _installer.json.loads((slot / "application.json").read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    return (
+        isinstance(app_record, dict)
+        and app_record.get("name") in _ROLLBACK_SAFE_START_APPLICATIONS
+        and app_record.get("start") == ["__source-start"]
+    )
 
 
 def _active_route_file_names_slot(_installer: ModuleType, active_file: Path, slot_name: str) -> bool:
@@ -881,6 +900,7 @@ def _rollback_failed_startup(
     prior_selector = selector_before[selectors[0]]
     if (
         getattr(error, "returncode", None) != _installer.STARTUP_ROLLED_BACK_EXIT_CODE
+        or not _startup_rollback_admitted(_installer, slot)
         or prior_selector is None
         or prior_selector != selector_before[selectors[1]]
         or prior_selector in selector_forms

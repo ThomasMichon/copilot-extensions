@@ -3248,6 +3248,34 @@ def test_definite_pre_ready_startup_failure_rolls_back_upgrade_to_last_known_goo
     (root / "active.json").write_text(
         json.dumps({"active": {"version": slot.name}}), encoding="utf-8",
     )
+    # An undeclared/legacy application (fixture-app with start=["--start"]) returning
+    # exit 78 must NOT roll back; it retains ApplicationStartupUncertain.
+    assert qualification._startup_rollback_admitted(installer, incoming) is False
+    with pytest.raises(installer.ApplicationStartupUncertain):
+        installer.install(incoming, stage=False, global_bin=root / "global")
+    assert (root / "current-version").read_text().strip() == incoming.name
+    assert (root / "last-known-good").read_text().strip() == slot.name
+    (root / "current-version").write_text(slot.name + "\n", encoding="utf-8")
+
+    # Verify capability admission accepts only rollback-safe applications with __source-start.
+    app_json = incoming / "application.json"
+    orig_app_text = app_json.read_text(encoding="utf-8")
+    try:
+        for app_name, start_cmd, expected in (
+            ("agent-bridge", ["__source-start"], True),
+            ("agent-dispatch", ["__source-start"], True),
+            ("agent-bridge", ["--start"], False),
+            ("fixture-app", ["__source-start"], False),
+        ):
+            data = json.loads(orig_app_text)
+            data["name"] = app_name
+            data["start"] = start_cmd
+            app_json.write_text(json.dumps(data), encoding="utf-8")
+            assert qualification._startup_rollback_admitted(installer, incoming) is expected
+    finally:
+        app_json.write_text(orig_app_text, encoding="utf-8")
+
+    monkeypatch.setattr(qualification, "_startup_rollback_admitted", lambda _inst, _slot: True)
     with pytest.raises(installer.ApplicationStartupRolledBack) as rolled_back:
         installer.install(incoming, stage=False, global_bin=root / "global")
     assert rolled_back.value.restored == slot.name
@@ -3305,10 +3333,16 @@ def test_definite_pre_ready_startup_failure_rolls_back_upgrade_to_last_known_goo
         app_json.write_text(json.dumps(app_data), encoding="utf-8")
         monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(separate_routing))
         assert qualification._active_route_names_slot(installer, root, incoming) is True
-        # Normalized PEP 440 dev route version (0.4.1.dev3) matches hyphenated slot (0.4.1-dev3).
+        # Normalized PEP 440 route versions match hyphenated slot spellings (dev/post/rc/a/b).
         norm_route = separate_routing / "norm-active.json"
-        norm_route.write_text(json.dumps({"active": {"version": "0.4.1.dev3"}}), encoding="utf-8")
-        assert qualification._active_route_file_names_slot(installer, norm_route, "0.4.1-dev3") is True
+        for active_ver, slot_ver in (
+            ("0.4.1.dev3", "0.4.1-dev3"),
+            ("1.2.3rc1", "1.2.3-rc1"),
+            ("1.2.3a1", "1.2.3-a1"),
+            ("1.2.3b2", "1.2.3-b2"),
+        ):
+            norm_route.write_text(json.dumps({"active": {"version": active_ver}}), encoding="utf-8")
+            assert qualification._active_route_file_names_slot(installer, norm_route, slot_ver) is True
         monkeypatch.delenv("AGENT_BRIDGE_CONFIG_DIR", raising=False)
         assert qualification._active_route_names_slot(installer, root, incoming) is False
     finally:

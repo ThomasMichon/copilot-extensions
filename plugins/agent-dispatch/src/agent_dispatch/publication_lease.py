@@ -75,7 +75,8 @@ def _normalized_version(value: str) -> str:
     import re
 
     base, plus, local = value.strip().partition("+")
-    normalized = re.sub(r"[-_](?=(?:dev|post|rc|a|b)\d+$)", ".", base, flags=re.IGNORECASE).lower()
+    normalized = re.sub(r"[-_](?=(?:dev|post)\d+$)", ".", base, flags=re.IGNORECASE)
+    normalized = re.sub(r"[-_.](?=(?:rc|a|b)\d+$)", "", normalized, flags=re.IGNORECASE).lower()
     return f"{normalized}+{local}" if plus else normalized
 
 
@@ -106,8 +107,11 @@ def _slot_is_usable(root: Path, name: str) -> bool:
             if spec is not None and spec.loader is not None:
                 mod = importlib.util.module_from_spec(spec)
                 spec.loader.exec_module(mod)
-                py = mod.slot_python(root, name)
-                return bool(mod.is_complete(root, name) and py is not None and py.is_file())
+                try:
+                    py = mod.slot_python(root, name)
+                    return bool(mod.is_complete(root, name) and py is not None and py.is_file())
+                except OSError:
+                    return False
     target = root / "versions" / name
     marker = target / ".install-complete.json"
     rel_py = "Scripts/python.exe" if os.name == "nt" else "bin/python"

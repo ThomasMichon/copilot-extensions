@@ -748,6 +748,23 @@ async def test_complete_source_start_serializes_route_publication_with_publicati
     assert source_start._slot_is_usable(tmp_path, "0.4.1-dev3") is True
     source_start._check_ordinary_selection(tmp_path, "0.4.1.dev3")
 
+    # Unreadable completion marker (OSError from is_complete) falls back to LKG cleanly.
+    (runtime_dir / "versioned_runtime.py").write_text(
+        "from pathlib import Path\n"
+        "def is_complete(root, name):\n"
+        "    if name == '0.4.2-rc1':\n"
+        "        raise PermissionError('unreadable marker')\n"
+        "    return name == '0.4.1-rc1'\n"
+        "def slot_python(root, name):\n"
+        f"    return Path({str(lkg_py)!r})\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "current-version").write_text("0.4.2-rc1\n", encoding="utf-8")
+    (tmp_path / "last-known-good").write_text("0.4.1-rc1\n", encoding="utf-8")
+    monkeypatch.setattr(sys, "prefix", str(tmp_path / "external"))
+    assert source_start._slot_is_usable(tmp_path, "0.4.2-rc1") is False
+    source_start._check_ordinary_selection(tmp_path, "0.4.1rc1")
+
 
 def test_source_start_keeps_uncertain_when_candidate_publishes_exits_and_is_reaped(
     runtime: Runtime, monkeypatch: pytest.MonkeyPatch,

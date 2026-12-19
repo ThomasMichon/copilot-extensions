@@ -257,6 +257,22 @@ def test_dispatch_route_publication_serializes_with_publication_lease(
     assert publication_lease._slot_is_usable(install_root, "0.4.1-dev3") is True
     assert publication_lease.ordinary_selection_matches(install_root, "0.4.1.dev3") == (True, "0.4.1-dev3")
 
+    # Unreadable completion marker (OSError from is_complete) + rc PEP 440 alias falls back to LKG cleanly.
+    (scripts_dir / "versioned_runtime.py").write_text(
+        "from pathlib import Path\n"
+        "def is_complete(root, name):\n"
+        "    if name == '0.4.2-rc1':\n"
+        "        raise PermissionError('unreadable marker')\n"
+        "    return name == '0.4.1-rc1'\n"
+        "def slot_python(root, name):\n"
+        f"    return Path({str(lkg_python)!r})\n",
+        encoding="utf-8",
+    )
+    (install_root / "current-version").write_text("0.4.2-rc1\n", encoding="utf-8")
+    (install_root / "last-known-good").write_text("0.4.1-rc1\n", encoding="utf-8")
+    assert publication_lease._slot_is_usable(install_root, "0.4.2-rc1") is False
+    assert publication_lease.ordinary_selection_matches(install_root, "0.4.1rc1") == (True, "0.4.1-rc1")
+
 
 def test_ordinary_deploy_cutover_coordinates_route_publication_under_publication_lease(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
