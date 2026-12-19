@@ -209,7 +209,7 @@ def run_update_steps(
     runtime_source: ResolvedSource | None = None,
 ) -> int:
     from . import engine_client as ec
-    from .self_install import SelfUpdateResult, default_root, self_update
+    from .self_install import SelfUpdateResult, current_version, default_root, self_update
     from .runtime_source_update import SuitePreparationError, prepare_suite
     from .runtime_source import SourceAcquisitionError
 
@@ -244,21 +244,23 @@ def run_update_steps(
                 "self-updating worktree-manager and retrying"
             )
             su = self_update(dry_run=False)
+            resolved_root = default_root().resolve()
+            selected_slot = current_version(resolved_root) or su.version
             if (
                 su.action in {"updated", "already-current"}
-                and su.version
-                and su.version != running_generation
+                and selected_slot
+                and selected_slot != running_generation
             ):
                 from . import manager_update_check
 
                 manager_update_check.invalidate()
                 run.say(
-                    f"updated {running_generation} → {su.version}; "
+                    f"updated {running_generation} → {selected_slot}; "
                     "re-executing suite update under updated Manager"
                 )
                 try:
                     return _reexec_updated_manager(
-                        default_root().resolve(), su.version, rest, environment,
+                        resolved_root, selected_slot, rest, environment,
                     )
                 except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as reexec_error:
                     run.say(f"Updated Manager re-exec failed: {reexec_error}", state="failed")

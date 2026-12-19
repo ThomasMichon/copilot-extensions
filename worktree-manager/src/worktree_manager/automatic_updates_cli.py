@@ -16,7 +16,13 @@ from dataclasses import asdict
 from pathlib import Path
 
 from agent_procutil.owned_process import OwnedCleanupError
-from zdd.cutover_lock import CutoverLock, CutoverLockedError
+from zdd import diagnostics
+from zdd.cutover_lock import (
+    CutoverLock,
+    CutoverLockedError,
+    lock_path as cutover_lock_path,
+    read_holder_pid,
+)
 
 from .automatic_updates_policy import (
     Owner,
@@ -41,7 +47,7 @@ def active_continuation_token() -> str | None:
 
 
 def _continuation_is_valid(lock_dir: Path, token: str) -> bool:
-    """Verify *token* matches the lock-owner's secret while the parent still holds CutoverLock."""
+    """Verify *token* matches the live CutoverLock owner's exact process identity."""
     if not token or len(token) < 32:
         return False
     token_path = lock_dir / _CONTINUATION_TOKEN_FILENAME
@@ -49,12 +55,28 @@ def _continuation_is_valid(lock_dir: Path, token: str) -> bool:
         info = token_path.lstat()
         if not stat.S_ISREG(info.st_mode):
             return False
-        stored = token_path.read_text(encoding="ascii", errors="strict").strip()
-    except (OSError, UnicodeDecodeError):
+        raw = json.loads(token_path.read_text(encoding="utf-8", errors="strict"))
+    except (OSError, UnicodeDecodeError, ValueError):
         return False
-    if not stored or not hmac.compare_digest(stored, token):
+    if not isinstance(raw, dict):
         return False
-    # Confirm the parent still holds the exclusive kernel lock.
+    stored = raw.get("token")
+    owner_pid = raw.get("pid")
+    owner_birth = raw.get("start_time")
+    if (
+        not isinstance(stored, str) or not stored
+        or type(owner_pid) is not int or owner_pid <= 0
+        or not isinstance(owner_birth, str) or not owner_birth
+        or not hmac.compare_digest(stored, token)
+    ):
+        return False
+    # Confirm the current CutoverLock holder PID and live OS birth identity match.
+    holder_pid = read_holder_pid(cutover_lock_path(lock_dir))
+    if holder_pid != owner_pid:
+        return False
+    if diagnostics.process_start_time(owner_pid) != owner_birth:
+        return False
+    # Confirm the exclusive kernel lock is still actively held.
     probe = CutoverLock(lock_dir)
     try:
         probe.acquire(timeout=0.0)
@@ -92,12 +114,16 @@ def guarded_update(
             admit_trigger(root, args.automatic_trigger, args.controller)
             return execute(forwarded, trigger, automatic_trigger)
         with CutoverLock(lock_dir):
-            admit_trigger(root, args.automatic_trigger, args.controller)
             token = secrets.token_hex(32)
+            owner_pid = os.getpid()
+            owner_birth = diagnostics.process_start_time(owner_pid) or ""
             token_path = lock_dir / _CONTINUATION_TOKEN_FILENAME
             if token_path.is_symlink():
                 token_path.unlink()
-            token_path.write_text(token + "\n", encoding="ascii")
+            token_path.write_text(
+                json.dumps({"token": token, "pid": owner_pid, "start_time": owner_birth}) + "\n",
+                encoding="utf-8",
+            )
             try:
                 token_path.chmod(0o600)
             except OSError:
@@ -105,6 +131,7 @@ def guarded_update(
             previous_token = _active_continuation_token
             _active_continuation_token = token
             try:
+                admit_trigger(root, args.automatic_trigger, args.controller)
                 return execute(forwarded, trigger, automatic_trigger)
             finally:
                 _active_continuation_token = previous_token

@@ -573,6 +573,21 @@ def test_orchestration_recovers_suite_preparation_failure_via_manager_self_updat
     assert run4.finish(update_orchestration.run_update_steps(["--auto"], run4, version="0.17.3-dev1")) == 0
     assert reexec_calls == [(tmp_path.resolve(), "0.20.2-dev1", ["--auto"])]
 
+    # 4b. Source-qualified selected slot (current-version != plain package su.version) re-execs the slot name.
+    qualified_slot = "0.20.2-dev1+source.abcdef123456.profile.1234567890abcdef"
+    (tmp_path / "current-version").write_text(qualified_slot + "\n", encoding="utf-8")
+    reexec_calls.clear()
+    monkeypatch.setattr(
+        self_install, "self_update",
+        lambda **kw: self_install.SelfUpdateResult(
+            action="updated", previous="0.17.3-dev1", version="0.20.2-dev1",
+        ),
+    )
+    run4b = update_events.UpdateRun()
+    assert run4b.finish(update_orchestration.run_update_steps(["--auto"], run4b, version="0.17.3-dev1")) == 0
+    assert reexec_calls == [(tmp_path.resolve(), qualified_slot, ["--auto"])]
+    (tmp_path / "current-version").unlink()
+
     # 5. Recovery self-update failure/auth_required reports its diagnostic before returning 1.
     messages: list[str] = []
     monkeypatch.setattr(
@@ -696,6 +711,22 @@ def test_guarded_update_authenticated_continuation_avoids_reexec_lock_deadlock(
     assert au_cli.active_continuation_token() is None
     token_file = tmp_path / "automatic-updates" / "update-transaction" / ".continuation-token"
     assert not token_file.exists()
+
+    # 4. Crashed parent leaving a stale token + new lock owner: delayed child with stale token is refused (exit 5).
+    lock_dir = tmp_path / "automatic-updates" / "update-transaction"
+    stale_token = "a" * 64
+    token_file.write_text(
+        json.dumps({"token": stale_token, "pid": os.getpid() + 99999, "start_time": "dead-parent-birth"}),
+        encoding="utf-8",
+    )
+    from zdd.cutover_lock import CutoverLock
+
+    with CutoverLock(lock_dir):
+        # Even before a new owner overwrites the stale token file, lock-owner identity rejects it.
+        monkeypatch.setenv(au_cli.CONTINUATION_TOKEN_ENV, stale_token)
+        assert au_cli.guarded_update(
+            ["--auto"], lambda *_a: pytest.fail("stale token from crashed parent must not enter"),
+        ) == 5
 
 
 def test_orchestration_passes_same_provider_and_source_packet(
