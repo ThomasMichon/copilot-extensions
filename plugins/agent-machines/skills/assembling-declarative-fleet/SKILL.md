@@ -160,9 +160,11 @@ For each worker node:
    ```
 
 3. **Authorize the tunnel key on the controller** by appending the emitted
-   `restrict,port-forwarding,permitlisten="none",permitopen="127.0.0.1:<core-port>",command="/bin/false"`
-   entry to the controller's `~/.ssh/authorized_keys`, copy `core.pub` to the
-   worker, and start `komodo-core-tunnel.service` + `komodo-periphery.service`.
+   `restrict,port-forwarding,permitopen="127.0.0.1:<core-port>",command="/bin/false"`
+   entry to the controller's `~/.ssh/authorized_keys`, installing the rendered
+   `controller-sshd-local-forward.conf` (`AllowTcpForwarding local`) under
+   `/etc/ssh/sshd_config.d/`, copying `core.pub` to the worker, and starting
+   `komodo-core-tunnel.service` + `komodo-periphery.service`.
 4. **Enroll the worker in Komodo Core on the controller** (`--dry-run` first,
    then apply):
 
