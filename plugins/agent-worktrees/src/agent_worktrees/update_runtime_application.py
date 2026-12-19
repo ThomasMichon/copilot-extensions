@@ -447,15 +447,25 @@ class PreparedApplication:
 
     def helper(self, filename: str, *, owner: Path | None = None) -> Path:
         """Resolve an ordinary helper from owner/payload ``scripts/`` or bundled ``runtime/``."""
-        candidates: list[Path] = []
+        candidates: list[tuple[Path, Path]] = []
         if owner is not None:
-            candidates.append(owner / "scripts" / filename)
-        candidates.append(self.payload / "scripts" / filename)
-        candidates.append(self.application_dir / "runtime" / filename)
-        for candidate in candidates:
-            if _is_indirect(candidate.parent) or _is_indirect(candidate):
-                raise ValueError(f"Prepared application helper must not be linked: {candidate}")
+            candidates.append((owner, owner / "scripts" / filename))
+        candidates.append((self.snapshot, self.payload / "scripts" / filename))
+        candidates.append((self.snapshot, self.application_dir / "runtime" / filename))
+        for root, candidate in candidates:
+            current = candidate
+            while True:
+                if _is_indirect(current):
+                    raise ValueError(f"Prepared application helper must not be linked: {candidate}")
+                if current == root:
+                    break
+                parent = current.parent
+                if parent == current:
+                    raise ValueError(f"Prepared application helper escapes admitted root: {candidate}")
+                current = parent
             if candidate.is_file():
+                if not candidate.resolve().is_relative_to(root.resolve()):
+                    raise ValueError(f"Prepared application helper escapes admitted root: {candidate}")
                 return candidate
         raise FileNotFoundError(f"Prepared application helper is missing: {filename}")
 
@@ -472,6 +482,10 @@ class PreparedApplication:
         ):
             raise ValueError("Application profile changed after preparation")
         helper = self.helper("install_source.py")
+        provider_roots_helper = helper.parent / "installer_provider_roots.py"
+        if _is_indirect(provider_roots_helper):
+            raise ValueError(f"Prepared application helper must not be linked: {provider_roots_helper}")
+        has_provider_roots = provider_roots_helper.is_file()
         supported = False
         for node in ast.parse(helper.read_text(encoding="utf-8")).body:
             if isinstance(node, ast.Assign) and any(
@@ -521,10 +535,6 @@ class PreparedApplication:
         if not isinstance(actual, dict):
             raise ValueError("Prepared application validator returned a different selection (non-object)")
         expected = json.loads(self.selection)
-        provider_roots_helper = helper.parent / "installer_provider_roots.py"
-        if _is_indirect(provider_roots_helper):
-            raise ValueError(f"Prepared application helper must not be linked: {provider_roots_helper}")
-        has_provider_roots = provider_roots_helper.is_file()
         if (
             "provider_roots" in expected
             and "provider_roots" not in actual
