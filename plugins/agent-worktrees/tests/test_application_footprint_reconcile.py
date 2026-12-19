@@ -780,6 +780,48 @@ def test_update_cli_decoupled_application_skips_plugin_acquisition_and_marketpla
         "agent-worktrees": None,
         "agent-containers": fake_profile,
     }
+    # Installed non-Containers app with a declared runtime-source-target.json provider (e.g. agent-vault)
+    # also preserves provider-profile discovery through application_profile().
+    vault_root, _vslot, _vrs = _write_promoted_app_slot(tmp_path, "agent-vault", "0.6.0")
+    vdecl_path = vault_root / "versions" / _vslot / "application.json"
+    vdecl = json.loads(vdecl_path.read_text(encoding="utf-8"))
+    vdecl["runtime_scope"] = "universal"
+    vdecl_path.write_text(json.dumps(vdecl), encoding="utf-8")
+    vault_checkout = local_mp / "custom-root" / "core" / "agent-vault"
+    (vault_checkout / "scripts").mkdir(parents=True)
+    (vault_checkout / "plugin.json").write_text(
+        json.dumps({"name": "agent-vault", "version": "0.6.0", "runtimeScope": "universal"}),
+        encoding="utf-8",
+    )
+    (vault_checkout / "runtime-source-target.json").write_text(
+        json.dumps({"schema": "copilot-extensions.runtime-source-target-provider", "version": 1, "planner": "scripts/runtime_profile.py"}),
+        encoding="utf-8",
+    )
+    (vault_checkout / "scripts" / "runtime_profile.py").write_text("# stub\n", encoding="utf-8")
+    mp_doc = json.loads((local_mp / ".github" / "plugin" / "marketplace.json").read_text(encoding="utf-8"))
+    mp_doc["plugins"].append({"name": "agent-vault", "source": "./core/agent-vault"})
+    (local_mp / ".github" / "plugin" / "marketplace.json").write_text(json.dumps(mp_doc), encoding="utf-8")
+    vault_profile = {
+        "schema": "copilot-extensions.runtime-application-profile",
+        "version": 1,
+        "plugin": "agent-vault",
+        "runtime_root": str(vault_root),
+        "profile": "federated-relay",
+        "extras": ["relay"],
+    }
+    monkeypatch.setattr(
+        update_runtime_target,
+        "application_profile",
+        lambda name, *_a, **_kw: vault_profile if name == "agent-vault" else None,
+    )
+    vault_target = update_runtime._RegisteredPluginTarget(repo, update_runtime._PluginActivation.ACTIVE, (repo,))
+    monkeypatch.setattr(
+        update_runtime,
+        "_registered_plugin_targets",
+        lambda: {"agent-roles": roles_target, "agent-vault": vault_target},
+    )
+    inv_vault = installation_updates.inventory()
+    assert inv_vault["runtime_sources"]["application_profiles"]["agent-vault"] == {"selection": vault_profile}
     monkeypatch.setattr(update_runtime, "_registered_plugin_targets", lambda: {"agent-roles": roles_target})
 
     # Real CLI entrypoint cmd_update() with valid phase=None, no_manager=True, runtime_sources=packet
@@ -870,6 +912,72 @@ def test_update_cli_decoupled_application_skips_plugin_acquisition_and_marketpla
     calls.clear()
     assert update_auth_context.run_update(full_args, lambda _a: 0) == 4
     assert calls == ["marketplace"]
+
+
+def test_installed_application_profile_queries_slot_python(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """installed_application_profile() invokes the slot venv interpreter and validates responses."""
+    import os
+    import subprocess
+    from agent_worktrees import update_runtime_target
+
+    app_root, slot_name, _rs = _write_promoted_app_slot(tmp_path, "agent-containers", "0.5.0")
+    slot_dir = app_root / "versions" / slot_name
+    expected_python = slot_dir / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+
+    seen_argv: list[list[str]] = []
+
+    def _run_ok(profile_name: str, extras: list[str]) -> object:
+        payload = json.dumps({
+            "schema": "copilot-extensions.runtime-application-profile",
+            "version": 1,
+            "plugin": "agent-containers",
+            "runtime_root": str(app_root),
+            "profile": profile_name,
+            "extras": extras,
+        })
+
+        def _fake_run(argv: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+            seen_argv.append(list(argv))
+            return subprocess.CompletedProcess(argv, 0, stdout=payload, stderr="")
+
+        return _fake_run
+
+    monkeypatch.setattr(update_runtime_target.subprocess, "run", _run_ok("base", []))
+    base = update_runtime_target.installed_application_profile("agent-containers", app_root, slot_dir, {})
+    assert base is not None and base["profile"] == "base" and base["extras"] == []
+    assert seen_argv[-1][0] == str(expected_python)
+    assert seen_argv[-1][1:4] == ["-I", "-B", "-c"]
+    assert "_runtime_profile.application_profile" in seen_argv[-1][4]
+    assert seen_argv[-1][5] == str(app_root)
+
+    monkeypatch.setattr(update_runtime_target.subprocess, "run", _run_ok("provider-exec", ["provider-exec"]))
+    pe = update_runtime_target.installed_application_profile("agent-containers", app_root, slot_dir, {})
+    assert pe is not None and pe["profile"] == "provider-exec" and pe["extras"] == ["provider-exec"]
+
+    # Non-zero exit fails closed.
+    monkeypatch.setattr(
+        update_runtime_target.subprocess,
+        "run",
+        lambda argv, **_kw: subprocess.CompletedProcess(argv, 2, stdout="", stderr="boom"),
+    )
+    with pytest.raises(ValueError, match="query failed: boom"):
+        update_runtime_target.installed_application_profile("agent-containers", app_root, slot_dir, {})
+
+    # Malformed / invalid profile response fails closed.
+    monkeypatch.setattr(
+        update_runtime_target.subprocess,
+        "run",
+        lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, stdout='{"bad": true}', stderr=""),
+    )
+    with pytest.raises(ValueError, match="invalid selection"):
+        update_runtime_target.installed_application_profile("agent-containers", app_root, slot_dir, {})
+
+    # Missing slot interpreter fails closed.
+    expected_python.unlink()
+    with pytest.raises(ValueError, match="profile owner is unavailable"):
+        update_runtime_target.installed_application_profile("agent-containers", app_root, slot_dir, {})
 
 
 def test_corrupt_deploy_manifest_and_tampered_app_slot_fail_closed(

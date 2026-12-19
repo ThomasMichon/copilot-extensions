@@ -187,11 +187,27 @@ def inventory() -> dict[str, Any]:
 
 
 def _populate_installed_app_profile(
-    name: str, app_ver: str, application_profiles: dict[str, dict[str, Any]],
+    name: str, app_ver: str, payload: Path | None, application_profiles: dict[str, dict[str, Any]],
 ) -> None:
+    import os
+
+    has_provider = payload is not None and (
+        (payload / "runtime-source-target.json").exists()
+        or (payload / "runtime-source-target.json").is_symlink()
+    )
+    if has_provider and payload is not None:
+        from .update_runtime_target import application_profile
+
+        try:
+            environment, root = reconcile.runtime_installer_environment(name, payload)
+            profile = application_profile(name, payload, root, environment)
+            if profile is not None:
+                application_profiles[name] = {"selection": profile}
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            application_profiles[name] = {"error": str(error)}
+        return
     if name != "agent-containers":
         return
-    import os
     from .update_runtime_target import installed_application_profile
 
     app_root = reconcile._home() / ".copilot-extensions" / "apps" / name
@@ -253,7 +269,7 @@ def _inventory_scoped() -> dict[str, Any]:
             selected_target = _target(name, targets)
             if selected_target is not None and selected_target.required:
                 row["updatable"] = True
-                _populate_installed_app_profile(name, app_ver, application_profiles)
+                _populate_installed_app_profile(name, app_ver, payload, application_profiles)
             else:
                 row["limitation"] = "Not enabled; enable through configuration before updating its runtime"
         elif payload is None:
