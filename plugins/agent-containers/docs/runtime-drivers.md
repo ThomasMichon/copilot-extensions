@@ -251,12 +251,15 @@ response.
   its Docker id so the two inventories are recognized as one member.
 - `fleet`: required; must equal the request's `fleet`. The driver persists the
   fleet/instance identity given at `provision` and reports it back.
-- `state`: required. Docker vocabulary: `running` is ready; `exited`,
-  `created` and `paused` are startable.
-- `ready`: optional boolean. When omitted, a `running` member is ready unless
-  its `status` is a startable state (`exited`, `created` or `paused`).
-  `start` and `namespace-ensure-ready` invoke `start` on a running member that
-  is not ready, so `start` must restore readiness idempotently.
+- `state`: required. Docker vocabulary: `running` is the running state;
+  `exited`, `created` and `paused` are startable.
+- `ready`: optional boolean. A member is ready only when `state` is `running`
+  and `ready` is `true`. When omitted or `null`, a `running` member is ready
+  unless its `status` is a startable state (`exited`, `created` or `paused`);
+  any other non-boolean value fails with `protocol_error`. `start`,
+  `namespace-ensure-ready`, `namespace-resolve` and direct `exec` honor
+  readiness: the first two invoke `start` on a running member that is not
+  ready, so `start` must restore readiness idempotently.
 - `instance` (defaults to `name`), `status`, `image`, `repo`: optional.
 
 ### Verbs

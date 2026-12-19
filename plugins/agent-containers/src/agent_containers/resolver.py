@@ -48,6 +48,7 @@ from .config import (
     FleetConfig,
     load_config,
 )
+from .external_driver import is_member_ready
 from .inference import NativeInferenceConfig
 from .lease import deploy_hold_status, get_deploy_hold, get_lease
 from .lifecycle import (
@@ -563,7 +564,7 @@ def resolve_live_exec_target(
         )
     state = getattr(info, "state", "running")
     is_running = bool(getattr(info, "is_running", state == "running"))
-    if not is_running:
+    if not is_running or not is_member_ready(info):
         raise RuntimeError(
             f"Container '{name}' is not ready (state={state!r}); refusing dispatch"
         )
@@ -790,6 +791,7 @@ class ContainerResolver:
             "state": getattr(info, "state", "unknown"),
             "ready": (
                 bool(getattr(info, "is_running", False))
+                and is_member_ready(info)
                 and not profile_mismatch
                 and hold_status["state"] == "none"
             ),
@@ -929,7 +931,6 @@ class ContainerResolver:
     async def ensure_ready(self, name: str) -> None:
         """Ensure the container exists and is running (start if stopped or unready)."""
         from .dispatch_target import parse, resolve
-        from .external_driver import is_member_ready
 
         if parse(name) is not None:
             await asyncio.to_thread(resolve, name)

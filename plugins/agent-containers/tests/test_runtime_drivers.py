@@ -437,14 +437,11 @@ def test_docker_failure_still_raises_with_docker_fleets(fake: SimpleNamespace, n
         lifecycle.list_containers(config)
 
 
-def _recorded_runs(
-    monkeypatch: pytest.MonkeyPatch, *, contained: bool,
-) -> list[tuple[str, str, object]]:
-    """Record which owned runner each protocol call uses, answering in-process."""
-    import agent_procutil
-    from agent_procutil import _caller_owned, owned_process
+def _recorded_runs(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
+    """Record which public owned runner each protocol call uses, answering in-process."""
+    from agent_procutil import owned_process
 
-    calls: list[tuple[str, str, object]] = []
+    calls: list[tuple[str, str]] = []
     member = {"name": "example-1", "id": "a" * 12, "fleet": "example", "state": "running"}
 
     def answer(argv: list[str]) -> subprocess.CompletedProcess[str]:
@@ -452,26 +449,27 @@ def _recorded_runs(
                 "members": [member], "exitCode": 0}
         return subprocess.CompletedProcess(argv, 0, json.dumps(body), "")
 
-    def breakaway_run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
-        calls.append((argv[-2], "breakaway", kwargs["allow_daemon_breakaway"]))
+    def installation_run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        # The JSON request still reaches the driver as bounded stdin.
+        payload = json.loads(cast(str, kwargs["input_text"]))
+        assert (payload.get("member") or payload)["name"] == "example-1"
+        calls.append((argv[-2], "installation"))
         return answer(argv)
 
     def strict_run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
-        calls.append((argv[-2], "strict", None))
+        calls.append((argv[-2], "strict"))
         return answer(argv)
 
-    monkeypatch.setattr(_caller_owned, "run", breakaway_run)
+    monkeypatch.setattr(owned_process, "run_installation_owned", installation_run)
     monkeypatch.setattr(owned_process, "run_caller_owned", strict_run)
-    monkeypatch.setattr(agent_procutil, "contained_test_mode", lambda: contained)
     return calls
 
 
-@pytest.mark.parametrize("contained", [False, True])
 @pytest.mark.parametrize("owns_relay", [True, False])
 def test_relay_owning_driver_lifecycle_verbs_allow_daemon_breakaway(
-    monkeypatch: pytest.MonkeyPatch, owns_relay: bool, contained: bool,
+    monkeypatch: pytest.MonkeyPatch, owns_relay: bool,
 ) -> None:
-    calls = _recorded_runs(monkeypatch, contained=contained)
+    calls = _recorded_runs(monkeypatch)
     driver = ExternalDriver(
         external_driver.DriverSpec("example-driver", ("example-driver",), "PATH"),
         "example", driver_fleet(),
@@ -486,11 +484,10 @@ def test_relay_owning_driver_lifecycle_verbs_allow_daemon_breakaway(
     driver.stop("example-1")
     driver.exec("example-1", ["true"])
     # Only relay-owning lifecycle verbs may let detached host daemons break away.
-    route: tuple[str, object] = ("breakaway", not contained) if owns_relay else ("strict", None)
-    strict: tuple[str, object] = ("strict", None)
+    route = "installation" if owns_relay else "strict"
     assert calls == [
-        ("provision", *route), ("start", *route), ("list", *strict),
-        ("inspect", *strict), ("stop", *strict), ("exec", *strict),
+        ("provision", route), ("start", route), ("list", "strict"),
+        ("inspect", "strict"), ("stop", "strict"), ("exec", "strict"),
     ]
 
 
@@ -588,6 +585,66 @@ def test_member_readiness_is_bound_to_each_snapshot() -> None:
     assert not external_driver.is_member_ready(created)
     # Docker members carry no readiness and stay ready.
     assert external_driver.is_member_ready(object())
+
+
+@pytest.mark.parametrize(("fields", "ready"), [
+    ({"state": "exited", "status": "Exited (0) 2 minutes ago"}, False),
+    ({"state": "exited", "ready": True}, False),
+    ({"ready": None}, True),
+    ({"ready": None, "status": "created"}, False),
+])
+def test_member_is_ready_only_when_running(fields: dict[str, object], ready: bool) -> None:
+    spec = external_driver.DriverSpec("example-driver", ("example-driver",), "PATH")
+    driver = ExternalDriver(spec, "example", driver_fleet())
+    payload: dict[str, object] = {
+        "name": "example-1", "id": "a" * 12, "fleet": "example", "state": "running", **fields,
+    }
+    assert external_driver.is_member_ready(driver._member(payload)) is ready
+
+
+@pytest.mark.parametrize("value", ["false", 1])
+def test_non_boolean_member_ready_is_a_protocol_error(
+    fake: SimpleNamespace, no_docker: None, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch, value: object,
+) -> None:
+    config = _write_config(tmp_path, monkeypatch)
+    fleet.reconcile_up(config, "example")
+    _set_member_fields(fake, ready=value)
+    driver = runtime_drivers.driver_for_fleet(config, "example", config.fleets["example"])
+    assert isinstance(driver, ExternalDriver)
+    with pytest.raises(DriverError) as raised:
+        driver.lookup_member("example-1", timeout=5.0)
+    assert raised.value.code == "protocol_error"
+
+
+def test_dispatch_honors_member_readiness_without_extra_calls(
+    fake: SimpleNamespace, no_docker: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("FAKE_DRIVER_CAPS", json.dumps({"owns_relay": True}))
+    config = _write_config(tmp_path, monkeypatch, relay_enabled=True)
+    fleet.reconcile_up(config, "example")
+    monkeypatch.setattr(resolver, "payload_command_argv", lambda: ["/payload/bin/agent-containers"])
+    observed: dict[bool, tuple[object, list[str], list[str]]] = {}
+    for ready, fields in (
+        (False, {"ready": False, "status": "created"}),
+        (True, {"ready": True, "status": "Up 1 minute"}),
+    ):
+        before = _set_member_fields(fake, **fields)
+        runtime_drivers.clear_bindings()
+        spec = asyncio.run(resolver.ContainerResolver().resolve_spec("example-1"))
+        spec_verbs = _verbs_since(fake, before)
+        before = _set_member_fields(fake, **fields)
+        runtime_drivers.clear_bindings()
+        if ready:
+            resolver.resolve_live_exec_target("example-1", config=config)
+        else:
+            with pytest.raises(RuntimeError, match="is not ready"):
+                resolver.resolve_live_exec_target("example-1", config=config)
+        observed[ready] = (spec["venue"]["ready"], spec_verbs, _verbs_since(fake, before))
+    assert observed[False][0] is False and observed[True][0] is True
+    # Readiness is read from the snapshot each path already loads: no extra calls.
+    assert observed[False][1:] == observed[True][1:]
+    assert observed[True][1] == ["inspect", "capabilities"]
 
 
 # -- exec, streaming exec and copy ---------------------------------------

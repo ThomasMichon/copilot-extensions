@@ -31,7 +31,7 @@ from dataclasses import dataclass
 from fnmatch import fnmatch
 from pathlib import Path
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .lifecycle import DockerContainerInfo
@@ -80,8 +80,8 @@ _TIMEOUTS = {
 
 
 def is_member_ready(info: object) -> bool:
-    """False for a member snapshot its driver reported not ready (it needs ``start``)."""
-    return bool(getattr(info, "ready", True))
+    """False for a stopped member or one its driver reported not ready (it needs ``start``)."""
+    return bool(getattr(info, "is_running", True)) and bool(getattr(info, "ready", True))
 
 
 @dataclass(frozen=True)
@@ -282,21 +282,17 @@ class ExternalDriver(RuntimeDriver):
 
         On timeout the driver and every descendant it spawned are retired and
         output draining is bounded, so a call never outlives its deadline.
-        ``allow_breakaway`` lets host daemons the driver explicitly detaches
-        (Windows ``CREATE_BREAKAWAY_FROM_JOB``) outlive the call, as
-        ``run_installation_owned`` does; ordinary descendants stay owned.
+        ``allow_breakaway`` runs the call through ``run_installation_owned``,
+        so host daemons the driver explicitly detaches (Windows
+        ``CREATE_BREAKAWAY_FROM_JOB``) outlive it; ordinary descendants stay owned.
         """
+        from agent_procutil.owned_process import run_caller_owned, run_installation_owned
+
         if allow_breakaway:
-            from agent_procutil import contained_test_mode
-            from agent_procutil._caller_owned import run
-
-            return cast(subprocess.CompletedProcess[str], run(
-                argv, timeout=limit, max_stdout_bytes=_MAX_STDOUT,
-                max_stderr_bytes=_MAX_STDERR, input_text=request, capture=True,
-                allow_daemon_breakaway=not contained_test_mode(),
-            ))
-        from agent_procutil.owned_process import run_caller_owned
-
+            return run_installation_owned(
+                argv, timeout=limit, input_text=request,
+                max_stdout_bytes=_MAX_STDOUT, max_stderr_bytes=_MAX_STDERR,
+            )
         return run_caller_owned(
             argv, timeout=limit, input_text=request,
             max_stdout_bytes=_MAX_STDOUT, max_stderr_bytes=_MAX_STDERR,
@@ -329,14 +325,19 @@ class ExternalDriver(RuntimeDriver):
         }
         repo = payload.get("repo")
         status = str(payload.get("status") or state)
-        ready = payload.get("ready")
-        if not isinstance(ready, bool):
-            ready = status.strip().lower() not in STARTABLE_STATES
+        state_lower = state.lower()
+        raw_ready = payload.get("ready")
+        if raw_ready is None:
+            ready = state_lower == "running" and status.strip().lower() not in STARTABLE_STATES
+        elif isinstance(raw_ready, bool):
+            ready = raw_ready and state_lower == "running"
+        else:
+            raise ValueError(f"member {name!r} ready must be a boolean")
         info = DockerContainerInfo(
             name=name,
             container_id=member_id,
             image=str(payload.get("image") or f"{self.name}:{self.fleet_name}"),
-            state=state.lower(),
+            state=state_lower,
             status=status,
             labels=labels,
             fleet=self.fleet_name,

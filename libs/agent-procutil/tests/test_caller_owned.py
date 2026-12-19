@@ -147,6 +147,20 @@ def test_installation_exception_preserves_contained_tests_and_strict_tools(monke
     assert observed[-1].get("allow_daemon_breakaway", False) is False
 
 
+@pytest.mark.parametrize("contained", [False, True])
+def test_installation_owned_forwards_optional_bounded_stdin(monkeypatch, contained):
+    observed = []
+    monkeypatch.setenv("COPILOT_EXTENSIONS_TEST_CONTAINED", "1" if contained else "0")
+    monkeypatch.setattr(protocol, "run", lambda argv, **kwargs: observed.append(kwargs)
+                        or subprocess.CompletedProcess(argv, 0, "{}", ""))
+    options = dict(timeout=5, max_stdout_bytes=4096, max_stderr_bytes=4096)
+    ownership.run_installation_owned(["driver", "start"], input_text='{"name":"m"}', **options)
+    assert observed[-1]["input_text"] == '{"name":"m"}'
+    assert observed[-1]["allow_daemon_breakaway"] is not contained
+    ownership.run_installation_owned(["installer"], **options)
+    assert observed[-1]["input_text"] is None
+
+
 @pytest.mark.parametrize("capture", [True, False])
 @native_execution
 def test_separate_utf8_streams_input_and_real_returncode(capture):
