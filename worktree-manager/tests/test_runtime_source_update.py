@@ -20,7 +20,7 @@ from worktree_manager import runtime_source_config as config
 from worktree_manager import runtime_source_prepare as preparation
 from worktree_manager import runtime_source_update as update
 from worktree_manager import self_install, update_orchestration
-from worktree_manager.runtime_source import ResolvedSource
+from worktree_manager.runtime_source import ResolvedSource, SourceAcquisitionError
 
 
 def inventory(*names: str) -> dict[str, Any]:
@@ -507,7 +507,7 @@ def test_orchestration_preparation_failure_precedes_independent_self_update(
     assert run.finish(1) == 1
 
 
-@pytest.mark.parametrize("error_cls", [update.SuitePreparationError, update.SourceAcquisitionError])
+@pytest.mark.parametrize("error_cls", [update.SuitePreparationError, SourceAcquisitionError])
 def test_orchestration_recovers_suite_preparation_failure_via_manager_self_update_and_reexec(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error_cls: type[Exception],
 ) -> None:
@@ -528,14 +528,16 @@ def test_orchestration_recovers_suite_preparation_failure_via_manager_self_updat
     monkeypatch.setattr(manager_update_check, "invalidate", lambda: invalidated.append(True))
 
     reexec_calls: list[tuple[Path, str, list[str]]] = []
+
+    def fake_reexec(root: Path, ver: str, rest: list[str], env: dict[str, str] | None) -> int:
+        reexec_calls.append((root, ver, list(rest)))
+        return 0
+
     monkeypatch.setattr(
         self_install, "self_update",
         lambda **kw: self_install.SelfUpdateResult(action="updated", previous="0.17.3-dev1", version="0.20.2-dev1"),
     )
-    monkeypatch.setattr(
-        update_orchestration, "_reexec_updated_manager",
-        lambda root, ver, rest, env: reexec_calls.append((root, ver, list(rest))) or 0,
-    )
+    monkeypatch.setattr(update_orchestration, "_reexec_updated_manager", fake_reexec)
     run = update_events.UpdateRun()
     assert run.finish(update_orchestration.run_update_steps(["--auto"], run, version="0.17.3-dev1")) == 0
     assert invalidated == [True]
@@ -573,10 +575,12 @@ def test_reexec_updated_manager_uses_new_slot_interpreter_and_sets_guard_env(
         lambda: SimpleNamespace(runtime=SimpleNamespace(slot_python=lambda r, v: py)),
     )
     captured: list[tuple[list[str], dict[str, Any]]] = []
-    monkeypatch.setattr(
-        update_orchestration.subprocess, "run",
-        lambda argv, **kw: captured.append((argv, kw)) or SimpleNamespace(returncode=0),
-    )
+
+    def fake_run(argv: list[str], **kw: Any) -> SimpleNamespace:
+        captured.append((argv, kw))
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
     rc = update_orchestration._reexec_updated_manager(
         tmp_path, "0.20.2-dev1", ["--auto", "--wait"], {"PYTHONPATH": "/stale", "KEEP": "1"},
     )
