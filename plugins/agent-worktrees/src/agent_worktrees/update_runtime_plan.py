@@ -26,6 +26,7 @@ from .update_runtime_application import plan_step as _application_step
 
 if TYPE_CHECKING:
     from .update_runtime import _RegisteredPluginTarget
+    from .update_runtime_application import PreparedApplication
     from .update_runtime_source import PreparedRuntimeSource
     from .update_runtime_target import SourceRuntimeTarget
 
@@ -162,7 +163,7 @@ def _multi_repository(name: str, contexts: tuple[Path, ...]) -> bool:
     return name in {"agent-index", "agent-vault"} and len(contexts) > 1
 
 
-def _prepared_application(source: PreparedRuntimeSource | None) -> Any:
+def _prepared_application(source: PreparedRuntimeSource | None) -> PreparedApplication | None:
     from .update_runtime_application import PreparedApplication
 
     if source is not None and isinstance(source.application, PreparedApplication):
