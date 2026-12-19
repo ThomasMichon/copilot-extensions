@@ -1608,5 +1608,26 @@ def test_prepare_applications_discards_failed_output_directory_without_touching_
     rsp._discard_failed_output(locked_output, native=str)
     assert locked_output.exists()
 
+    # _repair_application_engine passes a fresh non-existing output path under its staging tempdir.
+    from worktree_manager import update_bootstrap
+
+    repair_outputs: list[Path] = []
+    monkeypatch.setattr("worktree_manager.self_install.default_root", lambda: tmp_path / "mgr-root")
+    monkeypatch.setattr("worktree_manager.runtime_source_prepare.preparer", lambda: tool)
+
+    def fake_prepare_fp(_tool: Path, _src: ResolvedSource, out: Path, **_kw: Any) -> Path:
+        assert not out.exists()
+        repair_outputs.append(out)
+        return out / "footprint"
+
+    monkeypatch.setattr("worktree_manager.runtime_source_prepare.prepare_footprint", fake_prepare_fp)
+    monkeypatch.setattr(
+        update_bootstrap, "_install_repaired_engine_footprint",
+        lambda fp, _env, **_kw: update_bootstrap.RepairResult(True, None),
+    )
+    res = update_bootstrap._repair_application_engine(resolved, {})
+    assert len(repair_outputs) == 1 and repair_outputs[0].name == "output"
+    assert res == update_bootstrap.RepairResult(True, None)
+
 
 
