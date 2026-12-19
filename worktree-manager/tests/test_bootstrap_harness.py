@@ -94,3 +94,85 @@ def test_refreshes_every_remote_not_already_selected(tmp_path: Path, requested: 
     assert [call.args for call in refresh.call_args_list] == [
         (tmp_path, anchors[name], "https://github.com/example/" + name) for name in expected
     ]
+
+
+def test_refresh_registrations_backfills_missing_footprint_json_for_migrated_registry(tmp_path: Path) -> None:
+    import json
+    from worktree_manager import harness_state
+
+    root = tmp_path / "footprint"
+    registry = root / "registry"
+    registry.mkdir(parents=True)
+    srcroot = tmp_path / "src"
+    harness = srcroot / "sample-harness"
+    knowledge = srcroot / "sample-knowledge"
+    for checkout in (harness, knowledge):
+        checkout.mkdir(parents=True)
+        boot._git(checkout, "init", "--quiet")
+
+    platform_key = harness_state._platform_key()
+    (registry / "projects.yaml").write_text(
+        json.dumps({"projects": {"sample-harness": {}, "sample-knowledge": {}}}),
+        encoding="utf-8",
+    )
+    (registry / "repos.yaml").write_text(
+        json.dumps({"repos": {
+            "sample-harness": {"class": "worktree", platform_key: str(harness)},
+            "sample-knowledge": {"class": "knowledge", platform_key: str(knowledge)},
+        }}),
+        encoding="utf-8",
+    )
+    (registry / "config.yaml").write_text("theme: default\n", encoding="utf-8")
+
+    selected = boot.refresh_registrations(root, srcroot, None)
+    assert selected.samefile(harness)
+    receipt = json.loads((registry / "footprint.json").read_text(encoding="utf-8"))
+    assert receipt == {
+        "schema": "copilot-extensions.suite-footprint",
+        "version": 1,
+        "root": str(root),
+        "default_project": "sample-harness",
+        "srcroot": str(srcroot),
+    }
+    assert boot.reconcile_migrated_receipt(root, srcroot) is False
+    # Existing receipt short-circuits before srcroot validation (e.g., relative/unused srcroot).
+    assert boot.reconcile_migrated_receipt(root, Path("unused-relative-srcroot")) is False
+
+
+def test_reconcile_migrated_receipt_refuses_ambiguous_projects_and_preserves_corrupt_receipt(
+    tmp_path: Path,
+) -> None:
+    import json
+    from worktree_manager import harness_state
+
+    root = tmp_path / "footprint"
+    registry = root / "registry"
+    registry.mkdir(parents=True)
+    srcroot = tmp_path / "src"
+    one, two = srcroot / "alpha", srcroot / "beta"
+    for checkout in (one, two):
+        checkout.mkdir(parents=True)
+        boot._git(checkout, "init", "--quiet")
+
+    platform_key = harness_state._platform_key()
+    (registry / "projects.yaml").write_text(
+        json.dumps({"projects": {"alpha": {}, "beta": {}}}),
+        encoding="utf-8",
+    )
+    (registry / "repos.yaml").write_text(
+        json.dumps({"repos": {
+            "alpha": {"class": "worktree", platform_key: str(one)},
+            "beta": {"class": "worktree", platform_key: str(two)},
+        }}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="ambiguous default project"):
+        boot.refresh_registrations(root, srcroot, None)
+    assert not (registry / "footprint.json").exists()
+
+    # Corrupted existing footprint.json must never be overwritten or bypassed.
+    (registry / "footprint.json").write_text('{"schema":"wrong","version":1}\n', encoding="utf-8")
+    assert boot.reconcile_migrated_receipt(root, srcroot) is False
+    with pytest.raises(ValueError, match="Footprint identity mismatch"):
+        boot.refresh_registrations(root, srcroot, None)
+
