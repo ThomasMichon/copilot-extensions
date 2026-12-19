@@ -367,8 +367,8 @@ class _BoundedConnectHTTPSConnection(http.client.HTTPSConnection):
                 candidate = socket.socket(af, socktype, proto)
                 if per_addr is not None:
                     candidate.settimeout(per_addr)
-                if self.source_address:
-                    candidate.bind(self.source_address)
+                if (src_addr := getattr(self, "source_address", None)):
+                    candidate.bind(src_addr)
                 candidate.connect(sa)
                 sock = candidate
                 break
@@ -385,14 +385,17 @@ class _BoundedConnectHTTPSConnection(http.client.HTTPSConnection):
                 raise TimeoutError("timed out")
             sock.settimeout(remaining)
         self.sock = sock
-        if self._tunnel_host:
-            self._tunnel()  # type: ignore[attr-defined]
-        self.sock = self._context.wrap_socket(self.sock, server_hostname=self._tunnel_host or self.host)
+        tunnel_host = cast(str | None, getattr(self, "_tunnel_host", None))
+        if tunnel_host:
+            cast(Callable[[], None], getattr(self, "_tunnel"))()
+        self.sock = cast(ssl.SSLContext, getattr(self, "_context")).wrap_socket(
+            self.sock, server_hostname=tunnel_host or self.host,
+        )
 
 
 class _BoundedConnectHTTPSHandler(HTTPSHandler):
     def https_open(self, req: Request) -> Any:
-        return self.do_open(_BoundedConnectHTTPSConnection, req, context=self._context)
+        return self.do_open(_BoundedConnectHTTPSConnection, req, context=getattr(self, "_context"))
 
 
 class _Client:
