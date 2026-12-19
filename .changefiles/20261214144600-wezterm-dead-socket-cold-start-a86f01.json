@@ -1,9 +1,0 @@
-{
-  "comment": "Ignore dead leftover WezTerm gui-sock-* files during socket discovery and open_pane cold-start",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

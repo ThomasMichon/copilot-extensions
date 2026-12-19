@@ -1,9 +1,0 @@
-{
-  "comment": "Raise usage_capture MAX_SESSIONS enumeration ceiling from 10,000 to 100,000 so large session stores do not fail accounting capture or block cold-session compaction",
-  "changes": [
-    {
-      "plugin": "agent-logger",
-      "type": "patch"
-    }
-  ]
-}

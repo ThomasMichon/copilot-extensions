@@ -1,9 +1,0 @@
-{
-  "comment": "Skip handoff trace and activity log reads for non-handoff worktrees during monitor sweeps and reuse settled session_dir_cache in session_catalog",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

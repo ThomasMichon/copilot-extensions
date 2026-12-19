@@ -1,9 +1,0 @@
-{
-  "comment": "Add terminal-agnostic live attachment lease ledger and pane enrichment to terminal-control-v1",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "minor"
-    }
-  ]
-}

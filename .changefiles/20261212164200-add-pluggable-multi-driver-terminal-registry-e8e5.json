@@ -1,9 +1,0 @@
-{
-  "comment": "Add pluggable multi-driver terminal control registry (wezterm, konsole, tabby, wt, none) with per-driver capability negotiation",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "minor"
-    }
-  ]
-}

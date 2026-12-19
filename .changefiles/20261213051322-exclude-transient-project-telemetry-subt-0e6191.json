@@ -1,9 +1,0 @@
-{
-  "comment": "Exclude transient project telemetry subtrees and ephemeral mux-link-cache temp files from footprint migration (E30)",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "patch"
-    }
-  ]
-}

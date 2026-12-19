@@ -1,9 +1,0 @@
-{
-  "comment": "Remove undeclared py.typed from agent-killswitch so promotion wheel validation passes",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "patch"
-    }
-  ]
-}

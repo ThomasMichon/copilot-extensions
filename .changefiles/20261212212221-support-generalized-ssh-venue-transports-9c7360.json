@@ -1,9 +1,0 @@
-{
-  "comment": "Support generalized SSH/venue transports and native shell lease wrapping in terminal_bridge attach commands",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "patch"
-    }
-  ]
-}

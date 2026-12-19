@@ -1,9 +1,0 @@
-{
-  "comment": "Add core_v2 SQLite task store and thin keyed supervisor for agent-dispatch",
-  "changes": [
-    {
-      "plugin": "agent-dispatch",
-      "type": "minor"
-    }
-  ]
-}

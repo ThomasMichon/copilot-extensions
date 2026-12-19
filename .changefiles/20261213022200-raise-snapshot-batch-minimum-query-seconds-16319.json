@@ -1,9 +1,0 @@
-{
-  "comment": "Raise snapshot_batch_native.MINIMUM_QUERY_SECONDS from 10 to 25 so tail batches defer cleanly instead of timing out mid-flight (#16319)",
-  "changes": [
-    {
-      "plugin": "agent-pull-requests",
-      "type": "patch"
-    }
-  ]
-}

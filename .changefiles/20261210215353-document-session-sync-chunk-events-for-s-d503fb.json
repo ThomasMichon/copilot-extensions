@@ -1,9 +1,0 @@
-{
-  "comment": "Document session-sync chunk-events for startup/resume performance (and disk-usage boundary) in session-sync-setup skill and README",
-  "changes": [
-    {
-      "plugin": "agent-logger",
-      "type": "patch"
-    }
-  ]
-}

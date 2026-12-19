@@ -1,9 +1,0 @@
-{
-  "comment": "Classify agent_worktrees.normalized_backend as a hosted Copilot session during footprint migration (E31)",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "patch"
-    }
-  ]
-}

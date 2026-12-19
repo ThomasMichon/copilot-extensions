@@ -1,9 +1,0 @@
-{
-  "comment": "Replace N+1 item representation reads with bulk columnar scans and tile similarity clustering to bound memory and CPU",
-  "changes": [
-    {
-      "plugin": "agent-index",
-      "type": "patch"
-    }
-  ]
-}

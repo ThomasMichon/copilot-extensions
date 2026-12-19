@@ -1,9 +1,0 @@
-{
-  "comment": "Reap local Session Hosts on ACP cleanup, reap dormant STOPPED local Hosts past idle TTL, and end orphaned 0-turn local IDLE sessions past idle TTL",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

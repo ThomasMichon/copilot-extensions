@@ -1,9 +1,0 @@
-{
-  "comment": "Check GitHub thread state before viewerCanResolve/viewerCanUnresolve permission refusal and populate observed_thread on refusal",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

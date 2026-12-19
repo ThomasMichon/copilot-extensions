@@ -1,9 +1,0 @@
-{
-  "comment": "Automatically enforce source-worktree and agent-worktree attribution across PR descriptions, description rewrites, filed issues, issue comments, and PR comments",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "minor"
-    }
-  ]
-}
