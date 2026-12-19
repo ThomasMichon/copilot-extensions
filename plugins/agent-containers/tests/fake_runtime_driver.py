@@ -61,12 +61,15 @@ def _error(code: str, message: str) -> int:
 
 
 def _member_view(name: str, member: dict[str, Any]) -> dict[str, Any]:
-    return {
+    view = {
         "name": name, "id": member["id"], "fleet": member["fleet"],
         "instance": member["instance"], "state": member["state"],
-        "status": member["state"].capitalize(), "image": "example/image:1",
-        "repo": "example-repo",
+        "status": member.get("status") or member["state"].capitalize(),
+        "image": "example/image:1", "repo": "example-repo",
     }
+    if "ready" in member:
+        view["ready"] = member["ready"]
+    return view
 
 
 def _member_dir(name: str) -> Path:
@@ -206,6 +209,9 @@ def main(argv: list[str]) -> int:
         return _respond({"ok": True, "member": _member_view(name, member)})
     if verb in {"start", "stop"}:
         member["state"] = "running" if verb == "start" else "exited"
+        if verb == "start":  # restore readiness
+            member.pop("status", None)
+            member.pop("ready", None)
         _save(state)
         return _respond({"ok": True})
     if verb == "remove":
