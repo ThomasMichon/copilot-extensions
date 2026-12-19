@@ -6809,7 +6809,8 @@ class TestReleaseCodespaceClaimHelper:
         assert run.call_args.args[0] == [
             "/provider/present", "release-claim", "cs", "--owner", "/wt/a",
         ]
-        assert run.call_args.kwargs["timeout"] == 30
+        assert run.call_args.kwargs["timeout"] == sm._CODESPACE_CLAIM_RELEASE_TIMEOUT_SECONDS
+        assert sm._CODESPACE_CLAIM_RELEASE_TIMEOUT_SECONDS == 90
         assert "AGENT_CODESPACES_DISABLE_CLAIM" not in run.call_args.kwargs["env"]
         assert "cwd" not in run.call_args.kwargs
 
@@ -6826,9 +6827,77 @@ class TestReleaseCodespaceClaimHelper:
 
         assert sm._claim_codespace("cs", owner, holder_ref="m/p/w") == ("ok", "")
         assert run.call_args.kwargs["cwd"] == owner
+        assert run.call_args.kwargs["timeout"] == sm._VENUE_CLAIM_TIMEOUT_SECONDS == 30
 
         assert sm._release_codespace_claim("cs", owner) is True
         assert run.call_args.kwargs["cwd"] == owner
+        assert run.call_args.kwargs["timeout"] == sm._CODESPACE_CLAIM_RELEASE_TIMEOUT_SECONDS == 90
+
+    def test_container_claim_and_release_keep_30s_synchronous_cap(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from agent_bridge import session_manager as sm
+
+        monkeypatch.delenv("AGENT_CONTAINERS_DISABLE_CLAIM", raising=False)
+        monkeypatch.setattr(cast(Any, sm).shutil, "which", lambda _: "/bin/agent-containers")
+        claim_run = Mock(return_value=SimpleNamespace(returncode=0, stdout="", stderr=""))
+        monkeypatch.setattr(sm, "run_captured", claim_run)
+        assert sm._claim_container("box-1", "/wt/a") == ("ok", "")
+        assert claim_run.call_args.kwargs["timeout"] == sm._VENUE_CLAIM_TIMEOUT_SECONDS == 30
+
+        rel_run = Mock(return_value=SimpleNamespace(returncode=0, stdout="", stderr=""))
+        monkeypatch.setattr("agent_bridge.session_manager.subprocess.run", rel_run)
+        assert sm._release_container_claim("box-1", "/wt/a") is True
+        assert rel_run.call_args.kwargs["timeout"] == sm._VENUE_CLAIM_TIMEOUT_SECONDS == 30
+
+    def test_release_logs_exit_code_and_timeout_duration_without_leaking_output(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        import subprocess
+        from agent_bridge import session_manager as sm
+
+        monkeypatch.setattr(sm, "_codespace_provider_command", lambda: ["/provider/present"])
+        caplog.set_level("WARNING", logger="agent_bridge.session_manager")
+
+        monkeypatch.setattr(
+            sm, "run_captured",
+            Mock(return_value=SimpleNamespace(returncode=1, stdout="private-stdout", stderr="/private/path/secret")),
+        )
+        assert sm._release_codespace_claim("cs", "/wt/a") is False
+        assert "exited 1" in caplog.text
+        assert "/private/path/secret" not in caplog.text
+        assert "private-stdout" not in caplog.text
+
+        caplog.clear()
+        monkeypatch.setattr(
+            sm, "run_captured",
+            Mock(side_effect=subprocess.TimeoutExpired(
+                ["/secret-path/provider", "release-claim", "cs"], sm._CODESPACE_CLAIM_RELEASE_TIMEOUT_SECONDS,
+            )),
+        )
+        assert sm._release_codespace_claim("cs", "/wt/a") is False
+        assert "timed out after 90s" in caplog.text
+        assert "/secret-path/provider" not in caplog.text
+
+    def test_client_end_session_and_shutdown_watchdog_cover_cold_stop_plus_90s_claim_release(self) -> None:
+        from agent_bridge.client import BridgeClient
+        from agent_bridge import watchdog
+
+        client = BridgeClient("http://127.0.0.1:1", "tok", timeout=120)
+        seen: dict[str, Any] = {}
+
+        def _fake_request(
+            method: str, path: str, body: Any = None, *, params: Any = None,
+            request_timeout: float | None = None, **kwargs: Any,
+        ) -> None:
+            seen.update(method=method, path=path, params=params, request_timeout=request_timeout)
+
+        client._request = _fake_request  # type: ignore[method-assign]
+        client.end_session("sess-1")
+        assert seen["method"] == "DELETE"
+        assert seen["path"] == "/api/v1/sessions/sess-1"
+        assert seen["request_timeout"] >= 180
+        assert watchdog._DEFAULT_SHUTDOWN_GRACE >= 180.0
 
 
 class TestCodespaceClaimKey:

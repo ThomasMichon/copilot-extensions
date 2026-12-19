@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
@@ -22,12 +23,12 @@ def cfg_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return tmp_path
 
 
-def test_falls_back_to_config_port_when_no_table(cfg_dir: Path):
+def test_falls_back_to_config_port_when_no_table(cfg_dir: Path) -> None:
     client = BridgeClient.from_config()
     assert client._base == "http://127.0.0.1:9281"
 
 
-def test_prefers_routing_table_over_config(cfg_dir: Path, monkeypatch):
+def test_prefers_routing_table_over_config(cfg_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # Pretend the active endpoint moved to a new port (skip listener probe so
     # the test needs no real socket).
     monkeypatch.setattr(routing, "_listening", lambda *a, **k: True)
@@ -36,7 +37,7 @@ def test_prefers_routing_table_over_config(cfg_dir: Path, monkeypatch):
     assert client._base == "http://127.0.0.1:9290"
 
 
-def test_no_routing_table_env_forces_config_port(cfg_dir: Path, monkeypatch):
+def test_no_routing_table_env_forces_config_port(cfg_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(routing, "_listening", lambda *a, **k: True)
     routing.publish_active(cfg_dir, bind="127.0.0.1", port=9290, version="v")
     monkeypatch.setenv("AGENT_BRIDGE_NO_ROUTING_TABLE", "1")
@@ -44,22 +45,23 @@ def test_no_routing_table_env_forces_config_port(cfg_dir: Path, monkeypatch):
     assert client._base == "http://127.0.0.1:9281"
 
 
-def test_end_stop_thread_force_query_param(cfg_dir: Path, monkeypatch):
+def test_end_stop_thread_force_query_param(cfg_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """`--force` on end/stop maps to the route's ?force=true (#191)."""
     client = BridgeClient.from_config()
-    calls: list[tuple] = []
-    monkeypatch.setattr(
-        client, "_request",
-        lambda method, path, **kw: calls.append((method, path, kw)) or None,
-    )
+    calls: list[tuple[str, str, dict[str, Any]]] = []
+
+    def _record(method: str, path: str, **kw: Any) -> None:
+        calls.append((method, path, kw))
+
+    monkeypatch.setattr(client, "_request", _record)
     client.end_session("s1")
     client.end_session("s2", force=True)
     client.stop_session("s3")
     client.stop_session("s4", force=True)
     client.stop_session("s5", force=True, reap_host=True)
     assert calls == [
-        ("DELETE", "/api/v1/sessions/s1", {"params": None}),
-        ("DELETE", "/api/v1/sessions/s2", {"params": {"force": "true"}}),
+        ("DELETE", "/api/v1/sessions/s1", {"params": None, "request_timeout": 180}),
+        ("DELETE", "/api/v1/sessions/s2", {"params": {"force": "true"}, "request_timeout": 180}),
         ("POST", "/api/v1/sessions/s3/stop", {"params": None}),
         ("POST", "/api/v1/sessions/s4/stop", {"params": {"force": "true"}}),
         (
@@ -70,15 +72,16 @@ def test_end_stop_thread_force_query_param(cfg_dir: Path, monkeypatch):
     ]
 
 
-def test_restart_worktree_force_query_param(cfg_dir: Path, monkeypatch):
+def test_restart_worktree_force_query_param(cfg_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """`restart_worktree` maps `force` to POST .../restart?force=true (#6744
     Phase 3 -- the reclaim sequence's stop half)."""
     client = BridgeClient.from_config()
-    calls: list[tuple] = []
-    monkeypatch.setattr(
-        client, "_request",
-        lambda method, path, **kw: calls.append((method, path, kw)) or None,
-    )
+    calls: list[tuple[str, str, dict[str, Any]]] = []
+
+    def _record(method: str, path: str, **kw: Any) -> None:
+        calls.append((method, path, kw))
+
+    monkeypatch.setattr(client, "_request", _record)
     monkeypatch.setattr(client, "daemon_supports", lambda min_version: True)
     client.restart_worktree("wt-1")
     client.restart_worktree("wt-2", force=True)
@@ -105,25 +108,26 @@ def test_restart_worktree_force_query_param(cfg_dir: Path, monkeypatch):
 
 
 def test_restart_worktree_expected_holder_fails_closed_on_old_daemon(
-    cfg_dir: Path, monkeypatch,
-):
+    cfg_dir: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """``expected_holder`` is protocol-16 behavior -- a daemon that doesn't
     advertise it would silently ignore the query param and run its old
     unfenced restart, so this refuses the call outright rather than sending
     an unfenced restart the daemon can't honor (#2906 race hardening)."""
     client = BridgeClient.from_config()
-    calls: list[tuple] = []
-    monkeypatch.setattr(
-        client, "_request",
-        lambda method, path, **kw: calls.append((method, path, kw)) or None,
-    )
+    calls: list[tuple[str, str, dict[str, Any]]] = []
+
+    def _record(method: str, path: str, **kw: Any) -> None:
+        calls.append((method, path, kw))
+
+    monkeypatch.setattr(client, "_request", _record)
     monkeypatch.setattr(client, "daemon_supports", lambda min_version: False)
     result = client.restart_worktree("wt-1", expected_holder="sess-a")
     assert result["ok"] is False
     assert calls == []  # never even sent
 
 
-def test_explicit_base_url_env_wins(cfg_dir: Path, monkeypatch):
+def test_explicit_base_url_env_wins(cfg_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(routing, "_listening", lambda *a, **k: True)
     routing.publish_active(cfg_dir, bind="127.0.0.1", port=9290, version="v")
     monkeypatch.setenv("AGENT_BRIDGE_BASE_URL", "http://127.0.0.1:9299/")
@@ -131,7 +135,7 @@ def test_explicit_base_url_env_wins(cfg_dir: Path, monkeypatch):
     assert client._base == "http://127.0.0.1:9299"
 
 
-def test_stale_table_falls_back_to_config(cfg_dir: Path, monkeypatch):
+def test_stale_table_falls_back_to_config(cfg_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # Active points at a dead port (no listener, no pid) -> resolver returns
     # None -> client uses config fallback.
     monkeypatch.setattr(routing, "_listening", lambda *a, **k: False)
@@ -140,7 +144,7 @@ def test_stale_table_falls_back_to_config(cfg_dir: Path, monkeypatch):
     assert client._base == "http://127.0.0.1:9281"
 
 
-def test_list_agents_preserves_topology_diagnostics(cfg_dir: Path, monkeypatch):
+def test_list_agents_preserves_topology_diagnostics(cfg_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     client = BridgeClient.from_config()
     monkeypatch.setattr(
         client,
@@ -156,8 +160,8 @@ def test_list_agents_preserves_topology_diagnostics(cfg_dir: Path, monkeypatch):
 
 
 def test_list_agents_with_incomplete_reports_incomplete_namespaces(
-    cfg_dir: Path, monkeypatch,
-):
+    cfg_dir: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A `--stream`/`--subscribe` consumer needs to know which namespace(s)
     silently dropped their agents on THIS call, so it never reports a false
     `removed` for them."""
@@ -179,8 +183,8 @@ def test_list_agents_with_incomplete_reports_incomplete_namespaces(
 
 
 def test_list_agents_with_incomplete_unknown_capability_never_trusts_empty(
-    cfg_dir: Path, monkeypatch,
-):
+    cfg_dir: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A daemon whose response omits ``incomplete_namespaces`` entirely must
     report ``capability_known=False`` -- an empty `incomplete_namespaces`
     read from a MISSING key is NOT proof the scan was complete; its
@@ -201,8 +205,8 @@ def test_list_agents_with_incomplete_unknown_capability_never_trusts_empty(
 
 
 def test_list_agents_with_incomplete_true_when_key_present_but_empty(
-    cfg_dir: Path, monkeypatch,
-):
+    cfg_dir: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The converse of the above: a capability-aware daemon that explicitly
     reports zero incomplete namespaces (key present, empty list) must be
     trusted -- `capability_known` is keyed on presence, not truthiness."""
@@ -223,8 +227,8 @@ def test_list_agents_with_incomplete_true_when_key_present_but_empty(
 
 
 def test_list_agents_with_incomplete_defaults_empty_on_older_daemon(
-    cfg_dir: Path, monkeypatch,
-):
+    cfg_dir: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """An older daemon's response predates `incomplete_namespaces` -- must
     default to empty, not raise/KeyError."""
     client = BridgeClient.from_config()
@@ -241,8 +245,8 @@ def test_list_agents_with_incomplete_defaults_empty_on_older_daemon(
 
 
 def test_list_agents_with_incomplete_omits_params_for_old_daemon(
-    cfg_dir: Path, monkeypatch,
-):
+    cfg_dir: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """`force_refresh`/`require_complete` (Phase 3b, generation 22) must
     never be sent to a daemon that doesn't advertise
     `AGENT_ROSTER_CACHE_PROTOCOL_VERSION` -- an old daemon would otherwise
@@ -250,33 +254,33 @@ def test_list_agents_with_incomplete_omits_params_for_old_daemon(
     the gate keeps intent explicit and avoids a gating regression that
     could someday send a param an old daemon mishandles."""
     client = BridgeClient.from_config()
-    calls: list[tuple] = []
-    monkeypatch.setattr(
-        client, "_request",
-        lambda method, path, **kw: calls.append((method, path, kw)) or {
-            "agents": [], "topology_errors": [],
-        },
-    )
+    calls: list[tuple[str, str, dict[str, Any]]] = []
+
+    def _record(method: str, path: str, **kw: Any) -> dict[str, Any]:
+        calls.append((method, path, kw))
+        return {"agents": [], "topology_errors": []}
+
+    monkeypatch.setattr(client, "_request", _record)
     monkeypatch.setattr(client, "daemon_supports", lambda min_version: False)
     client.list_agents_with_incomplete(force_refresh=True, require_complete=True)
     assert calls == [("GET", "/api/v1/agents", {"params": None})]
 
 
 def test_list_agents_with_incomplete_sends_params_for_generation_22_daemon(
-    cfg_dir: Path, monkeypatch,
-):
+    cfg_dir: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Against a daemon that does advertise the capability, both params are
     serialized as the literal string `"true"` (the wire contract's own
     boolean-as-string convention, matching every other query-param flag in
     this client)."""
     client = BridgeClient.from_config()
-    calls: list[tuple] = []
-    monkeypatch.setattr(
-        client, "_request",
-        lambda method, path, **kw: calls.append((method, path, kw)) or {
-            "agents": [], "topology_errors": [],
-        },
-    )
+    calls: list[tuple[str, str, dict[str, Any]]] = []
+
+    def _record(method: str, path: str, **kw: Any) -> dict[str, Any]:
+        calls.append((method, path, kw))
+        return {"agents": [], "topology_errors": []}
+
+    monkeypatch.setattr(client, "_request", _record)
     monkeypatch.setattr(client, "daemon_supports", lambda min_version: True)
     client.list_agents_with_incomplete(force_refresh=True, require_complete=True)
     assert calls == [
@@ -288,33 +292,33 @@ def test_list_agents_with_incomplete_sends_params_for_generation_22_daemon(
 
 
 def test_list_agents_with_incomplete_omits_params_when_neither_requested(
-    cfg_dir: Path, monkeypatch,
-):
+    cfg_dir: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Even against a capability-aware daemon, neither param is sent unless
     the caller actually asked for one -- the plain default call stays a
     plain `GET` with no query string at all."""
     client = BridgeClient.from_config()
-    calls: list[tuple] = []
-    monkeypatch.setattr(
-        client, "_request",
-        lambda method, path, **kw: calls.append((method, path, kw)) or {
-            "agents": [], "topology_errors": [],
-        },
-    )
+    calls: list[tuple[str, str, dict[str, Any]]] = []
+
+    def _record(method: str, path: str, **kw: Any) -> dict[str, Any]:
+        calls.append((method, path, kw))
+        return {"agents": [], "topology_errors": []}
+
+    monkeypatch.setattr(client, "_request", _record)
     monkeypatch.setattr(client, "daemon_supports", lambda min_version: True)
     client.list_agents_with_incomplete()
     assert calls == [("GET", "/api/v1/agents", {"params": None})]
 
 
-def test_live_message_payload_includes_expected_session(cfg_dir: Path, monkeypatch):
+def test_live_message_payload_includes_expected_session(cfg_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     client = BridgeClient.from_config()
-    calls = []
-    monkeypatch.setattr(
-        client,
-        "_request",
-        lambda method, path, payload, **kwargs:
-            calls.append((method, path, payload, kwargs)) or {},
-    )
+    calls: list[tuple[str, str, dict[str, Any], dict[str, Any]]] = []
+
+    def _record(method: str, path: str, payload: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        calls.append((method, path, payload, kwargs))
+        return {}
+
+    monkeypatch.setattr(client, "_request", _record)
     client.send_live_message(
         "session-1",
         sender="dispatch",
@@ -326,15 +330,15 @@ def test_live_message_payload_includes_expected_session(cfg_dir: Path, monkeypat
     assert calls[0][2]["expected_session_id"] == "session-1"
 
 
-def test_live_message_payload_includes_non_default_delivery(cfg_dir: Path, monkeypatch):
+def test_live_message_payload_includes_non_default_delivery(cfg_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     client = BridgeClient.from_config()
-    calls = []
-    monkeypatch.setattr(
-        client,
-        "_request",
-        lambda method, path, payload, **kwargs:
-            calls.append((method, path, payload, kwargs)) or {},
-    )
+    calls: list[tuple[str, str, dict[str, Any], dict[str, Any]]] = []
+
+    def _record(method: str, path: str, payload: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        calls.append((method, path, payload, kwargs))
+        return {}
+
+    monkeypatch.setattr(client, "_request", _record)
     client.send_live_message(
         "session-1",
         sender="dispatch",
