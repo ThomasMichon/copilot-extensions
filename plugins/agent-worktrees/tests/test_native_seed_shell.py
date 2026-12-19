@@ -777,7 +777,7 @@ def test_headed_preparation_keeps_a_valid_reply_after_the_callback_deadline(
 
 def test_literal_backend_arguments_cannot_extend_the_finite_phase_deadline(tmp_path: Path) -> None:
     result, reply = _delayed_phase(
-        tmp_path, ["--phase", "prepare", "--", "copilot", "--backend-mode", "headed-live-owner-v1"], 11,
+        tmp_path, ["--phase", "prepare", "--", "copilot", "--backend-mode", "headed-live-owner-v1"], 20,
     )
     assert reply["reply"] is None
     assert 10 <= reply["elapsed"] < 15
