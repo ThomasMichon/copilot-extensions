@@ -1,36 +1,30 @@
 """Bridge side of a far-side Session Host stop over SSH.
 
 The Bridge never signals a far-side process: it runs the one-shot
-``remote_stop`` command over SSH and trusts only the far side's verdict.
-Not part of the Host bundle; nothing here runs on the far side.
+``remote_stop`` command over a fresh, non-multiplexed SSH connection and
+trusts only the far side's verdict. Not part of the Host bundle; nothing
+here runs on the far side.
 """
 
 from __future__ import annotations
 
-import contextlib
+import asyncio
+import functools
 import logging
 from typing import Any
 
-from ssh_manager import SSHConfig
+from ssh_manager import build_remote_exec_args
+from ssh_manager.manager_redaction import terminate_to_completion
+from ssh_manager.process import terminate_ssh_process_tree
+from ssh_manager.proxy import create_ssh_subprocess, redaction_kwargs
 
 log = logging.getLogger("agent-bridge")
 
-
-class _StaticSource:
-    def __init__(self, cfg: SSHConfig) -> None:
-        self._cfg = cfg
-
-    def get_ssh_config(self) -> SSHConfig:
-        return self._cfg
-
-    def refresh(self) -> SSHConfig:
-        return self._cfg
+_STOP_TIMEOUT = 20.0
 
 
 async def reap_far_side_host(rec: Any, endpoint: dict[str, Any]) -> bool:
     """Ask a recorded far-side Host to stop; whether its exit was confirmed."""
-    from ssh_manager import ConnectionManager
-
     from .endpoints import ssh_config_from_endpoint
     from .remote_stop import parse_stop_verdict, remote_stop_command
     from .ssh_destination import SshEndpointError, checked_remote_path
@@ -61,8 +55,6 @@ async def reap_far_side_host(rec: Any, endpoint: dict[str, Any]) -> bool:
             )
             return False
     cfg = ssh_config_from_endpoint(endpoint)
-    host = cfg.host_alias
-    mgr = None
     confirmed_dead = False
     try:
         # The far side asks this launch's own Host (authority session, nonce,
@@ -77,12 +69,31 @@ async def reap_far_side_host(rec: Any, endpoint: dict[str, Any]) -> bool:
             pids=(int(rec.host_pid), int(rec.child_pid)),
             wait_seconds=10.0,
         )
-        # A mesh stop's own manager withholds every recorded value from its
-        # logs, ssh launches and errors (ssh-manager's redaction policy).
-        mgr = ConnectionManager(redact_diagnostics=mesh)
-        await mgr.ensure_connected(host, _StaticSource(cfg), [])
-        result = await mgr.exec_command(host, command, timeout=20.0)
-        verdict = parse_stop_verdict(result.exit_code, result.stdout)
+        # One-shot, non-multiplexed exec: overlapping stops for Hosts that
+        # share an endpoint SSH config never contend on a ControlMaster socket
+        # or issue ``-O exit`` against each other. A mesh stop withholds every
+        # recorded value via ssh-manager's redaction policy.
+        argv = build_remote_exec_args(cfg, command, connect_timeout=_STOP_TIMEOUT)
+        proc: asyncio.subprocess.Process | None = None
+        try:
+            proc = await create_ssh_subprocess(
+                *argv,
+                config=cfg,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+                **redaction_kwargs(mesh),
+            )
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout=_STOP_TIMEOUT)
+        except BaseException:
+            if proc is not None:
+                await terminate_to_completion(
+                    functools.partial(terminate_ssh_process_tree, proc),
+                    redact=mesh,
+                )
+            raise
+        stdout = (out or b"").decode(errors="replace").rstrip()
+        verdict = parse_stop_verdict(proc.returncode, stdout)
         confirmed_dead = verdict.gone
         if confirmed_dead:
             log.info("Remote Session Host stopped for session %s (%s)",
@@ -97,8 +108,4 @@ async def reap_far_side_host(rec: Any, endpoint: dict[str, Any]) -> bool:
             "Remote Session Host stop failed for session %s (%s)",
             rec.session_id, type(exc).__name__,
         )
-    finally:
-        if mgr is not None:
-            with contextlib.suppress(Exception):
-                await mgr.disconnect(host)
     return confirmed_dead
