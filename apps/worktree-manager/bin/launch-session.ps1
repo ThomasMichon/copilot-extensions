@@ -606,7 +606,16 @@ if ($env:COPILOT_EXTENSIONS_CONTEXT) {
     # (which locates resolve-runtime.ps1 itself) consistent with it, rather
     # than hardcoding the legacy path regardless of an active override.
     $agentHome = if ($env:AGENT_HOME -and $env:AGENT_HOME -match '^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+(?:[\\/]|$))') { $env:AGENT_HOME } else { $env:USERPROFILE }
-    $RuntimeDir = if ($env:AGENT_RT_ROOT) { $env:AGENT_RT_ROOT } else { Join-Path $agentHome '.agent-worktrees' }
+    $RuntimeDir = if ($env:AGENT_RT_ROOT) {
+        $env:AGENT_RT_ROOT
+    } else {
+        $_fpSel = Join-Path (Join-Path $agentHome '.copilot-extensions') 'install-footprint'
+        if ((Test-Path -LiteralPath $_fpSel -PathType Leaf) -and ([IO.File]::ReadAllText($_fpSel).Trim().ToLowerInvariant() -eq 'new')) {
+            Join-Path $agentHome '.copilot-extensions\apps\agent-worktrees'
+        } else {
+            Join-Path $agentHome '.agent-worktrees' # footprint-path: allow legacy-fallback
+        }
+    }
 }
 $AwPy = $null
 $runtimeResolver = Join-Path $RuntimeDir 'bin\resolve-runtime.ps1'

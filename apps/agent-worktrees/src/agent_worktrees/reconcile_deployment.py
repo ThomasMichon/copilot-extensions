@@ -247,7 +247,7 @@ HOOK_SHIM_FILES = (
     "project-hooks.ps1", "project-hooks.sh",
     "register-session.ps1", "register-session.sh",
     "deregister-session.ps1", "deregister-session.sh",
-    "anchor-hygiene-check.ps1", "anchor-hygiene-check.sh",
+    "footprint-paths.ps1", "anchor-hygiene-check.ps1", "anchor-hygiene-check.sh",
     "provision-check.ps1", "provision-check.sh",
     "statelessness_guard.py", "guarded_anchor_map.py", "cross_repo_guard.py", "posix_heredoc_parser.py", "anchor_shell_parser.py", "anchor_registry.py", "anchor_write_guard.py",
     "pr_supersede_guard.py",

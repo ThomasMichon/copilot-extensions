@@ -81,11 +81,10 @@ class TenantConfigError(ValueError):
 def _aw_home(aw_home: Path | None = None) -> Path:
     if aw_home is not None:
         return aw_home
+    from agent_procutil.footprint import registry_root
     from .repo_trust import application_registry
 
-    return application_registry() or (
-        Path.home() / ".agent-worktrees"  # marketplace-isolation: allow registry
-    )
+    return application_registry() or registry_root(respect_env=False)
 
 
 def current_platform() -> str:

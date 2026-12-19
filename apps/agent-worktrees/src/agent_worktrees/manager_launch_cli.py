@@ -342,7 +342,9 @@ def _worktree_manager_root() -> Path:
                 and discover is _discover_control_plane_provider_manifests
             ),
         )
-    return Path.home() / ".worktree-manager"
+    from agent_procutil.footprint import peer_root
+
+    return peer_root("worktree-manager", respect_env=False)
 
 
 def _current_version_slot(root: Path) -> Path | None:

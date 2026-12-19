@@ -839,3 +839,55 @@ def follow_project_path(home: Path, path: Path) -> Path | None:
             continue
         return Path(moved).joinpath(*parts[len(base):])
     return path
+
+
+def nonblocking_runtime_root(
+    home: Path, *, load_sibling: Callable[[str], ModuleType | None],
+) -> Path | None:
+    """Resolve the active runtime root without acquiring any migration lease.
+
+    When ``COPILOT_EXTENSIONS_CONTEXT`` is set, return the legacy root so
+    ``binding_for_payload()`` validates the explicit context against the real
+    legacy ownership record rather than treating the cell root as legacy.
+    """
+    legacy = home / ".agent-worktrees"  # footprint-path: allow legacy-default-root
+    if os.environ.get("COPILOT_EXTENSIONS_CONTEXT", "").strip():
+        return legacy
+    for env_var in ("AGENT_RT_ROOT", "AGENT_WORKTREES_ROOT"):
+        override = os.environ.get(env_var, "").strip()
+        if override:
+            return Path(override).expanduser()
+    selector = home / ".copilot-extensions" / "install-footprint"
+    try:
+        info = selector.lstat()
+        reparse_tag: int = int(getattr(info, "st_reparse_tag", 0))
+        file_attrs: int = int(getattr(info, "st_file_attributes", 0))
+        if (
+            stat.S_ISREG(info.st_mode)
+            and not reparse_tag
+            and not (file_attrs & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
+            and info.st_size <= 64
+        ):
+            with selector.open("rb") as stream:
+                raw = stream.read(65)
+            if len(raw) <= 64 and raw.decode("utf-8", errors="strict") in ("new", "new\n", "new\r\n"):
+                return home / ".copilot-extensions" / "apps" / "agent-worktrees"
+    except (OSError, UnicodeDecodeError):
+        pass
+    return legacy
+
+
+def selected_runtime_root(
+    home: Path, *, load_sibling: Callable[[str], ModuleType | None],
+) -> Path | None:
+    legacy = home / ".agent-worktrees"  # footprint-path: allow legacy-default-root
+    if os.environ.get("COPILOT_EXTENSIONS_CONTEXT", "").strip():
+        helper = load_sibling("registry_root.py")
+        try:
+            root: Path | None = None if helper is None else Path(
+                helper.resolve_registry_root(legacy_root=legacy, environment=os.environ))
+        except Exception:
+            root = None
+    else:
+        root = nonblocking_runtime_root(home, load_sibling=load_sibling)
+    return follow_runtime_root(home, root) if root is not None else root

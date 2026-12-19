@@ -132,7 +132,51 @@ function Get-AwPsmuxSideBySideRoot {
     } else {
         [Environment]::GetFolderPath('UserProfile')
     }
-    return Join-Path $userHome '.agent-worktrees\psmux'
+    $selector = Join-Path (Join-Path $userHome '.copilot-extensions') 'install-footprint'
+    if (Test-Path -LiteralPath $selector -PathType Leaf) {
+        try {
+            $item = Get-Item -LiteralPath $selector -Force -ErrorAction Stop
+            if (-not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -and $item.Length -le 64) {
+                $stream = [IO.File]::Open($selector, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+                try {
+                    $buf = New-Object byte[] 65
+                    $read = 0
+                    while ($read -lt $buf.Length) {
+                        $n = $stream.Read($buf, $read, $buf.Length - $read)
+                        if ($n -eq 0) { break }
+                        $read += $n
+                    }
+                } finally { $stream.Dispose() }
+                if ($read -le 64) {
+                    $utf8 = New-Object Text.UTF8Encoding($false, $true)
+                    if ($utf8.GetString($buf, 0, $read) -cmatch '^new(?:\r?\n)?\z') {
+                        return Join-Path $userHome '.copilot-extensions\apps\agent-worktrees\psmux'
+                    }
+                }
+            }
+        } catch { }
+    }
+    return Join-Path $userHome '.agent-worktrees\psmux' # footprint-path: allow legacy-fallback
+}
+
+function Expand-AwPsmuxSideBySideRoots {
+    param([string[]]$SideBySideRoot = @())
+    $out = [System.Collections.Generic.List[string]]::new()
+    $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $userHome = if ($env:USERPROFILE) { $env:USERPROFILE } else { [Environment]::GetFolderPath('UserProfile') }
+    $appRootN = ConvertTo-AwNormalizedPath (Join-Path $userHome '.copilot-extensions\apps\agent-worktrees\psmux')
+    $legacyRoot = Join-Path $userHome '.agent-worktrees\psmux' # footprint-path: allow retained-legacy-psmux-binaries
+    $sawAppRoot = $false
+    foreach ($root in @($SideBySideRoot)) {
+        if ([string]::IsNullOrWhiteSpace($root)) { continue }
+        $norm = ConvertTo-AwNormalizedPath $root
+        if ($seen.Add($norm)) { $out.Add($root) }
+        if ($norm -eq $appRootN) { $sawAppRoot = $true }
+    }
+    if ($sawAppRoot -and $seen.Add((ConvertTo-AwNormalizedPath $legacyRoot))) {
+        $out.Add($legacyRoot)
+    }
+    return $out.ToArray()
 }
 
 function Test-AwPsmuxSideBySidePath {
@@ -141,7 +185,7 @@ function Test-AwPsmuxSideBySidePath {
         [string[]]$SideBySideRoot = @()
     )
     $pathN = ConvertTo-AwNormalizedPath $Path
-    foreach ($root in @($SideBySideRoot)) {
+    foreach ($root in @(Expand-AwPsmuxSideBySideRoots -SideBySideRoot $SideBySideRoot)) {
         if ([string]::IsNullOrWhiteSpace($root)) { continue }
         $rootN = ConvertTo-AwNormalizedPath $root
         if (-not $pathN.StartsWith($rootN, [StringComparison]::OrdinalIgnoreCase)) {
@@ -171,7 +215,7 @@ function Find-AwCompatiblePsmuxPackageBinary {
                     -ErrorAction SilentlyContinue
             }
     }
-    $sideBySideBinaries = foreach ($root in @($SideBySideRoot)) {
+    $sideBySideBinaries = foreach ($root in @(Expand-AwPsmuxSideBySideRoots -SideBySideRoot $SideBySideRoot)) {
         if ([string]::IsNullOrWhiteSpace($root) -or
             -not (Test-Path -LiteralPath $root -PathType Container)) { continue }
         Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue |

@@ -6,8 +6,15 @@
 $ErrorActionPreference = 'SilentlyContinue'
 
 # Resolve the project from CWD (git-like); this hook runs in the worktree.
-$_r = Join-Path $env:USERPROFILE '.agent-worktrees\bin\resolve-runtime.ps1'
-$python = if (Test-Path -LiteralPath $_r) { . $_r; $AwPy } else { $null }
+. (Join-Path $PSScriptRoot 'footprint-paths.ps1')
+$_awRoot = if ($env:AGENT_RT_ROOT) { $env:AGENT_RT_ROOT } else { Resolve-CopilotExtensionRoot -Name 'agent-worktrees' }
+$_r = Join-Path $_awRoot 'bin\resolve-runtime.ps1'
+$python = if (Test-Path -LiteralPath $_r) {
+    $_prevRt = $env:AGENT_RT_ROOT
+    try { $env:AGENT_RT_ROOT = $_awRoot; . $_r; $AwPy } finally {
+        if ($null -eq $_prevRt) { Remove-Item Env:AGENT_RT_ROOT -ErrorAction SilentlyContinue } else { $env:AGENT_RT_ROOT = $_prevRt }
+    }
+} else { $null }
 if (-not $python) { exit 0 }
 $env:PYTHONPATH = ''
 $ProjectName = (& $python -m agent_worktrees get project 2>$null | Select-Object -First 1)
