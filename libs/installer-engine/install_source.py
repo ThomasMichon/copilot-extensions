@@ -574,6 +574,14 @@ def install_application(
                     raise engine.ContentRepairRequired(
                         "application declaration is not reusable; select a distinct repair generation"
                     ) from error
+                if (
+                    "runtime_scope" in declaration
+                    and "runtime_scope" not in installed
+                    and {k: v for k, v in declaration.items() if k != "runtime_scope"} == installed
+                ):
+                    raise engine.ContentRepairRequired(
+                        "application declaration gained runtime_scope; select a distinct repair generation"
+                    )
                 raise _ApplicationDeclarationConflict(
                     "application declaration differs from its completed slot; "
                     "select a distinct repair generation"

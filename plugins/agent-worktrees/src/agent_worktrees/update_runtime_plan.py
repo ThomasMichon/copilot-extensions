@@ -190,11 +190,13 @@ def _select_inputs(
     step = dataclasses.replace(step, repository_contexts=repository_contexts)
     try:
         app = _prepared_application(source)
+        is_app_managed = getattr(reconcile, "is_application_footprint_managed", None)
         owner_payload = (
             app.payload
             if (
                 app is not None
-                and reconcile.is_application_footprint_managed(step.name, reconcile._home())
+                and callable(is_app_managed)
+                and bool(is_app_managed(step.name, reconcile._home()))
             )
             else step.payload
         )

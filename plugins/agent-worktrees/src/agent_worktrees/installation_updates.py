@@ -220,6 +220,19 @@ def _inventory_scoped() -> dict[str, Any]:
                 selected_target = _target(name, targets)
                 if selected_target is not None and selected_target.required:
                     row["updatable"] = True
+                    if name == "agent-containers":
+                        import os
+                        from .update_runtime_target import installed_application_profile
+
+                        app_root = reconcile._home() / ".copilot-extensions" / "apps" / name
+                        try:
+                            profile = installed_application_profile(
+                                name, app_root, app_root / "versions" / app_ver, os.environ,
+                            )
+                            if profile is not None:
+                                application_profiles[name] = {"selection": profile}
+                        except (OSError, ValueError, subprocess.SubprocessError) as error:
+                            application_profiles[name] = {"error": str(error)}
                 else:
                     row["limitation"] = "Not enabled; enable through configuration before updating its runtime"
             else:

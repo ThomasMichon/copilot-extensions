@@ -723,6 +723,40 @@ def test_update_cli_decoupled_application_skips_plugin_acquisition_and_marketpla
     monkeypatch.setattr(application_footprints, "install_footprint", lambda: "new")
     assert runtime_source_update._targets(inv, ["--no-manager"]) == ["agent-worktrees"]
 
+    # Application-only agent-containers inventory (no plugin payload) populates application_profiles
+    # so Manager _application_profiles() succeeds rather than aborting the suite update.
+    containers_root, _cslot, _crs = _write_promoted_app_slot(tmp_path, "agent-containers", "0.5.0")
+    cdecl_path = containers_root / "versions" / _cslot / "application.json"
+    cdecl = json.loads(cdecl_path.read_text(encoding="utf-8"))
+    cdecl["runtime_scope"] = "machine-gated"
+    cdecl_path.write_text(json.dumps(cdecl), encoding="utf-8")
+    containers_target = update_runtime._RegisteredPluginTarget(repo, update_runtime._PluginActivation.ACTIVE, (repo,))
+    monkeypatch.setattr(
+        update_runtime,
+        "_registered_plugin_targets",
+        lambda: {"agent-roles": roles_target, "agent-containers": containers_target},
+    )
+    from agent_worktrees import update_runtime_target
+
+    fake_profile = {
+        "schema": "copilot-extensions.runtime-application-profile",
+        "version": 1,
+        "plugin": "agent-containers",
+        "runtime_root": str(containers_root),
+        "profile": "base",
+        "extras": [],
+    }
+    monkeypatch.setattr(
+        update_runtime_target, "installed_application_profile", lambda *_a, **_kw: fake_profile,
+    )
+    inv_containers = installation_updates.inventory()
+    assert inv_containers["runtime_sources"]["application_profiles"]["agent-containers"] == {"selection": fake_profile}
+    assert runtime_source_update._application_profiles(inv_containers, ["agent-worktrees", "agent-containers"]) == {
+        "agent-worktrees": None,
+        "agent-containers": fake_profile,
+    }
+    monkeypatch.setattr(update_runtime, "_registered_plugin_targets", lambda: {"agent-roles": roles_target})
+
     # Real CLI entrypoint cmd_update() with valid phase=None, no_manager=True, runtime_sources=packet
     # passes update_options.validate_auth_flags(), skips plugin acquisition & marketplace auth, and executes.
     seen_plugin_dirs: list[Path] = []
