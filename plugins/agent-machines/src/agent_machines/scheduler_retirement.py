@@ -13,7 +13,6 @@ from base64 import b64encode
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime
 from pathlib import Path
 from typing import Any, NoReturn, Protocol, TypeVar
 
@@ -23,6 +22,11 @@ from .legacy_fleet_definitions import (
     windows_action_key,
 )
 from .automatic_update_ownership import read_update_ownership
+from .windows_scheduler_identity import (
+    _valid_windows_sid,
+    _windows_principal_matches,
+    _windows_start_matches,
+)
 
 _Snapshot = TypeVar("_Snapshot")
 WINDOWS_MUTATION_MARKER = "copilot-extensions.scheduler-mutation-started.v1"
@@ -620,7 +624,8 @@ def windows_task_snapshot(
         for name in (
             "state", "logon_type", "description", "execute", "arguments",
             "working_directory", "trigger_kind", "task_path", "run_level", "user_id",
-            "observed_computer", "start_boundary", "end_boundary",
+            "observed_user", "observed_computer", "observed_user_sid", "principal_sid",
+            "start_boundary", "end_boundary",
         )
     }
     numbers = {
@@ -671,67 +676,6 @@ def _windows_selector(token: str) -> str | None:
     return value if not quoted and subprocess.list2cmdline([value]) == token else None
 
 
-def _windows_start_matches(boundary: str | None, kind: str, *, hourly: bool) -> bool:
-    """Match the renderer's local clock phase, not its registration date."""
-    if not isinstance(boundary, str) or re.fullmatch(
-        r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.0{1,7})?"
-        r"(?:[+-](?:0[0-9]|1[0-4]):[0-5][0-9])?",
-        boundary,
-    ) is None:
-        return False
-    try:
-        start = datetime.fromisoformat(boundary)
-    except ValueError:
-        return False
-    offset = start.utcoffset()
-    if offset is not None and abs(offset.total_seconds()) > 14 * 3600:
-        return False
-    hour, minute = (0, 5) if hourly else (3 if kind == "self" else 4, 0)
-    return (start.hour, start.minute, start.second) == (hour, minute, 0)
-
-
-_WINDOWS_SID_RE = re.compile(r"^S-[0-9]+-[0-9]+(?:-[0-9]+)*$", re.IGNORECASE)
-
-
-def _windows_principal_matches(
-    user_id: str | None,
-    expected_user: str | None,
-    *,
-    observed_computer: str | None = None,
-) -> bool:
-    """Match Windows task principal identity across verified local authority and bare user forms."""
-    if not isinstance(user_id, str) or not isinstance(expected_user, str):
-        return False
-    if (
-        not user_id
-        or not expected_user
-        or user_id != user_id.strip()
-        or expected_user != expected_user.strip()
-    ):
-        return False
-    if user_id.casefold() == expected_user.casefold():
-        return True
-    if (
-        isinstance(observed_computer, str)
-        and observed_computer
-        and observed_computer == observed_computer.strip()
-        and "\\" in expected_user
-        and "\\" not in user_id
-        and "@" not in user_id
-        and _WINDOWS_SID_RE.fullmatch(user_id) is None
-    ):
-        authority, sep, account = expected_user.partition("\\")
-        if (
-            sep
-            and authority
-            and account
-            and "\\" not in account
-            and authority.casefold() == observed_computer.casefold()
-        ):
-            return user_id.casefold() == account.casefold()
-    return False
-
-
 def windows_definition_owned(
     kind: str,
     tasks: Any,
@@ -770,7 +714,10 @@ def windows_definition_owned(
         and _windows_principal_matches(
             snapshot.user_id,
             expected_user,
+            observed_user=getattr(snapshot, "observed_user", None),
             observed_computer=getattr(snapshot, "observed_computer", None),
+            observed_user_sid=getattr(snapshot, "observed_user_sid", None),
+            principal_sid=getattr(snapshot, "principal_sid", None),
         )
         and snapshot.description == tasks.task_description(tier)
         and arguments in {
@@ -874,13 +821,22 @@ def windows_mutation_guard_script(
         )
         if snapshot.present else ""
     )
+    expected_user_sid = _valid_windows_sid(getattr(snapshot, "observed_user_sid", None))
+    sid_guard = ""
+    if expected_user_sid is not None:
+        sid_guard = f"""
+$currentUserSid = [string][System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+if (-not [string]::Equals($currentUserSid, {_ps_literal(expected_user_sid)},
+                         [StringComparison]::OrdinalIgnoreCase)) {{
+  throw 'Current scheduler principal SID changed; no scheduler mutation'
+}}"""
     return f"""
 $ErrorActionPreference = 'Stop'
 $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
 if (-not [string]::Equals($currentUser, {_ps_literal(expected_user)},
                          [StringComparison]::OrdinalIgnoreCase)) {{
   throw 'Current scheduler principal changed; no scheduler mutation'
-}}
+}}{sid_guard}
 $expectedLock = {expected_lock}
 $observedLock = $null
 try {{

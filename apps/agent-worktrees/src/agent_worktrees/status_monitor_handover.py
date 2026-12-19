@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from pathlib import Path
 import time
+from typing import Any
 
 from . import self_retire
 from zdd import breadcrumb, process_exit, routing
@@ -10,6 +13,7 @@ from single_instance_lease import AlreadyRunningError
 
 ACTION = "successor-handoff"
 CAPABILITY = "status-monitor-successor-handoff-v1"
+_ADVISORY_DRAIN_REASONS = frozenset({"sweep", "repos-map-producer", "worktrees-feed"})
 
 
 class MonitorHandover:
@@ -19,8 +23,44 @@ class MonitorHandover:
         self.retiring = False
         self.announcement: routing.Endpoint | None = None
         self.announced: routing.Endpoint | None = None
+        self.superseded_since: float | None = None
+        self.passive_superseded_confirms = 0
 
-    def accept(self, directory, pid: int, payload: dict) -> dict:
+    def passive_superseded_ready(self, superseded: bool, confirmations: int) -> bool:
+        """Count consecutive superseded checks for an unpromoted passive monitor."""
+        if not superseded:
+            self.passive_superseded_confirms = 0
+            return False
+        self.passive_superseded_confirms += 1
+        return self.passive_superseded_confirms >= confirmations
+
+    def retirement_drain_satisfied(
+        self,
+        *,
+        superseded: bool,
+        reasons: Sequence[str],
+        observation_busy: bool,
+        max_grace_s: float,
+    ) -> bool:
+        """True once a superseded resident drains accepted work cleanly.
+
+        Mandatory accepted work (classify, tracking-write, hook, allocation-link,
+        dehydration, reads, agenda/custody) always blocks retirement. Only
+        background advisory refresh reasons yield after ``max_grace_s``.
+        """
+        if not superseded:
+            self.superseded_since = None
+            return False
+        now = time.monotonic()
+        if self.superseded_since is None:
+            self.superseded_since = now
+        if not reasons:
+            return True
+        if observation_busy or any(reason not in _ADVISORY_DRAIN_REASONS for reason in reasons):
+            return False
+        return now - self.superseded_since >= max_grace_s
+
+    def accept(self, directory: Path, pid: int, payload: dict[str, Any]) -> dict[str, Any]:
         """Observe a selected successor without treating its notice as readiness."""
         from . import locks
 
@@ -35,6 +75,7 @@ class MonitorHandover:
             table = routing.read_table(directory, strict=True) or {}
             if (
                 old is None or successor is None or old.pid != pid or successor.pid == pid
+                or successor.pid is None
                 or old.process_start_time != locks.process_start_time(pid)
                 or not successor.process_start_time
                 or locks.process_start_time(successor.pid) != successor.process_start_time
@@ -47,7 +88,7 @@ class MonitorHandover:
         self.announcement = successor
         return {"observed": True}
 
-    def announce(self, directory, pid: int) -> None:
+    def announce(self, directory: Path, pid: int) -> None:
         """The incoming resident attempts one bounded notice per exact successor."""
         from . import locks, status_monitor_cutover as cutover
 
@@ -88,18 +129,18 @@ class MonitorHandover:
     def read_admitted(self) -> bool:
         return self.generation is not None and self.promotion_requested and not self.retiring
 
-    def observe(self, directory, pid: int) -> bool:
+    def observe(self, directory: Path, pid: int) -> bool:
         if not self.retiring and self.generation is not None:
-            self.retiring = self_retire.is_superseded(
+            self.retiring = bool(self_retire.is_superseded(
                 directory, pid, self.generation, require_ready=True,
-            )
+            ))
         return self.retiring
 
     def reopen(self) -> None:
         self.retiring = False
         self.promotion_requested = True
 
-    def release_cold_lease(self, lease, directory, pid: int):
+    def release_cold_lease(self, lease: Any, directory: Path, pid: int) -> Any:
         if lease is None:
             return None
         table = routing.read_table(directory)
@@ -111,9 +152,9 @@ class MonitorHandover:
                 raw = previous
         endpoint = routing.Endpoint.from_dict(raw) if isinstance(raw, dict) else None
         successor_dead = False
-        if endpoint is not None and endpoint.pid != pid and endpoint.process_start_time is not None:
+        if endpoint is not None and endpoint.pid is not None and endpoint.pid != pid and endpoint.process_start_time is not None:
             try:
-                successor_dead = process_exit.observe_original_exit(endpoint.pid, endpoint.process_start_time)
+                successor_dead = bool(process_exit.observe_original_exit(endpoint.pid, endpoint.process_start_time))
             except (OSError, ValueError, RuntimeError, NotImplementedError):
                 pass
         if self.retiring or successor_dead:
@@ -121,7 +162,7 @@ class MonitorHandover:
             return None
         return lease
 
-    def idle_guard(self, directory):
+    def idle_guard(self, directory: Path) -> Any:
         from .status_monitor_cutover import _acquire_cutover_lock
 
         try:

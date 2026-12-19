@@ -441,6 +441,12 @@ async def _run_headed_once(
             "extension_assets": str(plugin), "restoration": "unqualified",
         })
         publish("native_starting")
+        publish_backend_state = getattr(backend, "publish_state_file", None)
+        if callable(publish_backend_state):
+            try:
+                publish_backend_state(Path(state_file))
+            except (OSError, ValueError, RuntimeError):
+                pass
         native_exit = asyncio.create_task(owner.wait())
         binding = asyncio.create_task(backend.bound.wait())
         tasks.extend((native_exit, binding))

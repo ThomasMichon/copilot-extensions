@@ -248,11 +248,12 @@ def _collect(
             records = observer(registry, service=None)
     except (OSError, ValueError, TypeError):
         return [], {"availability": "unavailable", "reason": "instance_observation_unavailable"}, [], 0
-    by_root: dict[Path, dict[int, str]] = {}
-    by_file: dict[Path, dict[int, str]] = {}
+    by_root: dict[Path, dict[int, set[str]]] = {}
+    by_file: dict[Path, dict[int, set[str]]] = {}
     v2_owners: dict[int, str] = {}
     record_boots: dict[int, str | None] = {}
     admitted: dict[int, str] = {}
+    admitted_priority: dict[int, int] = {}
     incomplete = False
     for record in records:
         if record.get("reason") == "invalid-record":
@@ -275,17 +276,21 @@ def _collect(
             continue
         try:
             pid = int(record["pid"])
-            admitted[pid] = record["instance_id"]
-            record_boots[pid] = _record_boot_id(record)
+            instance_id = record["instance_id"]
             locator = record.get(_LOCATOR)
+            priority = (2 if locator is not None else 0) + (1 if record.get("service") == _SERVICE else 0)
+            if pid not in admitted or priority > admitted_priority.get(pid, -1):
+                admitted[pid] = instance_id
+                admitted_priority[pid] = priority
+            record_boots[pid] = _record_boot_id(record)
             if locator is None and _is_v2_host_record(record):
-                v2_owners[pid] = record["instance_id"]
+                v2_owners[pid] = instance_id
                 continue
             path = Path(locator) if locator is not None else Path(record["runtime_root"])
             if not path.is_absolute():
                 raise ValueError("relative Host location")
             locations = by_file if locator is not None else by_root
-            locations.setdefault(path, {})[pid] = record["instance_id"]
+            locations.setdefault(path, {}).setdefault(pid, set()).add(instance_id)
         except (KeyError, ValueError):
             incomplete = True
     for directory, owners in by_root.items():
@@ -296,7 +301,9 @@ def _collect(
             incomplete = True
             continue
         for path in paths:
-            by_file.setdefault(path, {}).update(owners)
+            file_owners = by_file.setdefault(path, {})
+            for pid, ids in owners.items():
+                file_owners.setdefault(pid, set()).update(ids)
     targets: list[dict[str, Any]] = []
     endpoints: list[HostEndpoint] = []
     endpoint_expected = 0
@@ -356,14 +363,19 @@ def _collect(
                 sid = state.get("session_id")
                 sid = sid if isinstance(sid, str) and sid else None
                 seen.add(state_pid)
-                targets.append(_target(state_pid, owners[state_pid], sid, str(ticks), None))
+                targets.append(_target(state_pid, admitted[state_pid], sid, str(ticks), None))
                 continue
             birth = state.get("host_process_start_time")
             declared_instance = state.get("host_instance_id")
+            owner_ids = owners[state_pid]
             if declared_instance is not None:
-                matched = declared_instance == owners[state_pid]
+                matched = isinstance(declared_instance, str) and declared_instance in owner_ids
+                selected_instance = declared_instance if matched else admitted[state_pid]
             else:
                 matched = isinstance(birth, str) and birth_reader(state_pid) == birth
+                selected_instance = (
+                    admitted[state_pid] if admitted[state_pid] in owner_ids else sorted(owner_ids)[0]
+                )
             if not matched:
                 incomplete = True
                 continue
@@ -381,7 +393,7 @@ def _collect(
             cwd = state.get("cwd")
             cwd = cwd if isinstance(cwd, str) else None
             seen.add(state_pid)
-            targets.append(_target(state_pid, owners[state_pid], sid, birth, cwd))
+            targets.append(_target(state_pid, selected_instance, sid, birth, cwd))
             if host_state == "running":
                 endpoint_expected += 1
                 port, nonce = state.get("port"), state.get("nonce")
@@ -391,7 +403,7 @@ def _collect(
                     and nonce.isascii() and all(character.isalnum() or character in "-_"
                                                for character in nonce)
                 ):
-                    endpoints.append(HostEndpoint(owners[state_pid], sid, state_pid, port, nonce))
+                    endpoints.append(HostEndpoint(selected_instance, sid, state_pid, port, nonce))
         except (OSError, ValueError, UnicodeError):
             incomplete = True
     for pid, instance in admitted.items():
