@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import sys
 from pathlib import Path
 
 from . import runtime_drivers
@@ -87,7 +88,7 @@ def _next_indices(existing: list[DockerContainerInfo], prefix: str, count: int) 
         suffix = c.name[len(prefix) + 1 :] if c.name.startswith(f"{prefix}-") else ""
         if suffix.isdigit():
             used.add(int(suffix))
-    indices = []
+    indices: list[int] = []
     n = 1
     while len(indices) < count:
         if n not in used:
@@ -126,7 +127,7 @@ def _ensure_owned_dir(path: str, uid: int, gid: int) -> None:
     no-op on Windows; only mkdir runs there.
     """
     Path(path).mkdir(parents=True, exist_ok=True)
-    if os.name != "nt":
+    if sys.platform != "win32":
         os.chown(path, uid, gid)
 
 
@@ -266,19 +267,20 @@ def _image_run(
 ) -> str:
     """Run one warm container directly from an image; return its name."""
     require_internal_fleet(fleet)
+    image = fleet.image
+    if image is None:
+        raise RuntimeError(f"Fleet '{fleet_name}' needs 'image'")
     from . import dispatch_projection
     args = dispatch_projection.creation_args(fleet_name, fleet, name)
     if fleet.restricted:
-        network = fleet.effective_network()
+        network, memory = fleet.effective_network(), fleet.effective_memory()
+        cpus, pids_limit = fleet.effective_cpus(), fleet.effective_pids_limit()
+        if network is None or memory is None or cpus is None or pids_limit is None:
+            raise RuntimeError(f"Restricted fleet '{fleet_name}' has unset resource limits")
         _validate_restricted_network(network)
-        uid, gid, home = _image_user(
-            fleet.image,
-            exec_user,
-            memory=fleet.effective_memory(),
-            cpus=fleet.effective_cpus(),
-            pids_limit=fleet.effective_pids_limit(),
-        )
-        image_id = _image_id(fleet.image)
+        uid, gid, home = _image_user(image, exec_user, memory=memory, cpus=cpus,
+                                     pids_limit=pids_limit)
+        image_id = _image_id(image)
         if home == workspace_folder or workspace_folder in {
             "/", "/tmp", "/run",  # noqa: S108
         }:
@@ -300,10 +302,10 @@ def _image_run(
             "--cap-drop=ALL",
             "--security-opt=no-new-privileges",
             "--network", network,
-            "--memory", fleet.effective_memory(),
-            "--memory-swap", fleet.effective_memory(),
-            "--cpus", str(fleet.effective_cpus()),
-            "--pids-limit", str(fleet.effective_pids_limit()),
+            "--memory", memory,
+            "--memory-swap", memory,
+            "--cpus", str(cpus),
+            "--pids-limit", str(pids_limit),
             "--env", f"HOME={home}",
             "--tmpfs",
             (
@@ -324,10 +326,11 @@ def _image_run(
         # Historical trusted-development behavior: make the host gateway
         # reachable for credential relays and local development services.
         args += ["--add-host=host.docker.internal:host-gateway"]
-        if fleet.effective_network():
-            args += ["--network", fleet.effective_network()]
-        if fleet.effective_memory():
-            args += ["--memory", fleet.effective_memory()]
+        network, memory = fleet.effective_network(), fleet.effective_memory()
+        if network:
+            args += ["--network", network]
+        if memory:
+            args += ["--memory", memory]
         if fleet.effective_cpus() is not None:
             args += ["--cpus", str(fleet.effective_cpus())]
         if fleet.effective_pids_limit() is not None:
@@ -350,7 +353,7 @@ def _image_run(
             # memory/cpus/pids_limit values -- `None` under trusted's normal
             # unset defaults -- and rejects a root exec_user, which trusted
             # fleets have always allowed).
-            uid, gid = _trusted_mount_owner(fleet.image, exec_user)
+            uid, gid = _trusted_mount_owner(image, exec_user)
             if fleet.host_workspace_path:
                 member_workspace = _member_host_path(
                     fleet.host_workspace_path, name, label="host_workspace_path"
@@ -405,7 +408,7 @@ def _image_run(
         ]
     else:
         cmd = ["sleep", "infinity"]
-    args += [fleet.image, *cmd]
+    args += [image, *cmd]
     res = dispatch_projection.run_image(fleet, args, run=_docker)
     if res.returncode != 0:
         raise RuntimeError(f"docker run failed for {name}: {res.stderr.strip()}")
@@ -467,7 +470,7 @@ def reconcile_up(
     workspace_folder = fleet.workspace_folder or config.workspace_folder
     exec_user = fleet.exec_user or config.exec_user
     if fleet.restricted:
-        current_image_id = _image_id(fleet.image) if existing else None
+        current_image_id = _image_id(fleet.image or "") if existing else None
         expected_policy = fleet.security_policy_fingerprint(
             workspace_folder,
             exec_user,
@@ -493,7 +496,7 @@ def reconcile_up(
                     "`up --recreate`)."
                 )
             from .replacement import destroy_restricted_member
-            from .rescue import RescueError
+            from .rescue_protocol import RescueError
 
             result = FleetOperationResult()
             removed_names = set()
@@ -716,9 +719,9 @@ def down_fleet(
                 "restricted container has no matching restricted fleet configuration"
             )
             continue
-        if restricted and c.state == "running":
+        if restricted and fleet is not None and c.state == "running":
             from .replacement import stop_restricted_member
-            from .rescue import RescueError
+            from .rescue_protocol import RescueError
 
             try:
                 decision = stop_restricted_member(
@@ -743,11 +746,11 @@ def down_fleet(
             result.stopped.append(c.name)
         elif restricted and c.state in {"exited", "created"}:
             from .rescue import (
-                RescueError,
                 container_generation,
                 record_telemetry_loss,
                 verified_capture_for_instance,
             )
+            from .rescue_protocol import RescueError
 
             try:
                 generation = container_generation(inspect_container(c.container_id))
@@ -829,7 +832,7 @@ def rescue_capture_fleet(
             continue
 
         from .replacement import rescue_capture_restricted_member
-        from .rescue import RescueError
+        from .rescue_protocol import RescueError
 
         try:
             decision = rescue_capture_restricted_member(config, fleet, c)
@@ -849,7 +852,8 @@ def rescue_capture_fleet(
 
 
 def start(config: ContainersConfig, fleet_name: str) -> list[str]:
-    """Start all stopped containers in a fleet."""
+    """Start all stopped or running-but-unready containers in a fleet."""
+    from .external_driver import is_member_ready
     from .lifecycle import restricted_policy_errors
 
     fleet = config.fleets.get(fleet_name)
@@ -861,7 +865,7 @@ def start(config: ContainersConfig, fleet_name: str) -> list[str]:
         reason = lifecycle_blocker(config, c.name, c.labels, getattr(c, "container_id", None))
         if reason:
             raise RuntimeError(reason)
-        if not c.is_running:
+        if not c.is_running or not is_member_ready(c):
             if fleet.restricted or c.security_profile == "restricted":
                 if not fleet.restricted or c.security_profile != "restricted":
                     raise RuntimeError(
@@ -918,11 +922,11 @@ def remove_fleet(
                         "supported migration path; recreate it manually"
                     )
                     continue
-                if profile_drifted:
+                if profile_drifted and fleet is not None:
                     # Still restricted-BUILT -- full rescue/liveness,
                     # migrating=True.
                     from .replacement import destroy_restricted_member
-                    from .rescue import RescueError
+                    from .rescue_protocol import RescueError
                     try:
                         decision = destroy_restricted_member(
                             config, fleet, c, operation="remove",
@@ -946,7 +950,7 @@ def remove_fleet(
                 )
                 continue
             from .replacement import destroy_restricted_member
-            from .rescue import RescueError
+            from .rescue_protocol import RescueError
 
             try:
                 decision = destroy_restricted_member(

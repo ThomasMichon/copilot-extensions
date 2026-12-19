@@ -978,11 +978,11 @@ def run_caller_owned(
 
 def run_installation_owned(
     argv: list[str], *, timeout: float, max_stdout_bytes: int, max_stderr_bytes: int,
-    on_settled: Callable[[], None] | None = None,
+    on_settled: Callable[[], None] | None = None, input_text: str | None = None,
     cwd: str | os.PathLike[str] | None = None,
     env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[Any]:
-    """Own a trusted installer or service transition, allowing detached product daemons.
+    """Own a trusted installer, service or daemon-lifecycle call (optional stdin).
 
     Ordinary descendants remain in the cleanup Job. Only a daemon's explicit
     breakaway can leave it; an external restrictive Job is never bypassed.
@@ -992,7 +992,7 @@ def run_installation_owned(
 
     return run(
         argv, timeout=timeout, max_stdout_bytes=max_stdout_bytes,
-        max_stderr_bytes=max_stderr_bytes, input_text=None, capture=True,
+        max_stderr_bytes=max_stderr_bytes, input_text=input_text, capture=True,
         on_settled=on_settled, allow_daemon_breakaway=not contained_test_mode(),
         cwd=cwd, env=env,
     )

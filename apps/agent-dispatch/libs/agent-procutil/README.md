@@ -1231,7 +1231,11 @@ are retired before settlement; deliberately detached daemons belong to their
 own service lifecycle, not that settlement proof. An external restrictive Job
 still prevents escape. Contained tests suppress the exception. Ordinary tools
 continue to use strict `run_caller_owned()`; this is not a fallback or permission
-to detach bounded helpers, register tasks or elevate.
+to detach bounded helpers, register tasks or elevate. A trusted
+daemon-lifecycle protocol call, such as an external runtime driver that
+declares `owns_relay`, may pass bounded stdin through the optional
+`input_text`; containment of ordinary descendants and contained tests is
+unchanged.
 
 `agent_procutil.startup.StartupClock` separates receipt-time communication
 silence from a fixed startup lifetime. `StartupTimeouts` defaults to 30 seconds
