@@ -77,6 +77,12 @@ LABEL org.opencontainers.image.title="agent-pull-requests-service" \
       dev.copilot-extensions.service.contract="copilot-extensions.service-contract/v1"
 
 COPY --from=builder /opt/venv /opt/venv
+RUN set -eu; \
+    export DEBIAN_FRONTEND=noninteractive; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends curl ca-certificates; \
+    rm -rf /var/lib/apt/lists/*; \
+    command -v curl >/dev/null
 RUN /opt/venv/bin/python -I -c "import agent_worktrees; from agent_pull_requests.report_read import RESPONSE_BYTES; from agent_pull_requests_service.reports import core; core(RESPONSE_BYTES)"
 
 RUN set -eu; \

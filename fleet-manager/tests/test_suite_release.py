@@ -493,6 +493,9 @@ def test_all_containerfiles_enforce_governed_dependency_cutoff_and_offline_wheel
     assert "if name in seen.values(): continue" in pr_cf
     assert '"agent-pull-requests": "[fleet]"' in pr_cf
     assert '"fleet-manager": "[service-gateway]"' in pr_cf
+    # Runtime stage installs curl + ca-certificates required by github_batch_http and azure_devops providers
+    assert "apt-get install -y --no-install-recommends curl ca-certificates" in pr_cf
+    assert "command -v curl" in pr_cf
 
 
 def test_dispatch_containerfile_healthcheck_sends_runtime_token_when_configured() -> None:
