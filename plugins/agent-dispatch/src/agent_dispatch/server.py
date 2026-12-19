@@ -282,21 +282,39 @@ def _publish_routing(
     """
     if passive:
         return
-    try:
-        from zdd import routing
-        from .install_paths import install_dir
-        from .publication_lease import ordinary_selection_matches, publication_lease_for
+    from .install_paths import install_dir
+    from .publication_lease import ordinary_selection_matches, publication_lease_for
 
-        install_root = install_dir()
-        with publication_lease_for(install_root):
+    install_root = install_dir()
+    try:
+        lease_ctx = publication_lease_for(install_root)
+        lease_ctx.__enter__()
+    except CoordinatorDeselectedError:
+        raise
+    except Exception as exc:
+        raise CoordinatorDeselectedError(
+            f"coordinator publication lease unavailable ({type(exc).__name__}): {exc}"
+        ) from exc
+    published = False
+    try:
+        try:
             matched, effective = ordinary_selection_matches(install_root, __version__)
-            if not matched:
-                raise CoordinatorDeselectedError(
-                    f"coordinator version {__version__!r} is no longer selected "
-                    f"(selected={effective!r}); aborting startup"
-                )
-            if advertise_fn is not None:
-                advertise_fn()
+        except CoordinatorDeselectedError:
+            raise
+        except Exception as exc:
+            raise CoordinatorDeselectedError(
+                f"coordinator selection check failed ({type(exc).__name__}): {exc}"
+            ) from exc
+        if not matched:
+            raise CoordinatorDeselectedError(
+                f"coordinator version {__version__!r} is no longer selected "
+                f"(selected={effective!r}); aborting startup"
+            )
+        if advertise_fn is not None:
+            advertise_fn()
+        try:
+            from zdd import routing
+
             try:
                 # Dead-port watchdog: retire any advertised-but-dead endpoint a prior
                 # crashed coordinator/cutover left before we announce ourselves.
@@ -320,6 +338,12 @@ def _publish_routing(
                 version=__version__,
                 demote_existing=True,
             )
+            published = True
+        except Exception as exc:
+            log.warning("could not publish zdd routing table (%s); discovery degraded", exc)
+    finally:
+        lease_ctx.__exit__(None, None, None)
+    if published:
         try:
             from zdd import lifecycle
 
@@ -337,10 +361,6 @@ def _publish_routing(
                 _lifecycle_started = True
         except Exception:
             log.debug("start lifecycle record skipped", exc_info=True)
-    except CoordinatorDeselectedError:
-        raise
-    except Exception as exc:
-        log.warning("could not publish zdd routing table (%s); discovery degraded", exc)
 
 
 def _clear_routing() -> None:

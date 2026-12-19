@@ -318,3 +318,81 @@ def test_ordinary_deploy_cutover_coordinates_route_publication_under_publication
     assert _cmd_cutover(args) == 1
     assert entered == [install_root]
     assert (routing.read_table(routing_root) or {})["active"]["version"] == "old"
+
+
+def test_publish_routing_propagates_publication_lease_and_selection_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Lease acquisition or selection helper errors abort startup rather than degrading silently."""
+    from contextlib import contextmanager
+    from agent_dispatch import publication_lease
+    from agent_dispatch import server as dispatch_server
+
+    install_root = tmp_path / "install"
+    routing_root = tmp_path / "routing"
+    install_root.mkdir()
+    routing_root.mkdir()
+    monkeypatch.setenv("AGENT_DISPATCH_INSTALL_DIR", str(install_root))
+    monkeypatch.setenv("AGENT_DISPATCH_ROUTING_DIR", str(routing_root))
+
+    @contextmanager
+    def failing_lease(_root: Path):
+        raise TimeoutError("publication lease timed out")
+        yield
+
+    monkeypatch.setattr(publication_lease, "publication_lease_for", failing_lease)
+    advertised: list[bool] = []
+    with pytest.raises(dispatch_server.CoordinatorDeselectedError, match="publication lease unavailable"):
+        dispatch_server._publish_routing(
+            dispatch_config.Config(), 41009, passive=False,
+            advertise_fn=lambda: advertised.append(True),
+        )
+    assert advertised == []
+
+
+def test_ordinary_coordinated_routing_preserves_publication_witness_for_interrupted_recovery(
+    tmp_path: Path,
+) -> None:
+    """CutoverOrchestrator captures a real publication_witness through ordinary_coordinated_routing."""
+    from types import SimpleNamespace
+    from zdd import breadcrumb, routing
+    from zdd.cutover import CutoverOrchestrator
+    from agent_dispatch import __version__ as dispatch_version
+    from agent_dispatch.publication_lease import ordinary_coordinated_routing
+
+    install_root = tmp_path / "install"
+    routing_root = tmp_path / "routing"
+    install_root.mkdir()
+    routing_root.mkdir()
+    (install_root / "current-version").write_text(dispatch_version + "\n", encoding="utf-8")
+
+    class _InterruptedCutover(BaseException):
+        pass
+
+    class _LiveChild:
+        pid = 54321
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            pass
+
+        def wait(self, timeout=None):
+            return 0
+
+    orch = CutoverOrchestrator(
+        routing_root,
+        bind="127.0.0.1",
+        version=dispatch_version,
+        spawn_passive=lambda _port: _LiveChild(),
+        health_check=lambda _h, _p: (_ for _ in ()).throw(_InterruptedCutover()),
+        make_client=lambda _u: SimpleNamespace(),
+        pick_free_port=lambda: 41010,
+        routing_mod=ordinary_coordinated_routing(routing, install_root, dispatch_version),
+    )
+    with pytest.raises(_InterruptedCutover):
+        orch.run(health_timeout=1.0, drain_timeout=1.0)
+    record = breadcrumb.read_breadcrumb(routing_root)
+    assert record is not None
+    assert isinstance(record.get("publication_witness"), str) and len(record["publication_witness"]) >= 16
