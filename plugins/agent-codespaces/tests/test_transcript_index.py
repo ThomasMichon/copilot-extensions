@@ -981,7 +981,9 @@ async def test_s4b_round2_review_regressions_fair_rotation_overflow_watermark_em
     assert cat_mp.producer_catalog_sig == ""
     (state_mp / SID / "events.jsonl").write_bytes(b'{"appeared":1}\n')
     now[0] += 5.0
-    res_mp = await m_mp("cs-mp")
+    await m_mp("cs-mp")  # discovers SID as active via metadata-only producer read
+    now[0] += 5.0
+    res_mp = await m_mp("cs-mp")  # probes SID directly and mirrors its content
     assert res_mp["ok"] and res_mp["changed"] == 1
 
     #    (c) Partial line followed by whole line after overflow skip preserves exact continuity anchor
@@ -1113,3 +1115,78 @@ async def test_s4b_round2_review_regressions_fair_rotation_overflow_watermark_em
     assert proc_fail.returncode != 0
     assert tm._DONE not in proc_fail.stdout
     assert tm.parse_indexed_output(proc_fail.stdout).chunks == []
+
+    # 8. Round-5 regressions:
+    #    (a) Torn trailing line trimmed during both rebuild_from_mirror and validate_local_cursor.
+    torn_store = ti.TranscriptIndexStore(tmp_path / "torn")
+    torn_ev = tmp_path / "torn" / "cs-t" / "session-state" / SID / "events.jsonl"
+    torn_ev.parent.mkdir(parents=True)
+    torn_ev.write_bytes(b'{"ok":1}\n{"torn":')
+    torn_cat, _ = torn_store.load_or_rebuild("cs-t")
+    assert torn_ev.read_bytes() == b'{"ok":1}\n'
+    assert torn_cat.entries[SID].committed_offset == 9
+    assert torn_store.save_fenced(torn_cat, expected_generation=0) is True
+    with open(torn_ev, "ab") as torn_fh:
+        torn_fh.write(b'{"torn2":')
+    torn_cat2, _ = torn_store.load_or_rebuild("cs-t")
+    assert torn_store.validate_local_cursor("cs-t", torn_cat2.entries[SID]) is False
+    assert torn_ev.read_bytes() == b'{"ok":1}\n'
+
+    #    (b) Missing .part after overflow skip clears remote_base_offset & anchors (forces clean reset).
+    miss_cur = ti.MirrorCursor(
+        sid=SID,
+        remote=ti.FileIncarnation(dev=1, ino=2, size=500, mtime="m", ctime="c"),
+        committed_offset=9,
+        read_offset=315,
+        remote_base_offset=300,
+        pending_bytes=6,
+        continuity_anchor_offset=251,
+        continuity_anchor_b64="AAAA",
+        head_anchor_b64="BBBB",
+        local_size=9,
+        local_ino=torn_ev.stat().st_ino,
+        local_mtime_ns=torn_ev.stat().st_mtime_ns,
+        mirrored=True,
+        state="active",
+    )
+    assert torn_store.validate_local_cursor("cs-t", miss_cur) is False
+    assert miss_cur.remote_base_offset == 0 and miss_cur.continuity_anchor_b64 == "" and miss_cur.remote.dev is None
+
+    #    (c) Backlogged same-size replacement & non-cold oversized producer catalog zero-payload check.
+    bl_target = ti.RemoteProbeTarget(
+        sid=SID, read_offset=10, limit=16, mirrored=True,
+        dev=int(ev_r4.stat().st_dev) if hasattr(ev_r4.stat(), "st_dev") else 1,
+        ino=1, size=len(ev_r4.read_bytes()), mtime="old-mt", ctime="old-ct",
+        anchor_offset=0, anchor_len=10, anchor_b64=base64.b64encode(ev_r4.read_bytes()[:10]).decode(),
+        head_len=10, head_b64=base64.b64encode(ev_r4.read_bytes()[:10]).decode(),
+        workspace_needed=False, is_active=True,
+    )
+    bl_plan = ti.ProbePlan(
+        targets=(bl_target,), expected_root_sig="", expected_producer_sig="",
+        discover_page=False, discovery_after_sid="", discovery_page_size=10,
+        quiet_batch_sids=(), cold_init=False,
+    )
+    bl_out = subprocess.run(
+        [bash, "-s"], input=tm.indexed_remote_script(bl_plan),
+        capture_output=True, text=True, env={**os.environ, "HOME": str(home_r4)}, check=True,
+    ).stdout
+    bl_parsed = tm.parse_indexed_output(bl_out)
+    assert bl_parsed.chunks and bl_parsed.chunks[0][3] is True  # reset=True
+
+    # Non-cold oversized producer catalog emits metadata only (0 payload bytes for unprobed sessions).
+    for psid in (SID, SID2, SID3):
+        (state_mp / psid).mkdir(exist_ok=True)
+        (state_mp / psid / "events.jsonl").write_bytes(b'{"p":1}\n')
+    (state_mp / ".producer-catalog").write_text(f"{SID}\n{SID2}\n{SID3}\n", encoding="utf-8")
+    prod_noncold = ti.ProbePlan(
+        targets=(), expected_root_sig="", expected_producer_sig="",
+        discover_page=False, discovery_after_sid="", discovery_page_size=2,
+        quiet_batch_sids=(), cold_init=False,
+    )
+    prod_out = subprocess.run(
+        [bash, "-s"],
+        input=tm.indexed_remote_script(prod_noncold, producer_catalog_rel=".producer-catalog"),
+        capture_output=True, text=True, env={**os.environ, "HOME": str(home_mp)}, check=True,
+    ).stdout
+    prod_parsed = tm.parse_indexed_output(prod_out)
+    assert prod_parsed.chunks == [] and len(prod_parsed.discovered) >= 2

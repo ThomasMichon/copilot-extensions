@@ -145,6 +145,38 @@ def _nonneg_int(value: Any, default: int = 0) -> int:
     return int(value)
 
 
+def _trim_torn_trailing_line(events_path: Path) -> int:
+    """Truncate any incomplete trailing line (no trailing ``\\n``) from ``events_path``.
+
+    Returns the normalized byte length. Intact newline-terminated files return
+    in O(1) after reading only the final byte.
+    """
+    if not events_path.is_file():
+        return 0
+    size = events_path.stat().st_size
+    if size == 0:
+        return 0
+    with open(events_path, "r+b") as fh:
+        fh.seek(size - 1)
+        if fh.read(1) == b"\n":
+            return size
+        pos = size
+        cut = 0
+        step = 65_536
+        while pos > 0:
+            read_start = max(0, pos - step)
+            fh.seek(read_start)
+            buf = fh.read(pos - read_start)
+            nl = buf.rfind(b"\n")
+            if nl >= 0:
+                cut = read_start + nl + 1
+                break
+            pos = read_start
+        fh.truncate(cut)
+        fh.flush()
+        return cut
+
+
 def compute_file_anchors(
     events_path: Path,
     *,
@@ -568,6 +600,7 @@ class TranscriptIndexStore:
                 events = child / "events.jsonl"
                 if not events.is_file():
                     continue
+                _trim_torn_trailing_line(events)
                 st = events.stat()
                 anc_off, anc_b64, head_b64 = compute_file_anchors(events)
                 cursor = MirrorCursor(
@@ -703,6 +736,8 @@ class TranscriptIndexStore:
                 )
             ):
                 self.clear_pending(codespace, cursor.sid)
+                _trim_torn_trailing_line(events)
+                st = events.stat()
                 anc_off, anc_b64, head_b64 = compute_file_anchors(events)
                 cursor.committed_offset = st.st_size
                 cursor.read_offset = st.st_size
@@ -741,14 +776,24 @@ class TranscriptIndexStore:
             ppath = self.pending_path(codespace, cursor.sid)
             if not ppath.is_file() or ppath.stat().st_size != cursor.pending_bytes:
                 self.clear_pending(codespace, cursor.sid)
-                anc_off, anc_b64, head_b64 = compute_file_anchors(events)
                 cursor.pending_bytes = 0
                 cursor.pending_over_limit = False
-                cursor.read_offset = cursor.committed_offset
-                cursor.continuity_anchor_offset = anc_off
-                cursor.continuity_anchor_b64 = anc_b64
-                cursor.head_anchor_b64 = head_b64
-                cursor.remote = FileIncarnation(size=cursor.committed_offset)
+                if cursor.remote_base_offset > 0:
+                    # Local anchors cannot represent remote bytes after an overflow skip;
+                    # clear anchors and incarnation so the next probe resets cleanly.
+                    cursor.remote_base_offset = 0
+                    cursor.read_offset = cursor.committed_offset
+                    cursor.continuity_anchor_offset = 0
+                    cursor.continuity_anchor_b64 = ""
+                    cursor.head_anchor_b64 = ""
+                    cursor.remote = FileIncarnation()
+                else:
+                    anc_off, anc_b64, head_b64 = compute_file_anchors(events)
+                    cursor.read_offset = cursor.committed_offset
+                    cursor.continuity_anchor_offset = anc_off
+                    cursor.continuity_anchor_b64 = anc_b64
+                    cursor.head_anchor_b64 = head_b64
+                    cursor.remote = FileIncarnation(size=cursor.committed_offset)
                 changed = True
         return not changed
 
