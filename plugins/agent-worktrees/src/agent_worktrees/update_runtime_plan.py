@@ -189,6 +189,28 @@ def _source_runtime_scope(
     return reconcile.manifest_runtime_scope(source.payload)
 
 
+def _activation_helper_payload(
+    primary: Path, fallback: Path | None, script_name: str, *, allow_fallback: bool,
+) -> Path:
+    """Resolve the payload root containing an activation helper, failing closed on linked paths."""
+    from .update_runtime_application import _is_indirect
+
+    candidates: list[Path] = [primary]
+    if allow_fallback and fallback is not None and fallback != primary:
+        candidates.append(fallback)
+    for root in candidates:
+        scripts = root / "scripts"
+        script = scripts / script_name
+        for member in (root, scripts, script):
+            if _is_indirect(member):
+                raise ValueError(f"Activation helper must not be linked: {script}")
+        if script.is_file():
+            if not script.resolve().is_relative_to(root.resolve()):
+                raise ValueError(f"Activation helper escapes payload root: {script}")
+            return root
+    return primary
+
+
 def _select_inputs(
     step: RuntimeUpdateStep, source: PreparedRuntimeSource | None,
     project: Path | None = None,
@@ -224,7 +246,13 @@ def _select_inputs(
                 raise ValueError("Prepared payload does not declare an installable runtime scope")
             if step.name == "agent-index":
                 source.validate(step.name, owner_payload, environment)
-                project = _index_repository(source.payload, project, repository_contexts, environment)
+                index_payload = _activation_helper_payload(
+                    source.payload,
+                    scope_fallback,
+                    "resolve-activation-role.py",
+                    allow_fallback=app is not None,
+                )
+                project = _index_repository(index_payload, project, repository_contexts, environment)
                 if project is not None and not environment.get("AGENT_INDEX_REPO"):
                     environment["AGENT_INDEX_REPO"] = str(project.resolve())
             try:
@@ -243,6 +271,12 @@ def _select_inputs(
         install_project = (project or Path.cwd()).resolve()
         if step.name == "agent-vault":
             payload = source.payload if source else step.payload
+            vault_payload = _activation_helper_payload(
+                payload,
+                scope_fallback,
+                "runtime-activation.py",
+                allow_fallback=app is not None,
+            )
             candidates = tuple(dict.fromkeys(p.resolve() for p in repository_contexts or (install_project,)))
             if _multi_repository(step.name, repository_contexts):
                 if source is not None and _prepared_application(source) is not None:
@@ -263,7 +297,7 @@ def _select_inputs(
                     continue
                 allowed = True
                 environment["COPILOT_EXTENSIONS_INSTALL_PROJECT_ROOT"] = str(candidate)
-                if not _vault_inactive(payload, candidate, environment) and selected is None:
+                if not _vault_inactive(vault_payload, candidate, environment) and selected is None:
                     selected = candidate
             if not allowed:
                 return dataclasses.replace(step, status=MACHINE_GATED_SKIP, eligible=False, source=source)

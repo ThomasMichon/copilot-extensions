@@ -1084,6 +1084,64 @@ def test_prepared_application_without_scripts_uses_bundled_runtime_helpers(
         mixed_app.validate(mixed_payload, tmp_path / "mixed-app-root", {})
     assert not invoked
 
+    # Scriptless agent-vault and agent-index prepared apps fall back to the local marketplace payload
+    # for activation helpers on selector=new, refuse linked helpers, and do not fall back on legacy.
+    monkeypatch.setattr(update_runtime_application, "_is_indirect", lambda _p: False)
+    vault_snap = _write_pluginless_prepared_app_snapshot(
+        tmp_path / "vault-act", "agent-vault", runtime_scope="universal", scriptless=True,
+    )
+    vault_app = update_runtime_application.PreparedApplication(vault_snap, "agent-vault", "null")
+    vault_fallback = tmp_path / "vault-marketplace" / "plugins" / "agent-vault"
+    (vault_fallback / "scripts").mkdir(parents=True)
+    (vault_fallback / "scripts" / "runtime-activation.py").write_text(
+        'import json; print(json.dumps({"schema": "copilot-extensions.module-readiness", '
+        '"version": 1, "module": "agent-vault/runtime", "state": "configured"}))\n',
+        encoding="utf-8",
+    )
+    assert (
+        update_runtime_plan._activation_helper_payload(
+            vault_app.payload, vault_fallback, "runtime-activation.py", allow_fallback=True,
+        )
+        == vault_fallback
+    )
+    assert (
+        update_runtime_plan._activation_helper_payload(
+            vault_app.payload, vault_fallback, "runtime-activation.py", allow_fallback=False,
+        )
+        == vault_app.payload
+    )
+    monkeypatch.setattr(
+        update_runtime_application,
+        "_is_indirect",
+        lambda p: p == vault_fallback / "scripts" / "runtime-activation.py",
+    )
+    with pytest.raises(ValueError, match="Activation helper must not be linked"):
+        update_runtime_plan._activation_helper_payload(
+            vault_app.payload, vault_fallback, "runtime-activation.py", allow_fallback=True,
+        )
+
+    # _command_lifecycle._recovery_payload resolves packaged _runtime_assets for the running app root only.
+    from agent_worktrees import _command_lifecycle
+
+    fake_app_root = tmp_path / "apps" / "agent-worktrees"
+    fake_slot = fake_app_root / "versions" / "1.50.3"
+    fake_venv = fake_slot / ".venv"
+    fake_venv.mkdir(parents=True)
+    (fake_slot / "application.json").write_text("{}", encoding="utf-8")
+    fake_pkg = fake_venv / "site" / "agent_worktrees"
+    (fake_pkg / "_runtime_assets" / "scripts").mkdir(parents=True)
+    (fake_pkg / "_runtime_assets" / "scripts" / "installer_engine_uninstall.py").write_text(
+        "# packaged\n", encoding="utf-8",
+    )
+    import sys as _sys
+
+    monkeypatch.setattr(_command_lifecycle, "__file__", str(fake_pkg / "_command_lifecycle.py"))
+    monkeypatch.setattr(_sys, "prefix", str(fake_venv))
+    assert _command_lifecycle._recovery_payload(fake_app_root) == fake_pkg / "_runtime_assets"
+    other_root = tmp_path / "apps" / "other-plugin"
+    other_root.mkdir(parents=True)
+    assert _command_lifecycle._recovery_payload(other_root) == other_root
+
 
 def test_corrupt_deploy_manifest_and_tampered_app_slot_fail_closed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,

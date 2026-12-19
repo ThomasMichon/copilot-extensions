@@ -1,0 +1,9 @@
+{
+  "schema": "copilot-extensions.changefile",
+  "version": 1,
+  "bump": "patch",
+  "packages": [
+    "agent-worktrees"
+  ],
+  "summary": "Resolve agent-vault/agent-index activation helpers from fallback marketplace payloads and command recovery inventory from packaged _runtime_assets on decoupled application footprints."
+}

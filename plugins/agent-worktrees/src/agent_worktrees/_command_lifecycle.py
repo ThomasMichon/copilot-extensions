@@ -146,8 +146,30 @@ def _owner(
     return {key: value for key, value in receipt.items() if key != "payloadRoot"}
 
 
+def _recovery_payload(payload: Path) -> Path:
+    if os.path.lexists(payload / "scripts" / "installer_engine_uninstall.py"):
+        return payload
+    if __package__:
+        assets = Path(__file__).resolve().parent / "_runtime_assets"
+        helper = assets / "scripts" / "installer_engine_uninstall.py"
+        environment = Path(sys.prefix)
+        marker = environment.parent / "application.json"
+        application = environment.name == ".venv" and marker.is_file() and not marker.is_symlink()
+        if (
+            application
+            and not assets.is_symlink()
+            and not (assets / "scripts").is_symlink()
+            and not helper.is_symlink()
+            and helper.is_file()
+            and len(environment.parents) >= 3
+            and environment.parents[2].resolve() == payload.resolve()
+        ):
+            return assets
+    return payload
+
+
 def _load_recovery_inventory(binding: Any, payload: Path) -> Any:
-    helper = payload / "scripts" / "installer_engine_uninstall.py"
+    helper = _recovery_payload(payload) / "scripts" / "installer_engine_uninstall.py"
     name = "_command_recovery_inventory_" + hashlib.sha256(str(helper).encode("utf-8")).hexdigest()[:16]
     spec = importlib.util.spec_from_file_location(name, helper)
     if spec is None or spec.loader is None:
@@ -167,11 +189,11 @@ def _recovery_commands(binding: Any, primitive: Any, arguments: dict[str, Any]) 
     directory = home / ".local" / "bin"
     if not os.path.lexists(directory):
         return
-    source_payload = Path(arguments["payload_root"])
+    source_payload = _recovery_payload(Path(arguments["payload_root"]))
     legacy_root = Path(arguments["legacy_root"])
     plugin_id = arguments["plugin_id"]
     installer_raw = arguments.get("installer_payload_root")
-    installer_payload = Path(installer_raw) if installer_raw is not None else None
+    installer_payload = _recovery_payload(Path(installer_raw)) if installer_raw is not None else None
     primary_payload = (
         installer_payload
         if installer_payload is not None and os.path.lexists(installer_payload / "scripts" / "installer_engine_uninstall.py")
