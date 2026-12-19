@@ -160,6 +160,30 @@ def _declared_global_filenames(commands: list[str]) -> tuple[str, ...]:
     return tuple(dict.fromkeys(names))
 
 
+def uses_decoupled_applications(sources: Mapping[str, Any] | None) -> bool:
+    """Return True when updates consume prepared applications on the new footprint without global plugin installs."""
+    from . import reconcile
+
+    if (
+        not sources
+        or os.environ.get("COPILOT_EXTENSIONS_CONTEXT")
+        or getattr(reconcile, "install_footprint", lambda: "legacy")() != "new"
+    ):
+        return False
+    return any(isinstance(getattr(entry, "application", None), PreparedApplication) for entry in sources.values())
+
+
+def fallback_engine_payload(
+    plugin_dir: Path | None, sources: Mapping[str, Any] | None,
+) -> Path | None:
+    """Return plugin_dir or fall back to the prepared agent-worktrees application payload."""
+    if plugin_dir is not None or not sources:
+        return plugin_dir
+    entry = sources.get("agent-worktrees")
+    app = getattr(entry, "application", None)
+    return app.payload if isinstance(app, PreparedApplication) else None
+
+
 def plan_step(step: RuntimeUpdateStep, *, force: bool) -> RuntimeUpdateStep:
     """Build the canonical application call without replacing the update executor."""
     from . import update_runtime as runtime
@@ -381,6 +405,10 @@ class PreparedApplication:
                     selection["provider_roots"] = _provider_roots_from_profile(
                         _read(profile_path), core=_core_package_name(payload, self.component),
                     )
+        if "runtime_scope" in declaration:
+            declared_scope = declaration["runtime_scope"]
+            if not isinstance(declared_scope, str) or declared_scope not in ("universal", "machine-gated"):
+                raise ValueError("Prepared application has invalid runtime_scope")
         object.__setattr__(self, "snapshot", snapshot)
         object.__setattr__(self, "payload", payload)
         object.__setattr__(self, "identity", json.dumps(construction["identity"], sort_keys=True))
@@ -391,6 +419,25 @@ class PreparedApplication:
     @property
     def version(self) -> str:
         return str(json.loads(self.selection)["runtime_version"])
+
+    @property
+    def runtime_scope(self) -> str | None:
+        raw = json.loads(self.declaration).get("runtime_scope")
+        return raw if isinstance(raw, str) and raw in ("universal", "machine-gated") else None
+
+    def resolved_runtime_scope(self, fallback_payload: Path | None = None) -> str | None:
+        """Resolve installable runtime scope from application.json first, decoupled from plugin.json."""
+        from . import reconcile
+
+        if self.runtime_scope is not None:
+            return self.runtime_scope
+        for candidate in (self.payload, fallback_payload):
+            if candidate is None:
+                continue
+            scope = reconcile.manifest_runtime_scope(candidate)
+            if scope in ("universal", "machine-gated"):
+                return scope
+        return None
 
     def validate(self, owner: Path, root: Path, environment: Mapping[str, str]) -> None:
         from .update_runtime_target import application_profile

@@ -363,7 +363,7 @@ def _write_snapshot(
         if observed.identity != selected.identity:
             raise ProfileError("prepared snapshot source changed during readback")
         if uv is not None:
-            from runtime_application_project import emit, install_callbacks
+            from runtime_application_project import emit, install_callbacks, runtime_scope
 
             project_metadata = dependencies._toml(frozen_plugin / "pyproject.toml")
             metadata = project_metadata["project"]
@@ -391,6 +391,7 @@ def _write_snapshot(
                 callback_timeout_seconds=project_metadata.get("tool", {}).get(
                     "copilot-extensions", {},
                 ).get("application", {}).get("callback_timeout_seconds"),
+                runtime_scope=runtime_scope(component, metadata=project_metadata, payload=frozen_plugin),
                 wheels={row["name"]: wheels / row["filename"] for row in profile_record["wheels"]},
                 runtime_source=selected.identity.document(), target_environment=environment,
                 target_tags=profile_record["target"]["tags"],

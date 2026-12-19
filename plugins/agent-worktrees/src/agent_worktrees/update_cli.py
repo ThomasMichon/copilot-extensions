@@ -316,7 +316,9 @@ def _update_in_plugin_steps(args: argparse.Namespace) -> int:
             return 1
     plugin_ref = "agent-worktrees@copilot-extensions"
     payloads_ok = True
-    if phase in (None, "payloads"):
+    from .update_runtime_application import fallback_engine_payload, uses_decoupled_applications
+
+    if phase in (None, "payloads") and not (phase is None and uses_decoupled_applications(sources)):
         _events.enter("payload_refresh")
         if not selected or "agent-worktrees" in selected:
             output.info(f"Updating plugin: {plugin_ref}")
@@ -345,7 +347,9 @@ def _update_in_plugin_steps(args: argparse.Namespace) -> int:
         if phase == "payloads":
             return 0
 
-    plugin_dir = _core_helper("_find_installed_plugin_dir", _find_installed_plugin_dir)()
+    plugin_dir = fallback_engine_payload(
+        _core_helper("_find_installed_plugin_dir", _find_installed_plugin_dir)(), sources,
+    )
     if not plugin_dir:
         output.err("Cannot find installed plugin directory")
         output.err("Expected at ~/.copilot/installed-plugins/copilot-extensions/agent-worktrees/")
@@ -620,9 +624,6 @@ _self_entry_present = update_runtime._self_entry_present
 _heal_stale_anchor_if_self_missing = update_runtime._heal_stale_anchor_if_self_missing
 _update_modules = update_runtime._update_modules
 _find_installed_plugin_dir = update_runtime._find_installed_plugin_dir
-
-_BOOTSTRAP_SERVICES = ("agent-worktrees",)
-
 
 _BOOTSTRAP_SERVICES = ("agent-worktrees",)
 

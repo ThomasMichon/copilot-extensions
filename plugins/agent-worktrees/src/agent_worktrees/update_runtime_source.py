@@ -318,7 +318,7 @@ class PreparedRuntimeSource:
                 result.stdout, object_pairs_hook=strict_json_object,
             ) != json.loads(self.native):
                 raise ValueError("Installed native source validator returned a different selection")
-        if not (owner / "scripts" / "command_binding.py").is_file():
+        if self.application is None and not (owner / "scripts" / "command_binding.py").is_file():
             raise ValueError("Installed payload has no command lifecycle helper")
 
     def deployed_version(

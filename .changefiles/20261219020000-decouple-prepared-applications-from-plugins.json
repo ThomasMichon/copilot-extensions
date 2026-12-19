@@ -1,0 +1,9 @@
+{
+  "comment": "Decouple prepared application runtime planning from plugin.json and global copilot plugin installs on install-footprint=new by emitting runtime_scope in application.json and resolving decoupled application payloads directly",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

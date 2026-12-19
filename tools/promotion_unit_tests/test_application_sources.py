@@ -352,6 +352,29 @@ def test_project_callback_budgets_preserve_declared_arguments() -> None:
     }) == (["prepare"], ["serve"])
 
 
+def test_runtime_scope_resolves_decoupled_application_scopes_and_rejects_invalid() -> None:
+    from runtime_application_project import install_callbacks, runtime_scope
+
+    assert runtime_scope("agent-worktrees") == "universal"
+    assert runtime_scope("agent-bridge") == "machine-gated"
+    assert runtime_scope("example-worker", metadata={
+        "tool": {"copilot-extensions": {"application": {
+            "setup": [], "start": [], "runtime_scope": "universal",
+        }}},
+    }) == "universal"
+    assert install_callbacks("example-worker", metadata={
+        "tool": {"copilot-extensions": {"application": {
+            "setup": [], "start": [], "runtime_scope": "machine-gated",
+        }}},
+    }) == ([], [])
+    with pytest.raises(ValueError, match="runtime_scope"):
+        runtime_scope("example-worker", metadata={
+            "tool": {"copilot-extensions": {"application": {
+                "setup": [], "start": [], "runtime_scope": "bogus",
+            }}},
+        })
+
+
 @pytest.fixture
 def published(monkeypatch: pytest.MonkeyPatch) -> Any:
     from types import SimpleNamespace

@@ -162,6 +162,23 @@ def _multi_repository(name: str, contexts: tuple[Path, ...]) -> bool:
     return name in {"agent-index", "agent-vault"} and len(contexts) > 1
 
 
+def _prepared_application(source: PreparedRuntimeSource | None) -> Any:
+    from .update_runtime_application import PreparedApplication
+
+    if source is not None and isinstance(source.application, PreparedApplication):
+        return source.application
+    return None
+
+
+def _source_runtime_scope(
+    source: PreparedRuntimeSource, fallback_payload: Path | None = None,
+) -> str | None:
+    app = _prepared_application(source)
+    if app is not None:
+        return app.resolved_runtime_scope(fallback_payload)
+    return reconcile.manifest_runtime_scope(source.payload)
+
+
 def _select_inputs(
     step: RuntimeUpdateStep, source: PreparedRuntimeSource | None,
     project: Path | None = None,
@@ -178,7 +195,7 @@ def _select_inputs(
 
             environment.pop(PIN_ENV, None)
             environment.pop(TARGET_ENV, None)
-            scope = reconcile.manifest_runtime_scope(source.payload)
+            scope = _source_runtime_scope(source, step.payload)
             if scope not in {"universal", "machine-gated"}:
                 raise ValueError("Prepared payload does not declare an installable runtime scope")
             if step.name == "agent-index":
@@ -203,10 +220,14 @@ def _select_inputs(
         if step.name == "agent-vault":
             payload = source.payload if source else step.payload
             candidates = tuple(dict.fromkeys(p.resolve() for p in repository_contexts or (install_project,)))
-            scopes = (
-                {reconcile.manifest_runtime_scope(p) for p in {payload, step.payload}}
-                if _multi_repository(step.name, repository_contexts) else set()
-            )
+            if _multi_repository(step.name, repository_contexts):
+                raw_scopes = {
+                    _source_runtime_scope(source, step.payload) if source is not None else reconcile.manifest_runtime_scope(payload),
+                    reconcile.manifest_runtime_scope(step.payload),
+                }
+                scopes = {s for s in raw_scopes if s is not None}
+            else:
+                scopes = set()
             selected = None
             allowed = False
             for candidate in candidates:
@@ -520,9 +541,17 @@ def _plan_registered_scoped(
     if repository_contexts is None:
         detail = "SSH" if name == "agent-ssh" else "Vault"
         return dataclasses.replace(step, status=f"{detail} repository discovery incomplete")
+    app = _prepared_application(source)
+    if pdir is None and app is not None:
+        pdir = app.payload
+        step = dataclasses.replace(step, payload=pdir)
     if pdir is None:
         return dataclasses.replace(step, status="payload not installed")
-    scope = reconcile.manifest_runtime_scope(pdir) or "none"
+    scope = (
+        _source_runtime_scope(source, pdir) or "none"
+        if source is not None and app is not None
+        else reconcile.manifest_runtime_scope(pdir) or "none"
+    )
     if scope == "none":
         return dataclasses.replace(step, status="payload-only")
     step = dataclasses.replace(step, eligible=True)
@@ -645,9 +674,17 @@ def plan_module(
     step = RuntimeUpdateStep(name, "module_update", pdir)
     if repository_contexts is None:
         return dataclasses.replace(step, status="Vault repository discovery incomplete")
+    app = _prepared_application(source)
+    if not pdir.is_dir() and app is not None:
+        pdir = app.payload
+        step = dataclasses.replace(step, payload=pdir)
     if not pdir.is_dir():
         return dataclasses.replace(step, status="source dir not found")
-    scope = reconcile.manifest_runtime_scope(pdir)
+    scope = (
+        _source_runtime_scope(source, pdir)
+        if source is not None and app is not None
+        else reconcile.manifest_runtime_scope(pdir)
+    )
     if scope is None:
         return dataclasses.replace(step, status="invalid runtimeScope")
     if scope == "none":
@@ -781,6 +818,10 @@ def plan_modules(
                         )
                     else:
                         promoted_pdir = active_override.plugin_dir(name)
+                        app_source = sources.get(name) if sources is not None else None
+                        app = _prepared_application(app_source)
+                        if promoted_pdir is None and app is not None:
+                            promoted_pdir = app.payload
                         if promoted_pdir is None:
                             step = RuntimeUpdateStep(
                                 name, "module_update", Path(), status="payload not installed",
@@ -790,7 +831,7 @@ def plan_modules(
                                 name, promoted_pdir, platform_name, force=force or name in force_runtimes,
                                 gate_context=target_ctx,
                                 repository_contexts=target.planning_contexts(name) if target else (),
-                                source=sources.get(name) if sources is not None else None,
+                                source=app_source,
                             )
                 else:
                     step = plan_module(

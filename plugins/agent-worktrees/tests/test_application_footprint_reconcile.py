@@ -387,6 +387,171 @@ def test_check_runtime_freshness_supports_promoted_app_slot_and_fails_closed_on_
     assert "no deployment manifest" in diag["message"]
 
 
+def _write_pluginless_prepared_app_snapshot(
+    tmp_path: Path,
+    component: str,
+    *,
+    runtime_scope: str | None = "universal",
+    version: str = "0.8.41-dev1",
+) -> Path:
+    """Create a PreparedApplication snapshot with NO plugin.json anywhere."""
+    snapshot = tmp_path / f"snapshot-{component}"
+    payload = snapshot / "payloads" / component
+    (payload / "scripts").mkdir(parents=True)
+    # Deliberately NO plugin.json in payload!
+    _copy_versioned_runtime_helpers(payload)
+    helper = payload / "scripts" / "install_source.py"
+    import importlib.util
+    import sys
+
+    vrs_spec = importlib.util.spec_from_file_location("_test_vrs", payload / "scripts" / "versioned_runtime_source.py")
+    assert vrs_spec is not None and vrs_spec.loader is not None
+    vrs_mod = importlib.util.module_from_spec(vrs_spec)
+    sys.modules["_test_vrs"] = vrs_mod
+    vrs_spec.loader.exec_module(vrs_mod)
+    helper.write_text(
+        "import json, sys\n"
+        "APPLICATION_INSTALL_CONTRACT = {'schema': 'copilot-extensions.prepared-application-install', 'version': 1}\n"
+        "if '--native-inputs' in sys.argv:\n"
+        "    from pathlib import Path\n"
+        "    app = json.loads((Path(__file__).resolve().parents[3] / 'applications' / Path(__file__).resolve().parents[1].name / 'application.json').read_text(encoding='utf-8'))\n"
+        "    c = app['construction']\n"
+        "    print(json.dumps({**c, 'source_descriptor': None}))\n",
+        encoding="utf-8",
+    )
+    (payload / "pyproject.toml").write_text(
+        f'[project]\nname = "{component}"\nversion = "{version}"\n',
+        encoding="utf-8",
+    )
+    assembly = vrs_mod.assembly_hash(payload)
+    source_ver = vrs_mod.runtime_version(version, "a" * 40, assembly)
+    slot_ver = f"{source_ver}.profile.{'d' * 16}"
+    runtime_source = {
+        "schema": "copilot-extensions.runtime-source",
+        "version": 1,
+        "plugin": component,
+        "package_version": version,
+        "source_commit": "a" * 40,
+        "source_tree": "b" * 40,
+        "assembly_hash": assembly,
+        "runtime_version": source_ver,
+    }
+    (payload / "runtime-source.json").write_text(json.dumps(runtime_source), encoding="utf-8")
+    app_dir = snapshot / "applications" / component
+    app_dir.mkdir(parents=True)
+    (app_dir / "install.py").write_text("# stub\n", encoding="utf-8")
+    declaration: dict[str, object] = {
+        "name": component,
+        "module": f"{component.replace('-', '_')}.__main__:main",
+        "commands": [component],
+        "root_environment": f"{component.upper().replace('-', '_')}_HOME",
+        "default_directory": f".{component}",
+        "setup": [],
+        "start": [],
+        "construction": {
+            "identity": {
+                "runtime_source": runtime_source,
+                "runtime_version": source_ver,
+            },
+            "runtime_version": slot_ver,
+            "payload_hash": "e" * 64,
+            "extras": [],
+            "local_packages": [],
+        },
+    }
+    if runtime_scope is not None:
+        declaration["runtime_scope"] = runtime_scope
+    (app_dir / "application.json").write_text(json.dumps(declaration), encoding="utf-8")
+    (snapshot / "profiles").mkdir(parents=True)
+    (snapshot / "profiles" / f"{component}.json").write_text(
+        json.dumps({"roots": [], "wheels": []}), encoding="utf-8",
+    )
+    (snapshot / "wheels" / component).mkdir(parents=True)
+    (snapshot / "install-source.json").write_text(
+        json.dumps({
+            "schema": "copilot-extensions.install-source",
+            "version": 1,
+            "kind": "source",
+            "source_commit": "a" * 40,
+            "source_tree": "b" * 40,
+            "main_head": "f" * 40,
+            "composition": {"main_seed": "f" * 40, "tree": "1" * 40},
+            "projects": {
+                component: {
+                    "source": runtime_source,
+                    "payload": f"payloads/{component}",
+                    "profile": f"profiles/{component}.json",
+                    "wheel_inputs": f"wheels/{component}",
+                    "artifact": f"wheels/{component}",
+                    "application": f"applications/{component}",
+                },
+            },
+        }),
+        encoding="utf-8",
+    )
+    return snapshot
+
+
+def test_prepared_application_plans_without_plugin_json_or_installed_plugins(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Decoupled prepared applications plan cleanly from application.json without plugin.json."""
+    from agent_worktrees import update_runtime_application, update_runtime_source
+
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.setattr(reconcile, "_home", lambda: tmp_path)
+    _set_selector(tmp_path, "new")
+
+    snapshot = _write_pluginless_prepared_app_snapshot(tmp_path, "agent-logger", runtime_scope="universal")
+    app = update_runtime_application.PreparedApplication(snapshot, "agent-logger", "null")
+    assert app.runtime_scope == "universal"
+    source = update_runtime_source.PreparedRuntimeSource(app.payload, app.identity, app)
+
+    # No ~/.copilot/installed-plugins/ entry exists at all.
+    monkeypatch.setattr(reconcile, "core_installed_payload_dir", lambda _name: None)
+    reg_step = update_runtime_plan.plan_registered("agent-logger", "windows", force=True, source=source)
+    assert reg_step.blocked is False, reg_step.status
+    assert reg_step.eligible is True
+    assert reg_step.argv
+    assert reg_step.runtime_root == tmp_path / ".copilot-extensions" / "apps" / "agent-logger"
+
+    # Also works in plan_module even if the legacy plugin path does not exist.
+    mod_step = update_runtime_plan.plan_module(
+        "agent-logger", tmp_path / "nonexistent-plugin", "windows", force=True, source=source,
+    )
+    assert mod_step.blocked is False, mod_step.status
+    assert mod_step.argv
+
+    # Machine-gated app declared in application.json still enforces the machine gate.
+    gated_snap = _write_pluginless_prepared_app_snapshot(tmp_path, "agent-bridge", runtime_scope="machine-gated")
+    gated_app = update_runtime_application.PreparedApplication(gated_snap, "agent-bridge", "null")
+    gated_source = update_runtime_source.PreparedRuntimeSource(gated_app.payload, gated_app.identity, gated_app)
+    monkeypatch.setattr(update_runtime_plan, "_machine_gate_blocks", lambda name, scope, _ctx: scope == "machine-gated")
+    gated_step = update_runtime_plan.plan_registered("agent-bridge", "windows", force=True, source=gated_source)
+    assert gated_step.eligible is False
+    assert "SKIPPED" in gated_step.status
+
+    # Fail closed if neither application.json nor fallback payload declares a valid runtime_scope.
+    missing_snap = _write_pluginless_prepared_app_snapshot(tmp_path / "missing-scope", "agent-logger", runtime_scope=None)
+    missing_app = update_runtime_application.PreparedApplication(missing_snap, "agent-logger", "null")
+    missing_source = update_runtime_source.PreparedRuntimeSource(missing_app.payload, missing_app.identity, missing_app)
+    missing_step = update_runtime_plan.plan_module(
+        "agent-logger", tmp_path / "missing-plugin", "windows", force=True, source=missing_source,
+    )
+    assert missing_step.blocked is True
+    assert "runtimeScope" in missing_step.status
+
+    # Decoupled update helpers skip global plugin refresh on selector=new and resolve engine payload.
+    assert update_runtime_application.uses_decoupled_applications({"agent-logger": source}) is True
+    aw_snap = _write_pluginless_prepared_app_snapshot(tmp_path, "agent-worktrees", runtime_scope="universal")
+    aw_app = update_runtime_application.PreparedApplication(aw_snap, "agent-worktrees", "null")
+    aw_source = update_runtime_source.PreparedRuntimeSource(aw_app.payload, aw_app.identity, aw_app)
+    assert update_runtime_application.fallback_engine_payload(None, {"agent-worktrees": aw_source}) == aw_app.payload
+
+    _set_selector(tmp_path, "legacy")
+    assert update_runtime_application.uses_decoupled_applications({"agent-logger": source}) is False
+
+
 def test_corrupt_deploy_manifest_and_tampered_app_slot_fail_closed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -38,6 +38,21 @@ _NO_CALLBACKS = {
 }
 
 
+_UNIVERSAL_RUNTIME_SCOPES = {
+    "worktree-manager", "agent-worktrees", "agent-logger",
+    "agent-pull-requests", "agent-pull-requests-service",
+    "agent-ssh", "agent-ssh-service",
+    "agent-remote-driver", "fleet-manager", "agent-chat-service",
+}
+_MACHINE_GATED_RUNTIME_SCOPES = {
+    "agent-bridge", "agent-codespaces", "agent-containers",
+    "agent-dispatch", "agent-dispatch-service",
+    "agent-index", "agent-index-service", "agent-index-engine",
+    "agent-machines", "agent-mcp", "agent-vault",
+}
+_VALID_RUNTIME_SCOPES = ("universal", "machine-gated")
+
+
 class _ApplicationPath(TypedDict):
     path: str
 
@@ -48,6 +63,34 @@ class _ApplicationSource(_ApplicationPath, total=False):
 
 def root_binding(name: str) -> tuple[str, str]:
     return _ROOTS.get(name, (name.upper().replace("-", "_") + "_HOME", "." + name))
+
+
+def runtime_scope(
+    name: str, *, metadata: dict[str, Any] | None = None, payload: Path | None = None,
+) -> str | None:
+    """Resolve an application's installable runtime scope independently of plugin.json."""
+    tool = (metadata or {}).get("tool", {})
+    settings = tool.get("copilot-extensions", {}) if isinstance(tool, dict) else {}
+    declaration = settings.get("application") if isinstance(settings, dict) else None
+    if isinstance(declaration, dict) and "runtime_scope" in declaration:
+        declared = declaration["runtime_scope"]
+        if not isinstance(declared, str) or declared not in _VALID_RUNTIME_SCOPES:
+            raise ValueError(f"application runtime_scope must be one of {_VALID_RUNTIME_SCOPES}")
+        return declared
+    if payload is not None:
+        manifest = payload / "plugin.json"
+        if manifest.is_file() and not manifest.is_symlink():
+            try:
+                parsed = json.loads(manifest.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                parsed = None
+            if isinstance(parsed, dict) and parsed.get("runtimeScope") in _VALID_RUNTIME_SCOPES:
+                return str(parsed["runtimeScope"])
+    if name in _UNIVERSAL_RUNTIME_SCOPES:
+        return "universal"
+    if name in _MACHINE_GATED_RUNTIME_SCOPES:
+        return "machine-gated"
+    return None
 
 
 def install_callbacks(
@@ -63,7 +106,7 @@ def install_callbacks(
         declaration = settings["application"]
         if (
             not isinstance(declaration, dict)
-            or set(declaration) - {"callback_timeout_seconds", "remove"} != {"setup", "start"}
+            or set(declaration) - {"callback_timeout_seconds", "remove", "runtime_scope"} != {"setup", "start"}
             or any(
                 not isinstance(declaration[key], list)
                 or any(not isinstance(argument, str) or "\0" in argument for argument in declaration[key])
@@ -71,6 +114,10 @@ def install_callbacks(
             )
         ):
             raise ValueError("application declaration requires setup and start argument lists")
+        if "runtime_scope" in declaration:
+            declared_scope = declaration["runtime_scope"]
+            if not isinstance(declared_scope, str) or declared_scope not in _VALID_RUNTIME_SCOPES:
+                raise ValueError(f"application runtime_scope must be one of {_VALID_RUNTIME_SCOPES}")
         callback_timeouts(declaration)
         if "remove" in declaration:
             removal_callback(declaration["remove"])
@@ -129,6 +176,7 @@ def emit(
     construction: dict[str, Any] | None = None,
     callback_timeout_seconds: dict[str, float] | None = None,
     remove: str | None = None,
+    runtime_scope: str | None = None,
 ) -> Path:
     """First-party wheel paths are relative; uv creates/checks the actual lock."""
     if not commands:
@@ -209,6 +257,10 @@ def emit(
         declaration["callback_timeout_seconds"] = dict(callback_timeout_seconds)
     if remove is not None:
         declaration["remove"] = remove
+    if runtime_scope is not None:
+        if runtime_scope not in _VALID_RUNTIME_SCOPES:
+            raise ValueError(f"application runtime_scope must be one of {_VALID_RUNTIME_SCOPES}")
+        declaration["runtime_scope"] = runtime_scope
     callback_timeouts(declaration)
     destination.mkdir(parents=True, exist_ok=False)
     (destination / "wheels").mkdir()
