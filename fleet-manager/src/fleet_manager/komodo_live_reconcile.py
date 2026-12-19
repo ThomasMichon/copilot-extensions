@@ -85,10 +85,21 @@ def _systemd_escape_arg(token: str) -> str:
     return f'"{escaped}"'
 
 
+def _canonical_komodo_lease_key(komodo_url: str) -> str:
+    parsed = urlsplit(komodo_url)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    default_port = 443 if scheme == "https" else 80
+    port = parsed.port if parsed.port is not None else default_port
+    path = parsed.path.rstrip("/")
+    return f"{scheme}://{host}:{port}{path}"
+
+
 @contextmanager
 def _reconcile_lease(komodo_url: str, *, lock_dir: Path | None = None) -> Iterator[None]:
-    """Acquire an OS-enforced exclusive lock keyed by normalized Komodo Core target URL."""
-    target_digest = hashlib.sha256(komodo_url.encode("utf-8")).hexdigest()[:16]
+    """Acquire an OS-enforced exclusive lock keyed by canonical Komodo Core endpoint."""
+    canonical_target = _canonical_komodo_lease_key(komodo_url)
+    target_digest = hashlib.sha256(canonical_target.encode("utf-8")).hexdigest()[:16]
     base_dir = Path(tempfile.gettempdir()) if lock_dir is None else lock_dir
     lock_path = base_dir / f"fleet-manager-komodo-reconcile-{target_digest}.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)

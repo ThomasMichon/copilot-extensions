@@ -551,11 +551,11 @@ def test_reconcile_304_repairs_drift_enforces_auto_update_and_retries_failed_dep
     # Live OS-held exclusive lock keyed by Komodo Core URL blocks overlapping runs even with another state file
     from fleet_manager.komodo_live_reconcile import _reconcile_lease
 
-    with _reconcile_lease("http://127.0.0.1:9121"), pytest.raises(PlanError, match="lease"):
+    with _reconcile_lease("http://LOCALHOST:9121"), pytest.raises(PlanError, match="lease"):
         reconcile_komodo_live(
             pubkeys_path=pubkeys_path,
             state_path=tmp_path / "other-state.json",
-            komodo_url="http://127.0.0.1:9121",
+            komodo_url="http://localhost:9121",
             admin_username="admin",
             admin_password="secret",
             http_get=fake_get,
