@@ -26,6 +26,8 @@ def main() -> None:
     parser.add_argument("--repo")
     parser.add_argument("--knowledge-repo")
     parser.add_argument("--promoted-footprint")
+    parser.add_argument("--feed-proxy")
+    parser.add_argument("--toolchain-config")
     parser.add_argument("--stage", action="store_true")
     parser.add_argument("--clear-trial", action="store_true")
     args = parser.parse_args()
@@ -40,13 +42,16 @@ def main() -> None:
             parser.error("not a bootstrap-owned temporary trial")
         if (root / "apps").exists():
             parser.error("installed applications require owner-mediated retirement")
-        if set(p.name for p in root.iterdir()) - {marker.name, "registry"}:
+        if set(p.name for p in root.iterdir()) - {marker.name, "registry", "toolchain.conf"}:
             parser.error("unexpected trial contents")
         shutil.rmtree(root)
         return
     if trial and not root.exists():
         root.mkdir(mode=0o700)
         marker.write_text(json.dumps(str(root)), encoding="utf-8")
+    if args.feed_proxy:
+        os.environ.setdefault("UV_DEFAULT_INDEX", args.feed_proxy)
+        os.environ.setdefault("PIP_INDEX_URL", args.feed_proxy)
     kit = Path(__file__).resolve().parents[2]
     uv = shutil.which("uv")
     if not uv:

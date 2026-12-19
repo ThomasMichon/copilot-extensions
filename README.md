@@ -27,28 +27,30 @@ and verify both are on `PATH` before running the bootstrap command.
 **Windows (PowerShell):**
 
 ```powershell
-$url = 'https://raw.githubusercontent.com/ThomasMichon/copilot-extensions/main/install/new-footprint/bootstrap.ps1'
-& ([scriptblock]::Create((Invoke-RestMethod $url))) -ForceNewFootprint -SrcRoot "$HOME\src" -Repo 'owner/your-harness'
+& ([scriptblock]::Create((Invoke-RestMethod 'https://raw.githubusercontent.com/ThomasMichon/copilot-extensions/main/install/new-footprint/bootstrap.ps1'))) -ForceNewFootprint
 ```
 
 **Linux / macOS / WSL (Bash):**
 
 ```bash
-url=https://raw.githubusercontent.com/ThomasMichon/copilot-extensions/main/install/new-footprint/bootstrap.sh
-curl -fsSL "$url" | bash -s -- --force-new-footprint --srcroot "$HOME/src" --repo owner/your-harness
+curl -fsSL https://raw.githubusercontent.com/ThomasMichon/copilot-extensions/main/install/new-footprint/bootstrap.sh | bash -s -- --force-new-footprint
 ```
 
-What this does:
+When run in an interactive terminal without repository or directory flags, the
+installer:
 
 - Enables the unified app layout (`~/.copilot-extensions/install-footprint` set to `new`).
+- Prompts for your target harness repository (GitHub `owner/repo`, HTTPS URL, or local checkout path; press **Enter** to install Worktree Manager alone).
+- Reuses your configured source root (`srcroot`) if one is already set, or asks you to confirm a source root directory (default `~/src`, or the parent folder of a local checkout).
 - Installs Worktree Manager and the tools and services required by your harness under `~/.copilot-extensions/apps/`.
 - Places ready-to-run commands (`worktree-manager`, `agent-*`, and your `<harness>` command) in `~/.local/bin/`.
 - Keeps your durable configuration and data outside version slots and writes no non-Copilot files under `~/.copilot/`.
 
-To install Worktree Manager alone without adopting a harness yet, omit
-`-Repo` / `--repo`. To pair a private knowledge repository during onboarding,
-add `-KnowledgeRepo 'owner/your-knowledge'` (PowerShell) or
-`--knowledge-repo owner/your-knowledge` (Bash).
+For scripted or non-interactive runs, pass `-Repo`, `-SrcRoot`,
+`-KnowledgeRepo`, or `-FeedProxy` (PowerShell) / `--repo`, `--srcroot`,
+`--knowledge-repo`, or `--feed-proxy` (Bash). If `-Repo` / `--repo` points to a
+local checkout containing `.copilot-extensions/toolchain.conf`, the installer
+configures `uv` and `pip` for that package feed automatically.
 
 Open a new terminal and verify the installation:
 
@@ -270,6 +272,64 @@ manage it with `tools/local_promoted_footprint.py`:
 For ownership rules and recovery procedures, see
 [Installation and maintenance](docs/installation.md#maintenance-and-recovery)
 and [Installation footprint and repair boundaries](docs/installation-footprint.md).
+
+## Having trouble with your install?
+
+Start with read-only checks before changing anything, then use the smallest
+recovery path that fits the failure.
+
+### 1. Run doctor and health checks (read-only)
+
+```bash
+worktree-manager doctor --json
+agent-worktrees doctor --json
+worktree-manager footprint migrate --status
+```
+
+Check `~/.copilot-extensions/install-footprint` to confirm whether this machine
+uses the `new` layout (`~/.copilot-extensions/apps/<app>/`) or the `legacy`
+layout (`~/.<app>/`). From a local `copilot-extensions` checkout, you can also
+run the zero-install smoke test:
+
+```bash
+python3 tools/runtime_smoke_test.py --json
+```
+
+### 2. Repair in place (preserves your configuration and data)
+
+- **Refresh runtimes and services:** run `<your-harness> update` (or
+  `worktree-manager update`).
+- **Repair damaged launchers or slots on a `new` footprint machine:** re-run
+  the single-line [Install command](#install-on-a-fresh-machine) **without**
+  `-ForceNewFootprint` / `--force-new-footprint`. Existing registrations,
+  configuration, and durable state are preserved.
+- **Fix stale local marketplace overlays (`.github/copilot/settings.local.json`):**
+  run `agent-worktrees refresh-promoted-overlays --json`.
+- **Migrate or roll back between `legacy` and `new`:** follow the
+  [footprint migration runbook](docs/footprint-migration.md) using
+  `worktree-manager footprint migrate --plan`, `--apply --detach`, `--status`,
+  or `--rollback --detach`.
+
+### 3. Clean and reinstall safely
+
+Never delete `~/.copilot-extensions/` wholesale and never delete a managed
+worktree directory by hand. Your source repositories, managed worktrees,
+registry (`~/.copilot-extensions/registry/`), and durable app data
+(`~/.copilot-extensions/apps/<app>/state/`) stay separate from immutable
+version slots.
+
+1. Stop active background writers through their own owners (close Picker
+   windows; confirm Bridge has no hosted sessions before stopping it; stop
+   Dispatch supervisors). Do not kill active Copilot or SSH sessions.
+2. To revert a migrated machine to the legacy layout, run
+   `worktree-manager footprint migrate --rollback --detach`
+   ([rollback steps](docs/footprint-migration.md#rolling-back-to-the-legacy-footprint)).
+3. To uninstall individual components before a clean reinstall, inspect each
+   owner's uninstall and configuration-removal options in
+   [Maintenance and recovery](docs/installation.md#maintenance-and-recovery) and
+   [Installation footprint and repair boundaries](docs/installation-footprint.md).
+4. Re-run the single-line [Install command](#install-on-a-fresh-machine) to
+   reconstruct the canonical application footprint cleanly.
 
 ## Uninstalling / baseline reset
 

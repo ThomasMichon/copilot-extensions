@@ -178,3 +178,154 @@ Write-Output 'E19_OK'
     assert completed.returncode == 0, f"stdout={completed.stdout!r} stderr={completed.stderr!r}"
     assert "E19_OK" in completed.stdout
     assert (tmp_path / "probe-repo" / ".git").is_dir()
+
+
+def _invoke_with_stub_uv(
+    host: str, home: Path, *, extra_args: list[str], extra_env: dict[str, str | None] | None = None,
+    cwd: Path | None = None,
+) -> subprocess.CompletedProcess[str]:
+    policy_dir = home / ".copilot-extensions"
+    policy_dir.mkdir(exist_ok=True)
+    (policy_dir / "install-footprint").write_bytes(b"new\n")
+    env = {**os.environ, "HOME": str(home), "USERPROFILE": str(home),
+           "HARNESS_REPO": "", "KNOWLEDGE_REPO": ""}
+    for key in ("GH_TOKEN", "GITHUB_TOKEN", "UV_DEFAULT_INDEX", "UV_INDEX_URL", "PIP_INDEX_URL",
+                "COPILOT_EXTENSIONS_FEED_PROXY", "COPILOT_EXTENSIONS_TOOLCHAIN_CONFIG"):
+        env.pop(key, None)
+    for name, value in (extra_env or {}).items():
+        if value is None:
+            env.pop(name, None)
+        else:
+            env[name] = value
+    exe = shutil.which(host)
+    if host == "bash" and os.name == "nt":
+        git = shutil.which("git")
+        candidate = Path(git).parents[1] / "bin/bash.exe" if git else None
+        exe = str(candidate) if candidate and candidate.is_file() else None
+    if not exe:
+        pytest.skip(f"{host} unavailable")
+    run_cwd = cwd or home
+    if host == "bash":
+        # Invoke the real file so BASH_SOURCE[0] resolves local driver.py without network git clone.
+        stub = (
+            "uv() { printf 'UV_DEFAULT_INDEX=%s\\nPIP_INDEX_URL=%s\\nARGS=%s\\n' "
+            "\"${UV_DEFAULT_INDEX:-}\" \"${PIP_INDEX_URL:-}\" \"$*\"; return 0; }\n"
+            "command() { if [[ $1 == -v && $2 == uv ]]; then return 0; fi; builtin command \"$@\"; }\n"
+            f"source {str(HERE / 'bootstrap.sh')!r} "
+            + " ".join(repr(arg) for arg in extra_args)
+        )
+        args = [exe, "-c", stub]
+        script = ""
+    else:
+        env["FIXTURE_ENTRY"] = str(HERE / "bootstrap.ps1")
+        arg_expr = " ".join(extra_args)
+        # Put a stub uv.cmd on PATH so Get-Command uv -CommandType Application succeeds offline.
+        bin_dir = home / ".stub-bin"
+        bin_dir.mkdir(exist_ok=True)
+        (bin_dir / "uv.cmd").write_text("@echo off\r\nexit /b 0\r\n", encoding="ascii")
+        env["PATH"] = str(bin_dir) + os.pathsep + env.get("PATH", "")
+        ps_cmd = (
+            "$ErrorActionPreference = 'Stop'; "
+            "function uv { "
+            "Write-Output ('UV_DEFAULT_INDEX=' + $env:UV_DEFAULT_INDEX); "
+            "Write-Output ('PIP_INDEX_URL=' + $env:PIP_INDEX_URL); "
+            "Write-Output ('ARGS=' + ($args -join ' ')); "
+            "$global:LASTEXITCODE = 0 }; "
+            f"& $env:FIXTURE_ENTRY {arg_expr}; "
+            "Write-Output ('AFTER_UV_DEFAULT_INDEX=' + $env:UV_DEFAULT_INDEX)"
+        )
+        args = [exe, "-NoProfile", "-NonInteractive", "-Command", ps_cmd]
+        script = ""
+    return subprocess.run(args, input=script, capture_output=True, text=True, cwd=run_cwd, env=env,
+                          timeout=30, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+
+@pytest.mark.parametrize("host", HOSTS)
+@pytest.mark.parametrize("source_kind", ["footprint_json", "registry_yaml", "legacy_yaml"])
+def test_bootstrap_reuses_existing_configured_srcroot(
+    tmp_path: Path, host: str, source_kind: str,
+) -> None:
+    import json
+
+    configured = tmp_path / "custom-workspace"
+    configured.mkdir()
+    root = tmp_path / "ce-root"
+    if source_kind == "footprint_json":
+        (root / "registry").mkdir(parents=True)
+        (root / "registry" / "footprint.json").write_text(
+            json.dumps({"schema": "copilot-extensions.suite-footprint", "version": 1,
+                        "root": str(root), "default_project": "demo", "srcroot": str(configured)}),
+            encoding="utf-8",
+        )
+    elif source_kind == "registry_yaml":
+        (root / "registry").mkdir(parents=True)
+        (root / "registry" / "config.yaml").write_text(f"srcroot: '{configured}'\n", encoding="utf-8")
+    else:
+        (tmp_path / ".agent-worktrees").mkdir(parents=True)
+        (tmp_path / ".agent-worktrees" / "config.yaml").write_text(
+            f"source_roots:\n  - \"{configured}\"\n", encoding="utf-8",
+        )
+    extra_args = (["--root", str(root)] if host == "bash" else ["-Root", f"'{root}'"])
+    result = _invoke_with_stub_uv(host, tmp_path, extra_args=extra_args)
+    assert result.returncode == 0, f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    assert f"--srcroot {configured}" in result.stdout
+
+
+@pytest.mark.parametrize("host", HOSTS)
+def test_bootstrap_feed_proxy_validates_propagates_and_rejects_conflicts(tmp_path: Path, host: str) -> None:
+    root = tmp_path / "ce-root"
+    feed = "https://packages.example.invalid/pypi/simple/"
+    ok_args = (
+        ["--root", str(root), "--feed-proxy", feed]
+        if host == "bash"
+        else ["-Root", f"'{root}'", "-FeedProxy", f"'{feed}'"]
+    )
+    ok = _invoke_with_stub_uv(host, tmp_path, extra_args=ok_args)
+    assert ok.returncode == 0, f"stdout={ok.stdout!r} stderr={ok.stderr!r}"
+    assert f"UV_DEFAULT_INDEX={feed}" in ok.stdout
+    assert f"PIP_INDEX_URL={feed}" in ok.stdout
+    assert f"--feed-proxy {feed}" in ok.stdout
+    if host != "bash":
+        assert "AFTER_UV_DEFAULT_INDEX=\n" in ok.stdout
+
+    conflict = _invoke_with_stub_uv(
+        host, tmp_path, extra_args=ok_args,
+        extra_env={"UV_DEFAULT_INDEX": "https://other.example.invalid/simple/"},
+    )
+    assert conflict.returncode != 0 and "conflicts with selected package feed proxy" in conflict.stderr
+
+    bad_args = (
+        ["--root", str(root), "--feed-proxy", "http://insecure.example.invalid/simple/"]
+        if host == "bash"
+        else ["-Root", f"'{root}'", "-FeedProxy", "'http://insecure.example.invalid/simple/'"]
+    )
+    bad = _invoke_with_stub_uv(host, tmp_path, extra_args=bad_args)
+    assert bad.returncode != 0 and "HTTPS" in bad.stderr
+
+
+@pytest.mark.parametrize("host", HOSTS)
+def test_bootstrap_local_repo_autodiscovers_toolchain_conf_and_parent_srcroot(
+    tmp_path: Path, host: str,
+) -> None:
+    root = tmp_path / "ce-root"
+    parent_src = tmp_path / "dev-repos"
+    local_repo = parent_src / "sample-harness"
+    (local_repo / ".copilot-extensions").mkdir(parents=True)
+    feed = "https://packages.example.invalid/pypi/simple/"
+    tc = local_repo / ".copilot-extensions" / "toolchain.conf"
+    tc.write_text(f"schema=1\npython_index_url={feed}\n", encoding="ascii")
+
+    extra_args = (
+        ["--root", str(root), "--repo", "."]
+        if host == "bash"
+        else ["-Root", f"'{root}'", "-Repo", "."]
+    )
+    result = _invoke_with_stub_uv(host, tmp_path, extra_args=extra_args, cwd=local_repo)
+    assert result.returncode == 0, f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    assert f"UV_DEFAULT_INDEX={feed}" in result.stdout
+    assert f"PIP_INDEX_URL={feed}" in result.stdout
+    assert "--toolchain-config" in result.stdout
+    assert "toolchain.conf" in result.stdout
+    # When no srcroot is configured, a local checkout outside HOME defaults srcroot to its parent.
+    assert "dev-repos" in result.stdout
+

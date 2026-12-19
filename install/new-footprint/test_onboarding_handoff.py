@@ -448,3 +448,51 @@ def test_onboard_promoted_override_fails_closed_on_raw_source(tmp_path: Path) ->
             pytest.raises(promoted_footprint.PromotedFootprintError, match="raw source footprint"):
         onboard.main()
 
+
+def test_apply_bootstrap_toolchain_persists_feed_proxy_and_anchor_toolchain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+
+    home = tmp_path / "home"
+    home.mkdir()
+    root = tmp_path / "root"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    appdata = home / "AppData" / "Roaming"
+    xdg = home / ".config"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("APPDATA", str(appdata))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+    monkeypatch.setenv("PROGRAMDATA", str(tmp_path / "programdata"))
+    monkeypatch.setenv("XDG_CONFIG_DIRS", str(tmp_path / "etc-xdg"))
+    for key in ("UV_DEFAULT_INDEX", "UV_INDEX_URL", "PIP_INDEX_URL", "PIP_CONFIG_FILE",
+                "UV_CONFIG_FILE", "UV_NO_CONFIG", "VIRTUAL_ENV", "COPILOT_EXTENSIONS_TOOLCHAIN_CONFIG"):
+        monkeypatch.delenv(key, raising=False)
+
+    feed = "https://packages.example.invalid/pypi/simple/"
+    applied = onboard.apply_bootstrap_toolchain(
+        root=root, workspace=workspace, feed_proxy=feed, toolchain_path=None,
+    )
+    assert applied is True
+    assert os.environ["UV_DEFAULT_INDEX"] == feed
+    assert os.environ["PIP_INDEX_URL"] == feed
+    retained = root / "toolchain.conf"
+    assert retained.is_file()
+    assert f"python_index_url={feed}" in retained.read_text(encoding="ascii")
+    uv_toml = (appdata if os.name == "nt" else xdg) / "uv" / "uv.toml"
+    assert uv_toml.is_file()
+    assert f'url = "{feed}"' in uv_toml.read_text(encoding="utf-8")
+
+    # Idempotent when anchor also carries the same toolchain.conf.
+    anchor = tmp_path / "anchor"
+    (anchor / ".copilot-extensions").mkdir(parents=True)
+    (anchor / ".copilot-extensions" / "toolchain.conf").write_text(
+        f"schema=1\npython_index_url={feed}\n", encoding="ascii",
+    )
+    assert onboard.apply_bootstrap_toolchain(
+        root=root, workspace=workspace, feed_proxy=None, toolchain_path=None, anchor=anchor,
+    ) is True
+
+

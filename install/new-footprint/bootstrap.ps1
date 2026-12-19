@@ -3,7 +3,9 @@ param(
     [string]$Repo = $env:HARNESS_REPO,
     [string]$KnowledgeRepo = $env:KNOWLEDGE_REPO,
     [string]$PromotedFootprint = $env:COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT,
-    [string]$SrcRoot = (Join-Path $HOME 'src'),
+    [string]$FeedProxy = $env:COPILOT_EXTENSIONS_FEED_PROXY,
+    [string]$ToolchainConfig = $env:COPILOT_EXTENSIONS_TOOLCHAIN_CONFIG,
+    [string]$SrcRoot = '',
     [string]$Root = (Join-Path $HOME '.copilot-extensions'),
     [ValidatePattern('^(main|[0-9a-f]{40})$')][string]$BootstrapRevision = 'main',
     [switch]$ForceNewFootprint,
@@ -13,6 +15,15 @@ param(
 $ErrorActionPreference = 'Stop'
 if ($PSBoundParameters.ContainsKey('PromotedFootprint') -and [string]::IsNullOrWhiteSpace($PromotedFootprint)) {
     throw 'Explicit -PromotedFootprint requires a nonempty path'
+}
+if ($PSBoundParameters.ContainsKey('FeedProxy') -and [string]::IsNullOrWhiteSpace($FeedProxy)) {
+    throw 'Explicit -FeedProxy requires a nonempty HTTPS URL'
+}
+if ($PSBoundParameters.ContainsKey('ToolchainConfig') -and [string]::IsNullOrWhiteSpace($ToolchainConfig)) {
+    throw 'Explicit -ToolchainConfig requires a nonempty file path'
+}
+if ($PSBoundParameters.ContainsKey('SrcRoot') -and [string]::IsNullOrWhiteSpace($SrcRoot)) {
+    throw 'Explicit -SrcRoot requires a nonempty directory path'
 }
 $userProfile = if ([Environment]::OSVersion.Platform -eq 'Win32NT') { $env:USERPROFILE } else { $env:HOME }
 if (-not $userProfile -or -not [IO.Path]::IsPathRooted($userProfile) -or
@@ -59,10 +70,210 @@ if ((Get-FootprintMode) -ne 'new') {
     if ((Get-FootprintMode) -ne 'new') { throw 'Footprint opt-in not confirmed' }
 }
 
+function Expand-BootstrapPath([string]$Value) {
+    $trimmed = $Value.Trim()
+    if ($trimmed -eq '~') { return [IO.Path]::GetFullPath($userProfile) }
+    if ($trimmed.StartsWith('~/') -or $trimmed.StartsWith('~\')) {
+        return [IO.Path]::GetFullPath((Join-Path $userProfile $trimmed.Substring(2)))
+    }
+    if ([IO.Path]::IsPathRooted($trimmed)) { return [IO.Path]::GetFullPath($trimmed) }
+    return [IO.Path]::GetFullPath((Join-Path (Get-Location).Path $trimmed))
+}
+
+function Test-OrdinaryBoundedFile([string]$Path, [int]$MaxBytes) {
+    try { $attrs = [IO.File]::GetAttributes($Path) }
+    catch { return $false }
+    if ($attrs -band ([IO.FileAttributes]::Directory -bor [IO.FileAttributes]::ReparsePoint)) { return $false }
+    return ([IO.FileInfo]$Path).Length -le $MaxBytes
+}
+
+function Get-YamlConfiguredSrcRoot([string]$Path) {
+    if (-not (Test-OrdinaryBoundedFile $Path 65536)) { return $null }
+    $inSourceRoots = $false
+    foreach ($rawLine in [IO.File]::ReadAllLines($Path, [Text.Encoding]::UTF8)) {
+        $line = $rawLine -replace '\s+#.*$', ''
+        if ([string]::IsNullOrWhiteSpace($line) -or $line.TrimStart().StartsWith('#')) { continue }
+        if ($line -cmatch '^srcroot\s*:\s*(.+?)\s*$') {
+            $candidate = $Matches[1].Trim().Trim('"', "'")
+            if ($candidate) { return $candidate }
+        }
+        if ($line -cmatch '^source_roots\s*:\s*(.*)$') {
+            $inline = $Matches[1].Trim()
+            if ($inline -cmatch '^\[([^\],]+)') {
+                $candidate = $Matches[1].Trim().Trim('"', "'")
+                if ($candidate) { return $candidate }
+            }
+            $inSourceRoots = $true
+            continue
+        }
+        if ($inSourceRoots) {
+            if ($line -cmatch '^\s+-\s+(.+?)\s*$') {
+                $candidate = $Matches[1].Trim().Trim('"', "'")
+                if ($candidate) { return $candidate }
+                $inSourceRoots = $false
+            } elseif ($line -notmatch '^\s') {
+                $inSourceRoots = $false
+            }
+        }
+    }
+    return $null
+}
+
+function Test-ValidFeedUrl([string]$Url) {
+    return ($Url.Length -le 2048) -and
+        ($Url -cmatch '^https://[A-Za-z0-9.-]+(?::[0-9]+)?(?:/[A-Za-z0-9._~:/+-]*)?$')
+}
+
+function Read-ToolchainPythonIndex([string]$FilePath) {
+    try { $attrs = [IO.File]::GetAttributes($FilePath) }
+    catch { throw "Toolchain configuration is unavailable: $FilePath" }
+    if ($attrs -band ([IO.FileAttributes]::Directory -bor [IO.FileAttributes]::ReparsePoint)) {
+        throw "Toolchain configuration must be an ordinary file: $FilePath"
+    }
+    $bytes = [IO.File]::ReadAllBytes($FilePath)
+    if ($bytes.Length -gt 16384) { throw 'Toolchain configuration exceeds 16384 bytes' }
+    foreach ($byte in $bytes) {
+        if ($byte -gt 126 -or ($byte -lt 32 -and $byte -notin @(9, 10, 13))) {
+            throw 'Toolchain configuration must be plain ASCII text'
+        }
+    }
+    $seen = @{}
+    $sourceCount = 0
+    $allowed = @('schema', 'python_index_url', 'python_install_mirror', 'uv_install_mirror', 'npm_registry')
+    foreach ($rawLine in ([Text.Encoding]::ASCII.GetString($bytes) -split "`n")) {
+        $line = $rawLine.TrimEnd("`r")
+        if ([string]::IsNullOrWhiteSpace($line) -or $line.TrimStart().StartsWith('#')) { continue }
+        if ($line -cnotmatch '^([a-z_]+)=([^\s]+)$') { throw 'Malformed toolchain configuration' }
+        $key = $Matches[1]; $val = $Matches[2]
+        if ($seen.ContainsKey($key) -or $key -cnotin $allowed) {
+            throw 'Unknown or duplicate toolchain configuration key'
+        }
+        if ($key -ceq 'schema') {
+            if ($val -cne '1') { throw 'Unsupported toolchain configuration schema' }
+        } else {
+            if (-not (Test-ValidFeedUrl $val)) { throw 'Unsupported toolchain configuration source URL' }
+            $sourceCount++
+        }
+        $seen[$key] = $val
+    }
+    if ($seen['schema'] -cne '1' -or $sourceCount -lt 1) {
+        throw 'Toolchain configuration requires schema=1 and at least one source'
+    }
+    return $seen['python_index_url']
+}
+
+$headless = [bool]($env:SSH_CONNECTION -or $env:SSH_CLIENT -or $env:SSH_TTY -or
+    $env:COPILOT_AGENT_SESSION_ID -or [Console]::IsInputRedirected -or
+    [Console]::IsOutputRedirected -or -not [Environment]::UserInteractive)
+
+$hasRegisteredHarness = $false
+$existingSrcRoot = $null
+$receiptPath = Join-Path (Join-Path $Root 'registry') 'footprint.json'
+if (Test-OrdinaryBoundedFile $receiptPath 65536) {
+    try {
+        $receipt = [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($receiptPath)) | ConvertFrom-Json
+        if ($receipt.default_project -is [string] -and -not [string]::IsNullOrWhiteSpace($receipt.default_project)) {
+            $hasRegisteredHarness = $true
+        }
+        if ($receipt.srcroot -is [string] -and -not [string]::IsNullOrWhiteSpace($receipt.srcroot)) {
+            $existingSrcRoot = $receipt.srcroot.Trim()
+        }
+    } catch { }
+}
+if (-not $existingSrcRoot) {
+    foreach ($candidateConfig in @(
+        (Join-Path (Join-Path $Root 'registry') 'config.yaml'),
+        (Join-Path (Join-Path $userProfile '.agent-worktrees') 'config.yaml') # footprint-path: allow legacy-srcroot-fallback
+    )) {
+        $found = Get-YamlConfiguredSrcRoot $candidateConfig
+        if ($found) { $existingSrcRoot = $found; break }
+    }
+}
+
+if (-not $ClearTrial) {
+    if ([string]::IsNullOrWhiteSpace($Repo) -and -not $hasRegisteredHarness -and -not $headless) {
+        $enteredRepo = Read-Host 'Target harness repository (GitHub owner/repo, HTTPS URL, local path, or Enter for Worktree Manager only)'
+        if (-not [string]::IsNullOrWhiteSpace($enteredRepo)) { $Repo = $enteredRepo.Trim() }
+    }
+    if ($Repo) {
+        $Repo = $Repo.Trim()
+        if ($Repo -eq '~' -or $Repo.StartsWith('~/') -or $Repo.StartsWith('~\')) {
+            $Repo = Expand-BootstrapPath $Repo
+        }
+        if (Test-Path -LiteralPath $Repo -PathType Container) {
+            $Repo = (Get-Item -LiteralPath $Repo).FullName
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace($SrcRoot)) {
+        if ($existingSrcRoot) {
+            $SrcRoot = Expand-BootstrapPath $existingSrcRoot
+            if (-not $headless) { Write-Host "Using configured source root: $SrcRoot" }
+        } else {
+            $defaultSrcRoot = Join-Path $userProfile 'src'
+            if ($Repo -and (Test-Path -LiteralPath $Repo -PathType Container)) {
+                $repoParent = Split-Path -Parent $Repo
+                if ($repoParent -and
+                    $repoParent -ne [IO.Path]::GetPathRoot($repoParent) -and
+                    ([IO.Path]::GetFullPath($repoParent).TrimEnd('\') -ine [IO.Path]::GetFullPath($userProfile).TrimEnd('\'))) {
+                    $defaultSrcRoot = $repoParent
+                }
+            }
+            if (-not $headless) {
+                $enteredSrcRoot = Read-Host "Source root directory for repositories [$defaultSrcRoot]"
+                $SrcRoot = if ([string]::IsNullOrWhiteSpace($enteredSrcRoot)) { $defaultSrcRoot } else { Expand-BootstrapPath $enteredSrcRoot }
+            } else {
+                $SrcRoot = $defaultSrcRoot
+            }
+        }
+    } else {
+        $SrcRoot = Expand-BootstrapPath $SrcRoot
+    }
+} elseif ([string]::IsNullOrWhiteSpace($SrcRoot)) {
+    $SrcRoot = Join-Path $userProfile 'src'
+} else {
+    $SrcRoot = Expand-BootstrapPath $SrcRoot
+}
+
+$resolvedFeedUrl = $null
+$effectiveToolchainConfig = $null
+if (-not $ClearTrial) {
+    if ($FeedProxy) {
+        $FeedProxy = $FeedProxy.Trim()
+        if (-not (Test-ValidFeedUrl $FeedProxy)) {
+            throw 'FeedProxy must be a plain HTTPS URL without credentials, query strings, or fragments'
+        }
+        $resolvedFeedUrl = $FeedProxy
+    }
+    if ($ToolchainConfig) {
+        $effectiveToolchainConfig = Expand-BootstrapPath $ToolchainConfig
+        $tcIndex = Read-ToolchainPythonIndex $effectiveToolchainConfig
+        if ($resolvedFeedUrl -and $tcIndex -and ($resolvedFeedUrl.TrimEnd('/') -cne $tcIndex.TrimEnd('/'))) {
+            throw 'Explicit -FeedProxy conflicts with python_index_url in ToolchainConfig'
+        }
+        if (-not $resolvedFeedUrl -and $tcIndex) { $resolvedFeedUrl = $tcIndex }
+    } elseif (-not $resolvedFeedUrl -and $Repo -and (Test-Path -LiteralPath $Repo -PathType Container)) {
+        $repoToolchain = Join-Path (Join-Path $Repo '.copilot-extensions') 'toolchain.conf'
+        if ([IO.File]::Exists($repoToolchain) -or (Test-Path -LiteralPath $repoToolchain)) {
+            $effectiveToolchainConfig = $repoToolchain
+            $resolvedFeedUrl = Read-ToolchainPythonIndex $effectiveToolchainConfig
+        }
+    }
+    if ($resolvedFeedUrl) {
+        foreach ($envKey in @('UV_DEFAULT_INDEX', 'UV_INDEX_URL', 'PIP_INDEX_URL')) {
+            $existingIndex = [Environment]::GetEnvironmentVariable($envKey)
+            if ($existingIndex -and ($existingIndex.TrimEnd('/') -cne $resolvedFeedUrl.TrimEnd('/'))) {
+                throw "$envKey conflicts with selected package feed proxy ($resolvedFeedUrl)"
+            }
+        }
+    }
+}
+
 $argsForDriver = @('--root', $Root, '--srcroot', $SrcRoot)
 if ($Repo) { $argsForDriver += @('--repo', $Repo) }
 if ($KnowledgeRepo) { $argsForDriver += @('--knowledge-repo', $KnowledgeRepo) }
 if ($PromotedFootprint) { $argsForDriver += @('--promoted-footprint', $PromotedFootprint) }
+if ($FeedProxy) { $argsForDriver += @('--feed-proxy', $FeedProxy) }
+elseif ($effectiveToolchainConfig) { $argsForDriver += @('--toolchain-config', $effectiveToolchainConfig) }
 if ($Stage) { $argsForDriver += '--stage' }
 if ($ClearTrial) { $argsForDriver += '--clear-trial' }
 $temporary = $null
@@ -74,10 +285,13 @@ try {
         $savedAuthEnvironment[$key] = [Environment]::GetEnvironmentVariable($key)
         Remove-Item -LiteralPath "Env:$key" -ErrorAction SilentlyContinue
     }
+    if ($resolvedFeedUrl) {
+        foreach ($key in @('UV_DEFAULT_INDEX', 'PIP_INDEX_URL')) {
+            $savedAuthEnvironment[$key] = [Environment]::GetEnvironmentVariable($key)
+            [Environment]::SetEnvironmentVariable($key, $resolvedFeedUrl)
+        }
+    }
     if (-not $ClearTrial) {
-        $headless = $env:SSH_CONNECTION -or $env:SSH_CLIENT -or $env:SSH_TTY -or
-            $env:COPILOT_AGENT_SESSION_ID -or [Console]::IsInputRedirected -or
-            [Console]::IsOutputRedirected -or -not [Environment]::UserInteractive
         $provided = $env:GH_TOKEN -or $env:GITHUB_TOKEN
         $settings = @{}
         if ($headless) {
