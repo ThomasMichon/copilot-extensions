@@ -387,3 +387,99 @@ def test_transient_foundation_read_failure_preserves_foundation_and_queue_fences
     assert status(prior.id, root=root).unresolved
     current = foundation_status(root=root)
     assert current is not None and current.state == "running" and current.fenced
+
+
+def test_missing_authority_guard_with_malformed_authority_table_refuses_without_archiving(
+    area: Path,
+) -> None:
+    root = area / "missing-guard-bad-table"
+    create_queue_directory(root)
+    change_authority(
+        "project", project="demo", root=root, timeout=1, verify_capabilities=lambda _d: True,
+    )
+    with closing(sqlite3.connect(root / "queue.sqlite3")) as db, db:
+        db.execute("DROP TABLE suite_authority")
+    (root / "authority.guard").unlink()
+    before = (root / "queue.sqlite3").read_bytes()
+
+    with pytest.raises(StateError, match="update authority guard is missing"):
+        enqueue(
+            RequestSpec("custom-non-suite-tool", cwd=str(area), repair=True),
+            runner=_runner(area), root=root,
+        )
+    assert (root / "queue.sqlite3").read_bytes() == before
+    assert not (root / continuation.RETAINED_DIRECTORY).exists()
+
+
+def test_pre_authority_retention_preflights_foundation_read_before_archiving_queue(
+    area: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = area / "pre-auth-foundation-read"
+    create_queue_directory(root)
+    monkeypatch.setattr(boot, "kernel_boot_identity", lambda: BOOT)
+    with OperationLock(root / "execution.lock") as owned:
+        foundation_state.begin(root, DIGEST, owned)
+    (root / "queue.sqlite3").write_bytes(b"corrupt unguarded queue bytes")
+    corrupt_before = (root / "queue.sqlite3").read_bytes()
+    foundation_before = (root / foundation_state.FILENAME).read_bytes()
+
+    def failing_open(_path: Path) -> object:
+        raise PermissionError("temporary sharing violation")
+
+    monkeypatch.setattr(foundation_state, "_open_read", failing_open)
+    with pytest.raises(StateError):
+        enqueue(
+            RequestSpec("engine", cwd=str(area), repair=True),
+            runner=_runner(area), root=root,
+        )
+    monkeypatch.undo()
+    assert (root / "queue.sqlite3").read_bytes() == corrupt_before
+    assert (root / foundation_state.FILENAME).read_bytes() == foundation_before
+    assert not (root / continuation.RETAINED_DIRECTORY).exists()
+
+
+def test_foundation_recovery_reuses_validated_snapshot_without_rereading_after_queue_change(
+    area: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = area / "reuse-snapshot"
+    create_queue_directory(root)
+    monkeypatch.setattr(boot, "kernel_boot_identity", lambda: BOOT)
+    prior = enqueue(RequestSpec("engine", cwd=str(area)), runner=_runner(area), root=root)
+    with OperationLock(root / "execution.lock") as owned:
+        foundation_state.begin(root, DIGEST, owned)
+    with closing(sqlite3.connect(root / "queue.sqlite3")) as db, db:
+        db.execute(
+            "UPDATE requests SET state='interrupted',started_at=1,finished_at=2,error='crash' WHERE id=?",
+            (prior.id,),
+        )
+
+    queue_done = False
+    reads_after_queue = 0
+    real_continue_queue = continuation._continue_queue
+    real_read = foundation_state.read
+
+    def wrapped_continue_queue(
+        q_root: Path, lock: OperationLock, *, allow_retention: bool, release_fences: bool = True,
+    ) -> None:
+        nonlocal queue_done
+        real_continue_queue(
+            q_root, lock, allow_retention=allow_retention, release_fences=release_fences,
+        )
+        queue_done = True
+
+    def wrapped_read(f_root: Path) -> foundation_state.FoundationOperation | None:
+        nonlocal reads_after_queue
+        if queue_done:
+            reads_after_queue += 1
+        return real_read(f_root)
+
+    monkeypatch.setattr(continuation, "_continue_queue", wrapped_continue_queue)
+    monkeypatch.setattr(foundation_state, "read", wrapped_read)
+
+    with OperationLock(root / "execution.lock") as owned:
+        continuation.continue_manual_state(root, custody=owned, authority_held=True)
+    assert queue_done is True
+    assert reads_after_queue == 0
+    assert not status(prior.id, root=root).unresolved
+    current = foundation_status(root=root)
+    assert current is not None and not current.fenced

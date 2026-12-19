@@ -401,10 +401,14 @@ def reconcile_lost(root: Path, custody: OperationLock) -> FoundationOperation | 
     return operation
 
 
-def recover_after_restart(root: Path, custody: OperationLock) -> FoundationOperation | None:
+def recover_after_restart(
+    root: Path, custody: OperationLock, *, operation: FoundationOperation | None = None,
+) -> FoundationOperation | None:
     """Explicitly settle an old-boot fence, retaining the interrupted outcome."""
     root = _owned(root, custody)
-    operation = read(root)
+    reread = operation is None
+    if operation is None:
+        operation = read(root)
     if operation is None or not operation.fenced:
         return operation
     try:
@@ -417,7 +421,7 @@ def recover_after_restart(root: Path, custody: OperationLock) -> FoundationOpera
         or current.split(":", 1)[0] != operation.boot_id.split(":", 1)[0]
     ):
         raise FoundationStateError("foundation recovery requires a different native kernel boot")
-    if read(root) != operation:
+    if reread and read(root) != operation:
         raise FoundationStateError("foundation recovery state changed during observation")
     return _write(root, replace(
         operation, state="interrupted", finished_at=operation.finished_at or time.time(),
@@ -427,17 +431,20 @@ def recover_after_restart(root: Path, custody: OperationLock) -> FoundationOpera
 
 def release_for_manual_continuation(
     root: Path, custody: OperationLock, *, reason: str = "manual_continuation_unconfirmed",
+    operation: FoundationOperation | None = None,
 ) -> FoundationOperation | None:
     """Release an unsettled foundation fence under custody without claiming settlement."""
     root = _owned(root, custody)
-    operation = read(root)
+    reread = operation is None
+    if operation is None:
+        operation = read(root)
     if operation is None or not operation.fenced:
         return operation
     try:
-        return recover_after_restart(root, custody)
+        return recover_after_restart(root, custody, operation=operation)
     except FoundationStateError:
         pass
-    if read(root) != operation:
+    if reread and read(root) != operation:
         raise FoundationStateError("foundation state changed during manual continuation")
     now = time.time()
     return _write(root, replace(
