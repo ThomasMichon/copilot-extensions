@@ -52,9 +52,9 @@ def file_version(path: str) -> tuple[int, int, int, int] | None:
 
 def side_by_side_root() -> str:
     """Return the agent-worktrees-owned root for versioned PSMux copies."""
-    import os
+    from agent_procutil.footprint import peer_state_path
 
-    return os.path.join(os.path.expanduser("~"), ".agent-worktrees", "psmux")
+    return str(peer_state_path("agent-worktrees", "psmux", respect_env=False))
 
 
 def default_search_roots() -> list[str]:

@@ -38,10 +38,12 @@ def _document(path: Path, *, limit: int | None = 65536):
 
 def register_installed_application() -> Path:
     """Publish only a new plain entry; never replace another producer's entry."""
+    from agent_procutil.footprint import peer_root
+
     override = os.environ.get("AGENT_BRIDGE_PROVIDERS_DIR")
     config = os.environ.get("AGENT_BRIDGE_CONFIG_DIR")
     install = os.environ.get("AGENT_BRIDGE_INSTALL_DIR")
-    config_root = Path(config or install or Path.home() / ".agent-bridge").expanduser()
+    config_root = Path(config or install or peer_root("agent-bridge")).expanduser()
     directory = (
         Path(override).expanduser() if override else config_root / "providers.d"
     )

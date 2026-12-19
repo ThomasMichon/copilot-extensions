@@ -125,7 +125,9 @@ BIND_PORT_ENV = "AGENT_VAULT_BIND_PORT"
 
 def home_dir() -> Path:
     """Return the runtime root for the active vault installation."""
-    return Path(os.environ.get(HOME_ENV) or (Path.home() / ".agent-vault"))  # marketplace-isolation: allow legacy compatibility root
+    from agent_procutil.footprint import peer_root
+
+    return peer_root("agent-vault")
 
 
 def installation_id() -> str | None:

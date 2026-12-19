@@ -724,7 +724,9 @@ def warning_state_file() -> Path:
         candidate = Path(runtime_root).expanduser()
         if candidate.is_absolute():
             return candidate.resolve() / "fragment-warning-state.json"
-    return Path.home() / ".agent-ssh" / "fragment-warning-state.json"
+    from agent_procutil.footprint import peer_state_path
+
+    return peer_state_path("agent-ssh", "fragment-warning-state.json", respect_env=False)
 
 
 class PersistentWarningTracker:

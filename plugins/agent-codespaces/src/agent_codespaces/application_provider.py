@@ -87,11 +87,13 @@ def _settled_target_document(path: Path):
 
 def register_installed_application() -> Path:
     """Create only this app's plain contribution; preserve all other producers."""
+    from agent_procutil.footprint import peer_root
+
     override = os.environ.get("AGENT_BRIDGE_PROVIDERS_DIR")
     config_root = Path(
         os.environ.get("AGENT_BRIDGE_CONFIG_DIR")
         or os.environ.get("AGENT_BRIDGE_INSTALL_DIR")
-        or Path.home() / ".agent-bridge"
+        or peer_root("agent-bridge")
     ).expanduser()
     directory = Path(override).expanduser() if override else config_root / "providers.d"
     if (override and directory.name == "providers.d"

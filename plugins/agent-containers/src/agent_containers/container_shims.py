@@ -262,7 +262,9 @@ def _agent_containers_source_root() -> Path:
     candidate = Path(__file__).resolve().parents[2]
     if candidate.is_dir() and (candidate / "plugin.json").is_file():
         return candidate
-    manifest = Path.home() / ".agent-containers" / "deploy-manifest.json"
+    from agent_procutil.footprint import peer_state_path
+
+    manifest = peer_state_path("agent-containers", "deploy-manifest.json")
     if manifest.is_file():
         try:
             data = json.loads(manifest.read_text(encoding="utf-8"))

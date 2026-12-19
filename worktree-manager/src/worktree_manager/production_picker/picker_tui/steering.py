@@ -199,8 +199,10 @@ def _steer_drafts_dir() -> Path:
 
     if picker_review.active():
         return picker_review.current().state_dir / "drafts"
+    from agent_procutil.footprint import registry_root
+
     override = os.environ.get(_STEER_DRAFTS_ENV)
-    return Path(override) if override else Path.home() / ".agent-worktrees" / "steer-drafts"
+    return Path(override) if override else registry_root() / "steer-drafts"
 
 
 def _steer_draft_path(task_id: str, binding: dict | None = None) -> Path | None:

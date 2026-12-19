@@ -63,8 +63,13 @@ def _registration_present() -> bool:
     with the same ``AGENT_HOME`` sandbox override -- never a per-cell
     ``AGENT_CODESPACES_HOME``), so it holds whatever agent-codespaces version --
     or none -- is currently installed."""
+    from agent_procutil.footprint import peer_state_path
+
     home = os.environ.get("AGENT_HOME", "").strip()
-    path = (Path(home) if home else Path.home()) / ".agent-codespaces" / "launch-policy.json"
+    path = peer_state_path(
+        "agent-codespaces", "launch-policy.json",
+        home=Path(home) if home else None, respect_env=False,
+    )
     try:
         os.lstat(path)
     except FileNotFoundError:

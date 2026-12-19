@@ -2,7 +2,8 @@
 # Report retained failures without resolving, previewing or constructing runtimes.
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = New-Object Text.UTF8Encoding($false)
-$status = Join-Path $env:USERPROFILE '.agent-worktrees\logs\provision-status.json'
+. (Join-Path $PSScriptRoot 'footprint-paths.ps1')
+$status = Join-Path (Resolve-CopilotExtensionRoot -Name 'agent-worktrees') 'logs\provision-status.json'
 try {
     $entry = Get-Item -LiteralPath $status -Force -ErrorAction Stop
     if ($entry -isnot [IO.FileInfo] -or

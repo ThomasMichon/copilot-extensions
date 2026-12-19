@@ -190,7 +190,10 @@ def _is_v2_host_record(record: dict[str, str]) -> bool:
 
 
 def _v2_registration_files() -> list[Path]:
-    root = Path(os.path.realpath(os.path.expanduser("~"))) / ".agent-bridge" / "session-hosts" / "v2"
+    from agent_procutil.footprint import peer_state_path
+
+    home = Path(os.path.realpath(os.path.expanduser("~")))
+    root = peer_state_path("agent-bridge", "session-hosts", "v2", home=home)
     return _V2_HINTS.list_files(root)
 
 

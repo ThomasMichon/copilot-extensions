@@ -2192,10 +2192,9 @@ class LocalTarget(FilesystemTarget):
         return self._root()
 
     def _root(self) -> Path:
+        from agent_procutil.footprint import peer_state_path
         path = self.options.get("path")
-        if path:
-            return Path(path).expanduser()
-        return Path.home() / ".agent-logger" / "sessions"  # marketplace-isolation: allow legacy-compatibility
+        return Path(path).expanduser() if path else peer_state_path("agent-logger", "sessions")
 
 
 def resolve_onedrive_root() -> Path | None:

@@ -221,10 +221,26 @@ try {
     $runtimeRoot = if ($env:AGENT_WORKTREES_LAUNCH_RUNTIME_ROOT) {
         $env:AGENT_WORKTREES_LAUNCH_RUNTIME_ROOT
     } else {
-        Join-Path $env:USERPROFILE '.agent-worktrees'
+        $_fpH = Join-Path $PSScriptRoot 'footprint-paths.ps1'
+        if (Test-Path -LiteralPath $_fpH -PathType Leaf) {
+            . $_fpH
+            Resolve-CopilotExtensionRoot -Name 'agent-worktrees'
+        } else {
+            $_fpSel = Join-Path (Join-Path $env:USERPROFILE '.copilot-extensions') 'install-footprint'
+            if ((Test-Path -LiteralPath $_fpSel -PathType Leaf) -and ([IO.File]::ReadAllText($_fpSel).Trim().ToLowerInvariant() -eq 'new')) {
+                Join-Path $env:USERPROFILE '.copilot-extensions\apps\agent-worktrees'
+            } else {
+                Join-Path $env:USERPROFILE '.agent-worktrees' # footprint-path: allow standalone-fallback
+            }
+        }
     }
     $resolver = Join-Path $runtimeRoot 'bin\resolve-runtime.ps1'
-    if (Test-Path -LiteralPath $resolver) { . $resolver; $awPy = $AwPy }
+    if (Test-Path -LiteralPath $resolver) {
+        $_prevRt = $env:AGENT_RT_ROOT
+        try { $env:AGENT_RT_ROOT = $runtimeRoot; . $resolver; $awPy = $AwPy } finally {
+            if ($null -eq $_prevRt) { Remove-Item Env:AGENT_RT_ROOT -ErrorAction SilentlyContinue } else { $env:AGENT_RT_ROOT = $_prevRt }
+        }
+    }
     if ($awPy -and (Test-Path -LiteralPath $awPy)) {
         $wtId = & $awPy -I -m agent_worktrees get worktree-id 2>$null
         if ($wtId) {

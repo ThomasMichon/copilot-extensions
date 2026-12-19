@@ -127,14 +127,23 @@ function Get-AwPsmuxSideBySideRoot {
     # Agent-worktrees-owned home for versioned PSMux copies. Each version lives
     # in its own <root>\<version> directory, so a newer client can be installed
     # while an older provider still serves live sessions.
-    $userHome = if ($env:AGENT_HOME -and $env:AGENT_HOME -match '^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+(?:[\\/]|$))') {
-        $env:AGENT_HOME
-    } elseif ($env:USERPROFILE) {
+    $userHome = if ($env:USERPROFILE) {
         $env:USERPROFILE
     } else {
         [Environment]::GetFolderPath('UserProfile')
     }
-    return Join-Path $userHome '.agent-worktrees\psmux'
+    $selector = Join-Path (Join-Path $userHome '.copilot-extensions') 'install-footprint'
+    if (Test-Path -LiteralPath $selector -PathType Leaf) {
+        try {
+            $item = Get-Item -LiteralPath $selector -Force -ErrorAction Stop
+            if (-not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                if (([IO.File]::ReadAllText($selector)).Trim().ToLowerInvariant() -eq 'new') {
+                    return Join-Path $userHome '.copilot-extensions\apps\agent-worktrees\psmux'
+                }
+            }
+        } catch { }
+    }
+    return Join-Path $userHome '.agent-worktrees\psmux' # footprint-path: allow legacy-fallback
 }
 
 function Test-AwPsmuxSideBySidePath {

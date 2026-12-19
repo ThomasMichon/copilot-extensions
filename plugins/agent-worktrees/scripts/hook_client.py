@@ -415,7 +415,8 @@ def _command_catalog_context() -> str:
             "payload": {"provenance": "payload-local"},
             "commands": commands,
             "binding": helper.binding_for_payload(
-                scripts.parent, plugin, Path.home() / ".agent-worktrees"
+                scripts.parent, plugin,
+                _selected_runtime_root(Path.home()) or (Path.home() / ".agent-worktrees"),  # footprint-path: allow legacy-fallback
             ),
         }
         if callable(add_projection := getattr(_load_sibling("resident_control_projection.py"), "add_to_catalog", None)):

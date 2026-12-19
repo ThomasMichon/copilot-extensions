@@ -60,11 +60,16 @@ class UpdateOwnership:
 
 def ownership_policy_path(home: Path | None = None) -> Path:
     """Locate the Manager policy without creating or changing any state."""
+    from agent_procutil.footprint import peer_state_path
+
     root = os.environ.get("WORKTREE_MANAGER_ROOT")
     if root:
         return Path(root).expanduser() / "automatic-updates.json"
     base = home or Path(os.environ.get("USERPROFILE") or Path.home())
-    return base.expanduser() / ".worktree-manager" / "automatic-updates.json"
+    return peer_state_path(
+        "worktree-manager", "automatic-updates.json",
+        home=base.expanduser(), respect_env=False,
+    )
 
 
 def suite_update_transaction(home: Path | None = None) -> CutoverLock:

@@ -132,7 +132,18 @@ function Get-AwPsmuxSideBySideRoot {
     } else {
         [Environment]::GetFolderPath('UserProfile')
     }
-    return Join-Path $userHome '.agent-worktrees\psmux'
+    $selector = Join-Path (Join-Path $userHome '.copilot-extensions') 'install-footprint'
+    if (Test-Path -LiteralPath $selector -PathType Leaf) {
+        try {
+            $item = Get-Item -LiteralPath $selector -Force -ErrorAction Stop
+            if (-not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                if (([IO.File]::ReadAllText($selector)).Trim().ToLowerInvariant() -eq 'new') {
+                    return Join-Path $userHome '.copilot-extensions\apps\agent-worktrees\psmux'
+                }
+            }
+        } catch { }
+    }
+    return Join-Path $userHome '.agent-worktrees\psmux' # footprint-path: allow legacy-fallback
 }
 
 function Test-AwPsmuxSideBySidePath {
