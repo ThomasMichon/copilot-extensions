@@ -56,6 +56,10 @@ def installation_command(args: argparse.Namespace, parser: argparse.ArgumentPars
         or re.fullmatch("[0-9a-f]{64}", args.source_digest) is None
     ):
         parser.error("Source digest requires an installation participant and a SHA-256")
+    if args.recover_adopted is not None and command[:1] == ["update"]:
+        parser.error("--recover-adopted cannot be combined with update")
+    if getattr(args, "wheel_profile", None) is not None and command[:1] == ["update"]:
+        parser.error("--wheel-profile cannot be combined with update")
     if args.repair_update and not args.install_only and command[:1] != ["update"]:
         parser.error("Bootstrap repair is only valid for update")
     return command

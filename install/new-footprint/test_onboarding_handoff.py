@@ -448,3 +448,86 @@ def test_onboard_promoted_override_fails_closed_on_raw_source(tmp_path: Path) ->
             pytest.raises(promoted_footprint.PromotedFootprintError, match="raw source footprint"):
         onboard.main()
 
+
+def test_apply_bootstrap_toolchain_persists_feed_proxy_and_anchor_toolchain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+
+    home = tmp_path / "home"
+    home.mkdir()
+    root = tmp_path / "root"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    appdata = home / "AppData" / "Roaming"
+    xdg = home / ".config"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("APPDATA", str(appdata))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+    monkeypatch.setenv("PROGRAMDATA", str(tmp_path / "programdata"))
+    monkeypatch.setenv("XDG_CONFIG_DIRS", str(tmp_path / "etc-xdg"))
+    for key in ("UV_DEFAULT_INDEX", "UV_INDEX_URL", "PIP_INDEX_URL", "PIP_CONFIG_FILE",
+                "UV_PYTHON_INSTALL_MIRROR", "UV_INSTALLER_GITHUB_BASE_URL", "npm_config_registry",
+                "NPM_CONFIG_REGISTRY", "UV_CONFIG_FILE", "UV_NO_CONFIG", "VIRTUAL_ENV",
+                "COPILOT_EXTENSIONS_TOOLCHAIN_CONFIG"):
+        monkeypatch.setenv(key, "")
+        monkeypatch.delenv(key, raising=False)
+
+    feed = "https://packages.example.invalid/pypi/simple/"
+    applied = onboard.apply_bootstrap_toolchain(
+        root=root, workspace=workspace, feed_proxy=feed, toolchain_path=None,
+    )
+    assert applied is True
+    assert os.environ["UV_DEFAULT_INDEX"] == feed
+    assert os.environ["PIP_INDEX_URL"] == feed
+    retained = root / "toolchain.conf"
+    assert retained.is_file()
+    assert f"python_index_url={feed}" in retained.read_text(encoding="ascii")
+    uv_toml = (appdata if os.name == "nt" else xdg) / "uv" / "uv.toml"
+    assert uv_toml.is_file()
+    assert f'url = "{feed}"' in uv_toml.read_text(encoding="utf-8")
+
+    # Combining feed_proxy and toolchain_path preserves non-index fields (e.g., python_install_mirror).
+    mirror = "https://packages.example.invalid/python/"
+    anchor = tmp_path / "anchor"
+    (anchor / ".copilot-extensions").mkdir(parents=True)
+    tc_file = anchor / ".copilot-extensions" / "toolchain.conf"
+    tc_file.write_text(
+        f"schema=1\npython_index_url={feed}\npython_install_mirror={mirror}\n",
+        encoding="ascii",
+    )
+    assert onboard.apply_bootstrap_toolchain(
+        root=root, workspace=workspace, feed_proxy=feed, toolchain_path=str(tc_file),
+    ) is True
+    assert os.environ["UV_PYTHON_INSTALL_MIRROR"] == mirror
+    assert f"python_install_mirror={mirror}" in retained.read_text(encoding="ascii")
+    assert f'python-install-mirror = "{mirror}"' in uv_toml.read_text(encoding="utf-8")
+
+    # Trial cleanup accepts retained toolchain.conf and its .toolchain.conf.lock sidecar.
+    import json
+    import tempfile
+    import driver
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    trial_root = tmp_path / "ce-bootstrap-trial-toolchain"
+    trial_root.mkdir()
+    (trial_root / ".bootstrap-trial.json").write_text(json.dumps(str(trial_root)), encoding="utf-8")
+    (trial_root / "toolchain.conf").write_text(f"schema=1\npython_index_url={feed}\n", encoding="ascii")
+    (trial_root / ".toolchain.conf.lock").write_bytes(b"")
+    with patch("sys.argv", ["driver", "--root", str(trial_root), "--srcroot", str(tmp_path), "--clear-trial"]):
+        driver.main()
+    assert not trial_root.exists()
+
+    # driver.py rejects a conflicting uv.toml index BEFORE running uv/seasoned_uv.py.
+    uv_toml.write_text(
+        '[[index]]\nurl = "https://other.example.invalid/simple/"\ndefault = true\n',
+        encoding="utf-8",
+    )
+    with patch("sys.argv", ["driver", "--root", str(root), "--srcroot", str(tmp_path), "--feed-proxy", feed]), \
+            patch("shutil.which", return_value="/usr/bin/uv"), \
+            patch.object(driver, "run", side_effect=AssertionError("uv should not run on conflicting uv.toml")), \
+            pytest.raises(ValueError, match="conflict.*toolchain configuration"):
+        driver.main()
+
+

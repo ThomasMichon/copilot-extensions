@@ -318,7 +318,15 @@ class PreparedRuntimeSource:
                 result.stdout, object_pairs_hook=strict_json_object,
             ) != json.loads(self.native):
                 raise ValueError("Installed native source validator returned a different selection")
-        if not (owner / "scripts" / "command_binding.py").is_file():
+        from . import reconcile
+        from .reconcile_application_footprint import is_application_footprint_managed
+
+        app_managed = (
+            self.application is not None
+            and not environment.get("COPILOT_EXTENSIONS_CONTEXT")
+            and is_application_footprint_managed(name, reconcile._home())
+        )
+        if not app_managed and not (owner / "scripts" / "command_binding.py").is_file():
             raise ValueError("Installed payload has no command lifecycle helper")
 
     def deployed_version(

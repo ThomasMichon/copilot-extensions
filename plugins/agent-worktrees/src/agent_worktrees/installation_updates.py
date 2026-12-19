@@ -35,6 +35,12 @@ def _target_scope(payload: Path | None, *, manifest: dict[str, Any] | None = Non
 
 
 def isolated_engine_step(step: update_runtime_plan.RuntimeUpdateStep) -> update_runtime_plan.RuntimeUpdateStep:
+    from .update_runtime_application import PreparedApplication
+
+    if step.source is not None and isinstance(step.source.application, PreparedApplication):
+        return dataclasses.replace(step, environment={
+            **step.environment, "AGENT_WORKTREES_TARGETED_UPDATE": "1",
+        })
     # The actual execution source may be a separately prepared payload.
     for platform, extension in (("posix", "sh"), ("windows", "ps1")):
         if step.source is not None and step.source.install_source is not None:
@@ -90,14 +96,66 @@ def target_plan(
     )
 
 
+def _installed_application_inventory(
+    name: str, fallback_payload: Path | None = None,
+) -> tuple[str, str] | None:
+    """Return ``(selected_version, runtime_scope)`` from an installed app-footprint slot, if any."""
+    import os
+    from .update_runtime_application import selected_version
+
+    if os.environ.get("COPILOT_EXTENSIONS_CONTEXT") or reconcile.install_footprint() != "new":
+        return None
+    app_root = reconcile._home() / ".copilot-extensions" / "apps" / name
+    try:
+        version = selected_version(app_root, name)
+    except (OSError, ValueError):
+        return None
+    if not version:
+        return None
+    decl_path = app_root / "versions" / version / "application.json"
+    try:
+        decl = json.loads(decl_path.read_text("utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(decl, dict):
+        return None
+    scope = decl.get("runtime_scope")
+    if isinstance(scope, str) and scope in ("universal", "machine-gated"):
+        return version, scope
+    if fallback_payload is not None:
+        try:
+            fallback_scope = _target_scope(fallback_payload)
+        except (OSError, ValueError):
+            fallback_scope = None
+        if fallback_scope in ("universal", "machine-gated"):
+            return version, fallback_scope
+    return None
+
+
+def _self_repo_context(
+    targets: Mapping[str, update_runtime._RegisteredPluginTarget],
+) -> Path | None:
+    inv_ctx = update_runtime._invocation_update_context()
+    if inv_ctx is not None and _effective_payload(reconcile.SELF_PLUGIN, repo_dir=inv_ctx) is not None:
+        return inv_ctx
+    self_target = targets.get(reconcile.SELF_PLUGIN)
+    if self_target is not None and self_target.context is not None:
+        if _effective_payload(reconcile.SELF_PLUGIN, repo_dir=self_target.context) is not None:
+            return self_target.context
+    for candidate in targets.values():
+        if candidate.context is not None and _effective_payload(reconcile.SELF_PLUGIN, repo_dir=candidate.context) is not None:
+            return candidate.context
+    return inv_ctx
+
+
 def _target(
     name: str, targets: Mapping[str, update_runtime._RegisteredPluginTarget],
 ) -> update_runtime._RegisteredPluginTarget | None:
     if name == reconcile.SELF_PLUGIN:
-        inv_ctx = update_runtime._invocation_update_context()
-        if _effective_payload(name, repo_dir=inv_ctx) is not None:
+        self_ctx = _self_repo_context(targets)
+        if _effective_payload(name, repo_dir=self_ctx) is not None or _installed_application_inventory(name) is not None:
             return update_runtime._RegisteredPluginTarget(
-                inv_ctx, update_runtime._PluginActivation.ACTIVE,
+                self_ctx, update_runtime._PluginActivation.ACTIVE,
             )
     target = targets.get(name)
     payload = _effective_payload(name, repo_dir=target.context if target is not None else None)
@@ -128,6 +186,47 @@ def inventory() -> dict[str, Any]:
         return _inventory_scoped()
 
 
+def _populate_installed_app_profile(
+    name: str, app_ver: str, payload: Path | None, application_profiles: dict[str, dict[str, Any]],
+) -> None:
+    import os
+
+    has_provider = payload is not None and (
+        (payload / "runtime-source-target.json").exists()
+        or (payload / "runtime-source-target.json").is_symlink()
+    )
+    if has_provider and payload is not None:
+        from .update_runtime_target import application_profile
+
+        try:
+            environment, root = reconcile.runtime_installer_environment(name, payload)
+            profile = application_profile(name, payload, root, environment)
+            if profile is not None:
+                application_profiles[name] = {"selection": profile}
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            application_profiles[name] = {"error": str(error)}
+        return
+    if name != "agent-containers":
+        return
+    from .update_runtime_target import installed_application_profile
+
+    app_root = reconcile._home() / ".copilot-extensions" / "apps" / name
+    try:
+        profile = installed_application_profile(
+            name, app_root, app_root / "versions" / app_ver, os.environ,
+        )
+        if profile is not None:
+            application_profiles[name] = {"selection": profile}
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        application_profiles[name] = {"error": str(error)}
+
+
+def _is_new_application_footprint() -> bool:
+    import os
+
+    return not os.environ.get("COPILOT_EXTENSIONS_CONTEXT") and reconcile.install_footprint() == "new"
+
+
 def _inventory_scoped() -> dict[str, Any]:
     from .project_update_controller import delegation_capability
     from .update_driver_cli import (
@@ -146,7 +245,7 @@ def _inventory_scoped() -> dict[str, Any]:
     for name in sorted(names):
         target = targets.get(name)
         repo_ctx = (
-            update_runtime._invocation_update_context()
+            _self_repo_context(targets)
             if name == reconcile.SELF_PLUGIN
             else (target.context if target is not None else None)
         )
@@ -157,7 +256,23 @@ def _inventory_scoped() -> dict[str, Any]:
             "running": "unknown", "source": f"{name}@{reconcile.MARKETPLACE}",
             "kind": "unknown", "updatable": False, "limitation": "",
         }
-        if payload is None:
+        app_info = _installed_application_inventory(name, fallback_payload=payload)
+        if app_info is not None:
+            app_ver, app_scope = app_info
+            row.update(
+                installed=True, payload=app_ver, selected=app_ver, kind=app_scope,
+                running=reconcile.runtime_running_version(
+                    name, root=reconcile._home() / ".copilot-extensions" / "apps" / name,
+                ) or "unknown / not observed",
+                source=f"{name}@{reconcile.MARKETPLACE}; application-footprint",
+            )
+            selected_target = _target(name, targets)
+            if selected_target is not None and selected_target.required:
+                row["updatable"] = True
+                _populate_installed_app_profile(name, app_ver, payload, application_profiles)
+            else:
+                row["limitation"] = "Not enabled; enable through configuration before updating its runtime"
+        elif payload is None:
             row["limitation"] = "Payload missing; use setup/enablement before updating"
         else:
             row["payload"] = "unknown"
@@ -185,12 +300,18 @@ def _inventory_scoped() -> dict[str, Any]:
                 selected_target = _target(name, targets)
                 if selected_target is None or (not selected_target.required and scope != "none"):
                     raise ValueError("Not enabled; enable through configuration before updating its runtime")
-                # Inventory reports support, not runtime readiness. Updates
-                # revalidate the selected footprint before and after acquisition.
-                plan = target_plan(name, selected_target, check_footprint=False)
-                if not _can_update_payload(plan):
-                    raise ValueError(plan.status)
-                row["updatable"] = True
+                # On the new application footprint, prepared applications replace legacy
+                # plugin scripts/install.{sh,ps1}, so a guidance-only local checkout with
+                # an installable scope is updatable without legacy installer files.
+                if scope != "none" and _is_new_application_footprint():
+                    row["updatable"] = True
+                else:
+                    # Inventory reports support, not runtime readiness. Updates
+                    # revalidate the selected footprint before and after acquisition.
+                    plan = target_plan(name, selected_target, check_footprint=False)
+                    if not _can_update_payload(plan):
+                        raise ValueError(plan.status)
+                    row["updatable"] = True
                 if scope != "none" and (
                     name == "agent-containers"
                     or (payload / "runtime-source-target.json").exists()
