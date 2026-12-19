@@ -24,6 +24,9 @@ from .agent_registry import AgentResolver
 from .client import BridgeClient, BridgeClientError, BridgeConnectionError, SseStream
 from .protocol import REMOTE_OPERATIONS_PROTOCOL_VERSION
 from .remote_errors import RemoteBridgeError
+from .remote_acp_interactive import (
+    OPERATIONS as _REMOTE_ACP_OPERATIONS, RemoteAcpInteractiveMixin, handle_remote_acp_operation,
+)
 from .remote_observation import RemoteObservationMixin
 from .remote_native_prompt import RemoteNativePromptMixin, submit_native
 from .remote_live_prompt import RemoteExactLivePromptMixin, submit_exact_live
@@ -241,23 +244,12 @@ def _next_sse(stream: SseStream) -> object:
 class CarrierRequestRouter:
     """Remote endpoint router that proxies only the reviewed Bridge operations."""
 
-    _OPERATIONS = frozenset(
-        {
-            "live_session.send",
-            "session.create",
-            "session.end",
-            "session.status",
-            "session.stop",
-            "live_session.resolve",
-            "session.events",
-            "session.events.ack",
-            "host.status",
-            "bridge.inventory",
-            "bridge.result_snapshot",
-            "session.native_prompt",
-            "live_session.exact_prompt",
-        }
-    )
+    _OPERATIONS = frozenset({
+        "live_session.send", "session.create", "session.end", "session.status",
+        "session.stop", "live_session.resolve", "session.events", "session.events.ack",
+        "host.status", "bridge.inventory", "bridge.result_snapshot",
+        "session.native_prompt", "live_session.exact_prompt",
+    }) | _REMOTE_ACP_OPERATIONS
 
     def __init__(
         self,
@@ -363,6 +355,8 @@ class CarrierRequestRouter:
     ) -> Envelope | AsyncIterator[Envelope]:
         try:
             operation, payload = self._validate_request(envelope)
+            if operation in _REMOTE_ACP_OPERATIONS:
+                return await handle_remote_acp_operation(envelope, operation, payload, self._client)
             if operation == "live_session.exact_prompt":
                 result = await submit_exact_live(payload, self._client)
                 return Envelope(EnvelopeType.RESPONSE, payload={"result": result})
@@ -786,7 +780,9 @@ class RemoteEventSubscription:
             await self.lease.release()
 
 
-class RemoteOperationService(RemoteObservationMixin, RemoteNativePromptMixin, RemoteExactLivePromptMixin):
+class RemoteOperationService(
+    RemoteObservationMixin, RemoteNativePromptMixin, RemoteExactLivePromptMixin, RemoteAcpInteractiveMixin
+):
     """Local daemon owner for authenticated remote Bridge operations."""
 
     def __init__(

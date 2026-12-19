@@ -54,6 +54,7 @@ from ..placement_admission import CAPABILITY as PLACEMENT_ADMISSION_CAPABILITY
 from ..live_message_inspection import (
     LIVE_MESSAGE_INSPECTION_CAPABILITY, LIVE_MESSAGE_INSPECTION_CAPABILITY_VERSION,
 )
+from ..remote_acp_interactive import HTTP_CAPABILITY as REMOTE_ACP_INTERACTIVE_CAPABILITY
 
 router = APIRouter()
 
@@ -130,6 +131,7 @@ async def health(request: Request, probe: str | None = None) -> dict[str, Any]:
             "remote_native_result": 1,
             "remote_native_prompt": 1,
             "remote_exact_live_prompt": 1,
+            REMOTE_ACP_INTERACTIVE_CAPABILITY: 1,
             "worktree_metadata_hydration": 2,
             WORKTREE_EXACT_RESUME_CAPABILITY: 1,
             managed_stop_state.READ_CAPABILITY: 1,
