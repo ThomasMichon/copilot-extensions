@@ -71,6 +71,8 @@ def select(
         return "explicit", bootstrap_harness.repository_remote(explicit)[1]
     if onedrive is None or not harness_remote:
         return "absent", None
+    if bootstrap_harness._is_other_host_remote(harness_remote):
+        return "absent", None
     normalized = _portable_identity(harness_remote)
     path = _portable_file(onedrive, normalized)
     saved = _read_portable(path, normalized)

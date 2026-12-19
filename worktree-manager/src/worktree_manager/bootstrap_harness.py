@@ -62,6 +62,32 @@ def repository_remote(value: str) -> tuple[str, str]:
     return name, value
 
 
+def _is_other_host_remote(value: str) -> bool:
+    """True when *value* is a non-credential-bearing remote outside GitHub/Azure Repos HTTPS."""
+    if not isinstance(value, str) or not value or any(ch.isspace() or ord(ch) < 32 for ch in value):
+        return False
+    if "://" in value:
+        parsed = urlsplit(value)
+        host = (parsed.hostname or "").casefold()
+        if not host or parsed.password is not None or parsed.query or parsed.fragment or not parsed.path.strip("/"):
+            return False
+        if parsed.username is not None and parsed.scheme != "ssh":
+            return False
+        if parsed.scheme == "ssh":
+            return True
+        if host in {"github.com", "dev.azure.com"} or host.endswith(".visualstudio.com"):
+            return False
+        return parsed.scheme in {"https", "http", "git"}
+    if ":" in value and "@" in value.split(":", 1)[0]:
+        user_host, repo_path = value.split(":", 1)
+        user, host = user_host.rsplit("@", 1)
+        return (
+            bool(user) and ":" not in user and bool(host)
+            and bool(repo_path) and "?" not in repo_path and "#" not in repo_path
+        )
+    return False
+
+
 def _anchor(path: Path) -> Path:
     runtime_source_repository._ordinary(path)
     if not path.is_dir() or not Path(_git(path, "rev-parse", "--show-toplevel")).samefile(path):
@@ -499,6 +525,9 @@ def refresh_registrations(root: Path, srcroot: Path, repository: str | None) -> 
         entry = rows.get(name)
         remote = entry.get("remote") if isinstance(entry, dict) else None
         if remote:
+            if _is_other_host_remote(remote):
+                _anchor(anchor)
+                continue
             acquire_checkout(srcroot, anchor, repository_remote(remote)[1])
     return anchors[default]
 
