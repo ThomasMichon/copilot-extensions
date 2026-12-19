@@ -10,6 +10,61 @@ import yaml
 
 from . import config as cfg
 from . import output, paired_cleanup, paired_cleanup_state, tracking
+from .checkout_hydration_catalog import is_dehydrated
+
+
+def requires_joint_paired_cleanup(rec: tracking.WorktreeRecord) -> bool:
+    """True when *rec* is a non-anchor paired worktree that must use ``--paired``."""
+    return bool(
+        any((rec.pair_id, rec.pair_role, rec.pair_ref, rec.pair_kind))
+        and not (rec.pair_kind == "anchor" and rec.pair_role == "harness")
+    )
+
+
+def is_retired_paired_tombstone(rec: tracking.WorktreeRecord) -> bool:
+    """True for an absent finalized non-anchor paired tombstone.
+
+    Paired records retain ``status: finalized`` after retirement instead of
+    becoming ``archived``; unpaired ``cleanup`` can never remove a paired
+    record, so skipping already-gone paired tombstones avoids printing and
+    revalidating hundreds of historical ``(gone)`` entries.
+    """
+    if (
+        not requires_joint_paired_cleanup(rec)
+        or rec.status != "finalized"
+        or is_dehydrated(rec)
+        or not rec.worktree_path
+    ):
+        return False
+    try:
+        return not Path(rec.worktree_path).exists()
+    except OSError:
+        return False
+
+
+def unpaired_pair_skip_reason(rec: tracking.WorktreeRecord) -> str | None:
+    """Return an actionable skip reason for an extant paired worktree under unpaired cleanup."""
+    if not requires_joint_paired_cleanup(rec):
+        return None
+    pair_ref = rec.pair_claim_ref
+    if rec.pair_role == "knowledge":
+        if pair_ref is not None and pair_ref.project and pair_ref.worktree_id:
+            return (
+                f"paired checkout requires joint cleanup "
+                f"(Next step: run 'agent-worktrees --project {pair_ref.project} cleanup "
+                f"--worktree-id {pair_ref.worktree_id} --paired' or "
+                f"'agent-worktrees --project {pair_ref.project} cleanup --clean --paired')"
+            )
+        return (
+            "paired checkout requires joint cleanup "
+            "(Next step: run 'agent-worktrees --project <harness-repo> cleanup --clean --paired')"
+        )
+    return (
+        f"paired checkout requires joint cleanup "
+        f"(Next step: run 'agent-worktrees --project {rec.repo} cleanup "
+        f"--worktree-id {rec.worktree_id} --paired' or "
+        f"'agent-worktrees --project {rec.repo} cleanup --clean --paired')"
+    )
 
 
 def selected_worktree_ids(args: argparse.Namespace) -> list[str]:
