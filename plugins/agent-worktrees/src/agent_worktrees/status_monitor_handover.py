@@ -75,6 +75,7 @@ class MonitorHandover:
             table = routing.read_table(directory, strict=True) or {}
             if (
                 old is None or successor is None or old.pid != pid or successor.pid == pid
+                or successor.pid is None
                 or old.process_start_time != locks.process_start_time(pid)
                 or not successor.process_start_time
                 or locks.process_start_time(successor.pid) != successor.process_start_time
@@ -151,7 +152,7 @@ class MonitorHandover:
                 raw = previous
         endpoint = routing.Endpoint.from_dict(raw) if isinstance(raw, dict) else None
         successor_dead = False
-        if endpoint is not None and endpoint.pid != pid and endpoint.process_start_time is not None:
+        if endpoint is not None and endpoint.pid is not None and endpoint.pid != pid and endpoint.process_start_time is not None:
             try:
                 successor_dead = bool(process_exit.observe_original_exit(endpoint.pid, endpoint.process_start_time))
             except (OSError, ValueError, RuntimeError, NotImplementedError):

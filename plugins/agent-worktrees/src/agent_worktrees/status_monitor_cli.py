@@ -600,7 +600,7 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
             return result
         if action == HANDOFF_ACTION:
             with state_lock:
-                return cast(dict[str, Any], handover.accept(status_monitor_cutover.routing_dir(), os.getpid(), payload))
+                return handover.accept(status_monitor_cutover.routing_dir(), os.getpid(), payload)
         if action in {"agenda-read", "agenda-publish", "fleet-mirror-read", "fleet-mirror-apply", "terminal-control"}:
             return worktrees_runtime.agenda_handle(action, payload)
         if action in {OBSERVATION_READ_ACTION, OBSERVATION_HISTORY_ACTION}:
