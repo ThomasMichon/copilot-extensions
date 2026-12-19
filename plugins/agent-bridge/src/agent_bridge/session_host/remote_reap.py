@@ -25,7 +25,7 @@ _STOP_TIMEOUT = 20.0
 
 async def reap_far_side_host(rec: Any, endpoint: dict[str, Any]) -> bool:
     """Ask a recorded far-side Host to stop; whether its exit was confirmed."""
-    from .endpoints import ssh_config_from_endpoint
+    from .endpoints import enrich_endpoint_ssh_config, ssh_config_from_endpoint
     from .remote_stop import parse_stop_verdict, remote_stop_command
     from .ssh_destination import SshEndpointError, checked_remote_path
     from .ssh_endpoint import checked_mesh_endpoint, is_mesh_ssh
@@ -54,9 +54,9 @@ async def reap_far_side_host(rec: Any, endpoint: dict[str, Any]) -> bool:
                 "(malformed mesh endpoint)", rec.session_id,
             )
             return False
-    cfg = ssh_config_from_endpoint(endpoint)
     confirmed_dead = False
     try:
+        cfg = await enrich_endpoint_ssh_config(ssh_config_from_endpoint(endpoint), endpoint)
         # The far side asks this launch's own Host (authority session, nonce,
         # boot id and start time verified first) to terminate its tree, then
         # confirms the Host, its child and every member of its session are
