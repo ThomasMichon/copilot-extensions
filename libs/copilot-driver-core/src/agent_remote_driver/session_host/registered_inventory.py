@@ -190,18 +190,11 @@ def _is_v2_host_record(record: dict[str, str]) -> bool:
 
 
 def _v2_registration_files() -> list[Path]:
-    from agent_procutil.footprint import peer_state_path
-
     home = Path(os.path.realpath(os.path.expanduser("~")))
-    primary = peer_state_path("agent-bridge", "session-hosts", "v2", home=home)
-    legacy = home / ".agent-bridge" / "session-hosts" / "v2"  # footprint-path: allow host-registration-v2-protocol
-    files = list(_V2_HINTS.list_files(primary))
-    if legacy != primary:
-        seen = set(files)
-        for path in _V2_HINTS.list_files(legacy):
-            if path not in seen:
-                files.append(path)
-    return files
+    # The v2 Session Host writer still publishes under the protocol-defined
+    # profile path (~/.agent-bridge/session-hosts/v2) regardless of footprint.
+    v2_root = home / ".agent-bridge" / "session-hosts" / "v2"  # footprint-path: allow host-registration-v2-protocol
+    return list(_V2_HINTS.list_files(v2_root))
 
 
 def _candidate(record: dict[str, str]) -> bool:
