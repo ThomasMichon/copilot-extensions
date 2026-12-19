@@ -273,6 +273,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     enroll_cmd.add_argument("--no-wait", action="store_true")
     enroll_cmd.add_argument("--max-polls", type=int, default=30)
     enroll_cmd.add_argument("--dry-run", action="store_true")
+    from .komodo_reconcile_cli import register_komodo_reconcile_cli
+    from .vault_token_fetch import register_vault_token_fetch_cli
+
+    register_komodo_reconcile_cli(commands)
+    register_vault_token_fetch_cli(commands)
     inspection = commands.add_parser("inspect", help="Inspect explicit release snapshots; never probe or install")
     inspection.add_argument("--release", type=Path, required=True)
     inspection.add_argument("--observation", type=Path, help="Explicit installation observation; absent means unknown")
@@ -477,6 +482,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         from .gateway_ssh import role_cli as gateway_role_cli
 
         return gateway_role_cli.run_cli(args)
+    if args.command == "vault-token-fetch":
+        from .vault_token_fetch import run_vault_token_fetch_cli
+
+        return run_vault_token_fetch_cli(args)
     if args.command == "credential":
         from .gateway_contract import ForgeScope, GatewayError, encode, parse, require
 
@@ -878,6 +887,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 max_polls=args.max_polls,
                 dry_run=args.dry_run,
             )
+        elif args.command in ("komodo-reconcile", "render-reconcile-timer"):
+            from .komodo_reconcile_cli import run_komodo_reconcile_cli
+
+            result = run_komodo_reconcile_cli(args)
         elif args.command == "design":
             from .loadouts import design_loadout
 
@@ -913,6 +926,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         "init-gateway",
         "render-worker-periphery",
         "enroll-komodo-server",
+        "komodo-reconcile",
+        "render-reconcile-timer",
     ):
         return 0
     if args.command == "admit-manifest":
