@@ -78,13 +78,18 @@ def _is_other_host_remote(value: str) -> bool:
         if host in {"github.com", "dev.azure.com"} or host.endswith(".visualstudio.com"):
             return False
         return parsed.scheme in {"https", "http", "git"}
-    if ":" in value and "@" in value.split(":", 1)[0]:
+    if ":" in value:
         user_host, repo_path = value.split(":", 1)
-        user, host = user_host.rsplit("@", 1)
-        return (
-            bool(user) and ":" not in user and bool(host)
-            and bool(repo_path) and "?" not in repo_path and "#" not in repo_path
-        )
+        if not repo_path or "\\" in repo_path or "?" in repo_path or "#" in repo_path:
+            return False
+        if "@" in user_host:
+            user, host = user_host.rsplit("@", 1)
+            if not user or ":" in user or "@" in user:
+                return False
+        else:
+            host = user_host
+        # Exclude single-letter Windows drive prefixes (e.g. C:/repo) and require a valid hostname.
+        return len(host) > 1 and bool(re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?", host))
     return False
 
 

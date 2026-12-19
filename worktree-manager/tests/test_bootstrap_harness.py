@@ -181,6 +181,7 @@ def test_reconcile_migrated_receipt_refuses_ambiguous_projects_and_preserves_cor
     "https://git.example.com/org/secondary-project.git",
     "ssh://git@git.example.com/org/secondary-project.git",
     "git@git.example.com:org/secondary-project.git",
+    "git.example.com:org/secondary-project.git",
 ])
 def test_refresh_registrations_and_pairing_preserve_local_checkouts_with_other_host_remotes(
     tmp_path: Path, secondary_remote: str,
@@ -237,6 +238,15 @@ def test_refresh_registrations_and_pairing_preserve_local_checkouts_with_other_h
         None,
         onedrive,
     ) == ("absent", None)
+    # remember_bound skips portable persistence cleanly for other-host harness remotes.
+    bootstrap_pairing.remember_bound(
+        root / "repos" / "secondary-project" / "config.yaml",
+        secondary_remote,
+        "https://github.com/example/knowledge",
+        onedrive,
+        registered_knowledge=secondary,
+    )
+    assert not (onedrive / "Apps").exists()
 
 
 @pytest.mark.parametrize("bad_remote", [
