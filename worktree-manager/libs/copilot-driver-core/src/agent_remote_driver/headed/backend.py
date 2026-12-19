@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+from pathlib import Path
 import secrets
-from typing import Callable, Protocol
+from typing import Any, Callable, Protocol
 
 from agent_procutil.daemon_instances import admit_daemon_instance
+from agent_procutil.daemon_observation import publish_file_observation
 
 
 def _invalid_constant(_value: str) -> None:
@@ -62,7 +65,7 @@ class _AuthStopReader(asyncio.StreamReader):
         super().__init__(limit=1_000_000)
         self._retiring = retiring
 
-    def set_exception(self, exc: BaseException) -> None:
+    def set_exception(self, exc: Exception) -> None:
         if isinstance(exc, ConnectionResetError) and self._retiring():
             # Owned Windows retirement resets TCP; retain buffered records for normal draining.
             self.feed_eof()
@@ -74,7 +77,7 @@ class HeadedBackend:
     def __init__(
         self, owner: NativeOwner, *, session_id: str, nonce: str,
         startup_prompt: str | None = None,
-        auth_wait=None,
+        auth_wait: Any = None,
     ) -> None:
         if (
             not isinstance(session_id, str) or not 1 <= len(session_id) <= 256
@@ -88,7 +91,7 @@ class HeadedBackend:
             raise ValueError("The original native startup prompt must be text")
         self._startup_prompt = startup_prompt
         self._auth_wait = auth_wait
-        self.auth_snapshot: dict | None = None
+        self.auth_snapshot: dict[str, Any] | None = None
         self._auth_frozen = asyncio.Event()
         self._stream_closed = asyncio.Event()
         self._stream_clean = False
@@ -101,9 +104,9 @@ class HeadedBackend:
         self.native_pid: int | None = None
         self._writer: asyncio.StreamWriter | None = None
         self._server: asyncio.Server | None = None
-        self._connections: dict[asyncio.Task, asyncio.StreamWriter] = {}
-        self._monitor: asyncio.Task | None = None
-        self._guard = None
+        self._connections: dict[asyncio.Task[Any], asyncio.StreamWriter] = {}
+        self._monitor: asyncio.Task[Any] | None = None
+        self._guard: Any = None
         self._closed = False
         self._admitted = False
 
@@ -139,7 +142,7 @@ class HeadedBackend:
             raise ConnectionError("The launch-bound native SDK backend is unavailable")
         await writer.drain()
 
-    def declaration(self) -> dict:
+    def declaration(self) -> dict[str, Any]:
         if self._server is None:
             raise RuntimeError("The headed backend is not listening")
         return {
@@ -194,7 +197,7 @@ class HeadedBackend:
                     self._accept, "127.0.0.1", 0, limit=1_000_000,
                 )
             else:
-                def protocol():
+                def protocol() -> asyncio.StreamReaderProtocol:
                     reader = _AuthStopReader(lambda: self.auth_retiring)
                     return asyncio.StreamReaderProtocol(reader, self._accept)
 
@@ -206,6 +209,12 @@ class HeadedBackend:
         except BaseException:
             guard.close()
             raise
+
+    def publish_state_file(self, path: str | os.PathLike[str]) -> None:
+        """Publish the headed state locator through this backend's daemon registration."""
+        if self._guard is None:
+            raise RuntimeError("Headed backend is not admitted")
+        publish_file_observation(self._guard.receipt, "session_host_state", Path(path))
 
     def _accept(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         if self._closed or len(self._connections) >= 4:

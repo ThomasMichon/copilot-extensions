@@ -56,6 +56,8 @@ class ScheduledTaskSnapshot:
     run_level: str | None = None
     observed_user: str | None = None
     observed_computer: str | None = None
+    observed_user_sid: str | None = None
+    principal_sid: str | None = None
     user_id: str | None = None
     start_boundary: str | None = None
     end_boundary: str | None = None

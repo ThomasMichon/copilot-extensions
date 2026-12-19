@@ -210,6 +210,63 @@ async def health(request: Request, probe: str | None = None) -> dict[str, Any]:
     # never judged "clean" while live hosts it must preserve go unaccounted for.
     if mgr is not None and hasattr(mgr, "live_host_count"):
         body["live_host_count"] = mgr.live_host_count
+    inventory_diagnostics: list[str] = []
+    observed_hosts_count = 0
+    unattributed_hosts_count = 0
+    host_source_evidence: dict[str, Any] = {"availability": "unknown", "reason": None}
+    local_worktrees_summary: dict[str, Any] | None = None
+    try:
+        from ..session_host.registered_inventory import cached_registered_hosts
+
+        observed_hosts, host_source_evidence = cached_registered_hosts(request.app.state)
+        observed_hosts_count = len(observed_hosts)
+        unattributed_hosts_count = sum(
+            1
+            for item in observed_hosts
+            if isinstance(item, dict)
+            and isinstance(item.get("registration"), dict)
+            and not item["registration"].get("session_id")
+        )
+        if host_source_evidence.get("availability") != "available":
+            reason = host_source_evidence.get("reason") or host_source_evidence.get("availability") or "unavailable"
+            inventory_diagnostics.append(f"standalone_session_host:{reason}")
+        if unattributed_hosts_count > 0:
+            inventory_diagnostics.append(f"unattributed_session_hosts:{unattributed_hosts_count}")
+    except Exception:  # noqa: BLE001 -- health probe never crashes on optional observation error
+        host_source_evidence = {"availability": "unavailable", "reason": "observation_error"}
+        inventory_diagnostics.append("standalone_session_host:observation_error")
+    if getattr(request.app.state, "worktree_discovery_cache", None) is not None:
+        try:
+            from ..bridge_observations import cached_local_worktrees
+
+            local_wt = cached_local_worktrees(request, warm=False)
+            disc = local_wt.get("discovery") if isinstance(local_wt, dict) else None
+            if isinstance(disc, dict):
+                local_worktrees_summary = {
+                    "completeness": disc.get("completeness"),
+                    "freshness": disc.get("freshness"),
+                    "diagnostic": disc.get("diagnostic"),
+                }
+                if disc.get("completeness") != "complete" or disc.get("diagnostic"):
+                    diag = disc.get("diagnostic") or f"completeness_{disc.get('completeness') or 'unknown'}"
+                    inventory_diagnostics.append(f"local_worktrees:{diag}")
+        except Exception:  # noqa: BLE001 -- health probe stays resilient
+            inventory_diagnostics.append("local_worktrees:observation_error")
+    elif getattr(getattr(request.app.state, "resolver", None), "repository_inventory_unavailable", False):
+        local_worktrees_summary = {
+            "completeness": "incomplete",
+            "freshness": "unknown",
+            "diagnostic": "repository_inventory_unavailable",
+        }
+        inventory_diagnostics.append("local_worktrees:repository_inventory_unavailable")
+    body["inventory_health"] = {
+        "status": "degraded" if inventory_diagnostics else "ok",
+        "observed_session_host_count": observed_hosts_count,
+        "unattributed_host_count": unattributed_hosts_count,
+        "standalone_session_host": host_source_evidence,
+        **({"local_worktrees": local_worktrees_summary} if local_worktrees_summary is not None else {}),
+        "diagnostics": inventory_diagnostics,
+    }
     resolver = getattr(request.app.state, "resolver", None)
     if resolver is not None:
         errors = getattr(resolver, "topology_errors", [])
