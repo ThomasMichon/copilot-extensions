@@ -3,5 +3,7 @@ description: 'Manage pull requests through the repository owner'
 alwaysApply: true
 ---
 
-PATH: `agent-pull-requests` creates, updates and tracks PRs (`status`, `wait`, `checks`). Follow the target's review and merge policy; see `pull-requests`.
+Prefer `agent-pull-requests` on PATH for Git PRs. Run from the source worktree root; confirm the tracked PR matches your branch. Use `agent-pull-requests --help` and `<verb> --help`; see `pull-requests` for the loop.
+Check repository instructions and `agent-worktrees get pr-profile`. For live policy use `agent-pull-requests research --worktrees-command <path-to-agent-worktrees> --json` where supported. `create --title "..." --body-file <path>` opens review; `push` revises it. Preserve attribution. `status --json` is a snapshot; `threads`, `diff`, `checks` inspect evidence. Only assigned reviewers use `review`.
+Own your side through verified merge or accepted transfer. Before idle arm a notifying `wait --since <cursor> --until any --timeout <seconds> --json` or verify supervisor wake. Capture `cursor` before checking live state; re-arm from handled events. Respect checks and holds. `merge` signals consent on consent-gated repos; `merge --now` is for authorized direct merge, never a human-only gate.
 In the already-disclosed session folder, use `instructions/agent-pull-requests/session-guidance.instructions.md` if present; otherwise `.local/bin/agent-pull-requests` there or PATH.

@@ -3,5 +3,5 @@ description: 'Find session history and digest tools'
 alwaysApply: true
 ---
 
-PATH: `agent-logger` inspects logging and history. Digest: `collate-session`, `read-session-digest`; briefing: `ramp-up-session`; log: `prepare-session-log`; sync: `session-sync`.
-In the already-disclosed session folder, use `instructions/agent-logger/session-guidance.instructions.md` if present; otherwise `.local/bin/agent-logger` there or PATH.
+Prefer `agent-logger` on PATH for session history. Digest: `collate-session`, `read-session-digest`; briefing: `ramp-up-session`; log: `prepare-session-log`; sync: `session-sync`. Diagnose: `agent-logger doctor --json`.
+In the already-disclosed session folder use `instructions/agent-logger/session-guidance.instructions.md` if present; fallback `.local/bin/agent-logger` or PATH.

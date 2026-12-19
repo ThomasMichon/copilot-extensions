@@ -3,5 +3,5 @@ description: 'Discover machines and communicate with live sessions'
 alwaysApply: true
 ---
 
-PATH: `agent-bridge` lists machines and persistent sessions (`machines`, `list --fleet --json`); `show`, `send` and `read` address an exact session. Check coverage before inferring absence.
-In the already-disclosed session folder, use `instructions/agent-bridge/session-guidance.instructions.md` if present; otherwise `.local/bin/agent-bridge` there or PATH.
+Prefer `agent-bridge` on PATH for live peers: `machines`, `list --fleet --json`, then `show`, `send` or `read` by exact session ID. Check coverage before inferring absence; use `agent-bridge-troubleshooting` on transport errors.
+In the already-disclosed session folder use `instructions/agent-bridge/session-guidance.instructions.md` if present; fallback `.local/bin/agent-bridge` or PATH.

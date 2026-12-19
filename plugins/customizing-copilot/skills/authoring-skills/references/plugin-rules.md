@@ -57,10 +57,14 @@ absence is acceptable.
 ## House conventions
 
 Each marketplace plugin needs a short, always-on discovery line that works
-when enabled alone. Reuse an existing rule ID where possible. Name the
-expected PATH command(s) in backticks and their purpose, or a shipped skill
-for a plugin without a CLI. Distinguish optional installations from available
-commands. Discovery implies neither an installed runtime nor permission.
+when enabled alone. Reuse an existing rule ID where possible. Say what the
+plugin adds, when to **prefer** it and how to start. Name the expected PATH
+command in backticks with a useful verb, or route the task to a shipped
+skill or extension tool. For example: Prefer `agent-index` on PATH for indexed
+search; check coverage with `status`, then `search` and verify hits at source. Keep
+that cue in the owning plugin, not a consumer catalog or a sibling plugin.
+Distinguish optional installations from available commands. Discovery
+implies neither an installed runtime nor permission.
 Use `--help` and task-time skills for procedures; retain applicable session
 bindings and immediate safety boundaries. The suite's rule-source budget
 is 30 KiB including frontmatter, counted as UTF-8 with LF line endings.

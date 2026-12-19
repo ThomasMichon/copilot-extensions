@@ -3,4 +3,4 @@ description: 'Discover vision authoring'
 alwaysApply: true
 ---
 
-Skills: `envisioning` describes intended behavior; `backporting-visions` derives it from existing systems.
+Prefer the owning vision for intended behavior and scenarios. Use `envisioning` to author or revise intent, `backporting-visions` to derive it from existing systems. Track delivery in efforts.

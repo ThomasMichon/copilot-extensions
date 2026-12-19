@@ -3,4 +3,4 @@ description: 'Discover WSL setup and recovery'
 alwaysApply: true
 ---
 
-Skills: `setting-up-wsl` for installation, `splitting-wsl-storage` for placement, `troubleshooting-wsl-networking` for connectivity.
+Prefer `setting-up-wsl` for WSL installation, `splitting-wsl-storage` for placement and `troubleshooting-wsl-networking` for connectivity. Check host and distro before changes.

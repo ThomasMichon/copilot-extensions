@@ -3,4 +3,4 @@ description: 'Author and review Copilot customizations'
 alwaysApply: true
 ---
 
-[owner: customizing-copilot] Use `authoring-skills`, `defining-subagents`, `installing-plugins` or `reviewing-customizations`. Rules for policy, skills for tasks, CLI reads for current facts, writers for necessary launch evidence. No plugin copies; keep repo safety gates. Resolve assets from the skill directory, not hook variables.
+[owner: customizing-copilot] Prefer `authoring-skills`, `defining-subagents`, `installing-plugins` or `reviewing-customizations` for harness changes. Use rules for policy, skills for tasks, CLI reads for facts, writers for necessary launch evidence. No plugin copies; keep repo safety gates. Resolve assets from the skill directory, not hook variables.

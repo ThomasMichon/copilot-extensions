@@ -37,6 +37,8 @@ def test_each_enabled_plugin_advertises_its_own_entrypoint(plugin: dict[str, str
         if "alwaysApply: true" in header.splitlines():
             bodies.append(body)
     assert bodies, f"No always-on guidance for {plugin['name']}"
+    bodies = [body for body in bodies if re.search(r"\bprefer\b", body, re.IGNORECASE)]
+    assert bodies, f"No guidance on when to prefer {plugin['name']}"
     invocation = root / "payload-invocation.json"
     scripts: list[str] = []
     if invocation.is_file():
@@ -64,9 +66,19 @@ def test_each_enabled_plugin_advertises_its_own_entrypoint(plugin: dict[str, str
 def test_suite_discovery_keeps_distinct_routes_and_a_bounded_footprint() -> None:
     for plugin, hints in {
         "agent-worktrees": ("related list", "related resolve", "get execution-identity"),
-        "agent-machines": ("agent-machines plan",),
+        "agent-pull-requests": (
+            "research --worktrees-command", "create --title", "status --json", "wait --since", "merge --now",
+        ),
+        "agent-machines": ("agent-machines plan", "doctor"),
         "agent-bridge": ("machines", "list --fleet", "send"),
         "agent-dispatch": ("tasks", "card show"),
+        "agent-codespaces": ("list", "status"),
+        "agent-containers": ("leases",),
+        "agent-index": ("status", "search"),
+        "agent-logger": ("read-session-digest", "doctor"),
+        "agent-mcp": ("status", "diagnose"),
+        "agent-ssh": ("session-snapshot", "doctor"),
+        "agent-vault": ("which", "curl --"),
     }.items():
         pointer = checker.PLUGINS_DIR / plugin / "rules" / "session-guidance.mdc"
         body = pointer.read_text(encoding="utf-8").split("\n---\n", 1)[1]
