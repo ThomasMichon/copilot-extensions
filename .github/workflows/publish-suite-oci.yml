@@ -101,9 +101,10 @@ jobs:
 
           SKIP_PUBLISH="false"
           if [ "$EVENT_NAME" = "workflow_run" ]; then
-            LAST_PUBLISHED_SHA="$(gh api "repos/${REPO}/releases?per_page=10" --jq '[.[] | select((.tag_name | startswith("suite-oci-")) and (.draft | not))][0].target_commitish // ""' 2>/dev/null || true)"
-            if [ -n "$LAST_PUBLISHED_SHA" ] && [ "$LAST_PUBLISHED_SHA" = "$COMMIT" ]; then
-              echo "::notice::Main commit ${COMMIT} already has a published suite-oci release; skipping."
+            EXACT_MATCH="$(gh api --paginate "repos/${REPO}/releases?per_page=100" --jq ".[] | select((.tag_name | startswith(\"suite-oci-\")) and (.draft | not) and .target_commitish == \"${COMMIT}\") | .tag_name" 2>/dev/null | head -n 1 || true)"
+            LAST_PUBLISHED_SHA="$(gh api --paginate "repos/${REPO}/releases?per_page=100" --jq '.[] | select((.tag_name | startswith("suite-oci-")) and (.draft | not)) | .target_commitish' 2>/dev/null | head -n 1 || true)"
+            if [ -n "$EXACT_MATCH" ]; then
+              echo "::notice::Main commit ${COMMIT} already has published suite release ${EXACT_MATCH}; skipping."
               SKIP_PUBLISH="true"
             elif [[ "$LAST_PUBLISHED_SHA" =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "${LAST_PUBLISHED_SHA}^{commit}" 2>/dev/null; then
               CHANGED="$(git diff --name-only "$LAST_PUBLISHED_SHA" "$COMMIT" -- \
