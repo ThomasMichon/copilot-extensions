@@ -165,6 +165,13 @@ def _multi_repository(name: str, contexts: tuple[Path, ...]) -> bool:
 def _prepared_application(source: PreparedRuntimeSource | None) -> Any | None:
     if source is None or source.application is None:
         return None
+    import os
+
+    if os.environ.get("COPILOT_EXTENSIONS_CONTEXT"):
+        return None
+    footprint_fn = getattr(reconcile, "install_footprint", None)
+    if callable(footprint_fn) and footprint_fn() != "new":
+        return None
     try:
         from .update_runtime_application import PreparedApplication
     except ImportError:

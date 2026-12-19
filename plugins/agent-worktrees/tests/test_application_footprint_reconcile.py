@@ -944,7 +944,7 @@ def test_installed_application_profile_queries_slot_python(
 
         return _fake_run
 
-    monkeypatch.setattr(update_runtime_target.subprocess, "run", _run_ok("base", []))
+    monkeypatch.setattr(subprocess, "run", _run_ok("base", []))
     base = update_runtime_target.installed_application_profile("agent-containers", app_root, slot_dir, {})
     assert base is not None and base["profile"] == "base" and base["extras"] == []
     assert seen_argv[-1][0] == str(expected_python)
@@ -952,13 +952,13 @@ def test_installed_application_profile_queries_slot_python(
     assert "_runtime_profile.application_profile" in seen_argv[-1][4]
     assert seen_argv[-1][5] == str(app_root)
 
-    monkeypatch.setattr(update_runtime_target.subprocess, "run", _run_ok("provider-exec", ["provider-exec"]))
+    monkeypatch.setattr(subprocess, "run", _run_ok("provider-exec", ["provider-exec"]))
     pe = update_runtime_target.installed_application_profile("agent-containers", app_root, slot_dir, {})
     assert pe is not None and pe["profile"] == "provider-exec" and pe["extras"] == ["provider-exec"]
 
     # Non-zero exit fails closed.
     monkeypatch.setattr(
-        update_runtime_target.subprocess,
+        subprocess,
         "run",
         lambda argv, **_kw: subprocess.CompletedProcess(argv, 2, stdout="", stderr="boom"),
     )
@@ -967,7 +967,7 @@ def test_installed_application_profile_queries_slot_python(
 
     # Malformed / invalid profile response fails closed.
     monkeypatch.setattr(
-        update_runtime_target.subprocess,
+        subprocess,
         "run",
         lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, stdout='{"bad": true}', stderr=""),
     )
