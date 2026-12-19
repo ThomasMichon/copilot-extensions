@@ -1176,7 +1176,7 @@ def test_install_callback_budgets_reach_actual_subprocess_boundary(
 def test_worktree_manager_declared_start_timeout_reaches_self_install_and_outer_budget(
     install_transaction: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import tomllib
+    tomllib = importlib.import_module("tomllib")
 
     repo_root = Path(__file__).resolve().parents[1]
     metadata = tomllib.loads((repo_root / "worktree-manager" / "pyproject.toml").read_text(encoding="utf-8"))

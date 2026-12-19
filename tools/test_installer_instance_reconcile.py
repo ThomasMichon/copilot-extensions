@@ -261,8 +261,10 @@ def test_windows_adapter_passes_execution_policy_bypass(
         calls.append(argv)
         return subprocess.CompletedProcess(argv, 0)
 
-    monkeypatch.setattr(adapter.os, "name", "nt")
-    monkeypatch.setitem(adapter.os.environ, "SystemRoot", str(tmp_path / "Windows"))
+    monkeypatch.setattr(
+        adapter, "os",
+        SimpleNamespace(name="nt", environ={**os.environ, "SystemRoot": str(tmp_path / "Windows")}),
+    )
     monkeypatch.setattr(adapter.subprocess, "run", execute)
     assert adapter.reconcile_installer_instances(
         ENGINE, registry_root=tmp_path / "registry", runtime_root=tmp_path / "installation",
