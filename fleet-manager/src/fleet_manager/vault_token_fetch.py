@@ -16,12 +16,14 @@ Flow:
 
 from __future__ import annotations
 
+import argparse
 import http.client
 import os
 import re
 import socket
 import ssl
 import stat
+import sys
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -507,3 +509,91 @@ def fetch_vault_forge_credential(
 def format_forge_credential_json(credential: Mapping[str, Any]) -> str:
     """Serialize a validated forge credential document to compact JSON."""
     return encode(dict(credential)).decode("utf-8")
+
+
+def register_vault_token_fetch_cli(commands: Any) -> None:
+    """Register the ``vault-token-fetch`` CLI subcommand."""
+    vtf_cmd = commands.add_parser(
+        "vault-token-fetch",
+        help="Acquire one short-lived forge credential via Gateway machine-key-v1 /token-fetch",
+    )
+    vtf_cmd.add_argument("--origin", default="https://fleet-gateway:8443")
+    vtf_cmd.add_argument("--prefix", default=DEFAULT_VAULT_PREFIX)
+    vtf_cmd.add_argument("--ca-file", type=Path)
+    vtf_cmd.add_argument("--key-file", type=Path, required=True)
+    vtf_cmd.add_argument("--principal", required=True)
+    vtf_cmd.add_argument("--resource", required=True)
+    vtf_cmd.add_argument("--recipient")
+    vtf_cmd.add_argument("--source")
+    vtf_cmd.add_argument("--account", required=True)
+    vtf_cmd.add_argument("--capability-file", type=Path)
+    vtf_cmd.add_argument("--binding")
+    vtf_cmd.add_argument(
+        "--controller-capability",
+        action="append",
+        help="Repeatable controller=capability_file for GatewayAccountFetch --binding mode",
+    )
+    vtf_cmd.add_argument("--installation-id", required=True)
+    vtf_cmd.add_argument("--repository", required=True)
+    vtf_cmd.add_argument("--host", default="github.com")
+    vtf_cmd.add_argument("--action", default="get-github-token")
+    vtf_cmd.add_argument("--provider", default="github")
+    vtf_cmd.add_argument("--api-base")
+    vtf_cmd.add_argument("--permission", default="observe")
+    vtf_cmd.add_argument("--authentication", default="bearer")
+    vtf_cmd.add_argument("--azure-resource")
+    vtf_cmd.add_argument("--azure-tenant")
+    vtf_cmd.add_argument("--connect-host")
+    vtf_cmd.add_argument("--connect-port", type=int)
+    vtf_cmd.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_SECONDS)
+    vtf_cmd.add_argument("--allow-unattested-ttl-seconds", type=int)
+
+
+def run_vault_token_fetch_cli(args: argparse.Namespace) -> int:
+    """Execute ``vault-token-fetch`` from parsed CLI args and emit JSON to a captured pipe."""
+    try:
+        if sys.stdout.isatty():
+            raise PlanError("captured-output-required")
+        ctrl_caps: dict[str, Path] | None = None
+        if args.controller_capability:
+            ctrl_caps = {}
+            for entry in args.controller_capability:
+                ctrl, sep, raw_p = entry.partition("=")
+                if not sep or not ctrl or not raw_p:
+                    raise PlanError("--controller-capability must use controller=path")
+                ctrl_caps[ctrl] = Path(raw_p)
+        cred = fetch_vault_forge_credential(
+            VaultTokenFetchRequest(
+                origin=args.origin,
+                prefix=args.prefix,
+                ca_file=args.ca_file,
+                key_file=args.key_file,
+                principal=args.principal,
+                resource=args.resource,
+                recipient=args.recipient,
+                source=args.source,
+                account=args.account,
+                capability_file=args.capability_file,
+                binding=args.binding,
+                controller_capabilities=ctrl_caps,
+                installation_id=args.installation_id,
+                repository=args.repository,
+                host=args.host,
+                action=args.action,
+                provider=args.provider,
+                api_base=args.api_base,
+                permission=args.permission,
+                authentication=args.authentication,
+                azure_resource=args.azure_resource,
+                azure_tenant=args.azure_tenant,
+                connect_host=args.connect_host,
+                connect_port=args.connect_port,
+                timeout=args.timeout,
+                allow_unattested_ttl_seconds=args.allow_unattested_ttl_seconds,
+            )
+        )
+        print(format_forge_credential_json(cred))
+    except PlanError as exc:
+        print(f"fleet-manager: {exc}", file=sys.stderr)
+        return 1
+    return 0
