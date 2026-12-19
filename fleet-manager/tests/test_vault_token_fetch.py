@@ -12,7 +12,6 @@ from pathlib import Path
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
-
 from fleet_manager.__main__ import main
 from fleet_manager.machine_identity import PROFILE as MACHINE_PROFILE
 from fleet_manager.machine_identity import (
@@ -152,9 +151,15 @@ def test_fetch_vault_forge_credential_azure_and_refusals(tmp_path: Path) -> None
             return 200, canonical({"nonce": nonce, "profile": MACHINE_PROFILE})
         doc = json.loads(body.decode("utf-8"))
         assert doc["action"] == "get-azure-token"
-        assert doc["resource"] == "499b84ac-1321-427f-aa17-267ca6975798"
-        assert doc["tenant"] == "tenant-guid-1"
-        return 200, canonical({"token": "ado_tok_value", "token_expires_at": now + 900})
+        assert "resource" not in doc and "tenant" not in doc
+        return 200, canonical(
+            {
+                "token": "ado_tok_value",
+                "token_expires_at": now + 900,
+                "resource": "499b84ac-1321-427f-aa17-267ca6975798",
+                "tenant": "tenant-guid-1",
+            }
+        )
 
     cred = fetch_vault_forge_credential(
         VaultTokenFetchRequest(
@@ -196,6 +201,28 @@ def test_fetch_vault_forge_credential_azure_and_refusals(tmp_path: Path) -> None
                 connect_host="10.0.0.9",
             ),
             exchange=fake_ado_exchange,
+        )
+
+    # Explicitly expired token expiry is refused rather than converted to +300s
+    with pytest.raises(PlanError, match="expired"):
+        fetch_vault_forge_credential(
+            VaultTokenFetchRequest(
+                origin="https://fleet-gateway:8443",
+                principal="fleet-pull-requests",
+                resource="cloud2-vault",
+                key_file=key_file,
+                source="s",
+                account="a",
+                capability_file=cap_file,
+                installation_id="v1",
+                repository="org/repo",
+            ),
+            exchange=lambda _o, m, _p, _h, _b: (
+                (200, canonical({"nonce": nonce, "profile": MACHINE_PROFILE}))
+                if m == "GET"
+                else (200, canonical({"token": "tok_expired", "expires_at": now - 10}))
+            ),
+            now_fn=lambda: now,
         )
 
     # HTTP 503 on token-fetch fails closed

@@ -8,7 +8,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-
 from fleet_manager.__main__ import main
 from fleet_manager.komodo_live_reconcile import (
     DEFAULT_SERVICE_MAP,
@@ -73,8 +72,15 @@ def _signed_release_pair(
 
 
 class _FakeKomodoAPI:
-    def __init__(self, initial_images: dict[str, str], *, deploy_success: bool = True) -> None:
+    def __init__(
+        self,
+        initial_images: dict[str, str],
+        *,
+        deploy_success: bool = True,
+        flags: dict[str, tuple[bool, bool]] | None = None,
+    ) -> None:
         self.images = dict(initial_images)
+        self.flags: dict[str, tuple[bool, bool]] = dict(flags or {})
         self.deploy_success = deploy_success
         self.calls: list[tuple[str, dict[str, Any]]] = []
         self._poll_count = 0
@@ -89,12 +95,20 @@ class _FakeKomodoAPI:
             return [{"name": name, "id": f"id-{name}"} for name in sorted(self.images)]
         if path == "/read/GetDeployment":
             dep_name = body["deployment"].removeprefix("id-")
-            return {"config": {"image": {"type": "Image", "params": {"image": self.images[dep_name]}}}}
+            auto_upd, poll_upd = self.flags.get(dep_name, (False, False))
+            return {
+                "config": {
+                    "image": {"type": "Image", "params": {"image": self.images[dep_name]}},
+                    "auto_update": auto_upd,
+                    "poll_for_updates": poll_upd,
+                }
+            }
         if path == "/write/UpdateDeployment":
             dep_name = body["id"].removeprefix("id-")
             assert body["config"]["auto_update"] is False
             assert body["config"]["poll_for_updates"] is False
             self.images[dep_name] = body["config"]["image"]["params"]["image"]
+            self.flags[dep_name] = (False, False)
             return {"ok": True}
         if path == "/execute/Deploy":
             return {"_id": {"$oid": f"upd-{body['deployment']}"}}
@@ -386,3 +400,124 @@ def test_render_and_write_reconcile_timer_units_and_cli(
         LiveKomodoClient("http://10.0.0.5:9120")
     assert parse_service_map(None) == DEFAULT_SERVICE_MAP
     assert parse_service_map(["services/pr=my-pr"]) == (("services/pr", "my-pr"),)
+
+    # Systemd ExecStart escapes % and quotes arguments safely
+    escaped_units = render_reconcile_timer_units(
+        ReconcileTimerSpec(
+            fleet_manager_bin="/usr/local/bin/fleet-manager",
+            pubkeys_path="/etc/fleet/pubkeys.json",
+            state_path="/var/lib/fleet/state.json",
+            history_path="/var/lib/fleet/history.jsonl",
+            releases_url="https://api.github.com/repos/example/repo%2Fname/releases?per_page=100",
+        )
+    )
+    assert "repo%%2Fname" in escaped_units["fleet-reconcile.service"]
+
+
+def test_reconcile_304_repairs_drift_enforces_auto_update_and_retries_failed_deploy(
+    tmp_path: Path,
+) -> None:
+    priv, _, pub_b64 = generate_ed25519_keypair()
+    rel_doc, lock_doc = _signed_release_pair(
+        release_id="suite-oci-v2026.12.19-eeee1111",
+        published_at=1_766_100_000,
+        digest_hex_char="e",
+        priv_bytes=priv,
+        pub_b64=pub_b64,
+    )
+    pubkeys_path = tmp_path / "pubkeys.json"
+    pubkeys_path.write_text(
+        json.dumps({"keys": {"suite-release-test-2026": pub_b64}}), encoding="utf-8"
+    )
+    state_path = tmp_path / "state.json"
+
+    def fake_get(url: str, etag: str | None) -> tuple[int, bytes, str | None]:
+        if "releases" in url:
+            if etag == '"e-drift"':
+                return 304, b"", etag
+            return (
+                200,
+                json.dumps(
+                    [
+                        {
+                            "tag_name": "suite-oci-v2026.12.19-eeee1111",
+                            "draft": False,
+                            "assets": [
+                                {
+                                    "name": "suite-release.json",
+                                    "browser_download_url": "https://example.invalid/rel.json",
+                                },
+                                {
+                                    "name": "suite-release.lock.json",
+                                    "browser_download_url": "https://example.invalid/lock.json",
+                                },
+                            ],
+                        }
+                    ]
+                ).encode("utf-8"),
+                '"e-drift"',
+            )
+        return (200, canonical(rel_doc), None) if url.endswith("rel.json") else (200, canonical(lock_doc), None)
+
+    target_dispatch = rel_doc["services"]["services/dispatch"]["image"]
+    # Initial deploy fails AFTER UpdateDeployment updates image -> pending_deployments retained
+    failing_api = _FakeKomodoAPI(
+        {"fleet-dispatch": "ghcr.io/example/old@sha256:" + "1" * 64},
+        deploy_success=False,
+    )
+    failing_client = LiveKomodoClient("http://127.0.0.1:9121", http_post=failing_api, sleep=lambda _: None)
+    with pytest.raises(PlanError, match="failed"):
+        reconcile_komodo_live(
+            pubkeys_path=pubkeys_path,
+            state_path=state_path,
+            komodo_url="http://127.0.0.1:9121",
+            admin_username="admin",
+            admin_password="secret",
+            http_get=fake_get,
+            komodo_client=failing_client,
+        )
+    # Next run gets 304 AND image already matches, yet retries Deploy because it is pending!
+    failing_api.deploy_success = True
+    res_retry = reconcile_komodo_live(
+        pubkeys_path=pubkeys_path,
+        state_path=state_path,
+        komodo_url="http://127.0.0.1:9121",
+        admin_username="admin",
+        admin_password="secret",
+        http_get=fake_get,
+        komodo_client=failing_client,
+    )
+    assert res_retry["status"] == "converged"
+    assert [c["deployment"] for c in res_retry["converged"]] == ["fleet-dispatch"]
+
+    # Drift with auto_update=True even when image matches is repaired on 304!
+    failing_api.images["fleet-dispatch"] = target_dispatch
+    failing_api.flags["fleet-dispatch"] = (True, False)
+    res_flags = reconcile_komodo_live(
+        pubkeys_path=pubkeys_path,
+        state_path=state_path,
+        komodo_url="http://127.0.0.1:9121",
+        admin_username="admin",
+        admin_password="secret",
+        http_get=fake_get,
+        komodo_client=failing_client,
+    )
+    assert res_flags["status"] == "converged"
+    assert failing_api.flags["fleet-dispatch"] == (False, False)
+
+    # Overlapping invocation refused by reconcile ownership lease
+    lease_path = state_path.with_name(f".{state_path.name}.reconcile.lease")
+    lease_path.write_text("pid=99999\n", encoding="utf-8")
+    try:
+        with pytest.raises(PlanError, match="lease"):
+            reconcile_komodo_live(
+                pubkeys_path=pubkeys_path,
+                state_path=state_path,
+                komodo_url="http://127.0.0.1:9121",
+                admin_username="admin",
+                admin_password="secret",
+                http_get=fake_get,
+                komodo_client=failing_client,
+            )
+    finally:
+        lease_path.unlink(missing_ok=True)

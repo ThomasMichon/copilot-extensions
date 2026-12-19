@@ -16,7 +16,8 @@ import subprocess
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -54,6 +55,45 @@ _TAG_PREFIX_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 HttpGetFn = Callable[[str, str | None], tuple[int, bytes, str | None]]
 HttpPostFn = Callable[[str, Mapping[str, Any], str | None], Any]
 SecretReaderFn = Callable[[str], str]
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse HTTP redirects so credentials and JWTs never leave the validated endpoint."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        raise PlanError(f"refused HTTP redirect ({code}) on authenticated Komodo request")
+
+
+def _systemd_escape_arg(token: str) -> str:
+    escaped = token.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
+    return f'"{escaped}"'
+
+
+@contextmanager
+def _reconcile_lease(state_path: Path) -> Iterator[None]:
+    """Acquire a non-blocking exclusive reconcile ownership lease for one state target."""
+    lease_path = state_path.with_name(f".{state_path.name}.reconcile.lease")
+    lease_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        fd = os.open(str(lease_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        raise PlanError("reconcile ownership lease is already held by another invocation") from None
+    except OSError:
+        raise PlanError("failed to acquire reconcile ownership lease") from None
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(f"pid={os.getpid()}\n")
+        yield
+    finally:
+        lease_path.unlink(missing_ok=True)
 
 
 def _validate_https_url(url: str, label: str) -> str:
@@ -223,12 +263,18 @@ class LiveKomodoClient:
             headers=headers,
             method="POST",
         )
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            _NoRedirectHandler(),
+        )
         try:
-            with urllib.request.urlopen(request, timeout=self._timeout) as response:
+            with opener.open(request, timeout=self._timeout) as response:
                 raw = response.read(MAX_BYTES + 1)
                 if len(raw) > MAX_BYTES:
                     raise PlanError("Komodo API response exceeded byte limit")
                 return json.loads(raw.decode("utf-8"))
+        except PlanError:
+            raise
         except urllib.error.HTTPError as exc:
             raise PlanError(f"Komodo API {path} failed with HTTP {exc.code}") from None
         except (OSError, urllib.error.URLError, UnicodeError, json.JSONDecodeError):
@@ -258,21 +304,27 @@ class LiveKomodoClient:
                     result[name] = dep_id
         return result
 
-    def get_deployment_image(self, deployment_id: str, jwt: str) -> str:
+    def get_deployment_state(self, deployment_id: str, jwt: str) -> tuple[str, bool, bool]:
+        """Return ``(current_image, auto_update, poll_for_updates)`` from GetDeployment."""
         full = self.post("/read/GetDeployment", {"deployment": deployment_id}, jwt=jwt)
         if not isinstance(full, dict):
             raise PlanError("Komodo GetDeployment returned invalid payload")
         config = full.get("config")
         if not isinstance(config, dict):
-            return ""
+            return "", False, False
         image_block = config.get("image")
-        if not isinstance(image_block, dict):
-            return ""
-        params = image_block.get("params")
-        if not isinstance(params, dict):
-            return ""
-        image = params.get("image")
-        return image if isinstance(image, str) else ""
+        image = ""
+        if isinstance(image_block, dict):
+            params = image_block.get("params")
+            if isinstance(params, dict) and isinstance(params.get("image"), str):
+                image = str(params["image"])
+        auto_update = bool(config.get("auto_update", False))
+        poll_for_updates = bool(config.get("poll_for_updates", False))
+        return image, auto_update, poll_for_updates
+
+    def get_deployment_image(self, deployment_id: str, jwt: str) -> str:
+        image, _, _ = self.get_deployment_state(deployment_id, jwt)
+        return image
 
     def update_deployment_image(self, deployment_id: str, image: str, jwt: str) -> None:
         self.post(
@@ -400,6 +452,28 @@ def _append_history(path: Path, entry: Mapping[str, Any]) -> None:
         raise PlanError("failed to append reconcile history log") from None
 
 
+def _cache_paths(state_path: Path) -> tuple[Path, Path]:
+    return (
+        state_path.with_name(f".{state_path.name}.cached-release.json"),
+        state_path.with_name(f".{state_path.name}.cached-lock.json"),
+    )
+
+
+def _load_cached_verified_release(
+    state_path: Path,
+    trusted_public_keys: Mapping[str, str],
+) -> VerifiedSuiteRelease | None:
+    rel_cache, lock_cache = _cache_paths(state_path)
+    if not rel_cache.is_file() or not lock_cache.is_file():
+        return None
+    try:
+        rel_doc = decode(rel_cache.read_bytes())
+        lock_doc = decode(lock_cache.read_bytes())
+        return resolve_locked_release(rel_doc, lock_doc, trusted_public_keys=trusted_public_keys)
+    except (OSError, PlanError):
+        return None
+
+
 def _fetch_verified_release(
     *,
     releases_url: str,
@@ -407,10 +481,10 @@ def _fetch_verified_release(
     previous_etag: str | None,
     trusted_public_keys: Mapping[str, str],
     http_get: HttpGetFn,
-) -> tuple[str, VerifiedSuiteRelease | None, str | None, str | None]:
+) -> tuple[str, VerifiedSuiteRelease | None, dict[str, Any] | None, dict[str, Any] | None, str | None, str | None]:
     status, body, new_etag = http_get(releases_url, previous_etag)
     if status == 304:
-        return "not_modified", None, previous_etag, None
+        return "not_modified", None, None, None, previous_etag, None
     if status != 200:
         raise PlanError(f"release listing returned unexpected HTTP {status}")
     try:
@@ -421,7 +495,7 @@ def _fetch_verified_release(
         releases_obj, tag_prefix=tag_prefix, etag=new_etag
     )
     if selection is None:
-        return "no_release", None, new_etag, None
+        return "no_release", None, None, None, new_etag, None
 
     rel_status, rel_bytes, _ = http_get(selection.release_asset_url, None)
     if rel_status != 200 or len(rel_bytes) > MAX_BYTES:
@@ -437,7 +511,8 @@ def _fetch_verified_release(
         lock_doc,
         trusted_public_keys=trusted_public_keys,
     )
-    return "verified", verified, selection.etag, selection.tag_name
+    assert isinstance(rel_doc, dict) and isinstance(lock_doc, dict)
+    return "verified", verified, rel_doc, lock_doc, selection.etag, selection.tag_name
 
 
 def reconcile_komodo_live(
@@ -463,125 +538,184 @@ def reconcile_komodo_live(
     _validate_https_url(releases_url, "releases_url")
     _validate_komodo_url(komodo_url)
     trusted_keys = load_trusted_public_keys(pubkeys_path)
-    state = _load_state(state_path)
     getter = default_http_get if http_get is None else http_get
 
-    fetch_status, verified, etag, tag_name = _fetch_verified_release(
-        releases_url=releases_url,
-        tag_prefix=tag_prefix,
-        previous_etag=state.get("etag") if isinstance(state.get("etag"), str) else None,
-        trusted_public_keys=trusted_keys,
-        http_get=getter,
-    )
-    if fetch_status == "not_modified":
-        return {
-            "status": "unchanged_etag",
-            "release_id": state.get("release_id"),
-            "suite_release_sha256": state.get("suite_release_sha256"),
-            "converged": [],
-            "unchanged": [],
-            "missing_deployments": [],
-            "dry_run": dry_run,
-        }
-    if fetch_status == "no_release" or verified is None:
-        return {
-            "status": "no_release",
-            "release_id": state.get("release_id"),
-            "suite_release_sha256": state.get("suite_release_sha256"),
-            "converged": [],
-            "unchanged": [],
-            "missing_deployments": [],
-            "dry_run": dry_run,
-        }
-
-    floor_raw = state.get("published_at", 0)
-    if type(floor_raw) is not int or floor_raw < 0:
-        raise PlanError("reconcile state published_at floor is invalid")
-    if verified.published_at < floor_raw:
-        raise PlanError(
-            f"refusing release downgrade: {verified.release_id} "
-            f"({verified.published_at}) < monotonic floor ({floor_raw})"
+    with _reconcile_lease(state_path):
+        state = _load_state(state_path)
+        prev_etag = state.get("etag") if isinstance(state.get("etag"), str) else None
+        fetch_status, verified, rel_doc, lock_doc, etag, tag_name = _fetch_verified_release(
+            releases_url=releases_url,
+            tag_prefix=tag_prefix,
+            previous_etag=prev_etag,
+            trusted_public_keys=trusted_keys,
+            http_get=getter,
         )
+        from_304_cache = False
+        if fetch_status == "not_modified":
+            cached = _load_cached_verified_release(state_path, trusted_keys)
+            if cached is not None:
+                verified = cached
+                from_304_cache = True
+                tag_name = state.get("tag_name") if isinstance(state.get("tag_name"), str) else None
+            else:
+                # No usable verified cache: refetch unconditionally to ensure convergence.
+                fetch_status, verified, rel_doc, lock_doc, etag, tag_name = _fetch_verified_release(
+                    releases_url=releases_url,
+                    tag_prefix=tag_prefix,
+                    previous_etag=None,
+                    trusted_public_keys=trusted_keys,
+                    http_get=getter,
+                )
 
-    reader = read_podman_secret if secret_reader is None else secret_reader
-    username = admin_username if admin_username is not None else reader(admin_username_secret)
-    password = admin_password if admin_password is not None else reader(admin_password_secret)
-    client = LiveKomodoClient(komodo_url) if komodo_client is None else komodo_client
-    jwt = client.login(username, password)
-    deployments = client.list_deployments(jwt)
-
-    converged: list[dict[str, str]] = []
-    unchanged: list[str] = []
-    missing_deployments: list[str] = []
-    for svc_ref, dep_name in service_map:
-        artifact = verified.service_for_ref(svc_ref)
-        if artifact is None:
-            raise PlanError(f"verified release does not declare service {svc_ref}")
-        if dep_name not in deployments:
-            missing_deployments.append(dep_name)
-            continue
-        dep_id = deployments[dep_name]
-        current_image = client.get_deployment_image(dep_id, jwt)
-        if current_image == artifact.image:
-            unchanged.append(dep_name)
-            continue
-        if not dry_run:
-            client.update_deployment_image(dep_id, artifact.image, jwt)
-            client.deploy_and_wait(dep_id, jwt)
-        converged.append(
-            {
-                "service_ref": svc_ref,
-                "deployment": dep_name,
-                "from": current_image,
-                "to": artifact.image,
+        if fetch_status == "no_release" or verified is None:
+            return {
+                "status": "no_release",
+                "release_id": state.get("release_id"),
+                "suite_release_sha256": state.get("suite_release_sha256"),
+                "converged": [],
+                "unchanged": [],
+                "missing_deployments": [],
+                "dry_run": dry_run,
             }
-        )
 
-    gateway_artifact = verified.service_for_ref("services/gateway")
-    checked_at = int(time.time()) if now_fn is None else int(now_fn())
-    if not dry_run:
-        new_state: dict[str, Any] = {
-            "schema": RECONCILE_STATE_SCHEMA,
-            "version": RECONCILE_STATE_VERSION,
-            "etag": etag,
+        floor_raw = state.get("published_at", 0)
+        if type(floor_raw) is not int or floor_raw < 0:
+            raise PlanError("reconcile state published_at floor is invalid")
+        if verified.published_at < floor_raw:
+            raise PlanError(
+                f"refusing release downgrade: {verified.release_id} "
+                f"({verified.published_at}) < monotonic floor ({floor_raw})"
+            )
+
+        if not dry_run and rel_doc is not None and lock_doc is not None:
+            rel_cache, lock_cache = _cache_paths(state_path)
+            _write_json_atomic(rel_cache, rel_doc)
+            _write_json_atomic(lock_cache, lock_doc)
+
+        reader = read_podman_secret if secret_reader is None else secret_reader
+        username = admin_username if admin_username is not None else reader(admin_username_secret)
+        password = admin_password if admin_password is not None else reader(admin_password_secret)
+        client = LiveKomodoClient(komodo_url) if komodo_client is None else komodo_client
+        jwt = client.login(username, password)
+        deployments = client.list_deployments(jwt)
+
+        raw_pending = state.get("pending_deployments")
+        pending: set[str] = (
+            {str(item) for item in raw_pending if isinstance(item, str)}
+            if isinstance(raw_pending, list)
+            else set()
+        )
+        gateway_artifact = verified.service_for_ref("services/gateway")
+
+        def _persist_state(
+            *,
+            checked_at: int,
+            converged_items: list[dict[str, str]],
+            pending_items: set[str],
+        ) -> None:
+            new_state: dict[str, Any] = {
+                "schema": RECONCILE_STATE_SCHEMA,
+                "version": RECONCILE_STATE_VERSION,
+                "etag": etag,
+                "tag_name": tag_name,
+                "release_id": verified.release_id,
+                "git_commit": verified.git_commit,
+                "suite_release_sha256": verified.document_sha256,
+                "published_at": verified.published_at,
+                "signer_key_id": verified.signer_key_id,
+                "last_checked_at": checked_at,
+                "last_converged": converged_items,
+                "pending_deployments": sorted(pending_items),
+                "gateway_release_image": (
+                    gateway_artifact.image if gateway_artifact is not None else None
+                ),
+            }
+            _write_json_atomic(state_path, new_state)
+
+        converged: list[dict[str, str]] = []
+        unchanged: list[str] = []
+        missing_deployments: list[str] = []
+        for svc_ref, dep_name in service_map:
+            artifact = verified.service_for_ref(svc_ref)
+            if artifact is None:
+                raise PlanError(f"verified release does not declare service {svc_ref}")
+            if dep_name not in deployments:
+                missing_deployments.append(dep_name)
+                continue
+            dep_id = deployments[dep_name]
+            current_image, auto_update, poll_for_updates = client.get_deployment_state(dep_id, jwt)
+            needs_config_update = (
+                current_image != artifact.image
+                or auto_update
+                or poll_for_updates
+            )
+            needs_deploy = needs_config_update or dep_name in pending
+            if not needs_deploy:
+                unchanged.append(dep_name)
+                continue
+            if not dry_run:
+                pending.add(dep_name)
+                _persist_state(
+                    checked_at=int(time.time()) if now_fn is None else int(now_fn()),
+                    converged_items=converged,
+                    pending_items=pending,
+                )
+                if needs_config_update:
+                    client.update_deployment_image(dep_id, artifact.image, jwt)
+                client.deploy_and_wait(dep_id, jwt)
+                pending.discard(dep_name)
+            converged.append(
+                {
+                    "service_ref": svc_ref,
+                    "deployment": dep_name,
+                    "from": current_image,
+                    "to": artifact.image,
+                }
+            )
+
+        checked_at = int(time.time()) if now_fn is None else int(now_fn())
+        if not dry_run:
+            _persist_state(
+                checked_at=checked_at,
+                converged_items=converged,
+                pending_items=pending,
+            )
+            if converged and history_path is not None:
+                _append_history(
+                    history_path,
+                    {
+                        "ts": checked_at,
+                        "release_id": verified.release_id,
+                        "suite_release_sha256": verified.document_sha256,
+                        "signer_key_id": verified.signer_key_id,
+                        "converged": converged,
+                    },
+                )
+
+        if dry_run:
+            status_str = "dry_run_ok"
+        elif converged:
+            status_str = "converged"
+        elif from_304_cache:
+            status_str = "unchanged_etag"
+        else:
+            status_str = "up_to_date"
+
+        return {
+            "status": status_str,
             "tag_name": tag_name,
             "release_id": verified.release_id,
-            "git_commit": verified.git_commit,
             "suite_release_sha256": verified.document_sha256,
             "published_at": verified.published_at,
             "signer_key_id": verified.signer_key_id,
-            "last_checked_at": checked_at,
-            "last_converged": converged,
+            "converged": converged,
+            "unchanged": unchanged,
+            "missing_deployments": missing_deployments,
             "gateway_release_image": (
                 gateway_artifact.image if gateway_artifact is not None else None
             ),
+            "dry_run": dry_run,
         }
-        _write_json_atomic(state_path, new_state)
-        if converged and history_path is not None:
-            _append_history(
-                history_path,
-                {
-                    "ts": checked_at,
-                    "release_id": verified.release_id,
-                    "suite_release_sha256": verified.document_sha256,
-                    "signer_key_id": verified.signer_key_id,
-                    "converged": converged,
-                },
-            )
-
-    return {
-        "status": "dry_run_ok" if dry_run else ("converged" if converged else "up_to_date"),
-        "tag_name": tag_name,
-        "release_id": verified.release_id,
-        "suite_release_sha256": verified.document_sha256,
-        "published_at": verified.published_at,
-        "signer_key_id": verified.signer_key_id,
-        "converged": converged,
-        "unchanged": unchanged,
-        "missing_deployments": missing_deployments,
-        "gateway_release_image": gateway_artifact.image if gateway_artifact is not None else None,
-        "dry_run": dry_run,
-    }
 
 
 @dataclass(frozen=True)
@@ -660,7 +794,7 @@ def render_reconcile_timer_units(spec: ReconcileTimerSpec) -> dict[str, str]:
             "",
             "[Service]",
             "Type=oneshot",
-            "ExecStart=" + " ".join(exec_parts),
+            "ExecStart=" + " ".join(_systemd_escape_arg(part) for part in exec_parts),
             "",
         ]
     )

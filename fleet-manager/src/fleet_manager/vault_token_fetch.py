@@ -355,8 +355,11 @@ def fetch_vault_forge_credential(
     if request.action == "get-azure-token":
         if not request.azure_resource or not request.azure_tenant:
             raise PlanError("get-azure-token requires --azure-resource and --azure-tenant")
-        payload_dict["resource"] = _validate_token_str(request.azure_resource, "azure_resource")
-        payload_dict["tenant"] = _validate_token_str(request.azure_tenant, "azure_tenant")
+        expected_azure_resource = _validate_token_str(request.azure_resource, "azure_resource")
+        expected_azure_tenant = _validate_token_str(request.azure_tenant, "azure_tenant")
+    else:
+        expected_azure_resource = None
+        expected_azure_tenant = None
     payload = canonical(payload_dict)
 
     target_path = f"{prefix}/token-fetch"
@@ -392,19 +395,30 @@ def fetch_vault_forge_credential(
     doc = decode(fetch_raw)
     if not isinstance(doc, dict):
         raise PlanError("gateway vault token-fetch returned non-object payload")
+    if request.action == "get-azure-token":
+        if doc.get("resource") != expected_azure_resource:
+            raise PlanError("gateway vault token-fetch Azure resource mismatch")
+        if doc.get("tenant") != expected_azure_tenant:
+            raise PlanError("gateway vault token-fetch Azure tenant mismatch")
     token = doc.get("token") if "token" in doc else doc.get("value")
     if not isinstance(token, str) or not 0 < len(token) <= 16384 or any(
         not 33 <= ord(ch) < 127 for ch in token
     ):
         raise PlanError("gateway vault token-fetch response missing valid token")
 
-    raw_exp = doc.get("expires_at")
-    if raw_exp is None:
-        raw_exp = doc.get("token_expires_at")
-    if type(raw_exp) is int and now < raw_exp < 10**12:
+    now_after = int(time.time()) if now_fn is None else int(now_fn())
+    has_exp = "expires_at" in doc or "token_expires_at" in doc
+    raw_exp = doc.get("expires_at") if "expires_at" in doc else doc.get("token_expires_at")
+    if request.action == "get-azure-token":
+        if type(raw_exp) is not int or not (now_after < raw_exp < 10**12):
+            raise PlanError("gateway vault token-fetch returned missing or expired Azure expiry")
+        expires_at = raw_exp
+    elif has_exp and raw_exp is not None:
+        if type(raw_exp) is not int or not (now_after < raw_exp < 10**12):
+            raise PlanError("gateway vault token-fetch returned invalid or expired token expiry")
         expires_at = raw_exp
     else:
-        expires_at = now + DEFAULT_TOKEN_TTL_SECONDS
+        expires_at = now_after + DEFAULT_TOKEN_TTL_SECONDS
 
     return {
         "schema": FORGE_CREDENTIAL_SCHEMA,
