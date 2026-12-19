@@ -1,0 +1,9 @@
+{
+  "comment": "Prefer live directory marketplace (settings.local.json / ~/.copilot-extensions/main-marketplace) over stale ~/.copilot/installed-plugins/ in agent-worktrees runtime planning so retired plugin runtimes never abort preflight",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

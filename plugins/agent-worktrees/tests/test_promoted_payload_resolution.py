@@ -2491,3 +2491,192 @@ def test_same_lineage_admits_leased_promoted_override_when_incumbent_dir_is_gone
             installer._deploy_project_binstub("demo")
 
 
+def test_live_main_marketplace_overrides_stale_installed_plugins_when_override_disabled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#2613: live directory marketplace (main-marketplace) beats stale installed-plugins on retired runtimes."""
+    from agent_worktrees._promoted_payload import (
+        effective_core_payload_dir,
+        find_installed_worktrees_plugin_dir,
+    )
+
+    home = tmp_path / "home"
+    copilot_home = home / ".copilot"
+    suite_root = home / ".copilot-extensions"
+    main_mp = suite_root / "main-marketplace"
+    monkeypatch.delenv(OVERRIDE_ENV, raising=False)
+    # worktree-manager update --runtime-sources propagates OVERRIDE_DISABLE_ENV="1" for standing main.
+    monkeypatch.setenv(OVERRIDE_DISABLE_ENV, "1")
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.setattr(reconcile, "_home", lambda: home)
+    monkeypatch.setattr(cfg, "copilot_home", lambda fallback_home=None: copilot_home)
+
+    # Stale installed-plugins cache still has runtimeScope="universal" on retired budget-guidance + removed-plugin.
+    _make_stale_installed_plugins(
+        copilot_home,
+        {
+            "agent-worktrees": "1.47.0-dev1",
+            "budget-guidance": "0.3.23-dev1",
+            "retired-plugin": "0.1.0-dev1",
+        },
+    )
+    # Live main-marketplace has budget-guidance 0.3.34-dev1 with NO runtimeScope and no retired-plugin.
+    for name, manifest in {
+        "agent-worktrees": {"version": "1.50.5-dev1", "runtimeScope": "universal"},
+        "budget-guidance": {"version": "0.3.34-dev1"},
+    }.items():
+        _write_json(main_mp / "plugins" / name / "plugin.json", {"name": name, **manifest})
+    _write_json(
+        main_mp / ".github" / "plugin" / "marketplace.json",
+        {
+            "name": "copilot-extensions",
+            "plugins": [
+                {"name": "agent-worktrees", "source": "./plugins/agent-worktrees"},
+                {"name": "budget-guidance", "source": "./plugins/budget-guidance"},
+            ],
+        },
+    )
+
+    worktree = tmp_path / "harness-wt"
+    _write_json(
+        worktree / ".github" / "copilot" / "settings.local.json",
+        {
+            "extraKnownMarketplaces": {
+                "copilot-extensions": {
+                    "source": {"source": "directory", "path": main_mp.as_posix()}
+                }
+            }
+        },
+    )
+    monkeypatch.setattr(update_auth_context, "_marketplace_context", lambda: worktree)
+
+    # 1. plan_registered inspects main-marketplace (payload-only, eligible=False), not stale installed-plugins.
+    bg_step = update_runtime_plan.plan_registered(
+        "budget-guidance", "linux", force=False, gate_context=worktree,
+    )
+    assert bg_step.eligible is False
+    assert bg_step.status == "payload-only"
+    assert bg_step.payload == (main_mp / "plugins" / "budget-guidance").resolve()
+
+    # 2. A plugin removed from main-marketplace is skipped non-blockingly without reviving stale cache.
+    removed_step = update_runtime_plan.plan_registered(
+        "retired-plugin", "linux", force=False, gate_context=worktree,
+    )
+    assert removed_step.eligible is False
+    assert removed_step.required is False
+    assert removed_step.blocked is False
+    assert removed_step.status == "SKIPPED (not in live marketplace)"
+    from agent_worktrees.update_runtime_source import check_source_coverage
+
+    check_source_coverage({}, (bg_step, removed_step))
+    assert [s for s in (bg_step, removed_step) if s.required and s.blocked] == []
+
+    # 3. effective_core_payload_dir and find_installed_worktrees_plugin_dir resolve live main-marketplace.
+    assert effective_core_payload_dir("budget-guidance", repo_dir=worktree) == (
+        main_mp / "plugins" / "budget-guidance"
+    ).resolve()
+    assert find_installed_worktrees_plugin_dir(
+        home=home, copilot_home=copilot_home, marketplace="copilot-extensions",
+    ) == (main_mp / "plugins" / "agent-worktrees").resolve()
+
+    # 4. Outside any worktree (gate_context=None, _marketplace_context=None) on install-footprint=new,
+    #    Manager-owned ~/.copilot-extensions/main-marketplace still overrides stale installed-plugins.
+    (suite_root / "install-footprint").write_text("new\n", encoding="ascii")
+    monkeypatch.setattr(update_auth_context, "_marketplace_context", lambda: None)
+    bg_global = update_runtime_plan.plan_registered(
+        "budget-guidance", "linux", force=False, gate_context=None,
+    )
+    assert bg_global.eligible is False
+    assert bg_global.status == "payload-only"
+    assert bg_global.payload == (main_mp / "plugins" / "budget-guidance").resolve()
+
+    # 5. Namespaced cell module under OVERRIDE_DISABLE_ENV="1" keeps its installed cell payload,
+    #    not the live main-marketplace sibling payload.
+    _make_stale_installed_plugins(copilot_home, {"agent-bridge": "0.22.0-dev1"})
+    _write_json(
+        main_mp / "plugins" / "agent-bridge" / "plugin.json",
+        {"name": "agent-bridge", "version": "0.23.9-dev1", "runtimeScope": "universal"},
+    )
+    _write_json(
+        main_mp / "plugins" / "agent-worktrees" / "modules.json",
+        {"modules": [{"name": "agent-bridge", "source": "agent-bridge"}]},
+    )
+    _write_json(
+        main_mp / ".github" / "plugin" / "marketplace.json",
+        {
+            "name": "copilot-extensions",
+            "plugins": [
+                {"name": "agent-worktrees", "source": "./plugins/agent-worktrees"},
+                {"name": "agent-bridge", "source": "./plugins/agent-bridge"},
+                {"name": "budget-guidance", "source": "./plugins/budget-guidance"},
+            ],
+        },
+    )
+    monkeypatch.setattr(update_runtime_plan, "_namespaced_cell_active", lambda n: n == "agent-bridge")
+    mod_steps = update_runtime_plan.plan_modules(
+        main_mp / "plugins" / "agent-worktrees",
+        "linux",
+        None,
+        targets={
+            "agent-bridge": update_runtime._RegisteredPluginTarget(
+                worktree, update_runtime._PluginActivation.ACTIVE,
+            )
+        },
+    )
+    assert len(mod_steps) == 1
+    assert mod_steps[0].payload == copilot_home / "installed-plugins" / "copilot-extensions" / "agent-bridge"
+    monkeypatch.undo()
+
+    # 6. Catalog-listed broken local or null-source entries block; remote object entry retains installed-plugins.
+    _make_stale_installed_plugins(
+        copilot_home,
+        {"remote-plugin": "0.5.0-dev1", "broken-local": "0.1.0-dev1", "null-source": "0.1.0-dev1"},
+    )
+    _write_json(
+        main_mp / ".github" / "plugin" / "marketplace.json",
+        {
+            "name": "copilot-extensions",
+            "plugins": [
+                {"name": "agent-worktrees", "source": "./plugins/agent-worktrees"},
+                {"name": "agent-bridge", "source": "./plugins/agent-bridge"},
+                {"name": "budget-guidance", "source": "./plugins/budget-guidance"},
+                {"name": "broken-local", "source": "./plugins/missing-dir"},
+                {"name": "null-source", "source": None},
+                {"name": "remote-plugin", "source": {"source": "github", "repo": "example/remote-plugin"}},
+            ],
+        },
+    )
+    monkeypatch.delenv(OVERRIDE_ENV, raising=False)
+    monkeypatch.setenv(OVERRIDE_DISABLE_ENV, "1")
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.setattr(reconcile, "_home", lambda: home)
+    monkeypatch.setattr(cfg, "copilot_home", lambda fallback_home=None: copilot_home)
+    monkeypatch.setattr(update_auth_context, "_marketplace_context", lambda: worktree)
+    for bad_name in ("broken-local", "null-source"):
+        bad_step = update_runtime_plan.plan_registered(
+            bad_name, "linux", force=False, gate_context=worktree,
+        )
+        assert bad_step.required is True and bad_step.blocked is True and bad_step.status == "payload not installed"
+    remote_step = update_runtime_plan.plan_registered(
+        "remote-plugin", "linux", force=False, gate_context=worktree,
+    )
+    assert remote_step.payload == copilot_home / "installed-plugins" / "copilot-extensions" / "remote-plugin"
+
+    # 7. Malformed marketplace.json (non-list plugins) blocks instead of treating plugins as removed.
+    _write_json(
+        main_mp / ".github" / "plugin" / "marketplace.json",
+        {"name": "copilot-extensions", "plugins": {"agent-bridge": "./plugins/agent-bridge"}},
+    )
+    malformed_step = update_runtime_plan.plan_registered(
+        "agent-bridge", "linux", force=False, gate_context=worktree,
+    )
+    assert malformed_step.required is True and malformed_step.blocked is True and malformed_step.status == "payload not installed"
+
+    # 8. Raw-source (.changefiles) Manager-owned main-marketplace is rejected even via settings.local.json.
+    (main_mp / ".changefiles").mkdir()
+    from agent_worktrees._live_directory_payload import local_checkout_marketplace_plugin_dir
+
+    assert local_checkout_marketplace_plugin_dir("budget-guidance", worktree) == (False, None)
+
+
+
