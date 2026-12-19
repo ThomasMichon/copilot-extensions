@@ -184,6 +184,14 @@ def _source_runtime_scope(source: PreparedRuntimeSource, fallback_payload: Path 
     return reconcile.manifest_runtime_scope(source.payload)
 
 
+def _resolve_activation_payload(primary: Path, fallback: Path | None, script_name: str, *, allow_fallback: bool) -> Path:
+    try:
+        from .update_runtime_application import activation_helper_payload
+        return activation_helper_payload(primary, fallback, script_name, allow_fallback=allow_fallback)
+    except ImportError:
+        return primary
+
+
 def _select_inputs(
     step: RuntimeUpdateStep, source: PreparedRuntimeSource | None,
     project: Path | None = None,
@@ -191,8 +199,6 @@ def _select_inputs(
 ) -> RuntimeUpdateStep:
     step = dataclasses.replace(step, repository_contexts=repository_contexts)
     try:
-        from .update_runtime_application import activation_helper_payload
-
         app = _prepared_application(source)
         is_app_managed = getattr(reconcile, "is_application_footprint_managed", None)
         scope_fallback = step.payload
@@ -217,9 +223,7 @@ def _select_inputs(
                 raise ValueError("Prepared payload does not declare an installable runtime scope")
             if step.name == "agent-index":
                 source.validate(step.name, owner_payload, environment)
-                index_payload = activation_helper_payload(
-                    source.payload, scope_fallback, "resolve-activation-role.py", allow_fallback=app is not None,
-                )
+                index_payload = _resolve_activation_payload(source.payload, scope_fallback, "resolve-activation-role.py", allow_fallback=app is not None)
                 project = _index_repository(index_payload, project, repository_contexts, environment)
                 if project is not None and not environment.get("AGENT_INDEX_REPO"):
                     environment["AGENT_INDEX_REPO"] = str(project.resolve())
@@ -237,9 +241,7 @@ def _select_inputs(
         install_project = (project or Path.cwd()).resolve()
         if step.name == "agent-vault":
             payload = source.payload if source else step.payload
-            vault_payload = activation_helper_payload(
-                payload, scope_fallback, "runtime-activation.py", allow_fallback=app is not None,
-            )
+            vault_payload = _resolve_activation_payload(payload, scope_fallback, "runtime-activation.py", allow_fallback=app is not None)
             candidates = tuple(dict.fromkeys(p.resolve() for p in repository_contexts or (install_project,)))
             if _multi_repository(step.name, repository_contexts):
                 if source is not None and _prepared_application(source) is not None:
@@ -270,7 +272,7 @@ def _select_inputs(
         environment["COPILOT_EXTENSIONS_INSTALL_PROJECT_ROOT"] = str(install_project)
         if source is not None:
             if source.application is not None:
-                source.application.validate(owner_payload, root, environment)
+                source.application.validate(owner_payload, root, environment, profile_owner=scope_fallback)
             else:
                 source.installer_arguments("windows" if sys.platform == "win32" else "posix")
                 source_target = (

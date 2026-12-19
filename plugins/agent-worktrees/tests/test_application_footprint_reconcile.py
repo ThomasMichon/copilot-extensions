@@ -1212,6 +1212,71 @@ def test_prepared_application_without_scripts_uses_bundled_runtime_helpers(
     assert legacy_index_step.blocked is True
     _set_selector(tmp_path, "new")
 
+    # 3. Scriptless agent-containers prepared app resolves its profile provider from profile_owner
+    # (marketplace payload) during validate() and rejects a linked profile provider declaration.
+    containers_root = tmp_path / ".copilot-extensions" / "apps" / "agent-containers"
+    containers_profile = {
+        "schema": "copilot-extensions.runtime-application-profile",
+        "version": 1,
+        "plugin": "agent-containers",
+        "runtime_root": str(containers_root),
+        "profile": "base",
+        "extras": [],
+    }
+    containers_snap = _write_pluginless_prepared_app_snapshot(
+        tmp_path / "containers-act", "agent-containers", runtime_scope="universal", scriptless=True,
+    )
+    containers_app = update_runtime_application.PreparedApplication(
+        containers_snap, "agent-containers", json.dumps(containers_profile, sort_keys=True),
+    )
+    containers_source = update_runtime_source.PreparedRuntimeSource(
+        containers_app.payload, containers_app.identity, containers_app,
+    )
+    containers_fallback = tmp_path / "containers-marketplace" / "plugins" / "agent-containers"
+    (containers_fallback / "scripts").mkdir(parents=True)
+    (containers_fallback / "runtime-source-target.json").write_text(
+        json.dumps({
+            "schema": "copilot-extensions.runtime-source-target-provider",
+            "version": 1,
+            "planner": "scripts/runtime_profile.py",
+        }),
+        encoding="utf-8",
+    )
+    (containers_fallback / "scripts" / "runtime_profile.py").write_text(
+        "import json\n"
+        f"print(json.dumps({containers_profile!r}, sort_keys=True))\n",
+        encoding="utf-8",
+    )
+    containers_seen_owners: list[Path] = []
+
+    def _capture_profile(name: str, owner: Path, _root: Path, _env: object) -> dict[str, object] | None:
+        if name == "agent-containers":
+            containers_seen_owners.append(owner)
+            return dict(containers_profile) if owner == containers_fallback else None
+        return None
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(update_runtime_target, "application_profile", _capture_profile)
+        containers_step = update_runtime_plan.plan_module(
+            "agent-containers",
+            containers_fallback,
+            "windows",
+            force=True,
+            source=containers_source,
+        )
+        assert containers_step.blocked is False, containers_step.status
+        assert containers_seen_owners == [containers_fallback]
+        # Linked profile provider declaration fails closed.
+        scoped.setattr(
+            update_runtime_application,
+            "_is_indirect",
+            lambda p: p == containers_fallback / "runtime-source-target.json",
+        )
+        with pytest.raises(ValueError, match="must not be linked"):
+            containers_app.validate(
+                containers_app.payload, containers_root, {}, profile_owner=containers_fallback,
+            )
+
 
 def test_corrupt_deploy_manifest_and_tampered_app_slot_fail_closed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
