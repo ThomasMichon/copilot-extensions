@@ -88,7 +88,7 @@ RUN set -eu; \
     for wheel in /wheels/agent_index_service-*.whl; do \
         uv pip install --offline --no-index --find-links /wheels --only-binary :all: \
             --override /tmp/wheel-overrides.txt \
-            --no-cache --no-editable --python /opt/venv/bin/python "${wheel}[fleet]"; \
+            --no-cache --python /opt/venv/bin/python "${wheel}[fleet]"; \
     done; \
     rm -f /tmp/overrides.txt /tmp/wheel-overrides.txt /wheels/requirements.lock
 
