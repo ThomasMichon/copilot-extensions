@@ -1163,6 +1163,7 @@ def test_suite_build_preserves_roster_versions_and_uses_one_toolchain(
 
     if deep and os.name != "nt":
         pytest.skip("Windows extended-length paths")
+    monkeypatch.delenv(local.WHEEL_BUILD_TIMEOUT_ENV, raising=False)
     base_python = str(tmp_path / "stable-base-python")
     monkeypatch.setattr(sys, "_base_executable", base_python)
     if os.name == "nt":
