@@ -41,6 +41,8 @@ def test_install_footprint_defaults_to_legacy_and_enforces_exact_selector(tmp_pa
         selector.write_bytes(malformed)
         assert footprint.read_install_footprint_selector(home=tmp_path) == "invalid"
         assert footprint.install_footprint(home=tmp_path) == "legacy"
+        with pytest.raises(ValueError, match="Invalid install-footprint selector"):
+            footprint.install_footprint(home=tmp_path, strict=True)
 
 
 def test_peer_root_and_registry_follow_footprint_and_env_overrides(tmp_path: Path) -> None:
@@ -63,6 +65,10 @@ def test_peer_root_and_registry_follow_footprint_and_env_overrides(tmp_path: Pat
         footprint.registry_root(home=tmp_path, env={})
         == tmp_path / ".copilot-extensions" / "registry"
     )
+    # SSH carriers stay in their legacy roots under new footprint unless explicitly overridden.
+    assert footprint.peer_root("agent-ssh", home=tmp_path, env={}) == tmp_path / ".agent-ssh"
+    assert footprint.peer_root("agent-ssh-service", home=tmp_path, env={}) == tmp_path / ".agent-ssh-service"
+    assert footprint.TOOL_MODULES["agent-remote-driver"] == "agent_remote_driver_app"
 
     # AGENT_WORKTREES_HOME overrides registry_root only, never agent-worktrees app root.
     custom_reg = tmp_path / "custom-registry"
@@ -167,11 +173,15 @@ def test_launch_peer_runs_resolved_command_headlessly(
 
     monkeypatch.setattr(footprint, "resolve_peer_command", lambda *a, **kw: [sys.executable, "-m", "agent_bridge"])
     monkeypatch.setattr(subprocess, "run", fake_run)
-    res = footprint.launch_peer("agent-bridge", ["status", "--json"], env={}, capture_output=True)
+    res = footprint.launch_peer(
+        "agent-bridge", ["status", "--json"],
+        env={"AGENT_BRIDGE_INSTALL_DIR": "/tmp/conflicting"}, respect_env=False, capture_output=True,
+    )
     assert res.returncode == 0
     assert len(captured) == 1
     argv, kwargs = captured[0]
     assert argv == [sys.executable, "-m", "agent_bridge", "status", "--json"]
+    assert "AGENT_BRIDGE_INSTALL_DIR" not in kwargs["env"]  # type: ignore[operator]
     if os.name == "nt":
         assert kwargs.get("creationflags") == no_window_kwargs()["creationflags"]
 

@@ -61,6 +61,9 @@ function Resolve-CopilotExtensionRoot {
         }
     }
     $base = if ($HomeDir) { $HomeDir } elseif ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }
+    if ($Name -in @('agent-ssh', 'agent-ssh-service')) {
+        return Join-Path $base ".$Name"
+    }
     if ((Get-CopilotExtensionsFootprint -HomeDir $base) -eq 'new') {
         return Join-Path (Join-Path (Join-Path $base '.copilot-extensions') 'apps') $Name
     }

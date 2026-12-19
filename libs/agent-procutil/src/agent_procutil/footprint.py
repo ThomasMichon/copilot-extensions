@@ -61,9 +61,13 @@ TOOL_MODULES: dict[str, str] = {
     "agent-machines": "agent_machines",
     "agent-mcp": "agent_mcp",
     "agent-pull-requests": "agent_pull_requests",
+    "agent-remote-driver": "agent_remote_driver_app",
     "agent-ssh": "agent_ssh",
     "agent-vault": "agent_vault",
 }
+
+# Footprint migration intentionally retains SSH carriers in their legacy roots.
+_LEGACY_RETAINED_TOOLS: frozenset[str] = frozenset({"agent-ssh", "agent-ssh-service"})
 
 
 def _resolved_home(home: Path | None = None, env: Mapping[str, str] | None = None) -> Path:
@@ -171,9 +175,18 @@ def read_install_footprint_selector(
     return match.group(1)
 
 
-def install_footprint(*, home: Path | None = None, env: Mapping[str, str] | None = None) -> str:
-    """Read the profile's ``install-footprint`` selector (``new`` or ``legacy``)."""
-    return FOOTPRINT_NEW if read_install_footprint_selector(home=home, env=env) == FOOTPRINT_NEW else FOOTPRINT_LEGACY
+def install_footprint(
+    *, home: Path | None = None, env: Mapping[str, str] | None = None, strict: bool = False,
+) -> str:
+    """Read the profile's ``install-footprint`` selector (``new`` or ``legacy``).
+
+    When *strict* is True, an unreadable or malformed selector raises
+    ``ValueError`` instead of degrading to ``legacy``.
+    """
+    state = read_install_footprint_selector(home=home, env=env)
+    if state == "invalid" and strict:
+        raise ValueError(f"Invalid install-footprint selector: {selector_path(home=home, env=env)}")
+    return FOOTPRINT_NEW if state == FOOTPRINT_NEW else FOOTPRINT_LEGACY
 
 
 def suite_root(
@@ -195,6 +208,7 @@ def peer_root(
     home: Path | None = None,
     env: Mapping[str, str] | None = None,
     respect_env: bool = True,
+    strict: bool = False,
     prefix: str | os.PathLike[str] | None = None,
 ) -> Path:
     """Resolve *tool*'s active installation/state root honoring ``install-footprint``."""
@@ -205,10 +219,12 @@ def peer_root(
             override = effective_env.get(var, "").strip()
             if override:
                 return Path(override).expanduser()
+    if name in _LEGACY_RETAINED_TOOLS:
+        return _resolved_home(home, env) / f".{name}"
     scoped = _scoped_suite_root(home=home, env=env, prefix=prefix)
     if scoped is not None:
         return scoped / APPS_DIRNAME / name
-    if install_footprint(home=home, env=env) == FOOTPRINT_NEW:
+    if install_footprint(home=home, env=env, strict=strict) == FOOTPRINT_NEW:
         return _resolved_home(home, env) / SUITE_DIRNAME / APPS_DIRNAME / name
     return _resolved_home(home, env) / f".{name}"
 
@@ -219,11 +235,12 @@ def peer_state_path(
     home: Path | None = None,
     env: Mapping[str, str] | None = None,
     respect_env: bool = True,
+    strict: bool = False,
     prefix: str | os.PathLike[str] | None = None,
 ) -> Path:
     """Resolve a path inside *tool*'s active installation/state root."""
     return peer_root(
-        tool, home=home, env=env, respect_env=respect_env, prefix=prefix,
+        tool, home=home, env=env, respect_env=respect_env, strict=strict, prefix=prefix,
     ).joinpath(*parts)
 
 
@@ -232,6 +249,7 @@ def registry_root(
     home: Path | None = None,
     env: Mapping[str, str] | None = None,
     respect_env: bool = True,
+    strict: bool = False,
     prefix: str | os.PathLike[str] | None = None,
 ) -> Path:
     """Resolve the shared Worktrees registry root (``<suite>/registry`` on ``new``)."""
@@ -243,9 +261,43 @@ def registry_root(
     scoped = _scoped_suite_root(home=home, env=env, prefix=prefix)
     if scoped is not None:
         return scoped / REGISTRY_DIRNAME
-    if install_footprint(home=home, env=env) == FOOTPRINT_NEW:
+    if install_footprint(home=home, env=env, strict=strict) == FOOTPRINT_NEW:
         return _resolved_home(home, env) / SUITE_DIRNAME / REGISTRY_DIRNAME
     return _resolved_home(home, env) / ".agent-worktrees"
+
+
+def _read_bounded_delete_shared(path: Path, limit: int) -> bytes:
+    """Read up to *limit* + 1 bytes while sharing Windows deletes with concurrent installers."""
+    if os.name != "nt":
+        with path.open("rb") as stream:
+            return stream.read(limit + 1)
+    import ctypes
+    from ctypes import wintypes
+    import msvcrt
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateFileW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    ]
+    kernel.CreateFileW.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.CloseHandle.restype = wintypes.BOOL
+    handle = kernel.CreateFileW(str(path), 0x80000000, 0x7, None, 3, 0x80, None)
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except BaseException:
+        kernel.CloseHandle(handle)
+        raise
+    try:
+        stream = os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+    with stream:
+        return stream.read(limit + 1)
 
 
 def _read_selector_version(marker: Path) -> str | None:
@@ -260,8 +312,7 @@ def _read_selector_version(marker: Path) -> str | None:
     ):
         return None
     try:
-        with marker.open("rb") as stream:
-            raw = stream.read(257)
+        raw = _read_bounded_delete_shared(marker, 256)
         if len(raw) > 256:
             return None
         value = raw.decode("utf-8-sig").strip()
@@ -355,7 +406,7 @@ def resolve_slot_python(root: Path, *, version: str | None = None) -> Path | Non
             continue
         for rel in rel_paths:
             py = slot / rel
-            if py.is_file():
+            if py.is_file() and (os.name == "nt" or os.access(py, os.X_OK)):
                 return py
     return None
 
@@ -406,6 +457,10 @@ def launch_peer(
     if argv_prefix is None:
         raise FileNotFoundError(f"No installed runtime slot found for {tool!r}")
     run_env = dict(os.environ) if env is None else dict(env)
+    if not respect_env:
+        name = _validate_tool_name(tool)
+        for var in TOOL_ENV_VARS.get(name, ()):
+            run_env.pop(var, None)
     return subprocess.run(  # noqa: S603
         [*argv_prefix, *args],
         cwd=cwd,

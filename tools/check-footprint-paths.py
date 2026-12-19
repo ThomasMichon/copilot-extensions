@@ -79,11 +79,13 @@ _ALLOW_MARKER = re.compile(r"footprint-path:\s*allow\s+\S+", re.IGNORECASE)
 _LEGACY_PATH_RE = re.compile(
     r"""(?:"""
     r"""Path\.home\(\)\s*/\s*["']\.(?:agent-[a-z0-9-]+|worktree-manager)(?:[/\\][^"']*)?["']"""
+    r"""|Path\(\s*["']~[/\\]\.(?:agent-[a-z0-9-]+|worktree-manager)(?:[/\\][^"']*)?["']\s*\)\.expanduser\(\)"""
     r"""|os\.path\.join\([^)]*expanduser\(["']~["']\)[^)]*["']\.(?:agent-[a-z0-9-]+|worktree-manager)(?:[/\\][^"']*)?["']"""
     r"""|Path\([^)]*expanduser\(["']~["']\)[^)]*\)\s*/\s*["']\.(?:agent-[a-z0-9-]+|worktree-manager)(?:[/\\][^"']*)?["']"""
     r"""|\$\{?HOME\}?/\.(?:agent-[a-z0-9-]+|worktree-manager)(?![a-z0-9.-]*\.ya?ml\b)"""
     r"""|%USERPROFILE%\\\.(?:agent-[a-z0-9-]+|worktree-manager)"""
-    r"""|Join-Path\s+\$env:USERPROFILE\s+["']\.(?:agent-[a-z0-9-]+|worktree-manager)"""
+    r"""|Join-Path\s+(?:\$env:USERPROFILE|\$HOME)\s+["']\.(?:agent-[a-z0-9-]+|worktree-manager)"""
+    r"""|\[(?:System\.)?IO\.Path\]::Combine\(\s*(?:\$env:USERPROFILE|\$HOME)\s*,\s*["']\.(?:agent-[a-z0-9-]+|worktree-manager)"""
     r""")""",
     re.IGNORECASE,
 )
@@ -141,8 +143,8 @@ def _scan_changed_diff(repo_root: Path, base: str, head: str) -> list[Finding]:
     """Scan only added/modified lines in ``base...head`` directly from the git diff."""
     result = subprocess.run(
         [
-            "git", "-C", str(repo_root), "diff", "--no-color", "-U0",
-            "--diff-filter=ACMR", f"{base}...{head}",
+            "git", "-C", str(repo_root), "-c", "core.quotePath=false",
+            "diff", "--no-color", "-U0", "--diff-filter=ACMR", f"{base}...{head}",
         ],
         capture_output=True, text=True, encoding="utf-8", errors="replace", check=True,
     )

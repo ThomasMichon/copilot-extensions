@@ -77,7 +77,8 @@ def _selected_registry_context(home: Path) -> Payload | None:
 
 
 def _selected_runtime_root(home: Path) -> Path | None:
-    return cast(Path | None, _RUNTIME.selected_runtime_root(home, load_sibling=_load_sibling))
+    fn = getattr(_RUNTIME, "selected_runtime_root", None)
+    return cast(Path | None, fn(home, load_sibling=_load_sibling)) if callable(fn) else None
 
 
 def _lock_matches_context(lock: Payload, home: Path) -> bool:

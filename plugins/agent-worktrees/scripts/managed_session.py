@@ -364,9 +364,21 @@ def inspect(payload: dict[str, Any], *, home: Path | None = None) -> dict[str, A
         workspace = canonical(cwd)
         context = os.environ.get("COPILOT_EXTENSIONS_CONTEXT", "")
         selected = resolve_registry_context(capture_membership=True) if context else None
-        registry = Path(selected["pluginRoot"]) if selected is not None else resolve_registry_root(
-            legacy_root=home / ".agent-worktrees" if home is not None else None,
-        )
+        if selected is not None:
+            registry = Path(selected["pluginRoot"])
+        else:
+            default_registry = home / ".agent-worktrees" if home is not None else None  # footprint-path: allow legacy-default-root
+            if home is not None:
+                sel = home / ".copilot-extensions" / "install-footprint"
+                try:
+                    if sel.is_file() and not sel.is_symlink():
+                        with sel.open("rb") as _sel_stream:
+                            _sel_raw = _sel_stream.read(65)
+                        if len(_sel_raw) <= 64 and _sel_raw.decode("utf-8", errors="strict") in ("new", "new\n", "new\r\n"):
+                            default_registry = home / ".copilot-extensions" / "registry"
+                except (OSError, UnicodeDecodeError):
+                    pass
+            registry = resolve_registry_root(legacy_root=default_registry)
         if not registry.is_absolute():
             return result
         sources = [registry / "projects.yaml", registry / "repos.yaml"]

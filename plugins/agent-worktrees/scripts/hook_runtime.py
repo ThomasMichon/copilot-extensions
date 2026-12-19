@@ -853,6 +853,10 @@ def nonblocking_runtime_root(
     legacy = home / ".agent-worktrees"  # footprint-path: allow legacy-default-root
     if os.environ.get("COPILOT_EXTENSIONS_CONTEXT", "").strip():
         return legacy
+    for env_var in ("AGENT_RT_ROOT", "AGENT_WORKTREES_ROOT"):
+        override = os.environ.get(env_var, "").strip()
+        if override:
+            return Path(override).expanduser()
     selector = home / ".copilot-extensions" / "install-footprint"
     try:
         info = selector.lstat()

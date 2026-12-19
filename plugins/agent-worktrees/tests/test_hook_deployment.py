@@ -88,6 +88,7 @@ def test_native_fallback_preserves_guidance_without_installing(
     for source in (PLUGIN / "scripts").glob("*.py"):
         shutil.copyfile(source, scripts / source.name)
     shutil.copyfile(PLUGIN / "scripts/provision-check.ps1", scripts / "provision-check.ps1")
+    shutil.copyfile(PLUGIN / "scripts/footprint-paths.ps1", scripts / "footprint-paths.ps1")
     runtime = home / ".agent-worktrees"
     if runtime_state == "stale":
         slot = runtime / "versions/0.0.1"

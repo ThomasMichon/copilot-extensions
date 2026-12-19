@@ -39,6 +39,9 @@ resolve_copilot_extension_root() {
         agent-ssh)           [ -n "${AGENT_SSH_HOME:-}" ] && { printf '%s\n' "$AGENT_SSH_HOME"; return 0; } ;;
         agent-vault)         [ -n "${AGENT_VAULT_HOME:-}" ] && { printf '%s\n' "$AGENT_VAULT_HOME"; return 0; } ;;
     esac
+    case "$_ce_name" in
+        agent-ssh|agent-ssh-service) printf '%s\n' "$_ce_home/.$_ce_name"; return 0 ;;
+    esac
     if [ "$(copilot_extensions_footprint "$_ce_home")" = "new" ]; then
         printf '%s\n' "$_ce_home/.copilot-extensions/apps/$_ce_name"
     else
