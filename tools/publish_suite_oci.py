@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import importlib
 import importlib.util
 import json
 import os
@@ -46,9 +47,8 @@ def validate_signing_key_b64(raw_b64: str) -> bytes:
         raise ValueError("SUITE_RELEASE_SIGNING_KEY is not valid base64") from exc
     if len(key_bytes) != 32:
         raise ValueError(f"SUITE_RELEASE_SIGNING_KEY must decode to 32 bytes (got {len(key_bytes)})")
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-
-    Ed25519PrivateKey.from_private_bytes(key_bytes)
+    ed_mod: Any = importlib.import_module("cryptography.hazmat.primitives.asymmetric.ed25519")
+    ed_mod.Ed25519PrivateKey.from_private_bytes(key_bytes)
     return key_bytes
 
 
