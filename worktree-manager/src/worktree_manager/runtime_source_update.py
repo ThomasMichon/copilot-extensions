@@ -27,9 +27,10 @@ from .self_install import default_root
 
 SCHEMA = "copilot-extensions.prepared-runtime-sources"
 CONTRACT = 2
-SUITE_PREPARATION_FLOOR_S = 1800.0
-SUITE_PREPARATION_PER_APP_S = 300.0
-SUITE_PREPARATION_MAX_S = 5400.0
+SUITE_PREPARATION_BASE_S = 1500.0
+SUITE_PREPARATION_PER_APP_S = 360.0
+SUITE_PREPARATION_FLOOR_S = SUITE_PREPARATION_BASE_S + SUITE_PREPARATION_PER_APP_S
+SUITE_PREPARATION_MAX_S = 6000.0
 
 
 class SuitePreparationError(ValueError):
@@ -37,10 +38,13 @@ class SuitePreparationError(ValueError):
 
 
 def _preparation_budget_seconds(count: int) -> float:
-    """Scale suite preparation budget with portfolio size inside the 7200s runner ceiling."""
+    """Scale suite preparation budget (fixed overhead + per-app build) inside the 7200s runner ceiling."""
     return min(
         SUITE_PREPARATION_MAX_S,
-        max(SUITE_PREPARATION_FLOOR_S, SUITE_PREPARATION_PER_APP_S * max(1, count)),
+        max(
+            SUITE_PREPARATION_FLOOR_S,
+            SUITE_PREPARATION_BASE_S + SUITE_PREPARATION_PER_APP_S * max(1, count),
+        ),
     )
 
 

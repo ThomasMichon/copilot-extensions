@@ -924,11 +924,13 @@ def test_json_and_passthrough_share_exact_scoped_command_and_environment(
 def test_e22_prepare_suite_scales_preparation_budget_for_new_footprint_portfolio(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """E22: prepare_suite scales deadline with portfolio size instead of timing out at 600s."""
-    assert update._preparation_budget_seconds(1) == 1800.0
-    assert update._preparation_budget_seconds(6) == 1800.0
-    assert update._preparation_budget_seconds(12) == 3600.0
-    assert update._preparation_budget_seconds(25) == 5400.0
+    """E22: prepare_suite scales deadline with fixed overhead + portfolio size inside the 7200s ceiling."""
+    assert update._preparation_budget_seconds(1) == 1860.0
+    assert update._preparation_budget_seconds(4) == 2940.0
+    assert update._preparation_budget_seconds(6) == 3660.0
+    assert update._preparation_budget_seconds(11) == 5460.0
+    assert update._preparation_budget_seconds(12) == 5820.0
+    assert update._preparation_budget_seconds(25) == 6000.0
 
     # Simulate selector=new with 11 updatable apps + 2 protected SSH carriers.
     monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
@@ -996,9 +998,9 @@ def test_e22_prepare_suite_scales_preparation_budget_for_new_footprint_portfolio
 
     prepared = update.prepare_suite(None, [])
     assert seen_names == [tuple(sorted(non_ssh))]
-    assert seen_deadlines == [("acquire", 4300.0), ("prepare", 4300.0)]
+    assert seen_deadlines == [("acquire", 6460.0), ("prepare", 6460.0)]
     assert len(synced_calls) == 1
-    assert synced_calls[0][1] == 4300.0
+    assert synced_calls[0][1] == 6460.0
     packet = json.loads(prepared.arguments[prepared.arguments.index("--runtime-sources") + 1])
     assert set(packet["sources"]) == set(non_ssh)
     assert "agent-ssh" not in packet["sources"] and "agent-ssh-service" not in packet["sources"]
@@ -1529,5 +1531,48 @@ def test_prepare_suite_local_promotion_ignores_profile_error_for_retired_target(
     packet = json.loads(prepared.arguments[prepared.arguments.index("--runtime-sources") + 1])
     assert tuple(sorted(packet["sources"])) == ("agent-worktrees",)
     assert "budget-guidance" not in packet["sources"]
+
+
+def test_prepare_applications_discards_failed_output_directory_without_touching_siblings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Failed or timed-out application preparation removes its own partial output directory."""
+    from types import SimpleNamespace
+    from worktree_manager import runtime_source_prepare as rsp
+
+    tool_dir = tmp_path / "tools"
+    tool_dir.mkdir()
+    tool = tool_dir / "prepare.py"
+    tool.write_text("# stub\n", encoding="utf-8")
+    (tool_dir / "local_install_source.py").write_text("# stub\n", encoding="utf-8")
+
+    apps_dir = tmp_path / "runtime-sources" / "applications"
+    output = apps_dir / "failed-run-uuid"
+    sibling = apps_dir / "good-sibling-uuid"
+    sibling.mkdir(parents=True)
+    (sibling / "keep.txt").write_text("keep", encoding="utf-8")
+
+    def fake_run_owned(*_args: Any, **_kwargs: Any) -> Any:
+        (output / "source").mkdir(parents=True, exist_ok=True)
+        (output / "source" / "partial.bin").write_bytes(b"partial-build")
+        raise subprocess.TimeoutExpired(["local_install_source.py"], 1800)
+
+    fake_engine = SimpleNamespace(
+        _select_uv_executable=lambda path: path,
+        _native_retained_path=lambda p: str(p),
+        run_owned=fake_run_owned,
+    )
+    monkeypatch.setattr(rsp, "_runtime_installer", lambda: SimpleNamespace(engine=fake_engine))
+    resolved = ResolvedSource(
+        config.RuntimeSource("main"), tmp_path / "src", "a" * 40, "b" * 40, "a" * 40, "a" * 40,
+    )
+    with pytest.raises(ValueError, match="Complete-application preparation failed"):
+        rsp.prepare_applications(
+            tool, resolved, ("agent-worktrees",), output,
+            deadline=time.monotonic() + 60, uv=Path("uv"),
+        )
+    assert not output.exists()
+    assert (sibling / "keep.txt").read_text(encoding="utf-8") == "keep"
+
 
 
