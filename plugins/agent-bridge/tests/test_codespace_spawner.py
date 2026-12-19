@@ -125,7 +125,9 @@ class _FakeTransport:
     async def path_exists(self, remote_path: Any) -> bool:
         return self.exists
 
-    async def run(self, command: Any, *, timeout: Any = 60.0) -> Any:
+    async def run(
+        self, command: Any, *, timeout: Any = 60.0, input_bytes: bytes | None = None,
+    ) -> Any:
         self.runs.append(command)
         if STOP_MARKER in command:
             self.stops.append(_stop_arguments(command))
@@ -717,7 +719,9 @@ async def test_post_launch_failure_requires_confirmed_remote_cleanup(
     _patch_common(monkeypatch)
 
     class PollFailureTransport(_FakeTransport):
-        async def run(self, command: Any, *, timeout: Any = 60.0) -> Any:
+        async def run(
+            self, command: Any, *, timeout: Any = 60.0, input_bytes: bytes | None = None,
+        ) -> Any:
             if command.startswith("cat "):
                 raise ConnectionError("transport dropped after launch")
             if STOP_MARKER in command and not cleanup_confirmed:
@@ -888,7 +892,9 @@ async def test_poll_state_ignores_stale_replacement_record() -> None:
             super().__init__({})
             self.polls = 0
 
-        async def run(self, command: Any, *, timeout: Any = 60.0) -> Any:
+        async def run(
+            self, command: Any, *, timeout: Any = 60.0, input_bytes: bytes | None = None,
+        ) -> Any:
             if command.startswith("cat "):
                 self.polls += 1
                 nonce = "old" if self.polls == 1 else "new"
@@ -943,7 +949,9 @@ async def test_remote_authority_read_failure_is_inconclusive(monkeypatch: pytest
     _patch_common(monkeypatch)
 
     class FailedReadTransport(_FakeTransport):
-        async def run(self, command: Any, *, timeout: Any = 60.0) -> Any:
+        async def run(
+            self, command: Any, *, timeout: Any = 60.0, input_bytes: bytes | None = None,
+        ) -> Any:
             if command.startswith("if test -f "):
                 return (255, "", "ssh transport failed")
             return await super().run(command, timeout=timeout)
@@ -1029,7 +1037,9 @@ async def test_remote_preflight_executes_relocated_current_core(monkeypatch: pyt
             archive.unlink()
             await super().push_file(local_path, remote_path)
 
-        async def run(self, command: Any, *, timeout: Any = 60.0) -> Any:
+        async def run(
+            self, command: Any, *, timeout: Any = 60.0, input_bytes: bytes | None = None,
+        ) -> Any:
             if command.startswith("python3 -I -S "):
                 assert staged.name in command and "--support-json" in command
                 assert not archive.exists()
@@ -1287,7 +1297,9 @@ async def test_codespace_spawner_launch_failure_raises(monkeypatch: pytest.Monke
     _patch_common(monkeypatch)
 
     class _FailTransport(_FakeTransport):
-        async def run(self, command: Any, *, timeout: Any = 60.0) -> Any:
+        async def run(
+            self, command: Any, *, timeout: Any = 60.0, input_bytes: bytes | None = None,
+        ) -> Any:
             self.runs.append(command)
             if command.startswith("python3 -I -S "):
                 return (0, json.dumps(_HOST_SUPPORT), "")
