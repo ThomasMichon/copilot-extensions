@@ -933,24 +933,33 @@ async def test_s4b_round2_review_regressions_fair_rotation_overflow_watermark_em
 
     big_store = ti.TranscriptIndexStore(tmp_path / "cmdcap")
     big_entries: dict[str, ti.MirrorCursor] = {}
-    for idx in range(150):
+    sample_100 = b'{"x":"' + b"A" * 91 + b'"}\n'
+    for idx in range(70):
         s_i = f"cccc0000-0000-0000-0000-{idx:012x}"
+        ev_i = tmp_path / "cmdcap" / "cs-cap" / "session-state" / s_i / "events.jsonl"
+        ev_i.parent.mkdir(parents=True)
+        ev_i.write_bytes(sample_100)
+        st_i = ev_i.stat()
+        a_off, a_b64, h_b64 = ti.compute_file_anchors(ev_i)
         big_entries[s_i] = ti.MirrorCursor(
             sid=s_i,
             remote=ti.FileIncarnation(
                 dev=849030311,
                 ino=1000000000000 + idx,
-                size=4096,
+                size=st_i.st_size,
                 mtime="2026-12-18 18:00:00.123456789 -0800",
                 ctime="2026-12-18 18:00:00.123456789 -0800",
             ),
-            committed_offset=4096,
-            read_offset=4096,
-            continuity_anchor_offset=4032,
-            continuity_anchor_b64="A" * 88,
-            head_anchor_b64="B" * 44,
+            committed_offset=st_i.st_size,
+            read_offset=st_i.st_size,
+            continuity_anchor_offset=a_off,
+            continuity_anchor_b64=a_b64,
+            head_anchor_b64=h_b64,
+            local_size=st_i.st_size,
+            local_ino=st_i.st_ino,
+            local_mtime_ns=st_i.st_mtime_ns,
             mirrored=True,
-            state="active" if idx < 50 else "quiet",
+            state="active" if idx < 30 else "quiet",
         )
     big_cat = ti.VenueCatalog(
         codespace="cs-cap",
@@ -960,7 +969,8 @@ async def test_s4b_round2_review_regressions_fair_rotation_overflow_watermark_em
         last_quiet_verify_at=100.0,
         entries=big_entries,
     )
-    cap_plan, _ = big_store.select_probe_plan("cs-cap", big_cat, now=500.0, chunk=4 * 1024 * 1024)
+    cap_plan, cap_rec = big_store.select_probe_plan("cs-cap", big_cat, now=500.0, chunk=4 * 1024 * 1024)
+    assert cap_rec is False and all(t.anchor_b64 and t.head_b64 for t in cap_plan.targets)
     assert len(cap_plan.quiet_batch_sids) == ti.DEFAULT_QUIET_VERIFY_BATCH_SIZE
     wrapped_cmd = wrap_login_shell(tm.indexed_remote_script(cap_plan))
     assert len(wrapped_cmd) < 30_000
@@ -1155,11 +1165,16 @@ async def test_s4b_round2_review_regressions_fair_rotation_overflow_watermark_em
     assert torn_store.validate_local_cursor("cs-t", miss_cur) is False
     assert miss_cur.remote_base_offset == 0 and miss_cur.continuity_anchor_b64 == "" and miss_cur.remote.dev is None
 
-    #    (c) Backlogged same-size replacement & non-cold oversized producer catalog zero-payload check.
+    #    (c) Backlogged same-size replacement (matching GNU stat dev & ino, mutated timestamps)
+    #        & non-cold oversized producer catalog zero-payload check.
+    bl_stat = subprocess.run(
+        [bash, "-c", f"cd ~/.copilot/session-state && stat -c '%d %i' -- {SID}/events.jsonl"],
+        capture_output=True, text=True, env={**os.environ, "HOME": str(home_r4)}, check=True,
+    ).stdout.split()
+    bl_dev, bl_ino = int(bl_stat[0]), int(bl_stat[1])
     bl_target = ti.RemoteProbeTarget(
         sid=SID, read_offset=10, limit=16, mirrored=True,
-        dev=int(ev_r4.stat().st_dev) if hasattr(ev_r4.stat(), "st_dev") else 1,
-        ino=1, size=len(ev_r4.read_bytes()), mtime="old-mt", ctime="old-ct",
+        dev=bl_dev, ino=bl_ino, size=len(ev_r4.read_bytes()), mtime="old-mt", ctime="old-ct",
         anchor_offset=0, anchor_len=10, anchor_b64=base64.b64encode(ev_r4.read_bytes()[:10]).decode(),
         head_len=10, head_b64=base64.b64encode(ev_r4.read_bytes()[:10]).decode(),
         workspace_needed=False, is_active=True,
@@ -1235,29 +1250,36 @@ async def test_s4b_round2_review_regressions_fair_rotation_overflow_watermark_em
     #         last 64-char SID is not starved when fewer than MAX_ACTIVE fit in MAX_ACTIVE_PAYLOAD_BYTES.
     bud_store = ti.TranscriptIndexStore(tmp_path / "bud")
     bud_sids = [f"{i:02d}" + "x" * 62 for i in range(ti.MAX_ACTIVE_TARGETS_PER_PROBE)]
-    bud_entries = {
-        s: ti.MirrorCursor(
+    bud_entries: dict[str, ti.MirrorCursor] = {}
+    for idx, s in enumerate(bud_sids):
+        bev = tmp_path / "bud" / "cs-bud" / "session-state" / s / "events.jsonl"
+        bev.parent.mkdir(parents=True)
+        bev.write_bytes(sample_100)
+        bst = bev.stat()
+        ba_off, ba_b64, bh_b64 = ti.compute_file_anchors(bev)
+        bud_entries[s] = ti.MirrorCursor(
             sid=s,
             remote=ti.FileIncarnation(
-                dev=1, ino=idx + 1, size=100,
+                dev=1, ino=idx + 1, size=bst.st_size,
                 mtime="2026-12-18 18:00:00.123456789 -0800",
                 ctime="2026-12-18 18:00:00.123456789 -0800",
             ),
-            committed_offset=100, read_offset=100,
-            continuity_anchor_offset=36, continuity_anchor_b64="A" * 88, head_anchor_b64="B" * 44,
+            committed_offset=bst.st_size, read_offset=bst.st_size,
+            continuity_anchor_offset=ba_off, continuity_anchor_b64=ba_b64, head_anchor_b64=bh_b64,
+            local_size=bst.st_size, local_ino=bst.st_ino, local_mtime_ns=bst.st_mtime_ns,
             mirrored=True, state="active", last_verified_at=10.0,
         )
-        for idx, s in enumerate(bud_sids)
-    }
     bud_cat = ti.VenueCatalog(
         codespace="cs-bud", source_key=bud_store.source_key("cs-bud"),
         initialized=True, last_discovery_at=1000.0, last_quiet_verify_at=1000.0, entries=bud_entries,
     )
-    p1, _ = bud_store.select_probe_plan("cs-bud", bud_cat, now=1010.0, chunk=1024)
+    p1, bud_rec1 = bud_store.select_probe_plan("cs-bud", bud_cat, now=1010.0, chunk=1024)
+    assert bud_rec1 is False and len(p1.targets) < len(bud_sids)
+    assert bud_sids[-1] not in {t.sid for t in p1.targets}
     for t in p1.targets:
         bud_cat.entries[t.sid].last_verified_at = 1010.0
-    p2, _ = bud_store.select_probe_plan("cs-bud", bud_cat, now=1020.0, chunk=1024)
-    assert bud_sids[-1] in {t.sid for t in p1.targets} | {t.sid for t in p2.targets}
+    p2, bud_rec2 = bud_store.select_probe_plan("cs-bud", bud_cat, now=1020.0, chunk=1024)
+    assert bud_rec2 is False and bud_sids[-1] in {t.sid for t in p2.targets}
 
     #     (c) Normal mirror pass normalizes an unindexed torn file when .dirty pre-existed.
     norm_root = tmp_path / "norm-dirty"
