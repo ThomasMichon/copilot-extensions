@@ -46,7 +46,7 @@ RUN set -eu; \
     uv venv /opt/gateway; \
     for wheel in /wheels/fleet_manager-*.whl; do \
         uv pip install --offline --no-index --find-links /wheels --only-binary :all: \
-            --no-cache --no-editable --python /opt/gateway/bin/python "${wheel}[service-gateway]"; \
+            --no-cache --python /opt/gateway/bin/python "${wheel}[service-gateway]"; \
     done; \
     rm -f /tmp/overrides.txt /wheels/requirements.lock
 

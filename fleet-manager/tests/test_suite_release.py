@@ -485,9 +485,14 @@ def test_all_containerfiles_enforce_governed_dependency_cutoff_and_offline_wheel
         assert 'uv build --no-cache --exclude-newer "${CUTOFF}" --wheel --out-dir /wheels' in text, ref
         assert 'uv pip compile --no-cache --exclude-newer "${CUTOFF}" --generate-hashes' in text, ref
         assert "--only-binary=:all: --require-hashes" in text, ref
-        # Final venv installation is strictly offline from admitted wheels only
+        # Final venv installation is strictly offline from admitted wheels only;
+        # uv pip install installs wheels non-editably by default and rejects --no-editable.
         assert "uv pip install --offline --no-index --find-links /wheels --only-binary :all:" in text, ref
-        assert "--no-editable" in text, ref
+        assert "--no-editable" not in text and "--editable" not in text, ref
+    pr_cf = (REPO_ROOT / "services/pr/Containerfile").read_text(encoding="utf-8")
+    assert "if name in seen.values(): continue" in pr_cf
+    assert '"agent-pull-requests": "[fleet]"' in pr_cf
+    assert '"fleet-manager": "[service-gateway]"' in pr_cf
 
 
 def test_dispatch_containerfile_healthcheck_sends_runtime_token_when_configured() -> None:
