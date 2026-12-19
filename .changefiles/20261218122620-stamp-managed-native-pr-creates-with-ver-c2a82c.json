@@ -1,0 +1,9 @@
+{
+  "comment": "Stamp managed native PR creates with verified source attribution before publishing.",
+  "changes": [
+    {
+      "plugin": "agent-pull-requests",
+      "type": "patch"
+    }
+  ]
+}

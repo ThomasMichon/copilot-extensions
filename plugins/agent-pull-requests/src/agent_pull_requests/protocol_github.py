@@ -133,6 +133,14 @@ class GitHubProtocolDriver:
     def _token(self, config: ResolvedRepoConfig, token: ResolvedToken | None) -> ResolvedToken:
         return token if token is not None else resolve_driver_token(config)
 
+    def is_private_repository(self, repo: str, *, config: ResolvedRepoConfig) -> bool:
+        owner, name = parse_repo_slug(repo)
+        status, data = self._rest(
+            "GET", f"/repos/{owner}/{name}", config=config, token=self._token(config, None),
+        )
+        return (status == 200 and isinstance(data, dict) and data.get("private") is True
+                and str(data.get("full_name")).casefold() == repo.casefold())
+
     def _graphql(
         self,
         query: str,
