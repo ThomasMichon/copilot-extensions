@@ -162,6 +162,33 @@ def _multi_repository(name: str, contexts: tuple[Path, ...]) -> bool:
     return name in {"agent-index", "agent-vault"} and len(contexts) > 1
 
 
+def _prepared_application(source: PreparedRuntimeSource | None) -> Any | None:
+    if source is None or source.application is None:
+        return None
+    import os
+
+    if os.environ.get("COPILOT_EXTENSIONS_CONTEXT"):
+        return None
+    footprint_fn = getattr(reconcile, "install_footprint", None)
+    if callable(footprint_fn) and footprint_fn() != "new":
+        return None
+    try:
+        from .update_runtime_application import PreparedApplication
+    except ImportError:
+        return source.application if hasattr(source.application, "resolved_runtime_scope") else None
+    return source.application if isinstance(source.application, PreparedApplication) else None
+
+
+def _source_runtime_scope(
+    source: PreparedRuntimeSource, fallback_payload: Path | None = None,
+) -> str | None:
+    app = _prepared_application(source)
+    if app is not None:
+        resolved = app.resolved_runtime_scope(fallback_payload)
+        return resolved if isinstance(resolved, str) else None
+    return reconcile.manifest_runtime_scope(source.payload)
+
+
 def _select_inputs(
     step: RuntimeUpdateStep, source: PreparedRuntimeSource | None,
     project: Path | None = None,
@@ -169,7 +196,21 @@ def _select_inputs(
 ) -> RuntimeUpdateStep:
     step = dataclasses.replace(step, repository_contexts=repository_contexts)
     try:
-        environment, root = reconcile.runtime_installer_environment(step.name, step.payload)
+        app = _prepared_application(source)
+        is_app_managed = getattr(reconcile, "is_application_footprint_managed", None)
+        scope_fallback = step.payload
+        owner_payload = (
+            app.payload
+            if (
+                app is not None
+                and callable(is_app_managed)
+                and bool(is_app_managed(step.name, reconcile._home()))
+            )
+            else step.payload
+        )
+        if owner_payload != step.payload:
+            step = dataclasses.replace(step, payload=owner_payload)
+        environment, root = reconcile.runtime_installer_environment(step.name, owner_payload)
         environment = dict(environment)
         source_target = None
         if source is not None:
@@ -178,11 +219,11 @@ def _select_inputs(
 
             environment.pop(PIN_ENV, None)
             environment.pop(TARGET_ENV, None)
-            scope = reconcile.manifest_runtime_scope(source.payload)
+            scope = _source_runtime_scope(source, scope_fallback)
             if scope not in {"universal", "machine-gated"}:
                 raise ValueError("Prepared payload does not declare an installable runtime scope")
             if step.name == "agent-index":
-                source.validate(step.name, step.payload, environment)
+                source.validate(step.name, owner_payload, environment)
                 project = _index_repository(source.payload, project, repository_contexts, environment)
                 if project is not None and not environment.get("AGENT_INDEX_REPO"):
                     environment["AGENT_INDEX_REPO"] = str(project.resolve())
@@ -190,12 +231,12 @@ def _select_inputs(
                 per_repo_gate = step.name == "agent-vault" and len(repository_contexts) > 1
                 if not per_repo_gate and _machine_gate_blocks(step.name, scope, project):
                     return dataclasses.replace(
-                        step, status=MACHINE_GATED_SKIP, eligible=False,
+                        step, status=MACHINE_GATED_SKIP, eligible=False, source=source,
                     )
             except MachineDetectionError as error:
                 return dataclasses.replace(step, status=f"machine detection failed: {error}")
             if step.name != "agent-index":
-                source.validate(step.name, step.payload, environment)
+                source.validate(step.name, owner_payload, environment)
                 project = (project or Path.cwd()).resolve()
         elif step.name == "agent-index":
             project = _index_repository(step.payload, project, repository_contexts, environment)
@@ -203,10 +244,18 @@ def _select_inputs(
         if step.name == "agent-vault":
             payload = source.payload if source else step.payload
             candidates = tuple(dict.fromkeys(p.resolve() for p in repository_contexts or (install_project,)))
-            scopes = (
-                {reconcile.manifest_runtime_scope(p) for p in {payload, step.payload}}
-                if _multi_repository(step.name, repository_contexts) else set()
-            )
+            if _multi_repository(step.name, repository_contexts):
+                if source is not None and _prepared_application(source) is not None:
+                    app_scope = _source_runtime_scope(source, scope_fallback)
+                    scopes = {app_scope} if app_scope is not None else set()
+                else:
+                    raw_scopes = {
+                        _source_runtime_scope(source, step.payload) if source is not None else reconcile.manifest_runtime_scope(payload),
+                        reconcile.manifest_runtime_scope(step.payload),
+                    }
+                    scopes = {s for s in raw_scopes if s is not None}
+            else:
+                scopes = set()
             selected = None
             allowed = False
             for candidate in candidates:
@@ -217,14 +266,14 @@ def _select_inputs(
                 if not _vault_inactive(payload, candidate, environment) and selected is None:
                     selected = candidate
             if not allowed:
-                return dataclasses.replace(step, status=MACHINE_GATED_SKIP, eligible=False)
+                return dataclasses.replace(step, status=MACHINE_GATED_SKIP, eligible=False, source=source)
             if selected is None:
                 return dataclasses.replace(step, status=CONFIGURATION_EMPTY_SKIP, eligible=False, source=source)
             project = install_project = selected
         environment["COPILOT_EXTENSIONS_INSTALL_PROJECT_ROOT"] = str(install_project)
         if source is not None:
             if source.application is not None:
-                source.application.validate(step.payload, root, environment)
+                source.application.validate(owner_payload, root, environment)
             else:
                 source.installer_arguments("windows" if sys.platform == "win32" else "posix")
                 source_target = (
@@ -490,6 +539,15 @@ def _namespaced_cell_active(name: str) -> bool:
     return namespaced_cell_active(name)
 
 
+def _local_checkout_plugin_dir(name: str, context: Path | None) -> Path | None:
+    """Resolve a plugin from the checkout's configured local directory marketplace catalog."""
+    if context is None:
+        return None
+    from ._promoted_payload import local_checkout_plugin_dir
+
+    return local_checkout_plugin_dir(name, context)
+
+
 def plan_registered(
     name: str, platform_name: str, *, force: bool, gate_context: Path | None = None,
     source: PreparedRuntimeSource | None = None,
@@ -501,6 +559,8 @@ def plan_registered(
             pdir = active_override.plugin_dir(name)
         else:
             pdir = reconcile.core_installed_payload_dir(name)
+        if pdir is None:
+            pdir = _local_checkout_plugin_dir(name, gate_context)
         return _plan_registered_scoped(
             name, platform_name, force=force, gate_context=gate_context,
             source=source, repository_contexts=repository_contexts,
@@ -520,16 +580,24 @@ def _plan_registered_scoped(
     if repository_contexts is None:
         detail = "SSH" if name == "agent-ssh" else "Vault"
         return dataclasses.replace(step, status=f"{detail} repository discovery incomplete")
+    app = _prepared_application(source)
+    if pdir is None and app is not None:
+        pdir = app.payload
+        step = dataclasses.replace(step, payload=pdir)
     if pdir is None:
         return dataclasses.replace(step, status="payload not installed")
-    scope = reconcile.manifest_runtime_scope(pdir) or "none"
+    scope = (
+        _source_runtime_scope(source, pdir) or "none"
+        if source is not None and app is not None
+        else reconcile.manifest_runtime_scope(pdir) or "none"
+    )
     if scope == "none":
         return dataclasses.replace(step, status="payload-only")
     step = dataclasses.replace(step, eligible=True)
     multi_index = name == "agent-index" and len(repository_contexts) > 1
     try:
         if not _multi_repository(name, repository_contexts) and _machine_gate_blocks(name, scope, gate_context):
-            return dataclasses.replace(step, status=MACHINE_GATED_SKIP, eligible=False)
+            return dataclasses.replace(step, status=MACHINE_GATED_SKIP, eligible=False, source=source)
     except MachineDetectionError as error:
         return dataclasses.replace(step, status=f"machine detection failed: {error}")
     step = _select_inputs(step, source, gate_context, repository_contexts=repository_contexts)
@@ -538,7 +606,7 @@ def _plan_registered_scoped(
     if multi_index:
         try:
             if _machine_gate_blocks(name, scope, step.project_root):
-                return dataclasses.replace(step, status=MACHINE_GATED_SKIP, eligible=False)
+                return dataclasses.replace(step, status=MACHINE_GATED_SKIP, eligible=False, source=source)
         except MachineDetectionError as error:
             return dataclasses.replace(step, status=f"machine detection failed: {error}")
     pdir, environment, pver = step.artifact, step.environment, step.target_version
@@ -645,9 +713,17 @@ def plan_module(
     step = RuntimeUpdateStep(name, "module_update", pdir)
     if repository_contexts is None:
         return dataclasses.replace(step, status="Vault repository discovery incomplete")
+    app = _prepared_application(source)
+    if not pdir.is_dir() and app is not None:
+        pdir = app.payload
+        step = dataclasses.replace(step, payload=pdir)
     if not pdir.is_dir():
         return dataclasses.replace(step, status="source dir not found")
-    scope = reconcile.manifest_runtime_scope(pdir)
+    scope = (
+        _source_runtime_scope(source, pdir)
+        if source is not None and app is not None
+        else reconcile.manifest_runtime_scope(pdir)
+    )
     if scope is None:
         return dataclasses.replace(step, status="invalid runtimeScope")
     if scope == "none":
@@ -656,7 +732,7 @@ def plan_module(
     multi_index = name == "agent-index" and len(repository_contexts) > 1
     try:
         if not _multi_repository(name, repository_contexts) and _machine_gate_blocks(name, scope, gate_context):
-            return dataclasses.replace(step, status=MACHINE_GATED_SKIP, eligible=False)
+            return dataclasses.replace(step, status=MACHINE_GATED_SKIP, eligible=False, source=source)
     except MachineDetectionError as error:
         return dataclasses.replace(step, status=f"machine detection failed: {error}")
     step = _select_inputs(step, source, gate_context, repository_contexts=repository_contexts)
@@ -665,7 +741,7 @@ def plan_module(
     if multi_index:
         try:
             if _machine_gate_blocks(name, scope, step.project_root):
-                return dataclasses.replace(step, status=MACHINE_GATED_SKIP, eligible=False)
+                return dataclasses.replace(step, status=MACHINE_GATED_SKIP, eligible=False, source=source)
         except MachineDetectionError as error:
             return dataclasses.replace(step, status=f"machine detection failed: {error}")
     pdir, environment, pver = step.artifact, step.environment, step.target_version
@@ -781,6 +857,10 @@ def plan_modules(
                         )
                     else:
                         promoted_pdir = active_override.plugin_dir(name)
+                        app_source = sources.get(name) if sources is not None else None
+                        app = _prepared_application(app_source)
+                        if promoted_pdir is None and app is not None:
+                            promoted_pdir = app.payload
                         if promoted_pdir is None:
                             step = RuntimeUpdateStep(
                                 name, "module_update", Path(), status="payload not installed",
@@ -790,7 +870,7 @@ def plan_modules(
                                 name, promoted_pdir, platform_name, force=force or name in force_runtimes,
                                 gate_context=target_ctx,
                                 repository_contexts=target.planning_contexts(name) if target else (),
-                                source=sources.get(name) if sources is not None else None,
+                                source=app_source,
                             )
                 else:
                     step = plan_module(
@@ -816,7 +896,12 @@ def plan_portfolio(
             plugin_dir, platform_name, force=force or "agent-worktrees" in force_runtimes,
             source=sources.get("agent-worktrees") if sources is not None else None,
         ) if not selected_plugins or "agent-worktrees" in selected_plugins else None
-        if isolated_engine and engine is not None and not engine.blocked:
+        if (
+            isolated_engine
+            and engine is not None
+            and not engine.blocked
+            and _prepared_application(engine.source) is None
+        ):
             from .installation_updates import isolated_engine_step
 
             isolate: Callable[[RuntimeUpdateStep], RuntimeUpdateStep] = isolated_engine_step

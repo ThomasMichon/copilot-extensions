@@ -387,6 +387,599 @@ def test_check_runtime_freshness_supports_promoted_app_slot_and_fails_closed_on_
     assert "no deployment manifest" in diag["message"]
 
 
+def _write_pluginless_prepared_app_snapshot(
+    tmp_path: Path,
+    component: str,
+    *,
+    runtime_scope: str | None = "universal",
+    version: str = "0.8.41-dev1",
+) -> Path:
+    """Create a PreparedApplication snapshot with NO plugin.json anywhere."""
+    snapshot = tmp_path / f"snapshot-{component}"
+    payload = snapshot / "payloads" / component
+    (payload / "scripts").mkdir(parents=True)
+    # Deliberately NO plugin.json in payload!
+    _copy_versioned_runtime_helpers(payload)
+    helper = payload / "scripts" / "install_source.py"
+    import importlib.util
+    import sys
+
+    vrs_spec = importlib.util.spec_from_file_location("_test_vrs", payload / "scripts" / "versioned_runtime_source.py")
+    assert vrs_spec is not None and vrs_spec.loader is not None
+    vrs_mod = importlib.util.module_from_spec(vrs_spec)
+    sys.modules["_test_vrs"] = vrs_mod
+    vrs_spec.loader.exec_module(vrs_mod)
+    helper.write_text(
+        "import json, sys\n"
+        "APPLICATION_INSTALL_CONTRACT = {'schema': 'copilot-extensions.prepared-application-install', 'version': 1}\n"
+        "if '--native-inputs' in sys.argv:\n"
+        "    from pathlib import Path\n"
+        "    app = json.loads((Path(__file__).resolve().parents[3] / 'applications' / Path(__file__).resolve().parents[1].name / 'application.json').read_text(encoding='utf-8'))\n"
+        "    c = app['construction']\n"
+        "    print(json.dumps({**c, 'source_descriptor': None}))\n",
+        encoding="utf-8",
+    )
+    (payload / "pyproject.toml").write_text(
+        f'[project]\nname = "{component}"\nversion = "{version}"\n',
+        encoding="utf-8",
+    )
+    assembly = vrs_mod.assembly_hash(payload)
+    source_ver = vrs_mod.runtime_version(version, "a" * 40, assembly)
+    slot_ver = f"{source_ver}.profile.{'d' * 16}"
+    runtime_source = {
+        "schema": "copilot-extensions.runtime-source",
+        "version": 1,
+        "plugin": component,
+        "package_version": version,
+        "source_commit": "a" * 40,
+        "source_tree": "b" * 40,
+        "assembly_hash": assembly,
+        "runtime_version": source_ver,
+    }
+    (payload / "runtime-source.json").write_text(json.dumps(runtime_source), encoding="utf-8")
+    app_dir = snapshot / "applications" / component
+    app_dir.mkdir(parents=True)
+    (app_dir / "install.py").write_text("# stub\n", encoding="utf-8")
+    declaration: dict[str, object] = {
+        "name": component,
+        "module": f"{component.replace('-', '_')}.__main__:main",
+        "commands": [component],
+        "root_environment": f"{component.upper().replace('-', '_')}_HOME",
+        "default_directory": f".{component}",
+        "setup": [],
+        "start": [],
+        "construction": {
+            "identity": {
+                "runtime_source": runtime_source,
+                "runtime_version": source_ver,
+            },
+            "runtime_version": slot_ver,
+            "payload_hash": "e" * 64,
+            "extras": [],
+            "local_packages": [],
+        },
+    }
+    if runtime_scope is not None:
+        declaration["runtime_scope"] = runtime_scope
+    (app_dir / "application.json").write_text(json.dumps(declaration), encoding="utf-8")
+    (snapshot / "profiles").mkdir(parents=True)
+    (snapshot / "profiles" / f"{component}.json").write_text(
+        json.dumps({"roots": [], "wheels": []}), encoding="utf-8",
+    )
+    (snapshot / "wheels" / component).mkdir(parents=True)
+    (snapshot / "install-source.json").write_text(
+        json.dumps({
+            "schema": "copilot-extensions.install-source",
+            "version": 1,
+            "kind": "source",
+            "source_commit": "a" * 40,
+            "source_tree": "b" * 40,
+            "main_head": "f" * 40,
+            "composition": {"main_seed": "f" * 40, "tree": "1" * 40},
+            "projects": {
+                component: {
+                    "source": runtime_source,
+                    "payload": f"payloads/{component}",
+                    "profile": f"profiles/{component}.json",
+                    "wheel_inputs": f"wheels/{component}",
+                    "artifact": f"wheels/{component}",
+                    "application": f"applications/{component}",
+                },
+            },
+        }),
+        encoding="utf-8",
+    )
+    return snapshot
+
+
+def test_prepared_application_plans_without_plugin_json_or_installed_plugins(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Decoupled prepared applications plan cleanly from application.json without plugin.json."""
+    from agent_worktrees import update_runtime_application, update_runtime_source
+
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.setattr(reconcile, "_home", lambda: tmp_path)
+    _set_selector(tmp_path, "new")
+
+    snapshot = _write_pluginless_prepared_app_snapshot(tmp_path, "agent-logger", runtime_scope="universal")
+    app = update_runtime_application.PreparedApplication(snapshot, "agent-logger", "null")
+    assert app.runtime_scope == "universal"
+    source = update_runtime_source.PreparedRuntimeSource(app.payload, app.identity, app)
+
+    # No ~/.copilot/installed-plugins/ entry exists at all.
+    monkeypatch.setattr(reconcile, "core_installed_payload_dir", lambda _name: None)
+    reg_step = update_runtime_plan.plan_registered("agent-logger", "windows", force=True, source=source)
+    assert reg_step.blocked is False, reg_step.status
+    assert reg_step.eligible is True
+    assert reg_step.argv
+    assert reg_step.runtime_root == tmp_path / ".copilot-extensions" / "apps" / "agent-logger"
+
+    # Also works in plan_module even if the legacy plugin path does not exist.
+    mod_step = update_runtime_plan.plan_module(
+        "agent-logger", tmp_path / "nonexistent-plugin", "windows", force=True, source=source,
+    )
+    assert mod_step.blocked is False, mod_step.status
+    assert mod_step.argv
+
+    # Guidance-only local plugin checkout (plugin.json only, no scripts/ runtime helpers) alongside
+    # a prepared application on install-footprint=new validates against the application payload.
+    guidance_mp = tmp_path / "guidance-only-marketplace"
+    (guidance_mp / ".github" / "plugin").mkdir(parents=True)
+    (guidance_mp / ".github" / "plugin" / "marketplace.json").write_text(
+        json.dumps({"name": "copilot-extensions", "plugins": [{"name": "agent-logger", "source": "./plugins/agent-logger"}]}),
+        encoding="utf-8",
+    )
+    (guidance_mp / "plugins" / "agent-logger").mkdir(parents=True)
+    (guidance_mp / "plugins" / "agent-logger" / "plugin.json").write_text(
+        json.dumps({"name": "agent-logger", "version": "0.1.0", "runtimeScope": "universal"}),
+        encoding="utf-8",
+    )
+    guidance_repo = tmp_path / "guidance-repo"
+    (guidance_repo / ".github" / "copilot").mkdir(parents=True)
+    (guidance_repo / ".github" / "copilot" / "settings.local.json").write_text(
+        json.dumps({"extraKnownMarketplaces": {"copilot-extensions": {"source": {"source": "directory", "path": str(guidance_mp)}}}}),
+        encoding="utf-8",
+    )
+    guidance_step = update_runtime_plan.plan_registered(
+        "agent-logger", "windows", force=True, gate_context=guidance_repo, source=source,
+    )
+    assert guidance_step.blocked is False, guidance_step.status
+    assert guidance_step.eligible is True
+    assert guidance_step.argv
+    assert guidance_step.payload == app.payload
+
+    # Mixed-version fallback: prepared app without runtime_scope alongside a guidance-only checkout
+    # still resolves scope from the checkout while persisting app.payload as the runtime owner.
+    mixed_snap = _write_pluginless_prepared_app_snapshot(tmp_path / "mixed-guidance", "agent-logger", runtime_scope=None)
+    mixed_app = update_runtime_application.PreparedApplication(mixed_snap, "agent-logger", "null")
+    mixed_source = update_runtime_source.PreparedRuntimeSource(mixed_app.payload, mixed_app.identity, mixed_app)
+    mixed_step = update_runtime_plan.plan_registered(
+        "agent-logger", "windows", force=True, gate_context=guidance_repo, source=mixed_source,
+    )
+    assert mixed_step.blocked is False, mixed_step.status
+    assert mixed_step.eligible is True
+    assert mixed_step.payload == mixed_app.payload
+
+    # Machine-gated app declared in application.json still enforces the machine gate
+    # AND retains its prepared source so check_source_coverage() does not abort the update.
+    gated_snap = _write_pluginless_prepared_app_snapshot(tmp_path, "agent-bridge", runtime_scope="machine-gated")
+    gated_app = update_runtime_application.PreparedApplication(gated_snap, "agent-bridge", "null")
+    gated_source = update_runtime_source.PreparedRuntimeSource(gated_app.payload, gated_app.identity, gated_app)
+    monkeypatch.setattr(update_runtime_plan, "_machine_gate_blocks", lambda name, scope, _ctx: scope == "machine-gated")
+    gated_step = update_runtime_plan.plan_registered("agent-bridge", "windows", force=True, source=gated_source)
+    assert gated_step.eligible is False
+    assert "SKIPPED" in gated_step.status
+    assert gated_step.source is gated_source
+    gated_mod_step = update_runtime_plan.plan_module(
+        "agent-bridge", tmp_path / "missing-bridge", "windows", force=True, source=gated_source,
+    )
+    assert gated_mod_step.eligible is False
+    assert gated_mod_step.source is gated_source
+    update_runtime_source.check_source_coverage(
+        {"agent-logger": source, "agent-bridge": gated_source},
+        (reg_step, gated_step),
+    )
+
+    # Multi-repository agent-vault prepared app declaring universal ignores a legacy machine-gated plugin.json.
+    vault_snap = _write_pluginless_prepared_app_snapshot(tmp_path, "agent-vault", runtime_scope="universal")
+    vault_app = update_runtime_application.PreparedApplication(vault_snap, "agent-vault", "null")
+    vault_source = update_runtime_source.PreparedRuntimeSource(vault_app.payload, vault_app.identity, vault_app)
+    legacy_vault = tmp_path / "legacy-vault-plugin"
+    legacy_vault.mkdir()
+    _copy_versioned_runtime_helpers(legacy_vault)
+    (legacy_vault / "plugin.json").write_text(
+        json.dumps({"name": "agent-vault", "version": "1.0.0", "runtimeScope": "machine-gated"}),
+        encoding="utf-8",
+    )
+    repo_a, repo_b = tmp_path / "repo-a", tmp_path / "repo-b"
+    repo_a.mkdir()
+    repo_b.mkdir()
+    monkeypatch.setattr(update_runtime_plan, "_vault_inactive", lambda _p, _c, _e: False)
+    vault_step = update_runtime_plan.plan_module(
+        "agent-vault", legacy_vault, "windows", force=True,
+        source=vault_source, repository_contexts=(repo_a, repo_b),
+    )
+    assert vault_step.blocked is False, vault_step.status
+    assert vault_step.eligible is True
+    assert vault_step.argv
+
+    # Older snapshot without runtime_scope in application.json still preserves an explicit
+    # install-source.json project["runtime_scope"]="machine-gated" over a universal plugin.json.
+    compat_snap = _write_pluginless_prepared_app_snapshot(tmp_path / "compat-scope", "agent-bridge", runtime_scope=None)
+    compat_manifest = json.loads((compat_snap / "install-source.json").read_text(encoding="utf-8"))
+    (compat_snap / compat_manifest["projects"]["agent-bridge"]["payload"] / "plugin.json").write_text(
+        json.dumps({"name": "agent-bridge", "version": "1.0.0", "runtimeScope": "universal"}),
+        encoding="utf-8",
+    )
+    compat_manifest["projects"]["agent-bridge"]["runtime_scope"] = "machine-gated"
+    (compat_snap / "install-source.json").write_text(json.dumps(compat_manifest), encoding="utf-8")
+    compat_app = update_runtime_application.PreparedApplication(compat_snap, "agent-bridge", "null")
+    assert compat_app.runtime_scope == "machine-gated"
+    assert compat_app.resolved_runtime_scope() == "machine-gated"
+
+    # Fail closed if neither application.json nor fallback payload declares a valid runtime_scope.
+    missing_snap = _write_pluginless_prepared_app_snapshot(tmp_path / "missing-scope", "agent-logger", runtime_scope=None)
+    missing_app = update_runtime_application.PreparedApplication(missing_snap, "agent-logger", "null")
+    missing_source = update_runtime_source.PreparedRuntimeSource(missing_app.payload, missing_app.identity, missing_app)
+    missing_step = update_runtime_plan.plan_module(
+        "agent-logger", tmp_path / "missing-plugin", "windows", force=True, source=missing_source,
+    )
+    assert missing_step.blocked is True
+    assert "runtimeScope" in missing_step.status
+
+    # Decoupled update helpers skip global plugin refresh on selector=new and resolve engine payload.
+    assert update_runtime_application.uses_decoupled_applications({"agent-logger": source}) is True
+    aw_snap = _write_pluginless_prepared_app_snapshot(tmp_path, "agent-worktrees", runtime_scope="universal")
+    aw_app = update_runtime_application.PreparedApplication(aw_snap, "agent-worktrees", "null")
+    aw_source = update_runtime_source.PreparedRuntimeSource(aw_app.payload, aw_app.identity, aw_app)
+    assert update_runtime_application.fallback_engine_payload(None, {"agent-worktrees": aw_source}) == aw_app.payload
+
+    _set_selector(tmp_path, "legacy")
+    assert update_runtime_application.uses_decoupled_applications({"agent-logger": source}) is False
+
+
+def test_update_cli_decoupled_application_skips_plugin_acquisition_and_marketplace_auth(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """End-to-end CLI update with selector=new + prepared apps never calls copilot plugin install or marketplace auth."""
+    import argparse
+    from agent_worktrees import update_acquisition, update_auth_context, update_cli, update_runtime_application
+
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.setattr(reconcile, "_home", lambda: tmp_path)
+    _set_selector(tmp_path, "new")
+
+    aw_snap = _write_pluginless_prepared_app_snapshot(tmp_path, "agent-worktrees", runtime_scope="universal")
+    packet = json.dumps({
+        "schema": "copilot-extensions.prepared-runtime-sources",
+        "version": 2,
+        "source": {"commit": "a" * 40, "tree": "b" * 40, "main_seed": "f" * 40},
+        "sources": {"agent-worktrees": {"snapshot": str(aw_snap), "profile": None}},
+    })
+    aw_app = update_runtime_application.PreparedApplication(aw_snap, "agent-worktrees", "null")
+
+    def _fail_acquire(*_args: object, **_kwargs: object) -> str:
+        raise AssertionError("global plugin acquisition must not run for decoupled applications")
+
+    monkeypatch.setattr(update_acquisition, "acquire", _fail_acquire)
+    monkeypatch.setattr(update_cli, "_core_helper", lambda _name, local: local)
+    monkeypatch.setattr(update_cli, "_update_registered_plugins", _fail_acquire)
+    monkeypatch.setattr(update_cli, "_registered_plugin_targets", lambda: {})
+    monkeypatch.setattr(update_cli, "_find_installed_plugin_dir", lambda: None)
+
+    # 1. --phase payloads is a clean no-op without calling global acquisition.
+    payload_args = argparse.Namespace(
+        phase="payloads", runtime_sources=packet, plugin=None, target=None,
+        recreate_venv=False, no_anchor_sync=True,
+    )
+    assert update_cli._update_in_plugin_steps(payload_args) == 0
+
+    # 2. Mixed runtime + local-checkout payload-only plugin (agent-roles, runtimeScope="none",
+    #    no global installed-plugins copy) with nonstandard pluginRoot + declared source resolves
+    #    via load_marketplace()/plugin_dir(), rejects undeclared directories, and passes real
+    #    cmd_update(phase=None, no_manager=True, runtime_sources=packet) validation.
+    local_mp = tmp_path / "local-marketplace"
+    (local_mp / ".github" / "plugin").mkdir(parents=True)
+    (local_mp / ".github" / "plugin" / "marketplace.json").write_text(
+        json.dumps({
+            "name": "copilot-extensions",
+            "metadata": {"pluginRoot": "./custom-root"},
+            "plugins": [
+                {"name": "agent-roles", "source": "./extra/agent-roles"},
+                {"name": "agent-worktrees", "source": "./core/agent-worktrees"},
+            ],
+        }),
+        encoding="utf-8",
+    )
+    roles_dir = local_mp / "custom-root" / "extra" / "agent-roles"
+    roles_dir.mkdir(parents=True)
+    (roles_dir / "plugin.json").write_text(
+        json.dumps({"name": "agent-roles", "version": "0.6.0", "runtimeScope": "none"}),
+        encoding="utf-8",
+    )
+    aw_checkout_dir = local_mp / "custom-root" / "core" / "agent-worktrees"
+    aw_checkout_dir.mkdir(parents=True)
+    (aw_checkout_dir / "plugin.json").write_text(
+        json.dumps({"name": "agent-worktrees", "version": "1.47.2", "runtimeScope": "universal"}),
+        encoding="utf-8",
+    )
+    # No synthetic scripts/install.{sh,ps1} -- guidance-only checkout must still report updatable on selector=new.
+    # Undeclared directory under plugins/ghost must NOT be selected by the catalog fallback.
+    (local_mp / "plugins" / "ghost").mkdir(parents=True)
+    (local_mp / "plugins" / "ghost" / "plugin.json").write_text(
+        json.dumps({"name": "ghost", "version": "0.1.0", "runtimeScope": "none"}),
+        encoding="utf-8",
+    )
+    repo = tmp_path / "consumer-repo"
+    (repo / ".github" / "copilot").mkdir(parents=True)
+    (repo / ".github" / "copilot" / "settings.local.json").write_text(
+        json.dumps({
+            "extraKnownMarketplaces": {
+                "copilot-extensions": {"source": {"source": "directory", "path": str(local_mp)}},
+            },
+        }),
+        encoding="utf-8",
+    )
+    from agent_worktrees import installation_updates, update_runtime
+
+    assert update_runtime_plan._local_checkout_plugin_dir("agent-roles", repo) == roles_dir
+    assert update_runtime_plan._local_checkout_plugin_dir("ghost", repo) is None
+
+    roles_target = update_runtime._RegisteredPluginTarget(repo, update_runtime._PluginActivation.ACTIVE, (repo,))
+    monkeypatch.setattr(update_cli, "_registered_plugin_targets", lambda: {"agent-roles": roles_target})
+
+    # Checkout-only inventory (no promoted override, no installed-plugins) marks agent-worktrees updatable
+    # so Manager runtime_source_update._targets() can prepare a source packet without a prebuilt packet.
+    monkeypatch.setattr(reconcile, "core_installed_payload_dir", lambda _name: None)
+    monkeypatch.setattr(reconcile, "discover_core_payload_dirs", lambda: ())
+    monkeypatch.setattr(update_runtime, "_registered_plugin_targets", lambda: {"agent-roles": roles_target})
+    monkeypatch.setattr(update_runtime, "_invocation_update_context", lambda: repo)
+    inv = installation_updates.inventory()
+    entries = {row["id"]: row for row in inv["entries"]}
+    assert entries["agent-worktrees"]["installed"] is True
+    assert entries["agent-worktrees"]["updatable"] is True, entries["agent-worktrees"]
+    assert entries["agent-worktrees"]["kind"] == "universal"
+    assert entries["agent-roles"]["installed"] is True
+    assert entries["agent-roles"]["kind"] == "none"
+
+    from worktree_manager import application_footprints, runtime_source_update
+
+    monkeypatch.setattr(application_footprints, "install_footprint", lambda: "new")
+    assert runtime_source_update._targets(inv, ["--no-manager"]) == ["agent-worktrees"]
+
+    # Application-only agent-containers inventory (no plugin payload) populates application_profiles
+    # so Manager _application_profiles() succeeds rather than aborting the suite update.
+    containers_root, _cslot, _crs = _write_promoted_app_slot(tmp_path, "agent-containers", "0.5.0")
+    cdecl_path = containers_root / "versions" / _cslot / "application.json"
+    cdecl = json.loads(cdecl_path.read_text(encoding="utf-8"))
+    cdecl["runtime_scope"] = "machine-gated"
+    cdecl_path.write_text(json.dumps(cdecl), encoding="utf-8")
+    containers_target = update_runtime._RegisteredPluginTarget(repo, update_runtime._PluginActivation.ACTIVE, (repo,))
+    monkeypatch.setattr(
+        update_runtime,
+        "_registered_plugin_targets",
+        lambda: {"agent-roles": roles_target, "agent-containers": containers_target},
+    )
+    from agent_worktrees import update_runtime_target
+
+    fake_profile = {
+        "schema": "copilot-extensions.runtime-application-profile",
+        "version": 1,
+        "plugin": "agent-containers",
+        "runtime_root": str(containers_root),
+        "profile": "base",
+        "extras": [],
+    }
+    monkeypatch.setattr(
+        update_runtime_target, "installed_application_profile", lambda *_a, **_kw: fake_profile,
+    )
+    inv_containers = installation_updates.inventory()
+    assert inv_containers["runtime_sources"]["application_profiles"]["agent-containers"] == {"selection": fake_profile}
+    assert runtime_source_update._application_profiles(inv_containers, ["agent-worktrees", "agent-containers"]) == {
+        "agent-worktrees": None,
+        "agent-containers": fake_profile,
+    }
+    # Installed non-Containers app with a declared runtime-source-target.json provider (e.g. agent-vault)
+    # also preserves provider-profile discovery through application_profile().
+    vault_root, _vslot, _vrs = _write_promoted_app_slot(tmp_path, "agent-vault", "0.6.0")
+    vdecl_path = vault_root / "versions" / _vslot / "application.json"
+    vdecl = json.loads(vdecl_path.read_text(encoding="utf-8"))
+    vdecl["runtime_scope"] = "universal"
+    vdecl_path.write_text(json.dumps(vdecl), encoding="utf-8")
+    vault_checkout = local_mp / "custom-root" / "core" / "agent-vault"
+    (vault_checkout / "scripts").mkdir(parents=True)
+    (vault_checkout / "plugin.json").write_text(
+        json.dumps({"name": "agent-vault", "version": "0.6.0", "runtimeScope": "universal"}),
+        encoding="utf-8",
+    )
+    (vault_checkout / "runtime-source-target.json").write_text(
+        json.dumps({"schema": "copilot-extensions.runtime-source-target-provider", "version": 1, "planner": "scripts/runtime_profile.py"}),
+        encoding="utf-8",
+    )
+    (vault_checkout / "scripts" / "runtime_profile.py").write_text("# stub\n", encoding="utf-8")
+    mp_doc = json.loads((local_mp / ".github" / "plugin" / "marketplace.json").read_text(encoding="utf-8"))
+    mp_doc["plugins"].append({"name": "agent-vault", "source": "./core/agent-vault"})
+    (local_mp / ".github" / "plugin" / "marketplace.json").write_text(json.dumps(mp_doc), encoding="utf-8")
+    vault_profile = {
+        "schema": "copilot-extensions.runtime-application-profile",
+        "version": 1,
+        "plugin": "agent-vault",
+        "runtime_root": str(vault_root),
+        "profile": "federated-relay",
+        "extras": ["relay"],
+    }
+    monkeypatch.setattr(
+        update_runtime_target,
+        "application_profile",
+        lambda name, *_a, **_kw: vault_profile if name == "agent-vault" else None,
+    )
+    vault_target = update_runtime._RegisteredPluginTarget(repo, update_runtime._PluginActivation.ACTIVE, (repo,))
+    monkeypatch.setattr(
+        update_runtime,
+        "_registered_plugin_targets",
+        lambda: {"agent-roles": roles_target, "agent-vault": vault_target},
+    )
+    inv_vault = installation_updates.inventory()
+    assert inv_vault["runtime_sources"]["application_profiles"]["agent-vault"] == {"selection": vault_profile}
+    monkeypatch.setattr(update_runtime, "_registered_plugin_targets", lambda: {"agent-roles": roles_target})
+
+    # Real CLI entrypoint cmd_update() with valid phase=None, no_manager=True, runtime_sources=packet
+    # passes update_options.validate_auth_flags(), skips plugin acquisition & marketplace auth, and executes.
+    seen_plugin_dirs: list[Path] = []
+    executed_steps: list[str] = []
+    orig_plan = update_runtime_plan.plan_portfolio
+
+    def _capture_plan(pdir: Path, *args: object, **kwargs: object) -> object:
+        seen_plugin_dirs.append(pdir)
+        return orig_plan(pdir, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(update_runtime_plan, "plan_portfolio", _capture_plan)
+    def _fake_engine_installer(_argv: object, pdir: Path, *_a: object, **_kw: object) -> int:
+        executed_steps.append(str(pdir))
+        return 0
+
+    monkeypatch.setattr(update_cli, "_run_engine_installer", _fake_engine_installer)
+    from agent_worktrees import update_integration
+
+    monkeypatch.setattr(update_cli, "_update_modules", lambda *_a, **_kw: True)
+    monkeypatch.setattr(update_cli, "_reconcile_registered_runtimes", lambda *_a, **_kw: True)
+    monkeypatch.setattr(update_integration, "finish", lambda *_a, **_kw: True)
+    monkeypatch.setattr(update_cli, "_prune_stale_pivots_after_update", lambda: None)
+
+    calls: list[str] = []
+
+    class _FakeSession:
+        reports: dict[object, object] = {}
+        anchor_reports: dict[object, object] = {}
+        anchor_failed = False
+        unresolved = False
+
+        def prepare(self, *_a: object, **_kw: object) -> None:
+            calls.append("marketplace")
+            self.unresolved = True
+
+        def prepare_anchors(self) -> None:
+            calls.append("anchors")
+
+    import contextlib
+    from collections.abc import Iterator
+
+    @contextlib.contextmanager
+    def _fake_session() -> Iterator[_FakeSession]:
+        yield _FakeSession()
+
+    monkeypatch.setattr(update_auth_context, "session", _fake_session)
+    cli_args = argparse.Namespace(
+        phase=None, no_manager=True, runtime_sources=packet, plugin=None, target=None,
+        recreate_venv=False, force=True, force_runtime=None, skip_modules=None,
+        no_anchor_sync=True, no_prune_pivots=True, inventory=False, auth_report=False,
+        auth_environment=False, auth_cleanup=False, apply_auth_cleanup=None,
+        revert_auth_cleanup=None, request_status=False, recovery_status=False,
+        recover_after_restart=False, recover_for_repair=False,
+    )
+    assert update_cli.cmd_update(cli_args) == 0
+    assert seen_plugin_dirs == [aw_app.payload]
+    assert executed_steps == [str(aw_app.payload)]
+    assert calls == []
+
+    # Direct isolated_engine_step accepts canonical PreparedApplication without legacy scripts/install.{sh,ps1}.
+    from agent_worktrees import update_runtime_source
+
+    aw_source = update_runtime_source.PreparedRuntimeSource(aw_app.payload, aw_app.identity, aw_app)
+    eng = update_runtime_plan.plan_engine(aw_app.payload, "windows", force=True, source=aw_source)
+    iso = installation_updates.isolated_engine_step(eng)
+    assert iso.environment.get("AGENT_WORKTREES_TARGETED_UPDATE") == "1"
+
+    # Legacy footprint still requires scripts/command_binding.py during PreparedRuntimeSource.validate().
+    _set_selector(tmp_path, "legacy")
+    with pytest.raises(ValueError, match="command lifecycle helper"):
+        aw_source.validate("agent-worktrees", aw_app.payload, {})
+    _set_selector(tmp_path, "new")
+
+    # 3. _auth.run_update skips marketplace auth prep (preventing exit 4 on denied marketplace)
+    #    while still preparing anchor auth when anchor sync is enabled.
+    calls.clear()
+    full_args = argparse.Namespace(
+        phase=None, runtime_sources=packet, plugin=None, target=None,
+        no_anchor_sync=False,
+    )
+    assert update_auth_context.run_update(full_args, lambda _a: 0) == 0
+    assert calls == ["anchors"]
+
+    # Legacy mode still runs marketplace auth prep.
+    _set_selector(tmp_path, "legacy")
+    calls.clear()
+    assert update_auth_context.run_update(full_args, lambda _a: 0) == 4
+    assert calls == ["marketplace"]
+
+
+def test_installed_application_profile_queries_slot_python(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """installed_application_profile() invokes the slot venv interpreter and validates responses."""
+    import os
+    import subprocess
+    from agent_worktrees import update_runtime_target
+
+    app_root, slot_name, _rs = _write_promoted_app_slot(tmp_path, "agent-containers", "0.5.0")
+    slot_dir = app_root / "versions" / slot_name
+    expected_python = slot_dir / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+
+    seen_argv: list[list[str]] = []
+
+    def _run_ok(profile_name: str, extras: list[str]) -> object:
+        payload = json.dumps({
+            "schema": "copilot-extensions.runtime-application-profile",
+            "version": 1,
+            "plugin": "agent-containers",
+            "runtime_root": str(app_root),
+            "profile": profile_name,
+            "extras": extras,
+        })
+
+        def _fake_run(argv: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+            seen_argv.append(list(argv))
+            return subprocess.CompletedProcess(argv, 0, stdout=payload, stderr="")
+
+        return _fake_run
+
+    monkeypatch.setattr(subprocess, "run", _run_ok("base", []))
+    base = update_runtime_target.installed_application_profile("agent-containers", app_root, slot_dir, {})
+    assert base is not None and base["profile"] == "base" and base["extras"] == []
+    assert seen_argv[-1][0] == str(expected_python)
+    assert seen_argv[-1][1:4] == ["-I", "-B", "-c"]
+    assert "_runtime_profile.application_profile" in seen_argv[-1][4]
+    assert seen_argv[-1][5] == str(app_root)
+
+    monkeypatch.setattr(subprocess, "run", _run_ok("provider-exec", ["provider-exec"]))
+    pe = update_runtime_target.installed_application_profile("agent-containers", app_root, slot_dir, {})
+    assert pe is not None and pe["profile"] == "provider-exec" and pe["extras"] == ["provider-exec"]
+
+    # Non-zero exit fails closed.
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda argv, **_kw: subprocess.CompletedProcess(argv, 2, stdout="", stderr="boom"),
+    )
+    with pytest.raises(ValueError, match="query failed: boom"):
+        update_runtime_target.installed_application_profile("agent-containers", app_root, slot_dir, {})
+
+    # Malformed / invalid profile response fails closed.
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, stdout='{"bad": true}', stderr=""),
+    )
+    with pytest.raises(ValueError, match="invalid selection"):
+        update_runtime_target.installed_application_profile("agent-containers", app_root, slot_dir, {})
+
+    # Missing slot interpreter fails closed.
+    expected_python.unlink()
+    with pytest.raises(ValueError, match="profile owner is unavailable"):
+        update_runtime_target.installed_application_profile("agent-containers", app_root, slot_dir, {})
+
+
 def test_corrupt_deploy_manifest_and_tampered_app_slot_fail_closed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
