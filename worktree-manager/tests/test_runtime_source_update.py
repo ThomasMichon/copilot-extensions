@@ -651,6 +651,53 @@ def test_reexec_updated_manager_uses_new_slot_interpreter_and_sets_guard_env(
     assert "PYTHONPATH" not in opts["env"]
 
 
+def test_guarded_update_authenticated_continuation_avoids_reexec_lock_deadlock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Re-executed child inherits authenticated continuation without deadlocking on CutoverLock."""
+    from worktree_manager import automatic_updates_cli as au_cli, update_events
+
+    monkeypatch.setattr(update_events, "_ut", None)
+    monkeypatch.setattr(au_cli, "default_root", lambda: tmp_path)
+    monkeypatch.setattr(au_cli, "admit_trigger", lambda *_a: None)
+    monkeypatch.delenv(au_cli.CONTINUATION_TOKEN_ENV, raising=False)
+
+    child_calls: list[list[str]] = []
+    observed_results: dict[str, int] = {}
+
+    def parent_execute(forwarded: list[str], trigger: str, auto_trigger: str | None) -> int:
+        token = au_cli.active_continuation_token()
+        assert token is not None and len(token) == 64
+
+        # 1. Unauthenticated contender is still blocked with exit code 5.
+        monkeypatch.delenv(au_cli.CONTINUATION_TOKEN_ENV, raising=False)
+        observed_results["unauthenticated"] = au_cli.guarded_update(
+            ["--auto"], lambda *_a: pytest.fail("unauthenticated contender must not enter"),
+        )
+
+        # 2. Forged token is still blocked with exit code 5.
+        monkeypatch.setenv(au_cli.CONTINUATION_TOKEN_ENV, "0" * 64)
+        observed_results["forged"] = au_cli.guarded_update(
+            ["--auto"], lambda *_a: pytest.fail("forged token must not enter"),
+        )
+
+        # 3. Authenticated continuation from active lock holder succeeds without deadlock.
+        def child_execute(f: list[str], _t: str, _a: str | None) -> int:
+            child_calls.append(list(f))
+            return 0
+
+        monkeypatch.setenv(au_cli.CONTINUATION_TOKEN_ENV, token)
+        observed_results["authenticated"] = au_cli.guarded_update(["--auto"], child_execute)
+        return observed_results["authenticated"]
+
+    assert au_cli.guarded_update(["--auto"], parent_execute) == 0
+    assert observed_results == {"unauthenticated": 5, "forged": 5, "authenticated": 0}
+    assert child_calls == [["--auto"]]
+    assert au_cli.active_continuation_token() is None
+    token_file = tmp_path / "automatic-updates" / "update-transaction" / ".continuation-token"
+    assert not token_file.exists()
+
+
 def test_orchestration_passes_same_provider_and_source_packet(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -183,6 +183,11 @@ def _reexec_updated_manager(
     for key in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "__PYVENV_LAUNCHER__"):
         child_env.pop(key, None)
     child_env[SELF_UPDATE_REEXEC_ENV] = "1"
+    from .automatic_updates_cli import CONTINUATION_TOKEN_ENV, active_continuation_token
+
+    continuation = active_continuation_token()
+    if continuation:
+        child_env[CONTINUATION_TOKEN_ENV] = continuation
     try:
         from update_driver import participant_environment
 

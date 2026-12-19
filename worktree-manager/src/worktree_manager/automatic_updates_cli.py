@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import hmac
 import json
 import os
+import secrets
+import stat
 import subprocess
 import sys
 from collections.abc import Callable
@@ -27,11 +30,46 @@ from .automatic_updates_policy import (
 )
 from .self_install import default_root
 
+CONTINUATION_TOKEN_ENV = "WORKTREE_MANAGER_UPDATE_CONTINUATION"
+_CONTINUATION_TOKEN_FILENAME = ".continuation-token"
+_active_continuation_token: str | None = None
+
+
+def active_continuation_token() -> str | None:
+    """Return the live continuation token for the currently held update transaction, if any."""
+    return _active_continuation_token
+
+
+def _continuation_is_valid(lock_dir: Path, token: str) -> bool:
+    """Verify *token* matches the lock-owner's secret while the parent still holds CutoverLock."""
+    if not token or len(token) < 32:
+        return False
+    token_path = lock_dir / _CONTINUATION_TOKEN_FILENAME
+    try:
+        info = token_path.lstat()
+        if not stat.S_ISREG(info.st_mode):
+            return False
+        stored = token_path.read_text(encoding="ascii", errors="strict").strip()
+    except (OSError, UnicodeDecodeError):
+        return False
+    if not stored or not hmac.compare_digest(stored, token):
+        return False
+    # Confirm the parent still holds the exclusive kernel lock.
+    probe = CutoverLock(lock_dir)
+    try:
+        probe.acquire(timeout=0.0)
+    except CutoverLockedError:
+        return True
+    else:
+        probe.release()
+        return False
+
 
 def guarded_update(
     rest: list[str], execute: Callable[[list[str], str, str | None], int],
 ) -> int:
     """All Manager updates share custody, including foreground and legacy calls."""
+    global _active_continuation_token
     parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     parser.add_argument("--automatic-trigger",
                         choices=("manager", "external", "legacy-agent-machines"))
@@ -48,9 +86,32 @@ def guarded_update(
         if bool(args.controller) != (args.automatic_trigger == "external"):
             raise PolicyError("--controller is required only with --automatic-trigger external")
         root = default_root().absolute()
-        with CutoverLock(state_dir(root) / "update-transaction"):
+        lock_dir = state_dir(root) / "update-transaction"
+        inherited_token = os.environ.get(CONTINUATION_TOKEN_ENV, "").strip()
+        if inherited_token and _continuation_is_valid(lock_dir, inherited_token):
             admit_trigger(root, args.automatic_trigger, args.controller)
             return execute(forwarded, trigger, automatic_trigger)
+        with CutoverLock(lock_dir):
+            admit_trigger(root, args.automatic_trigger, args.controller)
+            token = secrets.token_hex(32)
+            token_path = lock_dir / _CONTINUATION_TOKEN_FILENAME
+            if token_path.is_symlink():
+                token_path.unlink()
+            token_path.write_text(token + "\n", encoding="ascii")
+            try:
+                token_path.chmod(0o600)
+            except OSError:
+                pass
+            previous_token = _active_continuation_token
+            _active_continuation_token = token
+            try:
+                return execute(forwarded, trigger, automatic_trigger)
+            finally:
+                _active_continuation_token = previous_token
+                try:
+                    token_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
     except SystemExit:
         return 2
     except PolicyError as exc:
