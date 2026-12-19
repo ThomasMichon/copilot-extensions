@@ -1,0 +1,9 @@
+{
+  "comment": "Add native fleet-manager workstation-opt-in and gateway-tunnel-conduit CLIs for projecting service-federation/v1 envelopes, optional Vault federated-relay configuration, and self-healing loopback Gateway conduits",
+  "changes": [
+    {
+      "plugin": "fleet-manager",
+      "type": "patch"
+    }
+  ]
+}
