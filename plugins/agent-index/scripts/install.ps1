@@ -1717,73 +1717,44 @@ function Install-Runtime {
     $prevEAP = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
 
-    # zdd (zero-downtime cutover primitives: routing table + orchestrator).
+    # Required vendored sources. uv resolves every one of them through
+    # [tool.uv.sources] in the single package install below (each lib's
+    # [tool.uv] cache-keys rebuilds it when its source changes); only the
+    # non-uv fallback preinstalls them one by one.
     $ZddDir = Resolve-Zdd
-    if ($ZddDir) {
-        if ($script:UvCommand) {
-            $zddOut = Invoke-IndexUvPipInstall --python $VenvPython "$ZddDir" --reinstall-package agent-zdd --refresh-package agent-zdd --quiet
-        } else {
-            $zddOut = & $VenvPython -I (Join-Path $PSScriptRoot 'installer_dependency_policy.py') --uv uv -- --python $VenvPython "$ZddDir" 2>&1
-        }
-        if ($LASTEXITCODE -ne 0) {
-            $ErrorActionPreference = $prevEAP
-            Write-Fail "zdd install failed (exit $LASTEXITCODE)"
-            if ($zddOut) { Write-Host ($zddOut | Out-String) }
-            exit 1
-        }
-    } elseif (Test-ZddInstalled) {
-        Write-Skip 'zdd already installed in venv (marketplace layout)'
-    } else {
+    if (-not $ZddDir -and -not (Test-ZddInstalled)) {
         Write-Fail 'Cannot locate zdd library. Reinstall the agent-index plugin from the marketplace (copilot plugin install agent-index@copilot-extensions), then rerun this installer.'
         exit 1
     }
-
-    # agent-procutil is a `uv`-editable canonical reference in a dev
-    # checkout (vendor-pointer-generalization effort: no local copy at
-    # all) and not on PyPI -- pre-install it the same way as zdd above, so
-    # the non-uv (bare-pip) fallback below can still resolve it.
-    $ProcutilDir = Resolve-VendoredLib -LibName 'agent-procutil'
-    if ($ProcutilDir) {
-        if ($script:UvCommand) {
-            $procutilOut = Invoke-IndexUvPipInstall --python $VenvPython "$ProcutilDir" --reinstall-package agent-procutil --refresh-package agent-procutil --quiet
-        } else {
-            $procutilOut = & $VenvPython -I (Join-Path $PSScriptRoot 'installer_dependency_policy.py') --uv uv -- --python $VenvPython "$ProcutilDir" 2>&1
-        }
-        if ($LASTEXITCODE -ne 0) {
-            $ErrorActionPreference = $prevEAP
-            Write-Fail "agent-procutil install failed (exit $LASTEXITCODE)"
-            if ($procutilOut) { Write-Host ($procutilOut | Out-String) }
-            exit 1
-        }
-    }
-    Remove-ConsoleTrampolines -VenvDir $VenvDir
     $DropinDir = Resolve-VendoredLib -LibName 'dropin-registry'
     if (-not $DropinDir) { Write-Fail 'Cannot locate dropin-registry dependency source'; exit 1 }
-    if ($script:UvCommand) {
-        Invoke-IndexUvPipInstall --python $VenvPython "$DropinDir" --quiet | Out-Null
-    } else {
-        & $VenvPython -I (Join-Path $PSScriptRoot 'installer_dependency_policy.py') --uv uv -- --python $VenvPython "$DropinDir" 2>&1 | Out-Null
-    }
-    if ($LASTEXITCODE -ne 0) { Write-Fail 'dropin-registry install failed'; exit 1 }
     # Both roles have a light primary CLI. Only a host receives a complete
     # sibling service runtime; the durable embedding engine remains explicit.
     $installRole = Get-RequiredRuntimeRole
     $pkgSpec = "$PluginDir"
+    $driverPackages = @()
     if ($env:OS -eq 'Windows_NT') {
-        $driverPackages = @()
         foreach ($name in @('zdd', 'agent-procutil', 'single-instance-lease', 'update-driver')) {
             $source = Resolve-VendoredLib -LibName $name
             if (-not $source) { throw "Native installer driver dependency source is unavailable: $name" }
             $driverPackages += $source
         }
-        if ($script:UvCommand) {
-            Invoke-IndexUvPipInstall --python $VenvPython @driverPackages --quiet | Out-Null
-        } else {
-            & $VenvPython -I (Join-Path $PSScriptRoot 'installer_dependency_policy.py') --uv uv -- --python $VenvPython @driverPackages 2>&1 | Out-Null
-        }
-        if ($LASTEXITCODE -ne 0) { throw 'Native installer driver dependencies failed provisioning' }
         $pkgSpec = "$PluginDir[native-installer]"
     }
+    if (-not $script:UvCommand) {
+        $sources = @($ZddDir, (Resolve-VendoredLib -LibName 'agent-procutil'), $DropinDir) + $driverPackages
+        foreach ($source in ($sources | Select-Object -Unique)) {
+            if (-not $source) { continue }
+            $libOut = & $VenvPython -I (Join-Path $PSScriptRoot 'installer_dependency_policy.py') --uv uv -- --python $VenvPython "$source" 2>&1
+            if ($LASTEXITCODE -ne 0) {
+                $ErrorActionPreference = $prevEAP
+                Write-Fail "Vendored library install failed: $source (exit $LASTEXITCODE)"
+                if ($libOut) { Write-Host ($libOut | Out-String) }
+                exit 1
+            }
+        }
+    }
+    Remove-ConsoleTrampolines -VenvDir $VenvDir
     if ($script:UvCommand) {
         $out = Invoke-IndexUvPipInstall --python $VenvPython $pkgSpec | Out-String
     } else {
@@ -2049,36 +2020,16 @@ function Install-Engine {
         return $false
     }
 
-    # zdd is a declared dependency of agent-index but is not on PyPI -- install it
-    # from the vendored lib first so pip can satisfy the requirement.
-    $ZddDir = Resolve-Zdd
-    if ($ZddDir) {
-        if ($script:UvCommand) {
-            Invoke-IndexUvPipInstall --python $EngineVenvPython "$ZddDir" --reinstall-package agent-zdd --refresh-package agent-zdd --quiet |
-                ForEach-Object { Write-Host "  ...    $_" -ForegroundColor DarkGray }
-        } else {
-            & $EngineVenvPython -I (Join-Path $PSScriptRoot 'installer_dependency_policy.py') --uv uv -- --python $EngineVenvPython "$ZddDir" 2>&1 |
-                ForEach-Object { Write-Host "  ...    $_" -ForegroundColor DarkGray }
-        }
-        if ($LASTEXITCODE -ne 0) {
-            $ErrorActionPreference = $prevEAP
-            Write-Warn 'Engine zdd install failed'; return $false
-        }
-    }
-
-    # Local libraries remain source-attributable; all external dependencies
-    # resolve through the same configured-feed seasoning policy.
+    # uv resolves the vendored libs through [tool.uv.sources] in the single
+    # engine transaction below; only the non-uv fallback preinstalls them.
     $engRc = 0
-    $ProcutilDir = Resolve-VendoredLib -LibName 'agent-procutil'
-    if ($ProcutilDir) {
-        if ($script:UvCommand) {
-            Invoke-IndexUvPipInstall --python $EngineVenvPython "$ProcutilDir" --reinstall-package agent-procutil --refresh-package agent-procutil --quiet |
+    if (-not $script:UvCommand) {
+        foreach ($source in @((Resolve-Zdd), (Resolve-VendoredLib -LibName 'agent-procutil'))) {
+            if (-not $source -or $engRc -ne 0) { continue }
+            & $EngineVenvPython -I (Join-Path $PSScriptRoot 'installer_dependency_policy.py') --uv uv -- --python $EngineVenvPython "$source" 2>&1 |
                 ForEach-Object { Write-Host "  ...    $_" -ForegroundColor DarkGray }
-        } else {
-            & $EngineVenvPython -I (Join-Path $PSScriptRoot 'installer_dependency_policy.py') --uv uv -- --python $EngineVenvPython "$ProcutilDir" 2>&1 |
-                ForEach-Object { Write-Host "  ...    $_" -ForegroundColor DarkGray }
+            $engRc = $LASTEXITCODE
         }
-        $engRc = $LASTEXITCODE
     }
 
     # agent-index-engine (plugins/agent-index/server/) -- a SEPARATE, independently
@@ -2096,16 +2047,10 @@ function Install-Engine {
         # rest of the engine install rather than risk silently accepting a
         # stale copy already present in a preserved engine venv.
     } elseif ($script:UvCommand) {
-        $baseOut = Invoke-IndexUvPipInstall --python $EngineVenvPython "$PluginDir"
+        $pipArgs = @('--python', $EngineVenvPython, "$PluginDir", "$PluginDir\server")
+        if ($Upgrade) { $pipArgs += '--upgrade' }
+        $engOut = @(Invoke-IndexUvPipInstall @pipArgs)
         $engRc = $LASTEXITCODE
-        $engOut = @($baseOut)
-        if ($engRc -eq 0) {
-            $pipArgs = @('--python', $EngineVenvPython, "$PluginDir", "$PluginDir\server")
-            if ($Upgrade) { $pipArgs += '--upgrade' }
-            $srvOut = Invoke-IndexUvPipInstall @pipArgs
-            $engRc = $LASTEXITCODE
-            $engOut += @($srvOut)
-        }
         if ($engRc -eq 0 -and $torchIdx) {
             Write-Host "  ...    Resolving CUDA torch and dependencies from the configured CUDA wheel index" -ForegroundColor DarkGray
             $torchOut = Invoke-IndexUvPipInstall --python $EngineVenvPython --index-url $torchIdx  --reinstall-package torch torch

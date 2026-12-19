@@ -326,22 +326,46 @@ def _update_in_plugin_steps(args: argparse.Namespace) -> int:
             return 0
     elif phase in (None, "payloads"):
         _events.enter("payload_refresh")
+        peers = {name: target for name, target in registered_targets.items() if name != "agent-worktrees"}
+        update_registered = _core_helper("_update_registered_plugins", _update_registered_plugins)
+        peer_options: dict[str, Any] = (
+            {"allow_project_fallback": False} if phase == "payloads" and selected else {}
+        )
         if not selected or "agent-worktrees" in selected:
             output.info(f"Updating plugin: {plugin_ref}")
+            engine_context = _auth._marketplace_context()
+            engine_catalog = None
+            if (phase is None or peers) and update_runtime._accepts_keyword(
+                update_registered, "pre_refreshed_contexts",
+            ):
+                # Refresh the engine context once, up front: an unchanged engine
+                # payload may then skip its update, and the peer step reuses
+                # this refresh instead of repeating it.
+                from . import reconcile
+
+                _auth.prepare_marketplace(engine_context, required=True)
+                engine_refreshed = _core_helper("_refresh_marketplace", _refresh_marketplace)(
+                    reconcile.MARKETPLACE, cwd=engine_context,
+                )
+                peer_options["pre_refreshed_contexts"] = {engine_context: engine_refreshed}
+                if engine_refreshed and update_runtime._accepts_keyword(
+                    update_acquisition.acquire, "catalog_versions",
+                ):
+                    engine_catalog = update_acquisition.read_refreshed_catalog_versions(
+                        reconcile.MARKETPLACE, cwd=engine_context,
+                    )
             payload_status = update_acquisition.acquire(
                 "agent-worktrees", "copilot-extensions", _resolve_copilot() or "copilot",
-                cwd=_auth._marketplace_context(), engine=True,
+                cwd=engine_context, engine=True,
+                **({"catalog_versions": engine_catalog} if engine_catalog is not None else {}),
             )
             payloads_ok = payload_status.startswith("OK")
-            _events.record("payload_refresh", plugin_ref, payload_status)
-        peers = {name: target for name, target in registered_targets.items() if name != "agent-worktrees"}
+            _events.record("payload_refresh", plugin_ref, payload_status,
+                           **({"changed": False} if payload_status == "OK (current)" else {}))
         if (
             payloads_ok
             and (phase is None or peers)
-            and _core_helper("_update_registered_plugins", _update_registered_plugins)(
-                peers, **({"allow_project_fallback": False} if phase == "payloads" and selected else {}),
-            )
-            is False
+            and update_registered(peers, **peer_options) is False
         ):
             payloads_ok = False
         if not payloads_ok:
@@ -597,10 +621,14 @@ def _uninstall_one_plugin_payload(name: str, marketplace: str, *, cwd: Path | No
     return f"uninstall exited {r.returncode}"
 
 
-def _update_one_plugin_payload(name: str, marketplace: str, *, cwd: Path | None = None) -> str:
+def _update_one_plugin_payload(
+    name: str, marketplace: str, *, cwd: Path | None = None,
+    catalog_versions: dict[str, str] | None = None,
+) -> str:
     """Update (or install) a single copilot-extensions plugin payload."""
     return update_acquisition.acquire(
         name, marketplace, _resolve_copilot() or "copilot", cwd=cwd,
+        **({"catalog_versions": catalog_versions} if catalog_versions is not None else {}),
     )
 
 

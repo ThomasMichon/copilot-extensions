@@ -113,8 +113,6 @@ def test_package_install_refuses_broken_uv_without_unrestricted_fallback(
     )
     python = venv / "Scripts/python.exe"
     payload = _release_payload(tmp_path)
-    dependency_a = payload / "libs" / "ssh-manager"
-    dependency_b = payload / "libs" / "agent-procutil"
 
     def ps_quote(value: str) -> str:
         return value.replace("'", "''")
@@ -135,10 +133,6 @@ def test_package_install_refuses_broken_uv_without_unrestricted_fallback(
                     "$ok = Install-AgentSshPackage "
                     f"-Python '{ps_quote(str(python))}' "
                     f"-Source '{ps_quote(str(payload))}' "
-                    "-Dependencies @("
-                    f"'{ps_quote(str(dependency_a))}',"
-                    f"'{ps_quote(str(dependency_b))}'"
-                    ") "
                     f"-UvCommand '{ps_quote(str(fake_bin / 'uv.exe'))}'"
                 ),
                 "if ($ok) { throw 'broken UV produced a successful dependency install' }",
@@ -162,8 +156,7 @@ def test_package_install_refuses_broken_uv_without_unrestricted_fallback(
     )
 
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert "Selected dependency installation failed" in proc.stdout
-    assert "configuration probe failed" in proc.stdout
+    assert "Canonical dependency installation exited" in proc.stdout
     assert not marker.exists()
     assert not list((venv / "Lib/site-packages").glob("pyyaml*"))
 
@@ -186,16 +179,13 @@ def test_uv_receives_the_complete_local_dependency_graph_in_one_call(tmp_path: P
         "  $script:calls += ,@($Arguments)",
         "  return [pscustomobject]@{ ExitCode = 0; Output = '' }",
         "}",
-        "$ok = Install-AgentSshPackage -Python 'python' -Source 'plugin' "
-        "-Dependencies @('local-procutil','local-venue','local-machine-transport','local-plugin-resolve') -UvCommand 'uv'",
-        "if (-not $ok -or $script:calls.Count -ne 2) { throw 'expected dependency batch and plugin install' }",
-        "foreach ($source in @('pyyaml>=6.0.3','local-procutil','local-venue','local-machine-transport','local-plugin-resolve')) {",
-        "  if ($script:calls[0] -notcontains $source) { throw ('missing dependency ' + $source) }",
+        "$ok = Install-AgentSshPackage -Python 'python' -Source 'plugin' -UvCommand 'uv'",
+        "if (-not $ok -or $script:calls.Count -ne 1) { throw 'expected one plugin transaction' }",
+        "if ($script:calls[0] -contains '--reinstall-package' -or $script:calls[0] -contains '--refresh-package') {",
+        "  throw 'cache-keys replace per-package cache busts'",
         "}",
-        "if ($script:calls[0] -notcontains 'agent-venue-copilot') { throw 'lost forced venue reinstall' }",
-        "if ($script:calls[0] -notcontains 'agent-plugin-resolve') { throw 'lost forced preparation reinstall' }",
-        "if ($script:calls[1] -contains '--no-deps' -or $script:calls[1] -notcontains 'plugin') {",
-        "  throw 'plugin must resolve its closure after the dependency batch'",
+        "if ($script:calls[0] -contains '--no-deps' -or $script:calls[0] -notcontains 'plugin') {",
+        "  throw 'plugin must resolve its closure in one transaction'",
         "}",
     ]), encoding="utf-8")
     result = subprocess.run(
@@ -433,9 +423,8 @@ def test_powershell_installer_resolves_uv_editable_libs_via_shared_helper() -> N
     assert "Resolve-VendoredLib -LibName 'venue-copilot'" in installer
     assert "$venueCopilotDir = Resolve-VenueCopilot" in installer
     assert "$pkgResult = Invoke-UvPipInstallResilient" in installer
-    assert "$depResult = Invoke-UvPipInstallResilient" in installer
-    assert "--reinstall-package" in installer
-    assert "agent-venue-copilot" in installer
+    assert "--reinstall-package" not in installer
+    assert "--refresh-package" not in installer
     assert "-UvCommand $uvPath" in installer
     assert "function Resolve-Zdd" in installer
     assert "Resolve-VendoredLib -LibName 'zdd'" in installer

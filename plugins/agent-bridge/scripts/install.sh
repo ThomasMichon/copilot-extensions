@@ -1301,6 +1301,19 @@ _config_migrate_installed() {
     "$VENV_DIR/bin/python" -c 'from config_migrate import migrate_file' 2>/dev/null
 }
 
+# Fail closed when a required vendored lib is neither resolvable nor already
+# installed; the single package install resolves them via [tool.uv.sources].
+_assert_vendored_libs() {
+    local lib fn
+    for lib in ssh-manager credential-relay zdd single-instance-lease config-migrate; do
+        fn="${lib//-/_}"
+        if ! "_resolve_$fn" >/dev/null && ! "_${fn}_installed"; then
+            _fail "Cannot locate $lib library. Reinstall the agent-bridge plugin from the marketplace (copilot plugin install agent-bridge@copilot-extensions), then rerun this installer."
+            return 1
+        fi
+    done
+}
+
 # #1643: venue providers (agent-codespaces / agent-containers) are PURE
 # providers.d markers -- the daemon drives their binstubs over a PROCESS BOUNDARY
 # (the `agent-<sibling> namespace-* / relay-profile / relay-launch-env` CLIs, run
@@ -1899,112 +1912,13 @@ _install_slot_build() {
         _skip "Venv already exists"
     fi
 
-    # Install package via uv (ssh-manager library first, then agent-bridge)
+    # Install package via uv
     _step "Installing agent-bridge package..."
-    local ssh_manager_dir
-    if ssh_manager_dir="$(_resolve_ssh_manager)"; then
-        if ! _uv_pip_install_resilient "$ssh_manager_dir" --python "$VENV_DIR/bin/python" \
-                --reinstall-package agent-ssh-manager --refresh-package agent-ssh-manager \
-                "$ssh_manager_dir" --quiet; then
-            _fail "ssh-manager install failed"
-            exit 1
-        fi
-    elif _ssh_manager_installed; then
-        _step "ssh-manager already installed in venv (marketplace layout)"
-    else
-        _fail "Cannot locate ssh-manager library. Reinstall the agent-bridge plugin from the marketplace (copilot plugin install agent-bridge@copilot-extensions), then rerun this installer."
-        exit 1
-    fi
-    # credential-relay (the relay framework agent-bridge runs in its daemon).
-    local cred_relay_dir
-    if cred_relay_dir="$(_resolve_credential_relay)"; then
-        if ! _uv_pip_install_resilient "$cred_relay_dir" --python "$VENV_DIR/bin/python" \
-                --reinstall-package agent-credential-relay --refresh-package agent-credential-relay \
-                "$cred_relay_dir" --quiet; then
-            _fail "credential-relay install failed"
-            exit 1
-        fi
-    elif _credential_relay_installed; then
-        _step "credential-relay already installed in venv (marketplace layout)"
-    else
-        _fail "Cannot locate credential-relay library. Reinstall the agent-bridge plugin from the marketplace (copilot plugin install agent-bridge@copilot-extensions), then rerun this installer."
-        exit 1
-    fi
-    # zdd (zero-downtime cutover primitives: routing table + orchestrator).
-    local zdd_dir
-    if zdd_dir="$(_resolve_zdd)"; then
-        if ! _uv_pip_install_resilient "$zdd_dir" --python "$VENV_DIR/bin/python" \
-                --reinstall-package agent-zdd --refresh-package agent-zdd \
-                "$zdd_dir" --quiet; then
-            _fail "zdd install failed"
-            exit 1
-        fi
-    elif _zdd_installed; then
-        _step "zdd already installed in venv (marketplace layout)"
-    else
-        _fail "Cannot locate zdd library. Reinstall the agent-bridge plugin from the marketplace (copilot plugin install agent-bridge@copilot-extensions), then rerun this installer."
-        exit 1
-    fi
-    # single-instance-lease (one active daemon per host: lease + self-retire + reaper).
-    local sil_dir
-    if sil_dir="$(_resolve_single_instance_lease)"; then
-        if ! _uv_pip_install_resilient "$sil_dir" --python "$VENV_DIR/bin/python" --reinstall-package agent-single-instance-lease --refresh-package agent-single-instance-lease "$sil_dir" --quiet; then
-            _fail "single-instance-lease install failed"
-            exit 1
-        fi
-    elif _single_instance_lease_installed; then
-        _step "single-instance-lease already installed in venv (marketplace layout)"
-    else
-        _fail "Cannot locate single-instance-lease library. Reinstall the agent-bridge plugin from the marketplace (copilot plugin install agent-bridge@copilot-extensions), then rerun this installer."
-        exit 1
-    fi
-    # config-migrate (config schema versioning + migration).
-    local cfg_migrate_dir
-    if cfg_migrate_dir="$(_resolve_config_migrate)"; then
-        if ! _uv_pip_install_resilient "$cfg_migrate_dir" --python "$VENV_DIR/bin/python" \
-                --reinstall-package agent-config-migrate --refresh-package agent-config-migrate \
-                "$cfg_migrate_dir" --quiet; then
-            _fail "config-migrate install failed"
-            exit 1
-        fi
-    elif _config_migrate_installed; then
-        _step "config-migrate already installed in venv (marketplace layout)"
-    else
-        _fail "Cannot locate config-migrate library. Reinstall the agent-bridge plugin from the marketplace (copilot plugin install agent-bridge@copilot-extensions), then rerun this installer."
-        exit 1
-    fi
-    # --refresh-package agent-procutil / agent-plugin-resolve /
-    # agent-dropin-registry / agent-plugin-activation / agent-remote-login-shell:
-    # none of these has a
-    # dedicated install call of its own (all resolved transitively while
-    # installing agent-bridge below), so they never get an explicit
-    # cache-bust anywhere else. uv's local-path build cache is keyed by
-    # source path, not source content -- a stale wheel from a prior build can
-    # silently be served instead of a fresh one. This is the confirmed root
-    # cause behind ThomasMichon/copilot-extensions#2863 (agent-dispatch's
-    # identical exposure) and directly implicated in a live LAUNCH_ACP
-    # "session host exited early" incident on the same host during the same
-    # outage window -- session_host/launcher.py imports agent_procutil at
-    # module level, so a stale build there crashes every headless-spawn
-    # session host launch.
-    if ! _uv_pip_install_resilient "" --python "$VENV_DIR/bin/python" \
-            --reinstall-package agent-bridge --refresh-package agent-bridge \
-            --reinstall-package agent-procutil --refresh-package agent-procutil \
-            --reinstall-package agent-copilot-driver-core --refresh-package agent-copilot-driver-core \
-            --reinstall-package agent-configuration-layers --refresh-package agent-configuration-layers \
-            --reinstall-package agent-repository-policy --refresh-package agent-repository-policy \
-            --reinstall-package agent-venue-copilot --refresh-package agent-venue-copilot \
-            --reinstall-package agent-cli-core --refresh-package agent-cli-core \
-            --reinstall-package agent-killswitch --refresh-package agent-killswitch \
-            --reinstall-package agent-plugin-resolve --refresh-package agent-plugin-resolve \
-            --reinstall-package agent-dropin-registry --refresh-package agent-dropin-registry \
-            --reinstall-package agent-plugin-activation --refresh-package agent-plugin-activation \
-            --reinstall-package agent-remote-login-shell --refresh-package agent-remote-login-shell \
-            --reinstall-package agent-machine-transport --refresh-package agent-machine-transport \
-            --reinstall-package agent-worktree-identity --refresh-package agent-worktree-identity \
-            --reinstall-package agent-process-telemetry --refresh-package agent-process-telemetry \
-            --reinstall-package agent-update-driver --refresh-package agent-update-driver \
-            "$PLUGIN_DIR" --quiet; then
+    _assert_vendored_libs || exit 1
+    # One transaction installs agent-bridge and every vendored lib (resolved
+    # through [tool.uv.sources]); each lib's [tool.uv] cache-keys makes uv
+    # rebuild it whenever its source changes, even without a version bump.
+    if ! _uv_pip_install_resilient "" --python "$VENV_DIR/bin/python" "$PLUGIN_DIR" --quiet; then
         _fail "Package install failed"
         exit 1
     fi
@@ -2619,102 +2533,11 @@ _update_core() {
     fi
 
     _step "Updating agent-bridge package..."
-    local ssh_manager_dir
-    if ssh_manager_dir="$(_resolve_ssh_manager)"; then
-        if ! _uv_pip_install_resilient "$ssh_manager_dir" --python "$VENV_DIR/bin/python" --reinstall-package agent-ssh-manager --refresh-package agent-ssh-manager \
-                "$ssh_manager_dir" --quiet; then
-            _fail "ssh-manager update failed"
-            return 1
-        fi
-    elif _ssh_manager_installed; then
-        _step "ssh-manager already installed in venv (marketplace layout)"
-    else
-        _fail "Cannot locate ssh-manager library. Reinstall the agent-bridge plugin from the marketplace (copilot plugin install agent-bridge@copilot-extensions), then rerun this installer."
-        return 1
-    fi
-    # credential-relay: force-reinstall so a local code change propagates even
-    # without a version bump (uv otherwise skips a same-version path dep).
-    local cred_relay_dir
-    if cred_relay_dir="$(_resolve_credential_relay)"; then
-        if ! _uv_pip_install_resilient "$cred_relay_dir" --python "$VENV_DIR/bin/python" --reinstall-package agent-credential-relay --refresh-package agent-credential-relay \
-                "$cred_relay_dir" --quiet; then
-            _fail "credential-relay update failed"
-            return 1
-        fi
-    elif _credential_relay_installed; then
-        _step "credential-relay already installed in venv (marketplace layout)"
-    else
-        _fail "Cannot locate credential-relay library. Reinstall the agent-bridge plugin from the marketplace (copilot plugin install agent-bridge@copilot-extensions), then rerun this installer."
-        return 1
-    fi
-    # zdd: force-reinstall so a local code change propagates even without a
-    # version bump (uv otherwise skips a same-version path dep).
-    local zdd_dir
-    if zdd_dir="$(_resolve_zdd)"; then
-        if ! _uv_pip_install_resilient "$zdd_dir" --python "$VENV_DIR/bin/python" --reinstall-package agent-zdd --refresh-package agent-zdd \
-                "$zdd_dir" --quiet; then
-            _fail "zdd update failed"
-            return 1
-        fi
-    elif _zdd_installed; then
-        _step "zdd already installed in venv (marketplace layout)"
-    else
-        _fail "Cannot locate zdd library. Reinstall the agent-bridge plugin from the marketplace (copilot plugin install agent-bridge@copilot-extensions), then rerun this installer."
-        return 1
-    fi
-    # single-instance-lease: force-reinstall so a local code change propagates.
-    local sil_dir
-    if sil_dir="$(_resolve_single_instance_lease)"; then
-        if ! _uv_pip_install_resilient "$sil_dir" --python "$VENV_DIR/bin/python" --reinstall-package agent-single-instance-lease --refresh-package agent-single-instance-lease \
-                "$sil_dir" --quiet; then
-            _fail "single-instance-lease update failed"
-            return 1
-        fi
-    elif _single_instance_lease_installed; then
-        _step "single-instance-lease already installed in venv (marketplace layout)"
-    else
-        _fail "Cannot locate single-instance-lease library. Reinstall the agent-bridge plugin from the marketplace (copilot plugin install agent-bridge@copilot-extensions), then rerun this installer."
-        return 1
-    fi
-    # config-migrate: force-reinstall so a local code change propagates.
-    local cfg_migrate_dir
-    if cfg_migrate_dir="$(_resolve_config_migrate)"; then
-        if ! _uv_pip_install_resilient "$cfg_migrate_dir" --python "$VENV_DIR/bin/python" --reinstall-package agent-config-migrate --refresh-package agent-config-migrate \
-                "$cfg_migrate_dir" --quiet; then
-            _fail "config-migrate update failed"
-            return 1
-        fi
-    elif _config_migrate_installed; then
-        _step "config-migrate already installed in venv (marketplace layout)"
-    else
-        _fail "Cannot locate config-migrate library. Reinstall the agent-bridge plugin from the marketplace (copilot plugin install agent-bridge@copilot-extensions), then rerun this installer."
-        return 1
-    fi
-    # --refresh-package agent-procutil / agent-plugin-resolve /
-    # agent-dropin-registry / agent-plugin-activation / agent-remote-login-shell:
-    # see the matching
-    # comment in the initial-install path above -- none has a dedicated
-    # install call, all are only ever resolved transitively here, and
-    # agent-procutil was directly implicated in a live LAUNCH_ACP "session
-    # host exited early" incident (#2863's sibling defect class) caused by
-    # exactly this gap.
-    if ! _uv_pip_install_resilient "" --python "$VENV_DIR/bin/python" --reinstall-package agent-bridge --refresh-package agent-bridge \
-            --reinstall-package agent-procutil --refresh-package agent-procutil \
-            --reinstall-package agent-copilot-driver-core --refresh-package agent-copilot-driver-core \
-            --reinstall-package agent-configuration-layers --refresh-package agent-configuration-layers \
-            --reinstall-package agent-repository-policy --refresh-package agent-repository-policy \
-            --reinstall-package agent-venue-copilot --refresh-package agent-venue-copilot \
-            --reinstall-package agent-cli-core --refresh-package agent-cli-core \
-            --reinstall-package agent-killswitch --refresh-package agent-killswitch \
-            --reinstall-package agent-plugin-resolve --refresh-package agent-plugin-resolve \
-            --reinstall-package agent-dropin-registry --refresh-package agent-dropin-registry \
-            --reinstall-package agent-plugin-activation --refresh-package agent-plugin-activation \
-            --reinstall-package agent-remote-login-shell --refresh-package agent-remote-login-shell \
-            --reinstall-package agent-machine-transport --refresh-package agent-machine-transport \
-            --reinstall-package agent-worktree-identity --refresh-package agent-worktree-identity \
-            --reinstall-package agent-process-telemetry --refresh-package agent-process-telemetry \
-            --reinstall-package agent-update-driver --refresh-package agent-update-driver \
-            "$PLUGIN_DIR" --quiet; then
+    _assert_vendored_libs || return 1
+    # One transaction installs agent-bridge and every vendored lib (resolved
+    # through [tool.uv.sources]); each lib's [tool.uv] cache-keys makes uv
+    # rebuild it whenever its source changes, even without a version bump.
+    if ! _uv_pip_install_resilient "" --python "$VENV_DIR/bin/python" "$PLUGIN_DIR" --quiet; then
         _fail "Package update failed"
         return 1
     fi

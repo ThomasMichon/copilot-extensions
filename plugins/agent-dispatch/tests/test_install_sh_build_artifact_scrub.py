@@ -159,7 +159,6 @@ exit "$code"
         '_warn() { echo "$*" >&2; }\nsleep() { :; }\n'
         f'. "{engine / "installer-engine.sh"}"\n'
         f'VENV_PYTHON="{sys.executable}"\n'
-        '_STALE_CACHE_REFRESH_PACKAGES=(agent-dispatch)\n'
         + _extract_function("_scrub_payload_build_artifacts")
         + "\n\n"
         + _extract_function("_pip_install")

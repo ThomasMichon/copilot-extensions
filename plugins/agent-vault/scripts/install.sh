@@ -742,28 +742,19 @@ _ensure_runtime() {
     # canonical-on-dev / materialized-on-release reference and the other
     # `uv`-editable canonical references (``agent-procutil``,
     # ``agent-single-instance-lease``: vendor-pointer-generalization
-    # effort, Phase 1) -- needs an explicit pre-install here: `uv`
-    # resolves `[tool.uv.sources]` fine when installing the main package
-    # directly, but the non-uv (bare `pip install`) fallback below ignores
-    # that table entirely and would otherwise try (and fail) to resolve
-    # each as an ordinary index package.
+    # effort, Phase 1) -- is resolved by `uv` through `[tool.uv.sources]`
+    # in the single package install below, but the non-uv (bare `pip
+    # install`) fallback ignores that table entirely and would otherwise
+    # try (and fail) to resolve each as an ordinary index package, so it
+    # alone pre-installs them.
     for _lib in configuration-layers zdd agent-procutil single-instance-lease; do
         _lib_dir="$PLUGIN_DIR/libs/$_lib"
         if [[ ! -f "$_lib_dir/pyproject.toml" ]]; then
             _lib_dir="$(cd "$PLUGIN_DIR/../.." && pwd)/libs/$_lib"
         fi
-        if [[ -f "$_lib_dir/pyproject.toml" ]]; then
-            if [[ "$have_uv" -eq 1 ]]; then
-                _lib_out=""
-                if ! _lib_out=$(invoke_uv_pip_install_resilient "${uv_cmd:-uv}" --python "$VENV_PYTHON" "$_lib_dir" --quiet); then
-                    [[ -n "$_lib_out" ]] && printf '%s\n' "$_lib_out" >&2
-                    _fail "$_lib library install failed"
-                    exit 1
-                fi
-            else
-                "$VENV_PYTHON" -I "$SCRIPT_DIR/installer_dependency_policy.py" --uv uv -- --python "$VENV_PYTHON" --quiet "$_lib_dir" \
-                    || { _fail "$_lib library install failed"; exit 1; }
-            fi
+        if [[ "$have_uv" -ne 1 && -f "$_lib_dir/pyproject.toml" ]]; then
+            "$VENV_PYTHON" -I "$SCRIPT_DIR/installer_dependency_policy.py" --uv uv -- --python "$VENV_PYTHON" --quiet "$_lib_dir" \
+                || { _fail "$_lib library install failed"; exit 1; }
         fi
     done
 

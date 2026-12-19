@@ -1008,27 +1008,9 @@ $ErrorActionPreference = 'Continue'
 # Pre-strip any locked console-script trampoline so uv can overwrite it (os err 5).
 Remove-ConsoleTrampolines -VenvDir $VenvDir
 
-# -- 2b. Preinstall workspace path deps -------------------------------
-foreach ($lib in @(
-    @{ Dir = 'credential-relay'; Pkg = 'agent-credential-relay' },
-    @{ Dir = 'agent-procutil'; Pkg = 'agent-procutil' },
-    @{ Dir = 'single-instance-lease'; Pkg = 'agent-single-instance-lease' },
-    @{ Dir = 'zdd'; Pkg = 'agent-zdd' },
-    @{ Dir = 'update-driver'; Pkg = 'agent-update-driver' }
-)) {
-    $libDir = Join-Path $PluginDir "libs\$($lib.Dir)"
-    if (-not (Test-Path (Join-Path $libDir 'pyproject.toml'))) {
-        $libDir = Join-Path $PluginDir "..\..\libs\$($lib.Dir)"
-    }
-    if (Test-Path (Join-Path $libDir 'pyproject.toml')) {
-        Install-McpPackage -Arguments @('--reinstall-package', $lib.Pkg, $libDir, '--quiet')
-        if ($LASTEXITCODE -ne 0) {
-            Write-Fail "$($lib.Dir) library install failed"
-            throw "$($lib.Dir) library install failed (exit $LASTEXITCODE)"
-        }
-    }
-}
-
+# The single package install below resolves every vendored lib through
+# [tool.uv.sources]; each lib's [tool.uv] cache-keys rebuilds it when its
+# source changes, so no per-lib preinstall or cache bust is needed.
 Install-McpPackage -Arguments @($PluginDir, '--quiet')
 $pkgResult = $LASTEXITCODE
 $ErrorActionPreference = $prevEAP

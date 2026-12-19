@@ -18,6 +18,13 @@ dependencies = [
 dev = ["pytest>=8.0"]
 
 [tool.uv]
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "src/update_driver/**/*.awk" },
+    { file = "src/update_driver/**/*.ps1" },
+    { file = "src/update_driver/**/*.py" },
+    { file = "src/update_driver/**/*.sh" },
+]
 exclude-newer = "7 days"
 
 [tool.uv.sources]

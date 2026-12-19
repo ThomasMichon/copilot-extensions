@@ -1088,24 +1088,17 @@ function Install-Runtime {
     # canonical-on-dev / materialized-on-release reference and the other
     # `uv`-editable canonical references (`agent-procutil`,
     # `agent-single-instance-lease`: vendor-pointer-generalization effort,
-    # Phase 1) -- needs an explicit pre-install here: `uv` resolves
-    # `[tool.uv.sources]` fine when installing the main package directly,
-    # but the non-uv (bare `pip install`) fallback below ignores that
-    # table entirely.
+    # Phase 1) -- is resolved by `uv` through `[tool.uv.sources]` in the
+    # single package install below, but the non-uv (bare `pip install`)
+    # fallback ignores that table entirely, so it alone pre-installs them.
     foreach ($lib in @('configuration-layers', 'zdd', 'agent-procutil', 'single-instance-lease')) {
         $libDir = Join-Path $PluginDir "libs\$lib"
         if (-not (Test-Path (Join-Path $libDir 'pyproject.toml'))) {
             $libDir = Join-Path $PluginDir "..\..\libs\$lib"
         }
-        if (Test-Path (Join-Path $libDir 'pyproject.toml')) {
-            if (Get-Command uv -ErrorAction SilentlyContinue) {
-                $libResult = Invoke-UvPipInstallResilient -UvCommand 'uv' -Arguments @('--python', $VenvPython, "$libDir", '--quiet')
-                $libOut = $libResult.Output
-                $libExit = $libResult.ExitCode
-            } else {
-                $libOut = & $VenvPython -I (Join-Path $PSScriptRoot 'installer_dependency_policy.py') --uv uv -- --python $VenvPython --quiet "$libDir" 2>&1
-                $libExit = $LASTEXITCODE
-            }
+        if ((Test-Path (Join-Path $libDir 'pyproject.toml')) -and -not (Get-Command uv -ErrorAction SilentlyContinue)) {
+            $libOut = & $VenvPython -I (Join-Path $PSScriptRoot 'installer_dependency_policy.py') --uv uv -- --python $VenvPython --quiet "$libDir" 2>&1
+            $libExit = $LASTEXITCODE
             if ($libExit -ne 0) {
                 $ErrorActionPreference = $prevEAP
                 Write-Fail "$lib library install failed"

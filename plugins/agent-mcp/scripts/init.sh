@@ -816,32 +816,12 @@ else
     _skip 'Venv already exists'
 fi
 
-# -- 2b. Preinstall workspace path deps -------------------------------
 _assert_source_runtime || exit 1
-for _lib_entry in \
-    'credential-relay:agent-credential-relay' \
-    'agent-procutil:agent-procutil' \
-    'single-instance-lease:agent-single-instance-lease' \
-    'zdd:agent-zdd' \
-    'update-driver:agent-update-driver'; do
-    _lib_dir_name="${_lib_entry%%:*}"
-    _lib_pkg_name="${_lib_entry#*:}"
-    _lib_path="$PLUGIN_DIR/libs/$_lib_dir_name"
-    if [[ ! -f "$_lib_path/pyproject.toml" ]]; then
-        _lib_path="$(cd "$PLUGIN_DIR/../.." && pwd)/libs/$_lib_dir_name"
-    fi
-    if [[ -f "$_lib_path/pyproject.toml" ]]; then
-        _install_mcp_package --python "$VENV_PYTHON" --reinstall-package "$_lib_pkg_name" \
-            "$_lib_path" --quiet || _lib_install_rc=$?
-        if [[ "${_lib_install_rc:-0}" -ne 0 ]]; then
-            _fail "$_lib_dir_name library install failed"
-            exit 1
-        fi
-        _lib_install_rc=0
-    fi
-done
 
 # -- 3. Install the package into the venv ------------------------------
+# The single package install below resolves every vendored lib through
+# [tool.uv.sources]; each lib's [tool.uv] cache-keys rebuilds it when its
+# source changes, so no per-lib preinstall or cache bust is needed.
 if ! _install_mcp_package --python "$VENV_PYTHON" "$PLUGIN_DIR" --quiet 2>/dev/null; then
     _fail 'Failed to install agent-mcp package into venv'
     exit 1

@@ -558,17 +558,10 @@ _install_package_into() (
         _fail "killswitch source not found at $KILLSWITCH_DIR"
         return 1
     fi
-    local packages=(agent-ssh-manager agent-credential-relay agent-config-migrate
-        agent-zdd agent-venue-copilot agent-session-liveness-probe
-        agent-single-instance-lease agent-remote-login-shell agent-update-driver agent-process-telemetry agent-cli-core agent-killswitch agent-codespaces)
-    local sources=("$SSH_MGR_DIR" "$CRED_RELAY_DIR" "$CFG_MIGRATE_DIR"
-        "$ZDD_DIR" "$VENUE_COPILOT_DIR" "$SESSION_LIVENESS_PROBE_DIR"
-        "$SINGLE_INSTANCE_LEASE_DIR" "$REMOTE_LOGIN_SHELL_DIR" "$UPDATE_DRIVER_DIR" "$PROCESS_TELEMETRY_DIR" "$CLI_CORE_DIR" "$KILLSWITCH_DIR" "$PLUGIN_DIR")
-    local i output install_args=(--python "$py")
-    for i in "${!packages[@]}"; do
-        install_args+=(--reinstall-package "${packages[$i]}" "${sources[$i]}")
-    done
-    if ! output="$(invoke_uv_pip_install_resilient "$UV_CMD" "${install_args[@]}" --quiet 2>&1)"; then
+    # One transaction resolves every vendored lib through [tool.uv.sources];
+    # each lib's [tool.uv] cache-keys rebuilds it when its source changes.
+    local output
+    if ! output="$(invoke_uv_pip_install_resilient "$UV_CMD" --python "$py" "$PLUGIN_DIR" --quiet 2>&1)"; then
         _fail "agent-codespaces closure install failed: $output"
         return 1
     fi

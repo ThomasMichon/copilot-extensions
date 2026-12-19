@@ -59,9 +59,13 @@ def installer_deadline_status(error: Exception) -> str:
     return f"invalid installer deadline: {error}"
 
 
-def _run_human_installer(argv, *, label: str, receipt_owned: bool = False, **kwargs):
+def _run_human_installer(argv, *, label: str, receipt_owned: bool = False,
+                         capture_log: list[str] | None = None, **kwargs):
     """Adapt only known-human installer streams, never a parsed JSON command."""
     run = installer_run.run_installer if receipt_owned else subprocess.run
+    if capture_log is not None and receipt_owned and output.current_operation() is None:
+        # Concurrent plain-console installers buffer their lines for ordered replay.
+        kwargs["log"] = capture_log.append
 
     def complete(human, result):
         if human is not None:
@@ -100,9 +104,9 @@ def _run_human_installer(argv, *, label: str, receipt_owned: bool = False, **kwa
                 environment[HUMAN_UTF8_ENV] = "1"
         with output.native_output() as fd:
             if fd is not None:
-                if receipt_owned:
+                if receipt_owned and "log" not in kwargs:
                     kwargs["output_fd"] = fd
-                else:
+                elif not receipt_owned:
                     kwargs.update(stdout=fd, stderr=fd)
                 if os.name == "nt" and not receipt_owned:
                     kwargs.setdefault("creationflags", no_window_flags())

@@ -106,8 +106,9 @@ def test_pull_requests_declares_local_execution_driver_closure():
     assert project["tool"]["uv"]["sources"]["agent-update-driver"]["path"] == (
         "../../libs/update-driver"
     )
-    assert "'--reinstall-package', 'agent-update-driver'" in SOURCE
-    assert "'--refresh-package', 'agent-update-driver'" in SOURCE
+    # The vendored lib's [tool.uv] cache-keys rebuild it on source change.
+    assert "--reinstall-package" not in SOURCE
+    assert "--refresh-package" not in SOURCE
 
 
 @pytest.mark.skipif(PWSH is None, reason="PowerShell unavailable")

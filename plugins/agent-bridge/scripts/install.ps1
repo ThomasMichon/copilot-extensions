@@ -1452,6 +1452,23 @@ function Test-ConfigMigrateInstalled {
     return $LASTEXITCODE -eq 0
 }
 
+# Fail closed when a required vendored lib is neither resolvable nor already
+# installed; the single package install resolves them via [tool.uv.sources].
+function Assert-BridgeVendoredLibs {
+    $checks = [ordered]@{
+        'ssh-manager' = 'Test-SshManagerInstalled'
+        'credential-relay' = 'Test-CredentialRelayInstalled'
+        'zdd' = 'Test-ZddInstalled'
+        'single-instance-lease' = 'Test-SingleInstanceLeaseInstalled'
+        'config-migrate' = 'Test-ConfigMigrateInstalled'
+    }
+    foreach ($lib in $checks.Keys) {
+        if (-not (Resolve-VendoredLib -LibName $lib) -and -not (& $checks[$lib])) {
+            throw "Cannot locate $lib library. Reinstall the agent-bridge plugin from the marketplace (copilot plugin install agent-bridge@copilot-extensions), then rerun this installer."
+        }
+    }
+}
+
 function Get-SignedBasePython {
     <# Return a SAC-trusted (Authenticode-signed) base Python (>=3.11), or $null.
        Smart App Control blocks the unsigned uv-managed Python and console-script
@@ -2998,111 +3015,18 @@ function Invoke-InstallSlotBuild {
         Write-Skip 'Venv ready'
     }
 
-    # Install package via uv (ssh-manager library first, then agent-bridge)
+    # Install package via uv
     Write-Step 'Installing agent-bridge package...'
     # Pre-strip any locked console-script trampoline so uv can overwrite it
     # (Windows denies overwriting an in-use .exe -- os error 5).
     Remove-ConsoleTrampolines -VenvDir $VenvDir
-    $SshManagerDir = Resolve-SshManager
+    Assert-BridgeVendoredLibs
     $prevEAP = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
-    if ($SshManagerDir) {
-        # A vendored lib's version rarely bumps but its source changes, so force
-        # a clean rebuild: --reinstall-package drops the installed dist and
-        # --refresh-package busts uv's *build cache* (else uv serves a stale
-        # cached wheel for the same version and new modules never land -- the
-        # #186 CodespaceConfigSource regression). Both selectors must name the
-        # `agent-ssh-manager` distribution declared by the vendored pyproject.
-        $sshResult = Invoke-UvPipInstallResilient -SourceDir $SshManagerDir @('--python', $VenvPython, "$SshManagerDir", '--reinstall-package', 'agent-ssh-manager', '--refresh-package', 'agent-ssh-manager', '--quiet')
-        $sshOut = $sshResult.Output
-        if ($sshResult.ExitCode -ne 0) {
-            $ErrorActionPreference = $prevEAP
-            Write-Fail "ssh-manager install failed (exit $($sshResult.ExitCode))"
-            if ($sshOut) { Write-Host ($sshOut | Out-String) }
-            throw 'ssh-manager install failed'
-        }
-    } elseif (Test-SshManagerInstalled) {
-        Write-Step 'ssh-manager already installed in venv (marketplace layout)'
-    } else {
-        throw 'Cannot locate ssh-manager library. Reinstall the agent-bridge plugin from the marketplace (copilot plugin install agent-bridge@copilot-extensions), then rerun this installer.'
-    }
-    # credential-relay (the relay framework agent-bridge runs in its daemon).
-    $CredRelayDir = Resolve-CredentialRelay
-    if ($CredRelayDir) {
-        $crResult = Invoke-UvPipInstallResilient -SourceDir $CredRelayDir @('--python', $VenvPython, "$CredRelayDir", '--reinstall-package', 'agent-credential-relay', '--refresh-package', 'agent-credential-relay', '--quiet')
-        $crOut = $crResult.Output
-        if ($crResult.ExitCode -ne 0) {
-            $ErrorActionPreference = $prevEAP
-            Write-Fail "credential-relay install failed (exit $($crResult.ExitCode))"
-            if ($crOut) { Write-Host ($crOut | Out-String) }
-            throw 'credential-relay install failed'
-        }
-    } elseif (Test-CredentialRelayInstalled) {
-        Write-Step 'credential-relay already installed in venv (marketplace layout)'
-    } else {
-        throw 'Cannot locate credential-relay library. Reinstall the agent-bridge plugin from the marketplace (copilot plugin install agent-bridge@copilot-extensions), then rerun this installer.'
-    }
-    # zdd (zero-downtime cutover primitives: routing table + orchestrator).
-    $ZddDir = Resolve-Zdd
-    if ($ZddDir) {
-        $zddResult = Invoke-UvPipInstallResilient -SourceDir $ZddDir @('--python', $VenvPython, "$ZddDir", '--reinstall-package', 'agent-zdd', '--refresh-package', 'agent-zdd', '--quiet')
-        $zddOut = $zddResult.Output
-        if ($zddResult.ExitCode -ne 0) {
-            $ErrorActionPreference = $prevEAP
-            Write-Fail "zdd install failed (exit $($zddResult.ExitCode))"
-            if ($zddOut) { Write-Host ($zddOut | Out-String) }
-            throw 'zdd install failed'
-        }
-    } elseif (Test-ZddInstalled) {
-        Write-Step 'zdd already installed in venv (marketplace layout)'
-    } else {
-        throw 'Cannot locate zdd library. Reinstall the agent-bridge plugin from the marketplace (copilot plugin install agent-bridge@copilot-extensions), then rerun this installer.'
-    }
-    # single-instance-lease (one active daemon per host: lease + self-retire + reaper).
-    $SilDir = Resolve-SingleInstanceLease
-    if ($SilDir) {
-        $silResult = Invoke-UvPipInstallResilient -SourceDir $SilDir @('--python', $VenvPython, "$SilDir", '--reinstall-package', 'agent-single-instance-lease', '--refresh-package', 'agent-single-instance-lease', '--quiet')
-        $silOut = $silResult.Output
-        if ($silResult.ExitCode -ne 0) {
-            $ErrorActionPreference = $prevEAP
-            Write-Fail "single-instance-lease install failed (exit $($silResult.ExitCode))"
-            if ($silOut) { Write-Host ($silOut | Out-String) }
-            throw 'single-instance-lease install failed'
-        }
-    } elseif (Test-SingleInstanceLeaseInstalled) {
-        Write-Step 'single-instance-lease already installed in venv (marketplace layout)'
-    } else {
-        throw 'Cannot locate single-instance-lease library. Reinstall the agent-bridge plugin from the marketplace (copilot plugin install agent-bridge@copilot-extensions), then rerun this installer.'
-    }
-    # config-migrate (config schema versioning + migration).
-    $CfgMigrateDir = Resolve-ConfigMigrate
-    if ($CfgMigrateDir) {
-        $cmResult = Invoke-UvPipInstallResilient -SourceDir $CfgMigrateDir @('--python', $VenvPython, "$CfgMigrateDir", '--reinstall-package', 'agent-config-migrate', '--refresh-package', 'agent-config-migrate', '--quiet')
-        $cmOut = $cmResult.Output
-        if ($cmResult.ExitCode -ne 0) {
-            $ErrorActionPreference = $prevEAP
-            Write-Fail "config-migrate install failed (exit $($cmResult.ExitCode))"
-            if ($cmOut) { Write-Host ($cmOut | Out-String) }
-            throw 'config-migrate install failed'
-        }
-    } elseif (Test-ConfigMigrateInstalled) {
-        Write-Step 'config-migrate already installed in venv (marketplace layout)'
-    } else {
-        throw 'Cannot locate config-migrate library. Reinstall the agent-bridge plugin from the marketplace (copilot plugin install agent-bridge@copilot-extensions), then rerun this installer.'
-    }
-    # --refresh-package agent-procutil: agent-procutil has no dedicated
-    # install call of its own (resolved transitively while installing
-    # agent-bridge here), so it never gets an explicit cache-bust anywhere
-    # else. uv's local-path build cache is keyed by source path, not source
-    # content -- see the matching install.sh comment / #2863 for the
-    # confirmed incident this class of gap caused.
-    $bridgeResult = Invoke-UvPipInstallResilient @('--python', $VenvPython, "$PluginDir", '--reinstall-package', 'agent-bridge', '--refresh-package', 'agent-bridge', '--reinstall-package', 'agent-procutil', '--refresh-package', 'agent-procutil', '--reinstall-package', 'agent-copilot-driver-core', '--refresh-package', 'agent-copilot-driver-core',
-        '--reinstall-package', 'agent-configuration-layers', '--refresh-package', 'agent-configuration-layers',
-        '--reinstall-package', 'agent-repository-policy', '--refresh-package', 'agent-repository-policy',
-        '--reinstall-package', 'agent-venue-copilot', '--refresh-package', 'agent-venue-copilot',
-        '--reinstall-package', 'agent-cli-core', '--refresh-package', 'agent-cli-core',
-        '--reinstall-package', 'agent-killswitch', '--refresh-package', 'agent-killswitch',
-        '--reinstall-package', 'agent-plugin-resolve', '--refresh-package', 'agent-plugin-resolve', '--reinstall-package', 'agent-dropin-registry', '--refresh-package', 'agent-dropin-registry', '--reinstall-package', 'agent-plugin-activation', '--refresh-package', 'agent-plugin-activation', '--reinstall-package', 'agent-remote-login-shell', '--refresh-package', 'agent-remote-login-shell', '--reinstall-package', 'agent-machine-transport', '--refresh-package', 'agent-machine-transport', '--reinstall-package', 'agent-worktree-identity', '--refresh-package', 'agent-worktree-identity', '--reinstall-package', 'agent-process-telemetry', '--refresh-package', 'agent-process-telemetry', '--reinstall-package', 'agent-update-driver', '--refresh-package', 'agent-update-driver', '--quiet')
+    # One transaction installs agent-bridge and every vendored lib (resolved
+    # through [tool.uv.sources]); each lib's [tool.uv] cache-keys makes uv
+    # rebuild it whenever its source changes, even without a version bump.
+    $bridgeResult = Invoke-UvPipInstallResilient @('--python', $VenvPython, "$PluginDir", '--quiet')
     $bridgeOut = $bridgeResult.Output
     $installResult = $bridgeResult.ExitCode
     $ErrorActionPreference = $prevEAP
@@ -3964,100 +3888,18 @@ function Invoke-UpdateSlotBuild {
         }
     }
 
-    # Reinstall package via uv (ssh-manager + credential-relay + agent-bridge)
+    # Reinstall package via uv
     Write-Step 'Updating agent-bridge package...'
     # Pre-strip any locked console-script trampoline so uv can overwrite it
     # (Windows denies overwriting an in-use .exe -- os error 5).
     Remove-ConsoleTrampolines -VenvDir $VenvDir
-    $SshManagerDir = Resolve-SshManager
+    Assert-BridgeVendoredLibs
     $prevEAP = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
-    if ($SshManagerDir) {
-        # Refresh the vendored agent-ssh-manager distribution's build cache
-        # so a same-version source change lands (#186).
-        $sshResult = Invoke-UvPipInstallResilient -SourceDir $SshManagerDir @('--python', $VenvPython, '--reinstall-package', 'agent-ssh-manager', '--refresh-package', 'agent-ssh-manager', "$SshManagerDir", '--quiet')
-        $sshOut = $sshResult.Output
-        if ($sshResult.ExitCode -ne 0) {
-            $ErrorActionPreference = $prevEAP
-            if ($sshOut) { Write-Host ($sshOut | Out-String) }
-            throw "ssh-manager update failed (exit $($sshResult.ExitCode))"
-        }
-    } elseif (Test-SshManagerInstalled) {
-        Write-Step 'ssh-manager already installed in venv (marketplace layout)'
-    } else {
-        throw 'Cannot locate ssh-manager library. Reinstall the agent-bridge plugin from the marketplace (copilot plugin install agent-bridge@copilot-extensions), then rerun this installer.'
-    }
-    # credential-relay: force-reinstall so a local code change propagates even
-    # without a version bump (uv otherwise skips a same-version path dep).
-    $CredRelayDir = Resolve-CredentialRelay
-    if ($CredRelayDir) {
-        $crResult = Invoke-UvPipInstallResilient -SourceDir $CredRelayDir @('--python', $VenvPython, '--reinstall-package', 'agent-credential-relay', '--refresh-package', 'agent-credential-relay', "$CredRelayDir", '--quiet')
-        $crOut = $crResult.Output
-        if ($crResult.ExitCode -ne 0) {
-            $ErrorActionPreference = $prevEAP
-            if ($crOut) { Write-Host ($crOut | Out-String) }
-            throw "credential-relay update failed (exit $($crResult.ExitCode))"
-        }
-    } elseif (Test-CredentialRelayInstalled) {
-        Write-Step 'credential-relay already installed in venv (marketplace layout)'
-    } else {
-        throw 'Cannot locate credential-relay library. Reinstall the agent-bridge plugin from the marketplace (copilot plugin install agent-bridge@copilot-extensions), then rerun this installer.'
-    }
-    # zdd: force-reinstall so a local code change propagates even without a
-    # version bump (uv otherwise skips a same-version path dep).
-    $ZddDir = Resolve-Zdd
-    if ($ZddDir) {
-        $zddResult = Invoke-UvPipInstallResilient -SourceDir $ZddDir @('--python', $VenvPython, '--reinstall-package', 'agent-zdd', '--refresh-package', 'agent-zdd', "$ZddDir", '--quiet')
-        $zddOut = $zddResult.Output
-        if ($zddResult.ExitCode -ne 0) {
-            $ErrorActionPreference = $prevEAP
-            if ($zddOut) { Write-Host ($zddOut | Out-String) }
-            throw "zdd update failed (exit $($zddResult.ExitCode))"
-        }
-    } elseif (Test-ZddInstalled) {
-        Write-Step 'zdd already installed in venv (marketplace layout)'
-    } else {
-        throw 'Cannot locate zdd library. Reinstall the agent-bridge plugin from the marketplace (copilot plugin install agent-bridge@copilot-extensions), then rerun this installer.'
-    }
-    # single-instance-lease: force-reinstall so a local code change propagates.
-    $SilDir = Resolve-SingleInstanceLease
-    if ($SilDir) {
-        $silResult = Invoke-UvPipInstallResilient -SourceDir $SilDir @('--python', $VenvPython, '--reinstall-package', 'agent-single-instance-lease', '--refresh-package', 'agent-single-instance-lease', "$SilDir", '--quiet')
-        $silOut = $silResult.Output
-        if ($silResult.ExitCode -ne 0) {
-            $ErrorActionPreference = $prevEAP
-            if ($silOut) { Write-Host ($silOut | Out-String) }
-            throw "single-instance-lease update failed (exit $($silResult.ExitCode))"
-        }
-    } elseif (Test-SingleInstanceLeaseInstalled) {
-        Write-Step 'single-instance-lease already installed in venv (marketplace layout)'
-    } else {
-        throw 'Cannot locate single-instance-lease library. Reinstall the agent-bridge plugin from the marketplace (copilot plugin install agent-bridge@copilot-extensions), then rerun this installer.'
-    }
-    # config-migrate: force-reinstall so a local code change propagates.
-    $CfgMigrateDir = Resolve-ConfigMigrate
-    if ($CfgMigrateDir) {
-        $cmResult = Invoke-UvPipInstallResilient -SourceDir $CfgMigrateDir @('--python', $VenvPython, '--reinstall-package', 'agent-config-migrate', '--refresh-package', 'agent-config-migrate', "$CfgMigrateDir", '--quiet')
-        $cmOut = $cmResult.Output
-        if ($cmResult.ExitCode -ne 0) {
-            $ErrorActionPreference = $prevEAP
-            if ($cmOut) { Write-Host ($cmOut | Out-String) }
-            throw "config-migrate update failed (exit $($cmResult.ExitCode))"
-        }
-    } elseif (Test-ConfigMigrateInstalled) {
-        Write-Step 'config-migrate already installed in venv (marketplace layout)'
-    } else {
-        throw 'Cannot locate config-migrate library. Reinstall the agent-bridge plugin from the marketplace (copilot plugin install agent-bridge@copilot-extensions), then rerun this installer.'
-    }
-    # --refresh-package agent-procutil: see the matching comment in the
-    # initial-install path above.
-    $bridgeResult = Invoke-UvPipInstallResilient @('--python', $VenvPython, '--reinstall-package', 'agent-bridge', '--refresh-package', 'agent-bridge', '--reinstall-package', 'agent-procutil', '--refresh-package', 'agent-procutil', '--reinstall-package', 'agent-copilot-driver-core', '--refresh-package', 'agent-copilot-driver-core',
-        '--reinstall-package', 'agent-configuration-layers', '--refresh-package', 'agent-configuration-layers',
-        '--reinstall-package', 'agent-repository-policy', '--refresh-package', 'agent-repository-policy',
-        '--reinstall-package', 'agent-venue-copilot', '--refresh-package', 'agent-venue-copilot',
-        '--reinstall-package', 'agent-cli-core', '--refresh-package', 'agent-cli-core',
-        '--reinstall-package', 'agent-killswitch', '--refresh-package', 'agent-killswitch',
-        '--reinstall-package', 'agent-plugin-resolve', '--refresh-package', 'agent-plugin-resolve', '--reinstall-package', 'agent-dropin-registry', '--refresh-package', 'agent-dropin-registry', '--reinstall-package', 'agent-plugin-activation', '--refresh-package', 'agent-plugin-activation', '--reinstall-package', 'agent-remote-login-shell', '--refresh-package', 'agent-remote-login-shell', '--reinstall-package', 'agent-machine-transport', '--refresh-package', 'agent-machine-transport', '--reinstall-package', 'agent-worktree-identity', '--refresh-package', 'agent-worktree-identity', '--reinstall-package', 'agent-process-telemetry', '--refresh-package', 'agent-process-telemetry', '--reinstall-package', 'agent-update-driver', '--refresh-package', 'agent-update-driver', "$PluginDir", '--quiet')
+    # One transaction installs agent-bridge and every vendored lib (resolved
+    # through [tool.uv.sources]); each lib's [tool.uv] cache-keys makes uv
+    # rebuild it whenever its source changes, even without a version bump.
+    $bridgeResult = Invoke-UvPipInstallResilient @('--python', $VenvPython, "$PluginDir", '--quiet')
     $bridgeOut = $bridgeResult.Output
     $updateResult = $bridgeResult.ExitCode
     $ErrorActionPreference = $prevEAP

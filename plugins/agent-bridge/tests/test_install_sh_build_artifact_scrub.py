@@ -569,9 +569,7 @@ uv() {{
 }}
 """
     extra = """
-if _uv_pip_install_resilient "" --python fake-python --reinstall-package agent-bridge \
-        --reinstall-package agent-procutil --reinstall-package agent-dropin-registry \
-        "$PLUGIN_DIR" --quiet; then
+if _uv_pip_install_resilient "" --python fake-python "$PLUGIN_DIR" --quiet; then
     echo "EXIT:0"
 else
     echo "EXIT:1"

@@ -923,9 +923,7 @@ def _run_library_orchestration(
         "trusted_source_roots": sorted(str(root) for root in roots),
         "arguments": {
             "closure": [
-                "--python", str(python),
-                *(argument for package, source in zip(PACKAGES, sources)
-                  for argument in ("--reinstall-package", package, str(source))),
+                "--python", str(python), str(sources[-1]),
                 "--quiet", "--link-mode", "copy",
             ]
         },
@@ -1165,9 +1163,7 @@ def test_codespaces_real_admission_replays_captured_source(
     matches = [record for record in records if _validate_admission_record(record, expected) == "closure"]
     assert matches and all(record == matches[0] for record in matches)
     record = dict(matches[0])
-    arguments = record["arguments"]
-    offset = arguments.index(package)
-    record["arguments"] = [*arguments[:2], "--reinstall-package", *arguments[offset:offset + 2], "--quiet"]
+    # The installer now admits one closure transaction; replay it as captured.
     policy = runpy.run_path(expected["policy"], run_name="real_admission_context")
     assert sorted(str(path) for path in policy["_anchor_roots"]()) == record["trusted_source_roots"]
     env = _env(tmp_path)
@@ -1176,7 +1172,7 @@ def test_codespaces_real_admission_replays_captured_source(
         name: str(source) for name, source in zip(PACKAGES, sources)
     })
     if mode != "ok":
-        env["TEST_UV_RETRY_SOURCE"] = package
+        env["TEST_UV_RETRY_SOURCE"] = PACKAGES[-1]
     original_files = {
         path: path.read_bytes()
         for root in map(Path, record["trusted_source_roots"])
@@ -1225,7 +1221,7 @@ def test_codespaces_admission_spy_refuses_incorrect_or_bypassed_calls(
         damaged.clear()
     elif fault == "source":
         arguments = damaged[0]["arguments"]
-        arguments[arguments.index(PACKAGES[-1]) + 1] = str(PLUGIN / "unrecognized-source")
+        arguments[arguments.index(expected["sources"][PACKAGES[-1]])] = str(PLUGIN / "unrecognized-source")
     elif fault == "roots":
         damaged[0]["trusted_source_roots"] = []
     elif fault == "editable":

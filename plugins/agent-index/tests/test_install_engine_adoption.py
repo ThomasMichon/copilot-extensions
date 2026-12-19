@@ -182,7 +182,7 @@ elif args[0] == 'venv':
  app.mkdir(exist_ok=True)
  (app / '__init__.py').write_text('')
  (app / 'app.py').write_text('')
-elif {failure!r} and any('agent-procutil' in arg for arg in args):
+elif {failure!r} and any(arg.endswith('server') for arg in args):
  raise SystemExit(37)
 """)
     executable = tmp_path / "uv"
@@ -342,7 +342,7 @@ def test_engine_upgrade_resolves_unpublished_base_offline(tmp_path: Path) -> Non
     assert resolved.returncode == 0, resolved.stderr
 
 
-@pytest.mark.parametrize("failure_stage", ["zdd", "agent-procutil", "server", "torch"])
+@pytest.mark.parametrize("failure_stage", ["server", "torch"])
 def test_native_engine_failed_upgrade_preserves_selection_and_retries(
     tmp_path: Path, failure_stage: str,
 ) -> None:
@@ -484,15 +484,15 @@ exit "$rc"
         "--python 3.12 --managed-python --no-project --allow-existing" in line
         for line in calls if line.startswith("venv ")
     )
-    assert "zdd" in installs[0] and "agent-procutil" in installs[1]
     if failure:
-        assert len(installs) == 2
+        assert len(installs) == 1
     else:
-        assert str(tmp_path / "plugin") in installs[2]
-        assert str(tmp_path / "plugin/server") in installs[3]
-        assert shlex.split(installs[3]).count(str(tmp_path / "plugin")) == 1
-        assert "--index-url https://example.invalid/cuda --reinstall-package torch torch" in installs[4]
-        assert len(installs) == 5
+        # uv resolves the vendored libs and the base package in the single
+        # engine transaction, followed only by the CUDA torch resolution.
+        assert str(tmp_path / "plugin/server") in installs[0]
+        assert shlex.split(installs[0]).count(str(tmp_path / "plugin")) == 1
+        assert "--index-url https://example.invalid/cuda --reinstall-package torch torch" in installs[1]
+        assert len(installs) == 2
         assert (tmp_path / "engine/versions/1.0.0/.install-complete.json").is_file()
         assert (tmp_path / "engine/current-version").read_text().strip() == "1.0.0"
     if failure:

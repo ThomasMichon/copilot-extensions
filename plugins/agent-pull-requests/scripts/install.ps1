@@ -987,9 +987,7 @@ try {
 
         Remove-ConsoleTrampolines -VenvDir $VenvDir
         $pkgResult = Invoke-UvPipInstallResilient -UvCommand $uvPath -PayloadDirToScrub $PluginDir `
-            -Arguments @('--python', $VenvPython, "$PluginDir",
-                '--reinstall-package', 'agent-update-driver',
-                '--refresh-package', 'agent-update-driver', '--quiet')
+            -Arguments @('--python', $VenvPython, "$PluginDir", '--quiet')
         # install-contract:v3 versioned-venv / uv pip install marker: wrapper intentionally
         # keeps the shared contract seam literal while the vendored engine owns the helper body.
         if ($pkgResult.ExitCode -ne 0) {

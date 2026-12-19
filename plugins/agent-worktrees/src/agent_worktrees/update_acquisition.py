@@ -192,9 +192,110 @@ def _contention_marker(detail: str) -> str | None:
     return None
 
 
+def read_refreshed_catalog_versions(
+    marketplace: str, *, cwd: Path | None,
+) -> dict[str, str] | None:
+    """Return the refreshed catalog's plugin versions, or None when unproven.
+
+    Fails closed unless exactly one cached catalog is the registered one and
+    every repository settings declaration of ``marketplace`` is a remote
+    source naming that same catalog origin (a local or promoted override is
+    never a version authority).
+    """
+    try:
+        from plugin_resolve import SETTINGS_RELS
+        from plugin_resolve.conventions import REMOTE_MARKETPLACE_SOURCE_KINDS
+        from plugin_resolve.inventory import (
+            _cached_origin_url, _select_registered_catalogs, inventory_paths,
+        )
+        from plugin_resolve.marketplace import marketplace_manifest_path
+        from plugin_resolve.registration import _settings_document, strict_json
+        from plugin_resolve.remote_identity import normalize_remote
+
+        environment = {**os.environ, **dict(_auth.child_environment(cwd).get("env", {}))}
+        home, cache = inventory_paths(cwd or Path.cwd(), environment)
+        declared = []
+        for rel in SETTINGS_RELS if cwd is not None else ():
+            path = cwd.joinpath(*rel)
+            if path.exists():
+                entries = strict_json(path).get("extraKnownMarketplaces", {})
+                if not isinstance(entries, dict):
+                    return None
+                if marketplace in entries:
+                    declared.append(entries[marketplace])
+        user = home / "settings.json"
+        registration = (
+            _settings_document(user, jsonc_header=True)
+            .get("extraKnownMarketplaces", {}).get(marketplace) if user.exists() else None
+        )
+        root = cache / "marketplaces"
+        matches = []
+        for candidate in sorted(root.iterdir()) if root.is_dir() else ():
+            manifest = marketplace_manifest_path(candidate)
+            if manifest is not None and strict_json(manifest).get("name") == marketplace:
+                matches.append((candidate, manifest))
+        matches = _select_registered_catalogs(marketplace, registration, matches)
+        if len(matches) != 1:
+            return None
+        catalog, manifest = matches[0]
+        origin = normalize_remote(_cached_origin_url(catalog) or "")
+        # Repository declarations and the user registration must all name the
+        # selected catalog's origin; a local or different source never licenses a skip.
+        for entry in (*declared, *([registration] if registration is not None else [])):
+            source = entry.get("source") if isinstance(entry, dict) else None
+            kind = source.get("source") if isinstance(source, dict) else None
+            if kind not in REMOTE_MARKETPLACE_SOURCE_KINDS or origin is None:
+                return None
+            location = source.get("repo" if kind == "github" else "url")
+            if not isinstance(location, str):
+                return None
+            expected = normalize_remote(
+                f"https://github.com/{location}.git" if kind == "github" else location,
+            )
+            if expected is None or (
+                expected.casefold() != origin.casefold() if kind == "github" else expected != origin
+            ):
+                return None
+        versions: dict[str, str] = {}
+        seen: set[str] = set()
+        for plugin in strict_json(manifest).get("plugins", []):
+            name = plugin.get("name") if isinstance(plugin, dict) else None
+            if not isinstance(name, str) or not name or name in seen:
+                return None
+            seen.add(name)
+            version = plugin.get("version")
+            if isinstance(version, str) and version:
+                versions[name] = version
+        return versions
+    except Exception:
+        return None
+
+
+def _current_in_catalog(
+    name: str, marketplace: str, cwd: Path | None, catalog_versions: Mapping[str, str],
+) -> bool:
+    """Whether the installed payload and Copilot ledger already match the catalog."""
+    from . import activation_preservation, reconcile
+
+    try:
+        expected = catalog_versions.get(name)
+        installed = reconcile.core_installed_payload_dir(name)
+        if not (
+            isinstance(expected, str) and expected and installed is not None
+            and reconcile.payload_version(installed) == expected
+        ):
+            return False
+        override = _auth.child_environment(cwd).get("env", {}).get("COPILOT_HOME")
+        home = Path(override) if override else reconcile._copilot_home()
+        return f"{name}@{marketplace}" in activation_preservation.installed_plugin_identities(home)
+    except Exception:
+        return False
+
+
 def acquire(
     name: str, marketplace: str, copilot: str, *,
     cwd: Path | None = None, engine: bool = False,
+    catalog_versions: Mapping[str, str] | None = None,
 ) -> str:
     """Recover original activation before selecting or running either acquisition verb."""
     from . import activation_preservation, promoted_footprint_overlay, update_runtime
@@ -206,14 +307,17 @@ def acquire(
                 with promoted_footprint_overlay.promoted_acquisition_contexts(
                     [cwd], fallback_resolver=update_runtime._project_update_context,
                 ) as effective_contexts:
+                    effective_cwd = effective_contexts.get(cwd, cwd)
                     return _acquire(
                         name, marketplace, copilot,
-                        cwd=effective_contexts.get(cwd, cwd), engine=engine,
+                        cwd=effective_cwd, engine=engine,
                         started=started, custody=custody,
+                        # A remapped (promoted) context never licenses a skip.
+                        catalog_versions=catalog_versions if effective_cwd == cwd else None,
                     )
             return _acquire(
                 name, marketplace, copilot, cwd=cwd, engine=engine,
-                started=started, custody=custody,
+                started=started, custody=custody, catalog_versions=catalog_versions,
             )
     except (activation_preservation.PluginStateError, OSError) as error:
         status = f"plugin state error: {update_events.bounded(str(error), 200)}"
@@ -333,6 +437,7 @@ def _acquire(
     name: str, marketplace: str, copilot: str, *,
     cwd: Path | None, engine: bool, started: float,
     custody: ActivationCustody | None = None,
+    catalog_versions: Mapping[str, str] | None = None,
 ) -> str:
     """Attempt at most twice within one target budget, re-inspecting each time.
 
@@ -357,6 +462,8 @@ def _acquire(
         update_events.enter("payload_refresh")
     if blocked:
         return "auth_required"
+    if catalog_versions is not None and _current_in_catalog(name, marketplace, cwd, catalog_versions):
+        return "OK (current)"
     ref = f"{name}@{marketplace}"
     missing_ledger_pattern = re.compile(
         rf"\bplugin\s+['\"`]?{re.escape(name)}(?:@{re.escape(marketplace)})?"

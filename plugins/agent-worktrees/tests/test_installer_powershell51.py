@@ -522,7 +522,7 @@ def test_venv_install_invokes_resolved_uv_path():
     assert "$uvPath = Get-ApplicationPath -Name @('uv')" in body
     assert "& $VenvPython -I (Join-Path $PSScriptRoot 'installer_dependency_policy.py')" in body
     assert "--uv $uvPath -- --python $VenvPython" in body
-    assert "--reinstall-package $PkgName" in body
+    assert "--reinstall-package" not in body
     assert "& $uvPath pip install" not in body
     assert "& uv pip install" not in body
 

@@ -317,11 +317,7 @@ function uv {{
 }}
 """
     extra = """
-$result = Invoke-UvPipInstallResilient @(
-    '--reinstall-package', 'agent-bridge',
-    '--reinstall-package', 'agent-procutil',
-    '--reinstall-package', 'agent-dropin-registry'
-)
+$result = Invoke-UvPipInstallResilient @('some-package')
 Write-Output "EXITCODE=$($result.ExitCode)"
 """
     result = _run_harness(plugin_dir, stub, extra)

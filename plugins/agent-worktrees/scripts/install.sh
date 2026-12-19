@@ -2331,100 +2331,6 @@ deploy_package() {
         [[ -e "$_art" ]] && rm -rf "$_art"
     done
 
-    # Vendored config-schema-migration lib (agent-config-migrate / module
-    # config_migrate). Install it first so the package's dependency is satisfied
-    # from the local path on every deploy (install and update). It lives inside
-    # the plugin folder, so the path is identical in the git-checkout and
-    # marketplace layouts.
-    local cfg_migrate_dir="$PLUGIN_DIR/libs/config-migrate"
-    if [[ -f "$cfg_migrate_dir/pyproject.toml" ]]; then
-        if ! "$VENV_PYTHON" -I "$SCRIPT_DIR/installer_dependency_policy.py" --uv uv -- --python "$VENV_PYTHON" --reinstall-package agent-config-migrate \
-                "$cfg_migrate_dir" --quiet; then
-            err "config-migrate library install failed"
-            return 1
-        fi
-    fi
-
-    # Vendored plugin-resolution lib (agent-plugin-resolve / module
-    # plugin_resolve). Install it first so the package's dependency is satisfied
-    # from the local path (mirrors config-migrate above).
-    local plugin_resolve_dir="$PLUGIN_DIR/libs/plugin-resolve"
-    if [[ -f "$plugin_resolve_dir/pyproject.toml" ]]; then
-        if ! "$VENV_PYTHON" -I "$SCRIPT_DIR/installer_dependency_policy.py" --uv uv -- --python "$VENV_PYTHON" --reinstall-package agent-plugin-resolve \
-                "$plugin_resolve_dir" --quiet; then
-            err "plugin-resolve library install failed"
-            return 1
-        fi
-    fi
-
-    # Vendored zero-downtime cutover lib (agent-zdd / module zdd). Install it
-    # before the main package so the bare `python -m pip` fallback path on
-    # Windows (which ignores `[tool.uv.sources]`) never tries to resolve this
-    # unpublished dependency from the package index.
-    local zdd_dir="$PLUGIN_DIR/libs/zdd"
-    if [[ -f "$zdd_dir/pyproject.toml" ]]; then
-        if ! "$VENV_PYTHON" -I "$SCRIPT_DIR/installer_dependency_policy.py" --uv uv -- --python "$VENV_PYTHON" --reinstall-package agent-zdd \
-                "$zdd_dir" --quiet; then
-            err "zdd library install failed"
-            return 1
-        fi
-    fi
-
-    # Vendored remote-login-shell lib (agent-remote-login-shell / module
-    # remote_login_shell, copilot-extensions#5207). Same materialized-release
-    # guard as zdd above.
-    local remote_login_shell_dir="$PLUGIN_DIR/libs/remote-login-shell"
-    if [[ ! -f "$remote_login_shell_dir/pyproject.toml" ]]; then
-        remote_login_shell_dir="$(cd "$PLUGIN_DIR/../.." && pwd)/libs/remote-login-shell"
-    fi
-    if [[ -f "$remote_login_shell_dir/pyproject.toml" ]]; then
-        if ! "$VENV_PYTHON" -I "$SCRIPT_DIR/installer_dependency_policy.py" --uv uv -- --python "$VENV_PYTHON" --reinstall-package agent-remote-login-shell \
-                "$remote_login_shell_dir" --quiet; then
-            err "remote-login-shell library install failed"
-            return 1
-        fi
-    fi
-
-    # Vendored machine-transport lib (agent-machine-transport / module
-    # machine_transport); local release payload or canonical dev source.
-    # Installed after remote-login-shell since machine-transport itself
-    # depends on remote-login-shell.
-    local machine_transport_dir="$PLUGIN_DIR/libs/machine-transport"
-    if [[ ! -f "$machine_transport_dir/pyproject.toml" ]]; then
-        machine_transport_dir="$(cd "$PLUGIN_DIR/../.." && pwd)/libs/machine-transport"
-    fi
-    if [[ -f "$machine_transport_dir/pyproject.toml" ]]; then
-        if ! "$VENV_PYTHON" -I "$SCRIPT_DIR/installer_dependency_policy.py" --uv uv -- --python "$VENV_PYTHON" --reinstall-package agent-machine-transport \
-                "$machine_transport_dir" --quiet; then
-            err "machine-transport library install failed"
-            return 1
-        fi
-    fi
-
-    # Vendored update-telemetry lib (agent-update-telemetry / module
-    # update_telemetry). Same materialized-release guard as machine-transport
-    # above; stdlib-only, so it has no ordering constraint of its own.
-    local update_telemetry_dir="$PLUGIN_DIR/libs/update-telemetry"
-    if [[ -f "$update_telemetry_dir/pyproject.toml" ]]; then
-        if ! "$VENV_PYTHON" -I "$SCRIPT_DIR/installer_dependency_policy.py" --uv uv -- --python "$VENV_PYTHON" --reinstall-package agent-update-telemetry \
-                "$update_telemetry_dir" --quiet; then
-            err "update-telemetry library install failed"
-            return 1
-        fi
-    fi
-
-    # Vendored process-telemetry lib (agent-process-telemetry / module
-    # process_telemetry). Optional consumer-telemetry command route; inert
-    # without its local admission file. Same materialized-release guard.
-    local process_telemetry_dir="$PLUGIN_DIR/libs/process-telemetry"
-    if [[ -f "$process_telemetry_dir/pyproject.toml" ]]; then
-        if ! "$VENV_PYTHON" -I "$SCRIPT_DIR/installer_dependency_policy.py" --uv uv -- --python "$VENV_PYTHON" --reinstall-package agent-process-telemetry \
-                "$process_telemetry_dir" --quiet; then
-            err "process-telemetry library install failed"
-            return 1
-        fi
-    fi
-
     # Shared PR filter semantics must resolve locally, never from an index.
     local pr_filters_dir="$PLUGIN_DIR/libs/pr-filters"
     if [[ ! -f "$pr_filters_dir/pyproject.toml" ]]; then
@@ -2434,13 +2340,11 @@ deploy_package() {
         err "Required pr-filters library source is unavailable"
         return 1
     fi
-    if ! "$VENV_PYTHON" -I "$SCRIPT_DIR/installer_dependency_policy.py" --uv uv -- --python "$VENV_PYTHON" --reinstall-package agent-pr-filters \
-            "$pr_filters_dir" --quiet; then
-        err "pr-filters library install failed"
-        return 1
-    fi
 
-    if ! "$VENV_PYTHON" -I "$SCRIPT_DIR/installer_dependency_policy.py" --uv uv -- --python "$VENV_PYTHON" --reinstall-package agent-worktrees "$PLUGIN_DIR" --quiet; then
+    # One transaction installs agent-worktrees and every vendored lib (resolved
+    # through [tool.uv.sources]); each lib's [tool.uv] cache-keys makes uv
+    # rebuild it whenever its source changes, even without a version bump.
+    if ! "$VENV_PYTHON" -I "$SCRIPT_DIR/installer_dependency_policy.py" --uv uv -- --python "$VENV_PYTHON" "$PLUGIN_DIR" --quiet; then
         err "Package install failed"
         return 1
     fi

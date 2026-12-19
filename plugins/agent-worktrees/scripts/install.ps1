@@ -2772,7 +2772,6 @@ finally:
 function Invoke-VenvPackageInstall {
     param(
         [Parameter(Mandatory)][string]$VenvPython,
-        [Parameter(Mandatory)][string]$PkgName,
         [Parameter(Mandatory)][string]$PkgDir
     )
     $uvPath = Get-ApplicationPath -Name @('uv')
@@ -2786,7 +2785,7 @@ function Invoke-VenvPackageInstall {
     return Invoke-NativeCapture {
         & $VenvPython -I (Join-Path $PSScriptRoot 'installer_dependency_policy.py') `
             --uv $uvPath -- --python $VenvPython `
-            --reinstall-package $PkgName "$PkgDir" --quiet
+            "$PkgDir" --quiet
     }
 }
 
@@ -2846,172 +2845,6 @@ function Deploy-Package {
     Get-ChildItem (Join-Path $scriptsDir 'agent-worktrees.exe.old-*') -ErrorAction SilentlyContinue |
         ForEach-Object { Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue }
 
-    # Vendored config-schema-migration lib (agent-config-migrate / module
-    # config_migrate). Install it first so the package dependency resolves from
-    # the local path on every deploy. Plugin-vendored (marketplace/release
-    # layout) or, when absent, the monorepo's own canonical `libs/config-migrate`
-    # (git-checkout/dev layout, where this is a `uv`-editable canonical
-    # reference with no per-plugin copy -- vendor-pointer-generalization
-    # effort, Phase 1). Needed even when `uv` is available, since the
-    # `Invoke-VenvPackageInstall` fallback to bare `python -m pip` (used when
-    # `uv` is absent) does not honor `[tool.uv.sources]` at all.
-    $cfgMigrateDir = Join-Path $PluginDir 'libs\config-migrate'
-    if (-not (Test-Path (Join-Path $cfgMigrateDir 'pyproject.toml'))) {
-        $cfgMigrateDir = Join-Path $PluginDir '..\..\libs\config-migrate'
-    }
-    if (Test-Path (Join-Path $cfgMigrateDir 'pyproject.toml')) {
-        $libRes = Invoke-VenvPackageInstall -VenvPython $VenvPython -PkgName 'agent-config-migrate' -PkgDir $cfgMigrateDir
-        if ($libRes.ExitCode -ne 0) {
-            Write-ServiceErr "config-migrate library install failed (exit $($libRes.ExitCode))"
-            if ($libRes.Output.Trim()) { Write-ServiceErr ("install: " + $libRes.Output.Trim()) }
-            $ErrorActionPreference = $prevEAP
-            return $false
-        }
-    }
-
-    # Vendored plugin-resolution lib (agent-plugin-resolve / module
-    # plugin_resolve). Plugin-vendored (marketplace/release layout) or, when
-    # absent, the monorepo's own canonical `libs/plugin-resolve` (git-checkout/
-    # dev layout, uv-editable canonical reference -- vendor-pointer-
-    # generalization effort, Phase 1). Needed even when `uv` is available,
-    # since the `Invoke-VenvPackageInstall` fallback to bare `python -m pip`
-    # (used when `uv` is absent) does not honor `[tool.uv.sources]` at all.
-    $pluginResolveDir = Join-Path $PluginDir 'libs\plugin-resolve'
-    if (-not (Test-Path (Join-Path $pluginResolveDir 'pyproject.toml'))) {
-        $pluginResolveDir = Join-Path $PluginDir '..\..\libs\plugin-resolve'
-    }
-    if (Test-Path (Join-Path $pluginResolveDir 'pyproject.toml')) {
-        $libRes = Invoke-VenvPackageInstall -VenvPython $VenvPython -PkgName 'agent-plugin-resolve' -PkgDir $pluginResolveDir
-        if ($libRes.ExitCode -ne 0) {
-            Write-ServiceErr "plugin-resolve library install failed (exit $($libRes.ExitCode))"
-            if ($libRes.Output.Trim()) { Write-ServiceErr ("install: " + $libRes.Output.Trim()) }
-            $ErrorActionPreference = $prevEAP
-            return $false
-        }
-    }
-
-    # Vendored plugin contribution registry lib (agent-dropin-registry /
-    # module dropin_registry). Same dev/release-layout fallback as
-    # config-migrate/plugin-resolve above (vendor-pointer-generalization
-    # effort, Phase 1).
-    $dropinRegistryDir = Join-Path $PluginDir 'libs\dropin-registry'
-    if (-not (Test-Path (Join-Path $dropinRegistryDir 'pyproject.toml'))) {
-        $dropinRegistryDir = Join-Path $PluginDir '..\..\libs\dropin-registry'
-    }
-    if (Test-Path (Join-Path $dropinRegistryDir 'pyproject.toml')) {
-        $libRes = Invoke-VenvPackageInstall -VenvPython $VenvPython -PkgName 'agent-dropin-registry' -PkgDir $dropinRegistryDir
-        if ($libRes.ExitCode -ne 0) {
-            Write-ServiceErr "dropin-registry library install failed (exit $($libRes.ExitCode))"
-            if ($libRes.Output.Trim()) { Write-ServiceErr ("install: " + $libRes.Output.Trim()) }
-            $ErrorActionPreference = $prevEAP
-            return $false
-        }
-    }
-
-    # Vendored plugin activation/inventory lib (agent-plugin-activation /
-    # module plugin_activation). Installed AFTER dropin-registry and
-    # plugin-resolve above: it imports both at module load time, so its own
-    # install step must come after theirs (mirrors agent-logger's own
-    # install-order guard). Same dev/release-layout fallback (vendor-pointer-
-    # generalization effort, Phase 1).
-    $pluginActivationDir = Join-Path $PluginDir 'libs\plugin-activation'
-    if (-not (Test-Path (Join-Path $pluginActivationDir 'pyproject.toml'))) {
-        $pluginActivationDir = Join-Path $PluginDir '..\..\libs\plugin-activation'
-    }
-    if (Test-Path (Join-Path $pluginActivationDir 'pyproject.toml')) {
-        $libRes = Invoke-VenvPackageInstall -VenvPython $VenvPython -PkgName 'agent-plugin-activation' -PkgDir $pluginActivationDir
-        if ($libRes.ExitCode -ne 0) {
-            Write-ServiceErr "plugin-activation library install failed (exit $($libRes.ExitCode))"
-            if ($libRes.Output.Trim()) { Write-ServiceErr ("install: " + $libRes.Output.Trim()) }
-            $ErrorActionPreference = $prevEAP
-            return $false
-        }
-    }
-
-    # Vendored zero-downtime cutover lib (agent-zdd / module zdd). Install it
-    # before the main package so the bare `python -m pip` fallback path (used
-    # when `uv` is absent and therefore ignoring `[tool.uv.sources]`) never
-    # tries to resolve this unpublished dependency from the package index.
-    $zddDir = Join-Path $PluginDir 'libs\zdd'
-    if (Test-Path (Join-Path $zddDir 'pyproject.toml')) {
-        $libRes = Invoke-VenvPackageInstall -VenvPython $VenvPython -PkgName 'agent-zdd' -PkgDir $zddDir
-        if ($libRes.ExitCode -ne 0) {
-            Write-ServiceErr "zdd library install failed (exit $($libRes.ExitCode))"
-            if ($libRes.Output.Trim()) { Write-ServiceErr ("install: " + $libRes.Output.Trim()) }
-            $ErrorActionPreference = $prevEAP
-            return $false
-        }
-    }
-
-    # Vendored remote-login-shell lib (agent-remote-login-shell / module
-    # remote_login_shell, copilot-extensions#5207). Same dev/release-layout
-    # fallback as dropin-registry above.
-    $remoteLoginShellDir = Join-Path $PluginDir 'libs\remote-login-shell'
-    if (-not (Test-Path (Join-Path $remoteLoginShellDir 'pyproject.toml'))) {
-        $remoteLoginShellDir = Join-Path $PluginDir '..\..\libs\remote-login-shell'
-    }
-    if (Test-Path (Join-Path $remoteLoginShellDir 'pyproject.toml')) {
-        $libRes = Invoke-VenvPackageInstall -VenvPython $VenvPython -PkgName 'agent-remote-login-shell' -PkgDir $remoteLoginShellDir
-        if ($libRes.ExitCode -ne 0) {
-            Write-ServiceErr "remote-login-shell library install failed (exit $($libRes.ExitCode))"
-            if ($libRes.Output.Trim()) { Write-ServiceErr ("install: " + $libRes.Output.Trim()) }
-            $ErrorActionPreference = $prevEAP
-            return $false
-        }
-    }
-
-    # Vendored machine-transport lib (agent-machine-transport / module
-    # machine_transport). Same dev/release-layout fallback as
-    # remote-login-shell above -- installed after it since machine-transport
-    # itself depends on remote-login-shell.
-    $machineTransportDir = Join-Path $PluginDir 'libs\machine-transport'
-    if (-not (Test-Path (Join-Path $machineTransportDir 'pyproject.toml'))) {
-        $machineTransportDir = Join-Path $PluginDir '..\..\libs\machine-transport'
-    }
-    if (Test-Path (Join-Path $machineTransportDir 'pyproject.toml')) {
-        $libRes = Invoke-VenvPackageInstall -VenvPython $VenvPython -PkgName 'agent-machine-transport' -PkgDir $machineTransportDir
-        if ($libRes.ExitCode -ne 0) {
-            Write-ServiceErr "machine-transport library install failed (exit $($libRes.ExitCode))"
-            if ($libRes.Output.Trim()) { Write-ServiceErr ("install: " + $libRes.Output.Trim()) }
-            $ErrorActionPreference = $prevEAP
-            return $false
-        }
-    }
-
-    # Vendored update-telemetry lib (agent-update-telemetry / module
-    # update_telemetry). Same dev/release-layout fallback as machine-transport
-    # above; stdlib-only, so it has no ordering constraint of its own.
-    $updateTelemetryDir = Join-Path $PluginDir 'libs\update-telemetry'
-    if (-not (Test-Path (Join-Path $updateTelemetryDir 'pyproject.toml'))) {
-        $updateTelemetryDir = Join-Path $PluginDir '..\..\libs\update-telemetry'
-    }
-    if (Test-Path (Join-Path $updateTelemetryDir 'pyproject.toml')) {
-        $libRes = Invoke-VenvPackageInstall -VenvPython $VenvPython -PkgName 'agent-update-telemetry' -PkgDir $updateTelemetryDir
-        if ($libRes.ExitCode -ne 0) {
-            Write-ServiceErr "update-telemetry library install failed (exit $($libRes.ExitCode))"
-            if ($libRes.Output.Trim()) { Write-ServiceErr ("install: " + $libRes.Output.Trim()) }
-            $ErrorActionPreference = $prevEAP
-            return $false
-        }
-    }
-
-    # Vendored process-telemetry lib (agent-process-telemetry / module
-    # process_telemetry). Optional consumer-telemetry command route; inert
-    # without its local admission file. Same dev/release-layout fallback.
-    $processTelemetryDir = Join-Path $PluginDir 'libs\process-telemetry'
-    if (-not (Test-Path (Join-Path $processTelemetryDir 'pyproject.toml'))) {
-        $processTelemetryDir = Join-Path $PluginDir '..\..\libs\process-telemetry'
-    }
-    if (Test-Path (Join-Path $processTelemetryDir 'pyproject.toml')) {
-        $libRes = Invoke-VenvPackageInstall -VenvPython $VenvPython -PkgName 'agent-process-telemetry' -PkgDir $processTelemetryDir
-        if ($libRes.ExitCode -ne 0) {
-            Write-ServiceErr "process-telemetry library install failed (exit $($libRes.ExitCode))"
-            if ($libRes.Output.Trim()) { Write-ServiceErr ("install: " + $libRes.Output.Trim()) }
-            $ErrorActionPreference = $prevEAP
-            return $false
-        }
-    }
-
     # Shared PR filter semantics must resolve locally, never from an index.
     $prFiltersDir = Join-Path $PluginDir 'libs\pr-filters'
     if (-not (Test-Path (Join-Path $prFiltersDir 'pyproject.toml'))) {
@@ -3022,14 +2855,11 @@ function Deploy-Package {
         $ErrorActionPreference = $prevEAP
         return $false
     }
-    $libRes = Invoke-VenvPackageInstall -VenvPython $VenvPython -PkgName 'agent-pr-filters' -PkgDir $prFiltersDir
-    if ($libRes.ExitCode -ne 0) {
-        Write-ServiceErr "pr-filters library install failed (exit $($libRes.ExitCode))"
-        $ErrorActionPreference = $prevEAP
-        return $false
-    }
 
-    $installRes = Invoke-VenvPackageInstall -VenvPython $VenvPython -PkgName 'agent-worktrees' -PkgDir $PluginDir
+    # One transaction installs agent-worktrees and every vendored lib (resolved
+    # through [tool.uv.sources]); each lib's [tool.uv] cache-keys makes uv
+    # rebuild it whenever its source changes, even without a version bump.
+    $installRes = Invoke-VenvPackageInstall -VenvPython $VenvPython -PkgDir $PluginDir
     $rc = $installRes.ExitCode
     $ErrorActionPreference = $prevEAP
     if ($rc -ne 0) {

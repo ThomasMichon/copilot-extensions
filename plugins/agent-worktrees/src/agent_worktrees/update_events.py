@@ -172,7 +172,7 @@ def classify_status(status: str) -> tuple[str, str | None]:
 
 def record(phase: str, component: str, status: str, *, required: bool = True,
            changed: bool | None = None, started: float | None = None,
-           action: str | None = None) -> None:
+           action: str | None = None, duration_ms: int | None = None) -> None:
     """Record one target's status string as a target event."""
     global _human_phase_failed
     # These are the update owner's own success/skip statuses, independent of
@@ -187,7 +187,9 @@ def record(phase: str, component: str, status: str, *, required: bool = True,
         return
     try:
         outcome, code = classify_status(status)
-        duration = int((time.monotonic() - started) * 1000) if started is not None else None
+        duration = duration_ms if duration_ms is not None else (
+            int((time.monotonic() - started) * 1000) if started is not None else None
+        )
         detail = None if status in ("OK", "SKIPPED (current)") else status
         error = {"code": code, "message": status} if code else None
         options: _TargetOptions = {"action": action} if action is not None else {}

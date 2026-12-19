@@ -67,10 +67,9 @@ venv_python_stub() {{
        "$7" == --python && "$8" == "$VENV_PYTHON" ]] ||
         _fail 'Preinstall bypassed canonical dependency policy'
     if [[ "$HAVE_UV" == 1 ]]; then
-        [[ "$#" == 30 && "$9" == --reinstall-package &&
-           "${{29}}" == "$PLUGIN_DIR" && "${{30}}" == --quiet ]] ||
-            _fail 'Root transaction lost workspace refresh inputs'
-        printf 'ROOT_INSTALL:%s\\n' "${{29}}"
+        [[ "$#" == 10 && "$9" == "$PLUGIN_DIR" && "${{10}}" == --quiet ]] ||
+            _fail 'Root transaction must install the plugin closure without cache busts'
+        printf 'ROOT_INSTALL:%s\\n' "$9"
         return
     else
         [[ "$#" == 10 && "$9" == --quiet ]] || _fail 'Invalid policy arguments'

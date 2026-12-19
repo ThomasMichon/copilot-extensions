@@ -420,63 +420,6 @@ exit 23
 
 
 @pytest.mark.parametrize("host", HOSTS)
-@pytest.mark.parametrize("have_uv", [True, False])
-def test_preinstall_executes_real_native_helper(
-    host: str | None,
-    have_uv: bool,
-    tmp_path: Path,
-) -> None:
-    text = INSTALLER.read_text(encoding="utf-8")
-    start = text.index("foreach ($lib in @(\n    @{ Dir = 'credential-relay';")
-    loop = text[start : text.index("\n\nif (Get-Command uv ", start)]
-    plugin = tmp_path / "payload with spaces"
-    scripts = plugin / "scripts"
-    scripts.mkdir(parents=True)
-    policy = scripts / "installer_dependency_policy.py"
-    policy.write_text(
-        "import json,sys\nprint(json.dumps([sys.flags.isolated, sys.argv[1:]]))\n",
-        encoding="utf-8",
-    )
-    libraries = ("credential-relay", "agent-procutil", "single-instance-lease", "zdd")
-    for name in libraries:
-        lib = plugin / "libs" / name
-        lib.mkdir(parents=True)
-        (lib / "pyproject.toml").write_text("[project]\n", encoding="utf-8")
-    # Retain the policy call's stdout only for assertions; the production loop
-    # discards it after the real native helper has captured both child streams.
-    loop = loop.replace(" | Out-Null", "")
-    result = _run(
-        host,
-        _helper()
-        + f"""
-$ErrorActionPreference = 'Stop'
-$PluginDir = {_quote(plugin)}
-$PSScriptRoot = {_quote(scripts)}
-$VenvPython = {_quote(sys.executable)}
-function Get-Command {{
-    param($Name)
-    if ($Name -ne 'uv') {{ throw 'unexpected command discovery' }}
-    if (${str(have_uv).lower()}) {{ return 'fixture-uv' }}
-}}
-function Write-Fail {{ param($Message) throw $Message }}
-{loop}
-""",
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-    records = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
-    assert len(records) == len(libraries)
-    for record, name in zip(records, libraries, strict=True):
-        assert record[0] == 1
-        expected = ["--uv", "uv", "--", "--python", sys.executable]
-        if have_uv:
-            package = name if name == "agent-procutil" else f"agent-{name}"
-            expected += ["--reinstall-package", package, str(plugin / "libs" / name), "--quiet"]
-        else:
-            expected += ["--quiet", str(plugin / "libs" / name)]
-        assert record[1] == expected
-
-
-@pytest.mark.parametrize("host", HOSTS)
 def test_owned_construction_cleanup_preserves_primary_failure(
     host: str | None,
     tmp_path: Path,
