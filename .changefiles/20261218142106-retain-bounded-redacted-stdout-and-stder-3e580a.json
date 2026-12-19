@@ -1,0 +1,9 @@
+{
+  "comment": "Retain bounded, redacted stdout and stderr plus exit status for source-push failures.",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
