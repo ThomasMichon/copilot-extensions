@@ -174,6 +174,64 @@ def test_application_update_reuses_complete_setup_without_legacy_fallback(
     assert acquisition_roots and not acquisition_roots[0].exists()
 
 
+@pytest.mark.parametrize("cache_state", ["valid", "wrong-repo", "missing"])
+def test_application_update_reuses_validated_cached_runtime_source_checkout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cache_state: str,
+) -> None:
+    """Reuse root/runtime-sources/<digest>/checkout when present and owned instead of re-cloning into TEMP."""
+    root = tmp_path / "apps" / "worktree-manager"
+    selected = root / "versions" / "1"
+    selected.mkdir(parents=True)
+    (selected / "application.json").write_text("{}")
+    (root / "current-version").write_text("1")
+    upstream = str((tmp_path / "upstream").resolve())
+    source_config.set_source(repo=upstream, ref="main", root=root)
+    digest = hashlib.sha256(upstream.encode("utf-8")).hexdigest()
+    if cache_state != "missing":
+        cached = root / "runtime-sources" / digest / "checkout"
+        (cached / ".git").mkdir(parents=True)
+        owner_repo = upstream if cache_state == "valid" else str((tmp_path / "other").resolve())
+        (cached / ".git" / "runtime-source-owner.json").write_text(
+            json.dumps({"schema": "worktree-manager.runtime-source", "repo": owner_repo}),
+            encoding="utf-8",
+        )
+
+    monkeypatch.setattr("worktree_manager.runtime_application_update.shutil.which", lambda _: "git")
+    monkeypatch.setattr("worktree_manager.update_auth.environment", lambda *a, **kw: {})
+    monkeypatch.setattr(update, "preparer", lambda: tmp_path / "trusted-tool")
+    monkeypatch.setattr(promoted_footprint, "validate_promoted_commit", lambda *a, **kw: {"kind": "promoted-commit"})
+    seen: list[tuple[Path, bool]] = []
+    commit, tree = "a" * 40, "b" * 40
+
+    @contextmanager
+    def acquire(selection: RuntimeSource, **options: Any) -> Iterator[ResolvedSource]:
+        seen.append((options["root"], options["compact"]))
+        yield ResolvedSource(selection, tmp_path / "checkout", commit, tree, commit, "c" * 40)
+
+    monkeypatch.setattr(update, "acquire", acquire)
+    monkeypatch.setattr(update, "prepare_footprint", lambda *a, **kw: tmp_path / "footprint")
+    declaration = json.dumps({"construction": {"identity": {"runtime_source": {
+        "source_commit": commit, "source_tree": tree,
+    }}}}).encode()
+    monkeypatch.setattr(footprints, "plan", lambda *a, **kw: (footprints.Application(
+        "worktree-manager", "2", tmp_path / "footprint" / "apps" / "worktree-manager",
+        root, "WORKTREE_MANAGER_ROOT", declaration, (),
+    ),))
+    monkeypatch.setattr(footprints, "select_generation", lambda app, cur, **kw: app)
+    monkeypatch.setattr(footprints, "install", lambda apps, **kw: (root / "current-version").write_text("2"))
+
+    result = self_install.self_update(root=root, dry_run=False)
+    assert result.action == "updated"
+    assert len(seen) == 1
+    used_root, used_compact = seen[0]
+    if cache_state == "valid":
+        assert used_root == root
+        assert used_compact is False
+    else:
+        assert used_root != root
+        assert used_compact is True
+
+
 @pytest.mark.parametrize("fail_setup", [False, True])
 def test_prepared_update_uses_real_plan_outside_installation_and_holds_inputs_through_setup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fail_setup: bool,

@@ -507,6 +507,90 @@ def test_orchestration_preparation_failure_precedes_independent_self_update(
     assert run.finish(1) == 1
 
 
+@pytest.mark.parametrize("error_cls", [update.SuitePreparationError, update.SourceAcquisitionError])
+def test_orchestration_recovers_suite_preparation_failure_via_manager_self_update_and_reexec(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error_cls: type[Exception],
+) -> None:
+    """When suite preparation fails on an incumbent Manager, self-update and re-exec the new slot."""
+    enable()
+    from worktree_manager import manager_update_check, update_events
+
+    monkeypatch.setattr(update_events, "_ut", None)
+    monkeypatch.delenv(update_orchestration.SELF_UPDATE_REEXEC_ENV, raising=False)
+    monkeypatch.setattr(self_install, "default_root", lambda: tmp_path)
+    monkeypatch.setattr(ec, "run_engine_passthrough", lambda *a, **kw: pytest.fail("incumbent must not run engine"))
+
+    def failing_prepare(*args: object, **kwargs: object) -> None:
+        raise error_cls("incumbent preparer failed on retired runtime")
+
+    monkeypatch.setattr(update, "prepare_suite", failing_prepare)
+    invalidated: list[bool] = []
+    monkeypatch.setattr(manager_update_check, "invalidate", lambda: invalidated.append(True))
+
+    reexec_calls: list[tuple[Path, str, list[str]]] = []
+    monkeypatch.setattr(
+        self_install, "self_update",
+        lambda **kw: self_install.SelfUpdateResult(action="updated", previous="0.17.3-dev1", version="0.20.2-dev1"),
+    )
+    monkeypatch.setattr(
+        update_orchestration, "_reexec_updated_manager",
+        lambda root, ver, rest, env: reexec_calls.append((root, ver, list(rest))) or 0,
+    )
+    run = update_events.UpdateRun()
+    assert run.finish(update_orchestration.run_update_steps(["--auto"], run, version="0.17.3-dev1")) == 0
+    assert invalidated == [True]
+    assert reexec_calls == [(tmp_path.resolve(), "0.20.2-dev1", ["--auto"])]
+
+    monkeypatch.setenv(update_orchestration.SELF_UPDATE_REEXEC_ENV, "1")
+    monkeypatch.setattr(self_install, "self_update", lambda **kw: pytest.fail("must not recurse"))
+    run2 = update_events.UpdateRun()
+    assert run2.finish(update_orchestration.run_update_steps(["--auto"], run2, version="0.20.2-dev1")) == 1
+
+    monkeypatch.delenv(update_orchestration.SELF_UPDATE_REEXEC_ENV, raising=False)
+    monkeypatch.setattr(
+        self_install, "self_update",
+        lambda **kw: self_install.SelfUpdateResult(action="already-current", previous="0.20.2-dev1", version="0.20.2-dev1"),
+    )
+    monkeypatch.setattr(
+        update_orchestration, "_reexec_updated_manager",
+        lambda *_a: pytest.fail("must not re-exec when already-current"),
+    )
+    run3 = update_events.UpdateRun()
+    assert run3.finish(update_orchestration.run_update_steps(["--auto"], run3, version="0.20.2-dev1")) == 1
+
+
+def test_reexec_updated_manager_uses_new_slot_interpreter_and_sets_guard_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    slot = tmp_path / "versions" / "0.20.2-dev1"
+    py = slot / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    py.parent.mkdir(parents=True)
+    py.write_bytes(b"")
+    app_entry = slot / "worktree-manager.py"
+    app_entry.write_text("# entry\n", encoding="utf-8")
+    monkeypatch.setattr(
+        self_install, "_runtime_installer",
+        lambda: SimpleNamespace(runtime=SimpleNamespace(slot_python=lambda r, v: py)),
+    )
+    captured: list[tuple[list[str], dict[str, Any]]] = []
+    monkeypatch.setattr(
+        update_orchestration.subprocess, "run",
+        lambda argv, **kw: captured.append((argv, kw)) or SimpleNamespace(returncode=0),
+    )
+    rc = update_orchestration._reexec_updated_manager(
+        tmp_path, "0.20.2-dev1", ["--auto", "--wait"], {"PYTHONPATH": "/stale", "KEEP": "1"},
+    )
+    assert rc == 0
+    assert len(captured) == 1
+    argv, opts = captured[0]
+    assert argv[0] == str(py)
+    assert str(app_entry) in argv
+    assert argv[-3:] == ["update", "--auto", "--wait"]
+    assert opts["env"][update_orchestration.SELF_UPDATE_REEXEC_ENV] == "1"
+    assert opts["env"]["KEEP"] == "1"
+    assert "PYTHONPATH" not in opts["env"]
+
+
 def test_orchestration_passes_same_provider_and_source_packet(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

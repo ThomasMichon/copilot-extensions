@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING
 import uuid
 
 from . import application_footprints, promoted_footprint, runtime_identity
-from .runtime_source import SourceAcquisitionError, acquire
+from .runtime_source import SourceAcquisitionError, _ordinary, acquire
 from .runtime_source_config import RuntimeSource
 from .runtime_source_prepare import (
     prepare_footprint, prepare_local_footprint, preparer,
@@ -80,6 +80,30 @@ def _selection(repo: str, ref: str) -> RuntimeSource:
     return RuntimeSource("stable", repo=repo, ref=ref)
 
 
+def _cached_source_root(root: Path, selection: RuntimeSource) -> Path | None:
+    """Return *root* when a validated runtime-sources checkout for *selection* already exists."""
+    import hashlib
+    from . import source_config
+
+    repo = source_config.absolute_local_source(selection.repo)
+    digest = hashlib.sha256(repo.encode("utf-8")).hexdigest()
+    checkout = root / "runtime-sources" / digest / "checkout"
+    marker = checkout / ".git" / "runtime-source-owner.json"
+    try:
+        _ordinary(checkout)
+        if not checkout.is_dir():
+            return None
+        _ordinary(marker)
+        if not marker.is_file():
+            return None
+        actual = json.loads(marker.read_text(encoding="utf-8"))
+    except (SourceAcquisitionError, OSError, ValueError):
+        return None
+    if actual != {"schema": "worktree-manager.runtime-source", "repo": repo}:
+        return None
+    return root
+
+
 def update(root: Path, *, repo: str, ref: str, dry_run: bool) -> SelfUpdateResult:
     """Use canonical acquisition, promotion, copy and setup, never legacy installation."""
     from . import self_install, source_config, update_auth
@@ -124,9 +148,12 @@ def update(root: Path, *, repo: str, ref: str, dry_run: bool) -> SelfUpdateResul
                     else:
                         selection = _selection(source_config.absolute_local_source(repo), ref)
                     environment = update_auth.environment(selection.repo, cwd=base)
+                    cached_root = _cached_source_root(root, selection)
+                    acquire_root = cached_root if cached_root is not None else acquisition_root
+                    acquire_compact = cached_root is None
                     with acquire(
-                        selection, root=acquisition_root, environment=environment,
-                        deadline=deadline, compact=True,
+                        selection, root=acquire_root, environment=environment,
+                        deadline=deadline, compact=acquire_compact,
                     ) as resolved:
                         promoted_footprint.validate_promoted_commit(
                             resolved.checkout, resolved.commit, deadline=deadline,
