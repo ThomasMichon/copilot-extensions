@@ -182,6 +182,9 @@ def test_reconcile_migrated_receipt_refuses_ambiguous_projects_and_preserves_cor
     "ssh://git@git.example.com/org/secondary-project.git",
     "git@git.example.com:org/secondary-project.git",
     "git.example.com:org/secondary-project.git",
+    "git@[2001:db8::1]:org/secondary-project.git",
+    "git@git_work:org/secondary-project.git",
+    "git@a:org/secondary-project.git",
 ])
 def test_refresh_registrations_and_pairing_preserve_local_checkouts_with_other_host_remotes(
     tmp_path: Path, secondary_remote: str,
@@ -252,6 +255,7 @@ def test_refresh_registrations_and_pairing_preserve_local_checkouts_with_other_h
 @pytest.mark.parametrize("bad_remote", [
     "https://user:secret@git.example.com/org/secondary.git",
     "https://github.com/org/repo/extra/path",
+    "C:/local/secondary",
 ])
 def test_refresh_registrations_still_rejects_credential_bearing_and_malformed_github_remotes(
     tmp_path: Path, bad_remote: str,
