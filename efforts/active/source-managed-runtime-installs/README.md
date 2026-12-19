@@ -1309,6 +1309,11 @@ onto one branch.
 
 ## Journal
 
+- 2026-12-16: [Bounded manual continuation in update-driver merged](journal/2026/12.16%20bounded-manual-continuation.md)
+  records #16596 (`1d035e14de53`) in `libs/update-driver` and Manager/Worktrees
+  update CLI preflight without closing `P4bD`, native qualification, or
+  installed adoption.
+
 - 2026-12-16: [Pre-interpreter foreground receiving continuation](journal/2026/12.16%20pre-interpreter-foreground-boundary.md)
   identifies the missing provider contract without closing implementation,
   native or adoption gates.
