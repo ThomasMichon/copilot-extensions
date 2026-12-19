@@ -376,3 +376,70 @@ function New-Object {
         assert result["failure"]
         assert result["effects"] == []
         assert result["receipts"] == []
+
+
+@pytest.mark.parametrize("xml_case", ["namespaced_sid", "non_sid_userid", "missing_userid", "unreadable_xml"])
+def test_composed_observation_emits_verified_caller_and_namespaced_xml_sids(
+    powershell: str, adapter: Any, xml_case: str,
+) -> None:
+    _kind, _tier, _tasks, snapshot, provider = adapter()
+    expected_sid = "S-1-12-1-100-200-300-400"
+    script = "$observed = & {\n" + windows_scheduler_observation_script(snapshot.task_name)
+    script += "\n}; $effects.Add($observed)"
+    script = script.replace(
+        "[string][System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value",
+        "'" + expected_sid + "'",
+    )
+    if xml_case == "namespaced_sid":
+        xml_text = (
+            '<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">'
+            f'<Principals><Principal id="Author"><UserId>{expected_sid}</UserId></Principal></Principals>'
+            "</Task>"
+        )
+    elif xml_case == "non_sid_userid":
+        xml_text = (
+            '<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">'
+            '<Principals><Principal id="Author"><UserId>CORP\\alice</UserId></Principal></Principals>'
+            "</Task>"
+        )
+    elif xml_case == "missing_userid":
+        xml_text = (
+            '<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">'
+            '<Principals><Principal id="Author"></Principal></Principals>'
+            "</Task>"
+        )
+    else:
+        xml_text = "<Task><unclosed"
+    provider += (
+        "\n$script:obsTaskXml = '" + xml_text + "'\n"
+        + """
+$origNewObject = ${function:New-Object}
+function New-Object {
+  [CmdletBinding()]param([string]$ComObject)
+  $svc = & $origNewObject -ComObject $ComObject
+  $wrapped = [pscustomobject]@{ _svc = $svc }
+  $wrapped | Add-Member -MemberType ScriptMethod -Name Connect -Value { $this._svc.Connect() }
+  $wrapped | Add-Member -MemberType ScriptMethod -Name GetFolder -Value {
+    param($p)
+    $folder = $this._svc.GetFolder($p)
+    $wf = [pscustomobject]@{ _f = $folder; Path = $folder.Path }
+    $wf | Add-Member -MemberType ScriptMethod -Name GetTask -Value {
+      param($n)
+      $t = $this._f.GetTask($n)
+      [pscustomobject]@{ Path = $t.Path; Xml = $script:obsTaskXml }
+    }
+    return $wf
+  }
+  return $wrapped
+}
+"""
+    )
+    result = execute(powershell, script, provider)
+    assert result["failure"] == ""
+    observed = json.loads(result["effects"][0])
+    assert observed["observed_user"] == USER
+    assert observed["observed_user_sid"] == expected_sid
+    if xml_case == "namespaced_sid":
+        assert observed["principal_sid"] == expected_sid
+    else:
+        assert "principal_sid" not in observed
