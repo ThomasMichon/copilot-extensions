@@ -221,10 +221,11 @@ def needs_manual_continuation(root: Path) -> bool:
             version = db.execute("PRAGMA user_version").fetchone()[0]
             if version == 0 and not db.execute("SELECT name FROM sqlite_master").fetchall():
                 return False
-            if version in (2, 3) or core._has_fence(db, root):
+            if version in (2, 3):
                 return True
             for row in db.execute("SELECT * FROM requests WHERE state != 'completed'"):
-                core._request(row, root)
+                if core._request_fenced(core._request(row, root)):
+                    return True
     except (core.UnrecoverableQueueError, core.HotJournalRecoveryError):
         return True
     return False
@@ -250,6 +251,7 @@ def prepare_manual_enqueue(root: Path) -> None:
     try:
         lock.acquire()
     except OperationLockedError:
+        _validate_foundation_paths(root)
         if needs_manual_continuation(root):
             continue_manual_state(root, authority_held=True)
         return

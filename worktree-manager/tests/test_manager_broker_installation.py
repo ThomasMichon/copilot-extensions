@@ -618,10 +618,12 @@ def test_apply_removal_enters_the_driver_before_any_removal_custody(
 
     def execute(transaction: core.Transaction) -> int:
         monkeypatch.setenv(ENVIRONMENT_KEY, transaction.participant_env()[ENVIRONMENT_KEY])
-        return int(state.adapter.main([
+        code = state.adapter.main([
             "--root", str(state.root), "--uninstall", "--apply",
             *(["--json"] if as_json else []),
-        ]))
+        ])
+        assert type(code) is int
+        return code
 
     assert core.drain(executor=execute) == 0
     assert core.status(request.id).state == "completed"

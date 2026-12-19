@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import sys
 from contextlib import closing
@@ -70,7 +71,9 @@ def test_invalid_retained_uncertain_file_rejects_before_mutating_foundation(
 
 
 @pytest.mark.parametrize("foundation_mode", ["running", "interrupted"])
-@pytest.mark.parametrize("corruption", ["corrupt_header", "malformed_pending_row"])
+@pytest.mark.parametrize(
+    "corruption", ["corrupt_header", "malformed_pending_row", "overflow_timeout"],
+)
 def test_guarded_corrupt_queue_rejects_before_mutating_foundation(
     area: Path, monkeypatch: pytest.MonkeyPatch, foundation_mode: str, corruption: str,
 ) -> None:
@@ -92,13 +95,25 @@ def test_guarded_corrupt_queue_rejects_before_mutating_foundation(
 
     if corruption == "corrupt_header":
         (root / "queue.sqlite3").write_bytes(b"corrupt guarded bytes")
-    else:
+    elif corruption == "malformed_pending_row":
         with closing(sqlite3.connect(root / "queue.sqlite3")) as db, db:
             db.execute("UPDATE requests SET spec='{}' WHERE id=?", (prior.id,))
+    else:
+        with closing(sqlite3.connect(root / "queue.sqlite3")) as db, db:
+            runner_doc = json.loads(
+                db.execute("SELECT runner FROM requests WHERE id=?", (prior.id,)).fetchone()[0],
+            )
+            runner_doc["timeout"] = 10**400
+            db.execute(
+                "UPDATE requests SET runner=? WHERE id=?",
+                (json.dumps(runner_doc), prior.id),
+            )
 
+    # Non-suite backend bypasses authority.submission()'s DB read so prepare_manual_enqueue()
+    # exercises the guarded-corruption refusal directly before _continue_foundation().
     with pytest.raises(core.UnrecoverableQueueError):
         enqueue(
-            RequestSpec("engine", project="demo", cwd=str(area), authority="project", repair=True),
+            RequestSpec("custom-non-suite-tool", cwd=str(area), repair=True),
             runner=_runner(area), root=root,
         )
     assert (root / foundation_state.FILENAME).read_bytes() == foundation_before
@@ -108,14 +123,25 @@ def test_guarded_corrupt_queue_rejects_before_mutating_foundation(
 
 
 @pytest.mark.parametrize("mode", ["enqueue", "run_explicit"])
+@pytest.mark.parametrize("corruption", ["malformed_spec", "overflow_timeout"])
 def test_malformed_never_started_pending_row_in_unguarded_queue_is_retained_before_admission(
-    area: Path, mode: str,
+    area: Path, mode: str, corruption: str,
 ) -> None:
     root = area / "unguarded-malformed-pending"
     create_queue_directory(root)
     prior = enqueue(RequestSpec("engine", cwd=str(area)), runner=_runner(area), root=root)
     with closing(sqlite3.connect(root / "queue.sqlite3")) as db, db:
-        db.execute("UPDATE requests SET spec='{}' WHERE id=?", (prior.id,))
+        if corruption == "malformed_spec":
+            db.execute("UPDATE requests SET spec='{}' WHERE id=?", (prior.id,))
+        else:
+            runner_doc = json.loads(
+                db.execute("SELECT runner FROM requests WHERE id=?", (prior.id,)).fetchone()[0],
+            )
+            runner_doc["timeout"] = 10**400
+            db.execute(
+                "UPDATE requests SET runner=? WHERE id=?",
+                (json.dumps(runner_doc), prior.id),
+            )
     corrupt_bytes = (root / "queue.sqlite3").read_bytes()
 
     executed: list[str] = []
@@ -141,14 +167,25 @@ def test_malformed_never_started_pending_row_in_unguarded_queue_is_retained_befo
     assert (retained[0] / "queue.sqlite3").read_bytes() == corrupt_bytes
 
 
+@pytest.mark.parametrize("corruption", ["malformed_spec", "overflow_timeout"])
 def test_malformed_never_started_pending_row_fails_closed_while_execution_lock_held(
-    area: Path,
+    area: Path, corruption: str,
 ) -> None:
     root = area / "live-malformed-pending"
     create_queue_directory(root)
     prior = enqueue(RequestSpec("engine", cwd=str(area)), runner=_runner(area), root=root)
     with closing(sqlite3.connect(root / "queue.sqlite3")) as db, db:
-        db.execute("UPDATE requests SET spec='{}' WHERE id=?", (prior.id,))
+        if corruption == "malformed_spec":
+            db.execute("UPDATE requests SET spec='{}' WHERE id=?", (prior.id,))
+        else:
+            runner_doc = json.loads(
+                db.execute("SELECT runner FROM requests WHERE id=?", (prior.id,)).fetchone()[0],
+            )
+            runner_doc["timeout"] = 10**400
+            db.execute(
+                "UPDATE requests SET runner=? WHERE id=?",
+                (json.dumps(runner_doc), prior.id),
+            )
     before = (root / "queue.sqlite3").read_bytes()
 
     with OperationLock(root / "execution.lock"), pytest.raises(StateError, match="execution is active"):
@@ -158,3 +195,100 @@ def test_malformed_never_started_pending_row_fails_closed_while_execution_lock_h
         )
     assert (root / "queue.sqlite3").read_bytes() == before
     assert not (root / continuation.RETAINED_DIRECTORY).exists()
+
+
+@pytest.mark.parametrize("bad_entry", [foundation_state.ARTIFACT_DIRECTORY, continuation.RETAINED_DIRECTORY])
+def test_invalid_path_rejected_even_when_execution_lock_is_busy(
+    area: Path, bad_entry: str,
+) -> None:
+    root = area / "busy-bad-path"
+    create_queue_directory(root)
+    prior = enqueue(RequestSpec("engine", cwd=str(area)), runner=_runner(area), root=root)
+    assert drain(root=root, executor=lambda tx: 0) == 0
+    assert status(prior.id, root=root).state == "completed"
+    (root / bad_entry).write_text("not a directory", encoding="utf-8")
+
+    with OperationLock(root / "execution.lock"), pytest.raises(StateError, match="ordinary and unlinked"):
+        enqueue(
+            RequestSpec("engine", cwd=str(area), repair=True),
+            runner=_runner(area), root=root,
+        )
+    assert len(status(root=root)) == 1
+
+
+def test_stale_fence_recovery_holds_single_execution_lock_lease(
+    area: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = area / "single-lease"
+    create_queue_directory(root)
+    monkeypatch.setattr(boot, "kernel_boot_identity", lambda: BOOT)
+    prior = enqueue(RequestSpec("engine", cwd=str(area)), runner=_runner(area), root=root)
+    with OperationLock(root / "execution.lock") as owned:
+        foundation_state.begin(root, DIGEST, owned)
+    with closing(sqlite3.connect(root / "queue.sqlite3")) as db, db:
+        db.execute(
+            "UPDATE requests SET state='interrupted',started_at=1,finished_at=2,error='crash' WHERE id=?",
+            (prior.id,),
+        )
+
+    target_lock = root / "execution.lock"
+    events: list[str] = []
+    real_acquire = OperationLock.acquire
+    real_release = OperationLock.release
+
+    def tracked_acquire(self: OperationLock) -> OperationLock:
+        result = real_acquire(self)
+        if self.path == target_lock:
+            events.append("acquire")
+        return result
+
+    def tracked_release(self: OperationLock) -> None:
+        if self.path == target_lock:
+            events.append("release")
+        real_release(self)
+
+    monkeypatch.setattr(OperationLock, "acquire", tracked_acquire)
+    monkeypatch.setattr(OperationLock, "release", tracked_release)
+
+    admitted = enqueue(
+        RequestSpec("engine", cwd=str(area), repair=True),
+        runner=_runner(area), root=root,
+    )
+    assert admitted.state == "pending"
+    assert events == ["acquire", "release"]
+    assert not status(prior.id, root=root).unresolved
+    current = foundation_status(root=root)
+    assert current is not None and not current.fenced
+
+
+def test_needs_manual_continuation_decodes_each_non_completed_row_once_with_history(
+    area: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = area / "single-pass"
+    create_queue_directory(root)
+    seed = enqueue(RequestSpec("engine", cwd=str(area)), runner=_runner(area), root=root)
+    assert drain(root=root, executor=lambda tx: 0) == 0
+    with closing(sqlite3.connect(root / "queue.sqlite3")) as db, db:
+        row = db.execute(
+            "SELECT identity,spec,runner,created_at,started_at,finished_at FROM requests WHERE id=?",
+            (seed.id,),
+        ).fetchone()
+        db.executemany(
+            """INSERT INTO requests(id,identity,spec,runner,state,exit_code,created_at,started_at,finished_at)
+            VALUES(?,?,?,?,'completed',0,?,?,?)""",
+            [(f"{index:032x}", *row) for index in range(1, 201)],
+        )
+    pending = enqueue(RequestSpec("engine", cwd=str(area)), runner=_runner(area), root=root)
+    assert pending.state == "pending"
+
+    decoded: list[str] = []
+    real_request = core._request
+
+    def counted_request(db_row: sqlite3.Row, db_root: Path) -> core.Request:
+        req = real_request(db_row, db_root)
+        decoded.append(req.id)
+        return req
+
+    monkeypatch.setattr(core, "_request", counted_request)
+    assert continuation.needs_manual_continuation(root) is False
+    assert decoded == [pending.id]
