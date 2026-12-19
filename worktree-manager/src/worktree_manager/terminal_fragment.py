@@ -93,7 +93,7 @@ __all__ = [
 ]
 
 # Default icon (matches install.ps1's ultimate fallback when no per-project or agent-worktrees WSL icon is deployed).
-DEFAULT_ICON = r"%USERPROFILE%\.agent-worktrees\aperture-science.ico"  # footprint-path: allow legacy-public-constant
+DEFAULT_ICON = r"%USERPROFILE%\.agent-worktrees\aperture-science.ico"
 
 # Serialized profile/config label: rename only with aligned docs/tests.
 COLOR_SCHEME_NAME = "Example Research"
@@ -563,20 +563,20 @@ def _display_from_slug(slug: str) -> str:
 
 def _resolve_icon(project_dir_fn, name: str, *, absolute_paths: bool = False) -> tuple[str, str]:
     """Resolve (icon, wsl_icon) with install.ps1's project-then-default fallback."""
-    from agent_procutil.footprint import FOOTPRINT_NEW, install_footprint
-    proj_root, aw_root = project_dir_fn(name), project_dir_fn("agent-worktrees")
-    aw_prefix = (r"%USERPROFILE%\.copilot-extensions\apps\agent-worktrees"
-                 if install_footprint() == FOOTPRINT_NEW else r"%USERPROFILE%\.agent-worktrees")  # footprint-path: allow legacy-default-icon
-    default_icon = str(aw_root / "aperture-science.ico") if absolute_paths else rf"{aw_prefix}\aperture-science.ico"
+    proj_root = project_dir_fn(name)
+    aw_root = project_dir_fn("agent-worktrees")
+
+    default_icon = str(aw_root / "aperture-science.ico") if absolute_paths else DEFAULT_ICON
     icon = (str(proj_root / "aperture-science.ico") if absolute_paths
             else rf"%USERPROFILE%\.{name}\aperture-science.ico")
     if not (proj_root / "aperture-science.ico").exists():
         icon = default_icon
+
     wsl_icon = (str(proj_root / "aperture-science-wsl.ico") if absolute_paths
                 else rf"%USERPROFILE%\.{name}\aperture-science-wsl.ico")
     if not (proj_root / "aperture-science-wsl.ico").exists():
         wsl_icon = (str(aw_root / "aperture-science-wsl.ico") if absolute_paths
-                    else rf"{aw_prefix}\aperture-science-wsl.ico")
+                    else r"%USERPROFILE%\.agent-worktrees\aperture-science-wsl.ico")
         if not (aw_root / "aperture-science-wsl.ico").exists():
             wsl_icon = icon
     return icon, wsl_icon

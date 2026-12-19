@@ -22,12 +22,14 @@ def _normalized_path(path: Path) -> str:
 
 
 class _PendingLink(RuntimeError):
-    def __init__(self, identity):
+    def __init__(self, identity: tuple[int, int]) -> None:
         super().__init__("CodeSpaces provider declaration must be an ordinary file")
         self.identity = identity
 
 
-def _document(path: Path, *, expected_identity=None, read_limit: int | None = 65536):
+def _document(
+    path: Path, *, expected_identity: tuple[int, int] | None = None, read_limit: int | None = 65536,
+) -> object:
     info = path.lstat()
     if (not stat.S_ISREG(info.st_mode)
             or getattr(info, "st_file_attributes", 0) & 0x400):
@@ -60,7 +62,7 @@ def _document(path: Path, *, expected_identity=None, read_limit: int | None = 65
     return json.loads(content)
 
 
-def _settled_target_document(path: Path):
+def _settled_target_document(path: Path) -> object:
     deadline = None
     identity = None
     while True:

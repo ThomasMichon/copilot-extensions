@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import stat
 import tempfile
+from typing import Any
 
 from dropin_registry import atomic_write_text
 from plugin_resolve import split_source
@@ -21,7 +22,7 @@ def _normalized_path(path: Path) -> str:
     return os.path.normpath(raw)
 
 
-def _document(path: Path, *, limit: int | None = 65536):
+def _document(path: Path, *, limit: int | None = 65536) -> object:
     metadata = path.lstat()
     if (
         not stat.S_ISREG(metadata.st_mode) or path.is_symlink()
@@ -147,8 +148,8 @@ def register_installed_application() -> Path:
         raise RuntimeError(f"Cannot publish installed application provider: {target}") from error
 
 
-def add_install_parsers(sub, *, config_loader) -> None:
-    def source_callback(args) -> int:
+def add_install_parsers(sub: Any, *, config_loader: Any) -> None:
+    def source_callback(args: argparse.Namespace) -> int:
         config_loader(strict=True)
         if args.command == "__source-setup":
             register_installed_application()

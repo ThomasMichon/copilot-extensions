@@ -169,9 +169,11 @@ def _agent_worktrees_wrapper(payload_root: str | None) -> str:
 
 
 def _run_docker(args: list[str], *, timeout: float = 30.0) -> subprocess.CompletedProcess[str]:
-    from .runtime_drivers import run_routed
+    from . import runtime_drivers
 
-    routed = run_routed(args, timeout=timeout)
+    routed: subprocess.CompletedProcess[str] | None = getattr(runtime_drivers, "run_routed")(
+        args, timeout=timeout,
+    )
     if routed is not None:
         return routed
     return subprocess.run(
@@ -344,12 +346,12 @@ def _host_uv_index() -> str | None:
         value = os.environ.get(name, "").strip()
         if value:
             return value
-    candidates = (
+    candidates: list[list[str]] = [
         [sys.executable, "-m", "pip", "config", "get", "global.index-url"],
         ["python", "-m", "pip", "config", "get", "global.index-url"],
-    )
+    ]
     if os.name == "nt":
-        candidates += (["py", "-3", "-m", "pip", "config", "get", "global.index-url"],)
+        candidates.append(["py", "-3", "-m", "pip", "config", "get", "global.index-url"])
     for argv in candidates:
         try:
             result = _run_docker(argv, timeout=15.0)

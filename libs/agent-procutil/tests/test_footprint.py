@@ -107,7 +107,7 @@ def test_launch_peer_runs_resolved_command_headlessly(
         return subprocess.CompletedProcess(argv, 0, stdout="ok", stderr="")
 
     monkeypatch.setattr(footprint, "resolve_peer_command", lambda *a, **kw: [sys.executable, "-m", "agent_bridge"])
-    monkeypatch.setattr(footprint.subprocess, "run", fake_run)
+    monkeypatch.setattr(subprocess, "run", fake_run)
     res = footprint.launch_peer("agent-bridge", ["status", "--json"], env={}, capture_output=True)
     assert res.returncode == 0
     assert len(captured) == 1

@@ -125,8 +125,23 @@ BIND_PORT_ENV = "AGENT_VAULT_BIND_PORT"
 
 def home_dir() -> Path:
     """Return the runtime root for the active vault installation."""
-    from agent_procutil.footprint import peer_root
-
+    try:
+        from agent_procutil.footprint import peer_root
+    except ImportError:
+        override = os.environ.get(HOME_ENV, "").strip()
+        if override:
+            return Path(override).expanduser()
+        selector = Path.home() / ".copilot-extensions" / "install-footprint"
+        try:
+            if (
+                selector.is_file()
+                and not selector.is_symlink()
+                and selector.read_text(encoding="utf-8").strip().lower() == "new"
+            ):
+                return Path.home() / ".copilot-extensions" / "apps" / "agent-vault"
+        except OSError:
+            pass
+        return Path.home() / ".agent-vault"  # footprint-path: allow stdlib-only-bootstrap-fallback
     return peer_root("agent-vault")
 
 
