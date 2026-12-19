@@ -2,19 +2,25 @@ from __future__ import annotations
 
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, cast
+
+import pytest
 
 from agent_worktrees import __main__ as cli
-from agent_worktrees import finalize, git_ops, tracking, worktree_identity
+from agent_worktrees import config as cfg
+from agent_worktrees import (
+    execution_spaces, finalize, git_ops, reclaim, sessions, tracking, worktree_identity,
+)
 
 
-def test_active_ahp_execution_leg_blocks_finalize(monkeypatch):
+def test_active_ahp_execution_leg_blocks_finalize(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
-        finalize.sessions,
+        sessions,
         "worktree_has_live_session",
         lambda _record: False,
     )
     monkeypatch.setattr(
-        finalize.sessions,
+        sessions,
         "has_mux_session",
         lambda _worktree_id: False,
     )
@@ -30,17 +36,17 @@ def test_active_ahp_execution_leg_blocks_finalize(monkeypatch):
         session_backend_opaque=False,
         execution_leg_opaque=False,
     )
-    assert finalize._has_live_session(record) is True
+    assert finalize._has_live_session(cast(tracking.WorktreeRecord, record)) is True
 
 
-def test_disposed_ahp_execution_leg_does_not_block_finalize(monkeypatch):
+def test_disposed_ahp_execution_leg_does_not_block_finalize(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
-        finalize.sessions,
+        sessions,
         "worktree_has_live_session",
         lambda _record: False,
     )
     monkeypatch.setattr(
-        finalize.sessions,
+        sessions,
         "has_mux_session",
         lambda _worktree_id: False,
     )
@@ -56,12 +62,12 @@ def test_disposed_ahp_execution_leg_does_not_block_finalize(monkeypatch):
         session_backend_opaque=False,
         execution_leg_opaque=False,
     )
-    assert finalize._has_live_session(record) is False
+    assert finalize._has_live_session(cast(tracking.WorktreeRecord, record)) is False
 
 
-def test_opaque_future_backend_blocks_finalize(monkeypatch):
+def test_opaque_future_backend_blocks_finalize(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
-        finalize.sessions,
+        sessions,
         "worktree_has_live_session",
         lambda _record: False,
     )
@@ -70,12 +76,12 @@ def test_opaque_future_backend_blocks_finalize(monkeypatch):
         session_backend=None,
         session_backend_opaque=True,
     )
-    assert finalize._has_live_session(record) is True
+    assert finalize._has_live_session(cast(tracking.WorktreeRecord, record)) is True
 
 
-def test_opaque_future_execution_leg_blocks_finalize(monkeypatch):
+def test_opaque_future_execution_leg_blocks_finalize(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
-        finalize.sessions,
+        sessions,
         "worktree_has_live_session",
         lambda _record: False,
     )
@@ -86,21 +92,21 @@ def test_opaque_future_execution_leg_blocks_finalize(monkeypatch):
         session_backend=None,
         session_backend_opaque=False,
     )
-    assert finalize._has_live_session(record) is True
+    assert finalize._has_live_session(cast(tracking.WorktreeRecord, record)) is True
 
 
-def test_cleanup_fail_closed_for_both_opaque_hosting_schemas():
-    assert cli._hosted_session_blocks_cleanup(SimpleNamespace(
+def test_cleanup_fail_closed_for_both_opaque_hosting_schemas() -> None:
+    assert cli._hosted_session_blocks_cleanup(cast(Any, SimpleNamespace(
         session_backend_opaque=True,
         execution_leg_opaque=False,
-    ))
-    assert cli._hosted_session_blocks_cleanup(SimpleNamespace(
+    )))
+    assert cli._hosted_session_blocks_cleanup(cast(Any, SimpleNamespace(
         session_backend_opaque=False,
         execution_leg_opaque=True,
-    ))
+    )))
 
 
-def _record(tmp_path, *, state: str) -> tracking.WorktreeRecord:
+def _record(tmp_path: Path, *, state: str) -> tracking.WorktreeRecord:
     record = tracking.WorktreeRecord(
         worktree_id="host-win-20260903-abcd",
         branch="worktree/host-win-20260903-abcd",
@@ -124,7 +130,9 @@ def _record(tmp_path, *, state: str) -> tracking.WorktreeRecord:
     return record
 
 
-def _configure_reap(monkeypatch, tmp_path, record):
+def _configure_reap(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, record: tracking.WorktreeRecord,
+) -> Path:
     Path(record.worktree_path).mkdir(parents=True)
     record_path = tmp_path / f"{record.worktree_id}.yaml"
     tracking.save_record(record, record_path)
@@ -135,28 +143,35 @@ def _configure_reap(monkeypatch, tmp_path, record):
         worktree_root=str(tmp_path),
     )
     monkeypatch.setattr(
-        cli.cfg,
+        cfg,
         "load_config",
         lambda: SimpleNamespace(default_repo=repo),
     )
-    monkeypatch.setattr(cli.cfg, "tracking_dir", lambda: tmp_path)
+    monkeypatch.setattr(cfg, "tracking_dir", lambda: tmp_path)
     monkeypatch.setattr(worktree_identity, "_resolve_worktree_id", lambda value: value)
-    monkeypatch.setattr(cli.git_ops, "has_remote", lambda *_args, **_kwargs: False)
+    monkeypatch.setattr(git_ops, "has_remote", lambda *_args, **_kwargs: False)
     monkeypatch.setattr(
-        cli.sessions,
+        sessions,
         "scan_sessions_fast",
         lambda _records: SimpleNamespace(active_sessions={}, turn_count={}),
     )
-    monkeypatch.setattr(cli.sessions, "_list_mux_sessions", lambda: {})
-    monkeypatch.setattr(cli.reclaim, "live_bridge_worktrees", lambda: set())
+    monkeypatch.setattr(sessions, "_list_mux_sessions", lambda: {})
+    monkeypatch.setattr(reclaim, "live_bridge_worktrees", lambda: set())
+    # These tests cover the hosted-binding check, which runs after the
+    # receiving-side identity fence.
+    monkeypatch.setattr(
+        execution_spaces, "require_cleanup_identity", lambda *_args: False,
+    )
     return record_path
 
 
-def test_force_cleanup_refuses_active_hosted_binding(monkeypatch, tmp_path):
+def test_force_cleanup_refuses_active_hosted_binding(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
     record = _record(tmp_path, state="active")
     record_path = _configure_reap(monkeypatch, tmp_path, record)
     monkeypatch.setattr(
-        cli.git_ops,
+        git_ops,
         "classify_worktree",
         lambda *_args, active_paths, **_kwargs: git_ops.WorktreeStateInfo(
             state=(
@@ -182,13 +197,13 @@ def test_force_cleanup_refuses_active_hosted_binding(monkeypatch, tmp_path):
 
 
 def test_cleanup_rechecks_hosted_binding_under_finalize_lock(
-    monkeypatch,
-    tmp_path,
-):
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
     record = _record(tmp_path, state="disposed")
     record_path = _configure_reap(monkeypatch, tmp_path, record)
     monkeypatch.setattr(
-        cli.git_ops,
+        git_ops,
         "classify_worktree",
         lambda *_args, **_kwargs: git_ops.WorktreeStateInfo(
             state=git_ops.WorktreeState.COMPLETED
@@ -196,19 +211,20 @@ def test_cleanup_rechecks_hosted_binding_under_finalize_lock(
     )
 
     class ActivatingLock:
-        def __init__(self, _path):
+        def __init__(self, _path: Path) -> None:
             pass
 
-        def acquire(self):
+        def acquire(self) -> None:
             latest = tracking.load_record(record_path)
+            assert latest.execution_leg is not None
             latest.execution_leg.state = "active"
             latest.execution_leg.binding_revision += 1
             tracking.save_record(latest, record_path)
 
-        def release(self):
+        def release(self) -> None:
             pass
 
-    monkeypatch.setattr(cli.fin, "FinalizeLock", ActivatingLock)
+    monkeypatch.setattr(finalize, "FinalizeLock", ActivatingLock)
     monkeypatch.setattr(
         cli,
         "_reap_worktree",
