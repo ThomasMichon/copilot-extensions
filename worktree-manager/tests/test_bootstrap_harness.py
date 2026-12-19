@@ -176,3 +176,130 @@ def test_reconcile_migrated_receipt_refuses_ambiguous_projects_and_preserves_cor
     with pytest.raises(ValueError, match="Footprint identity mismatch"):
         boot.refresh_registrations(root, srcroot, None)
 
+
+@pytest.mark.parametrize("secondary_remote", [
+    "https://git.example.com/org/secondary-project.git",
+    "ssh://git@git.example.com/org/secondary-project.git",
+    "git@git.example.com:org/secondary-project.git",
+    "git.example.com:org/secondary-project.git",
+    "git@[2001:db8::1]:org/secondary-project.git",
+    "git@git_work:org/secondary-project.git",
+    "git@a:org/secondary-project.git",
+])
+def test_refresh_registrations_and_pairing_preserve_local_checkouts_with_other_host_remotes(
+    tmp_path: Path, secondary_remote: str,
+) -> None:
+    import json
+    from worktree_manager import bootstrap_pairing, harness_state
+
+    root = tmp_path / "footprint"
+    registry = root / "registry"
+    registry.mkdir(parents=True)
+    srcroot = tmp_path / "src"
+    primary = srcroot / "primary-harness"
+    secondary = srcroot / "secondary-project"
+    for checkout in (primary, secondary):
+        checkout.mkdir(parents=True)
+        boot._git(checkout, "init", "--quiet")
+    boot._git(secondary, "remote", "add", "origin", secondary_remote)
+
+    platform_key = harness_state._platform_key()
+    (registry / "projects.yaml").write_text(
+        json.dumps({"projects": {"primary-harness": {}, "secondary-project": {}}}),
+        encoding="utf-8",
+    )
+    (registry / "repos.yaml").write_text(
+        json.dumps({"repos": {
+            "primary-harness": {"class": "worktree", platform_key: str(primary)},
+            "secondary-project": {
+                "class": "worktree",
+                platform_key: str(secondary),
+                "remote": secondary_remote,
+            },
+        }}),
+        encoding="utf-8",
+    )
+    (registry / "footprint.json").write_text(
+        json.dumps({
+            "schema": "copilot-extensions.suite-footprint",
+            "version": 1,
+            "root": str(root),
+            "default_project": "primary-harness",
+            "srcroot": str(srcroot),
+        }),
+        encoding="utf-8",
+    )
+
+    selected = boot.refresh_registrations(root, srcroot, str(primary))
+    assert selected.samefile(primary)
+
+    onedrive = tmp_path / "onedrive"
+    onedrive.mkdir()
+    assert bootstrap_pairing.select(
+        root / "repos" / "secondary-project" / "config.yaml",
+        secondary_remote,
+        None,
+        onedrive,
+    ) == ("absent", None)
+    # remember_bound skips portable persistence cleanly for other-host harness remotes.
+    bootstrap_pairing.remember_bound(
+        root / "repos" / "secondary-project" / "config.yaml",
+        secondary_remote,
+        "https://github.com/example/knowledge",
+        onedrive,
+        registered_knowledge=secondary,
+    )
+    assert not (onedrive / "Apps").exists()
+
+
+@pytest.mark.parametrize("bad_remote", [
+    "https://user:secret@git.example.com/org/secondary.git",
+    "https://github.com/org/repo/extra/path",
+    "C:/local/secondary",
+])
+def test_refresh_registrations_still_rejects_credential_bearing_and_malformed_github_remotes(
+    tmp_path: Path, bad_remote: str,
+) -> None:
+    import json
+    from worktree_manager import harness_state
+
+    root = tmp_path / "footprint"
+    registry = root / "registry"
+    registry.mkdir(parents=True)
+    srcroot = tmp_path / "src"
+    primary = srcroot / "primary-harness"
+    secondary = srcroot / "secondary-project"
+    for checkout in (primary, secondary):
+        checkout.mkdir(parents=True)
+        boot._git(checkout, "init", "--quiet")
+
+    platform_key = harness_state._platform_key()
+    (registry / "projects.yaml").write_text(
+        json.dumps({"projects": {"primary-harness": {}, "secondary-project": {}}}),
+        encoding="utf-8",
+    )
+    (registry / "repos.yaml").write_text(
+        json.dumps({"repos": {
+            "primary-harness": {"class": "worktree", platform_key: str(primary)},
+            "secondary-project": {
+                "class": "worktree",
+                platform_key: str(secondary),
+                "remote": bad_remote,
+            },
+        }}),
+        encoding="utf-8",
+    )
+    (registry / "footprint.json").write_text(
+        json.dumps({
+            "schema": "copilot-extensions.suite-footprint",
+            "version": 1,
+            "root": str(root),
+            "default_project": "primary-harness",
+            "srcroot": str(srcroot),
+        }),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError):
+        boot.refresh_registrations(root, srcroot, str(primary))
+
+
