@@ -121,23 +121,17 @@ def test_health_surfaces_live_host_count(client: Any, app: Any) -> None:
 
 
 def test_health_surfaces_degraded_inventory_diagnostic_for_unattributed_hosts(
-    client: Any, monkeypatch: pytest.MonkeyPatch,
+    client: Any, app: Any,
 ) -> None:
-    from agent_bridge.session_host import registered_inventory as reg_inv
-
-    async def degraded_hosts(_state: Any) -> tuple[list[dict[str, Any]], dict[str, Any], Any]:
-        return (
-            [{
-                "kind": "session_host",
-                "handle": "host-instance:orphaned-1",
-                "sources": ["daemon-instance"],
-                "registration": {"session_id": None, "instance_id": "orphaned-1", "host_pid": 999},
-            }],
-            {"availability": "unavailable", "reason": "host_metadata_unconfirmed"},
-            None,
-        )
-
-    monkeypatch.setattr(reg_inv, "observe_registered_hosts", degraded_hosts)
+    app.state._registered_hosts_last = (
+        [{
+            "kind": "session_host",
+            "handle": "host-instance:orphaned-1",
+            "sources": ["daemon-instance"],
+            "registration": {"session_id": None, "instance_id": "orphaned-1", "host_pid": 999},
+        }],
+        {"availability": "unavailable", "reason": "host_metadata_unconfirmed"},
+    )
     body = client.get("/health").json()
     health_diag = body["inventory_health"]
     assert health_diag["status"] == "degraded"

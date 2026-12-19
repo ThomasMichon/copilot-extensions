@@ -23,6 +23,19 @@ def registered_hosts() -> _Observation:
     return _registered_hosts(observer=observe_instances, birth_reader=process_start_time)
 
 
+def cached_registered_hosts(state: Any) -> _Observation:
+    """Return the latest completed standalone Host observation without blocking."""
+    last: _Observation | None = getattr(state, "_registered_hosts_last", None)
+    if last is not None:
+        return last
+    active: tuple[asyncio.Future[_Observation], Snapshot] | None = getattr(
+        state, "_registered_hosts_read", None,
+    )
+    if active is not None and not active[0].done():
+        return [], {"availability": "unknown", "reason": "observation_in_flight"}
+    return [], {"availability": "unknown", "reason": "not_yet_observed"}
+
+
 async def observe_registered_hosts(
     state: Any,
 ) -> tuple[list[dict[str, Any]], dict[str, Any], Snapshot]:
@@ -37,6 +50,7 @@ async def observe_registered_hosts(
         active = state._registered_hosts_read = (future, snapshot)
 
         def publish(value: _Observation) -> None:
+            state._registered_hosts_last = value
             if not future.done():
                 snapshot.finish(value[1])
                 future.set_result(value)

@@ -216,9 +216,9 @@ async def health(request: Request, probe: str | None = None) -> dict[str, Any]:
     host_source_evidence: dict[str, Any] = {"availability": "unknown", "reason": None}
     local_worktrees_summary: dict[str, Any] | None = None
     try:
-        from ..session_host.registered_inventory import observe_registered_hosts
+        from ..session_host.registered_inventory import cached_registered_hosts
 
-        observed_hosts, host_source_evidence, _timing = await observe_registered_hosts(request.app.state)
+        observed_hosts, host_source_evidence = cached_registered_hosts(request.app.state)
         observed_hosts_count = len(observed_hosts)
         unattributed_hosts_count = sum(
             1
