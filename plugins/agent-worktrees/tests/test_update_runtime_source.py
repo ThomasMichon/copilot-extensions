@@ -483,10 +483,12 @@ def test_completion_probe_timeout_is_an_attributable_failed_step(selected: Selec
     (runtime / "current-version").write_text(version)
     (runtime / "last-known-good").write_text(version)
     original = subprocess.run
+    seen_probe_timeouts: list[object] = []
 
     def run(argv: list[str], **kwargs: Any) -> Any:
         if "is-complete" in argv:
-            raise subprocess.TimeoutExpired(argv, 30)
+            seen_probe_timeouts.append(kwargs.get("timeout"))
+            raise subprocess.TimeoutExpired(argv, kwargs.get("timeout", 30))
         return original(argv, **kwargs)
 
     monkeypatch.setattr(subprocess, "run", run)
@@ -509,3 +511,27 @@ def test_completion_probe_timeout_is_an_attributable_failed_step(selected: Selec
         assert step.blocked
         status = step.status
     assert "Application completion probe failed" in status
+    assert seen_probe_timeouts == [120 if os.name == "nt" else 30]
+
+
+def test_source_validation_uses_windows_defender_budget_and_reports_timeout_cleanly(
+    selected: SelectedSource, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import update_runtime_source as urs
+
+    owner, _artifact, _runtime, source = selected
+    seen_timeouts: list[object] = []
+    original = subprocess.run
+
+    def capture_run(argv: list[str], **kwargs: Any) -> Any:
+        if any("versioned_runtime_source.py" in str(arg) for arg in argv):
+            seen_timeouts.append(kwargs.get("timeout"))
+            raise subprocess.TimeoutExpired(argv, kwargs.get("timeout", 0))
+        return original(argv, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", capture_run)
+    with pytest.raises(ValueError, match="Prepared source validation timed out"):
+        source.validate("agent-worktrees", owner, dict(os.environ))
+    assert seen_timeouts == [urs.SOURCE_VALIDATION_TIMEOUT_S]
+    assert urs.SOURCE_VALIDATION_TIMEOUT_S == (180 if os.name == "nt" else 60)
+
