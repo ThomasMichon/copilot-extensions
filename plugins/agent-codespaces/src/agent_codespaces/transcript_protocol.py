@@ -413,7 +413,7 @@ def indexed_remote_script(
         "    p=\"$cand/events.jsonl\"",
         "    [ -n \"${st_size[$p]+x}\" ] || continue",
         f"    printf '%s%s %s %s %s %s %s|%s\\n' {shlex.quote(_INDEX_ENTRY)} \"$cand\" \"${{st_dev[$p]}}\" \"${{st_ino[$p]}}\" \"${{st_size[$p]}}\" \"${{st_ysec[$p]}}\" \"${{st_mt[$p]}}\" \"${{st_ct[$p]}}\"",
-        "    if (( cold_init == 1 || root_changed == 1 )) && [ -z \"${target_set[$cand]+x}\" ] && (( now - st_ysec[$p] < active_sec )) && (( st_size[$p] > 0 )); then",
+        "    if (( cold_init == 1 )) && [ -z \"${target_set[$cand]+x}\" ] && (( now - st_ysec[$p] < active_sec )) && (( st_size[$p] > 0 )); then",
         "      _acs_emit_chunk \"$cand\" \"$p\" 0 \"$def_chunk\" 0 \"${st_dev[$p]}\" \"${st_ino[$p]}\" \"${st_size[$p]}\" \"${st_mt[$p]}\" \"${st_ct[$p]}\" 1",
         "    fi",
         "  done",

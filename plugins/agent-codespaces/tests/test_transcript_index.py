@@ -450,9 +450,12 @@ async def test_s4b_over_limit_partial_line_and_new_session_and_quiet_append_and_
     assert res_quiet["ok"] and res_quiet["changed"] == 1
     assert read_ev(SID2) == b'{"old":1}\n{"woke":2}\n'
 
-    # New session SID3 created -> detected via root_sig change and mirrored immediately.
+    # New session SID3 created -> detected via root_sig change (metadata-only) and mirrored on next probe.
     (state / SID3).mkdir(parents=True)
     (state / SID3 / "events.jsonl").write_bytes(b'{"brand_new":3}\n')
+    now[0] += 5.0
+    res_disc = await mirror("cs-1")
+    assert res_disc["ok"] and res_disc["changed"] == 0  # metadata-only: zero redundant transfers
     now[0] += 5.0
     res_new = await mirror("cs-1")
     assert res_new["ok"] and res_new["changed"] == 1
@@ -1280,3 +1283,17 @@ async def test_s4b_round2_review_regressions_fair_rotation_overflow_watermark_em
     assert res_nd["ok"] is True
     assert norm_pushed == [b'{"good":1}\n']
     assert not (norm_root / "cs-nd.dirty").exists()
+
+    #     (d) Root-directory change on a non-cold poll is metadata-only (zero payload bytes or
+    #         workspace rewrites for known recent sessions outside target_set).
+    rc_plan = ti.ProbePlan(
+        targets=(), expected_root_sig="stale-root-sig", expected_producer_sig="",
+        discover_page=False, discovery_after_sid="", discovery_page_size=10,
+        quiet_batch_sids=(), cold_init=False,
+    )
+    rc_out = subprocess.run(
+        [bash, "-s"], input=tm.indexed_remote_script(rc_plan),
+        capture_output=True, text=True, env={**os.environ, "HOME": str(home_r4)}, check=True,
+    ).stdout
+    rc_parsed = tm.parse_indexed_output(rc_out)
+    assert rc_parsed.chunks == [] and rc_parsed.workspaces == {} and len(rc_parsed.discovered) >= 1
