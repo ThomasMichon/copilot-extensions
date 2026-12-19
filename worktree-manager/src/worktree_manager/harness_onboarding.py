@@ -37,16 +37,27 @@ def _asset(directory: Path, name: str) -> ModuleType:
     return module
 
 
-def _same_remote(recorded: object, expected: str) -> bool:
-    """Compare canonicalized companion remotes (normalizing trailing .git and case)."""
+def _normalize_remote_once(value: str) -> str:
+    _, normalized = boot.repository_remote(value)
+    if not normalized.startswith("https://github.com/"):
+        normalized = normalized.removesuffix(".git")
+    return normalized.casefold()
+
+
+def _same_remote(recorded: object, canonical_expected: str) -> bool:
+    """Compare a raw recorded remote against an already-canonical expected remote."""
     if not isinstance(recorded, str) or not recorded:
         return False
     try:
-        recorded_url = boot.repository_remote(recorded)[1].removesuffix(".git")
-        expected_url = boot.repository_remote(expected)[1].removesuffix(".git")
+        recorded_canonical = _normalize_remote_once(recorded)
     except ValueError:
         return False
-    return recorded_url.casefold() == expected_url.casefold()
+    expected_canonical = (
+        canonical_expected
+        if canonical_expected.startswith("https://github.com/")
+        else canonical_expected.removesuffix(".git")
+    ).casefold()
+    return recorded_canonical == expected_canonical
 
 
 def register_companion(root: Path, name: str, remote: str, checkout: Path) -> None:

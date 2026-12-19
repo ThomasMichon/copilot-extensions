@@ -133,6 +133,14 @@ class BindingTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "differs from the selected checkout"):
                     onboarding.bind_companion(root, harness.name, requested, companion, writer)
 
+        # Double .git suffix on GitHub must not collapse to the single-stripped canonical repo.
+        self.assertFalse(
+            onboarding._same_remote("https://github.com/example/records.git.git", "https://github.com/example/records"),
+        )
+        self.assertTrue(
+            onboarding._same_remote("https://github.com/example/records.git.git", "https://github.com/example/records.git"),
+        )
+
     def test_marketplace_opt_out_then_machine_override(self) -> None:
         with TemporaryDirectory() as directory:
             root = Path(directory)
