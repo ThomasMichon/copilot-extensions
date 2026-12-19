@@ -546,3 +546,172 @@ async def test_s4b_owner_replacement_and_corrupt_catalog_and_crash_recovery_real
     assert res_corrupt["ok"] and res_corrupt["changed"] == 1
     assert local_ev.read_bytes() == b'{"step":1}\n{"step":2}\n{"step":3}\n{"step":4}\n'
     assert not (tmp_path / "mirror" / "cs-1.dirty").exists()
+
+
+def test_recovery_from_nonzero_generation_rejected_catalog_and_large_rebuild_cap(
+    tmp_path: Path,
+) -> None:
+    store = ti.TranscriptIndexStore(tmp_path)
+    events = tmp_path / "cs-1" / "session-state" / SID / "events.jsonl"
+    events.parent.mkdir(parents=True)
+    events.write_bytes(b'{"a":1}\n')
+
+    # Rejected catalog with unsupported schema_version AND nonzero catalog_generation=7.
+    cat_path = store.catalog_path("cs-1")
+    cat_path.parent.mkdir(parents=True, exist_ok=True)
+    cat_path.write_text(
+        '{"schema_version": 999, "codespace": "cs-1", "catalog_generation": 7}',
+        encoding="utf-8",
+    )
+    cat, rebuilt = store.load_or_rebuild("cs-1")
+    assert rebuilt is True
+    assert cat.catalog_generation == 7
+    assert store.save_fenced(cat, expected_generation=cat.catalog_generation) is True
+    assert cat.catalog_generation == 8
+    assert store.current_generation("cs-1") == 8
+
+    # Rejected catalog with mismatched source_key AND nonzero catalog_generation=12.
+    cat_path.write_text(
+        '{"schema_version": 1, "codespace": "cs-1", "source_key": "other", '
+        '"catalog_generation": 12, "entries": {}}',
+        encoding="utf-8",
+    )
+    cat2, rebuilt2 = store.load_or_rebuild("cs-1")
+    assert rebuilt2 is True
+    assert cat2.catalog_generation == 12
+    assert store.save_fenced(cat2, expected_generation=cat2.catalog_generation) is True
+    assert store.current_generation("cs-1") == 13
+
+    # Rebuild with > MAX_ACTIVE_TARGETS_PER_PROBE mirrored sessions bounds immediate active set.
+    total = ti.MAX_ACTIVE_TARGETS_PER_PROBE + 20
+    for idx in range(total):
+        sid_i = f"aaaa0000-0000-0000-0000-{idx:012x}"
+        ev_i = tmp_path / "cs-big" / "session-state" / sid_i / "events.jsonl"
+        ev_i.parent.mkdir(parents=True)
+        ev_i.write_bytes(b'{"i":1}\n')
+    big_cat, big_rebuilt = store.load_or_rebuild("cs-big")
+    assert big_rebuilt is True
+    active_count = sum(1 for c in big_cat.entries.values() if c.state == "active")
+    quiet_count = sum(1 for c in big_cat.entries.values() if c.state == "quiet" and c.mirrored)
+    assert active_count == ti.MAX_ACTIVE_TARGETS_PER_PROBE
+    assert quiet_count == total - ti.MAX_ACTIVE_TARGETS_PER_PROBE
+    plan, _ = store.select_probe_plan("cs-big", big_cat, now=1000.0, chunk=1024)
+    assert len(plan.targets) == ti.MAX_ACTIVE_TARGETS_PER_PROBE
+
+
+@pytest.mark.skipif(_git_bash() is None, reason="needs a GNU bash")
+async def test_s4b_review_regressions_discovered_active_head_anchor_and_oversized_producer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+    import time
+
+    async def run_direct(manager: _RealBashMgr, codespace: str, command: str, **kw: object) -> object:
+        return await manager.exec(codespace, command, **kw)
+
+    monkeypatch.setattr(tm, "exec_with_retry", run_direct)
+
+    home = tmp_path / "home"
+    state = home / ".copilot" / "session-state"
+    (state / SID).mkdir(parents=True)
+    ev = state / SID / "events.jsonl"
+    # Build > 96-byte content so head (32B) and tail (64B) are strictly disjoint.
+    head_old = b'{"head":"OLD_HEADER_00000000000"}\n'
+    tail_same = b'{"tail":"' + b"T" * 58 + b'"}\n'
+    ev.write_bytes(head_old + tail_same)
+
+    now = [time.time()]
+    mgr = _RealBashMgr(home)
+
+    async def opener(_cs: str) -> _RealBashMgr:
+        return mgr
+
+    def ok_push(_src: Path, _label: str) -> tuple[bool, str]:
+        return True, "pushed"
+
+    mirror = tm.TranscriptMirror(
+        open_manager=opener,
+        push=ok_push,
+        root=tmp_path / "mirror",
+        discovery_interval_seconds=600.0,
+        quiet_verify_interval_seconds=600.0,
+        clock=lambda: now[0],
+    )
+    local_ev = tmp_path / "mirror" / "cs-1" / "session-state" / SID / "events.jsonl"
+    assert (await mirror("cs-1"))["changed"] == 1
+    assert local_ev.read_bytes() == head_old + tail_same
+
+    # 1. Growing same-inode copy-truncate/regrow that preserves tail_same (64B before old cursor)
+    #    while changing head bytes AND growing longer: head-anchor check MUST trigger reset!
+    head_new = b'{"head":"NEW_HEADER_99999999999"}\n'
+    assert len(head_new) == len(head_old)
+    extra = b'{"extra":1}\n'
+    with open(ev, "r+b") as fh:
+        fh.seek(0)
+        fh.truncate(0)
+        fh.write(head_new + tail_same + extra)
+    st_cur = ev.stat()
+    os.utime(ev, ns=(st_cur.st_atime_ns + 5_000_000_000, st_cur.st_mtime_ns + 5_000_000_000))
+    now[0] += 10.0
+    assert (await mirror("cs-1"))["changed"] == 1
+    assert local_ev.read_bytes() == head_new + tail_same + extra
+
+    # 2. Newly discovered active session via ===ACS_I (no initial chunk) must NOT be skipped
+    #    on the subsequent probe.
+    (state / SID2).mkdir(parents=True)
+    ev2 = state / SID2 / "events.jsonl"
+    ev2.write_bytes(b'{"later_page":2}\n')
+    cat, gen_plan, gen = mirror.build_plan("cs-1")
+    disc_out = tm.IndexedRemoteOutput(
+        discovered=[
+            tm.DiscoveredSession(
+                sid=SID2,
+                incarnation=ti.FileIncarnation(dev=999, ino=999, size=17, mtime="m", ctime="c"),
+                mtime_epoch=int(now[0]),
+            )
+        ],
+        complete=True,
+    )
+    mirror._apply_parsed(
+        "cs-1", cat, disc_out, plan=gen_plan, now=now[0], on_write_start=None, require_complete=True,
+    )
+    mirror.index_store.save_fenced(cat, expected_generation=gen)
+    assert cat.entries[SID2].state == "active"
+    assert cat.entries[SID2].remote.dev is None
+    now[0] += 10.0
+    res_sid2 = await mirror("cs-1")
+    assert res_sid2["ok"] and res_sid2["changed"] == 1
+    assert (tmp_path / "mirror" / "cs-1" / "session-state" / SID2 / "events.jsonl").read_bytes() == b'{"later_page":2}\n'
+
+    # 3. Oversized producer catalog (> discovery_page_size) must NOT be marked complete and
+    #    must fall back to bounded compatibility discovery so later entries are discovered.
+    home_p = tmp_path / "home-prod"
+    state_p = home_p / ".copilot" / "session-state"
+    state_p.mkdir(parents=True)
+    prod_sids = [f"33330000-0000-0000-0000-{i:012x}" for i in range(4)]
+    for psid in prod_sids:
+        (state_p / psid).mkdir()
+        (state_p / psid / "events.jsonl").write_bytes(f'{{"p":"{psid}"}}\n'.encode())
+    (state_p / ".producer-catalog").write_text("\n".join(prod_sids) + "\n", encoding="utf-8")
+
+    mgr_p = _RealBashMgr(home_p)
+
+    async def opener_p(_cs: str) -> _RealBashMgr:
+        return mgr_p
+
+    mirror_p = tm.TranscriptMirror(
+        open_manager=opener_p,
+        push=ok_push,
+        root=tmp_path / "mirror-prod-over",
+        discovery_page_size=2,
+        discovery_interval_seconds=10.0,
+        producer_catalog_rel=".producer-catalog",
+        clock=lambda: now[0],
+    )
+    # Run bounded passes; compatibility pagination discovers all 4 sessions beyond page_size=2.
+    for _ in range(3):
+        now[0] += 20.0
+        await mirror_p("cs-p")
+    cat_p, _ = mirror_p.index_store.load_or_rebuild("cs-p")
+    assert cat_p.producer_catalog_sig == ""  # truncated producer catalog never saved as complete
+    assert set(prod_sids).issubset(set(cat_p.entries))

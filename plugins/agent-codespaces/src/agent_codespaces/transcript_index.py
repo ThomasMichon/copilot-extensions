@@ -65,6 +65,10 @@ DEFAULT_QUIET_VERIFY_INTERVAL_SECONDS = 120.0
 #: Consecutive unchanged polls before an idle active session (with no pending bytes
 #: or debt) retires to the quiet verification ring.
 DEFAULT_RETIRE_AFTER_IDLE_POLLS = 3
+#: Maximum active targets embedded into a single remote probe invocation so
+#: command-line size stays well below POSIX/Windows argv limits even after a
+#: large catalog rebuild.
+MAX_ACTIVE_TARGETS_PER_PROBE = 64
 
 _SID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{7,63}$")
 _CODESPACE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,127}$")
@@ -500,8 +504,14 @@ class TranscriptIndexStore:
                     codespace,
                     exc,
                 )
+        prior_gen = self.current_generation(codespace)
         return (
-            self.rebuild_from_mirror(codespace, account=account, remote_root=remote_root),
+            self.rebuild_from_mirror(
+                codespace,
+                account=account,
+                remote_root=remote_root,
+                prior_generation=prior_gen,
+            ),
             True,
         )
 
@@ -511,6 +521,7 @@ class TranscriptIndexStore:
         *,
         account: str = "",
         remote_root: str = "~/.copilot/session-state",
+        prior_generation: int | None = None,
     ) -> VenueCatalog:
         """Bounded recovery rebuild from local mirror files without touching debt or mirror data."""
         expected_key = self.source_key(codespace, account=account, remote_root=remote_root)
@@ -519,6 +530,7 @@ class TranscriptIndexStore:
             source_key=expected_key,
             account=account,
             remote_root=remote_root,
+            catalog_generation=prior_generation if prior_generation is not None else 0,
             source_generation=1,
             initialized=False,
         )
@@ -528,6 +540,7 @@ class TranscriptIndexStore:
             shutil.rmtree(pdir, ignore_errors=True)
 
         base = self._root / codespace / "session-state"
+        rebuilt_items: list[tuple[int, str, MirrorCursor]] = []
         if base.is_dir():
             for child in base.iterdir():
                 if not is_valid_sid(child.name):
@@ -537,7 +550,7 @@ class TranscriptIndexStore:
                     continue
                 st = events.stat()
                 anc_off, anc_b64, head_b64 = compute_file_anchors(events)
-                catalog.entries[child.name] = MirrorCursor(
+                cursor = MirrorCursor(
                     sid=child.name,
                     remote=FileIncarnation(size=st.st_size),
                     committed_offset=st.st_size,
@@ -551,10 +564,19 @@ class TranscriptIndexStore:
                     local_mtime_ns=st.st_mtime_ns,
                     mirrored=True,
                     workspace_mirrored=(child / "workspace.yaml").is_file(),
-                    state="active",
+                    state="quiet",
                     idle_polls=0,
                     discovery_generation=1,
                 )
+                rebuilt_items.append((st.st_mtime_ns, child.name, cursor))
+
+        # Keep only the most recently written sessions in the immediate active set so
+        # a rebuild at 10,000-session scale never blows past remote argv limits; the
+        # remaining mirrored sessions stay in the rotating quiet verification ring.
+        rebuilt_items.sort(key=lambda item: (-item[0], item[1]))
+        for rank, (_mtime_ns, sid, cursor) in enumerate(rebuilt_items):
+            cursor.state = "active" if rank < MAX_ACTIVE_TARGETS_PER_PROBE else "quiet"
+            catalog.entries[sid] = cursor
         return catalog
 
     def current_generation(self, codespace: str) -> int | None:
@@ -729,9 +751,15 @@ class TranscriptIndexStore:
         """
         ts = time.time() if now is None else float(now)
         limits_map = limits or {}
-        active_sids = sorted(
-            sid for sid, cur in catalog.entries.items() if cur.state == "active"
+        all_active = sorted(
+            (sid for sid, cur in catalog.entries.items() if cur.state == "active"),
+            key=lambda sid: (
+                0 if catalog.entries[sid].pending_bytes > 0 else 1,
+                catalog.entries[sid].last_verified_at,
+                sid,
+            ),
         )
+        active_sids = sorted(all_active[:MAX_ACTIVE_TARGETS_PER_PROBE])
 
         quiet_due = (
             quiet_verify_batch_size > 0

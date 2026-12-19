@@ -480,9 +480,12 @@ class TranscriptMirror:
             existing = catalog.entries.get(disc.sid)
             recently_active = (now - disc.mtime_epoch) < active_window_sec if disc.mtime_epoch > 0 else False
             if existing is None:
+                # Leave remote incarnation unset for newly discovered active sessions
+                # until their initial chunk transfers, so the next probe never treats
+                # them as unchanged quiet history.
                 catalog.entries[disc.sid] = MirrorCursor(
                     sid=disc.sid,
-                    remote=disc.incarnation,
+                    remote=FileIncarnation() if recently_active else disc.incarnation,
                     committed_offset=0,
                     read_offset=0,
                     mirrored=False,
