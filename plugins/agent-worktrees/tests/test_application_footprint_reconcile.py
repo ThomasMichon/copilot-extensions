@@ -522,6 +522,32 @@ def test_prepared_application_plans_without_plugin_json_or_installed_plugins(
     assert mod_step.blocked is False, mod_step.status
     assert mod_step.argv
 
+    # Guidance-only local plugin checkout (plugin.json only, no scripts/ runtime helpers) alongside
+    # a prepared application on install-footprint=new validates against the application payload.
+    guidance_mp = tmp_path / "guidance-only-marketplace"
+    (guidance_mp / ".github" / "plugin").mkdir(parents=True)
+    (guidance_mp / ".github" / "plugin" / "marketplace.json").write_text(
+        json.dumps({"name": "copilot-extensions", "plugins": [{"name": "agent-logger", "source": "./plugins/agent-logger"}]}),
+        encoding="utf-8",
+    )
+    (guidance_mp / "plugins" / "agent-logger").mkdir(parents=True)
+    (guidance_mp / "plugins" / "agent-logger" / "plugin.json").write_text(
+        json.dumps({"name": "agent-logger", "version": "0.1.0", "runtimeScope": "universal"}),
+        encoding="utf-8",
+    )
+    guidance_repo = tmp_path / "guidance-repo"
+    (guidance_repo / ".github" / "copilot").mkdir(parents=True)
+    (guidance_repo / ".github" / "copilot" / "settings.local.json").write_text(
+        json.dumps({"extraKnownMarketplaces": {"copilot-extensions": {"source": {"source": "directory", "path": str(guidance_mp)}}}}),
+        encoding="utf-8",
+    )
+    guidance_step = update_runtime_plan.plan_registered(
+        "agent-logger", "windows", force=True, gate_context=guidance_repo, source=source,
+    )
+    assert guidance_step.blocked is False, guidance_step.status
+    assert guidance_step.eligible is True
+    assert guidance_step.argv
+
     # Machine-gated app declared in application.json still enforces the machine gate
     # AND retains its prepared source so check_source_coverage() does not abort the update.
     gated_snap = _write_pluginless_prepared_app_snapshot(tmp_path, "agent-bridge", runtime_scope="machine-gated")
@@ -708,11 +734,11 @@ def test_update_cli_decoupled_application_skips_plugin_acquisition_and_marketpla
         return orig_plan(pdir, *args, **kwargs)  # type: ignore[arg-type]
 
     monkeypatch.setattr(update_runtime_plan, "plan_portfolio", _capture_plan)
-    monkeypatch.setattr(
-        update_cli,
-        "_run_engine_installer",
-        lambda argv, pdir, *_a, **_kw: executed_steps.append(str(pdir)) or 0,
-    )
+    def _fake_engine_installer(_argv: object, pdir: Path, *_a: object, **_kw: object) -> int:
+        executed_steps.append(str(pdir))
+        return 0
+
+    monkeypatch.setattr(update_cli, "_run_engine_installer", _fake_engine_installer)
     from agent_worktrees import update_integration
 
     monkeypatch.setattr(update_cli, "_update_modules", lambda *_a, **_kw: True)

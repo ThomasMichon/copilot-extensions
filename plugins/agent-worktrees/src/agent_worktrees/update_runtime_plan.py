@@ -177,7 +177,8 @@ def _source_runtime_scope(
 ) -> str | None:
     app = _prepared_application(source)
     if app is not None:
-        return app.resolved_runtime_scope(fallback_payload)
+        resolved = app.resolved_runtime_scope(fallback_payload)
+        return resolved if isinstance(resolved, str) else None
     return reconcile.manifest_runtime_scope(source.payload)
 
 
@@ -188,7 +189,16 @@ def _select_inputs(
 ) -> RuntimeUpdateStep:
     step = dataclasses.replace(step, repository_contexts=repository_contexts)
     try:
-        environment, root = reconcile.runtime_installer_environment(step.name, step.payload)
+        app = _prepared_application(source)
+        owner_payload = (
+            app.payload
+            if (
+                app is not None
+                and reconcile.is_application_footprint_managed(step.name, reconcile._home())
+            )
+            else step.payload
+        )
+        environment, root = reconcile.runtime_installer_environment(step.name, owner_payload)
         environment = dict(environment)
         source_target = None
         if source is not None:
@@ -201,7 +211,7 @@ def _select_inputs(
             if scope not in {"universal", "machine-gated"}:
                 raise ValueError("Prepared payload does not declare an installable runtime scope")
             if step.name == "agent-index":
-                source.validate(step.name, step.payload, environment)
+                source.validate(step.name, owner_payload, environment)
                 project = _index_repository(source.payload, project, repository_contexts, environment)
                 if project is not None and not environment.get("AGENT_INDEX_REPO"):
                     environment["AGENT_INDEX_REPO"] = str(project.resolve())
@@ -214,7 +224,7 @@ def _select_inputs(
             except MachineDetectionError as error:
                 return dataclasses.replace(step, status=f"machine detection failed: {error}")
             if step.name != "agent-index":
-                source.validate(step.name, step.payload, environment)
+                source.validate(step.name, owner_payload, environment)
                 project = (project or Path.cwd()).resolve()
         elif step.name == "agent-index":
             project = _index_repository(step.payload, project, repository_contexts, environment)
@@ -251,7 +261,7 @@ def _select_inputs(
         environment["COPILOT_EXTENSIONS_INSTALL_PROJECT_ROOT"] = str(install_project)
         if source is not None:
             if source.application is not None:
-                source.application.validate(step.payload, root, environment)
+                source.application.validate(owner_payload, root, environment)
             else:
                 source.installer_arguments("windows" if sys.platform == "win32" else "posix")
                 source_target = (

@@ -155,7 +155,7 @@ def _external_repo_marketplace(
             **current_entry,
             "source": {**current_entry["source"], "path": os.fspath(local_mp)},
         }
-        if pfo._is_healable_footprint_marketplace_entry(normalized_entry, active):
+        if getattr(pfo, "_is_healable_footprint_marketplace_entry")(normalized_entry, active):
             return None
     return local_mp
 
