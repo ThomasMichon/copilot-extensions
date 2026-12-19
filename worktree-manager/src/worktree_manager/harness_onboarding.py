@@ -42,9 +42,11 @@ def _same_remote(recorded: object, expected: str) -> bool:
     if not isinstance(recorded, str) or not recorded:
         return False
     try:
-        return boot.repository_remote(recorded)[1].casefold() == expected.casefold()
+        recorded_url = boot.repository_remote(recorded)[1].removesuffix(".git")
+        expected_url = boot.repository_remote(expected)[1].removesuffix(".git")
     except ValueError:
         return False
+    return recorded_url.casefold() == expected_url.casefold()
 
 
 def register_companion(root: Path, name: str, remote: str, checkout: Path) -> None:

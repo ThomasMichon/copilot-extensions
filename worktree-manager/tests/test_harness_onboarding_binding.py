@@ -75,47 +75,63 @@ def check_registered_checkout_readback(tmp_path: Path, case: unittest.TestCase) 
 
 class BindingTest(unittest.TestCase):
     def test_bind_companion_accepts_existing_git_suffix_and_rejects_different_remote(self) -> None:
-        with TemporaryDirectory() as directory:
-            tmp_path = Path(directory)
-            root = tmp_path / "footprint"
-            src = tmp_path / "src"
-            harness, companion = src / "control", src / "records"
-            for path in (harness, companion):
-                path.mkdir(parents=True)
-                bootstrap_harness._git(path, "init", "--quiet")
+        cases = (
+            ("example/records", "https://github.com/example/records.git", "https://github.com/other/records.git"),
+            (
+                "https://dev.azure.com/example/project/_git/records",
+                "https://dev.azure.com/example/project/_git/records.git",
+                "https://dev.azure.com/other/project/_git/records.git",
+            ),
+            (
+                "https://example.visualstudio.com/project/_git/records",
+                "https://example.visualstudio.com/project/_git/records.git",
+                "https://other.visualstudio.com/project/_git/records.git",
+            ),
+        )
+        for requested, recorded_with_git, mismatched in cases:
+            with self.subTest(requested=requested), TemporaryDirectory() as directory:
+                tmp_path = Path(directory)
+                root = tmp_path / "footprint"
+                src = tmp_path / "src"
+                harness, companion = src / "control", src / "records"
+                harness.mkdir(parents=True)
+                companion.mkdir(parents=True)
+                bootstrap_harness._git(harness, "init", "--quiet")
                 bootstrap_harness._git(
-                    path, "remote", "add", "origin", f"https://github.com/example/{path.name}.git",
+                    harness, "remote", "add", "origin", "https://github.com/example/control.git",
                 )
-            bootstrap_harness.first_registration(root, src, str(harness))
-            repos_path = root / "registry" / "repos.yaml"
-            repos_doc = json.loads(repos_path.read_text(encoding="utf-8"))
-            platform_key = harness_state._platform_key()
-            repos_doc["repos"]["records"] = {
-                "class": "knowledge",
-                "remote": "https://github.com/example/records.git",
-                platform_key: str(companion),
-            }
-            repos_path.write_text(json.dumps(repos_doc), encoding="utf-8")
+                bootstrap_harness._git(companion, "init", "--quiet")
+                bootstrap_harness._git(companion, "remote", "add", "origin", recorded_with_git)
+                bootstrap_harness.first_registration(root, src, str(harness))
+                repos_path = root / "registry" / "repos.yaml"
+                repos_doc = json.loads(repos_path.read_text(encoding="utf-8"))
+                platform_key = harness_state._platform_key()
+                repos_doc["repos"]["records"] = {
+                    "class": "knowledge",
+                    "remote": recorded_with_git,
+                    platform_key: str(companion),
+                }
+                repos_path.write_text(json.dumps(repos_doc), encoding="utf-8")
 
-            class PersistingWriter(ModuleType):
-                def write_binding(
-                    self, cfg: Path, _project: str, repo_name: str, *, preserve: bool = True,
-                    precondition: object = None,
-                ) -> None:
-                    if callable(precondition):
-                        precondition()
-                    cfg.parent.mkdir(parents=True, exist_ok=True)
-                    cfg.write_text(f"knowledge_repo: {repo_name}\n", encoding="utf-8")
+                class PersistingWriter(ModuleType):
+                    def write_binding(
+                        self, cfg: Path, _project: str, repo_name: str, *, preserve: bool = True,
+                        precondition: object = None,
+                    ) -> None:
+                        if callable(precondition):
+                            precondition()
+                        cfg.parent.mkdir(parents=True, exist_ok=True)
+                        cfg.write_text(f"knowledge_repo: {repo_name}\n", encoding="utf-8")
 
-            writer = PersistingWriter("persisting_writer")
-            bound = onboarding.bind_companion(root, harness.name, "example/records", companion, writer)
-            self.assertTrue(bound.samefile(companion))
+                writer = PersistingWriter("persisting_writer")
+                bound = onboarding.bind_companion(root, harness.name, requested, companion, writer)
+                self.assertTrue(bound.samefile(companion))
 
-            # A genuinely different remote must still fail closed.
-            repos_doc["repos"]["records"]["remote"] = "https://github.com/other/records.git"
-            repos_path.write_text(json.dumps(repos_doc), encoding="utf-8")
-            with self.assertRaisesRegex(ValueError, "differs from the selected checkout"):
-                onboarding.bind_companion(root, harness.name, "example/records", companion, writer)
+                # A genuinely different remote must still fail closed.
+                repos_doc["repos"]["records"]["remote"] = mismatched
+                repos_path.write_text(json.dumps(repos_doc), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "differs from the selected checkout"):
+                    onboarding.bind_companion(root, harness.name, requested, companion, writer)
 
     def test_marketplace_opt_out_then_machine_override(self) -> None:
         with TemporaryDirectory() as directory:
