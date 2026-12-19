@@ -45,7 +45,7 @@ def register_installed_application() -> Path:
     config = os.environ.get("AGENT_BRIDGE_CONFIG_DIR")
     install = os.environ.get("AGENT_BRIDGE_INSTALL_DIR")
     explicit_root = config or install
-    config_root = Path(explicit_root or peer_root("agent-bridge", respect_env=False)).expanduser()
+    config_root = Path(explicit_root or peer_root("agent-bridge", respect_env=False, strict=True)).expanduser()
     directory = (
         Path(override).expanduser() if override else config_root / "providers.d"
     )

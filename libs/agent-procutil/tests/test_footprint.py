@@ -137,6 +137,8 @@ def test_resolve_slot_python_requires_completed_slot_and_falls_back_to_lkg(tmp_p
     v1_py = v1_slot / rel_py
     v1_py.parent.mkdir(parents=True)
     v1_py.write_bytes(b"")
+    if os.name != "nt":
+        v1_py.chmod(0o755)
     _write_complete_marker(v1_slot, "1.0.0")
 
     # Incomplete 2.0.0 slot has a Python file but no completion marker -> must be skipped.
@@ -144,6 +146,8 @@ def test_resolve_slot_python_requires_completed_slot_and_falls_back_to_lkg(tmp_p
     v2_py = v2_slot / rel_py
     v2_py.parent.mkdir(parents=True)
     v2_py.write_bytes(b"")
+    if os.name != "nt":
+        v2_py.chmod(0o755)
 
     (app_root / "current-version").write_text("2.0.0\n", encoding="utf-8")
     (app_root / "last-known-good").write_text("1.0.0\n", encoding="utf-8")
@@ -155,6 +159,20 @@ def test_resolve_slot_python_requires_completed_slot_and_falls_back_to_lkg(tmp_p
     # Once 2.0.0 writes a valid completion marker, current-version wins.
     _write_complete_marker(v2_slot, "2.0.0")
     assert footprint.resolve_slot_python(app_root) == v2_py
+
+    # When a slot carries .runtime-bootstrap/runtime_launcher.py, peer commands route through it.
+    bootstrap = v2_slot / ".runtime-bootstrap" / "runtime_launcher.py"
+    bootstrap.parent.mkdir(parents=True)
+    bootstrap.write_text("# bootstrap\n", encoding="utf-8")
+    assert footprint.resolve_peer_command("agent-worktrees", home=tmp_path, env={}) == [
+        str(v2_py), "-I", "-S", "-X", "utf8", "-B", str(bootstrap), "-m", "agent_worktrees",
+    ]
+
+    # On POSIX, a non-executable current Python falls back to executable last-known-good.
+    if os.name != "nt":
+        v2_py.chmod(0o644)
+        assert footprint.resolve_slot_python(app_root) == v1_py
+        v2_py.chmod(0o755)
 
     # Without explicit markers, resolve_slot_python returns None consistently across all consumers.
     (app_root / "current-version").unlink()

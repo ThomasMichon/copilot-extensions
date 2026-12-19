@@ -45,13 +45,13 @@ def _target_lock(target: tuple[str, str, str]) -> threading.Lock:
 
 
 def _default_open_coord_db() -> Path:
-    from agent_procutil.footprint import peer_root
-
     override = os.environ.get("WORKTREE_MANAGER_HOME", "").strip()
+    # Keep operation-key generation DB shared across footprints so mixed-version
+    # Manager clients calling the same terminal service never diverge generations.
     base = (
         Path(override).expanduser()
         if override
-        else peer_root("worktree-manager", home=harness_state.home(), respect_env=False)
+        else (harness_state.home() / ".worktree-manager")  # footprint-path: allow shared-operation-key-gen-db
     )
     return base / "terminal-bridge-cache" / "open-coordination.sqlite3"
 

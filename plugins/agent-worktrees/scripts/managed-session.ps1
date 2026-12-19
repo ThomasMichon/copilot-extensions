@@ -1,9 +1,4 @@
 function Test-ManagedNewFootprint([string]$HomeDir) {
-    $_fpH = [IO.Path]::Combine($PSScriptRoot, 'footprint-paths.ps1')
-    if ([IO.File]::Exists($_fpH)) {
-        . $_fpH
-        return ((Get-CopilotExtensionsFootprint -HomeDir $HomeDir) -eq 'new')
-    }
     $_fpSel = [IO.Path]::Combine($HomeDir, '.copilot-extensions', 'install-footprint')
     if (-not [IO.File]::Exists($_fpSel)) { return $false }
     try {

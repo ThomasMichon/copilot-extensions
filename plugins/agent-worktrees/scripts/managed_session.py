@@ -367,17 +367,20 @@ def inspect(payload: dict[str, Any], *, home: Path | None = None) -> dict[str, A
         if selected is not None:
             registry = Path(selected["pluginRoot"])
         else:
-            default_registry = home / ".agent-worktrees" if home is not None else None  # footprint-path: allow legacy-default-root
-            if home is not None:
-                sel = home / ".copilot-extensions" / "install-footprint"
-                try:
-                    if sel.is_file() and not sel.is_symlink():
-                        with sel.open("rb") as _sel_stream:
-                            _sel_raw = _sel_stream.read(65)
-                        if len(_sel_raw) <= 64 and _sel_raw.decode("utf-8", errors="strict") in ("new", "new\n", "new\r\n"):
-                            default_registry = home / ".copilot-extensions" / "registry"
-                except (OSError, UnicodeDecodeError):
-                    pass
+            effective_home = (
+                home if home is not None
+                else Path(os.environ.get("AGENT_HOME") or os.environ.get("USERPROFILE") or Path.home())
+            )
+            default_registry = (home / ".agent-worktrees") if home is not None else None  # footprint-path: allow legacy-default-root
+            sel = effective_home / ".copilot-extensions" / "install-footprint"
+            try:
+                if sel.is_file() and not sel.is_symlink():
+                    with sel.open("rb") as _sel_stream:
+                        _sel_raw = _sel_stream.read(65)
+                    if len(_sel_raw) <= 64 and _sel_raw.decode("utf-8", errors="strict") in ("new", "new\n", "new\r\n"):
+                        default_registry = effective_home / ".copilot-extensions" / "registry"
+            except (OSError, UnicodeDecodeError):
+                pass
             registry = resolve_registry_root(legacy_root=default_registry)
         if not registry.is_absolute():
             return result

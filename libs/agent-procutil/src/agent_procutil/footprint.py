@@ -428,6 +428,10 @@ def resolve_peer_command(
     py = resolve_slot_python(root)
     if py is None:
         return None
+    slot = py.parent.parent.parent if py.parent.parent.name == ".venv" else py.parent.parent
+    bootstrap = slot / ".runtime-bootstrap" / "runtime_launcher.py"
+    if bootstrap.is_file() and not _is_link_or_reparse(bootstrap):
+        return [str(py), *(["-I"] if isolated else []), "-S", "-X", "utf8", "-B", str(bootstrap), "-m", mod]
     return [str(py), *(["-I"] if isolated else []), "-X", "utf8", "-B", "-m", mod]
 
 
