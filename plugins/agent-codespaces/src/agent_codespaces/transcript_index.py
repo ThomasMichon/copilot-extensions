@@ -222,6 +222,7 @@ class MirrorCursor:
     remote: FileIncarnation = field(default_factory=FileIncarnation)
     committed_offset: int = 0
     read_offset: int = 0
+    remote_base_offset: int = 0
     pending_bytes: int = 0
     pending_over_limit: bool = False
     continuity_anchor_offset: int = 0
@@ -243,6 +244,7 @@ class MirrorCursor:
             "remote": self.remote.to_dict(),
             "committed_offset": self.committed_offset,
             "read_offset": self.read_offset,
+            "remote_base_offset": self.remote_base_offset,
             "pending_bytes": self.pending_bytes,
             "pending_over_limit": self.pending_over_limit,
             "continuity_anchor_offset": self.continuity_anchor_offset,
@@ -267,11 +269,18 @@ class MirrorCursor:
         if state not in ("active", "quiet"):
             state = "active"
         committed = _nonneg_int(data.get("committed_offset"), 0)
+        remote_base = _nonneg_int(data.get("remote_base_offset"), 0)
         pending = _nonneg_int(data.get("pending_bytes"), 0)
-        read_off = _nonneg_int(data.get("read_offset"), committed + pending)
-        if read_off != committed + pending:
-            read_off = committed
+        over_limit = bool(data.get("pending_over_limit", False))
+        expected_min_read = committed + remote_base + pending
+        read_off = _nonneg_int(data.get("read_offset"), expected_min_read)
+        if not over_limit and read_off != expected_min_read:
+            read_off = committed + remote_base
             pending = 0
+        elif over_limit and read_off < committed + remote_base:
+            read_off = committed + remote_base
+            pending = 0
+            over_limit = False
         last_verified = data.get("last_verified_at", 0.0)
         last_verified_f = (
             float(last_verified)
@@ -283,8 +292,9 @@ class MirrorCursor:
             remote=FileIncarnation.from_dict(data.get("remote")),
             committed_offset=committed,
             read_offset=read_off,
+            remote_base_offset=remote_base,
             pending_bytes=pending,
-            pending_over_limit=bool(data.get("pending_over_limit", False)),
+            pending_over_limit=over_limit,
             continuity_anchor_offset=_nonneg_int(data.get("continuity_anchor_offset"), 0),
             continuity_anchor_b64=_sanitized_stamp(data.get("continuity_anchor_b64")),
             head_anchor_b64=_sanitized_stamp(data.get("head_anchor_b64")),
@@ -315,6 +325,7 @@ class VenueCatalog:
     producer_catalog_sig: str = ""
     discovery_after_sid: str = ""
     discovery_total: int = 0
+    discovery_watermark_epoch: int = 0
     last_discovery_at: float = 0.0
     quiet_cursor_sid: str = ""
     last_quiet_verify_at: float = 0.0
@@ -334,6 +345,7 @@ class VenueCatalog:
             "producer_catalog_sig": self.producer_catalog_sig,
             "discovery_after_sid": self.discovery_after_sid,
             "discovery_total": self.discovery_total,
+            "discovery_watermark_epoch": self.discovery_watermark_epoch,
             "last_discovery_at": self.last_discovery_at,
             "quiet_cursor_sid": self.quiet_cursor_sid,
             "last_quiet_verify_at": self.last_quiet_verify_at,
@@ -384,6 +396,7 @@ class VenueCatalog:
             producer_catalog_sig=_sanitized_sig(data.get("producer_catalog_sig", "")),
             discovery_after_sid=disc_after if isinstance(disc_after, str) else "",
             discovery_total=_nonneg_int(data.get("discovery_total"), 0),
+            discovery_watermark_epoch=_nonneg_int(data.get("discovery_watermark_epoch"), 0),
             last_discovery_at=float(last_disc) if isinstance(last_disc, (int, float)) else 0.0,
             quiet_cursor_sid=quiet_cur if isinstance(quiet_cur, str) else "",
             last_quiet_verify_at=float(last_quiet) if isinstance(last_quiet, (int, float)) else 0.0,
@@ -686,6 +699,7 @@ class TranscriptIndexStore:
                 anc_off, anc_b64, head_b64 = compute_file_anchors(events)
                 cursor.committed_offset = st.st_size
                 cursor.read_offset = st.st_size
+                cursor.remote_base_offset = 0
                 cursor.pending_bytes = 0
                 cursor.pending_over_limit = False
                 cursor.local_size = st.st_size
@@ -704,6 +718,7 @@ class TranscriptIndexStore:
                 self.clear_pending(codespace, cursor.sid)
                 cursor.committed_offset = 0
                 cursor.read_offset = 0
+                cursor.remote_base_offset = 0
                 cursor.pending_bytes = 0
                 cursor.pending_over_limit = False
                 cursor.local_size = 0
@@ -754,7 +769,6 @@ class TranscriptIndexStore:
         all_active = sorted(
             (sid for sid, cur in catalog.entries.items() if cur.state == "active"),
             key=lambda sid: (
-                0 if catalog.entries[sid].pending_bytes > 0 else 1,
                 catalog.entries[sid].last_verified_at,
                 sid,
             ),

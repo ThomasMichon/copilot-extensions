@@ -20,6 +20,7 @@ shrank (replaced) is mirrored again from its start.
 
 from __future__ import annotations
 
+import base64
 import logging
 import re
 import shutil
@@ -33,11 +34,13 @@ from remote_login_shell import wrap_login_shell
 from ._ssh_retry import exec_with_retry
 from .config import RUNTIME_DIR
 from .transcript_index import (
+    CONTINUITY_ANCHOR_BYTES,
     DEFAULT_DISCOVERY_INTERVAL_SECONDS,
     DEFAULT_DISCOVERY_PAGE_SIZE,
     DEFAULT_QUIET_VERIFY_BATCH_SIZE,
     DEFAULT_QUIET_VERIFY_INTERVAL_SECONDS,
     DEFAULT_RETIRE_AFTER_IDLE_POLLS,
+    HEAD_ANCHOR_BYTES,
     FileIncarnation,
     MirrorCursor,
     ProbePlan,
@@ -273,20 +276,34 @@ class TranscriptMirror:
             if len(pending) != cur.pending_bytes:
                 pending = b""
                 cur.pending_bytes = 0
-                cur.read_offset = have
+                cur.read_offset = have + cur.remote_base_offset
 
+            prev_tail = b""
+            if cur.continuity_anchor_b64:
+                try:
+                    prev_tail = base64.b64decode(cur.continuity_anchor_b64)
+                except ValueError:
+                    prev_tail = b""
+
+            expected_base = have + cur.remote_base_offset
             if reset:
                 pending = b""
+                prev_tail = b""
                 self._index.clear_pending(codespace, sid)
+                cur.remote_base_offset = 0
                 cur.pending_bytes = 0
                 cur.pending_over_limit = False
-            elif off == have:
+                cur.head_anchor_b64 = ""
+                expected_base = 0
+            elif cur.pending_over_limit and off == cur.read_offset:
+                pass  # resumable overflow scan toward the over-limit line terminator
+            elif off == expected_base:
                 if pending:
                     pending = b""
                     self._index.clear_pending(codespace, sid)
                     cur.pending_bytes = 0
                     cur.pending_over_limit = False
-            elif len(pending) > 0 and off == have + len(pending):
+            elif len(pending) > 0 and off == expected_base + len(pending):
                 pass  # resumable continuation of buffered partial line
             else:
                 continue  # stale offset (a concurrent pass moved it): next probe resumes
@@ -304,6 +321,7 @@ class TranscriptMirror:
                 st = path.stat() if path.is_file() else None
                 cur.committed_offset = 0
                 cur.read_offset = 0
+                cur.remote_base_offset = 0
                 cur.pending_bytes = 0
                 cur.pending_over_limit = False
                 cur.local_size = 0
@@ -321,6 +339,67 @@ class TranscriptMirror:
                 catalog.entries[sid] = cur
                 catalog_touched = True
                 continue
+
+            # Preserve the remote file's head anchor on byte 0 even if the first record
+            # overflows max_pending_bytes and is not written to local events.jsonl.
+            if not cur.head_anchor_b64 and off == 0 and data:
+                cur.head_anchor_b64 = base64.b64encode(data[:HEAD_ANCHOR_BYTES]).decode("ascii")
+
+            if cur.pending_over_limit:
+                first_nl = data.find(b"\n")
+                if first_nl < 0:
+                    new_read = off + len(data)
+                    tail_window = (prev_tail + data)[-CONTINUITY_ANCHOR_BYTES:]
+                    cur.read_offset = new_read
+                    cur.continuity_anchor_offset = max(0, new_read - len(tail_window))
+                    cur.continuity_anchor_b64 = base64.b64encode(tail_window).decode("ascii")
+                    cur.mirrored = True
+                    cur.state = "active"
+                    cur.idle_polls = 0
+                    cur.last_verified_at = now
+                    if sid in parsed.metadata:
+                        cur.remote = parsed.metadata[sid]
+                    else:
+                        cur.remote.size = max(size, cur.read_offset)
+                    over_limit.append(sid)
+                    catalog.entries[sid] = cur
+                    catalog_touched = True
+                    continue
+
+                # Over-limit record reached its newline terminator: clear overflow mode,
+                # record the skipped byte shift explicitly, and resume on following bytes.
+                skipped_until = off + first_nl + 1
+                cur.remote_base_offset = max(0, skipped_until - have)
+                cur.pending_over_limit = False
+                cur.pending_bytes = 0
+                self._index.write_pending(codespace, sid, b"")
+                over_limit.append(sid)
+                log.warning(
+                    "transcript mirror for %s/%s: over-limit record terminated at remote byte %d; "
+                    "resuming normal whole-line mirroring",
+                    codespace,
+                    sid,
+                    skipped_until,
+                )
+                prev_tail = (prev_tail + data[: first_nl + 1])[-CONTINUITY_ANCHOR_BYTES:]
+                data = data[first_nl + 1 :]
+                off = skipped_until
+                pending = b""
+                if not data:
+                    cur.read_offset = skipped_until
+                    cur.continuity_anchor_offset = max(0, skipped_until - len(prev_tail))
+                    cur.continuity_anchor_b64 = base64.b64encode(prev_tail).decode("ascii")
+                    cur.mirrored = True
+                    cur.state = "active"
+                    cur.idle_polls = 0
+                    cur.last_verified_at = now
+                    if sid in parsed.metadata:
+                        cur.remote = parsed.metadata[sid]
+                    else:
+                        cur.remote.size = max(size, cur.read_offset)
+                    catalog.entries[sid] = cur
+                    catalog_touched = True
+                    continue
 
             combined = pending + data
             end = combined.rfind(b"\n")
@@ -341,15 +420,27 @@ class TranscriptMirror:
                     cur.local_mtime_ns = st.st_mtime_ns
 
                 if len(combined) > self._max_pending_bytes:
+                    # Enter resumable overflow scan without growing pending disk past cap.
+                    new_read = off + len(data)
+                    tail_window = (prev_tail + combined)[-CONTINUITY_ANCHOR_BYTES:]
+                    self._index.write_pending(codespace, sid, b"")
+                    cur.pending_bytes = 0
                     cur.pending_over_limit = True
+                    cur.read_offset = new_read
+                    cur.continuity_anchor_offset = max(0, new_read - len(tail_window))
+                    cur.continuity_anchor_b64 = base64.b64encode(tail_window).decode("ascii")
                     cur.mirrored = True
                     cur.state = "active"
                     cur.idle_polls = 0
                     cur.last_verified_at = now
+                    if sid in parsed.metadata:
+                        cur.remote = parsed.metadata[sid]
+                    else:
+                        cur.remote.size = max(size, cur.read_offset)
                     over_limit.append(sid)
                     log.warning(
                         "transcript mirror for %s/%s: partial line exceeds pending cap (%d > %d bytes); "
-                        "retaining continuation obligation",
+                        "scanning resumably to line terminator",
                         codespace,
                         sid,
                         len(combined),
@@ -363,11 +454,16 @@ class TranscriptMirror:
                     self._index.write_pending(codespace, sid, combined)
                     cur.pending_bytes = len(combined)
                     cur.pending_over_limit = False
-                    cur.read_offset = have + len(combined)
-                    anc_off, anc_b64, head_b64 = compute_file_anchors(path, pending_bytes=combined)
-                    cur.continuity_anchor_offset = anc_off
-                    cur.continuity_anchor_b64 = anc_b64
-                    cur.head_anchor_b64 = head_b64
+                    cur.read_offset = have + cur.remote_base_offset + len(combined)
+                    if cur.remote_base_offset > 0:
+                        tail_window = (prev_tail + data)[-CONTINUITY_ANCHOR_BYTES:]
+                        cur.continuity_anchor_offset = max(0, cur.read_offset - len(tail_window))
+                        cur.continuity_anchor_b64 = base64.b64encode(tail_window).decode("ascii")
+                    else:
+                        anc_off, anc_b64, head_b64 = compute_file_anchors(path, pending_bytes=combined)
+                        cur.continuity_anchor_offset = anc_off
+                        cur.continuity_anchor_b64 = anc_b64
+                        cur.head_anchor_b64 = head_b64
                     cur.mirrored = True
                     cur.state = "active"
                     cur.idle_polls = 0
@@ -392,7 +488,7 @@ class TranscriptMirror:
             if on_write_start is not None:
                 on_write_start()
             path.parent.mkdir(parents=True, exist_ok=True)
-            mode = "wb" if (reset or (off == 0 and len(pending) == 0)) else "ab"
+            mode = "wb" if (reset or (off == 0 and len(pending) == 0 and cur.remote_base_offset == 0)) else "ab"
             with open(path, mode) as fh:
                 fh.write(whole)
             st = path.stat()
@@ -405,11 +501,12 @@ class TranscriptMirror:
                 self._index.write_pending(codespace, sid, b"")
                 cur.pending_bytes = 0
                 cur.pending_over_limit = True
-                cur.read_offset = st.st_size
+                cur.read_offset = st.st_size + cur.remote_base_offset + len(tail)
                 over_limit.append(sid)
-                tail_for_anchor = b""
+                tail_for_anchor = tail
                 log.warning(
-                    "transcript mirror for %s/%s: trailing partial line exceeds pending cap (%d > %d bytes)",
+                    "transcript mirror for %s/%s: trailing partial line exceeds pending cap (%d > %d bytes); "
+                    "scanning resumably to line terminator",
                     codespace,
                     sid,
                     len(tail),
@@ -419,19 +516,24 @@ class TranscriptMirror:
                 self._index.write_pending(codespace, sid, tail)
                 cur.pending_bytes = len(tail)
                 cur.pending_over_limit = False
-                cur.read_offset = st.st_size + len(tail)
+                cur.read_offset = st.st_size + cur.remote_base_offset + len(tail)
                 tail_for_anchor = tail
             else:
                 self._index.write_pending(codespace, sid, b"")
                 cur.pending_bytes = 0
                 cur.pending_over_limit = False
-                cur.read_offset = st.st_size
+                cur.read_offset = st.st_size + cur.remote_base_offset
                 tail_for_anchor = b""
 
-            anc_off, anc_b64, head_b64 = compute_file_anchors(path, pending_bytes=tail_for_anchor)
-            cur.continuity_anchor_offset = anc_off
-            cur.continuity_anchor_b64 = anc_b64
-            cur.head_anchor_b64 = head_b64
+            if cur.remote_base_offset > 0:
+                tail_window = (prev_tail + combined)[-CONTINUITY_ANCHOR_BYTES:]
+                cur.continuity_anchor_offset = max(0, cur.read_offset - len(tail_window))
+                cur.continuity_anchor_b64 = base64.b64encode(tail_window).decode("ascii")
+            else:
+                anc_off, anc_b64, head_b64 = compute_file_anchors(path, pending_bytes=tail_for_anchor)
+                cur.continuity_anchor_offset = anc_off
+                cur.continuity_anchor_b64 = anc_b64
+                cur.head_anchor_b64 = head_b64
             if sid in parsed.metadata:
                 cur.remote = parsed.metadata[sid]
             else:
@@ -476,20 +578,32 @@ class TranscriptMirror:
                 catalog_touched = True
 
         active_window_sec = max(0, int(self._active)) * 60
+        if catalog.discovery_watermark_epoch <= 0 and now > 0:
+            catalog.discovery_watermark_epoch = max(1, int(now) - active_window_sec)
+            catalog_touched = True
         for disc in parsed.discovered:
             existing = catalog.entries.get(disc.sid)
-            recently_active = (now - disc.mtime_epoch) < active_window_sec if disc.mtime_epoch > 0 else False
+            eligible_active = (
+                disc.mtime_epoch > 0
+                and (
+                    (now - disc.mtime_epoch) < active_window_sec
+                    or (
+                        catalog.discovery_watermark_epoch > 0
+                        and disc.mtime_epoch >= catalog.discovery_watermark_epoch
+                    )
+                )
+            )
             if existing is None:
                 # Leave remote incarnation unset for newly discovered active sessions
                 # until their initial chunk transfers, so the next probe never treats
                 # them as unchanged quiet history.
                 catalog.entries[disc.sid] = MirrorCursor(
                     sid=disc.sid,
-                    remote=FileIncarnation() if recently_active else disc.incarnation,
+                    remote=FileIncarnation() if eligible_active else disc.incarnation,
                     committed_offset=0,
                     read_offset=0,
                     mirrored=False,
-                    state="active" if recently_active else "quiet",
+                    state="active" if eligible_active else "quiet",
                     idle_polls=0,
                     discovery_generation=catalog.source_generation + 1,
                     last_verified_at=now,
@@ -542,25 +656,28 @@ class TranscriptMirror:
                 catalog_touched = True
 
         # Retire idle active sessions to quiet ring only when no pending bytes/backlog/debt exist.
+        # Record last_verified_at for every probed active target so pending targets rotate fairly.
         if plan is not None and parsed.complete:
             has_debt = (self._root / f"{codespace}.dirty").exists()
             for target in plan.targets:
                 if not target.is_active or target.sid in changed_sids:
                     continue
                 cur = catalog.entries.get(target.sid)
-                if cur is None or cur.pending_bytes > 0 or cur.pending_over_limit:
+                if cur is None:
+                    continue
+                cur.last_verified_at = now
+                catalog_touched = True
+                if cur.pending_bytes > 0 or cur.pending_over_limit:
                     continue
                 if cur.remote.size > cur.read_offset:
                     continue
                 cur.idle_polls += 1
-                cur.last_verified_at = now
                 if (
                     self._retire_after_idle_polls > 0
                     and cur.idle_polls >= self._retire_after_idle_polls
                     and not has_debt
                 ):
                     cur.state = "quiet"
-                catalog_touched = True
 
         return changed, over_limit, catalog_touched
 
@@ -600,7 +717,7 @@ class TranscriptMirror:
         try:
             def push_only() -> dict[str, Any]:
                 try:
-                    return self._append_and_push(codespace, "")
+                    return self._append_and_push(codespace, None)
                 finally:
                     lease.release()
 
@@ -682,7 +799,12 @@ class TranscriptMirror:
             return {"ok": True, "changed": 0, "detail": "another pass is mirroring this CodeSpace"}
         handed_off = False
         try:
-            catalog, plan, expected_gen = self.build_plan(codespace)
+            from .owner_beacon import owner_native_call
+
+            catalog, plan, expected_gen = cast(
+                tuple[VenueCatalog, ProbePlan, int],
+                await owner_native_call(self.build_plan, codespace),
+            )
             self._active_plans[codespace] = plan
             try:
                 stdout = await self._read(codespace)
@@ -691,10 +813,8 @@ class TranscriptMirror:
                 stdout = None
             finally:
                 self._active_plans.pop(codespace, None)
-            if stdout is None:
-                if not (self._root / f"{codespace}.dirty").exists():
-                    return {"ok": False, "detail": "read failed"}
-                stdout = ""  # nothing new to append; push what's already here
+            if stdout is None and not (self._root / f"{codespace}.dirty").exists():
+                return {"ok": False, "detail": "read failed"}
 
             def append_and_push() -> dict[str, Any]:
                 try:
@@ -709,8 +829,6 @@ class TranscriptMirror:
                     lease.release()
 
             handed_off = True
-            from .owner_beacon import owner_native_call
-
             return cast(dict[str, Any], await owner_native_call(append_and_push))
         finally:
             if not handed_off:
@@ -753,7 +871,7 @@ class TranscriptMirror:
     def _append_and_push(
         self,
         codespace: str,
-        stdout: str,
+        stdout: str | None,
         *,
         catalog: VenueCatalog | None = None,
         plan: ProbePlan | None = None,
@@ -770,7 +888,7 @@ class TranscriptMirror:
 
         changed: dict[str, list[str]] = {}
         over_limit: list[str] = []
-        if stdout:
+        if stdout is not None:
             parsed = parse_indexed_output(stdout)
             if not parsed.complete:
                 log.warning(
@@ -780,6 +898,18 @@ class TranscriptMirror:
                     _DONE,
                 )
                 return {"ok": False, "changed": 0, "detail": "incomplete remote response"}
+            if parsed.malformed_count > 0:
+                log.warning(
+                    "transcript mirror for %s: malformed remote response (%d invalid record(s)); "
+                    "preserving last confirmed cursor and debt",
+                    codespace,
+                    parsed.malformed_count,
+                )
+                return {
+                    "ok": False,
+                    "changed": 0,
+                    "detail": f"malformed remote response ({parsed.malformed_count} invalid record(s))",
+                }
             if catalog is None or expected_gen is None:
                 catalog, _rebuilt = self._index.load_or_rebuild(codespace, account=self._account)
                 expected_gen = catalog.catalog_generation

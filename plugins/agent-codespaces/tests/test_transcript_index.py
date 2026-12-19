@@ -715,3 +715,211 @@ async def test_s4b_review_regressions_discovered_active_head_anchor_and_oversize
     cat_p, _ = mirror_p.index_store.load_or_rebuild("cs-p")
     assert cat_p.producer_catalog_sig == ""  # truncated producer catalog never saved as complete
     assert set(prod_sids).issubset(set(cat_p.entries))
+
+
+@pytest.mark.skipif(_git_bash() is None, reason="needs a GNU bash")
+async def test_s4b_round2_review_regressions_fair_rotation_overflow_watermark_empty_malformed_offloop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import threading
+    import time
+    import types
+
+    async def run_direct(manager: object, codespace: str, command: str, **kw: object) -> object:
+        return await manager.exec(codespace, command, **kw)  # type: ignore[attr-defined]
+
+    monkeypatch.setattr(tm, "exec_with_retry", run_direct)
+
+    # 1. > 64 active sessions with 64 idle pending tails rotate fairly without starvation.
+    store = ti.TranscriptIndexStore(tmp_path / "rot")
+    entries: dict[str, ti.MirrorCursor] = {}
+    for idx in range(ti.MAX_ACTIVE_TARGETS_PER_PROBE + 6):
+        s_i = f"bbbb0000-0000-0000-0000-{idx:012x}"
+        has_pend = idx < ti.MAX_ACTIVE_TARGETS_PER_PROBE
+        if has_pend:
+            store.write_pending("cs-rot", s_i, b'{"p":')
+        entries[s_i] = ti.MirrorCursor(
+            sid=s_i,
+            remote=ti.FileIncarnation(dev=1, ino=idx + 1, size=5 if has_pend else 0, mtime="m", ctime="c"),
+            committed_offset=0,
+            read_offset=5 if has_pend else 0,
+            pending_bytes=5 if has_pend else 0,
+            mirrored=True,
+            state="active",
+            last_verified_at=100.0,
+        )
+    rot_cat = ti.VenueCatalog(
+        codespace="cs-rot",
+        source_key=store.source_key("cs-rot"),
+        initialized=True,
+        last_discovery_at=1000.0,
+        last_quiet_verify_at=1000.0,
+        entries=entries,
+    )
+    assert store.save_fenced(rot_cat, expected_generation=0) is True
+    now_rot = [1000.0]
+    m_rot = tm.TranscriptMirror(
+        root=tmp_path / "rot",
+        discovery_interval_seconds=9999.0,
+        quiet_verify_interval_seconds=9999.0,
+        clock=lambda: now_rot[0],
+    )
+    seen_sids: set[str] = set()
+    for _ in range(2):
+        now_rot[0] += 10.0
+        c_r, p_r, g_r = m_rot.build_plan("cs-rot")
+        seen_sids.update(t.sid for t in p_r.targets)
+        m_rot._apply_parsed(
+            "cs-rot", c_r, tm.parse_indexed_output(tm._DONE + "\n"),
+            plan=p_r, now=now_rot[0], on_write_start=None, require_complete=True,
+        )
+        store.save_fenced(c_r, expected_generation=g_r)
+    assert seen_sids == set(entries.keys())
+
+    # 2. Resumable overflow scan reaches terminator of a 241-byte over-limit line and resumes
+    #    normal whole-line mirroring on following lines.
+    home = tmp_path / "home-over"
+    state = home / ".copilot" / "session-state"
+    (state / SID).mkdir(parents=True)
+    ev = state / SID / "events.jsonl"
+    ev.write_bytes(b'{"before":1}\n')
+    now = [time.time()]
+    mgr = _RealBashMgr(home)
+
+    async def opener(_cs: str) -> _RealBashMgr:
+        return mgr
+
+    def ok_push(_src: Path, _label: str) -> tuple[bool, str]:
+        return True, "pushed"
+
+    m_over = tm.TranscriptMirror(
+        open_manager=opener,
+        push=ok_push,
+        root=tmp_path / "mirror-over",
+        chunk=64,
+        max_pending_bytes=100,
+        discovery_interval_seconds=600.0,
+        quiet_verify_interval_seconds=600.0,
+        clock=lambda: now[0],
+    )
+    local_ev = tmp_path / "mirror-over" / "cs-1" / "session-state" / SID / "events.jsonl"
+    assert (await m_over("cs-1"))["changed"] == 1
+    assert local_ev.read_bytes() == b'{"before":1}\n'
+
+    huge_line = b'{"huge":"' + b"X" * 230 + b'"}\n'
+    assert len(huge_line) == 242
+    with open(ev, "ab") as fh:
+        fh.write(huge_line + b'{"after":2}\n')
+
+    saw_over = False
+    for _ in range(8):
+        now[0] += 5.0
+        res = await m_over("cs-1")
+        if res.get("over_limit") == [SID]:
+            saw_over = True
+        if local_ev.read_bytes() == b'{"before":1}\n{"after":2}\n':
+            break
+    assert saw_over is True
+    assert local_ev.read_bytes() == b'{"before":1}\n{"after":2}\n'
+    cat_after, _ = m_over.index_store.load_or_rebuild("cs-1")
+    assert cat_after.entries[SID].pending_over_limit is False
+
+    # 3. Delayed discovery watermark preserves eligibility for a new session created after init
+    #    even when paged discovery reaches it > active_minutes later, while old initial history stays quiet.
+    now_wm = [100_000.0]
+    m_wm = tm.TranscriptMirror(root=tmp_path / "wm", active_minutes=30, clock=lambda: now_wm[0])
+    cat_wm, plan_wm, gen_wm = m_wm.build_plan("cs-wm")
+    # Initialize watermark at t=100_000 (watermark = 98_200).
+    m_wm._apply_parsed(
+        "cs-wm", cat_wm, tm.IndexedRemoteOutput(complete=True),
+        plan=plan_wm, now=now_wm[0], on_write_start=None, require_complete=True,
+    )
+    m_wm.index_store.save_fenced(cat_wm, expected_generation=gen_wm)
+    # 80 minutes later (t=104_800), page discovers a session written at t=100_100 (after init)
+    # and a genuinely old session written at t=50_000 (before watermark).
+    now_wm[0] += 4800.0
+    cat_wm2, plan_wm2, gen_wm2 = m_wm.build_plan("cs-wm")
+    m_wm._apply_parsed(
+        "cs-wm",
+        cat_wm2,
+        tm.IndexedRemoteOutput(
+            discovered=[
+                tm.DiscoveredSession(
+                    sid=SID,
+                    incarnation=ti.FileIncarnation(dev=1, ino=1, size=20, mtime="m", ctime="c"),
+                    mtime_epoch=100_100,
+                ),
+                tm.DiscoveredSession(
+                    sid=SID2,
+                    incarnation=ti.FileIncarnation(dev=1, ino=2, size=20, mtime="m", ctime="c"),
+                    mtime_epoch=50_000,
+                ),
+            ],
+            complete=True,
+        ),
+        plan=plan_wm2,
+        now=now_wm[0],
+        on_write_start=None,
+        require_complete=True,
+    )
+    assert cat_wm2.entries[SID].state == "active" and cat_wm2.entries[SID].remote.dev is None
+    assert cat_wm2.entries[SID2].state == "quiet" and cat_wm2.entries[SID2].remote.dev == 1
+
+    # 4. Empty exit-0 read and malformed-chunk response both fail without committing or clearing debt.
+    class _FixedMgr:
+        def __init__(self, stdout: str) -> None:
+            self.stdout = stdout
+
+        async def exec(self, codespace: str, command: str, **_kw: object) -> object:
+            return types.SimpleNamespace(exit_code=0, stdout=self.stdout, stderr="")
+
+        async def disconnect(self, codespace: str) -> None:
+            return None
+
+    debt_root = tmp_path / "debt-guards"
+    (debt_root / "cs-d" / "session-state" / SID).mkdir(parents=True)
+    (debt_root / "cs-d" / "session-state" / SID / "events.jsonl").write_bytes(b'{"a":1}\n')
+    dirty_d = debt_root / "cs-d.dirty"
+    dirty_d.touch()
+    pushed_d: list[str] = []
+
+    def push_d(_src: Path, label: str) -> tuple[bool, str]:
+        pushed_d.append(label)
+        return True, "pushed"
+
+    fixed = _FixedMgr("")  # exit 0, empty stdout (missing ===ACS_T_DONE)
+
+    async def open_fixed(_cs: str) -> _FixedMgr:
+        return fixed
+
+    m_debt = tm.TranscriptMirror(open_manager=open_fixed, push=push_d, root=debt_root)
+    res_empty = await m_debt("cs-d")
+    assert res_empty["ok"] is False and "incomplete" in res_empty["detail"]
+    assert dirty_d.exists() and pushed_d == []
+
+    # Response with one valid chunk AND one malformed chunk + valid ===ACS_T_DONE is rejected whole.
+    b2_b64 = base64.b64encode(b'{"b":2}\n').decode()
+    fixed.stdout = (
+        f"{tm._HEAD}{SID} 8 16 0\n{b2_b64}\n"
+        f"{tm._HEAD}{SID2} 0 5 0\n!!!not-base64!!!\n"
+        f"{tm._DONE}\n"
+    )
+    res_mal = await m_debt("cs-d")
+    assert res_mal["ok"] is False and "malformed" in res_mal["detail"]
+    assert dirty_d.exists() and pushed_d == []
+    assert (debt_root / "cs-d" / "session-state" / SID / "events.jsonl").read_bytes() == b'{"a":1}\n'
+
+    # 5. build_plan() runs off the Connection Owner event loop (does not block concurrent coroutines).
+    main_tid = threading.get_ident()
+    plan_tids: list[int] = []
+    orig_build = m_debt.build_plan
+
+    def tracked_build(cs: str, *, force_discovery: bool = False) -> tuple[ti.VenueCatalog, ti.ProbePlan, int]:
+        plan_tids.append(threading.get_ident())
+        return orig_build(cs, force_discovery=force_discovery)
+
+    monkeypatch.setattr(m_debt, "build_plan", tracked_build)
+    fixed.stdout = f"{tm._DONE}\n"
+    await asyncio.gather(m_debt("cs-d"), asyncio.sleep(0))
+    assert len(plan_tids) == 1 and plan_tids[0] != main_tid
