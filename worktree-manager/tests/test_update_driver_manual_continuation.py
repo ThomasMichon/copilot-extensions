@@ -222,7 +222,9 @@ def test_self_install_request_continues_past_stale_or_corrupt_unguarded_state(
         assert len(list((env.exec_root / continuation.RETAINED_DIRECTORY).glob("queue-*"))) == 1
 
 
-@pytest.mark.parametrize("failure_mode", ["guarded_corrupt", "project_hot_journal", "live_lock", "wrong_slot"])
+@pytest.mark.parametrize(
+    "failure_mode", ["guarded_corrupt", "project_hot_journal", "live_lock", "wrong_slot", "nested_wrong_slot"],
+)
 def test_self_install_request_refuses_fail_closed_boundaries_without_mutating_state(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_mode: str,
 ) -> None:
@@ -263,11 +265,16 @@ def test_self_install_request_refuses_fail_closed_boundaries_without_mutating_st
                 "UPDATE requests SET state='interrupted',started_at=1,finished_at=2,error='crash' WHERE id=?",
                 (prior.id,),
             )
-    else:
+    elif failure_mode == "wrong_slot":
         (env.exec_root / "queue.sqlite3").write_bytes(b"corrupt unguarded queue")
         other_slot = env.area / "other-manager" / "versions" / "1.2.3"
         other_slot.mkdir(parents=True)
         monkeypatch.setattr(runtime_identity, "running_application_slot", lambda: other_slot)
+    else:
+        (env.exec_root / "queue.sqlite3").write_bytes(b"corrupt unguarded queue")
+        nested_slot = env.manager_root / "other-manager" / "versions" / "1.2.3"
+        nested_slot.mkdir(parents=True)
+        monkeypatch.setattr(runtime_identity, "running_application_slot", lambda: nested_slot)
 
     if failure_mode == "live_lock":
         with OperationLock(env.exec_root / "execution.lock"):

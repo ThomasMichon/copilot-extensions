@@ -1299,7 +1299,9 @@ def test_self_install_reports_project_authority_refusal(queued: Queued, monkeypa
     monkeypatch.setattr(
         self_install, "_runtime_installer", lambda: SimpleNamespace(_installation_custody=no_custody),
     )
-    monkeypatch.setattr(runtime_identity, "running_application_slot", lambda: tmp_path)
+    slot = tmp_path / "versions" / "1.2.3"
+    slot.mkdir(parents=True)
+    monkeypatch.setattr(runtime_identity, "running_application_slot", lambda: slot)
     monkeypatch.setattr(self_install, "default_root", lambda: tmp_path)
     monkeypatch.setattr(update_driver, "current_authority", lambda **_kwargs: selection("project", "example"))
     monkeypatch.setattr(update_driver, "enqueue", refuse)

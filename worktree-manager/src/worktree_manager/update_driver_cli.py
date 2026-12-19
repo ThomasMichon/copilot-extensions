@@ -511,8 +511,8 @@ def self_install_request(operation: Callable[[], int]) -> int:
             if application_slot is not None:
                 from . import _installation_context
 
-                path_is_within: Callable[[str | Path, str | Path], bool] = vars(_installation_context)["path_is_within"]
-                if not path_is_within(application_slot, root_path):
+                paths_equal: Callable[[str | Path, str | Path], bool] = vars(_installation_context)["paths_equal"]
+                if not paths_equal(application_slot.parent.parent, root_path):
                     raise RuntimeError("Running Manager application belongs to another installation")
             root = str(root_path)
             execution_directory = root if application_slot is not None else str(workspace)
