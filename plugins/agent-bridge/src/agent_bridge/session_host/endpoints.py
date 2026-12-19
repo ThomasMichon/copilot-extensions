@@ -15,6 +15,7 @@ remote/local ports and a ``kind`` tag.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import functools
 import logging
 from collections.abc import Awaitable, Callable, Iterable
@@ -157,6 +158,58 @@ def ssh_config_from_endpoint(endpoint: dict[str, Any]) -> SSHConfig:
     )
 
 
+def with_cached_codespace_process_env(
+    config: SSHConfig, endpoint: dict[str, Any],
+) -> SSHConfig:
+    """Attach any already-cached CodeSpace-bound ``gh`` env to *config* without I/O."""
+    if config.process_env is not None or endpoint.get("kind") != "codespace":
+        return config
+    name = endpoint.get("codespace")
+    if not isinstance(name, str) or not name.strip():
+        return config
+    from .codespace_transport import cached_codespace_gh_env
+
+    raw_account = endpoint.get("gh_account")
+    account = raw_account if isinstance(raw_account, str) and raw_account.strip() else None
+    gh_env = cached_codespace_gh_env(name, account=account)
+    if gh_env is None:
+        return config
+    return dataclasses.replace(config, process_env=gh_env)
+
+
+async def prewarm_codespace_endpoint_env(endpoint: dict[str, Any]) -> dict[str, str] | None:
+    """Resolve and cache the CodeSpace-bound ``gh`` env off the event loop."""
+    if endpoint.get("kind") != "codespace":
+        return None
+    name = endpoint.get("codespace")
+    if not isinstance(name, str) or not name.strip():
+        return None
+    from .codespace_transport import resolve_codespace_gh_env
+
+    raw_account = endpoint.get("gh_account")
+    account = raw_account if isinstance(raw_account, str) and raw_account.strip() else None
+    try:
+        _acct, gh_env = await asyncio.to_thread(
+            resolve_codespace_gh_env, name, account=account,
+        )
+    except Exception:
+        log.debug("CodeSpace gh env resolution failed for %s", name, exc_info=True)
+        return None
+    return gh_env
+
+
+async def enrich_endpoint_ssh_config(
+    config: SSHConfig, endpoint: dict[str, Any],
+) -> SSHConfig:
+    """Return *config* with its CodeSpace-bound ``process_env`` resolved off-thread."""
+    if config.process_env is not None or endpoint.get("kind") != "codespace":
+        return config
+    gh_env = await prewarm_codespace_endpoint_env(endpoint)
+    if gh_env is None:
+        return config
+    return dataclasses.replace(config, process_env=gh_env)
+
+
 def forward_from_endpoint(endpoint: dict[str, Any]) -> LocalForward:
     """Build a :class:`LocalForward` (not yet established) from a descriptor.
 
@@ -164,7 +217,7 @@ def forward_from_endpoint(endpoint: dict[str, Any]) -> LocalForward:
     still resolves after the forward is re-established on reattach. A mesh
     ``ssh`` endpoint's forward keeps its diagnostics value-free.
     """
-    config = ssh_config_from_endpoint(endpoint)
+    config = with_cached_codespace_process_env(ssh_config_from_endpoint(endpoint), endpoint)
     remote_port = int(endpoint["remote_port"])
     local_port = int(endpoint["local_port"])
     if endpoint.get("kind") == "ssh":
@@ -242,20 +295,38 @@ def relay_forwards_from_ssh_config(
 
 def codespace_reconnect_gate(
     endpoint: dict[str, Any],
+    *,
+    shared_env: dict[str, str] | None = None,
 ) -> Callable[[], Awaitable[bool]] | None:
     """Return a no-wake relay reconnect gate for a CodeSpace ``endpoint``.
 
     ``None`` for a non-CodeSpace endpoint. The gate reads the CodeSpace state
     from the GitHub API (never over SSH, which would start a stopped one); see
-    ``CodeSpaceTransport.reconnect_allowed``.
+    ``CodeSpaceTransport.reconnect_allowed``. When *shared_env* is provided, a
+    successful check refreshes that dict in place with the resolved owning
+    account's ``GH_TOKEN`` environment so subsequent reconnects stay pinned.
     """
     name = endpoint.get("codespace")
     if endpoint.get("kind") != "codespace" or not isinstance(name, str) or not name:
         return None
     from .codespace_transport import CodeSpaceTransport
 
-    transport = CodeSpaceTransport(name, str(endpoint.get("repo") or ""))
-    return transport.reconnect_allowed
+    raw_account = endpoint.get("gh_account")
+    account = raw_account if isinstance(raw_account, str) and raw_account.strip() else None
+    transport = CodeSpaceTransport(name, str(endpoint.get("repo") or ""), gh_account=account)
+    if shared_env is None:
+        return transport.reconnect_allowed
+
+    async def _gate() -> bool:
+        allowed = await transport.reconnect_allowed()
+        if allowed:
+            fresh = getattr(transport._source, "gh_env", None)
+            if isinstance(fresh, dict) and fresh:
+                shared_env.clear()
+                shared_env.update(fresh)
+        return allowed
+
+    return _gate
 
 
 def relay_forwards_from_endpoint(
@@ -266,12 +337,14 @@ def relay_forwards_from_endpoint(
     host_port_resolver: Callable[[], int] | None = None,
 ) -> list[SupervisedRelayForward]:
     """Build credential-relay supervisors from an endpoint descriptor."""
+    config = with_cached_codespace_process_env(ssh_config_from_endpoint(endpoint), endpoint)
+    shared_env = config.process_env if isinstance(config.process_env, dict) else None
     return relay_forwards_from_ssh_config(
-        ssh_config_from_endpoint(endpoint),
+        config,
         list(endpoint.get("reverse_forwards") or []),
         serving_probe_for_port=serving_probe_for_port,
         host_port_resolver=host_port_resolver,
-        reconnect_gate=codespace_reconnect_gate(endpoint),
+        reconnect_gate=codespace_reconnect_gate(endpoint, shared_env=shared_env),
         redact_diagnostics=endpoint.get("kind") == "ssh",
     )
 
@@ -308,21 +381,22 @@ def endpoint_serving_probe_factory(
     ``fail_open=False`` failure as a value-free
     :class:`~ssh_manager.redaction.RedactedSSHConnectionError` with no chain.
     """
-    config = ssh_config_from_endpoint(endpoint)
+    config = with_cached_codespace_process_env(ssh_config_from_endpoint(endpoint), endpoint)
     redact = endpoint.get("kind") == "ssh"
 
     def _for_port(relay_port: int) -> Callable[[], Awaitable[bool]]:
         probe = build_relay_ping_probe_command(relay_port)
-        argv = build_remote_exec_args(
-            config, wrap_login_shell(probe), connect_timeout=timeout,
-        )
 
         async def _round_trip() -> bool:
+            probe_config = await enrich_endpoint_ssh_config(config, endpoint)
+            argv = build_remote_exec_args(
+                probe_config, wrap_login_shell(probe), connect_timeout=timeout,
+            )
             proc = None
             try:
                 proc = await create_ssh_subprocess(
                     *argv,
-                    config=config,
+                    config=probe_config,
                     stdin=asyncio.subprocess.DEVNULL,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.DEVNULL,

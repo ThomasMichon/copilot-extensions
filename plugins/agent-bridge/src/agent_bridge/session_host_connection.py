@@ -655,7 +655,7 @@ class _SessionHostConnectionMixin(
         mesh = is_mesh_ssh(boundary, endpoint)
         if not mesh and (boundary == "local" or not endpoint):
             return
-        from .session_host.endpoints import forward_from_endpoint
+        from .session_host.endpoints import forward_from_endpoint, prewarm_codespace_endpoint_env
 
         sid = rec.session_id
         existing = self._forwards.get(sid)
@@ -675,6 +675,7 @@ class _SessionHostConnectionMixin(
                 fwd = existing
                 local_port = await existing.refresh()
             else:
+                await prewarm_codespace_endpoint_env(source)
                 fwd = forward_from_endpoint(source)
                 try:
                     local_port = await fwd.establish()
@@ -777,6 +778,7 @@ class _SessionHostConnectionMixin(
         from .session_host.endpoints import (
             CredentialRelayReadinessError,
             endpoint_serving_probe_factory,
+            prewarm_codespace_endpoint_env,
             relay_forwards_from_endpoint,
             relay_ports_from_reverse_forwards,
             wait_for_relay_serving,
@@ -790,6 +792,7 @@ class _SessionHostConnectionMixin(
 
         redact = endpoint.get("kind") == "ssh"
         await self._stop_relays(session_id)
+        await prewarm_codespace_endpoint_env(endpoint)
         reverse_forwards = list(endpoint.get("reverse_forwards") or [])
         relays = relay_forwards_from_endpoint(
             endpoint,
