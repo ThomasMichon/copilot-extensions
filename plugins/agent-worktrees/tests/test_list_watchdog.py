@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import os
+from pathlib import Path
 import platform
 import subprocess
 import sys
@@ -215,7 +216,19 @@ def test_build_list_json_payload_degrades_when_deadline_expired(
 
 
 def _same_process_alive(pid: int, expected_start_time: str) -> bool:
-    return locks.process_start_time(pid) == expected_start_time
+    if platform.system() == "Linux":
+        try:
+            text = Path(f"/proc/{pid}/stat").read_text(errors="ignore")
+        except OSError:
+            return False
+        rparen = text.rfind(")")
+        if rparen == -1:
+            return False
+        rest = text[rparen + 1 :].split()
+        if len(rest) < 20 or rest[19] != expected_start_time:
+            return False
+        return rest[0] not in {"Z", "X", "x"}
+    return bool(locks.process_start_time(pid) == expected_start_time)
 
 
 @pytest.mark.skipif(
