@@ -3,7 +3,7 @@
   "changes": [
     {
       "plugin": "fleet-manager",
-      "type": "minor"
+      "type": "patch"
     }
   ]
 }

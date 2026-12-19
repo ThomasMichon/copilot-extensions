@@ -466,10 +466,15 @@ def fetch_vault_forge_credential(
         ):
             raise PlanError("gateway vault token-fetch response source/recipient/action mismatch")
     if request.action == "get-azure-token":
-        if doc.get("resource") != expected_azure_resource:
+        if "resource" in doc and doc.get("resource") != expected_azure_resource:
             raise PlanError("gateway vault token-fetch Azure resource mismatch")
-        if doc.get("tenant") != expected_azure_tenant:
+        if "tenant" in doc and doc.get("tenant") != expected_azure_tenant:
             raise PlanError("gateway vault token-fetch Azure tenant mismatch")
+        if not use_gateway_binding and (
+            doc.get("resource") != expected_azure_resource
+            or doc.get("tenant") != expected_azure_tenant
+        ):
+            raise PlanError("gateway vault token-fetch missing verified Azure resource/tenant")
 
     token = doc.get("token")
     if not isinstance(token, str) or not 0 < len(token) <= 16384 or any(

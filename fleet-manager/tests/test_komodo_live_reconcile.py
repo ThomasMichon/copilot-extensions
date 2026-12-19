@@ -94,9 +94,10 @@ class _FakeKomodoAPI:
             return {"data": {"jwt": "jwt-token-1"}}
         assert jwt == "jwt-token-1"
         if path == "/read/ListDeployments":
+            assert body == {"limit": 0}
             out = []
             for name in sorted(self.images):
-                r_state, r_img = self.runtime_info.get(name, ("Running", self.images[name]))
+                r_state, r_img = self.runtime_info.get(name, ("running", self.images[name]))
                 out.append(
                     {
                         "name": name,
@@ -125,7 +126,7 @@ class _FakeKomodoAPI:
         if path == "/execute/Deploy":
             if self.deploy_success:
                 dep_name = body["deployment"].removeprefix("id-")
-                self.runtime_info[dep_name] = ("Running", self.images[dep_name])
+                self.runtime_info[dep_name] = ("running", self.images[dep_name])
             return {"_id": {"$oid": f"upd-{body['deployment']}"}}
         if path == "/read/GetUpdate":
             self._poll_count += 1
@@ -520,8 +521,8 @@ def test_reconcile_304_repairs_drift_enforces_auto_update_and_retries_failed_dep
     assert res_flags["status"] == "converged"
     assert failing_api.flags["fleet-dispatch"] == (False, False)
 
-    # Runtime drift (config matches target image, but container is Stopped) triggers redeploy on 304!
-    failing_api.runtime_info["fleet-dispatch"] = ("Stopped", target_dispatch)
+    # Runtime drift (config matches target image, but container is stopped) triggers redeploy on 304!
+    failing_api.runtime_info["fleet-dispatch"] = ("stopped", target_dispatch)
     res_stopped = reconcile_komodo_live(
         pubkeys_path=pubkeys_path,
         state_path=state_path,
@@ -532,7 +533,7 @@ def test_reconcile_304_repairs_drift_enforces_auto_update_and_retries_failed_dep
         komodo_client=failing_client,
     )
     assert res_stopped["status"] == "converged"
-    assert failing_api.runtime_info["fleet-dispatch"] == ("Running", target_dispatch)
+    assert failing_api.runtime_info["fleet-dispatch"] == ("running", target_dispatch)
 
     # Changing --tag-prefix invalidates 304 cache reuse (does not deploy old prefix's cached release)
     res_other_prefix = reconcile_komodo_live(
@@ -547,13 +548,13 @@ def test_reconcile_304_repairs_drift_enforces_auto_update_and_retries_failed_dep
     )
     assert res_other_prefix["status"] == "no_release"
 
-    # Live OS-held exclusive lock blocks overlapping invocation and releases cleanly on exit
+    # Live OS-held exclusive lock keyed by Komodo Core URL blocks overlapping runs even with another state file
     from fleet_manager.komodo_live_reconcile import _reconcile_lease
 
-    with _reconcile_lease(state_path), pytest.raises(PlanError, match="lease"):
+    with _reconcile_lease("http://127.0.0.1:9121"), pytest.raises(PlanError, match="lease"):
         reconcile_komodo_live(
             pubkeys_path=pubkeys_path,
-            state_path=state_path,
+            state_path=tmp_path / "other-state.json",
             komodo_url="http://127.0.0.1:9121",
             admin_username="admin",
             admin_password="secret",

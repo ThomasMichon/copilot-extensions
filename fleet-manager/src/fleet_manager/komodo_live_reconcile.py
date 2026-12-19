@@ -9,11 +9,13 @@ controller and worker nodes in deterministic topological order.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -84,9 +86,11 @@ def _systemd_escape_arg(token: str) -> str:
 
 
 @contextmanager
-def _reconcile_lease(state_path: Path) -> Iterator[None]:
-    """Acquire an OS-enforced non-blocking exclusive lock released automatically on process death."""
-    lock_path = state_path.with_name(f".{state_path.name}.reconcile.lock")
+def _reconcile_lease(komodo_url: str, *, lock_dir: Path | None = None) -> Iterator[None]:
+    """Acquire an OS-enforced exclusive lock keyed by normalized Komodo Core target URL."""
+    target_digest = hashlib.sha256(komodo_url.encode("utf-8")).hexdigest()[:16]
+    base_dir = Path(tempfile.gettempdir()) if lock_dir is None else lock_dir
+    lock_path = base_dir / f"fleet-manager-komodo-reconcile-{target_digest}.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
     acquired = False
@@ -332,7 +336,7 @@ class LiveKomodoClient:
         self, jwt: str
     ) -> dict[str, tuple[str, str | None, str | None]]:
         """Return ``name -> (id, runtime_state, runtime_image)`` from ListDeployments."""
-        items = self.post("/read/ListDeployments", {}, jwt=jwt)
+        items = self.post("/read/ListDeployments", {"limit": 0}, jwt=jwt)
         if not isinstance(items, list):
             raise PlanError("Komodo ListDeployments returned non-list response")
         result: dict[str, tuple[str, str | None, str | None]] = {}
@@ -608,11 +612,11 @@ def reconcile_komodo_live(
 ) -> dict[str, Any]:
     """Poll, cryptographically verify, anti-downgrade check, and converge Komodo deployments."""
     _validate_https_url(releases_url, "releases_url")
-    _validate_komodo_url(komodo_url)
+    norm_komodo_url = _validate_komodo_url(komodo_url)
     trusted_keys = load_trusted_public_keys(pubkeys_path)
     getter = default_http_get if http_get is None else http_get
 
-    with _reconcile_lease(state_path):
+    with _reconcile_lease(norm_komodo_url):
         state = _load_state(state_path)
         prev_etag = (
             state.get("etag")
@@ -738,7 +742,7 @@ def reconcile_komodo_live(
                 or poll_for_updates
             )
             runtime_drifted = (
-                (runtime_state is not None and runtime_state != "Running")
+                (runtime_state is not None and runtime_state != "running")
                 or (runtime_image is not None and runtime_image != artifact.image)
             )
             needs_deploy = needs_config_update or runtime_drifted or dep_name in pending
