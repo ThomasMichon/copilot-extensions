@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import platform
 import subprocess
 import sys
 import time
@@ -217,6 +218,10 @@ def _same_process_alive(pid: int, expected_start_time: str) -> bool:
     return locks.process_start_time(pid) == expected_start_time
 
 
+@pytest.mark.skipif(
+    os.name != "nt" and platform.system() != "Linux",
+    reason="identity-bound descendant termination requires Windows handles or Linux pidfd",
+)
 @pytest.mark.parametrize("mode", ["hard-deadline", "pipe-close"])
 def test_list_guard_terminates_owned_descendant_on_abort(mode: str) -> None:
     if mode == "hard-deadline":
@@ -329,7 +334,7 @@ def test_windows_terminate_pid_if_identity_refuses_reused_pid_and_kills_matching
             child.wait(timeout=5)
 
 
-def test_posix_descendant_termination_uses_pidfd_and_refuses_mismatches(
+def test_linux_descendant_termination_uses_pidfd_and_refuses_mismatches(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     opened: list[int] = []
@@ -341,7 +346,7 @@ def test_posix_descendant_termination_uses_pidfd_and_refuses_mismatches(
 
     monkeypatch.setattr(
         list_watchdog,
-        "_posix_process_table",
+        "_linux_process_table",
         lambda: {
             100: {"ppid": 1, "start_time": "1000", "sid": 42},
             200: {"ppid": 100, "start_time": "2000", "sid": 42},  # exact match -> kill
@@ -360,17 +365,17 @@ def test_posix_descendant_termination_uses_pidfd_and_refuses_mismatches(
 
     monkeypatch.setattr(
         list_watchdog,
-        "_resolve_posix_pidfd",
+        "_resolve_linux_pidfd",
         lambda: (fake_pidfd_open, fake_pidfd_send),
     )
     monkeypatch.setattr(os, "close", lambda fd: closed.append(fd))
     monkeypatch.setattr(os, "getsid", lambda pid: 42 if pid == 0 else live_sids[pid], raising=False)
     monkeypatch.setattr(os, "getuid", lambda: 1000, raising=False)
     monkeypatch.setattr(locks, "process_start_time", lambda pid: live_starts.get(pid))
-    monkeypatch.setattr(list_watchdog, "_posix_process_uid", lambda pid: live_uids.get(pid))
+    monkeypatch.setattr(list_watchdog, "_linux_process_uid", lambda pid: live_uids.get(pid))
     monkeypatch.setattr(os, "kill", lambda *_a, **_k: pytest.fail("must not fall back to bare os.kill"))
 
-    list_watchdog._terminate_posix_descendants(100, excluded=set())
+    list_watchdog._terminate_linux_descendants(100, excluded=set())
 
     assert opened == [200, 201, 202, 203]
     assert closed == [9200, 9201, 9202, 9203]
@@ -378,10 +383,42 @@ def test_posix_descendant_termination_uses_pidfd_and_refuses_mismatches(
     assert signaled[0][0] == 9200
 
     # Fail closed when pidfd is unavailable: never fall back to bare os.kill.
-    monkeypatch.setattr(list_watchdog, "_resolve_posix_pidfd", lambda: None)
-    assert list_watchdog._terminate_posix_descendant_if_identity(
+    monkeypatch.setattr(list_watchdog, "_resolve_linux_pidfd", lambda: None)
+    assert list_watchdog._terminate_linux_descendant_if_identity(
         200, "2000", expected_sid=42, expected_uid=1000,
     ) is False
+
+
+def test_classify_with_boot_passes_total_completion_timeouts_when_deadline_active(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from work_coalescing_singleton import client as wcs_client
+
+    req_kwargs: dict[str, Any] = {}
+    rel_kwargs: dict[str, Any] = {}
+
+    def fake_request(*_a: Any, **kw: Any) -> dict[str, Any]:
+        req_kwargs.update(kw)
+        return {"wt-1": {"state": git_ops.WorktreeState.ACTIVE.value}}
+
+    def fake_release(*_a: Any, **kw: Any) -> None:
+        rel_kwargs.update(kw)
+
+    monkeypatch.setattr(wcs_client, "request", fake_request)
+    monkeypatch.setattr(wcs_client, "release", fake_release)
+
+    dl = list_watchdog.ListDeadline(deadline=time.monotonic() + 2.0)
+    out = classify_daemon.classify_with_boot(
+        read_lock_data=lambda: {"classify_endpoint": "127.0.0.1:9999", "classify_token": "tok"},
+        ensure_monitor=None,
+        key="k",
+        payload={"project": "demo"},
+        fallback=lambda: pytest.fail("should not fall back on daemon hit"),
+        deadline=dl,
+    )
+    assert out == {"wt-1": {"state": git_ops.WorktreeState.ACTIVE.value}}
+    assert 0.0 < float(req_kwargs["completion_timeout_s"]) <= 2.1
+    assert 0.0 < float(rel_kwargs["completion_timeout_s"]) <= 2.1
 
 
 def test_bounded_batch_probes_stop_mid_roster_when_deadline_expires(

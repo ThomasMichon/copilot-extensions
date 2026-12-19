@@ -171,6 +171,9 @@ def classify_with_boot(
 
     host, port, token = endpoint
     client_id = wcs_client.new_client_id()
+    req_completion: dict[str, Any] = (
+        {"completion_timeout_s": effective_req} if deadline is not None else {}
+    )
     try:
         return wcs_client.request(
             host,
@@ -181,16 +184,28 @@ def classify_with_boot(
             payload=payload,
             request_deadline_s=effective_req,
             client_id=client_id,
+            **req_completion,
         )
     except wcs_client.DaemonUnavailable:
         return fallback()
     finally:
-        release_timeout = (
-            request_deadline_s
-            if deadline is None
-            else (min(request_deadline_s, 0.25) if deadline.expired() else deadline.capped(request_deadline_s, floor=0.1))
-        )
-        wcs_client.release(host, port, token, client_id, timeout=release_timeout)
+        if deadline is None:
+            wcs_client.release(host, port, token, client_id, timeout=request_deadline_s)
+        else:
+            release_timeout = max(
+                0.05,
+                min(request_deadline_s, 0.25)
+                if deadline.expired()
+                else deadline.capped(request_deadline_s, floor=0.1),
+            )
+            wcs_client.release(
+                host,
+                port,
+                token,
+                client_id,
+                timeout=release_timeout,
+                completion_timeout_s=release_timeout,
+            )
 
 
 def classify_via_daemon(

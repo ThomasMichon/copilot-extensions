@@ -303,8 +303,8 @@ def _terminate_windows_descendants(root_pid: int, excluded: set[int]) -> None:
         procs.terminate_pid_if_identity(pid, start_time)
 
 
-def _posix_process_table() -> dict[int, dict[str, Any]]:
-    """Snapshot POSIX processes ``{pid: {ppid, start_time, sid}}`` via ``/proc``."""
+def _linux_process_table() -> dict[int, dict[str, Any]]:
+    """Snapshot Linux processes ``{pid: {ppid, start_time, sid}}`` via ``/proc``."""
     proc_root = Path("/proc")
     if not proc_root.is_dir():
         return {}
@@ -336,14 +336,14 @@ def _posix_process_table() -> dict[int, dict[str, Any]]:
     return table
 
 
-def _posix_process_uid(pid: int) -> int | None:
+def _linux_process_uid(pid: int) -> int | None:
     try:
         return int(os.stat(f"/proc/{pid}").st_uid)
     except OSError:
         return None
 
 
-def _resolve_posix_pidfd() -> tuple[Callable[[int], int], Callable[[int, int], None]] | None:
+def _resolve_linux_pidfd() -> tuple[Callable[[int], int], Callable[[int, int], None]] | None:
     import signal
 
     pidfd_open = getattr(os, "pidfd_open", None)
@@ -362,14 +362,14 @@ def _resolve_posix_pidfd() -> tuple[Callable[[int], int], Callable[[int, int], N
     return _open_pidfd, _send_pidfd_signal
 
 
-def _terminate_posix_descendant_if_identity(
+def _terminate_linux_descendant_if_identity(
     pid: int,
     expected_start_time: str,
     *,
     expected_sid: int | None,
     expected_uid: int | None,
 ) -> bool:
-    """Terminate one POSIX descendant only through a verified, identity-bound pidfd.
+    """Terminate one Linux descendant only through a verified, identity-bound pidfd.
 
     Fails closed when pidfd is unavailable or when start time, owner UID, or
     session ID no longer matches after pinning the process handle.
@@ -379,7 +379,7 @@ def _terminate_posix_descendant_if_identity(
 
     if pid <= 0 or not expected_start_time:
         return False
-    primitives = _resolve_posix_pidfd()
+    primitives = _resolve_linux_pidfd()
     if primitives is None:
         return False
     pidfd_open, pidfd_send_signal = primitives
@@ -390,7 +390,7 @@ def _terminate_posix_descendant_if_identity(
     try:
         if locks.process_start_time(pid) != str(expected_start_time):
             return False
-        if expected_uid is not None and _posix_process_uid(pid) != expected_uid:
+        if expected_uid is not None and _linux_process_uid(pid) != expected_uid:
             return False
         if expected_sid is not None:
             getsid = getattr(os, "getsid", None)
@@ -411,12 +411,12 @@ def _terminate_posix_descendant_if_identity(
         os.close(fd)
 
 
-def _terminate_posix_descendants(root_pid: int, excluded: set[int]) -> None:
+def _terminate_linux_descendants(root_pid: int, excluded: set[int]) -> None:
     getsid = getattr(os, "getsid", None)
     getuid = getattr(os, "getuid", None)
     my_sid = int(getsid(0)) if callable(getsid) else None
     my_uid = int(getuid()) if callable(getuid) else None
-    table = _posix_process_table()
+    table = _linux_process_table()
     if not table:
         return
     ppid_map = {
@@ -437,7 +437,7 @@ def _terminate_posix_descendants(root_pid: int, excluded: set[int]) -> None:
         start_time = start_map.get(pid)
         if not start_time:
             continue
-        _terminate_posix_descendant_if_identity(
+        _terminate_linux_descendant_if_identity(
             pid,
             start_time,
             expected_sid=my_sid,
@@ -448,16 +448,25 @@ def _terminate_posix_descendants(root_pid: int, excluded: set[int]) -> None:
 def terminate_owned_descendants() -> None:
     """Terminate foreground probe subprocesses owned by this list invocation.
 
-    Excludes independently owned resident monitors (WMI-launched on Windows,
-    ``setsid()``-detached on POSIX, and any PID recorded in ``status-monitor.lock``).
+    Uses atomic identity-bound handles on Windows (``OpenProcess`` creation-time
+    check via ``procs.terminate_pid_if_identity``) and Linux (``/proc`` census
+    plus ``pidfd_open``/``pidfd_send_signal``). Excludes independently owned
+    resident monitors (WMI-launched on Windows, ``setsid()``-detached on Linux,
+    and any PID recorded in ``status-monitor.lock``).
+
+    On macOS and other POSIX platforms lacking an atomic identity-bound process
+    handle (matching ``procs.terminate_pid_if_identity`` / ``zdd.diagnostics``),
+    this intentionally fails closed without issuing bare ``os.kill()`` signals
+    that could race PID reuse; active probes still terminate via their own
+    bounded timeouts or closed pipes after ``os._exit()``.
     """
     root_pid = os.getpid()
     excluded = _status_monitor_pids()
     try:
         if os.name == "nt":
             _terminate_windows_descendants(root_pid, excluded)
-        else:
-            _terminate_posix_descendants(root_pid, excluded)
+        elif platform.system() == "Linux":
+            _terminate_linux_descendants(root_pid, excluded)
     except Exception:
         pass
 
