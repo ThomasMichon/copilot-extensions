@@ -119,7 +119,7 @@ def main() -> None:
     parser.add_argument("--stage", action="store_true")
     args = parser.parse_args()
     root = args.root.absolute()
-    toolchain_applied = apply_bootstrap_toolchain(
+    apply_bootstrap_toolchain(
         root=root, workspace=args.workspace,
         feed_proxy=args.feed_proxy, toolchain_path=args.toolchain_config,
     )
