@@ -1,0 +1,9 @@
+{
+  "changes": [
+    {
+      "type": "patch",
+      "plugin": "agent-worktrees"
+    }
+  ],
+  "comment": "Accept non-live bind-nudge/history/aborted-handoff residue and check parent YAML first in doctor --repair-orphaned-owner, admit absent Git-unregistered local parents with settled claims during finalized child cleanup, admit finalized retired harnesses with a leftover merged branch in paired cleanup, and skip absent paired tombstones in unpaired cleanup --clean"
+}
