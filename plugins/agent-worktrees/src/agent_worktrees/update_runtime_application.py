@@ -453,13 +453,11 @@ class PreparedApplication:
         candidates.append(self.payload / "scripts" / filename)
         candidates.append(self.application_dir / "runtime" / filename)
         for candidate in candidates:
-            if (
-                not _is_indirect(candidate.parent)
-                and not _is_indirect(candidate)
-                and candidate.is_file()
-            ):
+            if _is_indirect(candidate.parent) or _is_indirect(candidate):
+                raise ValueError(f"Prepared application helper must not be linked: {candidate}")
+            if candidate.is_file():
                 return candidate
-        return (owner or self.payload) / "scripts" / filename
+        raise FileNotFoundError(f"Prepared application helper is missing: {filename}")
 
     def validate(self, owner: Path, root: Path, environment: Mapping[str, str]) -> None:
         from .update_runtime_target import application_profile
@@ -523,11 +521,16 @@ class PreparedApplication:
         if not isinstance(actual, dict):
             raise ValueError("Prepared application validator returned a different selection (non-object)")
         expected = json.loads(self.selection)
+        try:
+            self.helper("installer_provider_roots.py")
+            has_provider_roots = True
+        except FileNotFoundError:
+            has_provider_roots = False
         if (
             "provider_roots" in expected
             and "provider_roots" not in actual
             and expected["provider_roots"] == []
-            and not self.helper("installer_provider_roots.py").is_file()
+            and not has_provider_roots
         ):
             expected = {k: v for k, v in expected.items() if k != "provider_roots"}
         if json.dumps(actual, sort_keys=True) != json.dumps(expected, sort_keys=True):

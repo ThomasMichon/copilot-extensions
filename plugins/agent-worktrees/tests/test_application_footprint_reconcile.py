@@ -1022,6 +1022,18 @@ def test_prepared_application_without_scripts_uses_bundled_runtime_helpers(
     with pytest.raises(ValueError, match="Prepared source validation failed"):
         source.validate("agent-bridge", payload, {})
 
+    # Linked helper file or linked parent directory must fail closed rather than falling through.
+    _set_selector(tmp_path, "new")
+    linked_file = payload / "scripts" / "install_source.py"
+    monkeypatch.setattr(update_runtime_application, "_is_indirect", lambda p: p == linked_file)
+    with pytest.raises(ValueError, match="must not be linked"):
+        app.helper("install_source.py")
+
+    linked_dir = runtime_dir
+    monkeypatch.setattr(update_runtime_application, "_is_indirect", lambda p: p == linked_dir)
+    with pytest.raises(ValueError, match="must not be linked"):
+        app.helper("install_source.py")
+
 
 def test_corrupt_deploy_manifest_and_tampered_app_slot_fail_closed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
