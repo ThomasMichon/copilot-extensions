@@ -2609,8 +2609,15 @@ foreach ($lib in @(
         if ($haveUv) {
             $workspaceRefresh += @('--reinstall-package', $lib.Pkg)
         } else {
-            & $VenvPython -I -B (Join-Path $PSScriptRoot 'installer_dependency_policy.py') --uv uv -- --python $VenvPython --quiet "$libDir" 2>&1 | Out-Null
-            if ($LASTEXITCODE -ne 0) {
+            $prevEAP = $ErrorActionPreference
+            try {
+                $ErrorActionPreference = 'Continue'
+                & $VenvPython -I -B (Join-Path $PSScriptRoot 'installer_dependency_policy.py') --uv uv -- --python $VenvPython --quiet "$libDir" 2>&1 | Out-Null
+                $libExit = $LASTEXITCODE
+            } finally {
+                $ErrorActionPreference = $prevEAP
+            }
+            if ($libExit -ne 0) {
                 Write-Fail "$($lib.Dir) library install failed"
                 exit 1
             }
@@ -2662,8 +2669,15 @@ if ($VersionedRuntime) {
     $VrScript = Join-Path $PSScriptRoot 'versioned_runtime.py'
     # Health-gate: never swap the stable `.venv` link onto a slot whose package
     # does not import -- a broken build must not become the live runtime.
-    & $VenvPython -B -c 'import agent_machines' 2>$null
-    if ($LASTEXITCODE -ne 0) {
+    $prevEAP = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        & $VenvPython -B -c 'import agent_machines' 2>$null
+        $healthExit = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEAP
+    }
+    if ($healthExit -ne 0) {
         Write-Fail "Fresh runtime slot failed its health gate (versions/$SrcVersion) -- not activating"
         exit 1
     }
@@ -2719,21 +2733,35 @@ if ($VersionedRuntime) {
         Write-Ok "Runtime version $SrcVersion selected in installation cell"
     } else {
         # Capture the currently-active version so gc can retain it as previous-good.
-        $PrevVersion = ("" + (& $VenvPython $VrScript --root $InstallDir --link-name '.venv' current 2>$null)).Trim()
-        & $VenvPython $VrScript --root $InstallDir --link-name '.venv' activate $SrcVersion --no-link 2>&1 | Out-Null
-        if ($LASTEXITCODE -ne 0) {
+        # Under Windows PowerShell 5.1, redirecting native stderr (2>$null / 2>&1)
+        # while $ErrorActionPreference = 'Stop' turns any stderr line into a
+        # terminating NativeCommandError even on exit 0; relax temporarily and
+        # check $LASTEXITCODE explicitly.
+        $prevEAP = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            $PrevVersion = ("" + (& $VenvPython $VrScript --root $InstallDir --link-name '.venv' current 2>$null)).Trim()
+            & $VenvPython $VrScript --root $InstallDir --link-name '.venv' activate $SrcVersion --no-link 2>&1 | Out-Null
+            $activateExit = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $prevEAP
+        }
+        if ($activateExit -ne 0) {
             Write-Fail "Failed to activate versioned venv (.venv -> versions/$SrcVersion)"
             exit 1
         }
         Write-Ok "Runtime version $SrcVersion active (.venv -> versions/$SrcVersion)"
         # GC superseded version slots, keeping the current + previous-good and any
         # slot with a live process (--protect-pids), so old versions do not pile up.
-        if ($PrevVersion) {
-            & $VenvPython $VrScript --root $InstallDir --link-name '.venv' gc --protect-pids --keep $PrevVersion 2>&1 |
+        $prevEAP = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            $gcArgs = @($VrScript, '--root', $InstallDir, '--link-name', '.venv', 'gc', '--protect-pids')
+            if ($PrevVersion) { $gcArgs += @('--keep', $PrevVersion) }
+            & $VenvPython @gcArgs 2>&1 |
                 ForEach-Object { Write-Host "  ...    gc: $_" -ForegroundColor DarkGray }
-        } else {
-            & $VenvPython $VrScript --root $InstallDir --link-name '.venv' gc --protect-pids 2>&1 |
-                ForEach-Object { Write-Host "  ...    gc: $_" -ForegroundColor DarkGray }
+        } finally {
+            $ErrorActionPreference = $prevEAP
         }
     }
 }
