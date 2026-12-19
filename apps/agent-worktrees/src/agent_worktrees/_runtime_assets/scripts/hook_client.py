@@ -77,18 +77,8 @@ def _selected_registry_context(home: Path) -> Payload | None:
 
 
 def _selected_runtime_root(home: Path) -> Path | None:
-    legacy = home / ".agent-worktrees"
-    root: Path | None = legacy
-    if os.environ.get("COPILOT_EXTENSIONS_CONTEXT", "").strip():
-        helper = _load_sibling("registry_root.py")
-        try:
-            root = None if helper is None else Path(
-                helper.resolve_registry_root(legacy_root=legacy, environment=os.environ))
-        except Exception:
-            root = None
-    # footprint-follow: 1 -- live sessions follow a footprint migration (hook_runtime).
-    follow = getattr(_RUNTIME, "follow_runtime_root", None)
-    return cast(Path | None, follow(home, root)) if root is not None and callable(follow) else root
+    fn = getattr(_RUNTIME, "selected_runtime_root", None)
+    return cast(Path | None, fn(home, load_sibling=_load_sibling)) if callable(fn) else None
 
 
 def _lock_matches_context(lock: Payload, home: Path) -> bool:
@@ -408,15 +398,21 @@ def _command_catalog_context() -> str:
         helper = _load_sibling("command_binding.py")
         if helper is None:
             raise ValueError("Payload command binding helper is unavailable")
+        runtime_root = _RUNTIME.nonblocking_runtime_root(Path.home(), load_sibling=_load_sibling)
+        binding = (
+            helper.binding_for_payload(scripts.parent, plugin, runtime_root)
+            if runtime_root is not None
+            else {"schema": getattr(helper, "SCHEMA", "copilot-extensions.command-installation-binding"),
+                  "version": getattr(helper, "VERSION", 1), "status": "unresolved",
+                  "reason": "runtime-root-unavailable", "source": None, "installation": None}
+        )
         catalog = {
             "schema": "copilot-extensions.session-command-catalog",
             "version": 1,
             "plugin": plugin,
             "payload": {"provenance": "payload-local"},
             "commands": commands,
-            "binding": helper.binding_for_payload(
-                scripts.parent, plugin, Path.home() / ".agent-worktrees"
-            ),
+            "binding": binding,
         }
         if callable(add_projection := getattr(_load_sibling("resident_control_projection.py"), "add_to_catalog", None)):
             add_projection(catalog)

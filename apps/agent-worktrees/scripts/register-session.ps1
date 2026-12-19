@@ -27,11 +27,14 @@ if ($env:COPILOT_PLUGIN_ROOT) {
         )
     } catch { }
 }
+. (Join-Path $PSScriptRoot 'footprint-paths.ps1')
+$_awRoot = if ($env:AGENT_RT_ROOT) { $env:AGENT_RT_ROOT } else { Resolve-CopilotExtensionRoot -Name 'agent-worktrees' }
+$_awRegistry = Resolve-CopilotExtensionsRegistry
 if (-not $ProducerVersion) {
     try {
         $ProducerVersion = (
             Get-Content -Raw -LiteralPath (
-                Join-Path $env:USERPROFILE '.agent-worktrees\current-version'
+                Join-Path $_awRoot 'current-version'
             )
         ).Trim()
     } catch { }
@@ -95,7 +98,7 @@ function Get-LaunchKey([string]$InputPayload, [string]$Version) {
     }
 }
 $LaunchKey = Get-LaunchKey $payload $ProducerVersion
-$ContextDir = Join-Path $env:USERPROFILE '.agent-worktrees\.session-context'
+$ContextDir = Join-Path $_awRoot '.session-context'
 $ContextFile = $null
 if ($LaunchKey) {
     $ContextFile = Join-Path $ContextDir "register-session-$LaunchKey.json"
@@ -139,8 +142,13 @@ if ($ContextOnly) {
     exit 0
 }
 
-$_r = Join-Path $env:USERPROFILE '.agent-worktrees\bin\resolve-runtime.ps1'
-$python = if (Test-Path -LiteralPath $_r) { . $_r; $AwPy } else { $null }
+$_r = Join-Path $_awRoot 'bin\resolve-runtime.ps1'
+$python = if (Test-Path -LiteralPath $_r) {
+    $_prevRt = $env:AGENT_RT_ROOT
+    try { $env:AGENT_RT_ROOT = $_awRoot; . $_r; $AwPy } finally {
+        if ($null -eq $_prevRt) { Remove-Item Env:AGENT_RT_ROOT -ErrorAction SilentlyContinue } else { $env:AGENT_RT_ROOT = $_prevRt }
+    }
+} else { $null }
 if (-not $python) { Publish-Context '{}'; exit 0 }
 
 $wt_id = $env:WORKTREE_ID

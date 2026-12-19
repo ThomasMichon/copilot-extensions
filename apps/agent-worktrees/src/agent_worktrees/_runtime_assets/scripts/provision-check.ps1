@@ -2,7 +2,16 @@
 # Report retained failures without resolving, previewing or constructing runtimes.
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = New-Object Text.UTF8Encoding($false)
-$status = Join-Path $env:USERPROFILE '.agent-worktrees\logs\provision-status.json'
+$_fpH = Join-Path $PSScriptRoot 'footprint-paths.ps1'
+$_awRoot = if (Test-Path -LiteralPath $_fpH -PathType Leaf) {
+    . $_fpH
+    Resolve-CopilotExtensionRoot -Name 'agent-worktrees'
+} elseif ($env:AGENT_WORKTREES_ROOT -and $env:AGENT_WORKTREES_ROOT.Trim()) {
+    $env:AGENT_WORKTREES_ROOT.Trim()
+} else {
+    Join-Path $env:USERPROFILE '.agent-worktrees' # footprint-path: allow standalone-fallback
+}
+$status = Join-Path $_awRoot 'logs\provision-status.json'
 try {
     $entry = Get-Item -LiteralPath $status -Force -ErrorAction Stop
     if ($entry -isnot [IO.FileInfo] -or

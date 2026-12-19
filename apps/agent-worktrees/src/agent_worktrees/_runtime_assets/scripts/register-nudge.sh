@@ -39,8 +39,33 @@ if [[ -n "${COPILOT_PLUGIN_ROOT:-}" && -f "$COPILOT_PLUGIN_ROOT/plugin.json" ]];
             "$COPILOT_PLUGIN_ROOT/plugin.json" | head -n 1
     )"
 fi
-if [[ -z "$producer_version" && -f "$HOME/.agent-worktrees/current-version" ]]; then
-    producer_version="$(tr -d ' \t\r\n' < "$HOME/.agent-worktrees/current-version")"
+_aw_fp_new=0
+_aw_sel="$HOME/.copilot-extensions/install-footprint"
+if [[ -f "$_aw_sel" && ! -L "$_aw_sel" ]]; then
+    if printf 'new' | cmp -s - "$_aw_sel" 2>/dev/null \
+        || printf 'new\n' | cmp -s - "$_aw_sel" 2>/dev/null \
+        || printf 'new\r\n' | cmp -s - "$_aw_sel" 2>/dev/null; then
+        _aw_fp_new=1
+    fi
+fi
+_aw_root="${AGENT_RT_ROOT:-${AGENT_WORKTREES_ROOT:-}}"
+if [[ -z "$_aw_root" ]]; then
+    if (( _aw_fp_new )); then
+        _aw_root="$HOME/.copilot-extensions/apps/agent-worktrees"
+    else
+        _aw_root="$HOME/.agent-worktrees" # footprint-path: allow legacy-default-root
+    fi
+fi
+_aw_registry="${AGENT_WORKTREES_HOME:-}"
+if [[ -z "$_aw_registry" ]]; then
+    if (( _aw_fp_new )); then
+        _aw_registry="$HOME/.copilot-extensions/registry"
+    else
+        _aw_registry="$HOME/.agent-worktrees" # footprint-path: allow legacy-default-root
+    fi
+fi
+if [[ -z "$producer_version" && -f "$_aw_root/current-version" ]]; then
+    producer_version="$(tr -d ' \t\r\n' < "$_aw_root/current-version")"
 fi
 identity_python="$(command -v python3 || command -v python || true)"
 launch_key=""
@@ -80,7 +105,7 @@ except Exception:
 ' "$producer_version" 2>/dev/null
     )"
 fi
-context_dir="$HOME/.agent-worktrees/.session-context"
+context_dir="$_aw_root/.session-context"
 context_file="$context_dir/register-nudge-${launch_key:-none}"
 
 publish() {
@@ -142,13 +167,13 @@ name="$(basename "$base" 2>/dev/null || true)"
 # Already registered? (heuristic: the repo name is a project key in
 # projects.yaml.) If so -- or if we cannot be sure it is NOT registered -- stay
 # silent.
-projects="$HOME/.agent-worktrees/projects.yaml"
+projects="$_aw_registry/projects.yaml"
 if [ -f "$projects" ] && grep -qE "^[[:space:]]+${name}:[[:space:]]*$" "$projects" 2>/dev/null; then
     emit_empty
 fi
 
 # Once-per-repo gating: skip if we have already nudged for this repo path.
-marker_dir="$HOME/.agent-worktrees/.register-nudged"
+marker_dir="$_aw_root/.register-nudged"
 key="$(printf '%s' "$top" | cksum 2>/dev/null | cut -d' ' -f1)"
 [ -n "$key" ] || key="$name"
 marker="$marker_dir/$key"

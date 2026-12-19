@@ -220,11 +220,50 @@ try {
     # launch-session.ps1).
     $runtimeRoot = if ($env:AGENT_WORKTREES_LAUNCH_RUNTIME_ROOT) {
         $env:AGENT_WORKTREES_LAUNCH_RUNTIME_ROOT
+    } elseif ($env:AGENT_RT_ROOT) {
+        $env:AGENT_RT_ROOT
     } else {
-        Join-Path $env:USERPROFILE '.agent-worktrees'
+        $_fpH = @(
+            (Join-Path $PSScriptRoot 'footprint-paths.ps1'),
+            (Join-Path $PSScriptRoot '..\bin\footprint-paths.ps1')
+        ) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+        if ($_fpH) {
+            . $_fpH
+            Resolve-CopilotExtensionRoot -Name 'agent-worktrees'
+        } else {
+            $_fpSel = Join-Path (Join-Path $env:USERPROFILE '.copilot-extensions') 'install-footprint'
+            $_fpNew = $false
+            if (Test-Path -LiteralPath $_fpSel -PathType Leaf) {
+                try {
+                    $_fpItem = Get-Item -LiteralPath $_fpSel -Force -ErrorAction Stop
+                    if (-not ($_fpItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -and $_fpItem.Length -le 64) {
+                        $_fs = [IO.File]::Open($_fpSel, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+                        try {
+                            $_buf = New-Object byte[] 65; $_read = 0
+                            while ($_read -lt $_buf.Length) {
+                                $_n = $_fs.Read($_buf, $_read, $_buf.Length - $_read); if ($_n -eq 0) { break }; $_read += $_n
+                            }
+                        } finally { $_fs.Dispose() }
+                        if ($_read -le 64) {
+                            $_fpNew = ((New-Object Text.UTF8Encoding($false, $true)).GetString($_buf, 0, $_read) -cmatch '^new(?:\r?\n)?\z')
+                        }
+                    }
+                } catch { }
+            }
+            if ($_fpNew) {
+                Join-Path $env:USERPROFILE '.copilot-extensions\apps\agent-worktrees'
+            } else {
+                Join-Path $env:USERPROFILE '.agent-worktrees' # footprint-path: allow standalone-fallback
+            }
+        }
     }
     $resolver = Join-Path $runtimeRoot 'bin\resolve-runtime.ps1'
-    if (Test-Path -LiteralPath $resolver) { . $resolver; $awPy = $AwPy }
+    if (Test-Path -LiteralPath $resolver) {
+        $_prevRt = $env:AGENT_RT_ROOT
+        try { $env:AGENT_RT_ROOT = $runtimeRoot; . $resolver; $awPy = $AwPy } finally {
+            if ($null -eq $_prevRt) { Remove-Item Env:AGENT_RT_ROOT -ErrorAction SilentlyContinue } else { $env:AGENT_RT_ROOT = $_prevRt }
+        }
+    }
     if ($awPy -and (Test-Path -LiteralPath $awPy)) {
         $wtId = & $awPy -I -m agent_worktrees get worktree-id 2>$null
         if ($wtId) {

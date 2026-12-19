@@ -118,16 +118,26 @@ fi
 # the legacy $HOME/.agent-worktrees fallback so a contextual install's own
 # resolve-runtime.sh (and RUNTIME_PYTHON derived from it) is used, not a
 # possibly-nonexistent legacy path.
-_awresolve="${AGENT_WORKTREES_LAUNCH_RUNTIME_ROOT:-$HOME/.agent-worktrees}/bin/resolve-runtime.sh"
+_aw_launch_root="${AGENT_WORKTREES_LAUNCH_RUNTIME_ROOT:-${AGENT_RT_ROOT:-}}"
+if [[ -z "$_aw_launch_root" ]]; then
+    _aw_launch_root="$HOME/.agent-worktrees" # footprint-path: allow legacy-default-root
+    _aw_ds_sel="$HOME/.copilot-extensions/install-footprint"
+    if [[ -f "$_aw_ds_sel" && ! -L "$_aw_ds_sel" ]]; then
+        if printf 'new' | cmp -s - "$_aw_ds_sel" 2>/dev/null \
+            || printf 'new\n' | cmp -s - "$_aw_ds_sel" 2>/dev/null \
+            || printf 'new\r\n' | cmp -s - "$_aw_ds_sel" 2>/dev/null; then
+            _aw_launch_root="$HOME/.copilot-extensions/apps/agent-worktrees"
+        fi
+    fi
+fi
+_awresolve="$_aw_launch_root/bin/resolve-runtime.sh"
 if [[ -n "${AGENT_WORKTREES_LAUNCH_RUNTIME_ROOT:-}" && -z "$RUNTIME_PYTHON" ]]; then
     AW_PY=""
 fi
 if [[ -f "$_awresolve" ]]; then
     _aw_saved_root_set="${AGENT_RT_ROOT+x}"
     _aw_saved_root="${AGENT_RT_ROOT-}"
-    if [[ -n "${AGENT_WORKTREES_LAUNCH_RUNTIME_ROOT:-}" ]]; then
-        AGENT_RT_ROOT="$AGENT_WORKTREES_LAUNCH_RUNTIME_ROOT"
-    fi
+    AGENT_RT_ROOT="$_aw_launch_root"
     . "$_awresolve"
     if [[ -n "$_aw_saved_root_set" ]]; then AGENT_RT_ROOT="$_aw_saved_root"; else unset AGENT_RT_ROOT; fi
     unset _aw_saved_root_set _aw_saved_root

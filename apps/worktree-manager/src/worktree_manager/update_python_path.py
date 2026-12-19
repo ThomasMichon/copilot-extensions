@@ -38,7 +38,9 @@ def _publish_user_path(directory: str) -> bool:
 
     winreg = importlib.import_module("winreg")
 
-    with config_write_lock(Path.home() / ".agent-worktrees" / "python-user-path"), winreg.CreateKeyEx(
+    # Profile-wide lock: all footprints mutate the same HKCU\Environment\Path value.
+    lock_path = Path.home() / ".agent-worktrees" / "python-user-path"  # footprint-path: allow shared-user-path-lock
+    with config_write_lock(lock_path), winreg.CreateKeyEx(
         winreg.HKEY_CURRENT_USER, "Environment", 0, winreg.KEY_READ | winreg.KEY_WRITE,
     ) as key:
         try:

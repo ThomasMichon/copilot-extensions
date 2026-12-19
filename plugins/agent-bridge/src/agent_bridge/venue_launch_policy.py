@@ -44,7 +44,7 @@ class LaunchRefusedError(RuntimeError):
         super().__init__(f"launch on CodeSpace '{codespace}' refused: {reason}")
 
 
-def _detail(result: subprocess.CompletedProcess) -> str:
+def _detail(result: subprocess.CompletedProcess[str]) -> str:
     return " ".join(((result.stderr or "") + " " + (result.stdout or "")).split())[:200]
 
 
@@ -64,7 +64,10 @@ def _registration_present() -> bool:
     ``AGENT_CODESPACES_HOME``), so it holds whatever agent-codespaces version --
     or none -- is currently installed."""
     home = os.environ.get("AGENT_HOME", "").strip()
-    path = (Path(home) if home else Path.home()) / ".agent-codespaces" / "launch-policy.json"
+    base = Path(home) if home else Path.home()
+    # Keep reading the policy owner's path (agent_codespaces.launch_policy) until
+    # both writer and reader support a compatible footprint move.
+    path = base / ".agent-codespaces" / "launch-policy.json"  # footprint-path: allow launch-policy-owner-path
     try:
         os.lstat(path)
     except FileNotFoundError:
@@ -145,10 +148,11 @@ async def gate_raw_codespace_spawn(target: object) -> None:
     import asyncio
 
     name = (getattr(target, "codespace", None) or {}).get("name")
-    if not name and getattr(target, "spawn_command", None):
+    spawn_cmd = getattr(target, "spawn_command", None)
+    if not name and spawn_cmd:
         # A legacy persisted target names its CodeSpace only in the command.
         from .session_host.codespace_transport import parse_codespace_target
 
-        name = (parse_codespace_target(target.spawn_command) or {}).get("name")
+        name = (parse_codespace_target(spawn_cmd) or {}).get("name")
     if name:
         await asyncio.to_thread(ensure_codespace_launch_allowed, name)

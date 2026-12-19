@@ -388,6 +388,7 @@ def deploy_wrappers(repo_dir: str | Path) -> bool:
     # Deploy session-start hooks, conduct/machine context, pre-tool guards
     # and post-tool disposition nudges with their dependencies.
     for name in ("killswitch_mutation.py", "resolve-runtime.ps1", "resolve-runtime.sh",
+                 "footprint-paths.ps1",
                  "session-conduct.ps1", "session-conduct.sh",
                  "session-machine.ps1", "session-machine.sh",
                  "bootstrap-killswitch-json-query.awk", "bootstrap-killswitch-uv.sh",

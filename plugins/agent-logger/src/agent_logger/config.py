@@ -257,14 +257,13 @@ class RepositoryConfigError(ValueError):
 def home_dir() -> Path:
     """Return the agent-logger runtime/home directory.
 
-    Honors ``$AGENT_LOGGER_HOME``; defaults to ``~/.agent-logger``. This is a
-    *local* directory and must never be a cloud-synced folder (an active
-    SQLite state DB lives here in later phases).
+    Honors ``$AGENT_LOGGER_HOME``; defaults to the active footprint's
+    ``agent-logger`` root. This is a *local* directory and must never be a
+    cloud-synced folder (an active SQLite state DB lives here in later phases).
     """
-    env = os.environ.get("AGENT_LOGGER_HOME")
-    if env:
-        return Path(env).expanduser()
-    return Path.home() / ".agent-logger"  # marketplace-isolation: allow legacy compatibility root
+    from agent_procutil.footprint import peer_root
+
+    return peer_root("agent-logger")
 
 
 def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:

@@ -22,12 +22,14 @@ def _normalized_path(path: Path) -> str:
 
 
 class _PendingLink(RuntimeError):
-    def __init__(self, identity):
+    def __init__(self, identity: tuple[int, int]) -> None:
         super().__init__("CodeSpaces provider declaration must be an ordinary file")
         self.identity = identity
 
 
-def _document(path: Path, *, expected_identity=None, read_limit: int | None = 65536):
+def _document(
+    path: Path, *, expected_identity: tuple[int, int] | None = None, read_limit: int | None = 65536,
+) -> object:
     info = path.lstat()
     if (not stat.S_ISREG(info.st_mode)
             or getattr(info, "st_file_attributes", 0) & 0x400):
@@ -60,7 +62,7 @@ def _document(path: Path, *, expected_identity=None, read_limit: int | None = 65
     return json.loads(content)
 
 
-def _settled_target_document(path: Path):
+def _settled_target_document(path: Path) -> object:
     deadline = None
     identity = None
     while True:
@@ -87,15 +89,18 @@ def _settled_target_document(path: Path):
 
 def register_installed_application() -> Path:
     """Create only this app's plain contribution; preserve all other producers."""
+    from agent_procutil.footprint import peer_root
+
     override = os.environ.get("AGENT_BRIDGE_PROVIDERS_DIR")
-    config_root = Path(
-        os.environ.get("AGENT_BRIDGE_CONFIG_DIR")
-        or os.environ.get("AGENT_BRIDGE_INSTALL_DIR")
-        or Path.home() / ".agent-bridge"
-    ).expanduser()
+    explicit_root = os.environ.get("AGENT_BRIDGE_CONFIG_DIR") or os.environ.get("AGENT_BRIDGE_INSTALL_DIR")
+    config_root = Path(explicit_root or peer_root("agent-bridge", respect_env=False, strict=True)).expanduser()
     directory = Path(override).expanduser() if override else config_root / "providers.d"
+    allowed_roots = {_normalized_path(config_root)}
+    if not explicit_root:
+        # Allow an explicit AGENT_BRIDGE_PROVIDERS_DIR targeting a retained legacy Bridge.
+        allowed_roots.add(_normalized_path(Path.home() / ".agent-bridge"))  # footprint-path: allow retained-legacy-bridge-providers
     if (override and directory.name == "providers.d"
-            and _normalized_path(directory.parent) != _normalized_path(config_root)):
+            and _normalized_path(directory.parent) not in allowed_roots):
         raise RuntimeError("CodeSpaces provider directory targets a different Bridge configuration root")
     target = directory / MANIFEST_NAME
     command = Path.home() / ".local" / "bin" / (
@@ -114,7 +119,8 @@ def register_installed_application() -> Path:
         except ValueError as error:
             raise RuntimeError("Existing CodeSpaces provider requires its owner's migration") from error
         if (
-            existing != payload or type(existing.get("schema_version")) is not int
+            not isinstance(existing, dict) or existing != payload
+            or type(existing.get("schema_version")) is not int
             or type(existing.get("restricted")) is not bool
         ):
             raise RuntimeError("Existing CodeSpaces provider requires its owner's migration")

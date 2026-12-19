@@ -104,7 +104,9 @@ def state_dir() -> Path:
             and root.parent.parent != root.parent
         ):
             return root
-    return Path.home() / ".agent-pull-requests"
+    from agent_procutil.footprint import peer_root
+
+    return peer_root("agent-pull-requests", respect_env=False, strict=True)
 
 
 def lock_path() -> Path:

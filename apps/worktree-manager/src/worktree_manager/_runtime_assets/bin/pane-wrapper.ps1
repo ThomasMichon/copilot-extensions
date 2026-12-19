@@ -425,10 +425,18 @@ try {
     # executable and is executed, not opened.
     $_rtRoot = if ($env:AGENT_RT_ROOT) {
         $env:AGENT_RT_ROOT
-    } elseif ($env:AGENT_HOME -and $env:AGENT_HOME -match '^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+(?:[\\/]|$))') {
-        Join-Path $env:AGENT_HOME '.agent-worktrees'
     } else {
-        Join-Path $env:USERPROFILE '.agent-worktrees'
+        $_paneHome = if ($env:AGENT_HOME -and $env:AGENT_HOME -match '^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+(?:[\\/]|$))') {
+            $env:AGENT_HOME
+        } else {
+            $env:USERPROFILE
+        }
+        $_fpSel = Join-Path (Join-Path $_paneHome '.copilot-extensions') 'install-footprint'
+        if ((Test-Path -LiteralPath $_fpSel -PathType Leaf) -and ([IO.File]::ReadAllText($_fpSel).Trim().ToLowerInvariant() -eq 'new')) {
+            Join-Path $_paneHome '.copilot-extensions\apps\agent-worktrees'
+        } else {
+            Join-Path $_paneHome '.agent-worktrees' # footprint-path: allow legacy-fallback
+        }
     }
     $_r = Join-Path $_rtRoot 'bin\resolve-runtime.ps1'
     $awPy = if (Test-Path -LiteralPath $_r) {
