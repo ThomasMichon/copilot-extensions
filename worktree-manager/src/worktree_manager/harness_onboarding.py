@@ -44,19 +44,28 @@ def _normalize_remote_once(value: str) -> str:
     return normalized.casefold()
 
 
-def _same_remote(recorded: object, canonical_expected: str) -> bool:
-    """Compare a raw recorded remote against an already-canonical expected remote."""
+def _same_remote(
+    recorded: object, canonical_expected: str, *, allow_canonical_match: bool = False,
+) -> bool:
+    """Compare a recorded remote against an already-canonical expected remote.
+
+    Registry entries may already hold the canonical value (including a repo whose
+    canonical name ends in ``.git``) OR a raw clone URL with one trailing ``.git``.
+    Raw Git origins (``allow_canonical_match=False``) are always normalized once.
+    """
     if not isinstance(recorded, str) or not recorded:
-        return False
-    try:
-        recorded_canonical = _normalize_remote_once(recorded)
-    except ValueError:
         return False
     expected_canonical = (
         canonical_expected
         if canonical_expected.startswith("https://github.com/")
         else canonical_expected.removesuffix(".git")
     ).casefold()
+    if allow_canonical_match and recorded.casefold() == expected_canonical:
+        return True
+    try:
+        recorded_canonical = _normalize_remote_once(recorded)
+    except ValueError:
+        return False
     return recorded_canonical == expected_canonical
 
 
@@ -75,7 +84,7 @@ def register_companion(root: Path, name: str, remote: str, checkout: Path) -> No
         existing = state["repos"].get(name)
         if existing is not None:
             if (existing.get("class") not in {"knowledge", "worktree"}
-                    or not _same_remote(existing.get("remote"), remote)
+                    or not _same_remote(existing.get("remote"), remote, allow_canonical_match=True)
                     or not Path(existing.get(platform_key, "")).samefile(checkout)):
                 raise ValueError("Existing companion registration differs from the selected checkout")
             return
@@ -101,7 +110,7 @@ def bind_companion(root: Path, project: str, remote: str, checkout: Path, writer
         inputs = harness_state.ProfileInputRoots(root / "registry", {})
         entry = harness_state.repos_registry(strict=True, input_roots=inputs)["repos"].get(name)
         if (not entry or entry.get("class") not in {"worktree", "knowledge"}
-                or not _same_remote(entry.get("remote"), remote)):
+                or not _same_remote(entry.get("remote"), remote, allow_canonical_match=True)):
             raise ValueError("Selected knowledge registration changed")
         path = Path(entry[harness_state._platform_key()])
         if not path.is_absolute() or not path.samefile(checkout):

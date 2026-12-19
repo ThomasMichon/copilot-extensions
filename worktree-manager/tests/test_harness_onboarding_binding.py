@@ -133,13 +133,47 @@ class BindingTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "differs from the selected checkout"):
                     onboarding.bind_companion(root, harness.name, requested, companion, writer)
 
-        # Double .git suffix on GitHub must not collapse to the single-stripped canonical repo.
+        # Double .git suffix on GitHub must not collapse to the single-stripped canonical repo,
+        # and full bind_companion succeeds for a repository whose canonical name ends in .git.
         self.assertFalse(
             onboarding._same_remote("https://github.com/example/records.git.git", "https://github.com/example/records"),
         )
         self.assertTrue(
             onboarding._same_remote("https://github.com/example/records.git.git", "https://github.com/example/records.git"),
         )
+        with TemporaryDirectory() as directory:
+            tmp_path = Path(directory)
+            root, src = tmp_path / "footprint", tmp_path / "src"
+            harness, dotgit_repo = src / "control", src / "records.git"
+            for repo_path, origin_url in (
+                (harness, "https://github.com/example/control.git"),
+                (dotgit_repo, "https://github.com/example/records.git.git"),
+            ):
+                repo_path.mkdir(parents=True)
+                bootstrap_harness._git(repo_path, "init", "--quiet")
+                bootstrap_harness._git(repo_path, "remote", "add", "origin", origin_url)
+            bootstrap_harness.first_registration(root, src, str(harness))
+
+            class _Writer(ModuleType):
+                def write_binding(
+                    self, cfg: Path, _project: str, repo_name: str, *, preserve: bool = True,
+                    precondition: object = None,
+                ) -> None:
+                    if callable(precondition):
+                        precondition()
+                    cfg.parent.mkdir(parents=True, exist_ok=True)
+                    cfg.write_text(f"knowledge_repo: {repo_name}\n", encoding="utf-8")
+
+            dotgit_writer = _Writer("dotgit_writer")
+            bound = onboarding.bind_companion(
+                root, harness.name, "https://github.com/example/records.git.git", dotgit_repo, dotgit_writer,
+            )
+            self.assertTrue(bound.samefile(dotgit_repo))
+            # Re-binding against the just-persisted canonical repos.yaml entry also succeeds.
+            bound_again = onboarding.bind_companion(
+                root, harness.name, "https://github.com/example/records.git.git", dotgit_repo, dotgit_writer,
+            )
+            self.assertTrue(bound_again.samefile(dotgit_repo))
 
     def test_marketplace_opt_out_then_machine_override(self) -> None:
         with TemporaryDirectory() as directory:
