@@ -323,12 +323,17 @@ def test_paired_cleanup_removes_orphaned_companion_when_harness_left_merged_bran
     assert not git_ops.local_branch_exists(child.branch, cwd=existing_pair.anchors["knowledge"])
 
 
-@pytest.mark.parametrize("fault", ["unmerged-branch", "moved-after-finalize", "missing-configured-remote-with-other-remote"])
+@pytest.mark.parametrize("fault", [
+    "unmerged-branch",
+    "moved-after-finalize",
+    "missing-configured-remote-with-other-remote",
+    "same-named-merged-tag-collision",
+])
 def test_paired_cleanup_refuses_orphaned_companion_when_harness_leftover_branch_is_unsettled(
     existing_pair: SimpleNamespace, capsys: pytest.CaptureFixture[str], fault: str,
 ) -> None:
     parent, child = _make_finalized_pair(existing_pair)
-    if fault in {"unmerged-branch", "missing-configured-remote-with-other-remote"}:
+    if fault in {"unmerged-branch", "missing-configured-remote-with-other-remote", "same-named-merged-tag-collision"}:
         p = Path(parent.worktree_path) / "unmerged.txt"
         p.write_text("keep\n", encoding="utf-8")
         _git("add", "unmerged.txt", cwd=Path(parent.worktree_path))
@@ -341,6 +346,8 @@ def test_paired_cleanup_refuses_orphaned_companion_when_harness_leftover_branch_
         git_ops.git("worktree", "remove", "--force", parent.worktree_path, cwd=existing_pair.anchors["harness"])
         if fault == "missing-configured-remote-with-other-remote":
             _git("remote", "rename", "origin", "backup", cwd=existing_pair.anchors["harness"])
+        elif fault == "same-named-merged-tag-collision":
+            _git("tag", parent.branch, "refs/remotes/origin/main", cwd=existing_pair.anchors["harness"])
     else:
         git_ops.git("worktree", "remove", "--force", parent.worktree_path, cwd=existing_pair.anchors["harness"])
         loaded = tracking.load_record(parent.yaml_path)
@@ -351,7 +358,7 @@ def test_paired_cleanup_refuses_orphaned_companion_when_harness_leftover_branch_
     assert code == 1 and not report["removed"], json.dumps(report)
     assert "existing validated joint-cleanup receipt" in report["reason"]
     assert Path(child.worktree_path).is_dir()
-    if fault == "missing-configured-remote-with-other-remote":
+    if fault in {"missing-configured-remote-with-other-remote", "same-named-merged-tag-collision"}:
         assert git_ops.local_branch_exists(parent.branch, cwd=existing_pair.anchors["harness"])
 
 

@@ -172,7 +172,22 @@ def _legacy_retired_primary(
             else:
                 if not git_ops.has_remote(primary_repo.remote, cwd=primary_repo.anchor):
                     return False, None
-                if not git_ops.is_branch_merged(primary.branch, upstream, cwd=primary_repo.anchor):
+                remote_ref = f"refs/remotes/{primary_repo.remote}/{primary_repo.default_branch}"
+                remote_head = git_ops.git(
+                    "rev-parse", "--verify", "--quiet", "--end-of-options", f"{remote_ref}^{{commit}}",
+                    cwd=primary_repo.anchor, check=False,
+                )
+                remote_sha = remote_head.stdout.strip()
+                if (
+                    remote_head.returncode != 0
+                    or re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", remote_sha) is None
+                ):
+                    return False, None
+                contained = git_ops.git(
+                    "merge-base", "--is-ancestor", primary_head, remote_sha,
+                    cwd=primary_repo.anchor, check=False,
+                )
+                if contained.returncode != 0:
                     return False, None
         pair_ref = primary.pair_claim_ref
         if pair_ref is None or not pair_ref.is_qualified:
