@@ -624,7 +624,7 @@ def windows_task_snapshot(
         for name in (
             "state", "logon_type", "description", "execute", "arguments",
             "working_directory", "trigger_kind", "task_path", "run_level", "user_id",
-            "observed_computer", "observed_user_sid", "principal_sid",
+            "observed_user", "observed_computer", "observed_user_sid", "principal_sid",
             "start_boundary", "end_boundary",
         )
     }
@@ -714,6 +714,7 @@ def windows_definition_owned(
         and _windows_principal_matches(
             snapshot.user_id,
             expected_user,
+            observed_user=getattr(snapshot, "observed_user", None),
             observed_computer=getattr(snapshot, "observed_computer", None),
             observed_user_sid=getattr(snapshot, "observed_user_sid", None),
             principal_sid=getattr(snapshot, "principal_sid", None),

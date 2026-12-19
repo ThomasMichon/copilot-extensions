@@ -318,3 +318,61 @@ def test_json_producers_preserve_unicode_under_a_non_utf8_console(
     result = execute(powershell, script, provider)
     assert result["failure"] == ""
     assert json.loads(result["effects"][0])[expected[0]] == expected[1]
+
+
+@pytest.mark.parametrize("case", ["matching", "caller_sid_changed", "task_sid_changed", "task_sid_missing", "task_xml_unreadable"])
+def test_composed_retirement_enforces_task_and_caller_sid_guards(
+    powershell: str, adapter: Any, tmp_path: Path, case: str,
+) -> None:
+    kind, tier, tasks, snapshot, provider = adapter()
+    expected_sid = "S-1-12-1-100-200-300-400"
+    snapshot.observed_user = USER
+    snapshot.observed_user_sid = expected_sid
+    snapshot.principal_sid = expected_sid
+    script = retirement.windows_retirement_script(kind, tasks, tier, snapshot, home=tmp_path)
+    caller_sid = "S-1-5-21-9-9-9-1001" if case == "caller_sid_changed" else expected_sid
+    script = script.replace(
+        "[string][System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value",
+        "'" + caller_sid + "'",
+    )
+    if case == "task_sid_changed":
+        xml_text = "<Task><Principals><Principal><UserId>S-1-5-21-9-9-9-1001</UserId></Principal></Principals></Task>"
+    elif case == "task_sid_missing":
+        xml_text = "<Task><Principals><Principal></Principal></Principals></Task>"
+    elif case == "task_xml_unreadable":
+        xml_text = "<Task><unclosed"
+    else:
+        xml_text = f"<Task><Principals><Principal><UserId>{expected_sid}</UserId></Principal></Principals></Task>"
+    provider += (
+        "\n$script:guardTaskXml = '" + xml_text + "'\n"
+        + """
+$origNewObject = ${function:New-Object}
+function New-Object {
+  [CmdletBinding()]param([string]$ComObject)
+  $svc = & $origNewObject -ComObject $ComObject
+  $wrapped = [pscustomobject]@{ _svc = $svc }
+  $wrapped | Add-Member -MemberType ScriptMethod -Name Connect -Value { $this._svc.Connect() }
+  $wrapped | Add-Member -MemberType ScriptMethod -Name GetFolder -Value {
+    param($p)
+    $folder = $this._svc.GetFolder($p)
+    $wf = [pscustomobject]@{ _f = $folder; Path = $folder.Path }
+    $wf | Add-Member -MemberType ScriptMethod -Name GetTask -Value {
+      param($n)
+      $t = $this._f.GetTask($n)
+      [pscustomobject]@{ Path = $t.Path; Xml = $script:guardTaskXml }
+    }
+    return $wf
+  }
+  return $wrapped
+}
+"""
+    )
+    result = execute(powershell, script, provider)
+    if case == "matching":
+        assert result["failure"] == ""
+        assert result["effects"] == ["unregister"]
+        assert result["receipts"] == [retirement.WINDOWS_MUTATION_MARKER]
+    else:
+        assert result["failure"]
+        assert result["effects"] == []
+        assert result["receipts"] == []

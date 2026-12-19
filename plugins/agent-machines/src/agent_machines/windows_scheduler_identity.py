@@ -49,6 +49,7 @@ def _windows_principal_matches(
     user_id: str | None,
     expected_user: str | None,
     *,
+    observed_user: str | None = None,
     observed_computer: str | None = None,
     observed_user_sid: str | None = None,
     principal_sid: str | None = None,
@@ -73,10 +74,24 @@ def _windows_principal_matches(
             or valid_principal_sid.casefold() != valid_observed_sid.casefold()
         ):
             return False
+    # An explicitly expected SID must match the task principal directly (and any
+    # observed task SID); never alias it to a different caller SID.
+    if _valid_windows_sid(expected_user) is not None:
+        if valid_principal_sid is not None and valid_principal_sid.casefold() != expected_user.casefold():
+            return False
+        return user_id.casefold() == expected_user.casefold()
     if user_id.casefold() == expected_user.casefold():
         return True
-    if (
+    sid_bound_to_expected = (
         valid_observed_sid is not None
+        and isinstance(observed_user, str)
+        and bool(observed_user)
+        and observed_user == observed_user.strip()
+        and observed_user.casefold() == expected_user.casefold()
+    )
+    if (
+        sid_bound_to_expected
+        and valid_observed_sid is not None
         and _valid_windows_sid(user_id) is not None
         and user_id.casefold() == valid_observed_sid.casefold()
     ):
@@ -96,7 +111,8 @@ def _windows_principal_matches(
             and user_id.casefold() == account.casefold()
         ):
             if (
-                valid_principal_sid is not None
+                sid_bound_to_expected
+                and valid_principal_sid is not None
                 and valid_observed_sid is not None
                 and valid_principal_sid.casefold() == valid_observed_sid.casefold()
             ):

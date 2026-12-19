@@ -184,3 +184,64 @@ def test_compiler_requires_independently_trusted_principal(
     kind, tier, snapshot, _ = evidence
     with pytest.raises(retirement.RetirementRefused, match="exact owned"):
         windows_present_task_guard_script(kind, snapshot, tier, home=HOME)
+
+
+@pytest.mark.parametrize("xml_case", ["matching", "changed", "missing", "unreadable"])
+def test_guard_verifies_task_principal_sid_via_com_xml(
+    powershell: str, evidence: tuple[str, str, SimpleNamespace, str], xml_case: str,
+) -> None:
+    kind, tier, snapshot, provider = evidence
+    sid = "S-1-12-1-100-200-300-400"
+    snapshot.observed_user = USER
+    snapshot.observed_user_sid = sid
+    snapshot.principal_sid = sid
+    guard = windows_present_task_guard_script(
+        kind, snapshot, tier, home=HOME, expected_user=USER,
+    )
+    if xml_case == "matching":
+        com_body = (
+            f"$taskXml = '<Task><Principals><Principal><UserId>{sid}</UserId></Principal></Principals></Task>'\n"
+        )
+    elif xml_case == "changed":
+        com_body = (
+            "$taskXml = '<Task><Principals><Principal><UserId>S-1-5-21-9-9-9-1001</UserId></Principal></Principals></Task>'\n"
+        )
+    elif xml_case == "missing":
+        com_body = "$taskXml = '<Task><Principals><Principal></Principal></Principals></Task>'\n"
+    else:
+        com_body = "$taskXml = '<Task><unclosed'\n"
+
+    com_stub = (
+        com_body
+        + """
+function New-Object {
+  [CmdletBinding()]param([string]$ComObject)
+  if ($ComObject -cne 'Schedule.Service') { throw 'unexpected COM class' }
+  $taskObj = [pscustomobject]@{ Xml = $taskXml }
+  $folderObj = [pscustomobject]@{}
+  $folderObj | Add-Member -MemberType ScriptMethod -Name GetTask -Value { param($n) $taskObj }
+  $svcObj = [pscustomobject]@{}
+  $svcObj | Add-Member -MemberType ScriptMethod -Name Connect -Value {}
+  $svcObj | Add-Member -MemberType ScriptMethod -Name GetFolder -Value { param($p) $folderObj }
+  return $svcObj
+}
+"""
+    )
+    wrapper = f"""
+{com_stub}
+try {{
+  {guard}
+  'guard-passed'
+}} catch {{
+  [Console]::Error.WriteLine($_.Exception.Message)
+  exit 7
+}}
+'caller-finished'
+"""
+    result = run_script(powershell, provider + wrapper)
+    if xml_case == "matching":
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.splitlines() == ["guard-passed", "caller-finished"]
+    else:
+        assert result.returncode == 7, (result.stdout, result.stderr)
+        assert not result.stdout.strip()

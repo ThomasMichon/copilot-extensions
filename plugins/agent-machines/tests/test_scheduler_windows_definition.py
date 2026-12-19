@@ -689,35 +689,41 @@ def test_unqualified_local_account_starting_with_s_hyphen_is_accepted_and_domain
 
 @pytest.mark.parametrize("kind", ["self", "fleet"])
 @pytest.mark.parametrize(
-    ("user_id", "expected_user", "observed_user_sid", "principal_sid", "expected"),
+    ("user_id", "expected_user", "observed_user", "observed_user_sid", "principal_sid", "expected"),
     [
         # Domain and Entra ID accounts whose CIM Principal.UserId reads back bare, verified by SID.
-        ("alice", r"CORP\alice", "S-1-12-1-100-200-300-400", "S-1-12-1-100-200-300-400", True),
-        ("ALICE", r"CORP\alice", "s-1-5-21-10-20-30-1001", "S-1-5-21-10-20-30-1001", True),
-        ("user", r"AzureAD\user", "S-1-12-1-1-2-3-4", "S-1-12-1-1-2-3-4", True),
+        ("alice", r"CORP\alice", r"CORP\alice", "S-1-12-1-100-200-300-400", "S-1-12-1-100-200-300-400", True),
+        ("ALICE", r"CORP\alice", r"corp\alice", "s-1-5-21-10-20-30-1001", "S-1-5-21-10-20-30-1001", True),
+        ("user", r"AzureAD\user", r"AzureAD\user", "S-1-12-1-1-2-3-4", "S-1-12-1-1-2-3-4", True),
         # Local/domain same-name collision is rejected when SIDs differ.
-        ("s-build", r"CORP\s-build", "S-1-5-21-999-2-3-1001", "S-1-5-21-111-2-3-1001", False),
+        ("s-build", r"CORP\s-build", r"CORP\s-build", "S-1-5-21-999-2-3-1001", "S-1-5-21-111-2-3-1001", False),
         # Mismatched account name rejected even if SIDs match.
-        ("other", r"CORP\alice", "S-1-12-1-100-200-300-400", "S-1-12-1-100-200-300-400", False),
+        ("other", r"CORP\alice", r"CORP\alice", "S-1-12-1-100-200-300-400", "S-1-12-1-100-200-300-400", False),
         # Qualified foreign authority, UPN, and whitespace-padded forms remain rejected.
-        (r"OTHER\alice", r"CORP\alice", "S-1-12-1-100-200-300-400", "S-1-12-1-100-200-300-400", False),
-        ("alice@example.com", r"CORP\alice", "S-1-12-1-100-200-300-400", "S-1-12-1-100-200-300-400", False),
-        (" alice ", r"CORP\alice", "S-1-12-1-100-200-300-400", "S-1-12-1-100-200-300-400", False),
+        (r"OTHER\alice", r"CORP\alice", r"CORP\alice", "S-1-12-1-100-200-300-400", "S-1-12-1-100-200-300-400", False),
+        ("alice@example.com", r"CORP\alice", r"CORP\alice", "S-1-12-1-100-200-300-400", "S-1-12-1-100-200-300-400", False),
+        (" alice ", r"CORP\alice", r"CORP\alice", "S-1-12-1-100-200-300-400", "S-1-12-1-100-200-300-400", False),
         # Contradictory SID rejects even an exact username match.
-        (r"CORP\alice", r"CORP\alice", "S-1-5-21-1-2-3-1001", "S-1-5-21-1-2-3-1002", False),
+        (r"CORP\alice", r"CORP\alice", r"CORP\alice", "S-1-5-21-1-2-3-1001", "S-1-5-21-1-2-3-1002", False),
         # Missing observed SID fails closed when principal SID is present.
-        ("alice", r"CORP\alice", None, "S-1-12-1-100-200-300-400", False),
+        ("alice", r"CORP\alice", r"CORP\alice", None, "S-1-12-1-100-200-300-400", False),
         # Unqualified domain account without SID evidence remains rejected.
-        ("alice", r"CORP\alice", "S-1-12-1-100-200-300-400", None, False),
-        # CIM returning the matching SID directly is accepted when observed_user_sid matches.
-        ("S-1-12-1-100-200-300-400", r"CORP\alice", "S-1-12-1-100-200-300-400", "S-1-12-1-100-200-300-400", True),
-        ("S-1-12-1-100-200-300-999", r"CORP\alice", "S-1-12-1-100-200-300-400", "S-1-12-1-100-200-300-400", False),
+        ("alice", r"CORP\alice", r"CORP\alice", "S-1-12-1-100-200-300-400", None, False),
+        # CIM returning the matching SID directly is accepted only when observed_user binds to expected_user.
+        ("S-1-12-1-100-200-300-400", r"CORP\alice", r"CORP\alice", "S-1-12-1-100-200-300-400", "S-1-12-1-100-200-300-400", True),
+        ("S-1-12-1-100-200-300-999", r"CORP\alice", r"CORP\alice", "S-1-12-1-100-200-300-400", "S-1-12-1-100-200-300-400", False),
+        # Independently supplied expected_user must never be bypassed by an unrelated observed_user/SID.
+        ("alice", r"OTHER\alice", r"CORP\alice", "S-1-12-1-100-200-300-400", "S-1-12-1-100-200-300-400", False),
+        ("alice", r"CORP\alice", None, "S-1-12-1-100-200-300-400", "S-1-12-1-100-200-300-400", False),
+        ("S-1-12-1-100-200-300-400", r"CORP\bob", r"CORP\alice", "S-1-12-1-100-200-300-400", "S-1-12-1-100-200-300-400", False),
+        ("S-1-12-1-100-200-300-400", "S-1-5-21-999-999-999-1001", r"CORP\alice", "S-1-12-1-100-200-300-400", "S-1-12-1-100-200-300-400", False),
     ],
 )
 def test_domain_and_sid_verified_principal_matching(
     kind: str,
     user_id: str,
     expected_user: str,
+    observed_user: str | None,
     observed_user_sid: str | None,
     principal_sid: str | None,
     expected: bool,
@@ -727,6 +733,8 @@ def test_domain_and_sid_verified_principal_matching(
     evidence = payload(kind, "sweep")
     evidence["user_id"] = user_id
     evidence["observed_computer"] = "WORKSTATION"
+    if observed_user is not None:
+        evidence["observed_user"] = observed_user
     if observed_user_sid is not None:
         evidence["observed_user_sid"] = observed_user_sid
     if principal_sid is not None:
@@ -799,10 +807,15 @@ def test_start_boundary_accepts_windows_local_numeric_offset_only(
 @pytest.mark.parametrize("policy_logon", ["interactive", "s4u"])
 @pytest.mark.parametrize("task_logon", ["Interactive", "S4U"])
 def test_self_update_task_definition_matches_unqualified_user_and_offset_across_logon_modes(
-    tmp_path: Path, policy_logon: str, task_logon: str,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, policy_logon: str, task_logon: str,
 ) -> None:
     from agent_machines.windows_task_policy import write_windows_task_policy
 
+    monkeypatch.setattr(
+        win_identity,
+        "_to_local_datetime",
+        lambda dt: dt.astimezone(timezone(timedelta(hours=-8))),
+    )
     if policy_logon == "s4u":
         write_windows_task_policy("s4u", tmp_path / ".copilot-extensions" / "windows-task-policy.json")
     evidence = payload("self", "sweep", home=tmp_path, machine="example-node")
