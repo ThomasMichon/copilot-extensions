@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import dataclasses
 import json
 import logging
 import os
@@ -196,12 +197,30 @@ class CodeSpaceTransport:
         self._name = codespace_name
         self._repo = repo
         self._gh_account: str | None = (gh_account or "").strip() or None
+        self._explicit_account: bool = self._gh_account is not None
         self._gh_env_expires_at: float = 0.0
         self._relay_port = relay_port
         self._source = source or CodespaceConfigSource(codespace_name)
+        self._caller_pinned_env: bool = getattr(self._source, "_gh_env", None) is not None
+        self._shared_gh_env: dict[str, str] | None = None
         self._manager = manager or ConnectionManager()
         self._connected = False
         self._home_dir: str | None = None
+
+    def _pin_shared_gh_env(self, minted: Mapping[str, str]) -> dict[str, str]:
+        """Update the transport's shared env dict in place so live relays stay current."""
+        if self._shared_gh_env is None:
+            self._shared_gh_env = dict(minted)
+            self._source = CodespaceConfigSource(
+                self._name,
+                config_dir=getattr(self._source, "_config_dir", None),
+                gh_env=self._shared_gh_env,
+            )
+        else:
+            self._shared_gh_env.clear()
+            self._shared_gh_env.update(minted)
+        self._gh_env_expires_at = time.monotonic() + _CODESPACE_GH_ENV_TTL
+        return self._shared_gh_env
 
     @property
     def codespace_name(self) -> str:
@@ -278,7 +297,7 @@ class CodeSpaceTransport:
             try:
                 await asyncio.to_thread(self._read_state)
             except Exception:
-                pass
+                return {}
         env = getattr(self._source, "_gh_env", None)
         return codespace_identity(await asyncio.to_thread(read_codespace, self._name, env))
 
@@ -290,7 +309,7 @@ class CodeSpaceTransport:
             try:
                 await asyncio.to_thread(self._read_state)
             except Exception:
-                pass
+                return classify_codespace(None, recorded)
         env = getattr(self._source, "_gh_env", None)
         reply = await asyncio.to_thread(read_codespace, self._name, env)
         return classify_codespace(reply, recorded)
@@ -354,65 +373,61 @@ class CodeSpaceTransport:
             return str(data["state"]), owner
 
         pinned_env = getattr(self._source, "_gh_env", None)
-        explicit_account = self._gh_account
+        keyring_account = self._gh_account
         refreshed_this_call = False
-        if explicit_account and (pinned_env is None or time.monotonic() >= self._gh_env_expires_at):
+        if (
+            not self._caller_pinned_env
+            and keyring_account
+            and (pinned_env is None or time.monotonic() >= self._gh_env_expires_at)
+        ):
             minted = _mint_gh_account_env(
-                explicit_account, timeout=max(1.0, deadline - time.monotonic()),
+                keyring_account, timeout=max(1.0, deadline - time.monotonic()),
             )
             if minted is None:
                 raise RuntimeError(
                     "The configured account could not mint a GitHub token for CodeSpace availability"
                 )
-            pinned_env = minted
+            pinned_env = self._pin_shared_gh_env(minted)
             refreshed_this_call = True
-            self._source = CodespaceConfigSource(
-                self._name,
-                config_dir=getattr(self._source, "_config_dir", None),
-                gh_env=minted,
-            )
-            self._gh_env_expires_at = time.monotonic() + _CODESPACE_GH_ENV_TTL
         env = dict(pinned_env if pinned_env is not None else os.environ)
         found = query(env)
-        if found is None and pinned_env is not None and explicit_account and not refreshed_this_call:
-            # Bounded single retry when a still-cached token was revoked or rotated early.
+        if (
+            found is None
+            and not self._caller_pinned_env
+            and pinned_env is not None
+            and keyring_account
+            and not refreshed_this_call
+        ):
+            # Bounded single retry when a still-cached keyring token was revoked or rotated early.
             minted = _mint_gh_account_env(
-                explicit_account, timeout=max(1.0, deadline - time.monotonic()),
+                keyring_account, timeout=max(1.0, deadline - time.monotonic()),
             )
             if minted is None:
                 raise RuntimeError(
                     "The configured account could not mint a GitHub token for CodeSpace availability"
                 )
-            pinned_env = minted
-            self._source = CodespaceConfigSource(
-                self._name,
-                config_dir=getattr(self._source, "_config_dir", None),
-                gh_env=minted,
-            )
-            self._gh_env_expires_at = time.monotonic() + _CODESPACE_GH_ENV_TTL
-            found = query(dict(minted))
+            pinned_env = self._pin_shared_gh_env(minted)
+            found = query(dict(pinned_env))
         if found is not None:
             state, owner = found
-            if owner and not self._gh_account:
-                self._gh_account = owner
-            if pinned_env is None and self._gh_account:
+            if not self._caller_pinned_env and pinned_env is None and owner:
+                # Only promote discovered ownership to a keyring-bound gh_account
+                # when the keyring actually holds a token for that login; an
+                # inherited GH_TOKEN/GITHUB_TOKEN without a keyring entry stays
+                # on its inherited environment across future checks.
                 minted = _mint_gh_account_env(
-                    self._gh_account, timeout=max(1.0, deadline - time.monotonic()),
+                    owner, timeout=max(1.0, deadline - time.monotonic()),
                 )
                 if minted is not None:
-                    self._source = CodespaceConfigSource(
-                        self._name,
-                        config_dir=getattr(self._source, "_config_dir", None),
-                        gh_env=minted,
-                    )
-                    self._gh_env_expires_at = time.monotonic() + _CODESPACE_GH_ENV_TTL
-                    _store_cached_codespace_gh_env(self._name, self._gh_account, minted)
-            elif pinned_env is not None:
+                    self._gh_account = owner
+                    shared = self._pin_shared_gh_env(minted)
+                    _store_cached_codespace_gh_env(self._name, self._gh_account, shared)
+            elif pinned_env is not None and not self._caller_pinned_env:
                 if self._gh_env_expires_at <= 0.0:
                     self._gh_env_expires_at = time.monotonic() + _CODESPACE_GH_ENV_TTL
                 _store_cached_codespace_gh_env(self._name, self._gh_account, pinned_env)
             return state
-        if pinned_env is not None or explicit_account:
+        if pinned_env is not None or self._explicit_account:
             raise RuntimeError("The configured account could not verify CodeSpace availability")
 
         # A denied lookup is not evidence that the target is stopped. Inspect
@@ -436,13 +451,8 @@ class CodeSpaceTransport:
             if found is not None:
                 state, owner = found
                 self._gh_account = owner or login
-                self._source = CodespaceConfigSource(
-                    self._name,
-                    config_dir=getattr(self._source, "_config_dir", None),
-                    gh_env=account_env,
-                )
-                self._gh_env_expires_at = time.monotonic() + _CODESPACE_GH_ENV_TTL
-                _store_cached_codespace_gh_env(self._name, self._gh_account, account_env)
+                shared = self._pin_shared_gh_env(account_env)
+                _store_cached_codespace_gh_env(self._name, self._gh_account, shared)
                 return state
         raise RuntimeError("No authenticated GitHub account could verify CodeSpace availability")
 
@@ -472,7 +482,10 @@ class CodeSpaceTransport:
             )
 
     def ssh_config(self) -> SSHConfig:
-        return self._source.get_ssh_config()
+        cfg = self._source.get_ssh_config()
+        if self._shared_gh_env is not None:
+            return dataclasses.replace(cfg, process_env=self._shared_gh_env)
+        return cfg
 
     def endpoint_extra(self) -> dict[str, Any]:
         extra: dict[str, Any] = {"codespace": self._name, "repo": self._repo}

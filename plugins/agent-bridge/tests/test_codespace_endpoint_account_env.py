@@ -341,3 +341,134 @@ def test_same_reconnect_gate_and_probe_factory_pick_up_rotated_token(
 
     asyncio.run(_run_cycle())
     assert seen_probe_tokens == ["tok-corp-v1", "tok-corp-v2"]
+
+
+def test_runtime_identity_and_state_fail_closed_when_explicit_account_mint_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if cmd[:3] == ["gh", "auth", "token"]:
+            return _cp(1, "", "not logged in")
+        raise AssertionError(f"must not fall back to ambient gh calls: {cmd!r}")
+
+    def no_read_codespace(*_a: Any, **_k: Any) -> Any:
+        raise AssertionError("must not call read_codespace under ambient credentials")
+
+    monkeypatch.setenv("GH_TOKEN", "tok-ambient-wrong")
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(cs_mod, "read_codespace", no_read_codespace)
+
+    transport = cs_mod.CodeSpaceTransport("demo-cs-id", "org/repo", gh_account="missing_user")
+    assert asyncio.run(transport.runtime_identity()) == {}
+    recorded = {"kind": "codespace", "codespace_id": 123, "owner_id": 456}
+    state = asyncio.run(transport.runtime_state(recorded))
+    assert state.kind == "unknown"
+
+
+def test_live_transport_relay_config_refreshes_in_place_across_rotation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any,
+) -> None:
+    from ssh_manager import CodespaceConfigSource
+
+    active_token = ["tok-live-v1"]
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        env = dict(kwargs.get("env") or {})
+        if cmd[:3] == ["gh", "auth", "token"]:
+            return _cp(0, active_token[0] + "\n", "")
+        if cmd[:2] == ["gh", "api"] and "/user/codespaces/demo-cs-live" in cmd[2]:
+            if env.get("GH_TOKEN") == active_token[0]:
+                return _cp(
+                    0,
+                    json.dumps({"name": "demo-cs-live", "state": "Available", "owner": "corp_user"}),
+                )
+            return _cp(1, "", "gh: Unauthorized (HTTP 401)")
+        if cmd[:4] == ["gh", "codespace", "ssh", "--config"]:
+            return _cp(0, "Host cs.demo-cs-live\n  User vscode\n  ProxyCommand gh cs ssh --stdio\n")
+        raise AssertionError(f"unexpected subprocess command: {cmd!r}")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    source = CodespaceConfigSource("demo-cs-live", config_dir=tmp_path)
+    transport = cs_mod.CodeSpaceTransport("demo-cs-live", "org/repo", gh_account="corp_user", source=source)
+
+    async def _run() -> None:
+        await transport.ensure_gh_env()
+        relays = ep_mod.relay_forwards_from_ssh_config(
+            transport.ssh_config(),
+            ["9857:127.0.0.1:9857"],
+            reconnect_gate=transport.reconnect_allowed,
+        )
+        assert relays[0]._config.process_env is not None
+        assert relays[0]._config.process_env["GH_TOKEN"] == "tok-live-v1"
+
+        active_token[0] = "tok-live-v2"
+        assert await transport.reconnect_allowed() is True
+        # Retained relay supervisor's process_env was mutated in place with the rotated token.
+        assert relays[0]._config.process_env["GH_TOKEN"] == "tok-live-v2"
+
+    asyncio.run(_run())
+
+
+def test_inherited_and_caller_supplied_tokens_without_keyring_survive_expiry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ssh_manager import CodespaceConfigSource
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        env = dict(kwargs.get("env") or {})
+        if cmd[:3] == ["gh", "auth", "token"]:
+            return _cp(1, "", "no keyring entry")
+        if cmd[:2] == ["gh", "api"] and "/user/codespaces/demo-cs-env" in cmd[2]:
+            if env.get("GH_TOKEN") in {"tok-inherited", "tok-caller"}:
+                return _cp(
+                    0,
+                    json.dumps({"name": "demo-cs-env", "state": "Available", "owner": "ci_bot"}),
+                )
+            return _cp(1, "", "gh: Unauthorized (HTTP 401)")
+        raise AssertionError(f"unexpected subprocess command: {cmd!r}")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    # 1. Inherited GH_TOKEN with no keyring entry must stay usable across repeated checks.
+    monkeypatch.setenv("GH_TOKEN", "tok-inherited")
+    inherited = cs_mod.CodeSpaceTransport("demo-cs-env", "org/repo")
+    assert asyncio.run(inherited.is_running()) is True
+    assert "gh_account" not in inherited.endpoint_extra()
+    inherited._gh_env_expires_at = 0.0
+    assert asyncio.run(inherited.is_running()) is True
+
+    # 2. Caller-supplied source gh_env must remain authoritative after expiry.
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+    caller_src = CodespaceConfigSource("demo-cs-env", gh_env={"GH_TOKEN": "tok-caller"})
+    caller_transport = cs_mod.CodeSpaceTransport("demo-cs-env", "org/repo", source=caller_src)
+    assert asyncio.run(caller_transport.is_running()) is True
+    caller_transport._gh_env_expires_at = 0.0
+    assert asyncio.run(caller_transport.is_running()) is True
+
+
+def test_refresh_forward_endpoint_env_updates_existing_forward_after_rotation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    active_token = ["tok-fwd-v1"]
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if cmd[:3] == ["gh", "auth", "token"]:
+            return _cp(0, active_token[0] + "\n", "")
+        raise AssertionError(f"unexpected subprocess command: {cmd!r}")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    ep = ep_mod.endpoint_from_ssh_config(
+        SSHConfig(host_alias="cs.demo-cs-fwd", user="vscode", config_file="/tmp/fwd.cfg"),
+        51000,
+        49555,
+        kind="codespace",
+        extra={"codespace": "demo-cs-fwd", "repo": "org/repo", "gh_account": "corp_user"},
+    )
+    asyncio.run(ep_mod.prewarm_codespace_endpoint_env(ep))
+    fwd = ep_mod.forward_from_endpoint(ep)
+    assert fwd._config.process_env is not None
+    assert fwd._config.process_env["GH_TOKEN"] == "tok-fwd-v1"
+
+    active_token[0] = "tok-fwd-v2"
+    asyncio.run(ep_mod.refresh_forward_endpoint_env(fwd, ep))
+    assert fwd._config.process_env["GH_TOKEN"] == "tok-fwd-v2"

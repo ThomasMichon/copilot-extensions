@@ -194,7 +194,9 @@ def with_cached_codespace_process_env(
     return dataclasses.replace(config, process_env=gh_env)
 
 
-async def prewarm_codespace_endpoint_env(endpoint: dict[str, Any]) -> dict[str, str] | None:
+async def prewarm_codespace_endpoint_env(
+    endpoint: dict[str, Any], *, force_refresh: bool = False,
+) -> dict[str, str] | None:
     """Resolve and cache the CodeSpace-bound ``gh`` env off the event loop.
 
     Raises :class:`CodespaceAccountCredentialError` when *endpoint* names an
@@ -210,7 +212,7 @@ async def prewarm_codespace_endpoint_env(endpoint: dict[str, Any]) -> dict[str, 
     account = _explicit_codespace_account(endpoint)
     try:
         _acct, gh_env = await asyncio.to_thread(
-            resolve_codespace_gh_env, name, account=account,
+            resolve_codespace_gh_env, name, account=account, force_refresh=force_refresh,
         )
     except Exception as exc:
         if account is not None:
@@ -224,6 +226,23 @@ async def prewarm_codespace_endpoint_env(endpoint: dict[str, Any]) -> dict[str, 
             f"Could not mint GitHub token for bound CodeSpace account '{account}'"
         )
     return gh_env
+
+
+async def refresh_forward_endpoint_env(forward: Any, endpoint: dict[str, Any]) -> None:
+    """Refresh an existing CodeSpace forward's ``SSHConfig.process_env`` before relaunch."""
+    if endpoint.get("kind") != "codespace":
+        return
+    gh_env = await prewarm_codespace_endpoint_env(endpoint, force_refresh=True)
+    if gh_env is None:
+        return
+    cfg = getattr(forward, "_config", None)
+    if not isinstance(cfg, SSHConfig):
+        return
+    if isinstance(cfg.process_env, dict):
+        cfg.process_env.clear()
+        cfg.process_env.update(gh_env)
+    else:
+        forward._config = dataclasses.replace(cfg, process_env=dict(gh_env))
 
 
 async def enrich_endpoint_ssh_config(

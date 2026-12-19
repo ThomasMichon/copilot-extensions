@@ -655,7 +655,11 @@ class _SessionHostConnectionMixin(
         mesh = is_mesh_ssh(boundary, endpoint)
         if not mesh and (boundary == "local" or not endpoint):
             return
-        from .session_host.endpoints import forward_from_endpoint, prewarm_codespace_endpoint_env
+        from .session_host.endpoints import (
+            forward_from_endpoint,
+            prewarm_codespace_endpoint_env,
+            refresh_forward_endpoint_env,
+        )
 
         sid = rec.session_id
         existing = self._forwards.get(sid)
@@ -673,6 +677,7 @@ class _SessionHostConnectionMixin(
                 # never refreshed for it. A new forward is admitted at publish.
                 self._fence_launch(sid, rec)
                 fwd = existing
+                await refresh_forward_endpoint_env(existing, source)
                 local_port = await existing.refresh()
             else:
                 await prewarm_codespace_endpoint_env(source)
