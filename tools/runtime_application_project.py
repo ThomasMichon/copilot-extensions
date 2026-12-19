@@ -1,6 +1,7 @@
 """Emit copyable wheel-first uv application projects; never install or publish."""
 from __future__ import annotations
 
+import ast
 import json
 from pathlib import Path
 import re
@@ -13,6 +14,28 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "libs" / "installer-engine"))
 from runtime_application_binstubs import slot_binstubs  # noqa: E402
 from runtime_application_install import callback_timeouts, removal_callback  # noqa: E402
+
+def helper_supports_runtime_scope(payload_dir: Path) -> bool:
+    """Return True when the snapshot's ``scripts/install_source.py`` supports ``runtime_scope``."""
+    helper = payload_dir / "scripts" / "install_source.py"
+    if not helper.is_file() or helper.is_symlink():
+        return False
+    try:
+        tree = ast.parse(helper.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError, UnicodeError):
+        return False
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(
+            isinstance(target, ast.Name) and target.id == "APPLICATION_INSTALL_CAPABILITIES"
+            for target in node.targets
+        ):
+            try:
+                caps = ast.literal_eval(node.value)
+            except (SyntaxError, ValueError):
+                return False
+            return isinstance(caps, (tuple, list)) and "runtime-scope/v1" in caps
+    return False
+
 
 _ROOTS = {
     "worktree-manager": ("WORKTREE_MANAGER_ROOT", ".worktree-manager"),

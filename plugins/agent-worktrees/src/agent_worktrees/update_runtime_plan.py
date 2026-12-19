@@ -26,7 +26,6 @@ from .update_runtime_application import plan_step as _application_step
 
 if TYPE_CHECKING:
     from .update_runtime import _RegisteredPluginTarget
-    from .update_runtime_application import PreparedApplication
     from .update_runtime_source import PreparedRuntimeSource
     from .update_runtime_target import SourceRuntimeTarget
 
@@ -163,12 +162,14 @@ def _multi_repository(name: str, contexts: tuple[Path, ...]) -> bool:
     return name in {"agent-index", "agent-vault"} and len(contexts) > 1
 
 
-def _prepared_application(source: PreparedRuntimeSource | None) -> PreparedApplication | None:
-    from .update_runtime_application import PreparedApplication
-
-    if source is not None and isinstance(source.application, PreparedApplication):
-        return source.application
-    return None
+def _prepared_application(source: PreparedRuntimeSource | None) -> Any | None:
+    if source is None or source.application is None:
+        return None
+    try:
+        from .update_runtime_application import PreparedApplication
+    except ImportError:
+        return source.application if hasattr(source.application, "resolved_runtime_scope") else None
+    return source.application if isinstance(source.application, PreparedApplication) else None
 
 
 def _source_runtime_scope(
@@ -517,21 +518,12 @@ def _namespaced_cell_active(name: str) -> bool:
 
 
 def _local_checkout_plugin_dir(name: str, context: Path | None) -> Path | None:
-    """Resolve a plugin from the checkout's configured local directory marketplace."""
+    """Resolve a plugin from the checkout's configured local directory marketplace catalog."""
     if context is None:
         return None
-    try:
-        from plugin_resolve import PROMOTED_MARKETPLACE_NAME, local_marketplace_path, read_repo_settings
+    from ._promoted_payload import local_checkout_plugin_dir
 
-        local_mp = local_marketplace_path(
-            PROMOTED_MARKETPLACE_NAME, read_repo_settings(context), repo_dir=context,
-        )
-    except (ImportError, OSError, ValueError):
-        return None
-    if local_mp is None:
-        return None
-    candidate = local_mp / "plugins" / name
-    return candidate if (candidate / "plugin.json").is_file() else None
+    return local_checkout_plugin_dir(name, context)
 
 
 def plan_registered(

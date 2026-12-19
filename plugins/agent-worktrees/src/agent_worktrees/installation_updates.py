@@ -96,14 +96,57 @@ def target_plan(
     )
 
 
+def _installed_application_inventory(name: str) -> tuple[str, str] | None:
+    """Return ``(selected_version, runtime_scope)`` from an installed app-footprint slot, if any."""
+    import os
+    from .update_runtime_application import selected_version
+
+    if os.environ.get("COPILOT_EXTENSIONS_CONTEXT") or reconcile.install_footprint() != "new":
+        return None
+    app_root = reconcile._home() / ".copilot-extensions" / "apps" / name
+    try:
+        version = selected_version(app_root, name)
+    except (OSError, ValueError):
+        return None
+    if not version:
+        return None
+    decl_path = app_root / "versions" / version / "application.json"
+    try:
+        decl = json.loads(decl_path.read_text("utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(decl, dict):
+        return None
+    scope = decl.get("runtime_scope")
+    if isinstance(scope, str) and scope in ("universal", "machine-gated"):
+        return version, scope
+    return None
+
+
+def _self_repo_context(
+    targets: Mapping[str, update_runtime._RegisteredPluginTarget],
+) -> Path | None:
+    inv_ctx = update_runtime._invocation_update_context()
+    if inv_ctx is not None and _effective_payload(reconcile.SELF_PLUGIN, repo_dir=inv_ctx) is not None:
+        return inv_ctx
+    self_target = targets.get(reconcile.SELF_PLUGIN)
+    if self_target is not None and self_target.context is not None:
+        if _effective_payload(reconcile.SELF_PLUGIN, repo_dir=self_target.context) is not None:
+            return self_target.context
+    for candidate in targets.values():
+        if candidate.context is not None and _effective_payload(reconcile.SELF_PLUGIN, repo_dir=candidate.context) is not None:
+            return candidate.context
+    return inv_ctx
+
+
 def _target(
     name: str, targets: Mapping[str, update_runtime._RegisteredPluginTarget],
 ) -> update_runtime._RegisteredPluginTarget | None:
     if name == reconcile.SELF_PLUGIN:
-        inv_ctx = update_runtime._invocation_update_context()
-        if _effective_payload(name, repo_dir=inv_ctx) is not None:
+        self_ctx = _self_repo_context(targets)
+        if _effective_payload(name, repo_dir=self_ctx) is not None or _installed_application_inventory(name) is not None:
             return update_runtime._RegisteredPluginTarget(
-                inv_ctx, update_runtime._PluginActivation.ACTIVE,
+                self_ctx, update_runtime._PluginActivation.ACTIVE,
             )
     target = targets.get(name)
     payload = _effective_payload(name, repo_dir=target.context if target is not None else None)
@@ -152,7 +195,7 @@ def _inventory_scoped() -> dict[str, Any]:
     for name in sorted(names):
         target = targets.get(name)
         repo_ctx = (
-            update_runtime._invocation_update_context()
+            _self_repo_context(targets)
             if name == reconcile.SELF_PLUGIN
             else (target.context if target is not None else None)
         )
@@ -164,7 +207,23 @@ def _inventory_scoped() -> dict[str, Any]:
             "kind": "unknown", "updatable": False, "limitation": "",
         }
         if payload is None:
-            row["limitation"] = "Payload missing; use setup/enablement before updating"
+            app_info = _installed_application_inventory(name)
+            if app_info is not None:
+                app_ver, app_scope = app_info
+                row.update(
+                    installed=True, payload=app_ver, selected=app_ver, kind=app_scope,
+                    running=reconcile.runtime_running_version(
+                        name, root=reconcile._home() / ".copilot-extensions" / "apps" / name,
+                    ) or "unknown / not observed",
+                    source=f"{name}@{reconcile.MARKETPLACE}; application-footprint",
+                )
+                selected_target = _target(name, targets)
+                if selected_target is not None and selected_target.required:
+                    row["updatable"] = True
+                else:
+                    row["limitation"] = "Not enabled; enable through configuration before updating its runtime"
+            else:
+                row["limitation"] = "Payload missing; use setup/enablement before updating"
         else:
             row["payload"] = "unknown"
             try:

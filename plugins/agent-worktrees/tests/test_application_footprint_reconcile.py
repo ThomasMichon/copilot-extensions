@@ -623,11 +623,41 @@ def test_update_cli_decoupled_application_skips_plugin_acquisition_and_marketpla
     assert update_cli._update_in_plugin_steps(payload_args) == 0
 
     # 2. Mixed runtime + local-checkout payload-only plugin (agent-roles, runtimeScope="none",
-    #    no global installed-plugins copy) succeeds cleanly in --phase preflight and isolated_engine_step.
+    #    no global installed-plugins copy) with nonstandard pluginRoot + declared source resolves
+    #    via load_marketplace()/plugin_dir(), rejects undeclared directories, and passes real
+    #    cmd_update(phase=None, no_manager=True, runtime_sources=packet) validation.
     local_mp = tmp_path / "local-marketplace"
-    (local_mp / "plugins" / "agent-roles").mkdir(parents=True)
-    (local_mp / "plugins" / "agent-roles" / "plugin.json").write_text(
+    (local_mp / ".github" / "plugin").mkdir(parents=True)
+    (local_mp / ".github" / "plugin" / "marketplace.json").write_text(
+        json.dumps({
+            "name": "copilot-extensions",
+            "metadata": {"pluginRoot": "./custom-root"},
+            "plugins": [
+                {"name": "agent-roles", "source": "./extra/agent-roles"},
+                {"name": "agent-worktrees", "source": "./core/agent-worktrees"},
+            ],
+        }),
+        encoding="utf-8",
+    )
+    roles_dir = local_mp / "custom-root" / "extra" / "agent-roles"
+    roles_dir.mkdir(parents=True)
+    (roles_dir / "plugin.json").write_text(
         json.dumps({"name": "agent-roles", "version": "0.6.0", "runtimeScope": "none"}),
+        encoding="utf-8",
+    )
+    aw_checkout_dir = local_mp / "custom-root" / "core" / "agent-worktrees"
+    aw_checkout_dir.mkdir(parents=True)
+    (aw_checkout_dir / "plugin.json").write_text(
+        json.dumps({"name": "agent-worktrees", "version": "1.47.2", "runtimeScope": "universal"}),
+        encoding="utf-8",
+    )
+    (aw_checkout_dir / "scripts").mkdir(parents=True)
+    (aw_checkout_dir / "scripts" / "install.sh").write_text("AGENT_WORKTREES_TARGETED_UPDATE\n", encoding="utf-8")
+    (aw_checkout_dir / "scripts" / "install.ps1").write_text("AGENT_WORKTREES_TARGETED_UPDATE\n", encoding="utf-8")
+    # Undeclared directory under plugins/ghost must NOT be selected by the catalog fallback.
+    (local_mp / "plugins" / "ghost").mkdir(parents=True)
+    (local_mp / "plugins" / "ghost" / "plugin.json").write_text(
+        json.dumps({"name": "ghost", "version": "0.1.0", "runtimeScope": "none"}),
         encoding="utf-8",
     )
     repo = tmp_path / "consumer-repo"
@@ -642,10 +672,35 @@ def test_update_cli_decoupled_application_skips_plugin_acquisition_and_marketpla
     )
     from agent_worktrees import installation_updates, update_runtime
 
+    assert update_runtime_plan._local_checkout_plugin_dir("agent-roles", repo) == roles_dir
+    assert update_runtime_plan._local_checkout_plugin_dir("ghost", repo) is None
+
     roles_target = update_runtime._RegisteredPluginTarget(repo, update_runtime._PluginActivation.ACTIVE, (repo,))
     monkeypatch.setattr(update_cli, "_registered_plugin_targets", lambda: {"agent-roles": roles_target})
 
+    # Checkout-only inventory (no promoted override, no installed-plugins) marks agent-worktrees updatable
+    # so Manager runtime_source_update._targets() can prepare a source packet without a prebuilt packet.
+    monkeypatch.setattr(reconcile, "core_installed_payload_dir", lambda _name: None)
+    monkeypatch.setattr(reconcile, "discover_core_payload_dirs", lambda: ())
+    monkeypatch.setattr(update_runtime, "_registered_plugin_targets", lambda: {"agent-roles": roles_target})
+    monkeypatch.setattr(update_runtime, "_invocation_update_context", lambda: repo)
+    inv = installation_updates.inventory()
+    entries = {row["id"]: row for row in inv["entries"]}
+    assert entries["agent-worktrees"]["installed"] is True
+    assert entries["agent-worktrees"]["updatable"] is True, entries["agent-worktrees"]
+    assert entries["agent-worktrees"]["kind"] == "universal"
+    assert entries["agent-roles"]["installed"] is True
+    assert entries["agent-roles"]["kind"] == "none"
+
+    from worktree_manager import application_footprints, runtime_source_update
+
+    monkeypatch.setattr(application_footprints, "install_footprint", lambda: "new")
+    assert runtime_source_update._targets(inv, ["--no-manager"]) == ["agent-worktrees"]
+
+    # Real CLI entrypoint cmd_update() with valid phase=None, no_manager=True, runtime_sources=packet
+    # passes update_options.validate_auth_flags(), skips plugin acquisition & marketplace auth, and executes.
     seen_plugin_dirs: list[Path] = []
+    executed_steps: list[str] = []
     orig_plan = update_runtime_plan.plan_portfolio
 
     def _capture_plan(pdir: Path, *args: object, **kwargs: object) -> object:
@@ -653,29 +708,18 @@ def test_update_cli_decoupled_application_skips_plugin_acquisition_and_marketpla
         return orig_plan(pdir, *args, **kwargs)  # type: ignore[arg-type]
 
     monkeypatch.setattr(update_runtime_plan, "plan_portfolio", _capture_plan)
-    preflight_args = argparse.Namespace(
-        phase="preflight", runtime_sources=packet, plugin=None, target=None,
-        recreate_venv=False, force=True, skip_modules=None, no_anchor_sync=True,
+    monkeypatch.setattr(
+        update_cli,
+        "_run_engine_installer",
+        lambda argv, pdir, *_a, **_kw: executed_steps.append(str(pdir)) or 0,
     )
-    assert update_cli._update_in_plugin_steps(preflight_args) == 0
-    assert seen_plugin_dirs == [aw_app.payload]
+    from agent_worktrees import update_integration
 
-    # Direct isolated_engine_step accepts canonical PreparedApplication without legacy scripts/install.{sh,ps1}.
-    from agent_worktrees import update_runtime_source
+    monkeypatch.setattr(update_cli, "_update_modules", lambda *_a, **_kw: True)
+    monkeypatch.setattr(update_cli, "_reconcile_registered_runtimes", lambda *_a, **_kw: True)
+    monkeypatch.setattr(update_integration, "finish", lambda *_a, **_kw: True)
+    monkeypatch.setattr(update_cli, "_prune_stale_pivots_after_update", lambda: None)
 
-    aw_source = update_runtime_source.PreparedRuntimeSource(aw_app.payload, aw_app.identity, aw_app)
-    eng = update_runtime_plan.plan_engine(aw_app.payload, "windows", force=True, source=aw_source)
-    iso = installation_updates.isolated_engine_step(eng)
-    assert iso.environment.get("AGENT_WORKTREES_TARGETED_UPDATE") == "1"
-
-    # Legacy footprint still requires scripts/command_binding.py during PreparedRuntimeSource.validate().
-    _set_selector(tmp_path, "legacy")
-    with pytest.raises(ValueError, match="command lifecycle helper"):
-        aw_source.validate("agent-worktrees", aw_app.payload, {})
-    _set_selector(tmp_path, "new")
-
-    # 3. _auth.run_update skips marketplace auth prep (preventing exit 4 on denied marketplace)
-    #    while still preparing anchor auth when anchor sync is enabled.
     calls: list[str] = []
 
     class _FakeSession:
@@ -699,6 +743,36 @@ def test_update_cli_decoupled_application_skips_plugin_acquisition_and_marketpla
         yield _FakeSession()
 
     monkeypatch.setattr(update_auth_context, "session", _fake_session)
+    cli_args = argparse.Namespace(
+        phase=None, no_manager=True, runtime_sources=packet, plugin=None, target=None,
+        recreate_venv=False, force=True, force_runtime=None, skip_modules=None,
+        no_anchor_sync=True, no_prune_pivots=True, inventory=False, auth_report=False,
+        auth_environment=False, auth_cleanup=False, apply_auth_cleanup=None,
+        revert_auth_cleanup=None, request_status=False, recovery_status=False,
+        recover_after_restart=False, recover_for_repair=False,
+    )
+    assert update_cli.cmd_update(cli_args) == 0
+    assert seen_plugin_dirs == [aw_app.payload]
+    assert executed_steps == [str(aw_app.payload)]
+    assert calls == []
+
+    # Direct isolated_engine_step accepts canonical PreparedApplication without legacy scripts/install.{sh,ps1}.
+    from agent_worktrees import update_runtime_source
+
+    aw_source = update_runtime_source.PreparedRuntimeSource(aw_app.payload, aw_app.identity, aw_app)
+    eng = update_runtime_plan.plan_engine(aw_app.payload, "windows", force=True, source=aw_source)
+    iso = installation_updates.isolated_engine_step(eng)
+    assert iso.environment.get("AGENT_WORKTREES_TARGETED_UPDATE") == "1"
+
+    # Legacy footprint still requires scripts/command_binding.py during PreparedRuntimeSource.validate().
+    _set_selector(tmp_path, "legacy")
+    with pytest.raises(ValueError, match="command lifecycle helper"):
+        aw_source.validate("agent-worktrees", aw_app.payload, {})
+    _set_selector(tmp_path, "new")
+
+    # 3. _auth.run_update skips marketplace auth prep (preventing exit 4 on denied marketplace)
+    #    while still preparing anchor auth when anchor sync is enabled.
+    calls.clear()
     full_args = argparse.Namespace(
         phase=None, runtime_sources=packet, plugin=None, target=None,
         no_anchor_sync=False,
