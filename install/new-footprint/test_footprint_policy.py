@@ -190,7 +190,11 @@ def _invoke_with_stub_uv(
     env = {**os.environ, "HOME": str(home), "USERPROFILE": str(home),
            "HARNESS_REPO": "", "KNOWLEDGE_REPO": ""}
     for key in ("GH_TOKEN", "GITHUB_TOKEN", "UV_DEFAULT_INDEX", "UV_INDEX_URL", "PIP_INDEX_URL",
-                "COPILOT_EXTENSIONS_FEED_PROXY", "COPILOT_EXTENSIONS_TOOLCHAIN_CONFIG"):
+                "UV_PYTHON_INSTALL_MIRROR", "UV_INSTALLER_GITHUB_BASE_URL", "npm_config_registry",
+                "NPM_CONFIG_REGISTRY", "UV_CONFIG_FILE", "UV_NO_CONFIG", "UV_INDEX",
+                "UV_EXTRA_INDEX_URL", "UV_FIND_LINKS", "UV_INSECURE_HOST", "UV_NO_INDEX",
+                "PIP_CONFIG_FILE", "PIP_EXTRA_INDEX_URL", "PIP_FIND_LINKS", "PIP_TRUSTED_HOST",
+                "PIP_NO_INDEX", "COPILOT_EXTENSIONS_FEED_PROXY", "COPILOT_EXTENSIONS_TOOLCHAIN_CONFIG"):
         env.pop(key, None)
     for name, value in (extra_env or {}).items():
         if value is None:
@@ -208,8 +212,8 @@ def _invoke_with_stub_uv(
     if host == "bash":
         # Invoke the real file so BASH_SOURCE[0] resolves local driver.py without network git clone.
         stub = (
-            "uv() { printf 'UV_DEFAULT_INDEX=%s\\nPIP_INDEX_URL=%s\\nARGS=%s\\n' "
-            "\"${UV_DEFAULT_INDEX:-}\" \"${PIP_INDEX_URL:-}\" \"$*\"; return 0; }\n"
+            "uv() { printf 'UV_DEFAULT_INDEX=%s\\nPIP_INDEX_URL=%s\\nUV_PYTHON_INSTALL_MIRROR=%s\\nARGS=%s\\n' "
+            "\"${UV_DEFAULT_INDEX:-}\" \"${PIP_INDEX_URL:-}\" \"${UV_PYTHON_INSTALL_MIRROR:-}\" \"$*\"; return 0; }\n"
             "command() { if [[ $1 == -v && $2 == uv ]]; then return 0; fi; builtin command \"$@\"; }\n"
             f"source {str(HERE / 'bootstrap.sh')!r} "
             + " ".join(repr(arg) for arg in extra_args)
@@ -226,32 +230,39 @@ def _invoke_with_stub_uv(
         env["PATH"] = str(bin_dir) + os.pathsep + env.get("PATH", "")
         ps_cmd = (
             "$ErrorActionPreference = 'Stop'; "
+            "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); "
             "function uv { "
             "Write-Output ('UV_DEFAULT_INDEX=' + $env:UV_DEFAULT_INDEX); "
             "Write-Output ('PIP_INDEX_URL=' + $env:PIP_INDEX_URL); "
+            "Write-Output ('UV_PYTHON_INSTALL_MIRROR=' + $env:UV_PYTHON_INSTALL_MIRROR); "
             "Write-Output ('ARGS=' + ($args -join ' ')); "
             "$global:LASTEXITCODE = 0 }; "
             f"& $env:FIXTURE_ENTRY {arg_expr}; "
-            "Write-Output ('AFTER_UV_DEFAULT_INDEX=' + $env:UV_DEFAULT_INDEX)"
+            "Write-Output ('AFTER_UV_DEFAULT_INDEX=' + $env:UV_DEFAULT_INDEX); "
+            "Write-Output ('AFTER_UV_PYTHON_INSTALL_MIRROR=' + $env:UV_PYTHON_INSTALL_MIRROR)"
         )
         args = [exe, "-NoProfile", "-NonInteractive", "-Command", ps_cmd]
         script = ""
-    return subprocess.run(args, input=script, capture_output=True, text=True, cwd=run_cwd, env=env,
+    return subprocess.run(args, input=script, capture_output=True, text=True, encoding="utf-8", cwd=run_cwd, env=env,
                           timeout=30, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
 
 @pytest.mark.parametrize("host", HOSTS)
-@pytest.mark.parametrize("source_kind", ["footprint_json", "registry_yaml", "legacy_yaml"])
+@pytest.mark.parametrize("source_kind", [
+    "footprint_json", "footprint_json_unicode", "registry_yaml", "legacy_yaml", "legacy_yaml_unindented",
+])
 def test_bootstrap_reuses_existing_configured_srcroot(
     tmp_path: Path, host: str, source_kind: str,
 ) -> None:
     import json
 
-    configured = tmp_path / "custom-workspace"
+    dir_name = "d\u00e9veloppement" if source_kind == "footprint_json_unicode" else "custom-workspace"
+    configured = tmp_path / dir_name
     configured.mkdir()
     root = tmp_path / "ce-root"
-    if source_kind == "footprint_json":
+    if source_kind in {"footprint_json", "footprint_json_unicode"}:
         (root / "registry").mkdir(parents=True)
+        # Default json.dumps(..., ensure_ascii=True) writes \u00e9 escapes like first_registration().
         (root / "registry" / "footprint.json").write_text(
             json.dumps({"schema": "copilot-extensions.suite-footprint", "version": 1,
                         "root": str(root), "default_project": "demo", "srcroot": str(configured)}),
@@ -260,10 +271,15 @@ def test_bootstrap_reuses_existing_configured_srcroot(
     elif source_kind == "registry_yaml":
         (root / "registry").mkdir(parents=True)
         (root / "registry" / "config.yaml").write_text(f"srcroot: '{configured}'\n", encoding="utf-8")
-    else:
+    elif source_kind == "legacy_yaml":
         (tmp_path / ".agent-worktrees").mkdir(parents=True)
         (tmp_path / ".agent-worktrees" / "config.yaml").write_text(
             f"source_roots:\n  - \"{configured}\"\n", encoding="utf-8",
+        )
+    else:
+        (tmp_path / ".agent-worktrees").mkdir(parents=True)
+        (tmp_path / ".agent-worktrees" / "config.yaml").write_text(
+            f"source_roots:\n- {configured}\n", encoding="utf-8",
         )
     extra_args = (["--root", str(root)] if host == "bash" else ["-Root", f"'{root}'"])
     result = _invoke_with_stub_uv(host, tmp_path, extra_args=extra_args)
@@ -294,6 +310,13 @@ def test_bootstrap_feed_proxy_validates_propagates_and_rejects_conflicts(tmp_pat
     )
     assert conflict.returncode != 0 and "conflicts with selected package feed proxy" in conflict.stderr
 
+    for alt_key in ("UV_EXTRA_INDEX_URL", "UV_INDEX", "UV_CONFIG_FILE"):
+        rejected = _invoke_with_stub_uv(
+            host, tmp_path, extra_args=ok_args,
+            extra_env={alt_key: "https://other.example.invalid/alt/"},
+        )
+        assert rejected.returncode != 0 and "reconciliation" in rejected.stderr
+
     bad_args = (
         ["--root", str(root), "--feed-proxy", "http://insecure.example.invalid/simple/"]
         if host == "bash"
@@ -312,8 +335,12 @@ def test_bootstrap_local_repo_autodiscovers_toolchain_conf_and_parent_srcroot(
     local_repo = parent_src / "sample-harness"
     (local_repo / ".copilot-extensions").mkdir(parents=True)
     feed = "https://packages.example.invalid/pypi/simple/"
+    mirror = "https://packages.example.invalid/python/"
     tc = local_repo / ".copilot-extensions" / "toolchain.conf"
-    tc.write_text(f"schema=1\npython_index_url={feed}\n", encoding="ascii")
+    tc.write_text(
+        f"schema=1\npython_index_url={feed}\npython_install_mirror={mirror}\n",
+        encoding="ascii",
+    )
 
     extra_args = (
         ["--root", str(root), "--repo", "."]
@@ -324,8 +351,23 @@ def test_bootstrap_local_repo_autodiscovers_toolchain_conf_and_parent_srcroot(
     assert result.returncode == 0, f"stdout={result.stdout!r} stderr={result.stderr!r}"
     assert f"UV_DEFAULT_INDEX={feed}" in result.stdout
     assert f"PIP_INDEX_URL={feed}" in result.stdout
+    assert f"UV_PYTHON_INSTALL_MIRROR={mirror}" in result.stdout
     assert "--toolchain-config" in result.stdout
     assert "toolchain.conf" in result.stdout
+    if host != "bash":
+        assert "AFTER_UV_PYTHON_INSTALL_MIRROR=" in result.stdout and mirror not in result.stdout.split("AFTER_UV_PYTHON_INSTALL_MIRROR=")[-1]
     # When no srcroot is configured, a local checkout outside HOME defaults srcroot to its parent.
     assert "dev-repos" in result.stdout
+
+    # Supplying both --feed-proxy and --toolchain-config forwards both so mirror/npm fields survive.
+    both_args = (
+        ["--root", str(root), "--feed-proxy", feed, "--toolchain-config", str(tc)]
+        if host == "bash"
+        else ["-Root", f"'{root}'", "-FeedProxy", f"'{feed}'", "-ToolchainConfig", f"'{tc}'"]
+    )
+    both = _invoke_with_stub_uv(host, tmp_path, extra_args=both_args)
+    assert both.returncode == 0, f"stdout={both.stdout!r} stderr={both.stderr!r}"
+    assert f"--feed-proxy {feed}" in both.stdout
+    assert "--toolchain-config" in both.stdout
+    assert f"UV_PYTHON_INSTALL_MIRROR={mirror}" in both.stdout
 

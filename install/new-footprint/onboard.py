@@ -77,16 +77,29 @@ def apply_bootstrap_toolchain(
     toolchain_path: str | None, anchor: Path | None = None,
 ) -> bool:
     """Persist feed proxy or toolchain.conf defaults to uv.toml and pip config."""
+    selected = Path(toolchain_path) if toolchain_path else None
+    if selected is None and not feed_proxy and anchor is not None:
+        candidate = anchor / ".copilot-extensions" / "toolchain.conf"
+        if candidate.is_file() or candidate.is_symlink():
+            selected = candidate
+    if feed_proxy and selected is not None:
+        values = toolchain_config.read_configuration(selected)
+        existing_index = values.get("python_index_url")
+        if existing_index and existing_index.rstrip("/") != feed_proxy.rstrip("/"):
+            raise ValueError("Explicit --feed-proxy conflicts with python_index_url in toolchain configuration")
+        values["python_index_url"] = feed_proxy
+        merged = workspace / "merged-toolchain.conf"
+        merged.write_text(
+            "schema=1\n" + "".join(f"{key}={val}\n" for key, val in values.items()),
+            encoding="ascii",
+        )
+        toolchain_config.apply_configuration(merged, root=root)
+        return True
     if feed_proxy:
         generated = workspace / "feed-proxy-toolchain.conf"
         generated.write_text(f"schema=1\npython_index_url={feed_proxy}\n", encoding="ascii")
         toolchain_config.apply_configuration(generated, root=root)
         return True
-    selected = Path(toolchain_path) if toolchain_path else None
-    if selected is None and anchor is not None:
-        candidate = anchor / ".copilot-extensions" / "toolchain.conf"
-        if candidate.is_file() or candidate.is_symlink():
-            selected = candidate
     if selected is not None:
         toolchain_config.apply_configuration(selected, root=root)
         return True

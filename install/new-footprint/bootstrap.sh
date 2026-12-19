@@ -102,7 +102,7 @@ valid_feed_url() {
     [[ ${#url} -le 2048 && $url =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9._~:/+-]*)?$ ]]
 }
 
-read_toolchain_index() {
+read_toolchain_values() {
     local tc_file=$1
     if [[ -L $tc_file || ! -f $tc_file ]]; then
         printf 'Toolchain configuration must be an ordinary file: %s\n' "$tc_file" >&2; exit 2
@@ -112,8 +112,7 @@ read_toolchain_index() {
     if (( size > 16384 )); then
         printf 'Toolchain configuration exceeds 16384 bytes\n' >&2; exit 2
     fi
-    local parsed
-    parsed="$(LC_ALL=C awk '
+    LC_ALL=C awk '
         { if ($0 ~ /[^ -~\t\r]/) exit 1; sub(/\r$/, "") }
         /^[[:space:]]*(#.*)?$/ { next }
         {
@@ -124,12 +123,11 @@ read_toolchain_index() {
             else {
                 if (length(value) > 2048 || value !~ /^https:\/\/[A-Za-z0-9.-]+(:[0-9]+)?(\/[A-Za-z0-9._~:\/+-]*)?$/) exit 1
                 count++
+                print key "=" value
             }
-            if (key == "python_index_url") idx = value
         }
-        END { if (!seen["schema"] || !count) exit 1; if (idx != "") print idx }
-    ' "$tc_file")" || { printf 'Malformed or unsupported toolchain configuration\n' >&2; exit 2; }
-    printf '%s' "$parsed"
+        END { if (!seen["schema"] || !count) exit 1 }
+    ' "$tc_file" || { printf 'Malformed or unsupported toolchain configuration\n' >&2; exit 2; }
 }
 
 read_yaml_srcroot() {
@@ -156,8 +154,8 @@ read_yaml_srcroot() {
             in_list = 1; next
         }
         in_list {
-            if ($0 ~ /^[[:space:]]+-[[:space:]]+/) {
-                val = $0; sub(/^[[:space:]]+-[[:space:]]+/, "", val)
+            if ($0 ~ /^[[:space:]]*-[[:space:]]+/) {
+                val = $0; sub(/^[[:space:]]*-[[:space:]]+/, "", val)
                 gsub(/^[[:space:]"'\'']+|[[:space:]"'\'']+$/, "", val)
                 if (val != "") { print val; exit }
                 in_list = 0
@@ -175,14 +173,59 @@ read_receipt_field() {
     size=$(wc -c < "$receipt")
     (( size <= 65536 )) || return 0
     LC_ALL=C awk -v key="$field" '
+        function hexval(s,   i, c, n, d) {
+            n = 0
+            for (i = 1; i <= length(s); i++) {
+                c = substr(s, i, 1)
+                d = index("0123456789abcdef", tolower(c)) - 1
+                if (d < 0) return -1
+                n = n * 16 + d
+            }
+            return n
+        }
+        function utf8(cp) {
+            if (cp < 128) return sprintf("%c", cp)
+            if (cp < 2048) return sprintf("%c%c", 192 + int(cp / 64), 128 + (cp % 64))
+            if (cp < 65536) return sprintf("%c%c%c", 224 + int(cp / 4096), 128 + (int(cp / 64) % 64), 128 + (cp % 64))
+            return sprintf("%c%c%c%c", 240 + int(cp / 262144), 128 + (int(cp / 4096) % 64), 128 + (int(cp / 64) % 64), 128 + (cp % 64))
+        }
+        function decode_json_string(raw,   i, n, ch, esc, out, cp, low) {
+            out = ""; i = 1; n = length(raw)
+            while (i <= n) {
+                ch = substr(raw, i, 1)
+                if (ch != "\\") { out = out ch; i++; continue }
+                i++
+                if (i > n) break
+                esc = substr(raw, i, 1)
+                if (esc == "\"" || esc == "\\" || esc == "/") { out = out esc; i++ }
+                else if (esc == "b") { out = out "\b"; i++ }
+                else if (esc == "f") { out = out "\f"; i++ }
+                else if (esc == "n") { out = out "\n"; i++ }
+                else if (esc == "r") { out = out "\r"; i++ }
+                else if (esc == "t") { out = out "\t"; i++ }
+                else if (esc == "u" && i + 4 <= n) {
+                    cp = hexval(substr(raw, i + 1, 4))
+                    i += 5
+                    if (cp >= 55296 && cp <= 56319 && substr(raw, i, 2) == "\\u" && i + 5 <= n) {
+                        low = hexval(substr(raw, i + 2, 4))
+                        if (low >= 56320 && low <= 57343) {
+                            cp = 65536 + (cp - 55296) * 1024 + (low - 56320)
+                            i += 6
+                        }
+                    }
+                    if (cp >= 0) out = out utf8(cp)
+                } else { out = out esc; i++ }
+            }
+            return out
+        }
         { buf = buf $0 }
         END {
-            pat = "\"" key "\"[[:space:]]*:[[:space:]]*\"([^\"]|\\\\\")*\""
+            pat = "\"" key "\"[[:space:]]*:[[:space:]]*\"([^\"]|\\\\.)*\""
             if (match(buf, pat)) {
                 val = substr(buf, RSTART, RLENGTH)
                 sub(/^[^:]*:[[:space:]]*"/, "", val)
                 sub(/"$/, "", val)
-                gsub(/\\\\/, "\\", val)
+                val = decode_json_string(val)
                 if (val != "") print val
             }
         }
@@ -279,7 +322,7 @@ else
     fi
 fi
 
-local resolved_feed=""
+local tc_index="" tc_python="" tc_uv="" tc_npm=""
 local effective_toolchain=""
 if ! "$cleanup"; then
     if [[ -n $feed_proxy ]]; then
@@ -287,31 +330,88 @@ if ! "$cleanup"; then
             printf 'Feed proxy must be a plain HTTPS URL without credentials, query strings, or fragments\n' >&2
             exit 2
         fi
-        resolved_feed=$feed_proxy
+        tc_index=$feed_proxy
     fi
+    local tc_lines="" tc_key="" tc_val=""
     if [[ -n $toolchain_config ]]; then
         effective_toolchain=$(expand_path "$toolchain_config")
-        local tc_index
-        tc_index=$(read_toolchain_index "$effective_toolchain")
-        if [[ -n $resolved_feed && -n $tc_index && ${resolved_feed%/} != "${tc_index%/}" ]]; then
-            printf 'Explicit --feed-proxy conflicts with python_index_url in toolchain config\n' >&2
-            exit 2
-        fi
-        [[ -n $resolved_feed || -z $tc_index ]] || resolved_feed=$tc_index
-    elif [[ -z $resolved_feed && -n $repo && -d $repo && ( -e "$repo/.copilot-extensions/toolchain.conf" || -L "$repo/.copilot-extensions/toolchain.conf" ) ]]; then
+        tc_lines=$(read_toolchain_values "$effective_toolchain")
+    elif [[ -z $tc_index && -n $repo && -d $repo && ( -e "$repo/.copilot-extensions/toolchain.conf" || -L "$repo/.copilot-extensions/toolchain.conf" ) ]]; then
         effective_toolchain="$repo/.copilot-extensions/toolchain.conf"
-        resolved_feed=$(read_toolchain_index "$effective_toolchain")
+        tc_lines=$(read_toolchain_values "$effective_toolchain")
     fi
-    if [[ -n $resolved_feed ]]; then
-        local env_key env_val
+    if [[ -n $tc_lines ]]; then
+        while IFS='=' read -r tc_key tc_val; do
+            case "$tc_key" in
+                python_index_url)
+                    if [[ -n $tc_index && ${tc_index%/} != "${tc_val%/}" ]]; then
+                        printf 'Explicit --feed-proxy conflicts with python_index_url in toolchain config\n' >&2
+                        exit 2
+                    fi
+                    tc_index=$tc_val ;;
+                python_install_mirror) tc_python=$tc_val ;;
+                uv_install_mirror) tc_uv=$tc_val ;;
+                npm_registry) tc_npm=$tc_val ;;
+            esac
+        done <<< "$tc_lines"
+    fi
+    local env_key env_val
+    if [[ -n $tc_index || -n $tc_python ]]; then
+        for env_key in UV_CONFIG_FILE UV_NO_CONFIG; do
+            if [[ -n ${!env_key:-} ]]; then
+                printf '%s requires explicit source reconciliation\n' "$env_key" >&2; exit 2
+            fi
+        done
+    fi
+    if [[ -n $tc_index ]]; then
+        case "${PIP_CONFIG_FILE:-}" in
+            nul|NUL|/dev/null) printf 'PIP_CONFIG_FILE disables native configuration\n' >&2; exit 2 ;;
+        esac
+        for env_key in UV_INDEX UV_EXTRA_INDEX_URL UV_FIND_LINKS UV_INSECURE_HOST UV_NO_INDEX \
+            PIP_EXTRA_INDEX_URL PIP_FIND_LINKS PIP_TRUSTED_HOST PIP_NO_INDEX; do
+            if [[ -n ${!env_key:-} ]]; then
+                printf '%s requires explicit source reconciliation\n' "$env_key" >&2; exit 2
+            fi
+        done
         for env_key in UV_DEFAULT_INDEX UV_INDEX_URL PIP_INDEX_URL; do
             env_val=${!env_key:-}
-            if [[ -n $env_val && ${env_val%/} != "${resolved_feed%/}" ]]; then
-                printf '%s conflicts with selected package feed proxy (%s)\n' "$env_key" "$resolved_feed" >&2
+            if [[ -n $env_val && ${env_val%/} != "${tc_index%/}" ]]; then
+                printf '%s conflicts with selected package feed proxy (%s)\n' "$env_key" "$tc_index" >&2
                 exit 2
             fi
         done
-        export UV_DEFAULT_INDEX="$resolved_feed" PIP_INDEX_URL="$resolved_feed"
+        export UV_DEFAULT_INDEX="$tc_index" PIP_INDEX_URL="$tc_index"
+    fi
+    if [[ -n $tc_python ]]; then
+        env_val=${UV_PYTHON_INSTALL_MIRROR:-}
+        if [[ -n $env_val && ${env_val%/} != "${tc_python%/}" ]]; then
+            printf 'UV_PYTHON_INSTALL_MIRROR conflicts with toolchain configuration (%s)\n' "$tc_python" >&2
+            exit 2
+        fi
+        export UV_PYTHON_INSTALL_MIRROR="$tc_python"
+    fi
+    if [[ -n $tc_uv ]]; then
+        for env_key in UV_DOWNLOAD_URL INSTALLER_DOWNLOAD_URL UV_INSTALLER_GHE_BASE_URL; do
+            if [[ -n ${!env_key:-} ]]; then
+                printf '%s requires explicit source reconciliation\n' "$env_key" >&2; exit 2
+            fi
+        done
+        env_val=${UV_INSTALLER_GITHUB_BASE_URL:-}
+        if [[ -n $env_val && ${env_val%/} != "${tc_uv%/}" ]]; then
+            printf 'UV_INSTALLER_GITHUB_BASE_URL conflicts with toolchain configuration (%s)\n' "$tc_uv" >&2
+            exit 2
+        fi
+        export UV_INSTALLER_GITHUB_BASE_URL="$tc_uv"
+    fi
+    if [[ -n $tc_npm ]]; then
+        for env_key in npm_config_registry NPM_CONFIG_REGISTRY; do
+            env_val=${!env_key:-}
+            if [[ -n $env_val && ${env_val%/} != "${tc_npm%/}" ]]; then
+                printf '%s conflicts with toolchain configuration (%s)\n' "$env_key" "$tc_npm" >&2
+                exit 2
+            fi
+        done
+        export npm_config_registry="$tc_npm"
     fi
 fi
 
@@ -319,11 +419,8 @@ local args=(--root "$root" --srcroot "$srcroot")
 [[ -z $repo ]] || args+=(--repo "$repo")
 [[ -z $knowledge ]] || args+=(--knowledge-repo "$knowledge")
 [[ -z $promoted_footprint ]] || args+=(--promoted-footprint "$promoted_footprint")
-if [[ -n $feed_proxy ]]; then
-    args+=(--feed-proxy "$feed_proxy")
-elif [[ -n $effective_toolchain ]]; then
-    args+=(--toolchain-config "$effective_toolchain")
-fi
+[[ -z $feed_proxy ]] || args+=(--feed-proxy "$feed_proxy")
+[[ -z $effective_toolchain ]] || args+=(--toolchain-config "$effective_toolchain")
 if ! "$cleanup"; then
     if "$headless"; then
         export GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never

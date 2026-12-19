@@ -485,14 +485,35 @@ def test_apply_bootstrap_toolchain_persists_feed_proxy_and_anchor_toolchain(
     assert uv_toml.is_file()
     assert f'url = "{feed}"' in uv_toml.read_text(encoding="utf-8")
 
-    # Idempotent when anchor also carries the same toolchain.conf.
+    # Combining feed_proxy and toolchain_path preserves non-index fields (e.g., python_install_mirror).
+    mirror = "https://packages.example.invalid/python/"
     anchor = tmp_path / "anchor"
     (anchor / ".copilot-extensions").mkdir(parents=True)
-    (anchor / ".copilot-extensions" / "toolchain.conf").write_text(
-        f"schema=1\npython_index_url={feed}\n", encoding="ascii",
+    tc_file = anchor / ".copilot-extensions" / "toolchain.conf"
+    tc_file.write_text(
+        f"schema=1\npython_index_url={feed}\npython_install_mirror={mirror}\n",
+        encoding="ascii",
     )
     assert onboard.apply_bootstrap_toolchain(
-        root=root, workspace=workspace, feed_proxy=None, toolchain_path=None, anchor=anchor,
+        root=root, workspace=workspace, feed_proxy=feed, toolchain_path=str(tc_file),
     ) is True
+    assert os.environ["UV_PYTHON_INSTALL_MIRROR"] == mirror
+    assert f"python_install_mirror={mirror}" in retained.read_text(encoding="ascii")
+    assert f'python-install-mirror = "{mirror}"' in uv_toml.read_text(encoding="utf-8")
+
+    # Trial cleanup accepts retained toolchain.conf and its .toolchain.conf.lock sidecar.
+    import json
+    import tempfile
+    import driver
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    trial_root = tmp_path / "ce-bootstrap-trial-toolchain"
+    trial_root.mkdir()
+    (trial_root / ".bootstrap-trial.json").write_text(json.dumps(str(trial_root)), encoding="utf-8")
+    (trial_root / "toolchain.conf").write_text(f"schema=1\npython_index_url={feed}\n", encoding="ascii")
+    (trial_root / ".toolchain.conf.lock").write_bytes(b"")
+    with patch("sys.argv", ["driver", "--root", str(trial_root), "--srcroot", str(tmp_path), "--clear-trial"]):
+        driver.main()
+    assert not trial_root.exists()
 
 

@@ -107,7 +107,7 @@ function Get-YamlConfiguredSrcRoot([string]$Path) {
             continue
         }
         if ($inSourceRoots) {
-            if ($line -cmatch '^\s+-\s+(.+?)\s*$') {
+            if ($line -cmatch '^\s*-\s+(.+?)\s*$') {
                 $candidate = $Matches[1].Trim().Trim('"', "'")
                 if ($candidate) { return $candidate }
                 $inSourceRoots = $false
@@ -124,7 +124,7 @@ function Test-ValidFeedUrl([string]$Url) {
         ($Url -cmatch '^https://[A-Za-z0-9.-]+(?::[0-9]+)?(?:/[A-Za-z0-9._~:/+-]*)?$')
 }
 
-function Read-ToolchainPythonIndex([string]$FilePath) {
+function Read-ToolchainValues([string]$FilePath) {
     try { $attrs = [IO.File]::GetAttributes($FilePath) }
     catch { throw "Toolchain configuration is unavailable: $FilePath" }
     if ($attrs -band ([IO.FileAttributes]::Directory -bor [IO.FileAttributes]::ReparsePoint)) {
@@ -159,7 +159,8 @@ function Read-ToolchainPythonIndex([string]$FilePath) {
     if ($seen['schema'] -cne '1' -or $sourceCount -lt 1) {
         throw 'Toolchain configuration requires schema=1 and at least one source'
     }
-    return $seen['python_index_url']
+    $seen.Remove('schema')
+    return $seen
 }
 
 $headless = [bool]($env:SSH_CONNECTION -or $env:SSH_CLIENT -or $env:SSH_TTY -or
@@ -234,37 +235,92 @@ if (-not $ClearTrial) {
     $SrcRoot = Expand-BootstrapPath $SrcRoot
 }
 
-$resolvedFeedUrl = $null
+$toolchainEnv = @{}
 $effectiveToolchainConfig = $null
 if (-not $ClearTrial) {
+    $tcValues = @{}
     if ($FeedProxy) {
         $FeedProxy = $FeedProxy.Trim()
         if (-not (Test-ValidFeedUrl $FeedProxy)) {
             throw 'FeedProxy must be a plain HTTPS URL without credentials, query strings, or fragments'
         }
-        $resolvedFeedUrl = $FeedProxy
+        $tcValues['python_index_url'] = $FeedProxy
     }
     if ($ToolchainConfig) {
         $effectiveToolchainConfig = Expand-BootstrapPath $ToolchainConfig
-        $tcIndex = Read-ToolchainPythonIndex $effectiveToolchainConfig
-        if ($resolvedFeedUrl -and $tcIndex -and ($resolvedFeedUrl.TrimEnd('/') -cne $tcIndex.TrimEnd('/'))) {
+        $parsedTc = Read-ToolchainValues $effectiveToolchainConfig
+        if ($tcValues['python_index_url'] -and $parsedTc['python_index_url'] -and
+            ($tcValues['python_index_url'].TrimEnd('/') -cne $parsedTc['python_index_url'].TrimEnd('/'))) {
             throw 'Explicit -FeedProxy conflicts with python_index_url in ToolchainConfig'
         }
-        if (-not $resolvedFeedUrl -and $tcIndex) { $resolvedFeedUrl = $tcIndex }
-    } elseif (-not $resolvedFeedUrl -and $Repo -and (Test-Path -LiteralPath $Repo -PathType Container)) {
+        foreach ($k in $parsedTc.Keys) {
+            if (-not $tcValues.ContainsKey($k)) { $tcValues[$k] = $parsedTc[$k] }
+        }
+    } elseif (-not $tcValues.Count -and $Repo -and (Test-Path -LiteralPath $Repo -PathType Container)) {
         $repoToolchain = Join-Path (Join-Path $Repo '.copilot-extensions') 'toolchain.conf'
         if ([IO.File]::Exists($repoToolchain) -or (Test-Path -LiteralPath $repoToolchain)) {
             $effectiveToolchainConfig = $repoToolchain
-            $resolvedFeedUrl = Read-ToolchainPythonIndex $effectiveToolchainConfig
+            $tcValues = Read-ToolchainValues $effectiveToolchainConfig
         }
     }
-    if ($resolvedFeedUrl) {
-        foreach ($envKey in @('UV_DEFAULT_INDEX', 'UV_INDEX_URL', 'PIP_INDEX_URL')) {
-            $existingIndex = [Environment]::GetEnvironmentVariable($envKey)
-            if ($existingIndex -and ($existingIndex.TrimEnd('/') -cne $resolvedFeedUrl.TrimEnd('/'))) {
-                throw "$envKey conflicts with selected package feed proxy ($resolvedFeedUrl)"
+    if ($tcValues.ContainsKey('python_index_url') -or $tcValues.ContainsKey('python_install_mirror')) {
+        foreach ($envKey in @('UV_CONFIG_FILE', 'UV_NO_CONFIG')) {
+            if ([Environment]::GetEnvironmentVariable($envKey)) {
+                throw "$envKey requires explicit source reconciliation"
             }
         }
+    }
+    if ($tcValues.ContainsKey('python_index_url')) {
+        $idx = $tcValues['python_index_url']
+        $pipCfg = [Environment]::GetEnvironmentVariable('PIP_CONFIG_FILE')
+        if ($pipCfg -and ($pipCfg.ToLowerInvariant() -in @('nul', '/dev/null'))) {
+            throw 'PIP_CONFIG_FILE disables native configuration'
+        }
+        foreach ($envKey in @('UV_INDEX', 'UV_EXTRA_INDEX_URL', 'UV_FIND_LINKS', 'UV_INSECURE_HOST',
+            'UV_NO_INDEX', 'PIP_EXTRA_INDEX_URL', 'PIP_FIND_LINKS', 'PIP_TRUSTED_HOST', 'PIP_NO_INDEX')) {
+            if ([Environment]::GetEnvironmentVariable($envKey)) {
+                throw "$envKey requires explicit source reconciliation"
+            }
+        }
+        foreach ($envKey in @('UV_DEFAULT_INDEX', 'UV_INDEX_URL', 'PIP_INDEX_URL')) {
+            $existingIndex = [Environment]::GetEnvironmentVariable($envKey)
+            if ($existingIndex -and ($existingIndex.TrimEnd('/') -cne $idx.TrimEnd('/'))) {
+                throw "$envKey conflicts with selected package feed proxy ($idx)"
+            }
+        }
+        $toolchainEnv['UV_DEFAULT_INDEX'] = $idx
+        $toolchainEnv['PIP_INDEX_URL'] = $idx
+    }
+    if ($tcValues.ContainsKey('python_install_mirror')) {
+        $mirror = $tcValues['python_install_mirror']
+        $existingMirror = [Environment]::GetEnvironmentVariable('UV_PYTHON_INSTALL_MIRROR')
+        if ($existingMirror -and ($existingMirror.TrimEnd('/') -cne $mirror.TrimEnd('/'))) {
+            throw "UV_PYTHON_INSTALL_MIRROR conflicts with toolchain configuration ($mirror)"
+        }
+        $toolchainEnv['UV_PYTHON_INSTALL_MIRROR'] = $mirror
+    }
+    if ($tcValues.ContainsKey('uv_install_mirror')) {
+        $uvMirror = $tcValues['uv_install_mirror']
+        foreach ($envKey in @('UV_DOWNLOAD_URL', 'INSTALLER_DOWNLOAD_URL', 'UV_INSTALLER_GHE_BASE_URL')) {
+            if ([Environment]::GetEnvironmentVariable($envKey)) {
+                throw "$envKey requires explicit source reconciliation"
+            }
+        }
+        $existingUvMirror = [Environment]::GetEnvironmentVariable('UV_INSTALLER_GITHUB_BASE_URL')
+        if ($existingUvMirror -and ($existingUvMirror.TrimEnd('/') -cne $uvMirror.TrimEnd('/'))) {
+            throw "UV_INSTALLER_GITHUB_BASE_URL conflicts with toolchain configuration ($uvMirror)"
+        }
+        $toolchainEnv['UV_INSTALLER_GITHUB_BASE_URL'] = $uvMirror
+    }
+    if ($tcValues.ContainsKey('npm_registry')) {
+        $npmReg = $tcValues['npm_registry']
+        foreach ($envKey in @('npm_config_registry', 'NPM_CONFIG_REGISTRY')) {
+            $existingNpm = [Environment]::GetEnvironmentVariable($envKey)
+            if ($existingNpm -and ($existingNpm.TrimEnd('/') -cne $npmReg.TrimEnd('/'))) {
+                throw "$envKey conflicts with toolchain configuration ($npmReg)"
+            }
+        }
+        $toolchainEnv['npm_config_registry'] = $npmReg
     }
 }
 
@@ -273,7 +329,7 @@ if ($Repo) { $argsForDriver += @('--repo', $Repo) }
 if ($KnowledgeRepo) { $argsForDriver += @('--knowledge-repo', $KnowledgeRepo) }
 if ($PromotedFootprint) { $argsForDriver += @('--promoted-footprint', $PromotedFootprint) }
 if ($FeedProxy) { $argsForDriver += @('--feed-proxy', $FeedProxy) }
-elseif ($effectiveToolchainConfig) { $argsForDriver += @('--toolchain-config', $effectiveToolchainConfig) }
+if ($effectiveToolchainConfig) { $argsForDriver += @('--toolchain-config', $effectiveToolchainConfig) }
 if ($Stage) { $argsForDriver += '--stage' }
 if ($ClearTrial) { $argsForDriver += '--clear-trial' }
 $temporary = $null
@@ -285,11 +341,9 @@ try {
         $savedAuthEnvironment[$key] = [Environment]::GetEnvironmentVariable($key)
         Remove-Item -LiteralPath "Env:$key" -ErrorAction SilentlyContinue
     }
-    if ($resolvedFeedUrl) {
-        foreach ($key in @('UV_DEFAULT_INDEX', 'PIP_INDEX_URL')) {
-            $savedAuthEnvironment[$key] = [Environment]::GetEnvironmentVariable($key)
-            [Environment]::SetEnvironmentVariable($key, $resolvedFeedUrl)
-        }
+    foreach ($key in $toolchainEnv.Keys) {
+        $savedAuthEnvironment[$key] = [Environment]::GetEnvironmentVariable($key)
+        [Environment]::SetEnvironmentVariable($key, $toolchainEnv[$key])
     }
     if (-not $ClearTrial) {
         $provided = $env:GH_TOKEN -or $env:GITHUB_TOKEN

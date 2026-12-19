@@ -42,7 +42,7 @@ def main() -> None:
             parser.error("not a bootstrap-owned temporary trial")
         if (root / "apps").exists():
             parser.error("installed applications require owner-mediated retirement")
-        if set(p.name for p in root.iterdir()) - {marker.name, "registry", "toolchain.conf"}:
+        if set(p.name for p in root.iterdir()) - {marker.name, "registry", "toolchain.conf", ".toolchain.conf.lock"}:
             parser.error("unexpected trial contents")
         shutil.rmtree(root)
         return
