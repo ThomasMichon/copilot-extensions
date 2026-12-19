@@ -130,12 +130,34 @@ def _selected_runtime_version(root: Path) -> str | None:
     return value or None
 
 
+def _active_route_mtime(root: Path) -> float | None:
+    try:
+        return (routing_dir(root) / "active.json").stat().st_mtime
+    except OSError:
+        return None
+
+
+def _cutover_in_progress(root: Path) -> bool:
+    path = _cutover_lock_path(root)
+    if not path.exists():
+        return False
+    try:
+        with open(path, "a+b") as handle:
+            if _try_lock_file_once(handle):
+                _unlock_file(handle)
+                return False
+            return True
+    except OSError:
+        return False
+
+
 def is_superseded(
     root: Path | None,
     my_pid: int,
     my_generation: int | None,
     *,
     my_version: str | None = None,
+    started_at: float | None = None,
 ) -> bool:
     resolved_root = root if root is not None else default_root()
     table = routing.read_table(routing_dir(resolved_root))
@@ -145,14 +167,26 @@ def is_superseded(
         return False
     generation_advanced = my_generation is not None and endpoint.generation > my_generation
     selected = _selected_runtime_version(resolved_root) if my_version is not None else None
-    # Version-only retirement requires on-disk displacement evidence (current-version
-    # moved to endpoint.version and off my_version) so an incoming passive candidate
-    # waiting for delayed publication does not retire against the outgoing incumbent.
+    # Version-only retirement requires on-disk displacement evidence:
+    # 1. current-version moved to endpoint.version and off my_version;
+    # 2. for an unpromoted passive daemon (my_generation is None), no cutover
+    #    lock is actively held AND active.json was written at/after this daemon
+    #    started (distinguishing an incoming passive candidate spawned during
+    #    bootstrap activation from a displaced passive daemon).
+    passive_displaced = True
+    if my_generation is None:
+        if _cutover_in_progress(resolved_root):
+            passive_displaced = False
+        elif started_at is not None:
+            route_mtime = _active_route_mtime(resolved_root)
+            if route_mtime is None or route_mtime < started_at:
+                passive_displaced = False
     version_replaced = (
         my_version is not None
         and bool(endpoint.version)
         and endpoint.version != my_version
         and selected == endpoint.version
+        and passive_displaced
     )
     if not (generation_advanced or version_replaced):
         return False

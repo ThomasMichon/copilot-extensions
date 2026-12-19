@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import sys
+import time
 from typing import Any
 
 import pytest
@@ -96,6 +97,8 @@ def test_self_retirement_detects_supersession_after_generation_reset_or_unobserv
         old_slot.mkdir(parents=True)
         monkeypatch.setattr(sys, "prefix", str(old_slot))
         runtime = mux_daemon.MuxDaemonRuntime(tmp_path / "registry.json", root=tmp_path, passive=True)
+        # Re-publish active.json after the old passive daemon started to model displacement.
+        runtime._started_at_wall = time.time() - 5.0
         assert runtime._self_retire_generation is None
         runtime.sync_self_retire(resident=False)
         assert not runtime.retire_requested
@@ -108,7 +111,8 @@ def test_self_retirement_detects_supersession_after_generation_reset_or_unobserv
 def test_incoming_passive_candidate_does_not_retire_while_publication_is_delayed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """An incoming passive daemon whose slot is selected must survive delayed publication."""
+    """An incoming passive candidate must survive delayed publication even while incumbent marker is still selected."""
+    import os
     from test_mux_daemon_cutover_helper import _FakeMuxDaemon
 
     token = cutover.load_or_create_control_token(tmp_path)
@@ -116,11 +120,14 @@ def test_incoming_passive_candidate_does_not_retire_while_publication_is_delayed
     try:
         incumbent.start(cutover.pick_free_port())
         assert incumbent.port is not None
-        # Healthy incumbent still owns active.json while current-version selects incoming 0.20.1-dev1.
+        # Healthy incumbent owns active.json AND current-version still names incumbent (bootstrap activation order).
         cutover.publish_route(
             incumbent.port, root=tmp_path, pid=incumbent.pid, version="0.19.0-dev1",
         )
-        (tmp_path / "current-version").write_text("0.20.1-dev1\n", encoding="utf-8")
+        active_file = cutover.routing_dir(tmp_path) / "active.json"
+        earlier = time.time() - 10.0
+        os.utime(active_file, (earlier, earlier))
+        (tmp_path / "current-version").write_text("0.19.0-dev1\n", encoding="utf-8")
 
         new_slot = tmp_path / "versions" / "0.20.1-dev1"
         new_slot.mkdir(parents=True)
@@ -128,9 +135,11 @@ def test_incoming_passive_candidate_does_not_retire_while_publication_is_delayed
         candidate = mux_daemon.MuxDaemonRuntime(tmp_path / "registry.json", root=tmp_path, passive=True)
         assert candidate._self_retire_generation is None
 
-        # Even if publication is delayed beyond two self-retirement checks, candidate stays alive.
+        # Even if publication is delayed beyond two checks while incumbent is still selected, candidate survives.
         for _ in range(5):
-            assert cutover.is_superseded(tmp_path, 202, None, my_version="0.20.1-dev1") is False
+            assert cutover.is_superseded(
+                tmp_path, 202, None, my_version="0.20.1-dev1", started_at=candidate._started_at_wall,
+            ) is False
             candidate.sync_self_retire(resident=False)
             assert not candidate.retire_requested
     finally:

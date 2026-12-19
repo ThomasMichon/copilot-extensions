@@ -571,6 +571,7 @@ class MuxDaemonRuntime:
         listen_port: int | None = None,
     ) -> None:
         self.server: CoalescingServer | None = None
+        self._started_at_wall: float = time.time()
         self._lifecycle_lock = threading.RLock()
         self._handler_lifetime: MuxHandlerLifetime | None = None
         self.registry = MuxMappingRegistry(registry_path_)
@@ -770,6 +771,7 @@ class MuxDaemonRuntime:
         superseded = mux_daemon_cutover.is_superseded(
             self.root, os.getpid(), self._self_retire_generation,
             my_version=route_version(),
+            started_at=getattr(self, "_started_at_wall", None),
         )
         if superseded:
             self._self_retire_confirms += 1
