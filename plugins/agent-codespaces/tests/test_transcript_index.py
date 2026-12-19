@@ -1343,3 +1343,38 @@ async def test_s4b_round2_review_regressions_fair_rotation_overflow_watermark_em
     grow_parsed = tm.parse_indexed_output(grow_out)
     assert len(grow_parsed.chunks) == 1
     assert grow_parsed.chunks[0][2] == 8 and grow_parsed.chunks[0][4] == b'{"a":1}\n'
+
+    #     (f) Transient os.replace failure in save_fenced leaves cached generation unchanged;
+    #         legacy offsets() reconciles append-before-catalog crash without iterdir().
+    flaky_store = ti.TranscriptIndexStore(tmp_path / "flaky-save")
+    flaky_cat, _ = flaky_store.load_or_rebuild("cs-f")
+    assert flaky_store.save_fenced(flaky_cat, expected_generation=0) is True
+    assert flaky_cat.catalog_generation == 1
+    real_replace = os.replace
+
+    def boom_replace(src: object, dst: object) -> None:
+        raise OSError("transient disk error")
+
+    monkeypatch.setattr(os, "replace", boom_replace)
+    try:
+        flaky_store.save_fenced(flaky_cat, expected_generation=1)
+        raise AssertionError("expected OSError")
+    except OSError:
+        pass
+    monkeypatch.setattr(os, "replace", real_replace)
+    assert flaky_cat.catalog_generation == 1
+    assert flaky_store.save_fenced(flaky_cat, expected_generation=1) is True
+    assert flaky_cat.catalog_generation == 2
+
+    leg_root = tmp_path / "legacy-rec"
+    leg_mirror = tm.TranscriptMirror(root=leg_root)
+    a1_b64 = base64.b64encode(b'{"a":1}\n').decode()
+    assert leg_mirror.apply("cs-l", f"{tm._HEAD}{SID} 0 8 0\n{a1_b64}\n") == {SID: ["events.jsonl"]}
+    # Simulate crash appending 8 more bytes locally without updating catalog.json.
+    leg_ev = leg_root / "cs-l" / "session-state" / SID / "events.jsonl"
+    with open(leg_ev, "ab") as leg_fh:
+        leg_fh.write(b'{"b":2}\n')
+    assert leg_mirror.offsets("cs-l") == {SID: 16}
+    c3_b64 = base64.b64encode(b'{"c":3}\n').decode()
+    assert leg_mirror.apply("cs-l", f"{tm._HEAD}{SID} 16 24 0\n{c3_b64}\n") == {SID: ["events.jsonl"]}
+    assert leg_ev.read_bytes() == b'{"a":1}\n{"b":2}\n{"c":3}\n'

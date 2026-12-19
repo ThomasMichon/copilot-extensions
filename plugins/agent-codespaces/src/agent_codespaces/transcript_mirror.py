@@ -162,11 +162,18 @@ class TranscriptMirror:
         if self._index.has_catalog(codespace):
             catalog, rebuilt = self._index.load_or_rebuild(codespace, account=self._account)
             if not rebuilt:
-                return {
-                    sid: cur.committed_offset
-                    for sid, cur in catalog.entries.items()
-                    if cur.mirrored and (cur.committed_offset > 0 or self._session_dir(codespace, sid).is_dir())
-                }
+                exp_gen = catalog.catalog_generation
+                reconciled = False
+                result: dict[str, int] = {}
+                for sid, cur in catalog.entries.items():
+                    if cur.mirrored:
+                        if not self._index.validate_local_cursor(codespace, cur):
+                            reconciled = True
+                        if cur.committed_offset > 0 or self._session_dir(codespace, sid).is_dir():
+                            result[sid] = cur.committed_offset
+                if reconciled:
+                    self._index.save_fenced(catalog, expected_generation=exp_gen)
+                return result
         base = self._root / codespace / "session-state"
         if not base.is_dir():
             return {}
@@ -706,42 +713,6 @@ class TranscriptMirror:
             await owner_native_call(self.prune_if_clean, codespace)
         return result
 
-    def _reconcile_owed_snapshot(
-        self, codespace: str, catalog: VenueCatalog | None = None,
-    ) -> tuple[VenueCatalog | None, bool]:
-        """Normalize every local ``events.jsonl`` in an owed (``.dirty``) mirror before publishing.
-
-        Runs only when pre-existing push debt is present (for example after a crash
-        leaving a torn trailing record in an unselected or unindexed session); clean
-        steady-state passes never enumerate ``<codespace>/session-state``.
-        """
-        base = self._root / codespace / "session-state"
-        if not base.is_dir():
-            return catalog, False
-        rebuilt = False
-        if catalog is None:
-            catalog, rebuilt = self._index.load_or_rebuild(codespace, account=self._account)
-        reconciled = rebuilt
-        for child in base.iterdir():
-            if not _SID.match(child.name):
-                continue
-            events = child / "events.jsonl"
-            if not events.is_file():
-                continue
-            cur = catalog.entries.get(child.name)
-            if cur is None:
-                cur = MirrorCursor(
-                    sid=child.name,
-                    mirrored=False,
-                    workspace_mirrored=(child / "workspace.yaml").is_file(),
-                    state="active",
-                )
-                catalog.entries[child.name] = cur
-                reconciled = True
-            if not self._index.validate_local_cursor(codespace, cur):
-                reconciled = True
-        return catalog, reconciled
-
     async def _push_dirty(self, codespace: str) -> dict[str, Any]:
         dirty = self._root / f"{codespace}.dirty"
         if not dirty.exists():
@@ -933,7 +904,9 @@ class TranscriptMirror:
             if catalog is None or expected_gen is None:
                 catalog, _rb = self._index.load_or_rebuild(codespace, account=self._account)
                 expected_gen = catalog.catalog_generation
-            catalog, owed_reconciled = self._reconcile_owed_snapshot(codespace, catalog)
+            catalog, owed_reconciled = self._index.reconcile_owed_snapshot(
+                codespace, catalog, account=self._account,
+            )
             if owed_reconciled and catalog is not None and expected_gen is not None:
                 if not self._index.save_fenced(catalog, expected_generation=expected_gen):
                     return {"ok": False, "changed": 0, "detail": "catalog generation conflict"}

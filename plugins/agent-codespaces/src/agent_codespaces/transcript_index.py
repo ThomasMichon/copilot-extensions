@@ -578,23 +578,15 @@ class TranscriptIndexStore:
         )
 
     def rebuild_from_mirror(
-        self,
-        codespace: str,
-        *,
-        account: str = "",
-        remote_root: str = "~/.copilot/session-state",
-        prior_generation: int | None = None,
+        self, codespace: str, *, account: str = "",
+        remote_root: str = "~/.copilot/session-state", prior_generation: int | None = None,
     ) -> VenueCatalog:
         """Bounded recovery rebuild from local mirror files without touching debt or mirror data."""
         expected_key = self.source_key(codespace, account=account, remote_root=remote_root)
         catalog = VenueCatalog(
-            codespace=codespace,
-            source_key=expected_key,
-            account=account,
-            remote_root=remote_root,
+            codespace=codespace, source_key=expected_key, account=account, remote_root=remote_root,
             catalog_generation=prior_generation if prior_generation is not None else 0,
-            source_generation=1,
-            initialized=False,
+            source_generation=1, initialized=False,
         )
         # Drop any unverified pending partial files left behind when catalog was lost/corrupt.
         pdir = self.pending_dir(codespace)
@@ -614,22 +606,12 @@ class TranscriptIndexStore:
                 st = events.stat()
                 anc_off, anc_b64, head_b64 = compute_file_anchors(events)
                 cursor = MirrorCursor(
-                    sid=child.name,
-                    remote=FileIncarnation(size=st.st_size),
-                    committed_offset=st.st_size,
-                    read_offset=st.st_size,
-                    pending_bytes=0,
-                    continuity_anchor_offset=anc_off,
-                    continuity_anchor_b64=anc_b64,
-                    head_anchor_b64=head_b64,
-                    local_size=st.st_size,
-                    local_ino=st.st_ino,
-                    local_mtime_ns=st.st_mtime_ns,
-                    mirrored=True,
-                    workspace_mirrored=(child / "workspace.yaml").is_file(),
-                    state="quiet",
-                    idle_polls=0,
-                    discovery_generation=1,
+                    sid=child.name, remote=FileIncarnation(size=st.st_size),
+                    committed_offset=st.st_size, read_offset=st.st_size, pending_bytes=0,
+                    continuity_anchor_offset=anc_off, continuity_anchor_b64=anc_b64, head_anchor_b64=head_b64,
+                    local_size=st.st_size, local_ino=st.st_ino, local_mtime_ns=st.st_mtime_ns,
+                    mirrored=True, workspace_mirrored=(child / "workspace.yaml").is_file(),
+                    state="quiet", idle_polls=0, discovery_generation=1,
                 )
                 rebuilt_items.append((st.st_mtime_ns, child.name, cursor))
 
@@ -665,19 +647,26 @@ class TranscriptIndexStore:
                 on_disk_gen,
             )
             return False
-        catalog.catalog_generation = expected_generation + 1
+        next_gen = expected_generation + 1
         target = self.catalog_path(catalog.codespace)
         target.parent.mkdir(parents=True, exist_ok=True)
         tmp = target.parent / f".catalog.{os.getpid()}.{threading.get_ident()}.tmp"
-        payload = json.dumps(catalog.to_dict(), separators=(",", ":"), sort_keys=True)
-        with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(payload)
-            fh.flush()
-            try:
-                os.fsync(fh.fileno())
-            except OSError:
-                pass
-        os.replace(tmp, target)
+        doc = catalog.to_dict()
+        doc["catalog_generation"] = next_gen
+        payload = json.dumps(doc, separators=(",", ":"), sort_keys=True)
+        try:
+            with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(payload)
+                fh.flush()
+                try:
+                    os.fsync(fh.fileno())
+                except OSError:
+                    pass
+            os.replace(tmp, target)
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            raise
+        catalog.catalog_generation = next_gen
         try:
             st = target.stat()
             self._cache[(catalog.codespace, catalog.source_key)] = (st.st_mtime_ns, st.st_size, catalog)
@@ -729,6 +718,41 @@ class TranscriptIndexStore:
         target = self.index_dir(codespace)
         if target.exists():
             shutil.rmtree(target, ignore_errors=True)
+
+    def reconcile_owed_snapshot(
+        self,
+        codespace: str,
+        catalog: VenueCatalog | None = None,
+        *,
+        account: str = "",
+    ) -> tuple[VenueCatalog | None, bool]:
+        """Normalize every local ``events.jsonl`` in an owed (``.dirty``) mirror before publishing."""
+        base = self._root / codespace / "session-state"
+        if not base.is_dir():
+            return catalog, False
+        rebuilt = False
+        if catalog is None:
+            catalog, rebuilt = self.load_or_rebuild(codespace, account=account)
+        reconciled = rebuilt
+        for child in base.iterdir():
+            if not _SID.match(child.name):
+                continue
+            events = child / "events.jsonl"
+            if not events.is_file():
+                continue
+            cur = catalog.entries.get(child.name)
+            if cur is None:
+                cur = MirrorCursor(
+                    sid=child.name,
+                    mirrored=False,
+                    workspace_mirrored=(child / "workspace.yaml").is_file(),
+                    state="active",
+                )
+                catalog.entries[child.name] = cur
+                reconciled = True
+            if not self.validate_local_cursor(codespace, cur):
+                reconciled = True
+        return catalog, reconciled
 
     def validate_local_cursor(self, codespace: str, cursor: MirrorCursor) -> bool:
         """Validate ONE session's local mirror + pending files in O(1).
