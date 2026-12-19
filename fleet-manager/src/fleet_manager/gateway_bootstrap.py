@@ -402,7 +402,7 @@ def init_gateway_bundle(
         raise PlanError("gateway bundle already exists in output_dir (pass --force to overwrite)")
 
     now_ts = int(time.time()) if now_epoch is None else int(now_epoch)
-    now_utc = datetime.datetime.fromtimestamp(now_ts, tz=datetime.UTC)
+    now_utc = datetime.datetime.fromtimestamp(now_ts, tz=datetime.timezone.utc)  # noqa: UP017
     trust_valid_until = now_ts + trust_days * 86400
 
     ca_key_pem, ca_cert_pem, server_key_pem, server_cert_pem = _generate_pki(
