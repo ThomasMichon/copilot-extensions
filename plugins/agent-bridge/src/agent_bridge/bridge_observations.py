@@ -251,9 +251,9 @@ def cached_local_worktrees(
     cached = cache.get_all()
     metadata = cache._refresh.metadata(sampled_at=sampled_at)
     groups = {
-        name: [entry.to_dict() for entry in entries if entry.machine == host]
+        name: [entry.to_dict() for entry in entries if entry.machine.casefold() == host.casefold()]
         for name, entries in cached.items()
-        if name in expected or any(entry.machine == host for entry in entries)
+        if name in expected or any(entry.machine.casefold() == host.casefold() for entry in entries)
     }
     legacy_names = expected | set(groups) | inventory_only
     observations = {
@@ -272,7 +272,10 @@ def cached_local_worktrees(
         for name in sorted(legacy_names | visible)
     }
     authoritative = [observations[name] for name in expected]
-    mismatch = any(entry.machine != host for name in expected for entry in cached.get(name, []))
+    mismatch = any(
+        entry.machine.casefold() != host.casefold()
+        for name in expected for entry in cached.get(name, [])
+    )
     catalog_available = not getattr(resolver, "repository_inventory_unavailable", False)
     complete = (
         catalog_available
@@ -281,7 +284,8 @@ def cached_local_worktrees(
     )
     fresh = all(item.get("freshness") == "fresh" for item in authoritative)
     inventory_mismatch = any(
-        entry.machine != host for name in inventory_only for entry in cached.get(name, [])
+        entry.machine.casefold() != host.casefold()
+        for name in inventory_only for entry in cached.get(name, [])
     )
     legacy_complete = complete and not inventory_mismatch and all(
         observations[name].get("freshness") == "fresh"

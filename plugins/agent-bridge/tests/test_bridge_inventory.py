@@ -938,3 +938,65 @@ async def test_machine_filter_uses_local_owner_evidence_not_the_observing_daemon
     selected = (await inventory(request, project="demo", machine="host-a"))["bridges"]
     assert len(selected) == int(local_managed)
     assert item == original
+
+
+def test_windows_mixed_case_machine_joins_worktree_live_and_session_host_unambiguously() -> None:
+    """Case differences in Windows machine names never split a live worktree into 409 duplicates."""
+    from agent_bridge.bridge_inventory import select_bridge
+
+    targets = [
+        {
+            "kind": "worktree",
+            "handle": "wt-win-1",
+            "project": "demo",
+            "sources": ["worktrees"],
+            "worktree": {
+                "id": "wt-win-1",
+                "machine": "win-host-a",
+                "path": r"C:\Users\dev\repo.worktrees\wt-win-1",
+                "title": "Fix Windows inventory",
+                "last_session_id": "sid-win-1",
+                "live_session_ids": ["sid-win-1"],
+                "session_count": 1,
+            },
+        },
+        {
+            "kind": "live",
+            "handle": "sid-win-1",
+            "sources": ["extension"],
+            "registration": {
+                "session_id": "sid-win-1",
+                "worktree_id": "wt-win-1",
+                "repo": "demo",
+                "machine": "WIN-HOST-A",
+                "cwd": r"c:\users\dev\repo.worktrees\wt-win-1",
+                "status": "live",
+            },
+        },
+        {
+            "kind": "session_host",
+            "handle": "sid-win-1",
+            "sources": ["daemon-instance"],
+            "registration": {
+                "session_id": "sid-win-1",
+                "instance_id": "inst-win-1",
+                "machine": "Win-Host-A",
+                "cwd": r"C:\Users\dev\repo.worktrees\wt-win-1",
+                "boundary": "local",
+                "liveness": "observed",
+                "controller": "original_owner",
+            },
+        },
+    ]
+    report = project_bridges(targets, sources())
+    assert len(report["bridges"]) == 1
+    row = report["bridges"][0]
+    assert row["worktree_id"] == "wt-win-1"
+    assert row["title"] == "Fix Windows inventory"
+    assert row["control"] == "registered"
+    assert set(row["sources"]) == {"worktrees", "extension", "daemon-instance"}
+    assert select_bridge(report, "wt-win-1")["bridge"]["session_id"] == "sid-win-1"
+    assert select_bridge(report, "sid-win-1")["bridge"]["worktree_id"] == "wt-win-1"
+    filtered = project_bridges(targets, sources(), machine="WIN-HOST-A")
+    assert len(filtered["bridges"]) == 1
+    assert filtered["bridges"][0]["worktree_id"] == "wt-win-1"
