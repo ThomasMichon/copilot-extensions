@@ -19,8 +19,8 @@ SID3 = "11111111-2222-3333-4444-555555555555"
 def test_published_catch_up_latency_bounds() -> None:
     # Default 10,000 catalog, B=250, 120s => 40 pages * 120s = 4800s.
     assert ti.max_discovery_cycle_seconds() == 4800.0
-    # Default 10,000 catalog, Q=50, 120s => 200 batches * 120s = 24000s.
-    assert ti.max_quiet_verify_cycle_seconds() == 24000.0
+    # Default 10,000 catalog, Q=30, 120s => 334 batches * 120s = 40080s.
+    assert ti.max_quiet_verify_cycle_seconds() == 40080.0
     assert ti.max_discovery_cycle_seconds(1000, page_size=250, interval_seconds=60.0) == 240.0
     assert ti.max_quiet_verify_cycle_seconds(0) == 0.0
 
@@ -958,6 +958,7 @@ async def test_s4b_round2_review_regressions_fair_rotation_overflow_watermark_em
         entries=big_entries,
     )
     cap_plan, _ = big_store.select_probe_plan("cs-cap", big_cat, now=500.0, chunk=4 * 1024 * 1024)
+    assert len(cap_plan.quiet_batch_sids) == ti.DEFAULT_QUIET_VERIFY_BATCH_SIZE
     wrapped_cmd = wrap_login_shell(tm.indexed_remote_script(cap_plan))
     assert len(wrapped_cmd) < 30_000
 
@@ -1027,3 +1028,88 @@ async def test_s4b_round2_review_regressions_fair_rotation_overflow_watermark_em
     sched_now[0] = 1120.0
     _, plan_due, _ = m_sched.build_plan("cs-s")
     assert plan_due.discover_page is True
+
+    # 7. Round-4 regressions:
+    #    (a) Same-size middle-only overwrite (head 32B & tail 64B identical) resets & replaces.
+    home_r4 = tmp_path / "home-r4"
+    state_r4 = home_r4 / ".copilot" / "session-state"
+    (state_r4 / SID).mkdir(parents=True)
+    ev_r4 = state_r4 / SID / "events.jsonl"
+    mid_head = b'{"h":"' + b"H" * 30 + b'"}\n'
+    mid_tail = b'{"t":"' + b"T" * 64 + b'"}\n'
+    ev_r4.write_bytes(mid_head + b'{"m":"OLD_MID"}\n' + mid_tail)
+    mgr_r4 = _RealBashMgr(home_r4)
+
+    async def opener_r4(_cs: str) -> _RealBashMgr:
+        return mgr_r4
+
+    m_r4 = tm.TranscriptMirror(
+        open_manager=opener_r4, push=ok_push, root=tmp_path / "mirror-r4",
+        discovery_interval_seconds=600.0, quiet_verify_interval_seconds=600.0,
+        clock=lambda: now[0],
+    )
+    local_r4 = tmp_path / "mirror-r4" / "cs-r4" / "session-state" / SID / "events.jsonl"
+    assert (await m_r4("cs-r4"))["changed"] == 1
+    assert local_r4.read_bytes() == mid_head + b'{"m":"OLD_MID"}\n' + mid_tail
+    import os
+
+    with open(ev_r4, "r+b") as rw_r4:
+        rw_r4.seek(len(mid_head))
+        rw_r4.write(b'{"m":"NEW_MID"}\n')
+    st_r4 = ev_r4.stat()
+    os.utime(ev_r4, ns=(st_r4.st_atime_ns + 5_000_000_000, st_r4.st_mtime_ns + 5_000_000_000))
+    now[0] += 5.0
+    assert (await m_r4("cs-r4"))["changed"] == 1
+    assert local_r4.read_bytes() == mid_head + b'{"m":"NEW_MID"}\n' + mid_tail
+
+    #    (b) Short-first-record overflow (chunk=8, max_pending_bytes=10, 72B line) advances
+    #        cleanly to the newline without false head-anchor reset cycling.
+    home_sf = tmp_path / "home-sf"
+    state_sf = home_sf / ".copilot" / "session-state"
+    (state_sf / SID).mkdir(parents=True)
+    ev_sf = state_sf / SID / "events.jsonl"
+    ev_sf.write_bytes(b'{"x":"' + b"A" * 63 + b'"}\n' + b'{"ok":1}\n')
+    mgr_sf = _RealBashMgr(home_sf)
+
+    async def opener_sf(_cs: str) -> _RealBashMgr:
+        return mgr_sf
+
+    m_sf = tm.TranscriptMirror(
+        open_manager=opener_sf, push=ok_push, root=tmp_path / "mirror-sf",
+        chunk=8, max_pending_bytes=10,
+        discovery_interval_seconds=600.0, quiet_verify_interval_seconds=600.0,
+        clock=lambda: now[0],
+    )
+    local_sf = tmp_path / "mirror-sf" / "cs-sf" / "session-state" / SID / "events.jsonl"
+    for _ in range(14):
+        now[0] += 5.0
+        await m_sf("cs-sf")
+        if local_sf.is_file() and local_sf.read_bytes() == b'{"ok":1}\n':
+            break
+    assert local_sf.read_bytes() == b'{"ok":1}\n'
+
+    #    (c) Failed tail read during reset omits completion marker & preserves local mirror/debt.
+    import subprocess
+    import sys
+
+    fail_bin = tmp_path / "fail-tail"
+    fail_bin.mkdir()
+    (fail_bin / "tail").write_bytes(b"#!/bin/sh\nexit 1\n")
+    (fail_bin / "tail").chmod(0o755)
+    bash = _git_bash()
+    assert bash is not None
+    fail_posix = (
+        f"/{str(fail_bin.resolve())[0].lower()}{str(fail_bin.resolve())[2:].replace(chr(92), '/')}"
+        if sys.platform == "win32"
+        else str(fail_bin)
+    )
+    ev_r4.write_bytes(b'{"shrunk":1}\n')
+    _, p_fail, _ = m_r4.build_plan("cs-r4")
+    sc_fail = f'export PATH="{fail_posix}:$PATH"\n{tm.indexed_remote_script(p_fail)}'
+    proc_fail = subprocess.run(
+        [bash, "-s"], input=sc_fail, capture_output=True, text=True,
+        env={**os.environ, "HOME": str(home_r4)}, check=False,
+    )
+    assert proc_fail.returncode != 0
+    assert tm._DONE not in proc_fail.stdout
+    assert tm.parse_indexed_output(proc_fail.stdout).chunks == []

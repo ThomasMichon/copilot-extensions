@@ -19,9 +19,10 @@ For a venue with up to ``SUPPORTED_CATALOG_SIZE`` (10,000) sessions:
   10,000 entries; 1 poll when ``N <= B`` or when a producer catalog signal is
   present).
 * Quiet historical sessions are verified in a rotating ring of
-  ``quiet_verify_batch_size`` (default ``Q = 50``) entries whenever quiet
-  verification is due (default every ``120s``), guaranteeing bounded catch-up
-  for historical sessions that append again within
+  ``quiet_verify_batch_size`` (default ``Q = 30``) entries whenever quiet
+  verification is due (default every ``120s``), with a reserved wire budget
+  independent of active sessions, guaranteeing bounded catch-up for historical
+  sessions that append again within
   ``ceil(N / Q) * quiet_verify_interval_seconds``.
 """
 
@@ -59,7 +60,7 @@ DEFAULT_DISCOVERY_PAGE_SIZE = 250
 #: Default interval (seconds) between due compatibility discovery pages.
 DEFAULT_DISCOVERY_INTERVAL_SECONDS = 120.0
 #: Default rotating quiet-session verification batch size (Q).
-DEFAULT_QUIET_VERIFY_BATCH_SIZE = 50
+DEFAULT_QUIET_VERIFY_BATCH_SIZE = 30
 #: Default interval (seconds) between due quiet-session verification batches.
 DEFAULT_QUIET_VERIFY_INTERVAL_SECONDS = 120.0
 #: Consecutive unchanged polls before an idle active session (with no pending bytes
@@ -68,10 +69,12 @@ DEFAULT_RETIRE_AFTER_IDLE_POLLS = 3
 #: Maximum active targets embedded into a single remote probe invocation so
 #: command-line size stays well below POSIX/Windows argv limits even after a
 #: large catalog rebuild.
-MAX_ACTIVE_TARGETS_PER_PROBE = 40
-#: Hard byte ceiling on embedded target rows so the full wrapped SSH command
-#: stays safely under Windows's 32,767-character CreateProcess limit.
-MAX_TARGET_PAYLOAD_BYTES = 16_000
+MAX_ACTIVE_TARGETS_PER_PROBE = 25
+#: Separate wire-byte budgets for active and quiet target rows so active load
+#: never starves guaranteed quiet-verification throughput while the full wrapped
+#: SSH command stays safely under Windows's 32,767-character CreateProcess limit.
+MAX_ACTIVE_PAYLOAD_BYTES = 8_000
+MAX_QUIET_PAYLOAD_BYTES = 10_000
 
 _SID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{7,63}$")
 _CODESPACE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,127}$")
@@ -823,8 +826,12 @@ class TranscriptIndexStore:
         reconciled = False
         targets: list[RemoteProbeTarget] = []
         included_quiet: list[str] = []
-        used_bytes = 0
-        for is_active, sid_list in ((True, active_sids), (False, quiet_batch)):
+        for is_active, sid_list, byte_budget in (
+            (True, active_sids, MAX_ACTIVE_PAYLOAD_BYTES),
+            (False, quiet_batch, MAX_QUIET_PAYLOAD_BYTES),
+        ):
+            used_bytes = 0
+            group_count = 0
             for sid in sid_list:
                 cursor = catalog.entries[sid]
                 if not self.validate_local_cursor(codespace, cursor):
@@ -834,11 +841,12 @@ class TranscriptIndexStore:
                     if cursor.continuity_anchor_b64 and cursor.read_offset > cursor.continuity_anchor_offset
                     else 0
                 )
-                head_len = (
-                    min(HEAD_ANCHOR_BYTES, cursor.read_offset)
-                    if cursor.head_anchor_b64 and cursor.read_offset > 0
-                    else 0
-                )
+                head_len = 0
+                if cursor.head_anchor_b64 and cursor.read_offset > 0:
+                    try:
+                        head_len = min(len(base64.b64decode(cursor.head_anchor_b64)), cursor.read_offset)
+                    except ValueError:
+                        head_len = 0
                 lim = max(1, int(limits_map.get(sid, chunk)))
                 target = RemoteProbeTarget(
                     sid=sid,
@@ -866,9 +874,10 @@ class TranscriptIndexStore:
                     + len(target.head_b64)
                     + 64
                 )
-                if targets and used_bytes + est_bytes > MAX_TARGET_PAYLOAD_BYTES:
+                if group_count > 0 and used_bytes + est_bytes > byte_budget:
                     break
                 used_bytes += est_bytes
+                group_count += 1
                 targets.append(target)
                 if not is_active:
                     included_quiet.append(sid)
