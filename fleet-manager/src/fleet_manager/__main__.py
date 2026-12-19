@@ -273,6 +273,78 @@ def main(argv: Sequence[str] | None = None) -> int:
     enroll_cmd.add_argument("--no-wait", action="store_true")
     enroll_cmd.add_argument("--max-polls", type=int, default=30)
     enroll_cmd.add_argument("--dry-run", action="store_true")
+    komodo_rec = commands.add_parser(
+        "komodo-reconcile",
+        help="Poll signed suite-oci-* releases, verify Ed25519 + lock, and converge live Komodo Core deployments",
+    )
+    komodo_rec.add_argument("--pubkeys", type=Path, required=True)
+    komodo_rec.add_argument("--state-file", type=Path, required=True)
+    komodo_rec.add_argument("--history-file", type=Path)
+    komodo_rec.add_argument(
+        "--releases-url",
+        default="https://api.github.com/repos/ThomasMichon/copilot-extensions/releases?per_page=100",
+    )
+    komodo_rec.add_argument("--tag-prefix", default="suite-oci-")
+    komodo_rec.add_argument("--komodo-url", default="http://127.0.0.1:9120")
+    komodo_rec.add_argument("--admin-username-secret", default="fleet-komodo-admin-username")
+    komodo_rec.add_argument("--admin-password-secret", default="fleet-komodo-admin-password")
+    komodo_rec.add_argument("--admin-username-file", type=Path)
+    komodo_rec.add_argument("--admin-password-file", type=Path)
+    komodo_rec.add_argument(
+        "--service-map",
+        action="append",
+        help="Repeatable service_ref=deployment_name mapping (defaults to standard 4-service topology)",
+    )
+    komodo_rec.add_argument("--dry-run", action="store_true")
+    timer_cmd = commands.add_parser(
+        "render-reconcile-timer",
+        help="Deterministically render rootless systemd fleet-reconcile.{service,timer} units",
+    )
+    timer_cmd.add_argument("--fleet-manager-bin", required=True)
+    timer_cmd.add_argument("--pubkeys-path", required=True)
+    timer_cmd.add_argument("--state-path", required=True)
+    timer_cmd.add_argument("--history-path", required=True)
+    timer_cmd.add_argument("--komodo-url", default="http://127.0.0.1:9120")
+    timer_cmd.add_argument(
+        "--releases-url",
+        default="https://api.github.com/repos/ThomasMichon/copilot-extensions/releases?per_page=100",
+    )
+    timer_cmd.add_argument("--tag-prefix", default="suite-oci-")
+    timer_cmd.add_argument("--on-boot-sec", default="2m")
+    timer_cmd.add_argument("--on-unit-active-sec", default="5m")
+    timer_cmd.add_argument("--randomized-delay-sec", default="15s")
+    timer_cmd.add_argument("--admin-username-secret", default="fleet-komodo-admin-username")
+    timer_cmd.add_argument("--admin-password-secret", default="fleet-komodo-admin-password")
+    timer_cmd.add_argument("--service-map", action="append")
+    timer_cmd.add_argument("--unit-name", default="fleet-reconcile")
+    timer_cmd.add_argument("--output-dir", type=Path)
+    vtf_cmd = commands.add_parser(
+        "vault-token-fetch",
+        help="Acquire one short-lived forge credential via Gateway machine-key-v1 /token-fetch",
+    )
+    vtf_cmd.add_argument("--origin", default="https://fleet-gateway:8443")
+    vtf_cmd.add_argument("--prefix", default="/api/v1/vault")
+    vtf_cmd.add_argument("--ca-file", type=Path)
+    vtf_cmd.add_argument("--key-file", type=Path, required=True)
+    vtf_cmd.add_argument("--principal", required=True)
+    vtf_cmd.add_argument("--resource", required=True)
+    vtf_cmd.add_argument("--recipient")
+    vtf_cmd.add_argument("--source", required=True)
+    vtf_cmd.add_argument("--account", required=True)
+    vtf_cmd.add_argument("--capability-file", type=Path, required=True)
+    vtf_cmd.add_argument("--installation-id", required=True)
+    vtf_cmd.add_argument("--repository", required=True)
+    vtf_cmd.add_argument("--host", default="github.com")
+    vtf_cmd.add_argument("--action", default="get-github-token")
+    vtf_cmd.add_argument("--provider", default="github")
+    vtf_cmd.add_argument("--api-base")
+    vtf_cmd.add_argument("--permission", default="observe")
+    vtf_cmd.add_argument("--authentication", default="bearer")
+    vtf_cmd.add_argument("--azure-resource")
+    vtf_cmd.add_argument("--azure-tenant")
+    vtf_cmd.add_argument("--connect-host")
+    vtf_cmd.add_argument("--connect-port", type=int)
+    vtf_cmd.add_argument("--timeout", type=float, default=15.0)
     inspection = commands.add_parser("inspect", help="Inspect explicit release snapshots; never probe or install")
     inspection.add_argument("--release", type=Path, required=True)
     inspection.add_argument("--observation", type=Path, help="Explicit installation observation; absent means unknown")
@@ -477,6 +549,48 @@ def main(argv: Sequence[str] | None = None) -> int:
         from .gateway_ssh import role_cli as gateway_role_cli
 
         return gateway_role_cli.run_cli(args)
+    if args.command == "vault-token-fetch":
+        from .vault_token_fetch import (
+            VaultTokenFetchRequest,
+            fetch_vault_forge_credential,
+            format_forge_credential_json,
+        )
+
+        try:
+            if sys.stdout.isatty():
+                raise PlanError("captured-output-required")
+            cred = fetch_vault_forge_credential(
+                VaultTokenFetchRequest(
+                    origin=args.origin,
+                    prefix=args.prefix,
+                    ca_file=args.ca_file,
+                    key_file=args.key_file,
+                    principal=args.principal,
+                    resource=args.resource,
+                    recipient=args.recipient,
+                    source=args.source,
+                    account=args.account,
+                    capability_file=args.capability_file,
+                    installation_id=args.installation_id,
+                    repository=args.repository,
+                    host=args.host,
+                    action=args.action,
+                    provider=args.provider,
+                    api_base=args.api_base,
+                    permission=args.permission,
+                    authentication=args.authentication,
+                    azure_resource=args.azure_resource,
+                    azure_tenant=args.azure_tenant,
+                    connect_host=args.connect_host,
+                    connect_port=args.connect_port,
+                    timeout=args.timeout,
+                )
+            )
+            print(format_forge_credential_json(cred))
+        except PlanError as exc:
+            print(f"fleet-manager: {exc}", file=sys.stderr)
+            return 1
+        return 0
     if args.command == "credential":
         from .gateway_contract import ForgeScope, GatewayError, encode, parse, require
 
@@ -878,6 +992,70 @@ def main(argv: Sequence[str] | None = None) -> int:
                 max_polls=args.max_polls,
                 dry_run=args.dry_run,
             )
+        elif args.command == "komodo-reconcile":
+            from .komodo_live_reconcile import (
+                parse_service_map,
+                read_secret_file,
+                reconcile_komodo_live,
+            )
+
+            admin_user = (
+                read_secret_file(args.admin_username_file, "admin_username")
+                if args.admin_username_file is not None
+                else None
+            )
+            admin_pass = (
+                read_secret_file(args.admin_password_file, "admin_password")
+                if args.admin_password_file is not None
+                else None
+            )
+            result = reconcile_komodo_live(
+                pubkeys_path=args.pubkeys,
+                state_path=args.state_file,
+                history_path=args.history_file,
+                releases_url=args.releases_url,
+                tag_prefix=args.tag_prefix,
+                komodo_url=args.komodo_url,
+                service_map=parse_service_map(args.service_map),
+                admin_username=admin_user,
+                admin_password=admin_pass,
+                admin_username_secret=args.admin_username_secret,
+                admin_password_secret=args.admin_password_secret,
+                dry_run=args.dry_run,
+            )
+        elif args.command == "render-reconcile-timer":
+            from .komodo_live_reconcile import (
+                ReconcileTimerSpec,
+                parse_service_map,
+                render_reconcile_timer_units,
+                write_reconcile_timer_units,
+            )
+
+            timer_spec = ReconcileTimerSpec(
+                fleet_manager_bin=args.fleet_manager_bin,
+                pubkeys_path=args.pubkeys_path,
+                state_path=args.state_path,
+                history_path=args.history_path,
+                komodo_url=args.komodo_url,
+                releases_url=args.releases_url,
+                tag_prefix=args.tag_prefix,
+                on_boot_sec=args.on_boot_sec,
+                on_unit_active_sec=args.on_unit_active_sec,
+                randomized_delay_sec=args.randomized_delay_sec,
+                admin_username_secret=args.admin_username_secret,
+                admin_password_secret=args.admin_password_secret,
+                service_map=parse_service_map(args.service_map),
+                unit_name=args.unit_name,
+            )
+            if args.output_dir is not None:
+                result = write_reconcile_timer_units(timer_spec, args.output_dir)
+            else:
+                result = {
+                    "schema": "fleet-manager.reconcile-timer-units",
+                    "version": 1,
+                    "unit_name": timer_spec.unit_name,
+                    "units": render_reconcile_timer_units(timer_spec),
+                }
         elif args.command == "design":
             from .loadouts import design_loadout
 
@@ -913,6 +1091,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         "init-gateway",
         "render-worker-periphery",
         "enroll-komodo-server",
+        "komodo-reconcile",
+        "render-reconcile-timer",
     ):
         return 0
     if args.command == "admit-manifest":

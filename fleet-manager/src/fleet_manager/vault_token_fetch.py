@@ -1,0 +1,421 @@
+"""Native Gateway machine-key-v1 Vault token fetch CLI helper.
+
+Eliminates ad-hoc container ``fetch_token.py`` scripts by exposing a
+fail-closed, stdlib + ``cryptography``/``joserfc`` client right inside
+``fleet-manager`` (already installed in every suite container image).
+
+Flow:
+1. ``GET <origin>/_fleet/machine-challenge`` over TLS >= 1.2 (supporting
+   optional loopback ``connect_host``/``connect_port`` while preserving
+   canonical SNI and ``Host`` header).
+2. Sign ``POST <prefix>/token-fetch`` with the container's P-256 key via
+   :func:`fleet_manager.machine_identity.make_machine_proof`.
+3. Validate the response and emit ``fleet-manager.forge-credential`` v1 JSON
+   to a captured pipe (refusing interactive TTY stdout).
+"""
+
+from __future__ import annotations
+
+import http.client
+import os
+import re
+import socket
+import ssl
+import stat
+import time
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+from .gateway_contract import ForgeScope, GatewayError, encode
+from .gateway_vault_available import NORMAL_FETCH_CONTRACT
+from .machine_identity import PROFILE as MACHINE_PROFILE
+from .machine_identity import machine_headers, make_machine_proof
+from .planning import PlanError, canonical, decode
+
+GITHUB_API_BASE = "https://api.github.com"
+
+FORGE_CREDENTIAL_SCHEMA = "fleet-manager.forge-credential"
+FORGE_CREDENTIAL_VERSION = 1
+DEFAULT_VAULT_PREFIX = "/api/v1/vault"
+DEFAULT_TIMEOUT_SECONDS = 15.0
+MAX_TIMEOUT_SECONDS = 60.0
+DEFAULT_TOKEN_TTL_SECONDS = 300
+_MAX_RESPONSE_BYTES = 65536
+_PREFIX_RE = re.compile(r"^/[A-Za-z0-9._~/-]{1,255}\Z")
+_PRINTABLE_TOKEN_RE = re.compile(r"^[\x21-\x7e]{1,2048}\Z")
+_NONCE_RE = re.compile(r"^[A-Za-z0-9_-]{43}\Z")
+_ALLOWED_ACTIONS = frozenset({"get-github-token", "get-azure-token"})
+
+ExchangeFn = Callable[[str, str, str, Mapping[str, str], bytes], tuple[int, bytes]]
+
+
+def _validate_https_origin(value: str) -> str:
+    if not isinstance(value, str) or not value.startswith("https://") or len(value) > 512:
+        raise PlanError("gateway origin must be a canonical https:// origin")
+    if any(ord(ch) < 33 or ord(ch) > 126 or ch in "?#\\/" and ch != "/" for ch in value):
+        raise PlanError("gateway origin contains unsupported characters")
+    parsed = urlsplit(value)
+    if (
+        parsed.scheme != "https"
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.path != ""
+        or parsed.query != ""
+        or parsed.fragment != ""
+        or parsed.netloc != parsed.netloc.lower()
+    ):
+        raise PlanError("gateway origin must be a canonical https:// origin without path or query")
+    return value
+
+
+def _validate_prefix(value: str) -> str:
+    if (
+        not isinstance(value, str)
+        or not _PREFIX_RE.fullmatch(value)
+        or "//" in value
+        or any(part in (".", "..") for part in value.split("/"))
+    ):
+        raise PlanError("vault path prefix must be a normalized URL prefix")
+    return value.rstrip("/")
+
+
+def _validate_token_str(value: str, label: str, *, min_len: int = 1, max_len: int = 2048) -> str:
+    if (
+        not isinstance(value, str)
+        or not min_len <= len(value) <= max_len
+        or not _PRINTABLE_TOKEN_RE.fullmatch(value)
+    ):
+        raise PlanError(f"invalid {label}")
+    return value
+
+
+def _read_ordinary_file(
+    path: Path,
+    *,
+    label: str,
+    limit: int = 16384,
+    require_owner_private: bool = False,
+) -> bytes:
+    try:
+        info = path.lstat()
+    except OSError:
+        raise PlanError(f"{label} file could not be read") from None
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise PlanError(f"{label} must be an ordinary regular file")
+    if require_owner_private and hasattr(os, "getuid"):
+        if info.st_uid != os.getuid():
+            raise PlanError(f"{label} owner does not match current user")
+        if stat.S_IMODE(info.st_mode) & 0o077:
+            raise PlanError(f"{label} permissions must be owner-private (0600)")
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        raise PlanError(f"{label} file could not be read") from None
+    if not raw or len(raw) > limit:
+        raise PlanError(f"{label} file size is invalid")
+    return raw
+
+
+class _LoopbackSNIHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPS connection supporting loopback tunnel override with canonical SNI."""
+
+    def __init__(
+        self,
+        gateway_host: str,
+        gateway_port: int,
+        *,
+        context: ssl.SSLContext,
+        timeout: float,
+        connect_host: str | None = None,
+        connect_port: int | None = None,
+    ) -> None:
+        super().__init__(gateway_host, gateway_port, timeout=timeout, context=context)
+        self._tls_context = context
+        self._connect_host = connect_host
+        self._connect_port = connect_port
+
+    def connect(self) -> None:
+        if self._connect_host is None and self._connect_port is None:
+            super().connect()
+            return
+        target_host = self._connect_host or self.host
+        target_port = self._connect_port or self.port
+        raw_sock = socket.create_connection((target_host, target_port), self.timeout)
+        try:
+            self.sock = self._tls_context.wrap_socket(raw_sock, server_hostname=self.host)
+        except BaseException:
+            raw_sock.close()
+            raise
+
+
+def _https_exchange(
+    gateway_origin: str,
+    method: str,
+    path: str,
+    headers: Mapping[str, str],
+    body: bytes,
+    *,
+    ca_file: Path | None,
+    connect_host: str | None,
+    connect_port: int | None,
+    timeout: float,
+) -> tuple[int, bytes]:
+    parsed = urlsplit(gateway_origin)
+    assert parsed.hostname is not None
+    port = parsed.port if parsed.port is not None else 443
+    ca_str: str | None = None
+    if ca_file is not None:
+        _read_ordinary_file(ca_file, label="gateway CA", limit=1024 * 1024)
+        ca_str = str(ca_file)
+    context = ssl.create_default_context(cafile=ca_str)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    conn = _LoopbackSNIHTTPSConnection(
+        parsed.hostname,
+        port,
+        context=context,
+        timeout=timeout,
+        connect_host=connect_host,
+        connect_port=connect_port,
+    )
+    try:
+        req_headers = {"Host": parsed.netloc, **dict(headers)}
+        conn.request(method, path, body=body if body else None, headers=req_headers)
+        resp = conn.getresponse()
+        raw = resp.read(_MAX_RESPONSE_BYTES + 1)
+        if len(raw) > _MAX_RESPONSE_BYTES:
+            raise PlanError("gateway response exceeded bounded byte limit")
+        return int(resp.status), raw
+    except PlanError:
+        raise
+    except (OSError, http.client.HTTPException, ssl.SSLError):
+        raise PlanError("gateway TLS/HTTP exchange failed") from None
+    finally:
+        conn.close()
+
+
+def _load_p256_jwk(key_file: Path) -> Any:
+    try:
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from joserfc.jwk import ECKey
+    except ImportError as exc:
+        raise PlanError("vault-token-fetch requires the auth/service-gateway extra") from exc
+    key_bytes = _read_ordinary_file(key_file, label="machine proof key", require_owner_private=True)
+    try:
+        loaded = serialization.load_pem_private_key(key_bytes, password=None)
+    except (ValueError, TypeError):
+        raise PlanError("machine proof key could not be decoded as PEM") from None
+    if not isinstance(loaded, ec.EllipticCurvePrivateKey) or not isinstance(
+        loaded.curve, ec.SECP256R1
+    ):
+        raise PlanError("machine proof key must be an EC P-256 private key")
+    return ECKey.import_key(loaded)
+
+
+@dataclass(frozen=True)
+class VaultTokenFetchRequest:
+    """Typed parameters for one machine-key-v1 Gateway Vault token acquisition."""
+
+    origin: str
+    principal: str
+    resource: str
+    key_file: Path
+    source: str
+    account: str
+    capability_file: Path
+    installation_id: str
+    repository: str
+    prefix: str = DEFAULT_VAULT_PREFIX
+    ca_file: Path | None = None
+    recipient: str | None = None
+    host: str = "github.com"
+    action: str = "get-github-token"
+    provider: str = "github"
+    api_base: str | None = None
+    permission: str = "observe"
+    authentication: str = "bearer"
+    azure_resource: str | None = None
+    azure_tenant: str | None = None
+    connect_host: str | None = None
+    connect_port: int | None = None
+    timeout: float = DEFAULT_TIMEOUT_SECONDS
+
+
+def fetch_vault_forge_credential(
+    request: VaultTokenFetchRequest,
+    *,
+    exchange: ExchangeFn | None = None,
+    now_fn: Callable[[], int] | None = None,
+) -> dict[str, Any]:
+    """Acquire one short-lived forge credential via Gateway ``POST <prefix>/token-fetch``."""
+    gateway_origin = _validate_https_origin(request.origin)
+    prefix = _validate_prefix(request.prefix)
+    principal = _validate_token_str(request.principal, "principal", max_len=128)
+    resource = _validate_token_str(request.resource, "resource", max_len=128)
+    recipient = _validate_token_str(
+        request.recipient or principal, "recipient", max_len=128
+    )
+    source = _validate_token_str(request.source, "source", max_len=128)
+    account = _validate_token_str(request.account, "account", max_len=128)
+    host = _validate_token_str(request.host, "host", max_len=256)
+    installation_id = _validate_token_str(request.installation_id, "installation_id", max_len=128)
+    if request.action not in _ALLOWED_ACTIONS:
+        raise PlanError("unsupported vault token action")
+    if not (0 < request.timeout <= MAX_TIMEOUT_SECONDS):
+        raise PlanError("timeout must be between 0 and 60 seconds")
+    if request.connect_host is not None and request.connect_host not in (
+        "127.0.0.1",
+        "localhost",
+        "::1",
+    ):
+        raise PlanError("connect_host override is permitted only for loopback")
+    if request.connect_port is not None and not (1 <= request.connect_port <= 65535):
+        raise PlanError("connect_port must be in 1..65535")
+
+    effective_api_base = request.api_base
+    if effective_api_base is None:
+        if request.provider == "github":
+            effective_api_base = GITHUB_API_BASE
+        else:
+            raise PlanError(f"--api-base is required for provider {request.provider}")
+    try:
+        scope = ForgeScope.load(
+            {
+                "provider": request.provider,
+                "api_base": effective_api_base,
+                "repository": request.repository,
+                "permission": request.permission,
+                "authentication": request.authentication,
+            }
+        )
+    except GatewayError as exc:
+        raise PlanError(f"invalid forge scope: {exc}") from None
+
+    cap_raw = _read_ordinary_file(
+        request.capability_file, label="vault capability", limit=4096, require_owner_private=True
+    )
+    try:
+        capability = cap_raw.decode("ascii").strip()
+    except UnicodeError:
+        raise PlanError("vault capability file must be ASCII") from None
+    _validate_token_str(capability, "capability", min_len=32, max_len=2048)
+
+    jwk_key = _load_p256_jwk(request.key_file)
+
+    def _do_exchange(
+        orig: str, method: str, path: str, hdrs: Mapping[str, str], body: bytes
+    ) -> tuple[int, bytes]:
+        if exchange is not None:
+            return exchange(orig, method, path, hdrs, body)
+        return _https_exchange(
+            orig,
+            method,
+            path,
+            hdrs,
+            body,
+            ca_file=request.ca_file,
+            connect_host=request.connect_host,
+            connect_port=request.connect_port,
+            timeout=request.timeout,
+        )
+
+    ch_status, ch_raw = _do_exchange(
+        gateway_origin,
+        "GET",
+        "/_fleet/machine-challenge",
+        {"Accept": "application/json"},
+        b"",
+    )
+    if ch_status != 200:
+        raise PlanError(f"gateway machine-challenge failed with HTTP {ch_status}")
+    challenge = decode(ch_raw)
+    if not isinstance(challenge, dict):
+        raise PlanError("gateway machine-challenge response must be a JSON object")
+    profile = challenge.get("profile")
+    if profile is not None and profile != MACHINE_PROFILE:
+        raise PlanError("unsupported gateway machine-challenge profile")
+    nonce = challenge.get("nonce")
+    if not isinstance(nonce, str) or not _NONCE_RE.fullmatch(nonce):
+        raise PlanError("gateway machine-challenge returned invalid nonce")
+
+    payload_dict: dict[str, Any] = {
+        "source": source,
+        "account": account,
+        "recipient": recipient,
+        "host": host,
+        "action": request.action,
+        "capability": capability,
+        "fetch_contract": NORMAL_FETCH_CONTRACT,
+        "installationId": installation_id,
+    }
+    if request.action == "get-azure-token":
+        if not request.azure_resource or not request.azure_tenant:
+            raise PlanError("get-azure-token requires --azure-resource and --azure-tenant")
+        payload_dict["resource"] = _validate_token_str(request.azure_resource, "azure_resource")
+        payload_dict["tenant"] = _validate_token_str(request.azure_tenant, "azure_tenant")
+    payload = canonical(payload_dict)
+
+    target_path = f"{prefix}/token-fetch"
+    clock = (lambda: int(time.time())) if now_fn is None else now_fn
+    now = int(clock())
+    proof = make_machine_proof(
+        jwk_key,
+        principal=principal,
+        audience=gateway_origin,
+        kind="caller",
+        resource=resource,
+        method="POST",
+        target_uri=gateway_origin + target_path,
+        nonce=nonce,
+        body=payload,
+        now=now,
+    )
+    headers = {
+        **machine_headers(principal, proof),
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "X-Agent-Index-Installation-Id": installation_id,
+    }
+
+    fetch_status, fetch_raw = _do_exchange(
+        gateway_origin,
+        "POST",
+        target_path,
+        headers,
+        payload,
+    )
+    if fetch_status != 200:
+        raise PlanError(f"gateway vault token-fetch failed with HTTP {fetch_status}")
+    doc = decode(fetch_raw)
+    if not isinstance(doc, dict):
+        raise PlanError("gateway vault token-fetch returned non-object payload")
+    token = doc.get("token") if "token" in doc else doc.get("value")
+    if not isinstance(token, str) or not 0 < len(token) <= 16384 or any(
+        not 33 <= ord(ch) < 127 for ch in token
+    ):
+        raise PlanError("gateway vault token-fetch response missing valid token")
+
+    raw_exp = doc.get("expires_at")
+    if raw_exp is None:
+        raw_exp = doc.get("token_expires_at")
+    if type(raw_exp) is int and now < raw_exp < 10**12:
+        expires_at = raw_exp
+    else:
+        expires_at = now + DEFAULT_TOKEN_TTL_SECONDS
+
+    return {
+        "schema": FORGE_CREDENTIAL_SCHEMA,
+        "version": FORGE_CREDENTIAL_VERSION,
+        "token": token,
+        "expires_at": expires_at,
+        "forge": scope.to_dict(),
+    }
+
+
+def format_forge_credential_json(credential: Mapping[str, Any]) -> str:
+    """Serialize a validated forge credential document to compact JSON."""
+    return encode(dict(credential)).decode("utf-8")

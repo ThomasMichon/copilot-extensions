@@ -1,0 +1,388 @@
+"""Unit tests for native live Komodo reconciler and systemd timer renderer."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from fleet_manager.__main__ import main
+from fleet_manager.komodo_live_reconcile import (
+    DEFAULT_SERVICE_MAP,
+    LiveKomodoClient,
+    ReconcileTimerSpec,
+    parse_service_map,
+    reconcile_komodo_live,
+    render_reconcile_timer_units,
+    write_reconcile_timer_units,
+)
+from fleet_manager.loadout_templates import SERVICE_REF_TO_TEMPLATE_ID
+from fleet_manager.planning import PlanError, canonical
+from fleet_manager.suite_release import (
+    build_suite_release_document,
+    build_suite_release_lock,
+    generate_ed25519_keypair,
+    sign_suite_release,
+    verify_suite_release,
+)
+
+
+def _signed_release_pair(
+    *,
+    release_id: str,
+    published_at: int,
+    digest_hex_char: str,
+    priv_bytes: bytes,
+    pub_b64: str,
+    key_id: str = "suite-release-test-2026",
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    digest_hex = digest_hex_char * 64
+    services: dict[str, dict[str, Any]] = {}
+    specs = (
+        ("services/dispatch", "agent-dispatch-service", "dispatch"),
+        ("services/chat", "agent-chat-service", "chat"),
+        ("services/index", "agent-index-service", "index"),
+        ("services/pr", "agent-pull-requests-service", "pull-requests"),
+        ("services/gateway", "fleet-gateway-service", "gateway"),
+    )
+    for ref, svc_id, domain in specs:
+        services[ref] = {
+            "service_id": svc_id,
+            "domain": domain,
+            "template_id": SERVICE_REF_TO_TEMPLATE_ID[ref],
+            "image": f"ghcr.io/example/{svc_id}@sha256:{digest_hex}",
+            "service_contract_sha256": "a" * 64,
+            "protocol_versions": {"api": {"min": 1, "max": 1}, "gateway_conduit": 2},
+            "state_schema_version": 1,
+            "compatible_from": 1,
+        }
+    unsigned = build_suite_release_document(
+        release_id=release_id,
+        git_commit="1" * 40,
+        published_at=published_at,
+        host_apps={"fleet-manager": {"version": "0.1.0-dev1", "source_path": "fleet-manager/pyproject.toml"}},
+        services=services,
+    )
+    signed = sign_suite_release(unsigned, key_id=key_id, private_key_bytes=priv_bytes)
+    verified = verify_suite_release(signed, trusted_public_keys={key_id: pub_b64})
+    lock = build_suite_release_lock(verified)
+    return signed, lock
+
+
+class _FakeKomodoAPI:
+    def __init__(self, initial_images: dict[str, str], *, deploy_success: bool = True) -> None:
+        self.images = dict(initial_images)
+        self.deploy_success = deploy_success
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+        self._poll_count = 0
+
+    def __call__(self, path: str, body: Mapping[str, Any], jwt: str | None) -> Any:
+        self.calls.append((path, dict(body)))
+        if path == "/auth/login/LoginLocalUser":
+            assert body["username"] == "admin" and body["password"] == "secret"
+            return {"data": {"jwt": "jwt-token-1"}}
+        assert jwt == "jwt-token-1"
+        if path == "/read/ListDeployments":
+            return [{"name": name, "id": f"id-{name}"} for name in sorted(self.images)]
+        if path == "/read/GetDeployment":
+            dep_name = body["deployment"].removeprefix("id-")
+            return {"config": {"image": {"type": "Image", "params": {"image": self.images[dep_name]}}}}
+        if path == "/write/UpdateDeployment":
+            dep_name = body["id"].removeprefix("id-")
+            assert body["config"]["auto_update"] is False
+            assert body["config"]["poll_for_updates"] is False
+            self.images[dep_name] = body["config"]["image"]["params"]["image"]
+            return {"ok": True}
+        if path == "/execute/Deploy":
+            return {"_id": {"$oid": f"upd-{body['deployment']}"}}
+        if path == "/read/GetUpdate":
+            self._poll_count += 1
+            return {"status": "Complete", "success": self.deploy_success}
+        raise AssertionError(f"unexpected Komodo path: {path}")
+
+
+def test_reconcile_komodo_live_converges_and_caches_etag(tmp_path: Path) -> None:
+    priv, _, pub_b64 = generate_ed25519_keypair()
+    rel_doc, lock_doc = _signed_release_pair(
+        release_id="suite-oci-v2026.12.19-aaaa1111",
+        published_at=1_766_100_000,
+        digest_hex_char="b",
+        priv_bytes=priv,
+        pub_b64=pub_b64,
+    )
+    pubkeys_path = tmp_path / "pubkeys.json"
+    pubkeys_path.write_text(
+        json.dumps({"keys": {"suite-release-test-2026": pub_b64}}), encoding="utf-8"
+    )
+    state_path = tmp_path / "reconcile-state.json"
+    history_path = tmp_path / "reconcile-history.jsonl"
+
+    releases_payload = [
+        {"tag_name": "other-tag", "draft": False, "assets": []},
+        {
+            "tag_name": "suite-oci-v2026.12.19-aaaa1111",
+            "draft": False,
+            "assets": [
+                {
+                    "name": "suite-release.json",
+                    "browser_download_url": "https://example.invalid/assets/suite-release.json",
+                },
+                {
+                    "name": "suite-release.lock.json",
+                    "browser_download_url": "https://example.invalid/assets/suite-release.lock.json",
+                },
+            ],
+        },
+    ]
+
+    def fake_get(url: str, etag: str | None) -> tuple[int, bytes, str | None]:
+        if url.endswith("/releases?per_page=100"):
+            if etag == '"etag-1"':
+                return 304, b"", etag
+            return 200, json.dumps(releases_payload).encode("utf-8"), '"etag-1"'
+        if url.endswith("suite-release.json"):
+            return 200, canonical(rel_doc), None
+        if url.endswith("suite-release.lock.json"):
+            return 200, canonical(lock_doc), None
+        raise AssertionError(url)
+
+    api = _FakeKomodoAPI(
+        {
+            "fleet-dispatch": "ghcr.io/example/old@sha256:" + "1" * 64,
+            "fleet-chat": rel_doc["services"]["services/chat"]["image"],
+            "fleet-index": "ghcr.io/example/old@sha256:" + "1" * 64,
+            "fleet-pull-requests": "ghcr.io/example/old@sha256:" + "1" * 64,
+        }
+    )
+    client = LiveKomodoClient("http://127.0.0.1:9121", http_post=api, sleep=lambda _: None)
+
+    res = reconcile_komodo_live(
+        pubkeys_path=pubkeys_path,
+        state_path=state_path,
+        history_path=history_path,
+        releases_url="https://api.github.com/repos/example/repo/releases?per_page=100",
+        komodo_url="http://127.0.0.1:9121",
+        admin_username="admin",
+        admin_password="secret",
+        http_get=fake_get,
+        komodo_client=client,
+        now_fn=lambda: 1_766_100_050,
+    )
+    assert res["status"] == "converged"
+    assert [c["deployment"] for c in res["converged"]] == [
+        "fleet-dispatch",
+        "fleet-index",
+        "fleet-pull-requests",
+    ]
+    assert res["unchanged"] == ["fleet-chat"]
+    assert state_path.is_file()
+    persisted = json.loads(state_path.read_text(encoding="utf-8"))
+    assert persisted["etag"] == '"etag-1"'
+    assert persisted["published_at"] == 1_766_100_000
+    assert history_path.is_file() and len(history_path.read_text(encoding="utf-8").splitlines()) == 1
+
+    # Second run with matching ETag returns unchanged_etag without hitting Komodo
+    res2 = reconcile_komodo_live(
+        pubkeys_path=pubkeys_path,
+        state_path=state_path,
+        history_path=history_path,
+        releases_url="https://api.github.com/repos/example/repo/releases?per_page=100",
+        komodo_url="http://127.0.0.1:9121",
+        admin_username="admin",
+        admin_password="secret",
+        http_get=fake_get,
+        komodo_client=client,
+    )
+    assert res2["status"] == "unchanged_etag"
+
+
+def test_reconcile_refuses_monotonic_downgrade_and_bad_signature(tmp_path: Path) -> None:
+    priv, _, pub_b64 = generate_ed25519_keypair()
+    older_rel, older_lock = _signed_release_pair(
+        release_id="suite-oci-v2026.12.18-00001111",
+        published_at=1_766_000_000,
+        digest_hex_char="c",
+        priv_bytes=priv,
+        pub_b64=pub_b64,
+    )
+    pubkeys_path = tmp_path / "pubkeys.json"
+    pubkeys_path.write_text(
+        json.dumps({"keys": {"suite-release-test-2026": pub_b64}}), encoding="utf-8"
+    )
+    state_path = tmp_path / "state.json"
+    state_path.write_text(json.dumps({"published_at": 1_766_100_000}), encoding="utf-8")
+
+    def fake_get_older(url: str, _etag: str | None) -> tuple[int, bytes, str | None]:
+        if "releases" in url:
+            return (
+                200,
+                json.dumps(
+                    [
+                        {
+                            "tag_name": "suite-oci-v2026.12.18-00001111",
+                            "draft": False,
+                            "assets": [
+                                {
+                                    "name": "suite-release.json",
+                                    "browser_download_url": "https://example.invalid/rel.json",
+                                },
+                                {
+                                    "name": "suite-release.lock.json",
+                                    "browser_download_url": "https://example.invalid/lock.json",
+                                },
+                            ],
+                        }
+                    ]
+                ).encode("utf-8"),
+                None,
+            )
+        if url.endswith("rel.json"):
+            return 200, canonical(older_rel), None
+        return 200, canonical(older_lock), None
+
+    with pytest.raises(PlanError, match="downgrade"):
+        reconcile_komodo_live(
+            pubkeys_path=pubkeys_path,
+            state_path=state_path,
+            http_get=fake_get_older,
+            admin_username="admin",
+            admin_password="secret",
+        )
+
+    # Tampered signature fails closed before touching Komodo
+    tampered = dict(older_rel)
+    tampered["published_at"] = 1_766_200_000
+
+    def fake_get_tampered(url: str, _etag: str | None) -> tuple[int, bytes, str | None]:
+        if url.endswith("rel.json"):
+            return 200, canonical(tampered), None
+        return fake_get_older(url, None)
+
+    with pytest.raises(PlanError):
+        reconcile_komodo_live(
+            pubkeys_path=pubkeys_path,
+            state_path=state_path,
+            http_get=fake_get_tampered,
+            admin_username="admin",
+            admin_password="secret",
+        )
+
+
+def test_reconcile_dry_run_does_not_mutate_komodo_or_state(tmp_path: Path) -> None:
+    priv, _, pub_b64 = generate_ed25519_keypair()
+    rel_doc, lock_doc = _signed_release_pair(
+        release_id="suite-oci-v2026.12.19-dddd1111",
+        published_at=1_766_100_000,
+        digest_hex_char="d",
+        priv_bytes=priv,
+        pub_b64=pub_b64,
+    )
+    pubkeys_path = tmp_path / "pubkeys.json"
+    pubkeys_path.write_text(
+        json.dumps({"keys": {"suite-release-test-2026": pub_b64}}), encoding="utf-8"
+    )
+    state_path = tmp_path / "state.json"
+
+    def fake_get(url: str, _etag: str | None) -> tuple[int, bytes, str | None]:
+        if "releases" in url:
+            return (
+                200,
+                json.dumps(
+                    [
+                        {
+                            "tag_name": "suite-oci-v2026.12.19-dddd1111",
+                            "draft": False,
+                            "assets": [
+                                {
+                                    "name": "suite-release.json",
+                                    "browser_download_url": "https://example.invalid/rel.json",
+                                },
+                                {
+                                    "name": "suite-release.lock.json",
+                                    "browser_download_url": "https://example.invalid/lock.json",
+                                },
+                            ],
+                        }
+                    ]
+                ).encode("utf-8"),
+                '"e2"',
+            )
+        return (200, canonical(rel_doc), None) if url.endswith("rel.json") else (200, canonical(lock_doc), None)
+
+    api = _FakeKomodoAPI({"fleet-dispatch": "ghcr.io/example/old@sha256:" + "1" * 64})
+    client = LiveKomodoClient("http://127.0.0.1:9121", http_post=api, sleep=lambda _: None)
+    res = reconcile_komodo_live(
+        pubkeys_path=pubkeys_path,
+        state_path=state_path,
+        komodo_url="http://127.0.0.1:9121",
+        admin_username="admin",
+        admin_password="secret",
+        dry_run=True,
+        http_get=fake_get,
+        komodo_client=client,
+    )
+    assert res["status"] == "dry_run_ok"
+    assert len(res["converged"]) == 1
+    assert not any(path.startswith(("/write/", "/execute/")) for path, _ in api.calls)
+    assert not state_path.exists()
+
+
+def test_render_and_write_reconcile_timer_units_and_cli(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    spec = ReconcileTimerSpec(
+        fleet_manager_bin="/home/user/.local/bin/fleet-manager",
+        pubkeys_path="/home/user/.local/share/fleet-bootstrap/trusted/suite-release-pubkeys.json",
+        state_path="/home/user/.local/share/fleet-bootstrap/reconcile-state.json",
+        history_path="/home/user/.local/share/fleet-bootstrap/reconcile-history.jsonl",
+        komodo_url="http://127.0.0.1:9121",
+        on_unit_active_sec="5m",
+    )
+    units = render_reconcile_timer_units(spec)
+    assert set(units) == {"fleet-reconcile.service", "fleet-reconcile.timer"}
+    assert "komodo-reconcile" in units["fleet-reconcile.service"]
+    assert "OnUnitActiveSec=5m" in units["fleet-reconcile.timer"]
+
+    summary = write_reconcile_timer_units(spec, tmp_path / "systemd")
+    assert Path(summary["units"]["fleet-reconcile.service"]).is_file()
+    assert Path(summary["units"]["fleet-reconcile.timer"]).is_file()
+
+    # CLI round-trip
+    rc = main(
+        [
+            "render-reconcile-timer",
+            "--fleet-manager-bin",
+            "/usr/local/bin/fleet-manager",
+            "--pubkeys-path",
+            "/etc/fleet/pubkeys.json",
+            "--state-path",
+            "/var/lib/fleet/state.json",
+            "--history-path",
+            "/var/lib/fleet/history.jsonl",
+            "--output-dir",
+            str(tmp_path / "cli-units"),
+        ]
+    )
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["unit_name"] == "fleet-reconcile"
+    assert Path(out["units"]["fleet-reconcile.timer"]).is_file()
+
+    # Fail-closed rejections
+    with pytest.raises(PlanError, match="interval"):
+        render_reconcile_timer_units(
+            ReconcileTimerSpec(
+                fleet_manager_bin="/usr/bin/fleet-manager",
+                pubkeys_path="/etc/pub.json",
+                state_path="/var/state.json",
+                history_path="/var/hist.jsonl",
+                on_unit_active_sec="5m;rm -rf /",
+            )
+        )
+    with pytest.raises(PlanError, match="loopback"):
+        LiveKomodoClient("http://10.0.0.5:9120")
+    assert parse_service_map(None) == DEFAULT_SERVICE_MAP
+    assert parse_service_map(["services/pr=my-pr"]) == (("services/pr", "my-pr"),)
