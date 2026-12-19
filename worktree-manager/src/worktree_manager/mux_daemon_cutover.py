@@ -8,6 +8,7 @@ import secrets
 import shlex
 import socket
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -128,6 +129,52 @@ def _selected_runtime_version(root: Path) -> str | None:
     except (OSError, UnicodeError):
         return None
     return value or None
+
+
+_PROCESS_IMPORT_WALL = time.time()
+
+
+def current_process_start_wall() -> float:
+    """Return this process's OS start timestamp in epoch seconds (comparable to file mtime)."""
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel.GetCurrentProcess.restype = wintypes.HANDLE
+            kernel.GetProcessTimes.argtypes = [
+                wintypes.HANDLE,
+                ctypes.POINTER(wintypes.FILETIME),
+                ctypes.POINTER(wintypes.FILETIME),
+                ctypes.POINTER(wintypes.FILETIME),
+                ctypes.POINTER(wintypes.FILETIME),
+            ]
+            kernel.GetProcessTimes.restype = wintypes.BOOL
+            creation, exit_t, kernel_t, user_t = (
+                wintypes.FILETIME(), wintypes.FILETIME(), wintypes.FILETIME(), wintypes.FILETIME(),
+            )
+            if kernel.GetProcessTimes(
+                kernel.GetCurrentProcess(),
+                ctypes.byref(creation), ctypes.byref(exit_t),
+                ctypes.byref(kernel_t), ctypes.byref(user_t),
+            ):
+                ticks = (creation.dwHighDateTime << 32) | creation.dwLowDateTime
+                return (ticks / 10_000_000.0) - 11_644_473_600.0
+        except OSError:
+            pass
+    elif sys.platform.startswith("linux"):
+        try:
+            stat_text = Path("/proc/self/stat").read_text(encoding="ascii")
+            fields = stat_text.rpartition(")")[2].split()
+            start_ticks = int(fields[19])
+            clk_tck = os.sysconf("SC_CLK_TCK")
+            for line in Path("/proc/stat").read_text(encoding="ascii").splitlines():
+                if line.startswith("btime "):
+                    return float(int(line.split()[1])) + (start_ticks / float(clk_tck))
+        except (OSError, ValueError, IndexError):
+            pass
+    return _PROCESS_IMPORT_WALL
 
 
 def _active_route_mtime(root: Path) -> float | None:

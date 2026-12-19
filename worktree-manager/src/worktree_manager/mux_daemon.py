@@ -571,7 +571,7 @@ class MuxDaemonRuntime:
         listen_port: int | None = None,
     ) -> None:
         self.server: CoalescingServer | None = None
-        self._started_at_wall: float = time.time()
+        self._started_at_wall: float = mux_daemon_cutover.current_process_start_wall()
         self._lifecycle_lock = threading.RLock()
         self._handler_lifetime: MuxHandlerLifetime | None = None
         self.registry = MuxMappingRegistry(registry_path_)

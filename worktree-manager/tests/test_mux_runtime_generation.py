@@ -92,13 +92,13 @@ def test_self_retirement_detects_supersession_after_generation_reset_or_unobserv
         # 3. Same-version peer with reset generation does NOT falsely retire without higher generation.
         assert cutover.is_superseded(tmp_path, 101, 5, my_version="0.20.1-dev1") is False
 
-        # End-to-end MuxDaemonRuntime.sync_self_retire() without ever observing own active generation.
+        # End-to-end MuxDaemonRuntime.sync_self_retire() when route was published AFTER
+        # process launch but BEFORE MuxDaemonRuntime construction (startup delay case).
         old_slot = tmp_path / "versions" / "0.17.10-dev1"
         old_slot.mkdir(parents=True)
         monkeypatch.setattr(sys, "prefix", str(old_slot))
+        monkeypatch.setattr(cutover, "current_process_start_wall", lambda: time.time() - 10.0)
         runtime = mux_daemon.MuxDaemonRuntime(tmp_path / "registry.json", root=tmp_path, passive=True)
-        # Re-publish active.json after the old passive daemon started to model displacement.
-        runtime._started_at_wall = time.time() - 5.0
         assert runtime._self_retire_generation is None
         runtime.sync_self_retire(resident=False)
         assert not runtime.retire_requested
@@ -132,6 +132,7 @@ def test_incoming_passive_candidate_does_not_retire_while_publication_is_delayed
         new_slot = tmp_path / "versions" / "0.20.1-dev1"
         new_slot.mkdir(parents=True)
         monkeypatch.setattr(sys, "prefix", str(new_slot))
+        monkeypatch.setattr(cutover, "current_process_start_wall", lambda: earlier + 5.0)
         candidate = mux_daemon.MuxDaemonRuntime(tmp_path / "registry.json", root=tmp_path, passive=True)
         assert candidate._self_retire_generation is None
 
