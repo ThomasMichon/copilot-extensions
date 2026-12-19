@@ -1,0 +1,548 @@
+"""Unit tests for the durable transcript catalog and cursor store (``transcript_index``)."""
+
+from __future__ import annotations
+
+import base64
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+
+from agent_codespaces import transcript_index as ti
+from agent_codespaces import transcript_mirror as tm
+
+SID = "0123abcd-4567-89ef-0123-456789abcdef"
+SID2 = "fedcba98-7654-3210-fedc-ba9876543210"
+SID3 = "11111111-2222-3333-4444-555555555555"
+
+
+def test_published_catch_up_latency_bounds() -> None:
+    # Default 10,000 catalog, B=250, 120s => 40 pages * 120s = 4800s.
+    assert ti.max_discovery_cycle_seconds() == 4800.0
+    # Default 10,000 catalog, Q=100, 120s => 100 batches * 120s = 12000s.
+    assert ti.max_quiet_verify_cycle_seconds() == 12000.0
+    assert ti.max_discovery_cycle_seconds(1000, page_size=250, interval_seconds=60.0) == 240.0
+    assert ti.max_quiet_verify_cycle_seconds(0) == 0.0
+
+
+def test_index_and_pending_paths_stay_outside_pushed_mirror_dir(tmp_path: Path) -> None:
+    store = ti.TranscriptIndexStore(tmp_path)
+    pushed_root = tmp_path / "cs-1"
+    cat = store.catalog_path("cs-1")
+    pend = store.pending_path("cs-1", SID)
+    assert not cat.is_relative_to(pushed_root)
+    assert not pend.is_relative_to(pushed_root)
+    assert cat.is_relative_to(tmp_path / ti.INDEX_DIR_NAME / "cs-1")
+    assert pend.is_relative_to(tmp_path / ti.INDEX_DIR_NAME / "cs-1" / ti.PENDING_DIR_NAME)
+
+
+def test_save_fenced_persists_atomically_and_rejects_stale_generation(tmp_path: Path) -> None:
+    store = ti.TranscriptIndexStore(tmp_path)
+    cat, rebuilt = store.load_or_rebuild("cs-1")
+    assert rebuilt is True
+    assert cat.catalog_generation == 0
+    assert store.save_fenced(cat, expected_generation=0) is True
+    assert cat.catalog_generation == 1
+
+    loaded, rebuilt2 = store.load_or_rebuild("cs-1")
+    assert rebuilt2 is False
+    assert loaded.catalog_generation == 1
+
+    # Another writer advances generation to 2.
+    assert store.save_fenced(loaded, expected_generation=1) is True
+    assert loaded.catalog_generation == 2
+
+    # Stale writer holding expected_generation=1 is fenced off.
+    stale = ti.VenueCatalog(codespace="cs-1", source_key=store.source_key("cs-1"))
+    assert store.save_fenced(stale, expected_generation=1) is False
+    assert store.current_generation("cs-1") == 2
+
+
+def test_corrupt_or_wrong_schema_catalog_rebuilds_without_deleting_mirror_or_debt(
+    tmp_path: Path,
+) -> None:
+    store = ti.TranscriptIndexStore(tmp_path)
+    events = tmp_path / "cs-1" / "session-state" / SID / "events.jsonl"
+    events.parent.mkdir(parents=True)
+    payload = b'{"line":1}\n{"line":2}\n'
+    events.write_bytes(payload)
+    (events.parent / "workspace.yaml").write_bytes(b"cwd: /workspaces/repo\n")
+    dirty = tmp_path / "cs-1.dirty"
+    dirty.touch()
+    # Orphan pending file should be dropped on corrupt rebuild.
+    store.write_pending("cs-1", SID, b"stale-partial")
+
+    # Corrupt JSON catalog.
+    cat_path = store.catalog_path("cs-1")
+    cat_path.parent.mkdir(parents=True, exist_ok=True)
+    cat_path.write_text("{not valid json", encoding="utf-8")
+
+    cat, rebuilt = store.load_or_rebuild("cs-1")
+    assert rebuilt is True
+    assert events.read_bytes() == payload
+    assert dirty.exists()
+    assert not store.pending_path("cs-1", SID).exists()
+    assert SID in cat.entries
+    cur = cat.entries[SID]
+    assert cur.committed_offset == len(payload)
+    assert cur.read_offset == len(payload)
+    assert cur.mirrored is True
+    assert cur.workspace_mirrored is True
+    assert base64.b64decode(cur.continuity_anchor_b64) == payload[-ti.CONTINUITY_ANCHOR_BYTES:]
+    assert base64.b64decode(cur.head_anchor_b64) == payload[:ti.HEAD_ANCHOR_BYTES]
+
+    # Unsupported schema version also triggers rebuild without destroying mirror/debt.
+    cat_path.write_text('{"schema_version": 999, "codespace": "cs-1"}', encoding="utf-8")
+    cat2, rebuilt2 = store.load_or_rebuild("cs-1")
+    assert rebuilt2 is True
+    assert events.read_bytes() == payload
+    assert dirty.exists()
+    assert SID in cat2.entries
+
+
+def test_crash_after_append_before_cursor_commit_reconciles_local_file_in_o1(
+    tmp_path: Path,
+) -> None:
+    store = ti.TranscriptIndexStore(tmp_path)
+    events = tmp_path / "cs-1" / "session-state" / SID / "events.jsonl"
+    events.parent.mkdir(parents=True)
+    line1 = b'{"n":1}\n'
+    events.write_bytes(line1)
+    st1 = events.stat()
+    anc_off, anc_b64, head_b64 = ti.compute_file_anchors(events)
+
+    cat = ti.VenueCatalog(
+        codespace="cs-1",
+        source_key=store.source_key("cs-1"),
+        initialized=True,
+        last_discovery_at=1000.0,
+        last_quiet_verify_at=1000.0,
+        entries={
+            SID: ti.MirrorCursor(
+                sid=SID,
+                remote=ti.FileIncarnation(dev=1, ino=2, size=len(line1), mtime="t1", ctime="t1"),
+                committed_offset=len(line1),
+                read_offset=len(line1),
+                continuity_anchor_offset=anc_off,
+                continuity_anchor_b64=anc_b64,
+                head_anchor_b64=head_b64,
+                local_size=len(line1),
+                local_ino=st1.st_ino,
+                local_mtime_ns=st1.st_mtime_ns,
+                mirrored=True,
+                state="active",
+            )
+        },
+    )
+    assert store.save_fenced(cat, expected_generation=0) is True
+
+    # Simulate crash: line2 was appended to events.jsonl before catalog.json was saved.
+    line2 = b'{"n":2}\n'
+    with open(events, "ab") as fh:
+        fh.write(line2)
+
+    loaded, rebuilt = store.load_or_rebuild("cs-1")
+    assert rebuilt is False
+    plan, reconciled = store.select_probe_plan("cs-1", loaded, now=1010.0, chunk=1024)
+    assert reconciled is True
+    assert len(plan.targets) == 1
+    target = plan.targets[0]
+    assert target.read_offset == len(line1) + len(line2)
+    assert target.dev is None and target.ino is None  # forces remote continuity proof
+    assert base64.b64decode(target.anchor_b64) == line1 + line2
+
+
+def test_ordinary_plan_does_not_enumerate_local_session_state_or_quiet_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = ti.TranscriptIndexStore(tmp_path)
+    events = tmp_path / "cs-1" / "session-state" / SID / "events.jsonl"
+    events.parent.mkdir(parents=True)
+    events.write_bytes(b'{"n":1}\n')
+    st = events.stat()
+    anc_off, anc_b64, head_b64 = ti.compute_file_anchors(events)
+
+    entries: dict[str, ti.MirrorCursor] = {
+        SID: ti.MirrorCursor(
+            sid=SID,
+            remote=ti.FileIncarnation(dev=1, ino=10, size=8, mtime="m1", ctime="c1"),
+            committed_offset=8,
+            read_offset=8,
+            continuity_anchor_offset=anc_off,
+            continuity_anchor_b64=anc_b64,
+            head_anchor_b64=head_b64,
+            local_size=8,
+            local_ino=st.st_ino,
+            local_mtime_ns=st.st_mtime_ns,
+            mirrored=True,
+            state="active",
+        )
+    }
+    for idx in range(500):
+        qsid = f"00000000-0000-0000-0000-{idx:012x}"
+        entries[qsid] = ti.MirrorCursor(
+            sid=qsid,
+            remote=ti.FileIncarnation(dev=1, ino=1000 + idx, size=64, mtime="old", ctime="old"),
+            mirrored=False,
+            state="quiet",
+        )
+    cat = ti.VenueCatalog(
+        codespace="cs-1",
+        source_key=store.source_key("cs-1"),
+        initialized=True,
+        last_discovery_at=1000.0,
+        last_quiet_verify_at=1000.0,
+        entries=entries,
+    )
+    assert store.save_fenced(cat, expected_generation=0) is True
+
+    # Guard: local session-state must NEVER be enumerated during steady-state planning or offsets().
+    iterdir_calls: list[Path] = []
+    real_iterdir = Path.iterdir
+
+    def spy_iterdir(self: Path) -> Iterator[Path]:
+        iterdir_calls.append(self)
+        return real_iterdir(self)
+
+    monkeypatch.setattr(Path, "iterdir", spy_iterdir)
+
+    mirror = tm.TranscriptMirror(root=tmp_path, clock=lambda: 1010.0)
+    _, plan, _ = mirror.build_plan("cs-1")
+    assert plan.discover_page is False
+    assert plan.quiet_batch_sids == ()
+    assert [t.sid for t in plan.targets] == [SID]
+    assert mirror.offsets("cs-1") == {SID: 8}
+    assert iterdir_calls == []
+
+
+def test_rotating_quiet_verification_ring_advances_and_wraps(tmp_path: Path) -> None:
+    store = ti.TranscriptIndexStore(tmp_path)
+    qids = [f"00000000-0000-0000-0000-{i:012x}" for i in range(5)]
+    cat = ti.VenueCatalog(
+        codespace="cs-1",
+        source_key=store.source_key("cs-1"),
+        initialized=True,
+        last_discovery_at=1000.0,
+        last_quiet_verify_at=500.0,
+        entries={
+            q: ti.MirrorCursor(
+                sid=q,
+                remote=ti.FileIncarnation(dev=1, ino=i + 1, size=10, mtime="m", ctime="c"),
+                mirrored=False,
+                state="quiet",
+            )
+            for i, q in enumerate(qids)
+        },
+    )
+
+    seen: list[str] = []
+    for step in range(3):
+        plan, _ = store.select_probe_plan(
+            "cs-1",
+            cat,
+            now=1000.0 + step * 200.0,
+            chunk=1024,
+            discovery_interval_seconds=9999.0,
+            quiet_verify_interval_seconds=100.0,
+            quiet_verify_batch_size=2,
+        )
+        assert len(plan.quiet_batch_sids) == 2
+        seen.extend(plan.quiet_batch_sids)
+        cat.quiet_cursor_sid = plan.quiet_batch_sids[-1]
+        cat.last_quiet_verify_at = 1000.0 + step * 200.0
+
+    # 3 batches of 2 over 5 quiet entries covers every entry and wraps to qids[0].
+    assert seen == [qids[0], qids[1], qids[2], qids[3], qids[4], qids[0]]
+
+
+def test_active_session_retirement_respects_pending_bytes_and_push_debt(tmp_path: Path) -> None:
+    now = [1000.0]
+    mirror = tm.TranscriptMirror(
+        root=tmp_path,
+        retire_after_idle_polls=2,
+        discovery_interval_seconds=9999.0,
+        quiet_verify_interval_seconds=9999.0,
+        clock=lambda: now[0],
+    )
+    store = mirror.index_store
+    events = tmp_path / "cs-1" / "session-state" / SID / "events.jsonl"
+    events.parent.mkdir(parents=True)
+    events.write_bytes(b'{"a":1}\n')
+    st = events.stat()
+    anc_off, anc_b64, head_b64 = ti.compute_file_anchors(events)
+
+    cat = ti.VenueCatalog(
+        codespace="cs-1",
+        source_key=store.source_key("cs-1"),
+        initialized=True,
+        last_discovery_at=1000.0,
+        last_quiet_verify_at=1000.0,
+        entries={
+            SID: ti.MirrorCursor(
+                sid=SID,
+                remote=ti.FileIncarnation(dev=1, ino=1, size=8, mtime="m", ctime="c"),
+                committed_offset=8,
+                read_offset=8,
+                continuity_anchor_offset=anc_off,
+                continuity_anchor_b64=anc_b64,
+                head_anchor_b64=head_b64,
+                local_size=8,
+                local_ino=st.st_ino,
+                local_mtime_ns=st.st_mtime_ns,
+                mirrored=True,
+                state="active",
+            )
+        },
+    )
+    assert store.save_fenced(cat, expected_generation=0) is True
+
+    # While push debt (.dirty) exists, idle polls do NOT retire the session.
+    dirty = tmp_path / "cs-1.dirty"
+    dirty.touch()
+    for _ in range(3):
+        c, plan, gen = mirror.build_plan("cs-1")
+        parsed = tm.parse_indexed_output(tm._DONE + "\n")
+        mirror._apply_parsed(
+            "cs-1", c, parsed, plan=plan, now=now[0], on_write_start=None, require_complete=True,
+        )
+        store.save_fenced(c, expected_generation=gen)
+        assert c.entries[SID].state == "active"
+
+    # Once push debt clears, the next unchanged poll retires the idle session to quiet.
+    dirty.unlink()
+    c, plan, gen = mirror.build_plan("cs-1")
+    parsed = tm.parse_indexed_output(tm._DONE + "\n")
+    mirror._apply_parsed(
+        "cs-1", c, parsed, plan=plan, now=now[0], on_write_start=None, require_complete=True,
+    )
+    store.save_fenced(c, expected_generation=gen)
+    assert c.entries[SID].state == "quiet"
+    assert SID in c.entries  # still retained for rotating quiet verification
+
+
+def test_prune_if_clean_also_removes_index_and_pending_files(tmp_path: Path) -> None:
+    mirror = tm.TranscriptMirror(root=tmp_path)
+    (tmp_path / "cs-1" / "session-state" / SID).mkdir(parents=True)
+    (tmp_path / "cs-1" / "session-state" / SID / "events.jsonl").write_bytes(b"{}\n")
+    mirror.index_store.write_pending("cs-1", SID, b"partial")
+    cat, _ = mirror.index_store.load_or_rebuild("cs-1")
+    mirror.index_store.save_fenced(cat, expected_generation=0)
+
+    assert mirror.index_store.index_dir("cs-1").exists()
+    assert mirror.prune_if_clean("cs-1") is True
+    assert not (tmp_path / "cs-1").exists()
+    assert not mirror.index_store.index_dir("cs-1").exists()
+
+
+def _git_bash() -> str | None:
+    import os
+    import shutil
+    import sys
+
+    if sys.platform != "win32":
+        return shutil.which("bash")
+    for base in (os.environ.get("ProgramFiles", ""), os.environ.get("ProgramW6432", "")):
+        candidate = Path(base) / "Git" / "bin" / "bash.exe"
+        if base and candidate.is_file():
+            return str(candidate)
+    return None
+
+
+class _RealBashMgr:
+    def __init__(self, home: Path) -> None:
+        self.home = home
+
+    async def exec(self, codespace: str, command: str, **_kw: object) -> object:
+        import os
+        import shlex
+        import subprocess
+        import types
+
+        bash = _git_bash()
+        assert bash is not None
+        tokens = shlex.split(command)
+        inner = tokens[-1] if len(tokens) >= 3 and tokens[0] == "bash" and tokens[1] == "-lc" else command
+        proc = subprocess.run(
+            [bash, "-s"],
+            input=inner,
+            capture_output=True,
+            text=True,
+            env={**os.environ, "HOME": str(self.home)},
+            check=False,
+        )
+        return types.SimpleNamespace(exit_code=proc.returncode, stdout=proc.stdout, stderr=proc.stderr)
+
+    async def disconnect(self, codespace: str) -> None:
+        return None
+
+
+@pytest.mark.skipif(_git_bash() is None, reason="needs a GNU bash")
+async def test_s4b_over_limit_partial_line_and_new_session_and_quiet_append_and_producer_catalog(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+    import time
+
+    async def run_direct(manager: _RealBashMgr, codespace: str, command: str, **kw: object) -> object:
+        return await manager.exec(codespace, command, **kw)
+
+    monkeypatch.setattr(tm, "exec_with_retry", run_direct)
+
+    home = tmp_path / "home"
+    state = home / ".copilot" / "session-state"
+    (state / SID).mkdir(parents=True)
+    ev1 = state / SID / "events.jsonl"
+    ev1.write_bytes(b'{"s":1}\n')
+
+    (state / SID2).mkdir(parents=True)
+    ev2 = state / SID2 / "events.jsonl"
+    ev2.write_bytes(b'{"old":1}\n')
+    os.utime(ev2, (1_000_000, 1_000_000))
+
+    now = [time.time()]
+    pushes: list[str] = []
+    mgr = _RealBashMgr(home)
+
+    async def opener(_cs: str) -> _RealBashMgr:
+        return mgr
+
+    def ok_push(_src: Path, label: str) -> tuple[bool, str]:
+        pushes.append(label)
+        return True, "pushed"
+
+    mirror = tm.TranscriptMirror(
+        open_manager=opener,
+        push=ok_push,
+        root=tmp_path / "mirror",
+        chunk=64,
+        max_pending_bytes=100,
+        discovery_interval_seconds=60.0,
+        quiet_verify_interval_seconds=60.0,
+        retire_after_idle_polls=2,
+        clock=lambda: now[0],
+    )
+
+    def read_ev(sid: str) -> bytes:
+        return (tmp_path / "mirror" / "cs-1" / "session-state" / sid / "events.jsonl").read_bytes()
+
+    assert (await mirror("cs-1"))["changed"] == 1
+    assert read_ev(SID) == b'{"s":1}\n'
+    assert not (tmp_path / "mirror" / "cs-1" / "session-state" / SID2).exists()
+
+    # Over-limit partial line (> 100 bytes with no newline) is reported and retained active.
+    with open(ev1, "ab") as fh:
+        fh.write(b'{"huge":"' + b"x" * 180)
+    now[0] += 5.0
+    await mirror("cs-1")
+    now[0] += 5.0
+    res_over = await mirror("cs-1")
+    assert res_over.get("over_limit") == [SID]
+    assert read_ev(SID) == b'{"s":1}\n'
+    cat, _ = mirror.index_store.load_or_rebuild("cs-1")
+    assert cat.entries[SID].pending_over_limit is True
+    assert cat.entries[SID].state == "active"
+
+    # Quiet historical session SID2 later appends -> caught by rotating quiet verification.
+    with open(ev2, "ab") as fh:
+        fh.write(b'{"woke":2}\n')
+    now[0] += 120.0
+    res_quiet = await mirror("cs-1")
+    assert res_quiet["ok"] and res_quiet["changed"] == 1
+    assert read_ev(SID2) == b'{"old":1}\n{"woke":2}\n'
+
+    # New session SID3 created -> detected via root_sig change and mirrored immediately.
+    (state / SID3).mkdir(parents=True)
+    (state / SID3 / "events.jsonl").write_bytes(b'{"brand_new":3}\n')
+    now[0] += 5.0
+    res_new = await mirror("cs-1")
+    assert res_new["ok"] and res_new["changed"] == 1
+    assert read_ev(SID3) == b'{"brand_new":3}\n'
+
+    # Producer catalog signal discovers a new session without directory enumeration.
+    sid4 = "22222222-3333-4444-5555-666666666666"
+    (state / sid4).mkdir(parents=True)
+    (state / sid4 / "events.jsonl").write_bytes(b'{"prod":4}\n')
+    (state / ".producer-catalog").write_text(f"{sid4}\n", encoding="utf-8")
+    mirror_prod = tm.TranscriptMirror(
+        open_manager=opener,
+        push=ok_push,
+        root=tmp_path / "mirror-prod",
+        producer_catalog_rel=".producer-catalog",
+        clock=lambda: now[0],
+    )
+    res_prod = await mirror_prod("cs-1")
+    assert res_prod["ok"] and res_prod["changed"] == 1
+    assert (
+        tmp_path / "mirror-prod" / "cs-1" / "session-state" / sid4 / "events.jsonl"
+    ).read_bytes() == b'{"prod":4}\n'
+
+
+@pytest.mark.skipif(_git_bash() is None, reason="needs a GNU bash")
+async def test_s4b_owner_replacement_and_corrupt_catalog_and_crash_recovery_real_bash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+
+    async def run_direct(manager: _RealBashMgr, codespace: str, command: str, **kw: object) -> object:
+        return await manager.exec(codespace, command, **kw)
+
+    monkeypatch.setattr(tm, "exec_with_retry", run_direct)
+
+    home = tmp_path / "home"
+    state = home / ".copilot" / "session-state"
+    (state / SID).mkdir(parents=True)
+    ev = state / SID / "events.jsonl"
+    ev.write_bytes(b'{"step":1}\n')
+
+    now = [time.time()]
+    pushes: list[str] = []
+    mgr = _RealBashMgr(home)
+
+    async def opener(_cs: str) -> _RealBashMgr:
+        return mgr
+
+    def ok_push(_src: Path, label: str) -> tuple[bool, str]:
+        pushes.append(label)
+        return True, "pushed"
+
+    def make_mirror() -> tm.TranscriptMirror:
+        return tm.TranscriptMirror(
+            open_manager=opener,
+            push=ok_push,
+            root=tmp_path / "mirror",
+            discovery_interval_seconds=600.0,
+            quiet_verify_interval_seconds=600.0,
+            clock=lambda: now[0],
+        )
+
+    local_ev = tmp_path / "mirror" / "cs-1" / "session-state" / SID / "events.jsonl"
+
+    m1 = make_mirror()
+    assert (await m1("cs-1"))["changed"] == 1
+    assert local_ev.read_bytes() == b'{"step":1}\n'
+
+    # Crash after writing step 2 to local events.jsonl BEFORE catalog.json updated.
+    with open(ev, "ab") as fh:
+        fh.write(b'{"step":2}\n{"step":3}\n')
+    with open(local_ev, "ab") as fh:
+        fh.write(b'{"step":2}\n')
+    (tmp_path / "mirror" / "cs-1.dirty").touch()
+
+    m2 = make_mirror()
+    now[0] += 10.0
+    res_rec = await m2("cs-1")
+    assert res_rec["ok"] and res_rec["changed"] == 1
+    assert local_ev.read_bytes() == b'{"step":1}\n{"step":2}\n{"step":3}\n'
+    assert not (tmp_path / "mirror" / "cs-1.dirty").exists()
+
+    # Corrupt catalog.json while push debt is owed: rebuilds cleanly without losing data or debt.
+    m2.index_store.catalog_path("cs-1").write_text("CORRUPT!", encoding="utf-8")
+    (tmp_path / "mirror" / "cs-1.dirty").touch()
+    with open(ev, "ab") as fh:
+        fh.write(b'{"step":4}\n')
+    m3 = make_mirror()
+    now[0] += 10.0
+    res_corrupt = await m3("cs-1")
+    assert res_corrupt["ok"] and res_corrupt["changed"] == 1
+    assert local_ev.read_bytes() == b'{"step":1}\n{"step":2}\n{"step":3}\n{"step":4}\n'
+    assert not (tmp_path / "mirror" / "cs-1.dirty").exists()
