@@ -37,6 +37,16 @@ def _asset(directory: Path, name: str) -> ModuleType:
     return module
 
 
+def _same_remote(recorded: object, expected: str) -> bool:
+    """Compare canonicalized companion remotes (normalizing trailing .git and case)."""
+    if not isinstance(recorded, str) or not recorded:
+        return False
+    try:
+        return boot.repository_remote(recorded)[1].casefold() == expected.casefold()
+    except ValueError:
+        return False
+
+
 def register_companion(root: Path, name: str, remote: str, checkout: Path) -> None:
     path = root / "registry" / "repos.yaml"
     runtime_source_repository._ordinary(path)
@@ -51,7 +61,8 @@ def register_companion(root: Path, name: str, remote: str, checkout: Path) -> No
             state = {"repos": {}}
         existing = state["repos"].get(name)
         if existing is not None:
-            if (existing.get("class") not in {"knowledge", "worktree"} or existing.get("remote") != remote
+            if (existing.get("class") not in {"knowledge", "worktree"}
+                    or not _same_remote(existing.get("remote"), remote)
                     or not Path(existing.get(platform_key, "")).samefile(checkout)):
                 raise ValueError("Existing companion registration differs from the selected checkout")
             return
@@ -70,13 +81,14 @@ def bind_companion(root: Path, project: str, remote: str, checkout: Path, writer
     runtime_source_repository._ordinary(config)
     name, remote = boot.repository_remote(remote)
     checkout = boot._anchor(checkout)
-    if boot.repository_remote(boot._git(checkout, "remote", "get-url", "origin"))[1] != remote:
+    if not _same_remote(boot._git(checkout, "remote", "get-url", "origin"), remote):
         raise ValueError("Knowledge origin changed before binding")
 
     def registered_checkout() -> Path:
         inputs = harness_state.ProfileInputRoots(root / "registry", {})
         entry = harness_state.repos_registry(strict=True, input_roots=inputs)["repos"].get(name)
-        if not entry or entry.get("class") not in {"worktree", "knowledge"} or entry.get("remote") != remote:
+        if (not entry or entry.get("class") not in {"worktree", "knowledge"}
+                or not _same_remote(entry.get("remote"), remote)):
             raise ValueError("Selected knowledge registration changed")
         path = Path(entry[harness_state._platform_key()])
         if not path.is_absolute() or not path.samefile(checkout):
