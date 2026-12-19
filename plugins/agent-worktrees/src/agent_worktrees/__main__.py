@@ -745,6 +745,7 @@ def _classify_records(
     *,
     daemon_filters: dict[str, Any] | None = None,
     cleanup_owner: ObservationOwner | None = None,
+    deadline: Any = None,
 ) -> dict[str, git_ops.WorktreeStateInfo]:
     """Classify each worktree's git state, keyed by worktree id.
 
@@ -792,8 +793,11 @@ def _classify_records(
     advisory only: any lease-layer failure (not contention) degrades to
     classifying live, exactly as before this guard existed.
     """
+    dl_kw: dict[str, Any] = {"deadline": deadline} if deadline is not None else {}
+    if deadline is not None and deadline.expired():
+        return {rec.worktree_id: git_ops.WorktreeStateInfo(state=git_ops.WorktreeState.UNKNOWN) for rec in records}
     if cleanup_owner is not None and git_ops._windows_observation():
-        return _classify_records_live(records, session_ctx, cleanup_owner=cleanup_owner)
+        return _classify_records_live(records, session_ctx, cleanup_owner=cleanup_owner, **dl_kw)
     if daemon_filters is not None:
         try:
             project = cfg.project_name()
@@ -822,7 +826,7 @@ def _classify_records(
 
             def _fallback() -> dict[str, Any]:
                 return _serialize_classify_map(
-                    _classify_records_lease_guarded(records, session_ctx)
+                    _classify_records_lease_guarded(records, session_ctx, **dl_kw)
                 )
 
             raw = classify_daemon.classify_with_boot(
@@ -832,6 +836,7 @@ def _classify_records(
                 key=key,
                 payload=payload,
                 fallback=_fallback,
+                **dl_kw,
             )
             try:
                 decoded = _deserialize_classify_map(raw, strict=True)
@@ -844,8 +849,8 @@ def _classify_records(
             # transit) -- never render a partial/garbled state_map. Re-run
             # the unchanged lease-guarded path directly, exactly as if the
             # daemon had never answered at all.
-            return _classify_records_lease_guarded(records, session_ctx)
-    return _classify_records_lease_guarded(records, session_ctx)
+            return _classify_records_lease_guarded(records, session_ctx, **dl_kw)
+    return _classify_records_lease_guarded(records, session_ctx, **dl_kw)
 
 
 def _serialize_classify_map(
@@ -902,16 +907,21 @@ def _deserialize_classify_map(
 def _classify_records_lease_guarded(
     records: list[tracking.WorktreeRecord],
     session_ctx: sessions.SessionContext | None = None,
+    *,
+    deadline: Any = None,
 ) -> dict[str, git_ops.WorktreeStateInfo]:
     """The pre-#2323 lease-guarded classify path, factored out so
     :func:`_classify_records`'s daemon fast path can fall back to it
     directly."""
+    if deadline is not None and deadline.expired():
+        return {rec.worktree_id: git_ops.WorktreeStateInfo(state=git_ops.WorktreeState.UNKNOWN) for rec in records}
+    dl_kw: dict[str, Any] = {"deadline": deadline} if deadline is not None else {}
     try:
         lock_dir = cfg.project_dir()
     except Exception:
         lock_dir = None
     if lock_dir is None:
-        return _classify_records_live(records, session_ctx)
+        return _classify_records_live(records, session_ctx, **dl_kw)
 
     from single_instance_lease import AlreadyRunningError, SingleInstance
     service = "classify"  # marketplace-isolation: allow legacy-compatibility
@@ -919,13 +929,14 @@ def _classify_records_lease_guarded(
     try:
         lease.acquire()
     except AlreadyRunningError:
-        return _classify_records_wait_then_cache(records, session_ctx, lease)
+        wait_kw: dict[str, Any] = {"timeout": deadline.capped(15.0)} if deadline is not None else {}
+        return _classify_records_wait_then_cache(records, session_ctx, lease, **wait_kw)
     except OSError:
         # The lease layer itself failed (e.g. can't create the lock file) --
         # never let an advisory optimization block correctness.
-        return _classify_records_live(records, session_ctx)
+        return _classify_records_live(records, session_ctx, **dl_kw)
     try:
-        return _classify_records_live(records, session_ctx)
+        return _classify_records_live(records, session_ctx, **dl_kw)
     finally:
         lease.release()
 
@@ -1005,6 +1016,7 @@ def _classify_records_live(
     *,
     repo: cfg.RepoConfig | None = None,
     cleanup_owner: ObservationOwner | None = None,
+    deadline: Any = None,
 ) -> dict[str, git_ops.WorktreeStateInfo]:
     """The actual ~5-git-calls-per-worktree batch classification.
 
@@ -1019,16 +1031,20 @@ def _classify_records_live(
         selected_repo = repo if repo is not None else cfg.load_config().default_repo
         return cleanup_owner.run_observation(
             project, selected_repo.anchor, None,
-            lambda: _classify_records_live(records, session_ctx, repo=selected_repo),
+            lambda: _classify_records_live(records, session_ctx, repo=selected_repo, deadline=deadline),
         )
     if repo is None:
         repo = cfg.load_config().default_repo
     active_paths = _build_active_paths(records, session_ctx)
-    return {
-        rec.worktree_id: _classify_one_record(
+    state_map: dict[str, git_ops.WorktreeStateInfo] = {}
+    for rec in records:
+        if deadline is not None and deadline.expired():
+            state_map[rec.worktree_id] = git_ops.WorktreeStateInfo(state=git_ops.WorktreeState.UNKNOWN)
+            continue
+        state_map[rec.worktree_id] = _classify_one_record(
             rec, repo=repo, active_paths=active_paths, session_ctx=session_ctx
-        ) for rec in records
-    }
+        )
+    return state_map
 
 
 def _classify_records_wait_then_cache(

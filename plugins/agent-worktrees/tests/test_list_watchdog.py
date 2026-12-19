@@ -12,10 +12,14 @@ from typing import Any
 import pytest
 
 from agent_worktrees import (
+    __main__ as core,
+    classify_daemon,
     config as cfg,
     git_ops,
     list_cli,
     list_watchdog,
+    locks,
+    procs,
     reclaim,
     sessions,
     tracking,
@@ -209,10 +213,8 @@ def test_build_list_json_payload_degrades_when_deadline_expired(
     assert row["state"] == "unknown"
 
 
-def _pid_alive(pid: int) -> bool:
-    from agent_worktrees import locks
-
-    return locks.pid_alive(pid)
+def _same_process_alive(pid: int, expected_start_time: str) -> bool:
+    return locks.process_start_time(pid) == expected_start_time
 
 
 @pytest.mark.parametrize("mode", ["hard-deadline", "pipe-close"])
@@ -220,22 +222,26 @@ def test_list_guard_terminates_owned_descendant_on_abort(mode: str) -> None:
     if mode == "hard-deadline":
         code = (
             "import subprocess, sys, time\n"
+            "from agent_worktrees import locks\n"
             "from agent_worktrees.list_watchdog import list_guard\n"
             "with list_guard(deadline_seconds=0.15, hard_grace_seconds=0.15, "
             "enabled=True, poll_interval=0.05, check_parent=False, check_pipes=False):\n"
             "    child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
-            "    sys.stdout.write(f'{child.pid}\\n'); sys.stdout.flush()\n"
+            "    start = locks.process_start_time(child.pid) or ''\n"
+            "    sys.stdout.write(f'{child.pid} {start}\\n'); sys.stdout.flush()\n"
             "    time.sleep(30)\n"
         )
         expected_rc = 124
     else:
         code = (
             "import subprocess, sys, time\n"
+            "from agent_worktrees import locks\n"
             "from agent_worktrees.list_watchdog import list_guard\n"
             "with list_guard(deadline_seconds=30.0, hard_grace_seconds=15.0, "
             "enabled=True, poll_interval=0.05, check_parent=False, check_pipes=True):\n"
             "    child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
-            "    sys.stdout.write(f'{child.pid}\\n'); sys.stdout.flush()\n"
+            "    start = locks.process_start_time(child.pid) or ''\n"
+            "    sys.stdout.write(f'{child.pid} {start}\\n'); sys.stdout.flush()\n"
             "    time.sleep(30)\n"
         )
         expected_rc = 141
@@ -248,26 +254,134 @@ def test_list_guard_terminates_owned_descendant_on_abort(mode: str) -> None:
         env={k: v for k, v in os.environ.items() if k != "PYTEST_CURRENT_TEST"},
     )
     child_pid: int | None = None
+    child_start: str = ""
     try:
         assert proc.stdout is not None
-        child_pid = int(proc.stdout.readline().strip())
+        line = proc.stdout.readline().strip().split()
+        assert len(line) == 2 and line[1]
+        child_pid = int(line[0])
+        child_start = line[1]
         if mode == "pipe-close":
             proc.stdout.close()
         rc = proc.wait(timeout=8)
         assert rc == expected_rc
-        # Wait briefly for kernel exit reclamation of the terminated descendant.
+        # Wait briefly for kernel exit reclamation of the exact fixture descendant.
         wait_until = time.monotonic() + 3.0
-        while time.monotonic() < wait_until and _pid_alive(child_pid):
+        while time.monotonic() < wait_until and _same_process_alive(child_pid, child_start):
             time.sleep(0.05)
-        assert not _pid_alive(child_pid)
+        assert not _same_process_alive(child_pid, child_start)
     finally:
         if proc.poll() is None:
             proc.kill()
             proc.wait(timeout=5)
-        if child_pid is not None and _pid_alive(child_pid):
-            from agent_worktrees import procs
+        if child_pid is not None and child_start and _same_process_alive(child_pid, child_start):
+            procs.terminate_pid_if_identity(child_pid, child_start)
 
-            procs.terminate_pid(child_pid)
+
+def test_windows_descendant_termination_checks_identity_and_rejects_reused_pids(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[int, str | None]] = []
+    monkeypatch.setattr(
+        locks,
+        "windows_process_table",
+        lambda: {
+            100: {"ppid": 1, "name": "python.exe", "start_time": "1000"},
+            200: {"ppid": 100, "name": "git.exe", "start_time": "2000"},
+            201: {"ppid": 200, "name": "ssh.exe", "start_time": "2500"},
+            # Older than root_pid -> parent PID was recycled; must never be targeted.
+            300: {"ppid": 100, "name": "unrelated.exe", "start_time": "500"},
+            # Missing start_time -> fail closed.
+            301: {"ppid": 100, "name": "unknown.exe", "start_time": None},
+            # Excluded resident status-monitor PID -> must never be targeted.
+            302: {"ppid": 100, "name": "python.exe", "start_time": "2600"},
+        },
+    )
+    def fake_terminate(pid: int, start: str | None) -> dict[str, Any]:
+        calls.append((pid, start))
+        return {"killed": True, "identity_verified": True}
+
+    monkeypatch.setattr(procs, "terminate_pid_if_identity", fake_terminate)
+
+    list_watchdog._terminate_windows_descendants(100, excluded={302})
+
+    assert calls == [(201, "2500"), (200, "2000")]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="live Windows handle identity verification")
+def test_windows_terminate_pid_if_identity_refuses_reused_pid_and_kills_matching() -> None:
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    real_start = locks.process_start_time(child.pid)
+    assert real_start
+    try:
+        wrong = procs.terminate_pid_if_identity(child.pid, str(int(real_start) + 1))
+        assert wrong["killed"] is False
+        assert wrong["identity_verified"] is False
+        assert child.poll() is None
+
+        right = procs.terminate_pid_if_identity(child.pid, real_start)
+        assert right["killed"] is True
+        assert right["identity_verified"] is True
+        child.wait(timeout=5)
+    finally:
+        if child.poll() is None:
+            procs.terminate_pid_if_identity(child.pid, real_start)
+            child.wait(timeout=5)
+
+
+def test_posix_descendant_termination_uses_pidfd_and_refuses_mismatches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    opened: list[int] = []
+    closed: list[int] = []
+    signaled: list[tuple[int, int]] = []
+    live_starts = {200: "2000", 201: "9999", 202: "2200", 203: "2300"}
+    live_uids = {200: 1000, 201: 1000, 202: 2000, 203: 1000}
+    live_sids = {200: 42, 201: 42, 202: 42, 203: 99}
+
+    monkeypatch.setattr(
+        list_watchdog,
+        "_posix_process_table",
+        lambda: {
+            100: {"ppid": 1, "start_time": "1000", "sid": 42},
+            200: {"ppid": 100, "start_time": "2000", "sid": 42},  # exact match -> kill
+            201: {"ppid": 100, "start_time": "2100", "sid": 42},  # reused PID (start changed) -> refuse
+            202: {"ppid": 100, "start_time": "2200", "sid": 42},  # UID mismatch -> refuse
+            203: {"ppid": 100, "start_time": "2300", "sid": 99},  # detached session -> refuse
+            204: {"ppid": 100, "start_time": "500", "sid": 42},   # older than root -> skip
+        },
+    )
+    def fake_pidfd_open(pid: int) -> int:
+        opened.append(pid)
+        return 9000 + pid
+
+    def fake_pidfd_send(fd: int, sig: int) -> None:
+        signaled.append((fd, sig))
+
+    monkeypatch.setattr(
+        list_watchdog,
+        "_resolve_posix_pidfd",
+        lambda: (fake_pidfd_open, fake_pidfd_send),
+    )
+    monkeypatch.setattr(os, "close", lambda fd: closed.append(fd))
+    monkeypatch.setattr(os, "getsid", lambda pid: 42 if pid == 0 else live_sids[pid], raising=False)
+    monkeypatch.setattr(os, "getuid", lambda: 1000, raising=False)
+    monkeypatch.setattr(locks, "process_start_time", lambda pid: live_starts.get(pid))
+    monkeypatch.setattr(list_watchdog, "_posix_process_uid", lambda pid: live_uids.get(pid))
+    monkeypatch.setattr(os, "kill", lambda *_a, **_k: pytest.fail("must not fall back to bare os.kill"))
+
+    list_watchdog._terminate_posix_descendants(100, excluded=set())
+
+    assert opened == [200, 201, 202, 203]
+    assert closed == [9200, 9201, 9202, 9203]
+    assert len(signaled) == 1
+    assert signaled[0][0] == 9200
+
+    # Fail closed when pidfd is unavailable: never fall back to bare os.kill.
+    monkeypatch.setattr(list_watchdog, "_resolve_posix_pidfd", lambda: None)
+    assert list_watchdog._terminate_posix_descendant_if_identity(
+        200, "2000", expected_sid=42, expected_uid=1000,
+    ) is False
 
 
 def test_bounded_batch_probes_stop_mid_roster_when_deadline_expires(
@@ -296,7 +410,7 @@ def test_bounded_batch_probes_stop_mid_roster_when_deadline_expires(
     assert mux_map["wt-1"].exists is True
     assert mux_map["wt-2"].observed is False
 
-    # 2. Classification loop stops after the first record exhausts the deadline.
+    # 2. Live classification selects Config.default_repo (RepoConfig) and stops mid-roster.
     clock[0] = 100.0
     recs = [
         tracking.WorktreeRecord(
@@ -307,21 +421,109 @@ def test_bounded_batch_probes_stop_mid_roster_when_deadline_expires(
         )
         for i in (1, 2)
     ]
-    classify_seen: list[str] = []
-    monkeypatch.setattr(cfg, "load_config", lambda: object())
-    monkeypatch.setattr(list_cli, "_build_active_paths", lambda *_a, **_k: set())
+    real_repo = cfg.RepoConfig(
+        anchor="/tmp/demo",
+        worktree_root="/tmp/demo.worktrees",
+        default_branch="main",
+        remote="origin",
+    )
+    real_cfg = cfg.Config(
+        srcroot="/tmp",
+        machine="host",
+        platform="linux",
+        repo_name="demo",
+        repos={"demo": real_repo},
+    )
+    classify_seen: list[tuple[str, str, str]] = []
+    monkeypatch.setattr(cfg, "load_config", lambda: real_cfg)
+    monkeypatch.setattr(cfg, "project_name", lambda: "")
+    monkeypatch.setattr(cfg, "project_dir", lambda *_a, **_k: None)
+    monkeypatch.setattr(core, "_build_active_paths", lambda *_a, **_k: set())
 
-    def fake_one(rec: tracking.WorktreeRecord, **_k: Any) -> Any:
-        classify_seen.append(rec.worktree_id)
+    def fake_one(rec: tracking.WorktreeRecord, *, repo: cfg.RepoConfig, **_k: Any) -> Any:
+        assert isinstance(repo, cfg.RepoConfig)
+        classify_seen.append((rec.worktree_id, repo.remote, repo.default_branch))
         clock[0] = 200.0
         return git_ops.WorktreeStateInfo(state=git_ops.WorktreeState.ACTIVE)
 
-    monkeypatch.setattr(list_cli, "_classify_one_record", fake_one)
+    monkeypatch.setattr(core, "_classify_one_record", fake_one)
     dl2 = list_watchdog.ListDeadline(deadline=110.0)
     states, cls_degraded = list_cli._classify_records_bounded(
         recs, sessions.SessionContext(), daemon_filters={}, cleanup_owner=None, deadline=dl2,
     )
-    assert classify_seen == ["wt-1"]
+    assert classify_seen == [("wt-1", "origin", "main")]
     assert cls_degraded is True
     assert states["wt-1"].state == git_ops.WorktreeState.ACTIVE
     assert states["wt-2"].state == git_ops.WorktreeState.UNKNOWN
+
+
+def test_deadline_classification_preserves_resident_coalescing_and_lease(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any,
+) -> None:
+    rec = tracking.WorktreeRecord(
+        worktree_id="wt-1", branch="worktree/wt-1", worktree_path="/tmp/wt-1",
+        repo="demo", machine="host", platform="linux", status="active",
+        started_at="2026-12-18T00:00:00", last_resumed_at="2026-12-18T00:00:00",
+        resume_count=0, title=None, completed_at=None,
+    )
+    dl = list_watchdog.ListDeadline(deadline=time.monotonic() + 20.0)
+    monkeypatch.setattr(cfg, "project_name", lambda: "demo")
+
+    # 1. Resident coalescing path is used and receives the deadline without running local live classification.
+    daemon_deadlines: list[Any] = []
+
+    def fake_classify_with_boot(**kwargs: Any) -> dict[str, Any]:
+        daemon_deadlines.append(kwargs.get("deadline"))
+        return {"wt-1": {"state": git_ops.WorktreeState.ACTIVE.value}}
+
+    monkeypatch.setattr(classify_daemon, "classify_with_boot", fake_classify_with_boot)
+    monkeypatch.setattr(
+        core, "_classify_records_lease_guarded",
+        lambda *_a, **_k: pytest.fail("coalesced daemon hit must not fall back to local pass"),
+    )
+    states, degraded = list_cli._classify_records_bounded(
+        [rec],
+        sessions.SessionContext(),
+        daemon_filters={"status_filter": None, "platform_filter": None, "all": True},
+        cleanup_owner=None,
+        deadline=dl,
+    )
+    assert daemon_deadlines == [dl]
+    assert degraded is False
+    assert states["wt-1"].state == git_ops.WorktreeState.ACTIVE
+
+    # 2. Lease contention routes through wait-then-cache with a deadline-capped timeout.
+    monkeypatch.undo()
+    monkeypatch.setattr(cfg, "project_name", lambda: "")
+    monkeypatch.setattr(cfg, "project_dir", lambda *_a, **_k: tmp_path)
+    monkeypatch.setattr(
+        core, "_classify_records_live",
+        lambda *_a, **_k: pytest.fail("contended caller must not run competing live pass"),
+    )
+    from single_instance_lease import SingleInstance
+
+    holder = SingleInstance(tmp_path, service="classify")
+    holder.acquire()
+    wait_timeouts: list[float] = []
+    try:
+        def fake_wait(
+            recs: list[tracking.WorktreeRecord],
+            _ctx: Any,
+            _lease: Any,
+            *,
+            timeout: float = 15.0,
+        ) -> dict[str, git_ops.WorktreeStateInfo]:
+            wait_timeouts.append(timeout)
+            return {r.worktree_id: git_ops.WorktreeStateInfo(state=git_ops.WorktreeState.WIP) for r in recs}
+
+        monkeypatch.setattr(core, "_classify_records_wait_then_cache", fake_wait)
+        short_dl = list_watchdog.ListDeadline(deadline=time.monotonic() + 2.0)
+        states2, degraded2 = list_cli._classify_records_bounded(
+            [rec], sessions.SessionContext(), daemon_filters={}, cleanup_owner=None, deadline=short_dl,
+        )
+        assert len(wait_timeouts) == 1
+        assert 0.0 < wait_timeouts[0] <= 2.1
+        assert degraded2 is False
+        assert states2["wt-1"].state == git_ops.WorktreeState.WIP
+    finally:
+        holder.release()

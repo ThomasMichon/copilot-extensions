@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import sys
 from collections.abc import Callable
@@ -332,6 +333,17 @@ def _mux_status_bounded(
     return result, degraded
 
 
+def _accepts_deadline(fn: Callable[..., Any]) -> bool:
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(
+        p.name == "deadline" or p.kind == inspect.Parameter.VAR_KEYWORD
+        for p in params
+    )
+
+
 def _classify_records_bounded(
     records: list[tracking.WorktreeRecord],
     session_ctx: sessions.SessionContext,
@@ -340,19 +352,9 @@ def _classify_records_bounded(
     cleanup_owner: Any,
     deadline: Any,
 ) -> tuple[dict[str, git_ops.WorktreeStateInfo], bool]:
-    """Classify records within *deadline*, marking unprocessed records UNKNOWN."""
-    if deadline is None:
-        return (
-            cast(
-                dict[str, git_ops.WorktreeStateInfo],
-                _classify_records(
-                    records, session_ctx, daemon_filters=daemon_filters,
-                    **({"cleanup_owner": cleanup_owner} if cleanup_owner is not None else {}),
-                ),
-            ),
-            False,
-        )
-    if deadline.expired():
+    """Classify records within *deadline* via ``_classify_records`` (preserving
+    resident daemon coalescing and per-project leases)."""
+    if deadline is not None and deadline.expired():
         return (
             {
                 rec.worktree_id: git_ops.WorktreeStateInfo(state=git_ops.WorktreeState.UNKNOWN)
@@ -360,49 +362,26 @@ def _classify_records_bounded(
             },
             True,
         )
-    # If tests patched _classify_records on list_cli or __main__, respect it directly.
-    if _classify_records is not _DEFAULT_CLASSIFY_RECORDS or vars(_core()).get("_classify_records") is not _DEFAULT_CORE_CLASSIFY_RECORDS:
-        return (
-            cast(
-                dict[str, git_ops.WorktreeStateInfo],
-                _classify_records(
-                    records, session_ctx, daemon_filters=daemon_filters,
-                    **({"cleanup_owner": cleanup_owner} if cleanup_owner is not None else {}),
-                ),
-            ),
-            False,
+    kwargs: dict[str, Any] = {"daemon_filters": daemon_filters}
+    if cleanup_owner is not None:
+        kwargs["cleanup_owner"] = cleanup_owner
+    if deadline is not None:
+        target = (
+            _core()._classify_records
+            if _classify_records is _DEFAULT_LIST_CLASSIFY_RECORDS
+            else _classify_records
         )
-    try:
-        repo = cfg.load_config()
-    except Exception:
-        return (
-            {
-                rec.worktree_id: git_ops.WorktreeStateInfo(state=git_ops.WorktreeState.UNKNOWN)
-                for rec in records
-            },
-            True,
-        )
-    active_paths = _build_active_paths(records, session_ctx)
-    state_map: dict[str, git_ops.WorktreeStateInfo] = {}
-    degraded = False
-    for rec in records:
-        if deadline.expired():
-            state_map[rec.worktree_id] = git_ops.WorktreeStateInfo(
-                state=git_ops.WorktreeState.UNKNOWN,
-            )
-            degraded = True
-            continue
-        state_map[rec.worktree_id] = cast(
-            git_ops.WorktreeStateInfo,
-            _classify_one_record(
-                rec, repo=repo, active_paths=active_paths, session_ctx=session_ctx,
-            ),
-        )
+        if _accepts_deadline(target):
+            kwargs["deadline"] = deadline
+    state_map = cast(
+        dict[str, git_ops.WorktreeStateInfo],
+        _classify_records(records, session_ctx, **kwargs),
+    )
+    degraded = bool(deadline is not None and deadline.expired())
     return state_map, degraded
 
 
-_DEFAULT_CLASSIFY_RECORDS = _classify_records
-_DEFAULT_CORE_CLASSIFY_RECORDS = vars(_core()).get("_classify_records")
+_DEFAULT_LIST_CLASSIFY_RECORDS = _classify_records
 
 
 def _build_list_json_payload(

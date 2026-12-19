@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
+from typing import Any
 
 from work_coalescing_singleton import CoalescingServer
 from work_coalescing_singleton import client as wcs_client
@@ -113,6 +114,7 @@ def classify_with_boot(
     request_deadline_s: float = REQUEST_DEADLINE_S,
     boot_wait_s: float = BOOT_WAIT_S,
     poll_interval_s: float = 0.1,
+    deadline: Any = None,
 ) -> dict:
     """The full Phase 4d production sequence: dial, boot-and-wait if no
     resident monitor is currently publishing a classify endpoint, then send
@@ -137,6 +139,8 @@ def classify_with_boot(
     request timeout/error) runs ``fallback()``, identical in effect to
     :func:`classify_via_daemon`.
     """
+    if deadline is not None and deadline.expired():
+        return fallback()
     started = time.time()
 
     def _dial() -> tuple[str, int, str] | None:
@@ -144,11 +148,25 @@ def classify_with_boot(
 
     endpoint = _dial()
     if endpoint is None and ensure_monitor is not None:
+        if deadline is not None and deadline.expired():
+            return fallback()
         ensure_monitor()
-        while endpoint is None and time.time() - started < boot_wait_s:
-            time.sleep(poll_interval_s)
+        effective_boot_wait = boot_wait_s if deadline is None else deadline.capped(boot_wait_s)
+        while (
+            endpoint is None
+            and time.time() - started < effective_boot_wait
+            and (deadline is None or not deadline.expired())
+        ):
+            sleep_s = poll_interval_s if deadline is None else min(poll_interval_s, deadline.remaining())
+            if sleep_s <= 0.0:
+                break
+            time.sleep(sleep_s)
             endpoint = _dial()
     if endpoint is None:
+        return fallback()
+
+    effective_req = request_deadline_s if deadline is None else deadline.capped(request_deadline_s)
+    if effective_req <= 0.0:
         return fallback()
 
     host, port, token = endpoint
@@ -161,13 +179,18 @@ def classify_with_boot(
             kind=KIND,
             key=key,
             payload=payload,
-            request_deadline_s=request_deadline_s,
+            request_deadline_s=effective_req,
             client_id=client_id,
         )
     except wcs_client.DaemonUnavailable:
         return fallback()
     finally:
-        wcs_client.release(host, port, token, client_id, timeout=request_deadline_s)
+        release_timeout = (
+            request_deadline_s
+            if deadline is None
+            else (min(request_deadline_s, 0.25) if deadline.expired() else deadline.capped(request_deadline_s, floor=0.1))
+        )
+        wcs_client.release(host, port, token, client_id, timeout=release_timeout)
 
 
 def classify_via_daemon(

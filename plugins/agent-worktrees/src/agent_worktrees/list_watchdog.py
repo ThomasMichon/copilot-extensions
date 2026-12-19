@@ -12,6 +12,8 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 import os
+from pathlib import Path
+import platform
 import select
 import stat
 import sys
@@ -30,7 +32,6 @@ _WIN_ERROR_BROKEN_PIPE = 109
 _WIN_ERROR_NO_DATA = 232
 _WIN_ERROR_INVALID_PARAMETER = 87
 _WIN_SYNCHRONIZE = 0x00100000
-_WIN_PROCESS_TERMINATE = 0x0001
 _WIN_WAIT_OBJECT_0 = 0
 
 
@@ -232,8 +233,18 @@ def _status_monitor_pids() -> set[int]:
     return excluded
 
 
-def _descendant_pids(root_pid: int, table: dict[int, int]) -> list[int]:
-    """Return descendant PIDs of *root_pid* in leaf-first order."""
+def _descendant_pids(
+    root_pid: int,
+    table: dict[int, int],
+    *,
+    start_times: dict[int, str] | None = None,
+) -> list[int]:
+    """Return descendant PIDs of *root_pid* in leaf-first order.
+
+    When *start_times* is provided, only follow parent->child edges where both
+    endpoints have numeric start tokens and ``child_start >= parent_start``,
+    excluding older unrelated processes whose original parent PID was recycled.
+    """
     children: dict[int, list[int]] = {}
     for pid, ppid in table.items():
         if pid != root_pid:
@@ -241,9 +252,21 @@ def _descendant_pids(root_pid: int, table: dict[int, int]) -> list[int]:
     ordered: list[int] = []
     seen: set[int] = {root_pid}
 
+    def _edge_valid(parent: int, child: int) -> bool:
+        if start_times is None:
+            return True
+        p_raw = start_times.get(parent)
+        c_raw = start_times.get(child)
+        if not p_raw or not c_raw:
+            return False
+        try:
+            return int(c_raw) >= int(p_raw)
+        except ValueError:
+            return False
+
     def _walk(parent: int) -> None:
         for child in children.get(parent, ()):
-            if child in seen:
+            if child in seen or not _edge_valid(parent, child):
                 continue
             seen.add(child)
             _walk(child)
@@ -254,9 +277,7 @@ def _descendant_pids(root_pid: int, table: dict[int, int]) -> list[int]:
 
 
 def _terminate_windows_descendants(root_pid: int, excluded: set[int]) -> None:
-    import ctypes
-    from ctypes import wintypes
-    from . import locks
+    from . import locks, procs
 
     table = locks.windows_process_table()
     if not table:
@@ -266,61 +287,162 @@ def _terminate_windows_descendants(root_pid: int, excluded: set[int]) -> None:
         for pid, info in table.items()
         if isinstance(info.get("ppid"), int)
     }
-    victims = [pid for pid in _descendant_pids(root_pid, ppid_map) if pid not in excluded]
-    if not victims:
+    start_map = {
+        pid: str(info["start_time"])
+        for pid, info in table.items()
+        if isinstance(info.get("start_time"), str) and info["start_time"]
+    }
+    if root_pid not in start_map:
         return
-    k32 = getattr(ctypes, "WinDLL")("kernel32", use_last_error=True)
-    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-    k32.OpenProcess.restype = wintypes.HANDLE
-    k32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
-    k32.TerminateProcess.restype = wintypes.BOOL
-    k32.CloseHandle.argtypes = [wintypes.HANDLE]
-    k32.CloseHandle.restype = wintypes.BOOL
-    for pid in victims:
-        handle = int(k32.OpenProcess(_WIN_PROCESS_TERMINATE, False, pid) or 0)
-        if not handle:
+    for pid in _descendant_pids(root_pid, ppid_map, start_times=start_map):
+        if pid in excluded:
             continue
+        start_time = start_map.get(pid)
+        if not start_time:
+            continue
+        procs.terminate_pid_if_identity(pid, start_time)
+
+
+def _posix_process_table() -> dict[int, dict[str, Any]]:
+    """Snapshot POSIX processes ``{pid: {ppid, start_time, sid}}`` via ``/proc``."""
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return {}
+    table: dict[int, dict[str, Any]] = {}
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError:
+        return {}
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
         try:
-            k32.TerminateProcess(handle, 1)
-        finally:
-            k32.CloseHandle(handle)
+            text = (entry / "stat").read_text(errors="ignore")
+        except OSError:
+            continue
+        rparen = text.rfind(")")
+        if rparen == -1:
+            continue
+        rest = text[rparen + 1 :].split()
+        if len(rest) < 20 or not rest[1].isdigit() or not rest[19].isdigit():
+            continue
+        sid = int(rest[3]) if rest[3].isdigit() else None
+        table[pid] = {
+            "ppid": int(rest[1]),
+            "start_time": rest[19],
+            "sid": sid,
+        }
+    return table
+
+
+def _posix_process_uid(pid: int) -> int | None:
+    try:
+        return int(os.stat(f"/proc/{pid}").st_uid)
+    except OSError:
+        return None
+
+
+def _resolve_posix_pidfd() -> tuple[Callable[[int], int], Callable[[int, int], None]] | None:
+    import signal
+
+    pidfd_open = getattr(os, "pidfd_open", None)
+    pidfd_send_signal = getattr(signal, "pidfd_send_signal", None)
+    if callable(pidfd_open) and callable(pidfd_send_signal):
+        return (
+            lambda pid: int(pidfd_open(pid)),
+            lambda fd, sig: pidfd_send_signal(fd, sig),
+        )
+    if platform.system() != "Linux":
+        return None
+    try:
+        from zdd.singleton_linux import _open_pidfd, _send_pidfd_signal
+    except Exception:
+        return None
+    return _open_pidfd, _send_pidfd_signal
+
+
+def _terminate_posix_descendant_if_identity(
+    pid: int,
+    expected_start_time: str,
+    *,
+    expected_sid: int | None,
+    expected_uid: int | None,
+) -> bool:
+    """Terminate one POSIX descendant only through a verified, identity-bound pidfd.
+
+    Fails closed when pidfd is unavailable or when start time, owner UID, or
+    session ID no longer matches after pinning the process handle.
+    """
+    import signal
+    from . import locks
+
+    if pid <= 0 or not expected_start_time:
+        return False
+    primitives = _resolve_posix_pidfd()
+    if primitives is None:
+        return False
+    pidfd_open, pidfd_send_signal = primitives
+    try:
+        fd = pidfd_open(pid)
+    except (OSError, NotImplementedError):
+        return False
+    try:
+        if locks.process_start_time(pid) != str(expected_start_time):
+            return False
+        if expected_uid is not None and _posix_process_uid(pid) != expected_uid:
+            return False
+        if expected_sid is not None:
+            getsid = getattr(os, "getsid", None)
+            if not callable(getsid):
+                return False
+            try:
+                if int(getsid(pid)) != expected_sid:
+                    return False
+            except OSError:
+                return False
+        sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
+        try:
+            pidfd_send_signal(fd, sigkill)
+        except OSError:
+            return False
+        return True
+    finally:
+        os.close(fd)
 
 
 def _terminate_posix_descendants(root_pid: int, excluded: set[int]) -> None:
-    import signal
-    import subprocess
-
     getsid = getattr(os, "getsid", None)
+    getuid = getattr(os, "getuid", None)
     my_sid = int(getsid(0)) if callable(getsid) else None
-    ppid_map: dict[int, int] = {}
-    try:
-        proc = subprocess.run(
-            ["ps", "-eo", "pid=,ppid="],
-            capture_output=True, text=True, timeout=2.0, check=False,
-        )
-        for line in (proc.stdout or "").splitlines():
-            parts = line.split()
-            if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
-                ppid_map[int(parts[0])] = int(parts[1])
-    except Exception:
+    my_uid = int(getuid()) if callable(getuid) else None
+    table = _posix_process_table()
+    if not table:
         return
-    victims: list[int] = []
-    for pid in _descendant_pids(root_pid, ppid_map):
+    ppid_map = {
+        pid: int(info["ppid"])
+        for pid, info in table.items()
+        if isinstance(info.get("ppid"), int)
+    }
+    start_map = {
+        pid: str(info["start_time"])
+        for pid, info in table.items()
+        if isinstance(info.get("start_time"), str) and info["start_time"]
+    }
+    if root_pid not in start_map:
+        return
+    for pid in _descendant_pids(root_pid, ppid_map, start_times=start_map):
         if pid in excluded:
             continue
-        if my_sid is not None and callable(getsid):
-            try:
-                if int(getsid(pid)) != my_sid:
-                    continue
-            except OSError:
-                continue
-        victims.append(pid)
-    sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
-    for pid in victims:
-        try:
-            os.kill(pid, sigkill)
-        except OSError:
-            pass
+        start_time = start_map.get(pid)
+        if not start_time:
+            continue
+        _terminate_posix_descendant_if_identity(
+            pid,
+            start_time,
+            expected_sid=my_sid,
+            expected_uid=my_uid,
+        )
 
 
 def terminate_owned_descendants() -> None:
