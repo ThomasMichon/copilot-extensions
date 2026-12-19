@@ -67,6 +67,20 @@ def windows_present_task_guard_script(
         snapshot.task_name, ambiguity_error="multiple same-name tasks cannot be guarded",
         require_boolean_enabled=True, root_only=True,
     )
+    principal_sid = getattr(snapshot, "principal_sid", None)
+    sid_guard = ""
+    if isinstance(principal_sid, str) and principal_sid:
+        sid_guard = f"""
+$guardScheduler = New-Object -ErrorAction Stop -ComObject 'Schedule.Service'
+$guardScheduler.Connect()
+$guardTask = $guardScheduler.GetFolder('\\').GetTask({_ps_literal(snapshot.task_name)})
+$guardXml = [xml]$guardTask.Xml
+$guardPrincipals = @($guardXml.Task.Principals.Principal | Where-Object {{ $null -ne $_ }})
+if ($guardPrincipals.Count -ne 1 -or -not [string]::Equals(
+    [string]$guardPrincipals[0].UserId, {_ps_literal(principal_sid)},
+    [StringComparison]::OrdinalIgnoreCase)) {{
+  throw 'Scheduled Task principal SID changed or cannot be verified against the guarded definition'
+}}"""
     return f"""
 $ErrorActionPreference = 'Stop'
 $expected = [ordered]@{{
@@ -77,5 +91,5 @@ $observed = & {{
 }} | ConvertTo-Json -Compress
 if (-not [string]::Equals($observed, $expected, [StringComparison]::Ordinal)) {{
   throw 'Scheduled Task changed or cannot be verified against the guarded definition'
-}}
+}}{sid_guard}
 """.strip()

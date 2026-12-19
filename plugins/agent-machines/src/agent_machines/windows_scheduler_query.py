@@ -309,6 +309,28 @@ if ($presence.present) {{
   }}
 }}
 $observation['observed_user'] = $currentUser
+try {{
+  $currentUserSid = [string][System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+  if (-not [string]::IsNullOrWhiteSpace($currentUserSid)) {{
+    $observation['observed_user_sid'] = $currentUserSid
+  }}
+}} catch {{}}
+if ($presence.present) {{
+  try {{
+    $comScheduler = New-Object -ErrorAction Stop -ComObject 'Schedule.Service'
+    $comScheduler.Connect()
+    $comTask = $comScheduler.GetFolder('\\').GetTask({_ps_literal(task_name)})
+    $taskXmlText = $comTask.Xml
+    if ($taskXmlText -is [string] -and -not [string]::IsNullOrWhiteSpace($taskXmlText)) {{
+      $taskXml = [xml]$taskXmlText
+      $xmlPrincipals = @($taskXml.Task.Principals.Principal | Where-Object {{ $null -ne $_ }})
+      if ($xmlPrincipals.Count -eq 1 -and $xmlPrincipals[0].UserId -is [string] -and
+          $xmlPrincipals[0].UserId -match '^S-[0-9]+-[0-9]+(?:-[0-9]+)*$') {{
+        $observation['principal_sid'] = [string]$xmlPrincipals[0].UserId
+      }}
+    }}
+  }} catch {{}}
+}}
 if (-not [string]::IsNullOrWhiteSpace($env:COMPUTERNAME)) {{
   $observation['observed_computer'] = $env:COMPUTERNAME
 }}

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -10,6 +11,7 @@ import pytest
 
 from agent_machines import fleet_update_tasks, self_update_tasks
 from agent_machines import scheduler_retirement as retirement
+from agent_machines import windows_scheduler_identity as win_identity
 from agent_machines.fleet_update_state import TIER_SPECS as FLEET_TIERS
 from agent_machines.legacy_fleet_definitions import historical_windows_arguments
 from agent_machines.self_update_state import TIER_SPECS as SELF_TIERS
@@ -685,25 +687,112 @@ def test_unqualified_local_account_starting_with_s_hyphen_is_accepted_and_domain
     ) is False
 
 
+@pytest.mark.parametrize("kind", ["self", "fleet"])
+@pytest.mark.parametrize(
+    ("user_id", "expected_user", "observed_user_sid", "principal_sid", "expected"),
+    [
+        # Domain and Entra ID accounts whose CIM Principal.UserId reads back bare, verified by SID.
+        ("alice", r"CORP\alice", "S-1-12-1-100-200-300-400", "S-1-12-1-100-200-300-400", True),
+        ("ALICE", r"CORP\alice", "s-1-5-21-10-20-30-1001", "S-1-5-21-10-20-30-1001", True),
+        ("user", r"AzureAD\user", "S-1-12-1-1-2-3-4", "S-1-12-1-1-2-3-4", True),
+        # Local/domain same-name collision is rejected when SIDs differ.
+        ("s-build", r"CORP\s-build", "S-1-5-21-999-2-3-1001", "S-1-5-21-111-2-3-1001", False),
+        # Mismatched account name rejected even if SIDs match.
+        ("other", r"CORP\alice", "S-1-12-1-100-200-300-400", "S-1-12-1-100-200-300-400", False),
+        # Qualified foreign authority, UPN, and whitespace-padded forms remain rejected.
+        (r"OTHER\alice", r"CORP\alice", "S-1-12-1-100-200-300-400", "S-1-12-1-100-200-300-400", False),
+        ("alice@example.com", r"CORP\alice", "S-1-12-1-100-200-300-400", "S-1-12-1-100-200-300-400", False),
+        (" alice ", r"CORP\alice", "S-1-12-1-100-200-300-400", "S-1-12-1-100-200-300-400", False),
+        # Contradictory SID rejects even an exact username match.
+        (r"CORP\alice", r"CORP\alice", "S-1-5-21-1-2-3-1001", "S-1-5-21-1-2-3-1002", False),
+        # Missing observed SID fails closed when principal SID is present.
+        ("alice", r"CORP\alice", None, "S-1-12-1-100-200-300-400", False),
+        # Unqualified domain account without SID evidence remains rejected.
+        ("alice", r"CORP\alice", "S-1-12-1-100-200-300-400", None, False),
+        # CIM returning the matching SID directly is accepted when observed_user_sid matches.
+        ("S-1-12-1-100-200-300-400", r"CORP\alice", "S-1-12-1-100-200-300-400", "S-1-12-1-100-200-300-400", True),
+        ("S-1-12-1-100-200-300-999", r"CORP\alice", "S-1-12-1-100-200-300-400", "S-1-12-1-100-200-300-400", False),
+    ],
+)
+def test_domain_and_sid_verified_principal_matching(
+    kind: str,
+    user_id: str,
+    expected_user: str,
+    observed_user_sid: str | None,
+    principal_sid: str | None,
+    expected: bool,
+) -> None:
+    tasks = self_update_tasks if kind == "self" else fleet_update_tasks
+    spec = (SELF_TIERS if kind == "self" else FLEET_TIERS)["sweep"]
+    evidence = payload(kind, "sweep")
+    evidence["user_id"] = user_id
+    evidence["observed_computer"] = "WORKSTATION"
+    if observed_user_sid is not None:
+        evidence["observed_user_sid"] = observed_user_sid
+    if principal_sid is not None:
+        evidence["principal_sid"] = principal_sid
+    snapshot = retirement.windows_task_snapshot(SimpleNamespace, spec.task_name, evidence)
+    assert retirement.windows_definition_owned(
+        kind, tasks, snapshot, "sweep", home=HOME, expected_user=expected_user,
+    ) is expected
+
+
 @pytest.mark.parametrize(("kind", "tier"), [("self", "sweep"), ("fleet", "sweep"), ("self", "watchdog")])
 @pytest.mark.parametrize(
-    ("suffix", "expected"),
+    ("boundary", "local_offset_hours", "expected"),
     [
-        ("-08:00", True),
-        ("+05:30", True),
-        ("+00:00", True),
-        (".0000000-07:00", True),
-        ("Z", False),
-        ("+14:30", False),
-        ("-15:00", False),
-        ("+08:60", False),
+        # UTC-8 host: 03:00/04:00/00:05 local stored as UTC (+00:00), local (-08:00), or other offset.
+        ("local-as-utc", -8, True),
+        ("local-as-local", -8, True),
+        ("local-as-plus-0530", -8, True),
+        ("local-as-fraction-minus-0700", -8, True),
+        # UTC+05:30 host: 03:00/04:00/00:05 local stored as UTC (+00:00).
+        ("local-as-utc", 5.5, True),
+        # Wrong local wall-clock instant (03:00+00:00 on a UTC-8 host fires at 19:00 local).
+        ("wrong-local-hour-utc", -8, False),
+        # Rejected formats: Z suffix, out-of-range offsets, invalid minutes, nonzero subseconds.
+        ("z-suffix", -8, False),
+        ("plus-1430", -8, False),
+        ("minus-1500", -8, False),
+        ("plus-0860", -8, False),
+        ("nonzero-subsecond", -8, False),
     ],
 )
 def test_start_boundary_accepts_windows_local_numeric_offset_only(
-    kind: str, tier: str, suffix: str, expected: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+    tier: str,
+    boundary: str,
+    local_offset_hours: float,
+    expected: bool,
 ) -> None:
+    local_tz = timezone(timedelta(hours=local_offset_hours))
+    monkeypatch.setattr(win_identity, "_to_local_datetime", lambda dt: dt.astimezone(local_tz))
     evidence = payload(kind, tier)
-    evidence["start_boundary"] = evidence["start_boundary"] + suffix
+    hour, minute = (0, 5) if tier == "watchdog" else (3 if kind == "self" else 4, 0)
+    local_dt = datetime(2026, 1, 2, hour, minute, 0, tzinfo=local_tz)
+    if boundary == "local-as-utc":
+        evidence["start_boundary"] = local_dt.astimezone(timezone.utc).isoformat()
+    elif boundary == "local-as-local":
+        evidence["start_boundary"] = local_dt.isoformat()
+    elif boundary == "local-as-plus-0530":
+        evidence["start_boundary"] = local_dt.astimezone(timezone(timedelta(hours=5, minutes=30))).isoformat()
+    elif boundary == "local-as-fraction-minus-0700":
+        rendered = local_dt.astimezone(timezone(timedelta(hours=-7))).isoformat()
+        evidence["start_boundary"] = rendered[:-6] + ".0000000" + rendered[-6:]
+    elif boundary == "wrong-local-hour-utc":
+        evidence["start_boundary"] = f"2026-01-02T{hour:02d}:{minute:02d}:00+00:00"
+    elif boundary == "z-suffix":
+        evidence["start_boundary"] = local_dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    elif boundary == "plus-1430":
+        evidence["start_boundary"] = evidence["start_boundary"] + "+14:30"
+    elif boundary == "minus-1500":
+        evidence["start_boundary"] = evidence["start_boundary"] + "-15:00"
+    elif boundary == "plus-0860":
+        evidence["start_boundary"] = evidence["start_boundary"] + "+08:60"
+    elif boundary == "nonzero-subsecond":
+        rendered = local_dt.astimezone(timezone.utc).isoformat()
+        evidence["start_boundary"] = rendered[:-6] + ".0000001" + rendered[-6:]
     assert owned(kind, tier, evidence) is expected
 
 
