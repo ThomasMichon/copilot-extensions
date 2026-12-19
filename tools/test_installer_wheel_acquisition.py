@@ -1074,3 +1074,56 @@ pathlib.Path(spec["result"]).write_text(json.dumps(result))
     assert all(not _running(item["pid"]) for item in workers)
     assert len(state["requests"]) == 4
     assert windows.surfaced == {} and windows.focus_changes == {}
+
+
+def test_interleave_addrinfo_and_bounded_connect_failover(monkeypatch: pytest.MonkeyPatch) -> None:
+    import socket as _socket
+
+    v6_a = (_socket.AF_INET6, _socket.SOCK_STREAM, 6, "", ("2a04:4e42::1", 443, 0, 0))
+    v6_b = (_socket.AF_INET6, _socket.SOCK_STREAM, 6, "", ("2a04:4e42::2", 443, 0, 0))
+    v4_a = (_socket.AF_INET, _socket.SOCK_STREAM, 6, "", ("151.101.64.223", 443))
+    v4_b = (_socket.AF_INET, _socket.SOCK_STREAM, 6, "", ("151.101.128.223", 443))
+    assert acquisition._interleave_addrinfo([v6_a, v6_b, v4_a, v4_b]) == [v6_a, v4_a, v6_b, v4_b]
+    assert acquisition._interleave_addrinfo([v4_a, v4_b]) == [v4_a, v4_b]
+
+    attempts: list[tuple[Any, float | None]] = []
+    closed: list[Any] = []
+    wrapped: list[tuple[Any, str | None, float | None]] = []
+
+    class _FakeSocket:
+        def __init__(self, af: int, _t: int, _p: int) -> None:
+            self.af = af
+            self.timeout_val: float | None = None
+            self.sa: Any = None
+
+        def settimeout(self, val: float | None) -> None:
+            self.timeout_val = val
+
+        def bind(self, _addr: Any) -> None:
+            pass
+
+        def connect(self, sa: Any) -> None:
+            self.sa = sa
+            attempts.append((sa, self.timeout_val))
+            if self.af == _socket.AF_INET6:
+                raise TimeoutError("ipv6 blackholed")
+
+        def close(self) -> None:
+            closed.append(self.sa)
+
+    class _FakeContext:
+        def wrap_socket(self, sock: Any, *, server_hostname: str | None = None) -> Any:
+            wrapped.append((sock.sa, server_hostname, sock.timeout_val))
+            return sock
+
+    monkeypatch.setattr(_socket, "getaddrinfo", lambda *_a, **_kw: [v6_a, v6_b, v4_a, v4_b])
+    monkeypatch.setattr(_socket, "socket", _FakeSocket)
+    conn = acquisition._BoundedConnectHTTPSConnection(
+        "pypi.org", 443, timeout=600.0, context=cast(ssl.SSLContext, _FakeContext()),
+    )
+    conn.connect()
+    assert [sa for sa, _ in attempts] == [v6_a[4], v4_a[4]]
+    assert all(t == acquisition._PER_ADDRESS_CONNECT_TIMEOUT_S for _, t in attempts)
+    assert closed == [v6_a[4]]
+    assert len(wrapped) == 1 and wrapped[0][0] == v4_a[4] and wrapped[0][1] == "pypi.org"
+    assert wrapped[0][2] is not None and wrapped[0][2] > 500.0
