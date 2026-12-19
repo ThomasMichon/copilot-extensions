@@ -261,13 +261,21 @@ def _run_get(key: str, explicit_project: str | None, session_id: str | None) -> 
 
         return cmd_get_execution_identity()
 
-    try:
-        config = cfg.load_config(
-            include_control_plane_related_pr=key in PR_GRAFT_DEPENDENT_KEYS,
-        )
-    except Exception as exc:
-        output.err(f"Cannot load config: {exc}")
-        return 1
+    from .config_cache import cached_load_config_scope
+
+    with cached_load_config_scope():
+        try:
+            config = cfg.load_config(
+                include_control_plane_related_pr=key in PR_GRAFT_DEPENDENT_KEYS,
+                include_knowledge_preferences=False,
+            )
+        except Exception as exc:
+            output.err(f"Cannot load config: {exc}")
+            return 1
+
+        if key == "lease-origin":
+            print(_resolve_lease_origin())
+            return 0
 
     if key in {"machine", "owner-ref"}:
         from .execution_spaces import ExecutionSpaceError, require_current_execution_space
@@ -317,9 +325,6 @@ def _run_get(key: str, explicit_project: str | None, session_id: str | None) -> 
         from . import pr_config
 
         print(pr_config._resolve_repo_remote(config, repo))
-        return 0
-    if key == "lease-origin":
-        print(_resolve_lease_origin())
         return 0
 
     if key not in {

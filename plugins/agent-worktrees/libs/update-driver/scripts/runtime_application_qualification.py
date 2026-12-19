@@ -753,6 +753,14 @@ def require_publication_selection(_installer: ModuleType, helper: Path) -> None:
         raise ValueError("selected application helper lacks global-bin/v1 support")
 
 
+class ApplicationCommandFailed(RuntimeError):
+    """Application setup/start callback exited non-zero."""
+
+    def __init__(self, returncode: int) -> None:
+        self.returncode = returncode
+        super().__init__(f"application command failed with exit code {returncode}")
+
+
 def _run(
     _installer: ModuleType,
     record: dict[str, Any],
@@ -792,9 +800,140 @@ def _run(
         creationflags=getattr(_installer.subprocess, "CREATE_NO_WINDOW", 0),
     )
     if result.returncode:
-        raise RuntimeError(
-            f"application command failed with exit code {result.returncode}"
-        )
+        raise ApplicationCommandFailed(result.returncode)
+
+
+_ROLLBACK_SAFE_START_APPLICATIONS = frozenset({"agent-bridge", "agent-dispatch"})
+
+
+def _normalized_route_version(_installer: ModuleType, value: str) -> str:
+    """Normalize PEP 440 prerelease separators (e.g. ``0.4.1-dev3`` -> ``0.4.1.dev3``, ``1.2.3-rc1`` -> ``1.2.3rc1``)."""
+    base, plus, local = value.strip().partition("+")
+    normalized = _installer.re.sub(
+        r"[-_](?=(?:dev|post)\d+$)", ".", base, flags=_installer.re.IGNORECASE,
+    )
+    normalized = _installer.re.sub(
+        r"[-_.](?=(?:rc|a|b)\d+$)", "", normalized, flags=_installer.re.IGNORECASE,
+    ).lower()
+    return f"{normalized}+{local}" if plus else normalized
+
+
+def _startup_rollback_admitted(_installer: ModuleType, slot: Path) -> bool:
+    """True only for applications that implement the exit-78 + publication-lease contract."""
+    try:
+        app_record = _installer.json.loads((slot / "application.json").read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    return (
+        isinstance(app_record, dict)
+        and app_record.get("name") in _ROLLBACK_SAFE_START_APPLICATIONS
+        and app_record.get("start") == ["__source-start"]
+    )
+
+
+def _active_route_file_names_slot(_installer: ModuleType, active_file: Path, slot_name: str) -> bool:
+    """True (fail-closed) if *active_file* names *slot_name* or is unreadable."""
+    try:
+        info = active_file.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    if not _installer.stat.S_ISREG(info.st_mode) or active_file.is_symlink() or info.st_size > 262144:
+        return True
+    try:
+        data = _installer.json.loads(active_file.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return True
+    active = data.get("active") if isinstance(data, dict) else None
+    if not isinstance(active, dict):
+        return False
+    active_version = active.get("version")
+    if not isinstance(active_version, str):
+        return False
+    return (
+        active_version == slot_name
+        or _normalized_route_version(_installer, active_version)
+        == _normalized_route_version(_installer, slot_name)
+    )
+
+
+def _active_route_names_slot(_installer: ModuleType, root: Path, slot: Path) -> bool:
+    """True (fail-closed) if root or configured routing ``active.json`` names *slot*."""
+    roots: list[Path] = [root]
+    try:
+        app_record = _installer.json.loads((slot / "application.json").read_text(encoding="utf-8"))
+        app_name = app_record.get("name") if isinstance(app_record, dict) else None
+    except Exception:
+        return True
+    env_var = {
+        "agent-bridge": "AGENT_BRIDGE_CONFIG_DIR",
+        "agent-dispatch": "AGENT_DISPATCH_ROUTING_DIR",
+    }.get(app_name) if isinstance(app_name, str) else None
+    if env_var:
+        configured = _installer.os.environ.get(env_var, "").strip()
+        if configured:
+            configured_path = Path(configured)
+            if not configured_path.is_absolute():
+                return True
+            roots.append(configured_path)
+    return any(
+        _active_route_file_names_slot(_installer, candidate / "active.json", slot.name)
+        for candidate in roots
+    )
+
+
+def _rollback_failed_startup(
+    _installer: ModuleType,
+    error: Exception,
+    *,
+    root: Path,
+    slot: Path,
+    runtime: ModuleType,
+    publication: ModuleType,
+    selectors: tuple[Path, Path],
+    selector_before: dict[Path, bytes | None],
+    selector_forms: tuple[bytes, ...],
+    replacements: dict[Path, bytes],
+    written: dict[Path, bytes],
+    previous: dict[Path, bytes | None],
+    attempt_marker: Path,
+    attempt_token: bytes | None,
+) -> None:
+    """Restore previous verified selection when start definitely failed before cutover."""
+    prior_selector = selector_before[selectors[0]]
+    if (
+        getattr(error, "returncode", None) != _installer.STARTUP_ROLLED_BACK_EXIT_CODE
+        or not _startup_rollback_admitted(_installer, slot)
+        or prior_selector is None
+        or prior_selector != selector_before[selectors[1]]
+        or prior_selector in selector_forms
+        or attempt_token is None
+    ):
+        return
+    try:
+        with runtime._publication_lease(root), publication.target_leases(root, list(replacements)):
+            if (
+                _installer._read(attempt_marker) == attempt_token
+                and not _active_route_names_slot(_installer, root, slot)
+                and _installer._read(selectors[0]) in selector_forms
+                and _installer._read(selectors[1]) == selector_before[selectors[1]]
+                and all(_installer._read(path) == content for path, content in replacements.items())
+            ):
+                for path in written:
+                    original = previous[path]
+                    if original is None:
+                        path.unlink(missing_ok=True)
+                    else:
+                        _installer._write(path, original)
+                _installer._write(selectors[0], prior_selector)
+                attempt_marker.unlink(missing_ok=True)
+                restored = prior_selector.decode("utf-8", errors="replace").strip()
+                raise _installer.ApplicationStartupRolledBack(slot, restored) from error
+    except _installer.ApplicationStartupRolledBack:
+        raise
+    except Exception:
+        return
 
 
 def _global_replacements(

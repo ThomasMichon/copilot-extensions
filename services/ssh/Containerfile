@@ -55,7 +55,7 @@ RUN set -eu; \
     fi; \
     uv venv /opt/venv; \
     uv pip install --offline --no-index --find-links /wheels --only-binary :all: \
-        --no-cache --no-editable --python /opt/venv/bin/python /wheels/agent_ssh_service-*.whl; \
+        --no-cache --python /opt/venv/bin/python /wheels/agent_ssh_service-*.whl; \
     rm -f /tmp/overrides.txt /wheels/requirements.lock
 
 FROM ${PYTHON_BASE}

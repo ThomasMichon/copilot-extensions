@@ -368,18 +368,19 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     if getattr(app.state, "publish_on_ready", False) and not independent_source:
         import os as _os
 
-        from . import __version__ as _ver
-        from . import lifecycle_hooks
+        from . import __version__ as _ver, lifecycle_hooks
         from .config import config_dir
-        from .routing_state import ForwardedRouteRefused, publish_daemon_route_unless_forwarded, skip_forwarded_daemon_start
+        from .install_paths import install_dir
+        from .routing_state import ForwardedRouteRefused, skip_forwarded_daemon_start
+        from .source_start import _publish_selected_route
         from zdd import routing
 
         _bound_port = getattr(app.state, "bound_port", cfg.port)
         await asyncio.to_thread(lifecycle_hooks.startup_sweep, config_dir())
         try:
             published_endpoint, previous_endpoint = await asyncio.to_thread(
-                publish_daemon_route_unless_forwarded, config_dir(), bind=cfg.bind,
-                port=_bound_port, pid=_os.getpid(), version=_ver,
+                _publish_selected_route, install_dir(), config_dir(), bind=cfg.bind,
+                port=_bound_port, pid=_os.getpid(), version=_ver, require_selector=False,
             )
         except ForwardedRouteRefused as exc:
             await close_database(db)
@@ -505,10 +506,8 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 await reattach_task
             if published_endpoint is not None and published_endpoint.pid is not None:
                 await asyncio.to_thread(
-                    routing.restore_previous_if_owner,
-                    config_dir(),
-                    pid=published_endpoint.pid,
-                    generation=published_endpoint.generation,
+                    routing.restore_previous_if_owner, config_dir(),
+                    pid=published_endpoint.pid, generation=published_endpoint.generation,
                 )
             await asyncio.to_thread(db.close)
             raise RuntimeError(str(readiness_exception)) from readiness_exception

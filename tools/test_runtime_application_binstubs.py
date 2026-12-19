@@ -3243,6 +3243,178 @@ def test_fresh_repair_generation_replaces_selection_and_retires_old_frontend(app
     assert facts["args"] == ["--after-replacement"]
 
 
+def test_definite_pre_ready_startup_failure_rolls_back_upgrade_to_last_known_good(
+    application: tuple[Path, Path, Path, dict[str, str]], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root, slot, caller, environment = application
+    environment["UV_PYTHON"] = sys.executable
+    incoming = slot.with_name(slot.name + ".repair." + "e" * 32)
+    shutil.copytree(slot, incoming)
+    extension = ".cmd" if os.name == "nt" else ".sh"
+    first = invoke(slot / ("install" + extension), [], caller, environment)
+    assert first.returncode == 0, first.stdout + first.stderr
+    assert (root / "current-version").read_text().strip() == slot.name
+    assert (root / "last-known-good").read_text().strip() == slot.name
+
+    staged = invoke(incoming / ("install" + extension), ["--stage"], caller, environment)
+    assert staged.returncode == 0, staged.stderr
+
+    mod_name = "_test_rollback_installer"
+    spec = importlib.util.spec_from_file_location(mod_name, incoming / "install.py")
+    assert spec is not None and spec.loader is not None
+    installer = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, mod_name, installer)
+    spec.loader.exec_module(installer)
+    qualification = installer._qualification()
+    real_run = installer._run
+
+    def failing_start_78(
+        record: dict[str, Any], command: list[str], run_root: Path, run_slot: Path, *, timeout: float = 180,
+    ) -> None:
+        if command == record["start"]:
+            raise qualification.ApplicationCommandFailed(installer.STARTUP_ROLLED_BACK_EXIT_CODE)
+        real_run(record, command, run_root, run_slot, timeout=timeout)
+
+    monkeypatch.setattr(installer, "_run", failing_start_78)
+    monkeypatch.setattr(sys, "prefix", str(incoming / ".venv"))
+    monkeypatch.setattr(sys, "executable", str(
+        incoming / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python"),
+    ))
+    # Existing incumbent active.json must not break or block rollback to the incumbent.
+    (root / "active.json").write_text(
+        json.dumps({"active": {"version": slot.name}}), encoding="utf-8",
+    )
+    # An undeclared/legacy application (fixture-app with start=["--start"]) returning
+    # exit 78 must NOT roll back; it retains ApplicationStartupUncertain.
+    assert qualification._startup_rollback_admitted(installer, incoming) is False
+    with pytest.raises(installer.ApplicationStartupUncertain):
+        installer.install(incoming, stage=False, global_bin=root / "global")
+    assert (root / "current-version").read_text().strip() == incoming.name
+    assert (root / "last-known-good").read_text().strip() == slot.name
+    (root / "current-version").write_text(slot.name + "\n", encoding="utf-8")
+
+    # Verify capability admission accepts only rollback-safe applications with __source-start.
+    app_json = incoming / "application.json"
+    orig_app_text = app_json.read_text(encoding="utf-8")
+    try:
+        for app_name, start_cmd, expected in (
+            ("agent-bridge", ["__source-start"], True),
+            ("agent-dispatch", ["__source-start"], True),
+            ("agent-bridge", ["--start"], False),
+            ("fixture-app", ["__source-start"], False),
+        ):
+            data = json.loads(orig_app_text)
+            data["name"] = app_name
+            data["start"] = start_cmd
+            app_json.write_text(json.dumps(data), encoding="utf-8")
+            assert qualification._startup_rollback_admitted(installer, incoming) is expected
+    finally:
+        app_json.write_text(orig_app_text, encoding="utf-8")
+
+    monkeypatch.setattr(qualification, "_startup_rollback_admitted", lambda _inst, _slot: True)
+    with pytest.raises(installer.ApplicationStartupRolledBack) as rolled_back:
+        installer.install(incoming, stage=False, global_bin=root / "global")
+    assert rolled_back.value.restored == slot.name
+    assert (root / "current-version").read_text().strip() == slot.name
+    assert (root / "last-known-good").read_text().strip() == slot.name
+    assert not (incoming / "install-success.json").exists()
+
+    # Reactivating a previously installed slot that already carries a historical
+    # install-success.json receipt must still roll back on confirmed exit 78.
+    (incoming / "install-success.json").write_text(
+        json.dumps({"state": "installed", "version": incoming.name}), encoding="utf-8",
+    )
+    with pytest.raises(installer.ApplicationStartupRolledBack) as reactivate_rolled_back:
+        installer.install(incoming, stage=False, global_bin=root / "global")
+    assert reactivate_rolled_back.value.restored == slot.name
+    assert (root / "current-version").read_text().strip() == slot.name
+    assert (root / "last-known-good").read_text().strip() == slot.name
+    (incoming / "install-success.json").unlink()
+
+    # If active.json already names the incoming slot (e.g. a concurrent standalone
+    # startup published it), rollback must be refused.
+    def failing_start_78_after_incoming_route_published(
+        record: dict[str, Any], command: list[str], run_root: Path, run_slot: Path, *, timeout: float = 180,
+    ) -> None:
+        if command == record["start"]:
+            (run_root / "active.json").write_text(
+                json.dumps({"active": {"version": run_slot.name}}), encoding="utf-8",
+            )
+            raise qualification.ApplicationCommandFailed(installer.STARTUP_ROLLED_BACK_EXIT_CODE)
+        real_run(record, command, run_root, run_slot, timeout=timeout)
+
+    monkeypatch.setattr(installer, "_run", failing_start_78_after_incoming_route_published)
+    with pytest.raises(installer.ApplicationStartupUncertain):
+        installer.install(incoming, stage=False, global_bin=root / "global")
+    assert (root / "current-version").read_text().strip() == incoming.name
+    assert (root / "last-known-good").read_text().strip() == slot.name
+    # Restore incumbent selection + active.json for subsequent assertions.
+    (root / "current-version").write_text(slot.name + "\n", encoding="utf-8")
+    (root / "active.json").write_text(
+        json.dumps({"active": {"version": slot.name}}), encoding="utf-8",
+    )
+
+    # Configured separate routing directory (e.g. AGENT_BRIDGE_CONFIG_DIR) naming the
+    # incoming slot must also block rollback even when <root>/active.json names incumbent.
+    separate_routing = root.parent / "separate-routing"
+    separate_routing.mkdir(exist_ok=True)
+    (separate_routing / "active.json").write_text(
+        json.dumps({"active": {"version": incoming.name}}), encoding="utf-8",
+    )
+    app_json = incoming / "application.json"
+    orig_app_text = app_json.read_text(encoding="utf-8")
+    try:
+        app_data = json.loads(orig_app_text)
+        app_data["name"] = "agent-bridge"
+        app_json.write_text(json.dumps(app_data), encoding="utf-8")
+        monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(separate_routing))
+        assert qualification._active_route_names_slot(installer, root, incoming) is True
+        # Normalized PEP 440 route versions match hyphenated slot spellings (dev/post/rc/a/b).
+        norm_route = separate_routing / "norm-active.json"
+        for active_ver, slot_ver in (
+            ("0.4.1.dev3", "0.4.1-dev3"),
+            ("1.2.3rc1", "1.2.3-rc1"),
+            ("1.2.3a1", "1.2.3-a1"),
+            ("1.2.3b2", "1.2.3-b2"),
+        ):
+            norm_route.write_text(json.dumps({"active": {"version": active_ver}}), encoding="utf-8")
+            assert qualification._active_route_file_names_slot(installer, norm_route, slot_ver) is True
+        monkeypatch.delenv("AGENT_BRIDGE_CONFIG_DIR", raising=False)
+        assert qualification._active_route_names_slot(installer, root, incoming) is False
+    finally:
+        app_json.write_text(orig_app_text, encoding="utf-8")
+
+    # Overlapping startup attempt (newer .startup-attempt token or active.json for slot)
+    # must prevent the first installer from rolling back underneath the newer startup.
+    def failing_start_78_after_overlapping_attempt(
+        record: dict[str, Any], command: list[str], run_root: Path, run_slot: Path, *, timeout: float = 180,
+    ) -> None:
+        if command == record["start"]:
+            (run_root / ".startup-attempt").write_text(f"{run_slot.name}:newer-attempt\n", encoding="ascii")
+            raise qualification.ApplicationCommandFailed(installer.STARTUP_ROLLED_BACK_EXIT_CODE)
+        real_run(record, command, run_root, run_slot, timeout=timeout)
+
+    monkeypatch.setattr(installer, "_run", failing_start_78_after_overlapping_attempt)
+    with pytest.raises(installer.ApplicationStartupUncertain):
+        installer.install(incoming, stage=False, global_bin=root / "global")
+    assert (root / "current-version").read_text().strip() == incoming.name
+    assert (root / "last-known-good").read_text().strip() == slot.name
+
+    # Generic exit code 1 (uncertain outcome) must still raise ApplicationStartupUncertain.
+    def failing_start_1(
+        record: dict[str, Any], command: list[str], run_root: Path, run_slot: Path, *, timeout: float = 180,
+    ) -> None:
+        if command == record["start"]:
+            raise qualification.ApplicationCommandFailed(1)
+        real_run(record, command, run_root, run_slot, timeout=timeout)
+
+    monkeypatch.setattr(installer, "_run", failing_start_1)
+    with pytest.raises(installer.ApplicationStartupUncertain):
+        installer.install(incoming, stage=False, global_bin=root / "global")
+    assert (root / "current-version").read_text().strip() == incoming.name
+    assert (root / "last-known-good").read_text().strip() == slot.name
+
+
 @pytest.mark.parametrize("extension", [".cmd", ".ps1", ".sh"])
 def test_global_uses_nested_home_relative_root(application: tuple[Path, Path, Path, dict[str, str]], extension: str) -> None:
     root, slot, caller, environment = application
