@@ -136,13 +136,6 @@ def ssh(
     return fake
 
 
-def _no_socket(monkeypatch: pytest.MonkeyPatch) -> None:
-    async def never(_self: ConnectionManager, socket: Path) -> None:
-        raise TimeoutError(f"Socket {socket} did not appear")
-
-    monkeypatch.setattr(ConnectionManager, "_wait_for_socket", never)
-
-
 def _assert_value_free(caplog: pytest.LogCaptureFixture, tmp_path: Path) -> str:
     parts: list[str] = []
     for record in caplog.records:
@@ -174,40 +167,39 @@ def _assert_bare_alias(argv: list[tuple[str, ...]]) -> None:
     ("case", "confirmed", "expected"),
     [
         ("stopped", True, "Remote Session Host stopped for session s1 (host exited)"),
-        ("master_timeout", False, "Remote Session Host stop failed for session s1"),
         ("exec_launch", False, "Remote Session Host stop failed for session s1"),
+        ("exec_timeout", False, "Remote Session Host stop failed for session s1"),
         ("exec_status", False, "is unconfirmed for session s1 (stop command failed)"),
-        ("exit_launch", True, "Remote Session Host stopped for session s1 (host exited)"),
     ],
 )
 async def test_a_mesh_stop_keeps_the_real_manager_value_free(
     session_manager: Any, ssh: _Ssh, caplog: pytest.LogCaptureFixture,
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    tmp_path: Path,
     case: str, confirmed: bool, expected: str, legacy: bool,
 ) -> None:
-    """4827239388: the stop's own ``ConnectionManager`` opts in to the policy.
+    """4827239388: the stop's one-shot SSH launch opts in to the redaction policy.
 
-    Its connect, ControlMaster argv, command, retries, failures and teardown
-    would otherwise log the recorded alias, user, hostname and state file.
+    Its argv, command, launch failures and timeouts would otherwise log the
+    recorded alias, user, hostname and state file.
     4832114975: each of its launches targets only the profile alias.
     """
-    if case == "master_timeout":
-        _no_socket(monkeypatch)
-    elif case == "exec_launch":
+    if case == "exec_launch":
         ssh.fail["exec"] = OSError(f"spawn failed for {USER}@{HOST}: {SECRET}")
+    elif case == "exec_timeout":
+        ssh.fail["exec"] = TimeoutError(f"timed out for {USER}@{HOST}: {SECRET}")
     elif case == "exec_status":
         ssh.stop.rc = 255
-    elif case == "exit_launch":
-        ssh.fail["exit"] = OSError(f"exit failed for {ALIAS}: {SECRET}")
 
     record = _record(legacy=legacy)
     assert await session_manager._remote_reap_far_side(record, record.endpoint) is confirmed
 
-    # The real manager launched ssh with the recorded values...
-    master = [args for args in ssh.argv if "ControlMaster=yes" in args]
-    assert master and any(SECRET in " ".join(args) for args in master)
-    if case != "master_timeout":
-        assert any("ControlMaster=no" in args and SECRET in " ".join(args) for args in ssh.argv)
+    # One-shot non-multiplexed launch with the recorded values (no ControlMaster or -O exit)...
+    assert len(ssh.argv) == 1
+    assert "ControlMaster=yes" not in ssh.argv[0]
+    assert "-O" not in ssh.argv[0]
+    assert "ControlMaster=no" in ssh.argv[0]
+    assert "ControlPath=none" in ssh.argv[0]
+    assert SECRET in " ".join(ssh.argv[0])
     _assert_bare_alias(ssh.argv)
     # ...and none of them reached a log record or the dial log.
     rendered = _assert_value_free(caplog, tmp_path)

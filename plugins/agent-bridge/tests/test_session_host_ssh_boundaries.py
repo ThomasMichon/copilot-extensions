@@ -470,8 +470,13 @@ async def test_reattach_refuses_a_malformed_mesh_endpoint_before_forwarding(
 async def test_a_malformed_mesh_endpoint_leaves_the_stop_unconfirmed_without_ssh(
     session_manager: Any, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
 ) -> None:
-    connections: list[object] = []
-    monkeypatch.setattr("ssh_manager.ConnectionManager", lambda **_k: connections.append(1))
+    launches: list[object] = []
+
+    async def no_ssh(*_args: Any, **_kwargs: Any) -> Any:
+        launches.append(1)
+        raise AssertionError("a malformed mesh endpoint must not launch ssh")
+
+    monkeypatch.setattr("agent_bridge.session_host.remote_reap.create_ssh_subprocess", no_ssh)
     endpoint = _endpoint()
     _options({"HostName": _MARK})(endpoint)
     record = SimpleNamespace(
@@ -482,7 +487,7 @@ async def test_a_malformed_mesh_endpoint_leaves_the_stop_unconfirmed_without_ssh
     with caplog.at_level("INFO"):
         assert await session_manager._remote_reap_far_side(record, endpoint) is False
 
-    assert connections == []
+    assert launches == []
     assert "malformed mesh endpoint" in caplog.text
     assert _MARK not in caplog.text
 
@@ -516,8 +521,13 @@ async def test_stop_with_disagreeing_markers_is_unconfirmed_without_ssh(
     session_manager: Any, monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture, case: str,
 ) -> None:
-    connections: list[object] = []
-    monkeypatch.setattr("ssh_manager.ConnectionManager", lambda **_k: connections.append(1))
+    launches: list[object] = []
+
+    async def no_ssh(*_args: Any, **_kwargs: Any) -> Any:
+        launches.append(1)
+        raise AssertionError("disagreeing markers must not launch ssh")
+
+    monkeypatch.setattr("agent_bridge.session_host.remote_reap.create_ssh_subprocess", no_ssh)
     boundary, endpoint = _mismatched(case)
     record = SimpleNamespace(
         session_id="s1", boundary=boundary, nonce="n", state_file="/home/u/state.json",
@@ -527,7 +537,7 @@ async def test_stop_with_disagreeing_markers_is_unconfirmed_without_ssh(
     with caplog.at_level("INFO"):
         assert await session_manager._remote_reap_far_side(record, endpoint) is False
 
-    assert connections == []
+    assert launches == []
     assert "malformed mesh endpoint" in caplog.text
     assert _MARK not in caplog.text
 

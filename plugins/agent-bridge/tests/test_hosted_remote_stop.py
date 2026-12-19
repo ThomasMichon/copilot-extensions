@@ -27,7 +27,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import MagicMock
 
 import pytest
 from agent_procutil import no_window_flags
@@ -1027,20 +1027,29 @@ def _remote_record(**overrides: Any) -> Any:
 
 @pytest.fixture
 def far_side(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    from ssh_manager import SSHConfig
+
     sent: dict[str, Any] = {
         "commands": [], "result": SimpleNamespace(exit_code=0, stdout=_output()),
     }
 
-    async def exec_command(_host: str, command: str, **_kwargs: Any) -> Any:
-        sent["commands"].append(command)
-        return sent["result"]
+    async def spawn(*args: str, **_kwargs: Any) -> Any:
+        sent["commands"].append(args[-1])
+        result = sent["result"]
+        stdout = (result.stdout or "").encode("utf-8")
 
-    monkeypatch.setattr("ssh_manager.ConnectionManager", lambda **_k: SimpleNamespace(
-        ensure_connected=AsyncMock(), disconnect=AsyncMock(), exec_command=exec_command,
-    ))
+        class _Proc:
+            returncode = result.exit_code
+
+            async def communicate(self) -> tuple[bytes, bytes]:
+                return stdout, b""
+
+        return _Proc()
+
+    monkeypatch.setattr("agent_bridge.session_host.remote_reap.create_ssh_subprocess", spawn)
     monkeypatch.setattr(
         "agent_bridge.session_host.endpoints.ssh_config_from_endpoint",
-        lambda endpoint: SimpleNamespace(host_alias="synthetic"),
+        lambda endpoint: SSHConfig(host_alias="synthetic"),
     )
     return sent
 

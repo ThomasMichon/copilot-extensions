@@ -388,15 +388,8 @@ _SECRET_FIELDS = [
 ]
 
 
-class _FailingConnections:
-    def __init__(self, **_kwargs: Any) -> None:
-        return None
-
-    async def ensure_connected(self, *_args: Any, **_kwargs: Any) -> None:
-        raise ConnectionError(f"ssh said {SECRET} via {HOST}")
-
-    async def disconnect(self, *_args: Any, **_kwargs: Any) -> None:
-        return None
+async def _failing_stop_ssh(*_args: Any, **_kwargs: Any) -> Any:
+    raise ConnectionError(f"ssh said {SECRET} via {HOST}")
 
 
 @pytest.mark.asyncio
@@ -433,7 +426,9 @@ async def test_mesh_diagnostics_never_name_a_recorded_value(
         "agent_remote_driver.session_host.client.SessionHostClient.connect",
         AsyncMock(side_effect=ConnectionError(f"ssh said {SECRET} via {HOST}")),
     )
-    monkeypatch.setattr("ssh_manager.ConnectionManager", _FailingConnections)
+    monkeypatch.setattr(
+        "agent_bridge.session_host.remote_reap.create_ssh_subprocess", _failing_stop_ssh,
+    )
     monkeypatch.setattr("agent_bridge.relay_state.get_live_relay_port", lambda: 9857)
     monkeypatch.setattr(relay_mod, "create_ssh_subprocess", spawn)
     monkeypatch.setattr(relay_mod, "process_identity", lambda pid: f"id-{pid}")
