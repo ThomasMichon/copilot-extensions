@@ -230,14 +230,15 @@ def _release_task_claim(
     except TaskError as exc:
         return {**result, "claimNote": str(exc)}
     owner_ref = f'{binding["machine"]}/{binding["project"]}/{binding["worktree_id"]}'
+    claims = ("--project", binding["project"], "claims")
     try:
         observed = _capture_result(run_agent_worktrees_capture(
-            "claims", "binding", task_id, "--owner-ref", owner_ref, "--json", timeout=timeout,
+            *claims, "binding", task_id, "--owner-ref", owner_ref, "--json", timeout=timeout,
         ))
         if validated_binding(observed.get("claim_binding"), task or {}) != binding:
             raise TaskError("creator claim binding no longer matches")
         settled = _capture_result(run_agent_worktrees_capture(
-            "claims", "settle", task_id, "--owner-ref", owner_ref, "--released",
+            *claims, "settle", task_id, "--owner-ref", owner_ref, "--released",
             "--expected-record-nonce", binding["creation_nonce"],
             "--expected-claim-nonce", binding["claim_nonce"], "--expected-kind", "task",
             "--json", timeout=timeout,
@@ -291,7 +292,7 @@ def reconcile_claim(
     queue: TaskQueue, task_id: str, *, binding: object = None, owner_ref: str | None = None,
 ) -> dict[str, Any]:
     """Reconcile the current task only; never replay abandon or release by leaf ID."""
-    from .handoff_claim_binding import bind_claim
+    from .handoff_claim_binding import bind_claim, validated_binding
     from .procutil import run_agent_worktrees_capture
     from .queue_records import TaskError
 
@@ -303,7 +304,6 @@ def reconcile_claim(
         current = bind_claim(queue, task_id, binding)
     if owner_ref is not None:
         if current.handoff_claim is not None:
-            from .handoff_claim_binding import validated_binding
             selected = validated_binding(current.handoff_claim, asdict(current))
             expected_owner = f'{selected.get("machine")}/{selected.get("project")}/{selected.get("worktree_id")}'
             if expected_owner != owner_ref:
@@ -319,9 +319,13 @@ def reconcile_claim(
             ):
                 raise TaskError("explicit creator owner does not match the handoff target")
             observed = _capture_result(run_agent_worktrees_capture(
-                "claims", "binding", task_id, "--owner-ref", owner_ref, "--apply", "--json", timeout=15.0,
+                "--project", parts[1], "claims", "binding", task_id,
+                "--owner-ref", owner_ref, "--apply", "--json", timeout=15.0,
             ))
-            current = bind_claim(queue, task_id, observed.get("claim_binding"))
+            selected = validated_binding(observed.get("claim_binding"), asdict(current))
+            if selected["project"] != parts[1] or selected["machine"].casefold() != parts[0].casefold():
+                raise TaskError("native creator binding differs from the qualified owner")
+            current = bind_claim(queue, task_id, selected)
     current = queue.get(task_id)
     task = asdict(current) if current is not None else None
     return {

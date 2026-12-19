@@ -7,7 +7,7 @@ exclude-newer = "7 days"
 
 [project]
 name = "copilot-extensions-worktree-manager"
-version = "0.20.2-dev1"
+version = "0.20.3-dev1"
 description = "Standalone, out-of-plugin control plane (installer, configurator & worktree launcher) for the copilot-extensions harness."
 readme = "README.md"
 license = {file = "LICENSE"}
@@ -130,6 +130,11 @@ where = ["src"]
 [tool.setuptools.package-data]
 # Ship the declarative plugin-knowledge catalog inside the package.
 worktree_manager = ["data/*.toml", "data/*.json"]
+
+[tool.copilot-extensions.application]
+setup = []
+start = []
+callback_timeout_seconds = { start = 600 }
 
 [tool.ruff]
 target-version = "py310"

@@ -191,6 +191,7 @@ class LocalDriverVenueTransport:
         bundle_builder: BundleBuilder | None = None,
         python_executable: str = sys.executable,
         base_env: Mapping[str, str] | None = None,
+        unset_env: Sequence[str] | None = None,
         capabilities: VenueCapabilities | None = None,
         secret_lookup: SecretLookup | None = None,
         prepare_timeout_s: float = 30.0,
@@ -212,6 +213,7 @@ class LocalDriverVenueTransport:
         self._bundle_builder = bundle_builder or _default_bundle_builder
         self._python_executable = python_executable
         self._base_env = dict(base_env) if base_env is not None else None
+        self._unset_env = frozenset(unset_env) if unset_env else frozenset()
         self._capabilities = capabilities or VenueCapabilities(
             allow_passive_probe=True,
             allow_wake_on_reconcile=True,
@@ -275,15 +277,16 @@ class LocalDriverVenueTransport:
         *,
         internal_env: Mapping[str, str] | None = None,
     ) -> dict[str, str]:
+        scrubbed = _SCRUBBED_LOCAL_ENV | self._unset_env
         env = {
             key: value
             for key, value in os.environ.items()
-            if key not in _SCRUBBED_LOCAL_ENV
+            if key not in scrubbed
         }
         if self._base_env is not None:
             env.update(self._base_env)
         for key, value in _validate_env_overrides(extra):
-            if key not in _RESERVED_CONTAINER_ENV:
+            if key not in _RESERVED_CONTAINER_ENV and key not in self._unset_env:
                 env[key] = value
         if internal_env is not None:
             for key, value in _validate_env_overrides(internal_env):

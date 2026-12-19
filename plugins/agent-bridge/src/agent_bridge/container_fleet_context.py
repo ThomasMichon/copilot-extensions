@@ -15,7 +15,23 @@ from .spawn_target import REQUEST_OVERRIDES_KEY, SpawnTarget
 
 _repository: ContextVar[str | None] = ContextVar("container_fleet_repository", default=None)
 _qualified: ContextVar[tuple[str, ...] | None] = ContextVar("container_fleet_command", default=None)
+_qualified_fingerprints: dict[tuple[str, ...], tuple[tuple[str, int, int], ...]] = {}
 _FLEET_ROOT = "container_fleet_repository"
+_HELP_TIMEOUT_SECONDS = 20
+
+
+def _command_fingerprint(command: list[str]) -> tuple[tuple[str, int, int], ...]:
+    """Stat fingerprint for executable/script files in *command* so edits or rollbacks re-verify."""
+    entries: list[tuple[str, int, int]] = []
+    for part in command:
+        candidate = Path(part)
+        try:
+            st = candidate.stat()
+        except OSError:
+            continue
+        if candidate.is_file():
+            entries.append((part, st.st_mtime_ns, st.st_size))
+    return tuple(entries)
 
 
 def is_container_target(agent: str) -> bool:
@@ -30,15 +46,25 @@ async def provider_arguments(command: list[str], namespace: str, argv: list[str]
         from .provider_process import run_captured
 
         identity = tuple(command)
-        if _qualified.get() != identity:
+        fingerprint = _command_fingerprint(command)
+        cached = (
+            bool(fingerprint)
+            and _qualified_fingerprints.get(identity) == fingerprint
+        )
+        if not cached and _qualified.get() != identity:
             _qualified.set(None)
             try:
-                help_result = await asyncio.to_thread(run_captured, [*command, "--help"], timeout=8)
+                help_result = await asyncio.to_thread(
+                    run_captured, [*command, "--help"], timeout=_HELP_TIMEOUT_SECONDS,
+                )
             except (OSError, SubprocessError) as exc:
                 raise RuntimeError("Cannot verify fleet repository support from the selected Containers runtime") from exc
             if help_result.returncode or not re.search(r"(?m)^\s+--fleet-repository(?:[ =]|$)", help_result.stdout):
+                _qualified_fingerprints.pop(identity, None)
                 raise RuntimeError("Update the selected Containers runtime before using a repository-scoped fleet")
             _qualified.set(identity)
+            if fingerprint:
+                _qualified_fingerprints[identity] = fingerprint
         return ["--fleet-repository", root, *argv]
     return argv
 
@@ -48,6 +74,7 @@ def check_provider_arguments(arguments: list[str], returncode: int, stderr: str)
     # stays mandatory: argparse rejects it before dispatching any operation.
     if arguments[:1] == ["--fleet-repository"] and returncode == 2:
         _qualified.set(None)
+        _qualified_fingerprints.clear()
         raise RuntimeError(stderr.strip() or "Containers exited with status 2")
 
 
