@@ -30,10 +30,15 @@ def execute(args: argparse.Namespace, driver: ModuleType, *, source_digest: str)
     )
     from worktree_manager.engine_acquisition_budget import TIMEOUT_ENV, acquisition_timeout
 
+    if getattr(args, "recover_adopted", None) is not None:
+        raise ValueError("Recovery adoption cannot be combined with update")
+    if getattr(args, "wheel_profile", None) is not None:
+        raise ValueError("Explicit wheel profile inputs cannot be combined with update")
     observer_command = args.command[1:] if args.command[:1] == ["--"] else args.command
     options, forwarded = parse_options(observer_command[1:])
     if _request_control(options, forwarded):
         raise ValueError("Request inspection and recovery must run outside installation submission")
+    manual = not options.auto and "--auto" not in forwarded
     budget = options.engine_acquisition_timeout
     if budget is None and options.target is None:
         budget = os.environ.get(TIMEOUT_ENV)
@@ -44,7 +49,10 @@ def execute(args: argparse.Namespace, driver: ModuleType, *, source_digest: str)
     _update_context_directory(context)
     try:
         selected = _current_authority(
-            driver, context=context.get("COPILOT_EXTENSIONS_CONTEXT", ""), cwd=source_anchor,
+            driver,
+            context=context.get("COPILOT_EXTENSIONS_CONTEXT", ""),
+            cwd=source_anchor,
+            manual_continuation=manual,
         )
     except (OSError, RuntimeError, ValueError) as error:
         print(f"Update driver: {error}", file=sys.stderr)
@@ -96,7 +104,7 @@ def execute(args: argparse.Namespace, driver: ModuleType, *, source_digest: str)
         project=str(args.root.resolve()),
         cwd=source_anchor,
         source=admitted_source, context=tuple(context.items()),
-        repair=not options.auto,
+        repair=manual,
         killswitch_path=hold_path,
         authority="standalone" if selected.configured else "",
     )
@@ -107,7 +115,7 @@ def execute(args: argparse.Namespace, driver: ModuleType, *, source_digest: str)
     try:
         request = driver.enqueue(spec, runner=runner, coalesce_running=False)
     except driver.InterruptedError:
-        if options.auto:
+        if not manual:
             raise
         from update_driver.recovery import recover_for_repair
 
