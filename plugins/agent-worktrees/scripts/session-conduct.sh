@@ -20,13 +20,11 @@ if [[ -z "$_aw_root" ]]; then
     _aw_sel="$HOME/.copilot-extensions/install-footprint"
     _aw_root="$HOME/.agent-worktrees" # footprint-path: allow legacy-default-root
     if [[ -f "$_aw_sel" && ! -L "$_aw_sel" ]]; then
-        _aw_raw="$(head -c 65 "$_aw_sel" 2>/dev/null; printf X)"
-        _aw_cr="$(printf '\r')"
-        case "$_aw_raw" in
-            "newX"|"new
-X"|"new${_aw_cr}
-X") _aw_root="$HOME/.copilot-extensions/apps/agent-worktrees" ;;
-        esac
+        if printf 'new' | cmp -s - "$_aw_sel" 2>/dev/null \
+            || printf 'new\n' | cmp -s - "$_aw_sel" 2>/dev/null \
+            || printf 'new\r\n' | cmp -s - "$_aw_sel" 2>/dev/null; then
+            _aw_root="$HOME/.copilot-extensions/apps/agent-worktrees"
+        fi
     fi
 fi
 _awresolve="$_aw_root/bin/resolve-runtime.sh"

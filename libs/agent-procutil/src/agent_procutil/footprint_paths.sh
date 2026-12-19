@@ -7,16 +7,13 @@ copilot_extensions_footprint() {
     _ce_home="${1:-$HOME}"
     _ce_selector="$_ce_home/.copilot-extensions/install-footprint"
     if [ -f "$_ce_selector" ] && [ ! -L "$_ce_selector" ]; then
-        _ce_raw="$(head -c 65 "$_ce_selector" 2>/dev/null; printf X)"
-        _ce_cr="$(printf '\r')"
-        case "$_ce_raw" in
-            "newX"|"new
-X"|"new${_ce_cr}
-X")
-                printf '%s\n' "new"
-                return 0
-                ;;
-        esac
+        if printf 'new' | cmp -s - "$_ce_selector" 2>/dev/null \
+            || printf 'new\n' | cmp -s - "$_ce_selector" 2>/dev/null \
+            || printf 'new\r\n' | cmp -s - "$_ce_selector" 2>/dev/null
+        then
+            printf '%s\n' "new"
+            return 0
+        fi
     fi
     printf '%s\n' "legacy"
 }

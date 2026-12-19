@@ -134,7 +134,16 @@ function Get-SetupRuntimePython {
                 try {
                     $_fpItem = Get-Item -LiteralPath $_fpSel -Force -ErrorAction Stop
                     if (-not ($_fpItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -and $_fpItem.Length -le 64) {
-                        $_fpNew = ([IO.File]::ReadAllText($_fpSel, (New-Object Text.UTF8Encoding($false, $true))) -cmatch '^new(?:\r?\n)?\z')
+                        $_fs = [IO.File]::Open($_fpSel, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+                        try {
+                            $_buf = New-Object byte[] 65; $_read = 0
+                            while ($_read -lt $_buf.Length) {
+                                $_n = $_fs.Read($_buf, $_read, $_buf.Length - $_read); if ($_n -eq 0) { break }; $_read += $_n
+                            }
+                        } finally { $_fs.Dispose() }
+                        if ($_read -le 64) {
+                            $_fpNew = ((New-Object Text.UTF8Encoding($false, $true)).GetString($_buf, 0, $_read) -cmatch '^new(?:\r?\n)?\z')
+                        }
                     }
                 } catch { }
             }

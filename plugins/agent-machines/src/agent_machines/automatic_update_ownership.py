@@ -60,16 +60,13 @@ class UpdateOwnership:
 
 def ownership_policy_path(home: Path | None = None) -> Path:
     """Locate the Manager policy without creating or changing any state."""
-    from agent_procutil.footprint import peer_state_path
-
     root = os.environ.get("WORKTREE_MANAGER_ROOT")
     if root:
         return Path(root).expanduser() / "automatic-updates.json"
     base = home or Path(os.environ.get("USERPROFILE") or Path.home())
-    return peer_state_path(
-        "worktree-manager", "automatic-updates.json",
-        home=base.expanduser(), respect_env=False,
-    )
+    # Keep aligned with manager_selection and suite_update_transaction until
+    # policy writer, lock root, and Manager discovery move together.
+    return base.expanduser() / ".worktree-manager" / "automatic-updates.json"  # footprint-path: allow manager-selection-and-policy-compat
 
 
 def suite_update_transaction(home: Path | None = None) -> CutoverLock:
@@ -172,20 +169,4 @@ def _read_ownership_file(path: Path) -> UpdateOwnership:
 
 def read_update_ownership(home: Path | None = None) -> UpdateOwnership:
     """Absent means standalone; unreadable or invalid never means absent."""
-    from agent_procutil.footprint import FOOTPRINT_NEW, install_footprint, resolve_slot_python
-
-    path = ownership_policy_path(home)
-    observation = _read_ownership_file(path)
-    if observation.state != "standalone" or os.environ.get("WORKTREE_MANAGER_ROOT"):
-        return observation
-    base = (home or Path(os.environ.get("USERPROFILE") or Path.home())).expanduser()
-    # Bootstrap writes install-footprint=new before the application Manager slot
-    # finishes staging. Preserve the legacy Manager policy veto until the new app
-    # slot is complete so existing owners or opt-outs are never bypassed mid-migration.
-    if install_footprint(home=base) == FOOTPRINT_NEW and resolve_slot_python(path.parent) is None:
-        legacy_path = base / ".worktree-manager" / "automatic-updates.json"  # footprint-path: allow staging-legacy-policy-veto
-        if legacy_path != path:
-            legacy_observation = _read_ownership_file(legacy_path)
-            if legacy_observation.state != "standalone":
-                return legacy_observation
-    return observation
+    return _read_ownership_file(ownership_policy_path(home))

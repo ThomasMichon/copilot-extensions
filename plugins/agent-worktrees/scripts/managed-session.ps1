@@ -1,16 +1,31 @@
-function Get-ManagedWorktreesRuntimeRoot {
+function Test-ManagedNewFootprint([string]$HomeDir) {
     $_fpH = [IO.Path]::Combine($PSScriptRoot, 'footprint-paths.ps1')
-    $runtimeRoot = if ([IO.File]::Exists($_fpH)) {
+    if ([IO.File]::Exists($_fpH)) {
         . $_fpH
-        Resolve-CopilotExtensionRoot -Name 'agent-worktrees' -IgnoreEnv
-    } else {
-        $_fpSel = [IO.Path]::Combine($env:USERPROFILE, '.copilot-extensions', 'install-footprint')
-        if ([IO.File]::Exists($_fpSel) -and ([IO.File]::ReadAllText($_fpSel).Trim().ToLowerInvariant() -eq 'new')) {
-            [IO.Path]::Combine($env:USERPROFILE, '.copilot-extensions', 'apps', 'agent-worktrees')
-        } else {
-            [IO.Path]::Combine($env:USERPROFILE, '.agent-worktrees') # footprint-path: allow standalone-fallback
-        }
+        return ((Get-CopilotExtensionsFootprint -HomeDir $HomeDir) -eq 'new')
     }
+    $_fpSel = [IO.Path]::Combine($HomeDir, '.copilot-extensions', 'install-footprint')
+    if (-not [IO.File]::Exists($_fpSel)) { return $false }
+    try {
+        $_item = [IO.FileInfo]::new($_fpSel)
+        if (($_item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $_item.Length -gt 64) { return $false }
+        $_fs = [IO.File]::Open($_fpSel, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+        try {
+            $_buf = New-Object byte[] 65
+            $_read = 0
+            while ($_read -lt $_buf.Length) {
+                $_n = $_fs.Read($_buf, $_read, $_buf.Length - $_read)
+                if ($_n -eq 0) { break }
+                $_read += $_n
+            }
+        } finally { $_fs.Dispose() }
+        if ($_read -gt 64) { return $false }
+        $_utf8 = New-Object Text.UTF8Encoding($false, $true)
+        return ($_utf8.GetString($_buf, 0, $_read) -cmatch '^new(?:\r?\n)?\z')
+    } catch { return $false }
+}
+
+function Get-ManagedWorktreesRuntimeRoot {
     if ($env:COPILOT_EXTENSIONS_CONTEXT) {
         $pointer = $env:COPILOT_EXTENSIONS_CONTEXT
         if ($pointer -notmatch '^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+[\\/])' -or
@@ -27,8 +42,12 @@ function Get-ManagedWorktreesRuntimeRoot {
             }
             $ancestor = [IO.Path]::GetDirectoryName($ancestor)
         }
+        return $runtimeRoot
     }
-    return $runtimeRoot
+    if (Test-ManagedNewFootprint $env:USERPROFILE) {
+        return [IO.Path]::Combine($env:USERPROFILE, '.copilot-extensions', 'apps', 'agent-worktrees')
+    }
+    return [IO.Path]::Combine($env:USERPROFILE, '.agent-worktrees') # footprint-path: allow standalone-fallback
 }
 
 function Get-ManagedWorktreesPython {
@@ -235,8 +254,7 @@ function Test-PreparedManagedWorktreesSession {
                 return $false
             }
         } else {
-            $_regSel = [IO.Path]::Combine($registryHome, '.copilot-extensions', 'install-footprint')
-            $_regRaw = if ([IO.File]::Exists($_regSel) -and ([IO.File]::ReadAllText($_regSel).Trim().ToLowerInvariant() -eq 'new')) {
+            $_regRaw = if (Test-ManagedNewFootprint $registryHome) {
                 [IO.Path]::Combine($registryHome, '.copilot-extensions', 'registry')
             } else {
                 [IO.Path]::Combine($registryHome, '.agent-worktrees') # footprint-path: allow standalone-fallback

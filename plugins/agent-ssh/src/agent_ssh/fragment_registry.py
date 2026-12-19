@@ -724,9 +724,9 @@ def warning_state_file() -> Path:
         candidate = Path(runtime_root).expanduser()
         if candidate.is_absolute():
             return candidate.resolve() / "fragment-warning-state.json"
-    from agent_procutil.footprint import peer_state_path
-
-    return peer_state_path("agent-ssh", "fragment-warning-state.json", respect_env=False)
+    # Footprint migration leaves agent-ssh in place (SSH_CARRIERS); keep the
+    # legacy warning journal default so direct calls and wrappers share history.
+    return Path.home() / ".agent-ssh" / "fragment-warning-state.json"  # footprint-path: allow ssh-carriers-retained-in-place
 
 
 class PersistentWarningTracker:

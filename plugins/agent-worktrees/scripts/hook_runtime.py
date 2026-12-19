@@ -844,16 +844,15 @@ def follow_project_path(home: Path, path: Path) -> Path | None:
 def nonblocking_runtime_root(
     home: Path, *, load_sibling: Callable[[str], ModuleType | None],
 ) -> Path | None:
-    """Resolve the active runtime root without acquiring any migration lease."""
+    """Resolve the active runtime root without acquiring any migration lease.
+
+    When ``COPILOT_EXTENSIONS_CONTEXT`` is set, return the legacy root so
+    ``binding_for_payload()`` validates the explicit context against the real
+    legacy ownership record rather than treating the cell root as legacy.
+    """
     legacy = home / ".agent-worktrees"  # footprint-path: allow legacy-default-root
     if os.environ.get("COPILOT_EXTENSIONS_CONTEXT", "").strip():
-        helper = load_sibling("registry_root.py")
-        if helper is None:
-            return None
-        try:
-            return Path(helper.resolve_registry_root(legacy_root=legacy, environment=os.environ))
-        except Exception:
-            return None
+        return legacy
     selector = home / ".copilot-extensions" / "install-footprint"
     try:
         info = selector.lstat()
@@ -872,3 +871,19 @@ def nonblocking_runtime_root(
     except (OSError, UnicodeDecodeError):
         pass
     return legacy
+
+
+def selected_runtime_root(
+    home: Path, *, load_sibling: Callable[[str], ModuleType | None],
+) -> Path | None:
+    legacy = home / ".agent-worktrees"  # footprint-path: allow legacy-default-root
+    if os.environ.get("COPILOT_EXTENSIONS_CONTEXT", "").strip():
+        helper = load_sibling("registry_root.py")
+        try:
+            root: Path | None = None if helper is None else Path(
+                helper.resolve_registry_root(legacy_root=legacy, environment=os.environ))
+        except Exception:
+            root = None
+    else:
+        root = nonblocking_runtime_root(home, load_sibling=load_sibling)
+    return follow_runtime_root(home, root) if root is not None else root

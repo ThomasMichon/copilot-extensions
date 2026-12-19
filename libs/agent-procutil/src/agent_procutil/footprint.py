@@ -8,7 +8,6 @@ peer CLIs through this module so ``~/.copilot-extensions/install-footprint``
 
 from __future__ import annotations
 
-import importlib
 import json
 import os
 import re
@@ -320,17 +319,12 @@ def _slot_is_complete(slot: Path, version: str) -> bool:
 
 
 def resolve_slot_python(root: Path, *, version: str | None = None) -> Path | None:
-    """Return the selected completed version slot's Python executable under *root*, or ``None``."""
-    if version is None:
-        vr_mod: Any = None
-        try:
-            vr_mod = importlib.import_module("versioned_runtime")
-        except ImportError:
-            vr_mod = None
-        resolve_fn = getattr(vr_mod, "resolve_python", None)
-        if callable(resolve_fn):
-            resolved = resolve_fn(root)
-            return Path(resolved) if resolved is not None else None
+    """Return the selected completed version slot's Python executable under *root*, or ``None``.
+
+    Always honors only explicit ``current-version`` / ``last-known-good`` markers
+    (or the explicitly requested *version*) with a valid ``.install-complete.json``
+    marker so every consumer gets identical resolution regardless of sys.path.
+    """
     candidates: list[str] = []
     if version is not None:
         if _SLOT_VERSION_RE.fullmatch(version) is None or ".." in version:

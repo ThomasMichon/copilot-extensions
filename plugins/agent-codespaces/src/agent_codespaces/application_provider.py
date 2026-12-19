@@ -92,14 +92,15 @@ def register_installed_application() -> Path:
     from agent_procutil.footprint import peer_root
 
     override = os.environ.get("AGENT_BRIDGE_PROVIDERS_DIR")
-    config_root = Path(
-        os.environ.get("AGENT_BRIDGE_CONFIG_DIR")
-        or os.environ.get("AGENT_BRIDGE_INSTALL_DIR")
-        or peer_root("agent-bridge", respect_env=False)
-    ).expanduser()
+    explicit_root = os.environ.get("AGENT_BRIDGE_CONFIG_DIR") or os.environ.get("AGENT_BRIDGE_INSTALL_DIR")
+    config_root = Path(explicit_root or peer_root("agent-bridge", respect_env=False)).expanduser()
     directory = Path(override).expanduser() if override else config_root / "providers.d"
+    allowed_roots = {_normalized_path(config_root)}
+    if not explicit_root:
+        # Allow an explicit AGENT_BRIDGE_PROVIDERS_DIR targeting a retained legacy Bridge.
+        allowed_roots.add(_normalized_path(Path.home() / ".agent-bridge"))  # footprint-path: allow retained-legacy-bridge-providers
     if (override and directory.name == "providers.d"
-            and _normalized_path(directory.parent) != _normalized_path(config_root)):
+            and _normalized_path(directory.parent) not in allowed_roots):
         raise RuntimeError("CodeSpaces provider directory targets a different Bridge configuration root")
     target = directory / MANIFEST_NAME
     command = Path.home() / ".local" / "bin" / (

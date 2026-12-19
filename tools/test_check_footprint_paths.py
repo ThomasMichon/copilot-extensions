@@ -97,6 +97,12 @@ def test_guard_changed_since_scans_only_added_lines(tmp_path: Path) -> None:
     subprocess.run(["git", "commit", "-m", "add-legacy"], cwd=tmp_path, check=True, capture_output=True)
     findings = guard.scan_repo(tmp_path, base=base_sha, head="HEAD")
     assert [(f.path, f.line) for f in findings] == [("plugins/agent-example/src/example.py", 4)]
+    added_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=tmp_path, text=True).strip()
+
+    # Scanning a non-checked-out --head still reports its added legacy path.
+    subprocess.run(["git", "checkout", base_sha], cwd=tmp_path, check=True, capture_output=True)
+    findings_detached = guard.scan_repo(tmp_path, base=base_sha, head=added_sha)
+    assert [(f.path, f.line) for f in findings_detached] == [("plugins/agent-example/src/example.py", 4)]
 
 
 def test_guard_allows_central_footprint_library(tmp_path: Path) -> None:

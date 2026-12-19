@@ -150,6 +150,11 @@ def test_resolve_slot_python_requires_completed_slot_and_falls_back_to_lkg(tmp_p
     _write_complete_marker(v2_slot, "2.0.0")
     assert footprint.resolve_slot_python(app_root) == v2_py
 
+    # Without explicit markers, resolve_slot_python returns None consistently across all consumers.
+    (app_root / "current-version").unlink()
+    (app_root / "last-known-good").unlink()
+    assert footprint.resolve_slot_python(app_root) is None
+
 
 def test_launch_peer_runs_resolved_command_headlessly(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -218,7 +223,7 @@ def test_posix_footprint_helper_rejects_malformed_selectors(tmp_path: Path) -> N
         return str(proc.stdout).strip()
 
     home_arg = tmp_path.as_posix()
-    for bad in (b"n e w\n", b"NEW\n", b"new\n\n"):
+    for bad in (b"n e w\n", b"NEW\n", b"new\n\n", b"new\x00\n"):
         selector.write_bytes(bad)
         assert run_sh(f'copilot_extensions_footprint "{home_arg}"') == "legacy"
     for good in (b"new", b"new\n", b"new\r\n"):

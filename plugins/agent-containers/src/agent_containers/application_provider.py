@@ -44,13 +44,18 @@ def register_installed_application() -> Path:
     override = os.environ.get("AGENT_BRIDGE_PROVIDERS_DIR")
     config = os.environ.get("AGENT_BRIDGE_CONFIG_DIR")
     install = os.environ.get("AGENT_BRIDGE_INSTALL_DIR")
-    config_root = Path(config or install or peer_root("agent-bridge", respect_env=False)).expanduser()
+    explicit_root = config or install
+    config_root = Path(explicit_root or peer_root("agent-bridge", respect_env=False)).expanduser()
     directory = (
         Path(override).expanduser() if override else config_root / "providers.d"
     )
+    allowed_roots = {_normalized_path(config_root)}
+    if not explicit_root:
+        # Allow an explicit AGENT_BRIDGE_PROVIDERS_DIR targeting a retained legacy Bridge.
+        allowed_roots.add(_normalized_path(Path.home() / ".agent-bridge"))  # footprint-path: allow retained-legacy-bridge-providers
     if (
         directory.name == "providers.d"
-        and _normalized_path(directory.parent) != _normalized_path(config_root)
+        and _normalized_path(directory.parent) not in allowed_roots
     ):
         raise RuntimeError(f"Provider registry targets a different Bridge installation: {directory}")
     try:

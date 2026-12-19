@@ -77,18 +77,7 @@ def _selected_registry_context(home: Path) -> Payload | None:
 
 
 def _selected_runtime_root(home: Path) -> Path | None:
-    legacy = home / ".agent-worktrees"
-    root: Path | None = legacy
-    if os.environ.get("COPILOT_EXTENSIONS_CONTEXT", "").strip():
-        helper = _load_sibling("registry_root.py")
-        try:
-            root = None if helper is None else Path(
-                helper.resolve_registry_root(legacy_root=legacy, environment=os.environ))
-        except Exception:
-            root = None
-    # footprint-follow: 1 -- live sessions follow a footprint migration (hook_runtime).
-    follow = getattr(_RUNTIME, "follow_runtime_root", None)
-    return cast(Path | None, follow(home, root)) if root is not None and callable(follow) else root
+    return cast(Path | None, _RUNTIME.selected_runtime_root(home, load_sibling=_load_sibling))
 
 
 def _lock_matches_context(lock: Payload, home: Path) -> bool:
