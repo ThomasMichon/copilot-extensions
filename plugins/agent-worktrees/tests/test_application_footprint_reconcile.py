@@ -1071,9 +1071,11 @@ def test_prepared_application_without_scripts_uses_bundled_runtime_helpers(
         mixed_app.validate(mixed_payload, tmp_path / "mixed-app-root", {})
 
     # A linked sibling installer_provider_roots.py must be rejected BEFORE subprocess execution.
+    import subprocess as _subprocess
+
     invoked: list[object] = []
     monkeypatch.setattr(
-        update_runtime_application.subprocess,
+        _subprocess,
         "run",
         lambda *args, **kwargs: invoked.append((args, kwargs)),
     )
