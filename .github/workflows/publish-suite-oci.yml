@@ -1,6 +1,11 @@
 name: Publish Suite OCI Release
 
 on:
+  workflow_run:
+    workflows:
+      - "Validate and promote dev to main"
+    types:
+      - completed
   push:
     branches:
       - main
@@ -42,6 +47,7 @@ permissions:
 jobs:
   publish:
     name: Build, smoke-test, push GHCR OCI images, and sign suite-release
+    if: github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'main')
     runs-on: ubuntu-latest
     environment: suite-oci-release
     timeout-minutes: 45
@@ -65,6 +71,9 @@ jobs:
       - name: Resolve immutable main commit and release metadata
         id: meta
         env:
+          EVENT_NAME: ${{ github.event_name }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
           INPUT_RELEASE_ID: ${{ inputs.release_id }}
           INPUT_TARGET_SHA: ${{ inputs.target_sha }}
           REPO_OWNER: ${{ github.repository_owner }}
@@ -83,9 +92,31 @@ jobs:
             fi
             COMMIT="$INPUT_TARGET_SHA"
             git checkout --detach "$COMMIT"
+          elif [ "$EVENT_NAME" = "workflow_run" ]; then
+            COMMIT="$(git rev-parse refs/remotes/origin/main)"
+            git checkout --detach "$COMMIT"
           else
             COMMIT="$(git rev-parse HEAD)"
           fi
+
+          SKIP_PUBLISH="false"
+          if [ "$EVENT_NAME" = "workflow_run" ]; then
+            EXACT_MATCH="$(gh api --paginate "repos/${REPO}/releases?per_page=100" --jq ".[] | select((.tag_name | startswith(\"suite-oci-\")) and (.draft | not) and .target_commitish == \"${COMMIT}\") | .tag_name" 2>/dev/null | head -n 1 || true)"
+            LAST_PUBLISHED_SHA="$(gh api --paginate "repos/${REPO}/releases?per_page=100" --jq '.[] | select((.tag_name | startswith("suite-oci-")) and (.draft | not)) | .target_commitish' 2>/dev/null | head -n 1 || true)"
+            if [ -n "$EXACT_MATCH" ]; then
+              echo "::notice::Main commit ${COMMIT} already has published suite release ${EXACT_MATCH}; skipping."
+              SKIP_PUBLISH="true"
+            elif [[ "$LAST_PUBLISHED_SHA" =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "${LAST_PUBLISHED_SHA}^{commit}" 2>/dev/null; then
+              CHANGED="$(git diff --name-only "$LAST_PUBLISHED_SHA" "$COMMIT" -- \
+                services fleet-manager libs plugins worktree-manager/pyproject.toml .dockerignore \
+                tools/build-suite-oci-release.py tools/publish_suite_oci.py .github/workflows/publish-suite-oci.yml)"
+              if [ -z "$CHANGED" ]; then
+                echo "::notice::No OCI-relevant paths changed between ${LAST_PUBLISHED_SHA} and ${COMMIT}; skipping."
+                SKIP_PUBLISH="true"
+              fi
+            fi
+          fi
+
           SHORT="${COMMIT:0:10}"
           if [ -n "$INPUT_RELEASE_ID" ]; then
             RELEASE_ID="$INPUT_RELEASE_ID"
@@ -100,6 +131,7 @@ jobs:
           REGISTRY="ghcr.io/${OWNER_LOWER}"
           KEY_ID="${KEY_ID_VAR:-suite-release-ci}"
           {
+            echo "skip_publish=${SKIP_PUBLISH}"
             echo "commit=${COMMIT}"
             echo "release_id=${RELEASE_ID}"
             echo "registry=${REGISTRY}"
@@ -108,6 +140,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Refuse overwriting an existing immutable release ID or tag
+        if: steps.meta.outputs.skip_publish != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
@@ -133,19 +166,23 @@ jobs:
           fi
 
       - uses: actions/setup-python@v5
+        if: steps.meta.outputs.skip_publish != 'true'
         with:
           python-version: "3.12"
 
       - uses: astral-sh/setup-uv@v9.0.0
+        if: steps.meta.outputs.skip_publish != 'true'
         with:
           version: "0.12.6"
           enable-cache: true
 
       - name: Install seasoned signing dependencies (7-day cutoff)
+        if: steps.meta.outputs.skip_publish != 'true'
         run: |
           python tools/seasoned_uv.py --uv uv -- --system --only-binary :all: cryptography
 
       - name: Ensure Podman is available
+        if: steps.meta.outputs.skip_publish != 'true'
         run: |
           if ! command -v podman >/dev/null 2>&1; then
             sudo apt-get update -qq
@@ -154,6 +191,7 @@ jobs:
           podman --version
 
       - name: Validate signing key before any registry writes
+        if: steps.meta.outputs.skip_publish != 'true'
         env:
           SIGNING_KEY_B64: ${{ secrets.SUITE_RELEASE_SIGNING_KEY }}
         run: |
@@ -167,6 +205,7 @@ jobs:
           PY
 
       - name: Log in to GHCR
+        if: steps.meta.outputs.skip_publish != 'true'
         env:
           GHCR_TOKEN: ${{ github.token }}
           GHCR_USER: ${{ github.actor }}
@@ -175,6 +214,7 @@ jobs:
           printf '%s' "$GHCR_TOKEN" | podman login ghcr.io -u "$GHCR_USER" --password-stdin
 
       - name: Build, smoke-test, push, and Ed25519-sign suite release
+        if: steps.meta.outputs.skip_publish != 'true'
         env:
           RELEASE_ID: ${{ steps.meta.outputs.release_id }}
           COMMIT: ${{ steps.meta.outputs.commit }}
@@ -193,6 +233,7 @@ jobs:
           cat "$RUNNER_TEMP/suite-oci/out/summary.md" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload signed suite-release artifacts
+        if: steps.meta.outputs.skip_publish != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: suite-oci-release-${{ steps.meta.outputs.release_id }}
@@ -200,7 +241,7 @@ jobs:
           retention-days: 90
 
       - name: Publish immutable GitHub Release with signed suite-release assets
-        if: github.event_name == 'push' || inputs.publish_github_release == true
+        if: steps.meta.outputs.skip_publish != 'true' && (github.event_name != 'workflow_dispatch' || inputs.publish_github_release == true)
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_ID: ${{ steps.meta.outputs.release_id }}

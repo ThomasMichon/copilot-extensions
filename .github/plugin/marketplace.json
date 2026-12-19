@@ -25,7 +25,7 @@
     {
       "name": "agent-bridge",
       "description": "Live cross-boundary inter-agent communication service - conversation transport, session management, SSE event streaming, agent subprocess spawning, and ACP-over-WebSocket support for external clients",
-      "version": "0.23.9-dev1",
+      "version": "0.23.10-dev1",
       "source": "plugins/agent-bridge"
     },
     {
@@ -38,19 +38,19 @@
     {
       "name": "agent-codespaces",
       "description": "GitHub Codespaces lifecycle management, SSH transport, credential relay, and agent-bridge provider integration",
-      "version": "0.8.59-dev1",
+      "version": "0.8.60-dev1",
       "source": "plugins/agent-codespaces"
     },
     {
       "name": "agent-containers",
       "description": "Local Docker dev-container fleet management, lease broker, and agent-bridge container: namespace resolver with trusted OpenSSH and restricted provider-exec transport",
-      "version": "0.5.50-dev1",
+      "version": "0.5.51-dev1",
       "source": "plugins/agent-containers"
     },
     {
       "name": "agent-mcp",
       "description": "Swiss-army MCP bridge - wrap an upstream MCP server (HTTP or stdio) as a local stdio MCP, inject host credentials, and apply a decorator stack (filter, rename, defer, code-mode, storage, transform, gate, input_gate). Dual-era: speaks modern MCP 2.x (2026-07-28) and the legacy handshake, in both directions.",
-      "version": "0.6.10-dev1",
+      "version": "0.6.11-dev1",
       "source": "plugins/agent-mcp"
     },
     {
@@ -98,7 +98,7 @@
     {
       "name": "agent-vault",
       "description": "Local KeePassXC-backed secret store for Copilot CLI agents. A machine-local service caches the KeePass master password with a TTL and auto-prompts on lock; a CLI fetches API keys, SSH keys, and account credentials on demand and manages entries (get/has/search/list/show/add/set-password/set-username/remove/move/copy/import-key/export-key) without hardcoding, committing, or exporting them. Destructive edits are scoped to the configured vault group unless forced. Includes a SUDO_ASKPASS helper for sudo -A, a git-credential helper that delegates allowlisted HTTPS hosts to Git Credential Manager, an envelope-KEK seal/unseal facility (DPAPI-wrapped on Windows) for encrypting a consumer's own token cache at rest, and an opt-in encrypted persistent cache that serves reads across restarts and while the vault is locked.",
-      "version": "0.8.11-dev1",
+      "version": "0.8.12-dev1",
       "source": "plugins/agent-vault"
     },
     {

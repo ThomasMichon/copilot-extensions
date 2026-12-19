@@ -197,6 +197,9 @@ class GitCredentialSource:
                 )
                 result = None
 
+            if result is None:
+                result = await self._resolve_github_via_gh_auth(fields, timeout=timeout)
+
             # Cache successful responses
             if result and "password=" in result:
                 async with self._lock:
@@ -261,6 +264,60 @@ class GitCredentialSource:
             fields.get("host", ""),
             fields.get("username", ""),
         )
+
+    async def _resolve_github_via_gh_auth(
+        self, fields: dict[str, str], *, timeout: float = 15.0,
+    ) -> str | None:
+        """Fall back to ``gh auth token --hostname <host> --user <username>``
+        when ``git credential fill`` produces no password for a configured
+        GitHub host and an explicit GitHub username is known.
+
+        Never runs without an explicit username (preserving multi-account
+        ambiguity detection) and strips inherited token env vars so it never
+        leaks an unrelated ambient/active ``gh`` account's token.
+        """
+        if fields.get("protocol", "https").strip().lower() != "https":
+            return None
+        host = _normalize_host(fields.get("host"))
+        if host not in self._github_hosts:
+            return None
+        username = (fields.get("username") or "").strip()
+        if not username or any(ch.isspace() for ch in username) or any(ch.isspace() for ch in host):
+            return None
+        env = {
+            key: value for key, value in os.environ.items()
+            if key.upper() not in {
+                "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN",
+                "GITHUB_ENTERPRISE_TOKEN", "GH_HOST",
+            }
+        }
+        proc = None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "gh", "auth", "token", "--hostname", host, "--user", username,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                creationflags=_SUBPROCESS_FLAGS,
+                env=env,
+            )
+            stdout, _stderr = await asyncio.wait_for(
+                proc.communicate(), timeout=min(max(timeout, 1.0), 15.0),
+            )
+        except (TimeoutError, asyncio.TimeoutError):
+            log.warning("gh auth token fallback timed out for %s", host)
+            return None
+        except FileNotFoundError:
+            return None
+        finally:
+            await _reap(proc)
+        if proc is None or proc.returncode != 0:
+            return None
+        token = stdout.decode(errors="replace").strip()
+        if not token or "\r" in token or "\n" in token:
+            return None
+        log.info("Resolved %s git credential via gh auth token fallback", host)
+        return f"protocol=https\nhost={host}\nusername={username}\npassword={token}\n\n"
 
     async def _run_git_credential(
         self, action: str, credential_input: str, *, timeout: float = 30.0,
