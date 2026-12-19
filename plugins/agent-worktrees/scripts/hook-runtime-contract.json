@@ -4,6 +4,7 @@
   "capabilities": [
     "session-lifecycle-v1",
     "session-start-source-v1",
-    "session-end-source-v1"
+    "session-end-source-v1",
+    "resident-ensure-v1"
   ]
 }
