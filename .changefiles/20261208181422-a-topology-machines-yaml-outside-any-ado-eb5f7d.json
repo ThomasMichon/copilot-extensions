@@ -1,0 +1,9 @@
+{
+  "comment": "A topology machines.yaml outside any adopted repository no longer keeps the daemon from becoming topology-ready; it is reported as a topology error.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}
