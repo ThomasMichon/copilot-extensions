@@ -11,6 +11,7 @@ from contextlib import AbstractContextManager, contextmanager, nullcontext, redi
 import hashlib
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path
 import shutil as shutil
@@ -53,6 +54,19 @@ class _Normalizer(Protocol):
 
 _Execution = TypedDict("_Execution", {"uv": str | Path, "deadline": float}, total=False)
 _CompositionOptions = TypedDict("_CompositionOptions", {"select_inputs": Callable[[Path], tuple[str, ...]]}, total=False)
+DEFAULT_WHEEL_BUILD_TIMEOUT_S: float = 600.0
+WHEEL_BUILD_TIMEOUT_ENV = "COPILOT_EXTENSIONS_WHEEL_BUILD_TIMEOUT_S"
+
+
+def _wheel_build_timeout_s() -> float:
+    raw = os.environ.get(WHEEL_BUILD_TIMEOUT_ENV, "").strip()
+    if not raw:
+        return DEFAULT_WHEEL_BUILD_TIMEOUT_S
+    try:
+        value = float(raw)
+    except ValueError:
+        return DEFAULT_WHEEL_BUILD_TIMEOUT_S
+    return value if value > 0 and math.isfinite(value) else DEFAULT_WHEEL_BUILD_TIMEOUT_S
 _ExtractionOptions = TypedDict("_ExtractionOptions", {"include_paths": tuple[str, ...]}, total=False)
 
 MANIFEST = "install-source.json"
@@ -563,7 +577,7 @@ def _built_projects(
                 kwargs["uv"] = str(uv)
             if deadline is not None:
                 preparation._remaining(deadline)
-                kwargs["deadline"] = min(deadline, time.monotonic() + 180)
+                kwargs["deadline"] = min(deadline, time.monotonic() + _wheel_build_timeout_s())
             return build_wheel(*args, **kwargs)
 
         builder.build_wheel = bounded_build_wheel
