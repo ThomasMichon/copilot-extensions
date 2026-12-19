@@ -436,10 +436,9 @@ def first_registration(root: Path, srcroot: Path, repository: str) -> Path:
 
 def reconcile_migrated_receipt(root: Path, srcroot: Path) -> bool:
     """Backfill registry/footprint.json for a valid pre-receipt migrated new-footprint registry."""
-    for path in (root, srcroot):
-        if not path.is_absolute():
-            raise ValueError("Footprint and source root must be absolute")
-        runtime_source_repository._ordinary(path)
+    if not root.is_absolute():
+        raise ValueError("Footprint root must be absolute")
+    runtime_source_repository._ordinary(root)
     registry = root / "registry"
     runtime_source_repository._ordinary(registry)
     receipt = registry / "footprint.json"
@@ -448,6 +447,9 @@ def reconcile_migrated_receipt(root: Path, srcroot: Path) -> bool:
     projects_path = registry / "projects.yaml"
     if not (projects_path.exists() or projects_path.is_symlink()):
         return False
+    if not srcroot.is_absolute():
+        raise ValueError("Source root must be absolute")
+    runtime_source_repository._ordinary(srcroot)
     with _registry_publication_lock(root, registry), config_write_lock(registry / "repos.yaml"):
         if receipt.exists() or receipt.is_symlink():
             return False

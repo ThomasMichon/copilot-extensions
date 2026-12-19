@@ -135,6 +135,8 @@ def test_refresh_registrations_backfills_missing_footprint_json_for_migrated_reg
         "srcroot": str(srcroot),
     }
     assert boot.reconcile_migrated_receipt(root, srcroot) is False
+    # Existing receipt short-circuits before srcroot validation (e.g., relative/unused srcroot).
+    assert boot.reconcile_migrated_receipt(root, Path("unused-relative-srcroot")) is False
 
 
 def test_reconcile_migrated_receipt_refuses_ambiguous_projects_and_preserves_corrupt_receipt(
