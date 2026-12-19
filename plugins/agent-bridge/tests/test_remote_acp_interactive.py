@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from typing import Any
+from collections.abc import AsyncIterator
+from typing import Any, cast
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -88,20 +89,23 @@ class _FakeCarrier:
         env = Envelope(EnvelopeType.REQUEST, payload=payload, position=kwargs.get("position"))
         gen = await self._router(env)
         assert not isinstance(gen, Envelope)
+        stream: AsyncIterator[Envelope] = gen
 
         class _Sub:
             position: int | None = kwargs.get("position")
             closed = False
 
             async def get(self) -> Envelope:
-                item = await anext(gen)
+                item = await anext(stream)
                 if item.type is EnvelopeType.ERROR:
                     raise CarrierRemoteError(item.payload)
                 return item
 
             async def close(self) -> None:
                 self.closed = True
-                await gen.aclose()
+                aclose = getattr(stream, "aclose", None)
+                if callable(aclose):
+                    await aclose()
 
         return _Sub()
 
@@ -120,14 +124,14 @@ class _FakeLease:
 
 def _make_app() -> tuple[FastAPI, _FakeBridgeClient, _FakeCarrier]:
     client = _FakeBridgeClient()
-    carrier_router = CarrierRequestRouter(client_factory=lambda: client)  # type: ignore[arg-type]
+    carrier_router = CarrierRequestRouter(client_factory=lambda: cast(Any, client))
     carrier = _FakeCarrier(carrier_router)
-    service = RemoteOperationService(resolver=None)  # type: ignore[arg-type]
+    service = RemoteOperationService(resolver=cast(Any, None))
 
     async def _lease(_host: str) -> Any:
         return _FakeLease(carrier)
 
-    service._lease = _lease  # type: ignore[method-assign]
+    setattr(service, "_lease", _lease)
     app = FastAPI()
     app.state.ready = True
     app.state.remote_operations = service
@@ -256,7 +260,7 @@ def test_remote_acp_readonly_sse_stream_without_caller_id() -> None:
 
 def test_remote_acp_rejects_version_1_carrier_requests() -> None:
     client = _FakeBridgeClient()
-    router = CarrierRequestRouter(client_factory=lambda: client)  # type: ignore[arg-type]
+    router = CarrierRequestRouter(client_factory=lambda: cast(Any, client))
     env = Envelope(EnvelopeType.REQUEST, payload={"version": 1, "operation": "session.turns.submit", "session_id": "s1"})
     res = asyncio.run(router(env))
     assert isinstance(res, Envelope) and res.type is EnvelopeType.ERROR

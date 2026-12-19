@@ -5,7 +5,6 @@ from collections.abc import Collection
 from typing import Any
 
 from .live_peer_address import peer_reply_requested
-from .remote_acp_interactive import OPERATIONS as REMOTE_ACP_INTERACTIVE_OPERATIONS
 from .remote_errors import RemoteBridgeError
 
 REMOTE_OPERATION_VERSION = 5
@@ -13,6 +12,21 @@ REMOTE_COPILOT_ARGS_MIN_VERSION = 3
 REMOTE_PEER_REPLY_MIN_VERSION = 4
 REMOTE_RECEIPT_REPLY_MIN_VERSION = 5
 _REMOTE_OPERATION_VERSIONS = {1, 2, 3, 4, REMOTE_OPERATION_VERSION}
+REMOTE_ACP_INTERACTIVE_OPERATIONS = frozenset({
+    "session.status.readonly",
+    "session.cursor.read",
+    "session.events.page",
+    "session.events.range",
+    "session.events.readonly",
+    "session.queue.list",
+    "session.attention.current",
+    "session.turns.submit",
+    "session.interrupt",
+    "session.queue.remove",
+    "session.queue.clear",
+    "session.ask_user",
+    "session.permission",
+})
 _V2_OPERATIONS = frozenset({
     "live_session.send", "session.native_prompt", "live_session.exact_prompt",
     "session.create", "session.end", "session.stop",

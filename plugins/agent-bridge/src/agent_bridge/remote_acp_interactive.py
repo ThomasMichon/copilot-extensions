@@ -99,7 +99,7 @@ def _valid_int(
         raise RemoteBridgeError(400, "invalid_request", f"{field} is required")
     if isinstance(value, bool) or not isinstance(value, int) or value < minimum or value > maximum:
         raise RemoteBridgeError(400, "invalid_request", f"{field} is out of range")
-    return value
+    return int(value)
 
 
 def _bridge_error(exc: Any) -> RemoteBridgeError:
@@ -146,7 +146,8 @@ async def _readonly_event_stream(
                 event = cast(dict[str, Any], item)
                 event_name = str(event.get("event") or "")
                 if event_name == "bridge_control":
-                    control = event.get("data") if isinstance(event.get("data"), dict) else {}
+                    raw_control = event.get("data")
+                    control: dict[str, Any] = raw_control if isinstance(raw_control, dict) else {}
                     yield Envelope(
                         EnvelopeType.ERROR,
                         payload={
@@ -222,21 +223,25 @@ def _execute_remote_op(
             return client._request("GET", f"/api/v1/sessions/{quoted_sid}/status") or {}
         if operation == "session.cursor.read":
             caller = payload.get("caller_id")
-            params = {"caller_id": _valid_id(caller, field="caller_id", maximum=128)} if caller is not None else None
-            return client._request("GET", f"/api/v1/sessions/{quoted_sid}/cursor", params=params) or {}
+            cursor_params: dict[str, Any] | None = (
+                {"caller_id": _valid_id(caller, field="caller_id", maximum=128)} if caller is not None else None
+            )
+            return client._request("GET", f"/api/v1/sessions/{quoted_sid}/cursor", params=cursor_params) or {}
         if operation == "session.events.page":
             before = _valid_int(payload.get("before"), field="before", minimum=1)
             limit = _valid_int(payload.get("limit", DEFAULT_PAGE_LIMIT), field="limit", minimum=1, maximum=MAX_PAGE_LIMIT)
-            params: dict[str, Any] = {"before": before, "limit": limit}
+            page_params: dict[str, Any] = {"before": before, "limit": limit}
             cont = payload.get("continuity_id")
             if cont is not None:
-                params["continuity_id"] = _valid_id(cont, field="continuity_id", maximum=128)
-            return client._request("GET", f"/api/v1/sessions/{quoted_sid}/events", params=params) or {}
+                page_params["continuity_id"] = _valid_id(cont, field="continuity_id", maximum=128)
+            return client._request("GET", f"/api/v1/sessions/{quoted_sid}/events", params=page_params) or {}
         if operation == "session.events.range":
             start = _valid_int(payload.get("start", 0), field="start", minimum=0)
             end = _valid_int(payload.get("end"), field="end", minimum=0, optional=True)
-            params = {"start": start, **({"end": end} if end is not None else {})}
-            return client._request("GET", f"/api/v1/sessions/{quoted_sid}/events/range", params=params) or {}
+            range_params: dict[str, Any] = {"start": start}
+            if end is not None:
+                range_params["end"] = end
+            return client._request("GET", f"/api/v1/sessions/{quoted_sid}/events/range", params=range_params) or {}
         if operation == "session.turns.submit":
             prompt = payload.get("prompt")
             if not isinstance(prompt, str) or not prompt or len(prompt) > MAX_PROMPT_LENGTH:
@@ -269,20 +274,20 @@ def _execute_remote_op(
         if operation == "session.attention.current":
             return client._request("GET", f"/api/v1/sessions/{quoted_sid}/attention/current") or {}
         if operation == "session.ask_user":
-            req = RemoteAskUserBody.model_validate(
+            ask_req = RemoteAskUserBody.model_validate(
                 {k: payload[k] for k in ("tool_call_id", "request_id", "content", "action") if k in payload}
             )
             return client._request(
                 "POST", f"/api/v1/sessions/{quoted_sid}/ask-user",
-                body=req.model_dump(exclude_none=True), allow_retry=False,
+                body=ask_req.model_dump(exclude_none=True), allow_retry=False,
             ) or {"status": "answered"}
         if operation == "session.permission":
-            req = RemotePermissionBody.model_validate(
+            perm_req = RemotePermissionBody.model_validate(
                 {k: payload[k] for k in ("request_id", "option_id") if k in payload}
             )
             return client._request(
                 "POST", f"/api/v1/sessions/{quoted_sid}/permission",
-                body=req.model_dump(), allow_retry=False,
+                body=perm_req.model_dump(), allow_retry=False,
             ) or {"status": "answered"}
         raise RemoteBridgeError(501, "unsupported_operation", f"unknown operation {operation}")
     except BridgeClientError as exc:
@@ -313,32 +318,37 @@ class _RemoteTransport(Protocol):
     ) -> dict[str, Any]: ...
 
 
-class RemoteAcpInteractiveMixin:
-    async def _request_once(
-        self: _RemoteTransport, host: str, payload: dict[str, Any], *, timeout: float | None = None
-    ) -> dict[str, Any]:
-        """Single non-retried carrier RPC for mutating remote ACP actions."""
-        lease = await self._lease(host)
-        effective_timeout = self._request_timeout if timeout is None else timeout
-        deadline = time.monotonic() + effective_timeout
-        try:
-            response = await lease.carrier.request(
-                {"version": 2, **payload}, timeout=max(0.1, deadline - time.monotonic())
-            )
-            return dict(response.payload)
-        except CarrierRemoteError as exc:
-            raise RemoteBridgeError.from_carrier(exc) from exc
-        except CarrierUnavailable as exc:
-            raise RemoteBridgeError(
-                503, "carrier_unavailable", str(exc), reconnectable=exc.reconnectable
-            ) from exc
-        except (TimeoutError, asyncio.TimeoutError) as exc:
-            raise RemoteBridgeError(
-                504, "remote_operation_timeout", "the remote Bridge operation timed out", reconnectable=True
-            ) from exc
-        finally:
-            await lease.release()
+async def _carrier_request_once(
+    transport: _RemoteTransport,
+    host: str,
+    payload: dict[str, Any],
+    *,
+    timeout: float | None = None,
+) -> dict[str, Any]:
+    """Single non-retried carrier RPC for mutating remote ACP actions."""
+    lease = await transport._lease(host)
+    effective_timeout = transport._request_timeout if timeout is None else timeout
+    deadline = time.monotonic() + effective_timeout
+    try:
+        response = await lease.carrier.request(
+            {"version": 2, **payload}, timeout=max(0.1, deadline - time.monotonic())
+        )
+        return dict(response.payload)
+    except CarrierRemoteError as exc:
+        raise RemoteBridgeError.from_carrier(exc) from exc
+    except CarrierUnavailable as exc:
+        raise RemoteBridgeError(
+            503, "carrier_unavailable", str(exc), reconnectable=exc.reconnectable
+        ) from exc
+    except (TimeoutError, asyncio.TimeoutError) as exc:
+        raise RemoteBridgeError(
+            504, "remote_operation_timeout", "the remote Bridge operation timed out", reconnectable=True
+        ) from exc
+    finally:
+        await lease.release()
 
+
+class RemoteAcpInteractiveMixin:
     async def session_status_readonly(self: _RemoteTransport, host: str, session_id: str) -> dict[str, Any]:
         res = await self._request(host, {"operation": "session.status.readonly", "session_id": _valid_id(session_id, field="session_id")})
         return dict(res.get("result") or {})
@@ -453,12 +463,12 @@ class RemoteAcpInteractiveMixin:
         }
         if caller_id is not None:
             payload["caller_id"] = _valid_id(caller_id, field="caller_id", maximum=128)
-        res = await self._request_once(host, payload)
+        res = await _carrier_request_once(self, host, payload)
         return dict(res.get("result") or {})
 
     async def interrupt_turn(self: _RemoteTransport, host: str, session_id: str) -> dict[str, Any]:
-        res = await self._request_once(
-            host, {"operation": "session.interrupt", "session_id": _valid_id(session_id, field="session_id")}
+        res = await _carrier_request_once(
+            self, host, {"operation": "session.interrupt", "session_id": _valid_id(session_id, field="session_id")}
         )
         return dict(res.get("result") or {})
 
@@ -469,7 +479,8 @@ class RemoteAcpInteractiveMixin:
         return dict(res.get("result") or {})
 
     async def remove_pending_prompt(self: _RemoteTransport, host: str, session_id: str, queue_id: int) -> None:
-        await self._request_once(
+        await _carrier_request_once(
+            self,
             host,
             {
                 "operation": "session.queue.remove",
@@ -479,8 +490,8 @@ class RemoteAcpInteractiveMixin:
         )
 
     async def clear_pending_queue(self: _RemoteTransport, host: str, session_id: str) -> None:
-        await self._request_once(
-            host, {"operation": "session.queue.clear", "session_id": _valid_id(session_id, field="session_id")}
+        await _carrier_request_once(
+            self, host, {"operation": "session.queue.clear", "session_id": _valid_id(session_id, field="session_id")}
         )
 
     async def current_attention(self: _RemoteTransport, host: str, session_id: str) -> dict[str, Any]:
@@ -508,7 +519,7 @@ class RemoteAcpInteractiveMixin:
         }
         if request_id is not None:
             payload["request_id"] = request_id
-        res = await self._request_once(host, payload)
+        res = await _carrier_request_once(self, host, payload)
         return dict(res.get("result") or {})
 
     async def answer_permission(
@@ -519,7 +530,8 @@ class RemoteAcpInteractiveMixin:
         request_id: str,
         option_id: str,
     ) -> dict[str, Any]:
-        res = await self._request_once(
+        res = await _carrier_request_once(
+            self,
             host,
             {
                 "operation": "session.permission",
