@@ -42,21 +42,42 @@ def _github(value: str) -> tuple[str, str]:
     return parts[1], "https://github.com/" + "/".join(parts)
 
 
+def _azure_repos_parts(host: str, parts: list[str]) -> tuple[list[str], str] | None:
+    """Return (prefix_segments, repo_segment) for a supported Azure Repos path."""
+    if host == "dev.azure.com":
+        git_index = 2
+    elif re.fullmatch(r"[a-z0-9-]+\.visualstudio\.com", host):
+        if len(parts) >= 4 and parts[0] == "DefaultCollection" and parts[2] == "_git":
+            git_index = 2
+        else:
+            git_index = 1
+    else:
+        return None
+    if len(parts) <= git_index + 1 or parts[git_index] != "_git":
+        return None
+    tail = parts[git_index + 1:]
+    if len(tail) == 1:
+        return parts[:git_index], tail[0]
+    if len(tail) == 2 and tail[0] == "_optimized":
+        return parts[:git_index], tail[1]
+    return None
+
+
 def repository_remote(value: str) -> tuple[str, str]:
     """GitHub shorthand or a provider-qualified Azure Repos HTTPS clone URL."""
     if "://" not in value or value.startswith("https://github.com/"):
         return _github(value)
     parsed = urlsplit(value)
     host = parsed.hostname or ""
-    parts = parsed.path.lstrip("/").split("/")
-    azure = ((host == "dev.azure.com" and len(parts) == 4) or
-             (re.fullmatch(r"[a-z0-9-]+\.visualstudio\.com", host) and len(parts) == 3))
+    parts = parsed.path.removeprefix("/").split("/")
+    azure = _azure_repos_parts(host, parts)
     if (parsed.scheme != "https" or parsed.netloc != host or parsed.query or parsed.fragment
-            or not azure or parts[-2] != "_git"):
+            or azure is None):
         raise ValueError("Expected a GitHub or Azure Repos HTTPS clone URL; use a local checkout for other hosts")
-    if not all(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._ -]*", unquote(p)) for p in (*parts[:-2], parts[-1])):
+    prefix, repo_segment = azure
+    if not all(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._ -]*", unquote(p)) for p in (*prefix, repo_segment)):
         raise ValueError("Invalid Azure Repos path")
-    name = unquote(parts[-1]).removesuffix(".git")
+    name = unquote(repo_segment).removesuffix(".git")
     if not _NAME.fullmatch(name):
         raise ValueError("Repository name is not a supported registration label")
     return name, value
