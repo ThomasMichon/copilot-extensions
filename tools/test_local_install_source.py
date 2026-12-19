@@ -1150,7 +1150,7 @@ def test_local_source_can_retain_explicit_existing_provenance_without_a_remote(r
 
 
 @pytest.mark.parametrize("deep", [False, True])
-@pytest.mark.parametrize("remaining", [None, 60, 240])
+@pytest.mark.parametrize("remaining", [None, 60, 720])
 @pytest.mark.parametrize(("borrow", "retain_toolchain"), [(False, False), (True, False), (True, True)])
 def test_suite_build_preserves_roster_versions_and_uses_one_toolchain(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, deep: bool, remaining: None | int, borrow: bool, retain_toolchain: bool,
@@ -1163,6 +1163,7 @@ def test_suite_build_preserves_roster_versions_and_uses_one_toolchain(
 
     if deep and os.name != "nt":
         pytest.skip("Windows extended-length paths")
+    monkeypatch.delenv(local.WHEEL_BUILD_TIMEOUT_ENV, raising=False)
     base_python = str(tmp_path / "stable-base-python")
     monkeypatch.setattr(sys, "_base_executable", base_python)
     if os.name == "nt":
@@ -1301,9 +1302,11 @@ def test_suite_build_preserves_roster_versions_and_uses_one_toolchain(
         if remaining is not None:
             assert call["uv"] == str(uv)
             assert time.monotonic() < call["deadline"] <= deadline
-            assert call["deadline"] <= time.monotonic() + 180
+            assert call["deadline"] <= time.monotonic() + local.DEFAULT_WHEEL_BUILD_TIMEOUT_S
             if remaining == 60:
                 assert call["deadline"] == deadline
+            elif remaining == 720:
+                assert call["deadline"] > time.monotonic() + 180
         else:
             assert set(call) == {"toolchain"}
     if os.name == "nt":
@@ -1322,6 +1325,26 @@ def test_suite_build_preserves_roster_versions_and_uses_one_toolchain(
         assert identity is not None
         assert identity.document() == project["source"]
         assert project["artifact"]["version"] == version
+
+
+@pytest.mark.parametrize(("raw", "expected"), [
+    (None, local.DEFAULT_WHEEL_BUILD_TIMEOUT_S),
+    ("", local.DEFAULT_WHEEL_BUILD_TIMEOUT_S),
+    ("900", 900.0),
+    ("0", local.DEFAULT_WHEEL_BUILD_TIMEOUT_S),
+    ("-15", local.DEFAULT_WHEEL_BUILD_TIMEOUT_S),
+    ("nan", local.DEFAULT_WHEEL_BUILD_TIMEOUT_S),
+    ("inf", local.DEFAULT_WHEEL_BUILD_TIMEOUT_S),
+    ("not-a-number", local.DEFAULT_WHEEL_BUILD_TIMEOUT_S),
+])
+def test_wheel_build_timeout_override_validates_and_defaults(
+    monkeypatch: pytest.MonkeyPatch, raw: str | None, expected: float,
+) -> None:
+    if raw is None:
+        monkeypatch.delenv(local.WHEEL_BUILD_TIMEOUT_ENV, raising=False)
+    else:
+        monkeypatch.setenv(local.WHEEL_BUILD_TIMEOUT_ENV, raw)
+    assert local._wheel_build_timeout_s() == expected
 
 
 def test_suite_build_expired_deadline_refuses_before_source_writes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
