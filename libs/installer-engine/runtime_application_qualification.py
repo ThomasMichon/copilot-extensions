@@ -128,7 +128,12 @@ def _validate_application(
     }
     if (
         not isinstance(record, dict)
-        or set(record) - {"callback_timeout_seconds", "remove"} != fields
+        or set(record) - {"callback_timeout_seconds", "remove", "runtime_scope"} != fields
+    ):
+        raise ValueError("invalid application install declaration")
+    if "runtime_scope" in record and (
+        not isinstance(record["runtime_scope"], str)
+        or record["runtime_scope"] not in ("universal", "machine-gated")
     ):
         raise ValueError("invalid application install declaration")
     _installer.callback_timeouts(record)

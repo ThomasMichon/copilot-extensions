@@ -374,6 +374,28 @@ def test_runtime_scope_resolves_decoupled_application_scopes_and_rejects_invalid
             }}},
         })
 
+    # Round-trip emitted application.json (with and without runtime_scope) through the bundled installer validator.
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "libs" / "installer-engine"))
+    import runtime_application_install
+    import runtime_application_qualification
+
+    base_record = {
+        "name": "agent-logger",
+        "module": "agent_logger.__main__:main",
+        "commands": ["agent-logger"],
+        "root_environment": "AGENT_LOGGER_HOME",
+        "default_directory": ".agent-logger",
+        "setup": [],
+        "start": [],
+        "construction": {},
+    }
+    assert runtime_application_qualification._validate_application(runtime_application_install, dict(base_record))
+    with_scope = {**base_record, "runtime_scope": "universal"}
+    assert runtime_application_qualification._validate_application(runtime_application_install, with_scope)["runtime_scope"] == "universal"
+    with pytest.raises(ValueError, match="invalid application install declaration"):
+        runtime_application_qualification._validate_application(runtime_application_install, {**base_record, "runtime_scope": "bogus"})
+
 
 @pytest.fixture
 def published(monkeypatch: pytest.MonkeyPatch) -> Any:

@@ -35,6 +35,12 @@ def _target_scope(payload: Path | None, *, manifest: dict[str, Any] | None = Non
 
 
 def isolated_engine_step(step: update_runtime_plan.RuntimeUpdateStep) -> update_runtime_plan.RuntimeUpdateStep:
+    from .update_runtime_application import PreparedApplication
+
+    if step.source is not None and isinstance(step.source.application, PreparedApplication):
+        return dataclasses.replace(step, environment={
+            **step.environment, "AGENT_WORKTREES_TARGETED_UPDATE": "1",
+        })
     # The actual execution source may be a separately prepared payload.
     for platform, extension in (("posix", "sh"), ("windows", "ps1")):
         if step.source is not None and step.source.install_source is not None:

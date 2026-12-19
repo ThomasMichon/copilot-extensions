@@ -516,6 +516,24 @@ def _namespaced_cell_active(name: str) -> bool:
     return namespaced_cell_active(name)
 
 
+def _local_checkout_plugin_dir(name: str, context: Path | None) -> Path | None:
+    """Resolve a plugin from the checkout's configured local directory marketplace."""
+    if context is None:
+        return None
+    try:
+        from plugin_resolve import PROMOTED_MARKETPLACE_NAME, local_marketplace_path, read_repo_settings
+
+        local_mp = local_marketplace_path(
+            PROMOTED_MARKETPLACE_NAME, read_repo_settings(context), repo_dir=context,
+        )
+    except (ImportError, OSError, ValueError):
+        return None
+    if local_mp is None:
+        return None
+    candidate = local_mp / "plugins" / name
+    return candidate if (candidate / "plugin.json").is_file() else None
+
+
 def plan_registered(
     name: str, platform_name: str, *, force: bool, gate_context: Path | None = None,
     source: PreparedRuntimeSource | None = None,
@@ -527,6 +545,8 @@ def plan_registered(
             pdir = active_override.plugin_dir(name)
         else:
             pdir = reconcile.core_installed_payload_dir(name)
+        if pdir is None:
+            pdir = _local_checkout_plugin_dir(name, gate_context)
         return _plan_registered_scoped(
             name, platform_name, force=force, gate_context=gate_context,
             source=source, repository_contexts=repository_contexts,

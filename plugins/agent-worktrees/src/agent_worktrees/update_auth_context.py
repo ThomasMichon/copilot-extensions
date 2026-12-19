@@ -184,12 +184,14 @@ def run_acquisition(
                     from plugin_resolve.plugin_auth import plugin_management_environment
 
                     base = kwargs.get("env")
+                    raw_timeout = kwargs.get("timeout")
+                    timeout_s = float(raw_timeout) if raw_timeout is not None else 10.0
                     kwargs["env"] = plugin_management_environment(
                         definition, os.environ if base is None else base, cwd,
-                        timeout=kwargs.get("timeout") if kwargs.get("timeout") is not None else 10,
+                        timeout=timeout_s,
                     )
-                    if kwargs.get("timeout") is not None:
-                        remaining = kwargs["timeout"] - (time.monotonic() - started)
+                    if raw_timeout is not None:
+                        remaining = timeout_s - (time.monotonic() - started)
                         if remaining <= 0:
                             raise TimeoutError("Plugin management authentication deadline expired")
                         kwargs["timeout"] = remaining
