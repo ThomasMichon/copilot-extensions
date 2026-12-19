@@ -1,0 +1,9 @@
+{
+  "comment": "Prefer live local directory marketplace over stale installed-plugins cache during runtime preflight (plan_registered, plan_modules, effective_core_payload_dir)",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

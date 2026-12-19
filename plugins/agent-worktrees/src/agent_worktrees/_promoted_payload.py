@@ -838,45 +838,73 @@ print(json.dumps({"runtime_source": obs.document(), "runtime_version": obs.runti
     return result_pair
 
 
-def local_checkout_plugin_dir(
+def local_checkout_marketplace_lookup(
     name: str, repo_dir: Path | None = None
-) -> Path | None:
-    """Resolve ``name`` from the checkout's configured local directory marketplace catalog."""
+) -> tuple[bool, Path | None]:
+    """Return ``(claimed, plugin_dir)`` from the checkout's local directory marketplace."""
     context = repo_dir if repo_dir is not None else effective_repo_context()
     if context is None:
-        return None
+        return False, None
     try:
-        from plugin_resolve import load_marketplace, plugin_dir as resolve_plugin_dir
-
-        local_mp = local_marketplace_path(
-            PROMOTED_MARKETPLACE_NAME, read_repo_settings(context), repo_dir=context,
+        from plugin_resolve import (
+            load_marketplace,
+            marketplace_manifest_name,
+            plugin_dir as resolve_plugin_dir,
         )
+
+        settings = read_repo_settings(context)
+        local_mp = local_marketplace_path(PROMOTED_MARKETPLACE_NAME, settings, repo_dir=context)
         if local_mp is None:
-            return None
+            return False, None
         marketplace = load_marketplace(local_mp)
-        if marketplace is None:
-            return None
-        return resolve_plugin_dir(marketplace, name)
+        if marketplace is None or marketplace.name != marketplace_manifest_name(PROMOTED_MARKETPLACE_NAME, settings):
+            return False, None
+        return True, resolve_plugin_dir(marketplace, name)
     except (ImportError, OSError, ValueError):
-        return None
+        return False, None
 
 
-def effective_core_payload_dir(
-    name: str, *, repo_dir: Path | None = None
+def local_checkout_plugin_dir(name: str, repo_dir: Path | None = None) -> Path | None:
+    """Resolve ``name`` from the checkout's configured local directory marketplace catalog."""
+    return local_checkout_marketplace_lookup(name, repo_dir)[1]
+
+
+def resolve_scoped_payload_dir(
+    name: str,
+    context: Path | None,
+    active_override: PromotedMarketplaceOverride | None,
+    *,
+    fallback: Path | None = None,
+    use_effective_context: bool = False,
 ) -> Path | None:
-    """Resolve core plugin payload from active promoted scope, installed-plugins, or local checkout."""
+    """Resolve payload inside an active scope: override > local checkout > fallback/installed."""
     from . import reconcile
 
-    with promoted_marketplace_scope(
-        home=reconcile._home(),
-        copilot_home=reconcile._copilot_home(),
-        repo_dir=repo_dir,
-    ) as active_override:
-        if active_override is not None and not namespaced_cell_active(name):
-            return active_override.plugin_dir(name)
-        installed = reconcile.core_installed_payload_dir(name)
-        if installed is not None:
-            return installed
+    if active_override is not None and not namespaced_cell_active(name):
+        return active_override.plugin_dir(name)
+    if (
+        (context is not None or use_effective_context)
+        and not namespaced_cell_active(name)
+        and not os.environ.get("COPILOT_EXTENSIONS_CONTEXT")
+    ):
+        claimed, local_pdir = local_checkout_marketplace_lookup(name, context)
+        if claimed:
+            return local_pdir
+    return fallback if fallback is not None else reconcile.core_installed_payload_dir(name)
+
+
+def effective_core_payload_dir(name: str, *, repo_dir: Path | None = None) -> Path | None:
+    """Resolve core plugin payload from active promoted scope, local checkout, or installed-plugins."""
+    from . import reconcile
+
+    home, copilot_home = reconcile._home(), reconcile._copilot_home()
+    with promoted_marketplace_scope(home=home, copilot_home=copilot_home, repo_dir=repo_dir) as active_override:
+        resolved = resolve_scoped_payload_dir(
+            name, repo_dir, active_override,
+            use_effective_context=_same_path(copilot_home, home / ".copilot"),
+        )
+        if resolved is not None or active_override is not None or namespaced_cell_active(name) or os.environ.get("COPILOT_EXTENSIONS_CONTEXT"):
+            return resolved
         return local_checkout_plugin_dir(name, repo_dir)
 
 

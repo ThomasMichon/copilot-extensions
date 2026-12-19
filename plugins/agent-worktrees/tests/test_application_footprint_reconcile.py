@@ -1463,5 +1463,130 @@ def test_update_driver_request_context_uses_app_footprint_manager_root_on_select
     assert Path(ctx_legacy["WORKTREE_MANAGER_ROOT"]).resolve() == (profile_home / ".worktree-manager").resolve()
 
 
+def test_runtime_preflight_prefers_live_directory_marketplace_over_stale_installed_plugins(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Live local directory marketplace (e.g. main-marketplace) beats stale installed-plugins cache."""
+    from agent_worktrees import _promoted_payload, update_runtime_plan, update_runtime_source
+
+    home = tmp_path / "home"
+    copilot_home = home / ".copilot"
+    home.mkdir()
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.delenv("COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT", raising=False)
+    monkeypatch.setenv("COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT_DISABLE", "1")
+    monkeypatch.setattr(reconcile, "_home", lambda: home)
+    monkeypatch.setattr(reconcile, "_copilot_home", lambda: copilot_home)
+
+    # Stale ~/.copilot/installed-plugins copy still declares a retired runtimeScope.
+    stale_bg = copilot_home / "installed-plugins" / "copilot-extensions" / "budget-guidance"
+    stale_bg.mkdir(parents=True)
+    (stale_bg / "plugin.json").write_text(
+        json.dumps({"name": "budget-guidance", "version": "0.3.23-dev1", "runtimeScope": "universal"}),
+        encoding="utf-8",
+    )
+    stale_removed = copilot_home / "installed-plugins" / "copilot-extensions" / "retired-plugin"
+    stale_removed.mkdir(parents=True)
+    (stale_removed / "plugin.json").write_text(
+        json.dumps({"name": "retired-plugin", "version": "0.1.0", "runtimeScope": "universal"}),
+        encoding="utf-8",
+    )
+
+    # Live directory marketplace (e.g. main-marketplace) retired budget-guidance's runtime
+    # and dropped retired-plugin from its catalog entirely.
+    live_mp = home / ".copilot-extensions" / "main-marketplace"
+    (live_mp / ".github" / "plugin").mkdir(parents=True)
+    (live_mp / ".github" / "plugin" / "marketplace.json").write_text(
+        json.dumps({
+            "name": "copilot-extensions",
+            "plugins": [
+                {"name": "budget-guidance", "source": "plugins/budget-guidance"},
+            ],
+        }),
+        encoding="utf-8",
+    )
+    live_bg = live_mp / "plugins" / "budget-guidance"
+    live_bg.mkdir(parents=True)
+    (live_bg / "plugin.json").write_text(
+        json.dumps({"name": "budget-guidance", "version": "0.3.34-dev1"}),
+        encoding="utf-8",
+    )
+
+    repo = tmp_path / "worktree"
+    (repo / ".github" / "copilot").mkdir(parents=True)
+    (repo / ".github" / "copilot" / "settings.local.json").write_text(
+        json.dumps({
+            "extraKnownMarketplaces": {
+                "copilot-extensions": {
+                    "source": {"source": "directory", "path": live_mp.as_posix()},
+                }
+            }
+        }),
+        encoding="utf-8",
+    )
+
+    # 1. plan_registered sees the live directory marketplace manifest (no runtimeScope -> payload-only),
+    #    never the stale installed-plugins copy, so source coverage succeeds without budget-guidance.
+    bg_step = update_runtime_plan.plan_registered(
+        "budget-guidance", "windows", force=False, gate_context=repo,
+    )
+    assert bg_step.payload == live_bg.resolve()
+    assert bg_step.status == "payload-only"
+    assert bg_step.eligible is False
+    update_runtime_source.check_source_coverage({}, (bg_step,))
+
+    # 2. A plugin absent from the claimed live directory marketplace catalog does NOT fall back
+    #    to stale ~/.copilot/installed-plugins.
+    removed_step = update_runtime_plan.plan_registered(
+        "retired-plugin", "windows", force=False, gate_context=repo,
+    )
+    assert removed_step.status == "payload not installed"
+    assert removed_step.eligible is False
+
+    # 3. effective_core_payload_dir honors the same precedence, while COPILOT_EXTENSIONS_CONTEXT
+    #    preserves isolated cell lookup.
+    assert _promoted_payload.effective_core_payload_dir("budget-guidance", repo_dir=repo) == live_bg.resolve()
+    assert _promoted_payload.effective_core_payload_dir("retired-plugin", repo_dir=repo) is None
+
+    monkeypatch.setenv("COPILOT_EXTENSIONS_CONTEXT", str(tmp_path / "cell" / "install.json"))
+    assert _promoted_payload.effective_core_payload_dir("budget-guidance", repo_dir=repo) == stale_bg
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+
+    # 4. plan_modules (when active_override is None) also resolves the live directory marketplace
+    #    over a stale sibling plugin directory.
+    from agent_worktrees import update_runtime
+
+    stale_mod = copilot_home / "installed-plugins" / "copilot-extensions" / "retired-mod"
+    stale_mod.mkdir(parents=True)
+    (stale_mod / "plugin.json").write_text(
+        json.dumps({"name": "retired-mod", "version": "0.1.0", "runtimeScope": "universal"}),
+        encoding="utf-8",
+    )
+    live_mod = live_mp / "plugins" / "retired-mod"
+    live_mod.mkdir(parents=True)
+    (live_mod / "plugin.json").write_text(
+        json.dumps({"name": "retired-mod", "version": "0.2.0", "runtimeScope": "none"}),
+        encoding="utf-8",
+    )
+    mp_doc = json.loads((live_mp / ".github" / "plugin" / "marketplace.json").read_text(encoding="utf-8"))
+    mp_doc["plugins"].append({"name": "retired-mod", "source": "plugins/retired-mod"})
+    (live_mp / ".github" / "plugin" / "marketplace.json").write_text(json.dumps(mp_doc), encoding="utf-8")
+
+    stale_aw = copilot_home / "installed-plugins" / "copilot-extensions" / "agent-worktrees"
+    stale_aw.mkdir(parents=True)
+    (stale_aw / "modules.json").write_text(
+        json.dumps({"modules": [{"name": "retired-mod", "source": "retired-mod"}]}),
+        encoding="utf-8",
+    )
+    target = update_runtime._RegisteredPluginTarget(repo, update_runtime._PluginActivation.ACTIVE, (repo,))
+    (mod_step,) = update_runtime_plan.plan_modules(
+        stale_aw, "windows", skip_modules=None, targets={"retired-mod": target},
+    )
+    assert mod_step.payload == live_mod.resolve()
+    assert mod_step.status == "SKIPPED (payload-only)"
+    assert mod_step.eligible is False
+
+
+
 
 
