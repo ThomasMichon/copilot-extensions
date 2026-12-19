@@ -214,4 +214,4 @@ def profile_hash(slot: Path, target: SourceRuntimeTarget, source_fields: dict[st
         or re.fullmatch(r"[0-9a-f]{64}", value["payloadHash"]) is None
     ):
         return None
-    return value["payloadHash"]
+    return str(value["payloadHash"])

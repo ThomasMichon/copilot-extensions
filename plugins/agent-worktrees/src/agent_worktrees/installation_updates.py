@@ -177,6 +177,31 @@ def inventory() -> dict[str, Any]:
         return _inventory_scoped()
 
 
+def _populate_installed_app_profile(
+    name: str, app_ver: str, application_profiles: dict[str, dict[str, Any]],
+) -> None:
+    if name != "agent-containers":
+        return
+    import os
+    from .update_runtime_target import installed_application_profile
+
+    app_root = reconcile._home() / ".copilot-extensions" / "apps" / name
+    try:
+        profile = installed_application_profile(
+            name, app_root, app_root / "versions" / app_ver, os.environ,
+        )
+        if profile is not None:
+            application_profiles[name] = {"selection": profile}
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        application_profiles[name] = {"error": str(error)}
+
+
+def _is_new_application_footprint() -> bool:
+    import os
+
+    return not os.environ.get("COPILOT_EXTENSIONS_CONTEXT") and reconcile.install_footprint() == "new"
+
+
 def _inventory_scoped() -> dict[str, Any]:
     from .project_update_controller import delegation_capability
     from .update_driver_cli import (
@@ -206,37 +231,24 @@ def _inventory_scoped() -> dict[str, Any]:
             "running": "unknown", "source": f"{name}@{reconcile.MARKETPLACE}",
             "kind": "unknown", "updatable": False, "limitation": "",
         }
-        if payload is None:
-            app_info = _installed_application_inventory(name)
-            if app_info is not None:
-                app_ver, app_scope = app_info
-                row.update(
-                    installed=True, payload=app_ver, selected=app_ver, kind=app_scope,
-                    running=reconcile.runtime_running_version(
-                        name, root=reconcile._home() / ".copilot-extensions" / "apps" / name,
-                    ) or "unknown / not observed",
-                    source=f"{name}@{reconcile.MARKETPLACE}; application-footprint",
-                )
-                selected_target = _target(name, targets)
-                if selected_target is not None and selected_target.required:
-                    row["updatable"] = True
-                    if name == "agent-containers":
-                        import os
-                        from .update_runtime_target import installed_application_profile
-
-                        app_root = reconcile._home() / ".copilot-extensions" / "apps" / name
-                        try:
-                            profile = installed_application_profile(
-                                name, app_root, app_root / "versions" / app_ver, os.environ,
-                            )
-                            if profile is not None:
-                                application_profiles[name] = {"selection": profile}
-                        except (OSError, ValueError, subprocess.SubprocessError) as error:
-                            application_profiles[name] = {"error": str(error)}
-                else:
-                    row["limitation"] = "Not enabled; enable through configuration before updating its runtime"
+        app_info = _installed_application_inventory(name)
+        if app_info is not None:
+            app_ver, app_scope = app_info
+            row.update(
+                installed=True, payload=app_ver, selected=app_ver, kind=app_scope,
+                running=reconcile.runtime_running_version(
+                    name, root=reconcile._home() / ".copilot-extensions" / "apps" / name,
+                ) or "unknown / not observed",
+                source=f"{name}@{reconcile.MARKETPLACE}; application-footprint",
+            )
+            selected_target = _target(name, targets)
+            if selected_target is not None and selected_target.required:
+                row["updatable"] = True
+                _populate_installed_app_profile(name, app_ver, application_profiles)
             else:
-                row["limitation"] = "Payload missing; use setup/enablement before updating"
+                row["limitation"] = "Not enabled; enable through configuration before updating its runtime"
+        elif payload is None:
+            row["limitation"] = "Payload missing; use setup/enablement before updating"
         else:
             row["payload"] = "unknown"
             try:
@@ -263,12 +275,18 @@ def _inventory_scoped() -> dict[str, Any]:
                 selected_target = _target(name, targets)
                 if selected_target is None or (not selected_target.required and scope != "none"):
                     raise ValueError("Not enabled; enable through configuration before updating its runtime")
-                # Inventory reports support, not runtime readiness. Updates
-                # revalidate the selected footprint before and after acquisition.
-                plan = target_plan(name, selected_target, check_footprint=False)
-                if not _can_update_payload(plan):
-                    raise ValueError(plan.status)
-                row["updatable"] = True
+                # On the new application footprint, prepared applications replace legacy
+                # plugin scripts/install.{sh,ps1}, so a guidance-only local checkout with
+                # an installable scope is updatable without legacy installer files.
+                if scope != "none" and _is_new_application_footprint():
+                    row["updatable"] = True
+                else:
+                    # Inventory reports support, not runtime readiness. Updates
+                    # revalidate the selected footprint before and after acquisition.
+                    plan = target_plan(name, selected_target, check_footprint=False)
+                    if not _can_update_payload(plan):
+                        raise ValueError(plan.status)
+                    row["updatable"] = True
                 if scope != "none" and (
                     name == "agent-containers"
                     or (payload / "runtime-source-target.json").exists()

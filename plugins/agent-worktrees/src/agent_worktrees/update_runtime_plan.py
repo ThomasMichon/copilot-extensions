@@ -200,6 +200,8 @@ def _select_inputs(
             )
             else step.payload
         )
+        if owner_payload != step.payload:
+            step = dataclasses.replace(step, payload=owner_payload)
         environment, root = reconcile.runtime_installer_environment(step.name, owner_payload)
         environment = dict(environment)
         source_target = None

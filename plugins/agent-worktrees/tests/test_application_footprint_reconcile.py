@@ -547,6 +547,7 @@ def test_prepared_application_plans_without_plugin_json_or_installed_plugins(
     assert guidance_step.blocked is False, guidance_step.status
     assert guidance_step.eligible is True
     assert guidance_step.argv
+    assert guidance_step.payload == app.payload
 
     # Machine-gated app declared in application.json still enforces the machine gate
     # AND retains its prepared source so check_source_coverage() does not abort the update.
@@ -677,9 +678,7 @@ def test_update_cli_decoupled_application_skips_plugin_acquisition_and_marketpla
         json.dumps({"name": "agent-worktrees", "version": "1.47.2", "runtimeScope": "universal"}),
         encoding="utf-8",
     )
-    (aw_checkout_dir / "scripts").mkdir(parents=True)
-    (aw_checkout_dir / "scripts" / "install.sh").write_text("AGENT_WORKTREES_TARGETED_UPDATE\n", encoding="utf-8")
-    (aw_checkout_dir / "scripts" / "install.ps1").write_text("AGENT_WORKTREES_TARGETED_UPDATE\n", encoding="utf-8")
+    # No synthetic scripts/install.{sh,ps1} -- guidance-only checkout must still report updatable on selector=new.
     # Undeclared directory under plugins/ghost must NOT be selected by the catalog fallback.
     (local_mp / "plugins" / "ghost").mkdir(parents=True)
     (local_mp / "plugins" / "ghost" / "plugin.json").write_text(
