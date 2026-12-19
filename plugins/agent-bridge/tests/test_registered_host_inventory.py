@@ -501,3 +501,46 @@ def test_v2_warm_reads_skip_historical_directory_scans_beyond_cache_capacity(
         assert source == {"availability": "available", "reason": None}
         assert [t["handle"] for t in targets] == ["live-indexed-v2"]
     assert scan_calls == 1
+
+
+@pytest.mark.parametrize("headed_first", [True, False])
+def test_dual_headed_backend_and_session_host_records_for_same_pid_do_not_clobber(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, inventory_module: None, headed_first: bool,
+) -> None:
+    """A Windows headed process admitting both headed-backend and session-host produces one attributed target."""
+    state_path = tmp_path / "host-headed.json"
+    state_path.write_text(json.dumps({
+        "state": "running",
+        "host_pid": 456,
+        "host_instance_id": "session-host-inst",
+        "host_process_start_time": "birth-456",
+        "cwd": str(tmp_path),
+        "session_id": "sid-headed-456",
+        "port": 43210,
+        "nonce": "a" * 32,
+    }), encoding="utf-8")
+    headed_record = {
+        "service": "agent-driver-headed-backend",
+        "state": "running", "birth": "native-birth", "artifact_count": "0",
+        "purpose": "production", "process_identity_state": "matching",
+        "pid": "456", "runtime_root": str(tmp_path), "instance_id": "headed-backend-inst",
+    }
+    session_record = {
+        "service": "agent-bridge-session-host",
+        "state": "running", "birth": "native-birth", "artifact_count": "1",
+        "purpose": "production", "process_identity_state": "matching",
+        "pid": "456", "runtime_root": str(tmp_path), "instance_id": "session-host-inst",
+        "observation_session_host_state_path": str(state_path),
+    }
+    records = [headed_record, session_record] if headed_first else [session_record, headed_record]
+
+    monkeypatch.setattr(inventory, "observe_instances", lambda _r, **_kw: list(records))
+    monkeypatch.setattr(inventory, "process_start_time", lambda _pid: "birth-456")
+
+    targets, source = inventory.registered_hosts()
+    assert source == {"availability": "available", "reason": None}
+    assert len(targets) == 1
+    assert targets[0]["handle"] == "sid-headed-456"
+    assert targets[0]["registration"]["session_id"] == "sid-headed-456"
+    assert targets[0]["registration"]["instance_id"] == "session-host-inst"
+    assert targets[0]["registration"]["cwd"] == str(tmp_path)

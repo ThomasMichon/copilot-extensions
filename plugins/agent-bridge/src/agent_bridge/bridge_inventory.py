@@ -108,13 +108,17 @@ def _native(item: dict[str, Any]) -> str | None:
     ) or (_text(row.get("last_session_id")) if item.get("kind") == "worktree" else None)
 
 
+def _scope_machine(value: str | None) -> str | None:
+    return value.casefold() if value is not None else None
+
+
 def _scope_conflicts(first: dict[str, Any], second: dict[str, Any]) -> bool:
     a, b = _identity(first), _identity(second)
     return any(
         x and y and x != y
         for x, y in zip(
-            (*a[:3], _scope_path(a[3])),
-            (*b[:3], _scope_path(b[3])),
+            (a[0], _scope_machine(a[1]), a[2], _scope_path(a[3])),
+            (b[0], _scope_machine(b[1]), b[2], _scope_path(b[3])),
             strict=True,
         )
     )
@@ -480,7 +484,7 @@ def project_bridges(
         if machine and directory and (ntpath.isabs(directory) or posixpath.isabs(directory)):
             normalized = _scope_path(directory)
             if normalized:
-                return machine, normalized
+                return machine.casefold(), normalized
         return None
 
     def index(item: dict[str, Any], group: list[dict[str, Any]]) -> None:
@@ -498,7 +502,7 @@ def project_bridges(
     for item in targets:
         if item.get("kind") == "worktree":
             p, m, w, d = _identity(item)
-            key = p, m, w, _scope_path(d)
+            key = p, _scope_machine(m), w, _scope_path(d)
             if key in workspaces:
                 workspaces[key].append(item)
             else:
@@ -656,7 +660,8 @@ async def inventory(
         local_targets = []
         for item in targets:
             if item.get("kind") == "worktree":
-                if host is None or _identity(item)[1] != host:
+                item_machine = _identity(item)[1]
+                if host is None or item_machine is None or item_machine.casefold() != host.casefold():
                     continue
                 observation = item.get("observation", {})
                 if observation.get("authoritative") is False and observation.get("inventory_only") is not True:
