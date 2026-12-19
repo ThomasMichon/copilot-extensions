@@ -1576,12 +1576,24 @@ def test_prepare_applications_discards_failed_output_directory_without_touching_
     assert not output.exists()
     assert (sibling / "keep.txt").read_text(encoding="utf-8") == "keep"
 
+    # Pre-existing output directory is refused before launch and survives intact.
+    existing = apps_dir / "existing-good-uuid"
+    existing.mkdir(parents=True)
+    (existing / "snapshot.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(ValueError, match="already exists"):
+        rsp.prepare_applications(
+            tool, resolved, ("agent-worktrees",), existing,
+            deadline=time.monotonic() + 60, uv=Path("uv"),
+        )
+    assert (existing / "snapshot.json").read_text(encoding="utf-8") == "{}"
+
     # Symlink output refuses traversal and preserves the external target.
     external = tmp_path / "external-target"
     external.mkdir()
     (external / "precious.txt").write_text("safe", encoding="utf-8")
-    link_output = apps_dir / "linked-uuid"
+    link_output: Path | None = apps_dir / "linked-uuid"
     try:
+        assert link_output is not None
         link_output.symlink_to(external, target_is_directory=True)
     except OSError:
         link_output = None

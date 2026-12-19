@@ -200,6 +200,11 @@ def _validate_application_extras(
     return {name: values for name, values in extras.items() if values}
 
 
+def _require_fresh_output(output: Path, *, native: Callable[[Path], str]) -> None:
+    if os.path.lexists(Path(native(output))):
+        raise ValueError(f"Preparation output path already exists: {output}")
+
+
 def _discard_failed_output(output: Path, *, native: Callable[[Path], str]) -> None:
     """Best-effort, symlink-safe removal of a failed/partial exclusively allocated output dir."""
     import stat
@@ -267,6 +272,7 @@ def prepare_footprint(
 
     if install_footprint() == "new":
         command.append("--published-applications")
+    _require_fresh_output(output, native=native)
     _ensure_private_parent(output.parent, native=native)
     child_env = _engine_environment(environment)
     try:
@@ -445,6 +451,7 @@ def prepare_local_footprint(
             raise ValueError(f"Local footprint preparation does not support extras for {name}: {values}")
     if applications and install_footprint() == "new":
         command.append("--published-applications")
+    _require_fresh_output(output, native=native)
     _ensure_private_parent(output.parent, native=native)
     child_env = _engine_environment(environment)
     try:
@@ -517,6 +524,7 @@ def prepare_local_applications(
             "--application-extras",
             json.dumps({name: list(values) for name, values in validated_extras.items()}, sort_keys=True),
         ])
+    _require_fresh_output(output, native=native)
     _ensure_private_parent(output.parent, native=native)
     child_env = _engine_environment(environment)
     try:
@@ -653,6 +661,7 @@ def prepare_applications(
         command.extend(["--project", name])
     if extras is not None:
         command.extend(["--application-extras", json.dumps(extras, sort_keys=True)])
+    _require_fresh_output(output, native=native)
     _ensure_private_parent(output.parent, native=native)
     child_env = _engine_environment(environment)
     try:
