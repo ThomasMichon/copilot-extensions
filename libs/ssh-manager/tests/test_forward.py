@@ -7,7 +7,12 @@ from typing import Any
 
 import pytest
 
-from ssh_manager import LocalForward, build_forward_ssh_args, pick_free_local_port
+from ssh_manager import (
+    LocalForward,
+    build_forward_ssh_args,
+    build_remote_exec_args,
+    pick_free_local_port,
+)
 from ssh_manager.config_sources import SSHConfig
 
 
@@ -103,6 +108,29 @@ class TestBuildForwardArgs:
         values = [a for a in args if a.lower().startswith("exitonforwardfailure=")]
         assert values == ["ExitOnForwardFailure=no"]  # exactly one, explicit, before the target
         assert args.index("ExitOnForwardFailure=no") < args.index("box")
+
+
+class TestBuildRemoteExecArgs:
+    def test_remote_exec_explicitly_disables_multiplexing(self) -> None:
+        cfg = SSHConfig(
+            host_alias="cs.foo",
+            user="vscode",
+            config_file="/tmp/cs.config",
+            extra_options={
+                "ControlMaster": "auto",
+                "ControlPath": "~/.ssh/cm-%r@%h:%p",
+                "ControlPersist": "yes",
+                "StrictHostKeyChecking": "no",
+            },
+        )
+        args = build_remote_exec_args(cfg, "echo ok")
+        control = [
+            value for flag, value in zip(args, args[1:], strict=False)
+            if flag == "-o" and value.lower().startswith("control")
+        ]
+        assert control == ["ControlMaster=no", "ControlPath=none", "ControlPersist=no"]
+        assert "StrictHostKeyChecking=no" in args
+        assert args[-2:] == ["vscode@cs.foo", "echo ok"]
 
 
 class TestPickFreePort:
