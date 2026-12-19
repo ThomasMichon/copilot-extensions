@@ -1217,3 +1217,66 @@ async def test_s4b_round2_review_regressions_fair_rotation_overflow_watermark_em
     assert uploaded_bytes == [b'{"complete":1}\n']
     assert owed_ev.read_bytes() == b'{"complete":1}\n'
     assert not (owed_root / "cs-ow.dirty").exists()
+
+    # 10. Round-7 regressions:
+    #     (a) Unmirrored offset-0 cursor adopts an existing local file left by a first-write crash.
+    fw_store = ti.TranscriptIndexStore(tmp_path / "fw")
+    fw_ev = tmp_path / "fw" / "cs-fw" / "session-state" / SID / "events.jsonl"
+    fw_ev.parent.mkdir(parents=True)
+    fw_ev.write_bytes(b'{"first":1}\n')
+    fw_cur = ti.MirrorCursor(sid=SID, mirrored=False, committed_offset=0, read_offset=0, state="active")
+    assert fw_store.validate_local_cursor("cs-fw", fw_cur) is False
+    assert fw_cur.mirrored is True and fw_cur.committed_offset == 12
+
+    #     (b) Byte-budget-limited rotation preserves oldest-first verification order so lexically
+    #         last 64-char SID is not starved when fewer than MAX_ACTIVE fit in MAX_ACTIVE_PAYLOAD_BYTES.
+    bud_store = ti.TranscriptIndexStore(tmp_path / "bud")
+    bud_sids = [f"{i:02d}" + "x" * 62 for i in range(ti.MAX_ACTIVE_TARGETS_PER_PROBE)]
+    bud_entries = {
+        s: ti.MirrorCursor(
+            sid=s,
+            remote=ti.FileIncarnation(
+                dev=1, ino=idx + 1, size=100,
+                mtime="2026-12-18 18:00:00.123456789 -0800",
+                ctime="2026-12-18 18:00:00.123456789 -0800",
+            ),
+            committed_offset=100, read_offset=100,
+            continuity_anchor_offset=36, continuity_anchor_b64="A" * 88, head_anchor_b64="B" * 44,
+            mirrored=True, state="active", last_verified_at=10.0,
+        )
+        for idx, s in enumerate(bud_sids)
+    }
+    bud_cat = ti.VenueCatalog(
+        codespace="cs-bud", source_key=bud_store.source_key("cs-bud"),
+        initialized=True, last_discovery_at=1000.0, last_quiet_verify_at=1000.0, entries=bud_entries,
+    )
+    p1, _ = bud_store.select_probe_plan("cs-bud", bud_cat, now=1010.0, chunk=1024)
+    for t in p1.targets:
+        bud_cat.entries[t.sid].last_verified_at = 1010.0
+    p2, _ = bud_store.select_probe_plan("cs-bud", bud_cat, now=1020.0, chunk=1024)
+    assert bud_sids[-1] in {t.sid for t in p1.targets} | {t.sid for t in p2.targets}
+
+    #     (c) Normal mirror pass normalizes an unindexed torn file when .dirty pre-existed.
+    norm_root = tmp_path / "norm-dirty"
+    norm_ev = norm_root / "cs-nd" / "session-state" / SID2 / "events.jsonl"
+    norm_ev.parent.mkdir(parents=True)
+    norm_ev.write_bytes(b'{"good":1}\n{"torn":')
+    (norm_root / "cs-nd.dirty").touch()
+    norm_store = ti.TranscriptIndexStore(norm_root)
+    norm_cat = ti.VenueCatalog(
+        codespace="cs-nd", source_key=norm_store.source_key("cs-nd"),
+        initialized=True, last_discovery_at=1000.0, last_quiet_verify_at=1000.0, entries={},
+    )
+    assert norm_store.save_fenced(norm_cat, expected_generation=0) is True
+    norm_pushed: list[bytes] = []
+
+    def norm_push(source: Path, _label: str) -> tuple[bool, str]:
+        norm_pushed.append((source / "session-state" / SID2 / "events.jsonl").read_bytes())
+        return True, "pushed"
+
+    fixed.stdout = f"{tm._DONE}\n"
+    m_nd = tm.TranscriptMirror(open_manager=open_fixed, push=norm_push, root=norm_root)
+    res_nd = await m_nd("cs-nd")
+    assert res_nd["ok"] is True
+    assert norm_pushed == [b'{"good":1}\n']
+    assert not (norm_root / "cs-nd.dirty").exists()

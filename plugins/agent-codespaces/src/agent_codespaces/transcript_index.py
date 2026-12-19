@@ -720,9 +720,9 @@ class TranscriptIndexStore:
         was reconciled (for example after a crash between appending to
         ``events.jsonl`` and committing ``catalog.json``).
         """
-        if not cursor.mirrored and cursor.committed_offset == 0 and cursor.pending_bytes == 0:
-            return True
         events = self._events_path(codespace, cursor.sid)
+        if not cursor.mirrored and cursor.committed_offset == 0 and cursor.pending_bytes == 0 and not events.is_file():
+            return True
         changed = False
         if events.is_file():
             st = events.stat()
@@ -825,7 +825,9 @@ class TranscriptIndexStore:
                 sid,
             ),
         )
-        active_sids = sorted(all_active[:MAX_ACTIVE_TARGETS_PER_PROBE])
+        # Preserve oldest-first verification order through byte-budget selection so
+        # lexically later SIDs are never starved when fewer than MAX_ACTIVE fit.
+        active_sids = all_active[:MAX_ACTIVE_TARGETS_PER_PROBE]
 
         quiet_due = (
             quiet_verify_batch_size > 0

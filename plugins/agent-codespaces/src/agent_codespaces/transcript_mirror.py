@@ -705,6 +705,42 @@ class TranscriptMirror:
             await owner_native_call(self.prune_if_clean, codespace)
         return result
 
+    def _reconcile_owed_snapshot(
+        self, codespace: str, catalog: VenueCatalog | None = None,
+    ) -> tuple[VenueCatalog | None, bool]:
+        """Normalize every local ``events.jsonl`` in an owed (``.dirty``) mirror before publishing.
+
+        Runs only when pre-existing push debt is present (for example after a crash
+        leaving a torn trailing record in an unselected or unindexed session); clean
+        steady-state passes never enumerate ``<codespace>/session-state``.
+        """
+        base = self._root / codespace / "session-state"
+        if not base.is_dir():
+            return catalog, False
+        rebuilt = False
+        if catalog is None:
+            catalog, rebuilt = self._index.load_or_rebuild(codespace, account=self._account)
+        reconciled = rebuilt
+        for child in base.iterdir():
+            if not _SID.match(child.name):
+                continue
+            events = child / "events.jsonl"
+            if not events.is_file():
+                continue
+            cur = catalog.entries.get(child.name)
+            if cur is None:
+                cur = MirrorCursor(
+                    sid=child.name,
+                    mirrored=False,
+                    workspace_mirrored=(child / "workspace.yaml").is_file(),
+                    state="active",
+                )
+                catalog.entries[child.name] = cur
+                reconciled = True
+            if not self._index.validate_local_cursor(codespace, cur):
+                reconciled = True
+        return catalog, reconciled
+
     async def _push_dirty(self, codespace: str) -> dict[str, Any]:
         dirty = self._root / f"{codespace}.dirty"
         if not dirty.exists():
@@ -720,16 +756,6 @@ class TranscriptMirror:
         try:
             def push_only() -> dict[str, Any]:
                 try:
-                    if (self._root / codespace).is_dir():
-                        cat, rebuilt = self._index.load_or_rebuild(codespace, account=self._account)
-                        exp_gen = cat.catalog_generation
-                        reconciled = False
-                        for cur in cat.entries.values():
-                            if cur.state == "active" or cur.mirrored:
-                                if not self._index.validate_local_cursor(codespace, cur):
-                                    reconciled = True
-                        if rebuilt or reconciled:
-                            self._index.save_fenced(cat, expected_generation=exp_gen)
                     return self._append_and_push(codespace, None)
                 finally:
                     lease.release()
@@ -894,6 +920,7 @@ class TranscriptMirror:
         # the appended bytes won't be read again, so a failed or interrupted
         # push is retried by the next pass (after a restart too) until it lands.
         dirty = self._root / f"{codespace}.dirty"
+        preexisting_dirty = dirty.exists()
 
         def mark_dirty() -> None:
             dirty.parent.mkdir(parents=True, exist_ok=True)
@@ -901,6 +928,15 @@ class TranscriptMirror:
 
         changed: dict[str, list[str]] = {}
         over_limit: list[str] = []
+        if preexisting_dirty and (self._root / codespace / "session-state").is_dir():
+            if catalog is None or expected_gen is None:
+                catalog, _rb = self._index.load_or_rebuild(codespace, account=self._account)
+                expected_gen = catalog.catalog_generation
+            catalog, owed_reconciled = self._reconcile_owed_snapshot(codespace, catalog)
+            if owed_reconciled and catalog is not None and expected_gen is not None:
+                if not self._index.save_fenced(catalog, expected_generation=expected_gen):
+                    return {"ok": False, "changed": 0, "detail": "catalog generation conflict"}
+                expected_gen = catalog.catalog_generation
         if stdout is not None:
             parsed = parse_indexed_output(stdout)
             if not parsed.complete:
