@@ -16,14 +16,38 @@ unit-testable; the actual ``exec_command`` lives in ``__main__``.
 from __future__ import annotations
 
 import base64
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 import io
 import logging
 import re
 import tarfile
 from pathlib import Path, PurePosixPath
-from typing import Iterable
+from typing import Any
 
 log = logging.getLogger("agent-codespaces")
+
+_PROMOTED_BATCH: ContextVar[dict[str, Any] | None] = ContextVar(
+    "_agent_codespaces_promoted_batch", default=None,
+)
+
+
+@contextmanager
+def promoted_override_batch() -> Iterator[None]:
+    """Cache validated promoted-footprint resolution for one lookup pass.
+
+    Resolves and validates the host promoted-footprint marketplace at most once
+    within the ``with`` block, refreshing automatically on the next pass.
+    """
+    if _PROMOTED_BATCH.get() is not None:
+        yield
+        return
+    token = _PROMOTED_BATCH.set({})
+    try:
+        yield
+    finally:
+        _PROMOTED_BATCH.reset(token)
 
 # Remote root the staged payloads land in (``$HOME`` expands in the login shell).
 STAGE_ROOT = "$HOME/.acp-staged-plugins"
@@ -98,10 +122,14 @@ def _local_payload_result(
     name, marketplace = parsed
     try:
         from plugin_resolve import (
+            PromotedOverrideError,
+            is_host_promoted_overlay,
             load_marketplace,
             local_marketplace_path,
+            marketplace_manifest_name,
             plugin_dir,
             read_repo_settings,
+            resolve_promoted_marketplace_override,
         )
         from plugin_resolve.conventions import LOCAL_MARKETPLACE_SOURCE_KINDS
     except ImportError as exc:
@@ -147,6 +175,45 @@ def _local_payload_result(
     marketplace_root = marketplace_root.resolve()
     repo_root = Path(winning_root).resolve()
     if not marketplace_root.is_relative_to(repo_root):
+        if is_host_promoted_overlay(marketplace, winning_root, winning_settings):
+            batch = _PROMOTED_BATCH.get()
+            if batch is not None and "state" in batch:
+                override, manifest_name = batch["state"]
+            else:
+                try:
+                    override = resolve_promoted_marketplace_override()
+                except (PromotedOverrideError, OSError) as exc:
+                    log.warning(
+                        "Promoted-footprint override for %s failed validation: %s",
+                        marketplace,
+                        exc,
+                    )
+                    if batch is not None:
+                        batch["state"] = (None, None)
+                    return True, None
+                manifest = load_marketplace(override.marketplace_dir) if override is not None else None
+                manifest_name = manifest.name if manifest is not None else None
+                if batch is not None:
+                    batch["state"] = (override, manifest_name)
+            if override is None:
+                return True, None
+            expected_name = marketplace_manifest_name(marketplace, winning_settings)
+            if manifest_name != expected_name:
+                if batch is None or not batch.get("mismatch_warned"):
+                    log.warning(
+                        "Promoted-footprint marketplace identity mismatch for %s: %s",
+                        marketplace,
+                        override.marketplace_dir,
+                    )
+                    if batch is not None:
+                        batch["mismatch_warned"] = True
+                return True, None
+            payload = override.plugin_dir(name)
+            if payload is not None:
+                payload = payload.resolve()
+                if payload.is_relative_to(override.marketplace_dir.resolve()) and _has_plugin_manifest(payload):
+                    return True, payload
+            return True, None
         log.warning(
             "Refusing local marketplace %s outside declaring repo %s: %s",
             marketplace,
