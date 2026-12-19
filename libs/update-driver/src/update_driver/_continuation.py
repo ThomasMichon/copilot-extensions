@@ -118,7 +118,9 @@ def _continue_queue(
         if not _plain_file(sidecar):
             raise core.StateError("queue sidecar must be a plain local file")
     if not os.path.lexists(queue_path):
-        if present_sidecars and (not allow_retention or authority.guarded(root)):
+        if authority.guarded(root):
+            raise core.StateError("update authority database is missing")
+        if present_sidecars and not allow_retention:
             raise core.StateError("update authority state is unavailable or invalid")
         if before_commit is not None:
             before_commit()
@@ -129,7 +131,7 @@ def _continue_queue(
         with core._database(
             root, writable=True, allow_pristine=True, require_authority_guard=True,
         ) as db:
-            db.execute("BEGIN IMMEDIATE")
+            db.execute("BEGIN EXCLUSIVE")
             lock.assert_owned()
             version = db.execute("PRAGMA user_version").fetchone()[0]
             if (
@@ -269,6 +271,12 @@ def _probe_path(path: Path, *, directory: bool, label: str) -> None:
 
 
 def _validate_foundation_paths(root: Path) -> None:
+    try:
+        guarded_root = authority.guarded(root)
+    except authority.AuthorityError as error:
+        raise core.StateError("update authority state is unavailable or invalid") from error
+    if guarded_root and not os.path.lexists(root / "queue.sqlite3"):
+        raise core.StateError("update authority database is missing")
     _probe_path(root / foundation_state.FILENAME, directory=False, label="foundation progress")
     _probe_path(
         root / foundation_state.ARTIFACT_DIRECTORY,

@@ -410,7 +410,7 @@ def _request(row: sqlite3.Row, root: Path) -> Request:
             row["started_at"], row["finished_at"], root / f"{identifier}.log",
             row["boot_id"], row["settled_boot_id"], row["settled_at"], kind, authority, released,
         )
-    except (ValueError, TypeError, OverflowError, InvalidRequestError) as error:
+    except (ValueError, TypeError, OverflowError, RecursionError, InvalidRequestError) as error:
         raise UnrecoverableQueueError("malformed durable request") from error
 
 

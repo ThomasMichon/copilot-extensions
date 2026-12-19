@@ -5,8 +5,10 @@ from __future__ import annotations
 import json
 import sqlite3
 import sys
-from contextlib import closing
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from pathlib import Path
+from typing import Any
 
 import pytest
 from single_instance_lease.operation import OperationLock
@@ -123,7 +125,7 @@ def test_guarded_corrupt_queue_rejects_before_mutating_foundation(
 
 
 @pytest.mark.parametrize("mode", ["enqueue", "run_explicit"])
-@pytest.mark.parametrize("corruption", ["malformed_spec", "overflow_timeout"])
+@pytest.mark.parametrize("corruption", ["malformed_spec", "overflow_timeout", "nested_json"])
 def test_malformed_never_started_pending_row_in_unguarded_queue_is_retained_before_admission(
     area: Path, mode: str, corruption: str,
 ) -> None:
@@ -133,6 +135,9 @@ def test_malformed_never_started_pending_row_in_unguarded_queue_is_retained_befo
     with closing(sqlite3.connect(root / "queue.sqlite3")) as db, db:
         if corruption == "malformed_spec":
             db.execute("UPDATE requests SET spec='{}' WHERE id=?", (prior.id,))
+        elif corruption == "nested_json":
+            nested = "[" * 2500 + "]" * 2500
+            db.execute("UPDATE requests SET spec=? WHERE id=?", (nested, prior.id))
         else:
             runner_doc = json.loads(
                 db.execute("SELECT runner FROM requests WHERE id=?", (prior.id,)).fetchone()[0],
@@ -541,11 +546,13 @@ def test_foundation_replacement_during_boot_observation_aborts_without_overwriti
     replaced_doc["operation_id"] = "f" * 32
     replaced_bytes = (json.dumps(replaced_doc, sort_keys=True) + "\n").encode("utf-8")
 
-    def replace_during_foundation_boot(_operation: foundation_state.FoundationOperation) -> str | None:
+    def replace_during_foundation_boot(
+        _operation: foundation_state.FoundationOperation, _current: str | None,
+    ) -> str | None:
         (root / foundation_state.FILENAME).write_bytes(replaced_bytes)
         return None
 
-    monkeypatch.setattr(foundation_state, "_restart_settlement_boot", replace_during_foundation_boot)
+    monkeypatch.setattr(foundation_state, "_different_boot", replace_during_foundation_boot)
     with pytest.raises(StateError, match="changed during manual continuation"):
         enqueue(
             RequestSpec("engine", cwd=str(area), repair=True),
@@ -555,3 +562,161 @@ def test_foundation_replacement_during_boot_observation_aborts_without_overwriti
     assert (root / foundation_state.FILENAME).read_bytes() == replaced_bytes
     assert op.operation_id != "f" * 32
     assert status(prior.id, root=root).unresolved
+
+
+def test_busy_reader_blocks_before_foundation_publish_and_failed_commit_stays_fenced(
+    area: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = area / "busy-reader"
+    create_queue_directory(root)
+    monkeypatch.setattr(boot, "kernel_boot_identity", lambda: BOOT)
+    prior = enqueue(RequestSpec("engine", cwd=str(area)), runner=_runner(area), root=root)
+    with OperationLock(root / "execution.lock") as owned:
+        foundation_state.begin(root, DIGEST, owned)
+    with closing(sqlite3.connect(root / "queue.sqlite3")) as db, db:
+        db.execute(
+            "UPDATE requests SET state='interrupted',started_at=1,finished_at=2,error='crash' WHERE id=?",
+            (prior.id,),
+        )
+    foundation_before = (root / foundation_state.FILENAME).read_bytes()
+
+    real_db = core._database
+
+    @contextmanager
+    def short_busy_db(*args: Any, **kwargs: Any) -> Iterator[sqlite3.Connection]:
+        with real_db(*args, **kwargs) as conn:
+            conn.execute("PRAGMA busy_timeout=50")
+            yield conn
+
+    # A concurrent SQLite reader holds a SHARED lock; BEGIN EXCLUSIVE fails
+    # before foundation publication runs.
+    reader = sqlite3.connect(f"{(root / 'queue.sqlite3').as_uri()}?mode=ro", uri=True)
+    try:
+        reader.execute("BEGIN")
+        reader.execute("SELECT count(*) FROM requests").fetchone()
+        monkeypatch.setattr(core, "_database", short_busy_db)
+        with pytest.raises(StateError):
+            enqueue(
+                RequestSpec("engine", cwd=str(area), repair=True),
+                runner=_runner(area), root=root,
+            )
+    finally:
+        reader.close()
+    monkeypatch.undo()
+    assert (root / foundation_state.FILENAME).read_bytes() == foundation_before
+    assert status(prior.id, root=root).unresolved
+
+
+@pytest.mark.parametrize("lock_busy", [False, True])
+def test_guarded_root_missing_queue_db_refuses_without_creating_queue(
+    area: Path, monkeypatch: pytest.MonkeyPatch, lock_busy: bool,
+) -> None:
+    root = area / f"guarded-missing-db-{lock_busy}"
+    create_queue_directory(root)
+    monkeypatch.setattr(boot, "kernel_boot_identity", lambda: BOOT)
+    change_authority(
+        "project", project="demo", root=root, timeout=1, verify_capabilities=lambda _d: True,
+    )
+    with OperationLock(root / "execution.lock") as owned:
+        foundation_state.begin(root, DIGEST, owned)
+    foundation_before = (root / foundation_state.FILENAME).read_bytes()
+    (root / "queue.sqlite3").unlink()
+
+    if lock_busy:
+        with (
+            OperationLock(root / "execution.lock"),
+            pytest.raises(StateError, match="update authority database is missing"),
+        ):
+            enqueue(
+                RequestSpec("custom-non-suite-tool", cwd=str(area), repair=True),
+                runner=_runner(area), root=root,
+            )
+    else:
+        with pytest.raises(StateError, match="update authority database is missing"):
+            enqueue(
+                RequestSpec("custom-non-suite-tool", cwd=str(area), repair=True),
+                runner=_runner(area), root=root,
+            )
+    assert not (root / "queue.sqlite3").exists()
+    assert (root / foundation_state.FILENAME).read_bytes() == foundation_before
+
+
+def test_recover_after_restart_reports_boot_probe_failure_explicitly(
+    area: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = area / "boot-probe-fail"
+    create_queue_directory(root)
+    monkeypatch.setattr(boot, "kernel_boot_identity", lambda: BOOT)
+    with OperationLock(root / "execution.lock") as owned:
+        foundation_state.begin(root, DIGEST, owned)
+
+    def failing_boot() -> str:
+        raise RuntimeError("boot probe offline")
+
+    monkeypatch.setattr(boot, "kernel_boot_identity", failing_boot)
+    with (
+        OperationLock(root / "execution.lock") as owned,
+        pytest.raises(foundation_state.FoundationStateError, match="foundation boot evidence unavailable"),
+    ):
+        foundation_state.recover_after_restart(root, owned)
+    with OperationLock(root / "execution.lock") as owned:
+        released = foundation_state.release_for_manual_continuation(root, owned)
+    assert released is not None and released.recovery_authority == "operator_repair"
+
+
+@pytest.mark.parametrize("mode", ["enqueue", "run_explicit"])
+def test_public_api_publish_failure_after_pre_authority_archive_resumes_cleanly_on_retry(
+    area: Path, monkeypatch: pytest.MonkeyPatch, mode: str,
+) -> None:
+    root = area / f"public-publish-retry-{mode}"
+    create_queue_directory(root)
+    monkeypatch.setattr(boot, "kernel_boot_identity", lambda: BOOT)
+    with OperationLock(root / "execution.lock") as owned:
+        foundation_state.begin(root, DIGEST, owned)
+    (root / "queue.sqlite3").write_bytes(b"corrupt unguarded queue bytes")
+    corrupt_bytes = (root / "queue.sqlite3").read_bytes()
+    foundation_before = (root / foundation_state.FILENAME).read_bytes()
+
+    def failing_publish(_temp: Path, _target: Path) -> None:
+        raise PermissionError("sharing violation during publish")
+
+    monkeypatch.setattr(foundation_state, "_publish", failing_publish)
+    # Pre-authority retention intentionally archives the unguarded corrupt queue
+    # once foundation path/read preflight passes; foundation stays fenced on publish
+    # failure so automatic admission remains blocked and retry recovers cleanly.
+    with pytest.raises(StateError, match="foundation progress persistence failed"):
+        if mode == "enqueue":
+            enqueue(
+                RequestSpec("engine", cwd=str(area), repair=True),
+                runner=_runner(area), root=root,
+            )
+        else:
+            run_explicit(
+                RequestSpec("engine", cwd=str(area), repair=True),
+                runner=_runner(area), root=root, executor=lambda tx: 0,
+            )
+    monkeypatch.undo()
+    monkeypatch.setattr(boot, "kernel_boot_identity", lambda: BOOT)
+    retained = list((root / continuation.RETAINED_DIRECTORY).glob("queue-*"))
+    assert len(retained) == 1
+    assert (retained[0] / "queue.sqlite3").read_bytes() == corrupt_bytes
+    assert (root / foundation_state.FILENAME).read_bytes() == foundation_before
+    current = foundation_status(root=root)
+    assert current is not None and current.fenced
+
+    executed: list[str] = []
+    if mode == "enqueue":
+        admitted = enqueue(
+            RequestSpec("engine", cwd=str(area), repair=True),
+            runner=_runner(area), root=root,
+        )
+        assert drain(root=root, executor=lambda tx: _record(executed, tx)) == 0
+        assert executed == [admitted.id]
+    else:
+        result = run_explicit(
+            RequestSpec("engine", cwd=str(area), repair=True),
+            runner=_runner(area), root=root, executor=lambda tx: _record(executed, tx),
+        )
+        assert executed == [result.id] and result.exit_code == 0
+    released = foundation_status(root=root)
+    assert released is not None and not released.fenced

@@ -401,14 +401,11 @@ def reconcile_lost(root: Path, custody: OperationLock) -> FoundationOperation | 
     return operation
 
 
-def _restart_settlement_boot(operation: FoundationOperation) -> str | None:
-    try:
-        current = boot.kernel_boot_identity()
-    except Exception:
-        return None
+def _different_boot(operation: FoundationOperation, current: str | None) -> str | None:
     if (
         not boot.valid_boot_identity(current) or operation.boot_id is None
         or current == operation.boot_id
+        or current is None
         or current.split(":", 1)[0] != operation.boot_id.split(":", 1)[0]
     ):
         return None
@@ -421,7 +418,11 @@ def recover_after_restart(root: Path, custody: OperationLock) -> FoundationOpera
     operation = read(root)
     if operation is None or not operation.fenced:
         return operation
-    current = _restart_settlement_boot(operation)
+    try:
+        probed = boot.kernel_boot_identity()
+    except Exception as error:
+        raise FoundationStateError(f"foundation boot evidence unavailable: {type(error).__name__}") from error
+    current = _different_boot(operation, probed)
     if current is None:
         raise FoundationStateError("foundation recovery requires a different native kernel boot")
     if read(root) != operation:
@@ -440,7 +441,11 @@ def release_for_manual_continuation(
     operation = read(root)
     if operation is None or not operation.fenced:
         return operation
-    current = _restart_settlement_boot(operation)
+    try:
+        probed: str | None = boot.kernel_boot_identity()
+    except Exception:
+        probed = None
+    current = _different_boot(operation, probed)
     if read(root) != operation:
         raise FoundationStateError("foundation state changed during manual continuation")
     now = time.time()
