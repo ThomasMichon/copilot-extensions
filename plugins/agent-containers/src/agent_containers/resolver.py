@@ -48,7 +48,6 @@ from .config import (
     FleetConfig,
     load_config,
 )
-from .external_driver import is_member_ready
 from .inference import NativeInferenceConfig
 from .lease import deploy_hold_status, get_deploy_hold, get_lease
 from .lifecycle import (
@@ -562,6 +561,7 @@ def resolve_live_exec_target(
             f"Container '{name}' changed identity during validation; "
             "refusing dispatch"
         )
+    from .external_driver import is_member_ready
     state = getattr(info, "state", "running")
     is_running = bool(getattr(info, "is_running", state == "running"))
     if not is_running or not is_member_ready(info):
@@ -772,6 +772,7 @@ class ContainerResolver:
         forward_gh, relay_enabled = config.credentials_for(fleet)
         if restricted or profile_mismatch:
             forward_gh, relay_enabled = False, False
+        from .external_driver import is_member_ready
         spec["venue"] = {
             "schema_version": VENUE_SCHEMA_VERSION,
             "provider": VENUE_PROVIDER,
@@ -985,6 +986,7 @@ class ContainerResolver:
         )
         if state is None:
             raise RuntimeError(f"Container '{name}' not found")
+        from .external_driver import is_member_ready
         if state == "running" and is_member_ready(info):
             validate_session_owner(fleet, info.labels)
             return
