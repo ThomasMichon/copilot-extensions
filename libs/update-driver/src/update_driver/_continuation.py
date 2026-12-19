@@ -77,6 +77,8 @@ def _retain_files(root: Path, kind: str, paths: list[Path], reason: str) -> Path
 def _continue_foundation(root: Path, lock: OperationLock) -> None:
     try:
         operation = foundation_state.read(root)
+    except foundation_state.FoundationReadError as error:
+        raise core.StateError(str(error)) from error
     except foundation_state.FoundationStateError as error:
         progress = root / foundation_state.FILENAME
         if os.path.lexists(progress):
@@ -120,6 +122,11 @@ def _continue_queue(
             db.execute("BEGIN IMMEDIATE")
             lock.assert_owned()
             version = db.execute("PRAGMA user_version").fetchone()[0]
+            if (
+                version in (authority.LEGACY_SCHEMA_VERSION, authority.SCHEMA_VERSION)
+                and not authority.guarded(root)
+            ):
+                raise core.StateError("update authority guard is missing")
             if (
                 not release_fences
                 or (
@@ -209,6 +216,8 @@ def needs_manual_continuation(root: Path) -> bool:
         return False
     try:
         operation = foundation_state.read(root)
+    except foundation_state.FoundationReadError as error:
+        raise core.StateError(str(error)) from error
     except foundation_state.FoundationStateError:
         return True
     if operation is not None and operation.fenced and operation.state == "interrupted":
@@ -219,6 +228,11 @@ def needs_manual_continuation(root: Path) -> bool:
     try:
         with core._database(root, allow_pristine=True) as db:
             version = db.execute("PRAGMA user_version").fetchone()[0]
+            if (
+                version in (authority.LEGACY_SCHEMA_VERSION, authority.SCHEMA_VERSION)
+                and not authority.guarded(root)
+            ):
+                raise core.StateError("update authority guard is missing")
             if version == 0 and not db.execute("SELECT name FROM sqlite_master").fetchall():
                 return False
             if version in (2, 3):
@@ -231,16 +245,33 @@ def needs_manual_continuation(root: Path) -> bool:
     return False
 
 
+def _probe_path(path: Path, *, directory: bool, label: str) -> None:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return
+    except OSError as error:
+        raise core.StateError(f"{label} unavailable: {type(error).__name__}") from error
+    valid = (
+        stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)
+    ) and not (getattr(info, "st_file_attributes", 0) & 0x400)
+    if not valid:
+        expected = "ordinary and unlinked" if directory else "an ordinary unlinked file"
+        raise core.StateError(f"{label} must be {expected}")
+
+
 def _validate_foundation_paths(root: Path) -> None:
-    progress = root / foundation_state.FILENAME
-    if os.path.lexists(progress) and not _plain_file(progress):
-        raise core.StateError("foundation progress must be an ordinary unlinked file")
-    artifacts = root / foundation_state.ARTIFACT_DIRECTORY
-    if os.path.lexists(artifacts) and not _plain_dir(artifacts):
-        raise core.StateError("foundation artifacts directory must be ordinary and unlinked")
-    retained = root / RETAINED_DIRECTORY
-    if os.path.lexists(retained) and not _plain_dir(retained):
-        raise core.StateError("retained uncertain state directory must be ordinary and unlinked")
+    _probe_path(root / foundation_state.FILENAME, directory=False, label="foundation progress")
+    _probe_path(
+        root / foundation_state.ARTIFACT_DIRECTORY,
+        directory=True,
+        label="foundation artifacts directory",
+    )
+    _probe_path(
+        root / RETAINED_DIRECTORY,
+        directory=True,
+        label="retained uncertain state directory",
+    )
 
 
 def prepare_manual_enqueue(root: Path) -> None:
@@ -286,6 +317,13 @@ def continue_manual_state(
                 root / "authority.lock", time.monotonic() + 30, "update authority",
             )
         _validate_foundation_paths(root)
+        if allow_foundation:
+            try:
+                foundation_state.read(root)
+            except foundation_state.FoundationReadError as error:
+                raise core.StateError(str(error)) from error
+            except foundation_state.FoundationStateError:
+                pass
         _continue_queue(
             root, lock, allow_retention=allow_queue_retention, release_fences=release_fences,
         )

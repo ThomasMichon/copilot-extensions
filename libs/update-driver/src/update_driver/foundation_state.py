@@ -30,7 +30,11 @@ class FoundationStateError(RuntimeError):
     """Missing ownership, corrupt progress or unproved native settlement."""
 
 
-class _SnapshotReplaced(FoundationStateError):
+class FoundationReadError(FoundationStateError):
+    """Transient I/O or concurrent-replacement error while observing foundation state."""
+
+
+class _SnapshotReplaced(FoundationReadError):
     """An ordinary progress file changed between its path and descriptor probes."""
 
 
@@ -206,7 +210,7 @@ def read(root: Path) -> FoundationOperation | None:
         except _SnapshotReplaced as error:
             attempts += 1
             if attempts == 3:
-                raise FoundationStateError(
+                raise FoundationReadError(
                     "foundation operation changed during repeated observation",
                 ) from error
 
@@ -221,10 +225,10 @@ def _read_snapshot(root: Path) -> FoundationOperation | None:
         except FileNotFoundError:
             return None
         except OSError as error:
-            raise FoundationStateError(f"foundation artifacts unavailable: {type(error).__name__}") from error
+            raise FoundationReadError(f"foundation artifacts unavailable: {type(error).__name__}") from error
         raise FoundationStateError("foundation progress missing for existing artifacts")
     except OSError as error:
-        raise FoundationStateError(f"foundation state unavailable: {type(error).__name__}") from error
+        raise FoundationReadError(f"foundation state unavailable: {type(error).__name__}") from error
     try:
         if not _plain(before) or before.st_size > MAX_BYTES:
             raise FoundationStateError("foundation operation must be a bounded plain file")
@@ -235,10 +239,13 @@ def _read_snapshot(root: Path) -> FoundationOperation | None:
             if not os.path.samestat(before, opened):
                 raise _SnapshotReplaced("foundation operation changed during observation")
             raw = stream.read(MAX_BYTES + 1)
+    except OSError as error:
+        raise FoundationReadError(f"foundation state unavailable: {type(error).__name__}") from error
+    try:
         if len(raw) > MAX_BYTES:
             raise FoundationStateError("foundation operation exceeds its size bound")
         return _validate(json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object))
-    except (OSError, UnicodeError, ValueError, TypeError, RecursionError) as error:
+    except (UnicodeError, ValueError, TypeError, RecursionError) as error:
         raise FoundationStateError(f"foundation state unavailable: {type(error).__name__}") from error
 
 

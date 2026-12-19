@@ -236,11 +236,10 @@ def test_stale_fence_recovery_holds_single_execution_lock_lease(
     real_acquire = OperationLock.acquire
     real_release = OperationLock.release
 
-    def tracked_acquire(self: OperationLock) -> OperationLock:
-        result = real_acquire(self)
+    def tracked_acquire(self: OperationLock) -> None:
+        real_acquire(self)
         if self.path == target_lock:
             events.append("acquire")
-        return result
 
     def tracked_release(self: OperationLock) -> None:
         if self.path == target_lock:
@@ -292,3 +291,99 @@ def test_needs_manual_continuation_decodes_each_non_completed_row_once_with_hist
     monkeypatch.setattr(core, "_request", counted_request)
     assert continuation.needs_manual_continuation(root) is False
     assert decoded == [pending.id]
+
+
+def test_path_lstat_io_error_rejects_before_releasing_queue_fence(
+    area: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = area / "lstat-error"
+    create_queue_directory(root)
+    prior = enqueue(RequestSpec("engine", cwd=str(area)), runner=_runner(area), root=root)
+    with closing(sqlite3.connect(root / "queue.sqlite3")) as db, db:
+        db.execute(
+            "UPDATE requests SET state='interrupted',started_at=1,finished_at=2,error='crash' WHERE id=?",
+            (prior.id,),
+        )
+    target = root / continuation.RETAINED_DIRECTORY
+    real_lstat = Path.lstat
+
+    def failing_lstat(self: Path) -> object:
+        if self == target:
+            raise PermissionError("access denied")
+        return real_lstat(self)
+
+    monkeypatch.setattr(Path, "lstat", failing_lstat)
+    with pytest.raises(StateError, match="retained uncertain state directory unavailable"):
+        enqueue(
+            RequestSpec("engine", cwd=str(area), repair=True),
+            runner=_runner(area), root=root,
+        )
+    monkeypatch.undo()
+    assert status(prior.id, root=root).unresolved
+
+
+def test_missing_authority_guard_with_malformed_pending_row_refuses_without_archiving(
+    area: Path,
+) -> None:
+    root = area / "missing-guard"
+    create_queue_directory(root)
+    change_authority(
+        "project", project="demo", root=root, timeout=1, verify_capabilities=lambda _d: True,
+    )
+    prior = enqueue(
+        RequestSpec("engine", project="demo", cwd=str(area), authority="project", repair=True),
+        runner=_runner(area), root=root,
+    )
+    with closing(sqlite3.connect(root / "queue.sqlite3")) as db, db:
+        db.execute("UPDATE requests SET spec='{}' WHERE id=?", (prior.id,))
+    (root / "authority.guard").unlink()
+    before = (root / "queue.sqlite3").read_bytes()
+
+    with pytest.raises(StateError, match="update authority guard is missing"):
+        enqueue(
+            RequestSpec("custom-non-suite-tool", cwd=str(area), repair=True),
+            runner=_runner(area), root=root,
+        )
+    assert (root / "queue.sqlite3").read_bytes() == before
+    assert not (root / continuation.RETAINED_DIRECTORY).exists()
+
+
+@pytest.mark.parametrize("failure", ["oserror", "snapshot_replaced"])
+def test_transient_foundation_read_failure_preserves_foundation_and_queue_fences(
+    area: Path, monkeypatch: pytest.MonkeyPatch, failure: str,
+) -> None:
+    root = area / "transient-foundation-read"
+    create_queue_directory(root)
+    monkeypatch.setattr(boot, "kernel_boot_identity", lambda: BOOT)
+    prior = enqueue(RequestSpec("engine", cwd=str(area)), runner=_runner(area), root=root)
+    with OperationLock(root / "execution.lock") as owned:
+        foundation_state.begin(root, DIGEST, owned)
+    with closing(sqlite3.connect(root / "queue.sqlite3")) as db, db:
+        db.execute(
+            "UPDATE requests SET state='interrupted',started_at=1,finished_at=2,error='crash' WHERE id=?",
+            (prior.id,),
+        )
+    foundation_before = (root / foundation_state.FILENAME).read_bytes()
+
+    if failure == "oserror":
+        def failing_open(_path: Path) -> object:
+            raise PermissionError("temporary sharing violation")
+
+        monkeypatch.setattr(foundation_state, "_open_read", failing_open)
+    else:
+        def failing_snapshot(_root: Path) -> foundation_state.FoundationOperation | None:
+            raise foundation_state._SnapshotReplaced("changed during read")
+
+        monkeypatch.setattr(foundation_state, "_read_snapshot", failing_snapshot)
+
+    with pytest.raises(StateError):
+        enqueue(
+            RequestSpec("engine", cwd=str(area), repair=True),
+            runner=_runner(area), root=root,
+        )
+    monkeypatch.undo()
+    assert (root / foundation_state.FILENAME).read_bytes() == foundation_before
+    assert not (root / continuation.RETAINED_DIRECTORY).exists()
+    assert status(prior.id, root=root).unresolved
+    current = foundation_status(root=root)
+    assert current is not None and current.state == "running" and current.fenced
