@@ -1190,3 +1190,30 @@ async def test_s4b_round2_review_regressions_fair_rotation_overflow_watermark_em
     ).stdout
     prod_parsed = tm.parse_indexed_output(prod_out)
     assert prod_parsed.chunks == [] and len(prod_parsed.discovered) >= 2
+
+    # 9. Round-6 regression: push_owed() after restart normalizes a torn trailing record
+    #    before uploading and clearing .dirty (without contacting the CodeSpace).
+    owed_root = tmp_path / "owed-torn"
+    owed_ev = owed_root / "cs-ow" / "session-state" / SID / "events.jsonl"
+    owed_ev.parent.mkdir(parents=True)
+    owed_ev.write_bytes(b'{"complete":1}\n')
+    owed_store = ti.TranscriptIndexStore(owed_root)
+    owed_cat, _ = owed_store.load_or_rebuild("cs-ow")
+    assert owed_store.save_fenced(owed_cat, expected_generation=0) is True
+    # Simulate interrupted write leaving a torn final line + .dirty before restart.
+    with open(owed_ev, "ab") as owed_fh:
+        owed_fh.write(b'{"unfinished":')
+    (owed_root / "cs-ow.dirty").touch()
+
+    uploaded_bytes: list[bytes] = []
+
+    def capture_push(source: Path, _label: str) -> tuple[bool, str]:
+        uploaded_bytes.append((source / "session-state" / SID / "events.jsonl").read_bytes())
+        return True, "pushed"
+
+    restarted_owed = tm.TranscriptMirror(push=capture_push, root=owed_root)
+    res_ow = await restarted_owed.push_owed("cs-ow")
+    assert res_ow["ok"] is True
+    assert uploaded_bytes == [b'{"complete":1}\n']
+    assert owed_ev.read_bytes() == b'{"complete":1}\n'
+    assert not (owed_root / "cs-ow.dirty").exists()

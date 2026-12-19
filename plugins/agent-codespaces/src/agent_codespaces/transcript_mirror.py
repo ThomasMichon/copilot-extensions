@@ -720,6 +720,16 @@ class TranscriptMirror:
         try:
             def push_only() -> dict[str, Any]:
                 try:
+                    if (self._root / codespace).is_dir():
+                        cat, rebuilt = self._index.load_or_rebuild(codespace, account=self._account)
+                        exp_gen = cat.catalog_generation
+                        reconciled = False
+                        for cur in cat.entries.values():
+                            if cur.state == "active" or cur.mirrored:
+                                if not self._index.validate_local_cursor(codespace, cur):
+                                    reconciled = True
+                        if rebuilt or reconciled:
+                            self._index.save_fenced(cat, expected_generation=exp_gen)
                     return self._append_and_push(codespace, None)
                 finally:
                     lease.release()
