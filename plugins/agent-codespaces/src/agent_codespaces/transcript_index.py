@@ -19,7 +19,7 @@ For a venue with up to ``SUPPORTED_CATALOG_SIZE`` (10,000) sessions:
   10,000 entries; 1 poll when ``N <= B`` or when a producer catalog signal is
   present).
 * Quiet historical sessions are verified in a rotating ring of
-  ``quiet_verify_batch_size`` (default ``Q = 100``) entries whenever quiet
+  ``quiet_verify_batch_size`` (default ``Q = 50``) entries whenever quiet
   verification is due (default every ``120s``), guaranteeing bounded catch-up
   for historical sessions that append again within
   ``ceil(N / Q) * quiet_verify_interval_seconds``.
@@ -59,7 +59,7 @@ DEFAULT_DISCOVERY_PAGE_SIZE = 250
 #: Default interval (seconds) between due compatibility discovery pages.
 DEFAULT_DISCOVERY_INTERVAL_SECONDS = 120.0
 #: Default rotating quiet-session verification batch size (Q).
-DEFAULT_QUIET_VERIFY_BATCH_SIZE = 100
+DEFAULT_QUIET_VERIFY_BATCH_SIZE = 50
 #: Default interval (seconds) between due quiet-session verification batches.
 DEFAULT_QUIET_VERIFY_INTERVAL_SECONDS = 120.0
 #: Consecutive unchanged polls before an idle active session (with no pending bytes
@@ -68,7 +68,10 @@ DEFAULT_RETIRE_AFTER_IDLE_POLLS = 3
 #: Maximum active targets embedded into a single remote probe invocation so
 #: command-line size stays well below POSIX/Windows argv limits even after a
 #: large catalog rebuild.
-MAX_ACTIVE_TARGETS_PER_PROBE = 64
+MAX_ACTIVE_TARGETS_PER_PROBE = 40
+#: Hard byte ceiling on embedded target rows so the full wrapped SSH command
+#: stays safely under Windows's 32,767-character CreateProcess limit.
+MAX_TARGET_PAYLOAD_BYTES = 16_000
 
 _SID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{7,63}$")
 _CODESPACE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,127}$")
@@ -439,6 +442,7 @@ class ProbePlan:
     discovery_page_size: int
     quiet_batch_sids: tuple[str, ...]
     cold_init: bool
+    planned_at: float = 0.0
 
 
 class TranscriptIndexStore:
@@ -818,6 +822,8 @@ class TranscriptIndexStore:
 
         reconciled = False
         targets: list[RemoteProbeTarget] = []
+        included_quiet: list[str] = []
+        used_bytes = 0
         for is_active, sid_list in ((True, active_sids), (False, quiet_batch)):
             for sid in sid_list:
                 cursor = catalog.entries[sid]
@@ -834,26 +840,38 @@ class TranscriptIndexStore:
                     else 0
                 )
                 lim = max(1, int(limits_map.get(sid, chunk)))
-                targets.append(
-                    RemoteProbeTarget(
-                        sid=sid,
-                        read_offset=cursor.read_offset,
-                        limit=lim,
-                        mirrored=cursor.mirrored,
-                        dev=cursor.remote.dev,
-                        ino=cursor.remote.ino,
-                        size=cursor.remote.size if cursor.remote.dev is not None or not cursor.mirrored else None,
-                        mtime=cursor.remote.mtime,
-                        ctime=cursor.remote.ctime,
-                        anchor_offset=cursor.continuity_anchor_offset,
-                        anchor_len=anc_len,
-                        anchor_b64=cursor.continuity_anchor_b64,
-                        head_len=head_len,
-                        head_b64=cursor.head_anchor_b64,
-                        workspace_needed=cursor.mirrored and not cursor.workspace_mirrored,
-                        is_active=is_active,
-                    )
+                target = RemoteProbeTarget(
+                    sid=sid,
+                    read_offset=cursor.read_offset,
+                    limit=lim,
+                    mirrored=cursor.mirrored,
+                    dev=cursor.remote.dev,
+                    ino=cursor.remote.ino,
+                    size=cursor.remote.size if cursor.remote.dev is not None or not cursor.mirrored else None,
+                    mtime=cursor.remote.mtime,
+                    ctime=cursor.remote.ctime,
+                    anchor_offset=cursor.continuity_anchor_offset,
+                    anchor_len=anc_len,
+                    anchor_b64=cursor.continuity_anchor_b64,
+                    head_len=head_len,
+                    head_b64=cursor.head_anchor_b64,
+                    workspace_needed=cursor.mirrored and not cursor.workspace_mirrored,
+                    is_active=is_active,
                 )
+                est_bytes = (
+                    len(target.sid)
+                    + len(target.mtime)
+                    + len(target.ctime)
+                    + len(target.anchor_b64)
+                    + len(target.head_b64)
+                    + 64
+                )
+                if targets and used_bytes + est_bytes > MAX_TARGET_PAYLOAD_BYTES:
+                    break
+                used_bytes += est_bytes
+                targets.append(target)
+                if not is_active:
+                    included_quiet.append(sid)
 
         plan = ProbePlan(
             targets=tuple(targets),
@@ -862,7 +880,8 @@ class TranscriptIndexStore:
             discover_page=discover_page,
             discovery_after_sid=catalog.discovery_after_sid,
             discovery_page_size=max(1, int(discovery_page_size)),
-            quiet_batch_sids=tuple(quiet_batch),
+            quiet_batch_sids=tuple(included_quiet),
             cold_init=not catalog.initialized,
+            planned_at=ts,
         )
         return plan, reconciled

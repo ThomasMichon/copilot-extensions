@@ -19,8 +19,8 @@ SID3 = "11111111-2222-3333-4444-555555555555"
 def test_published_catch_up_latency_bounds() -> None:
     # Default 10,000 catalog, B=250, 120s => 40 pages * 120s = 4800s.
     assert ti.max_discovery_cycle_seconds() == 4800.0
-    # Default 10,000 catalog, Q=100, 120s => 100 batches * 120s = 12000s.
-    assert ti.max_quiet_verify_cycle_seconds() == 12000.0
+    # Default 10,000 catalog, Q=50, 120s => 200 batches * 120s = 24000s.
+    assert ti.max_quiet_verify_cycle_seconds() == 24000.0
     assert ti.max_discovery_cycle_seconds(1000, page_size=250, interval_seconds=60.0) == 240.0
     assert ti.max_quiet_verify_cycle_seconds(0) == 0.0
 
@@ -923,3 +923,107 @@ async def test_s4b_round2_review_regressions_fair_rotation_overflow_watermark_em
     fixed.stdout = f"{tm._DONE}\n"
     await asyncio.gather(m_debt("cs-d"), asyncio.sleep(0))
     assert len(plan_tids) == 1 and plan_tids[0] != main_tid
+
+    # 6. Round-3 regressions:
+    #    (a) Full wrapped SSH command with max active + quiet targets stays < 32,767 chars (Windows cap).
+    from remote_login_shell import wrap_login_shell
+
+    big_store = ti.TranscriptIndexStore(tmp_path / "cmdcap")
+    big_entries: dict[str, ti.MirrorCursor] = {}
+    for idx in range(150):
+        s_i = f"cccc0000-0000-0000-0000-{idx:012x}"
+        big_entries[s_i] = ti.MirrorCursor(
+            sid=s_i,
+            remote=ti.FileIncarnation(
+                dev=849030311,
+                ino=1000000000000 + idx,
+                size=4096,
+                mtime="2026-12-18 18:00:00.123456789 -0800",
+                ctime="2026-12-18 18:00:00.123456789 -0800",
+            ),
+            committed_offset=4096,
+            read_offset=4096,
+            continuity_anchor_offset=4032,
+            continuity_anchor_b64="A" * 88,
+            head_anchor_b64="B" * 44,
+            mirrored=True,
+            state="active" if idx < 50 else "quiet",
+        )
+    big_cat = ti.VenueCatalog(
+        codespace="cs-cap",
+        source_key=big_store.source_key("cs-cap"),
+        initialized=True,
+        last_discovery_at=100.0,
+        last_quiet_verify_at=100.0,
+        entries=big_entries,
+    )
+    cap_plan, _ = big_store.select_probe_plan("cs-cap", big_cat, now=500.0, chunk=4 * 1024 * 1024)
+    wrapped_cmd = wrap_login_shell(tm.indexed_remote_script(cap_plan))
+    assert len(wrapped_cmd) < 30_000
+
+    #    (b) Producer catalog listing a session before events.jsonl exists must NOT lock in producer_sig.
+    home_mp = tmp_path / "home-mp"
+    state_mp = home_mp / ".copilot" / "session-state"
+    (state_mp / SID).mkdir(parents=True)
+    (state_mp / ".producer-catalog").write_text(f"{SID}\n", encoding="utf-8")
+    mgr_mp = _RealBashMgr(home_mp)
+
+    async def opener_mp(_cs: str) -> _RealBashMgr:
+        return mgr_mp
+
+    m_mp = tm.TranscriptMirror(
+        open_manager=opener_mp, push=ok_push, root=tmp_path / "mirror-mp",
+        producer_catalog_rel=".producer-catalog", clock=lambda: now[0],
+    )
+    await m_mp("cs-mp")
+    cat_mp, _ = m_mp.index_store.load_or_rebuild("cs-mp")
+    assert cat_mp.producer_catalog_sig == ""
+    (state_mp / SID / "events.jsonl").write_bytes(b'{"appeared":1}\n')
+    now[0] += 5.0
+    res_mp = await m_mp("cs-mp")
+    assert res_mp["ok"] and res_mp["changed"] == 1
+
+    #    (c) Partial line followed by whole line after overflow skip preserves exact continuity anchor
+    #        (no duplicate pending bytes -> next append does NOT false-reset).
+    with open(ev, "ab") as fh:
+        fh.write(b'{"part":')
+    now[0] += 5.0
+    await m_over("cs-1")
+    with open(ev, "ab") as fh:
+        fh.write(b'3}\n')
+    now[0] += 5.0
+    res_p3 = await m_over("cs-1")
+    assert res_p3["ok"] and res_p3["changed"] == 1
+    with open(ev, "ab") as fh:
+        fh.write(b'{"next":4}\n')
+    now[0] += 5.0
+    res_p4 = await m_over("cs-1")
+    assert res_p4["ok"] and res_p4["changed"] == 1
+    assert local_ev.read_bytes() == b'{"before":1}\n{"after":2}\n{"part":3}\n{"next":4}\n'
+
+    #    (d) Clock advancing during SSH read still uses planning timestamp so t+120 runs on schedule.
+    sched_now = [1000.0]
+
+    class _SlowReadMgr:
+        async def exec(self, codespace: str, command: str, **_kw: object) -> object:
+            sched_now[0] += 2.0  # 2s elapsed during remote SSH exec
+            return types.SimpleNamespace(exit_code=0, stdout=f"{tm._DONE}\n", stderr="")
+
+        async def disconnect(self, codespace: str) -> None:
+            return None
+
+    async def open_slow(_cs: str) -> _SlowReadMgr:
+        return _SlowReadMgr()
+
+    m_sched = tm.TranscriptMirror(
+        open_manager=open_slow, push=ok_push, root=tmp_path / "sched",
+        discovery_interval_seconds=120.0, quiet_verify_interval_seconds=120.0,
+        clock=lambda: sched_now[0],
+    )
+    await m_sched("cs-s")
+    cat_s, _ = m_sched.index_store.load_or_rebuild("cs-s")
+    assert cat_s.last_discovery_at == 1000.0
+    assert cat_s.last_quiet_verify_at == 1000.0
+    sched_now[0] = 1120.0
+    _, plan_due, _ = m_sched.build_plan("cs-s")
+    assert plan_due.discover_page is True

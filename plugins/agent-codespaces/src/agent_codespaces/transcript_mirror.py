@@ -422,7 +422,7 @@ class TranscriptMirror:
                 if len(combined) > self._max_pending_bytes:
                     # Enter resumable overflow scan without growing pending disk past cap.
                     new_read = off + len(data)
-                    tail_window = (prev_tail + combined)[-CONTINUITY_ANCHOR_BYTES:]
+                    tail_window = (prev_tail + data)[-CONTINUITY_ANCHOR_BYTES:]
                     self._index.write_pending(codespace, sid, b"")
                     cur.pending_bytes = 0
                     cur.pending_over_limit = True
@@ -526,7 +526,7 @@ class TranscriptMirror:
                 tail_for_anchor = b""
 
             if cur.remote_base_offset > 0:
-                tail_window = (prev_tail + combined)[-CONTINUITY_ANCHOR_BYTES:]
+                tail_window = (prev_tail + data)[-CONTINUITY_ANCHOR_BYTES:]
                 cur.continuity_anchor_offset = max(0, cur.read_offset - len(tail_window))
                 cur.continuity_anchor_b64 = base64.b64encode(tail_window).decode("ascii")
             else:
@@ -625,34 +625,37 @@ class TranscriptMirror:
                     catalog_touched = True
 
         # Advance discovery / quiet cursors only on clean, complete responses.
+        # Record the planning timestamp (not post-SSH completion time) so elapsed
+        # read duration never delays the next scheduled cadence tick.
+        schedule_ts = plan.planned_at if (plan is not None and plan.planned_at > 0.0) else now
         if parsed.complete and parsed.malformed_count == 0:
             if parsed.page_progress is not None:
                 catalog.discovery_after_sid = (
                     "" if parsed.page_progress.wrapped else parsed.page_progress.next_after_sid
                 )
                 catalog.discovery_total = parsed.page_progress.total
-                catalog.last_discovery_at = now
+                catalog.last_discovery_at = schedule_ts
                 catalog.initialized = True
                 catalog_touched = True
             elif plan is not None and plan.discover_page and parsed.producer_sig:
-                catalog.last_discovery_at = now
+                catalog.last_discovery_at = schedule_ts
                 catalog.initialized = True
                 catalog_touched = True
             elif plan is not None and plan.cold_init:
-                catalog.last_discovery_at = now
+                catalog.last_discovery_at = schedule_ts
                 catalog.initialized = True
                 catalog_touched = True
 
             if plan is not None and plan.quiet_batch_sids:
                 catalog.quiet_cursor_sid = plan.quiet_batch_sids[-1]
-                catalog.last_quiet_verify_at = now
+                catalog.last_quiet_verify_at = schedule_ts
                 for qsid in plan.quiet_batch_sids:
                     qcur = catalog.entries.get(qsid)
                     if qcur is not None:
                         qcur.last_verified_at = now
                 catalog_touched = True
             elif catalog.initialized and catalog.last_quiet_verify_at <= 0.0:
-                catalog.last_quiet_verify_at = now
+                catalog.last_quiet_verify_at = schedule_ts
                 catalog_touched = True
 
         # Retire idle active sessions to quiet ring only when no pending bytes/backlog/debt exist.

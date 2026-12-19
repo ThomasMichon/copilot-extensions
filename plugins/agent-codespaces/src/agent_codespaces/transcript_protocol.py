@@ -352,7 +352,7 @@ def indexed_remote_script(
         "    _acs_stat_batch \"${prod_paths[@]}\"",
         "    for cand in \"${prod_sids[@]}\"; do",
         "      p=\"$cand/events.jsonl\"",
-        "      [ -n \"${st_size[$p]+x}\" ] || continue",
+        "      if [ -z \"${st_size[$p]+x}\" ]; then prod_trunc=1; continue; fi",
         f"      printf '%s%s %s %s %s %s %s|%s\\n' {shlex.quote(_INDEX_ENTRY)} \"$cand\" \"${{st_dev[$p]}}\" \"${{st_ino[$p]}}\" \"${{st_size[$p]}}\" \"${{st_ysec[$p]}}\" \"${{st_mt[$p]}}\" \"${{st_ct[$p]}}\"",
         "      if [ -z \"${target_set[$cand]+x}\" ] && (( now - st_ysec[$p] < active_sec )) && (( st_size[$p] > 0 )); then",
         "        _acs_emit_chunk \"$cand\" \"$p\" 0 \"$def_chunk\" 0 \"${st_dev[$p]}\" \"${st_ino[$p]}\" \"${st_size[$p]}\" \"${st_mt[$p]}\" \"${st_ct[$p]}\" 1",
