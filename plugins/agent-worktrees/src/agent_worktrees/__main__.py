@@ -6470,7 +6470,8 @@ def main(argv: list[str] | None = None, *, publication: Publication | None = Non
             return 130
     if (
         args_list[0] not in {
-            "state-root", "coordination-readiness", "config-root", "knowledge", "refresh-guards", "terminal",
+            "state-root", "coordination-readiness", "config-root", "knowledge",
+            "refresh-guards", "terminal", "lease",
         }
         and args_list[:2] not in (["repos", "list"], ["repos", "map"])
     ):

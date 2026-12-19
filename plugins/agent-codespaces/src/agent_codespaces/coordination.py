@@ -606,6 +606,13 @@ def acquire(
     Returns ``ok``, ``conflict``, ``rejected`` (binding unavailable), or
     ``unavailable`` (optional peer not wired/reachable).
     """
+    if preflight_result is not None and preflight_result.rejected:
+        detail = (
+            f"{preflight_result.code}: {preflight_result.detail}"
+            if preflight_result.code and preflight_result.detail
+            else preflight_result.detail or preflight_result.code
+        )
+        return L2Result("rejected", detail=detail)
     if released_only:
         readiness = preflight_result or preflight(holder)
         if not readiness.ready or RELEASED_ONLY_CAPABILITY not in readiness.capabilities:
