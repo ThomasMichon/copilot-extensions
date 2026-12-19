@@ -170,7 +170,7 @@ def class_a_fixture(
 # Class A: finalized local child with retired same-host parent
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("parent_status", ["finalized", "archived"])
+@pytest.mark.parametrize("parent_status", ["active", "complete", "finalized", "archived"])
 @pytest.mark.parametrize("with_session", [False, True])
 def test_cleanup_removes_finalized_child_with_retired_parent(
     class_a_fixture: SimpleNamespace, parent_status: str, with_session: bool,
@@ -225,7 +225,8 @@ def test_cleanup_removes_finalized_child_under_former_worktree_root(
 
 
 @pytest.mark.parametrize("fault", [
-    "parent-active",
+    "parent-finalizing",
+    "parent-dehydrated",
     "parent-rmtree-still-registered",
     "parent-held-claim",
     "parent-missing-claim",
@@ -237,8 +238,12 @@ def test_cleanup_refuses_finalized_child_when_retired_parent_unproven(
     class_a_fixture: SimpleNamespace, fault: str,
 ) -> None:
     parent = class_a_fixture.parent_data
-    if fault == "parent-active":
-        parent["status"] = "active"
+    if fault == "parent-finalizing":
+        parent["status"] = "finalizing"
+    elif fault == "parent-dehydrated":
+        catalog = Path(parent["worktree_path"]).parent / ".dehydrated" / f"{parent['worktree_id']}.json"
+        catalog.parent.mkdir(parents=True, exist_ok=True)
+        catalog.write_text('{"stage": "dehydrated"}\n', encoding="utf-8")
     elif fault == "parent-rmtree-still-registered":
         _git("worktree", "add", "-b", parent["branch"], parent["worktree_path"], cwd=class_a_fixture.anchor)
         shutil.rmtree(parent["worktree_path"])
@@ -299,6 +304,191 @@ def test_paired_cleanup_removes_orphaned_finalized_companion_after_harness_git_r
     # Second run is an idempotent already_retired no-op.
     code2, report2 = _joint_cli(parent, capsys)
     assert code2 == 0 and report2["already_retired"] and not report2["removed"], json.dumps(report2)
+
+
+def test_paired_cleanup_removes_orphaned_companion_when_harness_left_merged_branch(
+    existing_pair: SimpleNamespace, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Git-removed finalized harness whose local branch remains at its merged finalized head cleans up cleanly."""
+    parent, child = _make_finalized_pair(existing_pair)
+    # Remove the harness worktree via Git (unregistered) but leave its merged local branch behind.
+    git_ops.git("worktree", "remove", "--force", parent.worktree_path, cwd=existing_pair.anchors["harness"])
+    assert not Path(parent.worktree_path).exists()
+    assert git_ops.local_branch_exists(parent.branch, cwd=existing_pair.anchors["harness"])
+
+    code, report = _joint_cli(tracking.load_record(parent.yaml_path), capsys)
+    assert code == 0 and report["removed"], json.dumps(report)
+    assert not Path(child.worktree_path).exists()
+    assert not git_ops.local_branch_exists(parent.branch, cwd=existing_pair.anchors["harness"])
+    assert not git_ops.local_branch_exists(child.branch, cwd=existing_pair.anchors["knowledge"])
+
+
+@pytest.mark.parametrize("fault", [
+    "unmerged-branch",
+    "moved-after-finalize",
+    "missing-configured-remote-with-other-remote",
+    "same-named-merged-tag-collision",
+])
+def test_paired_cleanup_refuses_orphaned_companion_when_harness_leftover_branch_is_unsettled(
+    existing_pair: SimpleNamespace, capsys: pytest.CaptureFixture[str], fault: str,
+) -> None:
+    parent, child = _make_finalized_pair(existing_pair)
+    if fault in {"unmerged-branch", "missing-configured-remote-with-other-remote", "same-named-merged-tag-collision"}:
+        p = Path(parent.worktree_path) / "unmerged.txt"
+        p.write_text("keep\n", encoding="utf-8")
+        _git("add", "unmerged.txt", cwd=Path(parent.worktree_path))
+        _git("-c", "user.name=Fixture", "-c", "user.email=f@example.invalid",
+             "-c", "commit.gpgsign=false", "commit", "-m", "unmerged", cwd=Path(parent.worktree_path))
+        head = _git("rev-parse", "HEAD", cwd=Path(parent.worktree_path))
+        loaded = tracking.load_record(parent.yaml_path)
+        loaded.finalized_checkout = {"branch": loaded.branch, "head": head}
+        tracking.save_record(loaded)
+        git_ops.git("worktree", "remove", "--force", parent.worktree_path, cwd=existing_pair.anchors["harness"])
+        if fault == "missing-configured-remote-with-other-remote":
+            _git("remote", "rename", "origin", "backup", cwd=existing_pair.anchors["harness"])
+        elif fault == "same-named-merged-tag-collision":
+            _git("tag", parent.branch, "refs/remotes/origin/main", cwd=existing_pair.anchors["harness"])
+    else:
+        git_ops.git("worktree", "remove", "--force", parent.worktree_path, cwd=existing_pair.anchors["harness"])
+        loaded = tracking.load_record(parent.yaml_path)
+        loaded.finalized_checkout = {"branch": loaded.branch, "head": "0" * 40}
+        tracking.save_record(loaded)
+
+    code, report = _joint_cli(tracking.load_record(parent.yaml_path), capsys)
+    assert code == 1 and not report["removed"], json.dumps(report)
+    assert "existing validated joint-cleanup receipt" in report["reason"]
+    assert Path(child.worktree_path).is_dir()
+    if fault in {"missing-configured-remote-with-other-remote", "same-named-merged-tag-collision"}:
+        assert git_ops.local_branch_exists(parent.branch, cwd=existing_pair.anchors["harness"])
+
+
+def test_unpaired_cleanup_keeps_absent_finalized_harness_when_companion_still_exists(
+    existing_pair: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Absent finalized harness whose companion checkout still exists stays visible with --paired guidance."""
+    parent, child = _make_finalized_pair(existing_pair)
+    git_ops.git("worktree", "remove", "--force", parent.worktree_path, cwd=existing_pair.anchors["harness"])
+
+    harness_tdir = parent.yaml_path.parent
+    harness_cfg = existing_pair.configs["harness"]
+    monkeypatch.setattr(cfg, "load_config", lambda *a, **kw: harness_cfg)
+    monkeypatch.setattr(cfg, "tracking_dir", lambda project=None: harness_tdir)
+    monkeypatch.setattr(cfg, "active_project", lambda: harness_cfg.repo_name)
+
+    parser = argparse.ArgumentParser()
+    cleanup_gc_cli.add_parsers(parser.add_subparsers(dest="command"))
+    args = parser.parse_args(["cleanup"])
+    rc = cleanup_gc_cli.cmd_cleanup(args)
+    out = capsys.readouterr()
+    combined = out.out + out.err
+
+    assert rc == 0, combined
+    assert parent.worktree_id in combined
+    assert f"--project {parent.repo} cleanup --worktree-id {parent.worktree_id} --paired" in combined
+    assert Path(child.worktree_path).is_dir()
+
+
+def test_unpaired_cleanup_preserves_unfinished_receipt_pair_when_both_checkouts_absent(
+    existing_pair: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """An interrupted joint cleanup (unfinished .paired-cleanup.json) stays visible even when both dirs are gone."""
+    parent, child = _make_finalized_pair(existing_pair)
+    git_ops.git("worktree", "remove", "--force", parent.worktree_path, cwd=existing_pair.anchors["harness"])
+    git_ops.git("worktree", "remove", "--force", child.worktree_path, cwd=existing_pair.anchors["knowledge"])
+    paired_cleanup.journal_path(parent).write_text('{"version": 2}\n', encoding="utf-8")
+
+    harness_tdir = parent.yaml_path.parent
+    harness_cfg = existing_pair.configs["harness"]
+    monkeypatch.setattr(cfg, "load_config", lambda *a, **kw: harness_cfg)
+    monkeypatch.setattr(cfg, "tracking_dir", lambda project=None: harness_tdir)
+    monkeypatch.setattr(cfg, "active_project", lambda: harness_cfg.repo_name)
+
+    parser = argparse.ArgumentParser()
+    cleanup_gc_cli.add_parsers(parser.add_subparsers(dest="command"))
+    rc = cleanup_gc_cli.cmd_cleanup(parser.parse_args(["cleanup"]))
+    out = capsys.readouterr()
+    combined = out.out + out.err
+
+    assert rc == 0, combined
+    assert parent.worktree_id in combined
+    assert f"--project {parent.repo} cleanup --worktree-id {parent.worktree_id} --paired" in combined
+
+
+def test_unpaired_cleanup_skips_absent_paired_tombstones_and_routes_extant_pairs_to_paired(
+    existing_pair: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Unpaired cleanup --clean omits absent finalized paired tombstones and skips extant pairs with --paired guidance."""
+    parent, child = _make_finalized_pair(existing_pair)
+    knowledge_tdir = child.yaml_path.parent
+    knowledge_cfg = existing_pair.configs["knowledge"]
+
+    # Add absent finalized paired tombstones that should not be printed as (gone) or revalidated.
+    for idx in range(5):
+        wid = f"gone-pair-{idx}-k"
+        tomb = tracking.WorktreeRecord(
+            worktree_id=wid,
+            branch=f"worktree/{wid}",
+            worktree_path=str(existing_pair.roots["knowledge"] / wid),
+            repo=child.repo,
+            machine=child.machine,
+            platform=child.platform,
+            started_at="2026-10-01T10:00:00",
+            last_resumed_at="2026-10-01T10:00:00",
+            resume_count=0,
+            title=None,
+            status="finalized",
+            completed_at="2026-10-01T11:00:00",
+            reaped_at="2026-10-02T11:00:00",
+            pair_id=f"pair-gone-{idx}",
+            pair_role="knowledge",
+            pair_kind="worktree",
+            pair_ref=f"{child.execution_machine}/{parent.repo}/gone-pair-{idx}",
+        )
+        tracking.save_record(tomb, knowledge_tdir / f"{wid}.yaml")
+
+    # Add one ordinary unpaired finalized worktree in the same knowledge repo so --clean has real work.
+    unpaired_id = "plain-final-1234"
+    unpaired_path = existing_pair.roots["knowledge"] / unpaired_id
+    unpaired_branch = f"worktree/{unpaired_id}"
+    _git("worktree", "add", "-b", unpaired_branch, str(unpaired_path), cwd=existing_pair.anchors["knowledge"])
+    unpaired_head = _git("rev-parse", "HEAD", cwd=unpaired_path)
+    unpaired_rec = tracking.WorktreeRecord(
+        worktree_id=unpaired_id,
+        branch=unpaired_branch,
+        worktree_path=str(unpaired_path),
+        repo=child.repo,
+        machine=child.machine,
+        platform=child.platform,
+        started_at="2026-11-10T10:00:00",
+        last_resumed_at="2026-11-10T10:00:00",
+        resume_count=0,
+        title=None,
+        status="finalized",
+        completed_at="2026-11-10T11:00:00",
+        finalized_checkout={"branch": unpaired_branch, "head": unpaired_head},
+    )
+    tracking.save_record(unpaired_rec, knowledge_tdir / f"{unpaired_id}.yaml")
+
+    monkeypatch.setattr(cfg, "load_config", lambda *a, **kw: knowledge_cfg)
+    monkeypatch.setattr(cfg, "tracking_dir", lambda project=None: knowledge_tdir)
+    monkeypatch.setattr(cfg, "active_project", lambda: knowledge_cfg.repo_name)
+
+    parser = argparse.ArgumentParser()
+    cleanup_gc_cli.add_parsers(parser.add_subparsers(dest="command"))
+    args = parser.parse_args(["cleanup", "--clean"])
+    rc = cleanup_gc_cli.cmd_cleanup(args)
+    out = capsys.readouterr()
+    combined = out.out + out.err
+
+    assert rc == 0, combined
+    assert "(gone)" not in combined
+    assert "gone-pair-0-k" not in combined
+    assert child.worktree_id in combined
+    assert f"--project {parent.repo} cleanup --worktree-id {parent.worktree_id} --paired" in combined
+    assert "Cleaned 1 session(s)." in combined
+    assert "warning(s)" not in combined
+    assert not unpaired_path.exists()
+    assert Path(child.worktree_path).is_dir()
 
 
 def test_paired_cleanup_removes_pre_nonce_orphaned_finalized_companion_after_harness_git_retired(
