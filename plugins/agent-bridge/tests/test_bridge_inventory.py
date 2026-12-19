@@ -997,3 +997,6 @@ def test_windows_mixed_case_machine_joins_worktree_live_and_session_host_unambig
     assert set(row["sources"]) == {"worktrees", "extension", "daemon-instance"}
     assert select_bridge(report, "wt-win-1")["bridge"]["session_id"] == "sid-win-1"
     assert select_bridge(report, "sid-win-1")["bridge"]["worktree_id"] == "wt-win-1"
+    filtered = project_bridges(targets, sources(), machine="WIN-HOST-A")
+    assert len(filtered["bridges"]) == 1
+    assert filtered["bridges"][0]["worktree_id"] == "wt-win-1"

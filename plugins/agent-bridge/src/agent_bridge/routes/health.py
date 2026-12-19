@@ -254,6 +254,13 @@ async def health(request: Request, probe: str | None = None) -> dict[str, Any]:
                     inventory_diagnostics.append(f"local_worktrees:{diag}")
         except Exception:  # noqa: BLE001 -- health probe stays resilient
             inventory_diagnostics.append("local_worktrees:observation_error")
+    elif getattr(getattr(request.app.state, "resolver", None), "repository_inventory_unavailable", False):
+        local_worktrees_summary = {
+            "completeness": "incomplete",
+            "freshness": "unknown",
+            "diagnostic": "repository_inventory_unavailable",
+        }
+        inventory_diagnostics.append("local_worktrees:repository_inventory_unavailable")
     body["inventory_health"] = {
         "status": "degraded" if inventory_diagnostics else "ok",
         "observed_session_host_count": observed_hosts_count,

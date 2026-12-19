@@ -582,7 +582,11 @@ def project_bridges(
         ):
             continue
         if any(
-            value is not None and row[key] != value
+            value is not None and (
+                _scope_machine(row[key]) != _scope_machine(value)
+                if key == "machine"
+                else row[key] != value
+            )
             for key, value in (
                 ("project", project),
                 ("machine", machine),

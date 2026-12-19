@@ -139,3 +139,15 @@ def test_health_surfaces_degraded_inventory_diagnostic_for_unattributed_hosts(
     assert health_diag["unattributed_host_count"] == 1
     assert "standalone_session_host:host_metadata_unconfirmed" in health_diag["diagnostics"]
     assert "unattributed_session_hosts:1" in health_diag["diagnostics"]
+
+
+def test_health_surfaces_repository_inventory_unavailable_without_cache(
+    client: Any, app: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delattr(app.state, "worktree_discovery_cache", raising=False)
+    monkeypatch.setattr(app.state.resolver, "repository_inventory_unavailable", True)
+    body = client.get("/health").json()
+    health_diag = body["inventory_health"]
+    assert health_diag["status"] == "degraded"
+    assert health_diag["local_worktrees"]["diagnostic"] == "repository_inventory_unavailable"
+    assert "local_worktrees:repository_inventory_unavailable" in health_diag["diagnostics"]
