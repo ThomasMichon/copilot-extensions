@@ -328,13 +328,16 @@ def _run_token_command(command: str) -> str | None:
     stripped = command.strip()
     if not stripped:
         return None
+    shell_command: str | list[str]
     if os.name == "nt":
-        shell_argv = [os.environ.get("COMSPEC", "cmd.exe"), "/d", "/s", "/c", stripped]
+        prefix = subprocess.list2cmdline([os.environ.get("COMSPEC", "cmd.exe"), "/d", "/s", "/c"])
+        # CMD strips the outer pair with /s; its program is not a Windows argv item.
+        shell_command = f'{prefix} "{stripped}"'
     else:
-        shell_argv = ["/bin/sh", "-c", stripped]
+        shell_command = ["/bin/sh", "-c", stripped]
     try:
         proc = subprocess.run(  # noqa: S603 - explicit user-configured token_command
-            shell_argv,
+            shell_command,
             capture_output=True,
             text=True,
             encoding="utf-8",
