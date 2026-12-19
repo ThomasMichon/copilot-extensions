@@ -8,6 +8,8 @@ peer CLIs through this module so ``~/.copilot-extensions/install-footprint``
 
 from __future__ import annotations
 
+import importlib
+import json
 import os
 import re
 import stat
@@ -23,13 +25,18 @@ REGISTRY_DIRNAME = "registry"
 SELECTOR_FILENAME = "install-footprint"
 FOOTPRINT_LEGACY = "legacy"
 FOOTPRINT_NEW = "new"
+_SELECTOR_MAX_BYTES = 64
+_COMPLETE_MARKER = ".install-complete.json"
+_MARKER_MAX_BYTES = 16384
+_REPARSE_ATTR = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 
 _TOOL_NAME_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 _SLOT_VERSION_RE = re.compile(r"[0-9A-Za-z][0-9A-Za-z._+-]*")
+_SELECTOR_TOKEN_RE = re.compile(r"(new|legacy)(?:\r?\n)?\Z")
 
 TOOL_ENV_VARS: dict[str, tuple[str, ...]] = {
     "worktree-manager": ("WORKTREE_MANAGER_ROOT",),
-    "agent-worktrees": ("AGENT_WORKTREES_ROOT", "AGENT_WORKTREES_HOME"),
+    "agent-worktrees": ("AGENT_WORKTREES_ROOT",),
     "agent-bridge": ("AGENT_BRIDGE_INSTALL_DIR", "AGENT_BRIDGE_HOME"),
     "agent-dispatch": ("AGENT_DISPATCH_INSTALL_DIR", "AGENT_DISPATCH_HOME"),
     "agent-codespaces": ("AGENT_CODESPACES_HOME",),
@@ -97,20 +104,77 @@ def running_suite_root(*, prefix: str | os.PathLike[str] | None = None) -> Path 
     return None
 
 
-def install_footprint(*, home: Path | None = None, env: Mapping[str, str] | None = None) -> str:
-    """Read the profile's ``install-footprint`` selector (``new`` or ``legacy``)."""
-    path = selector_path(home=home, env=env)
+def _is_stat_reparse(info: os.stat_result) -> bool:
+    tag: Any = getattr(info, "st_reparse_tag", 0)
+    attrs: Any = getattr(info, "st_file_attributes", 0)
+    return bool(tag) or bool(int(attrs) & _REPARSE_ATTR)
+
+
+def _is_link_or_reparse(path: Path) -> bool:
     try:
         info = path.lstat()
     except OSError:
-        return FOOTPRINT_LEGACY
-    if not stat.S_ISREG(info.st_mode):
-        return FOOTPRINT_LEGACY
+        return True
+    return stat.S_ISLNK(info.st_mode) or _is_stat_reparse(info)
+
+
+def _same_path(left: Path, right: Path) -> bool:
     try:
-        text = path.read_text(encoding="utf-8", errors="strict").strip().lower()
-    except (OSError, UnicodeDecodeError):
-        return FOOTPRINT_LEGACY
-    return FOOTPRINT_NEW if text == FOOTPRINT_NEW else FOOTPRINT_LEGACY
+        return os.path.normcase(str(left.resolve())) == os.path.normcase(str(right.resolve()))
+    except OSError:
+        return os.path.normcase(os.path.abspath(str(left))) == os.path.normcase(os.path.abspath(str(right)))
+
+
+def _scoped_suite_root(*, home: Path | None, env: Mapping[str, str] | None, prefix: str | os.PathLike[str] | None) -> Path | None:
+    """Return an explicitly scoped suite root outside the profile's default ``~/.copilot-extensions``."""
+    if home is not None or env is not None:
+        return None
+    running = running_suite_root(prefix=prefix)
+    if running is None:
+        return None
+    profile_suite = _resolved_home(None, None) / SUITE_DIRNAME
+    if _same_path(running, profile_suite):
+        return None
+    return running
+
+
+def read_install_footprint_selector(
+    *, home: Path | None = None, env: Mapping[str, str] | None = None,
+) -> str:
+    """Return exact selector state: ``'new'``, ``'legacy'``, ``'absent'``, or ``'invalid'``."""
+    path = selector_path(home=home, env=env)
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return "absent"
+    except OSError:
+        return "invalid"
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or _is_stat_reparse(info)
+        or info.st_size > _SELECTOR_MAX_BYTES
+    ):
+        return "invalid"
+    try:
+        with path.open("rb") as stream:
+            raw = stream.read(_SELECTOR_MAX_BYTES + 1)
+    except OSError:
+        return "invalid"
+    if len(raw) > _SELECTOR_MAX_BYTES:
+        return "invalid"
+    try:
+        text = raw.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        return "invalid"
+    match = _SELECTOR_TOKEN_RE.fullmatch(text)
+    if match is None:
+        return "invalid"
+    return match.group(1)
+
+
+def install_footprint(*, home: Path | None = None, env: Mapping[str, str] | None = None) -> str:
+    """Read the profile's ``install-footprint`` selector (``new`` or ``legacy``)."""
+    return FOOTPRINT_NEW if read_install_footprint_selector(home=home, env=env) == FOOTPRINT_NEW else FOOTPRINT_LEGACY
 
 
 def suite_root(
@@ -120,10 +184,9 @@ def suite_root(
     prefix: str | os.PathLike[str] | None = None,
 ) -> Path:
     """Return the active ``.copilot-extensions`` suite root."""
-    if home is None and env is None:
-        running = running_suite_root(prefix=prefix)
-        if running is not None:
-            return running
+    scoped = _scoped_suite_root(home=home, env=env, prefix=prefix)
+    if scoped is not None:
+        return scoped
     return _resolved_home(home, env) / SUITE_DIRNAME
 
 
@@ -143,10 +206,9 @@ def peer_root(
             override = effective_env.get(var, "").strip()
             if override:
                 return Path(override).expanduser()
-    if home is None and env is None:
-        running = running_suite_root(prefix=prefix)
-        if running is not None:
-            return running / APPS_DIRNAME / name
+    scoped = _scoped_suite_root(home=home, env=env, prefix=prefix)
+    if scoped is not None:
+        return scoped / APPS_DIRNAME / name
     if install_footprint(home=home, env=env) == FOOTPRINT_NEW:
         return _resolved_home(home, env) / SUITE_DIRNAME / APPS_DIRNAME / name
     return _resolved_home(home, env) / f".{name}"
@@ -179,10 +241,9 @@ def registry_root(
         override = effective_env.get("AGENT_WORKTREES_HOME", "").strip()
         if override:
             return Path(override).expanduser()
-    if home is None and env is None:
-        running = running_suite_root(prefix=prefix)
-        if running is not None:
-            return running / REGISTRY_DIRNAME
+    scoped = _scoped_suite_root(home=home, env=env, prefix=prefix)
+    if scoped is not None:
+        return scoped / REGISTRY_DIRNAME
     if install_footprint(home=home, env=env) == FOOTPRINT_NEW:
         return _resolved_home(home, env) / SUITE_DIRNAME / REGISTRY_DIRNAME
     return _resolved_home(home, env) / ".agent-worktrees"
@@ -193,10 +254,18 @@ def _read_selector_version(marker: Path) -> str | None:
         info = marker.lstat()
     except OSError:
         return None
-    if not stat.S_ISREG(info.st_mode):
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or _is_stat_reparse(info)
+        or info.st_size > 256
+    ):
         return None
     try:
-        value = marker.read_text(encoding="utf-8-sig").strip()
+        with marker.open("rb") as stream:
+            raw = stream.read(257)
+        if len(raw) > 256:
+            return None
+        value = raw.decode("utf-8-sig").strip()
     except (OSError, UnicodeError):
         return None
     if not value or _SLOT_VERSION_RE.fullmatch(value) is None or ".." in value:
@@ -204,8 +273,64 @@ def _read_selector_version(marker: Path) -> str | None:
     return value
 
 
+def _unique_object_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON field: {key}")
+        out[key] = value
+    return out
+
+
+def _slot_is_complete(slot: Path, version: str) -> bool:
+    marker = slot / _COMPLETE_MARKER
+    try:
+        info = marker.lstat()
+    except OSError:
+        return False
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or _is_stat_reparse(info)
+        or info.st_size > _MARKER_MAX_BYTES
+    ):
+        return False
+    try:
+        with marker.open("rb") as stream:
+            raw = stream.read(_MARKER_MAX_BYTES + 1)
+        if len(raw) > _MARKER_MAX_BYTES:
+            return False
+        data = json.loads(raw.decode("utf-8", errors="strict"), object_pairs_hook=_unique_object_pairs)
+    except (OSError, UnicodeError, ValueError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    allowed = {"version", "completed_at", "pid", "payload_hash"}
+    required = {"version", "completed_at", "pid"}
+    if not required.issubset(data) or not set(data).issubset(allowed):
+        return False
+    if not isinstance(data["version"], str) or data["version"] != version:
+        return False
+    if not isinstance(data["completed_at"], str):
+        return False
+    if not isinstance(data["pid"], int) or isinstance(data["pid"], bool) or data["pid"] < 0:
+        return False
+    if "payload_hash" in data and not isinstance(data["payload_hash"], str):
+        return False
+    return True
+
+
 def resolve_slot_python(root: Path, *, version: str | None = None) -> Path | None:
-    """Return the selected version slot's Python executable under *root*, or ``None``."""
+    """Return the selected completed version slot's Python executable under *root*, or ``None``."""
+    if version is None:
+        vr_mod: Any = None
+        try:
+            vr_mod = importlib.import_module("versioned_runtime")
+        except ImportError:
+            vr_mod = None
+        resolve_fn = getattr(vr_mod, "resolve_python", None)
+        if callable(resolve_fn):
+            resolved = resolve_fn(root)
+            return Path(resolved) if resolved is not None else None
     candidates: list[str] = []
     if version is not None:
         if _SLOT_VERSION_RE.fullmatch(version) is None or ".." in version:
@@ -225,9 +350,14 @@ def resolve_slot_python(root: Path, *, version: str | None = None) -> Path | Non
     for candidate in candidates:
         slot = versions_dir / candidate
         try:
-            if slot.is_symlink() or not slot.is_dir():
+            if _is_link_or_reparse(slot) or not slot.is_dir():
                 continue
         except OSError:
+            continue
+        if not _slot_is_complete(slot, candidate):
+            continue
+        nested = slot / ".venv"
+        if nested.exists() and _is_link_or_reparse(nested):
             continue
         for rel in rel_paths:
             py = slot / rel

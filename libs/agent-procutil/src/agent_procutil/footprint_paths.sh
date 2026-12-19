@@ -7,11 +7,16 @@ copilot_extensions_footprint() {
     _ce_home="${1:-$HOME}"
     _ce_selector="$_ce_home/.copilot-extensions/install-footprint"
     if [ -f "$_ce_selector" ] && [ ! -L "$_ce_selector" ]; then
-        _ce_val="$(tr -d ' \t\r\n' < "$_ce_selector" 2>/dev/null | tr '[:upper:]' '[:lower:]')"
-        if [ "$_ce_val" = "new" ]; then
-            printf '%s\n' "new"
-            return 0
-        fi
+        _ce_raw="$(head -c 65 "$_ce_selector" 2>/dev/null; printf X)"
+        _ce_cr="$(printf '\r')"
+        case "$_ce_raw" in
+            "newX"|"new
+X"|"new${_ce_cr}
+X")
+                printf '%s\n' "new"
+                return 0
+                ;;
+        esac
     fi
     printf '%s\n' "legacy"
 }
@@ -21,8 +26,7 @@ resolve_copilot_extension_root() {
     _ce_home="${2:-$HOME}"
     case "$_ce_name" in
         worktree-manager)    [ -n "${WORKTREE_MANAGER_ROOT:-}" ] && { printf '%s\n' "$WORKTREE_MANAGER_ROOT"; return 0; } ;;
-        agent-worktrees)     [ -n "${AGENT_WORKTREES_ROOT:-}" ] && { printf '%s\n' "$AGENT_WORKTREES_ROOT"; return 0; }
-                             [ -n "${AGENT_WORKTREES_HOME:-}" ] && { printf '%s\n' "$AGENT_WORKTREES_HOME"; return 0; } ;;
+        agent-worktrees)     [ -n "${AGENT_WORKTREES_ROOT:-}" ] && { printf '%s\n' "$AGENT_WORKTREES_ROOT"; return 0; } ;;
         agent-bridge)        [ -n "${AGENT_BRIDGE_INSTALL_DIR:-}" ] && { printf '%s\n' "$AGENT_BRIDGE_INSTALL_DIR"; return 0; }
                              [ -n "${AGENT_BRIDGE_HOME:-}" ] && { printf '%s\n' "$AGENT_BRIDGE_HOME"; return 0; } ;;
         agent-dispatch)      [ -n "${AGENT_DISPATCH_INSTALL_DIR:-}" ] && { printf '%s\n' "$AGENT_DISPATCH_INSTALL_DIR"; return 0; }

@@ -44,7 +44,7 @@ def register_installed_application() -> Path:
     override = os.environ.get("AGENT_BRIDGE_PROVIDERS_DIR")
     config = os.environ.get("AGENT_BRIDGE_CONFIG_DIR")
     install = os.environ.get("AGENT_BRIDGE_INSTALL_DIR")
-    config_root = Path(config or install or peer_root("agent-bridge")).expanduser()
+    config_root = Path(config or install or peer_root("agent-bridge", respect_env=False)).expanduser()
     directory = (
         Path(override).expanduser() if override else config_root / "providers.d"
     )
@@ -86,7 +86,8 @@ def register_installed_application() -> Path:
         except ValueError as error:
             raise RuntimeError(f"Refusing to replace provider entry: {target}") from error
         if (
-            existing != payload or type(existing.get("schema_version")) is not int
+            not isinstance(existing, dict) or existing != payload
+            or type(existing.get("schema_version")) is not int
             or type(existing.get("restricted")) is not bool
         ):
             raise RuntimeError(f"Refusing to replace another provider entry: {target}")

@@ -1,6 +1,7 @@
 {
   "comment": "Centralize footprint-aware peer root resolution and headless peer launching in agent_procutil.footprint (+ PowerShell/POSIX helpers), migrate hardcoded legacy ~/.agent-* and ~/.worktree-manager callers across plugins/libs/worktree-manager, and add tools/check-footprint-paths.py CI guard",
   "changes": [
+    { "plugin": "libs/agent-procutil", "type": "minor" },
     { "plugin": "agent-bridge", "type": "patch" },
     { "plugin": "agent-codespaces", "type": "patch" },
     { "plugin": "agent-containers", "type": "patch" },

@@ -78,15 +78,17 @@ _ALLOW_MARKER = re.compile(r"footprint-path:\s*allow\s+\S+", re.IGNORECASE)
 # Direct hardcoded home-based legacy root construction patterns.
 _LEGACY_PATH_RE = re.compile(
     r"""(?:"""
-    r"""Path\.home\(\)\s*/\s*["']\.(?:agent-[a-z0-9-]+|worktree-manager)["']"""
-    r"""|os\.path\.join\([^)]*expanduser\(["']~["']\)[^)]*["']\.(?:agent-[a-z0-9-]+|worktree-manager)["']"""
-    r"""|Path\([^)]*expanduser\(["']~["']\)[^)]*\)\s*/\s*["']\.(?:agent-[a-z0-9-]+|worktree-manager)["']"""
-    r"""|\$HOME/\.(?:agent-[a-z0-9-]+|worktree-manager)(?![a-z0-9.-]*\.ya?ml\b)"""
+    r"""Path\.home\(\)\s*/\s*["']\.(?:agent-[a-z0-9-]+|worktree-manager)(?:[/\\][^"']*)?["']"""
+    r"""|os\.path\.join\([^)]*expanduser\(["']~["']\)[^)]*["']\.(?:agent-[a-z0-9-]+|worktree-manager)(?:[/\\][^"']*)?["']"""
+    r"""|Path\([^)]*expanduser\(["']~["']\)[^)]*\)\s*/\s*["']\.(?:agent-[a-z0-9-]+|worktree-manager)(?:[/\\][^"']*)?["']"""
+    r"""|\$\{?HOME\}?/\.(?:agent-[a-z0-9-]+|worktree-manager)(?![a-z0-9.-]*\.ya?ml\b)"""
     r"""|%USERPROFILE%\\\.(?:agent-[a-z0-9-]+|worktree-manager)"""
     r"""|Join-Path\s+\$env:USERPROFILE\s+["']\.(?:agent-[a-z0-9-]+|worktree-manager)"""
     r""")""",
     re.IGNORECASE,
 )
+
+_HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 
 
 @dataclass(frozen=True)
@@ -112,7 +114,9 @@ def _is_comment_line(line: str, suffix: str) -> bool:
     return False
 
 
-def scan_file(path: Path, repo_root: Path) -> list[Finding]:
+def scan_file(
+    path: Path, repo_root: Path, *, only_lines: set[int] | None = None,
+) -> list[Finding]:
     rel = path.relative_to(repo_root).as_posix()
     if is_allowlisted(rel):
         return []
@@ -122,6 +126,8 @@ def scan_file(path: Path, repo_root: Path) -> list[Finding]:
         return []
     findings: list[Finding] = []
     for index, line in enumerate(lines, start=1):
+        if only_lines is not None and index not in only_lines:
+            continue
         if _is_comment_line(line, path.suffix.lower()):
             continue
         if _ALLOW_MARKER.search(line):
@@ -131,42 +137,65 @@ def scan_file(path: Path, repo_root: Path) -> list[Finding]:
     return findings
 
 
-def _changed_files(repo_root: Path, base: str, head: str) -> list[Path]:
+def _changed_added_lines(repo_root: Path, base: str, head: str) -> dict[Path, set[int]]:
+    """Return ``{path: {1-based added/modified line numbers}}`` for ``base..head``."""
     result = subprocess.run(
-        ["git", "-C", str(repo_root), "diff", "--name-only", "--diff-filter=ACMR", f"{base}..{head}"],
+        [
+            "git", "-C", str(repo_root), "diff", "--no-color", "-U0",
+            "--diff-filter=ACMR", f"{base}..{head}",
+        ],
         capture_output=True, text=True, check=True,
     )
-    paths: list[Path] = []
+    changed: dict[Path, set[int]] = {}
+    current: Path | None = None
     for raw in result.stdout.splitlines():
-        rel = raw.strip()
-        if not rel:
-            continue
-        p = repo_root / rel
-        if p.is_file() and p.suffix.lower() in CODE_SUFFIXES:
-            parts = set(Path(rel).parts)
-            if Path(rel).parts[0] in SCAN_ROOTS and not (parts & SKIP_DIR_NAMES):
-                paths.append(p)
-    return paths
+        if raw.startswith("+++ b/"):
+            rel = raw[6:].strip()
+            p = repo_root / rel
+            if (
+                p.is_file()
+                and p.suffix.lower() in CODE_SUFFIXES
+                and Path(rel).parts
+                and Path(rel).parts[0] in SCAN_ROOTS
+                and not (set(Path(rel).parts) & SKIP_DIR_NAMES)
+            ):
+                current = p
+                changed.setdefault(current, set())
+            else:
+                current = None
+        elif raw.startswith("+++ "):
+            current = None
+        elif current is not None and raw.startswith("@@ "):
+            match = _HUNK_HEADER_RE.match(raw)
+            if match is not None:
+                start = int(match.group(1))
+                count = 1 if match.group(2) is None else int(match.group(2))
+                if count > 0:
+                    changed[current].update(range(start, start + count))
+    return changed
 
 
 def scan_repo(
     repo_root: Path = REPO, *, base: str | None = None, head: str = "HEAD",
 ) -> list[Finding]:
     if base is not None:
-        candidates = _changed_files(repo_root, base, head)
-    else:
-        candidates = []
-        for root_name in SCAN_ROOTS:
-            base_dir = repo_root / root_name
-            if not base_dir.is_dir():
+        added_lines = _changed_added_lines(repo_root, base, head)
+        findings: list[Finding] = []
+        for candidate in sorted(added_lines):
+            findings.extend(scan_file(candidate, repo_root, only_lines=added_lines[candidate]))
+        return findings
+    candidates: list[Path] = []
+    for root_name in SCAN_ROOTS:
+        base_dir = repo_root / root_name
+        if not base_dir.is_dir():
+            continue
+        for path in sorted(base_dir.rglob("*")):
+            if not path.is_file() or path.suffix.lower() not in CODE_SUFFIXES:
                 continue
-            for path in sorted(base_dir.rglob("*")):
-                if not path.is_file() or path.suffix.lower() not in CODE_SUFFIXES:
-                    continue
-                if set(path.relative_to(repo_root).parts) & SKIP_DIR_NAMES:
-                    continue
-                candidates.append(path)
-    findings: list[Finding] = []
+            if set(path.relative_to(repo_root).parts) & SKIP_DIR_NAMES:
+                continue
+            candidates.append(path)
+    findings = []
     for candidate in candidates:
         findings.extend(scan_file(candidate, repo_root))
     return findings

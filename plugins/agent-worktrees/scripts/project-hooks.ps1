@@ -7,7 +7,7 @@ $ErrorActionPreference = 'SilentlyContinue'
 
 # Resolve the project from CWD (git-like); this hook runs in the worktree.
 . (Join-Path $PSScriptRoot 'footprint-paths.ps1')
-$_awRoot = Resolve-CopilotExtensionRoot -Name 'agent-worktrees'
+$_awRoot = if ($env:AGENT_RT_ROOT) { $env:AGENT_RT_ROOT } else { Resolve-CopilotExtensionRoot -Name 'agent-worktrees' }
 $_r = Join-Path $_awRoot 'bin\resolve-runtime.ps1'
 $python = if (Test-Path -LiteralPath $_r) {
     $_prevRt = $env:AGENT_RT_ROOT

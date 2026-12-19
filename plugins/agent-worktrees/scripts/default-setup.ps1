@@ -117,14 +117,28 @@ function Get-SetupRuntimePython {
     if ($RuntimePython) { return $RuntimePython }
     $runtimeRoot = if ($env:AGENT_WORKTREES_LAUNCH_RUNTIME_ROOT) {
         $env:AGENT_WORKTREES_LAUNCH_RUNTIME_ROOT
+    } elseif ($env:AGENT_RT_ROOT) {
+        $env:AGENT_RT_ROOT
     } else {
-        $_fpH = Join-Path $PSScriptRoot 'footprint-paths.ps1'
-        if (Test-Path -LiteralPath $_fpH -PathType Leaf) {
+        $_fpH = @(
+            (Join-Path $PSScriptRoot 'footprint-paths.ps1'),
+            (Join-Path $PSScriptRoot '..\bin\footprint-paths.ps1')
+        ) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+        if ($_fpH) {
             . $_fpH
             Resolve-CopilotExtensionRoot -Name 'agent-worktrees'
         } else {
             $_fpSel = Join-Path (Join-Path $env:USERPROFILE '.copilot-extensions') 'install-footprint'
-            if ((Test-Path -LiteralPath $_fpSel -PathType Leaf) -and ([IO.File]::ReadAllText($_fpSel).Trim().ToLowerInvariant() -eq 'new')) {
+            $_fpNew = $false
+            if (Test-Path -LiteralPath $_fpSel -PathType Leaf) {
+                try {
+                    $_fpItem = Get-Item -LiteralPath $_fpSel -Force -ErrorAction Stop
+                    if (-not ($_fpItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -and $_fpItem.Length -le 64) {
+                        $_fpNew = ([IO.File]::ReadAllText($_fpSel, (New-Object Text.UTF8Encoding($false, $true))) -cmatch '^new(?:\r?\n)?\z')
+                    }
+                } catch { }
+            }
+            if ($_fpNew) {
                 Join-Path $env:USERPROFILE '.copilot-extensions\apps\agent-worktrees'
             } else {
                 Join-Path $env:USERPROFILE '.agent-worktrees' # footprint-path: allow standalone-fallback

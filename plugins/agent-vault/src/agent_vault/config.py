@@ -133,13 +133,12 @@ def home_dir() -> Path:
             return Path(override).expanduser()
         selector = Path.home() / ".copilot-extensions" / "install-footprint"
         try:
-            if (
-                selector.is_file()
-                and not selector.is_symlink()
-                and selector.read_text(encoding="utf-8").strip().lower() == "new"
-            ):
-                return Path.home() / ".copilot-extensions" / "apps" / "agent-vault"
-        except OSError:
+            if selector.is_file() and not selector.is_symlink():
+                with selector.open("rb") as stream:
+                    raw = stream.read(65)
+                if len(raw) <= 64 and raw.decode("utf-8", errors="strict") in ("new", "new\n", "new\r\n"):
+                    return Path.home() / ".copilot-extensions" / "apps" / "agent-vault"
+        except (OSError, UnicodeDecodeError):
             pass
         return Path.home() / ".agent-vault"  # footprint-path: allow stdlib-only-bootstrap-fallback
     return peer_root("agent-vault")

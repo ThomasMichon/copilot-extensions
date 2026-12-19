@@ -28,7 +28,7 @@ if ($env:COPILOT_PLUGIN_ROOT) {
     } catch { }
 }
 . (Join-Path $PSScriptRoot 'footprint-paths.ps1')
-$_awRoot = Resolve-CopilotExtensionRoot -Name 'agent-worktrees'
+$_awRoot = if ($env:AGENT_RT_ROOT) { $env:AGENT_RT_ROOT } else { Resolve-CopilotExtensionRoot -Name 'agent-worktrees' }
 $_awRegistry = Resolve-CopilotExtensionsRegistry
 if (-not $ProducerVersion) {
     try {
@@ -98,7 +98,7 @@ function Get-LaunchKey([string]$InputPayload, [string]$Version) {
     }
 }
 $LaunchKey = Get-LaunchKey $payload $ProducerVersion
-$ContextDir = Join-Path $_awRegistry '.session-context'
+$ContextDir = Join-Path $_awRoot '.session-context'
 $ContextFile = $null
 if ($LaunchKey) {
     $ContextFile = Join-Path $ContextDir "register-session-$LaunchKey.json"

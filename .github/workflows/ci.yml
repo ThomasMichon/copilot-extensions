@@ -185,6 +185,9 @@ jobs:
     - name: Runtime resolution (marker-only, uniform)
       if: steps.code-impact.outputs.run == 'true'
       run: python tools/check-runtime-resolution.py --strict
+    - name: Footprint path resolution (no new hardcoded legacy dotfolders, PR diff only)
+      if: steps.code-impact.outputs.run == 'true' && github.event_name == 'pull_request'
+      run: python tools/check-footprint-paths.py --changed-since ${{ github.event.pull_request.base.sha }} --head ${{ github.event.pull_request.head.sha }} --strict
     - name: Marketplace isolation inventory (report-only)
       if: steps.code-impact.outputs.run == 'true' && github.event_name != 'pull_request'
       run: python tools/check-marketplace-isolation.py

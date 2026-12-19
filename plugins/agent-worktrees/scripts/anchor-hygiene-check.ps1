@@ -5,7 +5,7 @@
 $ErrorActionPreference = 'Stop'
 
 . (Join-Path $PSScriptRoot 'footprint-paths.ps1')
-$_awRoot = Resolve-CopilotExtensionRoot -Name 'agent-worktrees'
+$_awRoot = if ($env:AGENT_RT_ROOT) { $env:AGENT_RT_ROOT } else { Resolve-CopilotExtensionRoot -Name 'agent-worktrees' }
 $_r = Join-Path $_awRoot 'bin\resolve-runtime.ps1'
 $venvPython = if (Test-Path -LiteralPath $_r) {
     $_prevRt = $env:AGENT_RT_ROOT

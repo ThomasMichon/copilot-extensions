@@ -9,9 +9,22 @@ function Get-CopilotExtensionsFootprint {
     if (Test-Path -LiteralPath $selector -PathType Leaf) {
         try {
             $item = Get-Item -LiteralPath $selector -Force -ErrorAction Stop
-            if (-not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-                $val = ([IO.File]::ReadAllText($selector)).Trim().ToLowerInvariant()
-                if ($val -eq 'new') { return 'new' }
+            if (-not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -and $item.Length -le 64) {
+                $stream = [IO.File]::Open($selector, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+                try {
+                    $buf = New-Object byte[] 65
+                    $read = 0
+                    while ($read -lt $buf.Length) {
+                        $n = $stream.Read($buf, $read, $buf.Length - $read)
+                        if ($n -eq 0) { break }
+                        $read += $n
+                    }
+                } finally { $stream.Dispose() }
+                if ($read -le 64) {
+                    $utf8 = New-Object Text.UTF8Encoding($false, $true)
+                    $val = $utf8.GetString($buf, 0, $read)
+                    if ($val -cmatch '^new(?:\r?\n)?\z') { return 'new' }
+                }
             }
         } catch { }
     }
@@ -27,7 +40,7 @@ function Resolve-CopilotExtensionRoot {
     if (-not $IgnoreEnv) {
         $envMap = @{
             'worktree-manager'    = @('WORKTREE_MANAGER_ROOT')
-            'agent-worktrees'     = @('AGENT_WORKTREES_ROOT', 'AGENT_WORKTREES_HOME')
+            'agent-worktrees'     = @('AGENT_WORKTREES_ROOT')
             'agent-bridge'        = @('AGENT_BRIDGE_INSTALL_DIR', 'AGENT_BRIDGE_HOME')
             'agent-dispatch'      = @('AGENT_DISPATCH_INSTALL_DIR', 'AGENT_DISPATCH_HOME')
             'agent-codespaces'    = @('AGENT_CODESPACES_HOME')

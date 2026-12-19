@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 from pathlib import Path
-
+import subprocess
 import sys
 
 _SCRIPT = Path(__file__).resolve().with_name("check-footprint-paths.py")
@@ -21,6 +21,7 @@ def test_guard_flags_hardcoded_legacy_paths_and_honors_inline_allow(tmp_path: Pa
     target.write_text(
         'from pathlib import Path\n'
         'bad = Path.home() / ".agent-bridge"\n'
+        'bad_sub = Path.home() / ".agent-bridge/providers.d"\n'
         'bad_wm = Path.home() / ".worktree-manager"\n'
         'ok_allow = Path.home() / ".agent-bridge"  # footprint-path: allow remote-guest\n'
         '# Path.home() / ".agent-worktrees" comment is ignored\n',
@@ -30,6 +31,7 @@ def test_guard_flags_hardcoded_legacy_paths_and_honors_inline_allow(tmp_path: Pa
     assert [(f.path, f.line) for f in findings] == [
         ("plugins/agent-example/src/example.py", 2),
         ("plugins/agent-example/src/example.py", 3),
+        ("plugins/agent-example/src/example.py", 4),
     ]
 
 
@@ -42,12 +44,59 @@ def test_guard_flags_powershell_and_shell_legacy_paths(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     sh = tmp_path / "plugins" / "agent-example" / "scripts" / "hook.sh"
-    sh.write_text('ROOT="$HOME/.agent-bridge"\n', encoding="utf-8")
+    sh.write_text(
+        'ROOT="$HOME/.agent-bridge"\n'
+        'BRACED="${HOME}/.agent-codespaces/state"\n',
+        encoding="utf-8",
+    )
     findings = guard.scan_repo(tmp_path)
     assert {(f.path, f.line) for f in findings} == {
         ("plugins/agent-example/scripts/hook.ps1", 1),
         ("plugins/agent-example/scripts/hook.sh", 1),
+        ("plugins/agent-example/scripts/hook.sh", 2),
     }
+
+
+def test_guard_changed_since_scans_only_added_lines(tmp_path: Path) -> None:
+    subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=tmp_path, check=True)
+
+    target = tmp_path / "plugins" / "agent-example" / "src" / "example.py"
+    target.parent.mkdir(parents=True)
+    target.write_text(
+        'from pathlib import Path\n'
+        'EXISTING = Path.home() / ".agent-bridge"\n'
+        'OTHER = 1\n',
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-m", "base"], cwd=tmp_path, check=True, capture_output=True)
+    base_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=tmp_path, text=True).strip()
+
+    # Unrelated edit to a grandfathered file must not fail changed-since mode.
+    target.write_text(
+        'from pathlib import Path\n'
+        'EXISTING = Path.home() / ".agent-bridge"\n'
+        'OTHER = 2\n',
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-m", "unrelated"], cwd=tmp_path, check=True, capture_output=True)
+    assert guard.scan_repo(tmp_path, base=base_sha, head="HEAD") == []
+
+    # Adding a new hardcoded legacy line must be caught.
+    target.write_text(
+        'from pathlib import Path\n'
+        'EXISTING = Path.home() / ".agent-bridge"\n'
+        'OTHER = 2\n'
+        'ADDED = Path.home() / ".agent-logger"\n',
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-m", "add-legacy"], cwd=tmp_path, check=True, capture_output=True)
+    findings = guard.scan_repo(tmp_path, base=base_sha, head="HEAD")
+    assert [(f.path, f.line) for f in findings] == [("plugins/agent-example/src/example.py", 4)]
 
 
 def test_guard_allows_central_footprint_library(tmp_path: Path) -> None:

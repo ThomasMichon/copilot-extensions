@@ -223,15 +223,11 @@ def default_title_cache_path(project: str, *, home_dir: Path | None = None) -> P
     safe_project = project.strip()
     if not _SAFE_PROJECT_RE.fullmatch(safe_project):
         raise ValueError(f"invalid project: {project!r}")
-    from agent_procutil.footprint import peer_root
-
     override = os.environ.get("WORKTREE_MANAGER_HOME", "").strip()
     base = (
         Path(override).expanduser()
         if override
-        else peer_root(
-            "worktree-manager", home=home_dir or harness_state.home(), respect_env=False,
-        )
+        else (home_dir or harness_state.home()) / ".worktree-manager"  # footprint-path: allow wezterm-lua-reader-compat
     )
     return base / "terminal-bridge-cache" / f"{safe_project}.json"
 

@@ -408,16 +408,21 @@ def _command_catalog_context() -> str:
         helper = _load_sibling("command_binding.py")
         if helper is None:
             raise ValueError("Payload command binding helper is unavailable")
+        runtime_root = _RUNTIME.nonblocking_runtime_root(Path.home(), load_sibling=_load_sibling)
+        binding = (
+            helper.binding_for_payload(scripts.parent, plugin, runtime_root)
+            if runtime_root is not None
+            else {"schema": getattr(helper, "SCHEMA", "copilot-extensions.command-installation-binding"),
+                  "version": getattr(helper, "VERSION", 1), "status": "unresolved",
+                  "reason": "runtime-root-unavailable", "source": None, "installation": None}
+        )
         catalog = {
             "schema": "copilot-extensions.session-command-catalog",
             "version": 1,
             "plugin": plugin,
             "payload": {"provenance": "payload-local"},
             "commands": commands,
-            "binding": helper.binding_for_payload(
-                scripts.parent, plugin,
-                _selected_runtime_root(Path.home()) or (Path.home() / ".agent-worktrees"),  # footprint-path: allow legacy-fallback
-            ),
+            "binding": binding,
         }
         if callable(add_projection := getattr(_load_sibling("resident_control_projection.py"), "add_to_catalog", None)):
             add_projection(catalog)

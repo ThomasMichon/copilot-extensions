@@ -95,7 +95,7 @@ def register_installed_application() -> Path:
     config_root = Path(
         os.environ.get("AGENT_BRIDGE_CONFIG_DIR")
         or os.environ.get("AGENT_BRIDGE_INSTALL_DIR")
-        or peer_root("agent-bridge")
+        or peer_root("agent-bridge", respect_env=False)
     ).expanduser()
     directory = Path(override).expanduser() if override else config_root / "providers.d"
     if (override and directory.name == "providers.d"
@@ -118,7 +118,8 @@ def register_installed_application() -> Path:
         except ValueError as error:
             raise RuntimeError("Existing CodeSpaces provider requires its owner's migration") from error
         if (
-            existing != payload or type(existing.get("schema_version")) is not int
+            not isinstance(existing, dict) or existing != payload
+            or type(existing.get("schema_version")) is not int
             or type(existing.get("restricted")) is not bool
         ):
             raise RuntimeError("Existing CodeSpaces provider requires its owner's migration")

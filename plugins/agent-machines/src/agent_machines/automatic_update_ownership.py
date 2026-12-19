@@ -141,9 +141,7 @@ def _check_missing_policy_location(path: Path) -> None:
             candidate.stat()
 
 
-def read_update_ownership(home: Path | None = None) -> UpdateOwnership:
-    """Absent means standalone; unreadable or invalid never means absent."""
-    path = ownership_policy_path(home)
+def _read_ownership_file(path: Path) -> UpdateOwnership:
     try:
         text = path.read_text(encoding="utf-8")
     except FileNotFoundError:
@@ -170,3 +168,24 @@ def read_update_ownership(home: Path | None = None) -> UpdateOwnership:
         return UpdateOwnership(
             "refused", path, f"automatic-update policy refused at {path}: {exc}"
         )
+
+
+def read_update_ownership(home: Path | None = None) -> UpdateOwnership:
+    """Absent means standalone; unreadable or invalid never means absent."""
+    from agent_procutil.footprint import FOOTPRINT_NEW, install_footprint, resolve_slot_python
+
+    path = ownership_policy_path(home)
+    observation = _read_ownership_file(path)
+    if observation.state != "standalone" or os.environ.get("WORKTREE_MANAGER_ROOT"):
+        return observation
+    base = (home or Path(os.environ.get("USERPROFILE") or Path.home())).expanduser()
+    # Bootstrap writes install-footprint=new before the application Manager slot
+    # finishes staging. Preserve the legacy Manager policy veto until the new app
+    # slot is complete so existing owners or opt-outs are never bypassed mid-migration.
+    if install_footprint(home=base) == FOOTPRINT_NEW and resolve_slot_python(path.parent) is None:
+        legacy_path = base / ".worktree-manager" / "automatic-updates.json"  # footprint-path: allow staging-legacy-policy-veto
+        if legacy_path != path:
+            legacy_observation = _read_ownership_file(legacy_path)
+            if legacy_observation.state != "standalone":
+                return legacy_observation
+    return observation

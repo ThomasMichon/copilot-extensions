@@ -66,8 +66,16 @@ def default_search_roots() -> list[str]:
     """
     import glob
     import os
+    from pathlib import Path
 
-    roots = [side_by_side_root()]
+    active = side_by_side_root()
+    roots = [active]
+    # Footprint migration leaves existing side-by-side PSMux binaries in the legacy
+    # directory; keep searching it for compatibility while installing new copies
+    # into the active app root.
+    legacy = str(Path.home() / ".agent-worktrees" / "psmux")  # footprint-path: allow retained-legacy-psmux-binaries
+    if os.path.normcase(os.path.abspath(legacy)) != os.path.normcase(os.path.abspath(active)):
+        roots.append(legacy)
     local = os.environ.get("LOCALAPPDATA")
     if local:
         roots.extend(sorted(glob.glob(
