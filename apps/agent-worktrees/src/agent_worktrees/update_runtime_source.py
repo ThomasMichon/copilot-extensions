@@ -27,6 +27,9 @@ SOURCES_SCHEMA = "copilot-extensions.prepared-runtime-sources"
 SOURCES_CONTRACT = 2
 LEGACY_SOURCES_CONTRACT = 1
 PREPARED_INPUTS_CONTRACT = 2
+SOURCE_VALIDATION_TIMEOUT_S = 180 if os.name == "nt" else 60
+NATIVE_INPUTS_TIMEOUT_S = 180 if os.name == "nt" else 60
+SOURCE_COMPLETION_TIMEOUT_S = 120 if os.name == "nt" else 30
 
 
 def _existing_source_entry(payload: Path, platform: str) -> dict[str, str] | None:
@@ -303,14 +306,19 @@ class PreparedRuntimeSource:
             if app_managed and self.application is not None
             else owner / "scripts" / "versioned_runtime_source.py"
         )
-        result = subprocess.run(
-            [sys.executable, "-I", "-B", str(validator),
-             "--payload", str(self.payload), "--package-version", self.package_version,
-             "--plugin", name, "--expected-runtime-version", json.loads(self.identity)["runtime_version"],
-             "--expected-source-identity", self.identity, "--format", "json"],
-            capture_output=True, text=True, encoding="utf-8", errors="replace",
-            env=dict(environment), timeout=30, check=False, **no_window_kwargs(),
-        )
+        try:
+            result = subprocess.run(
+                [sys.executable, "-I", "-B", str(validator),
+                 "--payload", str(self.payload), "--package-version", self.package_version,
+                 "--plugin", name, "--expected-runtime-version", json.loads(self.identity)["runtime_version"],
+                 "--expected-source-identity", self.identity, "--format", "json"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                env=dict(environment), timeout=SOURCE_VALIDATION_TIMEOUT_S, check=False, **no_window_kwargs(),
+            )
+        except subprocess.TimeoutExpired as error:
+            raise ValueError(
+                f"Prepared source validation timed out after {SOURCE_VALIDATION_TIMEOUT_S}s for {name}"
+            ) from error
         if result.returncode:
             raise ValueError(
                 f"Prepared source validation failed: {result.stderr.strip() or result.returncode}"
@@ -323,13 +331,18 @@ class PreparedRuntimeSource:
                 raise ValueError(
                     "Prepared wheel inputs cannot bypass a package's independent source target policy"
                 )
-            result = subprocess.run(
-                [sys.executable, "-I", "-B", str(owner / "scripts/install_source.py"),
-                 "--install-source", str(self.install_source), "--component", name,
-                 "--payload", str(self.payload), "--native-inputs"],
-                capture_output=True, text=True, encoding="utf-8", errors="replace",
-                env=dict(environment), timeout=60, check=False, **no_window_kwargs(),
-            )
+            try:
+                result = subprocess.run(
+                    [sys.executable, "-I", "-B", str(owner / "scripts/install_source.py"),
+                     "--install-source", str(self.install_source), "--component", name,
+                     "--payload", str(self.payload), "--native-inputs"],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace",
+                    env=dict(environment), timeout=NATIVE_INPUTS_TIMEOUT_S, check=False, **no_window_kwargs(),
+                )
+            except subprocess.TimeoutExpired as error:
+                raise ValueError(
+                    f"Installed native source validation timed out after {NATIVE_INPUTS_TIMEOUT_S}s for {name}"
+                ) from error
             if result.returncode or json.loads(
                 result.stdout, object_pairs_hook=strict_json_object,
             ) != json.loads(self.native):
@@ -407,7 +420,7 @@ class PreparedRuntimeSource:
                 [sys.executable, "-I", "-B", str(owner / "scripts" / "versioned_runtime.py"),
                  "--root", str(root), "--json", "is-complete", selected, *hash_arguments],
                 capture_output=True, text=True, encoding="utf-8", errors="replace",
-                timeout=30, check=False, **no_window_kwargs(),
+                timeout=SOURCE_COMPLETION_TIMEOUT_S, check=False, **no_window_kwargs(),
             )
         except subprocess.SubprocessError as error:
             raise ValueError(f"Source completion probe failed: {error}") from error

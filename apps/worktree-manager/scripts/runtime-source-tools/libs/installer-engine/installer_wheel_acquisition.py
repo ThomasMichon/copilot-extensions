@@ -10,10 +10,12 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import hashlib
 from html.parser import HTMLParser
+import http.client
 import json
 import os
 from pathlib import Path
 import re
+import socket
 import ssl
 import subprocess
 import sys
@@ -36,6 +38,7 @@ DELIVERY_POLICY = "configured-feed-delegation-v1"
 _TRANSIENT_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504})
 _MAX_HTTP_RETRIES = 2
 _MAX_RETRY_WAIT_S = 5.0
+_PER_ADDRESS_CONNECT_TIMEOUT_S = 5.0
 _Record = dict[str, Any]
 retain_wheel_inputs = cast(Callable[..., Any], _retain_wheel_inputs)
 
@@ -333,6 +336,68 @@ class _Budget:
             self.failed.set()
 
 
+def _interleave_addrinfo(entries: Sequence[Any]) -> list[Any]:
+    groups: dict[int, list[Any]] = {}
+    for entry in entries:
+        groups.setdefault(int(entry[0]), []).append(entry)
+    buckets = list(groups.values())
+    result: list[Any] = []
+    while any(buckets):
+        result.extend(bucket.pop(0) for bucket in buckets if bucket)
+    return result
+
+
+class _BoundedConnectHTTPSConnection(http.client.HTTPSConnection):
+    def connect(self) -> None:
+        total = float(self.timeout) if isinstance(self.timeout, (int, float)) else None
+        deadline = time.monotonic() + total if total is not None else None
+        addrs = _interleave_addrinfo(socket.getaddrinfo(self.host, self.port, 0, socket.SOCK_STREAM))
+        if not addrs:
+            raise OSError("getaddrinfo returns an empty list")
+        last_error: OSError | None = None
+        sock: socket.socket | None = None
+        for af, socktype, proto, _canon, sa in addrs:
+            remaining = (deadline - time.monotonic()) if deadline is not None else None
+            if remaining is not None and remaining <= 0:
+                last_error = TimeoutError("timed out")
+                break
+            per_addr = min(_PER_ADDRESS_CONNECT_TIMEOUT_S, remaining) if (len(addrs) > 1 and remaining is not None) else (_PER_ADDRESS_CONNECT_TIMEOUT_S if len(addrs) > 1 else remaining)
+            candidate: socket.socket | None = None
+            try:
+                candidate = socket.socket(af, socktype, proto)
+                if per_addr is not None:
+                    candidate.settimeout(per_addr)
+                if (src_addr := getattr(self, "source_address", None)):
+                    candidate.bind(src_addr)
+                candidate.connect(sa)
+                sock = candidate
+                break
+            except OSError as error:
+                last_error = error
+                if candidate is not None:
+                    candidate.close()
+        if sock is None:
+            raise last_error or OSError("connection failed")
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                sock.close()
+                raise TimeoutError("timed out")
+            sock.settimeout(remaining)
+        self.sock = sock
+        tunnel_host = cast(str | None, getattr(self, "_tunnel_host", None))
+        if tunnel_host:
+            cast(Callable[[], None], getattr(self, "_tunnel"))()
+        self.sock = cast(ssl.SSLContext, getattr(self, "_context")).wrap_socket(
+            self.sock, server_hostname=tunnel_host or self.host,
+        )
+
+
+class _BoundedConnectHTTPSHandler(HTTPSHandler):
+    def https_open(self, req: Request) -> Any:
+        return self.do_open(_BoundedConnectHTTPSConnection, req, context=getattr(self, "_context"))
+
+
 class _Client:
     def __init__(
         self, limits: AcquisitionLimits, deadline: float, context: ssl.SSLContext,
@@ -340,7 +405,7 @@ class _Client:
     ) -> None:
         self.limits, self.deadline = limits, deadline
         self.budget = budget or _Budget(limits, deadline)
-        self.opener = build_opener(ProxyHandler(proxies), HTTPSHandler(context=context), _NoRedirect())
+        self.opener = build_opener(ProxyHandler(proxies), _BoundedConnectHTTPSHandler(context=context), _NoRedirect())
 
     @property
     def requests(self) -> int:
