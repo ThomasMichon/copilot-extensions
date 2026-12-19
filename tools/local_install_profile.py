@@ -383,20 +383,15 @@ def _write_snapshot(
             setup, start = install_callbacks(
                 primary, extras=tuple(construction["extras"]), metadata=project_metadata,
             )
+            app_cfg = project_metadata.get("tool", {}).get("copilot-extensions", {}).get("application", {})
+            declared_scope = runtime_scope(component, metadata=project_metadata, payload=frozen_plugin)
+            supports_scope = helper_supports_runtime_scope(frozen_plugin)
             emit(
                 application, distribution=canonicalize_name(metadata["name"]), version=metadata["version"],
                 requires_python=f">={environment['python_full_version']},<{major}.{int(minor) + 1}",
                 commands=commands, primary=primary, setup=setup, start=start,
-                remove=project_metadata.get("tool", {}).get(
-                    "copilot-extensions", {},
-                ).get("application", {}).get("remove"),
-                callback_timeout_seconds=project_metadata.get("tool", {}).get(
-                    "copilot-extensions", {},
-                ).get("application", {}).get("callback_timeout_seconds"),
-                runtime_scope=(
-                    runtime_scope(component, metadata=project_metadata, payload=frozen_plugin)
-                    if helper_supports_runtime_scope(frozen_plugin) else None
-                ),
+                remove=app_cfg.get("remove"), callback_timeout_seconds=app_cfg.get("callback_timeout_seconds"),
+                runtime_scope=declared_scope if supports_scope else None,
                 wheels={row["name"]: wheels / row["filename"] for row in profile_record["wheels"]},
                 runtime_source=selected.identity.document(), target_environment=environment,
                 target_tags=profile_record["target"]["tags"],
@@ -413,6 +408,8 @@ def _write_snapshot(
             ))
             _lock_application(application, uv=uv, deadline=deadline)
             project["application"] = application.relative_to(prepared).as_posix()
+            if not supports_scope:
+                project["runtime_scope"] = declared_scope
         (prepared / source_inputs.MANIFEST).write_text(
             json.dumps(record, sort_keys=True, indent=2) + "\n", encoding="utf-8",
         )

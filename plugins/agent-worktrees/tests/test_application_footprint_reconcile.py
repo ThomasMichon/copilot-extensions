@@ -592,6 +592,20 @@ def test_prepared_application_plans_without_plugin_json_or_installed_plugins(
     assert vault_step.eligible is True
     assert vault_step.argv
 
+    # Older snapshot without runtime_scope in application.json still preserves an explicit
+    # install-source.json project["runtime_scope"]="machine-gated" over a universal plugin.json.
+    compat_snap = _write_pluginless_prepared_app_snapshot(tmp_path / "compat-scope", "agent-bridge", runtime_scope=None)
+    compat_manifest = json.loads((compat_snap / "install-source.json").read_text(encoding="utf-8"))
+    (compat_snap / compat_manifest["projects"]["agent-bridge"]["payload"] / "plugin.json").write_text(
+        json.dumps({"name": "agent-bridge", "version": "1.0.0", "runtimeScope": "universal"}),
+        encoding="utf-8",
+    )
+    compat_manifest["projects"]["agent-bridge"]["runtime_scope"] = "machine-gated"
+    (compat_snap / "install-source.json").write_text(json.dumps(compat_manifest), encoding="utf-8")
+    compat_app = update_runtime_application.PreparedApplication(compat_snap, "agent-bridge", "null")
+    assert compat_app.runtime_scope == "machine-gated"
+    assert compat_app.resolved_runtime_scope() == "machine-gated"
+
     # Fail closed if neither application.json nor fallback payload declares a valid runtime_scope.
     missing_snap = _write_pluginless_prepared_app_snapshot(tmp_path / "missing-scope", "agent-logger", runtime_scope=None)
     missing_app = update_runtime_application.PreparedApplication(missing_snap, "agent-logger", "null")

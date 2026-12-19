@@ -405,10 +405,11 @@ class PreparedApplication:
                     selection["provider_roots"] = _provider_roots_from_profile(
                         _read(profile_path), core=_core_package_name(payload, self.component),
                     )
-        if "runtime_scope" in declaration:
-            declared_scope = declaration["runtime_scope"]
-            if not isinstance(declared_scope, str) or declared_scope not in ("universal", "machine-gated"):
-                raise ValueError("Prepared application has invalid runtime_scope")
+        for scope_source in (declaration, project):
+            if "runtime_scope" in scope_source:
+                declared_scope = scope_source["runtime_scope"]
+                if not isinstance(declared_scope, str) or declared_scope not in ("universal", "machine-gated"):
+                    raise ValueError("Prepared application has invalid runtime_scope")
         object.__setattr__(self, "snapshot", snapshot)
         object.__setattr__(self, "payload", payload)
         object.__setattr__(self, "identity", json.dumps(construction["identity"], sort_keys=True))
@@ -423,6 +424,8 @@ class PreparedApplication:
     @property
     def runtime_scope(self) -> str | None:
         raw = json.loads(self.declaration).get("runtime_scope")
+        if raw is None:
+            raw = json.loads(self.association).get("projects", {}).get(self.component, {}).get("runtime_scope")
         return raw if isinstance(raw, str) and raw in ("universal", "machine-gated") else None
 
     def resolved_runtime_scope(self, fallback_payload: Path | None = None) -> str | None:
