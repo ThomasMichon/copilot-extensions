@@ -304,9 +304,10 @@ def _database(
                 # Observe first-writer initialization in one read-only snapshot.
                 db.execute("BEGIN")
             version = db.execute("PRAGMA user_version").fetchone()[0]
+            auth_schema = version in (authority.LEGACY_SCHEMA_VERSION, authority.SCHEMA_VERSION)
+            if require_authority_guard and auth_schema != authority.guarded(root):
+                raise StateError("update authority guard is missing" if auth_schema else "update authority transition is incomplete")
             if not (allow_pristine and version == 0 and not db.execute("SELECT name FROM sqlite_master").fetchall()):
-                if require_authority_guard and version in (authority.LEGACY_SCHEMA_VERSION, authority.SCHEMA_VERSION) and not authority.guarded(root):
-                    raise StateError("update authority guard is missing")
                 _validate_db(db)
         if expected_identity is not None:
             _assert_database_identity(path, expected_identity)

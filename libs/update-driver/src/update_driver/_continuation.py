@@ -122,11 +122,59 @@ def _continue_queue(
             raise core.StateError("update authority database is missing")
         if present_sidecars and not allow_retention:
             raise core.StateError("update authority state is unavailable or invalid")
-        if before_commit is not None:
-            before_commit()
         if present_sidecars:
             _retain_files(root, "queue", present_sidecars, "orphaned_queue_sidecars")
+        if before_commit is not None:
+            before_commit()
         return
+
+    def _retain_corrupt_queue(error: core.UnrecoverableQueueError) -> None:
+        if not allow_retention or authority.guarded(root):
+            raise error
+        to_retain = [queue_path, *[
+            sidecar for suffix in _QUEUE_SIDECARS
+            if os.path.lexists(sidecar := root / f"queue.sqlite3{suffix}")
+        ]]
+        _retain_files(root, "queue", to_retain, f"unrecoverable_queue:{type(error).__name__}")
+        if before_commit is not None:
+            before_commit()
+
+    # Validate healthy state in a read-only snapshot first so healthy manual
+    # submissions never acquire BEGIN EXCLUSIVE or block concurrent readers.
+    needs_write = False
+    try:
+        with core._database(
+            root, allow_pristine=True, require_authority_guard=True,
+        ) as db:
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            pristine = version == 0 and not db.execute("SELECT name FROM sqlite_master").fetchall()
+            if not pristine and release_fences:
+                if version in (2, 3):
+                    needs_write = True
+                else:
+                    for row in db.execute("SELECT * FROM requests WHERE state != 'completed'"):
+                        if core._request_fenced(core._request(row, root)):
+                            needs_write = True
+    except core.HotJournalRecoveryError:
+        needs_write = True
+    except core.UnrecoverableQueueError as error:
+        _retain_corrupt_queue(error)
+        return
+
+    if not needs_write:
+        if before_commit is not None:
+            before_commit()
+        return
+
+    current_boot: str | None = None
+    if release_fences:
+        try:
+            probed_boot = boot.kernel_boot_identity()
+            if boot.valid_boot_identity(probed_boot):
+                current_boot = probed_boot
+        except Exception:
+            current_boot = None
+
     try:
         with core._database(
             root, writable=True, allow_pristine=True, require_authority_guard=True,
@@ -158,12 +206,6 @@ def _continue_queue(
                 db.commit()
                 return
             core._upgrade_schema(db, root, lock)
-            try:
-                current_boot: str | None = boot.kernel_boot_identity()
-                if not boot.valid_boot_identity(current_boot):
-                    current_boot = None
-            except Exception:
-                current_boot = None
             now = time.time()
             for item in unresolved:
                 if (
@@ -195,15 +237,7 @@ def _continue_queue(
             lock.assert_owned()
             db.commit()
     except core.UnrecoverableQueueError as error:
-        if not allow_retention or authority.guarded(root):
-            raise
-        if before_commit is not None:
-            before_commit()
-        to_retain = [queue_path, *[
-            sidecar for suffix in _QUEUE_SIDECARS
-            if os.path.lexists(sidecar := root / f"queue.sqlite3{suffix}")
-        ]]
-        _retain_files(root, "queue", to_retain, f"unrecoverable_queue:{type(error).__name__}")
+        _retain_corrupt_queue(error)
 
 
 def needs_pre_authority_retention(root: Path) -> bool:

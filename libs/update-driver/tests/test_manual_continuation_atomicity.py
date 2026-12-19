@@ -474,23 +474,29 @@ def test_foundation_publish_failure_preserves_queue_fence_and_corrupt_queue(
     current = foundation_status(root=root)
     assert current is not None and current.state == "running" and current.fenced
 
-    corrupt_root = area / "publish-fail-corrupt"
+    corrupt_root = area / "archive-fail-preserves-foundation"
     create_queue_directory(corrupt_root)
     monkeypatch.setattr(boot, "kernel_boot_identity", lambda: BOOT)
+    prior_corrupt = enqueue(RequestSpec("engine", cwd=str(area)), runner=_runner(area), root=corrupt_root)
     with OperationLock(corrupt_root / "execution.lock") as owned:
         foundation_state.begin(corrupt_root, DIGEST, owned)
-    (corrupt_root / "queue.sqlite3").write_bytes(b"corrupt unguarded queue bytes")
-    corrupt_before = (corrupt_root / "queue.sqlite3").read_bytes()
+    with closing(sqlite3.connect(corrupt_root / "queue.sqlite3")) as db, db:
+        db.execute("UPDATE requests SET spec='{}' WHERE id=?", (prior_corrupt.id,))
+    corrupt_foundation_before = (corrupt_root / foundation_state.FILENAME).read_bytes()
 
-    monkeypatch.setattr(foundation_state, "_publish", failing_publish)
-    with (
-        pytest.raises(StateError, match="foundation progress persistence failed"),
-        OperationLock(corrupt_root / "execution.lock") as owned,
-    ):
-        continuation.continue_manual_state(corrupt_root, custody=owned, authority_held=True)
+    def failing_retain(*_args: Any, **_kwargs: Any) -> Path:
+        raise StateError("simulated archive move failure")
+
+    monkeypatch.setattr(continuation, "_retain_files", failing_retain)
+    with pytest.raises(StateError, match="simulated archive move failure"):
+        enqueue(
+            RequestSpec("engine", cwd=str(area), repair=True),
+            runner=_runner(area), root=corrupt_root,
+        )
     monkeypatch.undo()
-    assert (corrupt_root / "queue.sqlite3").read_bytes() == corrupt_before
-    assert not (corrupt_root / continuation.RETAINED_DIRECTORY).exists()
+    assert (corrupt_root / foundation_state.FILENAME).read_bytes() == corrupt_foundation_before
+    still_fenced = foundation_status(root=corrupt_root)
+    assert still_fenced is not None and still_fenced.fenced
 
 
 def test_restart_settlement_publish_failure_does_not_overwrite_with_operator_repair(
@@ -564,7 +570,7 @@ def test_foundation_replacement_during_boot_observation_aborts_without_overwriti
     assert status(prior.id, root=root).unresolved
 
 
-def test_busy_reader_blocks_before_foundation_publish_and_failed_commit_stays_fenced(
+def test_busy_reader_blocks_before_foundation_publish(
     area: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     root = area / "busy-reader"
@@ -607,11 +613,96 @@ def test_busy_reader_blocks_before_foundation_publish_and_failed_commit_stays_fe
     assert status(prior.id, root=root).unresolved
 
 
-@pytest.mark.parametrize("lock_busy", [False, True])
-def test_guarded_root_missing_queue_db_refuses_without_creating_queue(
-    area: Path, monkeypatch: pytest.MonkeyPatch, lock_busy: bool,
+def test_commit_failure_after_foundation_publish_keeps_queue_fenced_and_retries_cleanly(
+    area: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    root = area / f"guarded-missing-db-{lock_busy}"
+    root = area / "commit-fail-after-publish"
+    create_queue_directory(root)
+    monkeypatch.setattr(boot, "kernel_boot_identity", lambda: BOOT)
+    prior = enqueue(RequestSpec("engine", cwd=str(area)), runner=_runner(area), root=root)
+    with OperationLock(root / "execution.lock") as owned:
+        foundation_state.begin(root, DIGEST, owned)
+    with closing(sqlite3.connect(root / "queue.sqlite3")) as db, db:
+        db.execute(
+            "UPDATE requests SET state='interrupted',started_at=1,finished_at=2,error='crash' WHERE id=?",
+            (prior.id,),
+        )
+
+    real_db = core._database
+    failed_once = False
+
+    class _FailingCommitConnection:
+        def __init__(self, inner: sqlite3.Connection) -> None:
+            self._inner = inner
+
+        def commit(self) -> None:
+            nonlocal failed_once
+            if not failed_once:
+                failed_once = True
+                self._inner.rollback()
+                raise sqlite3.OperationalError("simulated commit I/O failure")
+            self._inner.commit()
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._inner, name)
+
+    @contextmanager
+    def failing_commit_db(*args: Any, **kwargs: Any) -> Iterator[Any]:
+        with real_db(*args, **kwargs) as conn:
+            if kwargs.get("writable"):
+                yield _FailingCommitConnection(conn)
+            else:
+                yield conn
+
+    monkeypatch.setattr(core, "_database", failing_commit_db)
+    with pytest.raises(StateError, match="state failure"):
+        enqueue(
+            RequestSpec("engine", cwd=str(area), repair=True),
+            runner=_runner(area), root=root,
+        )
+    monkeypatch.undo()
+    monkeypatch.setattr(boot, "kernel_boot_identity", lambda: BOOT)
+    assert failed_once is True
+    assert len(status(root=root)) == 1
+    assert status(prior.id, root=root).unresolved
+    with pytest.raises(core.InterruptedError, match="fenced"):
+        enqueue(RequestSpec("engine", argv=("--auto",), cwd=str(area)), runner=_runner(area), root=root)
+
+    executed: list[str] = []
+    admitted = enqueue(
+        RequestSpec("engine", cwd=str(area), repair=True),
+        runner=_runner(area), root=root,
+    )
+    assert not status(prior.id, root=root).unresolved
+    assert drain(root=root, executor=lambda tx: _record(executed, tx)) == 0
+    assert executed == [admitted.id]
+
+
+def test_healthy_manual_submission_skips_exclusive_lock_under_concurrent_reader(
+    area: Path,
+) -> None:
+    root = area / "healthy-reader"
+    create_queue_directory(root)
+    seed = enqueue(RequestSpec("engine", cwd=str(area)), runner=_runner(area), root=root)
+    assert drain(root=root, executor=lambda tx: 0) == 0
+    assert status(seed.id, root=root).state == "completed"
+
+    reader = sqlite3.connect(f"{(root / 'queue.sqlite3').as_uri()}?mode=ro", uri=True)
+    try:
+        reader.execute("BEGIN")
+        reader.execute("SELECT count(*) FROM requests").fetchone()
+        with OperationLock(root / "execution.lock") as owned:
+            continuation.continue_manual_state(root, custody=owned, authority_held=True)
+    finally:
+        reader.close()
+
+
+@pytest.mark.parametrize("lock_busy", [False, True])
+@pytest.mark.parametrize("corruption", ["missing", "zero_byte", "standalone_v4"])
+def test_guarded_root_missing_or_unconfigured_queue_db_refuses_without_mutating_foundation(
+    area: Path, monkeypatch: pytest.MonkeyPatch, lock_busy: bool, corruption: str,
+) -> None:
+    root = area / f"guarded-bad-db-{corruption}-{lock_busy}"
     create_queue_directory(root)
     monkeypatch.setattr(boot, "kernel_boot_identity", lambda: BOOT)
     change_authority(
@@ -620,24 +711,37 @@ def test_guarded_root_missing_queue_db_refuses_without_creating_queue(
     with OperationLock(root / "execution.lock") as owned:
         foundation_state.begin(root, DIGEST, owned)
     foundation_before = (root / foundation_state.FILENAME).read_bytes()
-    (root / "queue.sqlite3").unlink()
+    db_path = root / "queue.sqlite3"
+    if corruption == "missing":
+        db_path.unlink()
+        expected = "update authority database is missing"
+    elif corruption == "zero_byte":
+        db_path.write_bytes(b"")
+        expected = "update authority transition is incomplete"
+    else:
+        with closing(sqlite3.connect(db_path)) as db, db:
+            db.execute("PRAGMA user_version=4")
+        expected = "update authority transition is incomplete"
 
     if lock_busy:
         with (
             OperationLock(root / "execution.lock"),
-            pytest.raises(StateError, match="update authority database is missing"),
+            pytest.raises(StateError, match=expected),
         ):
             enqueue(
                 RequestSpec("custom-non-suite-tool", cwd=str(area), repair=True),
                 runner=_runner(area), root=root,
             )
     else:
-        with pytest.raises(StateError, match="update authority database is missing"):
+        with pytest.raises(StateError, match=expected):
             enqueue(
                 RequestSpec("custom-non-suite-tool", cwd=str(area), repair=True),
                 runner=_runner(area), root=root,
             )
-    assert not (root / "queue.sqlite3").exists()
+    if corruption == "missing":
+        assert not db_path.exists()
+    elif corruption == "zero_byte":
+        assert db_path.read_bytes() == b""
     assert (root / foundation_state.FILENAME).read_bytes() == foundation_before
 
 
