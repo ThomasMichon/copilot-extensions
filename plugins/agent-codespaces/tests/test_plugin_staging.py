@@ -261,12 +261,30 @@ def test_host_payload_dir_accepts_host_promoted_overlay_without_warning(
     )
 
     caplog.set_level("WARNING", logger="agent-codespaces")
-    got = ps.host_payload_dir(
-        "agent-worktrees@copilot-extensions",
-        copilot_home=tmp_path / "home",
-        repo_roots=[repo],
-    )
+    calls = 0
+    real_resolve = po.resolve_promoted_marketplace_override
+
+    def _counting_resolve(*args: object, **kwargs: object) -> object:
+        nonlocal calls
+        calls += 1
+        return real_resolve(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(po, "resolve_promoted_marketplace_override", _counting_resolve)
+    monkeypatch.setattr("plugin_resolve.resolve_promoted_marketplace_override", _counting_resolve)
+    with ps.promoted_override_batch():
+        got = ps.host_payload_dir(
+            "agent-worktrees@copilot-extensions",
+            copilot_home=tmp_path / "home",
+            repo_roots=[repo],
+        )
+        got_again = ps.host_payload_dir(
+            "agent-worktrees@copilot-extensions",
+            copilot_home=tmp_path / "home",
+            repo_roots=[repo],
+        )
     assert got == (market / "plugins" / "agent-worktrees").resolve()
+    assert got_again == got
+    assert calls == 1
     assert "Refusing local marketplace copilot-extensions" not in caplog.text
 
 

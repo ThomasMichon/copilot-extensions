@@ -666,6 +666,106 @@ def test_build_plan_copy_rejects_committed_or_unverified_external_copilot_extens
         build_plan(specs, [arbitrary_repo], local_mode="copy", environment={})
 
 
+def test_build_plan_copy_peeling_overlay_only_first_root_preserves_later_root_local_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from plugin_resolve import promoted_override as po
+    from plugin_resolve.reflection import build_plan
+
+    suite_root = tmp_path / "suite"
+    main_mp = _make_main_marketplace(suite_root)
+    monkeypatch.setattr(po, "default_override_root", lambda: suite_root)
+
+    first = tmp_path / "first"
+    (first / ".github" / "copilot").mkdir(parents=True)
+    overlay_local = {"source": {"source": "directory", "path": main_mp.as_posix()}}
+    (first / ".github" / "copilot" / "settings.local.json").write_text(
+        json.dumps({"extraKnownMarketplaces": {"copilot-extensions": overlay_local}}),
+        encoding="utf-8",
+    )
+
+    second = tmp_path / "second"
+    second_mp = second / ".ai"
+    (second_mp / ".github" / "plugin").mkdir(parents=True)
+    (second_mp / ".github" / "plugin" / "marketplace.json").write_text(
+        json.dumps({
+            "name": "copilot-extensions",
+            "plugins": [{"name": "agent-worktrees", "source": "plugins/agent-worktrees"}],
+        }),
+        encoding="utf-8",
+    )
+    (second_mp / "plugins" / "agent-worktrees").mkdir(parents=True)
+    (second_mp / "plugins" / "agent-worktrees" / "plugin.json").write_text(
+        json.dumps({"name": "agent-worktrees"}),
+        encoding="utf-8",
+    )
+    (second / ".github" / "copilot").mkdir(parents=True)
+    # Committed remote shadowed by legitimate in-repo settings.local.json in second root.
+    (second / ".github" / "copilot" / "settings.json").write_text(
+        json.dumps({
+            "extraKnownMarketplaces": {
+                "copilot-extensions": {"source": {"source": "github", "repo": "shadowed/repo"}},
+            }
+        }),
+        encoding="utf-8",
+    )
+    second_local_def = {"source": {"source": "directory", "path": "./.ai"}}
+    (second / ".github" / "copilot" / "settings.local.json").write_text(
+        json.dumps({"extraKnownMarketplaces": {"copilot-extensions": second_local_def}}),
+        encoding="utf-8",
+    )
+
+    plan = build_plan(
+        [{"source": "agent-worktrees@copilot-extensions", "enable": True}],
+        [first, second],
+        marketplaces={"copilot-extensions": overlay_local},
+        local_mode="copy",
+        environment={},
+    )
+    assert plan["marketplaces"]["copilot-extensions"] == second_local_def
+    item = plan["plugins"][0]
+    assert "archive" in item and item["relative"] == ".ai/plugins/agent-worktrees"
+
+
+def test_requires_repository_binding_checks_restored_committed_absolute_in_checkout_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from plugin_resolve import promoted_override as po
+    from plugin_resolve.target import requires_repository_binding
+
+    suite_root = tmp_path / "suite"
+    main_mp = _make_main_marketplace(suite_root)
+    monkeypatch.setattr(po, "default_override_root", lambda: suite_root)
+
+    repo = tmp_path / "repo"
+    in_checkout_mp = repo / ".ai"
+    in_checkout_mp.mkdir(parents=True)
+    (repo / ".github" / "copilot").mkdir(parents=True)
+    (repo / ".github" / "copilot" / "settings.json").write_text(
+        json.dumps({
+            "extraKnownMarketplaces": {
+                "copilot-extensions": {
+                    "source": {"source": "directory", "path": in_checkout_mp.resolve().as_posix()},
+                }
+            }
+        }),
+        encoding="utf-8",
+    )
+    (repo / ".github" / "copilot" / "settings.local.json").write_text(
+        json.dumps({
+            "extraKnownMarketplaces": {
+                "copilot-extensions": {
+                    "source": {"source": "directory", "path": main_mp.as_posix()},
+                }
+            }
+        }),
+        encoding="utf-8",
+    )
+
+    specs = [{"source": "agent-worktrees@copilot-extensions", "enable": True}]
+    assert requires_repository_binding(specs, [repo], environment={}) is True
+
+
 def test_default_main_marketplace_fallback_on_selector_new(tmp_path: Path) -> None:
     from plugin_resolve.promoted_override import (
         INSTALL_FOOTPRINT_FILE,

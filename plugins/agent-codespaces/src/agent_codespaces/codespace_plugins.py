@@ -60,7 +60,8 @@ def _read_json(path: Path) -> dict[str, Any] | None:
     try:
         if not path.is_file():
             return None
-        return json.loads(path.read_text(encoding="utf-8"))
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+        return loaded if isinstance(loaded, dict) else None
     except Exception:
         return None
 
@@ -173,7 +174,7 @@ def iter_local_manifests(
     """
     try:
         from plugin_resolve import read_repo_settings
-        from .plugin_staging import local_payload_dir
+        from .plugin_staging import local_payload_dir, promoted_override_batch
     except ImportError as exc:
         log.warning(
             "Cannot discover repo-local CodeSpace plugins because local "
@@ -189,21 +190,22 @@ def iter_local_manifests(
             enabled.update(read_repo_settings(repo_root).enabled)
 
     seen: set[Path] = set()
-    for source, is_enabled in enabled.items():
-        if not is_enabled:
-            continue
-        payload_dir = local_payload_dir(source, roots)
-        if payload_dir is None:
-            continue
-        payload_dir = payload_dir.resolve()
-        if payload_dir in seen:
-            continue
-        seen.add(payload_dir)
-        manifest = _read_plugin_manifest(payload_dir)
-        if manifest is None:
-            continue
-        name = plugin_name(source) or str(manifest.get("name") or payload_dir.name)
-        yield source, name, payload_dir, manifest
+    with promoted_override_batch():
+        for source, is_enabled in enabled.items():
+            if not is_enabled:
+                continue
+            payload_dir = local_payload_dir(source, roots)
+            if payload_dir is None:
+                continue
+            payload_dir = payload_dir.resolve()
+            if payload_dir in seen:
+                continue
+            seen.add(payload_dir)
+            manifest = _read_plugin_manifest(payload_dir)
+            if manifest is None:
+                continue
+            name = plugin_name(source) or str(manifest.get("name") or payload_dir.name)
+            yield source, name, payload_dir, manifest
 
 
 def plugin_names_from_enabled(ep: Any) -> set[str] | None:

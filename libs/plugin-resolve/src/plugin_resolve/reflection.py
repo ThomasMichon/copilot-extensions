@@ -376,19 +376,23 @@ def build_plan(
                 overlay_def = owner_settings.marketplaces.get(_PROMOTED_MP)
                 replacement: tuple[Path, RepoPluginSettings, dict[str, Any]] | None = None
                 for candidate_root in repo_roots:
-                    committed = read_committed_repo_settings(candidate_root)
-                    if _PROMOTED_MP in committed.marketplaces:
-                        committed_def = committed.marketplaces[_PROMOTED_MP]
-                        base_settings = owner_settings if candidate_root == owner_root else committed
-                        replacement = (
-                            candidate_root,
-                            RepoPluginSettings(
-                                enabled=base_settings.enabled,
-                                marketplaces={**base_settings.marketplaces, _PROMOTED_MP: committed_def},
-                            ),
-                            committed_def,
+                    effective = owner_settings if candidate_root == owner_root else read_repo_settings(candidate_root)
+                    if _PROMOTED_MP not in effective.marketplaces:
+                        continue
+                    if is_host_promoted_overlay(_PROMOTED_MP, candidate_root, effective, env=environment):
+                        committed = read_committed_repo_settings(candidate_root)
+                        if _PROMOTED_MP not in committed.marketplaces:
+                            continue
+                        candidate_def = committed.marketplaces[_PROMOTED_MP]
+                        candidate_settings = RepoPluginSettings(
+                            enabled=effective.enabled,
+                            marketplaces={**effective.marketplaces, _PROMOTED_MP: candidate_def},
                         )
-                        break
+                    else:
+                        candidate_def = effective.marketplaces[_PROMOTED_MP]
+                        candidate_settings = effective
+                    replacement = (candidate_root, candidate_settings, candidate_def)
+                    break
                 if replacement is not None:
                     rep_root, rep_settings, rep_def = replacement
                     owners[_PROMOTED_MP] = (rep_root, rep_settings)
