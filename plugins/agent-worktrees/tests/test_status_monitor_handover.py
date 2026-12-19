@@ -171,3 +171,26 @@ def test_retirement_drain_keeps_accepted_work_mandatory_and_bounds_advisory_reas
     assert handover.retirement_drain_satisfied(
         superseded=True, reasons=[], observation_busy=False, max_grace_s=999.0,
     )
+
+
+def test_passive_monitor_superseded_exit_threshold_reset_and_promotion_survival() -> None:
+    handover = MonitorHandover(passive=True)
+    # 1. Counter resets on a non-superseded tick so transient blips never exit early.
+    assert not handover.passive_superseded_ready(True, confirmations=3)
+    assert not handover.passive_superseded_ready(True, confirmations=3)
+    assert not handover.passive_superseded_ready(False, confirmations=3)
+    assert handover.passive_superseded_confirms == 0
+
+    # 2. Exits only after the configured number of consecutive superseded ticks.
+    assert not handover.passive_superseded_ready(True, confirmations=3)
+    assert not handover.passive_superseded_ready(True, confirmations=3)
+    assert handover.passive_superseded_ready(True, confirmations=3)
+
+    # 3. A passive runtime that remains selected (superseded=False) or is promoted
+    #    before reaching the threshold stays alive.
+    promoted = MonitorHandover(passive=True)
+    assert not promoted.passive_superseded_ready(False, confirmations=2)
+    assert not promoted.passive_superseded_ready(True, confirmations=2)
+    promoted.reopen()
+    assert promoted.promotion_requested is True
+    assert promoted.passive_superseded_confirms < 2
