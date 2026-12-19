@@ -30,6 +30,7 @@ _WIN_ERROR_BROKEN_PIPE = 109
 _WIN_ERROR_NO_DATA = 232
 _WIN_ERROR_INVALID_PARAMETER = 87
 _WIN_SYNCHRONIZE = 0x00100000
+_WIN_PROCESS_TERMINATE = 0x0001
 _WIN_WAIT_OBJECT_0 = 0
 
 
@@ -215,7 +216,132 @@ class _ParentMonitor:
             k32.CloseHandle(handle)
 
 
+def _status_monitor_pids() -> set[int]:
+    """Return any live status-monitor PIDs that must never be terminated on list abort."""
+    excluded: set[int] = set()
+    try:
+        from . import locks, status_monitor_runtime
+
+        data = locks.read_lock(status_monitor_runtime._monitor_lock_path())
+        if isinstance(data, dict):
+            pid = data.get("pid")
+            if isinstance(pid, int) and pid > 0:
+                excluded.add(pid)
+    except Exception:
+        pass
+    return excluded
+
+
+def _descendant_pids(root_pid: int, table: dict[int, int]) -> list[int]:
+    """Return descendant PIDs of *root_pid* in leaf-first order."""
+    children: dict[int, list[int]] = {}
+    for pid, ppid in table.items():
+        if pid != root_pid:
+            children.setdefault(ppid, []).append(pid)
+    ordered: list[int] = []
+    seen: set[int] = {root_pid}
+
+    def _walk(parent: int) -> None:
+        for child in children.get(parent, ()):
+            if child in seen:
+                continue
+            seen.add(child)
+            _walk(child)
+            ordered.append(child)
+
+    _walk(root_pid)
+    return ordered
+
+
+def _terminate_windows_descendants(root_pid: int, excluded: set[int]) -> None:
+    import ctypes
+    from ctypes import wintypes
+    from . import locks
+
+    table = locks.windows_process_table()
+    if not table:
+        return
+    ppid_map = {
+        pid: int(info["ppid"])
+        for pid, info in table.items()
+        if isinstance(info.get("ppid"), int)
+    }
+    victims = [pid for pid in _descendant_pids(root_pid, ppid_map) if pid not in excluded]
+    if not victims:
+        return
+    k32 = getattr(ctypes, "WinDLL")("kernel32", use_last_error=True)
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    k32.TerminateProcess.restype = wintypes.BOOL
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+    for pid in victims:
+        handle = int(k32.OpenProcess(_WIN_PROCESS_TERMINATE, False, pid) or 0)
+        if not handle:
+            continue
+        try:
+            k32.TerminateProcess(handle, 1)
+        finally:
+            k32.CloseHandle(handle)
+
+
+def _terminate_posix_descendants(root_pid: int, excluded: set[int]) -> None:
+    import signal
+    import subprocess
+
+    getsid = getattr(os, "getsid", None)
+    my_sid = int(getsid(0)) if callable(getsid) else None
+    ppid_map: dict[int, int] = {}
+    try:
+        proc = subprocess.run(
+            ["ps", "-eo", "pid=,ppid="],
+            capture_output=True, text=True, timeout=2.0, check=False,
+        )
+        for line in (proc.stdout or "").splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+                ppid_map[int(parts[0])] = int(parts[1])
+    except Exception:
+        return
+    victims: list[int] = []
+    for pid in _descendant_pids(root_pid, ppid_map):
+        if pid in excluded:
+            continue
+        if my_sid is not None and callable(getsid):
+            try:
+                if int(getsid(pid)) != my_sid:
+                    continue
+            except OSError:
+                continue
+        victims.append(pid)
+    sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
+    for pid in victims:
+        try:
+            os.kill(pid, sigkill)
+        except OSError:
+            pass
+
+
+def terminate_owned_descendants() -> None:
+    """Terminate foreground probe subprocesses owned by this list invocation.
+
+    Excludes independently owned resident monitors (WMI-launched on Windows,
+    ``setsid()``-detached on POSIX, and any PID recorded in ``status-monitor.lock``).
+    """
+    root_pid = os.getpid()
+    excluded = _status_monitor_pids()
+    try:
+        if os.name == "nt":
+            _terminate_windows_descendants(root_pid, excluded)
+        else:
+            _terminate_posix_descendants(root_pid, excluded)
+    except Exception:
+        pass
+
+
 def _default_abort(reason: str) -> None:
+    terminate_owned_descendants()
     code = 124 if reason == "hard-deadline-exceeded" else 141
     os._exit(code)
 

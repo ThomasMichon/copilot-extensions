@@ -11,7 +11,16 @@ from typing import Any
 
 import pytest
 
-from agent_worktrees import list_cli, list_watchdog, reclaim, sessions, tracking, worktrees_client
+from agent_worktrees import (
+    config as cfg,
+    git_ops,
+    list_cli,
+    list_watchdog,
+    reclaim,
+    sessions,
+    tracking,
+    worktrees_client,
+)
 from agent_worktrees.worktrees_projection_index import ProjectionUnavailable
 from agent_worktrees.worktrees_runtime import CONTRACT_VERSION
 
@@ -179,6 +188,13 @@ def test_build_list_json_payload_degrades_when_deadline_expired(
     monkeypatch.setattr(list_cli, "_classify_records", lambda *a, **k: pytest.fail("git classify should be skipped"))
     monkeypatch.setattr(reclaim, "bare_orphan_worktree_ids", lambda: pytest.fail("reclaim should be skipped"))
     monkeypatch.setattr(reclaim, "live_bridge_worktrees", lambda: pytest.fail("bridge probe should be skipped"))
+    # Verify non-Windows platforms also skip stamping cached state on deadline degradation.
+    monkeypatch.setattr(git_ops, "_windows_observation", lambda: False)
+    from agent_worktrees.picker_support import data_local
+
+    monkeypatch.setattr(
+        data_local, "_stamp_from_raw", lambda *_a, **_k: pytest.fail("must not stamp degraded rows"),
+    )
 
     expired = list_watchdog.ListDeadline(deadline=time.monotonic() - 1.0)
     payload = list_cli._build_list_json_payload(args, [rec], deadline=expired)
@@ -187,4 +203,125 @@ def test_build_list_json_payload_degrades_when_deadline_expired(
     row = payload["worktrees"][0]
     assert row["id"] == "wt-dead-1234"
     assert row["mux_observation_unavailable"] is True
+    assert row["session_lock_live"] is None
+    assert row["session_lock_observation_unavailable"] is True
+    assert row["ff_eligible"] is False
     assert row["state"] == "unknown"
+
+
+def _pid_alive(pid: int) -> bool:
+    from agent_worktrees import locks
+
+    return locks.pid_alive(pid)
+
+
+@pytest.mark.parametrize("mode", ["hard-deadline", "pipe-close"])
+def test_list_guard_terminates_owned_descendant_on_abort(mode: str) -> None:
+    if mode == "hard-deadline":
+        code = (
+            "import subprocess, sys, time\n"
+            "from agent_worktrees.list_watchdog import list_guard\n"
+            "with list_guard(deadline_seconds=0.15, hard_grace_seconds=0.15, "
+            "enabled=True, poll_interval=0.05, check_parent=False, check_pipes=False):\n"
+            "    child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+            "    sys.stdout.write(f'{child.pid}\\n'); sys.stdout.flush()\n"
+            "    time.sleep(30)\n"
+        )
+        expected_rc = 124
+    else:
+        code = (
+            "import subprocess, sys, time\n"
+            "from agent_worktrees.list_watchdog import list_guard\n"
+            "with list_guard(deadline_seconds=30.0, hard_grace_seconds=15.0, "
+            "enabled=True, poll_interval=0.05, check_parent=False, check_pipes=True):\n"
+            "    child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+            "    sys.stdout.write(f'{child.pid}\\n'); sys.stdout.flush()\n"
+            "    time.sleep(30)\n"
+        )
+        expected_rc = 141
+
+    proc = subprocess.Popen(
+        [sys.executable, "-c", code],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        env={k: v for k, v in os.environ.items() if k != "PYTEST_CURRENT_TEST"},
+    )
+    child_pid: int | None = None
+    try:
+        assert proc.stdout is not None
+        child_pid = int(proc.stdout.readline().strip())
+        if mode == "pipe-close":
+            proc.stdout.close()
+        rc = proc.wait(timeout=8)
+        assert rc == expected_rc
+        # Wait briefly for kernel exit reclamation of the terminated descendant.
+        wait_until = time.monotonic() + 3.0
+        while time.monotonic() < wait_until and _pid_alive(child_pid):
+            time.sleep(0.05)
+        assert not _pid_alive(child_pid)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        if child_pid is not None and _pid_alive(child_pid):
+            from agent_worktrees import procs
+
+            procs.terminate_pid(child_pid)
+
+
+def test_bounded_batch_probes_stop_mid_roster_when_deadline_expires(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import platform as _platform
+
+    clock = [100.0]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+
+    # 1. POSIX mux fallback stops after the first probe exhausts the deadline.
+    monkeypatch.setattr(_platform, "system", lambda: "Linux")
+    monkeypatch.setattr(sessions, "_list_mux_sessions", lambda **_k: None)
+    mux_seen: list[str] = []
+
+    def fake_has_mux(wt_id: str, **_k: Any) -> bool:
+        mux_seen.append(wt_id)
+        clock[0] = 200.0
+        return True
+
+    monkeypatch.setattr(sessions, "has_mux_session", fake_has_mux)
+    dl1 = list_watchdog.ListDeadline(deadline=110.0)
+    mux_map, mux_degraded = list_cli._mux_status_bounded(["wt-1", "wt-2"], dl1)
+    assert mux_seen == ["wt-1"]
+    assert mux_degraded is True
+    assert mux_map["wt-1"].exists is True
+    assert mux_map["wt-2"].observed is False
+
+    # 2. Classification loop stops after the first record exhausts the deadline.
+    clock[0] = 100.0
+    recs = [
+        tracking.WorktreeRecord(
+            worktree_id=f"wt-{i}", branch=f"worktree/wt-{i}", worktree_path=f"/tmp/wt-{i}",
+            repo="demo", machine="host", platform="linux", status="active",
+            started_at="2026-12-18T00:00:00", last_resumed_at="2026-12-18T00:00:00",
+            resume_count=0, title=None, completed_at=None,
+        )
+        for i in (1, 2)
+    ]
+    classify_seen: list[str] = []
+    monkeypatch.setattr(cfg, "load_config", lambda: object())
+    monkeypatch.setattr(list_cli, "_build_active_paths", lambda *_a, **_k: set())
+
+    def fake_one(rec: tracking.WorktreeRecord, **_k: Any) -> Any:
+        classify_seen.append(rec.worktree_id)
+        clock[0] = 200.0
+        return git_ops.WorktreeStateInfo(state=git_ops.WorktreeState.ACTIVE)
+
+    monkeypatch.setattr(list_cli, "_classify_one_record", fake_one)
+    dl2 = list_watchdog.ListDeadline(deadline=110.0)
+    states, cls_degraded = list_cli._classify_records_bounded(
+        recs, sessions.SessionContext(), daemon_filters={}, cleanup_owner=None, deadline=dl2,
+    )
+    assert classify_seen == ["wt-1"]
+    assert cls_degraded is True
+    assert states["wt-1"].state == git_ops.WorktreeState.ACTIVE
+    assert states["wt-2"].state == git_ops.WorktreeState.UNKNOWN

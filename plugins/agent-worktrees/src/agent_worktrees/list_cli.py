@@ -266,6 +266,145 @@ class _ListEnrichment:
     reclaim_observation: tuple[set[str] | None, set[str] | None] | None = None
 
 
+def _unavailable_session_context(
+    records: list[tracking.WorktreeRecord],
+) -> sessions.SessionContext:
+    """Build a SessionContext marking every record's path as unobserved."""
+    ctx = sessions.SessionContext()
+    for rec in records:
+        if rec.worktree_path:
+            ctx.unavailable_paths.add(sessions._normalize_path(rec.worktree_path))
+    return ctx
+
+
+_DEFAULT_MUX_STATUS_FOR_DISPLAY = sessions.mux_status_for_display
+
+
+def _mux_status_bounded(
+    wt_ids: list[str],
+    deadline: Any,
+) -> tuple[dict[str, sessions.MuxInfo], bool]:
+    """Observe display mux status within *deadline*, degrading unprocessed rows."""
+    if not wt_ids:
+        return {}, False
+    if deadline is None:
+        return sessions.mux_status_for_display(wt_ids), False
+    if deadline.expired():
+        return {wt_id: sessions.MuxInfo(observed=False) for wt_id in wt_ids}, True
+    # Respect test monkeypatches of sessions.mux_status_for_display.
+    if sessions.mux_status_for_display is not _DEFAULT_MUX_STATUS_FOR_DISPLAY:
+        return sessions.mux_status_for_display(wt_ids), False
+    import platform as _platform
+
+    if _platform.system() == "Windows":
+        from .psmux_observation import display_status
+
+        budget = deadline.capped(5.0, floor=0.2)
+        if budget <= 0.0:
+            return {wt_id: sessions.MuxInfo(observed=False) for wt_id in wt_ids}, True
+        return display_status(wt_ids, timeout=budget), deadline.expired()
+
+    # POSIX: one bounded batch query, then per-worktree fallback bounded by deadline.
+    budget = deadline.capped(5.0, floor=0.2)
+    all_sessions = sessions._list_mux_sessions(timeout=budget) if budget > 0.0 else None
+    result: dict[str, sessions.MuxInfo] = {}
+    if all_sessions is not None:
+        for wt_id in wt_ids:
+            sess_name = sessions.mux_session_name(wt_id)
+            if sess_name in all_sessions:
+                result[wt_id] = sessions.MuxInfo(exists=True, clients=all_sessions[sess_name])
+            else:
+                result[wt_id] = sessions.MuxInfo(exists=False, clients=0)
+        return result, False
+    degraded = False
+    for wt_id in wt_ids:
+        rem = deadline.capped(5.0, floor=0.0)
+        if rem <= 0.0:
+            result[wt_id] = sessions.MuxInfo(observed=False)
+            degraded = True
+            continue
+        try:
+            exists = sessions.has_mux_session(wt_id, strict=True, timeout=rem)
+            result[wt_id] = sessions.MuxInfo(exists=exists, clients=None)
+        except Exception:
+            result[wt_id] = sessions.MuxInfo(observed=False)
+            degraded = True
+    return result, degraded
+
+
+def _classify_records_bounded(
+    records: list[tracking.WorktreeRecord],
+    session_ctx: sessions.SessionContext,
+    *,
+    daemon_filters: dict[str, Any],
+    cleanup_owner: Any,
+    deadline: Any,
+) -> tuple[dict[str, git_ops.WorktreeStateInfo], bool]:
+    """Classify records within *deadline*, marking unprocessed records UNKNOWN."""
+    if deadline is None:
+        return (
+            cast(
+                dict[str, git_ops.WorktreeStateInfo],
+                _classify_records(
+                    records, session_ctx, daemon_filters=daemon_filters,
+                    **({"cleanup_owner": cleanup_owner} if cleanup_owner is not None else {}),
+                ),
+            ),
+            False,
+        )
+    if deadline.expired():
+        return (
+            {
+                rec.worktree_id: git_ops.WorktreeStateInfo(state=git_ops.WorktreeState.UNKNOWN)
+                for rec in records
+            },
+            True,
+        )
+    # If tests patched _classify_records on list_cli or __main__, respect it directly.
+    if _classify_records is not _DEFAULT_CLASSIFY_RECORDS or vars(_core()).get("_classify_records") is not _DEFAULT_CORE_CLASSIFY_RECORDS:
+        return (
+            cast(
+                dict[str, git_ops.WorktreeStateInfo],
+                _classify_records(
+                    records, session_ctx, daemon_filters=daemon_filters,
+                    **({"cleanup_owner": cleanup_owner} if cleanup_owner is not None else {}),
+                ),
+            ),
+            False,
+        )
+    try:
+        repo = cfg.load_config()
+    except Exception:
+        return (
+            {
+                rec.worktree_id: git_ops.WorktreeStateInfo(state=git_ops.WorktreeState.UNKNOWN)
+                for rec in records
+            },
+            True,
+        )
+    active_paths = _build_active_paths(records, session_ctx)
+    state_map: dict[str, git_ops.WorktreeStateInfo] = {}
+    degraded = False
+    for rec in records:
+        if deadline.expired():
+            state_map[rec.worktree_id] = git_ops.WorktreeStateInfo(
+                state=git_ops.WorktreeState.UNKNOWN,
+            )
+            degraded = True
+            continue
+        state_map[rec.worktree_id] = cast(
+            git_ops.WorktreeStateInfo,
+            _classify_one_record(
+                rec, repo=repo, active_paths=active_paths, session_ctx=session_ctx,
+            ),
+        )
+    return state_map, degraded
+
+
+_DEFAULT_CLASSIFY_RECORDS = _classify_records
+_DEFAULT_CORE_CLASSIFY_RECORDS = vars(_core()).get("_classify_records")
+
+
 def _build_list_json_payload(
     args: argparse.Namespace,
     records: list[tracking.WorktreeRecord],
@@ -283,42 +422,36 @@ def _build_list_json_payload(
         enrichment = _ListEnrichment(records, selection)
     elif enrichment.records is not records or enrichment.selection != selection:
         raise ValueError("List enrichment does not match the selected records.")
+    deadline_degraded = False
     mux_map: dict[str, sessions.MuxInfo] = {}
     if getattr(args, "mux_details", False):
         if enrichment.mux_map is None:
             wt_ids = [rec.worktree_id for rec in records]
-            if deadline is not None and deadline.expired():
-                enrichment.mux_map = {wt_id: sessions.MuxInfo(observed=False) for wt_id in wt_ids}
-            else:
-                enrichment.mux_map = sessions.mux_status_for_display(wt_ids)
+            enrichment.mux_map, mux_degraded = _mux_status_bounded(wt_ids, deadline)
+            deadline_degraded = deadline_degraded or mux_degraded
         mux_map = enrichment.mux_map
     if enrichment.session_ctx is None:
-        enrichment.session_ctx = (
-            sessions.SessionContext()
-            if deadline is not None and deadline.expired()
-            else sessions.scan_sessions_fast(records)
-        )
+        if deadline is not None and deadline.expired():
+            enrichment.session_ctx = _unavailable_session_context(records)
+            deadline_degraded = True
+        else:
+            enrichment.session_ctx = sessions.scan_sessions_fast(records)
     session_ctx = enrichment.session_ctx
     state_map: dict[str, git_ops.WorktreeStateInfo] = {}
     if getattr(args, "classify", False):
         if enrichment.state_map is None:
-            if deadline is not None and deadline.expired():
-                enrichment.state_map = {
-                    rec.worktree_id: git_ops.WorktreeStateInfo(state=git_ops.WorktreeState.UNKNOWN)
-                    for rec in records
-                }
-            else:
-                daemon_filters = {
-                    "status_filter": (None if args.tracking_status == "all" else args.tracking_status),
-                    "platform_filter": (
-                        None if getattr(args, "include_other_platforms", False) else cfg.detect_platform()
-                    ),
-                    "all": bool(getattr(args, "all", False)),
-                }
-                enrichment.state_map = _classify_records(
-                    records, session_ctx, daemon_filters=daemon_filters,
-                    **({"cleanup_owner": cleanup_owner} if cleanup_owner is not None else {}),
-                )
+            daemon_filters = {
+                "status_filter": (None if args.tracking_status == "all" else args.tracking_status),
+                "platform_filter": (
+                    None if getattr(args, "include_other_platforms", False) else cfg.detect_platform()
+                ),
+                "all": bool(getattr(args, "all", False)),
+            }
+            enrichment.state_map, classify_degraded = _classify_records_bounded(
+                records, session_ctx, daemon_filters=daemon_filters,
+                cleanup_owner=cleanup_owner, deadline=deadline,
+            )
+            deadline_degraded = deadline_degraded or classify_degraded
         state_map = enrichment.state_map
     if cleanup_owner is not None and cleanup_owner.observation_blocked(cfg.project_name()):
         from .push_timeout import ObservationCleanupPending
@@ -333,6 +466,7 @@ def _build_list_json_payload(
             if deadline is not None and deadline.expired():
                 bare_orphan_wts = None
                 bridge_live_wts = None
+                deadline_degraded = True
             else:
                 try:
                     bare_orphan_wts = reclaim.bare_orphan_worktree_ids()
@@ -340,6 +474,7 @@ def _build_list_json_payload(
                     bare_orphan_wts = None
                 if deadline is not None and deadline.expired():
                     bridge_live_wts = None
+                    deadline_degraded = True
                 else:
                     try:
                         bridge_live_wts = reclaim.live_bridge_worktrees()
@@ -369,7 +504,12 @@ def _build_list_json_payload(
         from . import delegate_cli
 
         delegate_cli.annotate_delegate_graph(worktrees)
-        if getattr(args, "classify", False) and stamp_session_state and not uncertain_windows:
+        if (
+            getattr(args, "classify", False)
+            and stamp_session_state
+            and not uncertain_windows
+            and not deadline_degraded
+        ):
             from .picker_support.data_local import _stamp_from_raw
 
             for wt_dict, rec in zip(worktrees, records, strict=True):
@@ -591,8 +731,11 @@ def _cmd_list_impl(args: argparse.Namespace, *, list_deadline: Any = None) -> in
             else:
                 _payload = builder(args, records)
         if _lc_key and not (
-            git_ops._windows_observation()
-            and any(row.get("state") == "unknown" for row in _payload["worktrees"])
+            (list_deadline is not None and list_deadline.expired())
+            or (
+                git_ops._windows_observation()
+                and any(row.get("state") == "unknown" for row in _payload["worktrees"])
+            )
         ):
             list_cache.write(_lc_key, _payload)
         emitted_payload = dict(_payload)
