@@ -798,6 +798,8 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
                     if not any(segment_cache.observation_counts()):
                         exit_reason = "superseded-runtime"
                         break
+                elif not handover.promotion_requested and handover.passive_superseded_ready(handover.generation is None and runtime_superseded(), self_retire_confirmations):
+                    exit_reason = "superseded-passive"; break
             if shutdown_requested.is_set():
                 if shutdown_requested_since is None:
                     shutdown_requested_since = time.monotonic()
@@ -822,7 +824,7 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
                 _lease = handover.release_cold_lease(
                     _lease, status_monitor_cutover.routing_dir(), os.getpid(),
                 )
-                if superseded and not _drain_busy_reasons():
+                if handover.retirement_drain_satisfied(superseded=superseded, busy=bool(_drain_busy_reasons()), observation_busy=segment_cache.observation_busy(worktree_status_runtime), max_grace_s=_SELF_RETIRE_MAX_GRACE_S):
                     self_retire_confirms += 1
                     if self_retire_confirms >= self_retire_confirmations:
                         if exit_reason != "idle-no-demand":

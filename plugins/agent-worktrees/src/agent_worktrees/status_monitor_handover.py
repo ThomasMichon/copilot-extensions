@@ -19,6 +19,28 @@ class MonitorHandover:
         self.retiring = False
         self.announcement: routing.Endpoint | None = None
         self.announced: routing.Endpoint | None = None
+        self.superseded_since: float | None = None
+        self.passive_superseded_confirms = 0
+
+    def passive_superseded_ready(self, superseded: bool, confirmations: int) -> bool:
+        """Count consecutive superseded checks for an unpromoted passive monitor."""
+        if not superseded:
+            self.passive_superseded_confirms = 0
+            return False
+        self.passive_superseded_confirms += 1
+        return self.passive_superseded_confirms >= confirmations
+
+    def retirement_drain_satisfied(
+        self, *, superseded: bool, busy: bool, observation_busy: bool, max_grace_s: float,
+    ) -> bool:
+        """True once a superseded resident drains cleanly or hits max grace without active observation."""
+        if not superseded:
+            self.superseded_since = None
+            return False
+        now = time.monotonic()
+        if self.superseded_since is None:
+            self.superseded_since = now
+        return not busy or (now - self.superseded_since >= max_grace_s and not observation_busy)
 
     def accept(self, directory, pid: int, payload: dict) -> dict:
         """Observe a selected successor without treating its notice as readiness."""

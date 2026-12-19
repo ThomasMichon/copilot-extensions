@@ -767,10 +767,9 @@ class MuxDaemonRuntime:
             generation = mux_daemon_cutover.active_generation_for_pid(os.getpid(), root=self.root)
             if generation is not None:
                 self._self_retire_generation = generation
-        if self._self_retire_generation is None:
-            return
         superseded = mux_daemon_cutover.is_superseded(
-            self.root, os.getpid(), self._self_retire_generation
+            self.root, os.getpid(), self._self_retire_generation,
+            my_version=route_version(),
         )
         if superseded:
             self._self_retire_confirms += 1

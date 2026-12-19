@@ -57,6 +57,39 @@ def test_self_retirement_requires_successors_actual_generation(tmp_path, generat
         incoming.force_terminate()
 
 
+def test_self_retirement_detects_supersession_after_generation_reset_or_unobserved_startup(tmp_path, monkeypatch):
+    """A superseded daemon retires even if its generation was never captured or active.json reset."""
+    from test_mux_daemon_cutover_helper import _FakeMuxDaemon
+
+    token = cutover.load_or_create_control_token(tmp_path)
+    incoming = _FakeMuxDaemon(202, token=token, generation="0.20.1-dev1")
+    try:
+        incoming.start(cutover.pick_free_port())
+        # Simulate fresh active.json with generation=1 (lower than an incumbent's old generation=5).
+        cutover.publish_route(
+            incoming.port, root=tmp_path, pid=incoming.pid, version="0.20.1-dev1",
+        )
+        # 1. Incumbent with generation=5 (reset counter) detects healthy newer version.
+        assert cutover.is_superseded(tmp_path, 101, 5, my_version="0.17.10-dev1") is True
+        # 2. Unpromoted passive with generation=None detects healthy newer version.
+        assert cutover.is_superseded(tmp_path, 101, None, my_version="0.17.10-dev1") is True
+        # 3. Same-version peer with reset generation does NOT falsely retire without higher generation.
+        assert cutover.is_superseded(tmp_path, 101, 5, my_version="0.20.1-dev1") is False
+
+        # End-to-end MuxDaemonRuntime.sync_self_retire() without ever observing own active generation.
+        old_slot = tmp_path / "versions" / "0.17.10-dev1"
+        old_slot.mkdir(parents=True)
+        monkeypatch.setattr(sys, "prefix", str(old_slot))
+        runtime = mux_daemon.MuxDaemonRuntime(tmp_path / "registry.json", root=tmp_path, passive=True)
+        assert runtime._self_retire_generation is None
+        runtime.sync_self_retire(resident=False)
+        assert not runtime.retire_requested
+        runtime.sync_self_retire(resident=False)
+        assert runtime.retire_requested is True
+    finally:
+        incoming.force_terminate()
+
+
 @pytest.mark.parametrize("relative,expected", [
     ("versions/1.2.3+repair.old", "1.2.3+repair.old"),
     ("versions/1.2.3/.venv", "1.2.3"),

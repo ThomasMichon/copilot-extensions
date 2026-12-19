@@ -115,11 +115,25 @@ def active_generation_for_pid(pid: int, *, root: Path | None = None) -> int | No
     return int(endpoint.generation)
 
 
-def is_superseded(root: Path | None, my_pid: int, my_generation: int) -> bool:
+def is_superseded(
+    root: Path | None,
+    my_pid: int,
+    my_generation: int | None,
+    *,
+    my_version: str | None = None,
+) -> bool:
     table = routing.read_table(routing_dir(root))
     raw = table.get("active") if isinstance(table, dict) else None
     endpoint = routing.Endpoint.from_dict(raw) if isinstance(raw, dict) else None
-    if endpoint is None or endpoint.pid == my_pid or endpoint.generation <= my_generation:
+    if endpoint is None or endpoint.pid == my_pid:
+        return False
+    generation_advanced = my_generation is not None and endpoint.generation > my_generation
+    version_replaced = (
+        my_version is not None
+        and bool(endpoint.version)
+        and endpoint.version != my_version
+    )
+    if not (generation_advanced or version_replaced):
         return False
     return bool(endpoint.version) and _health_check(
         endpoint.client_host, endpoint.port, root=root, generation=endpoint.version,
