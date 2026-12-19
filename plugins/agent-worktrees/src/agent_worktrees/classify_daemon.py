@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
+from typing import Any
 
 from work_coalescing_singleton import CoalescingServer
 from work_coalescing_singleton import client as wcs_client
@@ -55,7 +56,7 @@ SUBSCRIBER_TTL_SECONDS = 45.0
 
 
 def start_server(
-    compute: Callable[[str, dict], dict],
+    compute: Callable[[str, dict[str, Any]], dict[str, Any]],
     *,
     on_idle: Callable[[], None] | None = None,
 ) -> CoalescingServer:
@@ -68,7 +69,7 @@ def start_server(
     )
 
 
-def rendezvous_fields(server: CoalescingServer) -> dict:
+def rendezvous_fields(server: CoalescingServer) -> dict[str, Any]:
     """Rendezvous fields namespaced so they never collide with the resident
     status-monitor's existing ``HookIpcServer`` fields in the same lock file
     (see ``hook_ipc.HookIpcServer.rendezvous``)."""
@@ -81,7 +82,7 @@ def rendezvous_fields(server: CoalescingServer) -> dict:
     }
 
 
-def endpoint_from_rendezvous(data: dict | None) -> tuple[str, int, str] | None:
+def endpoint_from_rendezvous(data: dict[str, Any] | None) -> tuple[str, int, str] | None:
     """Parse this module's rendezvous fields out of an already-read lock dict.
 
     Returns ``None`` for anything malformed or absent -- the caller's own
@@ -105,15 +106,16 @@ def endpoint_from_rendezvous(data: dict | None) -> tuple[str, int, str] | None:
 
 def classify_with_boot(
     *,
-    read_lock_data: Callable[[], dict | None],
+    read_lock_data: Callable[[], dict[str, Any] | None],
     ensure_monitor: Callable[[], bool] | None,
     key: str,
-    payload: dict,
-    fallback: Callable[[], dict],
+    payload: dict[str, Any],
+    fallback: Callable[[], dict[str, Any]],
     request_deadline_s: float = REQUEST_DEADLINE_S,
     boot_wait_s: float = BOOT_WAIT_S,
     poll_interval_s: float = 0.1,
-) -> dict:
+    deadline: Any = None,
+) -> dict[str, Any]:
     """The full Phase 4d production sequence: dial, boot-and-wait if no
     resident monitor is currently publishing a classify endpoint, then send
     one coalesced request carrying a fresh per-call client id (so the
@@ -137,6 +139,8 @@ def classify_with_boot(
     request timeout/error) runs ``fallback()``, identical in effect to
     :func:`classify_via_daemon`.
     """
+    if deadline is not None and deadline.expired():
+        return fallback()
     started = time.time()
 
     def _dial() -> tuple[str, int, str] | None:
@@ -144,15 +148,32 @@ def classify_with_boot(
 
     endpoint = _dial()
     if endpoint is None and ensure_monitor is not None:
+        if deadline is not None and deadline.expired():
+            return fallback()
         ensure_monitor()
-        while endpoint is None and time.time() - started < boot_wait_s:
-            time.sleep(poll_interval_s)
+        effective_boot_wait = boot_wait_s if deadline is None else deadline.capped(boot_wait_s)
+        while (
+            endpoint is None
+            and time.time() - started < effective_boot_wait
+            and (deadline is None or not deadline.expired())
+        ):
+            sleep_s = poll_interval_s if deadline is None else min(poll_interval_s, deadline.remaining())
+            if sleep_s <= 0.0:
+                break
+            time.sleep(sleep_s)
             endpoint = _dial()
     if endpoint is None:
         return fallback()
 
+    effective_req = request_deadline_s if deadline is None else deadline.capped(request_deadline_s)
+    if effective_req <= 0.0:
+        return fallback()
+
     host, port, token = endpoint
     client_id = wcs_client.new_client_id()
+    req_completion: dict[str, Any] = (
+        {"completion_timeout_s": effective_req} if deadline is not None else {}
+    )
     try:
         return wcs_client.request(
             host,
@@ -161,23 +182,40 @@ def classify_with_boot(
             kind=KIND,
             key=key,
             payload=payload,
-            request_deadline_s=request_deadline_s,
+            request_deadline_s=effective_req,
             client_id=client_id,
+            **req_completion,
         )
     except wcs_client.DaemonUnavailable:
         return fallback()
     finally:
-        wcs_client.release(host, port, token, client_id, timeout=request_deadline_s)
+        if deadline is None:
+            wcs_client.release(host, port, token, client_id, timeout=request_deadline_s)
+        else:
+            release_timeout = max(
+                0.05,
+                min(request_deadline_s, 0.25)
+                if deadline.expired()
+                else deadline.capped(request_deadline_s, floor=0.1),
+            )
+            wcs_client.release(
+                host,
+                port,
+                token,
+                client_id,
+                timeout=release_timeout,
+                completion_timeout_s=release_timeout,
+            )
 
 
 def classify_via_daemon(
-    lock_data: dict | None,
+    lock_data: dict[str, Any] | None,
     *,
     key: str,
-    payload: dict,
-    fallback: Callable[[], dict],
+    payload: dict[str, Any],
+    fallback: Callable[[], dict[str, Any]],
     request_deadline_s: float = REQUEST_DEADLINE_S,
-) -> dict:
+) -> dict[str, Any]:
     """Try a live daemon (per ``lock_data``'s rendezvous fields) first, else
     run ``fallback`` immediately.
 

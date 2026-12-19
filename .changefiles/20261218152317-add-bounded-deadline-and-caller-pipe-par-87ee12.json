@@ -1,0 +1,9 @@
+{
+  "comment": "Add bounded deadline and caller-pipe/parent-exit watchdog for list --json --mux-details",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
