@@ -1,5 +1,5 @@
 {
-  "comment": "Raise venue claim/release subprocess timeout from 30s to 90s in session_manager.py and log release-claim stderr/exception diagnostics",
+  "comment": "Raise off-loop CodeSpace claim-release subprocess timeout from 30s to 90s (with 180s client end_session and shutdown watchdog grace) and log output-safe timeout duration / exit status",
   "changes": [
     {
       "plugin": "agent-bridge",

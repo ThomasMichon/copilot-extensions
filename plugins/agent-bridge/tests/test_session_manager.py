@@ -6809,8 +6809,8 @@ class TestReleaseCodespaceClaimHelper:
         assert run.call_args.args[0] == [
             "/provider/present", "release-claim", "cs", "--owner", "/wt/a",
         ]
-        assert run.call_args.kwargs["timeout"] == sm._CODESPACE_CLAIM_TIMEOUT_SECONDS
-        assert sm._CODESPACE_CLAIM_TIMEOUT_SECONDS == 90
+        assert run.call_args.kwargs["timeout"] == sm._CODESPACE_CLAIM_RELEASE_TIMEOUT_SECONDS
+        assert sm._CODESPACE_CLAIM_RELEASE_TIMEOUT_SECONDS == 90
         assert "AGENT_CODESPACES_DISABLE_CLAIM" not in run.call_args.kwargs["env"]
         assert "cwd" not in run.call_args.kwargs
 
@@ -6827,11 +6827,11 @@ class TestReleaseCodespaceClaimHelper:
 
         assert sm._claim_codespace("cs", owner, holder_ref="m/p/w") == ("ok", "")
         assert run.call_args.kwargs["cwd"] == owner
-        assert run.call_args.kwargs["timeout"] == sm._CODESPACE_CLAIM_TIMEOUT_SECONDS
+        assert run.call_args.kwargs["timeout"] == sm._VENUE_CLAIM_TIMEOUT_SECONDS == 30
 
         assert sm._release_codespace_claim("cs", owner) is True
         assert run.call_args.kwargs["cwd"] == owner
-        assert run.call_args.kwargs["timeout"] == sm._CODESPACE_CLAIM_TIMEOUT_SECONDS
+        assert run.call_args.kwargs["timeout"] == sm._CODESPACE_CLAIM_RELEASE_TIMEOUT_SECONDS == 90
 
     def test_container_claim_and_release_keep_30s_synchronous_cap(
         self, monkeypatch: pytest.MonkeyPatch,
@@ -6843,12 +6843,12 @@ class TestReleaseCodespaceClaimHelper:
         claim_run = Mock(return_value=SimpleNamespace(returncode=0, stdout="", stderr=""))
         monkeypatch.setattr(sm, "run_captured", claim_run)
         assert sm._claim_container("box-1", "/wt/a") == ("ok", "")
-        assert claim_run.call_args.kwargs["timeout"] == sm._CONTAINER_CLAIM_TIMEOUT_SECONDS == 30
+        assert claim_run.call_args.kwargs["timeout"] == sm._VENUE_CLAIM_TIMEOUT_SECONDS == 30
 
         rel_run = Mock(return_value=SimpleNamespace(returncode=0, stdout="", stderr=""))
         monkeypatch.setattr("agent_bridge.session_manager.subprocess.run", rel_run)
         assert sm._release_container_claim("box-1", "/wt/a") is True
-        assert rel_run.call_args.kwargs["timeout"] == sm._CONTAINER_CLAIM_TIMEOUT_SECONDS == 30
+        assert rel_run.call_args.kwargs["timeout"] == sm._VENUE_CLAIM_TIMEOUT_SECONDS == 30
 
     def test_release_logs_exit_code_and_timeout_duration_without_leaking_output(
         self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
@@ -6872,7 +6872,7 @@ class TestReleaseCodespaceClaimHelper:
         monkeypatch.setattr(
             sm, "run_captured",
             Mock(side_effect=subprocess.TimeoutExpired(
-                ["/secret-path/provider", "release-claim", "cs"], sm._CODESPACE_CLAIM_TIMEOUT_SECONDS,
+                ["/secret-path/provider", "release-claim", "cs"], sm._CODESPACE_CLAIM_RELEASE_TIMEOUT_SECONDS,
             )),
         )
         assert sm._release_codespace_claim("cs", "/wt/a") is False
