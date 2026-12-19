@@ -41,6 +41,10 @@ class CredentialRelayReadinessError(RuntimeError):
     """A required remote credential-relay listener could not be proven ready."""
 
 
+class CodespaceAccountCredentialError(RuntimeError):
+    """An explicitly bound CodeSpace GitHub account could not mint a token."""
+
+
 # OpenSSH reserves 255 for its own connection/transport failures. The relay
 # ping command never exits 255, so that status is an unknown result, not an
 # authoritative "relay is not serving" answer.
@@ -158,10 +162,20 @@ def ssh_config_from_endpoint(endpoint: dict[str, Any]) -> SSHConfig:
     )
 
 
+def _explicit_codespace_account(endpoint: dict[str, Any]) -> str | None:
+    raw = endpoint.get("gh_account")
+    return raw.strip() if isinstance(raw, str) and raw.strip() else None
+
+
 def with_cached_codespace_process_env(
     config: SSHConfig, endpoint: dict[str, Any],
 ) -> SSHConfig:
-    """Attach any already-cached CodeSpace-bound ``gh`` env to *config* without I/O."""
+    """Attach any already-cached CodeSpace-bound ``gh`` env to *config* without I/O.
+
+    Fails closed with :class:`CodespaceAccountCredentialError` when *endpoint*
+    explicitly binds a ``gh_account`` whose token has not been resolved, so an
+    SSH launch can never silently inherit an unrelated ambient ``gh`` account.
+    """
     if config.process_env is not None or endpoint.get("kind") != "codespace":
         return config
     name = endpoint.get("codespace")
@@ -169,16 +183,23 @@ def with_cached_codespace_process_env(
         return config
     from .codespace_transport import cached_codespace_gh_env
 
-    raw_account = endpoint.get("gh_account")
-    account = raw_account if isinstance(raw_account, str) and raw_account.strip() else None
+    account = _explicit_codespace_account(endpoint)
     gh_env = cached_codespace_gh_env(name, account=account)
     if gh_env is None:
+        if account is not None:
+            raise CodespaceAccountCredentialError(
+                f"Bound CodeSpace GitHub account '{account}' token is unavailable for {name}"
+            )
         return config
     return dataclasses.replace(config, process_env=gh_env)
 
 
 async def prewarm_codespace_endpoint_env(endpoint: dict[str, Any]) -> dict[str, str] | None:
-    """Resolve and cache the CodeSpace-bound ``gh`` env off the event loop."""
+    """Resolve and cache the CodeSpace-bound ``gh`` env off the event loop.
+
+    Raises :class:`CodespaceAccountCredentialError` when *endpoint* names an
+    explicit ``gh_account`` whose token cannot be minted.
+    """
     if endpoint.get("kind") != "codespace":
         return None
     name = endpoint.get("codespace")
@@ -186,15 +207,22 @@ async def prewarm_codespace_endpoint_env(endpoint: dict[str, Any]) -> dict[str, 
         return None
     from .codespace_transport import resolve_codespace_gh_env
 
-    raw_account = endpoint.get("gh_account")
-    account = raw_account if isinstance(raw_account, str) and raw_account.strip() else None
+    account = _explicit_codespace_account(endpoint)
     try:
         _acct, gh_env = await asyncio.to_thread(
             resolve_codespace_gh_env, name, account=account,
         )
-    except Exception:
+    except Exception as exc:
+        if account is not None:
+            raise CodespaceAccountCredentialError(
+                f"Could not mint GitHub token for bound CodeSpace account '{account}'"
+            ) from exc
         log.debug("CodeSpace gh env resolution failed for %s", name, exc_info=True)
         return None
+    if gh_env is None and account is not None:
+        raise CodespaceAccountCredentialError(
+            f"Could not mint GitHub token for bound CodeSpace account '{account}'"
+        )
     return gh_env
 
 
@@ -381,19 +409,21 @@ def endpoint_serving_probe_factory(
     ``fail_open=False`` failure as a value-free
     :class:`~ssh_manager.redaction.RedactedSSHConnectionError` with no chain.
     """
-    config = with_cached_codespace_process_env(ssh_config_from_endpoint(endpoint), endpoint)
+    # Capture the unpinned base config so every probe round-trip resolves
+    # through the TTL-aware helper and picks up rotated tokens dynamically.
+    base_config = ssh_config_from_endpoint(endpoint)
     redact = endpoint.get("kind") == "ssh"
 
     def _for_port(relay_port: int) -> Callable[[], Awaitable[bool]]:
         probe = build_relay_ping_probe_command(relay_port)
 
         async def _round_trip() -> bool:
-            probe_config = await enrich_endpoint_ssh_config(config, endpoint)
-            argv = build_remote_exec_args(
-                probe_config, wrap_login_shell(probe), connect_timeout=timeout,
-            )
             proc = None
             try:
+                probe_config = await enrich_endpoint_ssh_config(base_config, endpoint)
+                argv = build_remote_exec_args(
+                    probe_config, wrap_login_shell(probe), connect_timeout=timeout,
+                )
                 proc = await create_ssh_subprocess(
                     *argv,
                     config=probe_config,

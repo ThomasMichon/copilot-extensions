@@ -555,6 +555,9 @@ class DriverRemoteVenueTransport:
             if not missing_specs:
                 return
             try:
+                ensure_env = getattr(self._transport, "ensure_gh_env", None)
+                if callable(ensure_env):
+                    await ensure_env()
                 config = self._transport.ssh_config()
                 if self._relay_factory is not None:
                     new_relays = list(self._relay_factory(config, missing_specs))
@@ -808,6 +811,9 @@ class DriverRemoteVenueTransport:
     async def _open_forward(self, remote_port: int) -> TunnelHandle:
         """Open a pure ``-L`` local forward (decoupled from shared venue relays)."""
         try:
+            ensure_env = getattr(self._transport, "ensure_gh_env", None)
+            if callable(ensure_env):
+                await ensure_env()
             config = self._transport.ssh_config()
             if self._forward_factory is not None:
                 forward = self._forward_factory(config, remote_port)

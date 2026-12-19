@@ -214,3 +214,130 @@ def test_codespace_reconnect_gate_refreshes_shared_env_in_place(
 
     assert asyncio.run(_run_gate()) is True
     assert shared_env["GH_TOKEN"] == "tok-corp-rotated"
+
+
+def test_explicit_gh_account_refuses_reconnect_forward_probe_and_reap_when_mint_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if cmd[:3] == ["gh", "auth", "token"]:
+            return _cp(1, "", "not logged in")
+        raise AssertionError(f"must not fall back to ambient/discovery gh calls: {cmd!r}")
+
+    monkeypatch.setenv("GH_TOKEN", "tok-ambient-wrong")
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    # 1. Reconnect gate transport raises rather than querying under ambient credentials.
+    transport = cs_mod.CodeSpaceTransport("demo-cs-fail", "org/repo", gh_account="missing_user")
+    with pytest.raises(RuntimeError, match="configured account"):
+        asyncio.run(transport.reconnect_allowed())
+
+    ep = ep_mod.endpoint_from_ssh_config(
+        SSHConfig(host_alias="cs.demo-cs-fail", user="vscode", config_file="/tmp/fail.cfg"),
+        51000,
+        49555,
+        kind="codespace",
+        reverse_forwards=["9857:127.0.0.1:9857"],
+        extra={"codespace": "demo-cs-fail", "repo": "org/repo", "gh_account": "missing_user"},
+    )
+    # 2. Prewarm and forward/relay builders fail closed.
+    with pytest.raises(ep_mod.CodespaceAccountCredentialError):
+        asyncio.run(ep_mod.prewarm_codespace_endpoint_env(ep))
+    with pytest.raises(ep_mod.CodespaceAccountCredentialError):
+        ep_mod.forward_from_endpoint(ep)
+    with pytest.raises(ep_mod.CodespaceAccountCredentialError):
+        ep_mod.relay_forwards_from_endpoint(ep)
+
+    # 3. Far-side reap returns unconfirmed False without spawning ambient SSH.
+    async def no_ssh(*_a: Any, **_k: Any) -> Any:
+        raise AssertionError("must not spawn SSH when explicit gh_account mint fails")
+
+    monkeypatch.setattr(remote_reap, "create_ssh_subprocess", no_ssh)
+    monkeypatch.setattr(ep_mod, "create_ssh_subprocess", no_ssh)
+    rec = SimpleNamespace(
+        session_id="sess-fail",
+        nonce="nonce-fail",
+        state_file="/tmp/agent-bridge/sess-fail.state",
+        boundary="codespace",
+        host_pid=101,
+        child_pid=102,
+    )
+    assert asyncio.run(remote_reap.reap_far_side_host(rec, ep)) is False
+
+    # 4. Serving probe refuses ambient SSH (raises under fail_open=False, returns True under fail_open=True).
+    strict_probe = ep_mod.endpoint_serving_probe_factory(ep, fail_open=False)(9857)
+    lenient_probe = ep_mod.endpoint_serving_probe_factory(ep, fail_open=True)(9857)
+
+    async def _run_strict() -> bool:
+        return await strict_probe()
+
+    async def _run_lenient() -> bool:
+        return await lenient_probe()
+
+    with pytest.raises(ep_mod.CodespaceAccountCredentialError):
+        asyncio.run(_run_strict())
+    assert asyncio.run(_run_lenient()) is True
+
+
+def test_same_reconnect_gate_and_probe_factory_pick_up_rotated_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    active_token = ["tok-corp-v1"]
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        env = dict(kwargs.get("env") or {})
+        if cmd[:3] == ["gh", "auth", "token"]:
+            return _cp(0, active_token[0] + "\n", "")
+        if cmd[:2] == ["gh", "api"] and "/user/codespaces/demo-cs-rot" in cmd[2]:
+            if env.get("GH_TOKEN") == active_token[0]:
+                return _cp(
+                    0,
+                    json.dumps({"name": "demo-cs-rot", "state": "Available", "owner": "corp_user"}),
+                )
+            return _cp(1, "", "gh: Unauthorized (HTTP 401)")
+        raise AssertionError(f"unexpected subprocess command: {cmd!r}")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    shared_env: dict[str, str] = {"GH_TOKEN": "tok-stale", "PATH": "/usr/bin"}
+    ep = ep_mod.endpoint_from_ssh_config(
+        SSHConfig(host_alias="cs.demo-cs-rot", user="vscode", config_file="/tmp/rot.cfg"),
+        51000,
+        49555,
+        kind="codespace",
+        reverse_forwards=["9857:127.0.0.1:9857"],
+        extra={"codespace": "demo-cs-rot", "repo": "org/repo", "gh_account": "corp_user"},
+    )
+    gate = ep_mod.codespace_reconnect_gate(ep, shared_env=shared_env)
+    assert gate is not None
+
+    seen_probe_tokens: list[str] = []
+
+    class _OkProbeProc:
+        returncode = 0
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            return b"OK\n", b""
+
+    async def fake_probe_ssh(*_a: Any, config: SSHConfig, **_k: Any) -> _OkProbeProc:
+        assert config.process_env is not None
+        seen_probe_tokens.append(str(config.process_env["GH_TOKEN"]))
+        return _OkProbeProc()
+
+    monkeypatch.setattr(ep_mod, "create_ssh_subprocess", fake_probe_ssh)
+    probe = ep_mod.endpoint_serving_probe_factory(ep, fail_open=False)(9857)
+
+    async def _run_cycle() -> None:
+        assert await gate() is True
+        assert shared_env["GH_TOKEN"] == "tok-corp-v1"
+        assert await probe() is True
+
+        # Rotate token mid-TTL: old token now gets HTTP 401, gh auth token returns v2.
+        active_token[0] = "tok-corp-v2"
+        assert await gate() is True
+        assert shared_env["GH_TOKEN"] == "tok-corp-v2"
+        # Probe factory resolves dynamically from refreshed cache without stale snapshot.
+        assert await probe() is True
+
+    asyncio.run(_run_cycle())
+    assert seen_probe_tokens == ["tok-corp-v1", "tok-corp-v2"]

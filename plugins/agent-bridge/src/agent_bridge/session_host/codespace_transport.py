@@ -196,6 +196,7 @@ class CodeSpaceTransport:
         self._name = codespace_name
         self._repo = repo
         self._gh_account: str | None = (gh_account or "").strip() or None
+        self._gh_env_expires_at: float = 0.0
         self._relay_port = relay_port
         self._source = source or CodespaceConfigSource(codespace_name)
         self._manager = manager or ConnectionManager()
@@ -207,10 +208,14 @@ class CodeSpaceTransport:
         """The CodeSpace this transport drives."""
         return self._name
 
+    async def ensure_gh_env(self) -> None:
+        """Resolve and pin the owning ``gh`` account off the event loop when unset."""
+        if isinstance(self._source, CodespaceConfigSource) and self._source.gh_env is None:
+            await asyncio.to_thread(self._read_state)
+
     async def _ensure(self) -> None:
         if not self._connected:
-            if isinstance(self._source, CodespaceConfigSource) and self._source.gh_env is None:
-                await asyncio.to_thread(self._read_state)
+            await self.ensure_gh_env()
             await self._manager.ensure_connected(self._name, self._source, [])
             self._connected = True
 
@@ -349,19 +354,43 @@ class CodeSpaceTransport:
             return str(data["state"]), owner
 
         pinned_env = getattr(self._source, "_gh_env", None)
-        if pinned_env is None and self._gh_account:
+        explicit_account = self._gh_account
+        refreshed_this_call = False
+        if explicit_account and (pinned_env is None or time.monotonic() >= self._gh_env_expires_at):
             minted = _mint_gh_account_env(
-                self._gh_account, timeout=max(1.0, deadline - time.monotonic()),
+                explicit_account, timeout=max(1.0, deadline - time.monotonic()),
             )
-            if minted is not None:
-                pinned_env = minted
-                self._source = CodespaceConfigSource(
-                    self._name,
-                    config_dir=getattr(self._source, "_config_dir", None),
-                    gh_env=minted,
+            if minted is None:
+                raise RuntimeError(
+                    "The configured account could not mint a GitHub token for CodeSpace availability"
                 )
+            pinned_env = minted
+            refreshed_this_call = True
+            self._source = CodespaceConfigSource(
+                self._name,
+                config_dir=getattr(self._source, "_config_dir", None),
+                gh_env=minted,
+            )
+            self._gh_env_expires_at = time.monotonic() + _CODESPACE_GH_ENV_TTL
         env = dict(pinned_env if pinned_env is not None else os.environ)
         found = query(env)
+        if found is None and pinned_env is not None and explicit_account and not refreshed_this_call:
+            # Bounded single retry when a still-cached token was revoked or rotated early.
+            minted = _mint_gh_account_env(
+                explicit_account, timeout=max(1.0, deadline - time.monotonic()),
+            )
+            if minted is None:
+                raise RuntimeError(
+                    "The configured account could not mint a GitHub token for CodeSpace availability"
+                )
+            pinned_env = minted
+            self._source = CodespaceConfigSource(
+                self._name,
+                config_dir=getattr(self._source, "_config_dir", None),
+                gh_env=minted,
+            )
+            self._gh_env_expires_at = time.monotonic() + _CODESPACE_GH_ENV_TTL
+            found = query(dict(minted))
         if found is not None:
             state, owner = found
             if owner and not self._gh_account:
@@ -376,11 +405,14 @@ class CodeSpaceTransport:
                         config_dir=getattr(self._source, "_config_dir", None),
                         gh_env=minted,
                     )
+                    self._gh_env_expires_at = time.monotonic() + _CODESPACE_GH_ENV_TTL
                     _store_cached_codespace_gh_env(self._name, self._gh_account, minted)
             elif pinned_env is not None:
+                if self._gh_env_expires_at <= 0.0:
+                    self._gh_env_expires_at = time.monotonic() + _CODESPACE_GH_ENV_TTL
                 _store_cached_codespace_gh_env(self._name, self._gh_account, pinned_env)
             return state
-        if pinned_env is not None:
+        if pinned_env is not None or explicit_account:
             raise RuntimeError("The configured account could not verify CodeSpace availability")
 
         # A denied lookup is not evidence that the target is stopped. Inspect
@@ -409,6 +441,7 @@ class CodeSpaceTransport:
                     config_dir=getattr(self._source, "_config_dir", None),
                     gh_env=account_env,
                 )
+                self._gh_env_expires_at = time.monotonic() + _CODESPACE_GH_ENV_TTL
                 _store_cached_codespace_gh_env(self._name, self._gh_account, account_env)
                 return state
         raise RuntimeError("No authenticated GitHub account could verify CodeSpace availability")
@@ -439,11 +472,6 @@ class CodeSpaceTransport:
             )
 
     def ssh_config(self) -> SSHConfig:
-        if isinstance(self._source, CodespaceConfigSource) and self._source.gh_env is None:
-            try:
-                self._read_state()
-            except Exception:
-                pass
         return self._source.get_ssh_config()
 
     def endpoint_extra(self) -> dict[str, Any]:
