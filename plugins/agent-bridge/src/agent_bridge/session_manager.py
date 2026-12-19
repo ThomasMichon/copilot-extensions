@@ -334,18 +334,16 @@ def _codespace_claim_key(target: "SpawnTarget") -> tuple[str, str] | None:
     return name, owner
 
 
+_VENUE_CLAIM_TIMEOUT_SECONDS = 90
+
+
 def _run_venue_claim(
     command: list[str], *, target_name: str, kind: str, cwd: str | None = None,
 ) -> tuple[str, str]:
     """Shell a claim-provider CLI's conflict-check command and interpret its
-    busy/coordination-rejected/ok exit code.
-
-    Shared by the CodeSpace and container claim seams (#897 /
-    codespace-venue-pool Phase 2b parity) so the subprocess-and-exit-code
-    plumbing lives in one place rather than being copy-pasted per venue kind.
-    """
+    busy/coordination-rejected/ok exit code."""
     try:
-        result = run_captured(command, timeout=30, cwd=cwd) if cwd is not None else run_captured(command, timeout=30)
+        result = run_captured(command, timeout=_VENUE_CLAIM_TIMEOUT_SECONDS, cwd=cwd) if cwd is not None else run_captured(command, timeout=_VENUE_CLAIM_TIMEOUT_SECONDS)
     except Exception as exc:
         log.info("%s claim skipped for %s: %s", kind, target_name, exc)
         return "ok", ""
@@ -418,12 +416,13 @@ def _release_codespace_claim(codespace_name: str, owner: str) -> bool:
     try:
         release_env = {k: v for k, v in os.environ.items() if k.upper() != "AGENT_CODESPACES_DISABLE_CLAIM"}
         argv = [*command, "release-claim", codespace_name, "--owner", owner]
-        result = run_captured(argv, timeout=30, env=release_env, cwd=owner) if os.path.isdir(owner) else run_captured(argv, timeout=30, env=release_env)
+        result = run_captured(argv, timeout=_VENUE_CLAIM_TIMEOUT_SECONDS, env=release_env, cwd=owner) if os.path.isdir(owner) else run_captured(argv, timeout=_VENUE_CLAIM_TIMEOUT_SECONDS, env=release_env)
     except Exception as exc:
-        log.warning("CodeSpace claim release failed (%s)", type(exc).__name__)
+        log.warning("CodeSpace claim release failed (%s): %s", type(exc).__name__, exc)
         return False
     if result.returncode:
-        log.warning("CodeSpace claim release exited %s", result.returncode)
+        detail = (getattr(result, "stderr", "") or getattr(result, "stdout", "") or "").strip()[:240]
+        log.warning("CodeSpace claim release exited %s%s", result.returncode, f": {detail}" if detail else "")
     return result.returncode == 0
 
 
@@ -494,13 +493,13 @@ def _release_container_claim(container_name: str, owner: str) -> bool:
     if not binstub:
         return False
     try:
-        result = subprocess.run(
-            [binstub, "release", container_name],
-            capture_output=True, text=True, timeout=30,
-            creationflags=no_window_flags(),
-        )
-    except Exception:
+        result = subprocess.run([binstub, "release", container_name], capture_output=True, text=True, timeout=_VENUE_CLAIM_TIMEOUT_SECONDS, creationflags=no_window_flags())
+    except Exception as exc:
+        log.warning("Container claim release failed (%s): %s", type(exc).__name__, exc)
         return False
+    if result.returncode:
+        detail = (getattr(result, "stderr", "") or getattr(result, "stdout", "") or "").strip()[:240]
+        log.warning("Container claim release exited %s%s", result.returncode, f": {detail}" if detail else "")
     return result.returncode == 0
 
 

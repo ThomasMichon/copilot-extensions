@@ -6809,7 +6809,8 @@ class TestReleaseCodespaceClaimHelper:
         assert run.call_args.args[0] == [
             "/provider/present", "release-claim", "cs", "--owner", "/wt/a",
         ]
-        assert run.call_args.kwargs["timeout"] == 30
+        assert run.call_args.kwargs["timeout"] == sm._VENUE_CLAIM_TIMEOUT_SECONDS
+        assert sm._VENUE_CLAIM_TIMEOUT_SECONDS >= 90
         assert "AGENT_CODESPACES_DISABLE_CLAIM" not in run.call_args.kwargs["env"]
         assert "cwd" not in run.call_args.kwargs
 
@@ -6826,9 +6827,35 @@ class TestReleaseCodespaceClaimHelper:
 
         assert sm._claim_codespace("cs", owner, holder_ref="m/p/w") == ("ok", "")
         assert run.call_args.kwargs["cwd"] == owner
+        assert run.call_args.kwargs["timeout"] == sm._VENUE_CLAIM_TIMEOUT_SECONDS
 
         assert sm._release_codespace_claim("cs", owner) is True
         assert run.call_args.kwargs["cwd"] == owner
+        assert run.call_args.kwargs["timeout"] == sm._VENUE_CLAIM_TIMEOUT_SECONDS
+
+    def test_release_logs_stderr_and_timeout_diagnostics(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        import subprocess
+        from agent_bridge import session_manager as sm
+
+        monkeypatch.setattr(sm, "_codespace_provider_command", lambda: ["/provider/present"])
+        caplog.set_level("WARNING", logger="agent_bridge.session_manager")
+
+        monkeypatch.setattr(
+            sm, "run_captured",
+            Mock(return_value=SimpleNamespace(returncode=1, stdout="", stderr="shared return unconfirmed")),
+        )
+        assert sm._release_codespace_claim("cs", "/wt/a") is False
+        assert "shared return unconfirmed" in caplog.text
+
+        caplog.clear()
+        monkeypatch.setattr(
+            sm, "run_captured",
+            Mock(side_effect=subprocess.TimeoutExpired(["release-claim"], sm._VENUE_CLAIM_TIMEOUT_SECONDS)),
+        )
+        assert sm._release_codespace_claim("cs", "/wt/a") is False
+        assert "TimeoutExpired" in caplog.text
 
 
 class TestCodespaceClaimKey:
