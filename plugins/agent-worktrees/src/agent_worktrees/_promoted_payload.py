@@ -838,33 +838,18 @@ print(json.dumps({"runtime_source": obs.document(), "runtime_version": obs.runti
     return result_pair
 
 
-def local_checkout_plugin_dir(
-    name: str, repo_dir: Path | None = None
-) -> Path | None:
-    """Resolve ``name`` from the checkout's configured local directory marketplace catalog."""
-    context = repo_dir if repo_dir is not None else effective_repo_context()
-    if context is None:
-        return None
-    try:
-        from plugin_resolve import load_marketplace, plugin_dir as resolve_plugin_dir
-
-        local_mp = local_marketplace_path(
-            PROMOTED_MARKETPLACE_NAME, read_repo_settings(context), repo_dir=context,
-        )
-        if local_mp is None:
-            return None
-        marketplace = load_marketplace(local_mp)
-        if marketplace is None:
-            return None
-        return resolve_plugin_dir(marketplace, name)
-    except (ImportError, OSError, ValueError):
-        return None
+from ._live_directory_payload import (
+    local_checkout_marketplace_plugin_dir as local_checkout_marketplace_plugin_dir,
+    local_checkout_plugin_dir as local_checkout_plugin_dir,
+    lookup_live_directory_plugin as lookup_live_directory_plugin,
+    resolve_non_override_payload_dir as resolve_non_override_payload_dir,
+)
 
 
 def effective_core_payload_dir(
     name: str, *, repo_dir: Path | None = None
 ) -> Path | None:
-    """Resolve core plugin payload from active promoted scope, installed-plugins, or local checkout."""
+    """Resolve core plugin payload from active promoted scope, live directory marketplace, or installed-plugins."""
     from . import reconcile
 
     with promoted_marketplace_scope(
@@ -874,21 +859,24 @@ def effective_core_payload_dir(
     ) as active_override:
         if active_override is not None and not namespaced_cell_active(name):
             return active_override.plugin_dir(name)
-        installed = reconcile.core_installed_payload_dir(name)
-        if installed is not None:
-            return installed
-        return local_checkout_plugin_dir(name, repo_dir)
+        _, pdir = resolve_non_override_payload_dir(name, repo_dir)
+        return pdir
 
 
 def find_installed_worktrees_plugin_dir(
     *, home: Path, copilot_home: Path, marketplace: str
 ) -> Path | None:
-    """Locate the agent-worktrees plugin (active promoted scope, Copilot CLI install tree, or local checkout)."""
+    """Locate the agent-worktrees plugin (active promoted scope, live directory marketplace, or install tree)."""
     active, promoted = scoped_promoted_plugin_dir(
         "agent-worktrees", home=home, copilot_home=copilot_home,
     )
     if active and not namespaced_cell_active("agent-worktrees"):
         return promoted
+    live_active, live_pdir = local_checkout_marketplace_plugin_dir(
+        "agent-worktrees", home=home, copilot_home=copilot_home,
+    )
+    if live_active and not namespaced_cell_active("agent-worktrees"):
+        return live_pdir
     plugins_root = copilot_home / "installed-plugins"
     candidate = plugins_root / marketplace / "agent-worktrees"
     if candidate.is_dir() and (candidate / "plugin.json").exists():
@@ -906,7 +894,7 @@ def find_installed_worktrees_plugin_dir(
                     return pj.parent
             except (OSError, UnicodeError, ValueError):
                 continue
-    return local_checkout_plugin_dir("agent-worktrees")
+    return None
 
 
 def effective_repo_context() -> Path | None:
