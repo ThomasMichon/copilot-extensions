@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from fleet_manager.__main__ import main
 from fleet_manager.planning import PlanError
@@ -57,6 +58,7 @@ def test_render_and_write_worker_periphery_units_and_cli(
         "komodo-core-tunnel.service",
         "komodo-periphery.container",
         "controller-authorized-keys.line",
+        "controller-sshd-local-forward.conf",
     }
     tunnel = units["komodo-core-tunnel.service"]
     assert "-L 127.0.0.1:9121:127.0.0.1:9121 operator@10.201.33.121" in tunnel
@@ -74,9 +76,10 @@ def test_render_and_write_worker_periphery_units_and_cli(
 
     auth_line = units["controller-authorized-keys.line"]
     assert auth_line.startswith(
-        'restrict,port-forwarding,permitlisten="none",'
-        'permitopen="127.0.0.1:9121",command="/bin/false" ssh-ed25519 '
+        'restrict,port-forwarding,permitopen="127.0.0.1:9121",command="/bin/false" ssh-ed25519 '
     )
+    assert "permitlisten" not in auth_line
+    assert "AllowTcpForwarding local" in units["controller-sshd-local-forward.conf"]
 
     written = write_worker_periphery_units(
         spec,
@@ -146,15 +149,36 @@ def test_worker_periphery_fail_closed_preconditions() -> None:
 
 
 def test_enroll_komodo_server_spki_pem_base64_dry_run_and_limit_zero() -> None:
-    ed_pub = Ed25519PrivateKey.generate().public_key()
-    pem_pub = ed_pub.public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo).decode("ascii")
+    x25519_pub = X25519PrivateKey.generate().public_key()
+    pem_pub = x25519_pub.public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo).decode("ascii")
     b64_pub = base64.b64encode(
-        ed_pub.public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
+        x25519_pub.public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
     ).decode("ascii")
     assert normalize_periphery_public_key(pem_pub) == b64_pub
     assert normalize_periphery_public_key(b64_pub) == b64_pub
+    # Wrong algorithm (Ed25519 instead of Komodo 2.3.4 X25519) is rejected
+    ed_pem = (
+        Ed25519PrivateKey.generate()
+        .public_key()
+        .public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo)
+        .decode("ascii")
+    )
+    with pytest.raises(PlanError, match="X25519"):
+        normalize_periphery_public_key(ed_pem)
     with pytest.raises(PlanError, match="public identity"):
         normalize_periphery_public_key("not-a-valid-spki-key-at-all")
+
+    # Non-positive max_polls rejected before any HTTP call
+    with pytest.raises(PlanError, match="max_polls"):
+        enroll_komodo_server(
+            komodo_url="http://127.0.0.1:9121",
+            server_name="worker-cde-2",
+            periphery_public_key=pem_pub,
+            admin_username="admin",
+            admin_password="secret",
+            max_polls=0,
+            http_post=lambda _p, _b, _j: (_ for _ in ()).throw(AssertionError("should not call HTTP")),
+        )
 
     calls: list[tuple[str, dict[str, Any]]] = []
     servers: dict[str, str] = {}

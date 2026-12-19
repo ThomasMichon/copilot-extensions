@@ -114,12 +114,32 @@ def _validate_ssh_public_key(key_line: str) -> str:
 
 
 def render_authorized_keys_entry(ssh_public_key: str, *, remote_core_port: int) -> str:
-    """Render a least-privilege tunnel-only controller ``authorized_keys`` entry."""
+    """Render a valid OpenSSH tunnel-only ``authorized_keys`` entry.
+
+    Pair with controller ``sshd_config`` ``AllowTcpForwarding local`` (rendered
+    as ``controller-sshd-local-forward.conf``) to forbid remote ``-R`` listeners.
+    """
     integer(remote_core_port, "remote_core_port", minimum=1024, maximum=65535)
     clean_key = _validate_ssh_public_key(ssh_public_key)
     return (
-        f'restrict,port-forwarding,permitlisten="none",'
-        f'permitopen="127.0.0.1:{remote_core_port}",command="/bin/false" {clean_key}\n'
+        f'restrict,port-forwarding,permitopen="127.0.0.1:{remote_core_port}",'
+        f'command="/bin/false" {clean_key}\n'
+    )
+
+
+def render_controller_sshd_local_forward_policy(controller_ssh_user: str) -> str:
+    """Render a scoped controller ``sshd_config.d`` snippet permitting local forwarding only."""
+    if not isinstance(controller_ssh_user, str) or not _POSIX_USER_RE.fullmatch(
+        controller_ssh_user
+    ):
+        raise PlanError("controller_ssh_user must be a valid POSIX username")
+    return "\n".join(
+        [
+            "# Managed by fleet-manager render-worker-periphery; install in /etc/ssh/sshd_config.d/",
+            f"Match User {controller_ssh_user}",
+            "    AllowTcpForwarding local",
+            "",
+        ]
     )
 
 
@@ -255,6 +275,9 @@ def render_worker_periphery_units(spec: WorkerPeripherySpec) -> dict[str, str]:
         result["controller-authorized-keys.line"] = render_authorized_keys_entry(
             spec.ssh_public_key, remote_core_port=spec.remote_core_port
         )
+        result["controller-sshd-local-forward.conf"] = (
+            render_controller_sshd_local_forward_policy(spec.controller_ssh_user)
+        )
     return result
 
 
@@ -364,12 +387,18 @@ def _default_komodo_post(
 
 
 def normalize_periphery_public_key(value: str) -> str:
-    """Parse and normalize a real Komodo SPKI public key (PEM or base64 DER)."""
+    """Parse and normalize a Komodo 2.3.4 X25519 SPKI public key (PEM or base64 DER)."""
     try:
+        from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PublicKey
+        from cryptography.hazmat.primitives.serialization import load_der_public_key
+
         from .komodo_identity import public_identity
     except ImportError as exc:
         raise PlanError("enroll-komodo-server requires the cryptography package") from exc
     der = public_identity(value)
+    key = load_der_public_key(der)
+    if not isinstance(key, X25519PublicKey):
+        raise PlanError("Komodo Periphery public key must be an X25519 SPKI key")
     return base64.b64encode(der).decode("ascii")
 
 
@@ -397,6 +426,8 @@ def enroll_komodo_server(
     clean_pubkey = normalize_periphery_public_key(periphery_public_key)
     if region is not None:
         identifier(region, "region")
+    if wait_ok:
+        integer(max_polls, "max_polls", minimum=1, maximum=3600)
 
     reader = _read_podman_secret if secret_reader is None else secret_reader
     username = admin_username if admin_username is not None else reader(admin_username_secret)

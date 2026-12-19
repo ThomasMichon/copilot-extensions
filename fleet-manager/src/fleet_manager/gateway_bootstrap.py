@@ -225,6 +225,10 @@ def _generate_pki(
         .not_valid_after(not_after)
         .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
         .add_extension(
+            x509.SubjectKeyIdentifier.from_public_key(ca_key.public_key()),
+            critical=False,
+        )
+        .add_extension(
             x509.KeyUsage(
                 digital_signature=True,
                 content_commitment=False,
@@ -256,6 +260,14 @@ def _generate_pki(
         .not_valid_before(not_before)
         .not_valid_after(not_after)
         .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+        .add_extension(
+            x509.SubjectKeyIdentifier.from_public_key(server_key.public_key()),
+            critical=False,
+        )
+        .add_extension(
+            x509.AuthorityKeyIdentifier.from_issuer_public_key(ca_key.public_key()),
+            critical=False,
+        )
         .add_extension(x509.SubjectAlternativeName(san_entries), critical=False)
         .add_extension(
             x509.KeyUsage(
@@ -624,14 +636,38 @@ def init_gateway_bundle(
             if hasattr(os, "chmod") and os.name != "nt":
                 os.chmod(directory, 0o700)
 
-        _write_private_file(tls_dir / "gateway-ca.key", ca_key_pem, mode=0o600)
-        _write_private_file(tls_dir / "gateway-ca.pem", ca_cert_pem, mode=0o644)
-        _write_private_file(tls_dir / "server-key.pem", server_key_pem, mode=0o600)
-        _write_private_file(tls_dir / "server-cert.pem", server_cert_pem, mode=0o644)
-        for principal, pem in key_pems.items():
-            _write_private_file(keys_dir / f"{principal}.pem", pem, mode=0o600)
-        _write_private_file(config_dir / "listener.json", listener_bytes, mode=0o600)
-        _write_private_file(config_dir / "policy.json", policy_bytes, mode=0o600)
+        planned_writes: list[tuple[Path, bytes, int]] = [
+            (tls_dir / "gateway-ca.key", ca_key_pem, 0o600),
+            (tls_dir / "gateway-ca.pem", ca_cert_pem, 0o644),
+            (tls_dir / "server-key.pem", server_key_pem, 0o600),
+            (tls_dir / "server-cert.pem", server_cert_pem, 0o644),
+            *((keys_dir / f"{principal}.pem", pem, 0o600) for principal, pem in key_pems.items()),
+            (config_dir / "listener.json", listener_bytes, 0o600),
+            (config_dir / "policy.json", policy_bytes, 0o600),
+        ]
+        backups: dict[Path, tuple[bytes, int] | None] = {}
+        for target, _, mode in planned_writes:
+            if target.is_file():
+                backups[target] = (target.read_bytes(), mode)
+            else:
+                backups[target] = None
+        written_paths: list[Path] = []
+        try:
+            for target, payload, mode in planned_writes:
+                _write_private_file(target, payload, mode=mode)
+                written_paths.append(target)
+        except BaseException:
+            for target in reversed(written_paths):
+                prev = backups.get(target)
+                if prev is None:
+                    target.unlink(missing_ok=True)
+                else:
+                    prev_bytes, prev_mode = prev
+                    try:
+                        _write_private_file(target, prev_bytes, mode=prev_mode)
+                    except PlanError:
+                        pass
+            raise
 
     return {
         "schema": GATEWAY_BOOTSTRAP_SCHEMA,

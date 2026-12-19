@@ -50,8 +50,12 @@ def test_init_gateway_bundle_generates_valid_pki_listener_and_policy_v4(tmp_path
         "fleet-vault",
     }
 
-    # Verify SANs on generated server cert
+    # Verify SANs, SKI, and AKI on generated CA and server cert (strict Python 3.13+ TLS)
+    ca_cert = x509.load_pem_x509_certificate((bundle_dir / "tls" / "gateway-ca.pem").read_bytes())
+    ca_ski = ca_cert.extensions.get_extension_for_class(x509.SubjectKeyIdentifier).value
     cert = x509.load_pem_x509_certificate((bundle_dir / "tls" / "server-cert.pem").read_bytes())
+    server_aki = cert.extensions.get_extension_for_class(x509.AuthorityKeyIdentifier).value
+    assert server_aki.key_identifier == ca_ski.digest
     san = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
     dns_names = set(san.get_values_for_type(x509.DNSName))
     assert {"fleet-gateway", "localhost", "ctrl.internal.example"} <= dns_names
@@ -138,6 +142,36 @@ def test_init_gateway_bundle_generates_valid_pki_listener_and_policy_v4(tmp_path
             now_epoch=now + 100,
         )
     assert (bundle_dir / "tls" / "gateway-ca.pem").read_bytes() == old_ca
+
+    # Mid-publication failure on --force restores all incumbent files consistently
+    import fleet_manager.gateway_bootstrap as gw_mod
+
+    orig_write = gw_mod._write_private_file
+    incumbent_key = (bundle_dir / "tls" / "server-key.pem").read_bytes()
+    incumbent_cert = (bundle_dir / "tls" / "server-cert.pem").read_bytes()
+    write_calls = {"n": 0}
+
+    def flaky_write(path: Path, data: bytes, *, mode: int = 0o600) -> None:
+        if path.parent.parent == bundle_dir:
+            write_calls["n"] += 1
+            if write_calls["n"] == 4:
+                raise PlanError("injected mid-publication disk failure")
+        orig_write(path, data, mode=mode)
+
+    gw_mod._write_private_file = flaky_write
+    try:
+        with pytest.raises(PlanError, match="injected mid-publication"):
+            init_gateway_bundle(
+                output_dir=bundle_dir,
+                fleet="harness-fleet",
+                gateway="ctrl-gateway",
+                force=True,
+                now_epoch=now + 100,
+            )
+    finally:
+        gw_mod._write_private_file = orig_write
+    assert (bundle_dir / "tls" / "server-key.pem").read_bytes() == incumbent_key
+    assert (bundle_dir / "tls" / "server-cert.pem").read_bytes() == incumbent_cert
 
     # Auto-advancing revision succeeds and live ServiceAuthority.reload() accepts it!
     refreshed = init_gateway_bundle(
