@@ -1868,37 +1868,43 @@ async def _stage_plugins(
     """
     if not sources:
         return []
-    from .plugin_staging import build_stage_command, dest_dir, host_payload_dir
+    from .plugin_staging import (
+        build_stage_command,
+        dest_dir,
+        host_payload_dir,
+        promoted_override_batch,
+    )
 
     dirs: list[str] = []
-    for source in sources:
-        payload = host_payload_dir(source, repo_roots=repo_roots)
-        if payload is None:
-            log.warning(
-                "Skipping plugin stage for %s: no host payload in a repo-local "
-                "marketplace or ~/.copilot/installed-plugins",
-                source,
-            )
-            continue
-        dest = dest_dir(source)
-        try:
-            command, payload_b64 = build_stage_command(payload, dest)
-            result = await exec_with_retry(
-                manager, name, command, timeout=60.0, input_bytes=payload_b64
-            )
-            if result.exit_code == 0:
-                dirs.append(dest)
-                log.info("Staged plugin %s -> %s on %s", source, dest, name)
-            else:
+    with promoted_override_batch():
+        for source in sources:
+            payload = host_payload_dir(source, repo_roots=repo_roots)
+            if payload is None:
                 log.warning(
-                    "Staging %s on %s exited %s (venue will run WITHOUT it): %s",
-                    source, name, result.exit_code, result.stderr.strip(),
+                    "Skipping plugin stage for %s: no host payload in a repo-local "
+                    "marketplace or ~/.copilot/installed-plugins",
+                    source,
                 )
-        except Exception as exc:
-            log.warning(
-                "Staging %s on %s failed (venue will run WITHOUT it): %s",
-                source, name, exc,
-            )
+                continue
+            dest = dest_dir(source)
+            try:
+                command, payload_b64 = build_stage_command(payload, dest)
+                result = await exec_with_retry(
+                    manager, name, command, timeout=60.0, input_bytes=payload_b64
+                )
+                if result.exit_code == 0:
+                    dirs.append(dest)
+                    log.info("Staged plugin %s -> %s on %s", source, dest, name)
+                else:
+                    log.warning(
+                        "Staging %s on %s exited %s (venue will run WITHOUT it): %s",
+                        source, name, result.exit_code, result.stderr.strip(),
+                    )
+            except Exception as exc:
+                log.warning(
+                    "Staging %s on %s failed (venue will run WITHOUT it): %s",
+                    source, name, exc,
+                )
     return dirs
 
 
