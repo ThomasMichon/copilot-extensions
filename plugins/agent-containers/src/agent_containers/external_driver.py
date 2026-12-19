@@ -31,7 +31,7 @@ from dataclasses import dataclass
 from fnmatch import fnmatch
 from pathlib import Path
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
     from .lifecycle import DockerContainerInfo
@@ -77,6 +77,11 @@ _TIMEOUTS = {
     "provision": 3600.0,
     "copy-in": 600.0,
 }
+
+
+def is_member_ready(info: object) -> bool:
+    """False for a member snapshot its driver reported not ready (it needs ``start``)."""
+    return bool(getattr(info, "ready", True))
 
 
 @dataclass(frozen=True)
@@ -227,12 +232,13 @@ class ExternalDriver(RuntimeDriver):
         }
 
     def call(self, verb: str, payload: dict[str, Any] | None = None, *,
-             timeout: float | None = None) -> dict[str, Any]:
+             timeout: float | None = None, allow_breakaway: bool = False) -> dict[str, Any]:
         """Run one non-interactive verb and return its validated response."""
         request = json.dumps(self._request(payload or {}))
         limit = timeout if timeout is not None else _TIMEOUTS.get(verb, 120.0)
         try:
-            done = self._run([*self.spec.command, verb, "--json"], request, limit)
+            done = self._run([*self.spec.command, verb, "--json"], request, limit,
+                             allow_breakaway=allow_breakaway)
         except OSError as exc:  # missing, not executable, ENOEXEC, ...
             raise DriverError(self.name, verb, "runtime_unavailable",
                               f"cannot launch {self.spec.command[0]}: {exc}") from None
@@ -270,12 +276,25 @@ class ExternalDriver(RuntimeDriver):
             )
         return response
 
-    def _run(self, argv: list[str], request: str, limit: float) -> subprocess.CompletedProcess[str]:
+    def _run(self, argv: list[str], request: str, limit: float, *,
+             allow_breakaway: bool = False) -> subprocess.CompletedProcess[str]:
         """Run one protocol call as an owned process tree.
 
         On timeout the driver and every descendant it spawned are retired and
         output draining is bounded, so a call never outlives its deadline.
+        ``allow_breakaway`` lets host daemons the driver explicitly detaches
+        (Windows ``CREATE_BREAKAWAY_FROM_JOB``) outlive the call, as
+        ``run_installation_owned`` does; ordinary descendants stay owned.
         """
+        if allow_breakaway:
+            from agent_procutil import contained_test_mode
+            from agent_procutil._caller_owned import run
+
+            return cast(subprocess.CompletedProcess[str], run(
+                argv, timeout=limit, max_stdout_bytes=_MAX_STDOUT,
+                max_stderr_bytes=_MAX_STDERR, input_text=request, capture=True,
+                allow_daemon_breakaway=not contained_test_mode(),
+            ))
         from agent_procutil.owned_process import run_caller_owned
 
         return run_caller_owned(
@@ -284,7 +303,7 @@ class ExternalDriver(RuntimeDriver):
         )
 
     def _member(self, payload: object, *, expected: str | None = None) -> DockerContainerInfo:
-        from .lifecycle import DockerContainerInfo
+        from .lifecycle import STARTABLE_STATES, DockerContainerInfo
 
         if not isinstance(payload, dict):
             raise ValueError("member must be an object")
@@ -309,18 +328,23 @@ class ExternalDriver(RuntimeDriver):
             DRIVER_LABEL: self.name,
         }
         repo = payload.get("repo")
+        status = str(payload.get("status") or state)
+        ready = payload.get("ready")
+        if not isinstance(ready, bool):
+            ready = status.strip().lower() not in STARTABLE_STATES
         info = DockerContainerInfo(
             name=name,
             container_id=member_id,
             image=str(payload.get("image") or f"{self.name}:{self.fleet_name}"),
             state=state.lower(),
-            status=str(payload.get("status") or state),
+            status=status,
             labels=labels,
             fleet=self.fleet_name,
             security_profile=TRUSTED_PROFILE,
             driver=self.name,
             driver_repo=repo if isinstance(repo, str) and repo else None,
         )
+        setattr(info, "ready", ready)  # bound to this snapshot; read by is_member_ready
         return info
 
     def _member_or_error(
@@ -359,7 +383,7 @@ class ExternalDriver(RuntimeDriver):
             "workspaceFolder": workspace_folder,
             "execUser": exec_user,
             "environment": dict(self.fleet.environment),
-        })
+        }, allow_breakaway=self.capabilities.owns_relay)
         return self._bind(self._member_or_error("provision", response.get("member"), name))[0].name
 
     def list_members(self, *, timeout: float | None = None) -> list[DockerContainerInfo]:
@@ -427,7 +451,8 @@ class ExternalDriver(RuntimeDriver):
         return {"name": name, **({"id": instance_id} if instance_id else {})}
 
     def start(self, name: str, *, instance_id: str | None = None) -> None:
-        self.call("start", self._identity(name, instance_id))
+        self.call("start", self._identity(name, instance_id),
+                  allow_breakaway=self.capabilities.owns_relay)
 
     def stop(self, name: str, *, instance_id: str | None = None) -> None:
         self.call("stop", self._identity(name, instance_id))

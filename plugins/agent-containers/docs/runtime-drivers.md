@@ -253,6 +253,10 @@ response.
   fleet/instance identity given at `provision` and reports it back.
 - `state`: required. Docker vocabulary: `running` is ready; `exited`,
   `created` and `paused` are startable.
+- `ready`: optional boolean. When omitted, a `running` member is ready unless
+  its `status` is a startable state (`exited`, `created` or `paused`).
+  `start` and `namespace-ensure-ready` invoke `start` on a running member that
+  is not ready, so `start` must restore readiness idempotently.
 - `instance` (defaults to `name`), `status`, `image`, `repo`: optional.
 
 ### Verbs
@@ -313,7 +317,7 @@ process.
 
 | Capability | Effect |
 |---|---|
-| `owns_relay` | The driver guarantees the in-container credential-relay env contract (`LC_GIT_CREDENTIAL_RELAY`, `LC_GIT_CREDENTIAL_RELAY_HOST`, `LC_GIT_CREDENTIAL_RELAY_TOKEN`) itself. agent-containers deploys no relay shims and sets none of those variables, and the resolver publishes `relay_remote_port: null` so agent-bridge adds no reverse forward. |
+| `owns_relay` | The driver guarantees the in-container credential-relay env contract (`LC_GIT_CREDENTIAL_RELAY`, `LC_GIT_CREDENTIAL_RELAY_HOST`, `LC_GIT_CREDENTIAL_RELAY_TOKEN`) itself. agent-containers deploys no relay shims and sets none of those variables, and the resolver publishes `relay_remote_port: null` so agent-bridge adds no reverse forward. On Windows, `provision` and `start` allow explicit daemon breakaway (`CREATE_BREAKAWAY_FROM_JOB`), so host daemons the driver detaches survive driver exit while ordinary descendants remain contained. |
 | `ssh_transport` | Members run `sshd` and `exec-stream` may run `/usr/sbin/sshd -i` as `root`. The trusted OpenSSH transport (and with it the agent-containers relay reverse forward, the `copilot` verb and agent-bridge Session Host) rides on `exec-stream` as its `ProxyCommand`. POSIX hosts only: installer readiness refuses an `ssh_transport` driver fleet on a Windows host, while direct-exec drivers are accepted there. |
 
 Unknown capability keys are ignored. Without `ssh_transport`, ACP dispatch uses

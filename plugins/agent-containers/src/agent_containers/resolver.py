@@ -927,8 +927,9 @@ class ContainerResolver:
         return agents
 
     async def ensure_ready(self, name: str) -> None:
-        """Ensure the container exists and is running (start if stopped)."""
+        """Ensure the container exists and is running (start if stopped or unready)."""
         from .dispatch_target import parse, resolve
+        from .external_driver import is_member_ready
 
         if parse(name) is not None:
             await asyncio.to_thread(resolve, name)
@@ -975,10 +976,15 @@ class ContainerResolver:
                     f"Container '{name}' does not satisfy the restricted "
                     f"security policy: {'; '.join(errors)}"
                 )
-        state = await asyncio.to_thread(inspect_state, name)
+        # A driver member's lookup already inspected it live: use that one snapshot.
+        state = (
+            getattr(info, "state", None)
+            if getattr(info, "driver", None)
+            else await asyncio.to_thread(inspect_state, name)
+        )
         if state is None:
             raise RuntimeError(f"Container '{name}' not found")
-        if state == "running":
+        if state == "running" and is_member_ready(info):
             validate_session_owner(fleet, info.labels)
             return
         reason = lifecycle_blocker(config, info.name, info.labels, getattr(info, "container_id", None))
