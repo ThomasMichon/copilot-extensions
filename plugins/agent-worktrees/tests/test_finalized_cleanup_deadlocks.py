@@ -381,6 +381,32 @@ def test_unpaired_cleanup_keeps_absent_finalized_harness_when_companion_still_ex
     assert Path(child.worktree_path).is_dir()
 
 
+def test_unpaired_cleanup_preserves_unfinished_receipt_pair_when_both_checkouts_absent(
+    existing_pair: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """An interrupted joint cleanup (unfinished .paired-cleanup.json) stays visible even when both dirs are gone."""
+    parent, child = _make_finalized_pair(existing_pair)
+    git_ops.git("worktree", "remove", "--force", parent.worktree_path, cwd=existing_pair.anchors["harness"])
+    git_ops.git("worktree", "remove", "--force", child.worktree_path, cwd=existing_pair.anchors["knowledge"])
+    paired_cleanup.journal_path(parent).write_text('{"version": 2}\n', encoding="utf-8")
+
+    harness_tdir = parent.yaml_path.parent
+    harness_cfg = existing_pair.configs["harness"]
+    monkeypatch.setattr(cfg, "load_config", lambda *a, **kw: harness_cfg)
+    monkeypatch.setattr(cfg, "tracking_dir", lambda project=None: harness_tdir)
+    monkeypatch.setattr(cfg, "active_project", lambda: harness_cfg.repo_name)
+
+    parser = argparse.ArgumentParser()
+    cleanup_gc_cli.add_parsers(parser.add_subparsers(dest="command"))
+    rc = cleanup_gc_cli.cmd_cleanup(parser.parse_args(["cleanup"]))
+    out = capsys.readouterr()
+    combined = out.out + out.err
+
+    assert rc == 0, combined
+    assert parent.worktree_id in combined
+    assert f"--project {parent.repo} cleanup --worktree-id {parent.worktree_id} --paired" in combined
+
+
 def test_unpaired_cleanup_skips_absent_paired_tombstones_and_routes_extant_pairs_to_paired(
     existing_pair: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:

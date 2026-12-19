@@ -55,11 +55,18 @@ def is_retired_paired_tombstone(
         sibling_yaml = comp_dir / f"{ref.worktree_id}.yaml"
         if sibling_yaml.is_symlink():
             return False
+        harness_receipt = (
+            paired_cleanup_state.journal_path(rec)
+            if rec.pair_role == "harness"
+            else comp_dir / f"{ref.worktree_id}.paired-cleanup.json"
+        )
         if not sibling_yaml.exists():
-            return True
+            return not (harness_receipt.exists() or harness_receipt.is_symlink())
         sibling = tracking.load_record(sibling_yaml)
         if paired_cleanup_state.completed_history(rec, sibling):
             return True
+        if harness_receipt.exists() or harness_receipt.is_symlink():
+            return False
         return (
             sibling.status in {"finalized", "archived"}
             and not is_dehydrated(sibling)
