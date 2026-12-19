@@ -360,8 +360,7 @@ def fetch_vault_forge_credential(
     payload = canonical(payload_dict)
 
     target_path = f"{prefix}/token-fetch"
-    clock = (lambda: int(time.time())) if now_fn is None else now_fn
-    now = int(clock())
+    now = int(time.time()) if now_fn is None else int(now_fn())
     proof = make_machine_proof(
         jwk_key,
         principal=principal,

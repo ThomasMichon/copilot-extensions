@@ -465,7 +465,6 @@ def reconcile_komodo_live(
     trusted_keys = load_trusted_public_keys(pubkeys_path)
     state = _load_state(state_path)
     getter = default_http_get if http_get is None else http_get
-    clock = (lambda: int(time.time())) if now_fn is None else now_fn
 
     fetch_status, verified, etag, tag_name = _fetch_verified_release(
         releases_url=releases_url,
@@ -539,7 +538,7 @@ def reconcile_komodo_live(
         )
 
     gateway_artifact = verified.service_for_ref("services/gateway")
-    checked_at = int(clock())
+    checked_at = int(time.time()) if now_fn is None else int(now_fn())
     if not dry_run:
         new_state: dict[str, Any] = {
             "schema": RECONCILE_STATE_SCHEMA,
