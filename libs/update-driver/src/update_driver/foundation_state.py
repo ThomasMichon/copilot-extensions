@@ -401,27 +401,30 @@ def reconcile_lost(root: Path, custody: OperationLock) -> FoundationOperation | 
     return operation
 
 
-def recover_after_restart(
-    root: Path, custody: OperationLock, *, operation: FoundationOperation | None = None,
-) -> FoundationOperation | None:
-    """Explicitly settle an old-boot fence, retaining the interrupted outcome."""
-    root = _owned(root, custody)
-    reread = operation is None
-    if operation is None:
-        operation = read(root)
-    if operation is None or not operation.fenced:
-        return operation
+def _restart_settlement_boot(operation: FoundationOperation) -> str | None:
     try:
         current = boot.kernel_boot_identity()
-    except Exception as error:
-        raise FoundationStateError(f"foundation boot evidence unavailable: {type(error).__name__}") from error
+    except Exception:
+        return None
     if (
         not boot.valid_boot_identity(current) or operation.boot_id is None
         or current == operation.boot_id
         or current.split(":", 1)[0] != operation.boot_id.split(":", 1)[0]
     ):
+        return None
+    return current
+
+
+def recover_after_restart(root: Path, custody: OperationLock) -> FoundationOperation | None:
+    """Explicitly settle an old-boot fence, retaining the interrupted outcome."""
+    root = _owned(root, custody)
+    operation = read(root)
+    if operation is None or not operation.fenced:
+        return operation
+    current = _restart_settlement_boot(operation)
+    if current is None:
         raise FoundationStateError("foundation recovery requires a different native kernel boot")
-    if reread and read(root) != operation:
+    if read(root) != operation:
         raise FoundationStateError("foundation recovery state changed during observation")
     return _write(root, replace(
         operation, state="interrupted", finished_at=operation.finished_at or time.time(),
@@ -431,22 +434,21 @@ def recover_after_restart(
 
 def release_for_manual_continuation(
     root: Path, custody: OperationLock, *, reason: str = "manual_continuation_unconfirmed",
-    operation: FoundationOperation | None = None,
 ) -> FoundationOperation | None:
     """Release an unsettled foundation fence under custody without claiming settlement."""
     root = _owned(root, custody)
-    reread = operation is None
-    if operation is None:
-        operation = read(root)
+    operation = read(root)
     if operation is None or not operation.fenced:
         return operation
-    try:
-        return recover_after_restart(root, custody, operation=operation)
-    except FoundationStateError:
-        pass
-    if reread and read(root) != operation:
+    current = _restart_settlement_boot(operation)
+    if read(root) != operation:
         raise FoundationStateError("foundation state changed during manual continuation")
     now = time.time()
+    if current is not None:
+        return _write(root, replace(
+            operation, state="interrupted", finished_at=operation.finished_at or now,
+            error=operation.error or "owner_lost_custody", settled_boot_id=current, settled_at=now,
+        ), custody)
     return _write(root, replace(
         operation, state="interrupted", finished_at=operation.finished_at or now,
         exit_code=None, error=operation.error or reason,

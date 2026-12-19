@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import json
 import os
 import stat
@@ -74,60 +75,37 @@ def _retain_files(root: Path, kind: str, paths: list[Path], reason: str) -> Path
     return bucket
 
 
-def _continue_foundation(
-    root: Path,
-    lock: OperationLock,
-    *,
-    operation: foundation_state.FoundationOperation | None,
-    corrupt_error: foundation_state.FoundationStateError | None,
-) -> None:
-    if corrupt_error is not None:
+def _continue_foundation(root: Path, lock: OperationLock) -> None:
+    try:
+        operation = foundation_state.read(root)
+    except foundation_state.FoundationReadError as error:
+        raise core.StateError(str(error)) from error
+    except foundation_state.FoundationStateError as error:
         progress = root / foundation_state.FILENAME
         if os.path.lexists(progress):
             if not _plain_file(progress):
-                raise core.StateError("foundation progress must be an ordinary unlinked file") from corrupt_error
-            _retain_files(root, "foundation", [progress], f"unrecoverable_foundation:{type(corrupt_error).__name__}")
+                raise core.StateError("foundation progress must be an ordinary unlinked file") from error
+            _retain_files(root, "foundation", [progress], f"unrecoverable_foundation:{type(error).__name__}")
         artifacts = root / foundation_state.ARTIFACT_DIRECTORY
         if os.path.lexists(artifacts):
             if not _plain_dir(artifacts):
-                raise core.StateError("foundation artifacts directory must be ordinary and unlinked") from corrupt_error
+                raise core.StateError("foundation artifacts directory must be ordinary and unlinked") from error
             foundation_state.write_retained_uncertain_marker(root, lock)
         return
     if operation is not None and operation.fenced:
         try:
-            foundation_state.release_for_manual_continuation(root, lock, operation=operation)
+            foundation_state.release_for_manual_continuation(root, lock)
         except foundation_state.FoundationStateError as error:
             raise core.StateError(str(error)) from error
 
 
-def _assert_authority_guard_for_queue(root: Path) -> None:
-    try:
-        if authority.guarded(root):
-            return
-    except authority.AuthorityError as error:
-        raise core.StateError("update authority state is unavailable or invalid") from error
-    queue_path = root / "queue.sqlite3"
-    try:
-        info = queue_path.lstat()
-    except FileNotFoundError:
-        return
-    except OSError as error:
-        raise core.StateError(f"queue unavailable: {type(error).__name__}") from error
-    if not stat.S_ISREG(info.st_mode) or (getattr(info, "st_file_attributes", 0) & 0x400):
-        return
-    try:
-        with queue_path.open("rb") as stream:
-            header = stream.read(64)
-    except OSError as error:
-        raise core.StateError(f"queue unavailable: {type(error).__name__}") from error
-    if len(header) >= 64 and header[:16] == b"SQLite format 3\x00":
-        version = int.from_bytes(header[60:64], "big", signed=True)
-        if version in (authority.LEGACY_SCHEMA_VERSION, authority.SCHEMA_VERSION):
-            raise core.StateError("update authority guard is missing")
-
-
 def _continue_queue(
-    root: Path, lock: OperationLock, *, allow_retention: bool, release_fences: bool = True,
+    root: Path,
+    lock: OperationLock,
+    *,
+    allow_retention: bool,
+    release_fences: bool = True,
+    before_commit: Callable[[], None] | None = None,
 ) -> None:
     queue_path = root / "queue.sqlite3"
     present_sidecars = [
@@ -140,22 +118,20 @@ def _continue_queue(
         if not _plain_file(sidecar):
             raise core.StateError("queue sidecar must be a plain local file")
     if not os.path.lexists(queue_path):
+        if present_sidecars and (not allow_retention or authority.guarded(root)):
+            raise core.StateError("update authority state is unavailable or invalid")
+        if before_commit is not None:
+            before_commit()
         if present_sidecars:
-            if not allow_retention or authority.guarded(root):
-                raise core.StateError("update authority state is unavailable or invalid")
             _retain_files(root, "queue", present_sidecars, "orphaned_queue_sidecars")
         return
-    _assert_authority_guard_for_queue(root)
     try:
-        with core._database(root, writable=True, allow_pristine=True) as db:
+        with core._database(
+            root, writable=True, allow_pristine=True, require_authority_guard=True,
+        ) as db:
             db.execute("BEGIN IMMEDIATE")
             lock.assert_owned()
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            if (
-                version in (authority.LEGACY_SCHEMA_VERSION, authority.SCHEMA_VERSION)
-                and not authority.guarded(root)
-            ):
-                raise core.StateError("update authority guard is missing")
             if (
                 not release_fences
                 or (
@@ -163,6 +139,8 @@ def _continue_queue(
                     and not db.execute("SELECT name FROM sqlite_master").fetchall()
                 )
             ):
+                if before_commit is not None:
+                    before_commit()
                 db.commit()
                 return
             if version in (2, 3):
@@ -173,6 +151,8 @@ def _continue_queue(
             )
             unresolved = tuple(item for item in requests if item.unresolved)
             if not unresolved:
+                if before_commit is not None:
+                    before_commit()
                 db.commit()
                 return
             core._upgrade_schema(db, root, lock)
@@ -208,11 +188,15 @@ def _continue_queue(
                         recovery_authority='operator_repair',released_at=? WHERE id=?""",
                         (now, now, item.id),
                     )
+            if before_commit is not None:
+                before_commit()
             lock.assert_owned()
             db.commit()
     except core.UnrecoverableQueueError as error:
         if not allow_retention or authority.guarded(root):
             raise
+        if before_commit is not None:
+            before_commit()
         to_retain = [queue_path, *[
             sidecar for suffix in _QUEUE_SIDECARS
             if os.path.lexists(sidecar := root / f"queue.sqlite3{suffix}")
@@ -230,9 +214,8 @@ def needs_pre_authority_retention(root: Path) -> bool:
         return not guarded_root and any(
             os.path.lexists(root / f"queue.sqlite3{suffix}") for suffix in _QUEUE_SIDECARS
         )
-    _assert_authority_guard_for_queue(root)
     try:
-        with core._database(root, allow_pristine=True):
+        with core._database(root, allow_pristine=True, require_authority_guard=True):
             return False
     except core.HotJournalRecoveryError:
         return True
@@ -255,15 +238,9 @@ def needs_manual_continuation(root: Path) -> bool:
     queue_path = root / "queue.sqlite3"
     if not os.path.lexists(queue_path):
         return any(os.path.lexists(root / f"queue.sqlite3{suffix}") for suffix in _QUEUE_SIDECARS)
-    _assert_authority_guard_for_queue(root)
     try:
-        with core._database(root, allow_pristine=True) as db:
+        with core._database(root, allow_pristine=True, require_authority_guard=True) as db:
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            if (
-                version in (authority.LEGACY_SCHEMA_VERSION, authority.SCHEMA_VERSION)
-                and not authority.guarded(root)
-            ):
-                raise core.StateError("update authority guard is missing")
             if version == 0 and not db.execute("SELECT name FROM sqlite_master").fetchall():
                 return False
             if version in (2, 3):
@@ -348,21 +325,19 @@ def continue_manual_state(
                 root / "authority.lock", time.monotonic() + 30, "update authority",
             )
         _validate_foundation_paths(root)
-        foundation_op: foundation_state.FoundationOperation | None = None
-        foundation_corrupt: foundation_state.FoundationStateError | None = None
         try:
-            foundation_op = foundation_state.read(root)
+            foundation_state.read(root)
         except foundation_state.FoundationReadError as error:
             raise core.StateError(str(error)) from error
-        except foundation_state.FoundationStateError as error:
-            foundation_corrupt = error
+        except foundation_state.FoundationStateError:
+            pass
         _continue_queue(
-            root, lock, allow_retention=allow_queue_retention, release_fences=release_fences,
+            root,
+            lock,
+            allow_retention=allow_queue_retention,
+            release_fences=release_fences,
+            before_commit=(lambda: _continue_foundation(root, lock)) if allow_foundation else None,
         )
-        if allow_foundation:
-            _continue_foundation(
-                root, lock, operation=foundation_op, corrupt_error=foundation_corrupt,
-            )
     finally:
         if gate is not None:
             gate.release()

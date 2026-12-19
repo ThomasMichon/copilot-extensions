@@ -438,10 +438,10 @@ def test_pre_authority_retention_preflights_foundation_read_before_archiving_que
     assert not (root / continuation.RETAINED_DIRECTORY).exists()
 
 
-def test_foundation_recovery_reuses_validated_snapshot_without_rereading_after_queue_change(
+def test_foundation_publish_failure_preserves_queue_fence_and_corrupt_queue(
     area: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    root = area / "reuse-snapshot"
+    root = area / "publish-fail-fenced"
     create_queue_directory(root)
     monkeypatch.setattr(boot, "kernel_boot_identity", lambda: BOOT)
     prior = enqueue(RequestSpec("engine", cwd=str(area)), runner=_runner(area), root=root)
@@ -452,34 +452,106 @@ def test_foundation_recovery_reuses_validated_snapshot_without_rereading_after_q
             "UPDATE requests SET state='interrupted',started_at=1,finished_at=2,error='crash' WHERE id=?",
             (prior.id,),
         )
+    foundation_before = (root / foundation_state.FILENAME).read_bytes()
 
-    queue_done = False
-    reads_after_queue = 0
-    real_continue_queue = continuation._continue_queue
-    real_read = foundation_state.read
+    def failing_publish(_temp: Path, _target: Path) -> None:
+        raise PermissionError("sharing violation during publish")
 
-    def wrapped_continue_queue(
-        q_root: Path, lock: OperationLock, *, allow_retention: bool, release_fences: bool = True,
-    ) -> None:
-        nonlocal queue_done
-        real_continue_queue(
-            q_root, lock, allow_retention=allow_retention, release_fences=release_fences,
+    monkeypatch.setattr(foundation_state, "_publish", failing_publish)
+    with pytest.raises(StateError, match="foundation progress persistence failed"):
+        enqueue(
+            RequestSpec("engine", cwd=str(area), repair=True),
+            runner=_runner(area), root=root,
         )
-        queue_done = True
-
-    def wrapped_read(f_root: Path) -> foundation_state.FoundationOperation | None:
-        nonlocal reads_after_queue
-        if queue_done:
-            reads_after_queue += 1
-        return real_read(f_root)
-
-    monkeypatch.setattr(continuation, "_continue_queue", wrapped_continue_queue)
-    monkeypatch.setattr(foundation_state, "read", wrapped_read)
-
-    with OperationLock(root / "execution.lock") as owned:
-        continuation.continue_manual_state(root, custody=owned, authority_held=True)
-    assert queue_done is True
-    assert reads_after_queue == 0
-    assert not status(prior.id, root=root).unresolved
+    monkeypatch.undo()
+    assert status(prior.id, root=root).unresolved
+    assert (root / foundation_state.FILENAME).read_bytes() == foundation_before
     current = foundation_status(root=root)
-    assert current is not None and not current.fenced
+    assert current is not None and current.state == "running" and current.fenced
+
+    corrupt_root = area / "publish-fail-corrupt"
+    create_queue_directory(corrupt_root)
+    monkeypatch.setattr(boot, "kernel_boot_identity", lambda: BOOT)
+    with OperationLock(corrupt_root / "execution.lock") as owned:
+        foundation_state.begin(corrupt_root, DIGEST, owned)
+    (corrupt_root / "queue.sqlite3").write_bytes(b"corrupt unguarded queue bytes")
+    corrupt_before = (corrupt_root / "queue.sqlite3").read_bytes()
+
+    monkeypatch.setattr(foundation_state, "_publish", failing_publish)
+    with (
+        pytest.raises(StateError, match="foundation progress persistence failed"),
+        OperationLock(corrupt_root / "execution.lock") as owned,
+    ):
+        continuation.continue_manual_state(corrupt_root, custody=owned, authority_held=True)
+    monkeypatch.undo()
+    assert (corrupt_root / "queue.sqlite3").read_bytes() == corrupt_before
+    assert not (corrupt_root / continuation.RETAINED_DIRECTORY).exists()
+
+
+def test_restart_settlement_publish_failure_does_not_overwrite_with_operator_repair(
+    area: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = area / "restart-publish-fail"
+    create_queue_directory(root)
+    monkeypatch.setattr(boot, "kernel_boot_identity", lambda: BOOT)
+    with OperationLock(root / "execution.lock") as owned:
+        foundation_state.begin(root, DIGEST, owned)
+
+    next_boot = "linux:22222222-2222-4222-8222-222222222222"
+    monkeypatch.setattr(boot, "kernel_boot_identity", lambda: next_boot)
+    real_publish = foundation_state._publish
+    publish_calls = 0
+
+    def fail_after_replace(temp: Path, target: Path) -> None:
+        nonlocal publish_calls
+        publish_calls += 1
+        real_publish(temp, target)
+        raise OSError("directory fsync failed after atomic replace")
+
+    monkeypatch.setattr(foundation_state, "_publish", fail_after_replace)
+    with (
+        OperationLock(root / "execution.lock") as owned,
+        pytest.raises(foundation_state.FoundationStateError, match="persistence failed"),
+    ):
+        foundation_state.release_for_manual_continuation(root, owned)
+    monkeypatch.undo()
+    assert publish_calls == 1
+    settled = foundation_status(root=root)
+    assert settled is not None
+    assert settled.settled_boot_id == next_boot and settled.settled_at is not None
+    assert settled.recovery_authority is None and settled.released_at is None
+
+
+def test_foundation_replacement_during_boot_observation_aborts_without_overwriting(
+    area: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = area / "replaced-during-boot"
+    create_queue_directory(root)
+    monkeypatch.setattr(boot, "kernel_boot_identity", lambda: BOOT)
+    prior = enqueue(RequestSpec("engine", cwd=str(area)), runner=_runner(area), root=root)
+    with OperationLock(root / "execution.lock") as owned:
+        op = foundation_state.begin(root, DIGEST, owned)
+    with closing(sqlite3.connect(root / "queue.sqlite3")) as db, db:
+        db.execute(
+            "UPDATE requests SET state='interrupted',started_at=1,finished_at=2,error='crash' WHERE id=?",
+            (prior.id,),
+        )
+
+    replaced_doc = json.loads((root / foundation_state.FILENAME).read_text(encoding="utf-8"))
+    replaced_doc["operation_id"] = "f" * 32
+    replaced_bytes = (json.dumps(replaced_doc, sort_keys=True) + "\n").encode("utf-8")
+
+    def replace_during_foundation_boot(_operation: foundation_state.FoundationOperation) -> str | None:
+        (root / foundation_state.FILENAME).write_bytes(replaced_bytes)
+        return None
+
+    monkeypatch.setattr(foundation_state, "_restart_settlement_boot", replace_during_foundation_boot)
+    with pytest.raises(StateError, match="changed during manual continuation"):
+        enqueue(
+            RequestSpec("engine", cwd=str(area), repair=True),
+            runner=_runner(area), root=root,
+        )
+    monkeypatch.undo()
+    assert (root / foundation_state.FILENAME).read_bytes() == replaced_bytes
+    assert op.operation_id != "f" * 32
+    assert status(prior.id, root=root).unresolved

@@ -260,6 +260,7 @@ def _assert_database_identity(path: Path, expected: os.stat_result) -> None:
 def _database(
     root: Path, *, create: bool = False, writable: bool = False,
     expected_identity: os.stat_result | None = None, allow_pristine: bool = False,
+    require_authority_guard: bool = False,
 ) -> Iterator[sqlite3.Connection]:
     db = None
     try:
@@ -302,12 +303,10 @@ def _database(
             if allow_pristine and not writable:
                 # Observe first-writer initialization in one read-only snapshot.
                 db.execute("BEGIN")
-            pristine = (
-                allow_pristine
-                and db.execute("PRAGMA user_version").fetchone()[0] == 0
-                and not db.execute("SELECT name FROM sqlite_master").fetchall()
-            )
-            if not pristine:
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            if not (allow_pristine and version == 0 and not db.execute("SELECT name FROM sqlite_master").fetchall()):
+                if require_authority_guard and version in (authority.LEGACY_SCHEMA_VERSION, authority.SCHEMA_VERSION) and not authority.guarded(root):
+                    raise StateError("update authority guard is missing")
                 _validate_db(db)
         if expected_identity is not None:
             _assert_database_identity(path, expected_identity)
