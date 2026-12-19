@@ -191,6 +191,11 @@ def test_publish_suite_oci_rejects_root_uid_stale_digest_and_bad_release_id(
 
     # Invalid release_id rejected before any command runs
     ran: list[list[str]] = []
+
+    def _record(cmd: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        ran.append(list(cmd))
+        return subprocess.CompletedProcess(list(cmd), 0)
+
     with pytest.raises(ValueError, match="invalid release_id"):
         publish_suite_oci(
             repo_root=REPO_ROOT,
@@ -201,7 +206,7 @@ def test_publish_suite_oci_rejects_root_uid_stale_digest_and_bad_release_id(
             key_id="test-signer",
             signing_key_b64=priv_b64,
             work_dir=tmp_path / "bad-id",
-            runner=lambda cmd: (ran.append(list(cmd)), subprocess.CompletedProcess(list(cmd), 0))[1],
+            runner=_record,
         )
     assert ran == []
 
