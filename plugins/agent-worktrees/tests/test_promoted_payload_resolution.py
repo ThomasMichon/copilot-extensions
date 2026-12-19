@@ -2491,3 +2491,98 @@ def test_same_lineage_admits_leased_promoted_override_when_incumbent_dir_is_gone
             installer._deploy_project_binstub("demo")
 
 
+def test_live_main_marketplace_overrides_stale_installed_plugins_when_override_disabled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#2613: live directory marketplace (main-marketplace) beats stale installed-plugins on retired runtimes."""
+    from agent_worktrees._promoted_payload import (
+        effective_core_payload_dir,
+        find_installed_worktrees_plugin_dir,
+    )
+
+    home = tmp_path / "home"
+    copilot_home = home / ".copilot"
+    suite_root = home / ".copilot-extensions"
+    main_mp = suite_root / "main-marketplace"
+    monkeypatch.delenv(OVERRIDE_ENV, raising=False)
+    # worktree-manager update --runtime-sources propagates OVERRIDE_DISABLE_ENV="1" for standing main.
+    monkeypatch.setenv(OVERRIDE_DISABLE_ENV, "1")
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.setattr(reconcile, "_home", lambda: home)
+    monkeypatch.setattr(cfg, "copilot_home", lambda fallback_home=None: copilot_home)
+
+    # Stale installed-plugins cache still has runtimeScope="universal" on retired budget-guidance + removed-plugin.
+    _make_stale_installed_plugins(
+        copilot_home,
+        {
+            "agent-worktrees": "1.47.0-dev1",
+            "budget-guidance": "0.3.23-dev1",
+            "retired-plugin": "0.1.0-dev1",
+        },
+    )
+    # Live main-marketplace has budget-guidance 0.3.34-dev1 with NO runtimeScope and no retired-plugin.
+    for name, manifest in {
+        "agent-worktrees": {"version": "1.50.5-dev1", "runtimeScope": "universal"},
+        "budget-guidance": {"version": "0.3.34-dev1"},
+    }.items():
+        _write_json(main_mp / "plugins" / name / "plugin.json", {"name": name, **manifest})
+    _write_json(
+        main_mp / ".github" / "plugin" / "marketplace.json",
+        {
+            "name": "copilot-extensions",
+            "plugins": [
+                {"name": "agent-worktrees", "source": "./plugins/agent-worktrees"},
+                {"name": "budget-guidance", "source": "./plugins/budget-guidance"},
+            ],
+        },
+    )
+
+    worktree = tmp_path / "harness-wt"
+    _write_json(
+        worktree / ".github" / "copilot" / "settings.local.json",
+        {
+            "extraKnownMarketplaces": {
+                "copilot-extensions": {
+                    "source": {"source": "directory", "path": main_mp.as_posix()}
+                }
+            }
+        },
+    )
+    monkeypatch.setattr(update_auth_context, "_marketplace_context", lambda: worktree)
+
+    # 1. plan_registered inspects main-marketplace (payload-only, eligible=False), not stale installed-plugins.
+    bg_step = update_runtime_plan.plan_registered(
+        "budget-guidance", "linux", force=False, gate_context=worktree,
+    )
+    assert bg_step.eligible is False
+    assert bg_step.status == "payload-only"
+    assert bg_step.payload == (main_mp / "plugins" / "budget-guidance").resolve()
+
+    # 2. A plugin removed from main-marketplace is not resurrected from stale installed-plugins.
+    removed_step = update_runtime_plan.plan_registered(
+        "retired-plugin", "linux", force=False, gate_context=worktree,
+    )
+    assert removed_step.eligible is False
+    assert removed_step.status == "payload not installed"
+
+    # 3. effective_core_payload_dir and find_installed_worktrees_plugin_dir resolve live main-marketplace.
+    assert effective_core_payload_dir("budget-guidance", repo_dir=worktree) == (
+        main_mp / "plugins" / "budget-guidance"
+    ).resolve()
+    assert find_installed_worktrees_plugin_dir(
+        home=home, copilot_home=copilot_home, marketplace="copilot-extensions",
+    ) == (main_mp / "plugins" / "agent-worktrees").resolve()
+
+    # 4. Outside any worktree (gate_context=None, _marketplace_context=None) on install-footprint=new,
+    #    Manager-owned ~/.copilot-extensions/main-marketplace still overrides stale installed-plugins.
+    (suite_root / "install-footprint").write_text("new\n", encoding="ascii")
+    monkeypatch.setattr(update_auth_context, "_marketplace_context", lambda: None)
+    bg_global = update_runtime_plan.plan_registered(
+        "budget-guidance", "linux", force=False, gate_context=None,
+    )
+    assert bg_global.eligible is False
+    assert bg_global.status == "payload-only"
+    assert bg_global.payload == (main_mp / "plugins" / "budget-guidance").resolve()
+
+
+
