@@ -2558,12 +2558,18 @@ def test_live_main_marketplace_overrides_stale_installed_plugins_when_override_d
     assert bg_step.status == "payload-only"
     assert bg_step.payload == (main_mp / "plugins" / "budget-guidance").resolve()
 
-    # 2. A plugin removed from main-marketplace is not resurrected from stale installed-plugins.
+    # 2. A plugin removed from main-marketplace is skipped non-blockingly without reviving stale cache.
     removed_step = update_runtime_plan.plan_registered(
         "retired-plugin", "linux", force=False, gate_context=worktree,
     )
     assert removed_step.eligible is False
-    assert removed_step.status == "payload not installed"
+    assert removed_step.required is False
+    assert removed_step.blocked is False
+    assert removed_step.status == "SKIPPED (not in live marketplace)"
+    from agent_worktrees.update_runtime_source import check_source_coverage
+
+    check_source_coverage({}, (bg_step, removed_step))
+    assert [s for s in (bg_step, removed_step) if s.required and s.blocked] == []
 
     # 3. effective_core_payload_dir and find_installed_worktrees_plugin_dir resolve live main-marketplace.
     assert effective_core_payload_dir("budget-guidance", repo_dir=worktree) == (
@@ -2583,6 +2589,55 @@ def test_live_main_marketplace_overrides_stale_installed_plugins_when_override_d
     assert bg_global.eligible is False
     assert bg_global.status == "payload-only"
     assert bg_global.payload == (main_mp / "plugins" / "budget-guidance").resolve()
+
+    # 5. Namespaced cell module under OVERRIDE_DISABLE_ENV="1" keeps its installed cell payload,
+    #    not the live main-marketplace sibling payload.
+    _make_stale_installed_plugins(copilot_home, {"agent-bridge": "0.22.0-dev1"})
+    _write_json(
+        main_mp / "plugins" / "agent-bridge" / "plugin.json",
+        {"name": "agent-bridge", "version": "0.23.9-dev1", "runtimeScope": "universal"},
+    )
+    _write_json(
+        main_mp / "plugins" / "agent-worktrees" / "modules.json",
+        {"modules": [{"name": "agent-bridge", "source": "agent-bridge"}]},
+    )
+    _write_json(
+        main_mp / ".github" / "plugin" / "marketplace.json",
+        {
+            "name": "copilot-extensions",
+            "plugins": [
+                {"name": "agent-worktrees", "source": "./plugins/agent-worktrees"},
+                {"name": "agent-bridge", "source": "./plugins/agent-bridge"},
+                {"name": "budget-guidance", "source": "./plugins/budget-guidance"},
+            ],
+        },
+    )
+    monkeypatch.setattr(update_runtime_plan, "_namespaced_cell_active", lambda n: n == "agent-bridge")
+    mod_steps = update_runtime_plan.plan_modules(
+        main_mp / "plugins" / "agent-worktrees",
+        "linux",
+        None,
+        targets={
+            "agent-bridge": update_runtime._RegisteredPluginTarget(
+                worktree, update_runtime._PluginActivation.ACTIVE,
+            )
+        },
+    )
+    assert len(mod_steps) == 1
+    assert mod_steps[0].payload == copilot_home / "installed-plugins" / "copilot-extensions" / "agent-bridge"
+    monkeypatch.undo()
+
+    # 6. Raw-source (.changefiles) Manager-owned main-marketplace is rejected even via settings.local.json.
+    (main_mp / ".changefiles").mkdir()
+    monkeypatch.delenv(OVERRIDE_ENV, raising=False)
+    monkeypatch.setenv(OVERRIDE_DISABLE_ENV, "1")
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.setattr(reconcile, "_home", lambda: home)
+    monkeypatch.setattr(cfg, "copilot_home", lambda fallback_home=None: copilot_home)
+    monkeypatch.setattr(update_auth_context, "_marketplace_context", lambda: worktree)
+    from agent_worktrees._live_directory_payload import local_checkout_marketplace_plugin_dir
+
+    assert local_checkout_marketplace_plugin_dir("budget-guidance", worktree) == (False, None)
 
 
 

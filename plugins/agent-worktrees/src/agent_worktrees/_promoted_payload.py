@@ -858,7 +858,8 @@ def effective_core_payload_dir(
     ) as active_override:
         if active_override is not None and not namespaced_cell_active(name):
             return active_override.plugin_dir(name)
-        return resolve_non_override_payload_dir(name, repo_dir)
+        _, pdir = resolve_non_override_payload_dir(name, repo_dir)
+        return pdir
 
 
 def find_installed_worktrees_plugin_dir(

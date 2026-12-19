@@ -36,6 +36,27 @@ def _is_stale_marketplace_cache(path: Path, *, copilot_home: Path) -> bool:
         return False
 
 
+def _valid_main_marketplace_dir(path: Path) -> bool:
+    """Return True when Manager-owned ``main-marketplace`` is an ordinary promoted directory."""
+    return (
+        os.path.lexists(path)
+        and _is_ordinary_entry(path)
+        and path.is_dir()
+        and not os.path.lexists(path / ".changefiles")
+    )
+
+
+def _targets_main_marketplace(local_mp: Path, main_mp: Path) -> bool:
+    norm_local = os.path.normcase(os.path.normpath(os.fspath(local_mp)))
+    norm_main = os.path.normcase(os.path.normpath(os.fspath(main_mp)))
+    if norm_local == norm_main:
+        return True
+    try:
+        return _same_path(local_mp, main_mp)
+    except OSError:
+        return False
+
+
 def local_checkout_marketplace_plugin_dir(
     name: str,
     repo_dir: Path | None = None,
@@ -53,6 +74,7 @@ def local_checkout_marketplace_plugin_dir(
     resolved_copilot = copilot_home if copilot_home is not None else reconcile._copilot_home()
     isolated = not _same_path(resolved_copilot, resolved_home / ".copilot")
     context = repo_dir if repo_dir is not None else (None if isolated else effective_repo_context())
+    main_mp = resolved_home / ".copilot-extensions" / MAIN_MARKETPLACE_DIR_NAME
     try:
         from plugin_resolve import load_marketplace, plugin_dir as resolve_plugin_dir
 
@@ -61,17 +83,13 @@ def local_checkout_marketplace_plugin_dir(
             if context is not None else None
         )
         if local_mp is not None:
+            if _targets_main_marketplace(local_mp, main_mp) and not _valid_main_marketplace_dir(local_mp):
+                return False, None
             marketplace = load_marketplace(local_mp)
             if marketplace is not None:
                 return True, resolve_plugin_dir(marketplace, name)
         if not isolated and getattr(reconcile, "install_footprint", lambda: "legacy")() == "new":
-            main_mp = resolved_home / ".copilot-extensions" / MAIN_MARKETPLACE_DIR_NAME
-            if (
-                os.path.lexists(main_mp)
-                and _is_ordinary_entry(main_mp)
-                and main_mp.is_dir()
-                and not os.path.lexists(main_mp / ".changefiles")
-            ):
+            if _valid_main_marketplace_dir(main_mp):
                 marketplace = load_marketplace(main_mp)
                 if marketplace is not None:
                     return True, resolve_plugin_dir(marketplace, name)
@@ -94,8 +112,8 @@ def resolve_non_override_payload_dir(
     *,
     home: Path | None = None,
     copilot_home: Path | None = None,
-) -> Path | None:
-    """Resolve payload when no promoted override is active: live directory marketplace beats stale cache."""
+) -> tuple[bool, Path | None]:
+    """Return ``(removed_from_live_catalog, payload_dir)`` when no promoted override is active."""
     from . import reconcile
     from ._promoted_payload import namespaced_cell_active
 
@@ -106,11 +124,11 @@ def resolve_non_override_payload_dir(
     )
     if live_active and not namespaced_cell_active(name):
         if live_pdir is not None:
-            return live_pdir
+            return False, live_pdir
         if repo_dir is not None:
-            return None
+            return True, None
         installed = reconcile.core_installed_payload_dir(name)
         if installed is not None and _is_stale_marketplace_cache(installed, copilot_home=resolved_copilot):
-            return None
-        return installed
-    return reconcile.core_installed_payload_dir(name)
+            return True, None
+        return False, installed
+    return False, reconcile.core_installed_payload_dir(name)

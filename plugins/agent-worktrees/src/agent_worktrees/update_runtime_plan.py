@@ -548,16 +548,20 @@ def _local_checkout_plugin_dir(name: str, context: Path | None) -> Path | None:
     return local_checkout_plugin_dir(name, context)
 
 
-def _resolve_non_override_payload_dir(name: str, context: Path | None) -> Path | None:
-    from ._promoted_payload import resolve_non_override_payload_dir
-
-    return resolve_non_override_payload_dir(name, context)
+def _resolve_non_override_payload_dir(name: str, context: Path | None) -> tuple[bool, Path | None]:
+    try:
+        from ._promoted_payload import resolve_non_override_payload_dir
+        return resolve_non_override_payload_dir(name, context)
+    except ImportError:
+        return False, reconcile.core_installed_payload_dir(name)
 
 
 def _live_directory_plugin_dir(name: str, context: Path | None) -> tuple[bool, Path | None]:
-    from ._promoted_payload import local_checkout_marketplace_plugin_dir
-
-    return local_checkout_marketplace_plugin_dir(name, context)
+    try:
+        from ._promoted_payload import local_checkout_marketplace_plugin_dir
+        return local_checkout_marketplace_plugin_dir(name, context)
+    except ImportError:
+        return False, None
 
 
 def plan_registered(
@@ -570,12 +574,15 @@ def plan_registered(
         if active_override is not None and not _namespaced_cell_active(name):
             pdir = active_override.plugin_dir(name)
         else:
-            pdir = _resolve_non_override_payload_dir(name, gate_context)
+            removed, pdir = _resolve_non_override_payload_dir(name, gate_context)
+            if removed and _prepared_application(source) is None:
+                return RuntimeUpdateStep(
+                    name, "runtime_reconcile", Path(),
+                    status="SKIPPED (not in live marketplace)", required=False,
+                )
         return _plan_registered_scoped(
-            name, platform_name, force=force, gate_context=gate_context,
-            source=source, repository_contexts=repository_contexts,
-            check_footprint=check_footprint,
-            pdir=pdir,
+            name, platform_name, force=force, gate_context=gate_context, source=source,
+            repository_contexts=repository_contexts, check_footprint=check_footprint, pdir=pdir,
         )
 
 
@@ -866,17 +873,23 @@ def plan_modules(
                         mod_pdir = active_override.plugin_dir(name) or (app.payload if app is not None else None)
                 else:
                     live_active, live_pdir = _live_directory_plugin_dir(name, target_ctx)
-                    if live_active and not _namespaced_cell_active(name):
-                        mod_pdir = live_pdir if live_pdir is not None else (app.payload if app is not None else None)
-                step = (
-                    RuntimeUpdateStep(name, "module_update", Path(), status="payload not installed")
-                    if mod_pdir is None else plan_module(
-                        name, mod_pdir, platform_name, force=force or name in force_runtimes,
-                        gate_context=target_ctx,
-                        repository_contexts=target.planning_contexts(name) if target else (),
-                        source=app_source,
+                    if live_active:
+                        if _namespaced_cell_active(name):
+                            mod_pdir = reconcile.core_installed_payload_dir(name) or pdir
+                        else:
+                            mod_pdir = live_pdir if live_pdir is not None else (app.payload if app is not None else None)
+                if mod_pdir is None:
+                    missing_status, missing_req = (
+                        ("SKIPPED (not in live marketplace)", False) if active_override is None
+                        else ("payload not installed", True)
                     )
-                )
+                    step = RuntimeUpdateStep(name, "module_update", Path(), status=missing_status, required=missing_req)
+                else:
+                    step = plan_module(
+                        name, mod_pdir, platform_name, force=force or name in force_runtimes,
+                        gate_context=target_ctx, source=app_source,
+                        repository_contexts=target.planning_contexts(name) if target else (),
+                    )
         steps.append(step)
     return tuple(steps)
 
