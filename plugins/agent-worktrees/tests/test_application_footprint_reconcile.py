@@ -522,7 +522,8 @@ def test_prepared_application_plans_without_plugin_json_or_installed_plugins(
     assert mod_step.blocked is False, mod_step.status
     assert mod_step.argv
 
-    # Machine-gated app declared in application.json still enforces the machine gate.
+    # Machine-gated app declared in application.json still enforces the machine gate
+    # AND retains its prepared source so check_source_coverage() does not abort the update.
     gated_snap = _write_pluginless_prepared_app_snapshot(tmp_path, "agent-bridge", runtime_scope="machine-gated")
     gated_app = update_runtime_application.PreparedApplication(gated_snap, "agent-bridge", "null")
     gated_source = update_runtime_source.PreparedRuntimeSource(gated_app.payload, gated_app.identity, gated_app)
@@ -530,6 +531,39 @@ def test_prepared_application_plans_without_plugin_json_or_installed_plugins(
     gated_step = update_runtime_plan.plan_registered("agent-bridge", "windows", force=True, source=gated_source)
     assert gated_step.eligible is False
     assert "SKIPPED" in gated_step.status
+    assert gated_step.source is gated_source
+    gated_mod_step = update_runtime_plan.plan_module(
+        "agent-bridge", tmp_path / "missing-bridge", "windows", force=True, source=gated_source,
+    )
+    assert gated_mod_step.eligible is False
+    assert gated_mod_step.source is gated_source
+    update_runtime_source.check_source_coverage(
+        {"agent-logger": source, "agent-bridge": gated_source},
+        (reg_step, gated_step),
+    )
+
+    # Multi-repository agent-vault prepared app declaring universal ignores a legacy machine-gated plugin.json.
+    vault_snap = _write_pluginless_prepared_app_snapshot(tmp_path, "agent-vault", runtime_scope="universal")
+    vault_app = update_runtime_application.PreparedApplication(vault_snap, "agent-vault", "null")
+    vault_source = update_runtime_source.PreparedRuntimeSource(vault_app.payload, vault_app.identity, vault_app)
+    legacy_vault = tmp_path / "legacy-vault-plugin"
+    legacy_vault.mkdir()
+    _copy_versioned_runtime_helpers(legacy_vault)
+    (legacy_vault / "plugin.json").write_text(
+        json.dumps({"name": "agent-vault", "version": "1.0.0", "runtimeScope": "machine-gated"}),
+        encoding="utf-8",
+    )
+    repo_a, repo_b = tmp_path / "repo-a", tmp_path / "repo-b"
+    repo_a.mkdir()
+    repo_b.mkdir()
+    monkeypatch.setattr(update_runtime_plan, "_vault_inactive", lambda _p, _c, _e: False)
+    vault_step = update_runtime_plan.plan_module(
+        "agent-vault", legacy_vault, "windows", force=True,
+        source=vault_source, repository_contexts=(repo_a, repo_b),
+    )
+    assert vault_step.blocked is False, vault_step.status
+    assert vault_step.eligible is True
+    assert vault_step.argv
 
     # Fail closed if neither application.json nor fallback payload declares a valid runtime_scope.
     missing_snap = _write_pluginless_prepared_app_snapshot(tmp_path / "missing-scope", "agent-logger", runtime_scope=None)
@@ -550,6 +584,97 @@ def test_prepared_application_plans_without_plugin_json_or_installed_plugins(
 
     _set_selector(tmp_path, "legacy")
     assert update_runtime_application.uses_decoupled_applications({"agent-logger": source}) is False
+
+
+def test_update_cli_decoupled_application_skips_plugin_acquisition_and_marketplace_auth(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """End-to-end CLI update with selector=new + prepared apps never calls copilot plugin install or marketplace auth."""
+    import argparse
+    from agent_worktrees import update_acquisition, update_auth_context, update_cli, update_runtime_application
+
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.setattr(reconcile, "_home", lambda: tmp_path)
+    _set_selector(tmp_path, "new")
+
+    aw_snap = _write_pluginless_prepared_app_snapshot(tmp_path, "agent-worktrees", runtime_scope="universal")
+    packet = json.dumps({
+        "schema": "copilot-extensions.prepared-runtime-sources",
+        "version": 2,
+        "source": {"commit": "a" * 40, "tree": "b" * 40, "main_seed": "f" * 40},
+        "sources": {"agent-worktrees": {"snapshot": str(aw_snap), "profile": None}},
+    })
+    aw_app = update_runtime_application.PreparedApplication(aw_snap, "agent-worktrees", "null")
+
+    def _fail_acquire(*_args: object, **_kwargs: object) -> str:
+        raise AssertionError("global plugin acquisition must not run for decoupled applications")
+
+    monkeypatch.setattr(update_acquisition, "acquire", _fail_acquire)
+    monkeypatch.setattr(update_cli, "_core_helper", lambda _name, local: local)
+    monkeypatch.setattr(update_cli, "_update_registered_plugins", _fail_acquire)
+    monkeypatch.setattr(update_cli, "_registered_plugin_targets", lambda: {})
+    monkeypatch.setattr(update_cli, "_find_installed_plugin_dir", lambda: None)
+
+    # 1. --phase payloads is a clean no-op without calling global acquisition.
+    payload_args = argparse.Namespace(
+        phase="payloads", runtime_sources=packet, plugin=None, target=None,
+        recreate_venv=False, no_anchor_sync=True,
+    )
+    assert update_cli._update_in_plugin_steps(payload_args) == 0
+
+    # 2. Full preflight resolves plugin_dir from the prepared engine application payload.
+    seen_plugin_dirs: list[Path] = []
+    orig_plan = update_runtime_plan.plan_portfolio
+
+    def _capture_plan(pdir: Path, *args: object, **kwargs: object) -> object:
+        seen_plugin_dirs.append(pdir)
+        return orig_plan(pdir, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(update_runtime_plan, "plan_portfolio", _capture_plan)
+    preflight_args = argparse.Namespace(
+        phase="preflight", runtime_sources=packet, plugin=None, target=None,
+        recreate_venv=False, force=True, skip_modules=None, no_anchor_sync=True,
+    )
+    assert update_cli._update_in_plugin_steps(preflight_args) == 0
+    assert seen_plugin_dirs == [aw_app.payload]
+
+    # 3. _auth.run_update skips marketplace auth prep (preventing exit 4 on denied marketplace)
+    #    while still preparing anchor auth when anchor sync is enabled.
+    calls: list[str] = []
+
+    class _FakeSession:
+        reports: dict[object, object] = {}
+        anchor_reports: dict[object, object] = {}
+        anchor_failed = False
+        unresolved = False
+
+        def prepare(self, *_a: object, **_kw: object) -> None:
+            calls.append("marketplace")
+            self.unresolved = True
+
+        def prepare_anchors(self) -> None:
+            calls.append("anchors")
+
+    import contextlib
+    from collections.abc import Iterator
+
+    @contextlib.contextmanager
+    def _fake_session() -> Iterator[_FakeSession]:
+        yield _FakeSession()
+
+    monkeypatch.setattr(update_auth_context, "session", _fake_session)
+    full_args = argparse.Namespace(
+        phase=None, runtime_sources=packet, plugin=None, target=None,
+        no_anchor_sync=False,
+    )
+    assert update_auth_context.run_update(full_args, lambda _a: 0) == 0
+    assert calls == ["anchors"]
+
+    # Legacy mode still runs marketplace auth prep.
+    _set_selector(tmp_path, "legacy")
+    calls.clear()
+    assert update_auth_context.run_update(full_args, lambda _a: 0) == 4
+    assert calls == ["marketplace"]
 
 
 def test_corrupt_deploy_manifest_and_tampered_app_slot_fail_closed(

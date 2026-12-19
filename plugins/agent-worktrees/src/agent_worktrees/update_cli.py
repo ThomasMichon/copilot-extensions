@@ -309,24 +309,22 @@ def _update_in_plugin_steps(args: argparse.Namespace) -> int:
         _core_helper(name, helper)()
         return 0
     if getattr(args, "recreate_venv", False):
-        output.warn(
-            "--recreate-venv is not supported by the plugin-based "
-            "update flow; use 'agent-worktrees install' instead"
-        )
+        output.warn("--recreate-venv is not supported by the plugin-based update flow; use 'agent-worktrees install' instead")
 
-    registered_targets = {} if phase == "integration" else dict(_core_helper(
-        "_registered_plugin_targets", _registered_plugin_targets
-    )())
+    registered_targets = {} if phase == "integration" else dict(_core_helper("_registered_plugin_targets", _registered_plugin_targets)())
     if selected:
         selected_targets = update_options.select_plugin_targets(selected, registered_targets)
         if selected_targets is None:
             return 1
         registered_targets = selected_targets
-    plugin_ref = "agent-worktrees@copilot-extensions"
-    payloads_ok = True
+    plugin_ref, payloads_ok = "agent-worktrees@copilot-extensions", True
     from .update_runtime_application import fallback_engine_payload, uses_decoupled_applications
 
-    if phase in (None, "payloads") and not (phase is None and uses_decoupled_applications(sources)):
+    decoupled = uses_decoupled_applications(sources)
+    if phase in (None, "payloads") and decoupled:
+        if phase == "payloads":
+            return 0
+    elif phase in (None, "payloads"):
         _events.enter("payload_refresh")
         if not selected or "agent-worktrees" in selected:
             output.info(f"Updating plugin: {plugin_ref}")

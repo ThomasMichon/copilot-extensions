@@ -208,7 +208,7 @@ def _select_inputs(
                 per_repo_gate = step.name == "agent-vault" and len(repository_contexts) > 1
                 if not per_repo_gate and _machine_gate_blocks(step.name, scope, project):
                     return dataclasses.replace(
-                        step, status=MACHINE_GATED_SKIP, eligible=False,
+                        step, status=MACHINE_GATED_SKIP, eligible=False, source=source,
                     )
             except MachineDetectionError as error:
                 return dataclasses.replace(step, status=f"machine detection failed: {error}")
@@ -222,11 +222,15 @@ def _select_inputs(
             payload = source.payload if source else step.payload
             candidates = tuple(dict.fromkeys(p.resolve() for p in repository_contexts or (install_project,)))
             if _multi_repository(step.name, repository_contexts):
-                raw_scopes = {
-                    _source_runtime_scope(source, step.payload) if source is not None else reconcile.manifest_runtime_scope(payload),
-                    reconcile.manifest_runtime_scope(step.payload),
-                }
-                scopes = {s for s in raw_scopes if s is not None}
+                if source is not None and _prepared_application(source) is not None:
+                    app_scope = _source_runtime_scope(source, step.payload)
+                    scopes = {app_scope} if app_scope is not None else set()
+                else:
+                    raw_scopes = {
+                        _source_runtime_scope(source, step.payload) if source is not None else reconcile.manifest_runtime_scope(payload),
+                        reconcile.manifest_runtime_scope(step.payload),
+                    }
+                    scopes = {s for s in raw_scopes if s is not None}
             else:
                 scopes = set()
             selected = None
@@ -239,7 +243,7 @@ def _select_inputs(
                 if not _vault_inactive(payload, candidate, environment) and selected is None:
                     selected = candidate
             if not allowed:
-                return dataclasses.replace(step, status=MACHINE_GATED_SKIP, eligible=False)
+                return dataclasses.replace(step, status=MACHINE_GATED_SKIP, eligible=False, source=source)
             if selected is None:
                 return dataclasses.replace(step, status=CONFIGURATION_EMPTY_SKIP, eligible=False, source=source)
             project = install_project = selected
@@ -559,7 +563,7 @@ def _plan_registered_scoped(
     multi_index = name == "agent-index" and len(repository_contexts) > 1
     try:
         if not _multi_repository(name, repository_contexts) and _machine_gate_blocks(name, scope, gate_context):
-            return dataclasses.replace(step, status=MACHINE_GATED_SKIP, eligible=False)
+            return dataclasses.replace(step, status=MACHINE_GATED_SKIP, eligible=False, source=source)
     except MachineDetectionError as error:
         return dataclasses.replace(step, status=f"machine detection failed: {error}")
     step = _select_inputs(step, source, gate_context, repository_contexts=repository_contexts)
@@ -568,7 +572,7 @@ def _plan_registered_scoped(
     if multi_index:
         try:
             if _machine_gate_blocks(name, scope, step.project_root):
-                return dataclasses.replace(step, status=MACHINE_GATED_SKIP, eligible=False)
+                return dataclasses.replace(step, status=MACHINE_GATED_SKIP, eligible=False, source=source)
         except MachineDetectionError as error:
             return dataclasses.replace(step, status=f"machine detection failed: {error}")
     pdir, environment, pver = step.artifact, step.environment, step.target_version
@@ -694,7 +698,7 @@ def plan_module(
     multi_index = name == "agent-index" and len(repository_contexts) > 1
     try:
         if not _multi_repository(name, repository_contexts) and _machine_gate_blocks(name, scope, gate_context):
-            return dataclasses.replace(step, status=MACHINE_GATED_SKIP, eligible=False)
+            return dataclasses.replace(step, status=MACHINE_GATED_SKIP, eligible=False, source=source)
     except MachineDetectionError as error:
         return dataclasses.replace(step, status=f"machine detection failed: {error}")
     step = _select_inputs(step, source, gate_context, repository_contexts=repository_contexts)
@@ -703,7 +707,7 @@ def plan_module(
     if multi_index:
         try:
             if _machine_gate_blocks(name, scope, step.project_root):
-                return dataclasses.replace(step, status=MACHINE_GATED_SKIP, eligible=False)
+                return dataclasses.replace(step, status=MACHINE_GATED_SKIP, eligible=False, source=source)
         except MachineDetectionError as error:
             return dataclasses.replace(step, status=f"machine detection failed: {error}")
     pdir, environment, pver = step.artifact, step.environment, step.target_version
@@ -858,7 +862,12 @@ def plan_portfolio(
             plugin_dir, platform_name, force=force or "agent-worktrees" in force_runtimes,
             source=sources.get("agent-worktrees") if sources is not None else None,
         ) if not selected_plugins or "agent-worktrees" in selected_plugins else None
-        if isolated_engine and engine is not None and not engine.blocked:
+        if (
+            isolated_engine
+            and engine is not None
+            and not engine.blocked
+            and _prepared_application(engine.source) is None
+        ):
             from .installation_updates import isolated_engine_step
 
             isolate: Callable[[RuntimeUpdateStep], RuntimeUpdateStep] = isolated_engine_step
