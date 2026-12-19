@@ -107,14 +107,28 @@ jobs:
             echo "release_tag=suite-oci-${RELEASE_ID}"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Refuse overwriting an existing immutable release ID
+      - name: Refuse overwriting an existing immutable release ID or tag
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+          COMMIT: ${{ steps.meta.outputs.commit }}
+          REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+          if [ -n "$(git ls-remote --tags origin "refs/tags/${RELEASE_TAG}")" ]; then
+            echo "::error::Immutable tag ${RELEASE_TAG} already exists on origin; use a new release_id."
+            exit 1
+          fi
+          STATUS="$(gh api -i "repos/${REPO}/releases/tags/${RELEASE_TAG}" 2>&1 | head -n 1 || true)"
+          if [[ "$STATUS" == *" 200 "* ]]; then
             echo "::error::Immutable release ${RELEASE_TAG} already exists; use a new release_id instead of overwriting published artifacts."
+            exit 1
+          elif [[ "$STATUS" != *" 404 "* ]]; then
+            echo "::error::Unexpected GitHub Releases lookup response for ${RELEASE_TAG}: ${STATUS}"
+            exit 1
+          fi
+          if [ ! -f fleet-manager/suite-oci-base.json ] || [ ! -f tools/publish_suite_oci.py ]; then
+            echo "::error::Target commit ${COMMIT} is missing required OCI publisher configuration."
             exit 1
           fi
 

@@ -181,3 +181,66 @@ def test_publish_suite_oci_rejects_bad_key_before_push_and_missing_digest_before
         )
     assert not (work / "out" / "suite-release.json").exists()
     assert not (work / "out" / "suite-release.lock.json").exists()
+
+
+def test_publish_suite_oci_rejects_root_uid_stale_digest_and_bad_release_id(
+    tmp_path: Path,
+) -> None:
+    priv, _pub, _pub_b64 = generate_ed25519_keypair()
+    priv_b64 = base64.b64encode(priv).decode("ascii")
+
+    # Invalid release_id rejected before any command runs
+    ran: list[list[str]] = []
+    with pytest.raises(ValueError, match="invalid release_id"):
+        publish_suite_oci(
+            repo_root=REPO_ROOT,
+            release_id="../bad-tag",
+            git_commit=COMMIT_SHA,
+            registry="ghcr.io/example",
+            base_config=BASE_CONFIG_PATH,
+            key_id="test-signer",
+            signing_key_b64=priv_b64,
+            work_dir=tmp_path / "bad-id",
+            runner=lambda cmd: (ran.append(list(cmd)), subprocess.CompletedProcess(list(cmd), 0))[1],
+        )
+    assert ran == []
+
+    # Root UID (0) rejected before push
+    with pytest.raises(RuntimeError, match="expected non-root uid"):
+        publish_suite_oci(
+            repo_root=REPO_ROOT,
+            release_id="v2026.12.18-root",
+            git_commit=COMMIT_SHA,
+            registry="ghcr.io/example",
+            base_config=BASE_CONFIG_PATH,
+            key_id="test-signer",
+            signing_key_b64=priv_b64,
+            work_dir=tmp_path / "root-uid",
+            runner=lambda cmd: subprocess.CompletedProcess(list(cmd), 0),
+            capture_runner=lambda _cmd: "0\n",
+        )
+
+    # Pre-existing stale digestfile is removed before push so a no-op push cannot sign stale data
+    stale_work = tmp_path / "stale-digest"
+    (stale_work / "digests").mkdir(parents=True)
+    stale_file = stale_work / "digests" / "agent-chat-service.digest"
+    stale_file.write_text("sha256:" + "a" * 64 + "\n", encoding="utf-8")
+    contracts = discover_service_contracts(REPO_ROOT)
+    uid_by_sid = {
+        str(e["contract"]["service_id"]): int(e["contract"]["non_root_uid"])
+        for e in contracts.values()
+    }
+    with pytest.raises(ValueError, match="missing pushed digestfile"):
+        publish_suite_oci(
+            repo_root=REPO_ROOT,
+            release_id="v2026.12.18-stale",
+            git_commit=COMMIT_SHA,
+            registry="ghcr.io/example",
+            base_config=BASE_CONFIG_PATH,
+            key_id="test-signer",
+            signing_key_b64=priv_b64,
+            work_dir=stale_work,
+            runner=lambda cmd: subprocess.CompletedProcess(list(cmd), 0),
+            capture_runner=lambda cmd: f"{uid_by_sid[cmd[-2].rsplit('/', 1)[-1].split(':', 1)[0]]}\n",
+        )
+    assert not stale_file.exists()

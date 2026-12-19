@@ -9,6 +9,7 @@ import importlib
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -18,12 +19,44 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_BASE_CONFIG = Path("fleet-manager/suite-oci-base.json")
+_RELEASE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 
 Runner = Callable[[Sequence[str]], subprocess.CompletedProcess[str]]
 
 
-def _default_runner(cmd: Sequence[str]) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(list(cmd), check=True, text=True, capture_output=False)
+def _sanitized_child_env() -> dict[str, str]:
+    """Strip the signing key from child build/smoke/push subprocess environments."""
+    return {k: v for k, v in os.environ.items() if k != "SIGNING_KEY_B64"}
+
+
+def _make_default_runner(repo_root: Path) -> Runner:
+    child_env = _sanitized_child_env()
+
+    def _run(cmd: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            list(cmd),
+            check=True,
+            text=True,
+            capture_output=False,
+            cwd=str(repo_root),
+            env=child_env,
+        )
+
+    return _run
+
+
+def _make_default_capture(repo_root: Path) -> Callable[[Sequence[str]], str]:
+    child_env = _sanitized_child_env()
+
+    def _capture(cmd: Sequence[str]) -> str:
+        return subprocess.check_output(
+            list(cmd),
+            text=True,
+            cwd=str(repo_root),
+            env=child_env,
+        )
+
+    return _capture
 
 
 def _load_builder_module(repo_root: Path) -> Any:
@@ -83,12 +116,14 @@ def publish_suite_oci(
     published_at: int | None = None,
 ) -> dict[str, Any]:
     """Validate key, build/smoke/push all 6 images, sign release + lock, and render summary."""
-    # Fail closed on missing/malformed signing key BEFORE touching the container registry.
+    # Fail closed on invalid release_id or signing key BEFORE touching the container registry.
+    if not _RELEASE_ID_RE.fullmatch(release_id):
+        raise ValueError(f"invalid release_id: {release_id!r}")
     priv_bytes = validate_signing_key_b64(signing_key_b64)
-    run_cmd = runner or _default_runner
-    capture_cmd = capture_runner or (
-        lambda cmd: subprocess.check_output(list(cmd), text=True)
-    )
+    # Remove signing key from current process env once parsed so no child process inherits it.
+    os.environ.pop("SIGNING_KEY_B64", None)
+    run_cmd = runner or _make_default_runner(repo_root)
+    capture_cmd = capture_runner or _make_default_capture(repo_root)
 
     builder = _load_builder_module(repo_root)
     fleet_src = str(repo_root / "fleet-manager" / "src")
@@ -123,6 +158,8 @@ def publish_suite_oci(
         ref = str(svc["service_ref"])
         target_image = str(svc["target_image"])
         expected_uid = int(contracts[ref]["contract"]["non_root_uid"])
+        if expected_uid <= 0:
+            raise ValueError(f"{sid}: contract non_root_uid must be non-root (got {expected_uid})")
 
         run_cmd(svc["build_command"])
 
@@ -130,12 +167,14 @@ def publish_suite_oci(
         uid_out = capture_cmd(
             ["podman", "run", "--rm", "--read-only", "--entrypoint", "id", target_image, "-u"]
         ).strip()
-        if int(uid_out) != expected_uid:
-            raise RuntimeError(f"{sid}: expected uid {expected_uid}, got {uid_out}")
+        observed_uid = int(uid_out)
+        if observed_uid <= 0 or observed_uid != expected_uid:
+            raise RuntimeError(f"{sid}: expected non-root uid {expected_uid}, got {observed_uid}")
         run_cmd(["podman", "run", "--rm", "--read-only", target_image, "--help"])
 
-        run_cmd(svc["push_command"])
         digest_file = digests_dir / f"{sid}.digest"
+        digest_file.unlink(missing_ok=True)
+        run_cmd(svc["push_command"])
         if not digest_file.is_file():
             raise ValueError(f"missing pushed digestfile for {ref} ({sid}): {digest_file}")
         pushed[ref] = builder.validate_pushed_digest(
