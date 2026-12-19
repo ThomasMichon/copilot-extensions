@@ -560,6 +560,62 @@ def test_orchestration_recovers_suite_preparation_failure_via_manager_self_updat
     run3 = update_events.UpdateRun()
     assert run3.finish(update_orchestration.run_update_steps(["--auto"], run3, version="0.20.2-dev1")) == 1
 
+    # 4. Already-selected newer slot (action=already-current, version != running generation) still re-execs.
+    reexec_calls.clear()
+    monkeypatch.setattr(
+        self_install, "self_update",
+        lambda **kw: self_install.SelfUpdateResult(
+            action="already-current", previous="0.20.2-dev1", version="0.20.2-dev1",
+        ),
+    )
+    monkeypatch.setattr(update_orchestration, "_reexec_updated_manager", fake_reexec)
+    run4 = update_events.UpdateRun()
+    assert run4.finish(update_orchestration.run_update_steps(["--auto"], run4, version="0.17.3-dev1")) == 0
+    assert reexec_calls == [(tmp_path.resolve(), "0.20.2-dev1", ["--auto"])]
+
+    # 5. Recovery self-update failure/auth_required reports its diagnostic before returning 1.
+    messages: list[str] = []
+    monkeypatch.setattr(
+        self_install, "self_update",
+        lambda **kw: self_install.SelfUpdateResult(
+            action="auth_required", previous="0.17.3-dev1", reason="github token missing",
+        ),
+    )
+    run5 = update_events.UpdateRun()
+    orig_say = run5.say
+
+    def capture_say(message: str, **kw: Any) -> None:
+        messages.append(message)
+        orig_say(message, **kw)
+
+    monkeypatch.setattr(run5, "say", capture_say)
+    assert run5.finish(update_orchestration.run_update_steps(["--auto"], run5, version="0.17.3-dev1")) == 1
+    assert any("auth_required" in m and "github token missing" in m for m in messages)
+
+
+def test_reexecuted_child_keeps_suite_preflight_enabled_and_skips_second_self_update(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Guarded re-exec child on non-marketplace source passes suite preflight and reaches prepare_suite."""
+    enable()
+    from worktree_manager import manager_update_check, update_events
+
+    monkeypatch.setattr(update_events, "_ut", None)
+    monkeypatch.setenv(update_orchestration.SELF_UPDATE_REEXEC_ENV, "1")
+    monkeypatch.setattr(manager_update_check, "invalidate", lambda: None)
+    monkeypatch.setattr(self_install, "self_update", lambda **kw: pytest.fail("re-exec must skip second self-update"))
+    seen_prepare: list[list[str]] = []
+
+    def fake_prepare(project: str | None, args: list[str], **kw: object) -> update.PreparedSuite:
+        seen_prepare.append(list(args))
+        return update.PreparedSuite(["--auto", "--runtime-sources", "packet"], ["engine"])
+
+    monkeypatch.setattr(update, "prepare_suite", fake_prepare)
+    monkeypatch.setattr(ec, "run_engine_passthrough", lambda *_a, **_kw: 0)
+    run = update_events.UpdateRun()
+    assert run.finish(update_orchestration.run_update_steps(["--auto"], run, version="0.20.2-dev1")) == 0
+    assert seen_prepare == [["--auto"]]
+
 
 def test_reexec_updated_manager_uses_new_slot_interpreter_and_sets_guard_env(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,

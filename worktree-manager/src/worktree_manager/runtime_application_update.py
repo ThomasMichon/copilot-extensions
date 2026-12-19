@@ -149,19 +149,38 @@ def update(root: Path, *, repo: str, ref: str, dry_run: bool) -> SelfUpdateResul
                         selection = _selection(source_config.absolute_local_source(repo), ref)
                     environment = update_auth.environment(selection.repo, cwd=base)
                     cached_root = _cached_source_root(root, selection)
-                    acquire_root = cached_root if cached_root is not None else acquisition_root
-                    acquire_compact = cached_root is None
-                    with acquire(
-                        selection, root=acquire_root, environment=environment,
-                        deadline=deadline, compact=acquire_compact,
-                    ) as resolved:
-                        promoted_footprint.validate_promoted_commit(
-                            resolved.checkout, resolved.commit, deadline=deadline,
-                        )
-                        expected_commit = resolved.commit
-                        expected_tree = resolved.tree
-                        footprint = prepare_footprint(
-                            preparer(), resolved, output, deadline=deadline, environment=environment,
+
+                    def _prepare_from_acquire(acq_root: Path, *, compact: bool) -> tuple[str, str, Path]:
+                        attempt_output = acquisition_root / "footprints" / uuid.uuid4().hex
+                        with acquire(
+                            selection, root=acq_root, environment=environment,
+                            deadline=deadline, compact=compact,
+                        ) as resolved:
+                            promoted_footprint.validate_promoted_commit(
+                                resolved.checkout, resolved.commit, deadline=deadline,
+                            )
+                            return (
+                                resolved.commit,
+                                resolved.tree,
+                                prepare_footprint(
+                                    preparer(), resolved, attempt_output, deadline=deadline,
+                                    environment=environment,
+                                ),
+                            )
+
+                    if cached_root is not None:
+                        try:
+                            expected_commit, expected_tree, footprint = _prepare_from_acquire(
+                                cached_root, compact=False,
+                            )
+                        except SourceAcquisitionError:
+                            # Preserve the cached checkout untouched and retry via a clean disposable clone.
+                            expected_commit, expected_tree, footprint = _prepare_from_acquire(
+                                acquisition_root, compact=True,
+                            )
+                    else:
+                        expected_commit, expected_tree, footprint = _prepare_from_acquire(
+                            acquisition_root, compact=True,
                         )
                 applications = application_footprints.plan(
                     footprint, root.parent, selected=("worktree-manager",),

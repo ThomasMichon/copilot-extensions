@@ -212,10 +212,10 @@ def run_update_steps(
         os.environ.get(SELF_UPDATE_REEXEC_ENV) == "1"
         or (environment or {}).get(SELF_UPDATE_REEXEC_ENV) == "1"
     )
-    if reexecuted:
-        fresh_manager = True
     environment = run.child_environment(environment)
-    if not preflight_runtime_source(run, suite=not fresh_manager or runtime_source is not None):
+    if not preflight_runtime_source(
+        run, suite=not fresh_manager or reexecuted or runtime_source is not None,
+    ):
         return 1
     project, forwarded = extract_project(rest)
     try:
@@ -230,17 +230,25 @@ def run_update_steps(
             and runtime_source is None
             and isinstance(error, (SuitePreparationError, SourceAcquisitionError))
         ):
+            from . import runtime_identity
+
+            running_slot = runtime_identity.running_slot()
+            running_generation = running_slot.name if running_slot is not None else version
             run.say(
                 f"Suite preparation failed on incumbent Manager ({error}); "
                 "self-updating worktree-manager and retrying"
             )
             su = self_update(dry_run=False)
-            if su.action == "updated" and su.version and su.version != su.previous:
+            if (
+                su.action in {"updated", "already-current"}
+                and su.version
+                and su.version != running_generation
+            ):
                 from . import manager_update_check
 
                 manager_update_check.invalidate()
                 run.say(
-                    f"updated {su.previous or '(none)'} → {su.version}; "
+                    f"updated {running_generation} → {su.version}; "
                     "re-executing suite update under updated Manager"
                 )
                 try:
@@ -251,6 +259,12 @@ def run_update_steps(
                     run.say(f"Updated Manager re-exec failed: {reexec_error}", state="failed")
                     run.record_engine_error(str(reexec_error), missing=False)
                     return 1
+            if su.action not in {"updated", "already-current"}:
+                detail = su.reason or "no diagnostic provided"
+                run.say(
+                    f"Manager self-update recovery {su.action}: {detail}",
+                    state="failed",
+                )
         run.say(f"Runtime source: {error}", state="failed")
         run.record_engine_error(str(error), missing=bool(getattr(error, "install_hint", False)))
         return 1
@@ -260,7 +274,7 @@ def run_update_steps(
             su = _run_pinned_self_update(
                 prepared,
                 version=version,
-                fresh_manager=fresh_manager,
+                fresh_manager=fresh_manager or reexecuted,
                 self_update_fn=self_update,
                 result_cls=SelfUpdateResult,
             )

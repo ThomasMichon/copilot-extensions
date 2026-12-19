@@ -174,7 +174,7 @@ def test_application_update_reuses_complete_setup_without_legacy_fallback(
     assert acquisition_roots and not acquisition_roots[0].exists()
 
 
-@pytest.mark.parametrize("cache_state", ["valid", "wrong-repo", "missing"])
+@pytest.mark.parametrize("cache_state", ["valid", "dirty-fallback", "wrong-repo", "missing"])
 def test_application_update_reuses_validated_cached_runtime_source_checkout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cache_state: str,
 ) -> None:
@@ -187,10 +187,10 @@ def test_application_update_reuses_validated_cached_runtime_source_checkout(
     upstream = str((tmp_path / "upstream").resolve())
     source_config.set_source(repo=upstream, ref="main", root=root)
     digest = hashlib.sha256(upstream.encode("utf-8")).hexdigest()
+    cached = root / "runtime-sources" / digest / "checkout"
     if cache_state != "missing":
-        cached = root / "runtime-sources" / digest / "checkout"
         (cached / ".git").mkdir(parents=True)
-        owner_repo = upstream if cache_state == "valid" else str((tmp_path / "other").resolve())
+        owner_repo = upstream if cache_state in {"valid", "dirty-fallback"} else str((tmp_path / "other").resolve())
         (cached / ".git" / "runtime-source-owner.json").write_text(
             json.dumps({"schema": "worktree-manager.runtime-source", "repo": owner_repo}),
             encoding="utf-8",
@@ -206,6 +206,8 @@ def test_application_update_reuses_validated_cached_runtime_source_checkout(
     @contextmanager
     def acquire(selection: RuntimeSource, **options: Any) -> Iterator[ResolvedSource]:
         seen.append((options["root"], options["compact"]))
+        if cache_state == "dirty-fallback" and options["root"] == root:
+            raise SourceAcquisitionError("Runtime source contains modified, untracked or ignored files")
         yield ResolvedSource(selection, tmp_path / "checkout", commit, tree, commit, "c" * 40)
 
     monkeypatch.setattr(update, "acquire", acquire)
@@ -222,14 +224,16 @@ def test_application_update_reuses_validated_cached_runtime_source_checkout(
 
     result = self_install.self_update(root=root, dry_run=False)
     assert result.action == "updated"
-    assert len(seen) == 1
-    used_root, used_compact = seen[0]
     if cache_state == "valid":
-        assert used_root == root
-        assert used_compact is False
+        assert seen == [(root, False)]
+    elif cache_state == "dirty-fallback":
+        assert len(seen) == 2
+        assert seen[0] == (root, False)
+        assert seen[1][0] != root and seen[1][1] is True
+        assert cached.is_dir()
     else:
-        assert used_root != root
-        assert used_compact is True
+        assert len(seen) == 1
+        assert seen[0][0] != root and seen[0][1] is True
 
 
 @pytest.mark.parametrize("fail_setup", [False, True])
