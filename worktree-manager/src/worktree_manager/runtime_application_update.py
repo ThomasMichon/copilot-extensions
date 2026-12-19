@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING
 import uuid
 
 from . import application_footprints, promoted_footprint, runtime_identity
-from .runtime_source import SourceAcquisitionError, acquire
+from .runtime_source import SourceAcquisitionError, _ordinary, acquire
 from .runtime_source_config import RuntimeSource
 from .runtime_source_prepare import (
     prepare_footprint, prepare_local_footprint, preparer,
@@ -80,6 +80,30 @@ def _selection(repo: str, ref: str) -> RuntimeSource:
     return RuntimeSource("stable", repo=repo, ref=ref)
 
 
+def _cached_source_root(root: Path, selection: RuntimeSource) -> Path | None:
+    """Return *root* when a validated runtime-sources checkout for *selection* already exists."""
+    import hashlib
+    from . import source_config
+
+    repo = source_config.absolute_local_source(selection.repo)
+    digest = hashlib.sha256(repo.encode("utf-8")).hexdigest()
+    checkout = root / "runtime-sources" / digest / "checkout"
+    marker = checkout / ".git" / "runtime-source-owner.json"
+    try:
+        _ordinary(checkout)
+        if not checkout.is_dir():
+            return None
+        _ordinary(marker)
+        if not marker.is_file():
+            return None
+        actual = json.loads(marker.read_text(encoding="utf-8"))
+    except (SourceAcquisitionError, OSError, ValueError):
+        return None
+    if actual != {"schema": "worktree-manager.runtime-source", "repo": repo}:
+        return None
+    return root
+
+
 def update(root: Path, *, repo: str, ref: str, dry_run: bool) -> SelfUpdateResult:
     """Use canonical acquisition, promotion, copy and setup, never legacy installation."""
     from . import self_install, source_config, update_auth
@@ -124,17 +148,39 @@ def update(root: Path, *, repo: str, ref: str, dry_run: bool) -> SelfUpdateResul
                     else:
                         selection = _selection(source_config.absolute_local_source(repo), ref)
                     environment = update_auth.environment(selection.repo, cwd=base)
-                    with acquire(
-                        selection, root=acquisition_root, environment=environment,
-                        deadline=deadline, compact=True,
-                    ) as resolved:
-                        promoted_footprint.validate_promoted_commit(
-                            resolved.checkout, resolved.commit, deadline=deadline,
-                        )
-                        expected_commit = resolved.commit
-                        expected_tree = resolved.tree
-                        footprint = prepare_footprint(
-                            preparer(), resolved, output, deadline=deadline, environment=environment,
+                    cached_root = _cached_source_root(root, selection)
+
+                    def _prepare_from_acquire(acq_root: Path, *, compact: bool) -> tuple[str, str, Path]:
+                        attempt_output = acquisition_root / "footprints" / uuid.uuid4().hex
+                        with acquire(
+                            selection, root=acq_root, environment=environment,
+                            deadline=deadline, compact=compact,
+                        ) as resolved:
+                            promoted_footprint.validate_promoted_commit(
+                                resolved.checkout, resolved.commit, deadline=deadline,
+                            )
+                            return (
+                                resolved.commit,
+                                resolved.tree,
+                                prepare_footprint(
+                                    preparer(), resolved, attempt_output, deadline=deadline,
+                                    environment=environment,
+                                ),
+                            )
+
+                    if cached_root is not None:
+                        try:
+                            expected_commit, expected_tree, footprint = _prepare_from_acquire(
+                                cached_root, compact=False,
+                            )
+                        except SourceAcquisitionError:
+                            # Preserve the cached checkout untouched and retry via a clean disposable clone.
+                            expected_commit, expected_tree, footprint = _prepare_from_acquire(
+                                acquisition_root, compact=True,
+                            )
+                    else:
+                        expected_commit, expected_tree, footprint = _prepare_from_acquire(
+                            acquisition_root, compact=True,
                         )
                 applications = application_footprints.plan(
                     footprint, root.parent, selected=("worktree-manager",),
