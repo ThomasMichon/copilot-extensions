@@ -37,6 +37,9 @@ def require_publication_selection(helper: Path) -> None:
     _qualification().require_publication_selection(sys.modules[__name__], helper)
 
 
+STARTUP_ROLLED_BACK_EXIT_CODE = 78
+
+
 class ApplicationStartupUncertain(RuntimeError):
     """Startup was invoked; only its application owner can reconcile its effects."""
 
@@ -45,6 +48,17 @@ class ApplicationStartupUncertain(RuntimeError):
         super().__init__(
             "application startup outcome is unknown; selection and launchers retained "
             "for application-owned reconciliation"
+        )
+
+
+class ApplicationStartupRolledBack(RuntimeError):
+    """Startup definitely failed before cutover; prior verified selection was restored."""
+
+    def __init__(self, slot: Path, restored: str) -> None:
+        self.slot = slot
+        self.restored = restored
+        super().__init__(
+            f"application startup failed cleanly before cutover; restored previous selection {restored}"
         )
 
 
@@ -783,6 +797,10 @@ def install(
             raise RuntimeError("application publication requires canonical completed construction")
         selector_content = (slot.name + "\n").encode("utf-8")
         selector_forms = (selector_content, (slot.name + "\r\n").encode("utf-8"))
+        attempt_marker = root / ".startup-attempt"
+        attempt_token = (
+            f"{slot.name}:{os.urandom(16).hex()}\n".encode("ascii") if start else None
+        )
         success_content = json.dumps({
             "state": "installed", "version": slot.name,
         }, sort_keys=True).encode("utf-8") + b"\n"
@@ -802,6 +820,8 @@ def install(
                 publication.publish_selectors(
                     root, slot.name, None, lambda home, version: None,
                 )
+                if attempt_token is not None:
+                    _write(attempt_marker, attempt_token)
                 if not start:
                     _write(root / "last-known-good", selector_content)
                     _write(slot / "install-success.json", success_content)
@@ -834,8 +854,10 @@ def install(
                 raise
         if not start:
             return {"state": "installed", "slot": str(slot)}
+        start_completed = False
         try:
             _run(record, start, root, slot, timeout=budgets["start"])
+            start_completed = True
             unchanged()
             with runtime._publication_lease(root), publication.target_leases(root, list(replacements)):
                 if (
@@ -847,7 +869,18 @@ def install(
                     raise RuntimeError("application launcher changed before startup completion")
                 _write(root / "last-known-good", selector_content)
                 _write(slot / "install-success.json", success_content)
+                if attempt_token is not None and _read(attempt_marker) == attempt_token:
+                    attempt_marker.unlink(missing_ok=True)
         except BaseException as error:
+            if not start_completed and isinstance(error, Exception):
+                _qualification()._rollback_failed_startup(
+                    sys.modules[__name__], error,
+                    root=root, slot=slot, runtime=runtime, publication=publication,
+                    selectors=selectors, selector_before=selector_before,
+                    selector_forms=selector_forms, replacements=replacements,
+                    written=written, previous=previous,
+                    attempt_marker=attempt_marker, attempt_token=attempt_token,
+                )
             uncertain = ApplicationStartupUncertain(slot)
             if isinstance(error, Exception):
                 raise uncertain from error

@@ -20,7 +20,7 @@ from worktree_manager import runtime_source_config as config
 from worktree_manager import runtime_source_prepare as preparation
 from worktree_manager import runtime_source_update as update
 from worktree_manager import self_install, update_orchestration
-from worktree_manager.runtime_source import ResolvedSource
+from worktree_manager.runtime_source import ResolvedSource, SourceAcquisitionError
 
 
 def inventory(*names: str) -> dict[str, Any]:
@@ -505,6 +505,228 @@ def test_orchestration_preparation_failure_precedes_independent_self_update(
     run = update_events.UpdateRun()
     assert update_orchestration.run_update_steps([], run, version="1") == 1
     assert run.finish(1) == 1
+
+
+@pytest.mark.parametrize("error_cls", [update.SuitePreparationError, SourceAcquisitionError])
+def test_orchestration_recovers_suite_preparation_failure_via_manager_self_update_and_reexec(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error_cls: type[Exception],
+) -> None:
+    """When suite preparation fails on an incumbent Manager, self-update and re-exec the new slot."""
+    enable()
+    from worktree_manager import manager_update_check, update_events
+
+    monkeypatch.setattr(update_events, "_ut", None)
+    monkeypatch.delenv(update_orchestration.SELF_UPDATE_REEXEC_ENV, raising=False)
+    monkeypatch.setattr(self_install, "default_root", lambda: tmp_path)
+    monkeypatch.setattr(ec, "run_engine_passthrough", lambda *a, **kw: pytest.fail("incumbent must not run engine"))
+
+    def failing_prepare(*args: object, **kwargs: object) -> None:
+        raise error_cls("incumbent preparer failed on retired runtime")
+
+    monkeypatch.setattr(update, "prepare_suite", failing_prepare)
+    invalidated: list[bool] = []
+    monkeypatch.setattr(manager_update_check, "invalidate", lambda: invalidated.append(True))
+
+    reexec_calls: list[tuple[Path, str, list[str]]] = []
+
+    def fake_reexec(root: Path, ver: str, rest: list[str], env: dict[str, str] | None) -> int:
+        reexec_calls.append((root, ver, list(rest)))
+        return 0
+
+    monkeypatch.setattr(
+        self_install, "self_update",
+        lambda **kw: self_install.SelfUpdateResult(action="updated", previous="0.17.3-dev1", version="0.20.2-dev1"),
+    )
+    monkeypatch.setattr(update_orchestration, "_reexec_updated_manager", fake_reexec)
+    run = update_events.UpdateRun()
+    assert run.finish(update_orchestration.run_update_steps(["--auto"], run, version="0.17.3-dev1")) == 0
+    assert invalidated == [True]
+    assert reexec_calls == [(tmp_path.resolve(), "0.20.2-dev1", ["--auto"])]
+
+    monkeypatch.setenv(update_orchestration.SELF_UPDATE_REEXEC_ENV, "1")
+    monkeypatch.setattr(self_install, "self_update", lambda **kw: pytest.fail("must not recurse"))
+    run2 = update_events.UpdateRun()
+    assert run2.finish(update_orchestration.run_update_steps(["--auto"], run2, version="0.20.2-dev1")) == 1
+
+    monkeypatch.delenv(update_orchestration.SELF_UPDATE_REEXEC_ENV, raising=False)
+    monkeypatch.setattr(
+        self_install, "self_update",
+        lambda **kw: self_install.SelfUpdateResult(action="already-current", previous="0.20.2-dev1", version="0.20.2-dev1"),
+    )
+    monkeypatch.setattr(
+        update_orchestration, "_reexec_updated_manager",
+        lambda *_a: pytest.fail("must not re-exec when already-current"),
+    )
+    run3 = update_events.UpdateRun()
+    assert run3.finish(update_orchestration.run_update_steps(["--auto"], run3, version="0.20.2-dev1")) == 1
+
+    # 4. Already-selected newer slot (action=already-current, version != running generation) still re-execs.
+    reexec_calls.clear()
+    monkeypatch.setattr(
+        self_install, "self_update",
+        lambda **kw: self_install.SelfUpdateResult(
+            action="already-current", previous="0.20.2-dev1", version="0.20.2-dev1",
+        ),
+    )
+    monkeypatch.setattr(update_orchestration, "_reexec_updated_manager", fake_reexec)
+    run4 = update_events.UpdateRun()
+    assert run4.finish(update_orchestration.run_update_steps(["--auto"], run4, version="0.17.3-dev1")) == 0
+    assert reexec_calls == [(tmp_path.resolve(), "0.20.2-dev1", ["--auto"])]
+
+    # 4b. Source-qualified selected slot (current-version != plain package su.version) re-execs the slot name.
+    qualified_slot = "0.20.2-dev1+source.abcdef123456.profile.1234567890abcdef"
+    (tmp_path / "current-version").write_text(qualified_slot + "\n", encoding="utf-8")
+    reexec_calls.clear()
+    monkeypatch.setattr(
+        self_install, "self_update",
+        lambda **kw: self_install.SelfUpdateResult(
+            action="updated", previous="0.17.3-dev1", version="0.20.2-dev1",
+        ),
+    )
+    run4b = update_events.UpdateRun()
+    assert run4b.finish(update_orchestration.run_update_steps(["--auto"], run4b, version="0.17.3-dev1")) == 0
+    assert reexec_calls == [(tmp_path.resolve(), qualified_slot, ["--auto"])]
+    (tmp_path / "current-version").unlink()
+
+    # 5. Recovery self-update failure/auth_required reports its diagnostic before returning 1.
+    messages: list[str] = []
+    monkeypatch.setattr(
+        self_install, "self_update",
+        lambda **kw: self_install.SelfUpdateResult(
+            action="auth_required", previous="0.17.3-dev1", reason="github token missing",
+        ),
+    )
+    run5 = update_events.UpdateRun()
+    orig_say = run5.say
+
+    def capture_say(message: str, **kw: Any) -> None:
+        messages.append(message)
+        orig_say(message, **kw)
+
+    monkeypatch.setattr(run5, "say", capture_say)
+    assert run5.finish(update_orchestration.run_update_steps(["--auto"], run5, version="0.17.3-dev1")) == 1
+    assert any("auth_required" in m and "github token missing" in m for m in messages)
+
+
+def test_reexecuted_child_keeps_suite_preflight_enabled_and_skips_second_self_update(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Guarded re-exec child on non-marketplace source passes suite preflight and reaches prepare_suite."""
+    enable()
+    from worktree_manager import manager_update_check, update_events
+
+    monkeypatch.setattr(update_events, "_ut", None)
+    monkeypatch.setenv(update_orchestration.SELF_UPDATE_REEXEC_ENV, "1")
+    monkeypatch.setattr(manager_update_check, "invalidate", lambda: None)
+    monkeypatch.setattr(self_install, "self_update", lambda **kw: pytest.fail("re-exec must skip second self-update"))
+    seen_prepare: list[list[str]] = []
+
+    def fake_prepare(project: str | None, args: list[str], **kw: object) -> update.PreparedSuite:
+        seen_prepare.append(list(args))
+        return update.PreparedSuite(["--auto", "--runtime-sources", "packet"], ["engine"])
+
+    monkeypatch.setattr(update, "prepare_suite", fake_prepare)
+    monkeypatch.setattr(ec, "run_engine_passthrough", lambda *_a, **_kw: 0)
+    run = update_events.UpdateRun()
+    assert run.finish(update_orchestration.run_update_steps(["--auto"], run, version="0.20.2-dev1")) == 0
+    assert seen_prepare == [["--auto"]]
+
+
+def test_reexec_updated_manager_uses_new_slot_interpreter_and_sets_guard_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    slot = tmp_path / "versions" / "0.20.2-dev1"
+    py = slot / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    py.parent.mkdir(parents=True)
+    py.write_bytes(b"")
+    app_entry = slot / "worktree-manager.py"
+    app_entry.write_text("# entry\n", encoding="utf-8")
+    monkeypatch.setattr(
+        self_install, "_runtime_installer",
+        lambda: SimpleNamespace(runtime=SimpleNamespace(slot_python=lambda r, v: py)),
+    )
+    captured: list[tuple[list[str], dict[str, Any]]] = []
+
+    def fake_run(argv: list[str], **kw: Any) -> SimpleNamespace:
+        captured.append((argv, kw))
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    rc = update_orchestration._reexec_updated_manager(
+        tmp_path, "0.20.2-dev1", ["--auto", "--wait"], {"PYTHONPATH": "/stale", "KEEP": "1"},
+    )
+    assert rc == 0
+    assert len(captured) == 1
+    argv, opts = captured[0]
+    assert argv[0] == str(py)
+    assert str(app_entry) in argv
+    assert argv[-3:] == ["update", "--auto", "--wait"]
+    assert opts["env"][update_orchestration.SELF_UPDATE_REEXEC_ENV] == "1"
+    assert opts["env"]["KEEP"] == "1"
+    assert "PYTHONPATH" not in opts["env"]
+
+
+def test_guarded_update_authenticated_continuation_avoids_reexec_lock_deadlock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Re-executed child inherits authenticated continuation without deadlocking on CutoverLock."""
+    from worktree_manager import automatic_updates_cli as au_cli, update_events
+
+    monkeypatch.setattr(update_events, "_ut", None)
+    monkeypatch.setattr(au_cli, "default_root", lambda: tmp_path)
+    monkeypatch.setattr(au_cli, "admit_trigger", lambda *_a: None)
+    monkeypatch.delenv(au_cli.CONTINUATION_TOKEN_ENV, raising=False)
+
+    child_calls: list[list[str]] = []
+    observed_results: dict[str, int] = {}
+
+    def parent_execute(forwarded: list[str], trigger: str, auto_trigger: str | None) -> int:
+        token = au_cli.active_continuation_token()
+        assert token is not None and len(token) == 64
+
+        # 1. Unauthenticated contender is still blocked with exit code 5.
+        monkeypatch.delenv(au_cli.CONTINUATION_TOKEN_ENV, raising=False)
+        observed_results["unauthenticated"] = au_cli.guarded_update(
+            ["--auto"], lambda *_a: pytest.fail("unauthenticated contender must not enter"),
+        )
+
+        # 2. Forged token is still blocked with exit code 5.
+        monkeypatch.setenv(au_cli.CONTINUATION_TOKEN_ENV, "0" * 64)
+        observed_results["forged"] = au_cli.guarded_update(
+            ["--auto"], lambda *_a: pytest.fail("forged token must not enter"),
+        )
+
+        # 3. Authenticated continuation from active lock holder succeeds without deadlock.
+        def child_execute(f: list[str], _t: str, _a: str | None) -> int:
+            child_calls.append(list(f))
+            return 0
+
+        monkeypatch.setenv(au_cli.CONTINUATION_TOKEN_ENV, token)
+        observed_results["authenticated"] = au_cli.guarded_update(["--auto"], child_execute)
+        return observed_results["authenticated"]
+
+    assert au_cli.guarded_update(["--auto"], parent_execute) == 0
+    assert observed_results == {"unauthenticated": 5, "forged": 5, "authenticated": 0}
+    assert child_calls == [["--auto"]]
+    assert au_cli.active_continuation_token() is None
+    token_file = tmp_path / "automatic-updates" / "update-transaction" / ".continuation-token"
+    assert not token_file.exists()
+
+    # 4. Crashed parent leaving a stale token + new lock owner: delayed child with stale token is refused (exit 5).
+    lock_dir = tmp_path / "automatic-updates" / "update-transaction"
+    stale_token = "a" * 64
+    token_file.write_text(
+        json.dumps({"token": stale_token, "pid": os.getpid() + 99999, "start_time": "dead-parent-birth"}),
+        encoding="utf-8",
+    )
+    from zdd.cutover_lock import CutoverLock
+
+    with CutoverLock(lock_dir):
+        # Even before a new owner overwrites the stale token file, lock-owner identity rejects it.
+        monkeypatch.setenv(au_cli.CONTINUATION_TOKEN_ENV, stale_token)
+        assert au_cli.guarded_update(
+            ["--auto"], lambda *_a: pytest.fail("stale token from crashed parent must not enter"),
+        ) == 5
 
 
 def test_orchestration_passes_same_provider_and_source_packet(

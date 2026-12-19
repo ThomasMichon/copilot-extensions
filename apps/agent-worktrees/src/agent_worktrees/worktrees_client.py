@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import sys
 import time
 from argparse import Namespace
 from pathlib import Path
@@ -12,6 +13,7 @@ from typing import Any
 
 from zdd import routing
 
+from . import list_watchdog
 from . import status_monitor_cutover as control
 from .app_footprint import projection_path
 from . import config as cfg
@@ -280,14 +282,25 @@ def saved_result(request: dict[str, Any], reason: str, *, db_path: Path | None =
     return validate_result(result, request, quality="advisory")
 
 
-def _wait_current(request: dict[str, Any], *, recover: bool) -> dict[str, Any]:
+MAX_WAIT_RECOVERY_ATTEMPTS = 2
+MIN_RECOVERY_REMAINING_SECONDS = 5.0
+
+
+def _wait_current(
+    request: dict[str, Any], *, recover: bool, deadline_at: float | None = None,
+) -> dict[str, Any]:
     """Wait for usable resident data up to :data:`WAIT_TIMEOUT` seconds."""
     request_selection(request)
     deadline = time.monotonic() + WAIT_TIMEOUT
+    if deadline_at is not None:
+        deadline = min(deadline, deadline_at)
     next_recovery = 0.0
+    recovery_attempts = 0
     delay = 0.05
     last_reason: str | None = None
     while True:
+        if list_watchdog.pipe_closed(sys.stdout):
+            raise BrokenPipeError("stdout pipe closed while waiting for current roster")
         try:
             result = _resident(request)
         except (_ResidentRetryable, TimeoutError) as exc:
@@ -297,8 +310,15 @@ def _wait_current(request: dict[str, Any], *, recover: bool) -> dict[str, Any]:
 
             last_reason = str(exc) or type(exc).__name__
             now = time.monotonic()
-            if recover and now >= next_recovery and monitor._status_monitor_enabled():
+            if (
+                recover
+                and recovery_attempts < MAX_WAIT_RECOVERY_ATTEMPTS
+                and (deadline - now) >= MIN_RECOVERY_REMAINING_SECONDS
+                and now >= next_recovery
+                and monitor._status_monitor_enabled()
+            ):
                 # The existing owner checks live identity and coalesces startup.
+                recovery_attempts += 1
                 next_recovery = now + 5.0
                 monitor._ensure_status_monitor()
         else:
@@ -318,9 +338,12 @@ def _wait_current(request: dict[str, Any], *, recover: bool) -> dict[str, Any]:
         delay = min(delay * 2, 1.0)
 
 
-def read_current(request: dict[str, Any], *, recover: bool = True, wait: bool = False) -> dict[str, Any]:
+def read_current(
+    request: dict[str, Any], *, recover: bool = True, wait: bool = False,
+    deadline_at: float | None = None,
+) -> dict[str, Any]:
     if wait or "refresh_id" in request:
-        return _wait_current(request, recover=recover)
+        return _wait_current(request, recover=recover, deadline_at=deadline_at)
     request_selection(request)
     unavailable = None
     recovery_pending = False
@@ -382,7 +405,7 @@ def read_current(request: dict[str, Any], *, recover: bool = True, wait: bool = 
         raise failure(f"{unavailable}; no usable advisory roster: {exc}") from exc
 
 
-def emit_current(args: Namespace) -> int:
+def emit_current(args: Namespace, *, deadline_at: float | None = None) -> int:
     from . import config as cfg
     from . import list_cache, output
 
@@ -467,7 +490,14 @@ def emit_current(args: Namespace) -> int:
     try:
         # A passive read makes one bounded resident attempt and otherwise
         # returns the labeled saved roster; it never starts or awaits a resident.
-        result = read_current(request, recover=False) if passive else read_current(request, wait=True)
+        if passive:
+            result = read_current(request, recover=False)
+        elif deadline_at is not None:
+            result = read_current(request, wait=True, deadline_at=deadline_at)
+        else:
+            result = read_current(request, wait=True)
+    except BrokenPipeError:
+        return 0
     except (OSError, ValueError, RecursionError, ProjectionError, ProjectionUnavailable) as exc:
         return output._json_error(str(exc))
     from . import list_inventory

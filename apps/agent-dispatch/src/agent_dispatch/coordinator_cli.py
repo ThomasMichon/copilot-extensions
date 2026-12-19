@@ -733,7 +733,15 @@ def _cmd_cutover(
                 _emit(source_result)
             else:
                 result_sink(source_result)
-            return 0 if source_result.get("ok") is True else 1
+            if source_result.get("ok") is True:
+                return 0
+            if (
+                source_replacement
+                and source_result.get("rolled_back") is True
+                and source_result.get("successor_exit_confirmed") is True
+            ):
+                return 78
+            return 1
         _pre_recovery_breadcrumb = breadcrumb.read_breadcrumb(captured_routing_dir)
         recovery = breadcrumb.recover_stale_cutover(
             captured_routing_dir, make_client, health_check=liveness_check
@@ -765,14 +773,12 @@ def _cmd_cutover(
                 file=sys.stderr,
             )
 
+        from .publication_lease import ordinary_coordinated_routing
         orch = CutoverOrchestrator(
-            captured_routing_dir,
-            bind=routing_bind,
-            version=__version__,
-            spawn_passive=spawn_passive,
-            health_check=health_check,
-            make_client=make_client,
-            pick_free_port=pick_free_port,
+            captured_routing_dir, bind=routing_bind, version=__version__,
+            spawn_passive=spawn_passive, health_check=health_check,
+            make_client=make_client, pick_free_port=pick_free_port,
+            routing_mod=ordinary_coordinated_routing(routing, policy_root, __version__),
         )
         result = orch.run(
             health_timeout=args.health_timeout,

@@ -228,11 +228,21 @@ def _run_current_list(explicit_project: str | None, args_list: tuple[str, ...]) 
     parser = argparse.ArgumentParser(prog="agent-worktrees")
     add_parsers(parser.add_subparsers(dest="command"))
     args = parser.parse_args(list(args_list))
+    from contextlib import nullcontext
+
+    from . import list_watchdog
     from .worktrees_client import emit_current
 
     try:
         cfg.project_name()
-        return emit_current(args)
+        guard_active = bool(getattr(args, "json", False)) and not bool(getattr(args, "follow", False))
+        with list_watchdog.list_guard() if guard_active else nullcontext(None) as list_deadline:
+            if list_deadline is not None:
+                try:
+                    return emit_current(args, deadline_at=list_deadline.deadline)
+                except TypeError:
+                    return emit_current(args)
+            return emit_current(args)
     except (FileNotFoundError, ValueError) as exc:
         output.err(str(exc))
         return 1

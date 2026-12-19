@@ -32,6 +32,10 @@ SUITE_PREPARATION_PER_APP_S = 300.0
 SUITE_PREPARATION_MAX_S = 5400.0
 
 
+class SuitePreparationError(ValueError):
+    """Preparation failed after engine capability validation succeeded."""
+
+
 def _preparation_budget_seconds(count: int) -> float:
     """Scale suite preparation budget with portfolio size inside the 7200s runner ceiling."""
     return min(
@@ -533,16 +537,19 @@ def prepare_suite(
                     expected_tree = manifest["source_tree"]
                     prepared_names = _active_local_promotion_targets(names, leased_target, metadata)
                     profiles, prepared_extras = _profiles_and_extras(inventory, prepared_names)
-                    snapshots = prepare_local_applications(
-                        tool,
-                        leased_target,
-                        tuple(prepared_names),
-                        output,
-                        commit=expected_commit,
-                        deadline=deadline,
-                        environment=environment,
-                        extras=prepared_extras,
-                    )
+                    try:
+                        snapshots = prepare_local_applications(
+                            tool,
+                            leased_target,
+                            tuple(prepared_names),
+                            output,
+                            commit=expected_commit,
+                            deadline=deadline,
+                            environment=environment,
+                            extras=prepared_extras,
+                        )
+                    except ValueError as error:
+                        raise SuitePreparationError(str(error)) from error
                     main_seed = _local_main_seed(leased_target, snapshots, manifest, expected_commit)
                     records = {
                         name: {"snapshot": str(snapshots[name]), "profile": profiles[name]}
@@ -573,11 +580,14 @@ def prepare_suite(
             names, resolved, deadline=deadline, environment=environment,
         )
         profiles, prepared_extras = _profiles_and_extras(inventory, prepared_names)
-        snapshots = prepare_applications(
-            tool, resolved, tuple(prepared_names), output, deadline=deadline,
-            environment=environment,
-            extras=prepared_extras,
-        )
+        try:
+            snapshots = prepare_applications(
+                tool, resolved, tuple(prepared_names), output, deadline=deadline,
+                environment=environment,
+                extras=prepared_extras,
+            )
+        except ValueError as error:
+            raise SuitePreparationError(str(error)) from error
         if (
             _on_profile_new_footprint()
             and selected_footprint is None

@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Iterator
+from contextlib import contextmanager
+import importlib.util
 import logging
 import os
 from pathlib import Path
@@ -54,7 +57,7 @@ async def complete_source_start(
     from .elevated import is_subdaemon
     from .install_paths import install_dir
     from .routing_state import (
-        ForwardedRouteRefused, publish_daemon_route_unless_forwarded,
+        ForwardedRouteRefused,
         skip_forwarded_daemon_start,
     )
     from .runtime_version import write_running_version
@@ -69,9 +72,13 @@ async def complete_source_start(
         else:
             return
         current, previous = await settled_thread_call(
-            publish_daemon_route_unless_forwarded, config_dir(),
-            bind=app.state.config.bind, port=app.state.bound_port,
-            pid=os.getpid(), version=__version__,
+            _publish_selected_route,
+            install_dir(),
+            config_dir(),
+            bind=app.state.config.bind,
+            port=app.state.bound_port,
+            pid=os.getpid(),
+            version=__version__,
         )
         if not is_subdaemon():
             write_running_version(
@@ -127,6 +134,136 @@ def _check_selection(root: Path, version: str) -> None:
         raise ServingReconcileError("executing source runtime is no longer selected")
 
 
+@contextmanager
+def _publication_lease_for(root: Path) -> Iterator[None]:
+    """Serialize route publication with installer selector rollback when leases exist."""
+    slot = Path(sys.prefix).parent if Path(sys.prefix).name == ".venv" else Path(sys.prefix)
+    candidates = (
+        slot / "runtime" / "versioned_runtime_leases.py",
+        slot / ".runtime-bootstrap" / "versioned_runtime_leases.py",
+        root / "scripts" / "versioned_runtime_leases.py",
+    )
+    leases_path = next((path for path in candidates if path.is_file()), None)
+    if leases_path is None:
+        yield
+        return
+    spec = importlib.util.spec_from_file_location("_bridge_source_start_leases", leases_path)
+    if spec is None or spec.loader is None:
+        yield
+        return
+    leases = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(leases)
+    with leases._publication_lease(root):
+        yield
+
+
+def _executing_slot_version(root: Path, fallback: str) -> str:
+    """Return this process's physical ``versions/<slot>`` name under *root*, or *fallback*."""
+    slot = Path(sys.prefix).parent if Path(sys.prefix).name == ".venv" else Path(sys.prefix)
+    if slot.parent.name == "versions":
+        try:
+            if slot.parent.parent.samefile(root):
+                return slot.name
+        except OSError:
+            pass
+    return fallback
+
+
+def _normalized_ordinary_version(value: str) -> str:
+    """Normalize PEP 440 prerelease separators while keeping local suffixes exact."""
+    import re
+
+    base, plus, local = value.strip().partition("+")
+    normalized = re.sub(r"[-_](?=(?:dev|post)\d+$)", ".", base, flags=re.IGNORECASE)
+    normalized = re.sub(r"[-_.](?=(?:rc|a|b)\d+$)", "", normalized, flags=re.IGNORECASE).lower()
+    return f"{normalized}+{local}" if plus else normalized
+
+
+def _slot_is_usable(root: Path, name: str) -> bool:
+    import json
+
+    slot = Path(sys.prefix).parent if Path(sys.prefix).name == ".venv" else Path(sys.prefix)
+    for candidate in (
+        slot / "runtime" / "versioned_runtime.py",
+        slot / ".runtime-bootstrap" / "versioned_runtime.py",
+        root / "scripts" / "versioned_runtime.py",
+    ):
+        if candidate.is_file():
+            spec = importlib.util.spec_from_file_location("_bridge_versioned_runtime_check", candidate)
+            if spec is not None and spec.loader is not None:
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                try:
+                    py = mod.slot_python(root, name)
+                    return bool(mod.is_complete(root, name) and py is not None and py.is_file())
+                except OSError:
+                    return False
+    target = root / "versions" / name
+    marker = target / ".install-complete.json"
+    rel_py = "Scripts/python.exe" if os.name == "nt" else "bin/python"
+    has_python = (target / ".venv" / rel_py).is_file() or (target / rel_py).is_file()
+    if not target.is_dir() or not marker.is_file() or not has_python:
+        return False
+    try:
+        data = json.loads(marker.read_text(encoding="utf-8"))
+        return isinstance(data, dict) and data.get("version") == name
+    except (OSError, UnicodeError, ValueError):
+        return False
+
+
+def _check_ordinary_selection(root: Path, version: str) -> None:
+    """Validate running slot against canonical selection (including LKG fallback)."""
+    selector_path = root / "current-version"
+    if not selector_path.is_file():
+        return
+    try:
+        selected = selector_path.read_text(encoding="utf-8-sig").strip()
+    except (OSError, UnicodeError) as exc:
+        raise ServingReconcileError("selected runtime marker is unavailable") from exc
+    if not selected:
+        return
+    effective = selected
+    versions_dir = root / "versions"
+    lkg_path = root / "last-known-good"
+    if (
+        versions_dir.is_dir()
+        and not _slot_is_usable(root, selected)
+        and lkg_path.is_file()
+    ):
+        try:
+            lkg = lkg_path.read_text(encoding="utf-8-sig").strip()
+        except (OSError, UnicodeError):
+            lkg = ""
+        if lkg and _slot_is_usable(root, lkg):
+            effective = lkg
+    running = _executing_slot_version(root, version)
+    if running != effective and _normalized_ordinary_version(running) != _normalized_ordinary_version(effective):
+        raise ServingReconcileError("executing runtime is no longer selected")
+
+
+def _publish_selected_route(
+    root: Path,
+    cfg_dir: Path,
+    *,
+    bind: str,
+    port: int,
+    pid: int,
+    version: str,
+    require_selector: bool = True,
+) -> tuple[Endpoint, Endpoint | None]:
+    """Verify selection and publish ``active.json`` under the root publication lease."""
+    from .routing_state import publish_daemon_route_unless_forwarded
+
+    with _publication_lease_for(root):
+        if require_selector:
+            _check_selection(root, version)
+        else:
+            _check_ordinary_selection(root, version)
+        return publish_daemon_route_unless_forwarded(
+            cfg_dir, bind=bind, port=port, pid=pid, version=version,
+        )
+
+
 def _selected_endpoint(core: ModuleType, version: str) -> Endpoint | None:
     endpoint: Endpoint | None = core._active_endpoint()
     if (
@@ -162,9 +299,48 @@ def _healthy_selected(
     )
 
 
+def _route_published_for_candidate(
+    core: ModuleType,
+    version: str,
+    pid: int | None,
+    *,
+    baseline_table: dict[str, Any] | None = None,
+    check_baseline: bool = False,
+) -> bool:
+    """True when the routing table names this candidate or changed since launch."""
+    from .config import config_dir
+
+    try:
+        endpoint: Endpoint | None = core._active_endpoint()
+    except Exception:
+        return True
+    if endpoint is not None and (
+        endpoint.version == version or (pid is not None and endpoint.pid == pid)
+    ):
+        return True
+    try:
+        table = routing.read_table(config_dir(), strict=True)
+    except Exception:
+        return True
+    if isinstance(table, dict):
+        for key in ("active", "previous"):
+            entry = table.get(key)
+            if isinstance(entry, dict) and (
+                entry.get("version") == version or (pid is not None and entry.get("pid") == pid)
+            ):
+                return True
+    if check_baseline and table != baseline_table:
+        return True
+    return False
+
+
+STARTUP_ROLLED_BACK_EXIT_CODE = 78
+
+
 def start_selected_source(
     *, timeout: float = DEFAULT_SOURCE_START_TIMEOUT_S, selection_root: Path | None = None,
     selection_version: str | None = None,
+    definite_exit_holder: list[int] | None = None,
 ) -> bool:
     from . import __version__
     from .config import config_dir, load_config
@@ -187,6 +363,8 @@ def start_selected_source(
         port: int | None = None,
         handle: Any = None,
         lock_fd: int | None = None,
+        baseline_table: dict[str, Any] | None = None,
+        baseline_valid: bool = False,
     ) -> bool:
         poll = getattr(handle, "poll", None)
         last_renew = started
@@ -209,6 +387,16 @@ def start_selected_source(
                     f"(pid={pid}, port={port}, exit_code={exit_code}, elapsed={elapsed:.1f}s)",
                     file=sys.stderr,
                 )
+                if (
+                    definite_exit_holder is not None
+                    and pid is not None
+                    and baseline_valid
+                    and not _route_published_for_candidate(
+                        core, __version__, pid,
+                        baseline_table=baseline_table, check_baseline=True,
+                    )
+                ):
+                    definite_exit_holder.append(exit_code)
                 return False
             time.sleep(0.25)
         exit_code = poll() if callable(poll) else None
@@ -238,16 +426,25 @@ def start_selected_source(
             probe.bind((cfg.bind or "0.0.0.0", 0))
             port = probe.getsockname()[1]
         _check_selection(root, selected)
+        try:
+            baseline_table = routing.read_table(config_dir(), strict=True)
+            baseline_valid = True
+        except Exception:
+            baseline_table = None
+            baseline_valid = False
         handle = core._launch_bridge_daemon(
             [*core._daemon_launch_argv(), "--port", str(port)],
             display="agent-bridge selected source generation", contained_last_resort=False,
         )
-        return wait(pid=handle.pid, port=port, handle=handle, lock_fd=fd)
+        return wait(
+            pid=handle.pid, port=port, handle=handle, lock_fd=fd,
+            baseline_table=baseline_table, baseline_valid=baseline_valid,
+        )
     finally:
         core._release_ensure_lock(fd)
 
 
-def start_installed_slot() -> bool:
+def start_installed_slot(*, definite_exit_holder: list[int] | None = None) -> bool:
     if os.environ.get("AGENT_BRIDGE_NO_ENSURE") == "1":
         return True
     from importlib.metadata import version
@@ -277,4 +474,14 @@ def start_installed_slot() -> bool:
         raise ServingReconcileError("Bridge callback package and slot generation differ")
     if core._active_endpoint_is_forward():
         return True
-    return start_selected_source(selection_root=root, selection_version=layout[0])
+    return start_selected_source(
+        selection_root=root, selection_version=layout[0],
+        definite_exit_holder=definite_exit_holder,
+    )
+
+
+def start_installed_slot_exit_code() -> int:
+    definite_exit: list[int] = []
+    if start_installed_slot(definite_exit_holder=definite_exit):
+        return 0
+    return STARTUP_ROLLED_BACK_EXIT_CODE if definite_exit else 1

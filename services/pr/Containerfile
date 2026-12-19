@@ -40,11 +40,13 @@ RUN set -eu; \
         '    d = tomllib.loads((p / "pyproject.toml").read_text(encoding="utf-8"))' \
         '    name = d.get("project", {}).get("name")' \
         '    if not name: continue' \
+        '    if name in seen.values(): continue' \
         '    seen[p] = name' \
         '    for src in d.get("tool", {}).get("uv", {}).get("sources", {}).values():' \
         '        if isinstance(src, dict) and "path" in src: queue.append((p / src["path"]).resolve())' \
         'pathlib.Path("/tmp/first-party-dirs.txt").write_text("\n".join(str(p) for p in seen) + "\n", encoding="utf-8")' \
-        'pathlib.Path("/tmp/overrides.txt").write_text("\n".join(f"{n} @ file://{p}" for p, n in seen.items()) + "\n", encoding="utf-8")' \
+        'extras = {"agent-pull-requests": "[fleet]", "fleet-manager": "[service-gateway]"}' \
+        'pathlib.Path("/tmp/overrides.txt").write_text("\n".join(f"{n}{extras.get(n, str())} @ file://{p}" for p, n in seen.items()) + "\n", encoding="utf-8")' \
         'pathlib.Path("/tmp/first-party-names.txt").write_text("\n".join(seen.values()) + "\n", encoding="utf-8")' \
         | python -I -; \
     while IFS= read -r pkg; do \
@@ -62,7 +64,7 @@ RUN set -eu; \
     fi; \
     uv venv /opt/venv; \
     uv pip install --offline --no-index --find-links /wheels --only-binary :all: \
-        --no-cache --no-editable --python /opt/venv/bin/python \
+        --no-cache --python /opt/venv/bin/python \
         /wheels/agent_pull_requests_service-*.whl /wheels/agent_worktrees-*.whl; \
     rm -f /tmp/first-party-dirs.txt /tmp/first-party-names.txt /tmp/overrides.txt /wheels/requirements.lock
 

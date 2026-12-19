@@ -465,21 +465,34 @@ def run_coordinator(
         orchestrator_options["retire_failed_predecessor"] = retire_predecessor
     if not start_if_missing:
         orchestrator_options["routing_lock_timeout"] = min(5.0, timeout)
+    from .publication_lease import LeaseCoordinatedRouting
+
     orchestrator = CutoverOrchestrator(
         routing_root, bind="::" if cfg.host == "[::]" else cfg.host,
         version=__version__, spawn_passive=spawn, health_check=probe,
         make_client=make_client,
         pick_free_port=pick_free_port, refuse_old=guard, expected_old=old,
+        routing_mod=LeaseCoordinatedRouting(routing, verify_selected),
         self_retirement=True, activate_successor=activate,
         serving_health_check=lambda host, port: probe(host, port, active=True),
         service="agent-dispatch",
         require_predecessor_retirement=manual_retirement,
         **orchestrator_options,
     )
-    return orchestrator.run(
+    outcome = orchestrator.run(
         health_timeout=timeout, drain_timeout=timeout,
         lock_timeout=5.0 if start_if_missing else min(5.0, timeout),
     ).to_dict()
+    if outcome.get("ok") is not True and outcome.get("rolled_back") is True:
+        from .publication_lease import confirm_rolled_back_exit_and_settle_breadcrumb
+
+        outcome["successor_exit_confirmed"] = confirm_rolled_back_exit_and_settle_breadcrumb(
+            routing_root,
+            handles=handles,
+            expected_active=raw,
+            lock_timeout=5.0 if start_if_missing else min(5.0, timeout),
+        )
+    return outcome
 
 
 @dataclass(frozen=True)

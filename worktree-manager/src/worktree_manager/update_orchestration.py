@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import os
+from pathlib import Path
+import subprocess
 import sys
 from collections.abc import Callable
 from typing import TYPE_CHECKING, TypedDict
 
 from .update_events import UpdateRun
+
+SELF_UPDATE_REEXEC_ENV = "WORKTREE_MANAGER_SELF_UPDATE_REEXEC"
 
 if TYPE_CHECKING:
     from .runtime_source import ResolvedSource
@@ -147,18 +152,75 @@ def execute_update(
         raise
 
 
+def _reexec_updated_manager(
+    root: Path, version: str, rest: list[str], environment: dict[str, str] | None,
+) -> int:
+    """Re-execute *rest* under the newly activated Manager slot without re-enqueueing."""
+    import re
+    from . import self_install
+
+    if not re.fullmatch(r"[0-9][A-Za-z0-9._+-]*", version):
+        raise RuntimeError(f"Updated Manager slot name is invalid: {version!r}")
+    installer = self_install._runtime_installer()
+    python = installer.runtime.slot_python(root, version)
+    if python is None or not Path(python).is_file():
+        raise RuntimeError(f"Updated Manager slot {version!r} has no usable interpreter")
+    slot = root / "versions" / version
+    if slot.is_symlink() or not slot.is_dir():
+        raise RuntimeError(f"Updated Manager slot {version!r} is unavailable")
+    bootstrap = slot / ".runtime-bootstrap" / "runtime_launcher.py"
+    app_entry = slot / "worktree-manager.py"
+    if bootstrap.is_file() and not bootstrap.is_symlink():
+        argv = [
+            str(python), "-I", "-S", "-B", "-X", "utf8", str(bootstrap),
+            "-m", "worktree_manager", "update", *rest,
+        ]
+    elif app_entry.is_file() and not app_entry.is_symlink():
+        argv = [str(python), "-I", "-X", "utf8", "-B", str(app_entry), "update", *rest]
+    else:
+        argv = [str(python), "-I", "-X", "utf8", "-B", "-m", "worktree_manager", "update", *rest]
+    child_env = dict(os.environ if environment is None else environment)
+    for key in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "__PYVENV_LAUNCHER__"):
+        child_env.pop(key, None)
+    child_env[SELF_UPDATE_REEXEC_ENV] = "1"
+    from .automatic_updates_cli import CONTINUATION_TOKEN_ENV, active_continuation_token
+
+    continuation = active_continuation_token()
+    if continuation:
+        child_env[CONTINUATION_TOKEN_ENV] = continuation
+    try:
+        from update_driver import participant_environment
+
+        child_env.update(participant_environment())
+    except ImportError:
+        pass
+    options: dict[str, object] = {"env": child_env, "check": False}
+    if os.name == "nt":
+        from agent_procutil import no_window_kwargs
+
+        options.update(no_window_kwargs())
+        options.update(stdout=sys.stdout, stderr=sys.stderr)
+    return int(subprocess.run(argv, **options).returncode)  # type: ignore[call-overload]
+
+
 def run_update_steps(
     rest: list[str], run: UpdateRun, *, version: str, fresh_manager: bool = False,
     environment: dict[str, str] | None = None,
     runtime_source: ResolvedSource | None = None,
 ) -> int:
     from . import engine_client as ec
-    from .self_install import SelfUpdateResult, self_update
-    from .runtime_source_update import prepare_suite
+    from .self_install import SelfUpdateResult, current_version, default_root, self_update
+    from .runtime_source_update import SuitePreparationError, prepare_suite
     from .runtime_source import SourceAcquisitionError
 
+    reexecuted = (
+        os.environ.get(SELF_UPDATE_REEXEC_ENV) == "1"
+        or (environment or {}).get(SELF_UPDATE_REEXEC_ENV) == "1"
+    )
     environment = run.child_environment(environment)
-    if not preflight_runtime_source(run, suite=not fresh_manager or runtime_source is not None):
+    if not preflight_runtime_source(
+        run, suite=not fresh_manager or reexecuted or runtime_source is not None,
+    ):
         return 1
     project, forwarded = extract_project(rest)
     try:
@@ -167,6 +229,49 @@ def run_update_steps(
             **({"runtime_source": runtime_source} if runtime_source is not None else {}),
         )
     except (ec.EngineError, OSError, ValueError, SourceAcquisitionError) as error:
+        if (
+            not fresh_manager
+            and not reexecuted
+            and runtime_source is None
+            and isinstance(error, (SuitePreparationError, SourceAcquisitionError))
+        ):
+            from . import runtime_identity
+
+            running_slot = runtime_identity.running_slot()
+            running_generation = running_slot.name if running_slot is not None else version
+            run.say(
+                f"Suite preparation failed on incumbent Manager ({error}); "
+                "self-updating worktree-manager and retrying"
+            )
+            su = self_update(dry_run=False)
+            resolved_root = default_root().resolve()
+            selected_slot = current_version(resolved_root) or su.version
+            if (
+                su.action in {"updated", "already-current"}
+                and selected_slot
+                and selected_slot != running_generation
+            ):
+                from . import manager_update_check
+
+                manager_update_check.invalidate()
+                run.say(
+                    f"updated {running_generation} → {selected_slot}; "
+                    "re-executing suite update under updated Manager"
+                )
+                try:
+                    return _reexec_updated_manager(
+                        resolved_root, selected_slot, rest, environment,
+                    )
+                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as reexec_error:
+                    run.say(f"Updated Manager re-exec failed: {reexec_error}", state="failed")
+                    run.record_engine_error(str(reexec_error), missing=False)
+                    return 1
+            if su.action not in {"updated", "already-current"}:
+                detail = su.reason or "no diagnostic provided"
+                run.say(
+                    f"Manager self-update recovery {su.action}: {detail}",
+                    state="failed",
+                )
         run.say(f"Runtime source: {error}", state="failed")
         run.record_engine_error(str(error), missing=bool(getattr(error, "install_hint", False)))
         return 1
@@ -176,7 +281,7 @@ def run_update_steps(
             su = _run_pinned_self_update(
                 prepared,
                 version=version,
-                fresh_manager=fresh_manager,
+                fresh_manager=fresh_manager or reexecuted,
                 self_update_fn=self_update,
                 result_cls=SelfUpdateResult,
             )
@@ -209,7 +314,6 @@ def run_update_steps(
         passthrough_env = dict(environment) if environment is not None else None
         engine_marketplace = prepared.promoted_footprint or prepared.payload_marketplace
         if engine_marketplace is not None:
-            import os
             from . import promoted_footprint as _pf
 
             if passthrough_env is None:
@@ -236,9 +340,6 @@ def run_update_steps(
                 run.say("Run `worktree-manager setup --apply` to install the engine first.")
             return 1
     if rc == 0:
-        import os
-        from pathlib import Path
-
         from . import (
             application_footprints,
             footprint_migration_monitor,

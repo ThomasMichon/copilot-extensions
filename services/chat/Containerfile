@@ -53,7 +53,7 @@ RUN set -eu; \
     uv venv /opt/venv; \
     for wheel in /wheels/agent_chat_service-*.whl; do \
         uv pip install --offline --no-index --find-links /wheels --only-binary :all: \
-            --no-cache --no-editable --python /opt/venv/bin/python "${wheel}[service]"; \
+            --no-cache --python /opt/venv/bin/python "${wheel}[service]"; \
     done; \
     rm -f /tmp/overrides.txt /wheels/requirements.lock
 
