@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
 import shutil
 import socket
 import subprocess
@@ -53,11 +54,8 @@ def _machine_gate_blocks(name: str, scope: str, context: Path | None) -> bool:
     return bool(_seam("update_runtime", "_machine_gate_blocks")(name, scope, context))
 
 
-def _installer_timeout(
-    owner: str, name: str, environment: Mapping[str, str], plugin_dir: Path,
-) -> int:
-    deadline: int = _seam(owner, "_installer_timeout")(name, environment, plugin_dir)
-    return deadline
+def _installer_timeout(owner: str, name: str, environment: Mapping[str, str], plugin_dir: Path) -> int:
+    return int(_seam(owner, "_installer_timeout")(name, environment, plugin_dir))
 
 
 def _installer_deadline_status(owner: str, error: Exception) -> str:
@@ -82,6 +80,7 @@ class RuntimeUpdateStep:
     source_target: SourceRuntimeTarget | None = None
     project_root: Path | None = None
     repository_contexts: tuple[Path, ...] | None = None
+    profile_owner: Path | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "environment", MappingProxyType(dict(self.environment)))
@@ -163,11 +162,7 @@ def _multi_repository(name: str, contexts: tuple[Path, ...]) -> bool:
 
 
 def _prepared_application(source: PreparedRuntimeSource | None) -> Any | None:
-    if source is None or source.application is None:
-        return None
-    import os
-
-    if os.environ.get("COPILOT_EXTENSIONS_CONTEXT"):
+    if source is None or source.application is None or os.environ.get("COPILOT_EXTENSIONS_CONTEXT"):
         return None
     footprint_fn = getattr(reconcile, "install_footprint", None)
     if callable(footprint_fn) and footprint_fn() != "new":
@@ -179,14 +174,20 @@ def _prepared_application(source: PreparedRuntimeSource | None) -> Any | None:
     return source.application if isinstance(source.application, PreparedApplication) else None
 
 
-def _source_runtime_scope(
-    source: PreparedRuntimeSource, fallback_payload: Path | None = None,
-) -> str | None:
+def _source_runtime_scope(source: PreparedRuntimeSource, fallback_payload: Path | None = None) -> str | None:
     app = _prepared_application(source)
     if app is not None:
         resolved = app.resolved_runtime_scope(fallback_payload)
         return resolved if isinstance(resolved, str) else None
     return reconcile.manifest_runtime_scope(source.payload)
+
+
+def _resolve_activation_payload(primary: Path, fallback: Path | None, script_name: str, *, allow_fallback: bool) -> Path:
+    try:
+        from .update_runtime_application import activation_helper_payload
+        return activation_helper_payload(primary, fallback, script_name, allow_fallback=allow_fallback)
+    except ImportError:
+        return primary
 
 
 def _select_inputs(
@@ -201,11 +202,7 @@ def _select_inputs(
         scope_fallback = step.payload
         owner_payload = (
             app.payload
-            if (
-                app is not None
-                and callable(is_app_managed)
-                and bool(is_app_managed(step.name, reconcile._home()))
-            )
+            if app is not None and callable(is_app_managed) and bool(is_app_managed(step.name, reconcile._home()))
             else step.payload
         )
         if owner_payload != step.payload:
@@ -224,15 +221,14 @@ def _select_inputs(
                 raise ValueError("Prepared payload does not declare an installable runtime scope")
             if step.name == "agent-index":
                 source.validate(step.name, owner_payload, environment)
-                project = _index_repository(source.payload, project, repository_contexts, environment)
+                index_payload = _resolve_activation_payload(source.payload, scope_fallback, "resolve-activation-role.py", allow_fallback=app is not None)
+                project = _index_repository(index_payload, project, repository_contexts, environment)
                 if project is not None and not environment.get("AGENT_INDEX_REPO"):
                     environment["AGENT_INDEX_REPO"] = str(project.resolve())
             try:
                 per_repo_gate = step.name == "agent-vault" and len(repository_contexts) > 1
                 if not per_repo_gate and _machine_gate_blocks(step.name, scope, project):
-                    return dataclasses.replace(
-                        step, status=MACHINE_GATED_SKIP, eligible=False, source=source,
-                    )
+                    return dataclasses.replace(step, status=MACHINE_GATED_SKIP, eligible=False, source=source)
             except MachineDetectionError as error:
                 return dataclasses.replace(step, status=f"machine detection failed: {error}")
             if step.name != "agent-index":
@@ -243,6 +239,7 @@ def _select_inputs(
         install_project = (project or Path.cwd()).resolve()
         if step.name == "agent-vault":
             payload = source.payload if source else step.payload
+            vault_payload = _resolve_activation_payload(payload, scope_fallback, "runtime-activation.py", allow_fallback=app is not None)
             candidates = tuple(dict.fromkeys(p.resolve() for p in repository_contexts or (install_project,)))
             if _multi_repository(step.name, repository_contexts):
                 if source is not None and _prepared_application(source) is not None:
@@ -263,7 +260,7 @@ def _select_inputs(
                     continue
                 allowed = True
                 environment["COPILOT_EXTENSIONS_INSTALL_PROJECT_ROOT"] = str(candidate)
-                if not _vault_inactive(payload, candidate, environment) and selected is None:
+                if not _vault_inactive(vault_payload, candidate, environment) and selected is None:
                     selected = candidate
             if not allowed:
                 return dataclasses.replace(step, status=MACHINE_GATED_SKIP, eligible=False, source=source)
@@ -273,7 +270,7 @@ def _select_inputs(
         environment["COPILOT_EXTENSIONS_INSTALL_PROJECT_ROOT"] = str(install_project)
         if source is not None:
             if source.application is not None:
-                source.application.validate(owner_payload, root, environment)
+                source.application.validate(owner_payload, root, environment, profile_owner=scope_fallback)
             else:
                 source.installer_arguments("windows" if sys.platform == "win32" else "posix")
                 source_target = (
@@ -297,6 +294,7 @@ def _select_inputs(
                 source.version if source else reconcile.payload_version(step.payload)
             ),
             project_root=project,
+            profile_owner=scope_fallback,
         )
     except MachineDetectionError as error:
         return dataclasses.replace(step, status=f"machine detection failed: {error}")

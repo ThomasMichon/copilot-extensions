@@ -160,6 +160,26 @@ def _declared_global_filenames(commands: list[str]) -> tuple[str, ...]:
     return tuple(dict.fromkeys(names))
 
 
+def activation_helper_payload(
+    primary: Path, fallback: Path | None, script_name: str, *, allow_fallback: bool,
+) -> Path:
+    """Resolve the payload root containing an activation helper, failing closed on linked paths."""
+    candidates: list[Path] = [primary]
+    if allow_fallback and fallback is not None and fallback != primary:
+        candidates.append(fallback)
+    for root in candidates:
+        scripts = root / "scripts"
+        script = scripts / script_name
+        for member in (root, scripts, script):
+            if _is_indirect(member):
+                raise ValueError(f"Activation helper must not be linked: {script}")
+        if script.is_file():
+            if not script.resolve().is_relative_to(root.resolve()):
+                raise ValueError(f"Activation helper escapes payload root: {script}")
+            return root
+    return primary
+
+
 def uses_decoupled_applications(sources: Mapping[str, Any] | None) -> bool:
     """Return True when updates consume prepared applications on the new footprint without global plugin installs."""
     from . import reconcile
@@ -469,13 +489,52 @@ class PreparedApplication:
                 return candidate
         raise FileNotFoundError(f"Prepared application helper is missing: {filename}")
 
-    def validate(self, owner: Path, root: Path, environment: Mapping[str, str]) -> None:
-        from .update_runtime_target import application_profile
+    def validate(
+        self, owner: Path, root: Path, environment: Mapping[str, str],
+        *, profile_owner: Path | None = None,
+    ) -> None:
+        from .update_runtime_target import application_profile, installed_application_profile
 
         observed = PreparedApplication(self.snapshot, self.component, self.profile)
         if observed != self:
             raise ValueError("Prepared application inputs changed after selection")
-        profile = application_profile(self.component, owner, root, environment)
+        profile_source = owner
+        if (
+            not os.path.lexists(owner / "runtime-source-target.json")
+            and profile_owner is not None
+            and profile_owner != owner
+        ):
+            fallback_decl = profile_owner / "runtime-source-target.json"
+            if _is_indirect(profile_owner) or _is_indirect(fallback_decl):
+                raise ValueError(f"Prepared application profile provider must not be linked: {fallback_decl}")
+            if fallback_decl.is_file():
+                profile_source = profile_owner
+        if (
+            not os.path.lexists(profile_source / "runtime-source-target.json")
+            and self.component == "agent-containers"
+            and (root / "current-version").is_file()
+            and not _is_indirect(root / "current-version")
+            and not _is_indirect(root / "versions")
+        ):
+            slot_name = (root / "current-version").read_text(encoding="utf-8").strip()
+            versions_dir = root / "versions"
+            slot = versions_dir / slot_name
+            valid_slot = (
+                bool(slot_name)
+                and "/" not in slot_name
+                and "\\" not in slot_name
+                and slot_name not in {".", ".."}
+                and slot.is_dir()
+                and not _is_indirect(slot)
+                and slot.resolve().is_relative_to(versions_dir.resolve())
+            )
+            profile = (
+                installed_application_profile(self.component, root, slot, environment)
+                if valid_slot
+                else application_profile(self.component, profile_source, root, environment)
+            )
+        else:
+            profile = application_profile(self.component, profile_source, root, environment)
         selected = json.loads(self.selection)
         if json.dumps(profile, sort_keys=True) != self.profile or selected["extras"] != (
             profile["extras"] if profile is not None else []
