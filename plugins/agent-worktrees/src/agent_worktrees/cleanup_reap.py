@@ -36,6 +36,16 @@ def reap_worktree(
         return 1, [f"Cannot retire {rec.worktree_id}: {exc}"]
 
 
+def _remove_nudge_stamp(tracking_path: Path, worktree_id: str) -> None:
+    """Best-effort removal of an ordinary non-symlink bind-nudge cooldown stamp."""
+    try:
+        stamp = tracking_path / f"{worktree_id}.bind-nudge-at"
+        if not stamp.is_symlink() and stamp.is_file():
+            stamp.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def _retire_record_only(
     rec: tracking.WorktreeRecord, tracking_path: Path, event: str,
     *, defer_as_failure: bool = False,
@@ -52,7 +62,8 @@ def _retire_record_only(
         ]
     if defer_as_failure:
         permissions.remove_trusted_folder(rec.worktree_path)
-    disposition_history.remove(rec.worktree_id)
+    disposition_history.remove(rec.worktree_id, tracking_path=tracking_path)
+    _remove_nudge_stamp(tracking_path, rec.worktree_id)
     handoff_trace.remove_trace(cfg.active_project(), rec.worktree_id)
     activity.log_event(event, worktree_id=rec.worktree_id, path=rec.worktree_path)
     return 0, []
@@ -171,7 +182,8 @@ def _reap_locked(
     except ValueError as exc:
         return failures + 1, [*warnings, str(exc)]
     if retired:
-        disposition_history.remove(rec.worktree_id)
+        disposition_history.remove(rec.worktree_id, tracking_path=tracking_path)
+        _remove_nudge_stamp(tracking_path, rec.worktree_id)
         handoff_trace.remove_trace(cfg.active_project(), rec.worktree_id)
     else:
         warnings.append(
