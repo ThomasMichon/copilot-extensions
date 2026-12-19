@@ -1,0 +1,13 @@
+{
+  "comment": "Installed plugins are reused when the Copilot home registers the marketplace as an https://github.com git URL and the repository declares the same GitHub owner/repo, instead of re-installing per worktree.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
