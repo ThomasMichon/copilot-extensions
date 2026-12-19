@@ -41,6 +41,10 @@ def test_publish_suite_oci_workflow_enforces_main_environment_and_immutability()
     assert "pull_request" not in events
     assert "pull_request_target" not in events
     assert "workflow_dispatch" in events
+    assert events["workflow_run"] == {
+        "workflows": ["Validate and promote dev to main"],
+        "types": ["completed"],
+    }
     assert events["push"]["branches"] == ["main"]
     push_paths = set(events["push"]["paths"])
     assert "worktree-manager/pyproject.toml" in push_paths
@@ -48,11 +52,13 @@ def test_publish_suite_oci_workflow_enforces_main_environment_and_immutability()
     assert "tools/publish_suite_oci.py" in push_paths
 
     publish_job = doc["jobs"]["publish"]
+    assert "workflow_run.conclusion == 'success'" in str(publish_job["if"])
     assert publish_job["environment"] == "suite-oci-release"
     assert publish_job["permissions"] == {"contents": "write", "packages": "write"}
     assert int(publish_job["timeout-minutes"]) <= 60
 
     assert 'if [ "$GITHUB_REF" != "refs/heads/main" ]' in text
+    assert "skip_publish" in text
     assert "persist-credentials: false" in text
     assert "tools/seasoned_uv.py" in text
     assert "fleet-manager/suite-oci-base.json" in text
