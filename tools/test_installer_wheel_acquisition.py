@@ -1074,3 +1074,105 @@ pathlib.Path(spec["result"]).write_text(json.dumps(result))
     assert all(not _running(item["pid"]) for item in workers)
     assert len(state["requests"]) == 4
     assert windows.surfaced == {} and windows.focus_changes == {}
+
+
+def test_interleave_addrinfo_and_bounded_connect_failover(monkeypatch: pytest.MonkeyPatch) -> None:
+    import socket as _socket
+
+    v6_a = (_socket.AF_INET6, _socket.SOCK_STREAM, 6, "", ("2a04:4e42::1", 443, 0, 0))
+    v6_b = (_socket.AF_INET6, _socket.SOCK_STREAM, 6, "", ("2a04:4e42::2", 443, 0, 0))
+    v4_a = (_socket.AF_INET, _socket.SOCK_STREAM, 6, "", ("151.101.64.223", 443))
+    v4_b = (_socket.AF_INET, _socket.SOCK_STREAM, 6, "", ("151.101.128.223", 443))
+    assert acquisition._interleave_addrinfo([v6_a, v6_b, v4_a, v4_b]) == [v6_a, v4_a, v6_b, v4_b]
+    assert acquisition._interleave_addrinfo([v4_a, v4_b]) == [v4_a, v4_b]
+
+    attempts: list[tuple[Any, float | None]] = []
+    closed: list[Any] = []
+    wrapped: list[tuple[Any, str | None, float | None]] = []
+    now = [100.0]
+    v6_cost = [5.0]
+    v4_cost = [1.0]
+    dns_cost = [0.0]
+
+    class _FakeSocket:
+        def __init__(self, af: int, _t: int, _p: int) -> None:
+            self.af = af
+            self.timeout_val: float | None = None
+            self.sa: Any = None
+
+        def settimeout(self, val: float | None) -> None:
+            self.timeout_val = val
+
+        def bind(self, _addr: Any) -> None:
+            pass
+
+        def connect(self, sa: Any) -> None:
+            self.sa = sa
+            attempts.append((sa, self.timeout_val))
+            if self.af == _socket.AF_INET6:
+                now[0] += v6_cost[0]
+                raise TimeoutError("ipv6 blackholed")
+            now[0] += v4_cost[0]
+
+        def close(self) -> None:
+            closed.append(self.sa)
+
+    class _FakeContext:
+        def wrap_socket(self, sock: Any, *, server_hostname: str | None = None) -> Any:
+            wrapped.append((sock.sa, server_hostname, sock.timeout_val))
+            return sock
+
+    def _fake_getaddrinfo(*_a: Any, **_kw: Any) -> list[Any]:
+        now[0] += dns_cost[0]
+        return [v6_a, v6_b, v4_a, v4_b]
+
+    monkeypatch.setattr(acquisition.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(_socket, "getaddrinfo", _fake_getaddrinfo)
+    monkeypatch.setattr(_socket, "socket", _FakeSocket)
+
+    # 1. IPv6 stalls 5s, IPv4 connects in 1s -> TLS gets exact remaining budget (600 - 6 = 594s).
+    conn = acquisition._BoundedConnectHTTPSConnection(
+        "pypi.org", 443, timeout=600.0, context=cast(ssl.SSLContext, _FakeContext()),
+    )
+    conn.connect()
+    assert [sa for sa, _ in attempts] == [v6_a[4], v4_a[4]]
+    assert all(t == acquisition._PER_ADDRESS_CONNECT_TIMEOUT_S for _, t in attempts)
+    assert closed == [v6_a[4]]
+    assert wrapped == [(v4_a[4], "pypi.org", 594.0)]
+
+    # 2. Sub-5s total timeout clamps per-address attempt below 5.0s and accounts remaining time.
+    attempts.clear()
+    closed.clear()
+    wrapped.clear()
+    now[0], v6_cost[0], v4_cost[0], dns_cost[0] = 200.0, 1.5, 0.5, 0.0
+    conn2 = acquisition._BoundedConnectHTTPSConnection(
+        "pypi.org", 443, timeout=3.0, context=cast(ssl.SSLContext, _FakeContext()),
+    )
+    conn2.connect()
+    assert attempts == [(v6_a[4], 3.0), (v4_a[4], 1.5)]
+    assert wrapped == [(v4_a[4], "pypi.org", 1.0)]
+
+    # 3. Deadline exhausted during DNS prevents any socket connect attempt.
+    attempts.clear()
+    closed.clear()
+    wrapped.clear()
+    now[0], dns_cost[0] = 300.0, 4.0
+    conn3 = acquisition._BoundedConnectHTTPSConnection(
+        "pypi.org", 443, timeout=3.0, context=cast(ssl.SSLContext, _FakeContext()),
+    )
+    with pytest.raises(TimeoutError):
+        conn3.connect()
+    assert not attempts and not wrapped
+
+    # 4. Deadline exhausted during IPv4 connect closes connected socket before raising.
+    attempts.clear()
+    closed.clear()
+    wrapped.clear()
+    now[0], dns_cost[0], v6_cost[0], v4_cost[0] = 400.0, 0.0, 1.0, 2.5
+    conn4 = acquisition._BoundedConnectHTTPSConnection(
+        "pypi.org", 443, timeout=3.0, context=cast(ssl.SSLContext, _FakeContext()),
+    )
+    with pytest.raises(TimeoutError):
+        conn4.connect()
+    assert closed == [v6_a[4], v4_a[4]]
+    assert not wrapped
