@@ -7,6 +7,7 @@ their parser registration so ``__main__.py`` can stay a thin composition root.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import subprocess
@@ -357,42 +358,40 @@ def cmd_get(args: argparse.Namespace) -> int:
         from .execution_identity_read import cmd_get_execution_identity
 
         return cmd_get_execution_identity()
-    try:
-        config = cfg.load_config(
-            include_control_plane_related_pr=key in _PR_GRAFT_DEPENDENT_KEYS
-        )
-    except Exception as e:
-        output.err(f"Cannot load config: {e}")
-        return 1
-
-    if key in {"machine", "owner-ref"}:
-        from .execution_spaces import ExecutionSpaceError, require_current_execution_space
-
+    with getattr(cfg, "cached_load_config_scope", contextlib.nullcontext)():
         try:
-            require_current_execution_space(config)
-        except ExecutionSpaceError as exc:
-            output.err(str(exc))
+            config = cfg.load_config(
+                include_control_plane_related_pr=key in _PR_GRAFT_DEPENDENT_KEYS,
+                include_knowledge_preferences=False)
+        except Exception as e:
+            output.err(f"Cannot load config: {e}")
             return 1
-
-    repo = config.default_repo
-    if key == "update-controller":
-        from .project_update_controller import configured_script
-
-        print(configured_script(repo))
-        return 0
-    project_values = {
-        "repo-dir": lambda: repo.anchor,
-        "git-remote": lambda: repo.remote or "origin",
-        "worktrees-root": lambda: repo.worktree_root,
-        "src-dir": lambda: config.srcroot,
-        "config-dir": lambda: str(cfg.project_dir()),
-        "machine": lambda: config.machine,
-        "platform": lambda: config.platform,
-        "project": lambda: config.repo_name,
-    }
-    if key in project_values:
-        print(project_values[key]())
-        return 0
+        if key in {"machine", "owner-ref"}:
+            from .execution_spaces import ExecutionSpaceError, require_current_execution_space
+            try:
+                require_current_execution_space(config)
+            except ExecutionSpaceError as exc:
+                output.err(str(exc))
+                return 1
+        repo = config.default_repo
+        if key == "update-controller":
+            from .project_update_controller import configured_script
+            print(configured_script(repo))
+            return 0
+        project_values = {
+            "repo-dir": lambda: repo.anchor,
+            "git-remote": lambda: repo.remote or "origin",
+            "worktrees-root": lambda: repo.worktree_root,
+            "src-dir": lambda: config.srcroot,
+            "config-dir": lambda: str(cfg.project_dir()),
+            "machine": lambda: config.machine,
+            "platform": lambda: config.platform,
+            "project": lambda: config.repo_name,
+            "lease-origin": lambda: _core_helper("_resolve_lease_origin", _resolve_lease_origin)(),
+        }
+        if key in project_values:
+            print(project_values[key]())
+            return 0
 
     wt_id = _core()._infer_worktree_id_from_cwd(config)
     if not wt_id and session_id:
@@ -465,7 +464,6 @@ def cmd_get(args: argparse.Namespace) -> int:
             else ""
         ),
         "repo-remote": lambda: _core_helper("_resolve_repo_remote", pr_config._resolve_repo_remote)(config, repo),
-        "lease-origin": lambda: _core_helper("_resolve_lease_origin", _resolve_lease_origin)(),
         "pr-enabled": lambda: "true" if repo.pr.enabled else "false",
         "pr-required": lambda: "true" if repo.pr.required else "false",
         "pr-provider": lambda: repo.pr.provider if repo.pr.enabled else "",
