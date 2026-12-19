@@ -303,3 +303,40 @@ def test_refresh_registrations_still_rejects_credential_bearing_and_malformed_gi
         boot.refresh_registrations(root, srcroot, str(primary))
 
 
+@pytest.mark.parametrize(("remote", "expected_name"), [
+    ("https://dev.azure.com/example/project/_git/records", "records"),
+    ("https://dev.azure.com/example/project/_git/records.git", "records"),
+    ("https://dev.azure.com/example/project/_git/_optimized/records", "records"),
+    ("https://example.visualstudio.com/project/_git/records", "records"),
+    ("https://example.visualstudio.com/project/_git/_optimized/records", "records"),
+    ("https://example.visualstudio.com/DefaultCollection/project/_git/records", "records"),
+    ("https://example.visualstudio.com/DefaultCollection/project/_git/records.git", "records"),
+    ("https://example.visualstudio.com/DefaultCollection/project/_git/_optimized/records", "records"),
+    ("https://example.visualstudio.com/DefaultCollection/My%20Project/_git/records", "records"),
+    ("https://example.visualstudio.com/DefaultCollection/_git/records", "records"),
+    ("https://example.visualstudio.com/DefaultCollection/_git/_optimized/records", "records"),
+])
+def test_repository_remote_accepts_azure_repos_defaultcollection_and_optimized_urls(
+    remote: str, expected_name: str,
+) -> None:
+    assert boot.repository_remote(remote) == (expected_name, remote)
+
+
+@pytest.mark.parametrize("bad_remote", [
+    "https://example.visualstudio.com/OtherCollection/project/_git/records",
+    "https://example.visualstudio.com/DefaultCollection/DefaultCollection/project/_git/records",
+    "https://example.visualstudio.com/DefaultCollection/project/_git/other/records",
+    "https://example.visualstudio.com/DefaultCollection/project/_git/_optimized",
+    "https://example.visualstudio.com/DefaultCollection/project/_git/_optimized/extra/records",
+    "https://example.visualstudio.com//project/_git/records",
+    "https://dev.azure.com/DefaultCollection/example/project/_git/records",
+    "https://dev.azure.com/example/project/_git/other/records",
+    "https://dev.azure.com/example/project/_git/_optimized/extra/records",
+    "https://user:secret@example.visualstudio.com/DefaultCollection/project/_git/records",
+    "https://example.visualstudio.com/DefaultCollection/project/_git/records?api-version=7.0",
+    "https://example.visualstudio.com/DefaultCollection/project/_git/records#fragment",
+    "http://example.visualstudio.com/DefaultCollection/project/_git/records",
+])
+def test_repository_remote_rejects_malformed_azure_repos_urls(bad_remote: str) -> None:
+    with pytest.raises(ValueError):
+        boot.repository_remote(bad_remote)
