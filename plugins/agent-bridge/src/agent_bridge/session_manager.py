@@ -411,8 +411,7 @@ def _release_codespace_claim(codespace_name: str, owner: str) -> bool:
         log.warning("CodeSpace claim release failed (%s)", type(exc).__name__)
         return False
     if result.returncode:
-        detail = (getattr(result, "stderr", "") or getattr(result, "stdout", "") or "").strip()[:240]
-        log.warning("CodeSpace claim release exited %s%s", result.returncode, f": {detail}" if detail else "")
+        log.warning("CodeSpace claim release exited %s", result.returncode)
     return result.returncode == 0
 
 
@@ -491,8 +490,7 @@ def _release_container_claim(container_name: str, owner: str) -> bool:
         log.warning("Container claim release failed (%s)", type(exc).__name__)
         return False
     if result.returncode:
-        detail = (getattr(result, "stderr", "") or getattr(result, "stdout", "") or "").strip()[:240]
-        log.warning("Container claim release exited %s%s", result.returncode, f": {detail}" if detail else "")
+        log.warning("Container claim release exited %s", result.returncode)
     return result.returncode == 0
 
 

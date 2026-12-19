@@ -53,7 +53,9 @@ log = logging.getLogger("agent-bridge")
 _DEFAULT_INTERVAL = 15.0
 _DEFAULT_STARTUP_GRACE = 120.0
 _DEFAULT_SERVING_GRACE = 60.0
-_DEFAULT_SHUTDOWN_GRACE = 120.0
+# Covers a cold CodeSpace teardown (~50s stop + 90s claim release) so daemon
+# shutdown does not hard-exit before claim settlement completes.
+_DEFAULT_SHUTDOWN_GRACE = 180.0
 _WINDOWS_INTERVAL = 5.0
 _WINDOWS_SERVING_GRACE = 15.0
 # Ceiling for the doubling wait between replacement attempts after ``on_dead``

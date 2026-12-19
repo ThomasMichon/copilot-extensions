@@ -6850,7 +6850,7 @@ class TestReleaseCodespaceClaimHelper:
         assert sm._release_container_claim("box-1", "/wt/a") is True
         assert rel_run.call_args.kwargs["timeout"] == sm._CONTAINER_CLAIM_TIMEOUT_SECONDS == 30
 
-    def test_release_logs_stderr_and_timeout_duration_without_leaking_argv(
+    def test_release_logs_exit_code_and_timeout_duration_without_leaking_output(
         self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
     ) -> None:
         import subprocess
@@ -6861,10 +6861,12 @@ class TestReleaseCodespaceClaimHelper:
 
         monkeypatch.setattr(
             sm, "run_captured",
-            Mock(return_value=SimpleNamespace(returncode=1, stdout="", stderr="shared return unconfirmed")),
+            Mock(return_value=SimpleNamespace(returncode=1, stdout="private-stdout", stderr="/private/path/secret")),
         )
         assert sm._release_codespace_claim("cs", "/wt/a") is False
-        assert "shared return unconfirmed" in caplog.text
+        assert "exited 1" in caplog.text
+        assert "/private/path/secret" not in caplog.text
+        assert "private-stdout" not in caplog.text
 
         caplog.clear()
         monkeypatch.setattr(
@@ -6877,8 +6879,9 @@ class TestReleaseCodespaceClaimHelper:
         assert "timed out after 90s" in caplog.text
         assert "/secret-path/provider" not in caplog.text
 
-    def test_client_end_session_budget_covers_cold_stop_plus_90s_claim_release(self) -> None:
+    def test_client_end_session_and_shutdown_watchdog_cover_cold_stop_plus_90s_claim_release(self) -> None:
         from agent_bridge.client import BridgeClient
+        from agent_bridge import watchdog
 
         client = BridgeClient("http://127.0.0.1:1", "tok", timeout=120)
         seen: dict[str, Any] = {}
@@ -6894,6 +6897,7 @@ class TestReleaseCodespaceClaimHelper:
         assert seen["method"] == "DELETE"
         assert seen["path"] == "/api/v1/sessions/sess-1"
         assert seen["request_timeout"] >= 180
+        assert watchdog._DEFAULT_SHUTDOWN_GRACE >= 180.0
 
 
 class TestCodespaceClaimKey:
