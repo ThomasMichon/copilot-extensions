@@ -227,11 +227,9 @@ async def health(request: Request, probe: str | None = None) -> dict[str, Any]:
             and isinstance(item.get("registration"), dict)
             and not item["registration"].get("session_id")
         )
-        if host_source_evidence.get("availability") == "unavailable":
-            reason = host_source_evidence.get("reason")
-            inventory_diagnostics.append(
-                f"standalone_session_host:{reason}" if reason else "standalone_session_host:unavailable"
-            )
+        if host_source_evidence.get("availability") != "available":
+            reason = host_source_evidence.get("reason") or host_source_evidence.get("availability") or "unavailable"
+            inventory_diagnostics.append(f"standalone_session_host:{reason}")
         if unattributed_hosts_count > 0:
             inventory_diagnostics.append(f"unattributed_session_hosts:{unattributed_hosts_count}")
     except Exception:  # noqa: BLE001 -- health probe never crashes on optional observation error

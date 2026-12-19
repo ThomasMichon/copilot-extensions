@@ -151,3 +151,20 @@ def test_health_surfaces_repository_inventory_unavailable_without_cache(
     assert health_diag["status"] == "degraded"
     assert health_diag["local_worktrees"]["diagnostic"] == "repository_inventory_unavailable"
     assert "local_worktrees:repository_inventory_unavailable" in health_diag["diagnostics"]
+
+
+def test_health_marks_unobserved_and_expired_host_inventory_degraded(client: Any, app: Any) -> None:
+    import time
+
+    # Before any Host observation completes, /health reports degraded (not ok).
+    body = client.get("/health").json()
+    diag = body["inventory_health"]
+    assert diag["status"] == "degraded"
+    assert "standalone_session_host:not_yet_observed" in diag["diagnostics"]
+
+    # An expired cached Host observation must expire to stale/degraded rather than stay ok forever.
+    app.state._registered_hosts_last = (([], {"availability": "available", "reason": None}), time.monotonic() - 120.0)
+    stale_body = client.get("/health").json()
+    stale_diag = stale_body["inventory_health"]
+    assert stale_diag["status"] == "degraded"
+    assert "standalone_session_host:host_observation_stale" in stale_diag["diagnostics"]
