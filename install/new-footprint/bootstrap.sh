@@ -137,18 +137,68 @@ read_yaml_srcroot() {
     size=$(wc -c < "$cfg")
     (( size <= 65536 )) || return 0
     LC_ALL=C awk '
+        function hexval(s,   i, c, n, d) {
+            n = 0
+            for (i = 1; i <= length(s); i++) {
+                c = substr(s, i, 1)
+                d = index("0123456789abcdef", tolower(c)) - 1
+                if (d < 0) return -1
+                n = n * 16 + d
+            }
+            return n
+        }
+        function utf8(cp) {
+            if (cp < 128) return sprintf("%c", cp)
+            if (cp < 2048) return sprintf("%c%c", 192 + int(cp / 64), 128 + (cp % 64))
+            if (cp < 65536) return sprintf("%c%c%c", 224 + int(cp / 4096), 128 + (int(cp / 64) % 64), 128 + (cp % 64))
+            return sprintf("%c%c%c%c", 240 + int(cp / 262144), 128 + (int(cp / 4096) % 64), 128 + (int(cp / 64) % 64), 128 + (cp % 64))
+        }
+        function decode_quoted(raw,   inner, i, n, ch, esc, out, cp, low) {
+            sub(/^[[:space:]]+/, "", raw); sub(/[[:space:]]+$/, "", raw)
+            if (length(raw) >= 2 && substr(raw, 1, 1) == "\"" && substr(raw, length(raw), 1) == "\"") {
+                inner = substr(raw, 2, length(raw) - 2)
+                out = ""; i = 1; n = length(inner)
+                while (i <= n) {
+                    ch = substr(inner, i, 1)
+                    if (ch != "\\") { out = out ch; i++; continue }
+                    i++; if (i > n) break
+                    esc = substr(inner, i, 1)
+                    if (esc == "\"" || esc == "\\" || esc == "/") { out = out esc; i++ }
+                    else if (esc == "b") { out = out "\b"; i++ }
+                    else if (esc == "f") { out = out "\f"; i++ }
+                    else if (esc == "n") { out = out "\n"; i++ }
+                    else if (esc == "r") { out = out "\r"; i++ }
+                    else if (esc == "t") { out = out "\t"; i++ }
+                    else if (esc == "u" && i + 4 <= n) {
+                        cp = hexval(substr(inner, i + 1, 4)); i += 5
+                        if (cp >= 55296 && cp <= 56319 && substr(inner, i, 2) == "\\u" && i + 5 <= n) {
+                            low = hexval(substr(inner, i + 2, 4))
+                            if (low >= 56320 && low <= 57343) { cp = 65536 + (cp - 55296) * 1024 + (low - 56320); i += 6 }
+                        }
+                        if (cp >= 0) out = out utf8(cp)
+                    } else { out = out esc; i++ }
+                }
+                return out
+            }
+            if (length(raw) >= 2 && substr(raw, 1, 1) == "'"'"'" && substr(raw, length(raw), 1) == "'"'"'") {
+                inner = substr(raw, 2, length(raw) - 2)
+                gsub(/'"''"'/, "'"'"'", inner)
+                return inner
+            }
+            return raw
+        }
         { sub(/\r$/, ""); sub(/[[:space:]]+#.*$/, "") }
         /^[[:space:]]*(#.*)?$/ { next }
         /^srcroot[[:space:]]*:/ {
             val = $0; sub(/^srcroot[[:space:]]*:[[:space:]]*/, "", val)
-            gsub(/^[[:space:]"'\'']+|[[:space:]"'\'']+$/, "", val)
+            val = decode_quoted(val)
             if (val != "") { print val; exit }
         }
         /^source_roots[[:space:]]*:/ {
             val = $0; sub(/^source_roots[[:space:]]*:[[:space:]]*/, "", val)
             if (val ~ /^\[/) {
                 sub(/^\[[[:space:]]*/, "", val); sub(/[,\]].*$/, "", val)
-                gsub(/^[[:space:]"'\'']+|[[:space:]"'\'']+$/, "", val)
+                val = decode_quoted(val)
                 if (val != "") { print val; exit }
             }
             in_list = 1; next
@@ -156,7 +206,7 @@ read_yaml_srcroot() {
         in_list {
             if ($0 ~ /^[[:space:]]*-[[:space:]]+/) {
                 val = $0; sub(/^[[:space:]]*-[[:space:]]+/, "", val)
-                gsub(/^[[:space:]"'\'']+|[[:space:]"'\'']+$/, "", val)
+                val = decode_quoted(val)
                 if (val != "") { print val; exit }
                 in_list = 0
             } else if ($0 !~ /^[[:space:]]/) {
@@ -336,7 +386,7 @@ if ! "$cleanup"; then
     if [[ -n $toolchain_config ]]; then
         effective_toolchain=$(expand_path "$toolchain_config")
         tc_lines=$(read_toolchain_values "$effective_toolchain")
-    elif [[ -z $tc_index && -n $repo && -d $repo && ( -e "$repo/.copilot-extensions/toolchain.conf" || -L "$repo/.copilot-extensions/toolchain.conf" ) ]]; then
+    elif [[ -n $repo && -d $repo && ( -e "$repo/.copilot-extensions/toolchain.conf" || -L "$repo/.copilot-extensions/toolchain.conf" ) ]]; then
         effective_toolchain="$repo/.copilot-extensions/toolchain.conf"
         tc_lines=$(read_toolchain_values "$effective_toolchain")
     fi

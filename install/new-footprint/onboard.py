@@ -78,7 +78,7 @@ def apply_bootstrap_toolchain(
 ) -> bool:
     """Persist feed proxy or toolchain.conf defaults to uv.toml and pip config."""
     selected = Path(toolchain_path) if toolchain_path else None
-    if selected is None and not feed_proxy and anchor is not None:
+    if selected is None and anchor is not None:
         candidate = anchor / ".copilot-extensions" / "toolchain.conf"
         if candidate.is_file() or candidate.is_symlink():
             selected = candidate
@@ -128,11 +128,13 @@ def main() -> None:
         harness.first_registration(root, args.srcroot.absolute(), args.repo)
     if (root / "registry").exists():
         anchor = harness.refresh_registrations(root, args.srcroot.absolute(), args.repo)
-    if not toolchain_applied and anchor is not None:
-        apply_bootstrap_toolchain(
-            root=root, workspace=args.workspace,
-            feed_proxy=None, toolchain_path=None, anchor=anchor,
-        )
+    if anchor is not None and not args.toolchain_config:
+        anchor_tc = anchor / ".copilot-extensions" / "toolchain.conf"
+        if anchor_tc.is_file() or anchor_tc.is_symlink():
+            apply_bootstrap_toolchain(
+                root=root, workspace=args.workspace,
+                feed_proxy=args.feed_proxy, toolchain_path=None, anchor=anchor,
+            )
     selections: dict[str, str] = {}
     if anchor is not None:
         default, anchors = registered_suite.registrations(root)

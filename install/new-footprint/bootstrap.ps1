@@ -87,6 +87,17 @@ function Test-OrdinaryBoundedFile([string]$Path, [int]$MaxBytes) {
     return ([IO.FileInfo]$Path).Length -le $MaxBytes
 }
 
+function ConvertFrom-YamlScalar([string]$Raw) {
+    $s = $Raw.Trim()
+    if ($s.Length -ge 2 -and $s.StartsWith('"') -and $s.EndsWith('"')) {
+        try { return ($s | ConvertFrom-Json) } catch { return $s.Substring(1, $s.Length - 2) }
+    }
+    if ($s.Length -ge 2 -and $s.StartsWith("'") -and $s.EndsWith("'")) {
+        return $s.Substring(1, $s.Length - 2).Replace("''", "'")
+    }
+    return $s
+}
+
 function Get-YamlConfiguredSrcRoot([string]$Path) {
     if (-not (Test-OrdinaryBoundedFile $Path 65536)) { return $null }
     $inSourceRoots = $false
@@ -94,13 +105,13 @@ function Get-YamlConfiguredSrcRoot([string]$Path) {
         $line = $rawLine -replace '\s+#.*$', ''
         if ([string]::IsNullOrWhiteSpace($line) -or $line.TrimStart().StartsWith('#')) { continue }
         if ($line -cmatch '^srcroot\s*:\s*(.+?)\s*$') {
-            $candidate = $Matches[1].Trim().Trim('"', "'")
+            $candidate = ConvertFrom-YamlScalar $Matches[1]
             if ($candidate) { return $candidate }
         }
         if ($line -cmatch '^source_roots\s*:\s*(.*)$') {
             $inline = $Matches[1].Trim()
             if ($inline -cmatch '^\[([^\],]+)') {
-                $candidate = $Matches[1].Trim().Trim('"', "'")
+                $candidate = ConvertFrom-YamlScalar $Matches[1]
                 if ($candidate) { return $candidate }
             }
             $inSourceRoots = $true
@@ -108,7 +119,7 @@ function Get-YamlConfiguredSrcRoot([string]$Path) {
         }
         if ($inSourceRoots) {
             if ($line -cmatch '^\s*-\s+(.+?)\s*$') {
-                $candidate = $Matches[1].Trim().Trim('"', "'")
+                $candidate = ConvertFrom-YamlScalar $Matches[1]
                 if ($candidate) { return $candidate }
                 $inSourceRoots = $false
             } elseif ($line -notmatch '^\s') {
@@ -248,6 +259,13 @@ if (-not $ClearTrial) {
     }
     if ($ToolchainConfig) {
         $effectiveToolchainConfig = Expand-BootstrapPath $ToolchainConfig
+    } elseif ($Repo -and (Test-Path -LiteralPath $Repo -PathType Container)) {
+        $repoToolchain = Join-Path (Join-Path $Repo '.copilot-extensions') 'toolchain.conf'
+        if ([IO.File]::Exists($repoToolchain) -or (Test-Path -LiteralPath $repoToolchain)) {
+            $effectiveToolchainConfig = $repoToolchain
+        }
+    }
+    if ($effectiveToolchainConfig) {
         $parsedTc = Read-ToolchainValues $effectiveToolchainConfig
         if ($tcValues['python_index_url'] -and $parsedTc['python_index_url'] -and
             ($tcValues['python_index_url'].TrimEnd('/') -cne $parsedTc['python_index_url'].TrimEnd('/'))) {
@@ -255,12 +273,6 @@ if (-not $ClearTrial) {
         }
         foreach ($k in $parsedTc.Keys) {
             if (-not $tcValues.ContainsKey($k)) { $tcValues[$k] = $parsedTc[$k] }
-        }
-    } elseif (-not $tcValues.Count -and $Repo -and (Test-Path -LiteralPath $Repo -PathType Container)) {
-        $repoToolchain = Join-Path (Join-Path $Repo '.copilot-extensions') 'toolchain.conf'
-        if ([IO.File]::Exists($repoToolchain) -or (Test-Path -LiteralPath $repoToolchain)) {
-            $effectiveToolchainConfig = $repoToolchain
-            $tcValues = Read-ToolchainValues $effectiveToolchainConfig
         }
     }
     if ($tcValues.ContainsKey('python_index_url') -or $tcValues.ContainsKey('python_install_mirror')) {

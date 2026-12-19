@@ -249,14 +249,15 @@ def _invoke_with_stub_uv(
 
 @pytest.mark.parametrize("host", HOSTS)
 @pytest.mark.parametrize("source_kind", [
-    "footprint_json", "footprint_json_unicode", "registry_yaml", "legacy_yaml", "legacy_yaml_unindented",
+    "footprint_json", "footprint_json_unicode", "registry_yaml", "registry_yaml_unicode",
+    "legacy_yaml", "legacy_yaml_unindented",
 ])
 def test_bootstrap_reuses_existing_configured_srcroot(
     tmp_path: Path, host: str, source_kind: str,
 ) -> None:
     import json
 
-    dir_name = "d\u00e9veloppement" if source_kind == "footprint_json_unicode" else "custom-workspace"
+    dir_name = "d\u00e9veloppement" if source_kind.endswith("_unicode") else "custom-workspace"
     configured = tmp_path / dir_name
     configured.mkdir()
     root = tmp_path / "ce-root"
@@ -271,10 +272,14 @@ def test_bootstrap_reuses_existing_configured_srcroot(
     elif source_kind == "registry_yaml":
         (root / "registry").mkdir(parents=True)
         (root / "registry" / "config.yaml").write_text(f"srcroot: '{configured}'\n", encoding="utf-8")
+    elif source_kind == "registry_yaml_unicode":
+        (root / "registry").mkdir(parents=True)
+        # Double-quoted YAML scalar with \u00e9 escape (same escape form yaml.safe_dump produces).
+        (root / "registry" / "config.yaml").write_text(f"srcroot: {json.dumps(str(configured))}\n", encoding="utf-8")
     elif source_kind == "legacy_yaml":
         (tmp_path / ".agent-worktrees").mkdir(parents=True)
         (tmp_path / ".agent-worktrees" / "config.yaml").write_text(
-            f"source_roots:\n  - \"{configured}\"\n", encoding="utf-8",
+            f"source_roots:\n  - {json.dumps(str(configured))}\n", encoding="utf-8",
         )
     else:
         (tmp_path / ".agent-worktrees").mkdir(parents=True)
@@ -359,13 +364,13 @@ def test_bootstrap_local_repo_autodiscovers_toolchain_conf_and_parent_srcroot(
     # When no srcroot is configured, a local checkout outside HOME defaults srcroot to its parent.
     assert "dev-repos" in result.stdout
 
-    # Supplying both --feed-proxy and --toolchain-config forwards both so mirror/npm fields survive.
+    # Supplying --feed-proxy with a local repo checkout still discovers and merges toolchain.conf.
     both_args = (
-        ["--root", str(root), "--feed-proxy", feed, "--toolchain-config", str(tc)]
+        ["--root", str(root), "--repo", ".", "--feed-proxy", feed]
         if host == "bash"
-        else ["-Root", f"'{root}'", "-FeedProxy", f"'{feed}'", "-ToolchainConfig", f"'{tc}'"]
+        else ["-Root", f"'{root}'", "-Repo", ".", "-FeedProxy", f"'{feed}'"]
     )
-    both = _invoke_with_stub_uv(host, tmp_path, extra_args=both_args)
+    both = _invoke_with_stub_uv(host, tmp_path, extra_args=both_args, cwd=local_repo)
     assert both.returncode == 0, f"stdout={both.stdout!r} stderr={both.stderr!r}"
     assert f"--feed-proxy {feed}" in both.stdout
     assert "--toolchain-config" in both.stdout

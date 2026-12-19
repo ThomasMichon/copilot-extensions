@@ -468,7 +468,10 @@ def test_apply_bootstrap_toolchain_persists_feed_proxy_and_anchor_toolchain(
     monkeypatch.setenv("PROGRAMDATA", str(tmp_path / "programdata"))
     monkeypatch.setenv("XDG_CONFIG_DIRS", str(tmp_path / "etc-xdg"))
     for key in ("UV_DEFAULT_INDEX", "UV_INDEX_URL", "PIP_INDEX_URL", "PIP_CONFIG_FILE",
-                "UV_CONFIG_FILE", "UV_NO_CONFIG", "VIRTUAL_ENV", "COPILOT_EXTENSIONS_TOOLCHAIN_CONFIG"):
+                "UV_PYTHON_INSTALL_MIRROR", "UV_INSTALLER_GITHUB_BASE_URL", "npm_config_registry",
+                "NPM_CONFIG_REGISTRY", "UV_CONFIG_FILE", "UV_NO_CONFIG", "VIRTUAL_ENV",
+                "COPILOT_EXTENSIONS_TOOLCHAIN_CONFIG"):
+        monkeypatch.setenv(key, "")
         monkeypatch.delenv(key, raising=False)
 
     feed = "https://packages.example.invalid/pypi/simple/"
@@ -515,5 +518,16 @@ def test_apply_bootstrap_toolchain_persists_feed_proxy_and_anchor_toolchain(
     with patch("sys.argv", ["driver", "--root", str(trial_root), "--srcroot", str(tmp_path), "--clear-trial"]):
         driver.main()
     assert not trial_root.exists()
+
+    # driver.py rejects a conflicting uv.toml index BEFORE running uv/seasoned_uv.py.
+    uv_toml.write_text(
+        '[[index]]\nurl = "https://other.example.invalid/simple/"\ndefault = true\n',
+        encoding="utf-8",
+    )
+    with patch("sys.argv", ["driver", "--root", str(root), "--srcroot", str(tmp_path), "--feed-proxy", feed]), \
+            patch("shutil.which", return_value="/usr/bin/uv"), \
+            patch.object(driver, "run", side_effect=AssertionError("uv should not run on conflicting uv.toml")), \
+            pytest.raises(ValueError, match="conflict.*toolchain configuration"):
+        driver.main()
 
 
