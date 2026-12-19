@@ -352,6 +352,51 @@ def test_project_callback_budgets_preserve_declared_arguments() -> None:
     }) == (["prepare"], ["serve"])
 
 
+def test_runtime_scope_resolves_decoupled_application_scopes_and_rejects_invalid() -> None:
+    from runtime_application_project import install_callbacks, runtime_scope
+
+    assert runtime_scope("agent-worktrees") == "universal"
+    assert runtime_scope("agent-bridge") == "machine-gated"
+    assert runtime_scope("example-worker", metadata={
+        "tool": {"copilot-extensions": {"application": {
+            "setup": [], "start": [], "runtime_scope": "universal",
+        }}},
+    }) == "universal"
+    assert install_callbacks("example-worker", metadata={
+        "tool": {"copilot-extensions": {"application": {
+            "setup": [], "start": [], "runtime_scope": "machine-gated",
+        }}},
+    }) == ([], [])
+    with pytest.raises(ValueError, match="runtime_scope"):
+        runtime_scope("example-worker", metadata={
+            "tool": {"copilot-extensions": {"application": {
+                "setup": [], "start": [], "runtime_scope": "bogus",
+            }}},
+        })
+
+    # Round-trip emitted application.json (with and without runtime_scope) through the bundled installer validator.
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "libs" / "installer-engine"))
+    import runtime_application_install
+    import runtime_application_qualification
+
+    base_record = {
+        "name": "agent-logger",
+        "module": "agent_logger.__main__:main",
+        "commands": ["agent-logger"],
+        "root_environment": "AGENT_LOGGER_HOME",
+        "default_directory": ".agent-logger",
+        "setup": [],
+        "start": [],
+        "construction": {},
+    }
+    assert runtime_application_qualification._validate_application(runtime_application_install, dict(base_record))
+    with_scope = {**base_record, "runtime_scope": "universal"}
+    assert runtime_application_qualification._validate_application(runtime_application_install, with_scope)["runtime_scope"] == "universal"
+    with pytest.raises(ValueError, match="invalid application install declaration"):
+        runtime_application_qualification._validate_application(runtime_application_install, {**base_record, "runtime_scope": "bogus"})
+
+
 @pytest.fixture
 def published(monkeypatch: pytest.MonkeyPatch) -> Any:
     from types import SimpleNamespace
@@ -660,3 +705,48 @@ def test_every_first_party_application_dependency_declares_application_sources()
             else:
                 assert canonical_application(repo, expected).is_dir()
     assert missing == []
+
+
+def test_local_install_profile_gates_runtime_scope_on_selected_helper_capability(
+    tmp_path: Path,
+) -> None:
+    """New preparation tooling omits runtime_scope for older snapshots whose install_source.py rejects it."""
+    import runtime_application_project as app_project
+
+    old_payload = tmp_path / "old-snapshot"
+    (old_payload / "scripts").mkdir(parents=True)
+    (old_payload / "scripts" / "install_source.py").write_text(
+        'APPLICATION_INSTALL_CAPABILITIES = ("callback-timeouts/v1", "global-bin/v1", "closed-wheel-source/v1")\n',
+        encoding="utf-8",
+    )
+    assert app_project.helper_supports_runtime_scope(old_payload) is False
+
+    new_payload = tmp_path / "new-snapshot"
+    (new_payload / "scripts").mkdir(parents=True)
+    (new_payload / "scripts" / "install_source.py").write_text(
+        'APPLICATION_INSTALL_CAPABILITIES = ("callback-timeouts/v1", "global-bin/v1", "closed-wheel-source/v1", "runtime-scope/v1")\n',
+        encoding="utf-8",
+    )
+    assert app_project.helper_supports_runtime_scope(new_payload) is True
+
+    # Emitting with runtime_scope gated on helper capability produces an old-validator-compatible declaration.
+    wheel = tmp_path / "agent_example-1.0.0-py3-none-any.whl"
+    wheel.write_bytes(b"wheel")
+    for label, payload, expect_scope in (("old", old_payload, False), ("new", new_payload, True)):
+        dest = tmp_path / f"app-{label}"
+        app_project.emit(
+            dest, distribution="agent-example", version="1.0.0", requires_python=">=3.11",
+            commands={"agent-example": "agent_example.cli:main"}, primary="agent-example",
+            setup=[], start=[], wheels={"agent-example": wheel},
+            construction={"identity": {}, "runtime_version": "1.0.0", "payload_hash": "a" * 64, "extras": [], "local_packages": []},
+            runtime_scope="universal" if app_project.helper_supports_runtime_scope(payload) else None,
+        )
+        decl = json.loads((dest / "application.json").read_text(encoding="utf-8"))
+        if expect_scope:
+            assert decl["runtime_scope"] == "universal"
+        else:
+            assert "runtime_scope" not in decl
+            # Legacy validator strict key set (without runtime_scope) accepts the declaration.
+            legacy_fields = {"name", "module", "commands", "root_environment", "default_directory", "setup", "start", "construction"}
+            assert set(decl) - {"callback_timeout_seconds", "remove"} == legacy_fields
+

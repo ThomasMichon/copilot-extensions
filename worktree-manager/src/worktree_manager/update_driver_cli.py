@@ -507,16 +507,27 @@ def self_install_request(operation: Callable[[], int]) -> int:
             argv, environment = driver.runtime_command("worktree_manager", ["self-install", "--apply"])
             application_slot = running_application_slot()
             workspace = application_slot or running_payload_dir()
-            root = str(default_root().expanduser().resolve())
+            root_path = default_root().expanduser().resolve()
+            if application_slot is not None:
+                from . import _installation_context
+
+                paths_equal: Callable[[str | Path, str | Path], bool] = vars(_installation_context)["paths_equal"]
+                if not paths_equal(application_slot.parent.parent, root_path):
+                    raise RuntimeError("Running Manager application belongs to another installation")
+            root = str(root_path)
             execution_directory = root if application_slot is not None else str(workspace)
             context = {**installation_request_context(), "WORKTREE_MANAGER_ROOT": root}
             selected = _current_authority(
-                driver, context=context.get("COPILOT_EXTENSIONS_CONTEXT", ""), cwd=str(workspace),
+                driver,
+                context=context.get("COPILOT_EXTENSIONS_CONTEXT", ""),
+                cwd=str(workspace),
+                manual_continuation=True,
             )
             request = driver.enqueue(
                 driver.RequestSpec(
                     "manager-self-install", ("--apply",), project=root,
                     cwd=str(workspace), source=_source_key(), context=tuple(context.items()),
+                    repair=True,
                     authority="standalone" if selected.configured and selected.mode == "standalone" else "",
                 ),
                 runner=driver.TrustedRunner(
@@ -529,8 +540,10 @@ def self_install_request(operation: Callable[[], int]) -> int:
             if result.state != "completed" or result.exit_code is None:
                 _report(result, as_json=False)
                 return 1
+            if type(result.exit_code) is not int:
+                raise driver.StateError("update request produced a non-integer exit code")
             return result.exit_code
-    except (driver.DriverError, driver.ParticipantError, OSError, ValueError) as error:
+    except (driver.DriverError, driver.ParticipantError, OSError, RuntimeError, ValueError) as error:
         print(f"Update driver: {error}", file=sys.stderr)
         return 1
 

@@ -113,22 +113,16 @@ def application_install_timeout(
     )
 
 
-def _validate_application(
-    _installer: ModuleType, record: dict[str, Any]
-) -> dict[str, Any]:
+def _validate_application(_installer: ModuleType, record: dict[str, Any]) -> dict[str, Any]:
     fields = {
-        "name",
-        "module",
-        "commands",
-        "root_environment",
-        "default_directory",
-        "setup",
-        "start",
-        "construction",
+        "name", "module", "commands", "root_environment",
+        "default_directory", "setup", "start", "construction",
     }
+    scope = record.get("runtime_scope") if isinstance(record, dict) else None
     if (
         not isinstance(record, dict)
-        or set(record) - {"callback_timeout_seconds", "remove"} != fields
+        or set(record) - {"callback_timeout_seconds", "remove", "runtime_scope"} != fields
+        or ("runtime_scope" in record and (not isinstance(scope, str) or scope not in ("universal", "machine-gated")))
     ):
         raise ValueError("invalid application install declaration")
     _installer.callback_timeouts(record)
