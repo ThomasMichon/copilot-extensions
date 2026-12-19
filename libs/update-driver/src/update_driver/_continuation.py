@@ -223,27 +223,40 @@ def needs_manual_continuation(root: Path) -> bool:
                 return False
             if version in (2, 3) or core._has_fence(db, root):
                 return True
+            for row in db.execute("SELECT * FROM requests WHERE state != 'completed'"):
+                core._request(row, root)
     except (core.UnrecoverableQueueError, core.HotJournalRecoveryError):
         return True
     return False
 
 
+def _validate_foundation_paths(root: Path) -> None:
+    progress = root / foundation_state.FILENAME
+    if os.path.lexists(progress) and not _plain_file(progress):
+        raise core.StateError("foundation progress must be an ordinary unlinked file")
+    artifacts = root / foundation_state.ARTIFACT_DIRECTORY
+    if os.path.lexists(artifacts) and not _plain_dir(artifacts):
+        raise core.StateError("foundation artifacts directory must be ordinary and unlinked")
+    retained = root / RETAINED_DIRECTORY
+    if os.path.lexists(retained) and not _plain_dir(retained):
+        raise core.StateError("retained uncertain state directory must be ordinary and unlinked")
+
+
 def prepare_manual_enqueue(root: Path) -> None:
-    """Reconcile lost custody or run manual continuation under an already-held authority.lock."""
+    """Reconcile lost custody and run manual continuation atomically under one execution.lock."""
+    if not os.path.lexists(root):
+        return
+    lock = OperationLock(root / "execution.lock")
     try:
-        core._reconcile_lost_owner(root)
-    except (core.InterruptedError, core.UnrecoverableQueueError, core.HotJournalRecoveryError):
-        continue_manual_state(root, authority_held=True)
-    except core.StateError:
-        try:
-            foundation_state.read(root)
-        except foundation_state.FoundationStateError:
-            continue_manual_state(root, authority_held=True)
-        else:
-            raise
-    else:
+        lock.acquire()
+    except OperationLockedError:
         if needs_manual_continuation(root):
             continue_manual_state(root, authority_held=True)
+        return
+    try:
+        continue_manual_state(root, custody=lock, authority_held=True)
+    finally:
+        lock.release()
 
 
 def continue_manual_state(
@@ -270,11 +283,12 @@ def continue_manual_state(
             gate = authority._wait_operation(
                 root / "authority.lock", time.monotonic() + 30, "update authority",
             )
-        if allow_foundation:
-            _continue_foundation(root, lock)
+        _validate_foundation_paths(root)
         _continue_queue(
             root, lock, allow_retention=allow_queue_retention, release_fences=release_fences,
         )
+        if allow_foundation:
+            _continue_foundation(root, lock)
     finally:
         if gate is not None:
             gate.release()
