@@ -260,6 +260,7 @@ def _assert_database_identity(path: Path, expected: os.stat_result) -> None:
 def _database(
     root: Path, *, create: bool = False, writable: bool = False,
     expected_identity: os.stat_result | None = None, allow_pristine: bool = False,
+    require_authority_guard: bool = False,
 ) -> Iterator[sqlite3.Connection]:
     db = None
     try:
@@ -302,12 +303,11 @@ def _database(
             if allow_pristine and not writable:
                 # Observe first-writer initialization in one read-only snapshot.
                 db.execute("BEGIN")
-            pristine = (
-                allow_pristine
-                and db.execute("PRAGMA user_version").fetchone()[0] == 0
-                and not db.execute("SELECT name FROM sqlite_master").fetchall()
-            )
-            if not pristine:
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            auth_schema = version in (authority.LEGACY_SCHEMA_VERSION, authority.SCHEMA_VERSION)
+            if require_authority_guard and auth_schema != authority.guarded(root):
+                raise StateError("update authority guard is missing" if auth_schema else "update authority transition is incomplete")
+            if not (allow_pristine and version == 0 and not db.execute("SELECT name FROM sqlite_master").fetchall()):
                 _validate_db(db)
         if expected_identity is not None:
             _assert_database_identity(path, expected_identity)
@@ -411,7 +411,7 @@ def _request(row: sqlite3.Row, root: Path) -> Request:
             row["started_at"], row["finished_at"], root / f"{identifier}.log",
             row["boot_id"], row["settled_boot_id"], row["settled_at"], kind, authority, released,
         )
-    except (ValueError, TypeError, InvalidRequestError) as error:
+    except (ValueError, TypeError, OverflowError, RecursionError, InvalidRequestError) as error:
         raise UnrecoverableQueueError("malformed durable request") from error
 
 

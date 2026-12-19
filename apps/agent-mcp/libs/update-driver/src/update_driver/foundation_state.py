@@ -30,7 +30,11 @@ class FoundationStateError(RuntimeError):
     """Missing ownership, corrupt progress or unproved native settlement."""
 
 
-class _SnapshotReplaced(FoundationStateError):
+class FoundationReadError(FoundationStateError):
+    """Transient I/O or concurrent-replacement error while observing foundation state."""
+
+
+class _SnapshotReplaced(FoundationReadError):
     """An ordinary progress file changed between its path and descriptor probes."""
 
 
@@ -206,7 +210,7 @@ def read(root: Path) -> FoundationOperation | None:
         except _SnapshotReplaced as error:
             attempts += 1
             if attempts == 3:
-                raise FoundationStateError(
+                raise FoundationReadError(
                     "foundation operation changed during repeated observation",
                 ) from error
 
@@ -221,10 +225,10 @@ def _read_snapshot(root: Path) -> FoundationOperation | None:
         except FileNotFoundError:
             return None
         except OSError as error:
-            raise FoundationStateError(f"foundation artifacts unavailable: {type(error).__name__}") from error
+            raise FoundationReadError(f"foundation artifacts unavailable: {type(error).__name__}") from error
         raise FoundationStateError("foundation progress missing for existing artifacts")
     except OSError as error:
-        raise FoundationStateError(f"foundation state unavailable: {type(error).__name__}") from error
+        raise FoundationReadError(f"foundation state unavailable: {type(error).__name__}") from error
     try:
         if not _plain(before) or before.st_size > MAX_BYTES:
             raise FoundationStateError("foundation operation must be a bounded plain file")
@@ -235,10 +239,13 @@ def _read_snapshot(root: Path) -> FoundationOperation | None:
             if not os.path.samestat(before, opened):
                 raise _SnapshotReplaced("foundation operation changed during observation")
             raw = stream.read(MAX_BYTES + 1)
+    except OSError as error:
+        raise FoundationReadError(f"foundation state unavailable: {type(error).__name__}") from error
+    try:
         if len(raw) > MAX_BYTES:
             raise FoundationStateError("foundation operation exceeds its size bound")
         return _validate(json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object))
-    except (OSError, UnicodeError, ValueError, TypeError, RecursionError) as error:
+    except (UnicodeError, ValueError, TypeError, RecursionError) as error:
         raise FoundationStateError(f"foundation state unavailable: {type(error).__name__}") from error
 
 
@@ -394,6 +401,17 @@ def reconcile_lost(root: Path, custody: OperationLock) -> FoundationOperation | 
     return operation
 
 
+def _different_boot(operation: FoundationOperation, current: str | None) -> str | None:
+    if (
+        not boot.valid_boot_identity(current) or operation.boot_id is None
+        or current == operation.boot_id
+        or current is None
+        or current.split(":", 1)[0] != operation.boot_id.split(":", 1)[0]
+    ):
+        return None
+    return current
+
+
 def recover_after_restart(root: Path, custody: OperationLock) -> FoundationOperation | None:
     """Explicitly settle an old-boot fence, retaining the interrupted outcome."""
     root = _owned(root, custody)
@@ -401,14 +419,11 @@ def recover_after_restart(root: Path, custody: OperationLock) -> FoundationOpera
     if operation is None or not operation.fenced:
         return operation
     try:
-        current = boot.kernel_boot_identity()
+        probed = boot.kernel_boot_identity()
     except Exception as error:
         raise FoundationStateError(f"foundation boot evidence unavailable: {type(error).__name__}") from error
-    if (
-        not boot.valid_boot_identity(current) or operation.boot_id is None
-        or current == operation.boot_id
-        or current.split(":", 1)[0] != operation.boot_id.split(":", 1)[0]
-    ):
+    current = _different_boot(operation, probed)
+    if current is None:
         raise FoundationStateError("foundation recovery requires a different native kernel boot")
     if read(root) != operation:
         raise FoundationStateError("foundation recovery state changed during observation")
@@ -427,12 +442,18 @@ def release_for_manual_continuation(
     if operation is None or not operation.fenced:
         return operation
     try:
-        return recover_after_restart(root, custody)
-    except FoundationStateError:
-        pass
+        probed: str | None = boot.kernel_boot_identity()
+    except Exception:
+        probed = None
+    current = _different_boot(operation, probed)
     if read(root) != operation:
         raise FoundationStateError("foundation state changed during manual continuation")
     now = time.time()
+    if current is not None:
+        return _write(root, replace(
+            operation, state="interrupted", finished_at=operation.finished_at or now,
+            error=operation.error or "owner_lost_custody", settled_boot_id=current, settled_at=now,
+        ), custody)
     return _write(root, replace(
         operation, state="interrupted", finished_at=operation.finished_at or now,
         exit_code=None, error=operation.error or reason,

@@ -335,9 +335,12 @@ an older interpreter can use its already-available `tomli`, otherwise configured
 automatic policy reports unsupported rather than being silently ignored.
 No parser is downloaded at admission.
 
-Explicit/manual `repair=True` requests bypass only this automatic-update inhibition,
-under the operator authority of the submitting driver. They retain the same
-execution lock, native process containment, foundation and interruption fences.
+Explicit/manual `repair=True` requests (without `--auto`) bypass this
+automatic-update inhibition under the operator authority of the submitting
+driver. They retain the same execution lock and native process containment,
+while performing bounded manual continuation through stale, unsettled, or
+unrecoverable queue/foundation fences without replaying prior uncertain work
+(leaving authority-guarded corrupt queues and active live writers fail-closed).
 Switch activation does not kill a running job. Ordinary jobs require no
 additional per-job provenance approval: their trusted adapter and normal
 installation admission remain responsible for source and execution integrity.
