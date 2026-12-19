@@ -483,10 +483,12 @@ def test_completion_probe_timeout_is_an_attributable_failed_step(selected: Selec
     (runtime / "current-version").write_text(version)
     (runtime / "last-known-good").write_text(version)
     original = subprocess.run
+    seen_probe_timeouts: list[object] = []
 
     def run(argv: list[str], **kwargs: Any) -> Any:
         if "is-complete" in argv:
-            raise subprocess.TimeoutExpired(argv, 30)
+            seen_probe_timeouts.append(kwargs.get("timeout"))
+            raise subprocess.TimeoutExpired(argv, kwargs.get("timeout", 30))
         return original(argv, **kwargs)
 
     monkeypatch.setattr(subprocess, "run", run)
@@ -509,6 +511,7 @@ def test_completion_probe_timeout_is_an_attributable_failed_step(selected: Selec
         assert step.blocked
         status = step.status
     assert "Application completion probe failed" in status
+    assert seen_probe_timeouts == [120 if os.name == "nt" else 30]
 
 
 def test_source_validation_uses_windows_defender_budget_and_reports_timeout_cleanly(

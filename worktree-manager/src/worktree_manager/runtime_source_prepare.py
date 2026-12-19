@@ -203,6 +203,7 @@ def _validate_application_extras(
 def _discard_failed_output(output: Path, *, native: Callable[[Path], str]) -> None:
     """Best-effort, symlink-safe removal of a failed/partial exclusively allocated output dir."""
     import stat
+    from agent_procutil.scratch import remove_scratch
 
     target = Path(native(output))
     try:
@@ -215,18 +216,10 @@ def _discard_failed_output(output: Path, *, native: Callable[[Path], str]) -> No
         or bool(getattr(info, "st_file_attributes", 0) & 0x400)
     ):
         return
-
-    def _make_writable(func: Callable[[str], object], path: str, _exc: object) -> None:
-        try:
-            os.chmod(path, 0o700)
-            func(path)
-        except OSError:
-            pass
-
-    if sys.version_info >= (3, 12):
-        shutil.rmtree(target, onexc=_make_writable)
-    else:
-        shutil.rmtree(target, onerror=_make_writable)
+    try:
+        remove_scratch(target, expected_directory_identity=(info.st_dev, info.st_ino))
+    except OSError:
+        return
 
 
 def prepare_footprint(

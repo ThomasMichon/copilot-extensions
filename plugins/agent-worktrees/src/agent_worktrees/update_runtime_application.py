@@ -742,7 +742,7 @@ class PreparedApplication:
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
-                timeout=30,
+                timeout=120 if os.name == "nt" else 30,
                 check=False,
                 **no_window_kwargs(),
             )

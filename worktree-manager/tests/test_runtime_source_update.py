@@ -1554,7 +1554,9 @@ def test_prepare_applications_discards_failed_output_directory_without_touching_
 
     def fake_run_owned(*_args: Any, **_kwargs: Any) -> Any:
         (output / "source").mkdir(parents=True, exist_ok=True)
-        (output / "source" / "partial.bin").write_bytes(b"partial-build")
+        readonly = output / "source" / "partial.bin"
+        readonly.write_bytes(b"partial-build")
+        os.chmod(readonly, 0o444)
         raise subprocess.TimeoutExpired(["local_install_source.py"], 1800)
 
     fake_engine = SimpleNamespace(
@@ -1573,6 +1575,26 @@ def test_prepare_applications_discards_failed_output_directory_without_touching_
         )
     assert not output.exists()
     assert (sibling / "keep.txt").read_text(encoding="utf-8") == "keep"
+
+    # Symlink output refuses traversal and preserves the external target.
+    external = tmp_path / "external-target"
+    external.mkdir()
+    (external / "precious.txt").write_text("safe", encoding="utf-8")
+    link_output = apps_dir / "linked-uuid"
+    try:
+        link_output.symlink_to(external, target_is_directory=True)
+    except OSError:
+        link_output = None
+    if link_output is not None:
+        rsp._discard_failed_output(link_output, native=str)
+        assert (external / "precious.txt").read_text(encoding="utf-8") == "safe"
+
+    # Cleanup permission/open failure never masks the original preparation error.
+    locked_output = apps_dir / "locked-uuid"
+    locked_output.mkdir(parents=True)
+    monkeypatch.setattr("agent_procutil.scratch.remove_scratch", lambda *_a, **_kw: (_ for _ in ()).throw(PermissionError("denied")))
+    rsp._discard_failed_output(locked_output, native=str)
+    assert locked_output.exists()
 
 
 
