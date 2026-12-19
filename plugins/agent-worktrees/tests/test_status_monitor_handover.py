@@ -136,3 +136,25 @@ def test_withdrawn_newer_dead_successor_releases_only_cold_lease(
     assert (handover.release_cold_lease(lease, tmp_path, 101) is None) is released
     assert bool(events) is released
     assert handover.read_admitted() and not handover.retiring
+
+
+def test_retirement_drain_keeps_accepted_work_mandatory_and_bounds_advisory_reasons() -> None:
+    handover = MonitorHandover(passive=False)
+    # Mandatory accepted work (classify, tracking-write) must block even past max_grace_s.
+    assert not handover.retirement_drain_satisfied(
+        superseded=True, reasons=["classify"], observation_busy=False, max_grace_s=0.0,
+    )
+    assert not handover.retirement_drain_satisfied(
+        superseded=True, reasons=["tracking-write", "sweep"], observation_busy=False, max_grace_s=0.0,
+    )
+    # Pure advisory refresh reasons yield once max_grace_s elapses and observation is idle.
+    assert not handover.retirement_drain_satisfied(
+        superseded=True, reasons=["sweep", "repos-map-producer"], observation_busy=True, max_grace_s=0.0,
+    )
+    assert handover.retirement_drain_satisfied(
+        superseded=True, reasons=["sweep", "repos-map-producer"], observation_busy=False, max_grace_s=0.0,
+    )
+    # Empty busy reasons satisfy immediately.
+    assert handover.retirement_drain_satisfied(
+        superseded=True, reasons=[], observation_busy=False, max_grace_s=999.0,
+    )

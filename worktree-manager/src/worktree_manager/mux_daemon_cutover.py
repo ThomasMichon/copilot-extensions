@@ -18,7 +18,7 @@ from agent_procutil.daemon_instances import DaemonInstanceSpec
 from zdd import breadcrumb, diagnostics, routing
 
 from . import mux_daemon_process
-from .mux_mapping_registry import _try_lock_file_once, _unlock_file
+from .mux_file_lock import _try_lock_file_once, _unlock_file
 from .self_install import default_root
 
 _BIND = "127.0.0.1"
@@ -73,7 +73,7 @@ def routed_endpoint(root: Path | None = None) -> routing.Endpoint | None:
     return routing.read_active_endpoint(routing_dir(root))
 
 
-def live_endpoint_from_lock(lock_data: dict | None) -> tuple[str, int] | None:
+def live_endpoint_from_lock(lock_data: dict[str, Any] | None) -> tuple[str, int] | None:
     if not isinstance(lock_data, dict):
         return None
     endpoint = lock_data.get("manager_mux_endpoint")
@@ -103,7 +103,7 @@ def publish_route(port: int, *, root: Path | None = None, pid: int, version: str
 
 
 def clear_route_if_owner(pid: int, *, root: Path | None = None) -> bool:
-    return routing.clear_if_owner(routing_dir(root), pid=pid)
+    return bool(routing.clear_if_owner(routing_dir(root), pid=pid))
 
 
 def active_generation_for_pid(pid: int, *, root: Path | None = None) -> int | None:
@@ -115,6 +115,21 @@ def active_generation_for_pid(pid: int, *, root: Path | None = None) -> int | No
     return int(endpoint.generation)
 
 
+def _selected_runtime_version(root: Path) -> str | None:
+    marker = root / "current-version"
+    try:
+        if marker.is_symlink() or not marker.is_file():
+            return None
+        with marker.open("rb") as stream:
+            raw = stream.read(257)
+        if len(raw) > 256:
+            return None
+        value = raw.decode("utf-8-sig").strip()
+    except (OSError, UnicodeError):
+        return None
+    return value or None
+
+
 def is_superseded(
     root: Path | None,
     my_pid: int,
@@ -122,21 +137,27 @@ def is_superseded(
     *,
     my_version: str | None = None,
 ) -> bool:
-    table = routing.read_table(routing_dir(root))
+    resolved_root = root if root is not None else default_root()
+    table = routing.read_table(routing_dir(resolved_root))
     raw = table.get("active") if isinstance(table, dict) else None
     endpoint = routing.Endpoint.from_dict(raw) if isinstance(raw, dict) else None
     if endpoint is None or endpoint.pid == my_pid:
         return False
     generation_advanced = my_generation is not None and endpoint.generation > my_generation
+    selected = _selected_runtime_version(resolved_root) if my_version is not None else None
+    # Version-only retirement requires on-disk displacement evidence (current-version
+    # moved to endpoint.version and off my_version) so an incoming passive candidate
+    # waiting for delayed publication does not retire against the outgoing incumbent.
     version_replaced = (
         my_version is not None
         and bool(endpoint.version)
         and endpoint.version != my_version
+        and selected == endpoint.version
     )
     if not (generation_advanced or version_replaced):
         return False
     return bool(endpoint.version) and _health_check(
-        endpoint.client_host, endpoint.port, root=root, generation=endpoint.version,
+        endpoint.client_host, endpoint.port, root=resolved_root, generation=endpoint.version,
     )
 
 
@@ -220,7 +241,9 @@ class ControlClient:
         self.timeout = timeout
         self.completion_timeout_s = completion_timeout_s
 
-    def _request(self, kind: str, payload: dict | None = None, *, key: str = "control") -> dict:
+    def _request(
+        self, kind: str, payload: dict[str, Any] | None = None, *, key: str = "control",
+    ) -> dict[str, Any]:
         from work_coalescing_singleton import client as wcs_client
 
         client_id = wcs_client.new_client_id()
@@ -245,7 +268,7 @@ class ControlClient:
             )
             if deadline is not None and time.monotonic() >= deadline:
                 raise TimeoutError("mux-daemon request completion deadline expired")
-            return result
+            return dict(result) if isinstance(result, dict) else {"result": result}
         finally:
             remaining = None if deadline is None else deadline - time.monotonic()
             if remaining is None or remaining > 0:
@@ -307,7 +330,7 @@ def adopt_kind() -> str:
     return _ADOPT_KIND
 
 
-def spawn_passive(slot: Path, *, root: Path, port: int):
+def spawn_passive(slot: Path, *, root: Path, port: int) -> Any:
     """Spawn from the target's installed interpreter and retention bootstrap.
 
     The stable-root cwd preserves cross-version process isolation. No source
@@ -431,7 +454,7 @@ def _iter_mux_daemon_pids() -> set[int]:
     )
     if out.returncode != 0:
         raise OSError(f"native mux process census failed (exit {out.returncode})")
-    hits: set[int] = set()
+    posix_hits: set[int] = set()
     for line in (out.stdout or "").splitlines():
         parts = line.strip().split(None, 1)
         if len(parts) != 2:
@@ -442,8 +465,8 @@ def _iter_mux_daemon_pids() -> set[int]:
         except ValueError:
             continue
         if _is_mux_daemon_cmdline(cmdline):
-            hits.add(pid)
-    return hits
+            posix_hits.add(pid)
+    return posix_hits
 
 
 def _ps_env_without_width_override() -> dict[str, str]:
@@ -508,11 +531,11 @@ def _terminate_mux_daemon_pid(
     )
 
 
-def _reap_abandoned_passive(root: Path, record: dict | None) -> dict:
+def _reap_abandoned_passive(root: Path, record: dict[str, Any] | None) -> dict[str, Any]:
     table = routing.read_table(routing_dir(root)) or {}
     active = table.get("active") if isinstance(table, dict) else None
     active_pid = active.get("pid") if isinstance(active, dict) else None
-    return breadcrumb.reap_abandoned_passive(
+    return dict(breadcrumb.reap_abandoned_passive(
         routing_dir(root),
         pid_alive=lambda pid: pid in _iter_mux_daemon_pids(),
         terminate=lambda pid: _terminate_mux_daemon_pid(
@@ -521,7 +544,7 @@ def _reap_abandoned_passive(root: Path, record: dict | None) -> dict:
         active_pid=int(active_pid) if active_pid else None,
         record=record,
         grace_seconds=0.0,
-    )
+    ))
 
 
 def _cutover_lock_path(root: Path) -> Path:
@@ -529,7 +552,7 @@ def _cutover_lock_path(root: Path) -> Path:
 
 
 class _CutoverLease:
-    def __init__(self, handle):
+    def __init__(self, handle: Any) -> None:
         self._handle = handle
 
     def release(self) -> None:
@@ -540,7 +563,9 @@ class _CutoverLease:
         self._handle.close()
 
 
-def _acquire_cutover_lock(root: Path, *, timeout_s: float = _CUTOVER_LOCK_TIMEOUT_S, poll_s: float = 0.2):
+def _acquire_cutover_lock(
+    root: Path, *, timeout_s: float = _CUTOVER_LOCK_TIMEOUT_S, poll_s: float = 0.2,
+) -> _CutoverLease:
     path = _cutover_lock_path(root)
     path.parent.mkdir(parents=True, exist_ok=True)
     deadline = time.monotonic() + timeout_s
@@ -562,7 +587,7 @@ def _acquire_cutover_lock(root: Path, *, timeout_s: float = _CUTOVER_LOCK_TIMEOU
             time.sleep(min(poll_s, remaining))
 
 
-def _lock_data_is_live(lock_data: dict | None) -> bool:
+def _lock_data_is_live(lock_data: dict[str, Any] | None) -> bool:
     endpoint = live_endpoint_from_lock(lock_data)
     if endpoint is None:
         return False
@@ -582,13 +607,19 @@ def _await_health(
 ) -> bool:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        options = {}
         if expected_pid is not None:
-            options = {
-                "expected_pid": expected_pid, "expected_birth": expected_birth,
-                "timeout": min(_READ_TIMEOUT_S, max(0.001, deadline - time.monotonic())),
-            }
-        if _health_check(host, port, root=root, generation=generation, **options):
+            healthy = _health_check(
+                host,
+                port,
+                root=root,
+                generation=generation,
+                expected_pid=expected_pid,
+                expected_birth=expected_birth,
+                timeout=min(_READ_TIMEOUT_S, max(0.001, deadline - time.monotonic())),
+            )
+        else:
+            healthy = _health_check(host, port, root=root, generation=generation)
+        if healthy:
             return expected_pid is None or time.monotonic() <= deadline
         time.sleep(min(poll, max(0.0, deadline - time.monotonic())))
     if expected_pid is not None:
@@ -601,7 +632,7 @@ def _legacy_lock_cutover(
     root: Path,
     slot: Path,
     version: str,
-    lock_data: dict,
+    lock_data: dict[str, Any],
     health_timeout: float,
 ) -> dict[str, object]:
     old_endpoint = live_endpoint_from_lock(lock_data)
@@ -616,19 +647,22 @@ def _legacy_lock_cutover(
         handle.terminate()
         summary["result"] = {"ok": False, "new_port": new_port, "error": "health-timeout"}
         return summary
-    publish_route(new_port, root=root, pid=getattr(handle, "pid", None), version=version)
+    new_pid = getattr(handle, "pid", None)
+    if not isinstance(new_pid, int):
+        handle.terminate()
+        summary["result"] = {"ok": False, "new_port": new_port, "error": "missing-pid"}
+        return summary
+    publish_route(new_port, root=root, pid=new_pid, version=version)
     retired = _terminate_mux_daemon_pid(old_pid, root=root)
     if not retired:
-        mux_endpoint = getattr(handle, "pid", None)
-        if isinstance(mux_endpoint, int):
-            clear_route_if_owner(mux_endpoint, root=root)
+        clear_route_if_owner(new_pid, root=root)
         handle.terminate()
     else:
         ControlClient(
             f"http://{routing.format_authority(_BIND, new_port)}",
             root=root,
         ).adopt_relay()
-    summary["result"] = {
+    result_payload: dict[str, object] = {
         "ok": retired,
         "legacy": True,
         "old_pid": old_pid,
@@ -636,7 +670,8 @@ def _legacy_lock_cutover(
         "retired_old": retired,
     }
     if not retired:
-        summary["result"]["error"] = "legacy predecessor could not be retired"
+        result_payload["error"] = "legacy predecessor could not be retired"
+    summary["result"] = result_payload
     return summary
 
 
@@ -673,7 +708,9 @@ def _stale_cutover_in_progress(root: Path) -> bool:
     )
 
 
-def _retire_unpublished(root: Path, witness: str, incoming, port: int, birth: str | None, timeout: float) -> bool:
+def _retire_unpublished(
+    root: Path, witness: str, incoming: Any, port: int, birth: str | None, timeout: float,
+) -> bool:
     from zdd import publication_history
 
     try:
@@ -713,7 +750,7 @@ def activate_after_update(
     version: str,
     health_timeout: float = 60.0,
     drain_timeout: float = 30.0,
-    expected_active: dict | None = None,
+    expected_active: dict[str, Any] | None = None,
     verify_selected: Callable[[], object] | None = None,
     lock_timeout: float | None = None,
 ) -> dict[str, object]:
@@ -731,32 +768,41 @@ def activate_after_update(
             not isinstance(expected_active, dict) or not callable(verify_selected)
             or type(health_timeout) not in (int, float)
             or not math.isfinite(health_timeout) or health_timeout <= 0
+            or lock_timeout is None
             or type(lock_timeout) not in (int, float)
             or not math.isfinite(lock_timeout) or lock_timeout < 0
         )
     ):
         raise ValueError("guarded Manager reconcile inputs are invalid")
-    expected = routing.Endpoint.from_dict(expected_active) if guarded else None
+    expected = (
+        routing.Endpoint.from_dict(expected_active)
+        if guarded and expected_active is not None
+        else None
+    )
     if guarded and expected is None:
         raise ValueError("guarded Manager incumbent is invalid")
 
     if not guarded:
         pre_route = routed_endpoint(resolved_root)
-        if _already_at_version(pre_route, version, root=resolved_root):
+        if pre_route is not None and _already_at_version(pre_route, version, root=resolved_root):
             summary["reason"] = "already-active-version"
             summary["route"] = {
                 "port": pre_route.port, "pid": pre_route.pid, "version": pre_route.version,
             }
             return summary
 
-    lease = _acquire_cutover_lock(
-        resolved_root, **({"timeout_s": lock_timeout} if guarded else {}),
+    lease = (
+        _acquire_cutover_lock(resolved_root, timeout_s=lock_timeout)
+        if guarded and lock_timeout is not None
+        else _acquire_cutover_lock(resolved_root)
     )
     try:
         if guarded:
             from . import mux_serving_observation
+            assert verify_selected is not None and expected is not None
 
-            def admit():
+            def admit() -> None:
+                assert verify_selected is not None and expected is not None
                 verify_selected()
                 table = routing.read_table(routing_dir(resolved_root), strict=True)
                 if table is None or table.get("active") != expected_active:
@@ -772,8 +818,8 @@ def activate_after_update(
         else:
             load_or_create_control_token(resolved_root)
         route = routed_endpoint(resolved_root)
-        if (
-            guarded and route is not None and route.version == version
+        if route is not None and (
+            guarded and route.version == version
             or not guarded and _already_at_version(route, version, root=resolved_root)
         ):
             if guarded:
@@ -809,9 +855,10 @@ def activate_after_update(
             if guarded:
                 admit()
 
-                def refuse_current(raw):
+                def refuse_current(raw: object) -> str | None:
                     try:
                         from zdd import publication_history
+                        assert verify_selected is not None and expected is not None
 
                         verify_selected()
                         if (
