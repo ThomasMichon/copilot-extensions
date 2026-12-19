@@ -841,6 +841,7 @@ print(json.dumps({"runtime_source": obs.document(), "runtime_version": obs.runti
 from ._live_directory_payload import (
     local_checkout_marketplace_plugin_dir as local_checkout_marketplace_plugin_dir,
     local_checkout_plugin_dir as local_checkout_plugin_dir,
+    lookup_live_directory_plugin as lookup_live_directory_plugin,
     resolve_non_override_payload_dir as resolve_non_override_payload_dir,
 )
 

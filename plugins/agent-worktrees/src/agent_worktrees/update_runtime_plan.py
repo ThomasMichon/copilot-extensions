@@ -556,12 +556,12 @@ def _resolve_non_override_payload_dir(name: str, context: Path | None) -> tuple[
         return False, reconcile.core_installed_payload_dir(name)
 
 
-def _live_directory_plugin_dir(name: str, context: Path | None) -> tuple[bool, Path | None]:
+def _live_directory_lookup(name: str, context: Path | None) -> tuple[str, Path | None]:
     try:
-        from ._promoted_payload import local_checkout_marketplace_plugin_dir
-        return local_checkout_marketplace_plugin_dir(name, context)
+        from ._promoted_payload import lookup_live_directory_plugin
+        return lookup_live_directory_plugin(name, context)
     except ImportError:
-        return False, None
+        return "inactive", None
 
 
 def plan_registered(
@@ -866,21 +866,22 @@ def plan_modules(
                 app_source = sources.get(name) if sources is not None else None
                 app = _prepared_application(app_source)
                 mod_pdir: Path | None = pdir
+                live_kind = "inactive"
                 if active_override is not None:
                     if _namespaced_cell_active(name):
                         mod_pdir = reconcile.core_installed_payload_dir(name) or pdir
                     else:
                         mod_pdir = active_override.plugin_dir(name) or (app.payload if app is not None else None)
                 else:
-                    live_active, live_pdir = _live_directory_plugin_dir(name, target_ctx)
-                    if live_active:
-                        if _namespaced_cell_active(name):
+                    live_kind, live_pdir = _live_directory_lookup(name, target_ctx)
+                    if live_kind != "inactive":
+                        if live_kind == "remote" or _namespaced_cell_active(name):
                             mod_pdir = reconcile.core_installed_payload_dir(name) or pdir
                         else:
                             mod_pdir = live_pdir if live_pdir is not None else (app.payload if app is not None else None)
                 if mod_pdir is None:
                     missing_status, missing_req = (
-                        ("SKIPPED (not in live marketplace)", False) if active_override is None
+                        ("SKIPPED (not in live marketplace)", False) if active_override is None and live_kind == "absent"
                         else ("payload not installed", True)
                     )
                     step = RuntimeUpdateStep(name, "module_update", Path(), status=missing_status, required=missing_req)

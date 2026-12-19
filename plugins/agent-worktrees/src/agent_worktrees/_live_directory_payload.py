@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import stat
 from pathlib import Path
+from typing import Literal
 
 from plugin_resolve import (
     PROMOTED_MARKETPLACE_NAME,
@@ -12,6 +13,8 @@ from plugin_resolve import (
     read_repo_settings,
 )
 from plugin_resolve.promoted_override import MAIN_MARKETPLACE_DIR_NAME
+
+LiveLookupKind = Literal["inactive", "resolved", "absent", "broken", "remote"]
 
 
 def _same_path(left: Path, right: Path) -> bool:
@@ -57,16 +60,31 @@ def _targets_main_marketplace(local_mp: Path, main_mp: Path) -> bool:
         return False
 
 
-def local_checkout_marketplace_plugin_dir(
+def _classify_marketplace_entry(marketplace: object, name: str, resolved: Path | None) -> tuple[LiveLookupKind, Path | None]:
+    if resolved is not None:
+        return "resolved", resolved
+    duplicates: object = getattr(marketplace, "duplicates", frozenset())
+    if isinstance(duplicates, (set, frozenset)) and name in duplicates:
+        return "broken", None
+    plugins = getattr(marketplace, "plugins", {})
+    entry = plugins.get(name) if isinstance(plugins, dict) else None
+    if entry is None:
+        return "absent", None
+    if isinstance(getattr(entry, "source", None), str):
+        return "broken", None
+    return "remote", None
+
+
+def lookup_live_directory_plugin(
     name: str,
     repo_dir: Path | None = None,
     *,
     home: Path | None = None,
     copilot_home: Path | None = None,
-) -> tuple[bool, Path | None]:
-    """Return ``(active, plugin_dir)`` from a checkout's live directory marketplace or ``main-marketplace``."""
+) -> tuple[LiveLookupKind, Path | None]:
+    """Classify ``name`` against a checkout's live directory marketplace or ``main-marketplace``."""
     if os.environ.get("COPILOT_EXTENSIONS_CONTEXT"):
-        return False, None
+        return "inactive", None
     from . import reconcile
     from ._promoted_payload import effective_repo_context
 
@@ -84,18 +102,34 @@ def local_checkout_marketplace_plugin_dir(
         )
         if local_mp is not None:
             if _targets_main_marketplace(local_mp, main_mp) and not _valid_main_marketplace_dir(local_mp):
-                return False, None
+                return "inactive", None
             marketplace = load_marketplace(local_mp)
             if marketplace is not None:
-                return True, resolve_plugin_dir(marketplace, name)
+                return _classify_marketplace_entry(marketplace, name, resolve_plugin_dir(marketplace, name))
         if not isolated and getattr(reconcile, "install_footprint", lambda: "legacy")() == "new":
             if _valid_main_marketplace_dir(main_mp):
                 marketplace = load_marketplace(main_mp)
                 if marketplace is not None:
-                    return True, resolve_plugin_dir(marketplace, name)
+                    return _classify_marketplace_entry(marketplace, name, resolve_plugin_dir(marketplace, name))
     except (ImportError, OSError, ValueError):
+        return "inactive", None
+    return "inactive", None
+
+
+def local_checkout_marketplace_plugin_dir(
+    name: str,
+    repo_dir: Path | None = None,
+    *,
+    home: Path | None = None,
+    copilot_home: Path | None = None,
+) -> tuple[bool, Path | None]:
+    """Return ``(active, plugin_dir)`` from a checkout's live directory marketplace or ``main-marketplace``."""
+    kind, resolved = lookup_live_directory_plugin(
+        name, repo_dir, home=home, copilot_home=copilot_home,
+    )
+    if kind in {"inactive", "remote"}:
         return False, None
-    return False, None
+    return True, resolved
 
 
 def local_checkout_plugin_dir(
@@ -119,12 +153,14 @@ def resolve_non_override_payload_dir(
 
     resolved_home = home if home is not None else reconcile._home()
     resolved_copilot = copilot_home if copilot_home is not None else reconcile._copilot_home()
-    live_active, live_pdir = local_checkout_marketplace_plugin_dir(
+    kind, live_pdir = lookup_live_directory_plugin(
         name, repo_dir, home=resolved_home, copilot_home=resolved_copilot,
     )
-    if live_active and not namespaced_cell_active(name):
-        if live_pdir is not None:
+    if kind in {"resolved", "absent", "broken"} and not namespaced_cell_active(name):
+        if kind == "resolved":
             return False, live_pdir
+        if kind == "broken":
+            return False, None
         if repo_dir is not None:
             return True, None
         installed = reconcile.core_installed_payload_dir(name)
