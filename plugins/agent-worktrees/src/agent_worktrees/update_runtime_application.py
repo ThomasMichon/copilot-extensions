@@ -277,6 +277,7 @@ class PreparedApplication:
     component: str
     profile: str
     payload: Path = dataclasses.field(init=False)
+    application_dir: Path = dataclasses.field(init=False)
     identity: str = dataclasses.field(init=False)
     selection: str = dataclasses.field(init=False)
     declaration: str = dataclasses.field(init=False)
@@ -326,7 +327,8 @@ class PreparedApplication:
                 "Prepared application requires complete wheel/profile/application inputs"
             )
         payload = _member(snapshot, project["payload"])
-        declaration = _read(_member(snapshot, project["application"]) / "application.json")
+        application_dir = _member(snapshot, project["application"])
+        declaration = _read(application_dir / "application.json")
         construction = declaration.get("construction")
         if (
             not isinstance(construction, dict)
@@ -412,6 +414,7 @@ class PreparedApplication:
                     raise ValueError("Prepared application has invalid runtime_scope")
         object.__setattr__(self, "snapshot", snapshot)
         object.__setattr__(self, "payload", payload)
+        object.__setattr__(self, "application_dir", application_dir)
         object.__setattr__(self, "identity", json.dumps(construction["identity"], sort_keys=True))
         object.__setattr__(self, "selection", json.dumps(selection, sort_keys=True))
         object.__setattr__(self, "declaration", json.dumps(declaration, sort_keys=True))
@@ -442,6 +445,22 @@ class PreparedApplication:
                 return scope
         return None
 
+    def helper(self, filename: str, *, owner: Path | None = None) -> Path:
+        """Resolve an ordinary helper from owner/payload ``scripts/`` or bundled ``runtime/``."""
+        candidates: list[Path] = []
+        if owner is not None:
+            candidates.append(owner / "scripts" / filename)
+        candidates.append(self.payload / "scripts" / filename)
+        candidates.append(self.application_dir / "runtime" / filename)
+        for candidate in candidates:
+            if (
+                not _is_indirect(candidate.parent)
+                and not _is_indirect(candidate)
+                and candidate.is_file()
+            ):
+                return candidate
+        return (owner or self.payload) / "scripts" / filename
+
     def validate(self, owner: Path, root: Path, environment: Mapping[str, str]) -> None:
         from .update_runtime_target import application_profile
 
@@ -454,7 +473,7 @@ class PreparedApplication:
             profile["extras"] if profile is not None else []
         ):
             raise ValueError("Application profile changed after preparation")
-        helper = self.payload / "scripts" / "install_source.py"
+        helper = self.helper("install_source.py")
         supported = False
         for node in ast.parse(helper.read_text(encoding="utf-8")).body:
             if isinstance(node, ast.Assign) and any(
@@ -508,7 +527,7 @@ class PreparedApplication:
             "provider_roots" in expected
             and "provider_roots" not in actual
             and expected["provider_roots"] == []
-            and not (self.payload / "scripts" / "installer_provider_roots.py").is_file()
+            and not self.helper("installer_provider_roots.py").is_file()
         ):
             expected = {k: v for k, v in expected.items() if k != "provider_roots"}
         if json.dumps(actual, sort_keys=True) != json.dumps(expected, sort_keys=True):
@@ -582,7 +601,7 @@ class PreparedApplication:
             sys.executable,
             "-I",
             "-B",
-            str(self.payload / "scripts" / "install_source.py"),
+            str(self.helper("install_source.py")),
             "--install-source",
             str(self.snapshot),
             "--component",
@@ -640,7 +659,7 @@ class PreparedApplication:
                     sys.executable,
                     "-I",
                     "-B",
-                    str(owner / "scripts" / "versioned_runtime.py"),
+                    str(self.helper("versioned_runtime.py", owner=owner)),
                     "--root",
                     str(root),
                     "--json",

@@ -393,18 +393,26 @@ def _write_pluginless_prepared_app_snapshot(
     *,
     runtime_scope: str | None = "universal",
     version: str = "0.8.41-dev1",
+    scriptless: bool = False,
 ) -> Path:
     """Create a PreparedApplication snapshot with NO plugin.json anywhere."""
-    snapshot = tmp_path / f"snapshot-{component}"
-    payload = snapshot / "payloads" / component
-    (payload / "scripts").mkdir(parents=True)
-    # Deliberately NO plugin.json in payload!
-    _copy_versioned_runtime_helpers(payload)
-    helper = payload / "scripts" / "install_source.py"
     import importlib.util
+    import shutil
     import sys
 
-    vrs_spec = importlib.util.spec_from_file_location("_test_vrs", payload / "scripts" / "versioned_runtime_source.py")
+    snapshot = tmp_path / f"snapshot-{component}"
+    payload = snapshot / "payloads" / component
+    payload.mkdir(parents=True)
+    app_dir = snapshot / "applications" / component
+    app_dir.mkdir(parents=True)
+    helper_dir = (app_dir / "runtime") if scriptless else (payload / "scripts")
+    helper_dir.mkdir(parents=True, exist_ok=True)
+    # Deliberately NO plugin.json in payload!
+    src_dir = Path(__file__).resolve().parents[3] / "libs" / "versioned-runtime"
+    for hfile in src_dir.glob("versioned_runtime*.py"):
+        shutil.copyfile(hfile, helper_dir / hfile.name)
+    helper = helper_dir / "install_source.py"
+    vrs_spec = importlib.util.spec_from_file_location("_test_vrs", helper_dir / "versioned_runtime_source.py")
     assert vrs_spec is not None and vrs_spec.loader is not None
     vrs_mod = importlib.util.module_from_spec(vrs_spec)
     sys.modules["_test_vrs"] = vrs_mod
@@ -414,8 +422,9 @@ def _write_pluginless_prepared_app_snapshot(
         "APPLICATION_INSTALL_CONTRACT = {'schema': 'copilot-extensions.prepared-application-install', 'version': 1}\n"
         "if '--native-inputs' in sys.argv:\n"
         "    from pathlib import Path\n"
-        "    app = json.loads((Path(__file__).resolve().parents[3] / 'applications' / Path(__file__).resolve().parents[1].name / 'application.json').read_text(encoding='utf-8'))\n"
-        "    c = app['construction']\n"
+        "    p = Path(__file__).resolve()\n"
+        "    app_json = (p.parents[1] / 'application.json') if p.parent.name == 'runtime' else (p.parents[3] / 'applications' / p.parents[1].name / 'application.json')\n"
+        "    c = json.loads(app_json.read_text(encoding='utf-8'))['construction']\n"
         "    print(json.dumps({**c, 'source_descriptor': None}))\n",
         encoding="utf-8",
     )
@@ -437,8 +446,6 @@ def _write_pluginless_prepared_app_snapshot(
         "runtime_version": source_ver,
     }
     (payload / "runtime-source.json").write_text(json.dumps(runtime_source), encoding="utf-8")
-    app_dir = snapshot / "applications" / component
-    app_dir.mkdir(parents=True)
     (app_dir / "install.py").write_text("# stub\n", encoding="utf-8")
     declaration: dict[str, object] = {
         "name": component,
@@ -978,6 +985,42 @@ def test_installed_application_profile_queries_slot_python(
     expected_python.unlink()
     with pytest.raises(ValueError, match="profile owner is unavailable"):
         update_runtime_target.installed_application_profile("agent-containers", app_root, slot_dir, {})
+
+
+def test_prepared_application_without_scripts_uses_bundled_runtime_helpers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Decoupled application payloads without scripts/ resolve helpers from applications/<app>/runtime/."""
+    from agent_worktrees import update_runtime_application, update_runtime_source
+
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.setattr(reconcile, "_home", lambda: tmp_path)
+    _set_selector(tmp_path, "new")
+
+    snap = _write_pluginless_prepared_app_snapshot(
+        tmp_path / "scriptless", "agent-bridge", runtime_scope="universal", scriptless=True,
+    )
+    manifest = json.loads((snap / "install-source.json").read_text(encoding="utf-8"))
+    payload = snap / manifest["projects"]["agent-bridge"]["payload"]
+    runtime_dir = snap / manifest["projects"]["agent-bridge"]["application"] / "runtime"
+    assert not (payload / "scripts").exists()
+
+    app = update_runtime_application.PreparedApplication(snap, "agent-bridge", "null")
+    assert app.helper("install_source.py") == runtime_dir / "install_source.py"
+    assert app.helper("versioned_runtime_source.py") == runtime_dir / "versioned_runtime_source.py"
+    assert app.helper("versioned_runtime.py", owner=payload) == runtime_dir / "versioned_runtime.py"
+
+    source = update_runtime_source.PreparedRuntimeSource(app.payload, app.identity, app)
+    monkeypatch.setattr(reconcile, "core_installed_payload_dir", lambda _name: None)
+    step = update_runtime_plan.plan_registered("agent-bridge", "windows", force=True, source=source)
+    assert step.blocked is False, step.status
+    assert step.eligible is True
+    assert str(runtime_dir / "install_source.py") in step.argv
+
+    # Legacy footprint still requires owner/scripts/versioned_runtime_source.py and fails closed.
+    _set_selector(tmp_path, "legacy")
+    with pytest.raises(ValueError, match="Prepared source validation failed"):
+        source.validate("agent-bridge", payload, {})
 
 
 def test_corrupt_deploy_manifest_and_tampered_app_slot_fail_closed(

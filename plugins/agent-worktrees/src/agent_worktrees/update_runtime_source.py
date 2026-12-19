@@ -274,7 +274,19 @@ class PreparedRuntimeSource:
         self, name: str, owner: Path, environment: Mapping[str, str],
     ) -> None:
         """Use the installed owner's validator, never import prepared code."""
-        source = self.payload / "scripts" / "versioned_runtime_source.py"
+        from . import reconcile
+        from .reconcile_application_footprint import is_application_footprint_managed
+
+        app_managed = (
+            self.application is not None
+            and not environment.get("COPILOT_EXTENSIONS_CONTEXT")
+            and is_application_footprint_managed(name, reconcile._home())
+        )
+        source = (
+            self.application.helper("versioned_runtime_source.py")
+            if self.application is not None
+            else self.payload / "scripts" / "versioned_runtime_source.py"
+        )
         declaration = ast.parse(source.read_text(encoding="utf-8"))
         if not any(
             isinstance(node, ast.Assign)
@@ -286,7 +298,11 @@ class PreparedRuntimeSource:
             raise ValueError("Prepared installer does not support transaction source pinning")
         if "COPILOT_EXTENSIONS_CONTEXT" in environment:
             raise ValueError("Prepared-source updates require an authorized legacy installation")
-        validator = owner / "scripts" / "versioned_runtime_source.py"
+        validator = (
+            self.application.helper("versioned_runtime_source.py", owner=owner)
+            if app_managed and self.application is not None
+            else owner / "scripts" / "versioned_runtime_source.py"
+        )
         result = subprocess.run(
             [sys.executable, "-I", "-B", str(validator),
              "--payload", str(self.payload), "--package-version", self.package_version,
@@ -318,14 +334,6 @@ class PreparedRuntimeSource:
                 result.stdout, object_pairs_hook=strict_json_object,
             ) != json.loads(self.native):
                 raise ValueError("Installed native source validator returned a different selection")
-        from . import reconcile
-        from .reconcile_application_footprint import is_application_footprint_managed
-
-        app_managed = (
-            self.application is not None
-            and not environment.get("COPILOT_EXTENSIONS_CONTEXT")
-            and is_application_footprint_managed(name, reconcile._home())
-        )
         if not app_managed and not (owner / "scripts" / "command_binding.py").is_file():
             raise ValueError("Installed payload has no command lifecycle helper")
 
