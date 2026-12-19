@@ -55,13 +55,13 @@ def _same_remote(
     """
     if not isinstance(recorded, str) or not recorded:
         return False
+    if allow_canonical_match and recorded.casefold() == canonical_expected.casefold():
+        return True
     expected_canonical = (
         canonical_expected
         if canonical_expected.startswith("https://github.com/")
         else canonical_expected.removesuffix(".git")
     ).casefold()
-    if allow_canonical_match and recorded.casefold() == expected_canonical:
-        return True
     try:
         recorded_canonical = _normalize_remote_once(recorded)
     except ValueError:

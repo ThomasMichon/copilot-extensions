@@ -133,14 +133,23 @@ class BindingTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "differs from the selected checkout"):
                     onboarding.bind_companion(root, harness.name, requested, companion, writer)
 
-        # Double .git suffix on GitHub must not collapse to the single-stripped canonical repo,
-        # and full bind_companion succeeds for a repository whose canonical name ends in .git.
+        # Double .git suffix on GitHub or Azure Repos must not collapse to a different repository.
         self.assertFalse(
             onboarding._same_remote("https://github.com/example/records.git.git", "https://github.com/example/records"),
         )
         self.assertTrue(
             onboarding._same_remote("https://github.com/example/records.git.git", "https://github.com/example/records.git"),
         )
+        for azure_base in (
+            "https://dev.azure.com/example/project/_git/records",
+            "https://example.visualstudio.com/project/_git/records",
+        ):
+            self.assertFalse(
+                onboarding._same_remote(f"{azure_base}.git", f"{azure_base}.git.git", allow_canonical_match=True),
+            )
+            self.assertFalse(
+                onboarding._same_remote(f"{azure_base}.git.git", azure_base, allow_canonical_match=True),
+            )
         with TemporaryDirectory() as directory:
             tmp_path = Path(directory)
             root, src = tmp_path / "footprint", tmp_path / "src"
