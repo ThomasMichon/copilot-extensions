@@ -19,6 +19,7 @@ from worktree_manager import bootstrap_harness as harness
 from worktree_manager import bootstrap_pairing
 from worktree_manager import (
     promoted_footprint, registered_suite, runtime_source_repository, source_config,
+    toolchain_config,
 )
 from worktree_manager.onboarding_failure import phase
 
@@ -71,6 +72,40 @@ def resolve_commit(checkout: Path, reference: str) -> str:
     return harness._git(checkout, "rev-parse", "--verify", "--end-of-options", reference + "^{commit}")
 
 
+def apply_bootstrap_toolchain(
+    *, root: Path, workspace: Path, feed_proxy: str | None,
+    toolchain_path: str | None, anchor: Path | None = None,
+) -> bool:
+    """Persist feed proxy or toolchain.conf defaults to uv.toml and pip config."""
+    selected = Path(toolchain_path) if toolchain_path else None
+    if selected is None and anchor is not None:
+        candidate = anchor / ".copilot-extensions" / "toolchain.conf"
+        if candidate.is_file() or candidate.is_symlink():
+            selected = candidate
+    if feed_proxy and selected is not None:
+        values = toolchain_config.read_configuration(selected)
+        existing_index = values.get("python_index_url")
+        if existing_index and existing_index.rstrip("/") != feed_proxy.rstrip("/"):
+            raise ValueError("Explicit --feed-proxy conflicts with python_index_url in toolchain configuration")
+        values["python_index_url"] = feed_proxy
+        merged = workspace / "merged-toolchain.conf"
+        merged.write_text(
+            "schema=1\n" + "".join(f"{key}={val}\n" for key, val in values.items()),
+            encoding="ascii",
+        )
+        toolchain_config.apply_configuration(merged, root=root)
+        return True
+    if feed_proxy:
+        generated = workspace / "feed-proxy-toolchain.conf"
+        generated.write_text(f"schema=1\npython_index_url={feed_proxy}\n", encoding="ascii")
+        toolchain_config.apply_configuration(generated, root=root)
+        return True
+    if selected is not None:
+        toolchain_config.apply_configuration(selected, root=root)
+        return True
+    return False
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument("--root", type=Path, required=True)
@@ -79,14 +114,27 @@ def main() -> None:
     parser.add_argument("--repo")
     parser.add_argument("--knowledge-repo")
     parser.add_argument("--promoted-footprint")
+    parser.add_argument("--feed-proxy")
+    parser.add_argument("--toolchain-config")
     parser.add_argument("--stage", action="store_true")
     args = parser.parse_args()
     root = args.root.absolute()
+    apply_bootstrap_toolchain(
+        root=root, workspace=args.workspace,
+        feed_proxy=args.feed_proxy, toolchain_path=args.toolchain_config,
+    )
     anchor = None
     if args.repo:
         harness.first_registration(root, args.srcroot.absolute(), args.repo)
     if (root / "registry").exists():
         anchor = harness.refresh_registrations(root, args.srcroot.absolute(), args.repo)
+    if anchor is not None and not args.toolchain_config:
+        anchor_tc = anchor / ".copilot-extensions" / "toolchain.conf"
+        if anchor_tc.is_file() or anchor_tc.is_symlink():
+            apply_bootstrap_toolchain(
+                root=root, workspace=args.workspace,
+                feed_proxy=args.feed_proxy, toolchain_path=None, anchor=anchor,
+            )
     selections: dict[str, str] = {}
     if anchor is not None:
         default, anchors = registered_suite.registrations(root)

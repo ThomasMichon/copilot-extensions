@@ -15,19 +15,37 @@ application footprint (`~/.copilot-extensions/apps/<app>/`).
 on `PATH` before invoking the streamed bootstrap (unlike the legacy bootstrap,
 `install/new-footprint/bootstrap.{sh,ps1}` does not install Git or `uv`).
 
+**Linux / macOS / WSL (Bash):**
+
 ```bash
-url=https://raw.githubusercontent.com/ThomasMichon/copilot-extensions/main/install/new-footprint/bootstrap.sh
-curl -fsSL "$url" | bash -s -- --force-new-footprint --srcroot "$HOME/src" --repo example/harness
+curl -fsSL https://raw.githubusercontent.com/ThomasMichon/copilot-extensions/main/install/new-footprint/bootstrap.sh | bash -s -- --force-new-footprint
 ```
 
-`bash -s` reads the script from standard input. To pass the harness by
-environment instead, use `curl -fsSL "$url" | HARNESS_REPO=example/harness bash`.
-An assignment on the `curl` side is not visible to Bash.
+**Windows (PowerShell):**
 
 ```powershell
-$url = 'https://raw.githubusercontent.com/ThomasMichon/copilot-extensions/main/install/new-footprint/bootstrap.ps1'
-& ([scriptblock]::Create((Invoke-RestMethod $url))) -ForceNewFootprint -SrcRoot "$HOME\src" -Repo 'example/harness'
+& ([scriptblock]::Create((Invoke-RestMethod 'https://raw.githubusercontent.com/ThomasMichon/copilot-extensions/main/install/new-footprint/bootstrap.ps1'))) -ForceNewFootprint
 ```
+
+When run interactively without `--repo` / `-Repo` or `--srcroot` / `-SrcRoot`,
+the bootstrap prompts for a target harness repository (press Enter for Worktree
+Manager alone) and reuses an already-configured `srcroot` (from
+`registry/footprint.json`, `registry/config.yaml`, or
+`~/.agent-worktrees/config.yaml`) or prompts to confirm one (default `~/src`,
+or the parent directory of a local checkout).
+
+For scripted or non-interactive runs, pass explicit flags:
+- `--repo <target>` / `-Repo <target>` (or `HARNESS_REPO`) — GitHub `owner/repo`, HTTPS clone URL, or local checkout path (including `.`).
+- `--srcroot <dir>` / `-SrcRoot <dir>` — directory for cloning repositories.
+- `--knowledge-repo <target>` / `-KnowledgeRepo <target>` (or `KNOWLEDGE_REPO`) — optional private knowledge repository.
+- `--feed-proxy <https-url>` / `-FeedProxy <https-url>` (or `COPILOT_EXTENSIONS_FEED_PROXY`) — governed Python package feed proxy URL; sets `UV_DEFAULT_INDEX` / `PIP_INDEX_URL` for bootstrap and persists native `uv.toml` and `pip` configuration safely.
+- `--toolchain-config <path>` / `-ToolchainConfig <path>` (or `COPILOT_EXTENSIONS_TOOLCHAIN_CONFIG`) — data-only `toolchain.conf` file; automatically discovered at `<repo>/.copilot-extensions/toolchain.conf` when `--repo` / `-Repo` points to a local checkout.
+
+`bash -s` reads the complete script from standard input before executing `main`,
+and reads interactive prompt answers from `/dev/tty`. To pass the harness by
+environment instead of `--repo`, put the assignment on the `bash` side
+(`curl -fsSL ... | HARNESS_REPO=... bash -s -- --force-new-footprint`), not on
+the `curl` side.
 
 ## Installed layout under `~/.copilot-extensions/`
 
