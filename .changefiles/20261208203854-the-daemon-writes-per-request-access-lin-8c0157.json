@@ -1,0 +1,9 @@
+{
+  "comment": "The daemon writes per-request access lines only at debug log level; they filled the unrotated agent-bridge.log to gigabytes.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}
