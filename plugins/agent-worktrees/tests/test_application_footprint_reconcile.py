@@ -1034,6 +1034,35 @@ def test_prepared_application_without_scripts_uses_bundled_runtime_helpers(
     with pytest.raises(ValueError, match="must not be linked"):
         app.helper("install_source.py")
 
+    # Mixed-layout compatibility: an older payload/scripts/install_source.py omitting provider_roots
+    # must check installer_provider_roots.py beside the selected helper, not in applications/<app>/runtime/.
+    monkeypatch.setattr(update_runtime_application, "_is_indirect", lambda _p: False)
+    from agent_worktrees import update_runtime_target
+
+    monkeypatch.setattr(update_runtime_target, "application_profile", lambda *_a, **_kw: None)
+    mixed_snap = _write_pluginless_prepared_app_snapshot(
+        tmp_path / "mixed-layout", "agent-bridge", runtime_scope="universal", scriptless=True,
+    )
+    mixed_manifest = json.loads((mixed_snap / "install-source.json").read_text(encoding="utf-8"))
+    mixed_payload = mixed_snap / mixed_manifest["projects"]["agent-bridge"]["payload"]
+    mixed_runtime = mixed_snap / mixed_manifest["projects"]["agent-bridge"]["application"] / "runtime"
+    (mixed_runtime / "installer_provider_roots.py").write_text("# newer bundled helper\n", encoding="utf-8")
+    mixed_app = update_runtime_application.PreparedApplication(mixed_snap, "agent-bridge", "null")
+    legacy_selection = {k: v for k, v in json.loads(mixed_app.selection).items() if k != "provider_roots"}
+    (mixed_payload / "scripts").mkdir(parents=True, exist_ok=True)
+    (mixed_payload / "scripts" / "install_source.py").write_text(
+        "import json\n"
+        "APPLICATION_INSTALL_CONTRACT = {'schema': 'copilot-extensions.prepared-application-install', 'version': 1}\n"
+        f"print(json.dumps({legacy_selection!r}, sort_keys=True))\n",
+        encoding="utf-8",
+    )
+    assert mixed_app.helper("install_source.py") == mixed_payload / "scripts" / "install_source.py"
+    mixed_app.validate(mixed_payload, tmp_path / "mixed-app-root", {})
+    # When installer_provider_roots.py sits beside the selected helper, omitting provider_roots still fails.
+    (mixed_payload / "scripts" / "installer_provider_roots.py").write_text("# sibling helper\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="missing=provider_roots"):
+        mixed_app.validate(mixed_payload, tmp_path / "mixed-app-root", {})
+
 
 def test_corrupt_deploy_manifest_and_tampered_app_slot_fail_closed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,

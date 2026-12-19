@@ -521,11 +521,10 @@ class PreparedApplication:
         if not isinstance(actual, dict):
             raise ValueError("Prepared application validator returned a different selection (non-object)")
         expected = json.loads(self.selection)
-        try:
-            self.helper("installer_provider_roots.py")
-            has_provider_roots = True
-        except FileNotFoundError:
-            has_provider_roots = False
+        provider_roots_helper = helper.parent / "installer_provider_roots.py"
+        if _is_indirect(provider_roots_helper):
+            raise ValueError(f"Prepared application helper must not be linked: {provider_roots_helper}")
+        has_provider_roots = provider_roots_helper.is_file()
         if (
             "provider_roots" in expected
             and "provider_roots" not in actual
