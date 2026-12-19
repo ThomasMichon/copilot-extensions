@@ -17,10 +17,15 @@ command -v ps >/dev/null ||
 mkdir -p -m 700 -- "$root"
 check_native_foundation_execution_root "$root" "$plugin"
 deadline=$((SECONDS + 600))
+# Back off while another producer holds the lock: every retry forks flock and readlink, and
+# one producer can hold the lock for minutes, so a fixed 0.1 s retry from many sessions
+# turns into a process-spawn storm. Start at 0.1 s and double up to 5 s.
+delay_ms=100
 while true; do
     if enter_native_operation_lock "$root/execution.lock"; then break; else code=$?; fi
     [[ "$code" == 75 && "$SECONDS" -lt "$deadline" ]] || exit "$code"
-    sleep .1
+    sleep "$((delay_ms / 1000)).$(printf '%03d' $((delay_ms % 1000)))"
+    delay_ms=$((delay_ms * 2 > 5000 ? 5000 : delay_ms * 2))
 done
 [[ "$(native_foundation_source_digest "$plugin")" == "$digest" ]] ||
     { _native_foundation_error 'source differs from requested inventory'; exit 1; }
@@ -32,6 +37,12 @@ for path in "$selector" "$root/queue.sqlite3" "$root/queue.sqlite3-wal" \
     if [[ -e "$path" || -L "$path" ]]; then queue_aware=1; fi
 done
 if [[ "$queue_aware" == 1 ]]; then
+    if [[ ! -e "$selector" && ! -L "$selector" ]]; then
+        # Queue evidence with no retained foundation selector: no module can own the queue and
+        # native construction must not touch it. Say so, instead of failing silently each time.
+        _native_foundation_error "queue files exist under $root but no foundation selector does; the queue has no retained owner and needs operator recovery"
+        exit 1
+    fi
     _native_foundation_open "$selector"
     [[ "$(stat -Lc '%s' "/proc/self/fd/$__foundation_fd")" -le 128 ]] || exit 1
     selected="$(cat <&"$__foundation_fd")"
