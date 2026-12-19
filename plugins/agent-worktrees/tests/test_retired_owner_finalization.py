@@ -998,7 +998,10 @@ def test_orphaned_owner_repair_tolerates_bind_nudge_history_and_aborted_handoff(
     parent_id = orphaned.parent.stem
     (parent_dir / f"{parent_id}.bind-nudge-at").write_text("1731628800.5", encoding="utf-8")
     (parent_dir / f"{parent_id}.history.jsonl").write_text(
-        json.dumps({"at": "2026-11-04T21:52:32", "changed": ["title"], "title": "t"}) + "\n",
+        json.dumps(
+            {"at": "2026-11-04T21:52:32", "changed": ["title"], "title": "line1\u2028line2\u2029next"},
+            ensure_ascii=False,
+        ) + "\n",
         encoding="utf-8",
     )
     (parent_dir / f"{parent_id}.pr-authority.lock").write_bytes(b"")

@@ -426,12 +426,13 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
         return 0
 
     # Exclude system, archived, unconcluded dispatch, and absent finalized paired tombstones.
+    companion_dirs: dict[str, Path] = {}
     records = [
         r for r in records
         if r.kind not in tracking.MANAGED_KINDS
         and r.status != "archived"
         and r.dispatch_attempt is None
-        and not paired_cleanup_bulk.is_retired_paired_tombstone(r)
+        and not paired_cleanup_bulk.is_retired_paired_tombstone(r, companion_dirs)
     ]
     if not records:
         print("No tracked sessions.")

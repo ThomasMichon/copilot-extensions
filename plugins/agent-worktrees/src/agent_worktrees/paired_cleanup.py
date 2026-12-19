@@ -163,12 +163,17 @@ def _legacy_retired_primary(
                 or finalized.get("head") != primary_head
             ):
                 return False, None
-            if git_ops.has_remote(primary_repo.remote, cwd=primary_repo.anchor):
-                upstream = f"{primary_repo.remote}/{primary_repo.default_branch}"
+            upstream, local_only = finalize_local.resolve_upstream(primary_repo, pr_mode=False)
+            if local_only:
+                if finalize_local.content_error(
+                    primary_repo, primary.worktree_path, primary.branch, upstream,
+                ):
+                    return False, None
+            else:
+                if not git_ops.has_remote(primary_repo.remote, cwd=primary_repo.anchor):
+                    return False, None
                 if not git_ops.is_branch_merged(primary.branch, upstream, cwd=primary_repo.anchor):
                     return False, None
-            elif finalize_local.cleanup_error(primary_repo, primary.worktree_path, primary.branch):
-                return False, None
         pair_ref = primary.pair_claim_ref
         if pair_ref is None or not pair_ref.is_qualified:
             return False, None

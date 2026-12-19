@@ -21,13 +21,17 @@ def requires_joint_paired_cleanup(rec: tracking.WorktreeRecord) -> bool:
     )
 
 
-def is_retired_paired_tombstone(rec: tracking.WorktreeRecord) -> bool:
-    """True for an absent finalized non-anchor paired tombstone.
+def is_retired_paired_tombstone(
+    rec: tracking.WorktreeRecord,
+    companion_dirs: dict[str, Path],
+) -> bool:
+    """True for a completed or fully-absent finalized non-anchor paired tombstone.
 
     Paired records retain ``status: finalized`` after retirement instead of
-    becoming ``archived``; unpaired ``cleanup`` can never remove a paired
-    record, so skipping already-gone paired tombstones avoids printing and
-    revalidating hundreds of historical ``(gone)`` entries.
+    becoming ``archived``. Suppress only records whose pair has completed joint
+    cleanup or whose sibling checkout is also absent (preserving absent
+    finalized harnesses that still have an extant companion so unpaired
+    ``cleanup`` keeps showing ``--paired`` recovery guidance).
     """
     if (
         not requires_joint_paired_cleanup(rec)
@@ -37,8 +41,32 @@ def is_retired_paired_tombstone(rec: tracking.WorktreeRecord) -> bool:
     ):
         return False
     try:
-        return not Path(rec.worktree_path).exists()
-    except OSError:
+        if not paired_cleanup_state.absent(rec.worktree_path):
+            return False
+        ref = rec.pair_claim_ref
+        if ref is None or not ref.is_qualified or not ref.project:
+            return False
+        comp_dir = companion_dirs.get(ref.project)
+        if comp_dir is None:
+            comp_dir = cfg.project_dir(ref.project) / "worktrees"
+            companion_dirs[ref.project] = comp_dir
+        if not comp_dir.is_dir():
+            return False
+        sibling_yaml = comp_dir / f"{ref.worktree_id}.yaml"
+        if sibling_yaml.is_symlink():
+            return False
+        if not sibling_yaml.exists():
+            return True
+        sibling = tracking.load_record(sibling_yaml)
+        if paired_cleanup_state.completed_history(rec, sibling):
+            return True
+        return (
+            sibling.status in {"finalized", "archived"}
+            and not is_dehydrated(sibling)
+            and bool(sibling.worktree_path)
+            and paired_cleanup_state.absent(sibling.worktree_path)
+        )
+    except (OSError, ValueError, TypeError, AttributeError, yaml.YAMLError):
         return False
 
 

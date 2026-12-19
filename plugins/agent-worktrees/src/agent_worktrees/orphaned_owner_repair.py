@@ -249,7 +249,7 @@ def _residual_history(path: Path) -> str:
         ):
             raise _present(path.name)
         text = path.read_text(encoding="utf-8")
-        for line in text.splitlines():
+        for line in text.split("\n"):
             stripped = line.strip()
             if not stripped:
                 continue

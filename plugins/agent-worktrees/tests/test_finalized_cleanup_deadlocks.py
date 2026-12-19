@@ -323,12 +323,12 @@ def test_paired_cleanup_removes_orphaned_companion_when_harness_left_merged_bran
     assert not git_ops.local_branch_exists(child.branch, cwd=existing_pair.anchors["knowledge"])
 
 
-@pytest.mark.parametrize("fault", ["unmerged-branch", "moved-after-finalize"])
+@pytest.mark.parametrize("fault", ["unmerged-branch", "moved-after-finalize", "missing-configured-remote-with-other-remote"])
 def test_paired_cleanup_refuses_orphaned_companion_when_harness_leftover_branch_is_unsettled(
     existing_pair: SimpleNamespace, capsys: pytest.CaptureFixture[str], fault: str,
 ) -> None:
     parent, child = _make_finalized_pair(existing_pair)
-    if fault == "unmerged-branch":
+    if fault in {"unmerged-branch", "missing-configured-remote-with-other-remote"}:
         p = Path(parent.worktree_path) / "unmerged.txt"
         p.write_text("keep\n", encoding="utf-8")
         _git("add", "unmerged.txt", cwd=Path(parent.worktree_path))
@@ -339,6 +339,8 @@ def test_paired_cleanup_refuses_orphaned_companion_when_harness_leftover_branch_
         loaded.finalized_checkout = {"branch": loaded.branch, "head": head}
         tracking.save_record(loaded)
         git_ops.git("worktree", "remove", "--force", parent.worktree_path, cwd=existing_pair.anchors["harness"])
+        if fault == "missing-configured-remote-with-other-remote":
+            _git("remote", "rename", "origin", "backup", cwd=existing_pair.anchors["harness"])
     else:
         git_ops.git("worktree", "remove", "--force", parent.worktree_path, cwd=existing_pair.anchors["harness"])
         loaded = tracking.load_record(parent.yaml_path)
@@ -348,6 +350,34 @@ def test_paired_cleanup_refuses_orphaned_companion_when_harness_leftover_branch_
     code, report = _joint_cli(tracking.load_record(parent.yaml_path), capsys)
     assert code == 1 and not report["removed"], json.dumps(report)
     assert "existing validated joint-cleanup receipt" in report["reason"]
+    assert Path(child.worktree_path).is_dir()
+    if fault == "missing-configured-remote-with-other-remote":
+        assert git_ops.local_branch_exists(parent.branch, cwd=existing_pair.anchors["harness"])
+
+
+def test_unpaired_cleanup_keeps_absent_finalized_harness_when_companion_still_exists(
+    existing_pair: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Absent finalized harness whose companion checkout still exists stays visible with --paired guidance."""
+    parent, child = _make_finalized_pair(existing_pair)
+    git_ops.git("worktree", "remove", "--force", parent.worktree_path, cwd=existing_pair.anchors["harness"])
+
+    harness_tdir = parent.yaml_path.parent
+    harness_cfg = existing_pair.configs["harness"]
+    monkeypatch.setattr(cfg, "load_config", lambda *a, **kw: harness_cfg)
+    monkeypatch.setattr(cfg, "tracking_dir", lambda project=None: harness_tdir)
+    monkeypatch.setattr(cfg, "active_project", lambda: harness_cfg.repo_name)
+
+    parser = argparse.ArgumentParser()
+    cleanup_gc_cli.add_parsers(parser.add_subparsers(dest="command"))
+    args = parser.parse_args(["cleanup"])
+    rc = cleanup_gc_cli.cmd_cleanup(args)
+    out = capsys.readouterr()
+    combined = out.out + out.err
+
+    assert rc == 0, combined
+    assert parent.worktree_id in combined
+    assert f"--project {parent.repo} cleanup --worktree-id {parent.worktree_id} --paired" in combined
     assert Path(child.worktree_path).is_dir()
 
 
