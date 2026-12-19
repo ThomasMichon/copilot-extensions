@@ -60,9 +60,28 @@ def _targets_main_marketplace(local_mp: Path, main_mp: Path) -> bool:
         return False
 
 
-def _classify_marketplace_entry(marketplace: object, name: str, resolved: Path | None) -> tuple[LiveLookupKind, Path | None]:
+def _has_valid_plugins_list(marketplace_dir: Path) -> bool:
+    """Return True only when the marketplace manifest declares a list-valued ``plugins`` array."""
+    import json
+    from plugin_resolve.conventions import MARKETPLACE_MANIFEST_RELS, first_existing
+
+    manifest_file = first_existing(marketplace_dir, MARKETPLACE_MANIFEST_RELS)
+    if manifest_file is None:
+        return False
+    try:
+        parsed = json.loads(manifest_file.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError):
+        return False
+    return isinstance(parsed, dict) and isinstance(parsed.get("plugins"), list)
+
+
+def _classify_marketplace_entry(
+    marketplace_dir: Path, marketplace: object, name: str, resolved: Path | None,
+) -> tuple[LiveLookupKind, Path | None]:
     if resolved is not None:
         return "resolved", resolved
+    if not _has_valid_plugins_list(marketplace_dir):
+        return "broken", None
     duplicates: object = getattr(marketplace, "duplicates", frozenset())
     if isinstance(duplicates, (set, frozenset)) and name in duplicates:
         return "broken", None
@@ -70,9 +89,10 @@ def _classify_marketplace_entry(marketplace: object, name: str, resolved: Path |
     entry = plugins.get(name) if isinstance(plugins, dict) else None
     if entry is None:
         return "absent", None
-    if isinstance(getattr(entry, "source", None), str):
-        return "broken", None
-    return "remote", None
+    source: object = getattr(entry, "source", None)
+    if isinstance(source, dict):
+        return "remote", None
+    return "broken", None
 
 
 def lookup_live_directory_plugin(
@@ -105,12 +125,12 @@ def lookup_live_directory_plugin(
                 return "inactive", None
             marketplace = load_marketplace(local_mp)
             if marketplace is not None:
-                return _classify_marketplace_entry(marketplace, name, resolve_plugin_dir(marketplace, name))
+                return _classify_marketplace_entry(local_mp, marketplace, name, resolve_plugin_dir(marketplace, name))
         if not isolated and getattr(reconcile, "install_footprint", lambda: "legacy")() == "new":
             if _valid_main_marketplace_dir(main_mp):
                 marketplace = load_marketplace(main_mp)
                 if marketplace is not None:
-                    return _classify_marketplace_entry(marketplace, name, resolve_plugin_dir(marketplace, name))
+                    return _classify_marketplace_entry(main_mp, marketplace, name, resolve_plugin_dir(marketplace, name))
     except (ImportError, OSError, ValueError):
         return "inactive", None
     return "inactive", None

@@ -2627,8 +2627,11 @@ def test_live_main_marketplace_overrides_stale_installed_plugins_when_override_d
     assert mod_steps[0].payload == copilot_home / "installed-plugins" / "copilot-extensions" / "agent-bridge"
     monkeypatch.undo()
 
-    # 6. Catalog-listed broken local entry blocks (never silently skipped); remote entry retains installed-plugins.
-    _make_stale_installed_plugins(copilot_home, {"remote-plugin": "0.5.0-dev1", "broken-local": "0.1.0-dev1"})
+    # 6. Catalog-listed broken local or null-source entries block; remote object entry retains installed-plugins.
+    _make_stale_installed_plugins(
+        copilot_home,
+        {"remote-plugin": "0.5.0-dev1", "broken-local": "0.1.0-dev1", "null-source": "0.1.0-dev1"},
+    )
     _write_json(
         main_mp / ".github" / "plugin" / "marketplace.json",
         {
@@ -2638,6 +2641,7 @@ def test_live_main_marketplace_overrides_stale_installed_plugins_when_override_d
                 {"name": "agent-bridge", "source": "./plugins/agent-bridge"},
                 {"name": "budget-guidance", "source": "./plugins/budget-guidance"},
                 {"name": "broken-local", "source": "./plugins/missing-dir"},
+                {"name": "null-source", "source": None},
                 {"name": "remote-plugin", "source": {"source": "github", "repo": "example/remote-plugin"}},
             ],
         },
@@ -2648,16 +2652,27 @@ def test_live_main_marketplace_overrides_stale_installed_plugins_when_override_d
     monkeypatch.setattr(reconcile, "_home", lambda: home)
     monkeypatch.setattr(cfg, "copilot_home", lambda fallback_home=None: copilot_home)
     monkeypatch.setattr(update_auth_context, "_marketplace_context", lambda: worktree)
-    broken_step = update_runtime_plan.plan_registered(
-        "broken-local", "linux", force=False, gate_context=worktree,
-    )
-    assert broken_step.required is True and broken_step.blocked is True and broken_step.status == "payload not installed"
+    for bad_name in ("broken-local", "null-source"):
+        bad_step = update_runtime_plan.plan_registered(
+            bad_name, "linux", force=False, gate_context=worktree,
+        )
+        assert bad_step.required is True and bad_step.blocked is True and bad_step.status == "payload not installed"
     remote_step = update_runtime_plan.plan_registered(
         "remote-plugin", "linux", force=False, gate_context=worktree,
     )
     assert remote_step.payload == copilot_home / "installed-plugins" / "copilot-extensions" / "remote-plugin"
 
-    # 7. Raw-source (.changefiles) Manager-owned main-marketplace is rejected even via settings.local.json.
+    # 7. Malformed marketplace.json (non-list plugins) blocks instead of treating plugins as removed.
+    _write_json(
+        main_mp / ".github" / "plugin" / "marketplace.json",
+        {"name": "copilot-extensions", "plugins": {"agent-bridge": "./plugins/agent-bridge"}},
+    )
+    malformed_step = update_runtime_plan.plan_registered(
+        "agent-bridge", "linux", force=False, gate_context=worktree,
+    )
+    assert malformed_step.required is True and malformed_step.blocked is True and malformed_step.status == "payload not installed"
+
+    # 8. Raw-source (.changefiles) Manager-owned main-marketplace is rejected even via settings.local.json.
     (main_mp / ".changefiles").mkdir()
     from agent_worktrees._live_directory_payload import local_checkout_marketplace_plugin_dir
 
