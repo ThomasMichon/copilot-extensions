@@ -160,6 +160,26 @@ def _declared_global_filenames(commands: list[str]) -> tuple[str, ...]:
     return tuple(dict.fromkeys(names))
 
 
+def activation_helper_payload(
+    primary: Path, fallback: Path | None, script_name: str, *, allow_fallback: bool,
+) -> Path:
+    """Resolve the payload root containing an activation helper, failing closed on linked paths."""
+    candidates: list[Path] = [primary]
+    if allow_fallback and fallback is not None and fallback != primary:
+        candidates.append(fallback)
+    for root in candidates:
+        scripts = root / "scripts"
+        script = scripts / script_name
+        for member in (root, scripts, script):
+            if _is_indirect(member):
+                raise ValueError(f"Activation helper must not be linked: {script}")
+        if script.is_file():
+            if not script.resolve().is_relative_to(root.resolve()):
+                raise ValueError(f"Activation helper escapes payload root: {script}")
+            return root
+    return primary
+
+
 def uses_decoupled_applications(sources: Mapping[str, Any] | None) -> bool:
     """Return True when updates consume prepared applications on the new footprint without global plugin installs."""
     from . import reconcile

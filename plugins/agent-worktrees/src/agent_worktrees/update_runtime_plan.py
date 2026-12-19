@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
 import shutil
 import socket
 import subprocess
@@ -163,11 +164,7 @@ def _multi_repository(name: str, contexts: tuple[Path, ...]) -> bool:
 
 
 def _prepared_application(source: PreparedRuntimeSource | None) -> Any | None:
-    if source is None or source.application is None:
-        return None
-    import os
-
-    if os.environ.get("COPILOT_EXTENSIONS_CONTEXT"):
+    if source is None or source.application is None or os.environ.get("COPILOT_EXTENSIONS_CONTEXT"):
         return None
     footprint_fn = getattr(reconcile, "install_footprint", None)
     if callable(footprint_fn) and footprint_fn() != "new":
@@ -179,36 +176,12 @@ def _prepared_application(source: PreparedRuntimeSource | None) -> Any | None:
     return source.application if isinstance(source.application, PreparedApplication) else None
 
 
-def _source_runtime_scope(
-    source: PreparedRuntimeSource, fallback_payload: Path | None = None,
-) -> str | None:
+def _source_runtime_scope(source: PreparedRuntimeSource, fallback_payload: Path | None = None) -> str | None:
     app = _prepared_application(source)
     if app is not None:
         resolved = app.resolved_runtime_scope(fallback_payload)
         return resolved if isinstance(resolved, str) else None
     return reconcile.manifest_runtime_scope(source.payload)
-
-
-def _activation_helper_payload(
-    primary: Path, fallback: Path | None, script_name: str, *, allow_fallback: bool,
-) -> Path:
-    """Resolve the payload root containing an activation helper, failing closed on linked paths."""
-    from .update_runtime_application import _is_indirect
-
-    candidates: list[Path] = [primary]
-    if allow_fallback and fallback is not None and fallback != primary:
-        candidates.append(fallback)
-    for root in candidates:
-        scripts = root / "scripts"
-        script = scripts / script_name
-        for member in (root, scripts, script):
-            if _is_indirect(member):
-                raise ValueError(f"Activation helper must not be linked: {script}")
-        if script.is_file():
-            if not script.resolve().is_relative_to(root.resolve()):
-                raise ValueError(f"Activation helper escapes payload root: {script}")
-            return root
-    return primary
 
 
 def _select_inputs(
@@ -218,16 +191,14 @@ def _select_inputs(
 ) -> RuntimeUpdateStep:
     step = dataclasses.replace(step, repository_contexts=repository_contexts)
     try:
+        from .update_runtime_application import activation_helper_payload
+
         app = _prepared_application(source)
         is_app_managed = getattr(reconcile, "is_application_footprint_managed", None)
         scope_fallback = step.payload
         owner_payload = (
             app.payload
-            if (
-                app is not None
-                and callable(is_app_managed)
-                and bool(is_app_managed(step.name, reconcile._home()))
-            )
+            if app is not None and callable(is_app_managed) and bool(is_app_managed(step.name, reconcile._home()))
             else step.payload
         )
         if owner_payload != step.payload:
@@ -246,11 +217,8 @@ def _select_inputs(
                 raise ValueError("Prepared payload does not declare an installable runtime scope")
             if step.name == "agent-index":
                 source.validate(step.name, owner_payload, environment)
-                index_payload = _activation_helper_payload(
-                    source.payload,
-                    scope_fallback,
-                    "resolve-activation-role.py",
-                    allow_fallback=app is not None,
+                index_payload = activation_helper_payload(
+                    source.payload, scope_fallback, "resolve-activation-role.py", allow_fallback=app is not None,
                 )
                 project = _index_repository(index_payload, project, repository_contexts, environment)
                 if project is not None and not environment.get("AGENT_INDEX_REPO"):
@@ -258,9 +226,7 @@ def _select_inputs(
             try:
                 per_repo_gate = step.name == "agent-vault" and len(repository_contexts) > 1
                 if not per_repo_gate and _machine_gate_blocks(step.name, scope, project):
-                    return dataclasses.replace(
-                        step, status=MACHINE_GATED_SKIP, eligible=False, source=source,
-                    )
+                    return dataclasses.replace(step, status=MACHINE_GATED_SKIP, eligible=False, source=source)
             except MachineDetectionError as error:
                 return dataclasses.replace(step, status=f"machine detection failed: {error}")
             if step.name != "agent-index":
@@ -271,11 +237,8 @@ def _select_inputs(
         install_project = (project or Path.cwd()).resolve()
         if step.name == "agent-vault":
             payload = source.payload if source else step.payload
-            vault_payload = _activation_helper_payload(
-                payload,
-                scope_fallback,
-                "runtime-activation.py",
-                allow_fallback=app is not None,
+            vault_payload = activation_helper_payload(
+                payload, scope_fallback, "runtime-activation.py", allow_fallback=app is not None,
             )
             candidates = tuple(dict.fromkeys(p.resolve() for p in repository_contexts or (install_project,)))
             if _multi_repository(step.name, repository_contexts):
