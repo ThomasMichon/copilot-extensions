@@ -324,6 +324,7 @@ def test_publish_routing_propagates_publication_lease_and_selection_errors(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Lease acquisition or selection helper errors abort startup rather than degrading silently."""
+    from collections.abc import Iterator
     from contextlib import contextmanager
     from agent_dispatch import publication_lease
     from agent_dispatch import server as dispatch_server
@@ -336,7 +337,7 @@ def test_publish_routing_propagates_publication_lease_and_selection_errors(
     monkeypatch.setenv("AGENT_DISPATCH_ROUTING_DIR", str(routing_root))
 
     @contextmanager
-    def failing_lease(_root: Path):
+    def failing_lease(_root: Path) -> Iterator[None]:
         raise TimeoutError("publication lease timed out")
         yield
 
@@ -372,13 +373,13 @@ def test_ordinary_coordinated_routing_preserves_publication_witness_for_interrup
     class _LiveChild:
         pid = 54321
 
-        def poll(self):
+        def poll(self) -> int | None:
             return None
 
-        def terminate(self):
+        def terminate(self) -> None:
             pass
 
-        def wait(self, timeout=None):
+        def wait(self, timeout: float | None = None) -> int:
             return 0
 
     orch = CutoverOrchestrator(
