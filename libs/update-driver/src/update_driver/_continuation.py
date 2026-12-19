@@ -52,10 +52,7 @@ def _retain_files(root: Path, kind: str, paths: list[Path], reason: str) -> Path
         if not _plain_file(path):
             raise core.StateError("unrecoverable state entry must be an ordinary unlinked file")
     bucket = _ensure_retained_bucket(root, kind)
-    moved: list[str] = []
-    for path in paths:
-        os.replace(path, bucket / path.name)
-        moved.append(path.name)
+    planned = [path.name for path in paths]
     metadata = {
         "schema": RETAINED_SCHEMA,
         "version": 1,
@@ -64,7 +61,7 @@ def _retain_files(root: Path, kind: str, paths: list[Path], reason: str) -> Path
         "replayed": False,
         "reason": reason,
         "retained_at": time.time(),
-        "files": moved,
+        "files": planned,
     }
     encoded = (json.dumps(metadata, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
     fd = os.open(bucket / "metadata.json", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
@@ -72,6 +69,8 @@ def _retain_files(root: Path, kind: str, paths: list[Path], reason: str) -> Path
         stream.write(encoded)
         stream.flush()
         os.fsync(stream.fileno())
+    for path in paths:
+        os.replace(path, bucket / path.name)
     return bucket
 
 
@@ -99,6 +98,18 @@ def _continue_foundation(root: Path, lock: OperationLock) -> None:
             raise core.StateError(str(error)) from error
 
 
+def _probe_existing_file(path: Path, *, label: str) -> bool:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError as error:
+        raise core.StateError(f"{label} unavailable: {type(error).__name__}") from error
+    if not stat.S_ISREG(info.st_mode) or (getattr(info, "st_file_attributes", 0) & 0x400):
+        raise core.StateError(f"{label} must be a plain local file")
+    return True
+
+
 def _continue_queue(
     root: Path,
     lock: OperationLock,
@@ -108,16 +119,12 @@ def _continue_queue(
     before_commit: Callable[[], None] | None = None,
 ) -> None:
     queue_path = root / "queue.sqlite3"
+    queue_present = _probe_existing_file(queue_path, label="queue")
     present_sidecars = [
         sidecar for suffix in _QUEUE_SIDECARS
-        if os.path.lexists(sidecar := root / f"queue.sqlite3{suffix}")
+        if _probe_existing_file(sidecar := root / f"queue.sqlite3{suffix}", label="queue sidecar")
     ]
-    if os.path.lexists(queue_path) and not _plain_file(queue_path):
-        raise core.StateError("queue must be a plain local database")
-    for sidecar in present_sidecars:
-        if not _plain_file(sidecar):
-            raise core.StateError("queue sidecar must be a plain local file")
-    if not os.path.lexists(queue_path):
+    if not queue_present:
         if authority.guarded(root):
             raise core.StateError("update authority database is missing")
         if present_sidecars and not allow_retention:
@@ -133,7 +140,7 @@ def _continue_queue(
             raise error
         to_retain = [queue_path, *[
             sidecar for suffix in _QUEUE_SIDECARS
-            if os.path.lexists(sidecar := root / f"queue.sqlite3{suffix}")
+            if _probe_existing_file(sidecar := root / f"queue.sqlite3{suffix}", label="queue sidecar")
         ]]
         _retain_files(root, "queue", to_retain, f"unrecoverable_queue:{type(error).__name__}")
         if before_commit is not None:
@@ -153,7 +160,7 @@ def _continue_queue(
                     needs_write = True
                 else:
                     for row in db.execute("SELECT * FROM requests WHERE state != 'completed'"):
-                        if core._request_fenced(core._request(row, root)):
+                        if core._request(row, root).unresolved:
                             needs_write = True
     except core.HotJournalRecoveryError:
         needs_write = True
@@ -251,7 +258,7 @@ def needs_pre_authority_retention(root: Path) -> bool:
             os.path.lexists(root / f"queue.sqlite3{suffix}") for suffix in _QUEUE_SIDECARS
         )
     try:
-        with core._database(root, allow_pristine=True, require_authority_guard=True):
+        with core._database(root, allow_pristine=True):
             return False
     except core.HotJournalRecoveryError:
         return True

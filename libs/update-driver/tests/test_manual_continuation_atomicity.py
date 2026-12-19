@@ -639,6 +639,9 @@ def test_commit_failure_after_foundation_publish_keeps_queue_fenced_and_retries_
             nonlocal failed_once
             if not failed_once:
                 failed_once = True
+                # Verify foundation release was already published before SQLite commit.
+                published = foundation_status(root=root)
+                assert published is not None and not published.fenced
                 self._inner.rollback()
                 raise sqlite3.OperationalError("simulated commit I/O failure")
             self._inner.commit()
@@ -824,3 +827,63 @@ def test_public_api_publish_failure_after_pre_authority_archive_resumes_cleanly_
         assert executed == [result.id] and result.exit_code == 0
     released = foundation_status(root=root)
     assert released is not None and not released.fenced
+
+
+@pytest.mark.parametrize("mode", ["enqueue", "run_explicit"])
+def test_stale_running_row_recovers_via_enqueue_and_run_explicit(
+    area: Path, mode: str,
+) -> None:
+    root = area / f"stale-running-{mode}"
+    create_queue_directory(root)
+    prior = enqueue(RequestSpec("engine", cwd=str(area)), runner=_runner(area), root=root)
+    with closing(sqlite3.connect(root / "queue.sqlite3")) as db, db:
+        db.execute(
+            "UPDATE requests SET state='running',started_at=1,boot_id=? WHERE id=?",
+            (BOOT, prior.id),
+        )
+
+    executed: list[str] = []
+    if mode == "enqueue":
+        admitted = enqueue(
+            RequestSpec("engine", cwd=str(area), repair=True),
+            runner=_runner(area), root=root,
+        )
+        assert not status(prior.id, root=root).unresolved
+        assert drain(root=root, executor=lambda tx: _record(executed, tx)) == 0
+        assert executed == [admitted.id]
+    else:
+        result = run_explicit(
+            RequestSpec("engine", cwd=str(area), repair=True),
+            runner=_runner(area), root=root, executor=lambda tx: _record(executed, tx),
+        )
+        assert not status(prior.id, root=root).unresolved
+        assert executed == [result.id] and result.exit_code == 0
+
+
+def test_queue_lstat_io_error_refuses_before_releasing_foundation_fence(
+    area: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = area / "queue-lstat-error"
+    create_queue_directory(root)
+    monkeypatch.setattr(boot, "kernel_boot_identity", lambda: BOOT)
+    with OperationLock(root / "execution.lock") as owned:
+        foundation_state.begin(root, DIGEST, owned)
+    foundation_before = (root / foundation_state.FILENAME).read_bytes()
+    target = root / "queue.sqlite3"
+    real_lstat = Path.lstat
+
+    def failing_lstat(self: Path) -> object:
+        if self == target:
+            raise PermissionError("access denied on queue")
+        return real_lstat(self)
+
+    monkeypatch.setattr(Path, "lstat", failing_lstat)
+    with pytest.raises(StateError, match="queue unavailable"):
+        enqueue(
+            RequestSpec("custom-non-suite-tool", cwd=str(area), repair=True),
+            runner=_runner(area), root=root,
+        )
+    monkeypatch.undo()
+    assert (root / foundation_state.FILENAME).read_bytes() == foundation_before
+    current = foundation_status(root=root)
+    assert current is not None and current.fenced
