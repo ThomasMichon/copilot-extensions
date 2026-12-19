@@ -13,6 +13,7 @@ import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from fleet_manager.__main__ import main
+from fleet_manager.gateway_vault_available import NORMAL_FETCH_CONTRACT
 from fleet_manager.machine_identity import PROFILE as MACHINE_PROFILE
 from fleet_manager.machine_identity import (
     MachineBinding,
@@ -106,7 +107,20 @@ def test_fetch_vault_forge_credential_verifies_real_machine_proof(tmp_path: Path
         assert payload["account"] == "ThomasMichon"
         assert payload["action"] == "get-github-token"
         assert payload["capability"] == "a" * 64
-        return 200, canonical({"token": "ghs_synthetic_test_token_12345", "expires_at": now + 600})
+        return 200, canonical(
+            {
+                "source": "copilot-extensions",
+                "account": "ThomasMichon",
+                "recipient": "fleet-pull-requests",
+                "host": "github.com",
+                "action": "get-github-token",
+                "fetch_contract": NORMAL_FETCH_CONTRACT,
+                "installationId": "cloud2-vault-unified-v1",
+                "acquisition": "normal-fetch",
+                "token": "ghs_synthetic_test_token_12345",
+                "token_expires_at": now + 600,
+            }
+        )
 
     cred = fetch_vault_forge_credential(
         VaultTokenFetchRequest(
@@ -154,6 +168,14 @@ def test_fetch_vault_forge_credential_azure_and_refusals(tmp_path: Path) -> None
         assert "resource" not in doc and "tenant" not in doc
         return 200, canonical(
             {
+                "source": "ado-main",
+                "account": "operator@example.com",
+                "recipient": "fleet-pull-requests",
+                "host": "dev.azure.com",
+                "action": "get-azure-token",
+                "fetch_contract": NORMAL_FETCH_CONTRACT,
+                "installationId": "vault-1",
+                "acquisition": "normal-fetch",
                 "token": "ado_tok_value",
                 "token_expires_at": now + 900,
                 "resource": "499b84ac-1321-427f-aa17-267ca6975798",
@@ -203,6 +225,103 @@ def test_fetch_vault_forge_credential_azure_and_refusals(tmp_path: Path) -> None
             exchange=fake_ado_exchange,
         )
 
+    # GatewayAccountFetch --binding mode sends {"fetch_contract", "binding", "sources"} and verifies binding response
+    def fake_gw_binding_exchange(
+        _orig: str, method: str, _path: str, _headers: Mapping[str, str], body: bytes
+    ) -> tuple[int, bytes]:
+        if method == "GET":
+            return 200, canonical({"nonce": nonce, "profile": MACHINE_PROFILE})
+        doc = json.loads(body.decode("utf-8"))
+        assert set(doc) == {"fetch_contract", "binding", "sources"}
+        assert doc["binding"] == "gh-observe"
+        assert doc["sources"] == {"ctrl-1": "a" * 64}
+        return 200, canonical(
+            {
+                "fetch_contract": NORMAL_FETCH_CONTRACT,
+                "state": "fetched",
+                "acquisition": "normal-fetch",
+                "binding": "gh-observe",
+                "account": "ThomasMichon",
+                "host": "github.com",
+                "token": "ghs_binding_tok",
+                "token_expires_at": None,
+            }
+        )
+
+    # Missing/null expiry fails closed by default
+    with pytest.raises(PlanError, match="no expiry"):
+        fetch_vault_forge_credential(
+            VaultTokenFetchRequest(
+                origin="https://fleet-gateway:8443",
+                principal="fleet-pull-requests",
+                resource="vault",
+                key_file=key_file,
+                binding="gh-observe",
+                controller_capabilities={"ctrl-1": cap_file},
+                account="ThomasMichon",
+                installation_id="v1",
+                repository="ThomasMichon/copilot-extensions",
+            ),
+            exchange=fake_gw_binding_exchange,
+            now_fn=lambda: now,
+        )
+    # Explicit bounded fallback succeeds
+    gw_cred = fetch_vault_forge_credential(
+        VaultTokenFetchRequest(
+            origin="https://fleet-gateway:8443",
+            principal="fleet-pull-requests",
+            resource="vault",
+            key_file=key_file,
+            binding="gh-observe",
+            controller_capabilities={"ctrl-1": cap_file},
+            account="ThomasMichon",
+            installation_id="v1",
+            repository="ThomasMichon/copilot-extensions",
+            allow_unattested_ttl_seconds=120,
+        ),
+        exchange=fake_gw_binding_exchange,
+        now_fn=lambda: now,
+    )
+    assert gw_cred["token"] == "ghs_binding_tok" and gw_cred["expires_at"] == now + 120
+
+    # Contradictory account/host in 200 response is rejected
+    with pytest.raises(PlanError, match="account/host mismatch"):
+        fetch_vault_forge_credential(
+            VaultTokenFetchRequest(
+                origin="https://fleet-gateway:8443",
+                principal="fleet-pull-requests",
+                resource="cloud2-vault",
+                key_file=key_file,
+                source="s",
+                account="expected-acct",
+                capability_file=cap_file,
+                installation_id="v1",
+                repository="org/repo",
+            ),
+            exchange=lambda _o, m, _p, _h, _b: (
+                (200, canonical({"nonce": nonce, "profile": MACHINE_PROFILE}))
+                if m == "GET"
+                else (
+                    200,
+                    canonical(
+                        {
+                            "source": "s",
+                            "account": "other-acct",
+                            "recipient": "fleet-pull-requests",
+                            "host": "github.com",
+                            "action": "get-github-token",
+                            "fetch_contract": NORMAL_FETCH_CONTRACT,
+                            "installationId": "v1",
+                            "acquisition": "normal-fetch",
+                            "token": "tok",
+                            "token_expires_at": now + 60,
+                        }
+                    ),
+                )
+            ),
+            now_fn=lambda: now,
+        )
+
     # Explicitly expired token expiry is refused rather than converted to +300s
     with pytest.raises(PlanError, match="expired"):
         fetch_vault_forge_credential(
@@ -220,7 +339,23 @@ def test_fetch_vault_forge_credential_azure_and_refusals(tmp_path: Path) -> None
             exchange=lambda _o, m, _p, _h, _b: (
                 (200, canonical({"nonce": nonce, "profile": MACHINE_PROFILE}))
                 if m == "GET"
-                else (200, canonical({"token": "tok_expired", "expires_at": now - 10}))
+                else (
+                    200,
+                    canonical(
+                        {
+                            "source": "s",
+                            "account": "a",
+                            "recipient": "fleet-pull-requests",
+                            "host": "github.com",
+                            "action": "get-github-token",
+                            "fetch_contract": NORMAL_FETCH_CONTRACT,
+                            "installationId": "v1",
+                            "acquisition": "normal-fetch",
+                            "token": "tok_expired",
+                            "expires_at": now - 10,
+                        }
+                    ),
+                )
             ),
             now_fn=lambda: now,
         )

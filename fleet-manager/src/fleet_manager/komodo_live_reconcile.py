@@ -13,6 +13,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -73,27 +74,60 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 def _systemd_escape_arg(token: str) -> str:
-    escaped = token.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
+    escaped = (
+        token.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("%", "%%")
+        .replace("$", "$$")
+    )
     return f'"{escaped}"'
 
 
 @contextmanager
 def _reconcile_lease(state_path: Path) -> Iterator[None]:
-    """Acquire a non-blocking exclusive reconcile ownership lease for one state target."""
-    lease_path = state_path.with_name(f".{state_path.name}.reconcile.lease")
-    lease_path.parent.mkdir(parents=True, exist_ok=True)
+    """Acquire an OS-enforced non-blocking exclusive lock released automatically on process death."""
+    lock_path = state_path.with_name(f".{state_path.name}.reconcile.lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    acquired = False
     try:
-        fd = os.open(str(lease_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    except FileExistsError:
-        raise PlanError("reconcile ownership lease is already held by another invocation") from None
-    except OSError:
-        raise PlanError("failed to acquire reconcile ownership lease") from None
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(f"pid={os.getpid()}\n")
+        if sys.platform == "win32":
+            import msvcrt
+
+            os.lseek(fd, 0, os.SEEK_SET)
+            try:
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                acquired = True
+            except OSError:
+                raise PlanError(
+                    "reconcile ownership lease is already held by another live invocation"
+                ) from None
+        else:
+            import fcntl
+
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+            except OSError:
+                raise PlanError(
+                    "reconcile ownership lease is already held by another live invocation"
+                ) from None
         yield
     finally:
-        lease_path.unlink(missing_ok=True)
+        if acquired:
+            try:
+                if sys.platform == "win32":
+                    import msvcrt
+
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        os.close(fd)
 
 
 def _validate_https_url(url: str, label: str) -> str:
@@ -292,16 +326,30 @@ class LiveKomodoClient:
         return jwt
 
     def list_deployments(self, jwt: str) -> dict[str, str]:
+        return {name: info[0] for name, info in self.list_deployment_summaries(jwt).items()}
+
+    def list_deployment_summaries(
+        self, jwt: str
+    ) -> dict[str, tuple[str, str | None, str | None]]:
+        """Return ``name -> (id, runtime_state, runtime_image)`` from ListDeployments."""
         items = self.post("/read/ListDeployments", {}, jwt=jwt)
         if not isinstance(items, list):
             raise PlanError("Komodo ListDeployments returned non-list response")
-        result: dict[str, str] = {}
+        result: dict[str, tuple[str, str | None, str | None]] = {}
         for item in items:
             if isinstance(item, dict):
                 name = item.get("name")
                 dep_id = item.get("id")
                 if isinstance(name, str) and isinstance(dep_id, str) and name and dep_id:
-                    result[name] = dep_id
+                    info = item.get("info")
+                    runtime_state: str | None = None
+                    runtime_image: str | None = None
+                    if isinstance(info, dict):
+                        if isinstance(info.get("state"), str):
+                            runtime_state = str(info["state"])
+                        if isinstance(info.get("image"), str):
+                            runtime_image = str(info["image"])
+                    result[name] = (dep_id, runtime_state, runtime_image)
         return result
 
     def get_deployment_state(self, deployment_id: str, jwt: str) -> tuple[str, bool, bool]:
@@ -433,10 +481,19 @@ def _write_json_atomic(path: Path, payload: Mapping[str, Any]) -> None:
     tmp_path = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     encoded = json.dumps(dict(payload), indent=2, sort_keys=True).encode("utf-8") + b"\n"
     try:
-        tmp_path.write_bytes(encoded)
+        with tmp_path.open("wb") as stream:
+            stream.write(encoded)
+            stream.flush()
+            os.fsync(stream.fileno())
         if hasattr(os, "chmod") and os.name != "nt":
             os.chmod(tmp_path, 0o600)
         os.replace(tmp_path, path)
+        if os.name != "nt":
+            dir_fd = os.open(str(path.parent), os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
     except OSError:
         tmp_path.unlink(missing_ok=True)
         raise PlanError("failed to persist reconcile state atomically") from None
@@ -461,15 +518,30 @@ def _cache_paths(state_path: Path) -> tuple[Path, Path]:
 
 def _load_cached_verified_release(
     state_path: Path,
+    state: Mapping[str, Any],
+    *,
+    releases_url: str,
+    tag_prefix: str,
     trusted_public_keys: Mapping[str, str],
 ) -> VerifiedSuiteRelease | None:
+    if (
+        state.get("releases_url") != releases_url
+        or state.get("tag_prefix") != tag_prefix
+        or not isinstance(state.get("suite_release_sha256"), str)
+    ):
+        return None
     rel_cache, lock_cache = _cache_paths(state_path)
     if not rel_cache.is_file() or not lock_cache.is_file():
         return None
     try:
         rel_doc = decode(rel_cache.read_bytes())
         lock_doc = decode(lock_cache.read_bytes())
-        return resolve_locked_release(rel_doc, lock_doc, trusted_public_keys=trusted_public_keys)
+        return resolve_locked_release(
+            rel_doc,
+            lock_doc,
+            trusted_public_keys=trusted_public_keys,
+            expected_release_lock=str(state["suite_release_sha256"]),
+        )
     except (OSError, PlanError):
         return None
 
@@ -542,7 +614,15 @@ def reconcile_komodo_live(
 
     with _reconcile_lease(state_path):
         state = _load_state(state_path)
-        prev_etag = state.get("etag") if isinstance(state.get("etag"), str) else None
+        prev_etag = (
+            state.get("etag")
+            if (
+                isinstance(state.get("etag"), str)
+                and state.get("releases_url") == releases_url
+                and state.get("tag_prefix") == tag_prefix
+            )
+            else None
+        )
         fetch_status, verified, rel_doc, lock_doc, etag, tag_name = _fetch_verified_release(
             releases_url=releases_url,
             tag_prefix=tag_prefix,
@@ -552,13 +632,19 @@ def reconcile_komodo_live(
         )
         from_304_cache = False
         if fetch_status == "not_modified":
-            cached = _load_cached_verified_release(state_path, trusted_keys)
+            cached = _load_cached_verified_release(
+                state_path,
+                state,
+                releases_url=releases_url,
+                tag_prefix=tag_prefix,
+                trusted_public_keys=trusted_keys,
+            )
             if cached is not None:
                 verified = cached
                 from_304_cache = True
                 tag_name = state.get("tag_name") if isinstance(state.get("tag_name"), str) else None
             else:
-                # No usable verified cache: refetch unconditionally to ensure convergence.
+                # No usable selector-bound verified cache: refetch unconditionally.
                 fetch_status, verified, rel_doc, lock_doc, etag, tag_name = _fetch_verified_release(
                     releases_url=releases_url,
                     tag_prefix=tag_prefix,
@@ -597,7 +683,7 @@ def reconcile_komodo_live(
         password = admin_password if admin_password is not None else reader(admin_password_secret)
         client = LiveKomodoClient(komodo_url) if komodo_client is None else komodo_client
         jwt = client.login(username, password)
-        deployments = client.list_deployments(jwt)
+        deployment_summaries = client.list_deployment_summaries(jwt)
 
         raw_pending = state.get("pending_deployments")
         pending: set[str] = (
@@ -616,6 +702,8 @@ def reconcile_komodo_live(
             new_state: dict[str, Any] = {
                 "schema": RECONCILE_STATE_SCHEMA,
                 "version": RECONCILE_STATE_VERSION,
+                "releases_url": releases_url,
+                "tag_prefix": tag_prefix,
                 "etag": etag,
                 "tag_name": tag_name,
                 "release_id": verified.release_id,
@@ -639,17 +727,21 @@ def reconcile_komodo_live(
             artifact = verified.service_for_ref(svc_ref)
             if artifact is None:
                 raise PlanError(f"verified release does not declare service {svc_ref}")
-            if dep_name not in deployments:
+            if dep_name not in deployment_summaries:
                 missing_deployments.append(dep_name)
                 continue
-            dep_id = deployments[dep_name]
+            dep_id, runtime_state, runtime_image = deployment_summaries[dep_name]
             current_image, auto_update, poll_for_updates = client.get_deployment_state(dep_id, jwt)
             needs_config_update = (
                 current_image != artifact.image
                 or auto_update
                 or poll_for_updates
             )
-            needs_deploy = needs_config_update or dep_name in pending
+            runtime_drifted = (
+                (runtime_state is not None and runtime_state != "Running")
+                or (runtime_image is not None and runtime_image != artifact.image)
+            )
+            needs_deploy = needs_config_update or runtime_drifted or dep_name in pending
             if not needs_deploy:
                 unchanged.append(dep_name)
                 continue

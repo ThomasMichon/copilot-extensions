@@ -218,17 +218,25 @@ def _load_p256_jwk(key_file: Path) -> Any:
 
 @dataclass(frozen=True)
 class VaultTokenFetchRequest:
-    """Typed parameters for one machine-key-v1 Gateway Vault token acquisition."""
+    """Typed parameters for one machine-key-v1 Gateway Vault token acquisition.
+
+    Supports both:
+    - Gateway ``GatewayAccountFetch`` contract (``binding`` + ``controller_capabilities``
+      mapping controller name -> capability file, sending ``{"fetch_contract", "binding", "sources"}``),
+    - Direct Controller ``AccountSourceHandler`` contract (``source`` + ``capability_file``).
+    """
 
     origin: str
     principal: str
     resource: str
     key_file: Path
-    source: str
     account: str
-    capability_file: Path
     installation_id: str
     repository: str
+    source: str | None = None
+    capability_file: Path | None = None
+    binding: str | None = None
+    controller_capabilities: Mapping[str, Path] | None = None
     prefix: str = DEFAULT_VAULT_PREFIX
     ca_file: Path | None = None
     recipient: str | None = None
@@ -243,6 +251,18 @@ class VaultTokenFetchRequest:
     connect_host: str | None = None
     connect_port: int | None = None
     timeout: float = DEFAULT_TIMEOUT_SECONDS
+    allow_unattested_ttl_seconds: int | None = None
+
+
+def _read_capability_file(path: Path) -> str:
+    cap_raw = _read_ordinary_file(
+        path, label="vault capability", limit=4096, require_owner_private=True
+    )
+    try:
+        capability = cap_raw.decode("ascii").strip()
+    except UnicodeError:
+        raise PlanError("vault capability file must be ASCII") from None
+    return _validate_token_str(capability, "capability", min_len=32, max_len=2048)
 
 
 def fetch_vault_forge_credential(
@@ -259,7 +279,6 @@ def fetch_vault_forge_credential(
     recipient = _validate_token_str(
         request.recipient or principal, "recipient", max_len=128
     )
-    source = _validate_token_str(request.source, "source", max_len=128)
     account = _validate_token_str(request.account, "account", max_len=128)
     host = _validate_token_str(request.host, "host", max_len=256)
     installation_id = _validate_token_str(request.installation_id, "installation_id", max_len=128)
@@ -267,6 +286,10 @@ def fetch_vault_forge_credential(
         raise PlanError("unsupported vault token action")
     if not (0 < request.timeout <= MAX_TIMEOUT_SECONDS):
         raise PlanError("timeout must be between 0 and 60 seconds")
+    if request.allow_unattested_ttl_seconds is not None and not (
+        1 <= request.allow_unattested_ttl_seconds <= DEFAULT_TOKEN_TTL_SECONDS
+    ):
+        raise PlanError("allow_unattested_ttl_seconds must be within 1..300")
     if request.connect_host is not None and request.connect_host not in (
         "127.0.0.1",
         "localhost",
@@ -275,6 +298,29 @@ def fetch_vault_forge_credential(
         raise PlanError("connect_host override is permitted only for loopback")
     if request.connect_port is not None and not (1 <= request.connect_port <= 65535):
         raise PlanError("connect_port must be in 1..65535")
+
+    use_gateway_binding = request.binding is not None
+    if use_gateway_binding:
+        if request.source is not None or request.capability_file is not None:
+            raise PlanError("cannot combine --binding with direct --source/--capability-file")
+        binding_name = _validate_token_str(str(request.binding), "binding", max_len=128)
+        if not request.controller_capabilities or len(request.controller_capabilities) > 32:
+            raise PlanError("--binding requires 1..32 --controller-capability controller=file entries")
+        sources_map: dict[str, str] = {}
+        for ctrl_name, cap_path in sorted(request.controller_capabilities.items()):
+            valid_ctrl = _validate_token_str(ctrl_name, "controller", max_len=128)
+            sources_map[valid_ctrl] = _read_capability_file(cap_path)
+        source_name: str | None = None
+        direct_capability: str | None = None
+    else:
+        if request.source is None or request.capability_file is None:
+            raise PlanError(
+                "provide either --binding + --controller-capability or --source + --capability-file"
+            )
+        source_name = _validate_token_str(request.source, "source", max_len=128)
+        direct_capability = _read_capability_file(request.capability_file)
+        binding_name = None
+        sources_map = {}
 
     effective_api_base = request.api_base
     if effective_api_base is None:
@@ -294,15 +340,6 @@ def fetch_vault_forge_credential(
         )
     except GatewayError as exc:
         raise PlanError(f"invalid forge scope: {exc}") from None
-
-    cap_raw = _read_ordinary_file(
-        request.capability_file, label="vault capability", limit=4096, require_owner_private=True
-    )
-    try:
-        capability = cap_raw.decode("ascii").strip()
-    except UnicodeError:
-        raise PlanError("vault capability file must be ASCII") from None
-    _validate_token_str(capability, "capability", min_len=32, max_len=2048)
 
     jwk_key = _load_p256_jwk(request.key_file)
 
@@ -342,24 +379,38 @@ def fetch_vault_forge_credential(
     if not isinstance(nonce, str) or not _NONCE_RE.fullmatch(nonce):
         raise PlanError("gateway machine-challenge returned invalid nonce")
 
-    payload_dict: dict[str, Any] = {
-        "source": source,
-        "account": account,
-        "recipient": recipient,
-        "host": host,
-        "action": request.action,
-        "capability": capability,
-        "fetch_contract": NORMAL_FETCH_CONTRACT,
-        "installationId": installation_id,
-    }
     if request.action == "get-azure-token":
         if not request.azure_resource or not request.azure_tenant:
             raise PlanError("get-azure-token requires --azure-resource and --azure-tenant")
-        expected_azure_resource = _validate_token_str(request.azure_resource, "azure_resource")
-        expected_azure_tenant = _validate_token_str(request.azure_tenant, "azure_tenant")
+        expected_azure_resource: str | None = _validate_token_str(
+            request.azure_resource, "azure_resource"
+        )
+        expected_azure_tenant: str | None = _validate_token_str(
+            request.azure_tenant, "azure_tenant"
+        )
     else:
         expected_azure_resource = None
         expected_azure_tenant = None
+
+    if use_gateway_binding:
+        assert binding_name is not None
+        payload_dict: dict[str, Any] = {
+            "fetch_contract": NORMAL_FETCH_CONTRACT,
+            "binding": binding_name,
+            "sources": sources_map,
+        }
+    else:
+        assert source_name is not None and direct_capability is not None
+        payload_dict = {
+            "source": source_name,
+            "account": account,
+            "recipient": recipient,
+            "host": host,
+            "action": request.action,
+            "capability": direct_capability,
+            "fetch_contract": NORMAL_FETCH_CONTRACT,
+            "installationId": installation_id,
+        }
     payload = canonical(payload_dict)
 
     target_path = f"{prefix}/token-fetch"
@@ -395,30 +446,54 @@ def fetch_vault_forge_credential(
     doc = decode(fetch_raw)
     if not isinstance(doc, dict):
         raise PlanError("gateway vault token-fetch returned non-object payload")
+
+    # Strictly validate returned contract and identity bindings against request.
+    if doc.get("fetch_contract") != NORMAL_FETCH_CONTRACT:
+        raise PlanError("gateway vault token-fetch response fetch_contract mismatch")
+    if doc.get("acquisition") != "normal-fetch":
+        raise PlanError("gateway vault token-fetch response acquisition mismatch")
+    if doc.get("account") != account or doc.get("host") != host:
+        raise PlanError("gateway vault token-fetch response account/host mismatch")
+    if use_gateway_binding:
+        if doc.get("state") != "fetched" or doc.get("binding") != binding_name:
+            raise PlanError("gateway vault token-fetch response state/binding mismatch")
+    else:
+        if (
+            doc.get("source") != source_name
+            or doc.get("recipient") != recipient
+            or doc.get("action") != request.action
+            or doc.get("installationId") != installation_id
+        ):
+            raise PlanError("gateway vault token-fetch response source/recipient/action mismatch")
     if request.action == "get-azure-token":
         if doc.get("resource") != expected_azure_resource:
             raise PlanError("gateway vault token-fetch Azure resource mismatch")
         if doc.get("tenant") != expected_azure_tenant:
             raise PlanError("gateway vault token-fetch Azure tenant mismatch")
-    token = doc.get("token") if "token" in doc else doc.get("value")
+
+    token = doc.get("token")
     if not isinstance(token, str) or not 0 < len(token) <= 16384 or any(
         not 33 <= ord(ch) < 127 for ch in token
     ):
         raise PlanError("gateway vault token-fetch response missing valid token")
 
     now_after = int(time.time()) if now_fn is None else int(now_fn())
-    has_exp = "expires_at" in doc or "token_expires_at" in doc
-    raw_exp = doc.get("expires_at") if "expires_at" in doc else doc.get("token_expires_at")
+    raw_exp = doc.get("token_expires_at") if "token_expires_at" in doc else doc.get("expires_at")
     if request.action == "get-azure-token":
         if type(raw_exp) is not int or not (now_after < raw_exp < 10**12):
             raise PlanError("gateway vault token-fetch returned missing or expired Azure expiry")
         expires_at = raw_exp
-    elif has_exp and raw_exp is not None:
+    elif raw_exp is None:
+        if request.allow_unattested_ttl_seconds is None:
+            raise PlanError(
+                "gateway vault token-fetch returned no expiry "
+                "(pass --allow-unattested-ttl-seconds to opt into bounded fallback)"
+            )
+        expires_at = now_after + request.allow_unattested_ttl_seconds
+    else:
         if type(raw_exp) is not int or not (now_after < raw_exp < 10**12):
             raise PlanError("gateway vault token-fetch returned invalid or expired token expiry")
         expires_at = raw_exp
-    else:
-        expires_at = now_after + DEFAULT_TOKEN_TTL_SECONDS
 
     return {
         "schema": FORGE_CREDENTIAL_SCHEMA,

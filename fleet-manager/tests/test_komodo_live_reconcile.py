@@ -78,9 +78,11 @@ class _FakeKomodoAPI:
         *,
         deploy_success: bool = True,
         flags: dict[str, tuple[bool, bool]] | None = None,
+        runtime_info: dict[str, tuple[str, str]] | None = None,
     ) -> None:
         self.images = dict(initial_images)
         self.flags: dict[str, tuple[bool, bool]] = dict(flags or {})
+        self.runtime_info: dict[str, tuple[str, str]] = dict(runtime_info or {})
         self.deploy_success = deploy_success
         self.calls: list[tuple[str, dict[str, Any]]] = []
         self._poll_count = 0
@@ -92,7 +94,17 @@ class _FakeKomodoAPI:
             return {"data": {"jwt": "jwt-token-1"}}
         assert jwt == "jwt-token-1"
         if path == "/read/ListDeployments":
-            return [{"name": name, "id": f"id-{name}"} for name in sorted(self.images)]
+            out = []
+            for name in sorted(self.images):
+                r_state, r_img = self.runtime_info.get(name, ("Running", self.images[name]))
+                out.append(
+                    {
+                        "name": name,
+                        "id": f"id-{name}",
+                        "info": {"state": r_state, "image": r_img},
+                    }
+                )
+            return out
         if path == "/read/GetDeployment":
             dep_name = body["deployment"].removeprefix("id-")
             auto_upd, poll_upd = self.flags.get(dep_name, (False, False))
@@ -111,6 +123,9 @@ class _FakeKomodoAPI:
             self.flags[dep_name] = (False, False)
             return {"ok": True}
         if path == "/execute/Deploy":
+            if self.deploy_success:
+                dep_name = body["deployment"].removeprefix("id-")
+                self.runtime_info[dep_name] = ("Running", self.images[dep_name])
             return {"_id": {"$oid": f"upd-{body['deployment']}"}}
         if path == "/read/GetUpdate":
             self._poll_count += 1
@@ -401,17 +416,17 @@ def test_render_and_write_reconcile_timer_units_and_cli(
     assert parse_service_map(None) == DEFAULT_SERVICE_MAP
     assert parse_service_map(["services/pr=my-pr"]) == (("services/pr", "my-pr"),)
 
-    # Systemd ExecStart escapes % and quotes arguments safely
+    # Systemd ExecStart escapes % and $ and quotes arguments safely
     escaped_units = render_reconcile_timer_units(
         ReconcileTimerSpec(
             fleet_manager_bin="/usr/local/bin/fleet-manager",
             pubkeys_path="/etc/fleet/pubkeys.json",
             state_path="/var/lib/fleet/state.json",
             history_path="/var/lib/fleet/history.jsonl",
-            releases_url="https://api.github.com/repos/example/repo%2Fname/releases?per_page=100",
+            releases_url="https://api.github.com/repos/example/repo%2F${CHANNEL}/releases?per_page=100",
         )
     )
-    assert "repo%%2Fname" in escaped_units["fleet-reconcile.service"]
+    assert "repo%%2F$${CHANNEL}" in escaped_units["fleet-reconcile.service"]
 
 
 def test_reconcile_304_repairs_drift_enforces_auto_update_and_retries_failed_deploy(
@@ -505,19 +520,54 @@ def test_reconcile_304_repairs_drift_enforces_auto_update_and_retries_failed_dep
     assert res_flags["status"] == "converged"
     assert failing_api.flags["fleet-dispatch"] == (False, False)
 
-    # Overlapping invocation refused by reconcile ownership lease
-    lease_path = state_path.with_name(f".{state_path.name}.reconcile.lease")
-    lease_path.write_text("pid=99999\n", encoding="utf-8")
-    try:
-        with pytest.raises(PlanError, match="lease"):
-            reconcile_komodo_live(
-                pubkeys_path=pubkeys_path,
-                state_path=state_path,
-                komodo_url="http://127.0.0.1:9121",
-                admin_username="admin",
-                admin_password="secret",
-                http_get=fake_get,
-                komodo_client=failing_client,
-            )
-    finally:
-        lease_path.unlink(missing_ok=True)
+    # Runtime drift (config matches target image, but container is Stopped) triggers redeploy on 304!
+    failing_api.runtime_info["fleet-dispatch"] = ("Stopped", target_dispatch)
+    res_stopped = reconcile_komodo_live(
+        pubkeys_path=pubkeys_path,
+        state_path=state_path,
+        komodo_url="http://127.0.0.1:9121",
+        admin_username="admin",
+        admin_password="secret",
+        http_get=fake_get,
+        komodo_client=failing_client,
+    )
+    assert res_stopped["status"] == "converged"
+    assert failing_api.runtime_info["fleet-dispatch"] == ("Running", target_dispatch)
+
+    # Changing --tag-prefix invalidates 304 cache reuse (does not deploy old prefix's cached release)
+    res_other_prefix = reconcile_komodo_live(
+        pubkeys_path=pubkeys_path,
+        state_path=state_path,
+        tag_prefix="canary-oci-",
+        komodo_url="http://127.0.0.1:9121",
+        admin_username="admin",
+        admin_password="secret",
+        http_get=fake_get,
+        komodo_client=failing_client,
+    )
+    assert res_other_prefix["status"] == "no_release"
+
+    # Live OS-held exclusive lock blocks overlapping invocation and releases cleanly on exit
+    from fleet_manager.komodo_live_reconcile import _reconcile_lease
+
+    with _reconcile_lease(state_path), pytest.raises(PlanError, match="lease"):
+        reconcile_komodo_live(
+            pubkeys_path=pubkeys_path,
+            state_path=state_path,
+            komodo_url="http://127.0.0.1:9121",
+            admin_username="admin",
+            admin_password="secret",
+            http_get=fake_get,
+            komodo_client=failing_client,
+        )
+    # After lock release, reacquisition succeeds immediately
+    res_after_unlock = reconcile_komodo_live(
+        pubkeys_path=pubkeys_path,
+        state_path=state_path,
+        komodo_url="http://127.0.0.1:9121",
+        admin_username="admin",
+        admin_password="secret",
+        http_get=fake_get,
+        komodo_client=failing_client,
+    )
+    assert res_after_unlock["status"] == "unchanged_etag"

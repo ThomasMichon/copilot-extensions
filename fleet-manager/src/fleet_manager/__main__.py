@@ -329,9 +329,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     vtf_cmd.add_argument("--principal", required=True)
     vtf_cmd.add_argument("--resource", required=True)
     vtf_cmd.add_argument("--recipient")
-    vtf_cmd.add_argument("--source", required=True)
+    vtf_cmd.add_argument("--source")
     vtf_cmd.add_argument("--account", required=True)
-    vtf_cmd.add_argument("--capability-file", type=Path, required=True)
+    vtf_cmd.add_argument("--capability-file", type=Path)
+    vtf_cmd.add_argument("--binding")
+    vtf_cmd.add_argument(
+        "--controller-capability",
+        action="append",
+        help="Repeatable controller=capability_file for GatewayAccountFetch --binding mode",
+    )
     vtf_cmd.add_argument("--installation-id", required=True)
     vtf_cmd.add_argument("--repository", required=True)
     vtf_cmd.add_argument("--host", default="github.com")
@@ -345,6 +351,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     vtf_cmd.add_argument("--connect-host")
     vtf_cmd.add_argument("--connect-port", type=int)
     vtf_cmd.add_argument("--timeout", type=float, default=15.0)
+    vtf_cmd.add_argument("--allow-unattested-ttl-seconds", type=int)
     inspection = commands.add_parser("inspect", help="Inspect explicit release snapshots; never probe or install")
     inspection.add_argument("--release", type=Path, required=True)
     inspection.add_argument("--observation", type=Path, help="Explicit installation observation; absent means unknown")
@@ -559,6 +566,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         try:
             if sys.stdout.isatty():
                 raise PlanError("captured-output-required")
+            ctrl_caps: dict[str, Path] | None = None
+            if args.controller_capability:
+                ctrl_caps = {}
+                for entry in args.controller_capability:
+                    ctrl, sep, raw_p = entry.partition("=")
+                    if not sep or not ctrl or not raw_p:
+                        raise PlanError("--controller-capability must use controller=path")
+                    ctrl_caps[ctrl] = Path(raw_p)
             cred = fetch_vault_forge_credential(
                 VaultTokenFetchRequest(
                     origin=args.origin,
@@ -571,6 +586,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     source=args.source,
                     account=args.account,
                     capability_file=args.capability_file,
+                    binding=args.binding,
+                    controller_capabilities=ctrl_caps,
                     installation_id=args.installation_id,
                     repository=args.repository,
                     host=args.host,
@@ -584,6 +601,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     connect_host=args.connect_host,
                     connect_port=args.connect_port,
                     timeout=args.timeout,
+                    allow_unattested_ttl_seconds=args.allow_unattested_ttl_seconds,
                 )
             )
             print(format_forge_credential_json(cred))
