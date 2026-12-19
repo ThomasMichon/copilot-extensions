@@ -26,6 +26,7 @@ import ipaddress
 import json
 import os
 import re
+import tempfile
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -33,11 +34,11 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from .gateway_service_context import METHODS, parse_context
-from .gateway_service_context import SCHEMA as POLICY_SCHEMA
-from .gateway_service_listener import Listener
-from .machine_identity import PROFILE as MACHINE_PROFILE
-from .planning import PlanError, canonical, identifier, integer
+from .planning import PlanError, canonical, decode, identifier, integer
+
+METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"})
+POLICY_SCHEMA = "fleet-manager.gateway-service-policy"
+MACHINE_PROFILE = "machine-key-v1"
 
 GATEWAY_BOOTSTRAP_SCHEMA = "fleet-manager.gateway-bootstrap-summary"
 GATEWAY_BOOTSTRAP_VERSION = 1
@@ -353,7 +354,7 @@ def init_gateway_bundle(
     output_dir: Path,
     fleet: str,
     gateway: str,
-    host: str = DEFAULT_GATEWAY_HOST,
+    host: str | None = None,
     port: int = DEFAULT_GATEWAY_PORT,
     origin: str = DEFAULT_GATEWAY_ORIGIN,
     remote: bool = True,
@@ -364,17 +365,24 @@ def init_gateway_bundle(
     san_ips: Sequence[str] = (),
     cert_days: int = DEFAULT_CERT_DAYS,
     trust_days: int = DEFAULT_TRUST_DAYS,
-    revision: int = 1,
+    revision: int | None = None,
     force: bool = False,
+    dry_run: bool = False,
     now_epoch: int | None = None,
 ) -> dict[str, Any]:
     """Generate and self-validate a complete unified Fleet Gateway bootstrap bundle."""
+    try:
+        from .gateway_service_context import parse_context
+        from .gateway_service_listener import Listener
+    except ImportError as exc:
+        raise PlanError("init-gateway requires the auth/service-gateway extra") from exc
+
     identifier(fleet, "fleet")
     identifier(gateway, "gateway")
+    effective_host = host if host is not None else (DEFAULT_GATEWAY_HOST if remote else "127.0.0.1")
     integer(port, "port", minimum=1, maximum=65535)
     integer(cert_days, "cert_days", minimum=1, maximum=3650)
     integer(trust_days, "trust_days", minimum=1, maximum=3650)
-    integer(revision, "revision", minimum=1, maximum=2**53 - 1)
     checked_origin = _validate_origin(origin, port)
     parsed_origin = urlsplit(checked_origin)
     assert parsed_origin.hostname is not None
@@ -398,8 +406,50 @@ def init_gateway_bundle(
         config_dir / "listener.json",
         config_dir / "policy.json",
     )
-    if not force and any(path.exists() for path in sentinel_files):
+    existing_bundle = any(path.exists() for path in sentinel_files)
+    if existing_bundle and not force:
         raise PlanError("gateway bundle already exists in output_dir (pass --force to overwrite)")
+
+    existing_revision = 0
+    existing_policy = config_dir / "policy.json"
+    if existing_policy.is_file():
+        try:
+            prev_doc = decode(existing_policy.read_bytes())
+            if isinstance(prev_doc, dict) and isinstance(prev_doc.get("manifest"), dict):
+                prev_rev = prev_doc["manifest"].get("revision")
+                if type(prev_rev) is int and prev_rev >= 1:
+                    existing_revision = prev_rev
+        except (OSError, PlanError):
+            existing_revision = 0
+
+    if revision is None:
+        effective_revision = existing_revision + 1 if existing_revision >= 1 else 1
+    else:
+        integer(revision, "revision", minimum=1, maximum=2**53 - 1)
+        if existing_revision >= 1 and revision <= existing_revision:
+            raise PlanError(
+                f"replacement policy revision ({revision}) must exceed existing "
+                f"revision ({existing_revision})"
+            )
+        effective_revision = revision
+
+    # Reject duplicate caller principals with conflicting method sets to prevent silent widening.
+    caller_map: dict[str, tuple[set[str], tuple[str, ...]]] = {}
+    for caller_principal, caller_slots, caller_methods in callers:
+        identifier(caller_principal, "caller principal")
+        norm_methods = tuple(sorted(caller_methods))
+        if not norm_methods or not set(norm_methods) <= METHODS:
+            raise PlanError(f"caller {caller_principal} specifies invalid HTTP methods")
+        if caller_principal in caller_map:
+            existing_slots, existing_methods = caller_map[caller_principal]
+            if existing_methods != norm_methods:
+                raise PlanError(
+                    f"duplicate caller principal {caller_principal!r} with conflicting methods "
+                    "would widen authorization"
+                )
+            existing_slots.update(caller_slots)
+        else:
+            caller_map[caller_principal] = (set(caller_slots), norm_methods)
 
     now_ts = int(time.time()) if now_epoch is None else int(now_epoch)
     now_utc = datetime.datetime.fromtimestamp(now_ts, tz=datetime.timezone.utc)  # noqa: UP017
@@ -415,13 +465,11 @@ def init_gateway_bundle(
         now_utc=now_utc,
     )
 
-    # Deduplicate principal keys when a service principal is also a caller (e.g. fleet-pull-requests -> vault).
     principal_names: list[str] = []
     for slot in slots:
         if slot.principal not in principal_names:
             principal_names.append(slot.principal)
-    for caller_principal, _, _ in callers:
-        identifier(caller_principal, "caller principal")
+    for caller_principal in caller_map:
         if caller_principal not in principal_names:
             principal_names.append(caller_principal)
     principal_names.sort()
@@ -468,18 +516,12 @@ def init_gateway_bundle(
         for slot in sorted(slots, key=lambda item: item.name)
     ]
 
-    caller_map: dict[str, tuple[set[str], set[str]]] = {}
-    for caller_principal, caller_slots, caller_methods in callers:
-        entry = caller_map.setdefault(caller_principal, (set(), set()))
-        entry[0].update(caller_slots)
-        entry[1].update(caller_methods)
-
     policy_callers = [
         {
             "principal": principal,
             "key_source": f"{principal}-key",
             "slots": sorted(c_slots),
-            "methods": sorted(c_methods),
+            "methods": list(c_methods),
         }
         for principal, (c_slots, c_methods) in sorted(caller_map.items())
     ]
@@ -515,7 +557,7 @@ def init_gateway_bundle(
             "version": 1,
             "fleet": fleet,
             "gateway": gateway,
-            "revision": revision,
+            "revision": effective_revision,
             "roles": sorted({slot.role for slot in slots}),
             "key_sources": key_sources,
             "slots": manifest_slots,
@@ -532,7 +574,6 @@ def init_gateway_bundle(
         },
     }
 
-    # Self-validate policy.json against the authoritative Gateway policy parser before writing!
     policy_bytes = json.dumps(policy_doc, indent=2, sort_keys=True).encode("utf-8") + b"\n"
     context, _ = parse_context(canonical(policy_doc), lambda: now_ts)
 
@@ -542,7 +583,7 @@ def init_gateway_bundle(
         "version": 1,
         "fleet": fleet,
         "gateway": gateway,
-        "host": host,
+        "host": effective_host,
         "port": port,
         "origin": checked_origin,
         "certificate": f"{tls_prefix}/server-cert.pem",
@@ -551,35 +592,46 @@ def init_gateway_bundle(
     }
     listener_bytes = json.dumps(listener_doc, indent=2, sort_keys=True).encode("utf-8") + b"\n"
 
-    # Write bundle atomically with strict permissions on private key material.
-    for directory in (tls_dir, config_dir, keys_dir, state_dir):
-        directory.mkdir(parents=True, exist_ok=True)
-        if hasattr(os, "chmod") and os.name != "nt":
-            os.chmod(directory, 0o700)
+    # Stage and fully validate the candidate bundle BEFORE touching any incumbent files!
+    stage_parent = output_dir.parent if output_dir.parent.exists() else None
+    with tempfile.TemporaryDirectory(prefix=".gw-stage-", dir=stage_parent) as stage_raw:
+        stage_root = Path(stage_raw)
+        stage_tls = stage_root / "tls"
+        stage_cfg = stage_root / "config"
+        _write_private_file(stage_tls / "server-key.pem", server_key_pem, mode=0o600)
+        _write_private_file(stage_tls / "server-cert.pem", server_cert_pem, mode=0o644)
+        _write_private_file(stage_cfg / "listener.json", listener_bytes, mode=0o600)
+        loaded_listener = Listener.load(stage_cfg / "listener.json")
+        staged_tls_listener = Listener(
+            fleet=loaded_listener.fleet,
+            gateway=loaded_listener.gateway,
+            host=loaded_listener.host,
+            port=loaded_listener.port,
+            origin=loaded_listener.origin,
+            certificate=str(stage_tls / "server-cert.pem"),
+            key=str(stage_tls / "server-key.pem"),
+            remote=loaded_listener.remote,
+            external_origin=loaded_listener.external_origin,
+        )
+        try:
+            staged_tls_listener.tls()
+        except ValueError as exc:
+            raise PlanError(f"gateway listener validation failed: {exc}") from None
 
-    _write_private_file(tls_dir / "gateway-ca.key", ca_key_pem, mode=0o600)
-    _write_private_file(tls_dir / "gateway-ca.pem", ca_cert_pem, mode=0o644)
-    _write_private_file(tls_dir / "server-key.pem", server_key_pem, mode=0o600)
-    _write_private_file(tls_dir / "server-cert.pem", server_cert_pem, mode=0o644)
-    for principal, pem in key_pems.items():
-        _write_private_file(keys_dir / f"{principal}.pem", pem, mode=0o600)
-    _write_private_file(config_dir / "listener.json", listener_bytes, mode=0o600)
-    _write_private_file(config_dir / "policy.json", policy_bytes, mode=0o600)
+    if not dry_run:
+        for directory in (tls_dir, config_dir, keys_dir, state_dir):
+            directory.mkdir(parents=True, exist_ok=True)
+            if hasattr(os, "chmod") and os.name != "nt":
+                os.chmod(directory, 0o700)
 
-    # Validate listener schema + host-side TLS cert/key chain & SAN match.
-    loaded_listener = Listener.load(config_dir / "listener.json")
-    host_tls_listener = Listener(
-        fleet=loaded_listener.fleet,
-        gateway=loaded_listener.gateway,
-        host=loaded_listener.host,
-        port=loaded_listener.port,
-        origin=loaded_listener.origin,
-        certificate=str(tls_dir / "server-cert.pem"),
-        key=str(tls_dir / "server-key.pem"),
-        remote=loaded_listener.remote,
-        external_origin=loaded_listener.external_origin,
-    )
-    host_tls_listener.tls()
+        _write_private_file(tls_dir / "gateway-ca.key", ca_key_pem, mode=0o600)
+        _write_private_file(tls_dir / "gateway-ca.pem", ca_cert_pem, mode=0o644)
+        _write_private_file(tls_dir / "server-key.pem", server_key_pem, mode=0o600)
+        _write_private_file(tls_dir / "server-cert.pem", server_cert_pem, mode=0o644)
+        for principal, pem in key_pems.items():
+            _write_private_file(keys_dir / f"{principal}.pem", pem, mode=0o600)
+        _write_private_file(config_dir / "listener.json", listener_bytes, mode=0o600)
+        _write_private_file(config_dir / "policy.json", policy_bytes, mode=0o600)
 
     return {
         "schema": GATEWAY_BOOTSTRAP_SCHEMA,
@@ -587,6 +639,9 @@ def init_gateway_bundle(
         "fleet": fleet,
         "gateway": gateway,
         "origin": checked_origin,
+        "host": effective_host,
+        "revision": effective_revision,
+        "dry_run": dry_run,
         "output_dir": str(output_dir),
         "policy_digest": context.digest,
         "trust_valid_until": trust_valid_until,

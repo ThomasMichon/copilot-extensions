@@ -215,7 +215,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     init_gw.add_argument("--output-dir", type=Path, required=True)
     init_gw.add_argument("--fleet", required=True)
     init_gw.add_argument("--gateway", required=True)
-    init_gw.add_argument("--host", default="0.0.0.0")
+    init_gw.add_argument("--host", default=None)
     init_gw.add_argument("--port", type=int, default=8443)
     init_gw.add_argument("--origin", default="https://fleet-gateway:8443")
     init_gw.add_argument("--container-tls-dir", default="/run/tls")
@@ -229,8 +229,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     init_gw.add_argument("--cert-days", type=int, default=365)
     init_gw.add_argument("--trust-days", type=int, default=365)
-    init_gw.add_argument("--revision", type=int, default=1)
+    init_gw.add_argument("--revision", type=int, default=None)
     init_gw.add_argument("--force", action="store_true")
+    init_gw.add_argument("--dry-run", action="store_true")
     wp_cmd = commands.add_parser(
         "render-worker-periphery",
         help="Render worker komodo-core-tunnel.service, komodo-periphery.container Quadlet, and restricted authorized_keys line",
@@ -256,6 +257,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     wp_cmd.add_argument("--ssh-binary", default="/usr/bin/ssh")
     wp_cmd.add_argument("--systemd-user-dir", type=Path)
     wp_cmd.add_argument("--quadlet-dir", type=Path)
+    wp_cmd.add_argument("--dry-run", action="store_true")
     enroll_cmd = commands.add_parser(
         "enroll-komodo-server",
         help="Idempotently register a Komodo Core server, bind its Periphery public key, and verify Ok state",
@@ -270,6 +272,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     enroll_cmd.add_argument("--admin-password-secret", default="fleet-komodo-admin-password")
     enroll_cmd.add_argument("--no-wait", action="store_true")
     enroll_cmd.add_argument("--max-polls", type=int, default=30)
+    enroll_cmd.add_argument("--dry-run", action="store_true")
     inspection = commands.add_parser("inspect", help="Inspect explicit release snapshots; never probe or install")
     inspection.add_argument("--release", type=Path, required=True)
     inspection.add_argument("--observation", type=Path, help="Explicit installation observation; absent means unknown")
@@ -767,12 +770,15 @@ def main(argv: Sequence[str] | None = None) -> int:
 
             result = run_cli_reconcile(args, read_json=read)
         elif args.command == "init-gateway":
-            from .gateway_bootstrap import (
-                DEFAULT_CALLERS,
-                DEFAULT_DISJOINT_SLOTS,
-                init_gateway_bundle,
-                parse_extra_callers,
-            )
+            try:
+                from .gateway_bootstrap import (
+                    DEFAULT_CALLERS,
+                    DEFAULT_DISJOINT_SLOTS,
+                    init_gateway_bundle,
+                    parse_extra_callers,
+                )
+            except ImportError as exc:
+                raise PlanError("init-gateway requires the auth/service-gateway extra") from exc
 
             extra = parse_extra_callers(
                 args.extra_caller,
@@ -795,6 +801,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 trust_days=args.trust_days,
                 revision=args.revision,
                 force=args.force,
+                dry_run=args.dry_run,
             )
         elif args.command == "render-worker-periphery":
             from .worker_periphery import (
@@ -830,7 +837,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 selinux_label=args.selinux_label,
                 ssh_binary=args.ssh_binary,
             )
-            if args.systemd_user_dir is not None or args.quadlet_dir is not None:
+            if not args.dry_run and (
+                args.systemd_user_dir is not None or args.quadlet_dir is not None
+            ):
                 if args.systemd_user_dir is None or args.quadlet_dir is None:
                     raise PlanError(
                         "writing worker units requires both --systemd-user-dir and --quadlet-dir"
@@ -845,6 +854,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "schema": WORKER_PERIPHERY_SCHEMA,
                     "version": 1,
                     "server_name": wp_spec.server_name,
+                    "dry_run": bool(args.dry_run),
                     "units": render_worker_periphery_units(wp_spec),
                 }
         elif args.command == "enroll-komodo-server":
@@ -866,6 +876,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 admin_password_secret=args.admin_password_secret,
                 wait_ok=not args.no_wait,
                 max_polls=args.max_polls,
+                dry_run=args.dry_run,
             )
         elif args.command == "design":
             from .loadouts import design_loadout

@@ -2,18 +2,21 @@
 
 from __future__ import annotations
 
+import base64
 import json
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 import pytest
-
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from fleet_manager.__main__ import main
 from fleet_manager.planning import PlanError
 from fleet_manager.worker_periphery import (
     WorkerPeripherySpec,
     enroll_komodo_server,
+    normalize_periphery_public_key,
     render_authorized_keys_entry,
     render_worker_periphery_units,
     write_worker_periphery_units,
@@ -70,7 +73,10 @@ def test_render_and_write_worker_periphery_units_and_cli(
     assert "Label=komodo.skip=true" in quadlet
 
     auth_line = units["controller-authorized-keys.line"]
-    assert auth_line.startswith('restrict,port-forwarding,permitopen="127.0.0.1:9121" ssh-ed25519 ')
+    assert auth_line.startswith(
+        'restrict,port-forwarding,permitlisten="none",'
+        'permitopen="127.0.0.1:9121",command="/bin/false" ssh-ed25519 '
+    )
 
     written = write_worker_periphery_units(
         spec,
@@ -134,9 +140,22 @@ def test_worker_periphery_fail_closed_preconditions() -> None:
         render_authorized_keys_entry("command=\"id\" " + _PUBKEY, remote_core_port=9121)
     with pytest.raises(PlanError, match="OpenSSH public key"):
         render_authorized_keys_entry(_PUBKEY + "\nssh-ed25519 injected", remote_core_port=9121)
+    # Paths with whitespace or quotes unsafe for systemd/SSH are refused
+    with pytest.raises(PlanError, match="unsafe for systemd/SSH"):
+        render_worker_periphery_units(_spec(ssh_identity_file="/home/operator/Team Keys/id"))
 
 
-def test_enroll_komodo_server_create_idempotent_and_timeout() -> None:
+def test_enroll_komodo_server_spki_pem_base64_dry_run_and_limit_zero() -> None:
+    ed_pub = Ed25519PrivateKey.generate().public_key()
+    pem_pub = ed_pub.public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo).decode("ascii")
+    b64_pub = base64.b64encode(
+        ed_pub.public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
+    ).decode("ascii")
+    assert normalize_periphery_public_key(pem_pub) == b64_pub
+    assert normalize_periphery_public_key(b64_pub) == b64_pub
+    with pytest.raises(PlanError, match="public identity"):
+        normalize_periphery_public_key("not-a-valid-spki-key-at-all")
+
     calls: list[tuple[str, dict[str, Any]]] = []
     servers: dict[str, str] = {}
     state_seq = ["NotOk", "Ok"]
@@ -147,21 +166,37 @@ def test_enroll_komodo_server_create_idempotent_and_timeout() -> None:
             return {"data": {"jwt": "jwt-1"}}
         assert jwt == "jwt-1"
         if path == "/read/ListServers":
+            assert body == {"limit": 0}
             return [{"name": name, "id": sid} for name, sid in servers.items()]
         if path == "/write/CreateServer":
             sid = f"srv-{body['name']}"
             servers[body["name"]] = sid
             return {"_id": {"$oid": sid}}
         if path == "/write/UpdateServerPublicKey":
+            assert body["public_key"] == b64_pub
             return {"ok": True}
         if path == "/read/GetServerState":
             return {"status": state_seq.pop(0) if state_seq else "Ok"}
         raise AssertionError(path)
 
+    # --dry-run performs no writes
+    dry = enroll_komodo_server(
+        komodo_url="http://127.0.0.1:9121",
+        server_name="worker-cde-2",
+        periphery_public_key=pem_pub,
+        admin_username="admin",
+        admin_password="secret",
+        dry_run=True,
+        http_post=fake_post,
+    )
+    assert dry["dry_run"] is True and dry["would_create"] is True
+    assert not any(p.startswith("/write/") for p, _ in calls)
+
+    calls.clear()
     first = enroll_komodo_server(
         komodo_url="http://127.0.0.1:9121",
         server_name="worker-cde-2",
-        periphery_public_key="komodo-periphery-ed25519-pubkey-abcdef1234567890",
+        periphery_public_key=pem_pub,
         region="westus2",
         admin_username="admin",
         admin_password="secret",
@@ -177,7 +212,7 @@ def test_enroll_komodo_server_create_idempotent_and_timeout() -> None:
     second = enroll_komodo_server(
         komodo_url="http://127.0.0.1:9121",
         server_name="worker-cde-2",
-        periphery_public_key="komodo-periphery-ed25519-pubkey-abcdef1234567890",
+        periphery_public_key=b64_pub,
         admin_username="admin",
         admin_password="secret",
         http_post=fake_post,
@@ -191,7 +226,7 @@ def test_enroll_komodo_server_create_idempotent_and_timeout() -> None:
         enroll_komodo_server(
             komodo_url="http://127.0.0.1:9121",
             server_name="worker-cde-2",
-            periphery_public_key="komodo-periphery-ed25519-pubkey-abcdef1234567890",
+            periphery_public_key=b64_pub,
             admin_username="admin",
             admin_password="secret",
             max_polls=2,

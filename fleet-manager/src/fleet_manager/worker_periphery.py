@@ -9,6 +9,7 @@ deterministic, fail-closed native ``fleet-manager`` operations.
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -43,7 +44,6 @@ _SSH_PUBKEY_RE = re.compile(
     r"^(?:ssh-ed25519|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521|ssh-rsa)"
     r" [A-Za-z0-9+/=]{32,4096}(?: [A-Za-z0-9._@+-]{1,128})?\Z"
 )
-_PERIPHERY_PUBKEY_RE = re.compile(r"^[\x21-\x7e]{16,512}\Z")
 _SECRET_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,62}\Z")
 
 HttpPostFn = Callable[[str, Mapping[str, Any], str | None], Any]
@@ -84,6 +84,28 @@ class WorkerPeripherySpec:
         return f"loginctl enable-linger {self.service_user}"
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse HTTP redirects so Komodo admin credentials and JWTs never leave the endpoint."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        raise PlanError(f"refused HTTP redirect ({code}) on authenticated Komodo request")
+
+
+def _validate_systemd_ssh_path(path: str, label: str) -> str:
+    checked = _validate_abs_posix(path, label)
+    if any(ch.isspace() or ch in "\"'\\;`$|&<>()[]{}" for ch in checked):
+        raise PlanError(f"{label} contains characters unsafe for systemd/SSH ExecStart")
+    return checked
+
+
 def _validate_ssh_public_key(key_line: str) -> str:
     stripped = key_line.strip()
     if not _SSH_PUBKEY_RE.fullmatch(stripped) or "\n" in stripped or "\r" in stripped:
@@ -92,10 +114,13 @@ def _validate_ssh_public_key(key_line: str) -> str:
 
 
 def render_authorized_keys_entry(ssh_public_key: str, *, remote_core_port: int) -> str:
-    """Render a least-privilege controller ``authorized_keys`` entry for Komodo tunnel only."""
+    """Render a least-privilege tunnel-only controller ``authorized_keys`` entry."""
     integer(remote_core_port, "remote_core_port", minimum=1024, maximum=65535)
     clean_key = _validate_ssh_public_key(ssh_public_key)
-    return f'restrict,port-forwarding,permitopen="127.0.0.1:{remote_core_port}" {clean_key}\n'
+    return (
+        f'restrict,port-forwarding,permitlisten="none",'
+        f'permitopen="127.0.0.1:{remote_core_port}",command="/bin/false" {clean_key}\n'
+    )
 
 
 def verify_worker_periphery_spec(spec: WorkerPeripherySpec) -> None:
@@ -133,11 +158,11 @@ def verify_worker_periphery_spec(spec: WorkerPeripherySpec) -> None:
     if not socket_path.startswith(f"/run/user/{spec.service_uid}/"):
         raise PlanError("worker podman_socket UID must match service_uid")
 
-    _validate_abs_posix(spec.state_root, "worker state_root")
-    _validate_abs_posix(spec.periphery_env_file, "worker periphery_env_file")
-    _validate_abs_posix(spec.ssh_identity_file, "worker ssh_identity_file")
-    _validate_abs_posix(spec.ssh_known_hosts_file, "worker ssh_known_hosts_file")
-    _validate_abs_posix(spec.ssh_binary, "worker ssh_binary")
+    _validate_systemd_ssh_path(spec.state_root, "worker state_root")
+    _validate_systemd_ssh_path(spec.periphery_env_file, "worker periphery_env_file")
+    _validate_systemd_ssh_path(spec.ssh_identity_file, "worker ssh_identity_file")
+    _validate_systemd_ssh_path(spec.ssh_known_hosts_file, "worker ssh_known_hosts_file")
+    _validate_systemd_ssh_path(spec.ssh_binary, "worker ssh_binary")
     _validate_image(spec.periphery_image, "worker periphery_image")
     if spec.ssh_public_key is not None:
         _validate_ssh_public_key(spec.ssh_public_key)
@@ -320,16 +345,32 @@ def _default_komodo_post(
         headers=headers,
         method="POST",
     )
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        _NoRedirectHandler(),
+    )
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with opener.open(request, timeout=timeout) as response:
             raw = response.read(MAX_BYTES + 1)
             if len(raw) > MAX_BYTES:
                 raise PlanError("Komodo API response exceeded byte limit")
             return json.loads(raw.decode("utf-8"))
+    except PlanError:
+        raise
     except urllib.error.HTTPError as exc:
         raise PlanError(f"Komodo API {path} failed with HTTP {exc.code}") from None
     except (OSError, urllib.error.URLError, UnicodeError, json.JSONDecodeError):
         raise PlanError(f"Komodo API {path} request failed") from None
+
+
+def normalize_periphery_public_key(value: str) -> str:
+    """Parse and normalize a real Komodo SPKI public key (PEM or base64 DER)."""
+    try:
+        from .komodo_identity import public_identity
+    except ImportError as exc:
+        raise PlanError("enroll-komodo-server requires the cryptography package") from exc
+    der = public_identity(value)
+    return base64.b64encode(der).decode("ascii")
 
 
 def enroll_komodo_server(
@@ -345,6 +386,7 @@ def enroll_komodo_server(
     wait_ok: bool = True,
     max_polls: int = 30,
     poll_interval_seconds: float = 1.0,
+    dry_run: bool = False,
     http_post: HttpPostFn | None = None,
     secret_reader: SecretReaderFn | None = None,
     sleep: Callable[[float], None] = time.sleep,
@@ -352,9 +394,7 @@ def enroll_komodo_server(
     """Idempotently create a Komodo Core server, bind its Periphery public key, and verify Ok."""
     base_url = _validate_komodo_url(komodo_url)
     identifier(server_name, "server_name")
-    clean_pubkey = periphery_public_key.strip()
-    if not _PERIPHERY_PUBKEY_RE.fullmatch(clean_pubkey):
-        raise PlanError("periphery_public_key must be a non-empty single-line public key")
+    clean_pubkey = normalize_periphery_public_key(periphery_public_key)
     if region is not None:
         identifier(region, "region")
 
@@ -376,7 +416,7 @@ def enroll_komodo_server(
     if not isinstance(jwt, str) or not jwt:
         raise PlanError("Komodo LoginLocalUser did not return a JWT")
 
-    servers_raw = _post("/read/ListServers", {}, jwt=jwt)
+    servers_raw = _post("/read/ListServers", {"limit": 0}, jwt=jwt)
     if not isinstance(servers_raw, list):
         raise PlanError("Komodo ListServers returned invalid payload")
     existing_id: str | None = None
@@ -386,6 +426,20 @@ def enroll_komodo_server(
             if isinstance(raw_id, str) and raw_id:
                 existing_id = raw_id
                 break
+
+    if dry_run:
+        return {
+            "schema": "fleet-manager.komodo-server-enrollment",
+            "version": 1,
+            "server_name": server_name,
+            "server_id": existing_id,
+            "created": False,
+            "would_create": existing_id is None,
+            "public_key_updated": False,
+            "would_update_public_key": True,
+            "state": "DryRun",
+            "dry_run": True,
+        }
 
     created = False
     if existing_id is None:
@@ -436,4 +490,5 @@ def enroll_komodo_server(
         "created": created,
         "public_key_updated": True,
         "state": observed_state,
+        "dry_run": False,
     }
