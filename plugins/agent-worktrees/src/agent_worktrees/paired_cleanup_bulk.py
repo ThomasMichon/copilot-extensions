@@ -10,6 +10,96 @@ import yaml
 
 from . import config as cfg
 from . import output, paired_cleanup, paired_cleanup_state, tracking
+from .checkout_hydration_catalog import is_dehydrated
+
+
+def requires_joint_paired_cleanup(rec: tracking.WorktreeRecord) -> bool:
+    """True when *rec* is a non-anchor paired worktree that must use ``--paired``."""
+    return bool(
+        any((rec.pair_id, rec.pair_role, rec.pair_ref, rec.pair_kind))
+        and not (rec.pair_kind == "anchor" and rec.pair_role == "harness")
+    )
+
+
+def is_retired_paired_tombstone(
+    rec: tracking.WorktreeRecord,
+    companion_dirs: dict[str, Path],
+) -> bool:
+    """True for a completed or fully-absent finalized non-anchor paired tombstone.
+
+    Paired records retain ``status: finalized`` after retirement instead of
+    becoming ``archived``. Suppress only records whose pair has completed joint
+    cleanup or whose sibling checkout is also absent (preserving absent
+    finalized harnesses that still have an extant companion so unpaired
+    ``cleanup`` keeps showing ``--paired`` recovery guidance).
+    """
+    if (
+        not requires_joint_paired_cleanup(rec)
+        or rec.status != "finalized"
+        or is_dehydrated(rec)
+        or not rec.worktree_path
+    ):
+        return False
+    try:
+        if not paired_cleanup_state.absent(rec.worktree_path):
+            return False
+        ref = rec.pair_claim_ref
+        if ref is None or not ref.is_qualified or not ref.project:
+            return False
+        comp_dir = companion_dirs.get(ref.project)
+        if comp_dir is None:
+            comp_dir = cfg.project_dir(ref.project) / "worktrees"
+            companion_dirs[ref.project] = comp_dir
+        if not comp_dir.is_dir():
+            return False
+        sibling_yaml = comp_dir / f"{ref.worktree_id}.yaml"
+        if sibling_yaml.is_symlink():
+            return False
+        harness_receipt = (
+            paired_cleanup_state.journal_path(rec)
+            if rec.pair_role == "harness"
+            else comp_dir / f"{ref.worktree_id}.paired-cleanup.json"
+        )
+        if not sibling_yaml.exists():
+            return not (harness_receipt.exists() or harness_receipt.is_symlink())
+        sibling = tracking.load_record(sibling_yaml)
+        if paired_cleanup_state.completed_history(rec, sibling):
+            return True
+        if harness_receipt.exists() or harness_receipt.is_symlink():
+            return False
+        return (
+            sibling.status in {"finalized", "archived"}
+            and not is_dehydrated(sibling)
+            and bool(sibling.worktree_path)
+            and paired_cleanup_state.absent(sibling.worktree_path)
+        )
+    except (OSError, ValueError, TypeError, AttributeError, yaml.YAMLError):
+        return False
+
+
+def unpaired_pair_skip_reason(rec: tracking.WorktreeRecord) -> str | None:
+    """Return an actionable skip reason for an extant paired worktree under unpaired cleanup."""
+    if not requires_joint_paired_cleanup(rec):
+        return None
+    pair_ref = rec.pair_claim_ref
+    if rec.pair_role == "knowledge":
+        if pair_ref is not None and pair_ref.project and pair_ref.worktree_id:
+            return (
+                f"paired checkout requires joint cleanup "
+                f"(Next step: run 'agent-worktrees --project {pair_ref.project} cleanup "
+                f"--worktree-id {pair_ref.worktree_id} --paired' or "
+                f"'agent-worktrees --project {pair_ref.project} cleanup --clean --paired')"
+            )
+        return (
+            "paired checkout requires joint cleanup "
+            "(Next step: run 'agent-worktrees --project <harness-repo> cleanup --clean --paired')"
+        )
+    return (
+        f"paired checkout requires joint cleanup "
+        f"(Next step: run 'agent-worktrees --project {rec.repo} cleanup "
+        f"--worktree-id {rec.worktree_id} --paired' or "
+        f"'agent-worktrees --project {rec.repo} cleanup --clean --paired')"
+    )
 
 
 def selected_worktree_ids(args: argparse.Namespace) -> list[str]:
