@@ -268,7 +268,7 @@ def registry_root(
 
 def _read_bounded_delete_shared(path: Path, limit: int) -> bytes:
     """Read up to *limit* + 1 bytes while sharing Windows deletes with concurrent installers."""
-    if os.name != "nt":
+    if sys.platform != "win32":
         with path.open("rb") as stream:
             return stream.read(limit + 1)
     import ctypes
