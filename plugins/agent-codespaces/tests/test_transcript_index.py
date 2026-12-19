@@ -1400,3 +1400,31 @@ async def test_s4b_round2_review_regressions_fair_rotation_overflow_watermark_em
     c3_b64 = base64.b64encode(b'{"c":3}\n').decode()
     assert leg_mirror.apply("cs-l", f"{tm._HEAD}{SID} 16 24 0\n{c3_b64}\n") == {SID: ["events.jsonl"]}
     assert leg_ev.read_bytes() == b'{"a":1}\n{"b":2}\n{"c":3}\n'
+
+    #     (g) Unavailable remote session-state exits nonzero without _DONE (active sessions do not retire),
+    #         and producer catalog handles an unterminated final SID line without trailing newline.
+    missing_home = tmp_path / "no-session-state"
+    missing_home.mkdir()
+    miss_proc = subprocess.run(
+        [bash, "-s"], input=tm.indexed_remote_script(grow_plan),
+        capture_output=True, text=True, env={**os.environ, "HOME": str(missing_home)}, check=False,
+    )
+    assert miss_proc.returncode != 0 and tm._DONE not in miss_proc.stdout
+
+    home_eof = tmp_path / "home-eof"
+    state_eof = home_eof / ".copilot" / "session-state"
+    (state_eof / SID).mkdir(parents=True)
+    (state_eof / SID / "events.jsonl").write_bytes(b'{"eof":1}\n')
+    (state_eof / ".producer-catalog").write_bytes(SID.encode("ascii"))  # no trailing newline
+    eof_plan = ti.ProbePlan(
+        targets=(), expected_root_sig="", expected_producer_sig="",
+        discover_page=False, discovery_after_sid="", discovery_page_size=10,
+        quiet_batch_sids=(), cold_init=True,
+    )
+    eof_out = subprocess.run(
+        [bash, "-s"],
+        input=tm.indexed_remote_script(eof_plan, producer_catalog_rel=".producer-catalog"),
+        capture_output=True, text=True, env={**os.environ, "HOME": str(home_eof)}, check=True,
+    ).stdout
+    eof_parsed = tm.parse_indexed_output(eof_out)
+    assert [d.sid for d in eof_parsed.discovered] == [SID] and eof_parsed.producer_sig != ""
