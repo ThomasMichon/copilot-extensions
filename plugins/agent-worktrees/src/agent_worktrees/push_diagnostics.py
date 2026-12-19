@@ -56,19 +56,33 @@ def pr_branch_non_fast_forward_hint(*, retry_command: str) -> str:
     )
 
 
+PUSH_TIMEOUT_OVERRIDE_HINT = (
+    "If the repository's pre-push hook legitimately needs longer (for example "
+    "on a busy host), raise the per-attempt bound with "
+    "'pr.push_timeout_seconds' (for example 600) in the repository's "
+    ".copilot-extensions/agent-worktrees/config.yaml, or in the machine-local "
+    "'repos.<name>.pr' block. A timeout still kills the whole push/hook "
+    "process tree."
+)
+
+
 def push_failure_detail(result: object) -> str:
     """Best-effort failure detail for PushResult-like objects."""
-    detail = getattr(result, "failure_detail", "")
-    if isinstance(detail, str) and detail:
-        return detail
-    parts = []
-    stdout = str(getattr(result, "stdout", "") or "").strip()
     stderr = str(getattr(result, "stderr", "") or "").strip()
-    if stdout:
-        parts.append(f"git (stdout): {stdout}")
-    if stderr:
-        parts.append(f"git (stderr): {stderr}")
-    return ("\n" + "\n".join(parts)) if parts else ""
+    detail = getattr(result, "failure_detail", "")
+    if not (isinstance(detail, str) and detail):
+        parts = []
+        stdout = str(getattr(result, "stdout", "") or "").strip()
+        if stdout:
+            parts.append(f"git (stdout): {stdout}")
+        if stderr:
+            parts.append(f"git (stderr): {stderr}")
+        detail = ("\n" + "\n".join(parts)) if parts else ""
+    # push_timeout.message() names only stall causes; point slow but valid
+    # hooks at the existing bound override.
+    if stderr.startswith("git push timed out after "):
+        detail += "\n" + PUSH_TIMEOUT_OVERRIDE_HINT
+    return detail
 
 
 def create_pr_history_action(

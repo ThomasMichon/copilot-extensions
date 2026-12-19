@@ -1,0 +1,9 @@
+{
+  "comment": "Name the pr.push_timeout_seconds override in push-timeout failure details so long but legitimate pre-push hooks are not mistaken for a hard limit",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
