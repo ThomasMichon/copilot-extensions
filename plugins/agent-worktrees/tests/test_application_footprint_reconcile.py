@@ -394,6 +394,7 @@ def _write_pluginless_prepared_app_snapshot(
     runtime_scope: str | None = "universal",
     version: str = "0.8.41-dev1",
     scriptless: bool = False,
+    extras: tuple[str, ...] = (),
 ) -> Path:
     """Create a PreparedApplication snapshot with NO plugin.json anywhere."""
     import importlib.util
@@ -462,7 +463,7 @@ def _write_pluginless_prepared_app_snapshot(
             },
             "runtime_version": slot_ver,
             "payload_hash": "e" * 64,
-            "extras": [],
+            "extras": list(extras),
             "local_packages": [],
         },
     }
@@ -1045,6 +1046,7 @@ def test_prepared_application_without_scripts_uses_bundled_runtime_helpers(
     monkeypatch.setattr(update_runtime_application, "_is_indirect", lambda _p: False)
     from agent_worktrees import update_runtime_target
 
+    real_application_profile = update_runtime_target.application_profile
     monkeypatch.setattr(update_runtime_target, "application_profile", lambda *_a, **_kw: None)
     mixed_snap = _write_pluginless_prepared_app_snapshot(
         tmp_path / "mixed-layout", "agent-bridge", runtime_scope="universal", scriptless=True,
@@ -1212,19 +1214,27 @@ def test_prepared_application_without_scripts_uses_bundled_runtime_helpers(
     assert legacy_index_step.blocked is True
     _set_selector(tmp_path, "new")
 
-    # 3. Scriptless agent-containers prepared app resolves its profile provider from profile_owner
-    # (marketplace payload) during validate() and rejects a linked profile provider declaration.
+    # 3. Planner-to-executor regression for scriptless agent-containers with NO incumbent slot,
+    # using the REAL application_profile reader (not mocked) and verifying execution revalidation
+    # preserves profile_owner and reaches installation with selected extras intact.
+    from types import SimpleNamespace as _SimpleNamespace
+    from agent_worktrees import update_runtime
+
     containers_root = tmp_path / ".copilot-extensions" / "apps" / "agent-containers"
     containers_profile = {
         "schema": "copilot-extensions.runtime-application-profile",
         "version": 1,
         "plugin": "agent-containers",
         "runtime_root": str(containers_root),
-        "profile": "base",
-        "extras": [],
+        "profile": "provider-exec",
+        "extras": ["provider-exec"],
     }
     containers_snap = _write_pluginless_prepared_app_snapshot(
-        tmp_path / "containers-act", "agent-containers", runtime_scope="universal", scriptless=True,
+        tmp_path / "containers-act",
+        "agent-containers",
+        runtime_scope="universal",
+        scriptless=True,
+        extras=("provider-exec",),
     )
     containers_app = update_runtime_application.PreparedApplication(
         containers_snap, "agent-containers", json.dumps(containers_profile, sort_keys=True),
@@ -1247,16 +1257,15 @@ def test_prepared_application_without_scripts_uses_bundled_runtime_helpers(
         f"print(json.dumps({containers_profile!r}, sort_keys=True))\n",
         encoding="utf-8",
     )
-    containers_seen_owners: list[Path] = []
+    executed_commands: list[list[str]] = []
 
-    def _capture_profile(name: str, owner: Path, _root: Path, _env: object) -> dict[str, object] | None:
-        if name == "agent-containers":
-            containers_seen_owners.append(owner)
-            return dict(containers_profile) if owner == containers_fallback else None
-        return None
+    def _fake_human_installer(cmd: list[str], **_kwargs: object) -> object:
+        executed_commands.append(list(cmd))
+        return _SimpleNamespace(status="OK", receipt_complete=True, diagnostics=None)
 
     with monkeypatch.context() as scoped:
-        scoped.setattr(update_runtime_target, "application_profile", _capture_profile)
+        scoped.setattr(update_runtime_target, "application_profile", real_application_profile)
+        scoped.setattr(update_runtime, "_run_human_installer", _fake_human_installer)
         containers_step = update_runtime_plan.plan_module(
             "agent-containers",
             containers_fallback,
@@ -1265,7 +1274,12 @@ def test_prepared_application_without_scripts_uses_bundled_runtime_helpers(
             source=containers_source,
         )
         assert containers_step.blocked is False, containers_step.status
-        assert containers_seen_owners == [containers_fallback]
+        assert containers_step.profile_owner == containers_fallback
+        assert json.loads(containers_app.selection)["extras"] == ["provider-exec"]
+        exec_status = update_runtime._execute_runtime_installer_step(containers_step)
+        assert exec_status == "OK", exec_status
+        assert len(executed_commands) == 1
+        assert str(containers_app.helper("install_source.py")) in executed_commands[0]
         # Linked profile provider declaration fails closed.
         scoped.setattr(
             update_runtime_application,
@@ -1276,6 +1290,63 @@ def test_prepared_application_without_scripts_uses_bundled_runtime_helpers(
             containers_app.validate(
                 containers_app.payload, containers_root, {}, profile_owner=containers_fallback,
             )
+
+    # 4. Containers installed-slot fallback with NEITHER owner NOR profile_owner having a
+    # runtime-source-target.json declaration: verifies selected slot reaches reader, changed
+    # profiles are refused, and linked or escaping selectors never invoke the reader.
+    slot_root = tmp_path / "slot-fallback-root"
+    slot_dir = slot_root / "versions" / "0.5.0-test"
+    slot_dir.mkdir(parents=True)
+    (slot_root / "current-version").write_text("0.5.0-test\n", encoding="utf-8")
+    empty_fallback = tmp_path / "empty-containers-marketplace"
+    empty_fallback.mkdir()
+    slot_profile = {
+        "schema": "copilot-extensions.runtime-application-profile",
+        "version": 1,
+        "plugin": "agent-containers",
+        "runtime_root": str(slot_root),
+        "profile": "provider-exec",
+        "extras": ["provider-exec"],
+    }
+    slot_app = update_runtime_application.PreparedApplication(
+        containers_snap, "agent-containers", json.dumps(slot_profile, sort_keys=True),
+    )
+    seen_slots: list[Path] = []
+    returned_profile: dict[str, object] = dict(slot_profile)
+
+    def _capture_installed_profile(
+        _name: str, _root: Path, slot: Path, _env: object,
+    ) -> dict[str, object]:
+        seen_slots.append(slot)
+        return dict(returned_profile)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(update_runtime_target, "application_profile", real_application_profile)
+        scoped.setattr(update_runtime_target, "installed_application_profile", _capture_installed_profile)
+        slot_app.validate(slot_app.payload, slot_root, {}, profile_owner=empty_fallback)
+        assert seen_slots == [slot_dir]
+
+        # Changed profile returned by installed slot is refused.
+        returned_profile = {**slot_profile, "profile": "base", "extras": []}
+        with pytest.raises(ValueError, match="Application profile changed after preparation"):
+            slot_app.validate(slot_app.payload, slot_root, {}, profile_owner=empty_fallback)
+
+        # Escaping current-version selector never invokes installed_application_profile.
+        seen_slots.clear()
+        returned_profile = dict(slot_profile)
+        (slot_root / "current-version").write_text("../escape\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="Containers application profile owner is unavailable"):
+            slot_app.validate(slot_app.payload, slot_root, {}, profile_owner=empty_fallback)
+        assert not seen_slots
+
+        # Linked current-version, versions dir, or slot dir never invokes installed_application_profile.
+        (slot_root / "current-version").write_text("0.5.0-test\n", encoding="utf-8")
+        for linked_target in (slot_root / "current-version", slot_root / "versions", slot_dir):
+            seen_slots.clear()
+            scoped.setattr(update_runtime_application, "_is_indirect", lambda p, t=linked_target: p == t)
+            with pytest.raises(ValueError, match="Containers application profile owner is unavailable"):
+                slot_app.validate(slot_app.payload, slot_root, {}, profile_owner=empty_fallback)
+            assert not seen_slots
 
 
 def test_corrupt_deploy_manifest_and_tampered_app_slot_fail_closed(

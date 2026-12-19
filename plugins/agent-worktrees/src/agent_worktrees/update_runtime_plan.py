@@ -54,11 +54,8 @@ def _machine_gate_blocks(name: str, scope: str, context: Path | None) -> bool:
     return bool(_seam("update_runtime", "_machine_gate_blocks")(name, scope, context))
 
 
-def _installer_timeout(
-    owner: str, name: str, environment: Mapping[str, str], plugin_dir: Path,
-) -> int:
-    deadline: int = _seam(owner, "_installer_timeout")(name, environment, plugin_dir)
-    return deadline
+def _installer_timeout(owner: str, name: str, environment: Mapping[str, str], plugin_dir: Path) -> int:
+    return int(_seam(owner, "_installer_timeout")(name, environment, plugin_dir))
 
 
 def _installer_deadline_status(owner: str, error: Exception) -> str:
@@ -83,6 +80,7 @@ class RuntimeUpdateStep:
     source_target: SourceRuntimeTarget | None = None
     project_root: Path | None = None
     repository_contexts: tuple[Path, ...] | None = None
+    profile_owner: Path | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "environment", MappingProxyType(dict(self.environment)))
@@ -296,6 +294,7 @@ def _select_inputs(
                 source.version if source else reconcile.payload_version(step.payload)
             ),
             project_root=project,
+            profile_owner=scope_fallback,
         )
     except MachineDetectionError as error:
         return dataclasses.replace(step, status=f"machine detection failed: {error}")
