@@ -1074,11 +1074,7 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
             params["force"] = "true"
         if if_idle:
             params["if_idle"] = "true"
-        self._request(
-            "DELETE",
-            f"/api/v1/sessions/{session_id}",
-            params=params or None,
-        )
+        self._request("DELETE", f"/api/v1/sessions/{session_id}", params=params or None, request_timeout=max(self._timeout, 180))
 
     def handoff_session(
         self, session_id: str, *, reason: str | None = None, seed: bool = True

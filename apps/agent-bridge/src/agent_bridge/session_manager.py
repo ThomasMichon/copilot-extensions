@@ -334,18 +334,17 @@ def _codespace_claim_key(target: "SpawnTarget") -> tuple[str, str] | None:
     return name, owner
 
 
+_CODESPACE_CLAIM_RELEASE_TIMEOUT_SECONDS = 90
+_VENUE_CLAIM_TIMEOUT_SECONDS = 30
+
+
 def _run_venue_claim(
     command: list[str], *, target_name: str, kind: str, cwd: str | None = None,
 ) -> tuple[str, str]:
     """Shell a claim-provider CLI's conflict-check command and interpret its
-    busy/coordination-rejected/ok exit code.
-
-    Shared by the CodeSpace and container claim seams (#897 /
-    codespace-venue-pool Phase 2b parity) so the subprocess-and-exit-code
-    plumbing lives in one place rather than being copy-pasted per venue kind.
-    """
+    busy/coordination-rejected/ok exit code."""
     try:
-        result = run_captured(command, timeout=30, cwd=cwd) if cwd is not None else run_captured(command, timeout=30)
+        result = run_captured(command, timeout=_VENUE_CLAIM_TIMEOUT_SECONDS, cwd=cwd) if cwd is not None else run_captured(command, timeout=_VENUE_CLAIM_TIMEOUT_SECONDS)
     except Exception as exc:
         log.info("%s claim skipped for %s: %s", kind, target_name, exc)
         return "ok", ""
@@ -372,22 +371,7 @@ def _claim_codespace(
     *,
     holder_ref: str | None = None,
 ) -> tuple[str, str]:
-    """Acquire the exclusive, worktree-keyed CodeSpace claim before the
-    Session-Host transport is established (#897 Increment B step 2).
-
-    Session-Host dispatch never runs ``agent-codespaces ssh``, so the
-    direct-path claim enforcement is bypassed for a bridge dispatch -- this is
-    where the daemon closes that gap. Shells the ``agent-codespaces claim`` seam
-    rather than importing ``agent_codespaces`` in the bridge venv (#796), so the
-    two separately-versioned plugin venvs stay decoupled; mirrors
-    ``gh_account``'s shell-out-to-a-sibling-binstub pattern.
-
-    Returns ``("ok", "")`` after an allowed claim attempt,
-    ``("skipped", "")`` when no claim was attempted,
-    ``("conflict", detail)`` for a live owner conflict, or
-    ``("coordination-rejected", detail)`` for a compatible binding rejection.
-    Uncertain attempted outcomes conservatively remain cleanup-owned.
-    """
+    """Acquire the exclusive, worktree-keyed CodeSpace claim off-loop before transport (#897)."""
     if os.environ.get("AGENT_CODESPACES_DISABLE_CLAIM") and not holder_ref:
         return "skipped", ""
     if not codespace_name or (not owner and not holder_ref):
@@ -418,7 +402,10 @@ def _release_codespace_claim(codespace_name: str, owner: str) -> bool:
     try:
         release_env = {k: v for k, v in os.environ.items() if k.upper() != "AGENT_CODESPACES_DISABLE_CLAIM"}
         argv = [*command, "release-claim", codespace_name, "--owner", owner]
-        result = run_captured(argv, timeout=30, env=release_env, cwd=owner) if os.path.isdir(owner) else run_captured(argv, timeout=30, env=release_env)
+        result = run_captured(argv, timeout=_CODESPACE_CLAIM_RELEASE_TIMEOUT_SECONDS, env=release_env, cwd=owner) if os.path.isdir(owner) else run_captured(argv, timeout=_CODESPACE_CLAIM_RELEASE_TIMEOUT_SECONDS, env=release_env)
+    except subprocess.TimeoutExpired:
+        log.warning("CodeSpace claim release timed out after %ss", _CODESPACE_CLAIM_RELEASE_TIMEOUT_SECONDS)
+        return False
     except Exception as exc:
         log.warning("CodeSpace claim release failed (%s)", type(exc).__name__)
         return False
@@ -494,13 +481,15 @@ def _release_container_claim(container_name: str, owner: str) -> bool:
     if not binstub:
         return False
     try:
-        result = subprocess.run(
-            [binstub, "release", container_name],
-            capture_output=True, text=True, timeout=30,
-            creationflags=no_window_flags(),
-        )
-    except Exception:
+        result = subprocess.run([binstub, "release", container_name], capture_output=True, text=True, timeout=_VENUE_CLAIM_TIMEOUT_SECONDS, creationflags=no_window_flags())
+    except subprocess.TimeoutExpired:
+        log.warning("Container claim release timed out after %ss", _VENUE_CLAIM_TIMEOUT_SECONDS)
         return False
+    except Exception as exc:
+        log.warning("Container claim release failed (%s)", type(exc).__name__)
+        return False
+    if result.returncode:
+        log.warning("Container claim release exited %s", result.returncode)
     return result.returncode == 0
 
 
