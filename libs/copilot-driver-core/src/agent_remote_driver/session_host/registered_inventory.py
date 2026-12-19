@@ -193,8 +193,15 @@ def _v2_registration_files() -> list[Path]:
     from agent_procutil.footprint import peer_state_path
 
     home = Path(os.path.realpath(os.path.expanduser("~")))
-    root = peer_state_path("agent-bridge", "session-hosts", "v2", home=home)
-    return _V2_HINTS.list_files(root)
+    primary = peer_state_path("agent-bridge", "session-hosts", "v2", home=home)
+    legacy = home / ".agent-bridge" / "session-hosts" / "v2"  # footprint-path: allow host-registration-v2-protocol
+    files = list(_V2_HINTS.list_files(primary))
+    if legacy != primary:
+        seen = set(files)
+        for path in _V2_HINTS.list_files(legacy):
+            if path not in seen:
+                files.append(path)
+    return files
 
 
 def _candidate(record: dict[str, str]) -> bool:
