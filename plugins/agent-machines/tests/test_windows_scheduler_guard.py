@@ -200,16 +200,16 @@ def test_guard_verifies_task_principal_sid_via_com_xml(
     )
     if xml_case == "matching":
         com_body = (
-            f"$taskXml = '<Task><Principals><Principal><UserId>{sid}</UserId></Principal></Principals></Task>'\n"
+            f"$script:taskXml = '<Task><Principals><Principal><UserId>{sid}</UserId></Principal></Principals></Task>'\n"
         )
     elif xml_case == "changed":
         com_body = (
-            "$taskXml = '<Task><Principals><Principal><UserId>S-1-5-21-9-9-9-1001</UserId></Principal></Principals></Task>'\n"
+            "$script:taskXml = '<Task><Principals><Principal><UserId>S-1-5-21-9-9-9-1001</UserId></Principal></Principals></Task>'\n"
         )
     elif xml_case == "missing":
-        com_body = "$taskXml = '<Task><Principals><Principal></Principal></Principals></Task>'\n"
+        com_body = "$script:taskXml = '<Task><Principals><Principal></Principal></Principals></Task>'\n"
     else:
-        com_body = "$taskXml = '<Task><unclosed'\n"
+        com_body = "$script:taskXml = '<Task><unclosed'\n"
 
     com_stub = (
         com_body
@@ -217,12 +217,12 @@ def test_guard_verifies_task_principal_sid_via_com_xml(
 function New-Object {
   [CmdletBinding()]param([string]$ComObject)
   if ($ComObject -cne 'Schedule.Service') { throw 'unexpected COM class' }
-  $taskObj = [pscustomobject]@{ Xml = $taskXml }
-  $folderObj = [pscustomobject]@{}
-  $folderObj | Add-Member -MemberType ScriptMethod -Name GetTask -Value { param($n) $taskObj }
-  $svcObj = [pscustomobject]@{}
+  $taskObj = [pscustomobject]@{ Xml = $script:taskXml }
+  $folderObj = [pscustomobject]@{ _task = $taskObj }
+  $folderObj | Add-Member -MemberType ScriptMethod -Name GetTask -Value { param($n) $this._task }
+  $svcObj = [pscustomobject]@{ _folder = $folderObj }
   $svcObj | Add-Member -MemberType ScriptMethod -Name Connect -Value {}
-  $svcObj | Add-Member -MemberType ScriptMethod -Name GetFolder -Value { param($p) $folderObj }
+  $svcObj | Add-Member -MemberType ScriptMethod -Name GetFolder -Value { param($p) $this._folder }
   return $svcObj
 }
 """
@@ -245,3 +245,7 @@ try {{
     else:
         assert result.returncode == 7, (result.stdout, result.stderr)
         assert not result.stdout.strip()
+        if xml_case in {"changed", "missing"}:
+            assert "principal SID changed" in result.stderr
+        else:
+            assert "Cannot convert value" in result.stderr or "xml" in result.stderr.lower()

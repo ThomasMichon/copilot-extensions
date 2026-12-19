@@ -76,8 +76,9 @@ $guardScheduler.Connect()
 $guardTask = $guardScheduler.GetFolder('\\').GetTask({_ps_literal(snapshot.task_name)})
 $guardXml = [xml]$guardTask.Xml
 $guardPrincipals = @($guardXml.Task.Principals.Principal | Where-Object {{ $null -ne $_ }})
-if ($guardPrincipals.Count -ne 1 -or -not [string]::Equals(
-    [string]$guardPrincipals[0].UserId, {_ps_literal(principal_sid)},
+$guardUserProp = if ($guardPrincipals.Count -eq 1) {{ $guardPrincipals[0].PSObject.Properties['UserId'] }} else {{ $null }}
+if ($null -eq $guardUserProp -or -not [string]::Equals(
+    [string]$guardUserProp.Value, {_ps_literal(principal_sid)},
     [StringComparison]::OrdinalIgnoreCase)) {{
   throw 'Scheduled Task principal SID changed or cannot be verified against the guarded definition'
 }}"""
