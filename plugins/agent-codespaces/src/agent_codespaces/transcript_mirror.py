@@ -659,7 +659,8 @@ class TranscriptMirror:
                 catalog_touched = True
 
         # Retire idle active sessions to quiet ring only when no pending bytes/backlog/debt exist.
-        # Record last_verified_at for every probed active target so pending targets rotate fairly.
+        # Record last_verified_at / idle_polls in memory without forcing a full catalog rewrite on
+        # unchanged active polls; persist only when durable state (such as retirement) changes.
         if plan is not None and parsed.complete:
             has_debt = (self._root / f"{codespace}.dirty").exists()
             for target in plan.targets:
@@ -669,7 +670,6 @@ class TranscriptMirror:
                 if cur is None:
                     continue
                 cur.last_verified_at = now
-                catalog_touched = True
                 if cur.pending_bytes > 0 or cur.pending_over_limit:
                     continue
                 if cur.remote.size > cur.read_offset:
@@ -681,6 +681,7 @@ class TranscriptMirror:
                     and not has_debt
                 ):
                     cur.state = "quiet"
+                    catalog_touched = True
 
         return changed, over_limit, catalog_touched
 

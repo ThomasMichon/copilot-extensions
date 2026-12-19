@@ -158,7 +158,8 @@ def remote_script(
         "  if (( reset == 0 && size <= off )); then continue; fi",
         "  payload=\"\"",
         "  if (( size > off )); then",
-        "    payload=$(tail -c +$((off + 1)) \"$f\" | head -c \"$lim\" | base64 -w0; "
+        "    rem=$((size - off)); rd=$((lim < rem ? lim : rem))",
+        "    payload=$(tail -c +$((off + 1)) \"$f\" | head -c \"$rd\" | base64 -w0; "
         "ps=( \"${PIPESTATUS[@]}\" ); "
         "( (( ps[0] == 0 || ps[0] == 141 )) && (( ps[1] == 0 && ps[2] == 0 )) )) || { read_err=1; continue; }",
         "    [ -n \"$payload\" ] || { read_err=1; continue; }",
@@ -268,9 +269,10 @@ def indexed_remote_script(
         "}",
         "read_err=0",
         "_acs_emit_chunk() {",
-        "  local sid=$1 f=$2 off=$3 lim=$4 rst=$5 dv=$6 ino=$7 sz=$8 mt=$9 ct=${10} ws=${11} payload=\"\" wsp=\"\"",
+        "  local sid=$1 f=$2 off=$3 lim=$4 rst=$5 dv=$6 ino=$7 sz=$8 mt=$9 ct=${10} ws=${11} payload=\"\" wsp=\"\" rem rd",
         "  if (( sz > off )); then",
-        "    payload=$(tail -c +$((off + 1)) \"$f\" | head -c \"$lim\" | base64 -w0; "
+        "    rem=$((sz - off)); rd=$((lim < rem ? lim : rem))",
+        "    payload=$(tail -c +$((off + 1)) \"$f\" | head -c \"$rd\" | base64 -w0; "
         "ps=( \"${PIPESTATUS[@]}\" ); "
         "( (( ps[0] == 0 || ps[0] == 141 )) && (( ps[1] == 0 && ps[2] == 0 )) )) || { read_err=1; return 1; }",
         "    [ -n \"$payload\" ] || { read_err=1; return 1; }",

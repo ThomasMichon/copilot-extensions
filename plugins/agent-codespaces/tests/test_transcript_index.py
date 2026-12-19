@@ -1297,3 +1297,49 @@ async def test_s4b_round2_review_regressions_fair_rotation_overflow_watermark_em
     ).stdout
     rc_parsed = tm.parse_indexed_output(rc_out)
     assert rc_parsed.chunks == [] and rc_parsed.workspaces == {} and len(rc_parsed.discovered) >= 1
+
+    #     (e) Concurrent append between stat and read is capped at min(lim, sz - off),
+    #         never exceeding the reported snapshot size.
+    grow_bin = tmp_path / "grow-tail"
+    grow_bin.mkdir()
+    real_tail = subprocess.run(
+        [bash, "-c", "command -v tail"], capture_output=True, text=True, check=True,
+    ).stdout.strip()
+    ev_grow_posix = (
+        f"/{str(ev_r4.resolve())[0].lower()}{str(ev_r4.resolve())[2:].replace(chr(92), '/')}"
+        if sys.platform == "win32"
+        else str(ev_r4)
+    )
+    ev_r4.write_bytes(b'{"a":1}\n')
+    (grow_bin / "tail").write_bytes(
+        (
+            "#!/bin/sh\n"
+            f'printf \'{{"grew":2}}\\n\' >> "{ev_grow_posix}"\n'
+            f'exec "{real_tail}" "$@"\n'
+        ).encode("utf-8")
+    )
+    (grow_bin / "tail").chmod(0o755)
+    grow_posix = (
+        f"/{str(grow_bin.resolve())[0].lower()}{str(grow_bin.resolve())[2:].replace(chr(92), '/')}"
+        if sys.platform == "win32"
+        else str(grow_bin)
+    )
+    grow_target = ti.RemoteProbeTarget(
+        sid=SID, read_offset=0, limit=1024, mirrored=True,
+        dev=None, ino=None, size=None, mtime="", ctime="",
+        anchor_offset=0, anchor_len=0, anchor_b64="",
+        head_len=0, head_b64="", workspace_needed=False, is_active=True,
+    )
+    grow_plan = ti.ProbePlan(
+        targets=(grow_target,), expected_root_sig="", expected_producer_sig="",
+        discover_page=False, discovery_after_sid="", discovery_page_size=10,
+        quiet_batch_sids=(), cold_init=False,
+    )
+    grow_out = subprocess.run(
+        [bash, "-s"],
+        input=f'export PATH="{grow_posix}:$PATH"\n{tm.indexed_remote_script(grow_plan)}',
+        capture_output=True, text=True, env={**os.environ, "HOME": str(home_r4)}, check=True,
+    ).stdout
+    grow_parsed = tm.parse_indexed_output(grow_out)
+    assert len(grow_parsed.chunks) == 1
+    assert grow_parsed.chunks[0][2] == 8 and grow_parsed.chunks[0][4] == b'{"a":1}\n'

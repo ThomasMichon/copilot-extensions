@@ -929,7 +929,10 @@ async def test_10000_history_fixture_has_bounded_steady_state_work_and_guard_cat
     assert local_enum_calls == []
 
     # Pass B: Second unchanged pass -> ZERO transcript payload bytes, ZERO pushes,
-    # ZERO tail/head/base64/find/awk/tr, ONE stat of <= 3 paths.
+    # ZERO tail/head/base64/find/awk/tr, ONE stat of <= 3 paths, ZERO catalog disk writes.
+    cat_file = store_idx.catalog_path("cs-1")
+    cat_mtime_before = cat_file.stat().st_mtime_ns
+    cat_gen_before = store_idx.current_generation("cs-1")
     now[0] += 10.0
     res_b = await mirror("cs-1")
     assert res_b == {"ok": True, "changed": 0}
@@ -939,6 +942,8 @@ async def test_10000_history_fixture_has_bounded_steady_state_work_and_guard_cat
     assert counts_b == {"stat": 1}
     assert stat_paths_b <= 3
     assert local_enum_calls == []
+    assert cat_file.stat().st_mtime_ns == cat_mtime_before
+    assert store_idx.current_generation("cs-1") == cat_gen_before
 
     # Pass C: Due compatibility discovery page (B=50) + rotating quiet verify batch (Q=25).
     now[0] += 130.0

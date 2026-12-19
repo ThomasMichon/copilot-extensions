@@ -485,6 +485,9 @@ class TranscriptIndexStore:
 
     def __init__(self, mirror_root: Path) -> None:
         self._root = mirror_root
+        # In-memory cache keyed by (codespace, source_key) -> (mtime_ns, size, VenueCatalog)
+        # so unchanged steady-state polls avoid re-parsing the full catalog from disk.
+        self._cache: dict[tuple[str, str], tuple[int, int, VenueCatalog]] = {}
 
     def source_key(
         self,
@@ -539,23 +542,30 @@ class TranscriptIndexStore:
         """Load the durable catalog without scanning history, or rebuild if missing/corrupt."""
         expected_key = self.source_key(codespace, account=account, remote_root=remote_root)
         path = self.catalog_path(codespace)
+        cache_key = (codespace, expected_key)
         if path.is_file():
             try:
+                st = path.stat()
+                cached = self._cache.get(cache_key)
+                if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+                    return cached[2], False
                 raw = json.loads(path.read_text(encoding="utf-8"))
-                return (
-                    VenueCatalog.from_dict(
-                        raw,
-                        expected_codespace=codespace,
-                        expected_source_key=expected_key,
-                    ),
-                    False,
+                cat = VenueCatalog.from_dict(
+                    raw,
+                    expected_codespace=codespace,
+                    expected_source_key=expected_key,
                 )
+                self._cache[cache_key] = (st.st_mtime_ns, st.st_size, cat)
+                return cat, False
             except Exception as exc:
+                self._cache.pop(cache_key, None)
                 log.warning(
                     "transcript index for %s unreadable (%s); rebuilding from local mirror",
                     codespace,
                     exc,
                 )
+        else:
+            self._cache.pop(cache_key, None)
         prior_gen = self.current_generation(codespace)
         return (
             self.rebuild_from_mirror(
@@ -668,6 +678,11 @@ class TranscriptIndexStore:
             except OSError:
                 pass
         os.replace(tmp, target)
+        try:
+            st = target.stat()
+            self._cache[(catalog.codespace, catalog.source_key)] = (st.st_mtime_ns, st.st_size, catalog)
+        except OSError:
+            self._cache.pop((catalog.codespace, catalog.source_key), None)
         return True
 
     def read_pending(self, codespace: str, sid: str) -> bytes:
@@ -709,6 +724,8 @@ class TranscriptIndexStore:
         """Delete all local index and pending-tail state for a pruned CodeSpace."""
         if not _CODESPACE.match(codespace or ""):
             return
+        for key in [k for k in self._cache if k[0] == codespace]:
+            self._cache.pop(key, None)
         target = self.index_dir(codespace)
         if target.exists():
             shutil.rmtree(target, ignore_errors=True)
