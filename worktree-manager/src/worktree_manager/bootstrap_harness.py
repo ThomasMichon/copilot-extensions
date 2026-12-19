@@ -16,7 +16,7 @@ from urllib.parse import unquote, urlsplit
 
 from agent_procutil._daemon_instance_owner import private_temp_dir
 
-from . import harness_state, registered_suite, runtime_source_repository, source_config
+from . import footprint_migration_receipt, harness_state, registered_suite, runtime_source_repository, source_config
 from .config_write_lock import config_write_lock, retained_sidecar_lock
 from .footprint_migration_copy import write_private
 from .git_routing import checkout_environment
@@ -434,7 +434,57 @@ def first_registration(root: Path, srcroot: Path, repository: str) -> Path:
     return registered_suite.registrations(root)[1][name]
 
 
+def reconcile_migrated_receipt(root: Path, srcroot: Path) -> bool:
+    """Backfill registry/footprint.json for a valid pre-receipt migrated new-footprint registry."""
+    for path in (root, srcroot):
+        if not path.is_absolute():
+            raise ValueError("Footprint and source root must be absolute")
+        runtime_source_repository._ordinary(path)
+    registry = root / "registry"
+    runtime_source_repository._ordinary(registry)
+    receipt = registry / "footprint.json"
+    if not registry.is_dir() or receipt.exists() or receipt.is_symlink():
+        return False
+    projects_path = registry / "projects.yaml"
+    if not (projects_path.exists() or projects_path.is_symlink()):
+        return False
+    with _registry_publication_lock(root, registry), config_write_lock(registry / "repos.yaml"):
+        if receipt.exists() or receipt.is_symlink():
+            return False
+        projects_doc, existing_projects, repos_doc, existing_repos = _read_migrated_state(registry)
+        if not existing_projects:
+            return False
+        config_path = registry / "config.yaml"
+        config_doc = (
+            _load_existing_yaml(config_path)
+            if (config_path.exists() or config_path.is_symlink())
+            else {}
+        )
+        default, ambiguous = footprint_migration_receipt._select_default_project(
+            projects_doc, existing_projects, existing_repos, config_doc,
+        )
+        if default is None:
+            choices = ", ".join(ambiguous) if ambiguous else "none"
+            raise ValueError(
+                f"Migrated registry has ambiguous default project ({choices}) and no footprint.json; "
+                "pass --repo to select the default harness"
+            )
+        prospective_projects = {**projects_doc, "projects": existing_projects}
+        prospective_repos = {**repos_doc, "repos": existing_repos}
+        _validate_prospective_anchors(registry, prospective_projects, prospective_repos)
+        receipt_doc: dict[str, object] = {
+            "schema": "copilot-extensions.suite-footprint",
+            "version": 1,
+            "root": str(root),
+            "default_project": default,
+            "srcroot": str(srcroot),
+        }
+        write_private(receipt, (json.dumps(receipt_doc) + "\n").encode("utf-8"))
+        return True
+
+
 def refresh_registrations(root: Path, srcroot: Path, repository: str | None) -> Path:
+    reconcile_migrated_receipt(root, srcroot)
     default, anchors = registered_suite.registrations(root)
     rows = harness_state.repos_registry(
         strict=True, input_roots=harness_state.ProfileInputRoots(root / "registry", {}),
@@ -461,6 +511,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.repo:
         anchor = first_registration(args.root, args.srcroot, args.repo)
     elif (args.root / "registry").exists():
+        reconcile_migrated_receipt(args.root, args.srcroot)
         default, anchors = registered_suite.registrations(args.root)
         anchor = anchors[default]
     selection = runtime_source_repository.read(anchor, default_repository=source_config.DEFAULT_REPO)

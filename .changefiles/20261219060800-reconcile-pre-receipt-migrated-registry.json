@@ -1,0 +1,9 @@
+{
+  "comment": "Backfill missing registry/footprint.json in bootstrap_harness.refresh_registrations for valid pre-receipt migrated new-footprint registries so bootstrap.ps1/bootstrap.sh upgrades 0.17.3 hosts cleanly",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}
