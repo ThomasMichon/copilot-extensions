@@ -105,7 +105,11 @@ def application_install_timeout(
         float,
         _installer._QUALIFICATION_TIMEOUT
         + _installer._PUBLICATION_ALLOWANCE
-        + sum((budgets[phase] for phase in budgets if record.get(phase))),
+        + sum((
+            budgets[phase] for phase in budgets
+            if record.get(phase)
+            or (phase == "start" and record.get("name") == "worktree-manager")
+        )),
     )
 
 

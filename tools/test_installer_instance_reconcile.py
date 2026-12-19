@@ -245,6 +245,35 @@ def test_explicit_root_and_budget_use_one_native_call(
     assert options["timeout"] == 15
     assert options["stdin"] == subprocess.DEVNULL
     assert options["stdout"] == subprocess.DEVNULL
+    if os.name == "nt":
+        assert "-ExecutionPolicy" in argv
+        ep_index = argv.index("-ExecutionPolicy")
+        assert argv[ep_index + 1] == "Bypass"
+        assert ep_index < argv.index("-Command")
+
+
+def test_windows_adapter_passes_execution_policy_bypass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[list[str]] = []
+
+    def execute(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(
+        adapter, "os",
+        SimpleNamespace(name="nt", environ={**os.environ, "SystemRoot": str(tmp_path / "Windows")}),
+    )
+    monkeypatch.setattr(adapter.subprocess, "run", execute)
+    assert adapter.reconcile_installer_instances(
+        ENGINE, registry_root=tmp_path / "registry", runtime_root=tmp_path / "installation",
+    )
+    assert len(calls) == 1
+    argv = calls[0]
+    ep_index = argv.index("-ExecutionPolicy")
+    assert argv[ep_index + 1] == "Bypass"
+    assert ep_index < argv.index("-Command")
 
 
 def test_python_adapter_loads_its_own_wrapper_not_a_procutil_package_wrapper(

@@ -50,7 +50,10 @@ def reconcile_installer_instances(
             )
             if registry_root is not None:
                 command += f" -RegistryRoot {quote(registry_root)}"
-            argv = [str(powershell), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command]
+            argv = [
+                str(powershell), "-NoLogo", "-NoProfile", "-NonInteractive",
+                "-ExecutionPolicy", "Bypass", "-Command", command,
+            ]
         else:
             bash = shutil.which("bash")
             if bash is None:

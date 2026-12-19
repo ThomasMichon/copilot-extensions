@@ -7,7 +7,7 @@ exclude-newer = "7 days"
 
 [project]
 name = "copilot-extensions-worktree-manager"
-version = "0.20.2-dev1"
+version = "0.20.3-dev1"
 description = "Standalone, out-of-plugin control plane (installer, configurator & worktree launcher) for the copilot-extensions harness."
 readme = "README.md"
 license = {file = "LICENSE"}
@@ -72,6 +72,11 @@ where = ["src"]
 "worktree_identity" = ["LICENSE"]
 "single_instance_lease" = ["LICENSE", "operation.ps1", "operation.sh"]
 "agent_killswitch" = ["LICENSE"]
+
+[tool.copilot-extensions.application]
+setup = []
+start = []
+callback_timeout_seconds = { start = 600 }
 
 [tool.ruff]
 target-version = "py310"

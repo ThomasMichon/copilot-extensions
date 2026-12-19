@@ -172,37 +172,26 @@ def host_copilot_cli_token(
     account: str, config_path: Path | str | None = None
 ) -> str | None:
     """Fetch ``account``'s live github.com OAuth token from this host's own
-    Copilot CLI login (``~/.copilot/config.json``'s ``authTokens``), or None.
-
-    This is a DIFFERENT credential source than :func:`host_gh_token` (which
-    reads ``gh``'s own OAuth store): Copilot CLI keeps its own login state,
-    completely independent of ``gh auth status`` -- an operator can be logged
-    into Copilot CLI as one account while ``gh`` (git/PR identity) stays a
-    different one. This is intentionally NOT vault-managed: it is a tier-3
-    interactive-OAuth token (see the facility's own four-tier auth-model
-    convention, where applicable) that the operator keeps current themselves
-    by running ``copilot login`` as ``account`` on this host; this function
-    only ever reads the live current value, never mints or refreshes one.
-
-    The file is JSONC (``//``-prefixed comment lines); those are stripped
-    before parsing. Returns None on any missing file, parse failure,
-    malformed document shape, or absent/empty entry for ``account`` --
-    callers should fail closed rather than launch a container with no
-    Copilot inference auth.
+    Copilot CLI login (``~/.copilot/config.json``'s ``authTokens``, falling
+    back to Windows Credential Manager when no explicit config path is pinned).
     """
     path = Path(config_path) if config_path is not None else copilot_cli_config_path()
     try:
         raw = path.read_text(encoding="utf-8", errors="ignore")
     except OSError:
+        raw = ""
+    if raw:
+        cleaned = "\n".join(line for line in raw.splitlines() if not line.strip().startswith("//"))
+        try:
+            token = _auth_token_for_account(json.loads(cleaned), account)
+        except json.JSONDecodeError:
+            token = None
+        if token:
+            return token
+    if config_path is not None or os.environ.get("AGENT_CONTAINERS_COPILOT_CLI_CONFIG"):
         return None
-    cleaned = "\n".join(
-        line for line in raw.splitlines() if not line.strip().startswith("//")
-    )
-    try:
-        data = json.loads(cleaned)
-    except json.JSONDecodeError:
-        return None
-    return _auth_token_for_account(data, account)
+    from ._copilot_keyring import windows_copilot_cli_token
+    return windows_copilot_cli_token(account)
 
 
 def copilot_cli_account_missing_hint(account: str, container_name: str) -> str:

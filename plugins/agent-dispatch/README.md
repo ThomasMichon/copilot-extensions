@@ -112,7 +112,9 @@ These controls do not stop agents, erase unknown sends or authorize live recover
 Task-backed context handoffs retain an exact creator binding in existing task
 metadata. Their nonblocking terminal hook and explicit `handoff-claim` retry use
 the actual task owner and guarded native settlement; unbound legacy tasks stay
-protected. See the [creator-claim contract](../context-handoff/docs/creator-claim-closeout.md).
+protected. Native claim commands explicitly select the qualified creator's
+project; they never derive it from where the coordinator was started. See the
+[creator-claim contract](../context-handoff/docs/creator-claim-closeout.md).
 
 The optional [execution handoff construction APIs](docs/execution-handoff.md)
 define the effect-adapter boundary and durable queue-level admission closure.
