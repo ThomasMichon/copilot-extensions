@@ -1642,3 +1642,94 @@ async def test_singleton_resume_cleanup_pending_retains_gate_and_ownership(
         "SELECT session_id FROM worktree_ownership WHERE worktree_id=?", ("example@anchor",),
     )
     assert len(owned) == 1 and owned[0]["session_id"] == session.session_id
+
+
+@pytest.mark.asyncio
+async def test_ordinary_resume_cli_gate_releases_on_fresh_target_registration(
+    boundary: SimpleNamespace,
+) -> None:
+    from agent_bridge.acquisition_store import AcquisitionStore
+    from agent_bridge.routes import live_sessions as live_sessions_route
+
+    store = AcquisitionStore(boundary.db)
+    delivery = "ordinary-resume:wt-example:native-original:cli"
+    store.gate_workspace("wt-example", delivery, "cli", None, "native-original", delivery)
+    boundary.db.create_cli_mode_reservation("wt-example", now=time.time(), ttl_seconds=300)
+
+    app = FastAPI()
+    app.state.db = boundary.db
+    app.state.resolver = boundary.request.app.state.resolver
+    app.include_router(live_sessions_route.router)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://fixture",
+    ) as api:
+        # Target native registers fresh -> gate and claimed reservation clear atomically.
+        resp = await api.post("/api/v1/live-sessions", json={
+            "session_id": "native-original",
+            "machine": "example",
+            "cwd": boundary.entry.path,
+            "worktree_id": "wt-example",
+            "repo": "example-project",
+        })
+        assert resp.status_code == 200
+        assert not boundary.db.execute_read("SELECT * FROM acquisition_launch_gates")
+        assert boundary.db.get_cli_mode_reservation("wt-example") is None
+
+        # A later successor session after handoff registers cleanly with no stale fence.
+        resp2 = await api.post("/api/v1/live-sessions", json={
+            "session_id": "native-successor",
+            "machine": "example",
+            "cwd": boundary.entry.path,
+            "worktree_id": "wt-example",
+            "repo": "example-project",
+        })
+        assert resp2.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_orphaned_ordinary_resume_cli_gate_heals_for_successor_and_active_gate_returns_409(
+    boundary: SimpleNamespace,
+) -> None:
+    from agent_bridge.acquisition_store import AcquisitionStore
+    from agent_bridge.routes import live_sessions as live_sessions_route
+
+    store = AcquisitionStore(boundary.db)
+    delivery = "ordinary-resume:wt-example:native-prior:cli"
+    store.gate_workspace("wt-example", delivery, "cli", None, "native-prior", delivery)
+    boundary.db.create_cli_mode_reservation("wt-example", now=time.time(), ttl_seconds=300)
+
+    app = FastAPI()
+    app.state.db = boundary.db
+    app.state.resolver = boundary.request.app.state.resolver
+    app.include_router(live_sessions_route.router)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://fixture",
+    ) as api:
+        # While the reservation is still unclaimed & fresh, a foreign session gets 409 (never 500).
+        blocked = await api.post("/api/v1/live-sessions", json={
+            "session_id": "native-successor",
+            "machine": "example",
+            "cwd": boundary.entry.path,
+            "worktree_id": "wt-example",
+            "repo": "example-project",
+        })
+        assert blocked.status_code == 409
+        assert blocked.json()["detail"]["reason"] == "launch_gate_held"
+
+        # Once the reservation was already claimed by the prior session (which is no longer fresh),
+        # the orphaned ordinary-resume gate clears automatically for the successor.
+        assert boundary.db.claim_cli_mode_reservation(
+            "wt-example", "native-prior", now=time.time(),
+        )
+        healed = await api.post("/api/v1/live-sessions", json={
+            "session_id": "native-successor",
+            "machine": "example",
+            "cwd": boundary.entry.path,
+            "worktree_id": "wt-example",
+            "repo": "example-project",
+        })
+        assert healed.status_code == 200
+        assert not boundary.db.execute_read("SELECT * FROM acquisition_launch_gates")
+        assert boundary.db.get_cli_mode_reservation("wt-example") is None

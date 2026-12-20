@@ -16,6 +16,62 @@ if TYPE_CHECKING:
 _PART = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@-]*")
 
 
+def registration_is_routable(row: Mapping[str, object] | None) -> bool:
+    """Return True only when a resolved live-session row represents an active inbox."""
+    if not isinstance(row, Mapping):
+        return False
+    status = row.get("status")
+    if status is not None and status != "live":
+        return False
+    liveness = row.get("liveness")
+    if liveness in {"stale", "wedged", "expired"}:
+        return False
+    return True
+
+
+def verify_local_reply_to(
+    state: Any,
+    reply_to: str | None,
+    *,
+    now: float,
+) -> tuple[str | None, str | None]:
+    """Verify a qualified ``reply_to`` targeting this local host has a fresh inbox.
+
+    Foreign-machine qualified addresses and resolver-less fixtures pass through
+    unchanged; a local-machine ``live:<host>:<project>:<worktree>`` address with
+    no fresh live registration is omitted so recipients are not handed a
+    guaranteed ``session_not_found`` trap.
+    """
+    if not reply_to:
+        return reply_to, None
+    try:
+        address = LivePeerAddress.parse(reply_to)
+    except ValueError:
+        return reply_to, None
+    if address is None:
+        return reply_to, None
+    from .bridge_inventory import BridgeSelectionError
+    from .bridge_observations import local_machine
+    from .represented_scope import resolve_registration
+
+    local_host = local_machine(getattr(state, "resolver", None))
+    if not local_host or address.machine.casefold() != local_host.casefold():
+        return reply_to, None
+    if getattr(state, "db", None) is None:
+        return reply_to, None
+    try:
+        row = resolve_registration(state, reply_to, now=now, qualified_peer=True)
+    except BridgeSelectionError as exc:
+        if exc.status == 503:
+            return reply_to, None
+        return None, "local_reply_to_unregistered"
+    except ValueError:
+        return None, "local_reply_to_unregistered"
+    if not registration_is_routable(row):
+        return None, "local_reply_to_unregistered"
+    return reply_to, None
+
+
 @dataclass(frozen=True)
 class LivePeerAddress:
     machine: str
@@ -39,6 +95,8 @@ class LivePeerAddress:
 
     @classmethod
     def from_registration(cls, row: Mapping[str, object]) -> LivePeerAddress | None:
+        if not registration_is_routable(row):
+            return None
         parts = [row.get(key) for key in ("machine", "repo", "worktree_id")]
         if any(not isinstance(part, str) or not part for part in parts):
             return None
@@ -96,7 +154,7 @@ def caller_reply_address(args: Namespace, client_factory: Callable[[], BridgeCli
     from .protocol import QUALIFIED_LIVE_PEER_PROTOCOL_VERSION
 
     explicit = getattr(args, "reply_to", None)
-    if explicit:
+    if isinstance(explicit, str) and explicit:
         return explicit
     handle = worktree_handle()
     session = (os.environ.get("AGENT_BRIDGE_SESSION_ID") or os.environ.get("SESSION_ID")

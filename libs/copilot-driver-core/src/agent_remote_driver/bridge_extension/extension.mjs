@@ -350,6 +350,7 @@ export async function activateBridgeExtension({
     return ok;
   }
 
+  let lastRegisterRefusal = null;
   const register = serializedRegister(
     state,
     async (id, metadata) => {
@@ -357,13 +358,23 @@ export async function activateBridgeExtension({
       try {
         const body = { session_id: id, ...processIdentity(), ...metadata };
         const res = await fetchBridge("POST", "/api/v1/live-sessions", body);
-        if (res.ok) return true;
-        if (res.status === 409) {
-          const body = await res.json().catch(() => null);
-          if (body?.detail?.reason === "incarnation_mismatch") {
-            extLog(`bridge refused ${id} for this process (another incarnation's row); keeping the registered id`);
-            return "rejected";
-          }
+        if (res.ok) {
+          lastRegisterRefusal = null;
+          return true;
+        }
+        const errBody = await res.json().catch(() => null);
+        const detail = errBody?.detail;
+        const reason = typeof detail === "object" && detail !== null
+          ? (detail.reason || detail.code || null)
+          : (typeof detail === "string" ? detail : null);
+        if (res.status === 409 && reason === "incarnation_mismatch") {
+          extLog(`bridge refused ${id} for this process (another incarnation's row); keeping the registered id`);
+          return "rejected";
+        }
+        const key = `${res.status}:${reason || "unknown"}`;
+        if (key !== lastRegisterRefusal) {
+          lastRegisterRefusal = key;
+          extLog(`live-session registration refused for ${id}: HTTP ${res.status}${reason ? ` (${reason})` : ""}`);
         }
         return false;
       } catch {

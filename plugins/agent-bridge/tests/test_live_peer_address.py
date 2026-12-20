@@ -692,6 +692,84 @@ def test_explicit_remote_qualified_mode_is_fenced_and_cannot_hit_a_colliding_exa
         hosting.close()
 
 
+@pytest.mark.parametrize(
+    "row,expected",
+    [
+        ({"machine": "host-a", "repo": "proj", "worktree_id": "wt", "status": "live", "liveness": "fresh"},
+         "live:host-a:proj:wt"),
+        ({"machine": "host-a", "repo": "proj", "worktree_id": "wt", "status": "expired", "liveness": "expired"},
+         None),
+        ({"machine": "host-a", "repo": "proj", "worktree_id": "wt", "status": "wedged", "liveness": "wedged"},
+         None),
+        ({"machine": "host-a", "repo": "proj", "worktree_id": "wt", "status": "live", "liveness": "stale"},
+         None),
+        ({"machine": "host-a", "repo": "proj", "worktree_id": "wt", "status": "taken-over"},
+         None),
+    ],
+)
+def test_non_routable_registration_rejected_for_reply_address(
+    row: dict[str, Any], expected: str | None,
+) -> None:
+    parsed = LivePeerAddress.from_registration(row)
+    assert (str(parsed) if parsed is not None else None) == expected
+
+
+def test_remote_send_omits_unregistered_local_reply_to_and_keeps_verified_or_foreign(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    source, hosting = Database(tmp_path / "source.db"), Database(tmp_path / "hosting.db")
+    try:
+        _register(hosting, "recipient", "host-b", worktree="wt-b")
+        source_app, source_client = _bridge(source)
+        source_app.state.resolver = SimpleNamespace(_local_machine=SimpleNamespace(key="host-a"))
+        _hosting_app, hosting_client = _bridge(hosting)
+        _route_through_versioned_carrier(source_app, hosting_client, 5)
+        monkeypatch.setattr(cli, "_get_client", lambda: source_client)
+        monkeypatch.setattr(cli, "_live_sender_label", lambda _: "wt-a")
+
+        # 1) Unregistered local reply-to is omitted before forwarding, with a warning.
+        cli._cmd_send(argparse.Namespace(
+            target="live:host-b:project-a:wt-b",
+            prompt="hello without inbox",
+            reply_to="live:host-a:project-a:wt-unregistered",
+            no_wait=True,
+            json=False,
+        ))
+        out = capsys.readouterr()
+        assert "Omitted unroutable reply-to" in out.err
+        assert "(no reply-to:" in out.out
+        msgs = hosting.list_pending_live_messages("recipient")
+        assert len(msgs) == 1 and msgs[0]["reply_to"] is None
+
+        # 2) Registered fresh local reply-to is verified and preserved.
+        _register(source, "sender-live", "host-a", project="project-a", worktree="wt-a")
+        cli._cmd_send(argparse.Namespace(
+            target="live:host-b:project-a:wt-b",
+            prompt="hello with inbox",
+            reply_to="live:host-a:project-a:wt-a",
+            no_wait=True,
+            json=False,
+        ))
+        out2 = capsys.readouterr()
+        assert "reply-to: live:host-a:project-a:wt-a" in out2.out
+        msgs = hosting.list_pending_live_messages("recipient")
+        assert msgs[-1]["reply_to"] == "live:host-a:project-a:wt-a"
+
+        # 3) Foreign-machine reply-to passes through untouched (not verified locally).
+        cli._cmd_send(argparse.Namespace(
+            target="live:host-b:project-a:wt-b",
+            prompt="hello foreign reply-to",
+            reply_to="live:host-c:project-a:wt-c",
+            no_wait=True,
+            json=False,
+        ))
+        msgs = hosting.list_pending_live_messages("recipient")
+        assert msgs[-1]["reply_to"] == "live:host-c:project-a:wt-c"
+    finally:
+        source.close()
+        hosting.close()
+
+
 def test_address_metadata_is_not_a_session_id() -> None:
     assert str(LivePeerAddress.from_registration({
         "machine": "host-a", "repo": "project-a", "worktree_id": "wt-a", "session_id": "temporary",

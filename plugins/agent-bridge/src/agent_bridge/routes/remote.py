@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
+import time
 from collections.abc import AsyncIterator
 from typing import Any, NoReturn
 
@@ -24,7 +26,7 @@ from ..remote_operations import (
     RemoteOperationService,
     validate_caller_id,
 )
-from ..live_peer_address import peer_operation_timeout
+from ..live_peer_address import peer_operation_timeout, verify_local_reply_to
 from ..remote_observation import parse_request
 from ..remote_native_prompt import NativePromptBody, parse_request as parse_prompt_request
 from ..remote_live_prompt import ExactLivePromptBody, parse_request as parse_live_prompt_request
@@ -35,6 +37,7 @@ from ..result_snapshot import (
     MAX_MAX_TEXT_CHARS,
 )
 
+log = logging.getLogger("agent-bridge")
 router = APIRouter(prefix="/api/v1/remote", tags=["remote"])
 
 
@@ -347,8 +350,18 @@ async def remote_send_live_message(
     body: RemoteLiveMessageRequest,
     request: Request,
 ) -> dict[str, Any]:
+    verified_reply_to, omitted_reason = verify_local_reply_to(
+        request.app.state, body.reply_to, now=time.time(),
+    )
+    if omitted_reason is not None:
+        log.warning(
+            "Omitting unverified local reply_to %s on remote send to %s (%s)",
+            body.reply_to,
+            host,
+            omitted_reason,
+        )
     try:
-        return await _service(request).send_live_message(
+        result = await _service(request).send_live_message(
             host,
             target,
             sender=body.sender,
@@ -358,13 +371,16 @@ async def remote_send_live_message(
             expected_session_id=body.expected_session_id,
             idempotency_key=body.idempotency_key,
             timeout=body.timeout,
-            reply_to=body.reply_to,
+            reply_to=verified_reply_to,
             wait=body.wait,
             wait_timeout=body.wait_timeout,
             **({"qualified_peer": True} if body.qualified_peer else {}),
         )
     except RemoteBridgeError as exc:
         _raise(exc)
+    if omitted_reason is not None:
+        return {**result, "reply_to": None, "reply_to_omitted_reason": omitted_reason}
+    return result
 
 
 @router.get("/{host}/sessions/{session_id}/events")
