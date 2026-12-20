@@ -443,3 +443,99 @@ def test_refresh_registrations_warns_and_skips_dirty_secondary_anchor_but_fails_
         with pytest.raises(ValueError, match="different origin"):
             boot.refresh_registrations(root, srcroot, str(primary))
 
+
+@pytest.mark.parametrize("failure_kind", ["timeout", "called-process-error"])
+def test_refresh_registrations_warns_and_skips_secondary_timeout_and_git_error_but_fails_default(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], failure_kind: str,
+) -> None:
+    import json
+    import subprocess
+    from worktree_manager import harness_state
+
+    root = tmp_path / "footprint"
+    registry = root / "registry"
+    registry.mkdir(parents=True)
+    srcroot = tmp_path / "src"
+    primary = srcroot / "primary-harness"
+    secondary = srcroot / "secondary-large"
+    clean_other = srcroot / "clean-other"
+    for checkout, remote in (
+        (primary, "https://github.com/example/primary-harness"),
+        (secondary, "https://dev.azure.com/example/project/_git/secondary-large"),
+        (clean_other, "https://github.com/example/clean-other"),
+    ):
+        checkout.mkdir(parents=True)
+        boot._git(checkout, "init", "--quiet")
+        boot._git(checkout, "remote", "add", "origin", remote)
+
+    platform_key = harness_state._platform_key()
+    (registry / "projects.yaml").write_text(
+        json.dumps({"projects": {
+            "primary-harness": {}, "secondary-large": {}, "clean-other": {},
+        }}),
+        encoding="utf-8",
+    )
+    (registry / "repos.yaml").write_text(
+        json.dumps({"repos": {
+            "primary-harness": {
+                "class": "worktree", platform_key: str(primary),
+                "remote": "https://github.com/example/primary-harness",
+            },
+            "secondary-large": {
+                "class": "worktree", platform_key: str(secondary),
+                "remote": "https://dev.azure.com/example/project/_git/secondary-large",
+            },
+            "clean-other": {
+                "class": "worktree", platform_key: str(clean_other),
+                "remote": "https://github.com/example/clean-other",
+            },
+        }}),
+        encoding="utf-8",
+    )
+    (registry / "footprint.json").write_text(
+        json.dumps({
+            "schema": "copilot-extensions.suite-footprint",
+            "version": 1,
+            "root": str(root),
+            "default_project": "primary-harness",
+            "srcroot": str(srcroot),
+        }),
+        encoding="utf-8",
+    )
+
+    def make_error() -> Exception:
+        if failure_kind == "timeout":
+            return subprocess.TimeoutExpired(["git", "fetch"], 180)
+        return subprocess.CalledProcessError(128, ["git", "merge", "--ff-only", "FETCH_HEAD"])
+
+    refreshed: list[Path] = []
+    fail_targets: set[Path] = {secondary}
+
+    def stub_acquire(sr: Path, co: Path, rem: str) -> Path:
+        if co in fail_targets:
+            raise make_error()
+        refreshed.append(co)
+        return co
+
+    with patch.object(boot, "acquire_checkout", side_effect=stub_acquire):
+        selected = boot.refresh_registrations(root, srcroot, str(primary))
+        assert selected.samefile(primary)
+        assert refreshed == [clean_other]
+        stderr = capsys.readouterr().err
+        assert "skipping refresh of secondary anchor secondary-large" in stderr
+        assert str(secondary) in stderr
+        if failure_kind == "timeout":
+            assert "timed out after 180s" in stderr
+        else:
+            assert "git exited 128" in stderr
+
+        # Default harness anchor stays strict for both TimeoutExpired and CalledProcessError.
+        fail_targets.add(primary)
+        if failure_kind == "timeout":
+            with pytest.raises(subprocess.TimeoutExpired):
+                boot.refresh_registrations(root, srcroot, None)
+        else:
+            with pytest.raises(subprocess.CalledProcessError):
+                boot.refresh_registrations(root, srcroot, None)
+
+
