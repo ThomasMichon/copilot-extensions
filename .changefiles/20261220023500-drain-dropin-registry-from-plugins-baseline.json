@@ -12,6 +12,10 @@
     {
       "plugin": "services/index",
       "type": "patch"
+    },
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
     }
   ]
 }
