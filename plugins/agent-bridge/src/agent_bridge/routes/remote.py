@@ -26,6 +26,8 @@ from ..remote_operations import (
     RemoteOperationService,
     validate_caller_id,
 )
+from .event_pages import DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT
+from .remote_acp import router as _remote_acp_router
 from ..live_peer_address import (
     bind_local_reply_to,
     peer_operation_timeout,
@@ -205,10 +207,13 @@ async def remote_session_status(
     host: str,
     session_id: str,
     request: Request,
-    caller_id: str = Query(min_length=1, max_length=128),
+    caller_id: str | None = Query(default=None, min_length=1, max_length=128),
 ) -> dict[str, Any]:
     try:
-        return await _service(request).session_status(
+        service = _service(request)
+        if caller_id is None:
+            return await service.session_status_readonly(host, session_id)
+        return await service.session_status(
             host, session_id, validate_caller_id(caller_id)
         )
     except RemoteBridgeError as exc:
@@ -428,20 +433,37 @@ async def remote_session_events(
     host: str,
     session_id: str,
     request: Request,
-    caller_id: str = Query(min_length=1, max_length=128),
+    caller_id: str | None = Query(default=None, min_length=1, max_length=128),
     after: int | None = Query(default=None, ge=0),
     continuity_id: str | None = Query(
         default=None, min_length=1, max_length=128
     ),
-) -> StreamingResponse:
+    before: int | None = Query(default=None, ge=1),
+    limit: int = Query(default=DEFAULT_PAGE_LIMIT, ge=1, le=MAX_PAGE_LIMIT),
+) -> Any:
+    if before is not None and after is not None:
+        raise HTTPException(status_code=422, detail="before cannot be combined with after")
+    if before is not None:
+        try:
+            return await _service(request).events_before_page(
+                host, session_id, before=before, limit=limit, continuity_id=continuity_id
+            )
+        except RemoteBridgeError as exc:
+            _raise(exc)
     try:
-        subscription = await _service(request).subscribe_events(
-            host,
-            session_id,
-            caller_id=validate_caller_id(caller_id),
-            after=after,
-            continuity_id=continuity_id,
-        )
+        service = _service(request)
+        if caller_id is None:
+            subscription = await service.subscribe_readonly_events(
+                host, session_id, after=after, continuity_id=continuity_id
+            )
+        else:
+            subscription = await service.subscribe_events(
+                host,
+                session_id,
+                caller_id=validate_caller_id(caller_id),
+                after=after,
+                continuity_id=continuity_id,
+            )
     except CarrierBackpressure as exc:
         return _control_response(
             RemoteBridgeError(
@@ -501,6 +523,13 @@ async def remote_session_events(
                     )
                     yield f": tool_progress {data}\n\n"
                     continue
+                if kind == "session_status":
+                    data = json.dumps(
+                        {"data": payload.get("data") or {}},
+                        separators=(",", ":"),
+                    )
+                    yield f"event: session_status\ndata: {data}\n\n"
+                    return
                 if kind != "event":
                     continue
                 event_id = int(payload["id"])
@@ -550,8 +579,9 @@ async def remote_session_events(
         "Cache-Control": "no-cache",
         "Connection": "keep-alive",
         "X-Accel-Buffering": "no",
-        "X-Agent-Bridge-Cursor": str(subscription.last_acked_id),
     }
+    if caller_id is not None:
+        headers["X-Agent-Bridge-Cursor"] = str(subscription.last_acked_id)
     if subscription.continuity_id:
         headers["X-Agent-Bridge-Continuity"] = subscription.continuity_id
     return StreamingResponse(
@@ -745,3 +775,6 @@ async def remote_session_cursor(
         }
     except RemoteBridgeError as exc:
         _raise(exc)
+
+
+router.include_router(_remote_acp_router)

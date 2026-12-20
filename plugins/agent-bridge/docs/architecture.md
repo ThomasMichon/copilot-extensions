@@ -259,8 +259,9 @@ read/event contract and return structured results instead of CLI preambles. It
 does not import Agent Dispatch, copy session state, or maintain a second event
 log.
 
-The caller supplies a required stable `caller_id`; no anonymous/default cursor
-is used for remote subscriptions. Actual event IDs, names, payloads, and
+A controlled remote subscription requires a stable `caller_id`; no
+anonymous/default cursor is used for it (read-only observers are described
+under remote interactive ACP sessions). Actual event IDs, names, payloads, and
 timestamps are forwarded unchanged. The local proxy acknowledges the hosting
 Bridge only after its own authenticated API/CLI consumer accepts delivery, so a
 carrier reconnect reopens from the durable hosting cursor. A replacement local
@@ -409,7 +410,66 @@ GET    /api/v1/remote/{host}/live-sessions/{id}
 GET    /api/v1/remote/{host}/sessions/{id}/events
 POST   /api/v1/remote/events             # Multiplex several remote subscriptions
 POST   /api/v1/remote/{host}/sessions/{id}/cursor
+GET    /api/v1/remote/{host}/sessions/{id}/cursor          # remote_acp_interactive: read-only cursor
+GET    /api/v1/remote/{host}/sessions/{id}/events/range    # Range read, reassembled from frame-bounded chunks
+POST   /api/v1/remote/{host}/sessions/{id}/turns           # Direct turn/queue proxy (not retried)
+POST   /api/v1/remote/{host}/sessions/{id}/interrupt
+GET    /api/v1/remote/{host}/sessions/{id}/queue
+DELETE /api/v1/remote/{host}/sessions/{id}/queue[/{queue_id}]
+GET    /api/v1/remote/{host}/sessions/{id}/attention/current
+POST   /api/v1/remote/{host}/sessions/{id}/ask-user
+POST   /api/v1/remote/{host}/sessions/{id}/permission
 ```
+
+**Remote interactive ACP sessions.** The local daemon advertises the
+`remote_acp_interactive` health capability and proxies the routes above over
+the SSH carrier as operation version 2 (`session.*` operations in
+`remote_acp_interactive.py`); `/status` and `/events` without `caller_id` use
+the read-only variants. Mixed versions fail closed before anything is sent: an
+older far router answers `501 unsupported_operation`, and the far side gates
+each versioned daemon endpoint on its `/health` protocol (`?before=` paging
+23, `attention/current` 29, request-scoped `ask-user` 38, turn `no_resume` 25,
+turn `expected_native_session_id` 33) with `426`. Page and range responses are
+trimmed to one carrier frame (1 MiB) on the far side's worker thread: a page
+keeps its newest tail with `has_more: true`; a range asks the far daemon for at
+most 1000 events and about one frame of bytes per chunk (`?limit=&max_bytes=`,
+answered with `has_more`, so each far row is read once) and returns
+`truncated`/`next_start`, which the local
+daemon follows (at most 64 chunks) to return the local `{session_id, events}`
+shape; the pending queue is chunked the same way into `{session_id, pending}`,
+continuing after the last returned item's id (`after_id`) in the far queue's
+exact returned order; if that anchor item disappears between chunks the read
+fails with `409 queue_changed` (retry); a single
+item larger than a frame is `413`.
+`?before=` cannot be
+combined with `?after=` (`422`), and the default page limit is 200.
+
+Mutating routes (`turns`, `interrupt`, `queue` deletes, `ask-user`,
+`permission`) are one framed, non-retried carrier attempt. A request over the
+frame limit is refused before sending (`413 carrier_frame_limit_exceeded`); a
+timeout or carrier/daemon failure after sending is
+`remote_operation_outcome_unknown` (`504`/`503`, `reconnectable: false`), so
+inspect remote state before retrying. `POST .../turns` mirrors local
+`POST /sessions/{id}/turns` admission (`queue`, `caller_id`, `no_resume`,
+`expected_native_session_id`; a native-bound prompt cannot be queued, `409`).
+It is not keyed; exactly-once admission uses `POST .../native-prompt` or
+`POST .../live-sessions/{id}/messages`.
+
+A read-only `/events` stream (no `caller_id`) is an uncontrolled observer: it
+does not own or advance a cursor, so it sends no `X-Agent-Bridge-Cursor`
+header, only `X-Agent-Bridge-Continuity`. The far side checks the session and
+`continuity_id` and opens the event stream before acknowledging, so a missing
+session is a plain `404` (or `409 cursor_invalidated`) rather than a `200`
+stream. Each durable event carries its id as the carrier position, so a carrier
+reconnect resumes after the last delivered event. On every daemon, opening or
+reconnecting the far stream checks continuity through the carrier's `/cursor`
+check (`409 cursor_invalidated`); the explicit log-head check
+(`409 replay_gap`) runs on far-side reconnect only. Updated
+daemons also fence an uninterrupted live stream by that `continuity_id`, so a
+live event-log rebuild ends it with `cursor_invalidated`; older pre-change
+daemons have only the open/reconnect checks. The
+id-less terminal `session_status` is forwarded as `event: session_status` and
+ends the stream.
 
 **Session controls.** A mode change (`POST .../mode`, protocol version 19,
 `LIVE_SESSION_MODE_PROTOCOL_VERSION`) is queued as a `control:*` row in the
@@ -522,8 +582,9 @@ events and the bridge records exactly what it did before. Set
 `AGENT_BRIDGE_SUBAGENT_EVENTS=0` on the daemon to stop requesting the feed.
 
 The `/remote` endpoints are authenticated local proxy surfaces. Clients name a
-topology host and exact hosting-Bridge session, never SSH arguments. Each remote
-event caller must provide a distinct stable `caller_id`; response headers expose
+topology host and exact hosting-Bridge session, never SSH arguments. Each
+controlled or multiplexed remote event caller must provide a distinct stable
+`caller_id` (a read-only `/events` observer omits it); response headers expose
 the accepted cursor and event-log continuity, and cursor acknowledgements carry
 that continuity back. `bridge_control` SSE events have no durable event ID and
 request full reconciliation after cursor invalidation or a replay gap.
