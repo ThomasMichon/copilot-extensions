@@ -705,6 +705,35 @@ def test_queue_list_follows_fifo_order_across_queue_stores() -> None:
     assert [item["id"] for item in queue["pending"]] == [1_000_000_001, 42]
 
 
+def _queue_items(*items: tuple[int, float]) -> list[dict[str, Any]]:
+    return [
+        {"id": qid, "session_id": "sess-1", "caller_id": None, "prompt": "p" * 600_000, "created_at": at}
+        for qid, at in items
+    ]
+
+
+def test_queue_list_keeps_far_order_despite_decreasing_timestamps() -> None:
+    app, client, _carrier = _make_app()
+    client.responses[("GET", "/api/v1/sessions/sess-1/queue")] = {
+        "session_id": "sess-1", "pending": _queue_items((1, 101.0), (2, 100.0)),
+    }
+    with TestClient(app) as tc:
+        queue = tc.get("/api/v1/remote/host-a/sessions/sess-1/queue").json()
+    assert [item["id"] for item in queue["pending"]] == [1, 2]
+
+
+def test_queue_list_fails_when_anchor_disappears_between_chunks() -> None:
+    app, client, _carrier = _make_app()
+    reads = iter([_queue_items((1, 1.0), (2, 2.0)), _queue_items((2, 2.0))])
+    client.responses[("GET", "/api/v1/sessions/sess-1/queue")] = lambda _params: {
+        "session_id": "sess-1", "pending": next(reads),
+    }
+    with TestClient(app) as tc:
+        resp = tc.get("/api/v1/remote/host-a/sessions/sess-1/queue")
+    assert resp.status_code == 409
+    assert resp.json()["detail"]["code"] == "queue_changed"
+
+
 def test_queue_list_chunks_oversized_prompts_and_reassembles() -> None:
     app, client, carrier = _make_app()
     client.responses[("GET", "/api/v1/sessions/sess-1/queue")] = {

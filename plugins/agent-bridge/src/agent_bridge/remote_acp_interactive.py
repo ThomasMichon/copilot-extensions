@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator, Callable
-import math
 import re
 from typing import TYPE_CHECKING, Any, Protocol, cast
 from urllib.parse import quote
@@ -130,11 +129,6 @@ def _valid_int(
     if isinstance(value, bool) or not isinstance(value, int) or value < minimum or value > maximum:
         raise RemoteBridgeError(400, "invalid_request", f"{field} is out of range")
     return int(value)
-
-
-def _queue_key(item: dict[str, Any]) -> tuple[float, int]:
-    """The pending-queue FIFO order; ids alone are not monotonic across queue stores."""
-    return (float(item.get("created_at", 0.0)), int(item["id"]))
 
 
 def _bridge_error(exc: Any) -> RemoteBridgeError:
@@ -373,15 +367,16 @@ def _execute_remote_op(
                 pending = list(queue.get("pending") or [])
                 after_id = _valid_int(payload.get("after_id"), field="after_id", minimum=0, optional=True)
                 if after_id is not None:
-                    after_at = payload.get("after_created_at", 0.0)
-                    if isinstance(after_at, bool) or not isinstance(after_at, (int, float)) \
-                            or not math.isfinite(after_at):
-                        raise RemoteBridgeError(400, "invalid_request", "after_created_at must be a finite number")
-                    pending = [item for item in pending if _queue_key(item) > (float(after_at), after_id)]
+                    # Continue in the far owner's exact order; ids are unique across queue stores.
+                    idx = next((i for i, item in enumerate(pending) if int(item["id"]) == after_id), None)
+                    if idx is None:
+                        raise RemoteBridgeError(
+                            409, "queue_changed", "remote pending queue changed during pagination; retry"
+                        )
+                    pending = pending[idx + 1:]
 
                 def queue_next(kept: list[Any]) -> dict[str, Any]:
-                    created_at, last_id = _queue_key(kept[-1])
-                    return {"truncated": True, "next_after_created_at": created_at, "next_after_id": last_id}
+                    return {"truncated": True, "next_after_id": int(kept[-1]["id"])}
 
                 return _bound_prefix({**queue, "pending": pending}, "pending", request_id, queue_next)
             if operation == "session.attention.current":
@@ -751,9 +746,7 @@ class RemoteAcpInteractiveMixin:
         payload: dict[str, Any] = {
             "operation": "session.queue.list", "session_id": _valid_id(session_id, field="session_id"),
         }
-        return await _reassemble(self, host, payload, "pending", {
-            "next_after_created_at": "after_created_at", "next_after_id": "after_id",
-        })
+        return await _reassemble(self, host, payload, "pending", {"next_after_id": "after_id"})
 
     async def remove_pending_prompt(self: _RemoteTransport, host: str, session_id: str, queue_id: int) -> None:
         await _carrier_request_once(

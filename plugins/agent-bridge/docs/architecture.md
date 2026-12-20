@@ -436,8 +436,10 @@ most 1000 events and about one frame of bytes per chunk (`?limit=&max_bytes=`,
 answered with `has_more`, so each far row is read once) and returns
 `truncated`/`next_start`, which the local
 daemon follows (at most 64 chunks) to return the local `{session_id, events}`
-shape; the pending queue is chunked the same way by its FIFO `(created_at, id)`
-cursor (`after_created_at`/`after_id`) into `{session_id, pending}`; a single
+shape; the pending queue is chunked the same way into `{session_id, pending}`,
+continuing after the last returned item's id (`after_id`) in the far queue's
+exact returned order; if that anchor item disappears between chunks the read
+fails with `409 queue_changed` (retry); a single
 item larger than a frame is `413`.
 `?before=` cannot be
 combined with `?after=` (`422`), and the default page limit is 200.
@@ -459,10 +461,12 @@ header, only `X-Agent-Bridge-Continuity`. The far side checks the session and
 `continuity_id` and opens the event stream before acknowledging, so a missing
 session is a plain `404` (or `409 cursor_invalidated`) rather than a `200`
 stream. Each durable event carries its id as the carrier position, so a carrier
-reconnect resumes after the last delivered event; a far-side reconnect rechecks
-continuity (`409 cursor_invalidated`) and the log head (`409 replay_gap`), and
-the far stream itself is fenced by that `continuity_id`, so a live event-log
-rebuild ends it with `cursor_invalidated`. The
+reconnect resumes after the last delivered event. On every daemon, opening or
+reconnecting the far stream rechecks continuity through the carrier's `/cursor`
+check (`409 cursor_invalidated`) and the log head (`409 replay_gap`). Updated
+daemons also fence an uninterrupted live stream by that `continuity_id`, so a
+live event-log rebuild ends it with `cursor_invalidated`; older pre-change
+daemons have only the open/reconnect checks. The
 id-less terminal `session_status` is forwarded as `event: session_status` and
 ends the stream.
 
