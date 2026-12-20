@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import hashlib
 import os
 import re
 import stat
 import sys
 from pathlib import Path
+from typing import Any
 
 INSTALL_DIR_ENV = "AGENT_DISPATCH_INSTALL_DIR"
 LEGACY_INSTALL_DIRNAME = ".agent-dispatch"  # marketplace-isolation: allow legacy-compatibility
@@ -278,7 +280,12 @@ def capture_supervisor_environment(
     return _validate_captured_root_pins(original, effective, root, source_name=env_file.name)
 
 
-def coordinator_config_identity(root: Path, *, load_config_fn, config_identity_fn) -> str:
+def coordinator_config_identity(
+    root: Path,
+    *,
+    load_config_fn: Callable[[], Any],
+    config_identity_fn: Callable[..., str],
+) -> str:
     """Compute coordinator config identity using ``service.env`` without leaking it into the caller."""
     previous = dict(os.environ)
     captured = capture_service_environment(root)
