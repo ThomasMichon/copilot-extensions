@@ -1690,4 +1690,33 @@ def test_github_to_ghe_isolation_project_anchor_dedup_and_cleared_api_base_match
             cwd=empty_cwd, home=home, worktrees_home=wt_home,
         )
 
+    # 19. Remote-only override between public github.com and GHE clears registry token_env in both directions.
+    (wt_home / "repos.yaml").write_text(
+        yaml.safe_dump({
+            "repos": {
+                "gh-to-ghe": {
+                    "remote": "https://github.com/org/shift-gh.git",
+                    "pr": {"token_env": "PUB_GH_PAT"},
+                },
+                "ghe-to-gh": {
+                    "remote": "https://ghe.example.test/org/shift-ghe.git",
+                    "pr": {"provider": "github", "token_env": "GHE_PAT"},
+                },
+            },
+        }),
+        encoding="utf-8",
+    )
+    (home / ".gh-to-ghe").mkdir(exist_ok=True)
+    (home / ".gh-to-ghe" / "config.yaml").write_text(
+        yaml.safe_dump({"repos": {"gh-to-ghe": {"remote": "https://ghe.example.test/org/shift-gh.git"}}}),
+        encoding="utf-8",
+    )
+    (home / ".ghe-to-gh").mkdir(exist_ok=True)
+    (home / ".ghe-to-gh" / "config.yaml").write_text(
+        yaml.safe_dump({"repos": {"ghe-to-gh": {"remote": "https://github.com/org/shift-ghe.git"}}}),
+        encoding="utf-8",
+    )
+    assert resolve_repo_config("org/shift-gh", project="gh-to-ghe", cwd=empty_cwd, home=home, worktrees_home=wt_home).token_env == ""
+    assert resolve_repo_config("org/shift-ghe", project="ghe-to-gh", cwd=empty_cwd, home=home, worktrees_home=wt_home).token_env == ""
+
 

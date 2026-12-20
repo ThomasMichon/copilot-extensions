@@ -157,12 +157,15 @@ def layer_pr_sections(
         source = "global"
         g_proto = rc.normalize_protocol(merged_pr.get("provider")) or "github"
         g_api_raw = str(merged_pr.get("api_base") or "").strip()
-        g_api = rc._validate_api_base(g_api_raw) if g_api_raw else (
-            "https://github.com" if g_proto == "github" else ""
+        g_api = _effective_endpoint(g_proto, g_api_raw, rc._validate_api_base)
+        eff_inferred_api = (
+            _effective_endpoint(inferred_proto or g_proto, inferred_api, rc._validate_api_base)
+            if (inferred_proto is not None or inferred_api)
+            else ""
         )
         remote_proto_mismatch = inferred_proto is not None and inferred_proto != g_proto
-        remote_api_mismatch = bool(inferred_api) and (
-            not g_api or not api_bases_match(inferred_proto or g_proto, g_api, inferred_api)
+        remote_api_mismatch = bool(eff_inferred_api) and (
+            not g_api or not api_bases_match(inferred_proto or g_proto, g_api, eff_inferred_api)
         )
         if remote_proto_mismatch or remote_api_mismatch:
             merged_pr.pop("token_command", None)
@@ -191,10 +194,11 @@ def layer_pr_sections(
                 matched.registry_remote, gitea_hosts=gitea_hosts,
             )
             eff_r_proto = rc.normalize_protocol(reg_layer.get("provider")) or reg_r_proto
-            eff_r_api = rc._validate_api_base(reg_r_api) if reg_r_api else ""
+            eff_r_api = _effective_endpoint(eff_r_proto, reg_r_api, rc._validate_api_base)
+            eff_new_api = _effective_endpoint(inferred_proto or eff_r_proto, inferred_api, rc._validate_api_base)
             if (inferred_proto is not None and eff_r_proto is not None and inferred_proto != eff_r_proto) or (
-                bool(inferred_api) and bool(eff_r_api)
-                and not api_bases_match(inferred_proto or eff_r_proto, eff_r_api, inferred_api)
+                (bool(eff_new_api) or bool(eff_r_api))
+                and not api_bases_match(inferred_proto or eff_r_proto, eff_r_api, eff_new_api)
             ):
                 reg_layer.pop("token_command", None)
                 reg_layer.pop("token_env", None)
