@@ -28,8 +28,11 @@ and per-worktree locks:
    already landed on upstream (default branch or PR base).
 2. Both local and remote PR-head refs are absent, and the remote destination and
    provider endpoint match the original reservation.
-3. Live provider rediscovery confirms no PR (in any state) exists for that head
-   branch; if a PR is found, retirement refuses so the real PR can be reconciled.
+3. Live provider rediscovery confirms no untracked PR (in any state) exists for
+   that head branch; already-tracked terminal (`merged`/`closed`) sibling PRs
+   on the same worktree record are allowed only when every returned provider PR
+   matches their tracked number and terminal state, and any open or untracked
+   PR refuses retirement.
 4. Worktree `HEAD`, destination, ownership, and `pr_revision` are unchanged at
    commit time.
 

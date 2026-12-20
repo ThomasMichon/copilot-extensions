@@ -189,6 +189,30 @@ def _verify_clean_and_landed(
     )
 
 
+def _known_terminal_siblings(
+    record: tracking.WorktreeRecord, pr: tracking.PRRecord,
+) -> dict[int, str]:
+    """Return ``{pr_number: terminal_state}`` for sibling PRs on this same worktree/head."""
+    known: dict[int, str] = {}
+    for other in record.prs:
+        if other.pr_id == pr.pr_id:
+            continue
+        if (
+            other.provider == pr.provider
+            and other.repo.casefold() == pr.repo.casefold()
+            and other.branch == pr.branch
+            and type(other.number) is int
+            and other.number > 0
+            and other.state in ("merged", "closed")
+        ):
+            if other.number in known and known[other.number] != other.state:
+                raise ValueError(
+                    f"Conflicting tracked states for sibling PR #{other.number}; reconciliation refused."
+                )
+            known[other.number] = other.state
+    return known
+
+
 def _verify_remote_and_provider(
     record: tracking.WorktreeRecord, pr: tracking.PRRecord, config: cfg.Config,
     *, deadline: float,
@@ -204,6 +228,7 @@ def _verify_remote_and_provider(
         raise ValueError("Creation provider endpoint changed; reconciliation is not qualified.")
     if pr.creation["identity"].lower() != f"{endpoint}/{pr.repo}".lower():
         raise ValueError("Creation destination is not the provider's own repository; reconciliation is unsupported.")
+    known_terminal = _known_terminal_siblings(record, pr)
     confirm_absence = getattr(provider, "confirm_no_pull_by_head_v1", None)
     if not callable(confirm_absence):
         raise ValueError("Provider cannot authoritatively confirm PR-head absence for this reconciliation contract.")
@@ -229,12 +254,30 @@ def _verify_remote_and_provider(
     if callable(find_pull):
         found = find_pull(pr.repo, pr.branch, api_base=prcfg.api_base, token=token)
         if found is not None and getattr(found, "number", None) is not None:
-            found_state = getattr(found, "state", "") or "unknown"
-            raise ValueError(
-                f"Provider already has PR #{found.number} ({found_state}) for head '{pr.branch}'; "
-                "reconcile the tracked PR instead of retiring locally."
+            found_num = getattr(found, "number")
+            observed_state = (
+                "merged" if getattr(found, "merged", False)
+                else str(getattr(found, "state", "") or "").strip().lower()
             )
-    if confirm_absence(pr.repo, pr.branch, api_base=prcfg.api_base, token=token) is not True:
+            if found_num not in known_terminal or observed_state != known_terminal[found_num]:
+                found_state = observed_state or "unknown"
+                raise ValueError(
+                    f"Provider already has PR #{found_num} ({found_state}) for head '{pr.branch}'; "
+                    "reconcile the tracked PR instead of retiring locally."
+                )
+    if known_terminal:
+        try:
+            absence_ok = confirm_absence(
+                pr.repo, pr.branch, api_base=prcfg.api_base, token=token,
+                known_terminal=known_terminal,
+            )
+        except TypeError:
+            raise ValueError(
+                "Provider cannot authoritatively verify known terminal sibling PRs on this head."
+            ) from None
+    else:
+        absence_ok = confirm_absence(pr.repo, pr.branch, api_base=prcfg.api_base, token=token)
+    if absence_ok is not True:
         raise ValueError("Provider PR-head absence is not confirmed; reconciliation refused.")
 
 

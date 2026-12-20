@@ -1,0 +1,9 @@
+{
+  "comment": "Allow pr-reconcile-creation when provider head lookup returns only already-tracked terminal sibling PRs on the same worktree",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
