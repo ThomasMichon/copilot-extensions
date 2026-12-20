@@ -146,6 +146,9 @@ def deliver_to_live_session(
             "no fresh live registration on local bridge.",
             file=sys.stderr,
         )
+    if "reply_to" in result:
+        reply_to = result["reply_to"]
+    elif omitted_reason:
         reply_to = None
     if reply_to:
         print(f"    reply-to: {reply_to}")

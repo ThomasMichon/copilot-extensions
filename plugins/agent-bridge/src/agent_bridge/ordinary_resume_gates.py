@@ -20,12 +20,19 @@ def _has_table(conn: Any, table_name: str) -> bool:
 
 
 def cached_local_worktree_head(state: Any, worktree_id: str | None) -> str | None:
-    """Return the unique cached local owner head for ``worktree_id``, if any."""
+    """Return the unique fresh, complete cached local owner head for ``worktree_id``."""
     if not worktree_id:
         return None
     cache = getattr(state, "worktree_discovery_cache", None)
     resolver = getattr(state, "resolver", None)
     if cache is None or resolver is None:
+        return None
+    refresh = getattr(cache, "_refresh", None)
+    if refresh is None or not callable(getattr(refresh, "metadata", None)):
+        return None
+    raw_meta = refresh.metadata()
+    source_meta = raw_meta.get("sources") if isinstance(raw_meta, dict) else None
+    if not isinstance(source_meta, dict):
         return None
     from .bridge_observations import local_machine
     from .routes.worktree_refresh import worktree_sources
@@ -36,6 +43,13 @@ def cached_local_worktree_head(state: Any, worktree_id: str | None) -> str | Non
     configured = worktree_sources(resolver)
     heads: set[str] = set()
     for name, entries in cache.get_all().items():
+        obs = source_meta.get(name)
+        if not (
+            isinstance(obs, dict)
+            and obs.get("freshness") == "fresh"
+            and obs.get("completeness") == "complete"
+        ):
+            continue
         config = configured.get(name)
         if (
             config is None

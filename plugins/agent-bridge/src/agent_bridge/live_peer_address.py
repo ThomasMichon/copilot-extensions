@@ -121,6 +121,29 @@ def verify_local_reply_to(
     return effective, omitted_reason
 
 
+def clear_unadmitted_reply_to_decision(
+    state: Any,
+    *,
+    host: str,
+    target: str,
+    idempotency_key: str | None,
+) -> None:
+    """Drop a persisted keyed reply-to binding after a proven non-admission (400/404/422)."""
+    if not idempotency_key:
+        return
+    db = getattr(state, "db", None)
+    if db is None or not hasattr(db, "execute_write"):
+        return
+    if not db.execute_read(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='remote_reply_to_decisions'",
+    ):
+        return
+    db.execute_write(
+        "DELETE FROM remote_reply_to_decisions WHERE host=? AND target=? AND idempotency_key=?",
+        (host, target, idempotency_key),
+    )
+
+
 def _evaluate_local_reply_to(
     state: Any,
     reply_to: str | None,

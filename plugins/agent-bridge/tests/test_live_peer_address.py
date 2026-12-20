@@ -830,6 +830,51 @@ def test_keyed_remote_retry_preserves_reply_to_decision_across_freshness_transit
         auto_retry = json.loads(capsys.readouterr().out)
         assert auto_retry["message_id"] == auto_first["message_id"]
         assert auto_retry["duplicate"] is True
+
+        # Transition 5 (stale-to-fresh automatic keyed retry): first attempt while stale
+        # forwards reply_to=None; after sender re-registers, retry still forwards None and
+        # the human CLI output reports "(no reply-to:" rather than the newly computed address.
+        args_auto2 = argparse.Namespace(
+            target="live:host-b:project-a:wt-b",
+            prompt="keyed auto stale-to-fresh",
+            idempotency_key="key-auto-stale-to-fresh",
+            no_wait=True,
+            json=False,
+        )
+        cli._cmd_send(args_auto2)
+        capsys.readouterr()
+        _register(source, "sender-auto", "host-a", project="project-a", worktree="wt-auto")
+        cli._cmd_send(args_auto2)
+        retry_human = capsys.readouterr()
+        assert "(no reply-to:" in retry_human.out
+        assert "reply-to: live:host-a:project-a:wt-auto" not in retry_human.out
+
+        # Transition 6 (404 proven non-admission): initial send to an unregistered target
+        # fails with 404; after sender expires and target registers, retry re-evaluates
+        # and omits the now-stale local reply_to instead of replaying it.
+        args_404 = argparse.Namespace(
+            target="live:host-b:project-a:wt-late-recipient",
+            prompt="refused then retried",
+            reply_to="live:host-a:project-a:wt-auto",
+            idempotency_key="key-404-reeval",
+            no_wait=True,
+            json=True,
+        )
+        with pytest.raises(SystemExit) as not_found:
+            cli._cmd_send(args_404)
+        assert not_found.value.code == 69
+        capsys.readouterr()
+        source.execute_write(
+            "UPDATE live_sessions SET updated_at=? WHERE session_id=?",
+            (time.time() - 600, "sender-auto"),
+        )
+        _register(hosting, "late-recipient", "host-b", worktree="wt-late-recipient")
+        cli._cmd_send(args_404)
+        retried_after_404 = json.loads(capsys.readouterr().out)
+        assert retried_after_404["reply_to"] is None
+        assert retried_after_404["reply_to_omitted_reason"] == "local_reply_to_unregistered"
+        late_msgs = hosting.list_pending_live_messages("late-recipient")
+        assert len(late_msgs) == 1 and late_msgs[0]["reply_to"] is None
     finally:
         source.close()
         hosting.close()

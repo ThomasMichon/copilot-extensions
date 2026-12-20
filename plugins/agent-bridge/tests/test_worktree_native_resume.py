@@ -1760,7 +1760,11 @@ async def test_owner_head_recovery_blocked_by_pending_attempt_with_different_del
     resolver._local_machine = SimpleNamespace(key=boundary.entry.machine)
     resolver.agents["example"].worktree_discovery = True
     app.state.resolver = resolver
+    source_meta: dict[str, dict[str, str]] = {
+        "example": {"freshness": "stale", "completeness": "complete"},
+    }
     app.state.worktree_discovery_cache = SimpleNamespace(
+        _refresh=SimpleNamespace(metadata=lambda: {"sources": source_meta}),
         get_all=lambda: {
             "example": [dc_replace(boundary.entry, last_session_id="native-successor")],
         },
@@ -1781,11 +1785,23 @@ async def test_owner_head_recovery_blocked_by_pending_attempt_with_different_del
         assert blocked.json()["detail"]["reason"] == "launch_gate_held"
         assert boundary.db.execute_read("SELECT * FROM acquisition_launch_gates")
 
-        # Once that pending attempt settles, owner-head recovery clears the orphaned gate.
+        # Settle the pending attempt; stale discovery metadata still must NOT clear the gate.
         boundary.db.execute_write(
             "UPDATE acquisition_attempts SET state='refused' WHERE delivery_id=?",
             ("other-pending-delivery",),
         )
+        still_blocked = await api.post("/api/v1/live-sessions", json={
+            "session_id": "native-successor",
+            "machine": "example",
+            "cwd": boundary.entry.path,
+            "worktree_id": "wt-example",
+            "repo": "example-project",
+        })
+        assert still_blocked.status_code == 409
+        assert boundary.db.execute_read("SELECT * FROM acquisition_launch_gates")
+
+        # Once per-source cache metadata is fresh and complete, owner-head recovery heals.
+        source_meta["example"] = {"freshness": "fresh", "completeness": "complete"}
         healed = await api.post("/api/v1/live-sessions", json={
             "session_id": "native-successor",
             "machine": "example",
