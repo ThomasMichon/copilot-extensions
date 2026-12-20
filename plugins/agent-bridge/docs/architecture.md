@@ -409,7 +409,53 @@ GET    /api/v1/remote/{host}/live-sessions/{id}
 GET    /api/v1/remote/{host}/sessions/{id}/events
 POST   /api/v1/remote/events             # Multiplex several remote subscriptions
 POST   /api/v1/remote/{host}/sessions/{id}/cursor
+GET    /api/v1/remote/{host}/sessions/{id}/cursor          # remote_acp_interactive: read-only cursor
+GET    /api/v1/remote/{host}/sessions/{id}/events/range    # Range read, reassembled from frame-bounded chunks
+POST   /api/v1/remote/{host}/sessions/{id}/turns           # Direct turn/queue proxy (not retried)
+POST   /api/v1/remote/{host}/sessions/{id}/interrupt
+GET    /api/v1/remote/{host}/sessions/{id}/queue
+DELETE /api/v1/remote/{host}/sessions/{id}/queue[/{queue_id}]
+GET    /api/v1/remote/{host}/sessions/{id}/attention/current
+POST   /api/v1/remote/{host}/sessions/{id}/ask-user
+POST   /api/v1/remote/{host}/sessions/{id}/permission
 ```
+
+**Remote interactive ACP sessions.** The local daemon advertises the
+`remote_acp_interactive` health capability and proxies the routes above over
+the SSH carrier as operation version 2 (`session.*` operations in
+`remote_acp_interactive.py`); `/status` and `/events` without `caller_id` use
+the read-only variants. Mixed versions fail closed before anything is sent: an
+older far router answers `501 unsupported_operation`, and the far side gates
+each versioned daemon endpoint on its `/health` protocol (`?before=` paging
+23, `attention/current` 29, request-scoped `ask-user` 38, turn `no_resume` 25,
+turn `expected_native_session_id` 33) with `426`. Page and range responses are
+trimmed to one carrier frame (1 MiB): a page keeps its newest tail with
+`has_more: true`; a range returns `truncated`/`next_start`, which the local
+daemon follows (at most 64 chunks) to return the local `{session_id, events}`
+shape; a single event larger than a frame is `413`. `?before=` cannot be
+combined with `?after=` (`422`), and the default page limit is 200.
+
+Mutating routes (`turns`, `interrupt`, `queue` deletes, `ask-user`,
+`permission`) are one framed, non-retried carrier attempt. A request over the
+frame limit is refused before sending (`413 carrier_frame_limit_exceeded`); a
+timeout or carrier/daemon failure after sending is
+`remote_operation_outcome_unknown` (`504`/`503`, `reconnectable: false`), so
+inspect remote state before retrying. `POST .../turns` mirrors local
+`POST /sessions/{id}/turns` admission (`queue`, `caller_id`, `no_resume`,
+`expected_native_session_id`; a native-bound prompt cannot be queued, `409`).
+It is not keyed; exactly-once admission uses `POST .../native-prompt` or
+`POST .../live-sessions/{id}/messages`.
+
+A read-only `/events` stream (no `caller_id`) is an uncontrolled observer: it
+does not own or advance a cursor, so it sends no `X-Agent-Bridge-Cursor`
+header, only `X-Agent-Bridge-Continuity`. The far side checks the session and
+`continuity_id` and opens the event stream before acknowledging, so a missing
+session is a plain `404` (or `409 cursor_invalidated`) rather than a `200`
+stream. Each durable event carries its id as the carrier position, so a carrier
+reconnect resumes after the last delivered event; a far-side reconnect rechecks
+continuity (`409 cursor_invalidated`) and the log head (`409 replay_gap`). The
+id-less terminal `session_status` is forwarded as `event: session_status` and
+ends the stream.
 
 **Session controls.** A mode change (`POST .../mode`, protocol version 19,
 `LIVE_SESSION_MODE_PROTOCOL_VERSION`) is queued as a `control:*` row in the

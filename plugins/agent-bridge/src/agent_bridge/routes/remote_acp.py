@@ -69,7 +69,13 @@ async def remote_submit_turn(
     try:
         caller = validate_caller_id(body.caller_id) if body.caller_id is not None else None
         result = await _service(request).submit_turn(
-            host, session_id, prompt=body.prompt, queue=body.queue, caller_id=caller
+            host,
+            session_id,
+            prompt=body.prompt,
+            queue=body.queue,
+            caller_id=caller,
+            no_resume=body.no_resume,
+            expected_native_session_id=body.expected_native_session_id,
         )
         if result.get("queued"):
             response.status_code = 202
