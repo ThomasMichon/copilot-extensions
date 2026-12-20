@@ -85,13 +85,13 @@ def resolve_finalize_fetch(
         strategy = (getattr(getattr(repo, "pr", None), "strategy", "") or "keep-alive").strip().lower()
         feature_branch = (getattr(getattr(record, "pr", None), "branch", "") or "").strip()
         if strategy == "detach" and feature_branch:
-            feature_ref = remote_ref(repo, feature_branch)
+            detach_key = f"detach:{remote_ref(repo, feature_branch)}"
             try:
-                overrides[feature_ref] = git_fetch.fetch_branch_head_sha(
+                overrides[detach_key] = git_fetch.fetch_branch_head_sha(
                     repo.remote, feature_branch, cwd=fallback_cwd,
                 )
             except git_ops.GitError:
-                overrides[feature_ref] = ""
+                overrides[detach_key] = ""
     return fetched.upstream_ref, overrides, True
 
 
@@ -108,41 +108,46 @@ def detach_feature_ready(
     Returns ``(ok, err)`` when a decision is made, or ``None`` when the remote
     feature branch is absent (caller falls through to its standard not-upstream
     guidance). When *upstream_overrides* is active (ref-lock fallback), never
-    consults the unrefreshed ``origin/<feature>`` tracking ref: verifies against
-    the invocation-owned fetched SHA or fails closed.
+    consults the unrefreshed ``origin/<feature>`` tracking ref: verifies both
+    the live *content_ref* and any local *feature* snapshot branch against the
+    invocation-owned fetched SHA, or fails closed.
     """
     if not feature or not git_ops.remote_branch_exists(remote, feature, cwd=cwd):
         return None
     if upstream_overrides:
-        verified_remote = upstream_overrides.get(f"refs/remotes/{remote}/{feature}", "")
+        verified_remote = upstream_overrides.get(f"detach:refs/remotes/{remote}/{feature}", "")
         if not verified_remote:
             return False, (
                 f"Cannot verify remote feature branch '{remote}/{feature}' during "
                 f"ref-lock fallback -- refusing detach-mode finalize. Resolve the "
                 f"stale lock and retry."
             )
-        local_ref = feature if git_ops.ref_exists(feature, cwd=cwd) else (content_ref or "")
-        if not local_ref or not git_ops.ref_exists(local_ref, cwd=cwd):
+        refs_to_check = [
+            ref for ref in dict.fromkeys((content_ref or "", feature))
+            if ref and git_ops.ref_exists(ref, cwd=cwd)
+        ]
+        if not refs_to_check:
             return False, (
                 f"Cannot resolve local content ref for '{feature}' during "
                 f"ref-lock fallback -- refusing detach-mode finalize."
             )
-        ahead = git_ops.git(
-            "rev-list", "--count", "--end-of-options", f"{verified_remote}..{local_ref}", "--",
-            cwd=cwd, check=False,
-        )
-        count = ahead.stdout.strip()
-        if ahead.returncode != 0 or not count.isascii() or not count.isdigit():
-            return False, (
-                f"Could not compare '{local_ref}' against verified remote head "
-                f"for '{remote}/{feature}' -- refusing detach-mode finalize."
+        for local_ref in refs_to_check:
+            ahead = git_ops.git(
+                "rev-list", "--count", "--end-of-options", f"{verified_remote}..{local_ref}", "--",
+                cwd=cwd, check=False,
             )
-        if count != "0":
-            return False, (
-                f"Feature branch '{feature}' has unpushed commits. Run "
-                f"'agent-worktrees push-changes' to update the PR branch, "
-                f"then finalize."
-            )
+            count = ahead.stdout.strip()
+            if ahead.returncode != 0 or not count.isascii() or not count.isdigit():
+                return False, (
+                    f"Could not compare '{local_ref}' against verified remote head "
+                    f"for '{remote}/{feature}' -- refusing detach-mode finalize."
+                )
+            if count != "0":
+                return False, (
+                    f"Feature branch '{feature}' (ref '{local_ref}') has unpushed commits. Run "
+                    f"'agent-worktrees push-changes' to update the PR branch, "
+                    f"then finalize."
+                )
         return True, None
 
     local = git_ops.git("rev-parse", feature, cwd=cwd, check=False)
@@ -266,16 +271,17 @@ def _pr_content_landed(
         return result.landed and fopg.upstream_match_is_trustworthy(
             record, content_ref, upstream, cwd=cwd, repo=repo)
 
-    default_ref = remote_ref(repo, repo.default_branch)
-    other_ref = pr_base(record, repo)
     base_aliases = {
         ref: sha for ref, sha in overrides.items()
-        if ref in (default_ref, other_ref) and sha
+        if ref.startswith("refs/remotes/") and sha
     }
     with symbolic_base_aliases(base_aliases):
+        default_ref = remote_ref(repo, repo.default_branch)
         default = resolve_base(default_ref)
         if fast(default):
             return True, None, evidence
+        # Keep the provider base lookup lazy so default-branch landing stays Git-only.
+        other_ref = pr_base(record, repo)
         other = resolve_base(other_ref)
         if fast(other):
             return True, None, evidence

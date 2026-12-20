@@ -687,3 +687,39 @@ class TestFinalizeStaleRefLock(PRWorkflowSetup):
         _git("push", "-q", "--force", "origin", f"{local_feature_sha}:refs/heads/{feature}", cwd=wt_path)
         assert finalize.validate_and_finalize(wid, detach_config, force_open_pr=True) is True
         assert tracking.load_record(cfg.tracking_dir() / f"{wid}.yaml").status == "finalized"
+
+    def test_finalize_detach_mode_blocks_post_publication_commit_on_live_worktree_branch(
+        self, published_pr_repo: _PRRepoFixture, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from dataclasses import replace
+
+        config, wid, wt_path, _remote_dir = published_pr_repo
+        anchor = Path(config.default_repo.anchor)
+        repo = config.default_repo
+        detach_repo = replace(repo, pr=replace(repo.pr, strategy="detach"))
+        detach_config = replace(config, repos={config.repo_name: detach_repo})
+
+        # Under snapshot head_scheme, feature/<slug> stays at the last published snapshot while
+        # live worktree/<id> receives a new unpushed commit.
+        _git("fetch", "-q", "origin", cwd=anchor)
+        (wt_path / "post_pub.txt").write_text("unpushed live commit\n", encoding="utf-8")
+        _git("add", "post_pub.txt", cwd=wt_path)
+        _git("commit", "-q", "-m", "post-publication commit on live worktree", cwd=wt_path)
+
+        # Lock origin/master and force a lock error so ref-lock fallback runs in detach mode.
+        _create_stale_ref_lock(anchor, "origin", "master", age_seconds=300)
+        monkeypatch.setattr(
+            git_ops, "fetch",
+            lambda *_a, **_k: (_ for _ in ()).throw(
+                git_ops.GitError(
+                    ["git", "fetch", "origin"], 1,
+                    f"error: cannot lock ref 'refs/remotes/origin/master': Unable to create "
+                    f"'{_anchor_git_common_dir(anchor) / 'refs' / 'remotes' / 'origin' / 'master.lock'}': File exists.",
+                )
+            ),
+        )
+        monkeypatch.setattr(finalize, "_has_live_session", lambda _rec: True)
+
+        assert finalize.validate_and_finalize(wid, detach_config, force_open_pr=True) is False
+        assert tracking.load_record(cfg.tracking_dir() / f"{wid}.yaml").status != "finalized"
+        assert (wt_path / "post_pub.txt").exists()
