@@ -1,0 +1,9 @@
+{
+  "comment": "Skip unchanged plugin payload updates in payload_refresh using proven refreshed catalog versions",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
