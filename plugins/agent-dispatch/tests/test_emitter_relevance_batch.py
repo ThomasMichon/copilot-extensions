@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -14,8 +15,86 @@ from agent_dispatch.queue import Status
 from tests.test_emitter_relevance import _reconcile, _retain, _runner, spec as spec
 from tests.test_pool_catalog_transport import _headers
 from tests.test_task_relevance_effective_scope import venue as venue
-from tests.test_task_relevance_registration import q as q
+from tests.test_task_relevance_registration import emitted, q as q
 from tests.test_task_relevance_transport import api as api, transport
+
+
+def test_source_pages_reach_suspended_task_outside_receipt_window(q, api, spec):
+    repo = "example/project"
+    spec["relevance"].update(task_repo=repo, batch_size=1)
+    spec["evaluator_ref"] = "object-verifier"
+    q.register_registration("emitter", spec, reg_id="source-a", machine="host-a")
+    old = _retain(q, spec, repo=repo, evaluator_ref="object-verifier", dedup_key="old-episode")
+    q.claim_one("worker-a", task_id=old.id)
+    q.start(old.id, "worker-a")
+    q.suspend(old.id, "worker-a", reason="idle_turn", cooldown_seconds=None)
+    new = emitted(q, repo=repo, evaluator_ref="object-verifier")
+    emitter._append_receipts(spec["id"], [
+        {"id": new.id, "dedup_key": "new-episode"},
+        {"id": new.id, "dedup_key": "new-episode"},
+    ], max_receipts=2)
+    assert {row["task_id"] for row in emitter.read_receipts(spec["id"])["receipts"]} == {new.id}
+
+    held = emitted(q, repo=repo, evaluator_ref="object-verifier")
+    q.set_hold(held.id, reason="maintenance", actor="operator")
+    foreign = emitted(q, repo="example/foreign", evaluator_ref="object-verifier")
+    wrong_evaluator = emitted(q, repo=repo, evaluator_ref="foreign-verifier")
+    terminal = emitted(q, repo=repo, evaluator_ref="object-verifier")
+    q.abandon(terminal.id, permitted=True, reason="fixture")
+    checked = []
+
+    def run(_command, **kwargs):
+        body = json.loads(kwargs["input"])
+        assert body["version"] == 2
+        [entry] = body["tasks"]
+        assert set(entry) == {"snapshot"}
+        task_id = entry["snapshot"]["task_id"]
+        if task_id == old.id:
+            assert entry["snapshot"]["dedup_key"] == "old-episode"
+        checked.append(task_id)
+        return SimpleNamespace(returncode=0, stdout=json.dumps({
+            "version": 1, "observations": [{
+                "task_id": task_id, "verdict": "obsolete",
+                "reason": "Backing object is closed", "observation_ref": "provider:closed",
+            }],
+        }))
+
+    for _ in range(5):
+        with DispatchClient(
+            "http://testserver", token="data", control_token="control",
+            transport=transport(api, []),
+        ) as client:
+            assert _reconcile(client, spec, run)["errors"] == []
+    assert checked == sorted([old.id, new.id])
+    assert len(q.steer_log(old.id)) == 1
+    assert q.get(new.id).status == Status.ABANDONED
+    assert q.get(held.id).hold_reason == "maintenance"
+    assert q.get(foreign.id).status == q.get(wrong_evaluator.id).status == Status.QUEUED
+
+
+def test_source_pages_refuse_a_receiver_without_the_capability(q, api, spec):
+    spec["relevance"]["task_repo"] = "example/project"
+    q.register_registration("emitter", spec, reg_id="source-a", machine="host-a")
+    task = _retain(q, spec, repo="example/project")
+    delegate = transport(api, [])
+
+    def send(request):
+        assert request.url.path == "/health"
+        response = delegate.handle_request(request)
+        value = json.loads(response.content)
+        value["task_relevance"].pop("source_candidate_pages")
+        return httpx.Response(200, json=value)
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("version-2 source command ran without candidate-page capability")
+
+    with DispatchClient(
+        "http://testserver", token="data", control_token="control",
+        transport=httpx.MockTransport(send),
+    ) as client:
+        result = _reconcile(client, spec, forbidden)
+    assert result["errors"] and not result["accepted"]
+    assert q.get(task.id).status == Status.QUEUED
 
 
 def test_batch_discovers_twice_outside_queue_writer_and_admits_each_task(q, api, spec, monkeypatch):

@@ -24,7 +24,10 @@ class RelevanceClientMixin:
         _control_headers: Callable[[], dict[str, str]]
         health: Callable[[], dict]
 
-    def _require_relevance(self, *, effective_scope: bool = False, bounded_batch: bool = False) -> None:
+    def _require_relevance(
+        self, *, effective_scope: bool = False, bounded_batch: bool = False,
+        source_candidate_pages: bool = False,
+    ) -> None:
         health = self.health()
         contract = health.get("task_relevance") if isinstance(health, dict) else None
         scope = RELEVANCE_EFFECTIVE_SCOPE if effective_scope else RELEVANCE_SCOPE
@@ -37,6 +40,7 @@ class RelevanceClientMixin:
             or scope not in contract["registration_scopes"]
             or contract.get("control_authority_configured") is not True
             or (bounded_batch and contract.get("bounded_batches") is not True)
+            or (source_candidate_pages and contract.get("source_candidate_pages") is not True)
         ):
             raise DispatchUpgradeRequired(
                 f"running coordinator lacks control-authorized relevance scope {scope}; "
@@ -81,6 +85,26 @@ class RelevanceClientMixin:
             headers=self._control_headers(),
         ))
         return self._batch_items(result, dict.fromkeys(task_ids))
+
+    def relevance_candidate_ids(
+        self, *, registration_id: str, after: str, limit: int,
+    ) -> list[str]:
+        self._require_relevance(
+            effective_scope=True, bounded_batch=True, source_candidate_pages=True,
+        )
+        result = self._relevance_result(self._http.get(
+            f"{RELEVANCE_PATH}/candidates",
+            params={"registration_id": registration_id, "after": after, "limit": limit},
+            headers=self._control_headers(),
+        ))
+        ids = result.get("task_ids")
+        if (
+            not isinstance(ids, list) or len(ids) > limit
+            or any(not isinstance(item, str) or item <= after for item in ids)
+            or ids != sorted(set(ids))
+        ):
+            raise DispatchUpgradeRequired("invalid relevance source candidate page")
+        return ids
 
     def report_task_relevance_batch(self, reports: list[dict]) -> dict[str, dict]:
         """One original send; a partial/unknown response needs per-request recovery."""
