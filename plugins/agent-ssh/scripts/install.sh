@@ -113,7 +113,7 @@ _install_agent_ssh_package() {
         _fail 'Cannot locate agent-procutil library'
         return 1
     }
-    dropin_registry_dir="$(_resolve_vendored_lib dropin-registry)" || {
+    dropin_registry_dir="$(_resolve_dropin_registry)" || {
         _fail 'Cannot locate dropin-registry library'
         return 1
     }

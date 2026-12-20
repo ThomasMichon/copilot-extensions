@@ -1412,7 +1412,7 @@ if (-not $machineTransportDir) {
     Write-Fail 'Cannot locate machine-transport library'
     exit 1
 }
-$dropinRegistryDir = Resolve-VendoredLib -LibName 'dropin-registry'
+$dropinRegistryDir = Resolve-DropinRegistry
 if (-not $dropinRegistryDir) {
     Write-Fail 'Cannot locate dropin-registry library'
     exit 1

@@ -225,6 +225,7 @@ def test_shell_canonical_install_includes_vendored_dependencies(tmp_path: Path, 
     (plugin / "libs" / "agent-procutil").mkdir(parents=True)
     (plugin / "libs" / "agent-procutil" / "pyproject.toml").write_text("", encoding="utf-8")
     (plugin / "libs" / "dropin-registry").mkdir(parents=True)
+    (plugin / "libs" / "dropin-registry" / "pyproject.toml").write_text("", encoding="utf-8")
     (plugin / "libs" / "ssh-manager").mkdir(parents=True)
     (plugin / "libs" / "ssh-manager" / "pyproject.toml").write_text("", encoding="utf-8")
     (plugin / "libs" / "venue-copilot").mkdir(parents=True)
@@ -258,6 +259,7 @@ def test_shell_canonical_install_includes_vendored_dependencies(tmp_path: Path, 
                 resolve_vendored_lib,
                 "_resolve_ssh_manager() { _resolve_vendored_lib ssh-manager; }",
                 "_resolve_agent_procutil() { _resolve_vendored_lib agent-procutil; }",
+                "_resolve_dropin_registry() { _resolve_vendored_lib dropin-registry; }",
                 "_resolve_venue_copilot() { _resolve_vendored_lib venue-copilot; }",
                 "_resolve_zdd() { _resolve_vendored_lib zdd; }",
                 "_resolve_remote_login_shell() { _resolve_vendored_lib remote-login-shell; }",
@@ -331,7 +333,9 @@ def test_shell_canonical_install_resolves_sources_when_local_copy_absent(tmp_pat
     repo_root = tmp_path / "repo"
     plugin = repo_root / "plugins" / "agent-ssh"
     plugin.mkdir(parents=True)
-    (plugin / "libs" / "dropin-registry").mkdir(parents=True)
+    canonical_dropin_registry = repo_root / "libs" / "dropin-registry"
+    canonical_dropin_registry.mkdir(parents=True)
+    (canonical_dropin_registry / "pyproject.toml").write_text("", encoding="utf-8")
     canonical_ssh_manager = repo_root / "libs" / "ssh-manager"
     canonical_ssh_manager.mkdir(parents=True)
     (canonical_ssh_manager / "pyproject.toml").write_text("", encoding="utf-8")
@@ -376,6 +380,7 @@ def test_shell_canonical_install_resolves_sources_when_local_copy_absent(tmp_pat
                 resolve_vendored_lib,
                 "_resolve_ssh_manager() { _resolve_vendored_lib ssh-manager; }",
                 "_resolve_agent_procutil() { _resolve_vendored_lib agent-procutil; }",
+                "_resolve_dropin_registry() { _resolve_vendored_lib dropin-registry; }",
                 "_resolve_venue_copilot() { _resolve_vendored_lib venue-copilot; }",
                 "_resolve_zdd() { _resolve_vendored_lib zdd; }",
                 "_resolve_remote_login_shell() { _resolve_vendored_lib remote-login-shell; }",
@@ -412,6 +417,7 @@ def test_shell_canonical_install_resolves_sources_when_local_copy_absent(tmp_pat
     fallback_args = marker.read_text(encoding="ascii")
     assert str(canonical_ssh_manager.resolve()) in fallback_args
     assert str(canonical_agent_procutil.resolve()) in fallback_args
+    assert str(canonical_dropin_registry.resolve()) in fallback_args
     assert str(canonical_venue_copilot.resolve()) in fallback_args
     assert str(canonical_zdd.resolve()) in fallback_args
     assert str(canonical_remote_login_shell.resolve()) in fallback_args
