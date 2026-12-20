@@ -189,11 +189,16 @@ def parse_remote_slug_and_protocol(
     host = ""
     path_part = ""
     scheme = "https"
+    parsed_port: int | None = None
     if "://" in raw:
         parsed = urlsplit(raw)
-        scheme = parsed.scheme or "https"
+        scheme = (parsed.scheme or "https").lower()
         host = (parsed.hostname or "").lower()
-        port = f":{parsed.port}" if parsed.port else ""
+        try:
+            parsed_port = parsed.port
+        except ValueError:
+            return None, None, ""
+        port = f":{parsed_port}" if parsed_port else ""
         host_with_port = f"{host}{port}"
         path_part = parsed.path.lstrip("/")
     elif ":" in raw and "@" in raw.split(":", 1)[0]:
@@ -212,23 +217,34 @@ def parse_remote_slug_and_protocol(
     # Azure DevOps: https://dev.azure.com/{org}/{project}/_git/{repo}
     # or https://{org}.visualstudio.com/{project}/_git/{repo}
     # or git@ssh.dev.azure.com:v3/{org}/{project}/{repo}
+    from .repository_contract import canonical_ado_org
+
     if host == "dev.azure.com" and "_git" in segments:
+        if scheme != "https" or parsed_port not in (None, 443):
+            return None, None, ""
         git_idx = segments.index("_git")
         if git_idx >= 2 and git_idx + 1 < len(segments):
             org = segments[0]
-            project = segments[git_idx - 1]
-            repo_name = segments[git_idx + 1]
-            return f"{project}/{repo_name}", "azure-devops", f"https://dev.azure.com/{org}"
+            if canonical_ado_org(f"https://dev.azure.com/{org}") is not None:
+                project = segments[git_idx - 1]
+                repo_name = segments[git_idx + 1]
+                return f"{project}/{repo_name}", "azure-devops", f"https://dev.azure.com/{org}"
+        return None, None, ""
     if host == "ssh.dev.azure.com" and len(segments) >= 4 and segments[0] == "v3":
         org, project, repo_name = segments[1], segments[2], segments[3]
-        return f"{project}/{repo_name}", "azure-devops", f"https://dev.azure.com/{org}"
+        if canonical_ado_org(f"https://dev.azure.com/{org}") is not None:
+            return f"{project}/{repo_name}", "azure-devops", f"https://dev.azure.com/{org}"
+        return None, None, ""
     if host.endswith(".visualstudio.com") and "_git" in segments:
+        if scheme != "https" or parsed_port not in (None, 443):
+            return None, None, ""
+        ado_org = canonical_ado_org(f"https://{host}")
         git_idx = segments.index("_git")
-        if git_idx + 1 < len(segments):
-            org = host.split(".", 1)[0]
+        if ado_org is not None and git_idx + 1 < len(segments):
             project = segments[git_idx - 1] if git_idx >= 1 else segments[git_idx + 1]
             repo_name = segments[git_idx + 1]
-            return f"{project}/{repo_name}", "azure-devops", f"https://dev.azure.com/{org}"
+            return f"{project}/{repo_name}", "azure-devops", f"https://dev.azure.com/{ado_org}"
+        return None, None, ""
 
     if len(segments) >= 2:
         slug = f"{segments[-2]}/{segments[-1]}"

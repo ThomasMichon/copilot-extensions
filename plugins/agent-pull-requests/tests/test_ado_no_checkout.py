@@ -1425,4 +1425,38 @@ def test_github_to_ghe_isolation_project_anchor_dedup_and_cleared_api_base_match
     assert cfg_gt_switch.token_env == ""
     assert cfg_gt_switch.token_command == ""
 
+    # 9. Invalid ADO remote authorities (multi-label visualstudio.com, non-HTTPS, non-443 port)
+    #    must never be coerced into a trusted https://dev.azure.com/<org> registration.
+    from agent_pull_requests.repo_config import parse_remote_slug_and_protocol
+
+    for bad_remote in (
+        "https://evil.sub.visualstudio.com/ExampleProj/_git/example-app",
+        "http://contoso.visualstudio.com/ExampleProj/_git/example-app",
+        "https://contoso.visualstudio.com:8443/ExampleProj/_git/example-app",
+        "https://dev.azure.com:8443/contoso/ExampleProj/_git/example-app",
+        "http://dev.azure.com/contoso/ExampleProj/_git/example-app",
+    ):
+        assert parse_remote_slug_and_protocol(bad_remote) == (None, None, "")
+    (wt_home / "repos.yaml").write_text(
+        yaml.safe_dump({
+            "repos": {
+                "evil-ado": {
+                    "remote": "https://evil.sub.visualstudio.com/ExampleProj/_git/example-app",
+                },
+            },
+        }),
+        encoding="utf-8",
+    )
+    cfg_evil = resolve_repo_config(
+        "ExampleProj/example-app",
+        project="evil-ado",
+        protocol="azure-devops",
+        api_base="https://dev.azure.com/evil",
+        cwd=empty_cwd,
+        home=home,
+        worktrees_home=wt_home,
+    )
+    assert cfg_evil.project == ""
+    assert cfg_evil.source == "inferred"
+
 
