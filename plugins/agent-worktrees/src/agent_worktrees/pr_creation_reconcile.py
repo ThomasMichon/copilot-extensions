@@ -109,7 +109,10 @@ def _result(base: dict[str, Any], pr: tracking.PRRecord, *, already: bool) -> di
 def _clean_head(cwd: str) -> str:
     if not cwd or not Path(cwd).is_dir():
         raise ValueError("Owning worktree checkout is absent; verify source before reconciling.")
-    status = _git(cwd, "status", "--porcelain", "--untracked-files=normal", check=False)
+    status = _git(
+        cwd, "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none",
+        check=False,
+    )
     if status.returncode != 0:
         raise ValueError("Cannot verify clean worktree status; reconciliation refused.")
     if status.stdout.strip():
@@ -119,6 +122,24 @@ def _clean_head(cwd: str) -> str:
     if head.returncode != 0 or not _is_hex_sha(sha):
         raise ValueError("Cannot read worktree HEAD commit; reconciliation refused.")
     return sha
+
+
+def _live_upstream_commit(remote: str, upstream_ref: str, cwd: str) -> tuple[str | None, bool]:
+    """Return ``(verified_live_sha, stale)`` for a remote-tracking upstream ref."""
+    prefix = f"refs/remotes/{remote}/"
+    if not upstream_ref.startswith(prefix):
+        return None, False
+    branch = upstream_ref[len(prefix):]
+    if not branch:
+        return None, False
+    live_tip = pr_publish._tip(remote, branch, cwd)
+    if not live_tip or not _is_hex_sha(live_tip.lower()):
+        return None, False
+    live_sha = live_tip.lower()
+    local = _git(cwd, "rev-parse", "--verify", f"{upstream_ref}^{{commit}}", check=False)
+    if local.returncode != 0 or str(local.stdout).strip().lower() != live_sha:
+        return None, True
+    return live_sha, False
 
 
 @repository_identity_scope()
@@ -132,15 +153,27 @@ def _verify_clean_and_landed(record: tracking.WorktreeRecord, config: cfg.Config
         if pr_base and pr_base not in candidates:
             candidates.append(pr_base)
         checked = False
+        saw_stale = False
         for upstream in candidates:
-            if not upstream or not git_ops.ref_exists(upstream, cwd=cwd):
+            if not upstream:
+                continue
+            live_sha, stale = _live_upstream_commit(repo.remote, upstream, cwd)
+            if stale:
+                saw_stale = True
+                continue
+            if not live_sha:
                 continue
             checked = True
-            verdict = finalize_ref.landing(head_sha, upstream, cwd)
+            verdict = finalize_ref.landing(head_sha, live_sha, cwd)
             if verdict.ancestor is not None and verdict.landed:
                 return head_sha, upstream
+    if saw_stale and not checked:
+        raise ValueError(
+            "Upstream tracking ref is stale relative to the live remote head; "
+            "fetch upstream before reconciling."
+        )
     if not checked:
-        raise ValueError("Cannot verify upstream default branch ref; reconciliation refused.")
+        raise ValueError("Cannot verify live upstream default branch head; reconciliation refused.")
     raise ValueError(
         "Worktree source is not yet landed on upstream; land or sync source before reconciling."
     )

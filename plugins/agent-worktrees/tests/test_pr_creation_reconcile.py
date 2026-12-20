@@ -505,3 +505,44 @@ def test_provider_reads_share_acquisition_deadline_and_refuse_on_slow_provider(
     slow_res = run_reconcile(publishing_reservation)
     assert slow_res["success"] is False
     assert "timed out" in slow_res["error"] or "failed" in slow_res["error"]
+
+
+def test_status_probe_overrides_submodule_ignore_settings(
+    publishing_reservation: _Fixture, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen_args: list[tuple[str, ...]] = []
+    real_git = reconcile._git
+
+    def spy_git(cwd: str, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+        seen_args.append(args)
+        return real_git(cwd, *args, check=check)
+
+    monkeypatch.setattr(reconcile, "_git", spy_git)
+    res = run_reconcile(publishing_reservation, confirm=False, dry_run=True)
+    assert res["success"] is True and res["would_reconcile"] is True
+    status_calls = [args for args in seen_args if args and args[0] == "status"]
+    assert status_calls
+    assert all(
+        "--untracked-files=normal" in args and "--ignore-submodules=none" in args
+        for args in status_calls
+    )
+
+
+def test_refuses_when_upstream_rewritten_leaving_stale_tracking_ref(
+    publishing_reservation: _Fixture,
+) -> None:
+    config, _wid, wt, remote, path, _record, _provider = publishing_reservation
+    default_branch = config.default_repo.default_branch
+    parent_sha = git_ops.git("rev-parse", "HEAD~1", cwd=str(wt)).stdout.strip()
+    # Rewrite the bare remote default branch backward WITHOUT updating local refs/remotes/origin/*.
+    git_ops.git("--git-dir", str(remote), "update-ref", f"refs/heads/{default_branch}", parent_sha)
+    before = path.read_bytes()
+
+    preview = run_reconcile(publishing_reservation, confirm=False, dry_run=True)
+    assert preview["success"] is False
+    assert "stale relative to the live remote head" in preview["error"]
+
+    confirmed = run_reconcile(publishing_reservation, confirm=True, dry_run=False)
+    assert confirmed["success"] is False
+    assert "stale relative to the live remote head" in confirmed["error"]
+    assert path.read_bytes() == before
