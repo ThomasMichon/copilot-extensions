@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import importlib.util
 import inspect
@@ -505,12 +505,14 @@ class SupervisorStartupPlan:
     argv: tuple[str, ...] = ()
     profile: Path | None = None
     profile_generation: str | None = None
+    profile_values: dict[str, str] | None = None
 
 
 @dataclass(frozen=True)
 class ClassicStartupPlan:
     root: Path
     profiles: tuple[tuple[Path, list[str], str], ...]
+    profile_environments: dict[Path, dict[str, str]] = field(default_factory=dict)
 
 
 _UNPLANNED = object()
@@ -570,12 +572,13 @@ def supervisor_plan(
         if profiles.is_dir():
             paths += sorted(path for path in profiles.iterdir() if path.suffix == ".env")
         selected = []
+        selected_envs: dict[Path, dict[str, str]] = {}
         for path in paths:
             try:
                 content = path.read_bytes()
             except FileNotFoundError:
                 continue
-            values = _parse_env_file(path, strict=True)
+            values = _parse_env_file(path, strict=True, content=content)
             explicit_master = values.get("AGENT_DISPATCH_SUPERVISE_MODE", "").strip().lower() == "serve"
             if not explicit_master and not any(re.split(
                 r"[\s,]+", values.get("AGENT_DISPATCH_SUPERVISE_LABELS", "").strip(),
@@ -596,7 +599,8 @@ def supervisor_plan(
             if path.read_bytes() != content:
                 raise RuntimeError("classic supervisor profile changed during preflight")
             selected.append((path, arguments, hashlib.sha256(content).hexdigest()))
-        return ClassicStartupPlan(root, tuple(selected))
+            selected_envs[path] = values
+        return ClassicStartupPlan(root, tuple(selected), selected_envs)
     if mode == "legacy":
         modern_declarations()
         return None
@@ -635,6 +639,7 @@ def supervisor_plan(
         profile_generation = hashlib.sha256(primary_content).hexdigest()
     return SupervisorStartupPlan(
         root, args, machine, env, scope, tuple(argv), profile_path, profile_generation,
+        dict(environment) if primary_content is not None else None,
     )
 
 
@@ -644,19 +649,19 @@ _SUPERVISOR_CANDIDATE_REDISCOVERY_S = 5.0
 
 def ensure_supervisor(
     root: Path, *, plan: object = _UNPLANNED, pending_on_timeout: bool = False,
+    base_environment: dict[str, str] | None = None,
+    service_environment: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Reconcile only captured, local supervisor intent through the existing owner."""
     from .companion import process_start_token
     from .config import run_dir
+    from .install_paths import capture_supervisor_environment, temporary_environment
     from .single_instance import is_locked, lock_path_for, read_holder_pid
     from .supervisor_status_io import (
         completed_cycle_ready, first_cycle_pending, read_status, runtime_status_path,
     )
     from .supervisor_source import (
-        effective_settings,
-        read_prepared,
-        spawn_candidate,
-        unconfirmed_readiness_detail,
+        effective_settings, read_prepared, spawn_candidate, unconfirmed_readiness_detail,
     )
     from .client_authority import supervisor_authority_target, target_cli_args
 
@@ -675,18 +680,22 @@ def ensure_supervisor(
         )
         count = 0
         pending = False
+        env_base = dict(os.environ if base_environment is None else base_environment)
         for profile, arguments, profile_generation in plan.profiles:
             name = None if profile == root / "supervisor.env" else profile.stem
             if windows_policy(root, supervisor_profile=name)["start_supervisor"]:
-                if supports_pending_on_timeout:
-                    readiness = ensure(
-                        root, profile, arguments, generation=profile_generation,
-                        pending_on_timeout=True,
+                profile_env = (
+                    capture_supervisor_environment(
+                        root, profile_values=plan.profile_environments.get(profile),
+                        profile_name=profile.name, base=env_base, service_env=service_environment,
                     )
-                else:
-                    readiness = ensure(
-                        root, profile, arguments, generation=profile_generation,
-                    )
+                    if base_environment is not None or profile in plan.profile_environments else None
+                )
+                with temporary_environment(profile_env):
+                    kwargs: dict[str, Any] = {"generation": profile_generation}
+                    if supports_pending_on_timeout:
+                        kwargs["pending_on_timeout"] = True
+                    readiness = ensure(root, profile, arguments, **kwargs)
                 if readiness.get("status") == "first-cycle-pending":
                     if not pending_on_timeout:
                         raise RuntimeError(
@@ -917,7 +926,9 @@ exit $LASTEXITCODE
 
 
 def command(args: argparse.Namespace) -> int:
-    from .install_paths import capture_service_environment, capture_supervisor_environment
+    from .install_paths import (
+        capture_service_environment, capture_supervisor_environment, temporary_environment,
+    )
     from .installation_policy import windows_policy
 
     # A footprint switch defers supervisors until it commits: they start autonomous
@@ -931,45 +942,52 @@ def command(args: argparse.Namespace) -> int:
     supervise = policy["start_supervisor"] and not deferred
     previous = dict(os.environ)
     captured = capture_service_environment(root)
-    supervisor_env = capture_supervisor_environment(root, base=previous) if supervise else previous
-    try:
-        os.environ.clear()
-        os.environ.update(supervisor_env)
-        plan = None
-        if supervise:
+    base_supervisor_env = capture_supervisor_environment(root, base=previous, service_env=captured)
+    plan: SupervisorStartupPlan | ClassicStartupPlan | None = None
+    supervisor_env = base_supervisor_env
+    if supervise:
+        with temporary_environment(base_supervisor_env):
             shared_activation = None
             try:
                 from ._registrar_plugin_cache import reconcile_stale_dropins_with_activation
-
                 _reconciled, shared_activation = reconcile_stale_dropins_with_activation()
             except OSError:
                 pass
-            primary_enabled = policy["primary_start_supervisor"]
             plan_kwargs: dict[str, Any] = (
                 {"activation_report": shared_activation} if shared_activation is not None else {}
             )
             plan = (
                 supervisor_plan(root, **plan_kwargs)
-                if primary_enabled
+                if policy["primary_start_supervisor"]
                 else supervisor_plan(root, profiles_only=True, **plan_kwargs)
             )
-        result = 0
-        if policy["start_coordinator"]:
-            from .coordinator_cli import _cmd_cutover
-
-            os.environ.clear()
-            os.environ.update(captured)
+            if isinstance(plan, SupervisorStartupPlan):
+                supervisor_env = capture_supervisor_environment(
+                    root, profile_values=plan.profile_values, base=previous, service_env=captured,
+                )
+            elif isinstance(plan, ClassicStartupPlan):
+                for profile, _, _ in plan.profiles:
+                    capture_supervisor_environment(
+                        root, profile_values=plan.profile_environments.get(profile),
+                        profile_name=profile.name, base=previous, service_env=captured,
+                    )
+    result = 0
+    if policy["start_coordinator"]:
+        from .coordinator_cli import _cmd_cutover
+        with temporary_environment(captured):
             result = _cmd_cutover(
                 argparse.Namespace(json=True, health_timeout=60.0, drain_timeout=60.0, force=False, recover=False),
                 source_replacement=True, source_environment=captured,
             )
-        if result != 0:
-            return result
-        if supervise:
-            os.environ.clear()
-            os.environ.update(supervisor_env)
-            ensure_supervisor(root, plan=plan, pending_on_timeout=True)
-        return 0
-    finally:
-        os.environ.clear()
-        os.environ.update(previous)
+    if result != 0:
+        return result
+    if supervise:
+        with temporary_environment(supervisor_env):
+            if isinstance(plan, ClassicStartupPlan):
+                ensure_supervisor(
+                    root, plan=plan, pending_on_timeout=True,
+                    base_environment=previous, service_environment=captured,
+                )
+            else:
+                ensure_supervisor(root, plan=plan, pending_on_timeout=True)
+    return 0

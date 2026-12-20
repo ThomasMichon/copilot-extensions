@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 import hashlib
 import os
 import re
@@ -257,27 +258,65 @@ def capture_service_environment(root: Path) -> dict[str, str]:
     return _validate_captured_root_pins(original, effective, root, source_name="service.env")
 
 
+_COORDINATOR_SHARED_KEYS = ("AGENT_DISPATCH_TOKEN", "AGENT_DISPATCH_DB")
+
+
+def _set_env_key(env: dict[str, str], key: str, value: str) -> None:
+    if os.name == "nt":
+        upper = key.upper()
+        for existing in [name for name in env if name.upper() == upper]:
+            del env[existing]
+        env[upper] = value
+    else:
+        env[key] = value
+
+
+def _get_env_key(env: dict[str, str], key: str) -> str | None:
+    if os.name == "nt":
+        upper = key.upper()
+        for existing, value in env.items():
+            if existing.upper() == upper:
+                return value
+        return None
+    return env.get(key)
+
+
+@contextmanager
+def temporary_environment(env: dict[str, str] | None) -> Iterator[None]:
+    if env is None:
+        yield
+        return
+    saved = dict(os.environ)
+    try:
+        os.environ.clear()
+        os.environ.update(env)
+        yield
+    finally:
+        os.environ.clear()
+        os.environ.update(saved)
+
+
 def capture_supervisor_environment(
-    root: Path, profile: Path | None = None, *, base: dict[str, str] | None = None,
+    root: Path,
+    *,
+    profile_values: dict[str, str] | None = None,
+    profile_name: str = "supervisor.env",
+    base: dict[str, str] | None = None,
+    service_env: dict[str, str] | None = None,
 ) -> dict[str, str]:
-    """Build supervisor environment from ``supervisor.env`` (or a classic profile), never ``service.env``."""
+    """Build supervisor env from clean base + shared client pins + captured profile values."""
     original = dict(os.environ if base is None else base)
     effective = dict(original)
-    key = "AGENT_DISPATCH_REGISTRAR_DIR"
-    if os.name == "nt":
-        effective = {name: value for name, value in effective.items() if name.upper() != key}
-    effective[key] = str(root.expanduser().absolute() / "registrar")
-    env_file = root / "supervisor.env" if profile is None else profile
-    try:
-        env_file.lstat()
-    except FileNotFoundError:
-        pass
-    else:
-        from .registrar_discovery import _parse_env_file
-
-        for k, value in _parse_env_file(env_file, strict=True).items():
-            effective[k.upper() if os.name == "nt" else k] = _expand_service_env_value(value, effective)
-    return _validate_captured_root_pins(original, effective, root, source_name=env_file.name)
+    if service_env is not None:
+        for shared_key in _COORDINATOR_SHARED_KEYS:
+            value = _get_env_key(service_env, shared_key)
+            if value is not None:
+                _set_env_key(effective, shared_key, value)
+    _set_env_key(effective, "AGENT_DISPATCH_REGISTRAR_DIR", str(root.expanduser().absolute() / "registrar"))
+    if profile_values is not None:
+        for k, value in profile_values.items():
+            _set_env_key(effective, k, _expand_service_env_value(value, effective))
+    return _validate_captured_root_pins(original, effective, root, source_name=profile_name)
 
 
 def coordinator_config_identity(
@@ -286,9 +325,27 @@ def coordinator_config_identity(
     load_config_fn: Callable[[], Any],
     config_identity_fn: Callable[..., str],
 ) -> str:
-    """Compute coordinator config identity using ``service.env`` without leaking it into the caller."""
+    """Compute coordinator config identity from ``service.env`` without supervisor-only leakage."""
+    from .registrar_discovery import _parse_env_file
+
     previous = dict(os.environ)
-    captured = capture_service_environment(root)
+    clean_base = dict(previous)
+    primary = root / "supervisor.env"
+    service = root / "service.env"
+    if primary.is_file():
+        sup_keys = {k.upper() if os.name == "nt" else k for k in _parse_env_file(primary, strict=False)}
+        svc_keys = (
+            {k.upper() if os.name == "nt" else k for k in _parse_env_file(service, strict=False)}
+            if service.is_file() else set()
+        )
+        for key in sup_keys - svc_keys:
+            if os.name == "nt":
+                for existing in [name for name in clean_base if name.upper() == key]:
+                    del clean_base[existing]
+            else:
+                clean_base.pop(key, None)
+    captured = coordinator_service_environment(clean_base, root, strict=True)
+    captured = _validate_captured_root_pins(clean_base, captured, root, source_name="service.env")
     try:
         os.environ.clear()
         os.environ.update(captured)

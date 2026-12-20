@@ -553,6 +553,8 @@ def test_source_start_isolates_supervisor_from_coordinator_service_env(
 
     (tmp_path / "service.env").write_text(
         "AGENT_DISPATCH_HOST=127.0.0.1\n"
+        "AGENT_DISPATCH_TOKEN=shared-bearer\n"
+        f"AGENT_DISPATCH_DB={tmp_path / 'custom.db'}\n"
         "AGENT_DISPATCH_FEDERATION_ROLE=standby\n"
         "AGENT_DISPATCH_SHARED_URL=https://hub.example/agent-dispatch\n"
         "AGENT_DISPATCH_POOL_PUBLICATION=1\n",
@@ -581,6 +583,8 @@ def test_source_start_isolates_supervisor_from_coordinator_service_env(
             "shared_url": os.environ.get("AGENT_DISPATCH_SHARED_URL"),
             "fed_role": os.environ.get("AGENT_DISPATCH_FEDERATION_ROLE"),
             "pool_pub": os.environ.get("AGENT_DISPATCH_POOL_PUBLICATION"),
+            "token": os.environ.get("AGENT_DISPATCH_TOKEN"),
+            "db": os.environ.get("AGENT_DISPATCH_DB"),
             "core_v2": os.environ.get("AGENT_DISPATCH_CORE_V2"),
             "webhook_cmd": os.environ.get("AGENT_DISPATCH_WEBHOOK_GITHUB_SECRET_COMMAND"),
         }
@@ -599,22 +603,57 @@ def test_source_start_isolates_supervisor_from_coordinator_service_env(
         "shared_url": None,
         "fed_role": None,
         "pool_pub": None,
+        "token": "shared-bearer",
+        "db": str(tmp_path / "custom.db"),
         "core_v2": "1",
         "webhook_cmd": "echo hook-secret",
     }
 
 
-def test_coordinator_config_identity_reads_service_env_without_leaking(
+def test_disabled_primary_classic_profiles_use_own_env(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from agent_dispatch import coordinator_cli, installation_policy, source_start, supervisor_lane_status
+
+    _sources(monkeypatch)
+    monkeypatch.setattr(source_start, "require_selected_source", lambda: tmp_path)
+    monkeypatch.setattr(installation_policy, "windows_policy", lambda *_, **__: {
+        "windows_scheduled_task": "preserve", "start_coordinator": True,
+        "start_supervisor": True, "primary_start_supervisor": False,
+    })
+    monkeypatch.delenv("AGENT_DISPATCH_CORE_V2", raising=False)
+    monkeypatch.delenv("AGENT_DISPATCH_TOKEN", raising=False)
+    (tmp_path / "service.env").write_text("AGENT_DISPATCH_TOKEN=svc-tok\n", encoding="utf-8")
+    (tmp_path / "supervisor.env").write_text(
+        "AGENT_DISPATCH_SUPERVISE_LABELS=primary\nAGENT_DISPATCH_CORE_V2=0\n", encoding="utf-8",
+    )
+    profiles = tmp_path / "supervisors"
+    profiles.mkdir()
+    (profiles / "child.env").write_text(
+        "AGENT_DISPATCH_SUPERVISE_LABELS=child\nAGENT_DISPATCH_CORE_V2=1\n", encoding="utf-8",
+    )
+    seen: list[tuple[str, str | None, str | None]] = []
+    monkeypatch.setattr(coordinator_cli, "_cmd_cutover", lambda *_a, **_kw: 0)
+
+    def fake_ensure(_root: Path, profile: Path, _args: list[str], **_opts: Any) -> dict[str, object]:
+        seen.append((profile.name, os.environ.get("AGENT_DISPATCH_CORE_V2"), os.environ.get("AGENT_DISPATCH_TOKEN")))
+        return {"status": "ready"}
+
+    monkeypatch.setattr(supervisor_lane_status, "ensure", fake_ensure)
+    assert source_start.command(argparse.Namespace(json=True)) == 0
+    assert seen == [("child.env", "1", "svc-tok")]
+
+
+def test_coordinator_config_identity_ignores_supervisor_only_pool_flag(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     from agent_dispatch import config, install_paths, source_start
 
-    monkeypatch.delenv("AGENT_DISPATCH_POOL_PUBLICATION", raising=False)
+    monkeypatch.setenv("AGENT_DISPATCH_POOL_PUBLICATION", "1")
     monkeypatch.delenv("AGENT_DISPATCH_SHARED_URL", raising=False)
+    (tmp_path / "supervisor.env").write_text("AGENT_DISPATCH_POOL_PUBLICATION=1\n", encoding="utf-8")
     (tmp_path / "service.env").write_text(
-        "AGENT_DISPATCH_POOL_PUBLICATION=1\n"
-        "AGENT_DISPATCH_SHARED_URL=https://hub.example/agent-dispatch\n",
-        encoding="utf-8",
+        "AGENT_DISPATCH_SHARED_URL=https://hub.example/agent-dispatch\n", encoding="utf-8",
     )
     identity = install_paths.coordinator_config_identity(
         tmp_path, load_config_fn=config.load_config, config_identity_fn=source_start.config_identity,
@@ -624,10 +663,10 @@ def test_coordinator_config_identity_reads_service_env_without_leaking(
             host=config.DEFAULT_HOST,
             port=config.DEFAULT_PORT,
             db_path=str(tmp_path / "tasks.db"),
-            pool_publication_enabled=True,
+            pool_publication_enabled=False,
         ),
         base_dir=tmp_path,
     )
     assert identity == expected
-    assert "AGENT_DISPATCH_POOL_PUBLICATION" not in os.environ
+    assert os.environ.get("AGENT_DISPATCH_POOL_PUBLICATION") == "1"
     assert "AGENT_DISPATCH_SHARED_URL" not in os.environ
