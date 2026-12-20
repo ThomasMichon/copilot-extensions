@@ -792,8 +792,12 @@ def promoted_acquisition_contexts(
     contexts: Iterable[Path | None],
     *,
     fallback_resolver: Callable[[], Path | None],
+    retired: set[Path | None] | None = None,
 ) -> Iterator[dict[Path | None, Path | None]]:
-    """Hold the shared promoted-footprint read lease and materialize acquisition contexts."""
+    """Hold the shared promoted-footprint read lease and materialize acquisition contexts.
+
+    Raw contexts whose promoted overlay this call retires are added to ``retired``.
+    """
     from contextlib import ExitStack, suppress
     from ._promoted_payload import (
         acquire_promoted_override, lease_acquisition_targets,
@@ -811,15 +815,20 @@ def promoted_acquisition_contexts(
         except Exception:
             fallback = None
         if override is None:
-            retire_targets = [c for c in unique_contexts if c is not None and c.is_dir()]
+            retire_targets: dict[Path, list[Path | None]] = {}
+            for c in unique_contexts:
+                if c is not None and c.is_dir():
+                    retire_targets.setdefault(c, []).append(c)
             if any(c is None for c in unique_contexts):
                 if fallback is not None and fallback.is_dir():
-                    retire_targets.append(fallback)
+                    retire_targets.setdefault(fallback, []).append(None)
                 with suppress(OSError):
                     if (cwd_path := Path.cwd().resolve()).is_dir():
-                        retire_targets.append(cwd_path)
-            for target_ctx in dict.fromkeys(retire_targets):
-                sync_checkout_overlay(target_ctx, override=None, ensure_trust=False)
+                        retire_targets.setdefault(cwd_path, []).append(None)
+            for target_ctx, raw_contexts in retire_targets.items():
+                outcome = sync_checkout_overlay(target_ctx, override=None, ensure_trust=False)
+                if retired is not None and outcome.get("action") == "retired":
+                    retired.update(raw_contexts)
             yield {}
             return
         target_overrides = lease_acquisition_targets(

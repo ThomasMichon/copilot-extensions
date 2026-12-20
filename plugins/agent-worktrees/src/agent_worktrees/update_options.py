@@ -5,10 +5,13 @@ from __future__ import annotations
 import argparse
 import json
 import re
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from pathlib import Path
+from typing import Any, TypeVar
 
 from . import output, update_events
+
+_T = TypeVar("_T")
 
 UPDATE_PHASES = ("payloads", "preflight", "runtimes", "anchors", "prune", "integration")
 RUNTIME_BACKEND_INTENT_CAPABILITY = "project-runtime-backend-intent/v1"
@@ -133,7 +136,7 @@ def update_flags(args: argparse.Namespace) -> list[str]:
     return flags
 
 
-def select_plugin_targets(selected: Collection[str], targets: Mapping[str, object]) -> dict | None:
+def select_plugin_targets(selected: Collection[str], targets: Mapping[str, _T]) -> dict[str, _T] | None:
     unknown = set(selected) - (targets.keys() | {"agent-worktrees"})
     if unknown:
         output.err(f"--plugin: target not found: {', '.join(sorted(unknown))}")
@@ -142,7 +145,7 @@ def select_plugin_targets(selected: Collection[str], targets: Mapping[str, objec
     return {name: target for name, target in targets.items() if name in selected}
 
 
-def check_selected_runtimes(selected: Collection[str], portfolio) -> bool:
+def check_selected_runtimes(selected: Collection[str], portfolio: Iterable[Any]) -> bool:
     ineligible = set(selected) - {step.name for step in portfolio if step.eligible}
     if not ineligible:
         return True
@@ -194,10 +197,10 @@ def validate_auth_flags(args: argparse.Namespace) -> None:
         parser.error("--phase cannot combine with --target or --runtime-sources")
     if phase and any(getattr(args, name, False) for name in ("inventory", "auth_report", "recreate_venv")):
         parser.error("--phase cannot combine with --inventory, --auth-report or --recreate-venv")
-    if phase and phase not in {"preflight", "runtimes"} and (
-        getattr(args, "force", False) or forced_runtimes(args)
-    ):
-        parser.error("runtime force options require --phase preflight or runtimes")
+    if phase and phase not in {"payloads", "preflight", "runtimes"} and getattr(args, "force", False):
+        parser.error("--force requires --phase payloads, preflight or runtimes")
+    if phase and phase not in {"preflight", "runtimes"} and forced_runtimes(args):
+        parser.error("--force-runtime requires --phase preflight or runtimes")
     if selected and forced_runtimes(args) - selected:
         parser.error("--force-runtime must name a selected --plugin")
     if (phase == "anchors" and getattr(args, "no_anchor_sync", False)) or (
@@ -283,7 +286,7 @@ def _deployable(name: str, payload_dir: Path | None, context: Path | None) -> bo
     from .update_gate import MachineDetectionError, _machine_gate_blocks
 
     scope = reconcile.manifest_runtime_scope(payload_dir) if payload_dir is not None else None
-    if scope in (None, "none"):
+    if scope is None or scope == "none":
         return False
     try:
         return not _machine_gate_blocks(name, scope, context)
@@ -336,7 +339,7 @@ def check_forced_runtimes(args: argparse.Namespace, targets: Mapping[str, object
         update_events.record(phase, "force-runtime",
                              f"modules.json unreadable: {error}")
         return False
-    unknown = sorted(forced - eligible)
+    unknown = sorted(forced - set(eligible))
     if not unknown:
         return True
     names = ", ".join(unknown)

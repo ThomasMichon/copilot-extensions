@@ -1871,6 +1871,17 @@ bypasses the venv sync, binstub/SAC handling, `_build_info.py` stamping,
 manifest, and service restart (see "What NOT to Do" and "Deploying: one command
 — `<repo> update`" in `CONTRIBUTING.md`).
 
+> **Payload refresh may skip an unchanged plugin; `--force` overrides it.** After
+> a successful marketplace refresh, `update` skips a plugin's `copilot plugin
+> update` only when its installed `plugin.json` name and version and its Copilot
+> `config.json` inventory version all match the refreshed catalog. The skip fails
+> closed: it needs exactly one registered cached catalog cloned from a network
+> remote that every repository and user declaration names, with no linked
+> catalog, manifest or origin config, and it never applies to a promoted local
+> footprint or one just retired. This is separate from runtime reconcile below.
+> `--force` (including `--phase payloads --force`) bypasses this payload skip as
+> well as the runtime skip.
+
 > **Runtime reconcile is version-keyed; `--force` overrides it.** `update` runs a
 > plugin's runtime installer when its deployed runtime version differs from
 > the freshly-refreshed payload version, or a matching manifest lacks its

@@ -6,7 +6,8 @@ import inspect
 import os
 import re
 import subprocess
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
+from contextlib import AbstractContextManager
 from pathlib import Path
 from time import monotonic, sleep
 from typing import TYPE_CHECKING, Any, TypedDict, cast
@@ -206,7 +207,7 @@ def read_refreshed_catalog_versions(
     try:
         from plugin_resolve import SETTINGS_RELS
         from plugin_resolve.inventory import (
-            _cached_origin_url, _select_registered_catalogs, inventory_paths,
+            _cached_origin_url, _require_unlinked_path, _select_registered_catalogs, inventory_paths,
         )
         from plugin_resolve.marketplace import marketplace_manifest_path
         from plugin_resolve.registration import _settings_document, strict_json
@@ -240,15 +241,21 @@ def read_refreshed_catalog_versions(
             return None
         registration = declared[-1] if len(declared) > user_start else None
         root = cache / "marketplaces"
+        # A linked catalog, manifest or origin config is never a version authority.
+        _require_unlinked_path(cache, root)
         matches = []
-        for candidate in sorted(root.iterdir()) if root.is_dir() else ():
+        for candidate in sorted(root.iterdir()):
             manifest = marketplace_manifest_path(candidate)
-            if manifest is not None and strict_json(manifest).get("name") == marketplace:
+            if manifest is None:
+                continue
+            _require_unlinked_path(root, manifest)
+            if strict_json(manifest).get("name") == marketplace:
                 matches.append((candidate, manifest))
         matches = _select_registered_catalogs(marketplace, registration, matches)
         if len(matches) != 1:
             return None
         catalog, manifest = matches[0]
+        _require_unlinked_path(catalog, catalog / ".git" / "config")
         # Only a cache cloned from a network remote is a version authority.
         origin = normalize_remote(_cached_origin_url(catalog) or "")
         if origin is None or not origin.startswith("network:"):
@@ -319,6 +326,18 @@ def catalog_skip_options(
     return options
 
 
+def promoted_contexts(
+    contexts: Iterable[Path | None], *, fallback_resolver: Callable[[], Path | None], retired: set[Path | None],
+) -> AbstractContextManager[dict[Path | None, Path | None]]:
+    """Promoted acquisition contexts, recording retired overlays into ``retired`` when supported."""
+    from . import promoted_footprint_overlay
+
+    contexts_fn = promoted_footprint_overlay.promoted_acquisition_contexts
+    if _accepts_keyword(contexts_fn, "retired"):
+        return contexts_fn(contexts, fallback_resolver=fallback_resolver, retired=retired)
+    return contexts_fn(contexts, fallback_resolver=fallback_resolver)
+
+
 def peer_refresh_options(update_registered: Callable[..., bool], *, fallback: bool, force: bool) -> dict[str, Any]:
     """Options for the peer payload step; --force never trusts a catalog version match."""
     options: dict[str, Any] = {} if fallback else {"allow_project_fallback": False}
@@ -338,27 +357,41 @@ def refresh_and_acquire_engine(
     A promoted override (even in place) stays inside its lease: it is neither
     shared with the peer step nor licenses a skip; nor does --force.
     """
-    from . import promoted_footprint_overlay, reconcile, update_cli, update_runtime
+    from . import activation_preservation, promoted_footprint_overlay, reconcile, update_cli, update_runtime
 
     catalog = None
+    retired: set[Path | None] = set()
     if upfront and _accepts_keyword(update_registered, "pre_refreshed_contexts"):
-        with promoted_footprint_overlay.promoted_acquisition_contexts(
-            [context],
-            fallback_resolver=update_cli._core_helper("_project_update_context", update_runtime._project_update_context),
-        ) as effective_contexts:
-            effective = effective_contexts.get(context, context)
-            _auth.prepare_marketplace(effective, required=True)
-            update_events.enter("payload_refresh")
-            refresh = update_cli._core_helper("_refresh_marketplace", update_cli._refresh_marketplace)
-            refreshed = refresh(reconcile.MARKETPLACE, cwd=effective)
-        if context not in effective_contexts:
-            peer_options["pre_refreshed_contexts"] = {context: refreshed}
-            if not force and refreshed and _accepts_keyword(acquire, "catalog_versions"):
+        try:
+            with promoted_contexts(
+                [context], retired=retired,
+                fallback_resolver=update_cli._core_helper("_project_update_context", update_runtime._project_update_context),
+            ) as effective_contexts:
+                effective = effective_contexts.get(context, context)
+                _auth.prepare_marketplace(effective, required=True)
+                update_events.enter("payload_refresh")
+                refresh = update_cli._core_helper("_refresh_marketplace", update_cli._refresh_marketplace)
+                refreshed = refresh(reconcile.MARKETPLACE, cwd=effective)
+        except (
+            activation_preservation.PluginStateError, promoted_footprint_overlay.PromotedFootprintOverlayError, OSError,
+        ) as error:
+            status = f"plugin state error: {update_events.bounded(str(error), 200)}"
+            output.warn(f"agent-worktrees: {status}")
+            return status
+        # Only a successful refresh is shared; a failed one is retried by the peer step.
+        if refreshed and context not in effective_contexts:
+            peer_options["pre_refreshed_contexts"] = {context: True}
+            if not force and not retired and _accepts_keyword(acquire, "catalog_versions"):
                 catalog = read_refreshed_catalog_versions(reconcile.MARKETPLACE, cwd=context)
     copilot = update_cli._resolve_copilot() or "copilot"
-    if catalog is None:
-        return acquire("agent-worktrees", "copilot-extensions", copilot, cwd=context, engine=True)
-    return acquire("agent-worktrees", "copilot-extensions", copilot, cwd=context, engine=True, catalog_versions=catalog)
+    options: dict[str, Any] = {} if catalog is None else {"catalog_versions": catalog}
+    if _accepts_keyword(acquire, "retired"):
+        options["retired"] = retired
+    status = acquire("agent-worktrees", "copilot-extensions", copilot, cwd=context, engine=True, **options)
+    # Retiring a promoted overlay (up front or while acquiring) forces native acquisition for peers.
+    if retired and _accepts_keyword(update_registered, "allow_version_skip"):
+        peer_options["allow_version_skip"] = False
+    return status
 
 
 def acquire_payload(
@@ -374,22 +407,29 @@ def _current_in_catalog(
     name: str, marketplace: str, cwd: Path | None, catalog_versions: Mapping[str, str],
 ) -> bool:
     """Whether the installed payload and Copilot ledger already match the catalog."""
-    from plugin_resolve.inventory import inventory_paths
-
-    from . import activation_preservation, reconcile
+    from plugin_activation.state import inventory_identity, inventory_records, read_json_object
+    from plugin_resolve.inventory import _require_unlinked_path, inventory_paths
+    from plugin_resolve.registration import strict_json
 
     try:
         expected = catalog_versions.get(name)
+        if not isinstance(expected, str) or not expected:
+            return False
         # One home, resolved like the catalog read (a relative COPILOT_HOME is cwd-relative).
         environment = {**os.environ, **dict(_auth.child_environment(cwd).get("env", {}))}
         home, _ = inventory_paths(cwd or Path.cwd(), environment)
-        installed = home / "installed-plugins" / marketplace / name
-        if not (
-            isinstance(expected, str) and expected and (installed / "plugin.json").is_file()
-            and reconcile.payload_version(installed) == expected
-        ):
+        manifest_path = home / "installed-plugins" / marketplace / name / "plugin.json"
+        _require_unlinked_path(home, manifest_path)
+        manifest = strict_json(manifest_path)
+        if manifest.get("name") != name or manifest.get("version") != expected:
             return False
-        return f"{name}@{marketplace}" in activation_preservation.installed_plugin_identities(home)
+        config_path = home / "config.json"
+        _, config = read_json_object(config_path, jsonc_header=True)
+        identity = f"{name}@{marketplace}"
+        return any(
+            inventory_identity(record) == identity and record.get("version") == expected
+            for record in inventory_records(config, config_path)
+        )
     except Exception:
         return False
 
@@ -398,30 +438,39 @@ def acquire(
     name: str, marketplace: str, copilot: str, *,
     cwd: Path | None = None, engine: bool = False,
     catalog_versions: Mapping[str, str] | None = None,
+    retired: set[Path | None] | None = None,
 ) -> str:
-    """Recover original activation before selecting or running either acquisition verb."""
+    """Recover original activation before selecting or running either acquisition verb.
+
+    Raw contexts whose promoted overlay the engine acquisition retires are added to ``retired``.
+    """
     from . import activation_preservation, promoted_footprint_overlay, update_runtime
 
+    retired_contexts: set[Path | None] = set() if retired is None else retired
     started = monotonic()
     try:
         with activation_preservation.activation_custody() as custody:
             if engine and marketplace == "copilot-extensions":
-                with promoted_footprint_overlay.promoted_acquisition_contexts(
-                    [cwd], fallback_resolver=update_runtime._project_update_context,
+                with promoted_contexts(
+                    [cwd], fallback_resolver=update_runtime._project_update_context, retired=retired_contexts,
                 ) as effective_contexts:
                     effective_cwd = effective_contexts.get(cwd, cwd)
                     return _acquire(
                         name, marketplace, copilot,
                         cwd=effective_cwd, engine=engine,
                         started=started, custody=custody,
-                        # A promoted context, even stamped in place, never licenses a skip.
-                        catalog_versions=catalog_versions if cwd not in effective_contexts else None,
+                        # A promoted context, even stamped in place or just retired, never licenses a skip.
+                        catalog_versions=(
+                            catalog_versions if cwd not in effective_contexts and not retired_contexts else None
+                        ),
                     )
             return _acquire(
                 name, marketplace, copilot, cwd=cwd, engine=engine,
                 started=started, custody=custody, catalog_versions=catalog_versions,
             )
-    except (activation_preservation.PluginStateError, OSError) as error:
+    except (
+        activation_preservation.PluginStateError, promoted_footprint_overlay.PromotedFootprintOverlayError, OSError,
+    ) as error:
         status = f"plugin state error: {update_events.bounded(str(error), 200)}"
         output.warn(f"{name}: {status}")
         return status

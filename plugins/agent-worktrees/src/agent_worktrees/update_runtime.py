@@ -26,7 +26,7 @@ from .update_gate import (  # noqa: F401 - re-exported for callers and tests
     MachineDetectionError,
     _machine_gate_blocks,
 )
-from .update_acquisition import catalog_skip_options
+from .update_acquisition import catalog_skip_options, promoted_contexts
 from .update_installer_process import (
     _installer_timeout,  # noqa: F401 - planning seam
     _run_human_installer,
@@ -197,15 +197,15 @@ def _update_registered_plugins(
         output.info("No registered copilot-extensions plugins found")
         return True
 
-    from . import promoted_footprint_overlay
-
-    with promoted_footprint_overlay.promoted_acquisition_contexts(
-        (target.context for target in targets.values()),
+    retired: set[Path | None] = set()
+    with promoted_contexts(
+        (target.context for target in targets.values()), retired=retired,
         fallback_resolver=_core_helper("_project_update_context", _project_update_context),
     ) as effective_contexts:
         return _update_registered_plugins_with_contexts(
             targets, effective_contexts, allow_project_fallback=allow_project_fallback,
-            pre_refreshed_contexts=pre_refreshed_contexts or {}, allow_version_skip=allow_version_skip,
+            pre_refreshed_contexts=pre_refreshed_contexts or {},
+            allow_version_skip=allow_version_skip and not retired,
         )
 
 
