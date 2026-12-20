@@ -1632,4 +1632,44 @@ def test_github_to_ghe_isolation_project_anchor_dedup_and_cleared_api_base_match
     assert cfg_shifted.token_env == ""
     assert cfg_shifted.token_command == ""
 
+    # 16. ADO registry entry with only token_env binds to its ADO remote, not global Gitea defaults.
+    (wt_home / "config.yaml").write_text(
+        yaml.safe_dump({
+            "pr": {"provider": "gitea", "api_base": "https://gitea.global.test", "token_env": "GLOBAL_GT"},
+        }),
+        encoding="utf-8",
+    )
+    (wt_home / "repos.yaml").write_text(
+        yaml.safe_dump({
+            "repos": {
+                "ado-tok-only": {
+                    "remote": "https://dev.azure.com/contoso/TokProj/_git/tok-app",
+                    "pr": {"token_env": "ADO_SCOPED_PAT"},
+                },
+                "ado-explicit-org": {
+                    "remote": "https://dev.azure.com/org-git/ExpProj/_git/exp-app",
+                    "pr": {
+                        "provider": "azure-devops",
+                        "api_base": "https://dev.azure.com/org-api",
+                        "token_env": "EXPLICIT_API_PAT",
+                    },
+                },
+            },
+        }),
+        encoding="utf-8",
+    )
+    cfg_tok_only = resolve_repo_config(
+        "TokProj/tok-app", project="ado-tok-only", cwd=empty_cwd, home=home, worktrees_home=wt_home,
+    )
+    assert cfg_tok_only.protocol == "azure-devops"
+    assert cfg_tok_only.api_base == "https://dev.azure.com/contoso"
+    assert cfg_tok_only.token_env == "ADO_SCOPED_PAT"
+
+    # 17. Registry entry with explicit api_base preserves its explicitly scoped token_env.
+    cfg_exp_org = resolve_repo_config(
+        "ExpProj/exp-app", project="ado-explicit-org", cwd=empty_cwd, home=home, worktrees_home=wt_home,
+    )
+    assert cfg_exp_org.api_base == "https://dev.azure.com/org-api"
+    assert cfg_exp_org.token_env == "EXPLICIT_API_PAT"
+
 

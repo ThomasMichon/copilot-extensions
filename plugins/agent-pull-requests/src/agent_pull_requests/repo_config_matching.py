@@ -155,32 +155,43 @@ def layer_pr_sections(
     if isinstance(global_cfg.get("pr"), dict):
         merged_pr = rc._merge_pr_section(merged_pr, global_cfg["pr"])
         source = "global"
-        if merged_pr.get("token_command") or merged_pr.get("token_env"):
-            g_proto = rc.normalize_protocol(merged_pr.get("provider")) or "github"
-            g_api_raw = str(merged_pr.get("api_base") or "").strip()
-            g_api = rc._validate_api_base(g_api_raw) if g_api_raw else (
-                "https://github.com" if g_proto == "github" else ""
-            )
-            remote_proto_mismatch = inferred_proto is not None and inferred_proto != g_proto
-            remote_api_mismatch = bool(inferred_api) and (
-                not g_api or not api_bases_match(inferred_proto or g_proto, g_api, inferred_api)
-            )
-            if remote_proto_mismatch or remote_api_mismatch:
-                merged_pr.pop("token_command", None)
-                merged_pr.pop("token_env", None)
+        g_proto = rc.normalize_protocol(merged_pr.get("provider")) or "github"
+        g_api_raw = str(merged_pr.get("api_base") or "").strip()
+        g_api = rc._validate_api_base(g_api_raw) if g_api_raw else (
+            "https://github.com" if g_proto == "github" else ""
+        )
+        remote_proto_mismatch = inferred_proto is not None and inferred_proto != g_proto
+        remote_api_mismatch = bool(inferred_api) and (
+            not g_api or not api_bases_match(inferred_proto or g_proto, g_api, inferred_api)
+        )
+        if remote_proto_mismatch or remote_api_mismatch:
+            merged_pr.pop("token_command", None)
+            merged_pr.pop("token_env", None)
+            if remote_proto_mismatch:
+                merged_pr.pop("provider", None)
+                merged_pr.pop("api_base", None)
+            elif remote_api_mismatch and matched.project:
+                merged_pr.pop("api_base", None)
 
     def _base_defaults() -> tuple[str | None, str]:
         return ("github", "") if source == "global" else (inferred_proto, inferred_api)
 
     if isinstance(matched.registry_pr, dict):
         reg_layer = dict(matched.registry_pr)
-        if (reg_layer.get("token_command") or reg_layer.get("token_env")) and matched.registry_remote:
+        remote_overridden = bool(
+            matched.remote and matched.registry_remote and matched.remote != matched.registry_remote
+        )
+        has_explicit_reg_api = bool(str(reg_layer.get("api_base") or "").strip())
+        if (
+            (reg_layer.get("token_command") or reg_layer.get("token_env"))
+            and remote_overridden
+            and not has_explicit_reg_api
+        ):
             _, reg_r_proto, reg_r_api = rc.parse_remote_slug_and_protocol(
                 matched.registry_remote, gitea_hosts=gitea_hosts,
             )
             eff_r_proto = rc.normalize_protocol(reg_layer.get("provider")) or reg_r_proto
-            eff_r_api_raw = str(reg_layer.get("api_base") or "").strip() or reg_r_api
-            eff_r_api = rc._validate_api_base(eff_r_api_raw) if eff_r_api_raw else ""
+            eff_r_api = rc._validate_api_base(reg_r_api) if reg_r_api else ""
             if (inferred_proto is not None and eff_r_proto is not None and inferred_proto != eff_r_proto) or (
                 bool(inferred_api) and bool(eff_r_api)
                 and not api_bases_match(inferred_proto or eff_r_proto, eff_r_api, inferred_api)
