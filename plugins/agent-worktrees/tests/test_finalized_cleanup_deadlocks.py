@@ -1004,3 +1004,297 @@ def test_cleanup_guard_messages_include_actionable_next_step(
     with pytest.raises(ValueError, match="Next step:"):
         paired_cleanup.require_joint(paired_rec)
 
+
+def _write_valid_dehydration_entry(
+    checkout: Path, *, worktree_id: str, repo: str, branch: str,
+    anchor: Path, head: str, creation_nonce: str | None = None,
+) -> Path:
+    from agent_worktrees import checkout_hydration_catalog as catalog
+
+    entry_file = catalog.entry_path(checkout.parent, worktree_id)
+    catalog.write_entry(entry_file, {
+        "schema": catalog.SCHEMA,
+        "schema_version": catalog.SCHEMA_VERSION,
+        "stage": catalog.STAGE_DEHYDRATED,
+        "identity": {
+            "worktree_id": worktree_id,
+            "repo": repo,
+            "checkout_path": str(checkout),
+            "anchor": str(anchor),
+            "creation_nonce": creation_nonce,
+        },
+        "git": {"branch": branch, "head": head},
+    })
+    return entry_file
+
+
+def test_cleanup_admits_finalized_child_when_active_local_parent_is_dehydrated(
+    class_a_fixture: SimpleNamespace,
+) -> None:
+    """A genuinely dehydrated active local parent proves ownership via placement_matches."""
+    parent = class_a_fixture.parent_data
+    parent["status"] = "active"
+    parent["reaped_at"] = None
+    parent["completed_at"] = None
+    class_a_fixture.parent_path.write_text(yaml.safe_dump(parent), encoding="utf-8")
+    class_a_fixture.data["owner_ref"] = (
+        "old-host/example/retired-parent#00000000-0000-4000-8000-000000000042"
+    )
+    class_a_fixture.ledger.write_text(yaml.safe_dump(class_a_fixture.data), encoding="utf-8")
+
+    head = _git("rev-parse", "HEAD", cwd=class_a_fixture.anchor)
+    entry_file = _write_valid_dehydration_entry(
+        Path(parent["worktree_path"]),
+        worktree_id=parent["worktree_id"],
+        repo=parent["repo"],
+        branch=parent["branch"],
+        anchor=class_a_fixture.anchor,
+        head=head,
+        creation_nonce=parent.get("creation_nonce"),
+    )
+
+    # Mismatched anchor in catalog must still fail closed.
+    bad = json.loads(entry_file.read_text(encoding="utf-8"))
+    bad["identity"]["anchor"] = str(class_a_fixture.anchor.parent / "other-anchor")
+    entry_file.write_text(json.dumps(bad), encoding="utf-8")
+    refused = cleanup_gc_cli._revalidate_cleanup_safety(
+        class_a_fixture.checkout.name,
+        repo=class_a_fixture.config.default_repo,
+        tracking_path=class_a_fixture.ledger.parent,
+    )
+    assert not refused.cleanable
+
+    # Valid matching catalog entry proves the dehydrated parent and unblocks cleanup.
+    bad["identity"]["anchor"] = str(class_a_fixture.anchor)
+    entry_file.write_text(json.dumps(bad), encoding="utf-8")
+    res = cleanup_gc_cli._revalidate_cleanup_safety(
+        class_a_fixture.checkout.name,
+        repo=class_a_fixture.config.default_repo,
+        tracking_path=class_a_fixture.ledger.parent,
+        reap=lambda rec, info: cleanup_reap._reap_locked(
+            rec, info, class_a_fixture.config.default_repo, class_a_fixture.ledger.parent,
+        ),
+    )
+    assert res.cleanable and res.failures == 0, (res.reason, res.warnings)
+    assert not class_a_fixture.checkout.exists()
+
+
+def test_paired_cleanup_unblocks_legacy_retired_harness_under_dehydrated_active_grandparent(
+    existing_pair: SimpleNamespace, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Finalized missing harness owned by a dehydrated active parent."""
+    parent, child = _make_finalized_pair(existing_pair)
+    gp_id = "host-win-20261005-190136-gpde"
+    gp_path = existing_pair.roots["harness"] / gp_id
+    gp_branch = f"worktree/{gp_id}"
+    _git("worktree", "add", "-b", gp_branch, str(gp_path), cwd=existing_pair.anchors["harness"])
+    gp_head = _git("rev-parse", "HEAD", cwd=gp_path)
+    git_ops.git("worktree", "remove", "--force", str(gp_path), cwd=existing_pair.anchors["harness"])
+
+    gp_yaml = parent.yaml_path.parent / f"{gp_id}.yaml"
+    gp_rec = tracking.WorktreeRecord(
+        worktree_id=gp_id,
+        branch=gp_branch,
+        worktree_path=str(gp_path),
+        repo=parent.repo,
+        machine=parent.machine,
+        platform=parent.platform,
+        started_at="2026-10-05T19:01:36",
+        last_resumed_at="2026-10-05T19:01:36",
+        resume_count=0,
+        title="Dehydrated grandparent",
+        status="active",
+        completed_at=None,
+        creation_nonce="gp-dehyd-nonce",
+        resources=[tracking.ResourceClaim(
+            kind="worktree",
+            ref=f"{parent.execution_machine}/{parent.repo}/{parent.worktree_id}",
+            state="released",
+            created_at="2026-11-18T00:26:27",
+        )],
+    )
+    tracking.save_record(gp_rec, gp_yaml)
+    _write_valid_dehydration_entry(
+        gp_path,
+        worktree_id=gp_id,
+        repo=parent.repo,
+        branch=gp_branch,
+        anchor=existing_pair.anchors["harness"],
+        head=gp_head,
+        creation_nonce="gp-dehyd-nonce",
+    )
+
+    doc = yaml.safe_load(parent.yaml_path.read_text(encoding="utf-8"))
+    doc["owner_ref"] = (
+        f"{parent.execution_machine}/{parent.repo}/{gp_id}"
+        "#00000000-0000-4000-8000-000000000088"
+    )
+    doc.pop("receiving_allocation", None)
+    parent.yaml_path.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+    _git_retire_checkout(existing_pair.anchors["harness"], parent.worktree_path, parent.branch)
+
+    code, report = _joint_cli(tracking.load_record(parent.yaml_path), capsys)
+    assert code == 0 and report["removed"], json.dumps(report)
+    assert not Path(child.worktree_path).exists()
+
+
+def test_reap_pair_reports_rehydrate_guidance_for_dehydrated_finalized_member(
+    existing_pair: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A dehydrated finalized pair member reports explicit rehydrate guidance without locks."""
+    parent, _child = _make_finalized_pair(existing_pair)
+    parent_head = _git("rev-parse", "HEAD", cwd=Path(parent.worktree_path))
+    git_ops.git(
+        "worktree", "remove", "--force", parent.worktree_path,
+        cwd=existing_pair.anchors["harness"],
+    )
+    _write_valid_dehydration_entry(
+        Path(parent.worktree_path),
+        worktree_id=parent.worktree_id,
+        repo=parent.repo,
+        branch=parent.branch,
+        anchor=existing_pair.anchors["harness"],
+        head=parent_head,
+        creation_nonce=parent.creation_nonce,
+    )
+
+    def forbid_lock(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("FinalizeLock must not be acquired for a dehydrated pair member")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(finalize_lock, "FinalizeLock", forbid_lock)
+        report = paired_cleanup.reap_pair(parent.worktree_id)
+    assert not report["ok"] and not report["removed"]
+    assert "checkout is dehydrated; rehydrate first" in report["reason"]
+    assert f"agent-worktrees -p {parent.repo} rehydrate {parent.worktree_id}" in report["reason"]
+
+
+def test_fast_cleanup_scan_skips_archived_and_absent_tombstones_without_yaml_parse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fast cleanup scan skips archived and absent paired tombstones without full YAML parsing,
+    while preserving extant, dehydrated, unfinished-receipt, and non-plain YAML records."""
+    from agent_worktrees import record_io
+
+    harness_tdir = tmp_path / "repos" / "harness-repo" / "worktrees"
+    knowledge_tdir = tmp_path / "repos" / "knowledge-repo" / "worktrees"
+    harness_root = tmp_path / "checkouts" / "harness"
+    knowledge_root = tmp_path / "checkouts" / "knowledge"
+    for directory in (harness_tdir, knowledge_tdir, harness_root, knowledge_root):
+        directory.mkdir(parents=True)
+
+    def _save(tdir: Path, rec: tracking.WorktreeRecord) -> Path:
+        path = tdir / f"{rec.worktree_id}.yaml"
+        tracking.save_record(rec, path)
+        return path
+
+    # 1. Archived record -> fast-skipped without YAML load.
+    _save(harness_tdir, tracking.WorktreeRecord(
+        worktree_id="wt-archived", branch="worktree/wt-archived",
+        worktree_path=str(harness_root / "wt-archived"), repo="harness-repo",
+        machine="host", platform="windows", started_at="2026-10-01T10:00:00",
+        last_resumed_at="2026-10-01T10:00:00", resume_count=0, title=None, status="archived",
+        completed_at="2026-10-01T11:00:00",
+    ))
+    # 2. Absent finalized paired tombstone -> fast-skipped without YAML load.
+    _save(harness_tdir, tracking.WorktreeRecord(
+        worktree_id="wt-tomb", branch="worktree/wt-tomb",
+        worktree_path=str(harness_root / "wt-tomb"), repo="harness-repo",
+        machine="host", platform="windows", started_at="2026-10-01T10:00:00",
+        last_resumed_at="2026-10-01T10:00:00", resume_count=0, title=None, status="finalized",
+        completed_at="2026-10-01T11:00:00",
+        pair_id="p-tomb", pair_role="harness", pair_kind="worktree",
+        pair_ref="host/knowledge-repo/wt-tomb-k",
+    ))
+    _save(knowledge_tdir, tracking.WorktreeRecord(
+        worktree_id="wt-tomb-k", branch="worktree/wt-tomb-k",
+        worktree_path=str(knowledge_root / "wt-tomb-k"), repo="knowledge-repo",
+        machine="host", platform="windows", started_at="2026-10-01T10:00:00",
+        last_resumed_at="2026-10-01T10:00:00", resume_count=0, title=None, status="finalized",
+        completed_at="2026-10-01T11:00:00",
+        pair_id="p-tomb", pair_role="knowledge", pair_kind="worktree",
+        pair_ref="host/harness-repo/wt-tomb",
+    ))
+    # 3. Absent finalized harness with extant orphaned companion -> MUST be loaded.
+    (knowledge_root / "wt-orphan-k").mkdir()
+    _save(harness_tdir, tracking.WorktreeRecord(
+        worktree_id="wt-orphan", branch="worktree/wt-orphan",
+        worktree_path=str(harness_root / "wt-orphan"), repo="harness-repo",
+        machine="host", platform="windows", started_at="2026-10-01T10:00:00",
+        last_resumed_at="2026-10-01T10:00:00", resume_count=0, title=None, status="finalized",
+        completed_at="2026-10-01T11:00:00",
+        pair_id="p-orphan", pair_role="harness", pair_kind="worktree",
+        pair_ref="host/knowledge-repo/wt-orphan-k",
+    ))
+    _save(knowledge_tdir, tracking.WorktreeRecord(
+        worktree_id="wt-orphan-k", branch="worktree/wt-orphan-k",
+        worktree_path=str(knowledge_root / "wt-orphan-k"), repo="knowledge-repo",
+        machine="host", platform="windows", started_at="2026-10-01T10:00:00",
+        last_resumed_at="2026-10-01T10:00:00", resume_count=0, title=None, status="finalized",
+        completed_at="2026-10-01T11:00:00",
+        pair_id="p-orphan", pair_role="knowledge", pair_kind="worktree",
+        pair_ref="host/harness-repo/wt-orphan",
+    ))
+    # 4. Absent finalized pair with .dehydrated catalog marker -> MUST NOT be fast-skipped.
+    dehyd_dir = harness_root / ".dehydrated"
+    dehyd_dir.mkdir()
+    (dehyd_dir / "wt-dehyd.json").write_text('{"stage": "dehydrated"}\n', encoding="utf-8")
+    _save(harness_tdir, tracking.WorktreeRecord(
+        worktree_id="wt-dehyd", branch="worktree/wt-dehyd",
+        worktree_path=str(harness_root / "wt-dehyd"), repo="harness-repo",
+        machine="host", platform="windows", started_at="2026-10-01T10:00:00",
+        last_resumed_at="2026-10-01T10:00:00", resume_count=0, title=None, status="finalized",
+        completed_at="2026-10-01T11:00:00",
+        pair_id="p-dehyd", pair_role="harness", pair_kind="worktree",
+        pair_ref="host/knowledge-repo/wt-dehyd-k",
+    ))
+    _save(knowledge_tdir, tracking.WorktreeRecord(
+        worktree_id="wt-dehyd-k", branch="worktree/wt-dehyd-k",
+        worktree_path=str(knowledge_root / "wt-dehyd-k"), repo="knowledge-repo",
+        machine="host", platform="windows", started_at="2026-10-01T10:00:00",
+        last_resumed_at="2026-10-01T10:00:00", resume_count=0, title=None, status="finalized",
+        completed_at="2026-10-01T11:00:00",
+        pair_id="p-dehyd", pair_role="knowledge", pair_kind="worktree",
+        pair_ref="host/harness-repo/wt-dehyd",
+    ))
+    # 5. Flow-style YAML active record -> _fast_header returns None and falls back to full load.
+    (harness_tdir / "wt-flow.yaml").write_text(
+        json.dumps({
+            "worktree_id": "wt-flow",
+            "branch": "worktree/wt-flow",
+            "worktree_path": str(harness_root / "wt-flow"),
+            "repo": "harness-repo",
+            "machine": "host",
+            "platform": "windows",
+            "started_at": "2026-10-01T10:00:00",
+            "last_resumed_at": "2026-10-01T10:00:00",
+            "resume_count": 0,
+            "status": "active",
+        }),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr("agent_worktrees.config.project_dir", lambda name: tmp_path / "repos" / name)
+    parsed: list[str] = []
+    real_uncached = record_io.load_record_uncached
+
+    def spy_uncached(path: Path) -> tracking.WorktreeRecord:
+        parsed.append(path.name)
+        return real_uncached(path)
+
+    monkeypatch.setattr(tracking, "_load_record_uncached", spy_uncached)
+
+    unpaired = paired_cleanup_bulk.list_unpaired_cleanup_records(harness_tdir)
+    assert [r.worktree_id for r in unpaired] == ["wt-dehyd", "wt-flow", "wt-orphan"]
+    assert "wt-archived.yaml" not in parsed
+    assert "wt-tomb.yaml" not in parsed
+    assert "wt-tomb-k.yaml" not in parsed
+
+    parsed.clear()
+    paired = paired_cleanup_bulk.list_paired_cleanup_candidates(harness_tdir)
+    assert [r.worktree_id for r in paired] == ["wt-dehyd", "wt-orphan"]
+    assert "wt-archived.yaml" not in parsed
+    assert "wt-tomb.yaml" not in parsed
+    assert "wt-tomb-k.yaml" not in parsed
+
+

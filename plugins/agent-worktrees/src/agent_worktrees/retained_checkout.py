@@ -573,7 +573,9 @@ def resolve_owner(
             if not (paired or ordinary):
                 return None
         receiving = config if config.repo_name == ref.project else execution_spaces.project_record_config(record)
-        if is_local(record, receiving):
+        from .checkout_hydration_catalog import placement_matches
+
+        if is_local(record, receiving) or placement_matches(record, receiving):
             return path
     except (AttributeError, KeyError, TypeError, OSError, ValueError, RuntimeError, cfg.yaml.YAMLError, git_ops.GitError):
         pass

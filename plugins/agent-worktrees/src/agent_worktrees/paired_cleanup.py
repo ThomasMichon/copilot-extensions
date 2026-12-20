@@ -397,12 +397,22 @@ def reap_pair(
         if sibling_path.is_symlink():
             raise ValueError("joint cleanup refuses a redirected companion record")
         if not receipt_path.exists():
+            from .checkout_hydration_catalog import is_dehydrated
+
             if primary.status != "finalized":
                 result["reason"] = "harness member not finalized"
                 return result
             if sibling.status != "finalized":
                 result["reason"] = "companion member not finalized"
                 return result
+            for member in (primary, sibling):
+                if is_dehydrated(member):
+                    result["reason"] = (
+                        f"{member.worktree_id}: checkout is dehydrated; rehydrate first. "
+                        f"Next step: run 'agent-worktrees -p {member.repo} rehydrate "
+                        f"{member.worktree_id}', then retry paired cleanup."
+                    )
+                    return result
             # Without an existing receipt, only a fully extant pair or a
             # pre-joint-cleanup retired harness with an extant companion can be
             # admitted; fail closed before acquiring locks when the companion

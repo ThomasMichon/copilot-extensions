@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 from typing import Any
 
@@ -10,7 +11,395 @@ import yaml
 
 from . import config as cfg
 from . import output, paired_cleanup, paired_cleanup_state, tracking
-from .checkout_hydration_catalog import is_dehydrated
+from .checkout_hydration_catalog import CATALOG_DIRNAME, is_dehydrated
+
+_DEFAULT_LIST_RECORDS = tracking.list_records
+_DEFAULT_ABSENT = paired_cleanup_state.absent
+_MAX_FAST_HEADER_BYTES = 256 * 1024
+_FAST_HEADER_KEYS = frozenset({
+    "status",
+    "kind",
+    "worktree_path",
+    "worktree_id",
+    "pair_id",
+    "pair_role",
+    "pair_kind",
+    "pair_ref",
+    "dispatch_attempt",
+    "hydration",
+})
+_PRESENCE_ONLY_KEYS = frozenset({"hydration", "dispatch_attempt"})
+
+
+def _norm(name: str) -> str:
+    return name.casefold() if os.name == "nt" else name
+
+
+def _fast_header(path: Path, stat_result: os.stat_result | None = None) -> dict[str, str] | None:
+    """Extract plain top-level tracking scalars without YAML parsing; None falls back."""
+    try:
+        if stat_result is None:
+            if path.is_symlink():
+                return None
+            st = path.stat()
+        else:
+            st = stat_result
+        if st.st_size <= 0 or st.st_size > _MAX_FAST_HEADER_BYTES:
+            return None
+        raw = path.read_bytes()
+    except OSError:
+        return None
+    if b"\x00" in raw:
+        return None
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    stripped = text.lstrip()
+    if (
+        not stripped
+        or stripped[0] in {"{", "[", "%", "!"}
+        or stripped.startswith("---")
+        or "\n---" in text
+        or "\n..." in text
+        or text.startswith("<<:")
+        or "\n<<:" in text
+    ):
+        return None
+
+    lines = text.split("\n")
+    fields: dict[str, str] = {}
+    total = len(lines)
+    for idx, raw_line in enumerate(lines):
+        line = raw_line[:-1] if raw_line.endswith("\r") else raw_line
+        if not line or line[0] in {" ", "\t", "#"}:
+            continue
+        colon = line.find(":")
+        if colon <= 0:
+            return None
+        key = line[:colon]
+        if key not in _FAST_HEADER_KEYS:
+            continue
+        if key in fields:
+            return None
+        val = line[colon + 1 :].strip()
+        if key in _PRESENCE_ONLY_KEYS:
+            if val in {"null", "~", "None", "{}", "[]"}:
+                fields[key] = ""
+            elif val == "":
+                next_idx = idx + 1
+                while next_idx < total and not lines[next_idx].strip():
+                    next_idx += 1
+                has_block = next_idx < total and lines[next_idx][:1] in {" ", "\t"}
+                fields[key] = "<present>" if has_block else ""
+            else:
+                fields[key] = "<present>"
+            continue
+        if val == "":
+            next_idx = idx + 1
+            while next_idx < total and not lines[next_idx].strip():
+                next_idx += 1
+            if next_idx < total and lines[next_idx][:1] in {" ", "\t"}:
+                return None
+            fields[key] = ""
+            continue
+        if val[0] in {"&", "*", "|", ">", "!", "{", "["}:
+            return None
+        if val[0] == '"':
+            if len(val) < 2 or val[-1] != '"':
+                return None
+            inner = val[1:-1]
+            if "\\" in inner or '"' in inner:
+                return None
+            val = inner
+        elif val[0] == "'":
+            if len(val) < 2 or val[-1] != "'":
+                return None
+            inner = val[1:-1]
+            if "'" in inner:
+                return None
+            val = inner
+        else:
+            if val.startswith("#") or " #" in val or "\t#" in val:
+                return None
+            if val in {"null", "~", "None"}:
+                val = ""
+        fields[key] = val
+    return fields
+
+
+class _CleanupScanCache:
+    """Per-invocation O(1) directory, dehydration, and companion-receipt lookup cache."""
+
+    def __init__(self, tracking_path: Path, receipt_names: frozenset[str]) -> None:
+        self._tracking_path = tracking_path
+        self._receipt_names = receipt_names
+        self._dir_cache: dict[str, tuple[frozenset[str], frozenset[str]] | None] = {}
+        self._comp_cache: dict[
+            str, tuple[Path, dict[str, tuple[Path, os.stat_result | None]], frozenset[str]] | None
+        ] = {}
+
+    def checkout_absent_not_dehydrated(self, worktree_path: str) -> bool:
+        if not worktree_path:
+            return False
+        path = Path(worktree_path)
+        if not path.is_absolute() or not path.name:
+            return False
+        parent = path.parent
+        key = _norm(str(parent))
+        if key not in self._dir_cache:
+            self._dir_cache[key] = self._scan_worktree_parent(parent)
+        entry = self._dir_cache[key]
+        if entry is None:
+            return False
+        present, dehydrated = entry
+        name = _norm(path.name)
+        return name not in present and _norm(f"{path.name}.json") not in dehydrated
+
+    @staticmethod
+    def _scan_worktree_parent(parent: Path) -> tuple[frozenset[str], frozenset[str]] | None:
+        try:
+            with os.scandir(parent) as it:
+                present = frozenset(_norm(item.name) for item in it)
+        except FileNotFoundError:
+            return frozenset(), frozenset()
+        except OSError:
+            return None
+        dehyd_dir = parent / CATALOG_DIRNAME
+        try:
+            with os.scandir(dehyd_dir) as it:
+                dehydrated = frozenset(_norm(item.name) for item in it)
+        except FileNotFoundError:
+            dehydrated = frozenset()
+        except OSError:
+            return None
+        return present, dehydrated
+
+    def companion_info(
+        self, project: str,
+    ) -> tuple[Path, dict[str, tuple[Path, os.stat_result | None]], frozenset[str]] | None:
+        if project in self._comp_cache:
+            return self._comp_cache[project]
+        if not cfg._PROJECT_NAME_RE.fullmatch(project):
+            self._comp_cache[project] = None
+            return None
+        try:
+            comp_dir = cfg.project_dir(project) / "worktrees"
+            yamls: dict[str, tuple[Path, os.stat_result | None]] = {}
+            receipts: set[str] = set()
+            windows = os.name == "nt"
+            with os.scandir(comp_dir) as it:
+                for item in it:
+                    name = item.name
+                    low = _norm(name)
+                    if low.endswith(".paired-cleanup.json"):
+                        receipts.add(low)
+                        continue
+                    if not low.endswith(".yaml"):
+                        continue
+                    if item.is_symlink():
+                        yamls[low] = (Path(item.path), None)
+                        continue
+                    st: os.stat_result | None = None
+                    try:
+                        st = item.stat(follow_symlinks=not windows)
+                    except OSError:
+                        st = None
+                    yamls[low] = (Path(item.path), st)
+        except OSError:
+            self._comp_cache[project] = None
+            return None
+        result = (comp_dir, yamls, frozenset(receipts))
+        self._comp_cache[project] = result
+        return result
+
+    def is_fast_absent_paired_tombstone(
+        self, hdr: dict[str, str], yaml_stem: str,
+    ) -> bool:
+        """True only when both members are positively finalized/archived, absent,
+        non-dehydrated, and have no .paired-cleanup.json receipt."""
+        if (
+            hdr.get("status") != "finalized"
+            or hdr.get("pair_kind") != "worktree"
+            or hdr.get("pair_role") not in {"harness", "knowledge"}
+            or not hdr.get("pair_id")
+            or not hdr.get("pair_ref")
+            or hdr.get("hydration")
+        ):
+            return False
+        if not self.checkout_absent_not_dehydrated(hdr.get("worktree_path", "")):
+            return False
+        ref = tracking.parse_claim_ref(hdr["pair_ref"])
+        if ref is None or not ref.is_qualified or not ref.project or not ref.worktree_id:
+            return False
+        comp = self.companion_info(ref.project)
+        if comp is None:
+            return False
+        _comp_dir, comp_yamls, comp_receipts = comp
+        wt_id = hdr.get("worktree_id") or yaml_stem
+        if hdr["pair_role"] == "harness":
+            if _norm(f"{wt_id}.paired-cleanup.json") in self._receipt_names:
+                return False
+        else:
+            if _norm(f"{ref.worktree_id}.paired-cleanup.json") in comp_receipts:
+                return False
+        sib_entry = comp_yamls.get(_norm(f"{ref.worktree_id}.yaml"))
+        if sib_entry is None:
+            return True
+        sib_path, sib_stat = sib_entry
+        if sib_stat is None:
+            return False
+        sib_hdr = _fast_header(sib_path, sib_stat)
+        if sib_hdr is None:
+            return False
+        return (
+            sib_hdr.get("status") in {"finalized", "archived"}
+            and not sib_hdr.get("hydration")
+            and self.checkout_absent_not_dehydrated(sib_hdr.get("worktree_path", ""))
+        )
+
+
+def _scan_tracking_dir(
+    tracking_path: Path,
+) -> tuple[list[tuple[Path, os.stat_result | None]], frozenset[str]]:
+    entries: list[tuple[str, Path, os.stat_result | None]] = []
+    receipts: set[str] = set()
+    windows = os.name == "nt"
+    try:
+        with os.scandir(tracking_path) as it:
+            for item in it:
+                name = item.name
+                low = _norm(name)
+                if low.endswith(".paired-cleanup.json"):
+                    receipts.add(low)
+                    continue
+                if not low.endswith(".yaml"):
+                    continue
+                st: os.stat_result | None = None
+                try:
+                    if windows:
+                        if not item.is_symlink():
+                            st = item.stat(follow_symlinks=False)
+                    else:
+                        st = item.stat(follow_symlinks=True)
+                except OSError:
+                    st = None
+                entries.append((name, Path(item.path), st))
+    except OSError:
+        return [], frozenset()
+    entries.sort(key=lambda row: row[0])
+    return [(path, st) for _name, path, st in entries], frozenset(receipts)
+
+
+def _can_use_fast_scan() -> bool:
+    return (
+        tracking.list_records is _DEFAULT_LIST_RECORDS
+        and paired_cleanup_state.absent is _DEFAULT_ABSENT
+        and getattr(tracking.load_record, "__module__", "").endswith(".tracking")
+    )
+
+
+def list_unpaired_cleanup_records(tracking_path: Path) -> list[tracking.WorktreeRecord]:
+    """Load non-archived, non-managed, non-tombstone records for unpaired ``cleanup``."""
+    companion_dirs: dict[str, Path] = {}
+    if not _can_use_fast_scan():
+        return [
+            r for r in tracking.list_records(tracking_path)
+            if r.kind not in tracking.MANAGED_KINDS
+            and r.status != "archived"
+            and r.dispatch_attempt is None
+            and not is_retired_paired_tombstone(r, companion_dirs)
+        ]
+    yaml_entries, receipt_names = _scan_tracking_dir(tracking_path)
+    if not yaml_entries:
+        return []
+    cache = _CleanupScanCache(tracking_path, receipt_names)
+    kept: list[tracking.WorktreeRecord] = []
+    reporting_context = None
+    for yaml_file, stat_result in yaml_entries:
+        hdr = _fast_header(yaml_file, stat_result)
+        if hdr is not None:
+            if (
+                hdr.get("status") == "archived"
+                or hdr.get("kind", "user") in tracking.MANAGED_KINDS
+                or bool(hdr.get("dispatch_attempt"))
+                or cache.is_fast_absent_paired_tombstone(hdr, yaml_file.stem)
+            ):
+                continue
+        try:
+            rec = tracking.load_record(
+                yaml_file, copy_result=False, reporting_context=reporting_context,
+                stat_result=stat_result,
+            )
+            reporting_context = rec._reporting_context
+        except Exception:
+            continue
+        if (
+            rec.kind in tracking.MANAGED_KINDS
+            or rec.status == "archived"
+            or rec.dispatch_attempt is not None
+            or is_retired_paired_tombstone(rec, companion_dirs)
+        ):
+            continue
+        kept.append(rec)
+    return kept
+
+
+def list_paired_cleanup_candidates(tracking_path: Path) -> list[tracking.WorktreeRecord]:
+    """Load paired harness candidates for bulk ``cleanup --clean --paired``."""
+    companion_dirs: dict[str, Path] = {}
+    if not _can_use_fast_scan():
+        return [
+            rec for rec in tracking.list_records(tracking_path)
+            if rec.is_paired
+            and rec.pair_role == "harness"
+            and rec.pair_kind == "worktree"
+            and rec.kind not in tracking.MANAGED_KINDS
+            and rec.status != "archived"
+            and (rec.dispatch_attempt is None or rec.status == "finalized")
+            and not _is_historically_absent_pair(rec, tracking_path, companion_dirs)
+        ]
+    yaml_entries, receipt_names = _scan_tracking_dir(tracking_path)
+    if not yaml_entries:
+        return []
+    cache = _CleanupScanCache(tracking_path, receipt_names)
+    kept: list[tracking.WorktreeRecord] = []
+    reporting_context = None
+    for yaml_file, stat_result in yaml_entries:
+        hdr = _fast_header(yaml_file, stat_result)
+        if hdr is not None:
+            status = hdr.get("status", "")
+            if (
+                status == "archived"
+                or hdr.get("kind", "user") in tracking.MANAGED_KINDS
+                or hdr.get("pair_role") != "harness"
+                or hdr.get("pair_kind") != "worktree"
+                or not hdr.get("pair_id")
+                or not hdr.get("pair_ref")
+                or (bool(hdr.get("dispatch_attempt")) and status != "finalized")
+                or cache.is_fast_absent_paired_tombstone(hdr, yaml_file.stem)
+            ):
+                continue
+        try:
+            rec = tracking.load_record(
+                yaml_file, copy_result=False, reporting_context=reporting_context,
+                stat_result=stat_result,
+            )
+            reporting_context = rec._reporting_context
+        except Exception:
+            continue
+        if (
+            not rec.is_paired
+            or rec.pair_role != "harness"
+            or rec.pair_kind != "worktree"
+            or rec.kind in tracking.MANAGED_KINDS
+            or rec.status == "archived"
+            or (rec.dispatch_attempt is not None and rec.status != "finalized")
+            or _is_historically_absent_pair(rec, tracking_path, companion_dirs)
+        ):
+            continue
+        kept.append(rec)
+    return kept
 
 
 def requires_joint_paired_cleanup(rec: tracking.WorktreeRecord) -> bool:
@@ -62,7 +451,7 @@ def is_retired_paired_tombstone(
         )
         if not sibling_yaml.exists():
             return not (harness_receipt.exists() or harness_receipt.is_symlink())
-        sibling = tracking.load_record(sibling_yaml)
+        sibling = tracking.load_record(sibling_yaml, copy_result=False)
         if paired_cleanup_state.completed_history(rec, sibling):
             return True
         if harness_receipt.exists() or harness_receipt.is_symlink():
@@ -137,7 +526,7 @@ def _is_historically_absent_pair(
     path/record stays in scope so ``reap_pair`` reports its per-pair refusal
     without aborting healthy pairs.
     """
-    if rec.status != "finalized":
+    if rec.status != "finalized" or is_dehydrated(rec):
         return False
     try:
         if not rec.worktree_path or not paired_cleanup_state.absent(rec.worktree_path):
@@ -159,9 +548,10 @@ def _is_historically_absent_pair(
             return False
         if not sibling_yaml.exists():
             return True
-        sibling = tracking.load_record(sibling_yaml)
+        sibling = tracking.load_record(sibling_yaml, copy_result=False)
         return (
             sibling.status in {"finalized", "archived"}
+            and not is_dehydrated(sibling)
             and bool(sibling.worktree_path)
             and paired_cleanup_state.absent(sibling.worktree_path)
         )
@@ -172,18 +562,7 @@ def _is_historically_absent_pair(
 def _candidate_pair_ids() -> list[str]:
     """Ordered harness worktree IDs eligible to attempt joint cleanup in this project."""
     tdir = cfg.tracking_dir()
-    records = tracking.list_records(tdir)
-    companion_dirs: dict[str, Path] = {}
-    eligible = [
-        rec for rec in records
-        if rec.is_paired
-        and rec.pair_role == "harness"
-        and rec.pair_kind == "worktree"
-        and rec.kind not in tracking.MANAGED_KINDS
-        and rec.status != "archived"
-        and (rec.dispatch_attempt is None or rec.status == "finalized")
-        and not _is_historically_absent_pair(rec, tdir, companion_dirs)
-    ]
+    eligible = list_paired_cleanup_candidates(tdir)
     eligible.sort(key=lambda rec: (rec.started_at or "", rec.worktree_id))
     return [rec.worktree_id for rec in eligible]
 
