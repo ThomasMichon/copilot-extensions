@@ -632,3 +632,35 @@ def test_vault_token_fetch_single_flight_and_lock_timeout(tmp_path: Path) -> Non
     finally:
         if dir_fd is not None:
             os.close(dir_fd)
+
+
+def test_vault_token_cache_rejects_unsafe_directories_without_mutating(tmp_path: Path) -> None:
+    import stat as stat_mod
+    from fleet_manager.vault_token_cache import open_verified_cache_dir
+
+    # Relative path and traversal segments are refused fail-closed.
+    with pytest.raises(PlanError, match="canonical absolute"):
+        open_verified_cache_dir(Path("relative/cache"))
+    with pytest.raises(PlanError, match="canonical absolute"):
+        open_verified_cache_dir(tmp_path / "a" / ".." / "b")
+
+    # Symlink cache_dir is refused.
+    real_dir = tmp_path / "real-cache"
+    real_dir.mkdir(mode=0o700)
+    link_dir = tmp_path / "link-cache"
+    try:
+        link_dir.symlink_to(real_dir, target_is_directory=True)
+    except OSError:
+        pass
+    else:
+        with pytest.raises(PlanError, match="symlink|reparse"):
+            open_verified_cache_dir(link_dir)
+
+    # Existing shared-mode directory on POSIX is rejected WITHOUT chmod-ing it.
+    if os.name != "nt":
+        shared_dir = tmp_path / "shared-cache"
+        shared_dir.mkdir(mode=0o755)
+        os.chmod(shared_dir, 0o755)
+        with pytest.raises(PlanError, match="owner-private"):
+            open_verified_cache_dir(shared_dir)
+        assert stat_mod.S_IMODE(shared_dir.lstat().st_mode) == 0o755

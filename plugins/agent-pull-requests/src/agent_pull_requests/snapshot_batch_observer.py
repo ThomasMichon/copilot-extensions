@@ -181,6 +181,7 @@ def consume(
     deadline = time.monotonic() + max(0, expires_at - owner.store.clock())
     groups: list[tuple[NativeObservationBinding, list[ObservationTarget]]] = []
     unbound = observed = unavailable = 0
+    caller_collects_deferred = deferred_keys is not None
     if deferred_keys is None:
         deferred_keys = set()
     for target in targets:
@@ -230,7 +231,10 @@ def consume(
                     groups.pop(index)
                     continue
                 if owner._is_read_backed_off(binding):
-                    record_deferred(tuple(selected), None)
+                    if caller_collects_deferred:
+                        record_deferred(tuple(selected), None)
+                    else:
+                        unavailable += len(selected)
                     groups.pop(index)
                     continue
                 if key is not None and key in busy:
@@ -265,7 +269,10 @@ def consume(
                     scope_key = pending.pop(future)
                     reads, deferred = future.result()
                     if deferred:
-                        record_deferred(tuple(target for target, _snapshot in reads), scope_key)
+                        if caller_collects_deferred:
+                            record_deferred(tuple(target for target, _snapshot in reads), scope_key)
+                        else:
+                            unavailable += len(reads)
                         continue
                     for target, snapshot in reads:
                         owner.store.check_current(expires_at, checkpoint)

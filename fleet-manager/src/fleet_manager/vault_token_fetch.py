@@ -504,6 +504,8 @@ def fetch_vault_forge_credential(
 
         if fetch_status != 200:
             raise PlanError(f"gateway vault token-fetch failed with HTTP {fetch_status}")
+        if time.monotonic() > deadline:
+            raise PlanError("gateway vault token-fetch timed out")
         doc = decode(fetch_raw)
         if not isinstance(doc, dict):
             raise PlanError("gateway vault token-fetch returned non-object payload")

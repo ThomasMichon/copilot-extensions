@@ -562,7 +562,7 @@ def drain_pending_reconciliations(
             return False, reads_used, drained_keys, result
         for name in totals:
             totals[name] += result[name]
-        reads_used += len(completed_keys)
+        reads_used += max(len(completed_keys), result["observed"] + result["unavailable"])
 
         before_set = set(pending_keys)
         pending_keys = _current_pending()
