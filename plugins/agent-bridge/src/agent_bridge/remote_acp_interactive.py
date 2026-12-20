@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator, Callable
+import math
 import re
 from typing import TYPE_CHECKING, Any, Protocol, cast
 from urllib.parse import quote
@@ -131,6 +132,11 @@ def _valid_int(
     return int(value)
 
 
+def _queue_key(item: dict[str, Any]) -> tuple[float, int]:
+    """The pending-queue FIFO order; ids alone are not monotonic across queue stores."""
+    return (float(item.get("created_at", 0.0)), int(item["id"]))
+
+
 def _bridge_error(exc: Any) -> RemoteBridgeError:
     detail = getattr(exc, "detail", str(exc))
     status = getattr(exc, "status", 502)
@@ -185,115 +191,124 @@ async def _readonly_event_stream(
     cursor_path = f"/api/v1/sessions/{quote(session_id, safe='')}/cursor"
     resume_after = after or 0
     stream: SseStream | None = None
-    try:
-        open_info: dict[str, Any] | None = await asyncio.to_thread(client._request, "GET", cursor_path)
-        expected = (open_info or {}).get("continuity_id")
-        if continuity_id is not None and expected != continuity_id:
-            yield _error_envelope(
-                RemoteBridgeError(409, "cursor_invalidated", "remote event log continuity changed")
-            )
-            return
-        stream = await asyncio.to_thread(
-            client.stream_events, session_id, after=resume_after, controlled=False
-        )
-    except BridgeClientError as exc:
-        yield _error_envelope(_bridge_error(exc))
-        return
-    except (BridgeConnectionError, OSError) as exc:
-        yield _error_envelope(
-            RemoteBridgeError(503, "remote_bridge_unavailable", str(exc), reconnectable=True)
-        )
-        return
-    yield Envelope(
-        EnvelopeType.RESPONSE,
-        payload={"accepted": True, "last_acked_id": resume_after, "continuity_id": expected},
-    )
     backoff = 0.25
-    while True:
+    # One finally owns the stream, so closing the generator at any yield
+    # (including the acknowledgement) releases the far-side subscriber.
+    try:
         try:
-            if stream is None:
-                reconnect_info: dict[str, Any] | None = await asyncio.to_thread(
-                    client._request, "GET", cursor_path
+            open_info: dict[str, Any] | None = await asyncio.to_thread(client._request, "GET", cursor_path)
+            expected = (open_info or {}).get("continuity_id")
+            if continuity_id is not None and expected != continuity_id:
+                yield _error_envelope(
+                    RemoteBridgeError(409, "cursor_invalidated", "remote event log continuity changed")
                 )
-                info = reconnect_info or {}
-                if info.get("continuity_id") != expected:
-                    yield _error_envelope(
-                        RemoteBridgeError(409, "cursor_invalidated", "remote event log continuity changed")
-                    )
-                    return
-                head = info.get("head_id")
-                if isinstance(head, int) and resume_after > head:
-                    yield _error_envelope(
-                        RemoteBridgeError(409, "replay_gap", "remote event log is behind the resume position")
-                    )
-                    return
-                stream = await asyncio.to_thread(
-                    client.stream_events, session_id, after=resume_after, controlled=False
-                )
-                backoff = 0.25
-            while True:
-                item = await asyncio.to_thread(_next_sse, stream)
-                if item is _EOF:
-                    client.refresh_endpoint()
-                    break
-                event = cast(dict[str, Any], item)
-                event_name = str(event.get("event") or "")
-                if event_name == "bridge_control":
-                    raw_control = event.get("data")
-                    control: dict[str, Any] = raw_control if isinstance(raw_control, dict) else {}
-                    yield _error_envelope(RemoteBridgeError(
-                        409,
-                        str(control.get("code") or "replay_gap"),
-                        str(control.get("message") or "remote event continuity was lost"),
-                        details=control,
-                    ))
-                    return
-                if event_name in {"_heartbeat", "tool_progress"}:
-                    yield Envelope(
-                        EnvelopeType.EVENT,
-                        payload={"kind": event_name.removeprefix("_"), "data": event.get("data") or {}},
-                    )
-                    continue
-                if event_name == "session_status" and not event.get("id"):
-                    # The terminal status carries no durable id; forward it and end.
-                    yield Envelope(
-                        EnvelopeType.EVENT,
-                        payload={"kind": "session_status", "data": event.get("data") or {}},
-                    )
-                    return
-                try:
-                    event_id = int(event["id"])
-                except (KeyError, TypeError, ValueError):
-                    continue
-                yield Envelope(
-                    EnvelopeType.EVENT,
-                    payload={
-                        "kind": "event",
-                        "id": event_id,
-                        "event": event_name,
-                        "data": event.get("data") or {},
-                        "timestamp": event.get("timestamp"),
-                        "continuity_id": event.get("continuity_id"),
-                    },
-                    position=event_id,
-                )
-                resume_after = event_id
+                return
+            stream = await asyncio.to_thread(
+                client.stream_events, session_id, after=resume_after, controlled=False, continuity_id=expected
+            )
         except BridgeClientError as exc:
             yield _error_envelope(_bridge_error(exc))
             return
-        except (BridgeConnectionError, OSError):
-            client.refresh_endpoint()
-        finally:
+        except (BridgeConnectionError, OSError) as exc:
+            yield _error_envelope(
+                RemoteBridgeError(503, "remote_bridge_unavailable", str(exc), reconnectable=True)
+            )
+            return
+        yield Envelope(
+            EnvelopeType.RESPONSE,
+            payload={"accepted": True, "last_acked_id": resume_after, "continuity_id": expected},
+        )
+        while True:
+            try:
+                if stream is None:
+                    reconnect_info: dict[str, Any] | None = await asyncio.to_thread(
+                        client._request, "GET", cursor_path
+                    )
+                    info = reconnect_info or {}
+                    if info.get("continuity_id") != expected:
+                        yield _error_envelope(
+                            RemoteBridgeError(409, "cursor_invalidated", "remote event log continuity changed")
+                        )
+                        return
+                    head = info.get("head_id")
+                    if isinstance(head, int) and resume_after > head:
+                        yield _error_envelope(
+                            RemoteBridgeError(409, "replay_gap", "remote event log is behind the resume position")
+                        )
+                        return
+                    stream = await asyncio.to_thread(
+                        client.stream_events, session_id, after=resume_after, controlled=False,
+                        continuity_id=expected,
+                    )
+                while True:
+                    item = await asyncio.to_thread(_next_sse, stream)
+                    if item is _EOF:
+                        client.refresh_endpoint()
+                        break
+                    # Only a received frame proves progress; bare reopens keep backing off.
+                    backoff = 0.25
+                    event = cast(dict[str, Any], item)
+                    event_name = str(event.get("event") or "")
+                    if event_name == "bridge_control":
+                        raw_control = event.get("data")
+                        control: dict[str, Any] = raw_control if isinstance(raw_control, dict) else {}
+                        yield _error_envelope(RemoteBridgeError(
+                            409,
+                            str(control.get("code") or "replay_gap"),
+                            str(control.get("message") or "remote event continuity was lost"),
+                            details=control,
+                        ))
+                        return
+                    if event_name in {"_heartbeat", "tool_progress"}:
+                        yield Envelope(
+                            EnvelopeType.EVENT,
+                            payload={"kind": event_name.removeprefix("_"), "data": event.get("data") or {}},
+                        )
+                        continue
+                    if event_name == "session_status" and not event.get("id"):
+                        # The terminal status carries no durable id; forward it and end.
+                        yield Envelope(
+                            EnvelopeType.EVENT,
+                            payload={"kind": "session_status", "data": event.get("data") or {}},
+                        )
+                        return
+                    try:
+                        event_id = int(event["id"])
+                    except (KeyError, TypeError, ValueError):
+                        continue
+                    yield Envelope(
+                        EnvelopeType.EVENT,
+                        payload={
+                            "kind": "event",
+                            "id": event_id,
+                            "event": event_name,
+                            "data": event.get("data") or {},
+                            "timestamp": event.get("timestamp"),
+                            "continuity_id": event.get("continuity_id"),
+                        },
+                        position=event_id,
+                    )
+                    resume_after = event_id
+            except BridgeClientError as exc:
+                yield _error_envelope(_bridge_error(exc))
+                return
+            except (BridgeConnectionError, OSError):
+                client.refresh_endpoint()
             if stream is not None:
                 await asyncio.to_thread(stream.close)
                 stream = None
-        await asyncio.sleep(backoff)
-        backoff = min(backoff * 2, 5.0)
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2, 5.0)
+    finally:
+        if stream is not None:
+            await asyncio.to_thread(stream.close)
 
 
 def _execute_remote_op(
-    client_factory: Callable[[], BridgeClient], operation: str, payload: dict[str, Any]
+    client_factory: Callable[[], BridgeClient], operation: str, payload: dict[str, Any],
+    request_id: str | None = None,
 ) -> dict[str, Any]:
+    """Run one operation; responses are frame-bounded here, off the carrier loop."""
     from .client import BridgeClientError, BridgeConnectionError
     from .client_protocol_floor import protocol_floored_request
 
@@ -335,17 +350,40 @@ def _execute_remote_op(
                 cont = payload.get("continuity_id")
                 if cont is not None:
                     page_params["continuity_id"] = _valid_id(cont, field="continuity_id", maximum=128)
-                return send("GET", "/events", EVENTS_BEFORE_PAGING_PROTOCOL_VERSION, params=page_params) or {}
+                return _bound_events(operation, send(
+                    "GET", "/events", EVENTS_BEFORE_PAGING_PROTOCOL_VERSION, params=page_params
+                ) or {}, request_id)
             if operation == "session.events.range":
                 range_params: dict[str, Any] = {
-                    "start": _valid_int(payload.get("start", 0), field="start", minimum=0)
+                    "start": _valid_int(payload.get("start", 0), field="start", minimum=0),
+                    # The far side stops reading at a page or about one frame of rows.
+                    "limit": MAX_PAGE_LIMIT,
+                    "max_bytes": DEFAULT_MAX_FRAME_SIZE - 65536,
                 }
                 end = _valid_int(payload.get("end"), field="end", minimum=0, optional=True)
                 if end is not None:
                     range_params["end"] = end
-                return client._request("GET", f"{path}/events/range", params=range_params) or {}
+                rng: dict[str, Any] = client._request("GET", f"{path}/events/range", params=range_params) or {}
+                if rng.pop("has_more", False) and rng.get("events"):
+                    rng.update(truncated=True, next_start=int(rng["events"][-1]["id"]) + 1)
+                # Older daemons ignore the bounds; framing still trims their full suffix.
+                return _bound_events(operation, rng, request_id)
             if operation == "session.queue.list":
-                return client._request("GET", f"{path}/queue") or {}
+                queue: dict[str, Any] = client._request("GET", f"{path}/queue") or {}
+                pending = list(queue.get("pending") or [])
+                after_id = _valid_int(payload.get("after_id"), field="after_id", minimum=0, optional=True)
+                if after_id is not None:
+                    after_at = payload.get("after_created_at", 0.0)
+                    if isinstance(after_at, bool) or not isinstance(after_at, (int, float)) \
+                            or not math.isfinite(after_at):
+                        raise RemoteBridgeError(400, "invalid_request", "after_created_at must be a finite number")
+                    pending = [item for item in pending if _queue_key(item) > (float(after_at), after_id)]
+
+                def queue_next(kept: list[Any]) -> dict[str, Any]:
+                    created_at, last_id = _queue_key(kept[-1])
+                    return {"truncated": True, "next_after_created_at": created_at, "next_after_id": last_id}
+
+                return _bound_prefix({**queue, "pending": pending}, "pending", request_id, queue_next)
             if operation == "session.attention.current":
                 return send("GET", "/attention/current", CURRENT_ATTENTION_PROTOCOL_VERSION) or {}
             if operation == "session.turns.submit":
@@ -416,23 +454,27 @@ def _fits(result: dict[str, Any], request_id: str | None) -> bool:
     return True
 
 
-def _bound_events(operation: str, result: dict[str, Any], request_id: str | None) -> dict[str, Any]:
-    """Keep the newest page tail or the oldest range prefix that fits one frame."""
+def _bound_prefix(
+    result: dict[str, Any],
+    key: str,
+    request_id: str | None,
+    marker: Callable[[list[Any]], dict[str, Any]],
+    *,
+    tail: bool = False,
+) -> dict[str, Any]:
+    """Keep the longest ``result[key]`` prefix (or tail) that fits one frame, marked by ``marker``."""
     if _fits(result, request_id):
         return result
-    events = result.get("events")
-    if not isinstance(events, list) or len(events) < 2:
+    items = result.get(key)
+    if not isinstance(items, list) or len(items) < 2:
         raise _frame_limit()
-    page = operation == "session.events.page"
 
     def window(count: int) -> dict[str, Any]:
-        kept = events[-count:] if page else events[:count]
-        if page:
-            return {**result, "events": kept, "has_more": True}
-        return {**result, "events": kept, "truncated": True, "next_start": int(kept[-1]["id"]) + 1}
+        kept = items[-count:] if tail else items[:count]
+        return {**result, key: kept, **marker(kept)}
 
     best: dict[str, Any] | None = None
-    low, high = 1, len(events) - 1
+    low, high = 1, len(items) - 1
     while low <= high:
         middle = (low + high) // 2
         candidate = window(middle)
@@ -443,6 +485,15 @@ def _bound_events(operation: str, result: dict[str, Any], request_id: str | None
     if best is None:
         raise _frame_limit()
     return best
+
+
+def _bound_events(operation: str, result: dict[str, Any], request_id: str | None) -> dict[str, Any]:
+    """Keep the newest page tail or the oldest range prefix that fits one frame."""
+    if operation == "session.events.page":
+        return _bound_prefix(result, "events", request_id, lambda _kept: {"has_more": True}, tail=True)
+    return _bound_prefix(result, "events", request_id, lambda kept: {
+        "truncated": True, "next_start": int(kept[-1]["id"]) + 1,
+    })
 
 
 async def handle_remote_acp_operation(
@@ -459,9 +510,9 @@ async def handle_remote_acp_operation(
             client_factory(), session_id=sid, after=after,
             continuity_id=_valid_id(cont, field="continuity_id", maximum=128) if cont is not None else None,
         )
-    result = await asyncio.to_thread(_execute_remote_op, client_factory, operation, payload)
-    if operation in {"session.events.page", "session.events.range"}:
-        result = _bound_events(operation, result, envelope.request_id)
+    result = await asyncio.to_thread(
+        _execute_remote_op, client_factory, operation, payload, envelope.request_id
+    )
     return Envelope(EnvelopeType.RESPONSE, payload={"result": result})
 
 
@@ -471,6 +522,29 @@ class _RemoteTransport(Protocol):
     async def _request(
         self, host: str, payload: dict[str, Any], *, timeout: float | None = None
     ) -> dict[str, Any]: ...
+
+
+async def _reassemble(
+    transport: _RemoteTransport, host: str, payload: dict[str, Any], key: str, cursors: dict[str, str]
+) -> dict[str, Any]:
+    """Follow frame-bounded chunks into the local ``{session_id, key}`` response shape.
+
+    ``cursors`` maps each truncated result's next-position field to its request field.
+    """
+    items: list[Any] = []
+    canonical_session_id = str(payload["session_id"])
+    for _ in range(MAX_RANGE_CHUNKS):
+        result = dict((await transport._request(host, payload)).get("result") or {})
+        canonical_session_id = str(result.get("session_id") or canonical_session_id)
+        items.extend(result.get(key) or [])
+        nexts = {field: result.get(next_key) for next_key, field in cursors.items()}
+        if not result.get("truncated") or any(value is None for value in nexts.values()):
+            return {"session_id": canonical_session_id, key: items}
+        payload.update(nexts)
+    raise RemoteBridgeError(
+        413, "carrier_frame_limit_exceeded", "remote response exceeds the reassembly limit",
+        reconnectable=False,
+    )
 
 
 async def _carrier_request_once(
@@ -577,20 +651,7 @@ class RemoteAcpInteractiveMixin:
         }
         if end is not None:
             payload["end"] = _valid_int(end, field="end", minimum=0)
-        events: list[Any] = []
-        canonical_session_id = session_id
-        for _ in range(MAX_RANGE_CHUNKS):
-            result = dict((await self._request(host, payload)).get("result") or {})
-            canonical_session_id = str(result.get("session_id") or canonical_session_id)
-            events.extend(result.get("events") or [])
-            next_start = result.get("next_start")
-            if not result.get("truncated") or not isinstance(next_start, int):
-                return {"session_id": canonical_session_id, "events": events}
-            payload["start"] = next_start
-        raise RemoteBridgeError(
-            413, "carrier_frame_limit_exceeded", "remote event range exceeds the reassembly limit",
-            reconnectable=False,
-        )
+        return await _reassemble(self, host, payload, "events", {"next_start": "start"})
 
     async def subscribe_readonly_events(
         self: _RemoteTransport,
@@ -606,6 +667,13 @@ class RemoteAcpInteractiveMixin:
             "operation": "session.events.readonly",
             "session_id": _valid_id(session_id, field="session_id"),
         }
+        if continuity_id is None:
+            # Resolve the fence up front: carrier resubscribes replay this exact payload.
+            cursor = await self._request(
+                host, {"operation": "session.cursor.read", "session_id": payload["session_id"]}
+            )
+            resolved = (cursor.get("result") or {}).get("continuity_id")
+            continuity_id = resolved if isinstance(resolved, str) and resolved else None
         if continuity_id is not None:
             payload["continuity_id"] = _valid_id(continuity_id, field="continuity_id", maximum=128)
         lease = await self._lease(host)
@@ -624,10 +692,6 @@ class RemoteAcpInteractiveMixin:
             accepted = await asyncio.wait_for(subscription.get(), timeout=self._request_timeout)
             if accepted.type is not EnvelopeType.RESPONSE:
                 raise RemoteBridgeError(502, "invalid_remote_response", "remote event subscription was not acknowledged")
-            resolved = accepted.payload.get("continuity_id")
-            if isinstance(resolved, str) and resolved and "continuity_id" not in payload:
-                # Carrier resubscribes replay this payload; fence them against a rebuilt log.
-                subscription._payload["continuity_id"] = resolved
             result = RemoteEventSubscription(
                 lease=lease,
                 subscription=subscription,
@@ -684,10 +748,12 @@ class RemoteAcpInteractiveMixin:
         return dict(res.get("result") or {})
 
     async def list_pending_queue(self: _RemoteTransport, host: str, session_id: str) -> dict[str, Any]:
-        res = await self._request(
-            host, {"operation": "session.queue.list", "session_id": _valid_id(session_id, field="session_id")}
-        )
-        return dict(res.get("result") or {})
+        payload: dict[str, Any] = {
+            "operation": "session.queue.list", "session_id": _valid_id(session_id, field="session_id"),
+        }
+        return await _reassemble(self, host, payload, "pending", {
+            "next_after_created_at": "after_created_at", "next_after_id": "after_id",
+        })
 
     async def remove_pending_prompt(self: _RemoteTransport, host: str, session_id: str, queue_id: int) -> None:
         await _carrier_request_once(

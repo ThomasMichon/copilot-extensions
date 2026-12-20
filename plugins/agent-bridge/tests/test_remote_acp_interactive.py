@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import threading
+import time
 from collections.abc import AsyncIterator
 from types import SimpleNamespace
 from typing import Any, cast
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from ssh_manager import (
@@ -14,12 +17,17 @@ from ssh_manager import (
 )
 from ssh_manager.carrier_protocol import DEFAULT_MAX_FRAME_SIZE
 
+from agent_bridge import remote_acp_interactive as rai
 from agent_bridge.client import BridgeClientError, BridgeConnectionError
+from agent_bridge.db import Database
 from agent_bridge.remote_acp_interactive import HTTP_CAPABILITY, OPERATIONS
 from agent_bridge.remote_operation_versions import request_operation_version
 from agent_bridge.remote_operations import CarrierRequestRouter, RemoteOperationService
+from agent_bridge.routes.event_pages import MAX_PAGE_LIMIT
 from agent_bridge.routes.health import router as health_router
 from agent_bridge.routes.remote import router as remote_router
+from agent_bridge.routes.sessions import _TERMINAL_STATUSES, _sse_event_stream
+from agent_bridge.routes.sessions import router as sessions_router
 
 
 class _FakeSse:
@@ -46,6 +54,7 @@ class _FakeBridgeClient:
         self.responses: dict[tuple[str, str], Any] = {}
         self.sse_items: list[Any] = []
         self.sse_batches: list[list[Any]] = []
+        self.streams: list[_FakeSse] = []
         self.protocol_version = 38
         self.min_protocol_version = 1
 
@@ -77,8 +86,11 @@ class _FakeBridgeClient:
         controlled: bool = False,
         **_kwargs: Any,
     ) -> _FakeSse:
-        self.calls.append(("SSE", session_id, None, {"after": after, "controlled": controlled}, True))
-        return _FakeSse(self.sse_batches.pop(0) if self.sse_batches else self.sse_items)
+        self.calls.append(("SSE", session_id, None, {
+            "after": after, "controlled": controlled, "continuity_id": _kwargs.get("continuity_id"),
+        }, True))
+        self.streams.append(_FakeSse(self.sse_batches.pop(0) if self.sse_batches else self.sse_items))
+        return self.streams[-1]
 
     def refresh_endpoint(self) -> None:
         pass
@@ -284,7 +296,8 @@ def test_remote_acp_readonly_sse_stream_without_caller_id() -> None:
             body = "".join(resp.iter_text())
     assert "id: 5" in body
     assert '"text":"hello"' in body
-    assert ("SSE", "sess-1", None, {"after": 4, "controlled": False}, True) in client.calls
+    # No far continuity is known here, so none is forwarded (the fence test covers a set one).
+    assert ("SSE", "sess-1", None, {"after": 4, "controlled": False, "continuity_id": None}, True) in client.calls
 
 
 def test_remote_acp_rejects_version_1_carrier_requests() -> None:
@@ -480,6 +493,9 @@ class _RealSubscriptionCarrier:
     def __init__(self, router: CarrierRequestRouter) -> None:
         self._router = router
 
+    async def request(self, payload: dict[str, Any], **_kw: Any) -> Envelope:
+        return cast(Envelope, await self._router(Envelope(EnvelopeType.REQUEST, payload=payload)))
+
     async def subscribe(self, payload: dict[str, Any], **kwargs: Any) -> CarrierSubscription:
         sub = CarrierSubscription(
             cast(Any, self), "sub-1", payload, queue_size=16, **kwargs,
@@ -526,6 +542,184 @@ def test_real_carrier_resubscribe_carries_position_and_continuity_fence() -> Non
     assert after_rebuild.type is EnvelopeType.ERROR
     assert after_rebuild.payload["code"] == "cursor_invalidated"
     assert [c[3]["after"] for c in client.calls if c[0] == "SSE"] == [0]
+    # The fence is resolved before subscribing and carried to the far stream.
+    assert client.calls[0][:2] == cursor
+    assert [c[3]["continuity_id"] for c in client.calls if c[0] == "SSE"] == ["c1"]
+
+
+def test_readonly_stream_close_at_ack_closes_far_stream() -> None:
+    client = _FakeBridgeClient()
+    client.responses[("GET", "/api/v1/sessions/sess-1/cursor")] = {"head_id": 0, "continuity_id": "c1"}
+
+    async def run() -> Envelope:
+        gen = cast(Any, rai._readonly_event_stream(
+            cast(Any, client), session_id="sess-1", after=None, continuity_id=None,
+        ))
+        ack = await anext(gen)
+        await gen.aclose()
+        return cast(Envelope, ack)
+
+    assert asyncio.run(run()).type is EnvelopeType.RESPONSE
+    assert len(client.streams) == 1 and client.streams[0].closed
+
+
+def test_readonly_stream_backs_off_on_empty_reopens_until_progress(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = _FakeBridgeClient()
+    client.responses[("GET", "/api/v1/sessions/sess-1/cursor")] = {"head_id": 9, "continuity_id": "c1"}
+    client.sse_batches = [
+        [], [], [], [{"id": 1, "event": "message_chunk", "data": {}}], [],
+        [{"event": "session_status", "data": {"status": "ended"}}],
+    ]
+    delays: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        delays.append(delay)
+
+    monkeypatch.setattr(rai.asyncio, "sleep", fake_sleep)
+
+    async def run() -> list[Any]:
+        stream = rai._readonly_event_stream(cast(Any, client), session_id="sess-1", after=None, continuity_id=None)
+        return [env.payload.get("kind") async for env in stream]
+
+    assert asyncio.run(run()) == [None, "event", "session_status"]
+    assert delays == [0.25, 0.5, 1.0, 0.25, 0.5]
+    assert all(s.closed for s in client.streams)
+
+
+class _RebuildLog:
+    def __init__(self, session: Any) -> None:
+        self.continuity_id = "c1"
+        self.latest_id = 0
+        self._session = session
+        self._calls = 0
+
+    async def wait_for_events(self, cursor: int, timeout: float) -> list[Any]:
+        self._calls += 1
+        if self._calls == 1:
+            self.latest_id = 1
+            return [SimpleNamespace(id=1, event="message_chunk", data={}, timestamp=1.0)]
+        if self._session.rebuild:
+            self.continuity_id = "c2"
+            return [SimpleNamespace(id=1, event="message_chunk", data={}, timestamp=2.0)]
+        terminal = next(iter(_TERMINAL_STATUSES))
+        self._session.status = terminal
+        self._session.refreshed_status = (1, terminal)
+        return []
+
+    def active_tool_call(self) -> None:
+        return None
+
+
+def _readonly_far_frames(rebuild: bool) -> list[str]:
+    session = SimpleNamespace(status=SimpleNamespace(value="running"), refreshed_status=None, rebuild=rebuild)
+    session.event_log = _RebuildLog(session)
+
+    async def run() -> list[str]:
+        frames: list[str] = []
+        gen = cast(Any, _sse_event_stream(
+            session, 0, server=None, is_disconnected=None, expected_continuity_id="c1",
+        ))
+        async for frame in gen:
+            frames.append(frame)
+            if len(frames) == 2:
+                break
+        await gen.aclose()
+        return frames
+
+    return asyncio.run(run())
+
+
+def test_far_readonly_sse_fences_live_rebuild_and_keeps_terminal_status() -> None:
+    rebuilt = _readonly_far_frames(rebuild=True)
+    assert rebuilt[0].startswith("id: 1\n") and '"continuity_id": "c1"' in rebuilt[0]
+    assert "cursor_invalidated" in rebuilt[1]
+    ended = _readonly_far_frames(rebuild=False)
+    assert ended[1].startswith("event: session_status\n") and "id:" not in ended[1]
+
+
+def test_events_range_requests_bounded_chunks_and_bounds_off_the_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+    app, client, _carrier = _make_app()
+    request_threads: set[int] = set()
+    fit_threads: set[int] = set()
+    seen: list[tuple[int, int]] = []
+
+    def respond(params: dict[str, Any]) -> dict[str, Any]:
+        request_threads.add(threading.get_ident())
+        seen.append((params["start"], params["limit"]))
+        stop = min(params["start"] + params["limit"], 2500)
+        events = _events(range(params["start"], stop), 10)
+        return {"session_id": "sess-1", "events": events, **({"has_more": True} if stop < 2500 else {})}
+
+    real_fits = rai._fits
+
+    def spy_fits(result: dict[str, Any], request_id: str | None) -> bool:
+        fit_threads.add(threading.get_ident())
+        return real_fits(result, request_id)
+
+    monkeypatch.setattr(rai, "_fits", spy_fits)
+    client.responses[("GET", "/api/v1/sessions/sess-1/events/range")] = respond
+    with TestClient(app) as tc:
+        rng = tc.get("/api/v1/remote/host-a/sessions/sess-1/events/range", params={"start": 0}).json()
+    assert [e["id"] for e in rng["events"]] == list(range(2500))
+    assert seen == [(0, MAX_PAGE_LIMIT), (1000, MAX_PAGE_LIMIT), (2000, MAX_PAGE_LIMIT)]
+    assert fit_threads and fit_threads <= request_threads
+
+
+def test_events_range_reads_each_far_row_once(tmp_db: Database) -> None:
+    tmp_db.create_session("s1", "test", None, ".", "local", "idle", time.time())
+    for i in range(1, 7):
+        tmp_db.append_event("s1", i, "message_chunk", {"text": "x" * 600_000}, time.time())
+    far = FastAPI()
+    far.state.session_manager = SimpleNamespace(
+        get_session=lambda _sid: SimpleNamespace(session_id="s1"), db=tmp_db,
+    )
+    far.include_router(sessions_router)
+    far_tc = TestClient(far)
+    returned: list[int] = []
+
+    def respond(params: dict[str, Any]) -> dict[str, Any]:
+        body = cast(dict[str, Any], far_tc.get("/api/v1/sessions/s1/events/range", params=params).json())
+        returned.append(len(body["events"]))
+        return body
+
+    app, client, _carrier = _make_app()
+    client.responses[("GET", "/api/v1/sessions/s1/events/range")] = respond
+    with TestClient(app) as tc:
+        rng = tc.get("/api/v1/remote/host-a/sessions/s1/events/range", params={"start": 0}).json()
+    assert [e["id"] for e in rng["events"]] == [1, 2, 3, 4, 5, 6]
+    # Bounded far reads: each ~600 KiB row is read once, not 6+5+4+3+2+1 times.
+    assert sum(returned) == 6
+
+
+def test_queue_list_follows_fifo_order_across_queue_stores() -> None:
+    app, client, _carrier = _make_app()
+    client.responses[("GET", "/api/v1/sessions/sess-1/queue")] = {
+        "session_id": "sess-1",
+        "pending": [
+            {"id": qid, "session_id": "sess-1", "caller_id": None, "prompt": "p" * 600_000, "created_at": at}
+            for qid, at in ((1_000_000_001, 100.0), (42, 101.0))
+        ],
+    }
+    with TestClient(app) as tc:
+        queue = tc.get("/api/v1/remote/host-a/sessions/sess-1/queue").json()
+    assert [item["id"] for item in queue["pending"]] == [1_000_000_001, 42]
+
+
+def test_queue_list_chunks_oversized_prompts_and_reassembles() -> None:
+    app, client, carrier = _make_app()
+    client.responses[("GET", "/api/v1/sessions/sess-1/queue")] = {
+        "session_id": "sess-1",
+        "pending": [
+            {"id": i, "session_id": "sess-1", "caller_id": None, "prompt": "p" * 600_000, "created_at": 1.0}
+            for i in (1, 2)
+        ],
+    }
+    with TestClient(app) as tc:
+        queue = tc.get("/api/v1/remote/host-a/sessions/sess-1/queue").json()
+    assert queue["session_id"] == "sess-1"
+    assert [item["id"] for item in queue["pending"]] == [1, 2]
+    lists = [r for r in carrier.requests if r["operation"] == "session.queue.list"]
+    assert [r.get("after_id") for r in lists] == [None, 1]
 
 
 def test_events_range_preserves_canonical_session_id() -> None:

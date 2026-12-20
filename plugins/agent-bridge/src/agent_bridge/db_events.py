@@ -307,26 +307,41 @@ class _EventsMixin:
         Used for random-access historical reads. Does not touch any
         delivery cursor. ``end_id=None`` means "to the latest event".
         """
+        return self.get_events_range_bounded(session_id, start_id, end_id)[0]
+
+    def get_events_range_bounded(
+        self, session_id: str, start_id: int, end_id: int | None = None, *,
+        limit: int | None = None, max_bytes: int | None = None,
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """Like ``get_events_range`` but stop before ``limit`` rows or ``max_bytes``.
+
+        Rows stream lazily and an overflowing row is never decoded; the first row is
+        always returned. The flag reports whether more rows remain in the range.
+        """
         self = cast("Database", self)
         self.flush()
-        if end_id is None:
-            rows = self.execute_read(
-                "SELECT * FROM events WHERE session_id=? AND event_id>=? "
-                "ORDER BY event_id",
-                (session_id, start_id),
-            )
-        else:
-            rows = self.execute_read(
-                "SELECT * FROM events WHERE session_id=? AND event_id>=? "
-                "AND event_id<=? ORDER BY event_id",
-                (session_id, start_id, end_id),
-            )
-        result = []
-        for r in rows:
-            d = dict(r)
-            d["data"] = json.loads(d.pop("data_json"))
-            result.append(d)
-        return result
+        sql = "SELECT * FROM events WHERE session_id=? AND event_id>=? "
+        params: list[Any] = [session_id, start_id]
+        if end_id is not None:
+            sql += "AND event_id<=? "
+            params.append(end_id)
+        cur = self._get_conn().execute(sql + "ORDER BY event_id", tuple(params))
+        result: list[dict[str, Any]] = []
+        total = 0
+        try:
+            for r in cur:
+                size = len(r["data_json"].encode("utf-8")) + 128
+                if (limit is not None and len(result) >= limit) or (
+                    max_bytes is not None and result and total + size > max_bytes
+                ):
+                    return result, True
+                d = dict(r)
+                d["data"] = json.loads(d.pop("data_json"))
+                result.append(d)
+                total += size
+        finally:
+            cur.close()
+        return result, False
 
     def get_events_before(
         self, session_id: str, before_id: int, limit: int
