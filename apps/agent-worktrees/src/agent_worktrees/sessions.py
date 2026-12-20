@@ -320,37 +320,35 @@ def _get_kernel32() -> Any:
     return k32
 
 
-def _is_copilot_process(pid: int) -> bool:
-    """Check if a PID belongs to a Copilot CLI process."""
-    if platform.system() == "Darwin":
+def _is_copilot_process(
+    pid: int,
+    *,
+    lock_path: Path | None = None,
+    expected_birth: str | int | None = None,
+) -> bool:
+    """Check if a PID belongs to a matching Copilot CLI process."""
+    if platform.system() in {"Darwin", "Windows"}:
         from . import session_liveness
 
-        return session_liveness.copilot_pid_state(pid) is True
-    if platform.system() == "Windows":
-        import ctypes
-        from ctypes import wintypes
+        return session_liveness.lock_pid_state(
+            pid, lock_path=lock_path, expected_birth=expected_birth,
+        ) is True
+    cmdline_path = Path(f"/proc/{pid}/cmdline")
+    try:
+        content = cmdline_path.read_bytes()
+        return b"copilot" in content
+    except OSError:
+        return False
 
-        kernel32 = _get_kernel32()
-        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
-        if not handle:
-            return False
-        try:
-            buf = ctypes.create_unicode_buffer(1024)
-            size = wintypes.DWORD(len(buf))
-            if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
-                exe_name = Path(buf.value).name.lower()
-                return "copilot" in exe_name
-            return False
-        finally:
-            kernel32.CloseHandle(handle)
-    else:
-        cmdline_path = Path(f"/proc/{pid}/cmdline")
-        try:
-            content = cmdline_path.read_bytes()
-            return b"copilot" in content
-        except OSError:
-            return False
+
+_default_is_copilot_process = _is_copilot_process
+
+
+def _call_is_copilot_process(pid: int, *, lock_path: Path | None = None) -> bool:
+    """Call ``_is_copilot_process`` with ``lock_path`` while preserving 1-arg test patches."""
+    if _is_copilot_process is _default_is_copilot_process:
+        return _is_copilot_process(pid, lock_path=lock_path)
+    return _is_copilot_process(pid)
 
 
 # picker-cache-first-paint (dotfiles#948): the per-session turn-count sidecar.
@@ -423,17 +421,28 @@ def _session_entry_lock_state(
             continue
         if strict_cwd and pid <= 0:
             raise ObservationUnavailable("Registered session has an unrecognized lock")
-        live = _is_copilot_process(pid)
-        if strict_cwd and not live:
+        if strict_cwd and _is_copilot_process is _default_is_copilot_process:
             from . import session_liveness
 
             try:
-                state = session_liveness.copilot_pid_state(pid)
+                state = session_liveness.lock_pid_state(pid, lock_path=lock_file)
             except Exception as error:
                 raise ObservationUnavailable("Registered session process observation is unavailable") from error
             if state is None:
                 raise ObservationUnavailable("Registered session process observation is unavailable")
             live = state
+        else:
+            live = _call_is_copilot_process(pid, lock_path=lock_file)
+            if strict_cwd and not live:
+                from . import session_liveness
+
+                try:
+                    state = session_liveness.lock_pid_state(pid, lock_path=lock_file)
+                except Exception as error:
+                    raise ObservationUnavailable("Registered session process observation is unavailable") from error
+                if state is None:
+                    raise ObservationUnavailable("Registered session process observation is unavailable")
+                live = state
         if live:
             if worktree_path is not None:
                 from . import reclaim
@@ -822,7 +831,7 @@ def _has_live_session(entry: Path) -> bool:
                 lock_pid = int(parts[1])
             except ValueError:
                 continue
-            if _is_copilot_process(lock_pid):
+            if _call_is_copilot_process(lock_pid, lock_path=lock_file):
                 return True
     return False
 
@@ -2199,7 +2208,7 @@ def mux_binding_for_session(
             start_time = locks.process_start_time(pid)
             if (
                 start_time
-                and _is_copilot_process(pid)
+                and _call_is_copilot_process(pid, lock_path=lock_file)
                 and locks.process_start_time(pid) == start_time
             ):
                 live_pid_start_times[pid] = start_time

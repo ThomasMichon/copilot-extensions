@@ -138,7 +138,7 @@ def resolve_bound_copilots(
                 if match is None or int(match[1]) <= 0:
                     raise ObservationUnavailable("Registered session has an unrecognized lock")
                 pid = int(match[1])
-                state = session_liveness.copilot_pid_state(pid)
+                state = session_liveness.lock_pid_state(pid, lock_path=entry / name)
                 if state is None:
                     raise ObservationUnavailable("Registered session process observation is unavailable")
                 if state is True:
@@ -152,7 +152,7 @@ def resolve_bound_copilots(
             live_pids = [
                 pid for pid in raw_pids
                 if sessions._is_process_alive(pid)
-                and sessions._is_copilot_process(pid)
+                and sessions._call_is_copilot_process(pid, lock_path=entry / f"inuse.{pid}.lock")
             ]
             if session_ids is not None and not live_pids:
                 observed_pid, _stale = sessions._session_entry_lock_state(

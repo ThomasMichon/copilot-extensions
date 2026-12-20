@@ -85,7 +85,7 @@ def _session_live_pid(entry: Path) -> int | None:
         return None
     for pid in pids:
         try:
-            if sessions._is_copilot_process(pid):
+            if sessions._call_is_copilot_process(pid, lock_path=entry / f"inuse.{pid}.lock"):
                 return pid
         except Exception:
             continue
