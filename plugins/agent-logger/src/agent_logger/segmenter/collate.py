@@ -346,7 +346,7 @@ def write_manifest(
             prev_created = prev.get("created_at", "")
             # Check NAS for existing full digest
             prev_nas_dir = nas_root / machine / prev_id
-            has_full = _has_full_digest(prev_nas_dir)
+            has_full = _has_full_digest(prev_nas_dir, profile=profile)
             lines.append(f"  - id: {_yaml_escape(prev_id)}")
             lines.append(f"    machine: {_yaml_escape(prev_machine)}")
             lines.append(f"    created_at: {_yaml_escape(prev_created)}")
@@ -389,19 +389,18 @@ def _digest_dir_name(
     return base
 
 
-def _has_full_digest(session_dir: Path) -> bool:
-    """Check if a session directory contains a full digest.
+def _has_full_digest(session_dir: Path, profile: str = DEFAULT_PROFILE) -> bool:
+    """Check if a session directory contains a full digest for ``profile``.
 
-    Supports both the new layout (full/ subdir) and legacy flat layout
-    (manifest.yaml at the session root).
+    Supports both the new layout (``full/`` or ``full--<profile>/`` subdir)
+    and legacy flat layout (``manifest.yaml`` at the session root for ``log``).
     """
-    # New layout
-    full_dir = session_dir / "full"
+    validate_profile(profile)
+    full_name = _digest_dir_name(None, None, profile=profile)
+    full_dir = session_dir / full_name
     if full_dir.is_dir() and (full_dir / "manifest.yaml").exists():
         return True
-    # Legacy flat layout
-    if (session_dir / "manifest.yaml").exists():
-        # Check it's not an index.yaml-only dir — legacy has segments too
+    if profile == DEFAULT_PROFILE and (session_dir / "manifest.yaml").exists():
         return any(f.name.endswith("-turns.md") for f in session_dir.iterdir() if f.is_file())
     return False
 
@@ -530,11 +529,11 @@ def write_to_nas(
     # Find previous sessions (auto-scoped to same worktree/repo)
     previous = find_previous_sessions(session_dir, count=backfill_count)
 
-    # Backfill previous sessions that lack full digests
+    # Backfill previous sessions that lack full digests for this profile
     if backfill:
         for prev in previous:
             prev_nas_dir = nas_root / machine / prev["id"]
-            if _has_full_digest(prev_nas_dir):
+            if _has_full_digest(prev_nas_dir, profile=profile):
                 continue
             print(f"Backfilling session {prev['id'][:8]}...", file=sys.stderr)
             try:
@@ -547,6 +546,7 @@ def write_to_nas(
                     max_tool_output=max_tool_output,
                     segment_size=segment_size,
                     backfill=False,
+                    profile=profile,
                 )
             except Exception as e:
                 print(f"Warning: backfill failed for {prev['id'][:8]}: {e}", file=sys.stderr)

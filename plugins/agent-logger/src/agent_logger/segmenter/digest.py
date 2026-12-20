@@ -21,8 +21,38 @@ from typing import Any, TextIO
 from agent_logger.secret_patterns import redact
 from agent_logger.segmenter.turn_stream import (
     DEFAULT_PROFILE, TurnStream, _USAGE_SUM_FIELDS, _duration_ms,
-    _empty_usage_bucket, _merge_usage_bucket, truncate, validate_profile,
+    _empty_usage_bucket, _format_marker_line, _format_subagent_line,
+    _merge_usage_bucket, truncate, validate_profile,
 )
+
+_TOKEN_LABELS = (
+    ("in", "input_tokens"), ("out", "output_tokens"),
+    ("cache_read", "cache_read_tokens"), ("cache_write", "cache_write_tokens"),
+    ("reasoning", "reasoning_tokens"),
+)
+
+
+def _fmt_measured(val: int, measured: int, total: int, suffix: str = "") -> str:
+    base = f"{val:,}{suffix}"
+    return f"{base} (partial {measured}/{total})" if 0 < measured < total else base
+
+
+def _format_usage_line(usage: dict[str, Any]) -> str:
+    calls, mc = usage["api_calls"], usage.get("measured_calls") or {}
+    bits = ["model=" + ",".join(f"`{m}`" for m in usage["models"])] if usage.get("models") else []
+    bits.append(f"calls={calls}")
+    tok = [
+        f"{lbl}:{_fmt_measured(usage[k], mc.get(k, calls), calls)}"
+        for lbl, k in _TOKEN_LABELS
+        if usage.get(k) is not None and (lbl in ("in", "out") or usage[k] > 0)
+    ]
+    if tok:
+        bits.append("tokens=" + " ".join(tok))
+    for key in ("api_ms", "nano_aiu"):
+        if usage.get(key) is not None:
+            val_s = f"{usage[key]}" + (f" (partial {mc[key]}/{calls})" if 0 < mc.get(key, calls) < calls else "")
+            bits.append(f"{key}={val_s}")
+    return f"*Usage: {' | '.join(bits)}*\n"
 
 DEFAULT_MAX_TOOL_OUTPUT = 600      # chars per tool result body
 DEFAULT_MAX_TOTAL = 120_000        # overall output budget (~30k tokens)
@@ -144,6 +174,9 @@ class TurnStats:
         self.turns += 1
         self.tool_calls += len(tool_calls)
         self.failed_tool_calls += sum(1 for tc in tool_calls if tc.get("success") is False)
+        self.failed_tool_calls += sum(
+            1 for tc in turn.get("late_tool_completions", ()) if tc.get("success") is False
+        )
 
     @classmethod
     def of(cls, turns: Iterable[dict[str, Any]]) -> TurnStats:
@@ -153,18 +186,6 @@ class TurnStats:
         return stats
 
 
-_TOKEN_LABELS = (
-    ("in", "input_tokens"), ("out", "output_tokens"),
-    ("cache_read", "cache_read_tokens"), ("cache_write", "cache_write_tokens"),
-    ("reasoning", "reasoning_tokens"),
-)
-
-
-def _fmt_measured(val: int, measured: int, total: int, suffix: str = "") -> str:
-    base = f"{val:,}{suffix}"
-    return f"{base} (partial {measured}/{total})" if 0 < measured < total else base
-
-
 class AnalysisCollector:
     """Bounded streaming accumulator for the ``00-analytics.json`` sidecar."""
 
@@ -172,8 +193,7 @@ class AnalysisCollector:
         self, *, max_items: int = DEFAULT_MAX_ANALYTICS_ITEMS,
         max_identity_cache: int = DEFAULT_MAX_IDENTITY_CACHE,
     ) -> None:
-        self._max_items = max(0, max_items)
-        self._max_ids = max(1, max_identity_cache)
+        self._max_items, self._max_ids = max(0, max_items), max(1, max_identity_cache)
         self._totals = _empty_usage_bucket()
         self._models_order: list[str] = []
         self._by_model: dict[str, dict[str, Any]] = {}
@@ -229,7 +249,8 @@ class AnalysisCollector:
 
     def _apply_late_usage(
         self, late_total: dict[str, Any] | None, late_by_model: dict[str, dict[str, Any]] | None,
-        dedup_evictions: int = 0,
+        late_by_turn: dict[int, dict[str, Any]] | None = None,
+        late_reconciliations: int = 0, dedup_evictions: int = 0,
     ) -> None:
         if late_total:
             _merge_usage_bucket(self._totals, late_total)
@@ -237,21 +258,35 @@ class AnalysisCollector:
             if model not in self._models_order:
                 self._models_order.append(model)
             _merge_usage_bucket(self._by_model.setdefault(model, _empty_usage_bucket()), bucket)
-        if dedup_evictions:
-            self._incomplete["usage_dedup_evictions"] = self._incomplete.get("usage_dedup_evictions", 0) + dedup_evictions
+        if late_by_turn:
+            by_idx = {t["turn"]: t for t in self._turns}
+            for turn_num, delta in late_by_turn.items():
+                if (tsum := by_idx.get(turn_num)) is None:
+                    continue
+                for m in delta.get("models", ()):
+                    if m not in tsum["models"]:
+                        tsum["models"].append(m)
+                tsum["usage_conflicts"] += delta.get("conflicts", 0)
+                dm = delta.get("measured_calls") or {}
+                for field in _USAGE_SUM_FIELDS:
+                    if (val := delta.get(field)) is not None:
+                        tsum[field] = (tsum[field] or 0) + val
+                    if dm.get(field):
+                        tsum["measured_calls"][field] += dm[field]
+        for key, count in (("late_usage_reconciliations", late_reconciliations), ("usage_dedup_evictions", dedup_evictions)):
+            if count:
+                self._incomplete[key] = self._incomplete.get(key, 0) + count
 
     def _record_subagent(self, entry: dict[str, Any], turn_index: int) -> None:
         raw_id = entry.get("tool_call_id") or ""
         if raw_id:
-            tc_id = raw_id
-            is_new_lineage = tc_id not in self._seen_subagent_ids
+            tc_id, is_new_lineage = raw_id, raw_id not in self._seen_subagent_ids
             if is_new_lineage:
                 self._add_bounded_id(self._seen_subagent_ids, tc_id, "subagent_id_evictions")
                 self._subagent_total += 1
         else:
             self._subagent_seq += 1
-            tc_id = f"subagent-{self._subagent_seq}"
-            is_new_lineage = True
+            tc_id, is_new_lineage = f"subagent-{self._subagent_seq}", True
             self._subagent_total += 1
         rec = self._subagents.get(tc_id)
         if rec is None:
@@ -356,23 +391,25 @@ class AnalysisCollector:
     def add_pre_turn(
         self, markers: Iterable[dict[str, Any]] | None = None, subagents: Iterable[dict[str, Any]] | None = None,
         usage: dict[str, Any] | None = None, late_usage_delta: dict[str, Any] | None = None,
-        late_model_deltas: dict[str, dict[str, Any]] | None = None, usage_dedup_evictions: int = 0,
+        late_model_deltas: dict[str, dict[str, Any]] | None = None, late_turn_deltas: dict[int, dict[str, Any]] | None = None,
+        late_usage_reconciliations: int = 0, usage_dedup_evictions: int = 0,
     ) -> None:
         """Record pre-turn events/usage and any bounded cross-turn usage deltas."""
         self.add_pre_turn_events(markers, subagents)
         self._record_usage(usage)
-        self._apply_late_usage(late_usage_delta, late_model_deltas, usage_dedup_evictions)
+        self._apply_late_usage(
+            late_usage_delta, late_model_deltas, late_turn_deltas,
+            late_usage_reconciliations, usage_dedup_evictions,
+        )
 
     def add_turn(self, turn: dict[str, Any], index: int, *, segment_name: str | None = None) -> None:
         self._turn_total += 1
         ts = turn.get("timestamp") or ""
         if ts:
-            self._first_turn_ts = self._first_turn_ts or ts
-            self._last_turn_ts = ts
+            self._first_turn_ts, self._last_turn_ts = self._first_turn_ts or ts, ts
         if segment_name is not None:
             if self._segments and self._segments[-1]["file"] == segment_name:
-                self._segments[-1]["end_turn"] = index
-                self._segments[-1]["turns"] += 1
+                self._segments[-1]["end_turn"], self._segments[-1]["turns"] = index, self._segments[-1]["turns"] + 1
             else:
                 self._segments.append({"file": segment_name, "start_turn": index, "end_turn": index, "turns": 1})
 
@@ -382,17 +419,25 @@ class AnalysisCollector:
         turn_tool_dur: int | None = None
         turn_measured_tools = turn_failed = turn_max_streak = 0
         tool_calls = turn.get("tool_calls", [])
+        late_tools = turn.get("late_tool_completions") or []
+        combined = [(False, i, tc) for i, tc in enumerate(tool_calls)] + [
+            (True, len(tool_calls) + i, tc) for i, tc in enumerate(late_tools)
+        ]
         ordered_tools = sorted(
-            enumerate(tool_calls),
-            key=lambda pair: (pair[1].get("completion_seq") is None, pair[1].get("completion_seq") or 0, pair[0]),
+            combined,
+            key=lambda item: (item[2].get("completion_seq") is None, item[2].get("completion_seq") or 0, item[1]),
         )
-        for _, tc in ordered_tools:
-            self._total_tool_calls += 1
+        retained_by_turn = {t["turn"]: t for t in self._turns} if late_tools else {}
+        for is_late, _, tc in ordered_tools:
             tname = tc.get("tool") or ""
             tstat = self._tools.setdefault(
                 tname, {"calls": 0, "failures": 0, "measured_duration_calls": 0, "total_duration_ms": None, "max_duration_ms": None},
             )
-            tstat["calls"] += 1
+            if not is_late:
+                self._total_tool_calls += 1
+                tstat["calls"] += 1
+            origin = tc.get("origin_turn", index) if is_late else index
+            origin_summary = retained_by_turn.get(origin) if is_late else None
             dur = tc.get("duration_ms")
             if dur is not None:
                 tstat["measured_duration_calls"] += 1
@@ -400,14 +445,23 @@ class AnalysisCollector:
                 tstat["max_duration_ms"] = dur if tstat["max_duration_ms"] is None else max(tstat["max_duration_ms"], dur)
                 self._tool_duration_ms = (self._tool_duration_ms or 0) + dur
                 self._measured_tool_calls += 1
-                turn_tool_dur = (turn_tool_dur or 0) + dur
-                turn_measured_tools += 1
+                if is_late:
+                    if origin_summary is not None:
+                        origin_summary["measured_tool_duration_calls"] += 1
+                        origin_summary["tool_duration_ms"] = (origin_summary["tool_duration_ms"] or 0) + dur
+                else:
+                    turn_tool_dur = (turn_tool_dur or 0) + dur
+                    turn_measured_tools += 1
 
             success = tc.get("success")
             if success is False:
                 self._failed_tool_calls += 1
-                turn_failed += 1
                 tstat["failures"] += 1
+                if is_late:
+                    if origin_summary is not None:
+                        origin_summary["failed_tool_calls"] += 1
+                else:
+                    turn_failed += 1
                 if self._active_streak is not None and self._active_streak["tool"] == tname:
                     self._active_streak["length"] += 1
                     self._active_streak["end_turn"] = index
@@ -426,11 +480,13 @@ class AnalysisCollector:
                     turn_max_streak = streak_len
                 err_preview = tc.get("error") or tc.get("result") or ""
                 failed_entry: dict[str, Any] = {
-                    "turn": index, "id": tc.get("id", ""), "tool": tname,
+                    "turn": origin, "id": tc.get("id", ""), "tool": tname,
                     "args": truncate(redact(str(tc.get("args", ""))), 160),
                     "duration_ms": dur, "retry_streak": streak_len,
                     "error": truncate(redact(str(err_preview)), 200) if err_preview else None,
                 }
+                if is_late:
+                    failed_entry["completed_turn"] = index
                 if segment_name is not None:
                     failed_entry["segment"] = segment_name
                 self._append_bounded("failed_tools", self._failed_tools, failed_entry)
@@ -566,90 +622,31 @@ def format_turn_stats(
         ):
             if s.get(key):
                 parts.append(f"- **{label}:** {s[key]}")
+        if inc := (analytics.get("truncation") or {}).get("incomplete_accounting"):
+            parts.append("- **Incomplete accounting:** " + ", ".join(f"{k}={v}" for k, v in sorted(inc.items())))
     parts.append("")
     return parts
 
 
-def _format_usage_line(usage: dict[str, Any]) -> str:
-    calls = usage["api_calls"]
-    mc = usage.get("measured_calls") or {}
-    bits = ["model=" + ",".join(f"`{m}`" for m in usage["models"])] if usage.get("models") else []
-    bits.append(f"calls={calls}")
-    tok = [
-        f"{lbl}:{_fmt_measured(usage[k], mc.get(k, calls), calls)}"
-        for lbl, k in _TOKEN_LABELS
-        if usage.get(k) is not None and (lbl in ("in", "out") or usage[k] > 0)
-    ]
-    if tok:
-        bits.append("tokens=" + " ".join(tok))
-    for key in ("api_ms", "nano_aiu"):
-        if usage.get(key) is not None:
-            val_s = f"{usage[key]}" + (f" (partial {mc[key]}/{calls})" if 0 < mc.get(key, calls) < calls else "")
-            bits.append(f"{key}={val_s}")
-    return f"*Usage: {' | '.join(bits)}*\n"
-
-
-def _kv_details(item: dict[str, Any], fields: tuple[tuple[str, str], ...]) -> list[str]:
-    return [f"{label}={item[key]}" for label, key in fields if item.get(key)]
-
-
-def _format_marker_line(marker: dict[str, Any]) -> str:
-    mtype = marker.get("type", "")
-    if mtype == "skill.invoked":
-        detail = _kv_details(marker, (("plugin", "plugin_name"), ("source", "source"), ("trigger", "trigger")))
-        return f"- `[skill.invoked]` `{marker.get('name', '')}`" + (f" ({', '.join(detail)})" if detail else "")
-    if mtype == "instruction.update":
-        detail = _kv_details(marker, (("authority", "authority"), ("boundary", "boundary"), ("lifetime", "lifetime")))
-        detail.append(f"chars={marker.get('content_chars', 0)}")
-        return f"- `[instruction.update]` `{marker.get('name') or 'unnamed'}` ({', '.join(detail)})"
-    if mtype == "session.compaction_start":
-        detail = _kv_details(marker, (("trigger", "trigger"),))
-        cur, lim = marker.get("current_tokens"), marker.get("token_limit")
-        if cur is not None:
-            detail.append(f"tokens={cur:,}/{lim:,}" if lim is not None else f"tokens={cur:,}")
-        return f"- `[compaction.start]` {' '.join(detail)}".rstrip()
-    if mtype == "session.compaction_complete":
-        detail = [f"outcome={marker['outcome']}"] if marker.get("outcome") else (
-            [f"success={marker['success']}"] if marker.get("success") is not None else []
+def _append_tool_lines(parts: list[str], tc: dict[str, Any], *, analysis: bool, origin_turn: int | None = None) -> None:
+    if analysis:
+        status = "✓" if tc.get("success") is True else ("✗ FAILED" if tc.get("success") is False else "?")
+        badge = f"{status} {tc['duration_ms']}ms" if tc.get("duration_ms") is not None else status
+        extra = (
+            (f" (from Turn {origin_turn})" if origin_turn is not None else "")
+            + (f" [RETRY-STREAK x{tc['retry_streak']}]" if (tc.get("retry_streak") or 0) >= 2 else "")
+            + (f" [RECOVERED after {tc['recovered_after_failures']} failures]" if (tc.get("recovered_after_failures") or 0) >= 2 else "")
         )
-        pre, post, rem = marker.get("pre_tokens"), marker.get("post_tokens"), marker.get("tokens_removed")
-        if pre is not None and post is not None:
-            detail.append(f"tokens={pre:,}->{post:,}" + (f" (-{rem:,})" if rem is not None else ""))
-        if marker.get("messages_removed") is not None:
-            detail.append(f"messages_removed={marker['messages_removed']}")
-        if marker.get("duration_ms") is not None:
-            detail.append(f"duration={marker['duration_ms']}ms")
-        return f"- `[compaction.complete]` {' '.join(detail)}".rstrip()
-    if mtype == "session.context_cleared":
-        detail = [f"messages_cleared={marker['messages_cleared']}"] if marker.get("messages_cleared") is not None else []
-        if marker.get("has_initial_message"):
-            detail.append("has_initial_message=true")
-        return f"- `[context_cleared]` {' '.join(detail)}".rstrip()
-    return f"- `[{mtype}]`"
-
-
-def _format_subagent_line(entry: dict[str, Any]) -> str:
-    ev = entry.get("event", "")
-    name = entry.get("agent_name") or entry.get("agent_display_name") or "subagent"
-    detail = [
-        f"{lbl}=`{entry[k]}`"
-        for lbl, k in (("id", "tool_call_id"), ("parent", "parent_tool_call_id"), ("model", "model"))
-        if entry.get(k)
-    ]
-    if ev == "started":
-        detail.extend(_kv_details(entry, (("type", "agent_type"), ("mode", "execution_mode"))))
-    elif ev == "completed":
-        if entry.get("cancelled"):
-            detail.append("cancelled=true")
-        for fmt, k in (("duration={}ms", "duration_ms"), ("tokens={:,}", "total_tokens"), ("tools={}", "total_tool_calls")):
-            if entry.get(k) is not None:
-                detail.append(fmt.format(entry[k]))
-    elif ev == "failed":
-        if entry.get("duration_ms") is not None:
-            detail.append(f"duration={entry['duration_ms']}ms")
-        if entry.get("error"):
-            detail.append(f"error={entry['error']}")
-    return f"- `[subagent.{ev}]` `{name}`" + (f" ({', '.join(detail)})" if detail else "")
+        parts.append(f"- `{tc['tool']}` [{badge}]{extra} — {tc.get('args', '')}")
+    else:
+        status = "✓" if tc.get("success") else ("✗" if tc.get("success") is False else "?")
+        parts.append(f"- `{tc['tool']}` [{status}] — {tc.get('args', '')}")
+    result, err = tc.get("result"), (tc.get("error") if analysis else None)
+    if tc.get("success") is False and (result or err):
+        body = f"{err}\n{result}" if (analysis and err and result and err not in result) else (result or err)
+        parts.append(f"  ```\n  {body}\n  ```")
+    elif result and len(result) > 20:
+        parts.extend(("  <details><summary>Result preview</summary>\n", f"  ```\n  {result}\n  ```", "  </details>"))
 
 
 def format_turn(turn: dict[str, Any], index: int, *, profile: str = DEFAULT_PROFILE) -> str:
@@ -675,28 +672,15 @@ def format_turn(turn: dict[str, Any], index: int, *, profile: str = DEFAULT_PROF
                 parts.append(heading)
                 parts.extend(fn(item) for item in items)
                 parts.append("")
-    tool_calls = turn.get("tool_calls", [])
-    if tool_calls:
+    if tool_calls := turn.get("tool_calls"):
         parts.append("**Tool usage:**\n")
         for tc in tool_calls:
-            if analysis:
-                status = "✓" if tc.get("success") is True else ("✗ FAILED" if tc.get("success") is False else "?")
-                badge = f"{status} {tc['duration_ms']}ms" if tc.get("duration_ms") is not None else status
-                extra = (
-                    (f" [RETRY-STREAK x{tc['retry_streak']}]" if (tc.get("retry_streak") or 0) >= 2 else "")
-                    + (f" [RECOVERED after {tc['recovered_after_failures']} failures]" if (tc.get("recovered_after_failures") or 0) >= 2 else "")
-                )
-                parts.append(f"- `{tc['tool']}` [{badge}]{extra} — {tc.get('args', '')}")
-            else:
-                status = "✓" if tc.get("success") else ("✗" if tc.get("success") is False else "?")
-                parts.append(f"- `{tc['tool']}` [{status}] — {tc.get('args', '')}")
-            result = tc.get("result")
-            err = tc.get("error") if analysis else None
-            if tc.get("success") is False and (result or err):
-                body = f"{err}\n{result}" if (analysis and err and result and err not in result) else (result or err)
-                parts.append(f"  ```\n  {body}\n  ```")
-            elif result and len(result) > 20:
-                parts.extend(("  <details><summary>Result preview</summary>\n", f"  ```\n  {result}\n  ```", "  </details>"))
+            _append_tool_lines(parts, tc, analysis=analysis)
+        parts.append("")
+    if analysis and (late_tools := turn.get("late_tool_completions")):
+        parts.append("**Late tool completions:**\n")
+        for tc in late_tools:
+            _append_tool_lines(parts, tc, analysis=True, origin_turn=tc.get("origin_turn"))
         parts.append("")
     return "\n".join(parts)
 
@@ -728,9 +712,11 @@ def _apply_stream_meta(
     pre_m = None if pre_events_applied else getter("pre_turn_markers")
     pre_s = None if pre_events_applied else getter("pre_turn_subagents")
     pre_u, late_d, late_m = getter("pre_turn_usage"), getter("late_usage_delta"), getter("late_model_deltas")
+    late_t = getter("late_turn_deltas")
+    late_rec = int(getter("late_usage_reconciliations") or 0)
     evictions = int(getter("usage_dedup_evictions") or 0)
-    if pre_m or pre_s or pre_u or late_d or late_m or evictions:
-        collector.add_pre_turn(pre_m, pre_s, pre_u, late_d, late_m, evictions)
+    if pre_m or pre_s or pre_u or late_d or late_m or late_t or late_rec or evictions:
+        collector.add_pre_turn(pre_m, pre_s, pre_u, late_d, late_m, late_t, late_rec, evictions)
     return getter("first_timestamp"), getter("last_timestamp")
 
 
@@ -796,6 +782,29 @@ def format_digest(
     return output[:max_total] + f"\n\n... [digest truncated at {max_total} chars]" if len(output) > max_total else output
 
 
+def _build_ctx_parts(
+    workspace: dict[str, str], session_start: dict[str, Any], checkpoints: list[dict[str, str]],
+    snapshots: list[dict[str, Any]], stats: TurnStats, cutoff_time: str | None, since_time: str | None,
+    profile: str, analytics_data: dict[str, Any] | None,
+) -> list[str]:
+    ctx_parts = [
+        *format_metadata(workspace, session_start, cutoff_time, since_time, profile=profile),
+        *format_checkpoints(checkpoints),
+        *format_turn_stats(stats, checkpoints, snapshots, profile=profile, analytics=analytics_data),
+        "## Segment Inventory\n",
+        f"The conversation transcript ({stats.turns} turns) has been split",
+        "into numbered segment files in this directory. Each segment",
+        "contains a consecutive batch of turns. Read them in order to",
+        "reconstruct the full session.\n",
+    ]
+    if profile == "analysis":
+        ctx_parts.append(
+            f"Structured per-turn usage, tool failures/retry streaks, subagent lineage, "
+            f"and lifecycle markers are also summarized in `{DIGEST_ANALYTICS_FILE}`.\n"
+        )
+    return ctx_parts
+
+
 def write_segments(
     workspace: dict[str, str], session_start: dict[str, Any],
     checkpoints: list[dict[str, str]], turns: Iterable[dict[str, Any]],
@@ -812,8 +821,7 @@ def write_segments(
     output_dir.mkdir(parents=True, exist_ok=True)
     stats = TurnStats()
     collector = AnalysisCollector(max_items=max_analytics_items) if analysis else None
-    source = meta_source if meta_source is not None else turns
-    pre_applied = False
+    source, pre_applied = (meta_source if meta_source is not None else turns), False
     segment_names: list[str] = []
     seg_fh: TextIO | None = None
     seg_chars = 0
@@ -841,7 +849,6 @@ def write_segments(
             if collector is not None:
                 pre_applied = _apply_pre_turn_once(collector, source, pre_applied)
                 collector.add_turn(turn, i, segment_name=segment_names[-1])
-
         if seg_fh is not None:
             seg_fh.close()
             seg_fh = None
@@ -858,21 +865,10 @@ def write_segments(
             if analytics_out is not None:
                 analytics_out.append(analytics_data)
 
-        ctx_parts = [
-            *format_metadata(workspace, session_start, cutoff_time, since_time, profile=profile),
-            *format_checkpoints(checkpoints),
-            *format_turn_stats(stats, checkpoints, snapshots, profile=profile, analytics=analytics_data),
-            "## Segment Inventory\n",
-            f"The conversation transcript ({stats.turns} turns) has been split",
-            "into numbered segment files in this directory. Each segment",
-            "contains a consecutive batch of turns. Read them in order to",
-            "reconstruct the full session.\n",
-        ]
-        if analysis:
-            ctx_parts.append(
-                f"Structured per-turn usage, tool failures/retry streaks, subagent lineage, "
-                f"and lifecycle markers are also summarized in `{DIGEST_ANALYTICS_FILE}`.\n"
-            )
+        ctx_parts = _build_ctx_parts(
+            workspace, session_start, checkpoints, snapshots, stats,
+            cutoff_time, since_time, profile, analytics_data,
+        )
         ctx_file.write_text("\n".join(ctx_parts), encoding="utf-8")
     except BaseException:
         unfinished = [ctx_file, analytics_file] if analysis else [ctx_file]
@@ -886,8 +882,7 @@ def write_segments(
         if segment_names:
             print(
                 f"collate: interrupted; kept {len(segment_names)} completed segment(s) in "
-                f"{output_dir}; digest incomplete (no 00-context.md)",
-                file=sys.stderr,
+                f"{output_dir}; digest incomplete (no 00-context.md)", file=sys.stderr,
             )
         raise
 

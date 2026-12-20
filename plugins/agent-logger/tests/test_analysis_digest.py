@@ -987,11 +987,48 @@ def test_pre_turn_complementary_usage_late_model_and_dedup_eviction(
     assert res.analytics["models"]["m-late"]["api_calls"] == 1
     assert res.analytics["models"]["m-late"]["input_tokens"] == 500
     assert res.analytics["models"]["m-late"]["api_ms"] == 300
-    assert res.analytics["truncation"]["incomplete_accounting"] == {}
+    assert res.analytics["truncation"]["incomplete_accounting"] == {"late_usage_reconciliations": 1}
 
     monkeypatch.setattr(turn_stream, "_MAX_SEEN_API_CALLS", 1)
     evict_res = digest.build_session_digest(session_dir, tmp_path / "evict", profile="analysis")
     assert evict_res.analytics is not None
     assert evict_res.analytics["truncation"]["truncated"] is True
     assert evict_res.analytics["truncation"]["incomplete_accounting"]["usage_dedup_evictions"] >= 1
+    assert "- **Incomplete accounting:**" in (tmp_path / "evict" / "00-context.md").read_text(encoding="utf-8")
+    assert "- **Incomplete accounting:**" in digest.render_session_digest(session_dir, profile="analysis")
+
+
+def test_late_turn_usage_late_tool_completion_and_analysis_backfill(tmp_path: Path) -> None:
+    # 1) Late cross-turn usage + late cross-turn tool failure/duration
+    events = [
+        {"type": "user.message", "timestamp": _ts("00:01:00"), "data": {"content": "t1"}},
+        {"type": "assistant.message", "timestamp": _ts("00:01:01"), "data": {"toolRequests": [{"name": "powershell", "toolCallId": "bg-1", "arguments": {"command": "slow"}}]}},
+        {"type": "tool.execution_start", "timestamp": _ts("00:01:02.000"), "data": {"toolCallId": "bg-1", "toolName": "powershell"}},
+        {"type": "assistant.usage", "timestamp": _ts("00:01:02"), "data": {"apiCallId": "u1", "inputTokens": 500}},
+        {"type": "user.message", "timestamp": _ts("00:02:00"), "data": {"content": "t2"}},
+        {"type": "tool.execution_complete", "timestamp": _ts("00:02:02.500"), "data": {"toolCallId": "bg-1", "success": False, "result": "timed out"}},
+        {"type": "session.usage_record", "timestamp": _ts("00:02:03"), "data": {"usage": {"apiCallId": "u1", "model": "m-late", "duration": 350}}},
+    ]
+    state_root = tmp_path / "state"
+    prev_dir = _write_session(state_root / "prev-sess", events[:4])
+    (prev_dir / "workspace.yaml").write_text("id: prev-sess\ncwd: /repo\ncreated_at: 2026-02-01T00:00:00Z\n", encoding="utf-8")
+    curr_dir = _write_session(state_root / "curr-sess", events)
+    (curr_dir / "workspace.yaml").write_text("id: curr-sess\ncwd: /repo\ncreated_at: 2026-02-01T00:01:00Z\n", encoding="utf-8")
+
+    out = tmp_path / "out"
+    res = digest.build_session_digest(curr_dir, out, profile="analysis")
+    assert res.analytics is not None
+    assert res.analytics["turns"][0]["models"] == ["m-late"] and res.analytics["turns"][0]["api_ms"] == 350
+    assert res.analytics["truncation"]["incomplete_accounting"]["late_usage_reconciliations"] == 1
+    assert res.analytics["summary"]["failed_tool_calls"] == 1 and res.analytics["summary"]["tool_duration_ms"] == 60_500
+    assert res.analytics["failed_tools"][0]["turn"] == 1 and res.analytics["failed_tools"][0]["completed_turn"] == 2
+    assert "(from Turn 1)" in (out / "01-turns.md").read_text(encoding="utf-8")
+    # Default log profile remains unchanged (no late_tool_completions key)
+    assert "late_tool_completions" not in collate.parse_events(curr_dir, None, 200)["turns"][1]
+
+    # 2) --nas --profile analysis backfills prev-sess with full--analysis even if full/ (log) exists
+    nas = tmp_path / "nas"
+    collate.write_to_nas(prev_dir, "prev-sess", "box", nas, None, 200, 80_000, backfill=False, profile="log")
+    collate.write_to_nas(curr_dir, "curr-sess", "box", nas, None, 200, 80_000, backfill=True, profile="analysis")
+    assert (nas / "box" / "prev-sess" / "full--analysis" / "00-analytics.json").exists()
 

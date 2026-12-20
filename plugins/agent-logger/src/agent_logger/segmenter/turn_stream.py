@@ -148,6 +148,7 @@ _USAGE_SUM_FIELDS = (
 
 _MAX_INFLIGHT_TOOL_STARTS = 4096
 _MAX_SEEN_API_CALLS = 10_000
+_MAX_LATE_TURN_DELTAS = 1_000
 
 
 def _redact_value(value: Any) -> Any:
@@ -171,6 +172,8 @@ class _AnalysisTurns(list):  # type: ignore[type-arg]
         self.pre_turn_usage = meta["pre_turn_usage"]
         self.late_usage_delta = meta["late_usage_delta"]
         self.late_model_deltas = meta["late_model_deltas"]
+        self.late_turn_deltas = meta["late_turn_deltas"]
+        self.late_usage_reconciliations = meta["late_usage_reconciliations"]
         self.usage_dedup_evictions = meta["usage_dedup_evictions"]
         self.first_timestamp = meta["first_timestamp"]
         self.last_timestamp = meta["last_timestamp"]
@@ -248,22 +251,39 @@ def _merge_call_observation(existing: dict[str, Any], incoming: dict[str, Any]) 
 def _fold_late_delta(
     late_total: dict[str, Any],
     late_by_model: dict[str, dict[str, Any]],
+    late_by_turn: dict[int, dict[str, Any]],
     delta: dict[str, Any],
-) -> None:
-    """Fold a cross-turn complementary usage delta into O(models) bounded buckets."""
+    origin_turn: int,
+) -> bool:
+    """Fold a cross-turn complementary usage delta into bounded buckets.
+
+    Returns True when any field or model attribution actually changed.
+    """
     has_field_delta = bool(delta.get("_conflicts")) or any(
         delta.get(f) is not None for f in _USAGE_SUM_FIELDS
     )
+    assigned_rec = delta.get("_model_assigned_record")
+    if not has_field_delta and assigned_rec is None:
+        return False
     if has_field_delta:
         _apply_delta_to_bucket(late_total, delta, add_call=False)
     model = delta.get("model")
-    if not model:
-        return
-    assigned_rec = delta.get("_model_assigned_record")
-    if assigned_rec is not None:
-        _add_to_usage_bucket(late_by_model.setdefault(model, _empty_usage_bucket()), assigned_rec)
-    elif has_field_delta:
-        _apply_delta_to_bucket(late_by_model.setdefault(model, _empty_usage_bucket()), delta, add_call=False)
+    if model:
+        if assigned_rec is not None:
+            _add_to_usage_bucket(late_by_model.setdefault(model, _empty_usage_bucket()), assigned_rec)
+        elif has_field_delta:
+            _apply_delta_to_bucket(late_by_model.setdefault(model, _empty_usage_bucket()), delta, add_call=False)
+    if origin_turn > 0 and (origin_turn in late_by_turn or len(late_by_turn) < _MAX_LATE_TURN_DELTAS):
+        tb = late_by_turn.get(origin_turn)
+        if tb is None:
+            tb = _empty_usage_bucket()
+            tb["models"] = []
+            late_by_turn[origin_turn] = tb
+        if has_field_delta:
+            _apply_delta_to_bucket(tb, delta, add_call=False)
+        if model and model not in tb["models"]:
+            tb["models"].append(model)
+    return True
 
 
 def _record_call_observation(
@@ -273,24 +293,30 @@ def _record_call_observation(
     session_by_id: dict[str, dict[str, Any]],
     late_total: dict[str, Any],
     late_by_model: dict[str, dict[str, Any]],
+    late_by_turn: dict[int, dict[str, Any]],
     rec: dict[str, Any],
+    origin_turn: int,
     *,
     max_seen_ids: int | None = None,
-) -> bool:
-    """Record one usage observation; return True if an older ID was evicted."""
+) -> tuple[bool, bool]:
+    """Record one usage observation; return ``(evicted, late_reconciled)``."""
     limit = _MAX_SEEN_API_CALLS if max_seen_ids is None else max_seen_ids
     api_call_id = rec.get("api_call_id")
     if api_call_id and api_call_id in active_by_id:
         _merge_call_observation(active_by_id[api_call_id], rec)
-        return False
+        return False, False
     if api_call_id and api_call_id in pre_by_id:
         _merge_call_observation(pre_by_id[api_call_id], rec)
-        return False
+        return False, False
     if api_call_id and api_call_id in session_by_id:
-        delta = _merge_call_observation(session_by_id[api_call_id], rec)
-        _fold_late_delta(late_total, late_by_model, delta)
-        return False
+        existing = session_by_id[api_call_id]
+        delta = _merge_call_observation(existing, rec)
+        reconciled = _fold_late_delta(
+            late_total, late_by_model, late_by_turn, delta, int(existing.get("_origin_turn", 0)),
+        )
+        return False, reconciled
     entry = dict(rec)
+    entry["_origin_turn"] = origin_turn
     calls.append(entry)
     evicted = False
     if api_call_id:
@@ -299,7 +325,7 @@ def _record_call_observation(
             evicted = True
         active_by_id[api_call_id] = entry
         session_by_id[api_call_id] = entry
-    return evicted
+    return evicted, False
 
 
 def _build_usage_from_calls(calls: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -510,6 +536,8 @@ class TurnStream:
         self.pre_turn_usage: dict[str, Any] | None = None
         self.late_usage_delta: dict[str, Any] = _empty_usage_bucket()
         self.late_model_deltas: dict[str, dict[str, Any]] = {}
+        self.late_turn_deltas: dict[int, dict[str, Any]] = {}
+        self.late_usage_reconciliations = 0
         self.usage_dedup_evictions = 0
         self.first_timestamp: str | None = None
         self.last_timestamp: str | None = None
@@ -522,6 +550,8 @@ class TurnStream:
         self.pre_turn_usage = None
         self.late_usage_delta = _empty_usage_bucket()
         self.late_model_deltas.clear()
+        self.late_turn_deltas.clear()
+        self.late_usage_reconciliations = 0
         self.usage_dedup_evictions = 0
         self.first_timestamp = None
         self.last_timestamp = None
@@ -541,6 +571,7 @@ class TurnStream:
             turn["usage"] = None
             turn["subagents"] = []
             turn["markers"] = []
+            turn["late_tool_completions"] = []
         return turn
 
     def _turns(self) -> Iterator[dict[str, Any]]:
@@ -552,7 +583,9 @@ class TurnStream:
         max_tool_output = self.max_tool_output
         analysis = self.profile == "analysis"
         current_turn: dict[str, Any] | None = None
+        current_turn_idx = 0
         tool_starts: dict[str, str] = {}
+        inflight_tools: dict[str, dict[str, Any]] = {}
         session_usage_by_id: dict[str, dict[str, Any]] = {}
         pre_usage_calls: list[dict[str, Any]] = []
         pre_usage_by_id: dict[str, dict[str, Any]] = {}
@@ -617,6 +650,7 @@ class TurnStream:
                     yield current_turn
                 turn_usage_calls.clear()
                 turn_usage_by_id.clear()
+                current_turn_idx += 1
                 content = data.get("content", "")
                 content = strip_system_tags(content)
                 current_turn = self._new_turn(redact(content), timestamp)
@@ -625,6 +659,7 @@ class TurnStream:
                 if current_turn is None:
                     turn_usage_calls.clear()
                     turn_usage_by_id.clear()
+                    current_turn_idx += 1
                     current_turn = self._new_turn("", timestamp)
 
             elif evt_type == "assistant.message":
@@ -664,6 +699,15 @@ class TurnStream:
                     }
                     if analysis:
                         tc["duration_ms"] = None
+                        if tool_call_id:
+                            if tool_call_id not in inflight_tools and len(inflight_tools) >= _MAX_INFLIGHT_TOOL_STARTS:
+                                inflight_tools.pop(next(iter(inflight_tools)))
+                            inflight_tools[tool_call_id] = {
+                                "id": tool_call_id,
+                                "tool": tool_name,
+                                "args": args_summary,
+                                "origin_turn": current_turn_idx,
+                            }
                     current_turn["tool_calls"].append(tc)
 
             elif analysis and evt_type == "tool.execution_start":
@@ -677,6 +721,8 @@ class TurnStream:
                 call_id = data.get("toolCallId", "")
                 start_ts = tool_starts.pop(call_id, None) if analysis else None
                 if current_turn is None:
+                    if analysis:
+                        inflight_tools.pop(call_id, None)
                     continue
                 success = data.get("success", True)
                 result = data.get("result", {})
@@ -684,56 +730,72 @@ class TurnStream:
                     result.get("content", "") if isinstance(result, dict) else str(result)
                 )
 
-                # Find matching tool call and attach result
+                # Find matching tool call in current turn, else reconcile cross-turn completion (analysis).
+                matched_tc: dict[str, Any] | None = None
                 for tc in current_turn["tool_calls"]:
                     if tc["id"] == call_id:
-                        tc["success"] = success
-                        tc["result"] = truncate(
-                            redact(str(result_content)),
-                            max_tool_output,
-                        )
-                        if analysis:
-                            completion_seq += 1
-                            tc["completion_seq"] = completion_seq
-                            tc["duration_ms"] = _extract_tool_duration_ms(
-                                data, start_ts, timestamp,
-                            )
-                            if success is False:
-                                err_text = _extract_tool_error(data, max_tool_output)
-                                if err_text is not None:
-                                    tc["error"] = err_text
-                                tool_name = tc["tool"]
-                                if last_fail_tool == tool_name:
-                                    fail_streak += 1
-                                else:
-                                    last_fail_tool = tool_name
-                                    fail_streak = 1
-                                if fail_streak >= 2:
-                                    tc["retry_streak"] = fail_streak
-                            else:
-                                if last_fail_tool == tc["tool"] and fail_streak >= 2:
-                                    tc["recovered_after_failures"] = fail_streak
-                                last_fail_tool = None
-                                fail_streak = 0
+                        matched_tc = tc
                         break
+                if matched_tc is not None:
+                    if analysis:
+                        inflight_tools.pop(call_id, None)
+                    matched_tc["success"] = success
+                    matched_tc["result"] = truncate(redact(str(result_content)), max_tool_output)
+                elif analysis and (late_meta := inflight_tools.pop(call_id, None)) is not None:
+                    matched_tc = {
+                        "id": call_id,
+                        "tool": late_meta["tool"],
+                        "args": late_meta["args"],
+                        "origin_turn": late_meta["origin_turn"],
+                        "success": success,
+                        "result": truncate(redact(str(result_content)), max_tool_output),
+                        "duration_ms": None,
+                    }
+                    current_turn["late_tool_completions"].append(matched_tc)
+
+                if analysis and matched_tc is not None:
+                    completion_seq += 1
+                    matched_tc["completion_seq"] = completion_seq
+                    matched_tc["duration_ms"] = _extract_tool_duration_ms(data, start_ts, timestamp)
+                    if success is False:
+                        err_text = _extract_tool_error(data, max_tool_output)
+                        if err_text is not None:
+                            matched_tc["error"] = err_text
+                        tool_name = matched_tc["tool"]
+                        if last_fail_tool == tool_name:
+                            fail_streak += 1
+                        else:
+                            last_fail_tool = tool_name
+                            fail_streak = 1
+                        if fail_streak >= 2:
+                            matched_tc["retry_streak"] = fail_streak
+                    else:
+                        if last_fail_tool == matched_tc["tool"] and fail_streak >= 2:
+                            matched_tc["recovered_after_failures"] = fail_streak
+                        last_fail_tool = None
+                        fail_streak = 0
 
             elif analysis and evt_type in ("session.usage_record", "assistant.usage"):
                 rec = _extract_usage_record(evt_type, data)
                 if rec is not None:
                     if current_turn is not None:
-                        evicted = _record_call_observation(
+                        evicted, reconciled = _record_call_observation(
                             turn_usage_calls, turn_usage_by_id, pre_usage_by_id,
                             session_usage_by_id, self.late_usage_delta,
-                            self.late_model_deltas, rec,
+                            self.late_model_deltas, self.late_turn_deltas,
+                            rec, current_turn_idx,
                         )
                     else:
-                        evicted = _record_call_observation(
+                        evicted, reconciled = _record_call_observation(
                             pre_usage_calls, pre_usage_by_id, pre_usage_by_id,
                             session_usage_by_id, self.late_usage_delta,
-                            self.late_model_deltas, rec,
+                            self.late_model_deltas, self.late_turn_deltas,
+                            rec, 0,
                         )
                     if evicted:
                         self.usage_dedup_evictions += 1
+                    if reconciled:
+                        self.late_usage_reconciliations += 1
 
             elif analysis and evt_type in _SUBAGENT_EVENT_TYPES:
                 entry = _extract_subagent_event(evt_type, data, timestamp)
@@ -764,6 +826,8 @@ class TurnStream:
             "pre_turn_usage": self.pre_turn_usage,
             "late_usage_delta": dict(self.late_usage_delta),
             "late_model_deltas": {k: dict(v) for k, v in self.late_model_deltas.items()},
+            "late_turn_deltas": {k: dict(v) for k, v in self.late_turn_deltas.items()},
+            "late_usage_reconciliations": self.late_usage_reconciliations,
             "usage_dedup_evictions": self.usage_dedup_evictions,
             "first_timestamp": self.first_timestamp,
             "last_timestamp": self.last_timestamp,
@@ -798,6 +862,59 @@ def parse_events(
         "session_start": stream.session_start,
         "turns": turns,
     }
+
+
+def _kv_details(item: dict[str, Any], fields: tuple[tuple[str, str], ...]) -> list[str]:
+    return [f"{label}={item[key]}" for label, key in fields if item.get(key)]
+
+
+def _format_marker_line(marker: dict[str, Any]) -> str:
+    mtype = marker.get("type", "")
+    if mtype == "skill.invoked":
+        d = _kv_details(marker, (("plugin", "plugin_name"), ("source", "source"), ("trigger", "trigger")))
+        return f"- `[skill.invoked]` `{marker.get('name', '')}`" + (f" ({', '.join(d)})" if d else "")
+    if mtype == "instruction.update":
+        d = _kv_details(marker, (("authority", "authority"), ("boundary", "boundary"), ("lifetime", "lifetime")))
+        d.append(f"chars={marker.get('content_chars', 0)}")
+        return f"- `[instruction.update]` `{marker.get('name') or 'unnamed'}` ({', '.join(d)})"
+    if mtype == "session.compaction_start":
+        d = _kv_details(marker, (("trigger", "trigger"),))
+        cur, lim = marker.get("current_tokens"), marker.get("token_limit")
+        if cur is not None:
+            d.append(f"tokens={cur:,}/{lim:,}" if lim is not None else f"tokens={cur:,}")
+        return f"- `[compaction.start]` {' '.join(d)}".rstrip()
+    if mtype == "session.compaction_complete":
+        d = [f"outcome={marker['outcome']}"] if marker.get("outcome") else ([f"success={marker['success']}"] if marker.get("success") is not None else [])
+        pre, post, rem = marker.get("pre_tokens"), marker.get("post_tokens"), marker.get("tokens_removed")
+        if pre is not None and post is not None:
+            d.append(f"tokens={pre:,}->{post:,}" + (f" (-{rem:,})" if rem is not None else ""))
+        for fmt, k in (("messages_removed={}", "messages_removed"), ("duration={}ms", "duration_ms")):
+            if marker.get(k) is not None:
+                d.append(fmt.format(marker[k]))
+        return f"- `[compaction.complete]` {' '.join(d)}".rstrip()
+    if mtype == "session.context_cleared":
+        d = [f"messages_cleared={marker['messages_cleared']}"] if marker.get("messages_cleared") is not None else []
+        if marker.get("has_initial_message"):
+            d.append("has_initial_message=true")
+        return f"- `[context_cleared]` {' '.join(d)}".rstrip()
+    return f"- `[{mtype}]`"
+
+
+def _format_subagent_line(entry: dict[str, Any]) -> str:
+    ev, name = entry.get("event", ""), entry.get("agent_name") or entry.get("agent_display_name") or "subagent"
+    d = [f"{lbl}=`{entry[k]}`" for lbl, k in (("id", "tool_call_id"), ("parent", "parent_tool_call_id"), ("model", "model")) if entry.get(k)]
+    if ev == "started":
+        d.extend(_kv_details(entry, (("type", "agent_type"), ("mode", "execution_mode"))))
+    elif ev == "completed":
+        if entry.get("cancelled"):
+            d.append("cancelled=true")
+        d.extend(fmt.format(entry[k]) for fmt, k in (("duration={}ms", "duration_ms"), ("tokens={:,}", "total_tokens"), ("tools={}", "total_tool_calls")) if entry.get(k) is not None)
+    elif ev == "failed":
+        if entry.get("duration_ms") is not None:
+            d.append(f"duration={entry['duration_ms']}ms")
+        if entry.get("error"):
+            d.append(f"error={entry['error']}")
+    return f"- `[subagent.{ev}]` `{name}`" + (f" ({', '.join(d)})" if d else "")
 
 
 def _summarize_tool_args(tool_name: str, args: dict[str, Any]) -> str:
