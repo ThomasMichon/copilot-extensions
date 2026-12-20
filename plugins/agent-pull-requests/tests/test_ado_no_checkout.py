@@ -1193,4 +1193,140 @@ def test_github_to_ghe_isolation_project_anchor_dedup_and_cleared_api_base_match
     assert cfg_reset_explicit.project == "reset-app"
     assert cfg_reset_explicit.source == "project"
 
+    # 5. CWD-relative directory matching knowledge_repo name must NOT override the registered knowledge repo.
+    cwd_spoof = empty_cwd / "knowledge-repo" / ".agent-worktrees"
+    cwd_spoof.mkdir(parents=True)
+    (cwd_spoof / "related.yaml").write_text(
+        yaml.safe_dump({
+            "related": {
+                "spoofed-target": {
+                    "pr": {
+                        "provider": "azure-devops",
+                        "repository": "SpoofProj/spoof-app",
+                        "api_base": "https://dev.azure.com/spoof-org",
+                    },
+                },
+            },
+        }),
+        encoding="utf-8",
+    )
+    harness_a = tmp_path / "harness-a"
+    harness_b = tmp_path / "harness-b"
+    for h_dir in (harness_a, harness_b):
+        h_dir.mkdir()
+        subprocess.run([git_bin, "init", "-b", "main"], cwd=h_dir, check=True, capture_output=True)  # noqa: S603
+        subprocess.run(  # noqa: S603
+            [git_bin, "remote", "add", "origin", "https://github.com/org/shared-harness.git"],
+            cwd=h_dir, check=True, capture_output=True,
+        )
+    know_a = tmp_path / "know-a"
+    know_b = tmp_path / "know-b"
+    (know_a / ".agent-worktrees").mkdir(parents=True)
+    (know_b / ".agent-worktrees").mkdir(parents=True)
+    (know_a / ".agent-worktrees" / "related.yaml").write_text(
+        yaml.safe_dump({
+            "related": {
+                "target-x": {
+                    "pr": {
+                        "provider": "azure-devops",
+                        "repository": "SharedProj/target-x",
+                        "api_base": "https://dev.azure.com/contoso",
+                        "review_blocking": False,
+                    },
+                },
+            },
+        }),
+        encoding="utf-8",
+    )
+    (know_b / ".agent-worktrees" / "related.yaml").write_text(
+        yaml.safe_dump({
+            "related": {
+                "target-x": {
+                    "pr": {
+                        "provider": "azure-devops",
+                        "repository": "SharedProj/target-x",
+                        "api_base": "https://dev.azure.com/contoso",
+                        "review_blocking": True,
+                    },
+                },
+            },
+        }),
+        encoding="utf-8",
+    )
+    (wt_home / "repos.yaml").write_text(
+        yaml.safe_dump({
+            "repos": {
+                "harness-a": {"remote": "https://github.com/org/shared-harness.git", "anchor": str(harness_a)},
+                "harness-b": {"remote": "https://github.com/org/shared-harness.git", "anchor": str(harness_b)},
+                "know-a": {"remote": "https://github.com/org/know-a.git", "anchor": str(know_a)},
+                "know-b": {"remote": "https://github.com/org/know-b.git", "anchor": str(know_b)},
+                "knowledge-repo": {"remote": "https://github.com/org/missing-know.git", "anchor": str(tmp_path / "absent-know")},
+                "repo-keyed-app": {"remote": "https://dev.azure.com/org-old/KeyedProj/_git/keyed-app"},
+            },
+        }),
+        encoding="utf-8",
+    )
+    (home / ".harness-a").mkdir(exist_ok=True)
+    (home / ".harness-a" / "config.yaml").write_text(yaml.safe_dump({"knowledge_repo": "know-a"}), encoding="utf-8")
+    (home / ".harness-b").mkdir(exist_ok=True)
+    (home / ".harness-b" / "config.yaml").write_text(yaml.safe_dump({"knowledge_repo": "know-b"}), encoding="utf-8")
+
+    # Shared-remote control-plane projects disambiguate by checkout anchor identity (harness-b -> review_blocking=True).
+    cfg_from_b = resolve_repo_config(
+        "SharedProj/target-x", protocol="azure-devops", api_base="https://dev.azure.com/contoso",
+        cwd=harness_b, home=home, worktrees_home=wt_home,
+    )
+    assert cfg_from_b.review_blocking is True and cfg_from_b.source == "related"
+
+    # CWD-relative ./knowledge-repo is ignored when registered knowledge-repo anchor is absent.
+    (home / ".harness-a" / "config.yaml").write_text(yaml.safe_dump({"knowledge_repo": "knowledge-repo"}), encoding="utf-8")
+    cfg_no_cwd_spoof = resolve_repo_config(
+        "SpoofProj/spoof-app", protocol="azure-devops", api_base="https://dev.azure.com/spoof-org",
+        cwd=harness_a, home=home, worktrees_home=wt_home,
+    )
+    assert cfg_no_cwd_spoof.source == "inferred"
+
+    # 6. Project-only resolution applies repository-keyed overrides (repos.<Project/app>.pr.api_base).
+    (home / ".repo-keyed-app").mkdir(exist_ok=True)
+    (home / ".repo-keyed-app" / "config.yaml").write_text(
+        yaml.safe_dump({
+            "repos": {
+                "KeyedProj/keyed-app": {
+                    "pr": {
+                        "provider": "azure-devops",
+                        "api_base": "https://dev.azure.com/org-new",
+                        "token_env": "KEYED_NEW_PAT",
+                    },
+                },
+            },
+        }),
+        encoding="utf-8",
+    )
+    cfg_keyed = resolve_repo_config(
+        None, project="repo-keyed-app", cwd=empty_cwd, home=home, worktrees_home=wt_home,
+    )
+    assert cfg_keyed.api_base == "https://dev.azure.com/org-new"
+    assert cfg_keyed.token_env == "KEYED_NEW_PAT"
+    assert cfg_keyed.source == "project"
+
+    # 7. Strict create --dry-run re-raises PR status read failures during reuse check (never swallows 403).
+    from agent_pull_requests.standalone_dry_run import find_reusable_open_pr
+
+    class _Status403Driver:
+        def list_pulls(self, repo: str, **kw: Any) -> list[dict[str, Any]]:
+            return [{"number": 12, "headRefName": "feat/x", "baseRefName": "main"}]
+
+        def get_status(self, repo: str, number: int, **kw: Any) -> dict[str, Any]:
+            raise ProtocolError("HTTP 403 forbidden", http_status=403)
+
+    with pytest.raises(ProtocolError, match="403"):
+        find_reusable_open_pr(
+            _Status403Driver(),
+            "ExampleProj/example-app",
+            head="feat/x",
+            base="main",
+            config=cfg_keyed,
+            raise_on_list_error=True,
+        )
+
 

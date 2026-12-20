@@ -157,14 +157,36 @@ def _resolve_knowledge_root(
     if not isinstance(raw_knowledge, str) or not raw_knowledge.strip():
         return None
     token = raw_knowledge.strip()
-    direct = Path(token).expanduser()
-    if direct.is_dir():
-        return direct
     for name, meta in registered_entries:
         if name.casefold() == token.casefold():
             anchor = platform_anchor_from_meta(meta, platform=platform)
-            if anchor is not None and anchor.is_dir():
-                return anchor
+            return anchor if anchor is not None and anchor.is_dir() else None
+    direct = Path(token).expanduser()
+    if direct.is_absolute() and direct.is_dir():
+        return direct
+    return None
+
+
+def _git_common_dir(checkout: Path) -> Path | None:
+    dot_git = checkout / ".git"
+    if dot_git.is_dir():
+        return dot_git.resolve()
+    if dot_git.is_file():
+        try:
+            text = dot_git.read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeError):
+            return None
+        if text.startswith("gitdir:"):
+            raw_dir = Path(text.split(":", 1)[1].strip())
+            resolved = raw_dir if raw_dir.is_absolute() else (checkout / raw_dir).resolve()
+            commondir = resolved / "commondir"
+            if commondir.is_file():
+                try:
+                    common = Path(commondir.read_text(encoding="utf-8").strip())
+                    return (common if common.is_absolute() else (resolved / common)).resolve()
+                except (OSError, UnicodeError):
+                    return resolved
+            return resolved
     return None
 
 
@@ -187,8 +209,11 @@ def load_control_plane_related_pr(
 
     registered_entries = rc._iter_registered_repos(worktrees_home)
     norm_checkout_api = rc._validate_api_base(checkout_api) if checkout_api else ""
-    cp_project = ""
+    matching_projects: list[tuple[str, dict[str, Any]]] = []
+    seen_cp: set[str] = set()
     for name, meta in registered_entries:
+        if name.casefold() in seen_cp:
+            continue
         remote = str(meta.get("remote") or meta.get("url") or meta.get("origin") or "")
         slug, reg_proto, reg_api = rc.parse_remote_slug_and_protocol(remote, gitea_hosts=gitea_hosts)
         if not slug or slug.casefold() != checkout_slug.casefold():
@@ -200,10 +225,37 @@ def load_control_plane_related_pr(
             reg_proto or checkout_proto, norm_reg_api, norm_checkout_api,
         ):
             continue
-        cp_project = name
-        break
-    if not cp_project:
+        seen_cp.add(name.casefold())
+        matching_projects.append((name, meta))
+    if not matching_projects:
         return {}
+    if len(matching_projects) == 1:
+        cp_project = matching_projects[0][0]
+    else:
+        checkout_resolved = checkout.resolve()
+        checkout_git_common = _git_common_dir(checkout_resolved)
+        path_matched: list[str] = []
+        for name, meta in matching_projects:
+            proj_dir = rc._project_config_dir(name, home=home, worktrees_home=worktrees_home, mode=mode)
+            proj_cfg = rc._load_project_config(proj_dir) if proj_dir is not None else {}
+            machine_repo = rc._repo_override_block(proj_cfg, repo=checkout_slug, project_name=name)
+            anchor: Path | None = None
+            for raw_anchor in (machine_repo.get("anchor"), proj_cfg.get("anchor")):
+                if isinstance(raw_anchor, str) and raw_anchor.strip():
+                    anchor = Path(raw_anchor.strip()).expanduser()
+                    break
+            if anchor is None:
+                anchor = rc._platform_anchor_from_meta(meta, platform=platform)
+            if anchor is not None and anchor.is_dir():
+                anchor_resolved = anchor.resolve()
+                if checkout_resolved == anchor_resolved:
+                    path_matched.append(name)
+                    continue
+                if checkout_git_common is not None and _git_common_dir(anchor_resolved) == checkout_git_common:
+                    path_matched.append(name)
+        if len(path_matched) != 1:
+            return {}
+        cp_project = path_matched[0]
     merged = _load_related_pr_from_root(checkout, load_yaml=rc._load_yaml)
     proj_dir = rc._project_config_dir(cp_project, home=home, worktrees_home=worktrees_home, mode=mode)
     proj_cfg = rc._load_project_config(proj_dir) if proj_dir is not None else {}
@@ -358,6 +410,19 @@ def resolve_project_binding(
         platform=platform,
         rel_map=related_pr_map,
     )
+    prelim_slug = ident.explicit_repo or (ident.remote_slug or "")
+    if prelim_slug:
+        ident = _resolve_entry_identity(
+            project,
+            matched_meta,
+            repo=prelim_slug,
+            home=home,
+            worktrees_home=worktrees_home,
+            mode=mode,
+            gitea_hosts=gitea_hosts,
+            platform=platform,
+            rel_map=related_pr_map,
+        )
     resolved_slug = ident.explicit_repo or (ident.remote_slug or "")
     return resolved_slug, ident.entry_proto, ident.entry_api
 

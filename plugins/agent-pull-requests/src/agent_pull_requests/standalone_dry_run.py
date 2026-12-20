@@ -61,6 +61,8 @@ def find_reusable_open_pr(
                 else driver.get_status(repo, item_num, config=config)
             )
         except (ProtocolError, RuntimeError, ValueError, OSError):
+            if raise_on_list_error:
+                raise
             cand_status = None
         if cand_status is None:
             continue
