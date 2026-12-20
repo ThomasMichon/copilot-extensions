@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-import math
 import threading
 import time
 from collections.abc import Callable, Collection, Iterable
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from types import MappingProxyType
-from urllib.parse import urlsplit
 
 from .watch_contract import PRSnapshot
 from .watch_provider import command_path, fetch_snapshot
@@ -26,12 +24,20 @@ from .repository_native import (
 from .repository_projection import RepositoryProjection, commit_ancestry, normalized, validate_identity
 from .filtered_projection import FilteredProjection, PopulationDemand
 from .filtered_state import Authority, Checkpoint, Document
+from .read_pacing import (
+    READ_DEFERRED as _READ_DEFERRED,
+    ReadPacingController,
+    advance_window as _advance_window_impl,
+    canonical_endpoint as _canonical_endpoint_impl,
+    select_waiting_slice as _select_waiting_slice,
+    select_window as _select_window_impl,
+    validate_read_controls,
+)
 from .refresh_hints import RefreshHintQueue
 
 _MAX_READS = 4
 _CHECK_INTERVAL = 0.1
 _MAX_REPOSITORY_READS = 32
-_READ_DEFERRED = object()
 _T = TypeVar("_T")
 TargetKey = tuple[str, str, int]
 
@@ -152,24 +158,10 @@ class ReplayObserver:
             type(native_read_concurrency) is not int or not 1 <= native_read_concurrency <= 4
         ):
             raise ValueError("native_read_concurrency must be an integer from 1 to 4")
-        if native_read_burst_limit is not None and (
-            type(native_read_burst_limit) is not int
-            or not 1 <= native_read_burst_limit <= _MAX_REPOSITORY_READS
-        ):
-            raise ValueError(
-                f"native_read_burst_limit must be an integer from 1 to {_MAX_REPOSITORY_READS}"
-            )
-        if native_read_pacing_seconds is not None and (
-            isinstance(native_read_pacing_seconds, bool)
-            or not isinstance(native_read_pacing_seconds, (int, float))
-            or not math.isfinite(float(native_read_pacing_seconds))
-            or not 0.0 <= float(native_read_pacing_seconds) <= 10.0
-        ):
-            raise ValueError("native_read_pacing_seconds must be a finite number from 0 to 10")
         self.native_read_concurrency = native_read_concurrency
         self.native_read_burst_limit = native_read_burst_limit
-        self.native_read_pacing_seconds = (
-            float(native_read_pacing_seconds) if native_read_pacing_seconds is not None else 0.0
+        self.native_read_pacing_seconds = validate_read_controls(
+            native_read_burst_limit, native_read_pacing_seconds, max_burst=_MAX_REPOSITORY_READS,
         )
         if not isinstance(bindings, tuple):
             raise ValueError("native observation bindings must be immutable")
@@ -193,6 +185,11 @@ class ReplayObserver:
             for binding in bindings
         ):
             raise ValueError("compact inventory and population_filter require unfiltered repository observation")
+        if self.native_read_burst_limit is not None or self.native_read_pacing_seconds > 0.0:
+            if store.repository_filtered or not bindings or any(
+                b.repository_identity is None for b in bindings
+            ):
+                raise ValueError("native read burst/pacing controls require full repository-local bindings")
         self.bindings = MappingProxyType(selected)
         identities = tuple(b.repository_identity for b in bindings if b.repository_identity is not None)
         filtered_inventory_revisions = {
@@ -217,6 +214,7 @@ class ReplayObserver:
         self._repository_cursor = 0
         self._repository_reconcile_cursor = 0
         self._waiting_cursor = 0
+        self._waiting_turn_toggle = True
         self._deferred_member_resume: dict[str, TargetKey] = {}
         self._deferred_reconcile_resume: dict[str, TargetKey] = {}
         self._query_cursors: dict[str, int] = {}
@@ -225,12 +223,7 @@ class ReplayObserver:
         self._population_not_before: dict[tuple[str, str, str], float] = {}
         # In-process monotonic ADO cooldown keyed by (provider, canonical_api_base, account).
         self._ado_cooldown_not_before: dict[tuple[str, str, str], float] = {}
-        # In-process pacing & exponential backoff per (provider, canonical_api_base, account).
-        self._read_pacing_lock = threading.Lock()
-        self._read_next_allowed: dict[tuple[str, str, str], float] = {}
-        self._read_backoff_failed_prs: dict[tuple[str, str, str], set[tuple[str, int]]] = {}
-        self._read_backoff_streak: dict[tuple[str, str, str], int] = {}
-        self._read_backoff_not_before: dict[tuple[str, str, str], float] = {}
+        self._read_pacing = ReadPacingController(self.native_read_pacing_seconds)
         self._population_qualify_cache: dict[tuple[object, ...], tuple[float, Document]] = {}
         self._refresh_hints = RefreshHintQueue()
         self.last_cycle_hints_completed = 0
@@ -411,26 +404,15 @@ class ReplayObserver:
             capture_batch(reads, on_committed=_complete_waiting_hints)
 
         cycle_read_budget = (
-            _MAX_REPOSITORY_READS
-            if self.native_read_burst_limit is None
-            else self.native_read_burst_limit
+            _MAX_REPOSITORY_READS if self.native_read_burst_limit is None else self.native_read_burst_limit
         )
         waiting_reads = 0
-        waiting_budget = (
-            max(1, cycle_read_budget // 2)
-            if self.native_read_burst_limit is not None and cycle_read_budget > 1
-            else cycle_read_budget
+        selected_waiting, self._waiting_cursor, self._waiting_turn_toggle = _select_waiting_slice(
+            [t for t in waiting if (t.account, t.repo) in configured],
+            burst_limit=self.native_read_burst_limit,
+            cursor=self._waiting_cursor,
+            prefer_waiting_turn=self._waiting_turn_toggle,
         )
-        configured_waiting = [
-            target for target in waiting if (target.account, target.repo) in configured
-        ]
-        if self.native_read_burst_limit is not None and configured_waiting:
-            w_start = self._waiting_cursor % len(configured_waiting)
-            rotated_waiting = configured_waiting[w_start:] + configured_waiting[:w_start]
-            selected_waiting = rotated_waiting[:waiting_budget]
-            self._waiting_cursor = (w_start + len(selected_waiting)) % len(configured_waiting)
-        else:
-            selected_waiting = configured_waiting
         for binding in self.bindings.values():
             if binding.repository_identity is None:
                 continue
@@ -809,11 +791,7 @@ class ReplayObserver:
 
     @staticmethod
     def _canonical_endpoint(endpoint: str) -> str:
-        parsed = urlsplit(endpoint)
-        host = (parsed.hostname or "").casefold()
-        port = parsed.port or (443 if parsed.scheme.casefold() == "https" else 80)
-        authority = f"{host}:{port}" if host else endpoint.rstrip("/")
-        return f"{parsed.scheme.casefold()}://{authority}{parsed.path.rstrip('/')}"
+        return _canonical_endpoint_impl(endpoint)
 
     @classmethod
     def _population_cooldown_bucket(cls, identity: RepositoryIdentity) -> tuple[str, str, str]:
@@ -848,69 +826,24 @@ class ReplayObserver:
         return ("legacy", binding.repo, binding.account)
 
     def _is_read_backed_off(self, binding: NativeObservationBinding) -> bool:
-        if self._is_ado_cooled_down(binding):
-            return True
-        bucket = self._read_bucket(binding)
-        with self._read_pacing_lock:
-            return time.monotonic() < self._read_backoff_not_before.get(bucket, 0.0)
+        return self._is_ado_cooled_down(binding) or self._read_pacing.is_backed_off(self._read_bucket(binding))
 
     def _record_read_outcome(
-        self,
-        binding: NativeObservationBinding,
-        *,
-        succeeded: bool,
+        self, binding: NativeObservationBinding, *, succeeded: bool,
         pr_keys: Iterable[tuple[str, int]] = (),
     ) -> None:
-        bucket = self._read_bucket(binding)
-        with self._read_pacing_lock:
-            if succeeded:
-                self._read_backoff_failed_prs.pop(bucket, None)
-                self._read_backoff_streak.pop(bucket, None)
-                self._read_backoff_not_before.pop(bucket, None)
-                return
-            failed_prs = self._read_backoff_failed_prs.setdefault(bucket, set())
-            before = len(failed_prs)
-            added = False
-            for pair in pr_keys:
-                if pair not in failed_prs:
-                    failed_prs.add(pair)
-                    added = True
-            # Require at least 2 distinct PR targets to fail consecutively before
-            # tripping bucket-wide exponential backoff so one deleted/404 PR cannot
-            # suppress healthy PRs in the same provider bucket.
-            if len(failed_prs) >= 2 and (added or before >= 2):
-                streak = self._read_backoff_streak.get(bucket, 0) + 1
-                self._read_backoff_streak[bucket] = streak
-                delay = min(300.0, 5.0 * (2 ** min(streak - 1, 6)))
-                hold_until = time.monotonic() + delay
-                self._read_backoff_not_before[bucket] = max(
-                    self._read_backoff_not_before.get(bucket, 0.0), hold_until,
-                )
+        self._read_pacing.record_outcome(self._read_bucket(binding), succeeded=succeeded, pr_keys=pr_keys)
 
     def _pace_native_read(
-        self,
-        binding: NativeObservationBinding,
-        *,
-        stopped: threading.Event,
-        expires_at: int,
-        checkpoint: Callable[[], None] | None,
+        self, binding: NativeObservationBinding, *, stopped: threading.Event,
+        expires_at: int, checkpoint: Callable[[], None] | None,
     ) -> bool:
-        pacing = self.native_read_pacing_seconds
-        if pacing <= 0.0:
-            return not stopped.is_set()
-        bucket = self._read_bucket(binding)
-        with self._read_pacing_lock:
-            now = time.monotonic()
-            slot = max(now, self._read_next_allowed.get(bucket, 0.0))
-            self._read_next_allowed[bucket] = slot + pacing
-        while True:
-            if stopped.is_set():
-                return False
-            self.store.check_current(expires_at, checkpoint)
-            remaining = slot - time.monotonic()
-            if remaining <= 0.0:
-                return True
-            time.sleep(min(0.05, remaining))
+        return self._read_pacing.wait_for_slot(
+            self._read_bucket(binding),
+            stopped=stopped,
+            check_authority=lambda: self.store.check_current(expires_at, checkpoint),
+            is_cooled_down=lambda: self._is_ado_cooled_down(binding),
+        )
 
     def _scope_id(self, key: TargetKey) -> str:
         binding = self.bindings.get(key[:2])
@@ -927,62 +860,17 @@ class ReplayObserver:
         self, all_keys: list[TargetKey], cursor: int, limit: int,
         resume: dict[str, TargetKey],
     ) -> tuple[list[TargetKey], list[TargetKey], int]:
-        if not all_keys:
-            return [], [], 0
-        start = cursor % len(all_keys)
-        rotated = all_keys[start:] + all_keys[:start]
-        for scope_key, target_key in list(resume.items()):
-            indices = [idx for idx, key in enumerate(rotated) if self._scope_id(key) == scope_key]
-            if not indices:
-                resume.pop(scope_key, None)
-                continue
-            scope_sorted = sorted(rotated[idx] for idx in indices)
-            offset = next((i for i, key in enumerate(scope_sorted) if key >= target_key), 0)
-            scope_rotated = scope_sorted[offset:] + scope_sorted[:offset]
-            for idx, key in zip(indices, scope_rotated):
-                rotated[idx] = key
-        return rotated[:limit], rotated, start
+        return _select_window_impl(all_keys, cursor, limit, resume, self._scope_id)
 
     def _advance_window(
         self, all_keys: list[TargetKey], rotated: list[TargetKey], window: list[TargetKey],
         start: int, completed_keys: set[TargetKey], deferred_keys: set[TargetKey],
         completed_count: int, resume: dict[str, TargetKey],
     ) -> int:
-        by_scope: dict[str, list[TargetKey]] = {}
-        for key in window:
-            by_scope.setdefault(self._scope_id(key), []).append(key)
-        window_deferred = [key for key in window if key in deferred_keys]
-        for scope_key, items in by_scope.items():
-            first_deferred = next(
-                (key for key in items if key in deferred_keys and key not in completed_keys), None,
-            )
-            first_unfinished = next((key for key in items if key not in completed_keys), None)
-            if first_deferred is not None:
-                resume[scope_key] = first_deferred
-            elif scope_key in resume:
-                if first_unfinished is not None:
-                    resume[scope_key] = first_unfinished
-                else:
-                    all_scope = sorted(key for key in all_keys if self._scope_id(key) == scope_key)
-                    if not all_scope or items[-1] == all_scope[-1]:
-                        resume.pop(scope_key, None)
-                    else:
-                        idx = all_scope.index(items[-1])
-                        resume[scope_key] = all_scope[(idx + 1) % len(all_scope)]
-        if not window_deferred:
-            return start + max(1, completed_count)
-        deferred_scope_ids = {self._scope_id(key) for key in window_deferred}
-        prefix = 0
-        for key in window:
-            if key in completed_keys:
-                prefix += 1
-            else:
-                break
-        if any(self._scope_id(key) not in deferred_scope_ids for key in all_keys):
-            for offset in [*range(prefix, len(rotated)), *range(0, prefix)]:
-                if self._scope_id(rotated[offset]) not in deferred_scope_ids:
-                    return start + int(offset)
-        return start + prefix
+        return _advance_window_impl(
+            all_keys, rotated, window, start, completed_keys, deferred_keys,
+            completed_count, resume, self._scope_id,
+        )
 
     def _consume(
         self, targets: Iterable[ObservationTarget], *, expires_at: int, checkpoint: Checkpoint | None,
@@ -1054,6 +942,8 @@ class ReplayObserver:
                     if self._is_read_backed_off(binding):
                         if deferred_keys is not None:
                             deferred_keys.add((target.account, target.repo, target.number))
+                        else:
+                            unavailable += 1
                         continue
                     if (target.account, target.repo, target.number) not in cache_keys:
                         waiting = target
@@ -1073,6 +963,8 @@ class ReplayObserver:
                     if raw_snapshot is _READ_DEFERRED:
                         if deferred_keys is not None:
                             deferred_keys.add((target.account, target.repo, target.number))
+                        else:
+                            unavailable += 1
                         continue
                     snapshot = cast(PRSnapshot | None, raw_snapshot)
                     if snapshot is None:
@@ -1110,15 +1002,9 @@ class ReplayObserver:
         if stopped.is_set():
             return _READ_DEFERRED
         self.store.check_current(expires_at, checkpoint)
-        if self._is_read_backed_off(binding):
-            return _READ_DEFERRED
-        if not self._pace_native_read(
+        if self._is_read_backed_off(binding) or not self._pace_native_read(
             binding, stopped=stopped, expires_at=expires_at, checkpoint=checkpoint,
-        ):
-            return _READ_DEFERRED
-        # Recheck backoff after waiting for the pacing slot so a peer worker's
-        # newly tripped cooldown withholds this launch as deferred rather than running.
-        if self._is_read_backed_off(binding):
+        ) or self._is_read_backed_off(binding):
             return _READ_DEFERRED
         try:
             from .snapshot_batch_observer import allowed
@@ -1142,17 +1028,13 @@ class ReplayObserver:
                 )
             if not stopped.is_set():
                 self._record_read_outcome(
-                    binding,
-                    succeeded=(snapshot is not None),
-                    pr_keys=((target.repo, target.number),),
+                    binding, succeeded=(snapshot is not None), pr_keys=((target.repo, target.number),),
                 )
             return snapshot
         except ValueError:
             if not stopped.is_set():
                 self._record_read_outcome(
-                    binding,
-                    succeeded=False,
-                    pr_keys=((target.repo, target.number),),
+                    binding, succeeded=False, pr_keys=((target.repo, target.number),),
                 )
             return None
 

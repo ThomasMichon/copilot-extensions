@@ -131,23 +131,29 @@ class GhAuthSource:
                 argv += ["--user", self._account]
             proc = None
             try:
-                proc = await asyncio.create_subprocess_exec(
-                    *argv,
-                    stdin=asyncio.subprocess.DEVNULL,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                    creationflags=_SUBPROCESS_FLAGS,
-                    env=(
-                        {key: value for key, value in os.environ.items()
-                         if key.upper() not in {
-                             "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN",
-                             "GITHUB_ENTERPRISE_TOKEN", "GH_HOST",
-                         }}
-                        if self._account else None
+                proc = await asyncio.wait_for(
+                    asyncio.create_subprocess_exec(
+                        *argv,
+                        stdin=asyncio.subprocess.DEVNULL,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                        creationflags=_SUBPROCESS_FLAGS,
+                        env=(
+                            {key: value for key, value in os.environ.items()
+                             if key.upper() not in {
+                                 "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN",
+                                 "GITHUB_ENTERPRISE_TOKEN", "GH_HOST",
+                             }}
+                            if self._account else None
+                        ),
                     ),
+                    timeout=remaining,
                 )
+                comm_remaining = deadline - time.monotonic()
+                if comm_remaining <= 0.0:
+                    raise asyncio.TimeoutError
                 stdout, stderr = await asyncio.wait_for(
-                    proc.communicate(), timeout=remaining,
+                    proc.communicate(), timeout=comm_remaining,
                 )
             except (TimeoutError, asyncio.TimeoutError):
                 if proc is not None and proc.returncode is None:

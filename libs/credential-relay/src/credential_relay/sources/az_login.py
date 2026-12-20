@@ -368,17 +368,27 @@ class AzLoginSource:
         )
 
         proc, job, communicated = None, None, False
+        deadline = time.monotonic() + timeout
         try:
-            proc, job = await spawn_in_kill_on_close_job(
-                *args,
-                require_job=True,
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                creationflags=_SUBPROCESS_FLAGS,
+            launch_remaining = deadline - time.monotonic()
+            if launch_remaining <= 0.0:
+                raise asyncio.TimeoutError
+            proc, job = await asyncio.wait_for(
+                spawn_in_kill_on_close_job(
+                    *args,
+                    require_job=True,
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    creationflags=_SUBPROCESS_FLAGS,
+                ),
+                timeout=launch_remaining,
             )
+            comm_remaining = deadline - time.monotonic()
+            if comm_remaining <= 0.0:
+                raise asyncio.TimeoutError
             stdout, stderr = await asyncio.wait_for(
-                proc.communicate(), timeout=timeout,
+                proc.communicate(), timeout=comm_remaining,
             )
             communicated = True
         except (TimeoutError, asyncio.TimeoutError):

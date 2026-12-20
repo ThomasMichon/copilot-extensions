@@ -264,3 +264,66 @@ def test_burst_limit_caps_waiting_and_periodic_reads_in_one_cycle(
     assert result2["status"] == "observed"
     assert len(fetched) == 2
     assert fetched[0] == 2
+
+
+def test_burst_limit_one_alternates_waiting_and_periodic_lanes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_pull_requests.watch_contract import PRSnapshot
+
+    store = _make_store(tmp_path)
+    binding = _make_binding(tmp_path)
+    ident = binding.repository_identity
+    assert ident is not None
+    obs = ReplayObserver(
+        store,
+        bindings=(binding,),
+        native_read_concurrency=1,
+        native_read_burst_limit=1,
+    )
+    expires_at = int(time.time()) + 60
+    persistent_waiter = [ObservationTarget(ident.key, ident.repo, 1, frozenset({"reg-1"}))]
+    monkeypatch.setattr(store, "observation_targets", lambda **_k: list(persistent_waiter))
+    monkeypatch.setattr(store, "waiting_target", lambda t, **_k: t)
+    monkeypatch.setattr("agent_pull_requests.watch_observer.qualify_native", lambda *a, **k: None)
+    monkeypatch.setattr(
+        "agent_pull_requests.watch_observer.fetch_inventory",
+        lambda *a, **k: {"outcome": "complete", "numbers": [2, 3], "pages": 1, "error": ""},
+    )
+
+    fetched: list[int] = []
+
+    def ok_snapshot(_repo: str, pr_num: int, *_args: object, **_kwargs: object) -> PRSnapshot:
+        fetched.append(pr_num)
+        return PRSnapshot(
+            pr_state="open",
+            merged=False,
+            head_sha="b" * 40,
+            mergeable="MERGEABLE",
+            checks_state="SUCCESS",
+            provider="azure-devops",
+            native_snapshot={
+                "schema": "agent-worktrees.pr-snapshot",
+                "version": 1,
+                "repo": ident.repo,
+                "pr": pr_num,
+                "provider": "azure-devops",
+                "api_base": ident.endpoint,
+                "pr_state": "open",
+                "merged": False,
+                "head_sha": "b" * 40,
+                "base_ref": "main",
+                "mergeable": True,
+                "checks_state": "SUCCESS",
+                "title": f"PR {pr_num}",
+                "draft": False,
+            },
+        )
+
+    monkeypatch.setattr("agent_pull_requests.watch_observer.fetch_snapshot", ok_snapshot)
+    obs.cycle(expires_at=expires_at, checkpoint=None)
+    obs.cycle(expires_at=expires_at, checkpoint=None)
+    # Cycle 1 services waiting PR #1; cycle 2 yields the single slot to a non-waiting PR.
+    assert fetched[0] == 1
+    assert len(fetched) == 2
+    assert fetched[1] in (2, 3)

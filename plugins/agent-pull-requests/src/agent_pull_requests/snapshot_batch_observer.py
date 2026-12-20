@@ -61,12 +61,12 @@ def _read_outcome(
             on_deferred(group)
         return empty, True
     if binding.snapshot_batch is None:
-        from .watch_observer import _READ_DEFERRED
+        from .read_pacing import READ_DEFERRED
         target = group[0]
         outcome = owner._read_with_defer(
             target, binding, stopped=stopped, expires_at=expires_at, checkpoint=checkpoint,
         )
-        if outcome is _READ_DEFERRED:
+        if outcome is READ_DEFERRED:
             if on_deferred is not None:
                 on_deferred(group)
             return empty, True

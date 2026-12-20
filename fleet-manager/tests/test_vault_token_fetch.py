@@ -529,3 +529,106 @@ def test_vault_token_fetch_cache_reuse_invalidation_and_503_retry(tmp_path: Path
     )
     assert c5["token"] == "ado_tok_5"
     assert fetch_calls == 5
+
+
+def test_vault_token_fetch_single_flight_and_lock_timeout(tmp_path: Path) -> None:
+    import threading
+    import time as time_mod
+    from fleet_manager.vault_token_cache import cache_key_lock, open_verified_cache_dir
+
+    key_file = tmp_path / "proof.pem"
+    _write_p256_key(key_file)
+    cap_file = _write_cap(tmp_path / "cap", "c" * 64)
+    cache_dir = tmp_path / "sf-cache"
+    now = 1_766_100_000
+    calls = 0
+    calls_lock = threading.Lock()
+    entered = threading.Event()
+    release = threading.Event()
+
+    def slow_exchange(
+        _orig: str, method: str, _path: str, _headers: Mapping[str, str], _body: bytes
+    ) -> tuple[int, bytes]:
+        nonlocal calls
+        if method == "GET":
+            return 200, canonical({"nonce": "B" * 43, "profile": MACHINE_PROFILE})
+        with calls_lock:
+            calls += 1
+            n = calls
+        entered.set()
+        release.wait(timeout=5.0)
+        return 200, canonical(
+            {
+                "source": "ado-main",
+                "account": "operator@example.com",
+                "recipient": "fleet-pull-requests",
+                "host": "dev.azure.com",
+                "action": "get-azure-token",
+                "fetch_contract": NORMAL_FETCH_CONTRACT,
+                "installationId": "vault-1",
+                "acquisition": "normal-fetch",
+                "token": f"sf_tok_{n}",
+                "token_expires_at": now + 1800,
+                "resource": "499b84ac-1321-427f-aa17-267ca6975798",
+                "tenant": "tenant-guid-1",
+            }
+        )
+
+    req = VaultTokenFetchRequest(
+        origin="https://fleet-gateway:8443",
+        principal="fleet-pull-requests",
+        resource="vault-relay",
+        key_file=key_file,
+        source="ado-main",
+        account="operator@example.com",
+        capability_file=cap_file,
+        installation_id="vault-1",
+        repository="Contoso/sample-repo",
+        host="dev.azure.com",
+        action="get-azure-token",
+        provider="azure-devops",
+        api_base="https://contoso.visualstudio.com",
+        azure_resource="499b84ac-1321-427f-aa17-267ca6975798",
+        azure_tenant="tenant-guid-1",
+        cache_dir=cache_dir,
+        timeout=5.0,
+    )
+
+    results: list[dict[str, object]] = []
+    errors: list[BaseException] = []
+
+    def worker(r: VaultTokenFetchRequest) -> None:
+        try:
+            results.append(fetch_vault_forge_credential(r, exchange=slow_exchange, now_fn=lambda: now))
+        except BaseException as exc:
+            errors.append(exc)
+
+    t1 = threading.Thread(target=worker, args=(req,))
+    t1.start()
+    assert entered.wait(timeout=3.0)
+
+    # A waiter with a short timeout fails closed on lock contention without issuing any HTTP request.
+    short_req = VaultTokenFetchRequest(**{**req.__dict__, "timeout": 0.12})
+    with pytest.raises(PlanError, match="cache lock timed out"):
+        fetch_vault_forge_credential(short_req, exchange=slow_exchange, now_fn=lambda: now)
+    assert calls == 1
+
+    # A concurrent waiter with sufficient budget shares the single fetch once released.
+    t2 = threading.Thread(target=worker, args=(req,))
+    t2.start()
+    time_mod.sleep(0.05)
+    release.set()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+    assert not errors
+    assert calls == 1
+    assert len(results) == 2
+    assert results[0]["token"] == "sf_tok_1" and results[1]["token"] == "sf_tok_1"
+    # Confirm lock helper can also be acquired cleanly after workers exit.
+    dir_fd = open_verified_cache_dir(cache_dir)
+    try:
+        with cache_key_lock(cache_dir, dir_fd, "sanity", deadline=time_mod.monotonic() + 2.0):
+            pass
+    finally:
+        if dir_fd is not None:
+            os.close(dir_fd)
