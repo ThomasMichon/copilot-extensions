@@ -1029,3 +1029,168 @@ def test_dry_run_no_open_skips_provider_auth_gitea_no_label_and_github_unknown_m
     moved_out = json.loads(capsys.readouterr().out)
     assert moved_out["ok"] is False and "head moved between status and checks" in moved_out["error"]
 
+    # 5. GitHub checks_state="expected" fails closed on immediate merge --now --dry-run.
+    class _ExpectedChecksDriver:
+        protocol = "github"
+
+        def get_status(self, repo: str, number: int, *, config: Any, token: Any = None) -> dict[str, Any]:
+            return {
+                "repo": repo, "number": number, "state": "OPEN", "isDraft": False,
+                "mergeable": "MERGEABLE", "reviewDecision": "APPROVED", "headRefOid": "c" * 40,
+            }
+
+        def get_checks(self, repo: str, number: int, *, config: Any, token: Any = None) -> dict[str, Any]:
+            return {"state": "expected", "head_sha": "c" * 40, "checks": []}
+
+    monkeypatch.setitem(protocol_drivers._DRIVERS, "github", _ExpectedChecksDriver())
+    rc_exp = cli.main([
+        "merge", "--repo", "octo/demo", "--number", "7", "--now", "--dry-run", "--json",
+    ])
+    assert rc_exp == 2
+    exp_out = json.loads(capsys.readouterr().out)
+    assert exp_out["ok"] is False and "checks are still pending" in exp_out["error"]
+
+    # 6. Checkout-free create --head main --base main --dry-run fails closed with zero mutations.
+    rc_same_branch = cli.main([
+        "create", "--repo", "octo/demo", "--head", "main", "--base", "main",
+        "--title", "Self PR", "--dry-run", "--json",
+    ])
+    assert rc_same_branch == 2
+    same_out = json.loads(capsys.readouterr().out)
+    assert same_out["ok"] is False and "base branch 'main' to itself" in same_out["error"]
+
+    # 7. Local create --branch dev --no-open --dry-run validates protected_branches fail-closed.
+    (home / ".local-ado").mkdir(exist_ok=True)
+    (home / ".local-ado" / "config.yaml").write_text(
+        yaml.safe_dump({"default_branch": "main", "protected_branches": ["main", "dev"]}),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(local_wt)
+    rc_prot = cli.main(["create", "--branch", "dev", "--no-open", "--dry-run", "--json"])
+    assert rc_prot == 2
+    prot_out = json.loads(capsys.readouterr().out)
+    assert prot_out["ok"] is False and "protected branch 'dev'" in prot_out["error"]
+    monkeypatch.chdir(empty_cwd)
+
+
+def test_github_to_ghe_isolation_project_anchor_dedup_and_cleared_api_base_matching(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home, wt_home, empty_cwd = _isolate_no_checkout_env(tmp_path, monkeypatch)
+    git_bin = shutil.which("git") or "git"
+
+    # 1. Implicit public GitHub token_env is cleared when a higher layer sets a GHE api_base.
+    (wt_home / "repos.yaml").write_text(
+        yaml.safe_dump({
+            "repos": {
+                "ghe-switch": {
+                    "remote": "https://github.com/org/ghe-switch.git",
+                    "pr": {"provider": "github", "token_env": "PUBLIC_GH_TOKEN"},
+                },
+            },
+        }),
+        encoding="utf-8",
+    )
+    (home / ".ghe-switch").mkdir()
+    (home / ".ghe-switch" / "config.yaml").write_text(
+        yaml.safe_dump({"pr": {"api_base": "https://ghe.example.test"}}),
+        encoding="utf-8",
+    )
+    cfg_ghe = resolve_repo_config(
+        "org/ghe-switch", project="ghe-switch", cwd=empty_cwd, home=home, worktrees_home=wt_home,
+    )
+    assert cfg_ghe.api_base == "https://ghe.example.test"
+    assert cfg_ghe.token_env == ""
+
+    # 2. Anchor configured only in ~/.<project>/config.yaml resolves slug for -p <project>.
+    cfg_anchor = tmp_path / "configured-anchor"
+    cfg_anchor.mkdir()
+    subprocess.run([git_bin, "init", "-b", "main"], cwd=cfg_anchor, check=True, capture_output=True)  # noqa: S603
+    subprocess.run(  # noqa: S603
+        [git_bin, "remote", "add", "origin", "https://dev.azure.com/contoso/AnchorProj/_git/anchor-app"],
+        cwd=cfg_anchor, check=True, capture_output=True,
+    )
+    (home / ".anchor-only").mkdir()
+    (home / ".anchor-only" / "config.yaml").write_text(
+        yaml.safe_dump({"anchor": str(cfg_anchor)}),
+        encoding="utf-8",
+    )
+    cfg_a = resolve_repo_config(
+        None, project="anchor-only", cwd=empty_cwd, home=home, worktrees_home=wt_home,
+    )
+    assert cfg_a.repo == "AnchorProj/anchor-app"
+    assert cfg_a.api_base == "https://dev.azure.com/contoso"
+
+    # 3. Same project listed in both repos.yaml and projects.yaml deduplicates in bound polling.
+    (wt_home / "repos.yaml").write_text(
+        yaml.safe_dump({
+            "repos": {
+                "dual-listed": {
+                    "remote": "https://dev.azure.com/contoso/DualProj/_git/dual-app",
+                },
+            },
+        }),
+        encoding="utf-8",
+    )
+    (wt_home / "projects.yaml").write_text(
+        yaml.safe_dump({
+            "projects": {
+                "dual-listed": {
+                    "remote": "https://dev.azure.com/contoso/DualProj/_git/dual-app",
+                },
+            },
+        }),
+        encoding="utf-8",
+    )
+    protocol_drivers.clear_binding_caches()
+    bound_dual = protocol_drivers._config_for_binding(
+        "DualProj/dual-app", "azure-devops", "https://dev.azure.com/contoso",
+        cwd=empty_cwd, home=home, worktrees_home=wt_home,
+    )
+    assert bound_dual.project == "dual-listed"
+    assert bound_dual.source == "registry"
+
+    # 4. Registry pr.api_base=org-old cleared by project pr.api_base="" resolves remote org-new
+    #    consistently, isolating a same-slug org-old checkout's policy and retaining trusted binding.
+    old_wt = tmp_path / "org-old-checkout"
+    old_wt.mkdir()
+    subprocess.run([git_bin, "init", "-b", "main"], cwd=old_wt, check=True, capture_output=True)  # noqa: S603
+    subprocess.run(  # noqa: S603
+        [git_bin, "remote", "add", "origin", "https://dev.azure.com/org-old/ResetProj/_git/reset-app"],
+        cwd=old_wt, check=True, capture_output=True,
+    )
+    (old_wt / ".agent-worktrees.yaml").write_text(
+        yaml.safe_dump({"pr": {"reviewer": "leaked-old-reviewer"}}),
+        encoding="utf-8",
+    )
+    (wt_home / "repos.yaml").write_text(
+        yaml.safe_dump({
+            "repos": {
+                "reset-app": {
+                    "remote": "https://dev.azure.com/org-new/ResetProj/_git/reset-app",
+                    "pr": {"provider": "azure-devops", "api_base": "https://dev.azure.com/org-old"},
+                },
+            },
+        }),
+        encoding="utf-8",
+    )
+    (home / ".reset-app").mkdir()
+    (home / ".reset-app" / "config.yaml").write_text(
+        yaml.safe_dump({"pr": {"api_base": ""}}),
+        encoding="utf-8",
+    )
+    cfg_reset_proj = resolve_repo_config(
+        None, project="reset-app", cwd=old_wt, home=home, worktrees_home=wt_home,
+    )
+    assert cfg_reset_proj.api_base == "https://dev.azure.com/org-new"
+    assert cfg_reset_proj.reviewer == ""
+    assert cfg_reset_proj.source == "project"
+
+    cfg_reset_explicit = resolve_repo_config(
+        "ResetProj/reset-app", protocol="azure-devops", api_base="https://dev.azure.com/org-new",
+        cwd=empty_cwd, home=home, worktrees_home=wt_home,
+    )
+    assert cfg_reset_explicit.project == "reset-app"
+    assert cfg_reset_explicit.source == "project"
+
+

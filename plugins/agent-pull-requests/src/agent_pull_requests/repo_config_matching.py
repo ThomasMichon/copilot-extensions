@@ -62,6 +62,19 @@ def normalize_ado_three_part_repo(
     return canonical_slug, explicit_api or derived_api
 
 
+def _effective_endpoint(
+    proto: str | None,
+    raw_api: str,
+    validate_api_base: Callable[[str], str],
+) -> str:
+    cleaned = raw_api.strip()
+    if cleaned:
+        return validate_api_base(cleaned)
+    if proto in (None, "github"):
+        return "https://github.com"
+    return ""
+
+
 def merge_pr_section(
     base: dict[str, Any],
     overlay: dict[str, Any],
@@ -88,16 +101,18 @@ def merge_pr_section(
     over_api_raw = str(overlay["api_base"]).strip() if over_has_api else ""
     effective_over_api = over_api_raw or (base_default_api.strip() if over_has_api else "")
     api_changed = False
-    if over_has_api and base_api_raw:
-        if not effective_over_api:
-            api_changed = True
-        else:
-            try:
-                b_api = validate_api_base(base_api_raw)
-                o_api = validate_api_base(effective_over_api)
-                api_changed = not api_bases_match(over_proto or base_proto, b_api, o_api)
-            except ValueError:
+    if over_has_api:
+        cmp_base_proto = base_proto or ("github" if ("token_command" in base or "token_env" in base or base_api_raw) else None)
+        cmp_over_proto = effective_over_proto or cmp_base_proto
+        try:
+            b_api = _effective_endpoint(cmp_base_proto, base_api_raw, validate_api_base)
+            o_api = _effective_endpoint(cmp_over_proto, effective_over_api, validate_api_base)
+            if b_api and o_api:
+                api_changed = not api_bases_match(cmp_over_proto, b_api, o_api)
+            elif b_api != o_api:
                 api_changed = True
+        except ValueError:
+            api_changed = True
     if proto_changed or api_changed:
         merged.pop("token_command", None)
         merged.pop("token_env", None)
@@ -217,6 +232,102 @@ def lookup_related_pr(related_pr_map: dict[str, dict[str, Any]], name: str) -> d
     return {}
 
 
+@dataclass(frozen=True)
+class _EntryIdentity:
+    anchor: Path | None
+    remote: str
+    explicit_repo: str
+    remote_slug: str | None
+    entry_proto: str | None
+    entry_api: str
+    meta_pr: dict[str, Any]
+    rel_pr: dict[str, Any]
+    default_branch: str
+
+
+def _resolve_entry_identity(
+    name: str,
+    meta: dict[str, Any],
+    *,
+    repo: str,
+    home: Path,
+    worktrees_home: Path,
+    mode: str,
+    gitea_hosts: frozenset[str],
+    platform: str,
+    rel_map: dict[str, dict[str, Any]],
+) -> _EntryIdentity:
+    """Resolve one project's anchor, remote, and key-presence-aware effective PR binding."""
+    from . import repo_config as rc
+
+    proj_dir = rc._project_config_dir(name, home=home, worktrees_home=worktrees_home, mode=mode)
+    proj_cfg = rc._load_project_config(proj_dir) if proj_dir is not None else {}
+    machine_repo = rc._repo_override_block(proj_cfg, repo=repo, project_name=name)
+
+    anchor: Path | None = None
+    for raw_anchor in (machine_repo.get("anchor"), proj_cfg.get("anchor")):
+        if isinstance(raw_anchor, str) and raw_anchor.strip():
+            anchor = Path(raw_anchor.strip()).expanduser()
+            break
+    if anchor is None and meta:
+        anchor = rc._platform_anchor_from_meta(meta, platform=platform)
+
+    remote = str(
+        machine_repo.get("remote")
+        or meta.get("remote")
+        or meta.get("url")
+        or meta.get("origin")
+        or ""
+    )
+    if not remote and anchor is not None and anchor.is_dir():
+        remote = rc._read_git_origin_url(anchor)
+    remote_slug, remote_proto, remote_api = rc.parse_remote_slug_and_protocol(
+        remote, gitea_hosts=gitea_hosts,
+    )
+
+    raw_meta_pr = meta.get("pr")
+    meta_pr: dict[str, Any] = raw_meta_pr if isinstance(raw_meta_pr, dict) else {}
+    rel_pr = lookup_related_pr(rel_map, name)
+    raw_proj_pr = proj_cfg.get("pr")
+    proj_pr: dict[str, Any] = raw_proj_pr if isinstance(raw_proj_pr, dict) else {}
+    raw_repo_pr = machine_repo.get("pr")
+    repo_pr: dict[str, Any] = raw_repo_pr if isinstance(raw_repo_pr, dict) else {}
+
+    # Key-presence-aware merge so an explicit empty "" override resets to remote defaults
+    # instead of falling through to a stale lower-layer api_base or provider.
+    layered_pr: dict[str, Any] = {}
+    for layer in (meta_pr, rel_pr, proj_pr, repo_pr):
+        if layer:
+            layered_pr = merge_pr_section(
+                layered_pr,
+                layer,
+                normalize_protocol=rc.normalize_protocol,
+                validate_api_base=rc._validate_api_base,
+                base_default_proto=remote_proto,
+                base_default_api=remote_api,
+            )
+
+    explicit_repo = str(layered_pr.get("repository") or "").strip()
+    entry_proto = rc.normalize_protocol(layered_pr.get("provider")) or remote_proto
+    entry_api_raw = str(layered_pr.get("api_base") or "").strip() or remote_api
+    try:
+        entry_api = rc._validate_api_base(entry_api_raw) if entry_api_raw else ""
+    except ValueError:
+        entry_api = ""
+    reg_branch = str(meta.get("default_branch") or "").strip()
+    return _EntryIdentity(
+        anchor=anchor,
+        remote=remote,
+        explicit_repo=explicit_repo,
+        remote_slug=remote_slug,
+        entry_proto=entry_proto,
+        entry_api=entry_api,
+        meta_pr=meta_pr,
+        rel_pr=rel_pr,
+        default_branch=reg_branch,
+    )
+
+
 def resolve_project_binding(
     project: str,
     *,
@@ -231,68 +342,24 @@ def resolve_project_binding(
     from . import repo_config as rc
 
     proj_cf = project.casefold()
-    proj_dir = rc._project_config_dir(project, home=home, worktrees_home=worktrees_home, mode=mode)
-    proj_cfg = rc._load_project_config(proj_dir) if proj_dir is not None else {}
-    machine_repo = rc._repo_override_block(proj_cfg, repo="", project_name=project)
-    rel_pr = lookup_related_pr(related_pr_map, project)
-
     matched_meta: dict[str, Any] = {}
     for name, meta in rc._iter_registered_repos(worktrees_home):
         if name.casefold() == proj_cf:
             matched_meta = meta
             break
-
-    raw_meta_pr = matched_meta.get("pr")
-    meta_pr: dict[str, Any] = raw_meta_pr if isinstance(raw_meta_pr, dict) else {}
-    raw_repo_pr = machine_repo.get("pr")
-    repo_pr: dict[str, Any] = raw_repo_pr if isinstance(raw_repo_pr, dict) else {}
-    raw_proj_pr = proj_cfg.get("pr")
-    proj_pr: dict[str, Any] = raw_proj_pr if isinstance(raw_proj_pr, dict) else {}
-
-    remote = str(
-        machine_repo.get("remote")
-        or matched_meta.get("remote")
-        or matched_meta.get("url")
-        or matched_meta.get("origin")
-        or ""
+    ident = _resolve_entry_identity(
+        project,
+        matched_meta,
+        repo="",
+        home=home,
+        worktrees_home=worktrees_home,
+        mode=mode,
+        gitea_hosts=gitea_hosts,
+        platform=platform,
+        rel_map=related_pr_map,
     )
-    if not remote and matched_meta:
-        anchor = rc._platform_anchor_from_meta(matched_meta, platform=platform)
-        if anchor is not None and anchor.is_dir():
-            remote = rc._read_git_origin_url(anchor)
-    remote_slug, remote_proto, remote_api = rc.parse_remote_slug_and_protocol(
-        remote, gitea_hosts=gitea_hosts,
-    )
-
-    resolved_slug = ""
-    for pr_block in (repo_pr, proj_pr, rel_pr, meta_pr):
-        explicit = str(pr_block.get("repository") or "").strip()
-        if explicit:
-            resolved_slug = explicit
-            break
-    if not resolved_slug:
-        resolved_slug = remote_slug or ""
-
-    resolved_proto = (
-        rc.normalize_protocol(repo_pr.get("provider"))
-        or rc.normalize_protocol(proj_pr.get("provider"))
-        or rc.normalize_protocol(rel_pr.get("provider"))
-        or rc.normalize_protocol(meta_pr.get("provider"))
-        or remote_proto
-    )
-    raw_api = str(
-        repo_pr.get("api_base")
-        or proj_pr.get("api_base")
-        or rel_pr.get("api_base")
-        or meta_pr.get("api_base")
-        or remote_api
-        or ""
-    ).strip()
-    try:
-        resolved_api = rc._validate_api_base(raw_api) if raw_api else ""
-    except ValueError:
-        resolved_api = ""
-    return resolved_slug, resolved_proto, resolved_api
+    resolved_slug = ident.explicit_repo or (ident.remote_slug or "")
+    return resolved_slug, ident.entry_proto, ident.entry_api
 
 
 def resolve_repo_slug_for_project(
@@ -358,84 +425,34 @@ def match_registered_repo(
             candidates.append((rel_name, {}))
 
     for name, meta in candidates:
-        proj_dir = rc._project_config_dir(name, home=home, worktrees_home=worktrees_home, mode=mode)
-        proj_cfg = rc._load_project_config(proj_dir) if proj_dir is not None else {}
-        machine_repo = rc._repo_override_block(proj_cfg, repo=repo, project_name=name)
-
-        anchor: Path | None = None
-        for raw_anchor in (machine_repo.get("anchor"), proj_cfg.get("anchor")):
-            if isinstance(raw_anchor, str) and raw_anchor.strip():
-                anchor = Path(raw_anchor.strip()).expanduser()
-                break
-        if anchor is None:
-            anchor = rc._platform_anchor_from_meta(meta, platform=platform)
-
-        remote = str(
-            machine_repo.get("remote")
-            or meta.get("remote")
-            or meta.get("url")
-            or meta.get("origin")
-            or ""
+        ident = _resolve_entry_identity(
+            name,
+            meta,
+            repo=repo,
+            home=home,
+            worktrees_home=worktrees_home,
+            mode=mode,
+            gitea_hosts=gitea_hosts,
+            platform=platform,
+            rel_map=rel_map,
         )
-        if not remote and anchor is not None and anchor.is_dir():
-            remote = rc._read_git_origin_url(anchor)
-        slug, remote_proto, remote_api = rc.parse_remote_slug_and_protocol(
-            remote, gitea_hosts=gitea_hosts,
-        )
-
-        raw_meta_pr = meta.get("pr")
-        meta_pr: dict[str, Any] = raw_meta_pr if isinstance(raw_meta_pr, dict) else {}
-        rel_pr = lookup_related_pr(rel_map, name)
-        raw_proj_pr = proj_cfg.get("pr")
-        proj_pr: dict[str, Any] = raw_proj_pr if isinstance(raw_proj_pr, dict) else {}
-        raw_repo_pr = machine_repo.get("pr")
-        repo_pr: dict[str, Any] = raw_repo_pr if isinstance(raw_repo_pr, dict) else {}
-        explicit_repo = str(
-            repo_pr.get("repository")
-            or proj_pr.get("repository")
-            or rel_pr.get("repository")
-            or meta_pr.get("repository")
-            or ""
-        )
-        reg_branch = str(meta.get("default_branch") or "").strip()
-
-        entry_proto = (
-            rc.normalize_protocol(repo_pr.get("provider"))
-            or rc.normalize_protocol(proj_pr.get("provider"))
-            or rc.normalize_protocol(rel_pr.get("provider"))
-            or rc.normalize_protocol(meta_pr.get("provider"))
-            or remote_proto
-        )
-        entry_api_raw = str(
-            repo_pr.get("api_base")
-            or proj_pr.get("api_base")
-            or rel_pr.get("api_base")
-            or meta_pr.get("api_base")
-            or remote_api
-            or ""
-        )
-        try:
-            entry_api = rc._validate_api_base(entry_api_raw) if entry_api_raw else ""
-        except ValueError:
-            entry_api = ""
-
         slug_matches = (
-            (explicit_repo and explicit_repo.casefold() == target_cf)
-            or (slug and slug.casefold() == target_cf)
+            (ident.explicit_repo and ident.explicit_repo.casefold() == target_cf)
+            or (ident.remote_slug and ident.remote_slug.casefold() == target_cf)
         )
         if not slug_matches:
             continue
         is_explicit_project = bool(project and name.casefold() == project.casefold())
         proto_conflicts = (
             expected_protocol is not None
-            and entry_proto is not None
-            and entry_proto != expected_protocol
+            and ident.entry_proto is not None
+            and ident.entry_proto != expected_protocol
         )
-        eff_cmp_proto = entry_proto or expected_protocol
+        eff_cmp_proto = ident.entry_proto or expected_protocol
         api_matches = (
             not norm_expected_api
-            or not entry_api
-            or api_bases_match(eff_cmp_proto, entry_api, norm_expected_api)
+            or not ident.entry_api
+            or api_bases_match(eff_cmp_proto, ident.entry_api, norm_expected_api)
         )
         if proto_conflicts or not api_matches:
             if is_explicit_project:
@@ -444,22 +461,25 @@ def match_registered_repo(
         if is_explicit_project:
             score = 5
         elif (
-            (expected_protocol is not None and entry_proto == expected_protocol)
-            and (not norm_expected_api or (entry_api and api_bases_match(eff_cmp_proto, entry_api, norm_expected_api)))
+            (expected_protocol is not None and ident.entry_proto == expected_protocol)
+            and (
+                not norm_expected_api
+                or (ident.entry_api and api_bases_match(eff_cmp_proto, ident.entry_api, norm_expected_api))
+            )
         ):
             score = 4
-        elif norm_expected_api and entry_api and api_bases_match(eff_cmp_proto, entry_api, norm_expected_api):
+        elif norm_expected_api and ident.entry_api and api_bases_match(eff_cmp_proto, ident.entry_api, norm_expected_api):
             score = 4
         else:
             score = 3
 
         candidate = MatchedRegistration(
             project=name,
-            anchor=anchor,
-            remote=remote,
-            default_branch=reg_branch,
-            registry_pr=meta_pr or None,
-            related_pr=rel_pr or None,
+            anchor=ident.anchor,
+            remote=ident.remote,
+            default_branch=ident.default_branch,
+            registry_pr=ident.meta_pr or None,
+            related_pr=ident.rel_pr or None,
         )
         if score > best_score:
             best_score = score
@@ -483,55 +503,28 @@ def match_registered_repo(
     if len(best_matches) == 1:
         return best_matches[0]
     if project and not explicit_project_conflict:
-        proj_dir = rc._project_config_dir(project, home=home, worktrees_home=worktrees_home, mode=mode)
-        proj_cfg = rc._load_project_config(proj_dir) if proj_dir is not None else {}
-        machine_repo = rc._repo_override_block(proj_cfg, repo=repo, project_name=project)
-        anchor_raw = machine_repo.get("anchor") or proj_cfg.get("anchor")
-        anchor = Path(str(anchor_raw)).expanduser() if isinstance(anchor_raw, str) and anchor_raw else None
-        remote = str(machine_repo.get("remote") or "")
-        if not remote and anchor is not None and anchor.is_dir():
-            remote = rc._read_git_origin_url(anchor)
-        slug, remote_proto, remote_api = rc.parse_remote_slug_and_protocol(
-            remote, gitea_hosts=gitea_hosts,
+        ident = _resolve_entry_identity(
+            project,
+            {},
+            repo=repo,
+            home=home,
+            worktrees_home=worktrees_home,
+            mode=mode,
+            gitea_hosts=gitea_hosts,
+            platform=platform,
+            rel_map=rel_map,
         )
-        rel_pr_fb = lookup_related_pr(rel_map, project)
-        raw_proj_pr = proj_cfg.get("pr")
-        proj_pr_fb: dict[str, Any] = raw_proj_pr if isinstance(raw_proj_pr, dict) else {}
-        raw_repo_pr = machine_repo.get("pr")
-        repo_pr_fb: dict[str, Any] = raw_repo_pr if isinstance(raw_repo_pr, dict) else {}
-        explicit_repo = str(
-            repo_pr_fb.get("repository")
-            or proj_pr_fb.get("repository")
-            or rel_pr_fb.get("repository")
-            or ""
-        )
-        entry_proto = (
-            rc.normalize_protocol(repo_pr_fb.get("provider"))
-            or rc.normalize_protocol(proj_pr_fb.get("provider"))
-            or rc.normalize_protocol(rel_pr_fb.get("provider"))
-            or remote_proto
-        )
-        entry_api_raw = str(
-            repo_pr_fb.get("api_base")
-            or proj_pr_fb.get("api_base")
-            or rel_pr_fb.get("api_base")
-            or remote_api
-            or ""
-        )
-        try:
-            entry_api = rc._validate_api_base(entry_api_raw) if entry_api_raw else ""
-        except ValueError:
-            entry_api = ""
-        eff_cmp_proto = entry_proto or expected_protocol
+        eff_cmp_proto = ident.entry_proto or expected_protocol
         if (
-            ((explicit_repo and explicit_repo.casefold() == target_cf) or (slug and slug.casefold() == target_cf))
-            and (expected_protocol is None or entry_proto is None or entry_proto == expected_protocol)
-            and (not norm_expected_api or not entry_api or api_bases_match(eff_cmp_proto, entry_api, norm_expected_api))
+            ((ident.explicit_repo and ident.explicit_repo.casefold() == target_cf)
+             or (ident.remote_slug and ident.remote_slug.casefold() == target_cf))
+            and (expected_protocol is None or ident.entry_proto is None or ident.entry_proto == expected_protocol)
+            and (not norm_expected_api or not ident.entry_api or api_bases_match(eff_cmp_proto, ident.entry_api, norm_expected_api))
         ):
             return MatchedRegistration(
                 project=project,
-                anchor=anchor,
-                remote=remote,
-                related_pr=rel_pr_fb or None,
+                anchor=ident.anchor,
+                remote=ident.remote,
+                related_pr=ident.rel_pr or None,
             )
     return MatchedRegistration()

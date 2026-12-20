@@ -262,7 +262,7 @@ def execute_merge_dry_run(
         elif checks_state in {"failure", "error"}:
             eligible = False
             ineligible_reason = f"checks are failing ({checks_state})"
-        elif checks_state in {"pending", "in_progress", "queued"}:
+        elif checks_state in {"pending", "in_progress", "queued", "expected"}:
             eligible = False
             ineligible_reason = f"checks are still pending ({checks_state})"
     merge_mode = (

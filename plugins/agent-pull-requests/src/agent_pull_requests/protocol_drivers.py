@@ -145,7 +145,11 @@ def _resolve_matching_registered_binding(
 ) -> ResolvedRepoConfig | None:
     """Resolve a registered project matching ``(repo, protocol, norm_api)`` unambiguously."""
     candidates: list[ResolvedRepoConfig] = []
+    seen_projects: set[str] = set()
     for proj_name, meta in _iter_registered_repos(worktrees_root):
+        proj_key = proj_name.casefold()
+        if proj_key in seen_projects:
+            continue
         remote = meta.get("remote")
         if not isinstance(remote, str) or not remote.strip():
             continue
@@ -167,7 +171,11 @@ def _resolve_matching_registered_binding(
         if resolved.protocol == protocol and _api_bases_match(
             protocol, _normalize_api_base(resolved.api_base), norm_api,
         ):
-            candidates.append(replace(resolved, protocol=protocol, api_base=norm_api))
+            resolved_key = (resolved.project or proj_name).casefold()
+            if resolved_key not in seen_projects:
+                seen_projects.add(resolved_key)
+                seen_projects.add(proj_key)
+                candidates.append(replace(resolved, protocol=protocol, api_base=norm_api))
     if len(candidates) == 1:
         return candidates[0]
     if len(candidates) > 1:

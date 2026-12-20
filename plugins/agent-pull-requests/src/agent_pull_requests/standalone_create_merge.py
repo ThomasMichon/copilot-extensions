@@ -533,6 +533,8 @@ def run_create(
             head = str(explicit_head).strip()
             if not head:
                 raise ValueError("--head must be a non-empty branch name")
+            if ":" not in head and head == base:
+                raise ValueError(f"refusing to open a pull request from base branch {base!r} to itself")
             raw_title = str(getattr(args, "title", None) or "").strip()
             if not raw_title:
                 raise ValueError("creating a pull request with --head requires --title")
@@ -594,6 +596,12 @@ def run_create(
         if is_dry:
             if ledger is not None:
                 ledger.lookup(scope, raw_key, fp)
+            if explicit_head is None:
+                git_push_branch(
+                    head, cwd=cwd, dry_run=True, expected_head=source_head_sha or None,
+                    expected_remote_head="" if getattr(args, "new", False) else None,
+                    protected_branches=config.protected_branches, default_branch=config.default_branch,
+                )
             return execute_create_dry_run(
                 args, driver=driver, repo=repo, head=head, base=base, eff_title=eff_title,
                 eff_body=eff_body, explicit_head=explicit_head, config=config,
