@@ -1329,4 +1329,26 @@ def test_github_to_ghe_isolation_project_anchor_dedup_and_cleared_api_base_match
             raise_on_list_error=True,
         )
 
+    # 8. Credential-bearing lower layer with implicit default GitHub provider clears token_env when
+    #    a higher layer selects Gitea at the same endpoint.
+    (wt_home / "config.yaml").write_text(
+        yaml.safe_dump({"pr": {"api_base": "https://shared.example.test", "token_env": "IMPLICIT_GH_TOK"}}),
+        encoding="utf-8",
+    )
+    (wt_home / "repos.yaml").write_text(
+        yaml.safe_dump({"repos": {"shared-gt": {"remote": "https://shared.example.test/org/shared-gt.git"}}}),
+        encoding="utf-8",
+    )
+    (home / ".shared-gt").mkdir(exist_ok=True)
+    (home / ".shared-gt" / "config.yaml").write_text(
+        yaml.safe_dump({"pr": {"provider": "gitea", "api_base": "https://shared.example.test"}}),
+        encoding="utf-8",
+    )
+    cfg_gt_switch = resolve_repo_config(
+        "org/shared-gt", project="shared-gt", cwd=empty_cwd, home=home, worktrees_home=wt_home,
+    )
+    assert cfg_gt_switch.protocol == "gitea"
+    assert cfg_gt_switch.token_env == ""
+    assert cfg_gt_switch.token_command == ""
+
 

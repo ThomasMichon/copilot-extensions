@@ -86,7 +86,12 @@ def merge_pr_section(
 ) -> dict[str, Any]:
     """Merge PR config layers while clearing inherited credentials on provider/endpoint changes."""
     merged = dict(base)
-    base_proto = normalize_protocol(base.get("provider")) or base_default_proto
+    has_base_creds = bool(base.get("token_command") or base.get("token_env"))
+    base_proto = (
+        normalize_protocol(base.get("provider"))
+        or base_default_proto
+        or ("github" if has_base_creds else None)
+    )
     over_has_proto = "provider" in overlay and overlay["provider"] is not None
     over_proto = normalize_protocol(overlay["provider"]) if over_has_proto else None
     effective_over_proto = over_proto or ((base_default_proto or "github") if over_has_proto else None)
