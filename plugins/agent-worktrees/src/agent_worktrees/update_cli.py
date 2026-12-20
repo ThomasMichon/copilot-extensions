@@ -338,6 +338,7 @@ def _update_in_plugin_steps(args: argparse.Namespace) -> int:
             payload_status = update_acquisition.refresh_and_acquire_engine(
                 engine_context, update_registered, peer_options,
                 upfront=not force and any(target.context == engine_context for target in peers.values()), force=force,
+                targets=("agent-worktrees", *(name for name, target in peers.items() if target.context == engine_context)),
             )
             payloads_ok = payload_status.startswith("OK")
             _events.record("payload_refresh", plugin_ref, payload_status, changed=False if payload_status == "OK (current)" else None)

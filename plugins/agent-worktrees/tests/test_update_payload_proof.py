@@ -20,7 +20,7 @@ import pytest
 from plugin_resolve.conventions import MARKETPLACE_MANIFEST_RELS
 from test_update_acquisition_catalog_skip import (
     MARKETPLACE, PLUGIN, PROOF, REPO, World, _acquire, _catalog, _current, _head, _install, _link,
-    _make_world, _read, _rewrite, _write,
+    _make_world, _read, _record, _rewrite, _write,
 )
 
 from agent_worktrees import activation_preservation, reconcile, update_acquisition, update_payload_proof
@@ -120,6 +120,65 @@ def test_one_git_proof_serves_every_payload_check(git_world: World, monkeypatch:
         _rewrite(hook, '{"hooks": [2]}\n')
         os.utime(hook, ns=(hook.stat().st_atime_ns, hook.stat().st_mtime_ns + 10**9))
     assert not _current(git_world, catalog) and spawns == []
+
+
+def _spy(monkeypatch: pytest.MonkeyPatch, name: str) -> list[tuple[Any, ...]]:
+    calls: list[tuple[Any, ...]] = []
+    real = getattr(update_acquisition, name)
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        calls.append(args)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(update_acquisition, name, spy)
+    return calls
+
+
+def _commit_second_plugin(world: World, name: str) -> dict[str, Any]:
+    """Add and commit a second catalog plugin; return its catalog entry."""
+    entry = {"name": name, "version": "1.0.0", "source": f"./plugins/{name}"}
+    _rewrite_tree(world.catalog / "plugins" / name / "plugin.json", json.dumps(entry))
+    document = _catalog()
+    document["plugins"].append(entry)
+    _rewrite(world.manifest, json.dumps(document))
+    _git(world.catalog, "add", "-A")
+    _git(world.catalog, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-q", "-m", name)
+    return entry
+
+
+def test_targeted_proof_ignores_unrelated_catalog_plugins(git_world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    _commit_second_plugin(git_world, "unrelated-plugin")
+    _install(git_world)
+    described, walked = _spy(monkeypatch, "_catalog_plugin"), _spy(monkeypatch, "_snapshot_source_tree")
+    catalog = update_acquisition.read_refreshed_catalog(MARKETPLACE, cwd=git_world.repo, targets=[PLUGIN])
+    assert catalog is not None and set(catalog.plugins) == {PLUGIN}
+    assert [args[2] for args in described] == [PLUGIN] and [args[0] for args in walked] == [git_world.source.resolve()]
+
+
+def test_disjoint_target_subsets_on_same_cache_preserve_both_proofs(git_world: World, tmp_path: Path) -> None:
+    entry = _commit_second_plugin(git_world, "other-plugin")
+    _install(git_world, _record(git_world), {"name": "other-plugin", "marketplace": MARKETPLACE, "version": entry["version"]})
+    other = tmp_path / "other-checkout"
+    other.mkdir()
+    snapshots = CatalogSnapshots()
+    snapshots.record(git_world.repo, True, targets=[PLUGIN])
+    snapshots.record(other, True, targets=["other-plugin"])
+    first, second = snapshots.catalog(git_world.repo), snapshots.catalog(other)
+    # One unchanged cache proves each context's own targets; neither proof retires the other.
+    assert first is not None and set(first.plugins) == {PLUGIN}
+    assert second is not None and set(second.plugins) == {"other-plugin"}
+    _git(git_world.catalog, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-q", "--allow-empty", "-m", "moved")
+    snapshots.record(other, True, targets=["other-plugin"])
+    assert snapshots.catalog(git_world.repo) is None  # a moved HEAD retires the earlier proof
+
+
+def test_rollout_of_new_versions_spawns_no_git_and_walks_no_source(
+    git_world: World, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install(git_world, _record(git_world, version="1.0.0"))  # the catalog now offers 2.0.0
+    spawns, walked = _count_git(monkeypatch), _spy(monkeypatch, "_snapshot_source_tree")
+    assert update_acquisition.read_refreshed_catalog(MARKETPLACE, cwd=git_world.repo, targets=[PLUGIN]) is None
+    assert spawns == [] and walked == []
 
 
 def test_index_flag_set_after_the_proof_refuses_skip(git_world: World) -> None:

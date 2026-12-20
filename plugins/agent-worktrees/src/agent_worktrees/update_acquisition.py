@@ -235,6 +235,14 @@ class RefreshedCatalog:
     plugins: Mapping[str, _CatalogPlugin]
     checkout_fingerprints: tuple[_StatFingerprint | None, ...] = ()
 
+    @property
+    def generation(self) -> tuple[Any, ...]:
+        """The cache and source identity this proof saw, independent of which targets it proves."""
+        return (
+            self.marketplace, self.home, self.cache, self.catalog_root, self.manifest_rel, self.origin,
+            self.raw_origin, self.head, self.checkout_fingerprints,
+        )
+
 
 def _json(root: Path, path: Path, *, jsonc: bool) -> dict[str, Any]:
     return _proof.read_json(root, path, jsonc=jsonc, max_bytes=_MAX_JSON_BYTES)
@@ -270,7 +278,22 @@ def _catalog_plugin(catalog: Path, plugin_root: str, name: str, entry: object) -
         return None
 
 
-def read_refreshed_catalog(marketplace: str, *, cwd: Path | None, deadline: float | None = None) -> RefreshedCatalog | None:
+def _matching_ledger_versions(home: Path, marketplace: str, selected: frozenset[str]) -> dict[str, str]:
+    """Selected plugins recorded in Copilot's ledger (which rejects duplicates), by recorded version."""
+    from plugin_activation.state import inventory_identity, inventory_records
+
+    config_path = home / "config.json"
+    versions: dict[str, str] = {}
+    for record in inventory_records(_json(home, config_path, jsonc=True), config_path) if selected else []:
+        name, _, source = (inventory_identity(record) or "").rpartition("@")
+        if source == marketplace and name in selected and isinstance(version := record.get("version"), str):
+            versions[name] = version
+    return versions
+
+
+def read_refreshed_catalog(
+    marketplace: str, *, cwd: Path | None, deadline: float | None = None, targets: Iterable[str] | None = None,
+) -> RefreshedCatalog | None:
     """Read the just-refreshed catalog's proof, or None when unproven.
 
     Fails closed unless the marketplace is explicitly registered, exactly one cached
@@ -362,12 +385,21 @@ def read_refreshed_catalog(marketplace: str, *, cwd: Path | None, deadline: floa
         names = [name for name in raw_names if isinstance(name, str) and name]
         if len(names) != len(entries) or len(set(names)) != len(names):
             return None
+        # Only the context's targets already installed at their catalog version are worth proving.
+        wanted = None if targets is None else _matching_ledger_versions(home, marketplace, frozenset(targets))
+        if wanted is not None and not wanted:
+            return None  # nothing selected can skip: no source walk and no Git process
         plugins: dict[str, _CatalogPlugin] = {}
         for name, entry in zip(names, entries):
             if monotonic() >= limit:
                 return None
-            if (plugin := _catalog_plugin(catalog, plugin_root, name, entry)) is not None:
+            if wanted is not None and name not in wanted:
+                continue
+            plugin = _catalog_plugin(catalog, plugin_root, name, entry)
+            if plugin is not None and (wanted is None or plugin.version == wanted[name]):
                 plugins[name] = plugin
+        if wanted is not None and not plugins:
+            return None
         manifest_rel = manifest.relative_to(catalog).as_posix()
         # Stat evidence taken before one Git proof (a deleted tracked file leaves HEAD alone) and
         # rechecked after it lets every later payload check reuse that proof with no Git process.
@@ -400,17 +432,23 @@ class CatalogSnapshots:
         self.refreshed: dict[Path | None, bool] = {}
         self._catalogs: dict[Path | None, RefreshedCatalog | None] = {}
 
-    def record(self, context: Path | None, refreshed: bool, *, prove: bool = True) -> bool:
-        """Record one refresh outcome; ``prove`` reads the catalog proof immediately."""
+    def record(
+        self, context: Path | None, refreshed: bool, *, prove: bool = True, targets: Iterable[str] | None = None,
+    ) -> bool:
+        """Record one refresh outcome; ``prove`` reads the proof for ``targets`` immediately."""
         from . import reconcile
 
         self.refreshed[context] = bool(refreshed)
-        catalog = read_refreshed_catalog(reconcile.MARKETPLACE, cwd=context) if refreshed and prove else None
+        options: dict[str, Any] = (
+            {"targets": targets} if targets is not None and _accepts_keyword(read_refreshed_catalog, "targets") else {}
+        )
+        catalog = read_refreshed_catalog(reconcile.MARKETPLACE, cwd=context, **options) if refreshed and prove else None
         # A failed or unproven (pinned or promoted) refresh may also have rewritten the shared cache.
         for other, previous in list(self._catalogs.items()):
             if previous is not None and (
                 # Any clone in the same marketplace cache counts: selection can move between clones.
-                catalog is None or (previous.catalog_root.parent == catalog.catalog_root.parent and previous != catalog)
+                catalog is None
+                or (previous.catalog_root.parent == catalog.catalog_root.parent and previous.generation != catalog.generation)
             ):
                 self._catalogs[other] = None
         self._catalogs[context] = catalog
@@ -475,7 +513,7 @@ def peer_refresh_options(update_registered: Callable[..., bool], *, fallback: bo
 
 def refresh_and_acquire_engine(
     context: Path | None, update_registered: Callable[..., bool], peer_options: dict[str, Any], *,
-    upfront: bool, force: bool,
+    upfront: bool, force: bool, targets: Iterable[str] | None = None,
 ) -> str:
     """Acquire the engine payload, refreshing its marketplace once up front.
 
@@ -495,7 +533,9 @@ def refresh_and_acquire_engine(
         def refresh_engine() -> RefreshedCatalog | None:
             _with_payload_phase(context, lambda: _auth.prepare_marketplace(context, required=True))
             refresh = update_cli._core_helper("_refresh_marketplace", update_cli._refresh_marketplace)
-            snapshots.record(context, refresh(reconcile.MARKETPLACE, cwd=context), prove=not force and not retired)
+            snapshots.record(
+                context, refresh(reconcile.MARKETPLACE, cwd=context), prove=not force and not retired, targets=targets,
+            )
             # Even a failed refresh is shared: the peer step neither retries it nor skips against it.
             peer_options["pre_refreshed_contexts"] = snapshots
             return snapshots.catalog(context)

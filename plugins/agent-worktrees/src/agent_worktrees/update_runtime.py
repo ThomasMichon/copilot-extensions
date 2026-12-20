@@ -239,7 +239,8 @@ def _update_registered_plugins_with_contexts(
         update_events.enter("payload_refresh")
         # Snapshot this context's catalog right after its own refresh, before another context refreshes.
         refreshed = refresh_marketplace(reconcile.MARKETPLACE, cwd=context)
-        if snapshots.record(context, refreshed, prove=allow_payload_skip and target.context not in effective_contexts):
+        selected = [name for name, item in targets.items() if _effective_context(item) == context]
+        if snapshots.record(context, refreshed, prove=allow_payload_skip and target.context not in effective_contexts, targets=selected):
             browse_contexts.append(context)
 
     if not browse_contexts and allow_project_fallback:
