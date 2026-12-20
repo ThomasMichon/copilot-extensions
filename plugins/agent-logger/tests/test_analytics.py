@@ -19,11 +19,11 @@ from agent_logger.analytics import (
 from agent_logger.analytics_daily import (
     DAILY_FLEET_SCHEMA,
     DAILY_MACHINE_SCHEMA,
-    build_report,
     compile_daily_analytics,
-    render_markdown_report,
 )
+from agent_logger.analytics_report import build_report, render_markdown_report
 from agent_logger.config import load_config
+from agent_logger.sync.analytics_hook import resolve_sync_analytics
 from agent_logger.sync.engine import run_sync
 
 
@@ -321,6 +321,8 @@ def _rich_events(
 
 def test_guidance_path_classification_strips_private_prefixes() -> None:
     assert classify_guidance_path("/Users/alice/repo.worktrees/abc-1/AGENTS.md") == "AGENTS.md"
+    assert classify_guidance_path("/home/alice/AGENTS.md") == "AGENTS.md"
+    assert classify_guidance_path(r"C:\Users\bob\AGENTS.md") == "AGENTS.md"
     assert (
         classify_guidance_path(
             r"C:\Users\bob\.copilot\installed-plugins\suite\my-plugin\skills\foo\SKILL.md"
@@ -490,10 +492,11 @@ def test_daily_corpus_compilation_cache_reprice_and_compare_cutoff(tmp_path: Pat
     assert day_fleet["schema"] == DAILY_FLEET_SCHEMA
     assert day_fleet["totals"]["cost_usd"] is None
 
-    # Second run hits incremental fingerprint cache
+    # Second run hits incremental fingerprint cache and writes zero files
     res2 = compile_daily_analytics(out_dir=out_dir, corpus_root=corpus)
     assert res2["cache_hits"] == 2
     assert res2["cache_misses"] == 0
+    assert res2["files_written"] == 0
 
     # Report re-prices on the fly + computes before-vs-after guidance deltas
     rc = load_rate_card(_sample_rate_card(tmp_path))
@@ -599,7 +602,243 @@ def test_sync_analytics_opt_in_hook(tmp_path: Path) -> None:
     )
 
     cfg = load_config(home=home, include_repo=False)
-    assert cfg.sync_analytics["enabled"] is True
+    assert resolve_sync_analytics(cfg.as_dict())["enabled"] is True
     assert run_sync(cfg) == 0
     assert (analytics_out / "daily" / "2026-12-18" / "sync-host.json").is_file()
     assert (analytics_out / "rollups" / "sessions-index.json").is_file()
+
+
+def test_review_regressions_reordered_json_mixed_usage_summaries_currency_and_midnight(
+    tmp_path: Path,
+) -> None:
+    state = tmp_path / "session-state"
+    # 1. Reordered JSON with nested "type" + >300-char payload before top-level type
+    # 2. assistant.usage BEFORE session.usage_record (must NOT double count)
+    # 3. Turn crossing midnight (23:55 -> 00:05) splits 5m / 5m across days
+    # 4. Workspace summary omitted by default (content-free)
+    sdir = state / "sess-reg-1"
+    sdir.mkdir(parents=True)
+    (sdir / "workspace.yaml").write_text(
+        "id: sess-reg-1\nsummary: secret token ghp_1234567890abcdef1234567890abcdef1234\n",
+        encoding="utf-8",
+    )
+    reordered_line = (
+        '{"data":{"nested":{"type":"text","pad":"'
+        + ("a" * 400)
+        + '"},"usage":{"accounting":{"usageId":"u-primary"},"model":"model-alpha",'
+        '"inputTokens":10000,"cacheReadTokens":0,"cacheWriteTokens":0,"outputTokens":200,'
+        '"duration":60000}},"timestamp":"2026-12-18T23:56:00Z","type":"session.usage_record"}'
+    )
+    raw_lines = [
+        json.dumps(
+            {
+                "type": "session.start",
+                "timestamp": "2026-12-18T23:54:00Z",
+                "data": {"sessionId": "sess-reg-1"},
+            }
+        ),
+        json.dumps(
+            {
+                "type": "assistant.turn_start",
+                "timestamp": "2026-12-18T23:55:00Z",
+                "data": {"turnId": "t0"},
+            }
+        ),
+        json.dumps(
+            {
+                "id": "fb-1",
+                "type": "assistant.usage",
+                "timestamp": "2026-12-18T23:55:30Z",
+                "data": {"model": "model-alpha", "inputTokens": 99999, "outputTokens": 999},
+            }
+        ),
+        reordered_line,
+        json.dumps(
+            {
+                "type": "assistant.turn_end",
+                "timestamp": "2026-12-19T00:05:00Z",
+                "data": {"turnId": "t0"},
+            }
+        ),
+    ]
+    (sdir / "events.jsonl").write_text("\n".join(raw_lines) + "\n", encoding="utf-8")
+
+    doc = analyze_session(sdir, machine="host-a")
+    assert doc["summary"] is None
+    assert doc["accounting_source"] == "transcript-usage-record"
+    assert doc["usage"]["totals"]["calls"] == 1
+    assert doc["usage"]["totals"]["uncached_input_tokens"] == 10000
+    assert doc["by_day"]["2026-12-18"]["active_duration_ms"] == pytest.approx(300_000.0)
+    assert doc["by_day"]["2026-12-19"]["active_duration_ms"] == pytest.approx(300_000.0)
+
+    # Non-USD rate card rejected
+    eur_card = tmp_path / "eur.json"
+    eur_card.write_text(
+        json.dumps(
+            {"schema": "agent-logger.rate-card", "version": 1, "currency": "EUR", "models": {}}
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="only 'USD'"):
+        load_rate_card(eur_card)
+
+
+def test_review_regressions_multimachine_window_guidance_pricing_and_evidence_cache(
+    tmp_path: Path,
+) -> None:
+    corpus = tmp_path / "corpus"
+    out_dir = tmp_path / "analytics"
+    rc = load_rate_card(_sample_rate_card(tmp_path))
+
+    # Multi-day session on host-a (skill invoked ONLY on 2026-12-18)
+    _make_session(
+        corpus / "host-a" / "session-state",
+        "sess-a",
+        _rich_events("sess-a", start_day="2026-12-18", next_day="2026-12-19"),
+    )
+    # Single-day session on host-b with initially empty usage (evidence added later)
+    s_b = _make_session(
+        corpus / "host-b" / "session-state",
+        "sess-b",
+        [
+            {
+                "type": "session.start",
+                "timestamp": "2026-12-19T10:00:00Z",
+                "data": {"sessionId": "sess-b"},
+            },
+            {
+                "type": "assistant.turn_start",
+                "timestamp": "2026-12-19T10:00:01Z",
+                "data": {"turnId": "0"},
+            },
+            {
+                "type": "assistant.turn_end",
+                "timestamp": "2026-12-19T10:01:01Z",
+                "data": {"turnId": "0"},
+            },
+        ],
+    )
+
+    # Compile host-a with rate card, then host-b into SAME shared out_dir
+    compile_daily_analytics(out_dir=out_dir, corpus_root=corpus, machine="host-a", rate_card=rc)
+    compile_daily_analytics(out_dir=out_dir, corpus_root=corpus, machine="host-b", rate_card=rc)
+
+    # Shared index & fleet.json retain BOTH host-a and host-b
+    idx = json.loads((out_dir / "rollups" / "sessions-index.json").read_text())
+    assert {s["machine"] for s in idx["sessions"]} == {"host-a", "host-b"}
+    fleet_19 = json.loads((out_dir / "daily" / "2026-12-19" / "fleet.json").read_text())
+    assert set(fleet_19["by_machine"].keys()) == {"host-a", "host-b"}
+
+    # Day-scoped guidance: skill invoked on Dec 18 does NOT appear on Dec 19
+    day18_a = json.loads((out_dir / "daily" / "2026-12-18" / "host-a.json").read_text())
+    day19_a = json.loads((out_dir / "daily" / "2026-12-19" / "host-a.json").read_text())
+    assert len(day18_a["guidance"]["top_skills"]) == 1
+    assert day19_a["guidance"]["top_skills"] == []
+
+    # Report without --rate-card preserves compiled costs AND slices by --since/--until
+    rep_19 = build_report(out_dir, since="2026-12-19", until="2026-12-19")
+    assert rep_19["totals"]["calls"] == 1
+    assert rep_19["totals"]["cost_usd"] == pytest.approx(0.054, abs=1e-6)
+
+    # Adding usage-evidence.json invalidates the fingerprint cache for sess-b
+    (s_b / "usage-evidence.json").write_text(
+        json.dumps(
+            {
+                "schema": "agent-logger.usage-evidence",
+                "version": 1,
+                "session_id": "sess-b",
+                "records": [
+                    {
+                        "source": "session-store",
+                        "values": {
+                            "created_at": "2026-12-19T10:05:00Z",
+                            "model": "model-alpha",
+                            "input_tokens": 5000,
+                            "output_tokens": 100,
+                            "duration_ms": 10000,
+                        },
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    res_ev = compile_daily_analytics(
+        out_dir=out_dir, corpus_root=corpus, machine="host-b", rate_card=rc
+    )
+    assert res_ev["cache_misses"] == 1
+    assert res_ev["files_written"] > 0
+
+
+def test_sync_analytics_respects_allowlist_and_resolves_target_root_with_archive(
+    tmp_path: Path,
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    src = tmp_path / "copilot"
+    _make_session(
+        src / "session-state",
+        "sess-allowed",
+        _rich_events("sess-allowed"),
+        workspace={"id": "sess-allowed", "cwd": "/src/allowed-repo"},
+    )
+    _make_session(
+        src / "session-state",
+        "sess-denied",
+        _rich_events("sess-denied"),
+        workspace={"id": "sess-denied", "cwd": "/src/private-repo"},
+    )
+    dest = tmp_path / "hub" / "sessions"
+    # Pre-place a hub-only archive in dest/sync-host/archived/
+    hub_tmp = tmp_path / "hub-tmp"
+    hub_sdir = _make_session(
+        hub_tmp,
+        "sess-hub-arc",
+        _rich_events("sess-hub-arc", start_day="2026-12-15", next_day="2026-12-16"),
+    )
+    sessions.archive_session(hub_sdir, dest / "sync-host" / "archived")
+
+    (home / "config.yaml").write_text(
+        "\n".join(
+            [
+                "schema_version: 1",
+                "machine:",
+                "  name: sync-host",
+                "sync:",
+                "  target: local",
+                f"  source: {json.dumps(str(src))}",
+                "  repo_allowlist: [allowed-repo]",
+                "  repo_allowlist_fail_closed: true",
+                "  usage_capture: false",
+                "  analytics:",
+                "    enabled: true",
+                "  targets:",
+                "    local:",
+                f"      path: {json.dumps(str(dest))}",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    cfg = load_config(home=home, include_repo=False)
+    assert run_sync(cfg) == 0
+    # Default sibling analytics/ next to dest (NOT under home!)
+    implicit_out = tmp_path / "hub" / "analytics"
+    idx = json.loads((implicit_out / "rollups" / "sessions-index.json").read_text())
+    found_ids = {s["session_id"] for s in idx["sessions"]}
+    assert "sess-allowed" in found_ids
+    assert "sess-hub-arc" in found_ids
+    assert "sess-denied" not in found_ids
+
+    # Raw-source fallback with explicit include_session_ids also excludes sess-denied
+    raw_out = tmp_path / "raw-out"
+    compile_daily_analytics(
+        out_dir=raw_out,
+        state_root=src / "session-state",
+        machine="sync-host",
+        include_session_ids={"sess-allowed"},
+    )
+    raw_idx = json.loads((raw_out / "rollups" / "sessions-index.json").read_text())
+    assert {s["session_id"] for s in raw_idx["sessions"]} == {"sess-allowed"}
+

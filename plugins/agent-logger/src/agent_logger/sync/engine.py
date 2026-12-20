@@ -430,54 +430,9 @@ def run_sync(
                 if reclaimed:
                     print(f"session-sync: reconciled {reclaimed} hub session(s)")
 
-        analytics_cfg = cfg.sync_analytics
-        if analytics_cfg["enabled"]:
-            try:
-                from agent_logger.analytics import load_rate_card
-                from agent_logger.analytics_daily import compile_daily_analytics
+        from agent_logger.sync.analytics_hook import run_post_push_analytics
 
-                target_root = getattr(target, "root", None)
-                corpus_root = target_root if isinstance(target_root, Path) else None
-                out_dir = analytics_cfg["out"] or (
-                    (corpus_root.parent / "analytics")
-                    if corpus_root is not None
-                    else (cfg.home / "analytics")
-                )
-                rc = (
-                    load_rate_card(analytics_cfg["rate_card"])
-                    if analytics_cfg["rate_card"]
-                    else None
-                )
-                if corpus_root is not None:
-                    a_summary = timed_call(
-                        "daily-analytics",
-                        compile_daily_analytics,
-                        out_dir=out_dir,
-                        corpus_root=corpus_root,
-                        machine=machine,
-                        rate_card=rc,
-                        tz_name=analytics_cfg["timezone"],
-                    )
-                else:
-                    a_summary = timed_call(
-                        "daily-analytics",
-                        compile_daily_analytics,
-                        out_dir=out_dir,
-                        state_root=source,
-                        machine=machine,
-                        rate_card=rc,
-                        tz_name=analytics_cfg["timezone"],
-                    )
-                if verbose:
-                    print(
-                        f"session-sync: analytics updated {len(a_summary['days_written'])} day(s) "
-                        f"in {out_dir}"
-                    )
-            except Exception as exc:
-                print(
-                    f"session-sync: analytics update failed (ignored): {exc}",
-                    file=sys.stderr,
-                )
+        run_post_push_analytics(cfg, target, source, machine, include, verbose=verbose)
 
         notify = cfg.sync_notify
         if notify["url"]:
