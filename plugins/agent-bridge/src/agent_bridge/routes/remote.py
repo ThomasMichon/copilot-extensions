@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
+import time
 from collections.abc import AsyncIterator
 from typing import Any, NoReturn
 
@@ -24,7 +26,11 @@ from ..remote_operations import (
     RemoteOperationService,
     validate_caller_id,
 )
-from ..live_peer_address import peer_operation_timeout
+from ..live_peer_address import (
+    bind_local_reply_to,
+    peer_operation_timeout,
+    settle_reply_to_decision,
+)
 from ..remote_observation import parse_request
 from ..remote_native_prompt import NativePromptBody, parse_request as parse_prompt_request
 from ..remote_live_prompt import ExactLivePromptBody, parse_request as parse_live_prompt_request
@@ -35,6 +41,7 @@ from ..result_snapshot import (
     MAX_MAX_TEXT_CHARS,
 )
 
+log = logging.getLogger("agent-bridge")
 router = APIRouter(prefix="/api/v1/remote", tags=["remote"])
 
 
@@ -99,6 +106,7 @@ class RemoteLiveMessageRequest(BaseModel):
     idempotency_key: str | None = Field(default=None, min_length=1, max_length=256)
     timeout: float = Field(default=20.0, ge=1.0, le=615.0)
     reply_to: str | None = Field(default=None, min_length=1, max_length=256)
+    reply_to_auto: bool = False
     wait: bool = False
     wait_timeout: float = Field(default=120.0, ge=0.0, le=600.0, allow_inf_nan=False)
 
@@ -347,8 +355,29 @@ async def remote_send_live_message(
     body: RemoteLiveMessageRequest,
     request: Request,
 ) -> dict[str, Any]:
+    service = _service(request)
     try:
-        return await _service(request).send_live_message(
+        verified_reply_to, omitted_reason, reply_to_origin_token = await asyncio.to_thread(
+            bind_local_reply_to,
+            request.app.state,
+            body.reply_to,
+            now=time.time(),
+            host=host,
+            target=target,
+            idempotency_key=body.idempotency_key,
+            reply_to_auto=body.reply_to_auto,
+        )
+    except RemoteBridgeError as exc:
+        _raise(exc)
+    if omitted_reason is not None:
+        log.warning(
+            "Omitting unverified local reply_to %s on remote send to %s (%s)",
+            body.reply_to,
+            host,
+            omitted_reason,
+        )
+    try:
+        result = await service.send_live_message(
             host,
             target,
             sender=body.sender,
@@ -358,13 +387,40 @@ async def remote_send_live_message(
             expected_session_id=body.expected_session_id,
             idempotency_key=body.idempotency_key,
             timeout=body.timeout,
-            reply_to=body.reply_to,
+            reply_to=verified_reply_to,
             wait=body.wait,
             wait_timeout=body.wait_timeout,
             **({"qualified_peer": True} if body.qualified_peer else {}),
         )
     except RemoteBridgeError as exc:
+        if body.idempotency_key and reply_to_origin_token:
+            await asyncio.to_thread(
+                settle_reply_to_decision,
+                request.app.state,
+                host=host,
+                target=target,
+                idempotency_key=body.idempotency_key,
+                origin_token=reply_to_origin_token,
+                admitted_or_uncertain=exc.status not in {400, 404, 422},
+            )
         _raise(exc)
+    if body.idempotency_key and reply_to_origin_token:
+        await asyncio.to_thread(
+            settle_reply_to_decision,
+            request.app.state,
+            host=host,
+            target=target,
+            idempotency_key=body.idempotency_key,
+            origin_token=reply_to_origin_token,
+            admitted_or_uncertain=True,
+        )
+    if omitted_reason is not None or verified_reply_to != body.reply_to:
+        return {
+            **result,
+            "reply_to": verified_reply_to,
+            **({"reply_to_omitted_reason": omitted_reason} if omitted_reason is not None else {}),
+        }
+    return result
 
 
 @router.get("/{host}/sessions/{session_id}/events")
