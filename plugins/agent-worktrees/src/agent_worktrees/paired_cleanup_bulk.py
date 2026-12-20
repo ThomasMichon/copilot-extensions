@@ -12,7 +12,14 @@ import yaml
 
 from . import config as cfg
 from . import output, paired_cleanup, paired_cleanup_state, tracking
-from .checkout_hydration_catalog import CATALOG_DIRNAME, is_dehydrated, is_dehydrated_checkout
+from .checkout_hydration_catalog import (
+    CATALOG_DIRNAME,
+    CatalogIndex,
+    _key as _catalog_key,
+    catalog_index,
+    entry_for_checkout,
+    is_dehydrated,
+)
 
 _DEFAULT_LIST_RECORDS = tracking.list_records
 _DEFAULT_ABSENT = paired_cleanup_state.absent
@@ -153,7 +160,10 @@ class _CleanupScanCache:
     def __init__(self, tracking_path: Path, receipt_names: frozenset[str]) -> None:
         self._tracking_path = tracking_path
         self._receipt_names = receipt_names
-        self._dir_cache: dict[str, tuple[frozenset[str], frozenset[str]] | None] = {}
+        self._dir_cache: dict[
+            str,
+            tuple[frozenset[str], frozenset[str], CatalogIndex | None, frozenset[str]] | None,
+        ] = {}
         self._comp_cache: dict[
             str, tuple[Path, dict[str, tuple[Path, os.stat_result | None]], frozenset[str]] | None
         ] = {}
@@ -171,21 +181,26 @@ class _CleanupScanCache:
         entry = self._dir_cache[key]
         if entry is None:
             return False
-        present, dehydrated = entry
+        present, dehydrated, index, unreadable_keys = entry
         name = _norm(path.name)
         if name in present or _norm(f"{worktree_id}.json") in dehydrated:
             return False
-        if dehydrated and is_dehydrated_checkout(worktree_path):
-            return False
+        if index is not None:
+            if _catalog_key(path) in index.claims:
+                return False
+            if unreadable_keys and _catalog_key(entry_for_checkout(path)) in unreadable_keys:
+                return False
         return True
 
     @staticmethod
-    def _scan_worktree_parent(parent: Path) -> tuple[frozenset[str], frozenset[str]] | None:
+    def _scan_worktree_parent(
+        parent: Path,
+    ) -> tuple[frozenset[str], frozenset[str], CatalogIndex | None, frozenset[str]] | None:
         try:
             with os.scandir(parent) as it:
                 present = frozenset(_norm(item.name) for item in it)
         except FileNotFoundError:
-            return frozenset(), frozenset()
+            return frozenset(), frozenset(), None, frozenset()
         except OSError:
             return None
         dehyd_dir = parent / CATALOG_DIRNAME
@@ -196,7 +211,13 @@ class _CleanupScanCache:
             dehydrated = frozenset()
         except OSError:
             return None
-        return present, dehydrated
+        if not dehydrated:
+            return present, dehydrated, None, frozenset()
+        index = catalog_index(parent)
+        if index.directory_unreadable:
+            return None
+        unreadable_keys = frozenset(_catalog_key(item) for item in index.unreadable)
+        return present, dehydrated, index, unreadable_keys
 
     def companion_info(
         self, project: str,

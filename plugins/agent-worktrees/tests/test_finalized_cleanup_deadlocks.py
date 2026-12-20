@@ -1507,5 +1507,75 @@ def test_fast_cleanup_scan_handles_ctrl_chars_cr_only_and_custom_checkout_dehydr
     assert [r.worktree_id for r in paired_cleanup_bulk.list_paired_cleanup_candidates(harness_tdir)] == expected
 
 
+def test_fast_cleanup_scan_indexes_nonempty_dehydration_catalog_once_per_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With a nonempty .dehydrated/ catalog and many absent tombstones,
+    catalog_index is consulted once per checkout parent rather than per tombstone,
+    while still preserving claimed and unreadable catalog entries."""
+    from agent_worktrees import checkout_hydration_catalog as catalog
+
+    harness_tdir = tmp_path / "repos" / "harness-repo" / "worktrees"
+    knowledge_tdir = tmp_path / "repos" / "knowledge-repo" / "worktrees"
+    harness_root = tmp_path / "checkouts" / "harness"
+    knowledge_root = tmp_path / "checkouts" / "knowledge"
+    for directory in (harness_tdir, knowledge_tdir, harness_root, knowledge_root):
+        directory.mkdir(parents=True)
+
+    # Nonempty .dehydrated/ catalog holding an unrelated entry + one entry claiming wt-claimed.
+    _write_valid_dehydration_entry(
+        harness_root / "wt-unrelated",
+        worktree_id="wt-unrelated",
+        repo="harness-repo",
+        branch="worktree/wt-unrelated",
+        anchor=tmp_path / "anchor",
+        head="a" * 40,
+    )
+    _write_valid_dehydration_entry(
+        harness_root / "wt-claimed",
+        worktree_id="wt-other-id",
+        repo="harness-repo",
+        branch="worktree/wt-other-id",
+        anchor=tmp_path / "anchor",
+        head="b" * 40,
+    )
+
+    for wid in [*(f"wt-tomb-{i}" for i in range(10)), "wt-claimed"]:
+        tracking.save_record(tracking.WorktreeRecord(
+            worktree_id=wid, branch=f"worktree/{wid}",
+            worktree_path=str(harness_root / wid), repo="harness-repo",
+            machine="host", platform="windows", started_at="2026-10-01T10:00:00",
+            last_resumed_at="2026-10-01T10:00:00", resume_count=0, title=None, status="finalized",
+            completed_at="2026-10-01T11:00:00",
+            pair_id=f"p-{wid}", pair_role="harness", pair_kind="worktree",
+            pair_ref=f"host/knowledge-repo/{wid}-k",
+        ), harness_tdir / f"{wid}.yaml")
+        tracking.save_record(tracking.WorktreeRecord(
+            worktree_id=f"{wid}-k", branch=f"worktree/{wid}-k",
+            worktree_path=str(knowledge_root / f"{wid}-k"), repo="knowledge-repo",
+            machine="host", platform="windows", started_at="2026-10-01T10:00:00",
+            last_resumed_at="2026-10-01T10:00:00", resume_count=0, title=None, status="finalized",
+            completed_at="2026-10-01T11:00:00",
+            pair_id=f"p-{wid}", pair_role="knowledge", pair_kind="worktree",
+            pair_ref=f"host/harness-repo/{wid}",
+        ), knowledge_tdir / f"{wid}-k.yaml")
+
+    monkeypatch.setattr("agent_worktrees.config.project_dir", lambda name: tmp_path / "repos" / name)
+    catalog_calls: list[Path] = []
+    real_catalog_index = catalog.catalog_index
+
+    def spy_catalog_index(root: str | Path, *, fresh: bool = False) -> catalog.CatalogIndex:
+        catalog_calls.append(Path(root))
+        return real_catalog_index(root, fresh=fresh)
+
+    monkeypatch.setattr(paired_cleanup_bulk, "catalog_index", spy_catalog_index)
+
+    paired = paired_cleanup_bulk.list_paired_cleanup_candidates(harness_tdir)
+    assert [r.worktree_id for r in paired] == ["wt-claimed"]
+    # Exactly 1 catalog_index call for harness_root across all 11 records (not 11).
+    assert catalog_calls == [harness_root]
+
+
+
 
 
