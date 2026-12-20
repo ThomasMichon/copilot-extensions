@@ -28,9 +28,20 @@ from pr_workflow_setup import PRWorkflowSetup
 
 from agent_worktrees import __main__ as cli
 from agent_worktrees import config as cfg
-from agent_worktrees import execution_spaces, finalize, finalize_landing, git_fetch, git_ops, pr_ops, tracking, worktree_identity
+from agent_worktrees import (
+    execution_spaces,
+    finalize,
+    finalize_landing,
+    git_fetch,
+    git_ops,
+    pr_ops,
+    tracking,
+    tracking_session_registry,
+    worktree_identity,
+)
 
 pytestmark = pytest.mark.usefixtures("git_only_mux")
+_PRRepoFixture = tuple[cfg.Config, str, Path, Path]
 
 
 def _anchor_git_common_dir(anchor: Path) -> Path:
@@ -165,7 +176,7 @@ class TestGitFetchRefLockHelpers:
 
 class TestCreatePRStaleRefLock:
     def test_create_pr_resolves_verified_fetch_head_when_default_branch_ref_locked(
-        self, pr_repo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, pr_repo: _PRRepoFixture, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         config, wid, wt_path, remote_dir = pr_repo
         anchor = Path(config.default_repo.anchor)
@@ -204,7 +215,7 @@ class TestCreatePRStaleRefLock:
         assert any(str(lock_path.name) in w and "30m" in w and "FETCH_HEAD" in w for w in warnings), warnings
 
     def test_create_pr_fails_closed_when_ref_locked_and_fetch_head_fallback_fails(
-        self, pr_repo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, pr_repo: _PRRepoFixture, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         config, wid, wt_path, remote_dir = pr_repo
         anchor = Path(config.default_repo.anchor)
@@ -215,7 +226,7 @@ class TestCreatePRStaleRefLock:
         )
         lock_path = _create_stale_ref_lock(anchor, "origin", "master", age_seconds=900)
 
-        def _broken_fallback(*_a, **_k):
+        def _broken_fallback(*_a: object, **_k: object) -> str:
             raise git_ops.GitError(["git", "fetch"], 128, "fatal: FETCH_HEAD also locked")
 
         monkeypatch.setattr(git_fetch, "fetch_branch_head_sha", _broken_fallback)
@@ -232,12 +243,12 @@ class TestCreatePRStaleRefLock:
         assert _git("rev-parse", "HEAD", cwd=wt_path) == orig_head
 
     def test_create_pr_fails_closed_on_non_lock_fetch_error(
-        self, pr_repo, monkeypatch: pytest.MonkeyPatch,
+        self, pr_repo: _PRRepoFixture, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         config, wid, wt_path, _ = pr_repo
         orig_head = _git("rev-parse", "HEAD", cwd=wt_path)
 
-        def _network_down(*_a, **_k):
+        def _network_down(*_a: object, **_k: object) -> None:
             raise git_ops.GitError(["git", "fetch", "origin"], 128, "fatal: unable to access remote")
 
         monkeypatch.setattr(git_ops, "fetch", _network_down)
@@ -259,7 +270,7 @@ class TestFinalizeStaleRefLock(PRWorkflowSetup):
         monkeypatch.setattr(execution_spaces, "require_record_mutation", lambda *_a, **_k: None)
 
     def test_finalize_verifies_merged_pr_against_fetch_head_when_default_branch_ref_locked(
-        self, published_pr_repo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+        self, published_pr_repo: _PRRepoFixture, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
     ) -> None:
         config, wid, wt_path, remote_dir = published_pr_repo
         anchor = Path(config.default_repo.anchor)
@@ -267,13 +278,14 @@ class TestFinalizeStaleRefLock(PRWorkflowSetup):
         _squash_merge_remote_only(remote_dir, tmp_path, feature, "master")
 
         rec = tracking.load_record(cfg.tracking_dir() / f"{wid}.yaml")
+        assert rec.pr is not None
         rec.pr.state = "merged"
         tracking.save_record(rec)
 
         lock_path = _create_stale_ref_lock(anchor, "origin", "master", age_seconds=1200)
         recorded_fresh: list[str] = []
         monkeypatch.setattr(
-            finalize.tracking_session_registry, "record_repo_fetch_confirmed",
+            tracking_session_registry, "record_repo_fetch_confirmed",
             lambda repo: recorded_fresh.append(repo),
         )
         monkeypatch.setattr(finalize, "_has_live_session", lambda _rec: True)
@@ -290,7 +302,7 @@ class TestFinalizeStaleRefLock(PRWorkflowSetup):
         assert recorded_fresh == []
 
     def test_finalize_still_blocks_unmerged_commits_with_fetch_head_fallback(
-        self, published_pr_repo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, published_pr_repo: _PRRepoFixture, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         config, wid, wt_path, remote_dir = published_pr_repo
         anchor = Path(config.default_repo.anchor)
@@ -298,6 +310,7 @@ class TestFinalizeStaleRefLock(PRWorkflowSetup):
         _squash_merge_remote_only(remote_dir, tmp_path, feature, "master")
 
         rec = tracking.load_record(cfg.tracking_dir() / f"{wid}.yaml")
+        assert rec.pr is not None
         rec.pr.state = "merged"
         tracking.save_record(rec)
 
@@ -315,7 +328,7 @@ class TestFinalizeStaleRefLock(PRWorkflowSetup):
 
     @pytest.mark.parametrize("use_json", [False, True])
     def test_finalize_returns_structured_lock_diagnostic_without_traceback_when_fallback_fails(
-        self, published_pr_repo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, published_pr_repo: _PRRepoFixture, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
         capfd: pytest.CaptureFixture[str], use_json: bool,
     ) -> None:
         config, wid, _wt_path, remote_dir = published_pr_repo
@@ -323,6 +336,7 @@ class TestFinalizeStaleRefLock(PRWorkflowSetup):
         _squash_merge_remote_only(remote_dir, tmp_path, "feature/add-feature-aaaa", "master")
 
         rec = tracking.load_record(cfg.tracking_dir() / f"{wid}.yaml")
+        assert rec.pr is not None
         rec.pr.state = "merged"
         tracking.save_record(rec)
 
@@ -353,7 +367,7 @@ class TestFinalizeStaleRefLock(PRWorkflowSetup):
             assert payload["worktree_id"] == wid
 
     def test_finalize_pr_targeting_non_default_base_resolves_locked_base_via_fetch_head(
-        self, published_pr_repo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, published_pr_repo: _PRRepoFixture, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         config, wid, wt_path, remote_dir = published_pr_repo
         anchor = Path(config.default_repo.anchor)
@@ -364,6 +378,7 @@ class TestFinalizeStaleRefLock(PRWorkflowSetup):
         _squash_merge_remote_only(remote_dir, tmp_path, feature, "dev")
 
         rec = tracking.load_record(cfg.tracking_dir() / f"{wid}.yaml")
+        assert rec.pr is not None
         rec.pr.state = "merged"
         tracking.save_record(rec)
 
@@ -375,10 +390,11 @@ class TestFinalizeStaleRefLock(PRWorkflowSetup):
         assert tracking.load_record(cfg.tracking_dir() / f"{wid}.yaml").status == "finalized"
 
     def test_finalize_non_lock_fetch_error_returns_false_without_traceback(
-        self, published_pr_repo, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+        self, published_pr_repo: _PRRepoFixture, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
     ) -> None:
         config, wid, _wt_path, _ = published_pr_repo
         rec = tracking.load_record(cfg.tracking_dir() / f"{wid}.yaml")
+        assert rec.pr is not None
         rec.pr.state = "merged"
         tracking.save_record(rec)
 

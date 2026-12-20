@@ -14,13 +14,15 @@ Split out of ``finalize.py`` (module-size guard).
 
 from __future__ import annotations
 
+from typing import Any, cast
+
 from . import git_fetch, git_ops, output, tracking_session_registry
 from .finalize_ref import Landing, creation_point, landing, report_history_snapshot
 
 
 def resolve_finalize_fetch(
-    repo,
-    record,
+    repo: Any,
+    record: Any,
     *,
     pr_mode: bool,
     worktree_path: str,
@@ -78,14 +80,14 @@ def resolve_finalize_fetch(
     return fetched.upstream_ref, overrides, True
 
 
-def remote_ref(repo, branch: str) -> str:
+def remote_ref(repo: Any, branch: str) -> str:
     """*branch* on the repo's remote, fully qualified: an abbreviated ``origin/dev``
     resolves to a same-named local branch or tag first, which can hold unpublished
     commits."""
     return f"refs/remotes/{repo.remote}/{branch}"
 
 
-def tracks_pr(record, repo) -> bool:
+def tracks_pr(record: Any, repo: Any) -> bool:
     """Whether ``finalize`` decides this worktree through its tracked PR: PRs are
     enabled and a PR is tracked by its head branch **or** its number. A PR recorded
     without its branch (``set-pr`` with only ``--url``/``--number``, for work pushed
@@ -97,15 +99,16 @@ def tracks_pr(record, repo) -> bool:
                 and ((getattr(pr, "branch", "") or "").strip() or getattr(pr, "number", None)))
 
 
-def pr_base(record, repo) -> str:
+def pr_base(record: Any, repo: Any) -> str:
     """The PR's base on the remote (:func:`remote_ref`) when the tracked PR targets
     a branch other than the configured default one (read from the provider); ""
     otherwise or unknown."""
     from . import finalize_open_pr_gate as fopg, pr_creation_state
-    if pr_creation_state.cancelled(getattr(record, "pr", None)):
+    pr = getattr(record, "pr", None)
+    if pr is None or pr_creation_state.cancelled(pr):
         return ""
     try:
-        base = fopg.pr_base_ref(getattr(record, "pr", None), repo)
+        base = fopg.pr_base_ref(pr, repo)
     except Exception:
         return ""
     return remote_ref(repo, base) if base and base != repo.default_branch else ""
@@ -116,7 +119,7 @@ def describe(evidence: list[Landing]) -> str:
 
 
 def pr_content_landed(
-    record, repo, content_ref: str | None, *, cwd: str,
+    record: Any, repo: Any, content_ref: str | None, *, cwd: str,
     upstream_overrides: dict[str, str] | None = None,
 ) -> tuple[bool | None, str | None, list[Landing]]:
     """Steps (1) and (2) of ``finalize._pr_finalize_precondition`` on every base
@@ -141,7 +144,7 @@ def pr_content_landed(
 
 
 def _pr_content_landed(
-    record, repo, content_ref: str | None, *, cwd: str,
+    record: Any, repo: Any, content_ref: str | None, *, cwd: str,
     checked: dict[str, Landing] | None = None,
     existing_bases: set[str] | None = None,
     upstream_overrides: dict[str, str] | None = None,
@@ -190,14 +193,16 @@ def _pr_content_landed(
     ] or [default]
     # Every validated base at once: a commit on any of them is published, so branches
     # pulled forward onto different bases (one PR onto main, another onto dev) all pass.
-    if not fopg.merged_content_exceeds(record, content_ref, tuple(bases), cwd=cwd, repo=repo):
+    if not fopg.merged_content_exceeds(
+        record, content_ref, cast(Any, tuple(bases)), cwd=cwd, repo=repo,
+    ):
         return True, None, evidence
     message = fopg.merged_pr_block_message(record, content_ref, tuple(bases), cwd=cwd)
     detail = describe(evidence)
     return False, f"{message}\n{detail}" if detail else message, evidence
 
 
-def explain(record, repo, worktree_path: str, anchor: str) -> dict:
+def explain(record: Any, repo: Any, worktree_path: str, anchor: str) -> dict[str, Any]:
     """Read-only: what ``finalize`` would test to decide whether this PR-mode
     worktree's work landed, and every check's verdict -- nothing is fetched,
     finalized or recorded."""
@@ -206,7 +211,7 @@ def explain(record, repo, worktree_path: str, anchor: str) -> dict:
         return _explain(record, repo, worktree_path, anchor)
 
 
-def _explain(record, repo, worktree_path: str, anchor: str) -> dict:
+def _explain(record: Any, repo: Any, worktree_path: str, anchor: str) -> dict[str, Any]:
     from pathlib import Path
 
     from . import finalize_open_pr_gate as fopg
