@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import signal
 import sys
 from pathlib import Path
 
@@ -248,3 +249,171 @@ def test_describe_contract_unsupported_vs_normal_supported_path_unchanged(
         assert mode_val == "headed-live-owner-v1"
     else:
         assert "--backend-mode" not in prepare_calls[0]
+
+
+def test_describe_contract_drain_timeout_fails_without_downgrade_or_cache_poisoning(
+    tmp_path: Path,
+) -> None:
+    observed = tmp_path / "observed-phases.jsonl"
+    backend_marker = tmp_path / "backend-started"
+    holder_pid_file = tmp_path / "holder.pid"
+    setup_log = tmp_path / "drain-timeout.log"
+    bootstrap = tmp_path / "drain-provider.py"
+    bootstrap.write_text(
+        "import json,subprocess,sys\nfrom pathlib import Path\n"
+        f"with Path({str(observed)!r}).open('a',encoding='utf-8') as out:\n"
+        "    out.write(json.dumps(sys.argv[1:])+'\\n')\n"
+        "if '--describe-contract' in sys.argv:\n"
+        "    child = subprocess.Popen(\n"
+        "        [sys.executable, '-c', 'import time; time.sleep(15)'],\n"
+        "        stdout=sys.stdout,\n"
+        "        stderr=sys.stderr,\n"
+        "        close_fds=False,\n"
+        "        creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),\n"
+        "    )\n"
+        f"    with Path({str(holder_pid_file)!r}).open('a', encoding='utf-8') as out:\n"
+        "        out.write(f'{child.pid}\\n')\n"
+        "    raise SystemExit(0)\n"
+        "raise SystemExit(99)\n",
+        encoding="utf-8",
+    )
+    marker_code = (
+        f"from pathlib import Path; Path({str(backend_marker)!r}).write_text('ran')"
+    )
+    driver = tmp_path / "drain-timeout.ps1"
+    driver.write_text(
+        f". {_literal(SCRIPT)}\n"
+        f"$env:WORKTREE_SETUP_LOG={_literal(setup_log)}\n"
+        "function Get-AwNativeSeedRuntime { param([string]$Root)\n"
+        f"  return @{{Python={_literal(sys.executable)};Bootstrap={_literal(bootstrap)}}}\n"
+        "}\n"
+        "$directDiag=@{}\n"
+        f"$rt=Get-AwNativeSeedRuntime {_literal(tmp_path)}\n"
+        f"$directSupported=Test-AwHeadedPreparation {_literal(tmp_path)} "
+        "$rt -Diagnostics $directDiag\n"
+        "$cachedAfterDirect=$script:AwNativeSeedContracts.Count\n"
+        f"$code=Invoke-AwNativeSeedBackend -Root {_literal(tmp_path)} "
+        f"-Record {_literal(tmp_path / 'record.yaml')} "
+        f"-Command @({_literal(sys.executable)},'-c',{_literal(marker_code)})\n"
+        "$cachedAfterBackend=$script:AwNativeSeedContracts.Count\n"
+        "@{direct_supported=$directSupported;direct_diag=$directDiag;"
+        "cached_after_direct=$cachedAfterDirect;code=$code;"
+        "cached_after_backend=$cachedAfterBackend} | ConvertTo-Json -Compress -Depth 5\n",
+        encoding="utf-8",
+    )
+    holder_pids: list[int] = []
+    try:
+        result = run_caller_owned(
+            [_pwsh(), "-NoProfile", "-NoLogo", "-File", str(driver)],
+            cwd=tmp_path, timeout=30, max_stdout_bytes=65536, max_stderr_bytes=65536,
+        )
+    finally:
+        if holder_pid_file.exists():
+            for line in holder_pid_file.read_text(encoding="utf-8").splitlines():
+                raw = line.strip()
+                if raw.isdigit():
+                    holder_pids.append(int(raw))
+        for pid in holder_pids:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+    assert result.returncode == 0, result.stdout + result.stderr
+    payload = json.loads(result.stdout)
+    assert payload["direct_supported"] is False
+    assert payload["direct_diag"]["timed_out"] is True
+    assert payload["direct_diag"]["timeout_kind"] == "drain"
+    assert payload["direct_diag"]["status"] == "timed_out"
+    assert payload["cached_after_direct"] == 0
+    assert payload["code"] == 3
+    assert payload["cached_after_backend"] == 0
+    assert not backend_marker.exists()
+    calls = [json.loads(line) for line in observed.read_text(encoding="utf-8").splitlines()]
+    assert len(calls) == 2
+    assert all("--describe-contract" in call and "--phase" not in call for call in calls)
+    assert "Native backend phase output drain timed out" in result.stderr
+    assert (
+        "Native backend contract probe output drain timed out; "
+        "cannot determine headed preparation support; no backend started; "
+        "do not automatically retry."
+    ) in result.stderr
+    assert setup_log.read_text(encoding="utf-8") == result.stderr
+
+
+def test_copied_no_seed_setup_refuses_direct_copilot_execution_on_contract_probe_timeout(
+    tmp_path: Path,
+) -> None:
+    scripts = tmp_path / "launch-owned"
+    scripts.mkdir()
+    for name in (
+        "default-setup.ps1",
+        "native-seed-boundary.ps1",
+        "reconcile-machine-settings.ps1",
+    ):
+        shutil.copy2(SCRIPT.with_name(name), scripts / name)
+    observed = tmp_path / "setup-phases.jsonl"
+    setup_log = tmp_path / "setup-timeout.log"
+    direct_marker = tmp_path / "direct-copilot-ran"
+    bootstrap = tmp_path / "setup-provider.py"
+    bootstrap.write_text(
+        "import json,sys,time\nfrom pathlib import Path\n"
+        f"with Path({str(observed)!r}).open('a',encoding='utf-8') as out:\n"
+        "    out.write(json.dumps(sys.argv[1:])+'\\n')\n"
+        "if '--describe-contract' in sys.argv:\n"
+        "    time.sleep(10)\n"
+        "    raise SystemExit(0)\n"
+        "phase = sys.argv[sys.argv.index('--phase') + 1]\n"
+        "if phase == 'setup':\n"
+        "    print(json.dumps({'version':1,'attempt_id':'a'*32,'resolution_id':'b'*32,"
+        "'operation_id':'c'*32,'parent_id':None,'setup_seed_id':None}))\n"
+        "else:\n"
+        "    print(json.dumps({'recorded':True}))\n",
+        encoding="utf-8",
+    )
+    with (scripts / "native-seed-boundary.ps1").open("a", encoding="utf-8") as fixture:
+        fixture.write(
+            "\nfunction Get-AwNativeSeedPhaseTimeout { param([string[]]$Arguments)\n"
+            "  if ($Arguments.Count -eq 1 -and "
+            "$Arguments[0] -ceq '--describe-contract') { return 1000 }\n"
+            "  return 10000\n}\n"
+            "function Get-AwNativeSeedRuntime { param([string]$Root)\n"
+            f"  return @{{Python={_literal(sys.executable)};Bootstrap={_literal(bootstrap)}}}\n"
+            "}\n"
+        )
+    comspec = os.environ.get("COMSPEC") or shutil.which("cmd.exe")
+    assert comspec is not None
+    fake_copilot = tmp_path / "copilot.exe"
+    shutil.copy2(comspec, fake_copilot)
+    envelope = json.dumps({"args": ["/c", f'echo ran > "{direct_marker}"']})
+    driver = tmp_path / "copied-setup-timeout.ps1"
+    driver.write_text(
+        f"$env:WORKTREE_SETUP_LOG={_literal(setup_log)}\n"
+        f"& {_literal(scripts / 'default-setup.ps1')} -Recovery "
+        "-LaunchSeedPreparation admission "
+        f"-LaunchSeedNativeRoot {_literal(tmp_path / 'engine')} "
+        f"-LaunchSeedRecord {_literal(tmp_path / 'wt-a.yaml')} "
+        f"-CopilotPath {_literal(fake_copilot)} "
+        f"-RuntimePython {_literal(tmp_path / 'absent-runtime.exe')} "
+        f"-NativeArgumentsJson '{envelope.replace(chr(39), chr(39) * 2)}'\n"
+        "exit $LASTEXITCODE\n",
+        encoding="utf-8",
+    )
+    result = run_caller_owned(
+        [_pwsh(), "-NoProfile", "-NoLogo", "-File", str(driver)],
+        cwd=tmp_path, timeout=30, max_stdout_bytes=65536, max_stderr_bytes=65536,
+    )
+    assert result.returncode == 3, result.stdout + result.stderr
+    assert not direct_marker.exists()
+    calls = [json.loads(line) for line in observed.read_text(encoding="utf-8").splitlines()]
+    observed_phases = [
+        c[c.index("--phase") + 1] if "--phase" in c else "describe-contract" for c in calls
+    ]
+    assert observed_phases == ["setup", "describe-contract", "returned"]
+    returned_call = calls[-1]
+    assert returned_call[returned_call.index("--exit-code") + 1] == "3"
+    assert (
+        "Native backend contract probe timed out after 1 seconds; "
+        "cannot determine headed preparation support; no backend started; "
+        "do not automatically retry."
+    ) in result.stderr
+    assert setup_log.read_text(encoding="utf-8") == result.stderr

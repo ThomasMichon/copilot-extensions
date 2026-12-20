@@ -259,6 +259,24 @@ function Test-AwHeadedPreparation {
     return $script:AwNativeSeedContracts[$key]
 }
 
+function Write-AwNativeSeedContractProbeTimeout {
+    param([hashtable]$Diagnostics)
+    $reason = if ($null -ne $Diagnostics -and $Diagnostics['timeout_kind'] -ceq 'drain') {
+        'Native backend contract probe output drain timed out'
+    } else {
+        $seconds = if ($null -ne $Diagnostics -and $null -ne $Diagnostics['timeout_seconds']) {
+            $Diagnostics['timeout_seconds']
+        } else {
+            (Get-AwNativeSeedPhaseTimeout -Arguments @('--describe-contract')) / 1000
+        }
+        "Native backend contract probe timed out after $seconds seconds"
+    }
+    Write-AwNativeSeedPhaseDiagnostic -Message (
+        "$reason; cannot determine headed preparation support; " +
+        "no backend started; do not automatically retry.`n"
+    )
+}
+
 function Read-AwAdmissionBytes {
     param([IO.Stream]$Stream, [int]$Size, [Diagnostics.Stopwatch]$Clock)
     $bytes = [byte[]]::new($Size)
@@ -467,20 +485,7 @@ function Invoke-AwNativeSeedBackend {
     $contractDiagnostics = @{}
     $headedSupported = Test-AwHeadedPreparation $Root $runtime -Diagnostics $contractDiagnostics
     if ($contractDiagnostics['timed_out'] -eq $true) {
-        $reason = if ($contractDiagnostics['timeout_kind'] -ceq 'drain') {
-            'Native backend contract probe output drain timed out'
-        } else {
-            $seconds = if ($null -ne $contractDiagnostics['timeout_seconds']) {
-                $contractDiagnostics['timeout_seconds']
-            } else {
-                (Get-AwNativeSeedPhaseTimeout -Arguments @('--describe-contract')) / 1000
-            }
-            "Native backend contract probe timed out after $seconds seconds"
-        }
-        Write-AwNativeSeedPhaseDiagnostic -Message (
-            "$reason; cannot determine headed preparation support; " +
-            "no backend started; do not automatically retry.`n"
-        )
+        Write-AwNativeSeedContractProbeTimeout -Diagnostics $contractDiagnostics
         return 3
     }
     if ($headedSupported) {
