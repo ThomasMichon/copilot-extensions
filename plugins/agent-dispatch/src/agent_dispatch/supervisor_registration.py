@@ -35,7 +35,9 @@ class UnsupportedKind(RuntimeError):
     """A registration whose kind the daemon cannot yet run in a subprocess."""
 
 
-def registration_scope(args: argparse.Namespace) -> tuple[str | None, str]:
+def registration_scope(
+    args: argparse.Namespace, *, env: Mapping[str, str] | None = None,
+) -> tuple[str | None, str]:
     """Resolve the existing pool override or the master's machine/environment."""
     from .supervisor_pool_allocator import launch_scope
     from . import remote_dispatch
@@ -43,8 +45,9 @@ def registration_scope(args: argparse.Namespace) -> tuple[str | None, str]:
     if scope := launch_scope(args):
         return scope
     machine = getattr(args, "machine", None) or remote_dispatch.local_machine()
-    env = getattr(args, "env", None) or os.environ.get("AGENT_DISPATCH_ENV") or "default"
-    return machine, env
+    source_env = os.environ if env is None else env
+    env_name = getattr(args, "env", None) or source_env.get("AGENT_DISPATCH_ENV") or "default"
+    return machine, env_name
 
 
 def _is_connection_error(exc: BaseException) -> bool:

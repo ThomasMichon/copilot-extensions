@@ -851,7 +851,12 @@ def advance_handoff(daemon: Any, root: Path, version: str, target: str | Path) -
             daemon._self_update_last_spawn = daemon.clock()
             try:
                 from .config import load_config
-                from .install_paths import successor_supervisor_environment
+                from .install_paths import (
+                    SUPERVISOR_PROFILE_SOURCE_ENV,
+                    _get_env_key,
+                    successor_supervisor_environment,
+                )
+                from .registrar_discovery import _parse_env_file
                 from .source_start import config_identity
 
                 master_profile = getattr(daemon, "_master_profile", None)
@@ -861,6 +866,13 @@ def advance_handoff(daemon: Any, root: Path, version: str, target: str | Path) -
                     if master_profile is not None else None
                 )
                 profile_name = master_profile.path.name if master_profile is not None else "supervisor.env"
+                if master_profile is None:
+                    source_name = _get_env_key(os.environ, SUPERVISOR_PROFILE_SOURCE_ENV)
+                    if source_name:
+                        profile_name = source_name
+                        profile_path = root / source_name
+                        if profile_path.is_file():
+                            profile_values = dict(_parse_env_file(profile_path, strict=True))
                 child_env = successor_supervisor_environment(
                     root,
                     load_config_fn=load_config,

@@ -96,7 +96,15 @@ class MasterProfile:
                     or hashlib.sha256(self.path.read_bytes()).hexdigest() != generation
                 ):
                     raise ValueError("master profile changed or no longer configures a resident master")
-                if registration_scope(args) != (daemon.machine, daemon.env):
+                from .install_paths import capture_supervisor_environment, clean_supervisor_base
+
+                prospective_env = capture_supervisor_environment(
+                    Path(root),
+                    profile_values=next_profile_values,
+                    profile_name=self.path.name,
+                    base=clean_supervisor_base(os.environ),
+                )
+                if registration_scope(args, env=prospective_env) != (daemon.machine, daemon.env):
                     raise ValueError("live master profile cannot change its machine or environment")
             selected = original_target(root, running)
             if generation != self.generation and selected is None:

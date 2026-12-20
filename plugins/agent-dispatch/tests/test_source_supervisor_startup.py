@@ -714,7 +714,8 @@ def test_successor_handoff_refreshes_changed_coordinator_config_identity(
         "AGENT_DISPATCH_HOST", "AGENT_DISPATCH_DB", "AGENT_DISPATCH_TOKEN",
         "AGENT_DISPATCH_POOL_PUBLICATION", "AGENT_DISPATCH_SHARED_URL",
         install_paths.COORDINATOR_CONFIG_IDENTITY_ENV,
-        install_paths.SUPERVISOR_PROFILE_KEYS_ENV,
+        install_paths.SUPERVISOR_PRE_OVERLAY_ENV,
+        install_paths.SUPERVISOR_PROFILE_SOURCE_ENV,
     ):
         monkeypatch.delenv(var, raising=False)
 
@@ -818,6 +819,79 @@ def test_live_profile_handoff_applies_non_cli_supervisor_env_edit(
     assert child_env["AGENT_DISPATCH_CORE_V2"] == "1"
     assert "AGENT_DISPATCH_EXTRA_FLAG" not in child_env
     assert captured_spawn["profile_binding"][supervisor_lane_status.GENERATION_ENV] == binding.next_generation
+
+    # Editing AGENT_DISPATCH_ENV without explicit --env must fail the live-scope guard.
+    profile.write_text(
+        "AGENT_DISPATCH_SUPERVISE_MODE=serve\n"
+        "AGENT_DISPATCH_ENV=staging\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="cannot change its machine or environment"):
+        daemon._self_update_stale_target(tmp_path, VERSION)
+
+
+def test_successor_handoff_preserves_inherited_path_clears_deleted_pins_and_declaration_profile(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from agent_dispatch import config, install_paths, source_start, supervisor_source
+    from tests.test_supervisor_source import VERSION, _incumbent
+
+    _sources(monkeypatch, declarations=[object()])
+    for var in (
+        "AGENT_DISPATCH_DB", "AGENT_DISPATCH_TOKEN", "AGENT_DISPATCH_ENV",
+        install_paths.COORDINATOR_CONFIG_IDENTITY_ENV,
+        install_paths.SUPERVISOR_PRE_OVERLAY_ENV,
+        install_paths.SUPERVISOR_PROFILE_SOURCE_ENV,
+    ):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("PATH", "/usr/bin")
+
+    (tmp_path / "service.env").write_text(
+        f"AGENT_DISPATCH_DB={tmp_path / 'pinned.db'}\n"
+        "AGENT_DISPATCH_TOKEN=pinned-token\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "supervisor.env").write_text(
+        "AGENT_DISPATCH_ENV=staging\n"
+        "PATH=/opt/tools:$PATH\n",
+        encoding="utf-8",
+    )
+    svc_v1 = install_paths.capture_service_environment(tmp_path)
+    incumbent_env = install_paths.capture_supervisor_environment(
+        tmp_path,
+        profile_values={"AGENT_DISPATCH_ENV": "staging", "PATH": "/opt/tools:$PATH"},
+        service_env=svc_v1,
+        coordinator_identity="old-id",
+    )
+    assert incumbent_env["PATH"] == "/opt/tools:/usr/bin"
+    monkeypatch.setattr(os, "environ", dict(incumbent_env))
+
+    # Delete service.env pins (coordinator returns to default tasks.db, no token).
+    (tmp_path / "service.env").write_text("AGENT_DISPATCH_HOST=127.0.0.1\n", encoding="utf-8")
+    expected_id = source_start.config_identity(
+        config.Config(host="127.0.0.1", db_path=str(tmp_path / "tasks.db")),
+        base_dir=tmp_path,
+    )
+
+    # Unbound declaration-driven primary (no MasterProfile) hands off.
+    daemon, *_ = cast(Any, _incumbent)(tmp_path, monkeypatch)
+    daemon._master_profile = None
+    captured_spawn: dict[str, Any] = {}
+
+    def fake_spawn(_py: Any, _argv: Any, **kwargs: Any) -> Any:
+        captured_spawn.update(kwargs)
+        return SimpleNamespace(pid=1002, poll=lambda: None, instance_receipt=object())
+
+    monkeypatch.setattr(supervisor_source, "spawn_candidate", fake_spawn)
+    monkeypatch.setattr(supervisor_source, "read_prepared", lambda *_a, **_k: None)
+
+    assert supervisor_source.advance_handoff(daemon, tmp_path, VERSION, tmp_path / "py") is False
+    child_env = captured_spawn["env"]
+    assert child_env["PATH"] == "/opt/tools:/usr/bin"
+    assert child_env["AGENT_DISPATCH_ENV"] == "staging"
+    assert "AGENT_DISPATCH_DB" not in child_env
+    assert "AGENT_DISPATCH_TOKEN" not in child_env
+    assert child_env[install_paths.COORDINATOR_CONFIG_IDENTITY_ENV] == expected_id
 
 
 def test_coordinator_config_identity_preserves_inherited_host_and_ignores_profile_pool_flag(

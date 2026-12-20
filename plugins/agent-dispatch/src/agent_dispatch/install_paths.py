@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 import hashlib
+import json
 import os
 import re
 import stat
@@ -259,8 +260,10 @@ def capture_service_environment(root: Path) -> dict[str, str]:
 
 
 _COORDINATOR_SHARED_KEYS = ("AGENT_DISPATCH_TOKEN", "AGENT_DISPATCH_DB")
+_SECRET_OVERLAY_KEYS = frozenset({"AGENT_DISPATCH_TOKEN"})
 COORDINATOR_CONFIG_IDENTITY_ENV = "_AGENT_DISPATCH_COORDINATOR_CONFIG_IDENTITY"
-SUPERVISOR_PROFILE_KEYS_ENV = "_AGENT_DISPATCH_SUPERVISOR_PROFILE_KEYS"
+SUPERVISOR_PRE_OVERLAY_ENV = "_AGENT_DISPATCH_SUPERVISOR_PRE_OVERLAY"
+SUPERVISOR_PROFILE_SOURCE_ENV = "_AGENT_DISPATCH_SUPERVISOR_PROFILE_SOURCE"
 
 
 def _del_env_key(env: dict[str, str], key: str) -> None:
@@ -288,14 +291,24 @@ def _get_env_key(env: Mapping[str, str], key: str) -> str | None:
 
 
 def clean_supervisor_base(env: Mapping[str, str] | None = None) -> dict[str, str]:
-    """Strip carried coordinator-identity and previously applied profile keys."""
+    """Restore pre-overlay env values and strip carried coordinator-identity metadata."""
     cleaned = dict(os.environ if env is None else env)
-    prior_keys = _get_env_key(cleaned, SUPERVISOR_PROFILE_KEYS_ENV) or ""
-    for raw_key in prior_keys.split(","):
-        key = raw_key.strip()
-        if key:
-            _del_env_key(cleaned, key)
-    _del_env_key(cleaned, SUPERVISOR_PROFILE_KEYS_ENV)
+    raw_snapshot = _get_env_key(cleaned, SUPERVISOR_PRE_OVERLAY_ENV)
+    if raw_snapshot:
+        try:
+            snapshot = json.loads(raw_snapshot)
+        except json.JSONDecodeError:
+            snapshot = None
+        if isinstance(snapshot, dict):
+            for key, prior in snapshot.items():
+                if not isinstance(key, str) or not key.strip():
+                    continue
+                if prior is None:
+                    _del_env_key(cleaned, key)
+                elif isinstance(prior, str):
+                    _set_env_key(cleaned, key, prior)
+    _del_env_key(cleaned, SUPERVISOR_PRE_OVERLAY_ENV)
+    _del_env_key(cleaned, SUPERVISOR_PROFILE_SOURCE_ENV)
     _del_env_key(cleaned, COORDINATOR_CONFIG_IDENTITY_ENV)
     return cleaned
 
@@ -315,6 +328,18 @@ def temporary_environment(env: dict[str, str] | None) -> Iterator[None]:
         os.environ.update(saved)
 
 
+def _record_pre_overlay(
+    pre_overlay: dict[str, str | None], original: Mapping[str, str], key: str,
+) -> None:
+    norm = key.upper() if os.name == "nt" else key
+    if norm in pre_overlay:
+        return
+    prior = _get_env_key(original, key)
+    if prior is not None and norm.upper() in _SECRET_OVERLAY_KEYS:
+        return
+    pre_overlay[norm] = prior
+
+
 def capture_supervisor_environment(
     root: Path,
     *,
@@ -328,21 +353,58 @@ def capture_supervisor_environment(
     original = dict(os.environ if base is None else base)
     effective = dict(original)
     _del_env_key(effective, COORDINATOR_CONFIG_IDENTITY_ENV)
-    _del_env_key(effective, SUPERVISOR_PROFILE_KEYS_ENV)
+    _del_env_key(effective, SUPERVISOR_PRE_OVERLAY_ENV)
+    _del_env_key(effective, SUPERVISOR_PROFILE_SOURCE_ENV)
+    pre_overlay: dict[str, str | None] = {}
     if service_env is not None:
         for shared_key in _COORDINATOR_SHARED_KEYS:
             value = _get_env_key(service_env, shared_key)
             if value is not None:
+                _record_pre_overlay(pre_overlay, original, shared_key)
                 _set_env_key(effective, shared_key, value)
     _set_env_key(effective, "AGENT_DISPATCH_REGISTRAR_DIR", str(root.expanduser().absolute() / "registrar"))
     if profile_values is not None:
         for k, value in profile_values.items():
+            _record_pre_overlay(pre_overlay, original, k)
             _set_env_key(effective, k, _expand_service_env_value(value, effective))
-        if profile_values:
-            _set_env_key(effective, SUPERVISOR_PROFILE_KEYS_ENV, ",".join(sorted(profile_values)))
+        _set_env_key(effective, SUPERVISOR_PROFILE_SOURCE_ENV, profile_name)
+    if pre_overlay:
+        _set_env_key(effective, SUPERVISOR_PRE_OVERLAY_ENV, json.dumps(pre_overlay, sort_keys=True))
     if coordinator_identity:
         _set_env_key(effective, COORDINATOR_CONFIG_IDENTITY_ENV, coordinator_identity)
     return _validate_captured_root_pins(original, effective, root, source_name=profile_name)
+
+
+def _config_from_env(env: Mapping[str, str], root: Path) -> Any:
+    from .config import Config, DEFAULT_HOST
+
+    def _truthy(name: str) -> bool:
+        return (_get_env_key(env, name) or "").strip().lower() in {"1", "true", "yes", "on"}
+
+    raw_install = (_get_env_key(env, INSTALL_DIR_ENV) or "").strip()
+    install_root = Path(raw_install).expanduser() if raw_install else root
+    return Config(
+        host=_get_env_key(env, "AGENT_DISPATCH_HOST") or DEFAULT_HOST,
+        db_path=_get_env_key(env, "AGENT_DISPATCH_DB") or str(install_root / "tasks.db"),
+        pool_publication_enabled=_truthy("AGENT_DISPATCH_POOL_PUBLICATION"),
+        relationship_admission=_get_env_key(env, "AGENT_DISPATCH_RELATIONSHIP_ADMISSION"),
+        relationship_authority=_get_env_key(env, "AGENT_DISPATCH_RELATIONSHIP_AUTHORITY"),
+    )
+
+
+def _identity_for_env(
+    root: Path,
+    service_env: dict[str, str],
+    *,
+    load_config_fn: Callable[[], Any],
+    config_identity_fn: Callable[..., str],
+) -> str:
+    from . import config as config_mod
+
+    if load_config_fn is config_mod.load_config:
+        return str(config_identity_fn(_config_from_env(service_env, root), base_dir=root))
+    with temporary_environment(service_env):
+        return str(config_identity_fn(load_config_fn(), base_dir=root))
 
 
 def coordinator_config_identity(
@@ -355,8 +417,9 @@ def coordinator_config_identity(
 ) -> str:
     """Return the pre-profile coordinator config identity without supervisor leakage."""
     if captured is not None:
-        with temporary_environment(captured):
-            return str(config_identity_fn(load_config_fn(), base_dir=root))
+        return _identity_for_env(
+            root, captured, load_config_fn=load_config_fn, config_identity_fn=config_identity_fn,
+        )
     if base is None:
         carried = _get_env_key(os.environ, COORDINATOR_CONFIG_IDENTITY_ENV)
         if carried:
@@ -364,8 +427,9 @@ def coordinator_config_identity(
     source = clean_supervisor_base(os.environ) if base is None else dict(base)
     service_env = coordinator_service_environment(source, root, strict=True)
     service_env = _validate_captured_root_pins(source, service_env, root, source_name="service.env")
-    with temporary_environment(service_env):
-        return str(config_identity_fn(load_config_fn(), base_dir=root))
+    return _identity_for_env(
+        root, service_env, load_config_fn=load_config_fn, config_identity_fn=config_identity_fn,
+    )
 
 
 def successor_supervisor_environment(
