@@ -1,0 +1,9 @@
+{
+  "comment": "Declare agent-logger new-footprint application start callback (__source-start) to reconcile and migrate the Agent Logger Session Sync Windows scheduled task from apps/agent-logger/config.yaml (including re-enabling migrated disabled legacy tasks), and refuse running legacy plugins/agent-logger/scripts/install.ps1 against new-footprint application roots",
+  "changes": [
+    {
+      "plugin": "agent-logger",
+      "type": "patch"
+    }
+  ]
+}
