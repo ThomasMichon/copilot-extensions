@@ -12,7 +12,14 @@ from typing import Any
 
 import pytest
 
-from agent_worktrees import locks, process_table_cache, reclaim, session_liveness, sessions, tracking
+from agent_worktrees import (
+    locks,
+    process_table_cache,
+    reclaim,
+    session_liveness,
+    sessions,
+    tracking,
+)
 
 _EPOCH_DIFF_100NS = 116444736000000000
 
@@ -61,7 +68,9 @@ def _fake_kernel32(
     )
 
 
-def _setup_session(tmp_path: Path, session_id: str, pid: int, lock_mtime: float, cwd: Path) -> Path:
+def _setup_session(
+    tmp_path: Path, session_id: str, pid: int, lock_mtime: float, cwd: Path,
+) -> Path:
     sdir = tmp_path / session_id
     sdir.mkdir(parents=True, exist_ok=True)
     lock_file = sdir / f"inuse.{pid}.lock"
@@ -75,15 +84,35 @@ def _setup_session(tmp_path: Path, session_id: str, pid: int, lock_mtime: float,
     ("image_path", "cmdline"),
     [
         (r"C:\Program Files (x86)\Microsoft\Copilot\Application\copilotapp.exe", None),
-        (r"C:\Program Files (x86)\Microsoft\Copilot\Application\undocked_copilot\copilotapphost.exe", None),
+        (
+            r"C:\Program Files (x86)\Microsoft\Copilot\Application"
+            r"\undocked_copilot\copilotapphost.exe",
+            None,
+        ),
         (r"C:\Program Files\WindowsApps\Microsoft.Copilot_1.0\Copilot.exe", None),
         (r"C:\Program Files\Microsoft\Copilot\copilot.exe", None),
         (
             r"C:\Users\dev\AppData\Local\Programs\CopilotDesktop\copilot.exe",
             r'"C:\Users\dev\AppData\Local\Programs\CopilotDesktop\copilot.exe" --type=renderer',
         ),
+        (
+            r"C:\Users\dev\AppData\Local\Programs\CopilotDesktop\copilot.exe",
+            r'"C:\Users\dev\AppData\Local\Programs\CopilotDesktop\copilot.exe" --type="renderer"',
+        ),
+        (
+            r"C:\Users\dev\AppData\Local\Programs\CopilotDesktop\copilot.exe",
+            r'"C:\Users\dev\AppData\Local\Programs\CopilotDesktop\copilot.exe"'
+            r' --no-sandbox --type="gpu-process"',
+        ),
+        (
+            r"C:\Program Files\Microsoft\Copilot\copilot.exe.old-1734720000",
+            None,
+        ),
         (r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe", None),
-        (r"C:\Program Files\nodejs\node.exe", r'"C:\Program Files\nodejs\node.exe" C:\app\server.js'),
+        (
+            r"C:\Program Files\nodejs\node.exe",
+            r'"C:\Program Files\nodejs\node.exe" C:\app\server.js',
+        ),
     ],
 )
 def test_windows_desktop_or_foreign_reused_pid_is_dead_and_passive(
@@ -93,7 +122,7 @@ def test_windows_desktop_or_foreign_reused_pid_is_dead_and_passive(
     cmdline: str | None,
 ) -> None:
     """Stale lock whose PID was reused by Copilot Desktop or another app reports dead,
-    never live, and leaves the lock file untouched during passive reads."""
+    never live (even when birth predates lock), and leaves the lock file untouched."""
     cwd = tmp_path / "worktree"
     cwd.mkdir()
     lock_mtime = 1_700_000_000.0
@@ -104,7 +133,7 @@ def test_windows_desktop_or_foreign_reused_pid_is_dead_and_passive(
     monkeypatch.setattr(
         sessions,
         "_get_kernel32",
-        lambda: _fake_kernel32(image_path=image_path, created_unix_s=lock_mtime + 3600.0),
+        lambda: _fake_kernel32(image_path=image_path, created_unix_s=lock_mtime - 2.0),
     )
     monkeypatch.setattr(session_liveness, "_windows_process_cmdline", lambda _pid: cmdline)
 
@@ -129,17 +158,23 @@ def test_windows_desktop_or_foreign_reused_pid_is_dead_and_passive(
     assert lock_file.exists()
 
 
+@pytest.mark.parametrize(
+    "cli_image",
+    [
+        r"C:\Users\dev\AppData\Local\GitHubCopilotCLI\copilot.exe",
+        r"C:\Users\dev\AppData\Local\GitHubCopilotCLI\copilot.exe.old-1734720000",
+    ],
+)
 def test_windows_same_image_cli_reused_pid_with_newer_or_mismatched_birth_is_dead(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cli_image: str,
 ) -> None:
-    """A reused PID running genuine copilot.exe but born after the stale lock (or
-    contradicting expected_birth) is rejected as dead without deleting the lock."""
+    """A reused PID running genuine copilot.exe (or retained copilot.exe.old-*) born
+    after the stale lock or contradicting expected_birth is rejected as dead."""
     cwd = tmp_path / "worktree"
     cwd.mkdir()
     lock_mtime = 1_700_000_000.0
     lock_file = _setup_session(tmp_path, "sess-reused-cli", 5150, lock_mtime, cwd)
 
-    cli_image = r"C:\Users\dev\AppData\Local\GitHubCopilotCLI\copilot.exe"
     monkeypatch.setattr(platform, "system", lambda: "Windows")
     monkeypatch.setattr(sessions, "_session_state_dir", lambda: tmp_path)
     monkeypatch.setattr(session_liveness, "_windows_process_cmdline", lambda _pid: None)
@@ -186,6 +221,24 @@ def test_windows_same_image_cli_reused_pid_with_newer_or_mismatched_birth_is_dea
     ("image_path", "cmdline"),
     [
         (r"C:\Users\dev\AppData\Local\GitHubCopilotCLI\copilot.exe", None),
+        (r"C:\Users\dev\AppData\Local\GitHubCopilotCLI\copilot.exe.old-1734720000", None),
+        (
+            r"C:\Users\dev\AppData\Local\GitHubCopilotCLI\copilot.exe",
+            r'"C:\Users\dev\AppData\Local\GitHubCopilotCLI\copilot.exe" -p "--type=renderer"',
+        ),
+        (
+            r"C:\Users\dev\AppData\Local\GitHubCopilotCLI\copilot.exe",
+            r'"C:\Users\dev\AppData\Local\GitHubCopilotCLI\copilot.exe"'
+            r' --prompt "--type=gpu-process"',
+        ),
+        (
+            r"C:\Users\dev\AppData\Local\GitHubCopilotCLI\copilot.exe",
+            r'"C:\Users\dev\AppData\Local\GitHubCopilotCLI\copilot.exe" -sp "--type=utility"',
+        ),
+        (
+            r"C:\Users\dev\AppData\Local\GitHubCopilotCLI\copilot.exe",
+            r'"C:\Users\dev\AppData\Local\GitHubCopilotCLI\copilot.exe" -- --type=renderer',
+        ),
         (r"C:\Program Files\Microsoft VS Code\bin\copilot-shim\copilot.exe", None),
         (
             r"C:\Program Files\nodejs\node.exe",
@@ -241,7 +294,13 @@ def test_windows_genuine_matching_live_cli_process_is_live(
 
 @pytest.mark.parametrize(
     "fault",
-    ["access-denied", "exit-unavailable", "image-unavailable", "times-unavailable", "node-cmdline-unreadable"],
+    [
+        "access-denied",
+        "exit-unavailable",
+        "image-unavailable",
+        "times-unavailable",
+        "node-cmdline-unreadable",
+    ],
 )
 def test_windows_uncertain_process_observation_stays_unknown_never_dead(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str,

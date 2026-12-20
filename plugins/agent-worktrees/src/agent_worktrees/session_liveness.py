@@ -12,7 +12,6 @@ import errno
 import logging
 import os
 import platform
-import shlex
 import stat
 import sys
 from pathlib import Path
@@ -35,6 +34,22 @@ _ELECTRON_SUBPROCESS_FLAGS = frozenset({
     "--type=gpu-process",
     "--type=utility",
 })
+_COPILOT_VALUE_OPTIONS = frozenset({
+    "-c", "-i", "-n", "-p", "-r",
+    "--add-dir", "--add-github-mcp-tool", "--add-github-mcp-toolset",
+    "--additional-mcp-config", "--agent", "--allow-tool", "--allow-url",
+    "--attachment", "--auto-tier", "--available-tools", "--bash-env",
+    "--choice", "--config-dir", "--connect", "--context", "--decision",
+    "--deny-tool", "--deny-url", "--disable-mcp-server", "--dynamic-retrieval",
+    "--enable-mcp-server", "--excluded-tools", "--extension-preload",
+    "--extension-sdk-path", "--interactive", "--log-dir", "--log-level",
+    "--max-ai-credits", "--max-autopilot-continues", "--mcp-github-auth",
+    "--mode", "--model", "--mouse", "--name", "--output-format",
+    "--plugin-dir", "--prompt", "--reasoning-effort", "--resume",
+    "--secret-env-vars", "--session-id", "--share", "--stream",
+    "--usage-output-file",
+})
+_COPILOT_SHORT_VALUE_FLAGS = frozenset({"C", "i", "n", "p", "r"})
 
 
 def _darwin_copilot_pid_state(pid: int) -> bool | None:
@@ -55,7 +70,10 @@ def _darwin_copilot_pid_state(pid: int) -> bool | None:
         if query(mib, 3, None, ctypes.byref(size), None, 0) != 0 or not 4 < size.value <= 1 << 20:
             return None
         buffer = ctypes.create_string_buffer(size.value)
-        if query(mib, 3, buffer, ctypes.byref(size), None, 0) != 0 or not 4 < size.value <= len(buffer):
+        if (
+            query(mib, 3, buffer, ctypes.byref(size), None, 0) != 0
+            or not 4 < size.value <= len(buffer)
+        ):
             return None
         payload = buffer.raw[:size.value]
     except (AttributeError, OSError, TypeError, ValueError):
@@ -100,20 +118,93 @@ def _windows_process_cmdline(pid: int) -> str | None:
 
 
 def _split_windows_cmdline(cmdline: str) -> list[str]:
-    text = cmdline.strip()
-    if not text:
-        return []
-    try:
-        raw_tokens = shlex.split(text, posix=False)
-    except ValueError:
-        raw_tokens = text.split()
+    """Decode a Windows process command line using CommandLineToArgvW quoting rules."""
     tokens: list[str] = []
-    for token in raw_tokens:
-        if len(token) >= 2 and token[0] == token[-1] and token[0] in {'"', "'"}:
-            token = token[1:-1]
-        if token:
-            tokens.append(token)
+    n = len(cmdline)
+    i = 0
+    while i < n:
+        while i < n and cmdline[i] in " \t":
+            i += 1
+        if i >= n:
+            break
+        if not tokens:
+            # CommandLineToArgvW parses argv[0] without backslash escaping.
+            buf: list[str] = []
+            in_quotes = False
+            while i < n and (in_quotes or cmdline[i] not in " \t"):
+                ch = cmdline[i]
+                if ch == '"':
+                    in_quotes = not in_quotes
+                else:
+                    buf.append(ch)
+                i += 1
+            tokens.append("".join(buf))
+            continue
+        buf = []
+        in_quotes = False
+        while i < n:
+            ch = cmdline[i]
+            if ch in " \t" and not in_quotes:
+                break
+            if ch == "\\":
+                slashes = 0
+                while i < n and cmdline[i] == "\\":
+                    slashes += 1
+                    i += 1
+                if i < n and cmdline[i] == '"':
+                    buf.append("\\" * (slashes // 2))
+                    if slashes % 2 == 1:
+                        buf.append('"')
+                    else:
+                        in_quotes = not in_quotes
+                    i += 1
+                else:
+                    buf.append("\\" * slashes)
+            elif ch == '"':
+                if in_quotes and i + 1 < n and cmdline[i + 1] == '"':
+                    buf.append('"')
+                    i += 2
+                else:
+                    in_quotes = not in_quotes
+                    i += 1
+            else:
+                buf.append(ch)
+                i += 1
+        tokens.append("".join(buf))
     return tokens
+
+
+def _is_windows_copilot_cli_exe(exe_name: str) -> bool:
+    """Match ``copilot.exe``, ``copilot``, or retained ``copilot.exe.old-*`` update images."""
+    return (
+        exe_name in _WINDOWS_CLI_EXES
+        or exe_name == "copilot.exe.old"
+        or exe_name.startswith("copilot.exe.old-")
+    )
+
+
+def _has_electron_subprocess_flag(cmdline: str) -> bool:
+    """Detect Electron subprocess switches in actual CLI options, ignoring values and ``--``."""
+    tokens = _split_windows_cmdline(cmdline)
+    idx = 1
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok == "--":
+            break
+        lower = tok.casefold()
+        if lower in _ELECTRON_SUBPROCESS_FLAGS:
+            return True
+        if lower in _COPILOT_VALUE_OPTIONS or (
+            tok.startswith("-")
+            and not tok.startswith("--")
+            and "=" not in tok
+            and len(tok) > 1
+            and tok[-1] in _COPILOT_SHORT_VALUE_FLAGS
+        ):
+            idx += 2
+            continue
+        idx += 1
+    return False
 
 
 def _windows_image_is_copilot_cli(image_path: str, pid: int) -> bool | None:
@@ -121,14 +212,12 @@ def _windows_image_is_copilot_cli(image_path: str, pid: int) -> bool | None:
     normalized = image_path.replace("\\", "/")
     exe_name = normalized.rsplit("/", 1)[-1].casefold()
     lower_path = normalized.casefold()
-    if exe_name in _WINDOWS_CLI_EXES:
+    if _is_windows_copilot_cli_exe(exe_name):
         if "/microsoft/copilot/" in lower_path or "/windowsapps/microsoft.copilot" in lower_path:
             return False
         cmdline = _windows_process_cmdline(pid)
-        if cmdline:
-            flag_tokens = {tok.casefold() for tok in _split_windows_cmdline(cmdline)}
-            if flag_tokens & _ELECTRON_SUBPROCESS_FLAGS:
-                return False
+        if cmdline and _has_electron_subprocess_flag(cmdline):
+            return False
         return True
     if exe_name in _WINDOWS_NODE_EXES:
         cmdline = _windows_process_cmdline(pid)
@@ -204,7 +293,7 @@ def _windows_birth_matches(
     lock_path: Path | None = None,
     expected_birth: str | int | None = None,
 ) -> bool | None:
-    """Confirm the live Windows process birth does not contradict original lock/session identity."""
+    """Confirm the live Windows process birth matches original lock/session identity."""
     if expected_birth is None and lock_path is None:
         return True
     supported, filetime = _windows_handle_creation_filetime(kernel32, handle, pid)
@@ -253,7 +342,9 @@ def copilot_pid_state(
         kernel32 = sessions._get_kernel32()
         handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
         if not handle:
-            return False if getattr(ctypes, "get_last_error")() == _ERROR_INVALID_PARAMETER else None
+            get_last_error = getattr(ctypes, "get_last_error", None)
+            err = get_last_error() if callable(get_last_error) else None
+            return False if err == _ERROR_INVALID_PARAMETER else None
         try:
             query_exit = kernel32.GetExitCodeProcess
             query_exit.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
