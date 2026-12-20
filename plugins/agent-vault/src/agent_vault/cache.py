@@ -18,7 +18,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from .config import IS_WINDOWS as IS_WINDOWS, default_config_path, home_dir
+from .config import IS_WINDOWS as IS_WINDOWS, default_config_path, home_dir, native_cache_enabled
 from .config import normalize_entry
 from .credential_fields import canonical_field
 
@@ -50,14 +50,11 @@ def default_cache_dir() -> Path:
 
 
 def cache_enabled() -> bool:
-    """Report whether the persistent cache is switched on for this process.
-
-    Enabled when ``AGENT_VAULT_CACHE`` is truthy or ``AGENT_VAULT_CACHE_DIR`` is
-    set. A configured directory implies intent, so it enables on its own.
-    """
-    return _truthy(os.environ.get(CACHE_ENABLE_ENV)) or bool(
-        os.environ.get(CACHE_DIR_ENV)
-    )
+    """Report whether the persistent cache is enabled via env or native global config."""
+    explicit = os.environ.get(CACHE_ENABLE_ENV)
+    if explicit is not None and explicit.strip():
+        return _truthy(explicit)
+    return bool(os.environ.get(CACHE_DIR_ENV)) or native_cache_enabled()
 
 
 def _path_exists(path: Path) -> bool:

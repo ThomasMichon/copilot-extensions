@@ -548,6 +548,7 @@ database, credential, installation, cache, KEK, or rendezvous custody.
 | `enabled` | Optional strict boolean, default false; runtime participation opt-in. Allowed in portable repository/knowledge and native machine configuration. Not inferred from database configuration. |
 | `cache_entries` | Optional array, default empty. Each item is a nonempty entry string (password field) or a two-string `[entry, field]` pair. Portable allowlist references, not credential values or cache placement. |
 | `cache_manifests` | Optional array of nonempty manifest-path strings, default empty. Paths belong to their declaring configuration layer. |
+| `cache_enabled` | Optional native-only strict boolean, default false. Enables the encrypted on-disk credential cache for CLI and service processes without setting `AGENT_VAULT_CACHE=1`. An explicit `AGENT_VAULT_CACHE` environment variable still wins (`0`/`false` disables). Rejected in repository/portable configuration. |
 | `cache_maintenance` | Optional strict `local` or `selected-service`, default `local`. Selects the maintenance access owner, not database, cache/key, service or endpoint placement. Uses ordinary preference precedence. |
 | `vaults` | Optional global object keyed by nonempty vault names; each value is an object with required nonempty `kpdb`. Registry records are machine-local custody, not ordinary portable preferences. |
 | `default_vault` | Optional nonempty string naming a member of that file's `vaults`; strict validation refuses a missing registration. |

@@ -26,9 +26,10 @@ def enabled_cache(monkeypatch, tmp_path):
 
 
 @pytest.fixture
-def disabled_env(monkeypatch):
+def disabled_env(monkeypatch, tmp_path):
     monkeypatch.delenv(cache_mod.CACHE_ENABLE_ENV, raising=False)
     monkeypatch.delenv(cache_mod.CACHE_DIR_ENV, raising=False)
+    monkeypatch.setenv("AGENT_VAULT_CONFIG", str(tmp_path / "absent-config.json"))
 
 
 # ---------------------------------------------------------------------------
@@ -53,6 +54,26 @@ def test_cache_dir_env_enables(monkeypatch, tmp_path, disabled_env):
 def test_enable_flag_enables(monkeypatch, disabled_env):
     monkeypatch.setenv(cache_mod.CACHE_ENABLE_ENV, "yes")
     assert cache_enabled() is True
+
+
+def test_native_global_config_cache_enabled_opt_in_and_env_override(monkeypatch, tmp_path, disabled_env):
+    from agent_vault import config as config_mod
+
+    cfg = tmp_path / "config.json"
+    cfg.write_text(json.dumps({"cache_enabled": True}), encoding="utf-8")
+    monkeypatch.setenv("AGENT_VAULT_CONFIG", str(cfg))
+    assert cache_enabled() is True
+
+    # Explicit AGENT_VAULT_CACHE=0 overrides native config opt-in.
+    monkeypatch.setenv(cache_mod.CACHE_ENABLE_ENV, "0")
+    assert cache_enabled() is False
+
+    # Strict validation accepts boolean in native global config, rejects non-bool and repo layers.
+    config_mod._validate_config_data({"cache_enabled": True}, "global", allow_native_only=True)
+    with pytest.raises(RuntimeError, match="cache_enabled must be a boolean"):
+        config_mod._validate_config_data({"cache_enabled": "yes"}, "global", allow_native_only=True)
+    with pytest.raises(RuntimeError, match="only allowed in native global"):
+        config_mod._validate_config_data({"cache_enabled": True}, "repo", allow_native_only=False)
 
 
 # ---------------------------------------------------------------------------

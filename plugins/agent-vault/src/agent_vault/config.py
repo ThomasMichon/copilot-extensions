@@ -251,6 +251,11 @@ def load_global_config(*, strict: bool = False) -> dict[str, Any]:
     return data
 
 
+def native_cache_enabled() -> bool:
+    """Return True when native global configuration enables the persistent cache."""
+    return load_global_config().get("cache_enabled") is True
+
+
 def save_global_config(data: dict[str, Any]) -> None:
     """Write the global JSON settings file."""
     path = _global_config_path()
@@ -441,6 +446,13 @@ def _validate_config_data(
         from .cache_targets import validate_configuration
 
         validate_configuration(data, label)
+    if "cache_enabled" in data and data["cache_enabled"] is not None:
+        if not allow_native_only:
+            raise RuntimeError(
+                f"{label}: cache_enabled is only allowed in native global vault configuration",
+            )
+        if type(data["cache_enabled"]) is not bool:
+            raise RuntimeError(f"{label}: cache_enabled must be a boolean")
     if "unlock_broker" in data and data["unlock_broker"] is not None:
         if not allow_native_only:
             raise RuntimeError(
