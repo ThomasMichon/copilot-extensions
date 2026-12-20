@@ -31,7 +31,6 @@ from .repo_config import (
     _iter_registered_repos,
     _resolve_worktrees_root,
     normalize_protocol,
-    parse_remote_slug_and_protocol,
     resolve_repo_config,
 )
 from .repo_config_matching import api_bases_match as _api_bases_match
@@ -144,6 +143,17 @@ def _resolve_matching_registered_binding(
     worktrees_root: Path,
 ) -> ResolvedRepoConfig | None:
     """Resolve a registered project matching ``(repo, protocol, norm_api)`` unambiguously."""
+    from .repo_config import (
+        _current_platform,
+        _known_gitea_hosts,
+        _load_project_config,
+    )
+    from .repo_config_matching import _resolve_entry_identity
+
+    eff_home = _home_dir(home)
+    wt_root, wt_mode = _resolve_worktrees_root(eff_home, worktrees_home)
+    gitea_hosts = _known_gitea_hosts(_load_project_config(wt_root))
+    platform = _current_platform()
     candidates: list[ResolvedRepoConfig] = []
     seen_projects: set[str] = set()
     repo_cf = repo.casefold()
@@ -151,47 +161,23 @@ def _resolve_matching_registered_binding(
         proj_key = proj_name.casefold()
         if proj_key in seen_projects:
             continue
-        remote = meta.get("remote")
-        meta_pr = meta.get("pr")
-        explicit_repo = str(meta_pr.get("repository") or "").strip() if isinstance(meta_pr, dict) else ""
-        has_meta_slug = False
-        if isinstance(remote, str) and remote.strip():
-            slug, _, _ = parse_remote_slug_and_protocol(remote)
-            if slug and slug.casefold() == repo_cf:
-                has_meta_slug = True
-        if explicit_repo and explicit_repo.casefold() == repo_cf:
-            has_meta_slug = True
-        if not has_meta_slug:
-            # Skip unrelated registrations quickly before triggering full resolve_repo_config().
-            if isinstance(remote, str) and remote.strip():
-                continue
-            if explicit_repo:
-                continue
-            from .repo_config import (
-                _current_platform,
-                _load_project_config,
-                _platform_anchor_from_meta,
-                _project_config_dir,
-                _read_git_origin_url,
-            )
-
-            eff_home = _home_dir(home)
-            wt_root, wt_mode = _resolve_worktrees_root(eff_home, worktrees_home)
-            pdir = _project_config_dir(proj_name, home=eff_home, worktrees_home=wt_root, mode=wt_mode)
-            pcfg = _load_project_config(pdir) if pdir is not None else {}
-            p_pr = pcfg.get("pr") if isinstance(pcfg.get("pr"), dict) else {}
-            p_repo = str(p_pr.get("repository") or "").strip() if isinstance(p_pr, dict) else ""
-            if p_repo.casefold() != repo_cf:
-                raw_anc = pcfg.get("anchor")
-                anc = (
-                    Path(raw_anc.strip()).expanduser()
-                    if isinstance(raw_anc, str) and raw_anc.strip()
-                    else _platform_anchor_from_meta(meta, platform=_current_platform())
-                )
-                anc_remote = _read_git_origin_url(anc) if anc is not None and anc.is_dir() else ""
-                anc_slug, _, _ = parse_remote_slug_and_protocol(anc_remote)
-                if not anc_slug or anc_slug.casefold() != repo_cf:
-                    continue
+        ident = _resolve_entry_identity(
+            proj_name,
+            meta,
+            repo=repo,
+            home=eff_home,
+            worktrees_home=wt_root,
+            mode=wt_mode,
+            gitea_hosts=gitea_hosts,
+            platform=platform,
+            rel_map={},
+        )
+        slug_matches = (
+            (ident.explicit_repo and ident.explicit_repo.casefold() == repo_cf)
+            or (ident.remote_slug and ident.remote_slug.casefold() == repo_cf)
+        )
+        if not slug_matches:
+            continue
         try:
             # Resolve independently of any ambient checkout (cwd) so a daemon started
             # inside forge A's worktree cannot filter out forge B's registered project.

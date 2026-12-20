@@ -587,6 +587,8 @@ def match_registered_repo(
             candidates.append((rel_name, {}))
 
     for name, meta in candidates:
+        if project and name.casefold() != project.casefold():
+            continue
         ident = _resolve_entry_identity(
             name,
             meta,

@@ -1719,4 +1719,38 @@ def test_github_to_ghe_isolation_project_anchor_dedup_and_cleared_api_base_match
     assert resolve_repo_config("org/shift-gh", project="gh-to-ghe", cwd=empty_cwd, home=home, worktrees_home=wt_home).token_env == ""
     assert resolve_repo_config("org/shift-ghe", project="ghe-to-gh", cwd=empty_cwd, home=home, worktrees_home=wt_home).token_env == ""
 
+    # 20. Explicit -p naming a missing or different project must NOT fall back to another project's binding,
+    #     and daemon bound polling detects ambiguity introduced by a machine-project remote override.
+    (wt_home / "repos.yaml").write_text(
+        yaml.safe_dump({
+            "repos": {
+                "proj-a": {"remote": "https://dev.azure.com/contoso/OvProj/_git/ov-app"},
+                "proj-b": {"remote": "https://dev.azure.com/contoso/OldProj/_git/old-app"},
+            },
+        }),
+        encoding="utf-8",
+    )
+    cfg_wrong_p = resolve_repo_config(
+        "OvProj/ov-app",
+        project="misspelled-proj",
+        protocol="azure-devops",
+        api_base="https://dev.azure.com/contoso",
+        cwd=empty_cwd,
+        home=home,
+        worktrees_home=wt_home,
+    )
+    assert cfg_wrong_p.project == "" and cfg_wrong_p.source == "inferred"
+
+    (home / ".proj-b").mkdir(exist_ok=True)
+    (home / ".proj-b" / "config.yaml").write_text(
+        yaml.safe_dump({"repos": {"proj-b": {"remote": "https://dev.azure.com/contoso/OvProj/_git/ov-app"}}}),
+        encoding="utf-8",
+    )
+    protocol_drivers.clear_binding_caches()
+    with pytest.raises(ProtocolError, match="ambiguous repository"):
+        protocol_drivers._config_for_binding(
+            "OvProj/ov-app", "azure-devops", "https://dev.azure.com/contoso",
+            cwd=empty_cwd, home=home, worktrees_home=wt_home,
+        )
+
 
