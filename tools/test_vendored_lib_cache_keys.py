@@ -150,51 +150,96 @@ def test_plugin_root_declares_source_and_data_cache_keys(pyproject: Path) -> Non
     assert not uncovered, f"{pyproject}: cache-keys miss {uncovered}"
 
 
+# A dependency-free in-tree PEP 517 backend, so the uv test builds offline
+# without resolving any build requirement. The project name is its directory.
+_BACKEND = """\
+import base64, hashlib, pathlib, zipfile
+
+ROOT = pathlib.Path(__file__).resolve().parent
+NAME = ROOT.name
+DEPENDENCIES = ["cklib", "plainlib"] if NAME == "ckroot" else []
+
+
+def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
+    files = {path.relative_to(ROOT / "src").as_posix(): path.read_bytes() for path in ROOT.glob("src/*/*.py")}
+    if (ROOT / f"{NAME}.py").is_file():
+        files[f"{NAME}.py"] = (ROOT / f"{NAME}.py").read_bytes()
+    if (ROOT / "scripts" / "helper.sh").is_file():
+        files[f"{NAME}-0.1.0.data/data/share/{NAME}/helper.sh"] = (ROOT / "scripts" / "helper.sh").read_bytes()
+    info = f"{NAME}-0.1.0.dist-info"
+    requires = "".join(f"Requires-Dist: {name}\\n" for name in DEPENDENCIES)
+    files[f"{info}/METADATA"] = f"Metadata-Version: 2.1\\nName: {NAME}\\nVersion: 0.1.0\\n{requires}".encode()
+    files[f"{info}/WHEEL"] = b"Wheel-Version: 1.0\\nGenerator: mini\\nRoot-Is-Purelib: true\\nTag: py3-none-any\\n"
+    record = "".join(
+        f"{path},sha256={base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b'=').decode()},{len(data)}\\n"
+        for path, data in files.items()
+    )
+    files[f"{info}/RECORD"] = (record + f"{info}/RECORD,,\\n").encode()
+    wheel = f"{NAME}-0.1.0-py3-none-any.whl"
+    with zipfile.ZipFile(pathlib.Path(wheel_directory) / wheel, "w") as archive:
+        for path, data in files.items():
+            archive.writestr(path, data)
+    return wheel
+"""
+
+
+def _write_project(directory: Path, project: str) -> None:
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "_mini_backend.py").write_text(_BACKEND, encoding="utf-8")
+    (directory / "pyproject.toml").write_text(
+        '[build-system]\nrequires = []\nbuild-backend = "_mini_backend"\nbackend-path = ["."]\n\n' + project,
+        encoding="utf-8",
+    )
+
+
 def _write_lib(root: Path, name: str, value: str, *, cache_keys: bool) -> None:
     package = root / name / "src" / name
     package.mkdir(parents=True)
     (package / "__init__.py").write_text(f'VALUE = "{value}"\n', encoding="utf-8")
     (root / name / "scripts").mkdir()
     (root / name / "scripts" / "helper.sh").write_text(f"echo {value}\n", encoding="utf-8")
-    pyproject = (
-        '[build-system]\nrequires = ["setuptools>=61"]\nbuild-backend = "setuptools.build_meta"\n\n'
-        f'[project]\nname = "{name}"\nversion = "0.1.0"\n\n'
-        f'[tool.setuptools.data-files]\n"share/{name}" = ["scripts/helper.sh"]\n'
-    )
+    project = f'[project]\nname = "{name}"\nversion = "0.1.0"\n'
     if cache_keys:
-        pyproject += (
+        project += (
             f'\n[tool.uv]\ncache-keys = [{{ file = "pyproject.toml" }}, {{ file = "src/{name}/**/*.py" }}, '
             '{ file = "scripts/**/*.sh" }, { file = "../shared/*.py" }]\n'
         )
-    (root / name / "pyproject.toml").write_text(pyproject, encoding="utf-8")
+    _write_project(root / name, project)
+
+
+# Ambient uv/pip configuration must never redirect this offline test.
+_AMBIENT = (
+    "VIRTUAL_ENV", "UV_TARGET", "UV_PREFIX", "UV_CONFIG_FILE", "UV_INDEX_URL", "UV_EXTRA_INDEX_URL",
+    "UV_DEFAULT_INDEX", "UV_FIND_LINKS", "UV_PYTHON_PREFERENCE", "PIP_TARGET", "PIP_PREFIX",
+)
 
 
 @pytest.mark.skipif(shutil.which("uv") is None, reason="uv is required")
 def test_edit_without_version_bump_rebuilds_only_cache_keyed_lib(tmp_path: Path) -> None:
     uv = shutil.which("uv")
     assert uv is not None
-    env = {key: value for key, value in os.environ.items() if key != "VIRTUAL_ENV"}
-    env.update({"UV_CACHE_DIR": str(tmp_path / "cache"), "NO_COLOR": "1"})
+    env = {key: value for key, value in os.environ.items() if key not in _AMBIENT}
+    env.update({"UV_CACHE_DIR": str(tmp_path / "cache"), "UV_NO_CONFIG": "1", "NO_COLOR": "1"})
     _write_lib(tmp_path, "cklib", "v1", cache_keys=True)
     _write_lib(tmp_path, "plainlib", "v1", cache_keys=False)
     root = tmp_path / "ckroot"
-    root.mkdir()
-    (root / "ckroot.py").write_text('VALUE = "v1"\n', encoding="utf-8")
-    (root / "pyproject.toml").write_text(
-        '[build-system]\nrequires = ["setuptools>=61"]\nbuild-backend = "setuptools.build_meta"\n\n'
+    _write_project(
+        root,
         '[project]\nname = "ckroot"\nversion = "0.1.0"\ndependencies = ["cklib", "plainlib"]\n\n'
-        '[tool.setuptools]\npy-modules = ["ckroot"]\n\n'
-        '[tool.uv]\ncache-keys = [{ file = "pyproject.toml" }, { file = "*.py" }]\n\n'
+        '[tool.uv]\ncache-keys = [{ file = "pyproject.toml" }, { file = "ckroot.py" }]\n\n'
         '[tool.uv.sources]\ncklib = { path = "../cklib" }\nplainlib = { path = "../plainlib" }\n',
-        encoding="utf-8",
     )
+    (root / "ckroot.py").write_text('VALUE = "v1"\n', encoding="utf-8")
 
     def install(venv: str) -> tuple[str, str]:
         python = tmp_path / venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
         if not python.exists():
-            subprocess.run([uv, "venv", "--python", sys.executable, str(tmp_path / venv)], env=env, check=True)
+            subprocess.run(
+                [uv, "venv", "--offline", "--no-config", "--python", sys.executable, str(tmp_path / venv)],
+                env=env, check=True,
+            )
         result = subprocess.run(
-            [uv, "pip", "install", "--python", str(python), str(root)],
+            [uv, "pip", "install", "--offline", "--no-config", "--python", str(python), str(root)],
             env=env, capture_output=True, text=True, check=True,
         )
         values = subprocess.run(
@@ -227,8 +272,13 @@ def test_edit_without_version_bump_rebuilds_only_cache_keyed_lib(tmp_path: Path)
     assert "Built cklib" in output, output
     assert (tmp_path / "d" / "share" / "cklib" / "helper.sh").read_text(encoding="utf-8").strip() == "echo v3"
 
-    # So does a cross-directory input (like a checkout's ../../libs build helper), absent until now.
-    (tmp_path / "shared").mkdir()
-    (tmp_path / "shared" / "standalone_build.py").write_text("HELPER = 1\n", encoding="utf-8")
+    # So does a cross-directory input (like a checkout's ../../libs build helper),
+    # both when it first appears and when it changes.
+    shared = tmp_path / "shared" / "standalone_build.py"
+    shared.parent.mkdir()
+    shared.write_text("HELPER = 1\n", encoding="utf-8")
     output, _ = install("e")
+    assert "Built cklib" in output, output
+    shared.write_text("HELPER = 2\n", encoding="utf-8")
+    output, _ = install("f")
     assert "Built cklib" in output, output
