@@ -248,14 +248,15 @@ def parse_remote_slug_and_protocol(
 
     if len(segments) >= 2:
         slug = f"{segments[-2]}/{segments[-1]}"
+        prefix_path = "/" + "/".join(segments[:-2]) if len(segments) > 2 else ""
         if host == "github.com":
             return slug, "github", ""
         if host in gitea_hosts or "gitea" in host:
-            api = f"{scheme}://{host_with_port}" if scheme in {"http", "https"} else f"https://{host}"
-            return slug, "gitea", api
+            base_origin = f"{scheme}://{host_with_port}" if scheme in {"http", "https"} else f"https://{host}"
+            return slug, "gitea", f"{base_origin}{prefix_path}"
         if host.endswith(".github.com"):
-            return slug, "github", f"https://{host_with_port}/api/v3"
-        return slug, None, f"https://{host_with_port}"
+            return slug, "github", f"https://{host_with_port}{prefix_path}/api/v3"
+        return slug, None, f"https://{host_with_port}{prefix_path}"
     return None, None, ""
 
 

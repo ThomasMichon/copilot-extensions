@@ -146,18 +146,38 @@ def _resolve_matching_registered_binding(
     """Resolve a registered project matching ``(repo, protocol, norm_api)`` unambiguously."""
     candidates: list[ResolvedRepoConfig] = []
     seen_projects: set[str] = set()
+    repo_cf = repo.casefold()
     for proj_name, meta in _iter_registered_repos(worktrees_root):
         proj_key = proj_name.casefold()
         if proj_key in seen_projects:
             continue
         remote = meta.get("remote")
+        meta_pr = meta.get("pr")
+        explicit_repo = str(meta_pr.get("repository") or "").strip() if isinstance(meta_pr, dict) else ""
+        has_meta_slug = False
         if isinstance(remote, str) and remote.strip():
             slug, _, _ = parse_remote_slug_and_protocol(remote)
-            if slug and slug.casefold() != repo.casefold():
-                meta_pr = meta.get("pr")
-                explicit_repo = str(meta_pr.get("repository") or "").strip() if isinstance(meta_pr, dict) else ""
-                if not explicit_repo or explicit_repo.casefold() != repo.casefold():
-                    continue
+            if slug and slug.casefold() == repo_cf:
+                has_meta_slug = True
+        if explicit_repo and explicit_repo.casefold() == repo_cf:
+            has_meta_slug = True
+        if not has_meta_slug:
+            # Skip unrelated registrations quickly before triggering full resolve_repo_config().
+            if isinstance(remote, str) and remote.strip():
+                continue
+            if explicit_repo:
+                continue
+            # Only inspect project config when neither remote nor meta.pr.repository was declared.
+            from .repo_config import _load_project_config, _project_config_dir
+
+            eff_home = _home_dir(home)
+            wt_root, wt_mode = _resolve_worktrees_root(eff_home, worktrees_home)
+            pdir = _project_config_dir(proj_name, home=eff_home, worktrees_home=wt_root, mode=wt_mode)
+            pcfg = _load_project_config(pdir) if pdir is not None else {}
+            p_pr = pcfg.get("pr") if isinstance(pcfg.get("pr"), dict) else {}
+            p_repo = str(p_pr.get("repository") or "").strip() if isinstance(p_pr, dict) else ""
+            if not p_repo or p_repo.casefold() != repo_cf:
+                continue
         try:
             # Resolve independently of any ambient checkout (cwd) so a daemon started
             # inside forge A's worktree cannot filter out forge B's registered project.

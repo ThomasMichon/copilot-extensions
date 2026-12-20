@@ -1103,7 +1103,7 @@ def test_dry_run_no_open_skips_provider_auth_gitea_no_label_and_github_unknown_m
     moved_out = json.loads(capsys.readouterr().out)
     assert moved_out["ok"] is False and "head moved between status and checks" in moved_out["error"]
 
-    # 5. GitHub checks_state="expected" fails closed on immediate merge --now --dry-run.
+    # 5. GitHub checks_state="expected" and reviewDecision="REVIEW_REQUIRED" fail closed on --now --dry-run.
     class _ExpectedChecksDriver:
         protocol = "github"
 
@@ -1123,6 +1123,46 @@ def test_dry_run_no_open_skips_provider_auth_gitea_no_label_and_github_unknown_m
     assert rc_exp == 2
     exp_out = json.loads(capsys.readouterr().out)
     assert exp_out["ok"] is False and "checks are still pending" in exp_out["error"]
+
+    class _ReviewRequiredDriver(_ExpectedChecksDriver):
+        def get_status(self, repo: str, number: int, *, config: Any, token: Any = None) -> dict[str, Any]:
+            return {
+                "repo": repo, "number": number, "state": "OPEN", "isDraft": False,
+                "mergeable": "MERGEABLE", "reviewDecision": "REVIEW_REQUIRED", "headRefOid": "c" * 40,
+            }
+
+        def get_checks(self, repo: str, number: int, *, config: Any, token: Any = None) -> dict[str, Any]:
+            return {"state": "success", "head_sha": "c" * 40, "checks": []}
+
+    monkeypatch.setitem(protocol_drivers._DRIVERS, "github", _ReviewRequiredDriver())
+    rc_revreq = cli.main([
+        "merge", "--repo", "octo/demo", "--number", "7", "--now", "--dry-run", "--json",
+    ])
+    assert rc_revreq == 2
+    revreq_out = json.loads(capsys.readouterr().out)
+    assert revreq_out["ok"] is False and "REVIEW_REQUIRED" in revreq_out["error"]
+
+    class _MissingAdoShaDriver:
+        protocol = "azure-devops"
+
+        def get_status(self, repo: str, number: int, *, config: Any, token: Any = None) -> dict[str, Any]:
+            return {
+                "repo": repo, "number": number, "state": "OPEN", "isDraft": False,
+                "mergeable": "MERGEABLE", "reviewDecision": "APPROVED", "headRefOid": "",
+            }
+
+        def get_checks(self, repo: str, number: int, *, config: Any, token: Any = None) -> dict[str, Any]:
+            return {"state": "success", "head_sha": "", "checks": []}
+
+    monkeypatch.setitem(protocol_drivers._DRIVERS, "azure-devops", _MissingAdoShaDriver())
+    rc_nosha = cli.main([
+        "merge", "--repo", "ExampleProj/example-app", "--number", "7",
+        "--protocol", "azure-devops", "--api-base", "https://dev.azure.com/contoso",
+        "--now", "--dry-run", "--json",
+    ])
+    assert rc_nosha == 2
+    nosha_out = json.loads(capsys.readouterr().out)
+    assert nosha_out["ok"] is False and "lastMergeSourceCommit" in nosha_out["error"]
 
     # 6. Checkout-free create --head main / refs/heads/main --base main --dry-run fails closed.
     for same_head in ("main", "refs/heads/main"):
@@ -1535,5 +1575,30 @@ def test_github_to_ghe_isolation_project_anchor_dedup_and_cleared_api_base_match
             "MetaProj/meta-app", "azure-devops", "https://dev.azure.com/contoso",
             cwd=empty_cwd, home=home, worktrees_home=wt_home,
         )
+
+    # 14. Prefix-hosted Gitea remote preserves its URL prefix so global credentials match cleanly.
+    (wt_home / "config.yaml").write_text(
+        yaml.safe_dump({
+            "pr": {
+                "provider": "gitea",
+                "api_base": "https://git.example.test/gitea",
+                "token_env": "PREFIX_GT_PAT",
+            },
+        }),
+        encoding="utf-8",
+    )
+    (wt_home / "repos.yaml").write_text(
+        yaml.safe_dump({
+            "repos": {
+                "prefixed-gt": {"remote": "https://git.example.test/gitea/org/prefixed-gt.git"},
+            },
+        }),
+        encoding="utf-8",
+    )
+    cfg_prefixed = resolve_repo_config(
+        "org/prefixed-gt", project="prefixed-gt", cwd=empty_cwd, home=home, worktrees_home=wt_home,
+    )
+    assert cfg_prefixed.api_base == "https://git.example.test/gitea"
+    assert cfg_prefixed.token_env == "PREFIX_GT_PAT"
 
 

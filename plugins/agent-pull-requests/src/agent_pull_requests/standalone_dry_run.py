@@ -251,6 +251,7 @@ def execute_merge_dry_run(
     mergeable = str(pr_status.get("mergeable") or "")
     unmet_policies: list[dict[str, str]] = []
     policies_checked = False
+    review_decision = str(pr_status.get("reviewDecision") or "")
     if eligible and immediate_merge:
         if checks_head and head_sha and checks_head.casefold() != head_sha.casefold():
             eligible = False
@@ -258,6 +259,12 @@ def execute_merge_dry_run(
                 f"pull request head moved between status and checks reads "
                 f"({head_sha[:12]} -> {checks_head[:12]})"
             )
+        elif config.protocol == "azure-devops" and not head_sha.strip():
+            eligible = False
+            ineligible_reason = "Azure DevOps PR source commit (lastMergeSourceCommit) is unavailable"
+        elif config.protocol == "github" and review_decision.strip().upper() == "REVIEW_REQUIRED":
+            eligible = False
+            ineligible_reason = "GitHub branch protection requires review approval (REVIEW_REQUIRED)"
         elif mergeable.strip().upper() != "MERGEABLE":
             eligible = False
             ineligible_reason = (
