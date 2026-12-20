@@ -15,7 +15,7 @@ import pytest
 
 from agent_worktrees import __main__ as cli
 from agent_worktrees import config as cfg
-from agent_worktrees import finalize, finalize_open_pr_gate, git_ops
+from agent_worktrees import finalize, finalize_open_pr_gate, finalize_ref, git_ops
 from agent_worktrees import pr_creation_cancel, pr_creation_reconcile as reconcile
 from agent_worktrees import pr_creation_state as state
 from agent_worktrees import pr_ops, pr_publish, providers, tracking
@@ -426,3 +426,51 @@ def test_subprocess_timeout_returns_structured_refusal(
     res = run_reconcile(publishing_reservation)
     assert res["success"] is False
     assert "timed out" in res["error"]
+
+
+def test_untracked_files_detected_when_show_untracked_files_disabled(
+    publishing_reservation: _Fixture,
+) -> None:
+    _config, _wid, wt, _remote, path, _record, _provider = publishing_reservation
+    git_ops.git("config", "status.showUntrackedFiles", "no", cwd=str(wt))
+    (Path(wt) / "hidden_untracked.py").write_text("print('keep')\n", encoding="utf-8")
+    before = path.read_bytes()
+
+    preview = run_reconcile(publishing_reservation, confirm=False, dry_run=True)
+    assert preview["success"] is False
+    assert "uncommitted or untracked" in preview["error"]
+
+    confirmed = run_reconcile(publishing_reservation, confirm=True, dry_run=False)
+    assert confirmed["success"] is False
+    assert "uncommitted or untracked" in confirmed["error"]
+    assert path.read_bytes() == before
+
+
+def test_landing_git_checks_use_bounded_owned_execution_and_handle_timeout(
+    publishing_reservation: _Fixture, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    observed_bounded: list[tuple[list[str], float | None, bool]] = []
+    real_execute = cast(Any, getattr(git_ops, "_execute_git"))
+
+    def spy_execute(command: list[str], **kwargs: Any) -> Any:
+        observed_bounded.append((command, kwargs.get("timeout"), bool(kwargs.get("kill_tree"))))
+        return real_execute(command, **kwargs)
+
+    monkeypatch.setattr(git_ops, "_execute_git", spy_execute)
+    preview = run_reconcile(publishing_reservation, confirm=False, dry_run=True)
+    assert preview["success"] is True and preview["would_reconcile"] is True
+    landing_calls = [
+        entry for entry in observed_bounded
+        if any(tok in ("show-ref", "merge-base") for tok in entry[0])
+    ]
+    assert landing_calls
+    assert all(timeout is not None and timeout > 0 and kill_tree for _cmd, timeout, kill_tree in landing_calls)
+
+    # A timeout inside finalize_ref.landing returns a structured refusal rather than crashing.
+    def timeout_in_landing(*args: Any, **kwargs: Any) -> Any:
+        raise subprocess.TimeoutExpired(["git", "merge-base"], 30.0)
+
+    monkeypatch.setattr(finalize_ref, "landing", timeout_in_landing)
+    timed_out = run_reconcile(publishing_reservation)
+    assert timed_out["success"] is False
+    assert "timed out" in timed_out["error"]

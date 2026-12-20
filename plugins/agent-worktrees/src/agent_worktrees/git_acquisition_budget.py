@@ -23,6 +23,10 @@ def acquisition_budget(deadline: float) -> Iterator[None]:
         _deadline.reset(token)
 
 
+def is_active() -> bool:
+    return _deadline.get() is not None
+
+
 def remaining_timeout(timeout: float | None) -> float | None:
     deadline = _deadline.get()
     if deadline is None:

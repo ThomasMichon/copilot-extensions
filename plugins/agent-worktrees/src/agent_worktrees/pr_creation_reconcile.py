@@ -9,6 +9,7 @@ from __future__ import annotations
 import getpass
 import os
 import subprocess
+import time
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -16,12 +17,13 @@ from typing import Any
 from agent_procutil.owned_process import OwnedCleanupError
 import yaml
 
-from . import config as cfg, finalize_landing, finalize_ref, git_ops
+from . import config as cfg, finalize_landing, finalize_ref, git_acquisition_budget, git_ops
 from . import pr_authority, pr_creation_state as state, pr_publication_state
 from . import pr_publish, providers, tracking
 from .git_repository_environment import repository_identity_scope
 
 CONTRACT = "agent-worktrees.pr-creation-reconciliation.v1"
+_GIT_BUDGET_SECONDS = 30.0
 _RECOVERY_KEYS = frozenset({
     "recovery_contract",
     "recovery_outcome",
@@ -107,7 +109,7 @@ def _result(base: dict[str, Any], pr: tracking.PRRecord, *, already: bool) -> di
 def _clean_head(cwd: str) -> str:
     if not cwd or not Path(cwd).is_dir():
         raise ValueError("Owning worktree checkout is absent; verify source before reconciling.")
-    status = _git(cwd, "status", "--porcelain", check=False)
+    status = _git(cwd, "status", "--porcelain", "--untracked-files=normal", check=False)
     if status.returncode != 0:
         raise ValueError("Cannot verify clean worktree status; reconciliation refused.")
     if status.stdout.strip():
@@ -122,20 +124,21 @@ def _clean_head(cwd: str) -> str:
 @repository_identity_scope()
 def _verify_clean_and_landed(record: tracking.WorktreeRecord, config: cfg.Config) -> tuple[str, str]:
     cwd = record.worktree_path
-    head_sha = _clean_head(cwd)
-    repo = config.default_repo
-    candidates = [finalize_landing.remote_ref(repo, repo.default_branch)]
-    pr_base = finalize_landing.pr_base(record, repo)
-    if pr_base and pr_base not in candidates:
-        candidates.append(pr_base)
-    checked = False
-    for upstream in candidates:
-        if not upstream or not git_ops.ref_exists(upstream, cwd=cwd):
-            continue
-        checked = True
-        verdict = finalize_ref.landing(head_sha, upstream, cwd)
-        if verdict.ancestor is not None and verdict.landed:
-            return head_sha, upstream
+    with git_acquisition_budget.acquisition_budget(time.monotonic() + _GIT_BUDGET_SECONDS):
+        head_sha = _clean_head(cwd)
+        repo = config.default_repo
+        candidates = [finalize_landing.remote_ref(repo, repo.default_branch)]
+        pr_base = finalize_landing.pr_base(record, repo)
+        if pr_base and pr_base not in candidates:
+            candidates.append(pr_base)
+        checked = False
+        for upstream in candidates:
+            if not upstream or not git_ops.ref_exists(upstream, cwd=cwd):
+                continue
+            checked = True
+            verdict = finalize_ref.landing(head_sha, upstream, cwd)
+            if verdict.ancestor is not None and verdict.landed:
+                return head_sha, upstream
     if not checked:
         raise ValueError("Cannot verify upstream default branch ref; reconciliation refused.")
     raise ValueError(
@@ -289,8 +292,11 @@ def reconcile_creation(
         }
     path = cfg.tracking_dir(config.repo_name) / f"{worktree_id}.yaml"
     try:
-        with repository_identity_scope(), pr_authority.guard(), pr_publish.metadata_lock(
-            worktree_id, project=config.repo_name,
+        with (
+            repository_identity_scope(),
+            git_acquisition_budget.acquisition_budget(time.monotonic() + _GIT_BUDGET_SECONDS),
+            pr_authority.guard(),
+            pr_publish.metadata_lock(worktree_id, project=config.repo_name),
         ):
             record = tracking.load_record(path)
             if record.worktree_id != worktree_id or record.repo != config.repo_name:
