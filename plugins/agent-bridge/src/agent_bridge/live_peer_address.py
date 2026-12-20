@@ -49,6 +49,7 @@ def verify_local_reply_to(
     host: str | None = None,
     target: str | None = None,
     idempotency_key: str | None = None,
+    reply_to_auto: bool = False,
 ) -> tuple[str | None, str | None]:
     """Verify a qualified ``reply_to`` targeting this local host has a fresh inbox.
 
@@ -61,6 +62,17 @@ def verify_local_reply_to(
     registration freshness changes between attempts.
     """
     from .remote_errors import RemoteBridgeError
+
+    def _match_persisted(row: Mapping[str, Any]) -> tuple[str | None, str | None]:
+        same_input = row["original_reply_to"] == reply_to and bool(row["reply_to_auto"]) == reply_to_auto
+        both_auto = bool(row["reply_to_auto"]) and reply_to_auto
+        if not (same_input or both_auto):
+            raise RemoteBridgeError(
+                409,
+                "idempotency_conflict",
+                "idempotency_key was already used with a different reply_to",
+            )
+        return row["effective_reply_to"], row["omitted_reason"]
 
     db = getattr(state, "db", None)
     keyed = (
@@ -76,21 +88,16 @@ def verify_local_reply_to(
             "CREATE TABLE IF NOT EXISTS remote_reply_to_decisions ("
             "host TEXT NOT NULL, target TEXT NOT NULL, idempotency_key TEXT NOT NULL, "
             "original_reply_to TEXT, effective_reply_to TEXT, omitted_reason TEXT, "
-            "updated_at REAL NOT NULL, PRIMARY KEY (host, target, idempotency_key))"
+            "reply_to_auto INTEGER NOT NULL DEFAULT 0, updated_at REAL NOT NULL, "
+            "PRIMARY KEY (host, target, idempotency_key))"
         )
         prior = db.execute_read(
-            "SELECT original_reply_to, effective_reply_to, omitted_reason "
+            "SELECT original_reply_to, effective_reply_to, omitted_reason, reply_to_auto "
             "FROM remote_reply_to_decisions WHERE host=? AND target=? AND idempotency_key=?",
             (host, target, idempotency_key),
         )
         if prior:
-            if prior[0]["original_reply_to"] != reply_to:
-                raise RemoteBridgeError(
-                    409,
-                    "idempotency_conflict",
-                    "idempotency_key was already used with a different reply_to",
-                )
-            return prior[0]["effective_reply_to"], prior[0]["omitted_reason"]
+            return _match_persisted(prior[0])
 
     effective, omitted_reason = _evaluate_local_reply_to(state, reply_to, now=now)
 
@@ -98,22 +105,19 @@ def verify_local_reply_to(
         db.execute_write(
             "INSERT OR IGNORE INTO remote_reply_to_decisions "
             "(host, target, idempotency_key, original_reply_to, effective_reply_to, "
-            "omitted_reason, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (host, target, idempotency_key, reply_to, effective, omitted_reason, now),
+            "omitted_reason, reply_to_auto, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                host, target, idempotency_key, reply_to, effective, omitted_reason,
+                1 if reply_to_auto else 0, now,
+            ),
         )
         winner = db.execute_read(
-            "SELECT original_reply_to, effective_reply_to, omitted_reason "
+            "SELECT original_reply_to, effective_reply_to, omitted_reason, reply_to_auto "
             "FROM remote_reply_to_decisions WHERE host=? AND target=? AND idempotency_key=?",
             (host, target, idempotency_key),
         )
         if winner:
-            if winner[0]["original_reply_to"] != reply_to:
-                raise RemoteBridgeError(
-                    409,
-                    "idempotency_conflict",
-                    "idempotency_key was already used with a different reply_to",
-                )
-            return winner[0]["effective_reply_to"], winner[0]["omitted_reason"]
+            return _match_persisted(winner[0])
     return effective, omitted_reason
 
 
@@ -260,7 +264,8 @@ def send_remote_peer(client: BridgeClient, args: Namespace, address: LivePeerAdd
 
     from .send_outcome import SendRefused
 
-    if reply_to and not getattr(args, "reply_to", None):
+    auto_reply = not getattr(args, "reply_to", None)
+    if reply_to and auto_reply:
         try:
             qualified = LivePeerAddress.parse(reply_to)
         except ValueError:
@@ -279,6 +284,7 @@ def send_remote_peer(client: BridgeClient, args: Namespace, address: LivePeerAdd
         idempotency_key=getattr(args, "idempotency_key", None),
         timeout=peer_operation_timeout(20.0, wait=wait, wait_timeout=wait_timeout),
         qualified_peer=True,
+        **({"reply_to_auto": True} if auto_reply else {}),
     )
     if not result.get("message_id"):
         raise SendRefused(

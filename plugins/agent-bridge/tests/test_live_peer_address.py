@@ -804,6 +804,32 @@ def test_keyed_remote_retry_preserves_reply_to_decision_across_freshness_transit
         )
         assert eff is None
         assert reason == "local_reply_to_unverified"
+
+        # Transition 4 (automatic reply-to without --reply-to): fresh registration on
+        # first attempt supplies qualified reply-to; after registration becomes stale,
+        # unchanged keyed retry sends reply_to=None (reply_to_auto=True) and recovers
+        # the original message as an idempotent duplicate (zero HTTP 409).
+        source_app.state.worktree_discovery_cache = None
+        _register(source, "sender-auto", "host-a", project="project-a", worktree="wt-auto")
+        monkeypatch.setenv("COPILOT_AGENT_SESSION_ID", "sender-auto")
+        monkeypatch.setattr(cli, "_worktrees_get", lambda _: "/fixture/wt-auto")
+        args_auto = argparse.Namespace(
+            target="live:host-b:project-a:wt-b",
+            prompt="keyed auto fresh-to-stale",
+            idempotency_key="key-auto-fresh-to-stale",
+            no_wait=True,
+            json=True,
+        )
+        cli._cmd_send(args_auto)
+        auto_first = json.loads(capsys.readouterr().out)
+        source.execute_write(
+            "UPDATE live_sessions SET updated_at=? WHERE session_id=?",
+            (time.time() - 600, "sender-auto"),
+        )
+        cli._cmd_send(args_auto)
+        auto_retry = json.loads(capsys.readouterr().out)
+        assert auto_retry["message_id"] == auto_first["message_id"]
+        assert auto_retry["duplicate"] is True
     finally:
         source.close()
         hosting.close()

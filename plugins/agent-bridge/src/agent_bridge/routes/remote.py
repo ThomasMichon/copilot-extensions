@@ -102,6 +102,7 @@ class RemoteLiveMessageRequest(BaseModel):
     idempotency_key: str | None = Field(default=None, min_length=1, max_length=256)
     timeout: float = Field(default=20.0, ge=1.0, le=615.0)
     reply_to: str | None = Field(default=None, min_length=1, max_length=256)
+    reply_to_auto: bool = False
     wait: bool = False
     wait_timeout: float = Field(default=120.0, ge=0.0, le=600.0, allow_inf_nan=False)
 
@@ -359,6 +360,7 @@ async def remote_send_live_message(
             host=host,
             target=target,
             idempotency_key=body.idempotency_key,
+            reply_to_auto=body.reply_to_auto,
         )
     except RemoteBridgeError as exc:
         _raise(exc)
