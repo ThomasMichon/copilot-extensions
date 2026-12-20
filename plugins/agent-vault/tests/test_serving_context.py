@@ -2,6 +2,7 @@
 
 import asyncio
 from pathlib import Path
+import stat
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -54,31 +55,39 @@ def test_primary_refusal_does_not_replace_cache_or_use_replica(
     assert list(directory.iterdir()) == [primary]
 
 
-def test_updater_hands_off_to_task_without_spawning_in_s4u(
-    paths: Path, monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("predecessor_attested", [False, True])
+def test_headless_updater_requests_successor_while_predecessor_is_running(
+    paths: Path, monkeypatch: pytest.MonkeyPatch, predecessor_attested: bool,
 ) -> None:
     monkeypatch.setattr(config, "IS_WINDOWS", True)
     monkeypatch.setattr(service, "IS_WINDOWS", True)
     monkeypatch.setattr(serving_context, "_windows_interactive", lambda: False)
     monkeypatch.setattr(service_generation, "selected", lambda: True)
-    monkeypatch.setattr(service_generation, "same_generation", lambda status: True)
     monkeypatch.setattr(launch, "spawn_service", lambda *args: pytest.fail("spawned from updater"))
     monkeypatch.delenv(config.TASK_NAME_ENV, raising=False)
-    observed = iter([
-        {"accepting_work": True},  # An older resident does not prove custody.
-        {"accepting_work": True, "serving_context": {
+    health = {
+        "ok": True, "pid": 2, "generation_protocol": service_generation.PROTOCOL,
+        "accepting_work": True, "runtime_generation": service_generation.PROCESS_GENERATION,
+        "serving_context": {
             "state": "verified", "context": "windows-interactive", "primary_at_start": "readable",
-        }},
-    ])
-    monkeypatch.setattr(service_generation, "endpoint_health", lambda _: next(observed))
+        },
+    }
+    resident = dict(health, pid=1, runtime_generation=service_generation.PROCESS_GENERATION + "-older")
+    if not predecessor_attested:
+        resident.pop("serving_context")
+    monkeypatch.setattr(service_generation, "endpoint_health", lambda _: resident)
     invocations: list[list[str]] = []
 
     def run(argv: list[str], **_kwargs: object) -> SimpleNamespace:
+        nonlocal resident
         invocations.append(argv)
+        if argv[1] == "/Run":
+            resident = health
         return SimpleNamespace(
             returncode=0, stdout=b"<Task><Principals><Principal>"
             b"<LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel>"
-            b"</Principal></Principals></Task>",
+            b"</Principal></Principals><Settings><MultipleInstancesPolicy>Parallel"
+            b"</MultipleInstancesPolicy></Settings></Task>",
         )
 
     monkeypatch.setattr(subprocess, "run", run)
@@ -104,6 +113,41 @@ def test_stale_s4u_task_is_never_triggered(monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.setattr(subprocess, "run", run)
     with pytest.raises(serving_context.ServingContextError, match="no enabled, limited interactive"):
         launch.request_interactive_owner()
+
+
+def test_headless_start_refuses_a_task_that_would_ignore_its_successor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(config, "IS_WINDOWS", True)
+    monkeypatch.setattr(serving_context, "_windows_interactive", lambda: False)
+    monkeypatch.setattr(serving_context, "cache_enabled_state", lambda: True)
+
+    def run(argv: list[str], **_kwargs: object) -> SimpleNamespace:
+        assert argv[1] == "/Query"
+        return SimpleNamespace(
+            returncode=0, stdout=b"<Task><Principals><Principal>"
+            b"<LogonType>InteractiveToken</LogonType></Principal></Principals>"
+            b"<Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy></Settings></Task>",
+        )
+
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(serving_context.ServingContextError, match="cannot start a successor"):
+        launch.request_interactive_owner()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Unix filesystem and UID checks")
+def test_macos_socket_parent_permits_only_system_tmp_alias(monkeypatch: pytest.MonkeyPatch) -> None:
+    system_tmp = Path("/private/tmp")
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(Path, "resolve", lambda _path: system_tmp)
+    monkeypatch.setattr(
+        Path, "lstat",
+        lambda path: SimpleNamespace(st_uid=0, st_mode=stat.S_IFDIR | stat.S_ISVTX | 0o777)
+        if path == system_tmp else pytest.fail("checked the symbolic link instead of its target"),
+    )
+    serving_context._unix_directory(Path("/tmp"), "socket parent", 1000, shared_socket_parent=True)
+    with pytest.raises(serving_context.ServingContextError, match="socket parent"):
+        serving_context._unix_directory(Path("/other-tmp"), "socket parent", 1000, shared_socket_parent=True)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Unix filesystem and UID checks")

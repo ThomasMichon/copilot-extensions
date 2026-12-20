@@ -52,6 +52,7 @@ def _windows_shell() -> str:
         ("preserve", "linked-launcher", "update", "refused"),
         ("enabled", "missing", "install", "registered"),
         ("enabled", "owned", "update", "unchanged"),
+        ("enabled", "owned-serialized", "update", "updated"),
         ("enabled", "owned-s4u", "update", "registered"),
         ("enabled", "disabled", "update", "unchanged"),
         ("enabled", "missing", "schedule", "registered"),
@@ -137,16 +138,18 @@ def test_windows_scheduling_is_separate_from_service_and_state(
         "[pscustomobject]@{Execute=$Execute; Arguments=$Argument; WorkingDirectory=$WorkingDirectory} }\n"
         "function New-ScheduledTaskTrigger { param([switch]$AtLogOn,$User) [pscustomobject]@{Delay=''} }\n"
         "function New-ScheduledTaskSettingsSet { param([switch]$AllowStartIfOnBatteries,[switch]$DontStopIfGoingOnBatteries,"
-        "[switch]$StartWhenAvailable,$ExecutionTimeLimit,$MultipleInstances,$RestartCount,$RestartInterval) @{} }\n"
+        "[switch]$StartWhenAvailable,$ExecutionTimeLimit,$MultipleInstances,$RestartCount,$RestartInterval) "
+        "[pscustomobject]@{MultipleInstances=$MultipleInstances} }\n"
         "function New-ScheduledTaskPrincipal { param($UserId,$LogonType,$RunLevel) "
         "[pscustomobject]@{UserId=$UserId; LogonType=$LogonType; RunLevel=$RunLevel} }\n"
         "function Register-ScheduledTask { param($TaskName,$Action,$Trigger,$Settings,$Principal,$Description,[switch]$Force,$ErrorAction) "
-        "if ($Principal.LogonType -ne 'Interactive' -or $Principal.RunLevel -ne 'Limited') { throw 'unsafe Vault registration' }; "
+        "if ($Principal.LogonType -ne 'Interactive' -or $Principal.RunLevel -ne 'Limited' "
+        "-or $Settings.MultipleInstances -ne 'Parallel') { throw 'unsafe Vault registration' }; "
         "$script:registered++; $script:task=[pscustomobject]@{Actions=@($Action); Principal=$Principal; "
         "Triggers=@($Trigger); Settings=$Settings; State='Running'} }\n"
-        "function Set-ScheduledTask { param($TaskName,$Action,$ErrorAction)\n"
-        " if ($script:kind -notin @('legacy-owned','legacy-disabled','legacy-command-owned','legacy-command-disabled')) { throw 'unrelated registration must not be rewritten' }\n"
-        " $script:updated++; $script:task.Actions=@($Action) }\n"
+        "function Set-ScheduledTask { param($TaskName,$Action,$Settings,$ErrorAction)\n"
+        " if ($script:kind -notin @('legacy-owned','legacy-disabled','legacy-command-owned','legacy-command-disabled','owned-serialized')) { throw 'unrelated registration must not be rewritten' }\n"
+        " if ($Settings) { $script:task.Settings=$Settings }; $script:updated++; $script:task.Actions=@($Action) }\n"
         "function Unregister-ScheduledTask { param($TaskName,$Confirm,$ErrorAction)\n"
         " if ($script:kind -eq 'remove-fails') { throw 'access denied' }; $script:removed++; $script:task=$null }\n"
         "function Get-ScheduledTask { param($TaskName,$ErrorAction) $script:task }\n"
@@ -184,7 +187,8 @@ def test_windows_scheduling_is_separate_from_service_and_state(
         " $principal=New-ScheduledTaskPrincipal -UserId $env:USERNAME -RunLevel Limited "
         "-LogonType $(if ($script:kind -eq 'owned-s4u') {'S4U'} else {'Interactive'})\n"
         " $script:task=[pscustomobject]@{Actions=$actions; Principal=$principal; Triggers=@('retained');"
-        " Settings='retained'; State=$(if ($script:kind -like '*disabled') {'Disabled'} else {'Running'})}\n"
+        " Settings=[pscustomobject]@{MultipleInstances=$(if ($script:kind -eq 'owned-serialized') {'IgnoreNew'} else {'Parallel'})};"
+        " State=$(if ($script:kind -like '*disabled') {'Disabled'} else {'Running'})}\n"
         "}\n"
         "$before=if ($script:task) { $script:task | Select-Object State,Principal,Triggers,Settings } else {$null}\n"
         + _scheduling_functions()
@@ -219,6 +223,9 @@ def test_windows_scheduling_is_separate_from_service_and_state(
     if task == "owned-s4u":
         assert actual["before"]["Principal"]["LogonType"] == "S4U"
         assert actual["after"]["Principal"]["LogonType"] == "Interactive"
+    elif task == "owned-serialized":
+        assert actual["before"]["Settings"]["MultipleInstances"] == "IgnoreNew"
+        assert actual["after"]["Settings"]["MultipleInstances"] == "Parallel"
     elif actual["before"] is not None and expected != "removed":
         assert actual["after"] == actual["before"]
     if normal_service:

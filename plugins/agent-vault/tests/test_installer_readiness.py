@@ -1,17 +1,19 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
+from typing import BinaryIO, NoReturn
 
 import pytest
 
-from agent_vault import cli, rendezvous
+from agent_vault import cli, config, installer_readiness, rendezvous
 from agent_vault.config import ResolvedVault
 from agent_vault.installer_readiness import emit, evaluate
 from agent_vault.service import VaultService
 
 
 @pytest.fixture(autouse=True)
-def configured_runtime(monkeypatch):
+def configured_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
     """Existing service-readiness controls run after explicit runtime opt-in."""
     monkeypatch.setattr("agent_vault.configuration.runtime_enabled", lambda: True)
 
@@ -26,8 +28,17 @@ def _context(kpdb: str | None) -> ResolvedVault:
     )
 
 
-def test_healthy_unconfigured_runtime_is_configuration_empty(capsys):
-    result = evaluate(_context(None), {"ok": True, "cli": "locked"})
+def _healthy(backend: str = "locked") -> dict[str, object]:
+    return {
+        "ok": True, "cli": backend,
+        "serving_context": {
+            "state": "verified", "context": "windows-interactive", "primary_at_start": "readable",
+        },
+    }
+
+
+def test_healthy_unconfigured_runtime_is_configuration_empty(capsys: pytest.CaptureFixture[str]) -> None:
+    result = evaluate(_context(None), _healthy())
 
     assert result["state"] == "configuration-empty"
     assert "did not create or unlock vault state" in result["detail"]
@@ -35,22 +46,37 @@ def test_healthy_unconfigured_runtime_is_configuration_empty(capsys):
     assert json.loads(capsys.readouterr().out) == result
 
 
-def test_locked_configured_vault_remains_ready_without_unlock():
-    result = evaluate(_context("example.kdbx"), {"ok": True, "cli": "locked"})
+def test_locked_configured_vault_remains_ready_without_unlock() -> None:
+    result = evaluate(_context("example.kdbx"), _healthy())
 
     assert result["state"] == "ready"
     assert "unlock it explicitly" in result["detail"]
 
 
-def test_unlocked_configured_vault_is_ready():
-    result = evaluate(_context("example.kdbx"), {"ok": True, "cli": "unlocked"})
+def test_unlocked_configured_vault_is_ready() -> None:
+    result = evaluate(_context("example.kdbx"), _healthy("unlocked"))
 
     assert result["state"] == "ready"
     assert "currently unlocked" in result["detail"]
 
 
+@pytest.mark.parametrize(("evidence", "state"), [
+    ({}, "failed"),
+    ({"serving_context": {"state": "verified", "context": "unix-user"}}, "failed"),
+    ({"serving_context": _healthy()["serving_context"]}, "ready"),
+])
+def test_windows_readiness_requires_serving_owner_evidence(
+    monkeypatch: pytest.MonkeyPatch, evidence: dict[str, object], state: str,
+) -> None:
+    monkeypatch.setattr(installer_readiness, "IS_WINDOWS", True)
+    result = evaluate(_context("example.kdbx"), {"ok": True, "cli": "locked", **evidence})
+    assert result["state"] == state
+    if state == "failed":
+        assert "has not verified its interactive serving context" in result["detail"]
+
+
 @pytest.mark.parametrize("kpdb", (None, "example.kdbx"))
-def test_reachable_passive_generation_is_not_credential_ready(kpdb):
+def test_reachable_passive_generation_is_not_credential_ready(kpdb: str | None) -> None:
     result = evaluate(_context(kpdb), {
         "ok": True, "cli": "unlocked", "accepting_work": False,
     })
@@ -59,7 +85,7 @@ def test_reachable_passive_generation_is_not_credential_ready(kpdb):
     assert "separate outcomes" in result["detail"]
 
 
-def test_ping_reports_selected_vault_locked_when_another_is_unlocked():
+def test_ping_reports_selected_vault_locked_when_another_is_unlocked() -> None:
     service = VaultService()
     service.cli._cli_path = "keepassxc-cli"
     service.cli.set_password("other.kdbx", "secret")
@@ -69,15 +95,15 @@ def test_ping_reports_selected_vault_locked_when_another_is_unlocked():
     )
 
     assert response["cli"] == "locked"
-    assert response["unlocked_vaults"] == ["other.kdbx"]
+    assert response["unlocked_vaults"] == [str(Path("other.kdbx").resolve())]
 
 
-def test_corrupt_config_or_service_failure_is_failed():
+def test_corrupt_config_or_service_failure_is_failed() -> None:
     invalid = evaluate(None, None, ["config.json: malformed JSON"])
     unavailable = evaluate(_context("example.kdbx"), None)
     missing_cli = evaluate(
         _context("example.kdbx"),
-        {"ok": True, "cli": "not_found"},
+        _healthy("not_found"),
     )
 
     assert invalid["state"] == "failed"
@@ -86,8 +112,8 @@ def test_corrupt_config_or_service_failure_is_failed():
 
 
 def test_payload_command_only_pings_and_never_starts_or_unlocks(
-    monkeypatch, capsys
-):
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     monkeypatch.setattr(
         "agent_vault.config.resolve_context",
         lambda **_kwargs: _context("example.kdbx"),
@@ -95,7 +121,7 @@ def test_payload_command_only_pings_and_never_starts_or_unlocks(
     monkeypatch.setattr(
         cli,
         "send_command",
-        lambda request, **_kwargs: {"ok": True, "cli": "locked"}
+        lambda request, **_kwargs: _healthy()
         if request == {"action": "ping"}
         else None,
     )
@@ -119,8 +145,8 @@ def test_payload_command_only_pings_and_never_starts_or_unlocks(
 
 
 def test_payload_command_rejects_corrupt_config_without_contacting_service(
-    tmp_path, monkeypatch, capsys
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     path = tmp_path / "config.json"
     path.write_text("{", encoding="utf-8")
     monkeypatch.setenv("AGENT_VAULT_CONFIG", str(path))
@@ -139,8 +165,8 @@ def test_payload_command_rejects_corrupt_config_without_contacting_service(
 
 
 def test_payload_command_rejects_invalid_named_vault_shape(
-    tmp_path, monkeypatch, capsys
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     path = tmp_path / "config.json"
     path.write_text(
         '{"default_vault":"example","vaults":{"example":[]}}\n',
@@ -162,8 +188,8 @@ def test_payload_command_rejects_invalid_named_vault_shape(
 
 
 def test_payload_command_rejects_invalid_endpoint_and_port(
-    monkeypatch, capsys
-):
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     monkeypatch.setattr(
         "agent_vault.config.resolve_context",
         lambda **_kwargs: _context("example.kdbx"),
@@ -183,19 +209,21 @@ def test_payload_command_rejects_invalid_endpoint_and_port(
     assert "service probe failed" in result["detail"]
 
 
-def test_inactive_readiness_never_resolves_database_or_contacts_backend(monkeypatch, capsys):
+def test_inactive_readiness_never_resolves_database_or_contacts_backend(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     monkeypatch.setattr("agent_vault.configuration.runtime_enabled", lambda: False)
 
-    def forbidden(*args, **kwargs):
+    def forbidden(*args: object, **kwargs: object) -> NoReturn:
         pytest.fail("inactive readiness must not inspect a database or service")
 
-    monkeypatch.setattr(cli.config, "resolve_context", forbidden)
+    monkeypatch.setattr(config, "resolve_context", forbidden)
     monkeypatch.setattr(cli, "send_command", forbidden)
     assert cli.main(["installer-readiness"]) == 0
     assert json.loads(capsys.readouterr().out)["state"] == "configuration-empty"
 
 
-def test_strict_context_rejects_invalid_environment_port(monkeypatch):
+def test_strict_context_rejects_invalid_environment_port(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("AGENT_VAULT_PORT", "not-a-port")
 
     try:
@@ -208,7 +236,7 @@ def test_strict_context_rejects_invalid_environment_port(monkeypatch):
         raise AssertionError("strict resolution accepted an invalid port")
 
 
-def test_strict_context_treats_null_port_as_default(tmp_path, monkeypatch):
+def test_strict_context_treats_null_port_as_default(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     path = tmp_path / "config.json"
     path.write_text('{"port": null}\n', encoding="utf-8")
     monkeypatch.setenv("AGENT_VAULT_CONFIG", str(path))
@@ -239,8 +267,8 @@ def test_strict_context_treats_null_port_as_default(tmp_path, monkeypatch):
     ),
 )
 def test_strict_context_still_rejects_invalid_non_null_port(
-    port, tmp_path, monkeypatch
-):
+    port: object, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     path = tmp_path / "config.json"
     path.write_text(json.dumps({"port": port}), encoding="utf-8")
     monkeypatch.setenv("AGENT_VAULT_CONFIG", str(path))
@@ -256,8 +284,8 @@ def test_strict_context_still_rejects_invalid_non_null_port(
     ((1, 1), (65535, 65535), ("1", 1), ("19999", 19999), ("65535", 65535)),
 )
 def test_strict_context_accepts_integer_and_digit_string_ports(
-    configured, expected, tmp_path, monkeypatch
-):
+    configured: int | str, expected: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     path = tmp_path / "config.json"
     path.write_text(json.dumps({"port": configured}), encoding="utf-8")
     monkeypatch.setenv("AGENT_VAULT_CONFIG", str(path))
@@ -269,10 +297,10 @@ def test_strict_context_accepts_integer_and_digit_string_ports(
 
 @pytest.mark.parametrize("vaults", ("missing", None))
 def test_strict_context_rejects_default_vault_without_registry(
-    vaults, tmp_path, monkeypatch
-):
+    vaults: str | None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     path = tmp_path / "config.json"
-    data = {"default_vault": "example"}
+    data: dict[str, object] = {"default_vault": "example"}
     if vaults != "missing":
         data["vaults"] = vaults
     path.write_text(json.dumps(data), encoding="utf-8")
@@ -285,8 +313,8 @@ def test_strict_context_rejects_default_vault_without_registry(
 
 
 def test_readiness_allows_absent_endpoint_state_to_use_legacy_fallback(
-    tmp_path, monkeypatch, capsys
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     monkeypatch.setenv("AGENT_VAULT_RUN_DIR", str(tmp_path / "absent"))
     monkeypatch.setattr(
         "agent_vault.config.resolve_context",
@@ -296,10 +324,7 @@ def test_readiness_allows_absent_endpoint_state_to_use_legacy_fallback(
     monkeypatch.setattr(
         cli,
         "_send_tcp",
-        lambda request, _host, _port, _timeout: {
-            "ok": True,
-            "cli": "locked",
-        },
+        lambda request, _host, _port, _timeout: _healthy(),
     )
     monkeypatch.setattr(
         "agent_vault.extensions.get_registry",
@@ -318,8 +343,8 @@ def test_readiness_allows_absent_endpoint_state_to_use_legacy_fallback(
 
 
 def test_readiness_rejects_malformed_present_endpoint_before_legacy_fallback(
-    tmp_path, monkeypatch, capsys
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     run_dir = tmp_path / "run"
     run_dir.mkdir()
     (run_dir / "endpoint.json").write_text("{", encoding="utf-8")
@@ -337,8 +362,8 @@ def test_readiness_rejects_malformed_present_endpoint_before_legacy_fallback(
 
 
 def test_normal_endpoint_discovery_remains_tolerant_of_malformed_state(
-    tmp_path, monkeypatch
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     run_dir = tmp_path / "run"
     run_dir.mkdir()
     (run_dir / "endpoint.json").write_text("{", encoding="utf-8")
@@ -350,8 +375,8 @@ def test_normal_endpoint_discovery_remains_tolerant_of_malformed_state(
 
 @pytest.mark.parametrize("record", (None, [], False, 0, ""))
 def test_normal_endpoint_discovery_tolerates_wrong_top_level_shape(
-    record, tmp_path, monkeypatch
-):
+    record: object, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     run_dir = tmp_path / "run"
     run_dir.mkdir()
     (run_dir / "endpoint.json").write_text(json.dumps(record), encoding="utf-8")
@@ -361,7 +386,7 @@ def test_normal_endpoint_discovery_tolerates_wrong_top_level_shape(
     assert cli._discover_endpoint(_context("example.kdbx")) is None
 
 
-def test_normal_endpoint_discovery_tolerates_invalid_utf8(tmp_path, monkeypatch):
+def test_normal_endpoint_discovery_tolerates_invalid_utf8(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     run_dir = tmp_path / "run"
     run_dir.mkdir()
     (run_dir / "endpoint.json").write_bytes(b"\xff")
@@ -386,11 +411,11 @@ def test_normal_endpoint_discovery_tolerates_invalid_utf8(tmp_path, monkeypatch)
     ),
 )
 def test_normal_endpoint_discovery_tolerates_invalid_numeric_fields(
-    field, value, tmp_path, monkeypatch
-):
+    field: str, value: object, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     run_dir = tmp_path / "run"
     run_dir.mkdir()
-    record = {
+    record: dict[str, object] = {
         "schema": 1,
         "transport": "pipe",
         "endpoint": r"\\.\pipe\agent-vault",
@@ -408,7 +433,7 @@ def test_normal_endpoint_discovery_tolerates_invalid_numeric_fields(
     assert cli._discover_endpoint(_context("example.kdbx")) is None
 
 
-def test_normal_endpoint_discovery_accepts_valid_record(tmp_path, monkeypatch):
+def test_normal_endpoint_discovery_accepts_valid_record(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     run_dir = tmp_path / "run"
     run_dir.mkdir()
     record = {
@@ -434,8 +459,8 @@ def test_normal_endpoint_discovery_accepts_valid_record(tmp_path, monkeypatch):
 
 
 def test_strict_windows_endpoint_accepts_unsigned_32_bit_pid(
-    tmp_path, monkeypatch
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     run_dir = tmp_path / "windows-run"
     run_dir.mkdir()
     rendezvous.write_endpoint(
@@ -453,13 +478,13 @@ def test_strict_windows_endpoint_accepts_unsigned_32_bit_pid(
     assert endpoint.source == "windows"
 
 
-def test_pid_alive_rejects_values_outside_local_platform_range():
+def test_pid_alive_rejects_values_outside_local_platform_range() -> None:
     assert rendezvous.pid_alive(rendezvous._MAX_LOCAL_PID + 1) is False
 
 
 def test_normal_endpoint_discovery_ignores_malformed_alternates(
-    tmp_path, monkeypatch
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     run_dir = tmp_path / "run"
     run_dir.mkdir()
     (run_dir / "endpoint.json").write_text(
@@ -489,8 +514,8 @@ def test_normal_endpoint_discovery_ignores_malformed_alternates(
 
 
 def test_readiness_rejects_endpoint_file_shape_before_legacy_fallback(
-    tmp_path, monkeypatch, capsys
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     run_dir = tmp_path / "run"
     (run_dir / "endpoint.json").mkdir(parents=True)
     monkeypatch.setenv("AGENT_VAULT_RUN_DIR", str(run_dir))
@@ -507,8 +532,8 @@ def test_readiness_rejects_endpoint_file_shape_before_legacy_fallback(
 
 
 def test_readiness_rejects_unreadable_endpoint_before_legacy_fallback(
-    tmp_path, monkeypatch, capsys
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     run_dir = tmp_path / "run"
     run_dir.mkdir()
     endpoint = run_dir / "endpoint.json"
@@ -516,7 +541,7 @@ def test_readiness_rejects_unreadable_endpoint_before_legacy_fallback(
     monkeypatch.setenv("AGENT_VAULT_RUN_DIR", str(run_dir))
     original_open = rendezvous._open_endpoint
 
-    def fail_endpoint_read(path):
+    def fail_endpoint_read(path: Path) -> BinaryIO:
         if path == endpoint:
             raise PermissionError("denied")
         return original_open(path)
@@ -609,8 +634,8 @@ def test_readiness_rejects_unreadable_endpoint_before_legacy_fallback(
     ),
 )
 def test_readiness_rejects_wrong_shaped_endpoint_before_legacy_fallback(
-    record, tmp_path, monkeypatch, capsys
-):
+    record: object, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     run_dir = tmp_path / "run"
     run_dir.mkdir()
     (run_dir / "endpoint.json").write_text(
@@ -632,8 +657,8 @@ def test_readiness_rejects_wrong_shaped_endpoint_before_legacy_fallback(
 
 @pytest.mark.parametrize("schema", (True, 1.0, float("inf"), "1", None))
 def test_readiness_requires_exact_integer_endpoint_schema(
-    schema, tmp_path, monkeypatch, capsys
-):
+    schema: object, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     run_dir = tmp_path / "run"
     run_dir.mkdir()
     (run_dir / "endpoint.json").write_text(
@@ -666,8 +691,8 @@ def test_readiness_requires_exact_integer_endpoint_schema(
     (True, 1.0, float("inf"), -1, 0, rendezvous.MAX_PID + 1, 10**100),
 )
 def test_readiness_rejects_invalid_endpoint_pid(
-    pid, tmp_path, monkeypatch, capsys
-):
+    pid: object, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     run_dir = tmp_path / "run"
     run_dir.mkdir()
     (run_dir / "endpoint.json").write_text(

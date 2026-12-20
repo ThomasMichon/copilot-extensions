@@ -1589,7 +1589,7 @@ exit `$_exitCode
             -DontStopIfGoingOnBatteries `
             -StartWhenAvailable `
             -ExecutionTimeLimit ([TimeSpan]::Zero) `
-            -MultipleInstances IgnoreNew `
+            -MultipleInstances Parallel `
             -RestartCount 3 `
             -RestartInterval (New-TimeSpan -Minutes 1)
 
@@ -1603,11 +1603,12 @@ exit `$_exitCode
                 $principalCurrent = $existing.Principal -and
                     "$($existing.Principal.LogonType)" -eq $vaultLogonType -and
                     "$($existing.Principal.RunLevel)" -eq 'Limited'
+                $settingsCurrent = $existing.Settings -and "$($existing.Settings.MultipleInstances)" -eq 'Parallel'
                 $matchesDesired = $existingAction -and
                     $existingAction.Execute -eq $desiredTaskAction.Execute -and
                     $existingAction.Arguments -eq $desiredTaskAction.Arguments -and
                     $existingAction.WorkingDirectory -eq $desiredTaskAction.WorkingDirectory -and
-                    $principalCurrent
+                    $principalCurrent -and $settingsCurrent
                 if ($matchesDesired) {
                     Write-Ok "Scheduled task already correct ($TaskName) -- left registered as-is"
                 } elseif (-not $principalCurrent) {
@@ -1620,7 +1621,11 @@ exit `$_exitCode
                         throw 'Cannot update the AgentVault task to the interactive logon principal; existing registration was not started.'
                     }
                 } else {
-                    Set-ScheduledTask -TaskName $TaskName -Action $desiredTaskAction -ErrorAction Stop | Out-Null
+                    if ($settingsCurrent) {
+                        Set-ScheduledTask -TaskName $TaskName -Action $desiredTaskAction -ErrorAction Stop | Out-Null
+                    } else {
+                        Set-ScheduledTask -TaskName $TaskName -Action $desiredTaskAction -Settings $settings -ErrorAction Stop | Out-Null
+                    }
                     Write-Ok "Scheduled task updated ($TaskName, at logon, 15s delay)"
                 }
             }
@@ -1637,9 +1642,8 @@ exit `$_exitCode
     }
     if ($Action -eq 'schedule') { return }
 
-    # IgnoreNew may leave the predecessor's task running. The selected owner
-    # starts its successor independently and verifies its generation, not merely
-    # the continued health of whichever daemon still serves the old endpoint.
+    # The task may launch a successor alongside its predecessor. The generation
+    # and credential-work leases, not Task Scheduler, own serving exclusivity.
     if (Test-Path $LinkPython) {
         $prevEAP = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'

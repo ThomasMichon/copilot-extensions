@@ -70,8 +70,14 @@ def _windows_interactive() -> bool:
 def _unix_directory(path: Path, label: str, uid: int, *, shared_socket_parent: bool = False) -> None:
     try:
         path = Path(os.path.abspath(path))
-        if path.resolve() != path:
+        resolved = path.resolve()
+        system_tmp = (
+            shared_socket_parent and sys.platform == "darwin"
+            and path == Path("/tmp") and resolved == Path("/private/tmp")
+        )
+        if resolved != path and not system_tmp:
             raise ValueError
+        path = resolved
         while True:
             try:
                 info = path.lstat()
@@ -180,6 +186,11 @@ def use_interactive_task(error: ServingContextError) -> bool:
         raise ServingContextError(
             error.code, f"{error}; no enabled, limited interactive AgentVault task could be verified",
         ) from None
+    if definition.findtext("./{*}Settings/{*}MultipleInstancesPolicy") != "Parallel":
+        raise ServingContextError(
+            error.code, f"{error}; the AgentVault task cannot start a successor while its predecessor "
+            "is running. Update the managed task or start from the interactive desktop",
+        )
     try:
         result = subprocess.run(
             ["schtasks.exe", "/Run", "/TN", task], capture_output=True, timeout=10,
