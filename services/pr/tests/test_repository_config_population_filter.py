@@ -173,3 +173,29 @@ def test_population_filter_rejected_under_filtered_protocol(
     raw["repositories"][0]["population_filter"] = _bounded_ado_filter()
     with pytest.raises(ValueError, match="explicit unfiltered protocol selection"):
         RepositoryConfig.parse(raw, "test", root, filtered=True)
+
+
+def test_pulls_views_parses_standalone_and_with_residual_filter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("agent_pull_requests_service.repository_config.sys.platform", "linux")
+    root = _short_root(tmp_path)
+    raw = _base_config(root)
+    raw["repositories"][0]["pulls_views"] = ["customQuery2", "AssignedToMe"]
+    parsed = RepositoryConfig.parse(raw, "test", root)
+    assert parsed.observations[0].pulls_views == ("customQuery2", "AssignedToMe")
+    assert parsed.observations[0].population_filter is not None
+
+    # Residual publication filter (which would otherwise have an unbounded REST cover) is allowed with pulls_views.
+    raw["repositories"][0]["population_filter"] = {
+        "protocol": "agent-pull-requests.filters/v1",
+        "where": {"all": [{"repo": [ADO_REPO]}, {"publication": ["published"]}]},
+    }
+    parsed2 = RepositoryConfig.parse(raw, "test", root)
+    assert parsed2.observations[0].pulls_views == ("customQuery2", "AssignedToMe")
+
+    # Reject invalid / duplicate view IDs.
+    raw["repositories"][0]["pulls_views"] = ["customQuery2", "customQuery2"]
+    with pytest.raises(ValueError, match="invalid or duplicate pulls_views"):
+        RepositoryConfig.parse(raw, "test", root)
+

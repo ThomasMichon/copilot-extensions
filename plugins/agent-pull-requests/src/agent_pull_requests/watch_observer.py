@@ -66,6 +66,7 @@ class NativeObservationBinding:
     snapshot_batch: str | None = None
     inventory_query: str | None = None
     population_filter: object | None = None
+    pulls_views: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         ConsumerScope("observer", self.account, self.repo)
@@ -98,6 +99,17 @@ class NativeObservationBinding:
                 or self.repository_identity.endpoint not in ("https://github.com", "https://api.github.com")
             ):
                 raise ValueError("compact inventory requires the explicit GitHub.com binding")
+        if self.pulls_views:
+            from .population_inventory_observer import validate_pulls_views
+            if (
+                self.repository_identity is None
+                or self.repository_identity.provider != "azure-devops"
+                or self.snapshot_batch is not None
+                or self.inventory_query is not None
+                or self.population_filter is None
+            ):
+                raise ValueError("pulls_views requires an explicit Azure DevOps population binding")
+            validate_pulls_views(self.pulls_views)
         if self.population_filter is not None:
             from pr_filters import Expression
             from .population_inventory_observer import validate_population_filter
@@ -109,7 +121,11 @@ class NativeObservationBinding:
                 or not isinstance(self.population_filter, Expression)
             ):
                 raise ValueError("population_filter requires an explicit Azure DevOps Expression binding")
-            validate_population_filter(self.population_filter, self.repository_identity.repo)
+            validate_population_filter(
+                self.population_filter,
+                self.repository_identity.repo,
+                allow_unbounded_cover=bool(self.pulls_views),
+            )
         for argv in (self.prefix, self.credential_command):
             if argv is not None:
                 if (
@@ -118,6 +134,16 @@ class NativeObservationBinding:
                 ):
                     raise ValueError("native observation argv must be immutable")
                 command_path(argv[0])
+
+    @property
+    def filter_revision(self) -> str | None:
+        if self.population_filter is None:
+            return None
+        from pr_filters import Expression
+        from .population_inventory_observer import effective_filter_revision
+        return effective_filter_revision(
+            cast(Expression, self.population_filter), self.pulls_views,
+        )
 
 
 class ReplayObserver:
@@ -162,9 +188,9 @@ class ReplayObserver:
         self.bindings = MappingProxyType(selected)
         identities = tuple(b.repository_identity for b in bindings if b.repository_identity is not None)
         filtered_inventory_revisions = {
-            b.account: cast(str, getattr(b.population_filter, "revision"))
+            b.account: cast(str, b.filter_revision)
             for b in bindings
-            if b.repository_identity is not None and b.population_filter is not None
+            if b.repository_identity is not None and b.filter_revision is not None
         }
         self.repositories: FilteredProjection | RepositoryProjection | None
         if identities and store.repository_filtered:
@@ -376,7 +402,7 @@ class ReplayObserver:
                 inventories[binding.account] = {
                     "outcome": "unavailable", "numbers": [], "pages": 0,
                     "error": "provider_retry_after_cooldown",
-                    "filter_revision": getattr(binding.population_filter, "revision"),
+                    "filter_revision": binding.filter_revision,
                 }
                 continue
             try:
@@ -396,8 +422,8 @@ class ReplayObserver:
                     "outcome": "unavailable", "numbers": [], "pages": 0,
                     "error": "qualification_unavailable",
                 }
-                if binding.population_filter is not None:
-                    inv_err["filter_revision"] = getattr(binding.population_filter, "revision")
+                if binding.filter_revision is not None:
+                    inv_err["filter_revision"] = binding.filter_revision
                 inventories[binding.account] = inv_err
                 continue
             current = [target for target in waiting if (
@@ -437,8 +463,8 @@ class ReplayObserver:
                     "outcome": "unavailable", "numbers": [], "pages": 0,
                     "error": "inventory_unavailable",
                 }
-                if binding.population_filter is not None:
-                    inv_unavail["filter_revision"] = getattr(binding.population_filter, "revision")
+                if binding.filter_revision is not None:
+                    inv_unavail["filter_revision"] = binding.filter_revision
                 inventories[binding.account] = inv_unavail
         totals["unavailable"] += sum(
             scan["outcome"] == "unavailable" for scan in inventories.values()

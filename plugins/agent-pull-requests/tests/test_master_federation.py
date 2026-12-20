@@ -69,6 +69,7 @@ class _FakeRepositoryGatewayServer:
         self.redirect_next = False
         self.oversized_next = False
         self.slow_stream_next = False
+        self.refresh_hint_supported = False
         server_ref = self
 
         class _Handler(BaseHTTPRequestHandler):
@@ -155,21 +156,26 @@ class _FakeRepositoryGatewayServer:
                     )
                     return
                 if self.path == "/v1/repositories/sample-repo/capabilities":
-                    self._send_json(
-                        {
-                            "protocol": REPOSITORY_PROTOCOL,
+                    cap_doc: dict[str, Any] = {
+                        "protocol": REPOSITORY_PROTOCOL,
+                        "namespace": server_ref.namespace,
+                        "repository_key": server_ref.repo_key,
+                        "target": "sample-repo",
+                        "identity": {
                             "namespace": server_ref.namespace,
-                            "repository_key": server_ref.repo_key,
-                            "target": "sample-repo",
-                            "identity": {
-                                "namespace": server_ref.namespace,
-                                "provider": server_ref.identity_provider,
-                                "endpoint": server_ref.identity_endpoint,
-                                "account": "reviewer-a",
-                                "repo": server_ref.identity_repo,
-                            },
+                            "provider": server_ref.identity_provider,
+                            "endpoint": server_ref.identity_endpoint,
+                            "account": "reviewer-a",
+                            "repo": server_ref.identity_repo,
+                        },
+                    }
+                    if server_ref.refresh_hint_supported:
+                        cap_doc["refresh_hint"] = {
+                            "protocol": "agent-pull-requests.refresh-hint/v1",
+                            "supported": True,
+                            "max_pending": 128,
                         }
-                    )
+                    self._send_json(cap_doc)
                     return
                 if self.path == "/v1/repositories/added-repo/capabilities":
                     self._send_json(
@@ -208,6 +214,21 @@ class _FakeRepositoryGatewayServer:
                 assert body.get("protocol") == REPOSITORY_PROTOCOL
                 assert body.get("namespace") == server_ref.namespace
                 req = body.get("request") or {}
+                if self.path.endswith("/refresh-hint"):
+                    self._send_json(
+                        {
+                            "protocol": REPOSITORY_PROTOCOL,
+                            "namespace": server_ref.namespace,
+                            "repository_key": server_ref.repo_key,
+                            "target": "sample-repo",
+                            "result": {
+                                "accepted": True,
+                                "number": req.get("number"),
+                            },
+                        },
+                        status=202,
+                    )
+                    return
                 if self.path == "/v1/repositories/sample-repo/query":
                     num = req.get("number", 42)
                     pulls = []
@@ -1143,3 +1164,168 @@ def test_governed_ensure_refuses_incumbent_when_state_root_master_config_differs
     )
     with pytest.raises(PermissionError, match="different master configuration"):
         watch_entry.ensure(inv)  # type: ignore[arg-type]
+
+
+def test_federated_azure_devops_spaced_repo_urls_binding_and_post_write_refresh_hint(
+    tmp_path: Path,
+) -> None:
+    from agent_pull_requests.dynamic_subscriptions import DynamicSubscriptionStore
+    from agent_pull_requests.master_cli import _master_binding_matches
+    from agent_pull_requests.repo_config import ResolvedRepoConfig
+    from agent_pull_requests.standalone_subscriptions import notify_master_refresh_hint
+
+    server = _FakeRepositoryGatewayServer()
+    server.identity_provider = "azure-devops"
+    server.identity_endpoint = "https://contoso.visualstudio.com"
+    server.identity_repo = "My Project/My.Repo"
+    server.refresh_hint_supported = True
+    try:
+        cfg_path = _write_config(
+            tmp_path / "master.json",
+            {
+                "schema": SCHEMA,
+                "version": 1,
+                "url": server.url,
+                "targets": {"My Project/My.Repo": "sample-repo"},
+            },
+        )
+        client = MasterClient(
+            discover_master_config(explicit=cfg_path),  # type: ignore[arg-type]
+            clock=lambda: float(server.now),
+        )
+        # Spaced ADO Project/repo succeeds through list_repositories, capabilities, and fetch_pr.
+        listed = client.list_repositories()
+        assert listed["repositories"][0]["identity"]["repo"] == "My Project/My.Repo"
+        snap, status = client.fetch_pr(
+            "My Project/My.Repo", 42, expected_provider="azure-devops",
+        )
+        assert snap.provider == "azure-devops"
+        assert status["url"] == (
+            "https://contoso.visualstudio.com/My%20Project/_git/My.Repo/pullrequest/42"
+        )
+
+        # Equivalent ADO endpoints (dev.azure.com/<org> vs <org>.visualstudio.com) match cleanly.
+        assert _master_binding_matches(
+            client,
+            "My Project/My.Repo",
+            "azure-devops",
+            "https://dev.azure.com/contoso",
+        ) is True
+        assert _master_binding_matches(
+            client,
+            "My Project/My.Repo",
+            "azure-devops",
+            "https://dev.azure.com/otherorg",
+        ) is False
+
+        # DynamicSubscriptionStore accepts spaced ADO Project/repo and persists/reloads cleanly.
+        sub_store = DynamicSubscriptionStore(state_root=tmp_path / "subs", persist=True)
+        ensured = sub_store.ensure(
+            scope="pr",
+            repo="My Project/My.Repo",
+            protocol="azure-devops",
+            perspective="reviewer",
+            number=42,
+            api_base="https://contoso.visualstudio.com",
+        )
+        assert ensured["subscription"]["repo"] == "My Project/My.Repo"
+        reloaded = DynamicSubscriptionStore(state_root=tmp_path / "subs", persist=True)
+        assert len(reloaded.list_subscriptions(repo="My Project/My.Repo")) == 1
+
+        # Best-effort post-write refresh-hint hits /v1/repositories/sample-repo/refresh-hint.
+        ado_cfg = ResolvedRepoConfig(
+            repo="My Project/My.Repo",
+            protocol="azure-devops",
+            api_base="https://dev.azure.com/contoso",
+            perspective="reviewer",
+            binding_concrete=True,
+        )
+        server.requests.clear()
+        assert notify_master_refresh_hint(
+            "My Project/My.Repo", 42, config=ado_cfg, master_client=client,
+        ) is True
+        assert any(
+            m == "POST" and p == "/v1/repositories/sample-repo/refresh-hint"
+            for m, p, _ in server.requests
+        )
+
+        # When master does not advertise refresh-hint, helper returns False without raising.
+        server.refresh_hint_supported = False
+        client_no_hint = MasterClient(
+            discover_master_config(explicit=cfg_path),  # type: ignore[arg-type]
+            clock=lambda: float(server.now),
+        )
+        assert notify_master_refresh_hint(
+            "My Project/My.Repo", 42, config=ado_cfg, master_client=client_no_hint,
+        ) is False
+
+        # Stale explicit mapping pointing to a different repo must fail closed (never hint wrong repo).
+        stale_cfg_path = _write_config(
+            tmp_path / "stale-master.json",
+            {
+                "schema": SCHEMA,
+                "version": 1,
+                "url": server.url,
+                "targets": {"My Project/Other.Repo": "sample-repo"},
+            },
+        )
+        stale_client = MasterClient(
+            discover_master_config(explicit=stale_cfg_path),  # type: ignore[arg-type]
+            clock=lambda: float(server.now),
+        )
+        assert _master_binding_matches(
+            stale_client, "My Project/Other.Repo", "azure-devops", "https://contoso.visualstudio.com",
+        ) is False
+
+        # Strict ADO alias equivalence rejects non-default ports and multi-label subdomains.
+        assert _master_binding_matches(
+            client, "My Project/My.Repo", "azure-devops", "https://dev.azure.com:8443/contoso",
+        ) is False
+
+        # Standalone repo_config and federated subscription wire validators accept spaced ADO repos
+        # and reject spaced slugs for GitHub.
+        from agent_pull_requests.dynamic_subscriptions_federation import (
+            validate_ensure_request,
+            validate_list_request,
+            validate_observe_request,
+            validate_retire_request,
+        )
+        from agent_pull_requests.repo_config import resolve_repo_config
+
+        resolved_ado = resolve_repo_config(
+            repo="My Project/My.Repo",
+            protocol="azure-devops",
+            api_base="https://contoso.visualstudio.com",
+            cwd=tmp_path,
+            home=tmp_path,
+        )
+        assert resolved_ado.repo == "My Project/My.Repo"
+        with pytest.raises(ValueError, match="invalid repository slug"):
+            resolve_repo_config(
+                repo="My Project/My.Repo",
+                protocol="github",
+                cwd=tmp_path,
+                home=tmp_path,
+            )
+        assert validate_ensure_request({
+            "scope": "pr", "repo": "My Project/My.Repo",
+            "protocol": "azure-devops", "number": 42,
+        })["repo"] == "My Project/My.Repo"
+        assert validate_retire_request({
+            "repo": "My Project/My.Repo", "protocol": "azure-devops", "number": 42,
+        })["repo"] == "My Project/My.Repo"
+        assert validate_list_request({
+            "repo": "My Project/My.Repo", "protocol": "azure-devops",
+        })["repo"] == "My Project/My.Repo"
+        assert validate_observe_request({
+            "repo": "My Project/My.Repo", "protocol": "azure-devops",
+            "number": 42, "snapshot": {"pr_state": "open", "merged": False},
+        })["repo"] == "My Project/My.Repo"
+        with pytest.raises(ValueError, match="invalid repository slug"):
+            validate_ensure_request({
+                "scope": "pr", "repo": "My Project/My.Repo",
+                "protocol": "github", "number": 42,
+            })
+    finally:
+        server.close()
+

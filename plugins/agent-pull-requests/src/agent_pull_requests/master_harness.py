@@ -16,6 +16,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from .repository_contract import validate_repo_slug
+
 _TARGET_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
@@ -73,8 +75,7 @@ def validate_targets(raw: object) -> dict[str, str]:
     normalized: dict[str, str] = {}
     for repo, target in raw.items():
         if (
-            not isinstance(repo, str)
-            or not _REPO_RE.fullmatch(repo)
+            not validate_repo_slug(repo, allow_ado_spaces=True)
             or not isinstance(target, str)
             or not _TARGET_RE.fullmatch(target)
         ):
@@ -269,7 +270,10 @@ def parse_harnesses(
             if not isinstance(repos_raw, list) or len(repos_raw) > 128:
                 raise ValueError(f"harness {hid!r} repos must be a list of owner/repo slugs")
             for item in repos_raw:
-                if not isinstance(item, str) or not repo_re.fullmatch(item):
+                if not isinstance(item, str) or (
+                    not repo_re.fullmatch(item)
+                    and not validate_repo_slug(item, allow_ado_spaces=True)
+                ):
                     raise ValueError(f"invalid repo slug {item!r} in harness {hid!r}")
                 repos_list.append(item)
         ca_raw = body.get("ca_file")
