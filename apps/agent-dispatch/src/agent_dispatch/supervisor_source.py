@@ -483,13 +483,14 @@ def configure_admission(daemon: Any, args: Any, guard: Any, clients: Any) -> Can
     from zdd.diagnostics import process_start_time
     from .client_authority import supervisor_authority_target
     from .config import load_config
-    from .install_paths import install_dir
+    from .install_paths import install_dir, scrub_legacy_bootstrap_environment
     from .source_start import _path_name, config_identity, require_selected_source
     from .supervise_cli import _client, _write_supervisor_cycle_start
 
     root = _path_name(require_selected_source())
     if args is not None and getattr(daemon, "_master_profile", None) is None:
         _adopt_declared_primary(daemon, args, root)
+    scrub_legacy_bootstrap_environment(daemon, root, logger=log)
     if getattr(args, "no_declared", False):
         daemon.declared_source = lambda: read_legacy_declarations(enabled=args.legacy_env)
 

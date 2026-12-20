@@ -264,6 +264,7 @@ _SECRET_OVERLAY_KEYS = frozenset({"AGENT_DISPATCH_TOKEN"})
 COORDINATOR_CONFIG_IDENTITY_ENV = "_AGENT_DISPATCH_COORDINATOR_CONFIG_IDENTITY"
 SUPERVISOR_PRE_OVERLAY_ENV = "_AGENT_DISPATCH_SUPERVISOR_PRE_OVERLAY"
 SUPERVISOR_PROFILE_SOURCE_ENV = "_AGENT_DISPATCH_SUPERVISOR_PROFILE_SOURCE"
+SUPERVISOR_ISOLATED_ENV = "_AGENT_DISPATCH_SUPERVISOR_ISOLATED"
 
 
 def _del_env_key(env: dict[str, str], key: str) -> None:
@@ -310,7 +311,85 @@ def clean_supervisor_base(env: Mapping[str, str] | None = None) -> dict[str, str
     _del_env_key(cleaned, SUPERVISOR_PRE_OVERLAY_ENV)
     _del_env_key(cleaned, SUPERVISOR_PROFILE_SOURCE_ENV)
     _del_env_key(cleaned, COORDINATOR_CONFIG_IDENTITY_ENV)
+    _del_env_key(cleaned, SUPERVISOR_ISOLATED_ENV)
     return cleaned
+
+
+def scrub_leaked_coordinator_env(
+    env: dict[str, str],
+    root: Path,
+    *,
+    profile_values: Mapping[str, str] | None = None,
+) -> list[str]:
+    """Strip coordinator-only service.env keys inherited from a pre-isolation incumbent."""
+    if _get_env_key(env, SUPERVISOR_ISOLATED_ENV) == "1":
+        return []
+    removed: list[str] = []
+    env_file = root / "service.env"
+    if env_file.is_file():
+        from .registrar_discovery import _parse_env_file
+
+        raw_service = _parse_env_file(env_file, strict=True)
+        expanded = coordinator_service_environment(dict(env), root, strict=True)
+        preserved = {
+            *(k.upper() for k in _COORDINATOR_SHARED_KEYS),
+            *(k.upper() for k in (profile_values or ())),
+            INSTALL_DIR_ENV.upper(),
+            "AGENT_DISPATCH_REGISTRAR_DIR",
+            "COPILOT_EXTENSIONS_CONTEXT",
+            "AGENT_DISPATCH_ROUTING_DIR",
+        }
+        for key in raw_service:
+            if key.upper() in preserved:
+                continue
+            current = _get_env_key(env, key)
+            leaked = _get_env_key(expanded, key)
+            if current is not None and current == leaked:
+                _del_env_key(env, key)
+                removed.append(key)
+    _set_env_key(env, SUPERVISOR_ISOLATED_ENV, "1")
+    return removed
+
+
+def scrub_legacy_bootstrap_environment(
+    daemon: Any, root: Path, *, logger: Any = None,
+) -> list[str]:
+    """Drop coordinator-only service.env vars leaked by a pre-isolation incumbent."""
+    from .registrar_discovery import _parse_env_file
+
+    if _get_env_key(os.environ, SUPERVISOR_ISOLATED_ENV) == "1":
+        return []
+    master_profile = getattr(daemon, "_master_profile", None)
+    profile_values: Mapping[str, str] | None = None
+    try:
+        if master_profile is not None:
+            if getattr(master_profile, "profile_values", None) is not None:
+                profile_values = master_profile.profile_values
+            elif master_profile.path.is_file():
+                profile_values = _parse_env_file(master_profile.path, strict=True)
+        elif (root / "supervisor.env").is_file():
+            profile_values = _parse_env_file(root / "supervisor.env", strict=True)
+        env_copy = dict(os.environ)
+        removed = scrub_leaked_coordinator_env(env_copy, root, profile_values=profile_values)
+        for key in removed:
+            for existing in [name for name in list(os.environ) if name.upper() == key.upper()]:
+                os.environ.pop(existing, None)
+        os.environ[SUPERVISOR_ISOLATED_ENV] = "1"
+        if hasattr(daemon, "pool_publication_enabled"):
+            daemon.pool_publication_enabled = (
+                (_get_env_key(os.environ, "AGENT_DISPATCH_POOL_PUBLICATION") or "").strip().lower()
+                in {"1", "true", "yes", "on"}
+            )
+        if removed and logger is not None:
+            logger.info(
+                "Scrubbed legacy leaked coordinator service.env key(s) at supervisor bootstrap: %s",
+                ", ".join(sorted(removed)),
+            )
+        return removed
+    except (OSError, ValueError, RuntimeError):
+        if logger is not None:
+            logger.warning("Could not scrub legacy leaked coordinator env at supervisor bootstrap", exc_info=True)
+        return []
 
 
 @contextmanager
@@ -370,6 +449,7 @@ def capture_supervisor_environment(
         _set_env_key(effective, SUPERVISOR_PROFILE_SOURCE_ENV, profile_name)
     if pre_overlay:
         _set_env_key(effective, SUPERVISOR_PRE_OVERLAY_ENV, json.dumps(pre_overlay, sort_keys=True))
+    _set_env_key(effective, SUPERVISOR_ISOLATED_ENV, "1")
     if coordinator_identity:
         _set_env_key(effective, COORDINATOR_CONFIG_IDENTITY_ENV, coordinator_identity)
     return _validate_captured_root_pins(original, effective, root, source_name=profile_name)
@@ -442,7 +522,12 @@ def successor_supervisor_environment(
     base: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
     """Refresh coordinator pins, config identity, and profile values for a successor."""
-    clean_base = clean_supervisor_base(base)
+    source_env = os.environ if base is None else base
+    already_isolated = _get_env_key(source_env, SUPERVISOR_ISOLATED_ENV) == "1"
+    clean_base = clean_supervisor_base(source_env)
+    if not already_isolated:
+        scrub_leaked_coordinator_env(clean_base, root, profile_values=profile_values)
+        _del_env_key(clean_base, SUPERVISOR_ISOLATED_ENV)
     service_env = coordinator_service_environment(clean_base, root, strict=True)
     service_env = _validate_captured_root_pins(
         clean_base, service_env, root, source_name="service.env",
