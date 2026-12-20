@@ -78,8 +78,11 @@ read-only GitHub API that an actual executable PR CI run on the exact open PR
 head SHA and base ref/SHA passed all three jobs (caching completed metadata-run
 classifications, paginating run history, waiting boundedly within its 15-minute
 timeout if one is in flight, and failing closed if prior CI failed, is missing,
-or head/base moved). Rerunning a metadata-only workflow (`run_attempt > 1`)
-falls back to full executable CI (including after `dev` advances). Base-branch
+or head/base moved). Rerunning all jobs on a metadata-only workflow
+falls back to full executable CI (including after `dev` advances). A
+failed-job-only retry that retains both skipped jobs still verifies the
+exact head and base against executable CI; it does not run those jobs.
+Use an all-jobs rerun if that evidence is missing. Base-branch
 retarget edits, fork PRs, and missing or unrecognized `changes` payloads fail
 closed and run full CI.
 GitHub can retain the unevaluated name expression for an already skipped job;

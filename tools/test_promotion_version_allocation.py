@@ -665,11 +665,6 @@ def test_native_index_five_project_release_closure_uses_library_changefile(repo:
         canonical.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source / canonical.relative_to(repo), canonical)
     plugin = repo / "plugins/native-index"
-    shutil.copytree(
-        source / "plugins/agent-index/libs/dropin-registry",
-        plugin / "libs/dropin-registry",
-        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
-    )
     (plugin / "plugin.json").write_text(json.dumps({
         "name": "native-index", "version": "0.10.76-dev1",
     }), encoding="utf-8")
