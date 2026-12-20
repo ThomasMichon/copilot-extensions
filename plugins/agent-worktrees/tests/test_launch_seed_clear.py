@@ -231,21 +231,36 @@ def test_launch_seed_clear_refuses_concurrent_replacement_over_real_daemon_and_l
     finally:
         server.close()
 
-    # Guarded clear must never dial an older live daemon that lacks launch_seed_clear.
+    # Guarded clear must never dial an older live daemon that lacks launch_seed_clear,
+    # even when it advertises only unrelated tracking verbs or omits the verb list.
     monkeypatch.setattr(state, "clear", real_clear)
-    legacy_monitor = {
-        "tracking_write_endpoint": "127.0.0.1:49152",
-        "tracking_write_token": "fixture-token",
-        "tracking_write_verbs": ["launch_seed_remove"],
-        "tracking_write_verb_versions": {"launch_seed_remove": 5},
-    }
-    monkeypatch.setattr(locks, "read_lock", lambda *a: legacy_monitor)
     monkeypatch.setattr(
         tracking_write, "_send_tracking_write_request",
         lambda *a, **k: pytest.fail("launch_seed_clear reached an incompatible legacy daemon"),
     )
-    with pytest.raises(ValueError, match="launch_seed_clear requires verb version 1"):
-        state.clear(path, require_handoff=True)
+    legacy_monitors: tuple[dict[str, Any], ...] = (
+        {
+            "tracking_write_endpoint": "127.0.0.1:49152",
+            "tracking_write_token": "fixture-token",
+            "tracking_write_verbs": ["launch_seed_remove"],
+            "tracking_write_verb_versions": {"launch_seed_remove": 5},
+        },
+        {
+            "tracking_write_endpoint": "127.0.0.1:49152",
+            "tracking_write_token": "fixture-token",
+            "tracking_write_verbs": ["update_status"],
+        },
+        {
+            "tracking_write_endpoint": "127.0.0.1:49152",
+            "tracking_write_token": "fixture-token",
+        },
+    )
+    for legacy_monitor in legacy_monitors:
+        def _read_legacy(*_a: Any, m: dict[str, Any] = legacy_monitor) -> dict[str, Any]:
+            return m
+        monkeypatch.setattr(locks, "read_lock", _read_legacy)
+        with pytest.raises(ValueError, match="launch_seed_clear requires verb version 1"):
+            state.clear(path, require_handoff=True)
 
 
 def test_unseeded_embody_completion_skips_claim_while_new_launch_holds_admission(

@@ -11,7 +11,7 @@ import uuid
 from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator, Literal, cast
+from typing import Any, Iterator, Literal
 
 from . import launch_admission, locks, status_monitor_runtime, tracking, tracking_write
 from . import terminal_pair_progress
@@ -392,7 +392,8 @@ def _dispatch(verb: str, args: dict[str, Any], *, min_version: int = 4) -> dict[
                 return None
             raise ValueError("launch_seed_remove requires verb version 5; existing monitor is incompatible")
         if (verb == "launch_seed_clear"
-                and tracking_write.endpoint_from_rendezvous(data, verb="launch_seed_remove", min_version=1)
+                and isinstance(data, dict)
+                and bool(data.get("tracking_write_endpoint"))
                 and not tracking_write.endpoint_from_rendezvous(data, verb=verb, min_version=1)):
             if not _is_live_incompatible(data):
                 return None
