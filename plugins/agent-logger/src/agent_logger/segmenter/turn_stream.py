@@ -136,60 +136,99 @@ def _extract_usage_record(evt_type: str, data: dict[str, Any]) -> dict[str, Any]
     }
 
 
+_USAGE_SUM_FIELDS = (
+    "input_tokens",
+    "output_tokens",
+    "cache_read_tokens",
+    "cache_write_tokens",
+    "reasoning_tokens",
+    "api_ms",
+    "nano_aiu",
+)
+
+_MAX_INFLIGHT_TOOL_STARTS = 4096
+
+
 def _empty_usage_bucket() -> dict[str, Any]:
     return {
         "api_calls": 0,
-        "input_tokens": 0,
-        "output_tokens": 0,
-        "cache_read_tokens": 0,
-        "cache_write_tokens": 0,
-        "reasoning_tokens": 0,
-        "api_ms": None,
-        "nano_aiu": None,
+        **{f: None for f in _USAGE_SUM_FIELDS},
+        "measured_calls": {f: 0 for f in _USAGE_SUM_FIELDS},
+        "conflicts": 0,
     }
 
 
 def _add_to_usage_bucket(bucket: dict[str, Any], rec: dict[str, Any]) -> None:
     bucket["api_calls"] += 1
-    for field in (
-        "input_tokens",
-        "output_tokens",
-        "cache_read_tokens",
-        "cache_write_tokens",
-        "reasoning_tokens",
-    ):
+    bucket["conflicts"] += rec.get("_conflicts", 0)
+    measured = bucket["measured_calls"]
+    for field in _USAGE_SUM_FIELDS:
         val = rec.get(field)
         if val is not None:
-            bucket[field] += val
-    api_ms = rec.get("api_ms")
-    if api_ms is not None:
-        bucket["api_ms"] = (bucket["api_ms"] or 0) + api_ms
-    nano_aiu = rec.get("nano_aiu")
-    if nano_aiu is not None:
-        bucket["nano_aiu"] = (bucket["nano_aiu"] or 0) + nano_aiu
+            bucket[field] = (bucket[field] or 0) + val
+            measured[field] += 1
 
 
-def _new_turn_usage() -> dict[str, Any]:
-    bucket = _empty_usage_bucket()
-    bucket["models"] = []
-    bucket["by_model"] = {}
-    return bucket
+def _merge_usage_bucket(dest: dict[str, Any], src: dict[str, Any]) -> None:
+    dest["api_calls"] += src.get("api_calls", 0)
+    dest["conflicts"] += src.get("conflicts", 0)
+    src_measured = src.get("measured_calls") or {}
+    dest_measured = dest["measured_calls"]
+    for field in _USAGE_SUM_FIELDS:
+        val = src.get(field)
+        if val is not None:
+            dest[field] = (dest[field] or 0) + val
+        mcount = src_measured.get(field)
+        if mcount is not None:
+            dest_measured[field] += mcount
+        elif val is not None:
+            dest_measured[field] += src.get("api_calls", 1)
 
 
-def _attach_usage(turn: dict[str, Any], rec: dict[str, Any]) -> None:
-    usage = turn.get("usage")
-    if usage is None:
-        usage = _new_turn_usage()
-        turn["usage"] = usage
-    _add_to_usage_bucket(usage, rec)
-    model = rec.get("model")
-    if model:
-        if model not in usage["models"]:
-            usage["models"].append(model)
-        by_model = usage["by_model"]
-        if model not in by_model:
-            by_model[model] = _empty_usage_bucket()
-        _add_to_usage_bucket(by_model[model], rec)
+def _merge_call_observation(existing: dict[str, Any], incoming: dict[str, Any]) -> None:
+    """Merge complementary observations for the same ``apiCallId``, counting conflicts."""
+    for key in ("model", "parent_tool_call_id", "agent_id", *_USAGE_SUM_FIELDS):
+        new_val = incoming.get(key)
+        if new_val is None:
+            continue
+        old_val = existing.get(key)
+        if old_val is None:
+            existing[key] = new_val
+        elif old_val != new_val:
+            existing["_conflicts"] = existing.get("_conflicts", 0) + 1
+
+
+def _record_call_observation(
+    calls: list[dict[str, Any]],
+    by_id: dict[str, dict[str, Any]],
+    rec: dict[str, Any],
+) -> None:
+    api_call_id = rec.get("api_call_id")
+    if api_call_id and api_call_id in by_id:
+        _merge_call_observation(by_id[api_call_id], rec)
+        return
+    entry = dict(rec)
+    calls.append(entry)
+    if api_call_id:
+        by_id[api_call_id] = entry
+
+
+def _build_usage_from_calls(calls: list[dict[str, Any]]) -> dict[str, Any] | None:
+    if not calls:
+        return None
+    usage = _empty_usage_bucket()
+    models: list[str] = []
+    by_model: dict[str, dict[str, Any]] = {}
+    for rec in calls:
+        _add_to_usage_bucket(usage, rec)
+        model = rec.get("model")
+        if model:
+            if model not in models:
+                models.append(model)
+            _add_to_usage_bucket(by_model.setdefault(model, _empty_usage_bucket()), rec)
+    usage["models"] = models
+    usage["by_model"] = by_model
+    return usage
 
 
 def _extract_tool_duration_ms(
@@ -419,7 +458,11 @@ class TurnStream:
         analysis = self.profile == "analysis"
         current_turn: dict[str, Any] | None = None
         tool_starts: dict[str, str] = {}
-        turn_seen_api_calls: set[str] = set()
+        pre_usage_calls: list[dict[str, Any]] = []
+        pre_usage_by_id: dict[str, dict[str, Any]] = {}
+        turn_usage_calls: list[dict[str, Any]] = []
+        turn_usage_by_id: dict[str, dict[str, Any]] = {}
+        completion_seq = 0
         last_fail_tool: str | None = None
         fail_streak = 0
 
@@ -473,15 +516,19 @@ class TurnStream:
             elif evt_type == "user.message":
                 # A new turn starts; the previous one can no longer change.
                 if current_turn is not None:
+                    if analysis:
+                        current_turn["usage"] = _build_usage_from_calls(turn_usage_calls)
                     yield current_turn
-                turn_seen_api_calls.clear()
+                turn_usage_calls.clear()
+                turn_usage_by_id.clear()
                 content = data.get("content", "")
                 content = strip_system_tags(content)
                 current_turn = self._new_turn(redact(content), timestamp)
 
             elif evt_type == "assistant.turn_start":
                 if current_turn is None:
-                    turn_seen_api_calls.clear()
+                    turn_usage_calls.clear()
+                    turn_usage_by_id.clear()
                     current_turn = self._new_turn("", timestamp)
 
             elif evt_type == "assistant.message":
@@ -507,8 +554,10 @@ class TurnStream:
                         continue
                     args = tr.get("arguments", {})
                     tool_call_id = tr.get("toolCallId", "")
-                    # Summarize args — keep small ones, truncate large
+                    # Summarize args — keep small ones, truncate large; redact in analysis mode
                     args_summary = _summarize_tool_args(tool_name, args)
+                    if analysis:
+                        args_summary = redact(args_summary)
                     tc: dict[str, Any] = {
                         "id": tool_call_id,
                         "tool": tool_name,
@@ -523,6 +572,8 @@ class TurnStream:
             elif analysis and evt_type == "tool.execution_start":
                 call_id = data.get("toolCallId", "")
                 if isinstance(call_id, str) and call_id and timestamp:
+                    if call_id not in tool_starts and len(tool_starts) >= _MAX_INFLIGHT_TOOL_STARTS:
+                        tool_starts.pop(next(iter(tool_starts)))
                     tool_starts[call_id] = timestamp
 
             elif evt_type == "tool.execution_complete":
@@ -545,6 +596,8 @@ class TurnStream:
                             max_tool_output,
                         )
                         if analysis:
+                            completion_seq += 1
+                            tc["completion_seq"] = completion_seq
                             tc["duration_ms"] = _extract_tool_duration_ms(
                                 data, start_ts, timestamp,
                             )
@@ -570,25 +623,10 @@ class TurnStream:
             elif analysis and evt_type in ("session.usage_record", "assistant.usage"):
                 rec = _extract_usage_record(evt_type, data)
                 if rec is not None:
-                    api_call_id = rec.get("api_call_id")
-                    if api_call_id and api_call_id in turn_seen_api_calls:
-                        continue
-                    if api_call_id:
-                        turn_seen_api_calls.add(api_call_id)
                     if current_turn is not None:
-                        _attach_usage(current_turn, rec)
+                        _record_call_observation(turn_usage_calls, turn_usage_by_id, rec)
                     else:
-                        if self.pre_turn_usage is None:
-                            self.pre_turn_usage = _new_turn_usage()
-                        _add_to_usage_bucket(self.pre_turn_usage, rec)
-                        model = rec.get("model")
-                        if model:
-                            if model not in self.pre_turn_usage["models"]:
-                                self.pre_turn_usage["models"].append(model)
-                            by_model = self.pre_turn_usage["by_model"]
-                            if model not in by_model:
-                                by_model[model] = _empty_usage_bucket()
-                            _add_to_usage_bucket(by_model[model], rec)
+                        _record_call_observation(pre_usage_calls, pre_usage_by_id, rec)
 
             elif analysis and evt_type in _SUBAGENT_EVENT_TYPES:
                 entry = _extract_subagent_event(evt_type, data, timestamp)
@@ -604,8 +642,22 @@ class TurnStream:
                 else:
                     self.pre_turn_markers.append(marker)
 
+        if analysis and pre_usage_calls:
+            self.pre_turn_usage = _build_usage_from_calls(pre_usage_calls)
         if current_turn is not None:
+            if analysis:
+                current_turn["usage"] = _build_usage_from_calls(turn_usage_calls)
             yield current_turn
+
+    def analysis_meta(self) -> dict[str, Any]:
+        """Return pre-turn analysis metadata and timestamp bounds collected during iteration."""
+        return {
+            "pre_turn_markers": list(self.pre_turn_markers),
+            "pre_turn_subagents": list(self.pre_turn_subagents),
+            "pre_turn_usage": self.pre_turn_usage,
+            "first_timestamp": self.first_timestamp,
+            "last_timestamp": self.last_timestamp,
+        }
 
 
 def parse_events(
@@ -618,19 +670,19 @@ def parse_events(
 ) -> dict[str, Any]:
     """Parse events.jsonl into structured sections.
 
-    Returns a dict with keys:
-        session_start  — dict of session metadata
-        turns          — list of turn dicts (user msg, assistant msgs, tools)
-
-    This materializes every turn; prefer iterating a :class:`TurnStream`
-    directly when the turns can be consumed one at a time.
+    Returns a dict with keys ``session_start`` and ``turns`` (and
+    ``analysis_meta`` when ``profile="analysis"`` so downstream renderers retain
+    pre-turn markers, usage, and timestamp bounds).
     """
     stream = TurnStream(session_dir, cutoff, max_tool_output, since=since, profile=profile)
     turns = list(stream)
-    return {
+    result: dict[str, Any] = {
         "session_start": stream.session_start,
         "turns": turns,
     }
+    if profile == "analysis":
+        result["analysis_meta"] = stream.analysis_meta()
+    return result
 
 
 def _summarize_tool_args(tool_name: str, args: dict[str, Any]) -> str:

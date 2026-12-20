@@ -449,7 +449,12 @@ def _write_index(session_persist_dir: Path, session_id: str) -> Path:
             if ":" in line and not line.startswith(" "):
                 k, v = line.split(":", 1)
                 meta[k.strip()] = v.strip().strip('"')
-        is_full = sub.name == "full"
+        manifest_full = meta.get("is_full_session")
+        is_full = (
+            manifest_full == "true"
+            if manifest_full in ("true", "false")
+            else sub.name == "full"
+        )
         entries.append({
             "dir": sub.name,
             "since": meta.get("since", ""),

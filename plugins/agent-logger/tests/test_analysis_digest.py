@@ -526,7 +526,9 @@ def test_unknown_usage_and_duration_remain_none_not_zero(tmp_path: Path) -> None
     assert summary["api_ms"] is None
     assert summary["nano_aiu"] is None
     assert summary["tool_duration_ms"] is None
-    assert summary["cache_read_tokens"] == 0
+    assert summary["cache_read_tokens"] is None
+    assert summary["measured_calls"]["cache_read_tokens"] == 0
+    assert summary["measured_calls"]["input_tokens"] == 1
     assert res.analytics["tools"]["view"]["total_duration_ms"] is None
 
 
@@ -711,9 +713,20 @@ def test_collate_cli_and_nas_analysis_profile_do_not_clobber_log(
     assert 'profile: "analysis"' in (analysis_dir / "manifest.yaml").read_text(encoding="utf-8")
     assert "profile:" not in (log_dir / "manifest.yaml").read_text(encoding="utf-8")
 
+    # index.yaml reads is_full_session from manifest (full--analysis is true; windowed is false).
+    _, win_dir = collate.write_to_nas(
+        session_dir, "sid-analysis", "box", nas, None, 200, 80_000,
+        backfill=False, since=_ts("00:01:30"), profile="analysis",
+    )
+    index_by_dir = {e["dir"]: e for e in collate._read_index(nas / "box" / "sid-analysis")}
+    assert index_by_dir["full"]["is_full_session"] is True
+    assert index_by_dir["full--analysis"]["is_full_session"] is True
+    assert index_by_dir[win_dir.name]["is_full_session"] is False
 
-def test_secret_redaction_in_analysis_error_and_sidecar(tmp_path: Path) -> None:
+
+def test_secret_redaction_in_analysis_args_error_and_sidecar(tmp_path: Path) -> None:
     fake_tok = "ghp_" + "A" * 36
+    fake_pw = "supersecret99"
     events = [
         {"type": "user.message", "timestamp": _ts("00:01:00"), "data": {"content": "run"}},
         {
@@ -721,7 +734,11 @@ def test_secret_redaction_in_analysis_error_and_sidecar(tmp_path: Path) -> None:
             "timestamp": _ts("00:01:01"),
             "data": {
                 "toolRequests": [
-                    {"name": "powershell", "toolCallId": "c1", "arguments": {"command": "echo ok"}},
+                    {
+                        "name": "powershell",
+                        "toolCallId": "c1",
+                        "arguments": {"command": f"curl -H {fake_tok} --data password={fake_pw}"},
+                    },
                 ],
             },
         },
@@ -739,5 +756,146 @@ def test_secret_redaction_in_analysis_error_and_sidecar(tmp_path: Path) -> None:
     session_dir = _write_session(tmp_path / "sess", events)
     out = tmp_path / "out"
     digest.build_session_digest(session_dir, out, profile="analysis")
-    assert fake_tok not in (out / "00-analytics.json").read_text(encoding="utf-8")
-    assert fake_tok not in (out / "01-turns.md").read_text(encoding="utf-8")
+    sidecar_text = (out / "00-analytics.json").read_text(encoding="utf-8")
+    turns_text = (out / "01-turns.md").read_text(encoding="utf-8")
+    assert fake_tok not in sidecar_text and fake_pw not in sidecar_text
+    assert fake_tok not in turns_text and fake_pw not in turns_text
+
+
+def test_parallel_tool_completion_order_matches_markdown_and_sidecar(tmp_path: Path) -> None:
+    # Requested as [edit1, view, edit2], completed as [view(ok), edit1(fail), edit2(fail)]
+    events = [
+        {"type": "user.message", "timestamp": _ts("00:01:00"), "data": {"content": "parallel"}},
+        {
+            "type": "assistant.message",
+            "timestamp": _ts("00:01:01"),
+            "data": {
+                "toolRequests": [
+                    {"name": "edit", "toolCallId": "e1", "arguments": {"path": "/a.py", "old_str": "a"}},
+                    {"name": "view", "toolCallId": "v1", "arguments": {"path": "/b.py"}},
+                    {"name": "edit", "toolCallId": "e2", "arguments": {"path": "/a.py", "old_str": "b"}},
+                ],
+            },
+        },
+        {"type": "tool.execution_complete", "timestamp": _ts("00:01:02"), "data": {"toolCallId": "v1", "success": True, "result": "ok"}},
+        {"type": "tool.execution_complete", "timestamp": _ts("00:01:03"), "data": {"toolCallId": "e1", "success": False, "result": "err1"}},
+        {"type": "tool.execution_complete", "timestamp": _ts("00:01:04"), "data": {"toolCallId": "e2", "success": False, "result": "err2"}},
+    ]
+    session_dir = _write_session(tmp_path / "sess", events)
+    out = tmp_path / "out"
+    res = digest.build_session_digest(session_dir, out, profile="analysis")
+    assert res.analytics is not None
+    assert "[RETRY-STREAK x2]" in (out / "01-turns.md").read_text(encoding="utf-8")
+    assert res.analytics["retry_streaks"] == [
+        {"tool": "edit", "length": 2, "start_turn": 1, "end_turn": 1, "recovered": False, "tool_call_ids": ["e1", "e2"]}
+    ]
+
+
+@pytest.mark.parametrize("order", ["legacy_first", "modern_first"])
+def test_complementary_usage_merging_and_conflicts(tmp_path: Path, order: str) -> None:
+    ev_legacy = {
+        "type": "assistant.usage", "timestamp": _ts("00:01:02"),
+        "data": {"apiCallId": "call-1", "model": "m-a", "inputTokens": 500, "outputTokens": 50},
+    }
+    ev_modern = {
+        "type": "session.usage_record", "timestamp": _ts("00:01:03"),
+        "data": {"usage": {"apiCallId": "call-1", "duration": 900, "copilotUsage": {"totalNanoAiu": 123456}}},
+    }
+    ev_conflict = {
+        "type": "assistant.usage", "timestamp": _ts("00:01:04"),
+        "data": {"apiCallId": "call-1", "inputTokens": 999},
+    }
+    pair = [ev_legacy, ev_modern] if order == "legacy_first" else [ev_modern, ev_legacy]
+    events = [
+        {"type": "user.message", "timestamp": _ts("00:01:00"), "data": {"content": "go"}},
+        *pair,
+        ev_conflict,
+    ]
+    session_dir = _write_session(tmp_path / "sess", events)
+    res = digest.build_session_digest(session_dir, tmp_path / "out", profile="analysis")
+    assert res.analytics is not None
+    s = res.analytics["summary"]
+    assert s["api_calls"] == 1
+    assert s["models"] == ["m-a"]
+    assert s["input_tokens"] == 500
+    assert s["output_tokens"] == 50
+    assert s["api_ms"] == 900
+    assert s["nano_aiu"] == 123456
+    assert s["usage_conflicts"] == 1
+
+
+def test_partial_usage_coverage_labeled_in_json_and_markdown(tmp_path: Path) -> None:
+    events = [
+        {"type": "user.message", "timestamp": _ts("00:01:00"), "data": {"content": "t1"}},
+        {
+            "type": "session.usage_record", "timestamp": _ts("00:01:01"),
+            "data": {"usage": {"apiCallId": "c1", "model": "m1", "inputTokens": 200, "outputTokens": 40, "cacheReadTokens": 100, "duration": 500, "copilotUsage": {"totalNanoAiu": 150}}},
+        },
+        {
+            "type": "assistant.usage", "timestamp": _ts("00:01:02"),
+            "data": {"apiCallId": "c2", "model": "m1", "inputTokens": 300},
+        },
+    ]
+    session_dir = _write_session(tmp_path / "sess", events)
+    out = tmp_path / "out"
+    res = digest.build_session_digest(session_dir, out, profile="analysis")
+    assert res.analytics is not None
+    s = res.analytics["summary"]
+    assert s["api_calls"] == 2
+    assert s["measured_calls"]["input_tokens"] == 2
+    assert s["measured_calls"]["output_tokens"] == 1
+    assert s["measured_calls"]["api_ms"] == 1
+    assert s["measured_calls"]["nano_aiu"] == 1
+    assert s["cache_hit_ratio"] is None  # cache_read only measured on 1/2 calls
+    turns_md = (out / "01-turns.md").read_text(encoding="utf-8")
+    ctx_md = (out / "00-context.md").read_text(encoding="utf-8")
+    assert "nano_aiu=150 (partial 1/2)" in turns_md
+    assert "api_ms=500 (partial 1/2)" in turns_md
+    assert "(partial 1/2)" in ctx_md
+
+
+def test_compaction_completed_and_pending_counts(tmp_path: Path) -> None:
+    events = [
+        {"type": "user.message", "timestamp": _ts("00:01:00"), "data": {"content": "t1"}},
+        {"type": "session.compaction_start", "timestamp": _ts("00:01:01"), "data": {"compactionAttemptId": "a1"}},
+        {"type": "session.compaction_complete", "timestamp": _ts("00:01:02"), "data": {"compactionAttemptId": "a1", "success": True}},
+        {"type": "session.compaction_start", "timestamp": _ts("00:01:05"), "data": {"compactionAttemptId": "a2"}},
+    ]
+    session_dir = _write_session(tmp_path / "sess", events)
+    res = digest.build_session_digest(session_dir, tmp_path / "out", profile="analysis")
+    assert res.analytics is not None
+    s = res.analytics["summary"]
+    assert (s["compactions"], s["compactions_completed"], s["compactions_pending"]) == (2, 1, 1)
+
+
+def test_bounded_analytics_retention_and_parse_events_analysis_meta(tmp_path: Path) -> None:
+    events = _rich_events() + [
+        {"type": "user.message", "timestamp": _ts("00:03:00"), "data": {"content": "t3"}},
+        {"type": "user.message", "timestamp": _ts("00:04:00"), "data": {"content": "t4"}},
+    ]
+    session_dir = _write_session(tmp_path / "sess", events)
+
+    # Bounded detail retention keeps exact summary counts and reports omitted items.
+    res = digest.build_session_digest(
+        session_dir, tmp_path / "bounded", profile="analysis", max_analytics_items=2,
+    )
+    assert res.analytics is not None
+    assert res.analytics["summary"]["turns"] == 4
+    assert len(res.analytics["turns"]) == 2
+    assert res.analytics["truncation"]["truncated"] is True
+    assert res.analytics["truncation"]["omitted"]["turns"] == 2
+    assert res.analytics["truncation"]["omitted"]["failed_tools"] == 2
+
+    # parse_events(profile="analysis") -> write_segments preserves pre-turn turn=0 markers and wall_ms.
+    parsed = collate.parse_events(session_dir, None, 200, profile="analysis")
+    assert "analysis_meta" in parsed
+    out_from_parsed = tmp_path / "from_parsed"
+    digest.write_segments(
+        digest.read_workspace(session_dir), parsed["session_start"], [], parsed["turns"], [],
+        None, out_from_parsed, 80_000, 200, profile="analysis", meta_source=parsed,
+    )
+    sidecar = json.loads((out_from_parsed / "00-analytics.json").read_text(encoding="utf-8"))
+    assert sidecar["summary"]["instruction_updates"] == 1
+    assert sidecar["instruction_updates"][0]["turn"] == 0
+    assert sidecar["summary"]["wall_ms"] == 240_000  # 00:00:00 -> 00:04:00
+
