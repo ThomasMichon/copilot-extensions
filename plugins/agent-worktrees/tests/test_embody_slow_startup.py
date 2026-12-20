@@ -17,6 +17,7 @@ from agent_worktrees import (
     embody_receipt,
     locks,
     output,
+    reclaim,
     session_liveness,
     sessions,
     sessions_pane_retire,
@@ -57,10 +58,13 @@ def test_healthy_exact_pane_startup_past_deadline_is_nonfatal_and_preserves_trut
             "status": "live",
             "session_name": sess,
             "pane_id": pane,
+            "window_pane": "1.0",
             "pane_pid": 4242,
             "pane_start_time": "133800000000000000",
             "pane_current_command": "copilot",
+            "active_pids": [4243],
             "process_alive": True,
+            "launch_active": True,
         },
     )
 
@@ -108,14 +112,16 @@ def test_healthy_exact_pane_startup_past_deadline_is_nonfatal_and_preserves_trut
     assert result["seed_reason"] == "native-startup-pending"
     assert "error" not in result
     assert "do not create another process" in result["note"].lower()
-    # Exact read-only psmux and native status hints included.
-    assert result["diagnostic_command"] == "psmux capture-pane -p -t wt-example -S -15"
+    # Exact read-only psmux (session:window.pane) and native status hints included.
+    assert result["diagnostic_command"] == "psmux capture-pane -p -t wt-example:1.0 -S -15"
     assert result["inspect_commands"] == [
-        "psmux capture-pane -p -t wt-example -S -15",
+        "psmux capture-pane -p -t wt-example:1.0 -S -15",
         "agent-worktrees head-session --worktree-id example --json",
     ]
     assert result["pane_observation"]["status"] == "live"
+    assert result["pane_observation"]["window_pane"] == "1.0"
     assert result["pane_observation"]["pane_pid"] == 4242
+    assert result["pane_observation"]["launch_active"] is True
     # Periodic progress was emitted to stderr (never stdout) during the 45s wait.
     assert "[embody] waiting for native session registration on wt-example (%1)" in streams.err
 
@@ -178,14 +184,17 @@ def test_real_early_exit_is_still_fatal_even_if_pane_probe_stubbed(
     assert result["session_verified"] is False
 
 
-@pytest.mark.parametrize("pane_status", ["ambiguous", "absent", "dead", "exited", "unavailable"])
+@pytest.mark.parametrize(
+    "pane_status",
+    ["ambiguous", "absent", "dead", "exited", "wrapper-idle", "unavailable"],
+)
 def test_ambiguous_dead_or_unrelated_pane_stays_fatal_timeout_with_diagnostic_hint(
     tmp_path: Path,
     capfd: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
     pane_status: str,
 ) -> None:
-    """Ambiguous, dead, exited, absent, or unavailable panes never report startup-in-progress."""
+    """Ambiguous, dead, exited, wrapper-idle, absent, or unavailable panes stay timeout."""
     _setup_clock(monkeypatch)
     log = tmp_path / "activity.jsonl"
     monkeypatch.setattr(cfg, "tracking_dir", lambda: tmp_path)
@@ -199,7 +208,9 @@ def test_ambiguous_dead_or_unrelated_pane_stays_fatal_timeout_with_diagnostic_hi
             "status": pane_status,
             "session_name": sess,
             "pane_id": pane,
-            "process_alive": False,
+            "window_pane": "0.1" if pane_status == "wrapper-idle" else None,
+            "process_alive": pane_status == "wrapper-idle",
+            "launch_active": False,
         },
     )
 
@@ -222,32 +233,151 @@ def test_ambiguous_dead_or_unrelated_pane_stays_fatal_timeout_with_diagnostic_hi
     assert result["startup_in_progress"] is False
     assert result["session_verified"] is False
     assert result["pane_observation"]["status"] == pane_status
-    assert result["diagnostic_command"] == "psmux capture-pane -p -t wt-example -S -15"
+    expected_target = "wt-example:0.1" if pane_status == "wrapper-idle" else "wt-example"
+    assert result["diagnostic_command"] == f"psmux capture-pane -p -t {expected_target} -S -15"
     assert "do not create another process" in result["error"]
 
 
-@pytest.mark.parametrize(
-    ("stdout", "start_time", "expected_status", "expected_alive"),
-    [
-        ("wt-example|%1|4242|0|copilot\nwt-other|%1|9999|0|copilot\n", "12345", "live", True),
-        (
-            "wt-example|%1|4242|0|copilot\nwt-example|%1|4243|0|copilot\n",
-            "12345",
-            "ambiguous",
-            False,
+def test_zero_exit_in_activity_log_rejects_startup_in_progress(
+    tmp_path: Path, capfd: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Correlated code-0 pane_exited rejects startup-in-progress even if wrapper lingers."""
+    _setup_clock(monkeypatch)
+    log = tmp_path / "activity.jsonl"
+    monkeypatch.setattr(cfg, "tracking_dir", lambda: tmp_path)
+    monkeypatch.setattr(activity, "log_path", lambda: log)
+    monkeypatch.setattr(tracking, "load_record", lambda _p: _record(None))
+    monkeypatch.setattr(sessions_pane_retire, "_mux_bin", lambda _m=None: "psmux")
+    monkeypatch.setattr(
+        embody_receipt,
+        "observe_starting_pane",
+        lambda sess, pane, **_kw: {
+            "status": "live",
+            "session_name": sess,
+            "pane_id": pane,
+            "window_pane": "0.0",
+            "pane_pid": 4242,
+            "process_alive": True,
+            "launch_active": True,
+        },
+    )
+
+    def operation(target: dict[str, Any]) -> int:
+        env = embody_receipt.launch_environment(target, {})
+        activity.log_event(
+            "pane_exited",
+            worktree_id="example",
+            source="launcher",
+            launch_id=env["WORKTREE_LAUNCH_ID"],
+            exit_code="0",
+        )
+        output._json_output({
+            "ok": True,
+            "created": True,
+            "resumed": False,
+            "worktree_id": "example",
+            "session": "wt-example",
+            "new_pane": "%1",
+        })
+        return 0
+
+    rc = embody_receipt.run(argparse.Namespace(wait_session_timeout=1.0), operation)
+    result = json.loads(capfd.readouterr().out)
+    assert rc == 3
+    assert result["ok"] is False
+    assert result["state"] == "launch-failed"
+    assert result["session_wait"] == "exited"
+    assert result["exit_code"] == 0
+    assert result["startup_in_progress"] is False
+    assert result["session_verified"] is False
+
+
+def test_missing_exit_log_with_idle_wrapper_rejects_startup_in_progress(
+    tmp_path: Path, capfd: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Missing exit log with only an idle wrapper (no launched child) returns timeout."""
+    _setup_clock(monkeypatch)
+    missing_log = tmp_path / "does-not-exist.jsonl"
+    monkeypatch.setattr(cfg, "tracking_dir", lambda: tmp_path)
+    monkeypatch.setattr(activity, "log_path", lambda: missing_log)
+    monkeypatch.setattr(tracking, "load_record", lambda _p: _record(None))
+    monkeypatch.setattr(sessions_pane_retire, "_mux_bin", lambda _m=None: "psmux")
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda argv, **_kw: subprocess.CompletedProcess(
+            argv, 0, "wt-example|%1|0.0|4242|0|pwsh\n", "",
         ),
-        ("wt-other|%1|9999|0|copilot\nwt-example|%2|4242|0|copilot\n", "12345", "absent", False),
-        ("wt-example|%1|4242|1|copilot\n", "12345", "dead", False),
-        ("wt-example|%1|4242|0|copilot\n", None, "exited", False),
-        ("wt-example|%1|not-a-pid|0|copilot\n", "12345", "unknown", False),
+    )
+    monkeypatch.setattr(locks, "process_start_time", lambda _pid: "12345")
+    monkeypatch.setattr(sessions, "_is_copilot_process", lambda _pid: False)
+    # Only the wrapper + conhost.exe console helper exist (launched child already exited).
+    monkeypatch.setattr(
+        reclaim,
+        "build_process_table",
+        lambda: {
+            4242: {"ppid": 100, "name": "pwsh.exe"},
+            4243: {"ppid": 4242, "name": "conhost.exe"},
+        },
+    )
+    monkeypatch.setattr(sessions, "_windows_process_start_time", lambda pid: pid * 10)
+
+    def operation(_target: dict[str, Any]) -> int:
+        output._json_output({
+            "ok": True,
+            "created": True,
+            "resumed": False,
+            "worktree_id": "example",
+            "session": "wt-example",
+            "new_pane": "%1",
+        })
+        return 0
+
+    rc = embody_receipt.run(argparse.Namespace(wait_session_timeout=1.0), operation)
+    result = json.loads(capfd.readouterr().out)
+    assert rc == 3
+    assert result["ok"] is False
+    assert result["session_wait"] == "timeout"
+    assert result["startup_in_progress"] is False
+    assert result["pane_observation"]["status"] == "wrapper-idle"
+    assert result["pane_observation"]["launch_active"] is False
+
+
+@pytest.mark.parametrize(
+    (
+        "stdout", "start_time", "active_pids",
+        "expected_status", "expected_alive", "expected_active",
+    ),
+    [
+        (
+            "wt-example|%1|1.0|4242|0|copilot\nwt-other|%1|0.0|9999|0|copilot\n",
+            "12345", [4243], "live", True, True,
+        ),
+        (
+            "wt-example|%1|0.0|4242|0|pwsh\n",
+            "12345", [], "wrapper-idle", True, False,
+        ),
+        (
+            "wt-example|%1|0.0|4242|0|copilot\nwt-example|%1|1.0|4243|0|copilot\n",
+            "12345", [4242], "ambiguous", False, False,
+        ),
+        (
+            "wt-other|%1|0.0|9999|0|copilot\nwt-example|%2|0.1|4242|0|copilot\n",
+            "12345", [4242], "absent", False, False,
+        ),
+        ("wt-example|%1|0.0|4242|1|copilot\n", "12345", [4242], "dead", False, False),
+        ("wt-example|%1|0.0|4242|0|copilot\n", None, [4242], "exited", False, False),
+        ("wt-example|%1|0.0|not-a-pid|0|copilot\n", "12345", [4242], "unknown", False, False),
     ],
 )
 def test_observe_starting_pane_parses_mux_output_strictly(
     monkeypatch: pytest.MonkeyPatch,
     stdout: str,
     start_time: str | None,
+    active_pids: list[int],
     expected_status: str,
     expected_alive: bool,
+    expected_active: bool,
 ) -> None:
     monkeypatch.setattr(
         subprocess,
@@ -255,22 +385,34 @@ def test_observe_starting_pane_parses_mux_output_strictly(
         lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, stdout, ""),
     )
     monkeypatch.setattr(locks, "process_start_time", lambda _pid: start_time)
+    monkeypatch.setattr(embody_receipt, "_active_launch_pids", lambda _pid: active_pids)
 
     obs = embody_receipt.observe_starting_pane("wt-example", "%1", mux="psmux")
     assert obs["status"] == expected_status
     assert obs["process_alive"] is expected_alive
+    assert obs["launch_active"] is expected_active
 
 
-def test_build_diagnostic_hints_supports_psmux_and_tmux() -> None:
-    payload = {"worktree_id": "abc-1234", "session": "wt-abc-1234"}
-    win_hints = embody_receipt.build_diagnostic_hints(payload, mux="psmux")
-    assert win_hints["diagnostic_command"] == "psmux capture-pane -p -t wt-abc-1234 -S -15"
+def test_build_diagnostic_hints_targets_exact_non_active_launched_pane() -> None:
+    payload = {"worktree_id": "abc-1234", "session": "wt-abc-1234", "new_pane": "%4"}
+    pane_obs = {"session_name": "wt-abc-1234", "pane_id": "%4", "window_pane": "2.1"}
+
+    win_hints = embody_receipt.build_diagnostic_hints(
+        payload, pane_observation=pane_obs, mux="psmux",
+    )
+    assert win_hints["diagnostic_command"] == "psmux capture-pane -p -t wt-abc-1234:2.1 -S -15"
     assert win_hints["inspect_commands"] == [
-        "psmux capture-pane -p -t wt-abc-1234 -S -15",
+        "psmux capture-pane -p -t wt-abc-1234:2.1 -S -15",
         "agent-worktrees head-session --worktree-id abc-1234 --json",
     ]
-    posix_hints = embody_receipt.build_diagnostic_hints(payload, mux="tmux")
-    assert posix_hints["diagnostic_command"] == "tmux capture-pane -p -t =wt-abc-1234 -S -15"
+    posix_hints = embody_receipt.build_diagnostic_hints(
+        payload, pane_observation=pane_obs, mux="tmux",
+    )
+    assert posix_hints["diagnostic_command"] == "tmux capture-pane -p -t =wt-abc-1234:2.1 -S -15"
     assert posix_hints["inspect_commands"][1] == (
         "agent-worktrees head-session --worktree-id abc-1234 --json"
     )
+
+    # Without pane_observation coordinates, falls back cleanly to session target.
+    fallback = embody_receipt.build_diagnostic_hints(payload, mux="psmux")
+    assert fallback["diagnostic_command"] == "psmux capture-pane -p -t wt-abc-1234 -S -15"

@@ -23,6 +23,7 @@ from . import (
     locks,
     mux_session_options,
     output,
+    reclaim,
     session_liveness,
     sessions,
     sessions_pane_retire,
@@ -34,6 +35,8 @@ _LAUNCH_LOG_TAIL_BYTES = 64 * 1024
 
 _BINDING_RETRY_SECONDS = 2.0
 _PROGRESS_INTERVAL_SECONDS = 15.0
+_WINDOW_PANE_RE = re.compile(r"^[0-9]+\.[0-9]+$")
+_CONSOLE_HELPER_NAMES = frozenset({"conhost.exe", "openconsole.exe"})
 DEFAULT_WINDOWS_WAIT_SESSION_SECONDS = 90.0
 DEFAULT_POSIX_WAIT_SESSION_SECONDS = 30.0
 
@@ -119,7 +122,7 @@ def _observe(result: dict[str, Any], bindings: dict[Any, Any]) -> dict[str, Any]
         return observation
 
 
-def _launch_exit(worktree: str, launch_id: str) -> int | None:
+def _launch_exit(worktree: str, launch_id: str, *, include_zero: bool = False) -> int | None:
     try:
         with activity.log_path().open("rb") as stream:
             end = stream.seek(0, os.SEEK_END)
@@ -148,9 +151,52 @@ def _launch_exit(worktree: str, launch_id: str) -> int | None:
     raw = exits[0]
     if isinstance(raw, str) and re.fullmatch(r"-?[0-9]{1,10}", raw):
         raw = int(raw)
-    if type(raw) is int and raw != 0 and -(2**31) <= raw < 2**32:
+    if type(raw) is int and (include_zero or raw != 0) and -(2**31) <= raw < 2**32:
         return raw
     return None
+
+
+def _active_launch_pids(pane_pid: int) -> list[int]:
+    """Return live launched PIDs proving the pane is not merely an idle post-exit wrapper."""
+    if sessions._is_copilot_process(pane_pid):
+        return [pane_pid]
+    table = reclaim.build_process_table()
+    if not table:
+        return []
+    children_by_ppid: dict[int, list[int]] = {}
+    for pid, info in table.items():
+        ppid = info.get("ppid")
+        if isinstance(ppid, int) and ppid > 0:
+            children_by_ppid.setdefault(ppid, []).append(pid)
+    active: list[int] = []
+    seen = {pane_pid}
+    queue = [pane_pid]
+    is_win = sys.platform == "win32"
+    while queue and len(seen) < 256:
+        parent = queue.pop(0)
+        parent_win_start = sessions._windows_process_start_time(parent) if is_win else None
+        for child in children_by_ppid.get(parent, ()):
+            if child in seen:
+                continue
+            if is_win:
+                child_win_start = sessions._windows_process_start_time(child)
+                if (
+                    parent_win_start is None
+                    or child_win_start is None
+                    or parent_win_start > child_win_start
+                ):
+                    continue
+            if not locks.process_start_time(child):
+                continue
+            seen.add(child)
+            queue.append(child)
+            info = table.get(child) or {}
+            raw_name = str(info.get("name") or "")
+            base_name = raw_name.replace("\\", "/").rsplit("/", 1)[-1].casefold()
+            if base_name in _CONSOLE_HELPER_NAMES:
+                continue
+            active.append(child)
+    return active
 
 
 def observe_starting_pane(
@@ -160,21 +206,27 @@ def observe_starting_pane(
     mux: str | None = None,
     timeout: float = 2.0,
 ) -> dict[str, Any]:
-    """Verify exact ``(session_name, pane_id)`` liveness and OS process existence.
+    """Verify exact ``(session_name, pane_id)`` liveness and ongoing launch activity.
 
     Fails closed on ambiguous matches, unrelated panes, dead panes, exited PIDs,
-    malformed mux output, or unavailable mux queries.
+    post-exit diagnostic wrappers with no live launched child, malformed mux
+    output, or unavailable mux queries.
     """
     base: dict[str, Any] = {
         "status": "unavailable",
         "session_name": session_name,
         "pane_id": pane_id,
+        "window_pane": None,
         "process_alive": False,
+        "launch_active": False,
     }
     if not session_name or not pane_id:
         return {**base, "status": "ambiguous"}
     mux_bin = mux or sessions_pane_retire._mux_bin()
-    pane_format = "#{session_name}|#{pane_id}|#{pane_pid}|#{pane_dead}|#{pane_current_command}"
+    pane_format = (
+        "#{session_name}|#{pane_id}|#{window_index}.#{pane_index}"
+        "|#{pane_pid}|#{pane_dead}|#{pane_current_command}"
+    )
     try:
         proc = subprocess.run(
             [mux_bin, "list-panes", "-a", "-F", pane_format],
@@ -192,62 +244,93 @@ def observe_starting_pane(
     if proc.returncode != 0:
         return base
 
-    matches: list[tuple[str, str, str, str, str]] = []
+    matches: list[tuple[str, str, str, str, str, str]] = []
     for raw_line in (proc.stdout or "").splitlines():
         line = raw_line.strip()
         if not line:
             continue
-        fields = line.split("|", 4)
-        if len(fields) != 5:
+        fields = line.split("|", 5)
+        if len(fields) != 6:
             continue
-        row_session, row_pane, pid_raw, dead_raw, cmd = fields
+        row_session, row_pane, window_pane, pid_raw, dead_raw, cmd = fields
         if row_session == session_name and row_pane == pane_id:
-            matches.append((row_session, row_pane, pid_raw, dead_raw, cmd))
+            matches.append((row_session, row_pane, window_pane, pid_raw, dead_raw, cmd))
 
     if not matches:
         return {**base, "status": "absent"}
     if len(matches) > 1:
         return {**base, "status": "ambiguous", "match_count": len(matches)}
 
-    _row_session, _row_pane, pid_raw, dead_raw, cmd = matches[0]
+    _row_session, _row_pane, window_pane, pid_raw, dead_raw, cmd = matches[0]
+    valid_wp = window_pane if _WINDOW_PANE_RE.fullmatch(window_pane) else None
     if dead_raw == "1":
-        return {**base, "status": "dead"}
+        return {**base, "status": "dead", "window_pane": valid_wp}
     if dead_raw != "0":
-        return {**base, "status": "unknown"}
+        return {**base, "status": "unknown", "window_pane": valid_wp}
     try:
         pane_pid = int(pid_raw)
     except ValueError:
-        return {**base, "status": "unknown"}
+        return {**base, "status": "unknown", "window_pane": valid_wp}
     if pane_pid <= 0:
-        return {**base, "status": "unknown"}
+        return {**base, "status": "unknown", "window_pane": valid_wp}
     start_time = locks.process_start_time(pane_pid)
     if not start_time:
-        return {**base, "status": "exited", "pane_pid": pane_pid}
+        return {**base, "status": "exited", "window_pane": valid_wp, "pane_pid": pane_pid}
+    active_pids = _active_launch_pids(pane_pid)
+    if not active_pids:
+        return {
+            "status": "wrapper-idle",
+            "session_name": session_name,
+            "pane_id": pane_id,
+            "window_pane": valid_wp,
+            "pane_pid": pane_pid,
+            "pane_start_time": start_time,
+            "pane_current_command": cmd or None,
+            "process_alive": True,
+            "launch_active": False,
+        }
     return {
         "status": "live",
         "session_name": session_name,
         "pane_id": pane_id,
+        "window_pane": valid_wp,
         "pane_pid": pane_pid,
         "pane_start_time": start_time,
         "pane_current_command": cmd or None,
+        "active_pids": active_pids,
         "process_alive": True,
+        "launch_active": True,
     }
 
 
 def build_diagnostic_hints(
-    result: dict[str, Any], *, mux: str | None = None,
+    result: dict[str, Any],
+    *,
+    pane_observation: dict[str, Any] | None = None,
+    mux: str | None = None,
 ) -> dict[str, Any]:
-    """Build exact read-only inspection commands for an embodied worktree target."""
+    """Build exact read-only inspection commands targeting the launched pane."""
     mux_bin = mux or sessions_pane_retire._mux_bin()
     is_psmux = mux_session_options._is_psmux_binary(mux_bin)
     session = result.get("session")
     wt_id = result.get("worktree_id")
+    window_pane: str | None = None
+    if (
+        isinstance(pane_observation, dict)
+        and isinstance(session, str)
+        and pane_observation.get("session_name") == session
+    ):
+        raw_wp = pane_observation.get("window_pane")
+        if isinstance(raw_wp, str) and _WINDOW_PANE_RE.fullmatch(raw_wp):
+            window_pane = raw_wp
     commands: list[str] = []
     if isinstance(session, str) and session:
         if is_psmux:
-            commands.append(f"psmux capture-pane -p -t {session} -S -15")
+            target = f"{session}:{window_pane}" if window_pane else session
+            commands.append(f"psmux capture-pane -p -t {target} -S -15")
         else:
-            commands.append(f"tmux capture-pane -p -t ={session} -S -15")
+            target = f"={session}:{window_pane}" if window_pane else f"={session}"
+            commands.append(f"tmux capture-pane -p -t {target} -S -15")
     if isinstance(wt_id, str) and wt_id and not result.get("anchor"):
         commands.append(f"agent-worktrees head-session --worktree-id {wt_id} --json")
     return {
@@ -267,6 +350,12 @@ def _apply_launch_exit(
         exit_code=code,
         launch_log_path=path,
     )
+    if code == 0:
+        result.update(
+            ok=False,
+            error=f"Launch exited with code 0 before native session confirmation. See {path}.",
+        )
+        return 3
     result.update(ok=False, error=f"Launch exited with code {code}. See {path}.")
     return code if 1 <= code <= 255 else 4
 
@@ -360,8 +449,6 @@ def run(args: argparse.Namespace, operation: Callable[[dict[str, Any]], int]) ->
                 next_progress = now_mono + _PROGRESS_INTERVAL_SECONDS
             time.sleep(min(0.3, remaining))
         if waiting and not rc and not receipt["session_verified"]:
-            hints = build_diagnostic_hints(result)
-            receipt.update(hints)
             pane_obs: dict[str, Any] | None = None
             wt_id = result.get("worktree_id")
             session_name = result.get("session")
@@ -385,10 +472,19 @@ def run(args: argparse.Namespace, operation: Callable[[dict[str, Any]], int]) ->
                 assert isinstance(session_name, str) and isinstance(pane_id, str)
                 pane_obs = observe_starting_pane(session_name, pane_id)
                 receipt["pane_observation"] = pane_obs
-                if launch_id and isinstance(wt_id, str):
-                    code = _launch_exit(wt_id, launch_id)
-                    if code is not None:
-                        rc = _apply_launch_exit(result, receipt, code)
+            hints = build_diagnostic_hints(result, pane_observation=pane_obs)
+            receipt.update(hints)
+            if (
+                launch_id
+                and action in {"create", "resume"}
+                and isinstance(wt_id, str)
+                and bool(wt_id)
+                and not result.get("anchor")
+            ):
+                code = _launch_exit(wt_id, launch_id, include_zero=True)
+                if code is not None:
+                    receipt["startup_in_progress"] = False
+                    rc = _apply_launch_exit(result, receipt, code)
             if not rc:
                 diag = hints.get("diagnostic_command")
                 inspect_suffix = f" Inspect with: {diag}" if diag else ""
@@ -396,6 +492,7 @@ def run(args: argparse.Namespace, operation: Callable[[dict[str, Any]], int]) ->
                     pane_obs is not None
                     and pane_obs.get("status") == "live"
                     and pane_obs.get("process_alive") is True
+                    and pane_obs.get("launch_active") is True
                     and pane_obs.get("session_name") == session_name
                     and pane_obs.get("pane_id") == pane_id
                 ):
