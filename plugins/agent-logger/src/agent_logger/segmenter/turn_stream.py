@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from agent_logger.journal_chain import iter_session_history
-from agent_logger.secret_patterns import redact
+from agent_logger.secret_patterns import REDACTION_MARKER, is_sensitive_key, redact
 
 DEFAULT_PROFILE = "log"
 VALID_PROFILES = ("log", "analysis")
@@ -61,7 +61,7 @@ def validate_profile(profile: str) -> str:
 def _int_or_none(value: Any) -> int | None:
     if isinstance(value, bool) or value is None:
         return None
-    if isinstance(value, int):
+    if isinstance(value, int) and value >= 0:
         return value
     return None
 
@@ -152,11 +152,14 @@ _MAX_LATE_TURN_DELTAS = 1_000
 
 
 def _redact_value(value: Any) -> Any:
-    """Recursively redact strings inside tool arguments before summarization/truncation."""
+    """Recursively redact secret strings and sensitive object keys before serialization."""
     if isinstance(value, str):
         return redact(value)
     if isinstance(value, dict):
-        return {k: _redact_value(v) for k, v in value.items()}
+        return {
+            k: (REDACTION_MARKER if isinstance(k, str) and is_sensitive_key(k) else _redact_value(v))
+            for k, v in value.items()
+        }
     if isinstance(value, list):
         return [_redact_value(v) for v in value]
     return value
@@ -374,11 +377,12 @@ def _extract_tool_error(data: dict[str, Any], max_len: int) -> str | None:
     err = data.get("error")
     if err is None:
         return None
-    if isinstance(err, dict):
-        msg = err.get("message") or err.get("code") or json.dumps(err, default=str)
+    redacted_err = _redact_value(err)
+    if isinstance(redacted_err, dict):
+        msg = redacted_err.get("message") or redacted_err.get("code") or json.dumps(redacted_err, default=str)
         text = str(msg)
     else:
-        text = str(err)
+        text = str(redacted_err)
     text = text.strip()
     if not text:
         return None

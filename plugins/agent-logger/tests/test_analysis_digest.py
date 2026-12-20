@@ -533,6 +533,20 @@ def test_unknown_usage_and_duration_remain_none_not_zero(tmp_path: Path) -> None
     assert summary["measured_calls"]["input_tokens"] == 1
     assert res.analytics["tools"]["view"]["total_duration_ms"] is None
 
+    # Negative token and meter quantities must be rejected as unknown, never subtracted.
+    neg_events = [
+        {"type": "user.message", "timestamp": _ts("00:01:00"), "data": {"content": "neg"}},
+        {
+            "type": "session.usage_record", "timestamp": _ts("00:01:01"),
+            "data": {"usage": {"apiCallId": "neg-1", "model": "m1", "inputTokens": -1, "outputTokens": -5, "copilotUsage": {"totalNanoAiu": -100}}},
+        },
+    ]
+    neg_res = digest.build_session_digest(_write_session(tmp_path / "neg", neg_events), tmp_path / "neg_out", profile="analysis")
+    assert neg_res.analytics is not None
+    ns = neg_res.analytics["summary"]
+    assert ns["input_tokens"] is None and ns["output_tokens"] is None and ns["nano_aiu"] is None
+    assert ns["measured_calls"]["input_tokens"] == 0 and ns["measured_calls"]["nano_aiu"] == 0
+
 
 def test_cross_turn_retry_streak_and_failed_or_cancelled_subagents(tmp_path: Path) -> None:
     events = [
@@ -749,6 +763,11 @@ def test_secret_redaction_in_analysis_args_error_and_sidecar(tmp_path: Path) -> 
                         "toolCallId": "c2",
                         "arguments": {"command": padded_cmd},
                     },
+                    {
+                        "name": "mcp_login",
+                        "toolCallId": "c3",
+                        "arguments": {"nested": {"password": "synthetic-password-987", "access_token": "synthetic-tok-321"}},
+                    },
                 ],
             },
         },
@@ -767,13 +786,27 @@ def test_secret_redaction_in_analysis_args_error_and_sidecar(tmp_path: Path) -> 
             "timestamp": _ts("00:01:03"),
             "data": {"toolCallId": "c2", "success": False, "result": "failed"},
         },
+        {
+            "type": "tool.execution_complete",
+            "timestamp": _ts("00:01:04"),
+            "data": {
+                "toolCallId": "c3",
+                "success": False,
+                "result": "",
+                "error": {"password": "synthetic-password-99", "detail": {"api_key": "synthetic-key-42"}},
+            },
+        },
     ]
     session_dir = _write_session(tmp_path / "sess", events)
     out = tmp_path / "out"
     digest.build_session_digest(session_dir, out, profile="analysis")
     sidecar_text = (out / "00-analytics.json").read_text(encoding="utf-8")
     turns_text = (out / "01-turns.md").read_text(encoding="utf-8")
-    for leak in (fake_tok, fake_pw, boundary_tok, "ghp_BBBB"):
+    for leak in (
+        fake_tok, fake_pw, boundary_tok, "ghp_BBBB",
+        "synthetic-password-987", "synthetic-tok-321",
+        "synthetic-password-99", "synthetic-key-42",
+    ):
         assert leak not in sidecar_text
         assert leak not in turns_text
 
