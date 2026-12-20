@@ -8,7 +8,7 @@ import os
 import re
 import tempfile
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -49,6 +49,19 @@ _CONSUMED_ARCHIVE_SIDECARS = ("workspace.yaml", "origin.json", "usage-evidence.j
 def _slugify_machine(name: str) -> str:
     slug = _SAFE_SLUG_RE.sub("__", name.strip().replace("/", "__").replace("\\", "__"))
     return slug.strip("._-") or "unknown"
+
+
+def _machine_filename(name: str, all_names: Iterable[str]) -> str:
+    """Return a collision-free daily filename stem that never collides with ``fleet``."""
+    slug = _slugify_machine(name)
+    collides = slug.lower() == "fleet" or any(
+        other != name and _slugify_machine(other).lower() == slug.lower()
+        for other in all_names
+    )
+    if collides:
+        suffix = hashlib.sha256(name.encode("utf-8")).hexdigest()[:8]
+        return f"machine-{slug}-{suffix}"
+    return slug
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
@@ -282,16 +295,20 @@ def _price_session_for_index(
     }
 
 
-def _load_existing_index_sessions(out: Path) -> list[dict[str, Any]]:
+def _load_existing_index(out: Path) -> tuple[list[dict[str, Any]], str | None]:
     idx_path = out / "rollups" / "sessions-index.json"
     if not idx_path.is_file():
-        return []
+        return [], None
     try:
         data = json.loads(idx_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
-        return []
+        return [], None
     rows = data.get("sessions")
-    return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
+    tz_val = data.get("timezone")
+    return (
+        [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else [],
+        str(tz_val) if isinstance(tz_val, str) else None,
+    )
 
 
 def compile_daily_analytics(
@@ -335,6 +352,7 @@ def compile_daily_analytics(
         scanned_machines.add(machine)
 
     scanned_docs: list[dict[str, Any]] = []
+    failed_session_keys: set[tuple[str, str]] = set()
     consumed_fps: dict[str, str] = {}
     cache_hits = 0
     cache_misses = 0
@@ -381,6 +399,7 @@ def compile_daily_analytics(
                         updated_cache_entries[cache_key] = {"fingerprint": fp, "doc": doc}
                 except Exception as exc:
                     errors.append(f"{source_key}/{ref.id}: {exc}")
+                    failed_session_keys.add((source_key, ref.id))
                     continue
             if fp:
                 consumed_fps[cache_key] = fp
@@ -403,6 +422,7 @@ def compile_daily_analytics(
             sources_count=len(sources),
             scanned_machines=scanned_machines,
             scanned_docs=scanned_docs,
+            failed_session_keys=failed_session_keys,
             consumed_fps=consumed_fps,
             updated_cache_entries=updated_cache_entries,
             changed_days=changed_days,
@@ -427,6 +447,7 @@ def _publish_compiled_analytics(
     sources_count: int,
     scanned_machines: set[str],
     scanned_docs: list[dict[str, Any]],
+    failed_session_keys: set[tuple[str, str]],
     consumed_fps: dict[str, str],
     updated_cache_entries: dict[str, dict[str, Any]],
     changed_days: set[str],
@@ -436,10 +457,18 @@ def _publish_compiled_analytics(
     skipped_pre_since: int,
     errors: list[str],
 ) -> dict[str, Any]:
-    existing_index = _load_existing_index_sessions(out)
+    existing_index, existing_tz = _load_existing_index(out)
     raw_preserved = [
-        d for d in existing_index if str(d.get("machine") or "") not in scanned_machines
+        d
+        for d in existing_index
+        if str(d.get("machine") or "") not in scanned_machines
+        or (str(d.get("machine") or ""), str(d.get("session_id") or "")) in failed_session_keys
     ]
+    if raw_preserved and existing_tz and existing_tz != effective_tz:
+        raise ValueError(
+            f"cannot merge timezone {effective_tz!r} into shared index compiled with "
+            f"{existing_tz!r}; recompile full corpus with --tz {effective_tz}"
+        )
     preserved_docs = (
         [_price_session_for_index(d, rate_card=rate_card) for d in raw_preserved]
         if rate_card is not None
@@ -494,8 +523,9 @@ def _publish_compiled_analytics(
     expected_daily_rel: set[str] = set()
     for day, mmap in day_machine_slices.items():
         expected_daily_rel.add(f"daily/{day}/fleet.json")
-        for mname in mmap:
-            expected_daily_rel.add(f"daily/{day}/{_slugify_machine(mname)}.json")
+        day_machines = list(mmap.keys())
+        for mname in day_machines:
+            expected_daily_rel.add(f"daily/{day}/{_machine_filename(mname, day_machines)}.json")
 
     all_outputs_present = all(
         (out / "rollups" / name).is_file() for name in expected_rollups
@@ -584,7 +614,7 @@ def _publish_compiled_analytics(
             )
             guidance = aggregate_guidance(m_docs, day_guidance_overrides=m_day_guidance)
 
-            m_file = day_dir / f"{_slugify_machine(mname)}.json"
+            m_file = day_dir / f"{_machine_filename(mname, day_machine_slices[day].keys())}.json"
             if write_day and (
                 mname in scanned_machines or full_rewrite_needed or not m_file.is_file()
             ):

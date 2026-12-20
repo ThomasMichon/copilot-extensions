@@ -13,6 +13,24 @@ from agent_logger.sync.origin import resolve_repo_opt_in
 from agent_logger.sync.timing import timed_call
 
 
+def _repo_tokens(value: str) -> set[str]:
+    norm = value.strip().replace("\\", "/").rstrip("/").lower()
+    if not norm:
+        return set()
+    tokens = {norm}
+    leaf = norm.rsplit("/", 1)[-1]
+    if leaf:
+        tokens.add(leaf)
+        if leaf.endswith(".worktrees"):
+            tokens.add(leaf[: -len(".worktrees")])
+    parts = [p for p in norm.split("/") if p]
+    for p in parts:
+        if p.endswith(".worktrees"):
+            tokens.add(p[: -len(".worktrees")])
+        tokens.add(p)
+    return tokens
+
+
 def _hub_ref_admitted(ref: sessions.SessionRef, cfg: Any) -> bool:
     """Re-verify a hub session/archive against the current sync policy."""
     allowlist = [p.lower() for p in (cfg.sync_repo_allowlist or [])]
@@ -35,15 +53,16 @@ def _hub_ref_admitted(ref: sessions.SessionRef, cfg: Any) -> bool:
         )
         if v and str(v).strip()
     ]
-    haystack = " ".join(candidates).lower()
+    if not candidates:
+        return not fail_closed
+    tokens: set[str] = set()
+    for cand in candidates:
+        tokens.update(_repo_tokens(cand))
 
-    if denylist and any(d in haystack for d in denylist):
+    if denylist and any(d in tokens for d in denylist):
         return False
-    if allowlist:
-        if not candidates:
-            return not fail_closed
-        if not any(a in haystack for a in allowlist):
-            return False
+    if allowlist and not any(a in tokens for a in allowlist):
+        return False
     if require_opt_in:
         root_str = ws.get("git_root") or ws.get("cwd") or ""
         if not root_str or not resolve_repo_opt_in(Path(root_str)):
