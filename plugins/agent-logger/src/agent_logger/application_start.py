@@ -13,7 +13,7 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Callable
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 from agent_procutil import no_window_kwargs
@@ -44,8 +44,11 @@ from datetime import datetime, timezone
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import time
+
+from agent_procutil import JobHandle, no_window_kwargs, spawn_sync_in_kill_on_close_job
 
 _MAX_LOG_BYTES = 5 * 1024 * 1024
 _WORK_TIMEOUT_SECONDS: float = 25 * 60
@@ -84,12 +87,28 @@ def _resolve_python(home: Path) -> Path:
     raise RuntimeError(f"agent-logger runtime interpreter not found in {slot}")
 
 
-def _terminate_child(proc: subprocess.Popen[bytes]) -> None:
+def _terminate_tree(proc: subprocess.Popen[bytes], job: JobHandle | None) -> None:
+    if job is not None:
+        try:
+            job.terminate_and_wait(_CLEANUP_RESERVE_SECONDS)
+        finally:
+            job.close()
+        try:
+            proc.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            pass
+        return
     deadline = time.monotonic() + _CLEANUP_RESERVE_SECONDS
-    try:
-        proc.terminate()
-    except OSError:
-        pass
+    if os.name != "nt":
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except OSError:
+            pass
+    else:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
     grace = min(5.0, max(0.1, _CLEANUP_RESERVE_SECONDS / 2.0))
     try:
         proc.wait(timeout=grace)
@@ -97,10 +116,16 @@ def _terminate_child(proc: subprocess.Popen[bytes]) -> None:
     except subprocess.TimeoutExpired:
         pass
     if proc.poll() is None:
-        try:
-            proc.kill()
-        except OSError:
-            pass
+        if os.name != "nt":
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+        else:
+            try:
+                proc.kill()
+            except OSError:
+                pass
         remaining = max(0.1, deadline - time.monotonic())
         try:
             proc.wait(timeout=remaining)
@@ -117,6 +142,7 @@ def main() -> int:
     with log_path.open("a", encoding="utf-8") as stream:
         stream.write(f"[{_now_utc()}] start\\n")
         stream.flush()
+        job: JobHandle | None = None
         try:
             python_exe = _resolve_python(home)
             env = {
@@ -124,30 +150,36 @@ def main() -> int:
                 if k.upper() not in {"PYTHONPATH", "PYTHONHOME"}
             }
             env["PYTHONUTF8"] = "1"
-            env["PYTHONUNBUFFERED"] = "1"
             env["AGENT_LOGGER_HOME"] = str(home)
             for key, value in _PRESERVED_ENV.items():
                 if value:
                     env[key] = value
-            proc = subprocess.Popen(
-                [str(python_exe), "-I", "-B", "-X", "utf8", "-m",
+            extra: dict[str, object] = {}
+            if os.name != "nt":
+                extra["start_new_session"] = True
+            proc, job = spawn_sync_in_kill_on_close_job(
+                [str(python_exe), "-I", "-B", "-u", "-X", "utf8", "-m",
                  "agent_logger.sync.engine", "run", "--prune"],
+                require_job=(os.name == "nt"),
+                allow_breakaway=False,
                 cwd=str(home),
                 env=env,
                 stdin=subprocess.DEVNULL,
                 stdout=stream,
                 stderr=subprocess.STDOUT,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                **no_window_kwargs(),
+                **extra,
             )
             try:
                 returncode = proc.wait(timeout=_WORK_TIMEOUT_SECONDS)
             except subprocess.TimeoutExpired:
                 stream.write(
                     f"[{_now_utc()}] timeout after {_WORK_TIMEOUT_SECONDS:g}s; "
-                    f"terminating child pid={proc.pid}\\n"
+                    f"terminating job/process pid={proc.pid}\\n"
                 )
                 stream.flush()
-                _terminate_child(proc)
+                _terminate_tree(proc, job)
+                job = None
                 stream.write(f"[{_now_utc()}] exit=124 (timed out)\\n")
                 stream.flush()
                 return 124
@@ -158,6 +190,9 @@ def main() -> int:
             stream.write(f"[{_now_utc()}] error={exc}\\n")
             stream.flush()
             return 1
+        finally:
+            if job is not None:
+                job.close()
 
 
 if __name__ == "__main__":
@@ -308,8 +343,12 @@ def desired_task_action(home: Path, *, pythonw: Path | None = None) -> tuple[str
     return str(exe), f'-I -B -X utf8 "{launcher}"'
 
 
+def _win_basename(path_text: str) -> str:
+    return PureWindowsPath(path_text).name.lower() if path_text else ""
+
+
 def _matches_legacy_ps1_action(execute: str, arguments: str, root: Path) -> bool:
-    exe_name = Path(execute).name.lower() if execute else ""
+    exe_name = _win_basename(execute)
     args_norm = arguments.strip()
     launcher_py = root / "bin" / "session-sync-task.py"
     launcher_ps1 = root / "bin" / "session-sync-task.ps1"
@@ -338,7 +377,7 @@ def _matches_legacy_ps1_action(execute: str, arguments: str, root: Path) -> bool
 
 
 def _matches_root_action(execute: str, arguments: str, root: Path) -> bool:
-    exe_name = Path(execute).name.lower() if execute else ""
+    exe_name = _win_basename(execute)
     args_norm = arguments.strip()
     launcher_py = root / "bin" / "session-sync-task.py"
     # New-footprint Python launcher:
@@ -484,11 +523,22 @@ def _is_access_denied(text: str) -> bool:
 _Runner = Callable[..., subprocess.CompletedProcess[str]]
 
 
+_PS_UTF8_PREFIX = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n"
+
+
 def _run_ps(script: str, *, runner: _Runner = subprocess.run) -> subprocess.CompletedProcess[str]:
     return runner(
-        [_powershell_executable(), "-NoProfile", "-NonInteractive", "-Command", script],
+        [
+            _powershell_executable(),
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            _PS_UTF8_PREFIX + script,
+        ],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=30,
         stdin=subprocess.DEVNULL,
         **no_window_kwargs(),

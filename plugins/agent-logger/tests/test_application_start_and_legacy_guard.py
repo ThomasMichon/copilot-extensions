@@ -2,18 +2,20 @@
 
 from __future__ import annotations
 
+import ctypes
 import importlib.util
 import json
 import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
 import pytest
 import yaml
-from agent_procutil import no_window_kwargs
+from agent_procutil import no_window_kwargs, spawn_sync_in_kill_on_close_job
 
 from agent_logger import __main__ as main_mod
 from agent_logger import application_start
@@ -264,7 +266,7 @@ def test_reconcile_preserves_independently_disabled_tasks(
         "enabled": False,
         "logon_type": "Interactive",
         "actions": [{
-            "execute": r"C:\slot\.venv\Scripts\pythonw.exe",
+            "execute": str(home / "versions" / "1.0" / ".venv" / "Scripts" / "pythonw.exe"),
             "arguments": f'-I -B -X utf8 "{launcher}"',
             "directory": "",
         }],
@@ -286,6 +288,7 @@ def test_reconcile_preserves_foreign_task_without_overwriting_launcher_and_handl
     launcher = home / "bin" / "session-sync-task.py"
     launcher.parent.mkdir(parents=True)
     launcher.write_text("# operator custom launcher\n", encoding="utf-8")
+    slot_pythonw = str(home / "versions" / "1.0" / ".venv" / "Scripts" / "pythonw.exe")
     monkeypatch.setenv("USERPROFILE", str(tmp_path / "profile"))
     monkeypatch.delenv("COPILOT_EXTENSIONS_WINDOWS_TASK_POLICY", raising=False)
 
@@ -297,7 +300,7 @@ def test_reconcile_preserves_foreign_task_without_overwriting_launcher_and_handl
         "enabled": True,
         "logon_type": "Interactive",
         "actions": [{
-            "execute": r"C:\slot\.venv\Scripts\pythonw.exe",
+            "execute": slot_pythonw,
             "arguments": f'-I -B -X utf8 "{launcher}" --extra-flag',
             "directory": "",
         }],
@@ -326,7 +329,7 @@ def test_reconcile_preserves_foreign_task_without_overwriting_launcher_and_handl
         "enabled": True,
         "logon_type": "Interactive",
         "actions": [{
-            "execute": r"C:\slot\.venv\Scripts\pythonw.exe",
+            "execute": slot_pythonw,
             "arguments": f'-I -B -X utf8 "{launcher}"',
             "directory": "",
         }],
@@ -341,7 +344,72 @@ def test_reconcile_preserves_foreign_task_without_overwriting_launcher_and_handl
         application_start.reconcile_windows_scheduled_task(home, runner=runner)
 
 
-def test_generated_launcher_resolves_slot_streams_output_and_enforces_work_deadline(
+def _pid_is_alive(pid: int) -> bool:
+    if sys.platform == "win32":
+        kernel32: Any = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle = kernel32.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return False
+            return bool(code.value == 259)  # STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def test_run_ps_enforces_utf8_encoding_for_non_ascii_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    profile = tmp_path / "Jos\u00e9"
+    home = profile / ".copilot-extensions" / "apps" / "agent-logger"
+    slot_scripts = home / "versions" / "1.0.0" / ".venv" / "Scripts"
+    slot_scripts.mkdir(parents=True)
+    pythonw = slot_scripts / "pythonw.exe"
+    pythonw.write_bytes(b"")
+    (home / "current-version").write_text("1.0.0\n", encoding="utf-8")
+    (home / "config.yaml").write_text("windows_scheduled_task: enabled\n", encoding="utf-8")
+    monkeypatch.setenv("USERPROFILE", str(profile))
+    monkeypatch.delenv("COPILOT_EXTENSIONS_WINDOWS_TASK_POLICY", raising=False)
+
+    launcher = home / "bin" / "session-sync-task.py"
+    observed_kwargs: list[dict[str, Any]] = []
+    observed_scripts: list[str] = []
+
+    def runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        observed_scripts.append(argv[-1])
+        observed_kwargs.append(kwargs)
+        payload = {
+            "task_name": "Agent Logger Session Sync",
+            "task_path": "\\",
+            "state": "Ready",
+            "enabled": True,
+            "logon_type": "Interactive",
+            "actions": [{
+                "execute": str(pythonw),
+                "arguments": f'-I -B -X utf8 "{launcher}"',
+                "directory": "",
+            }],
+        }
+        return subprocess.CompletedProcess(argv, 0, json.dumps(payload) + "\n", "")
+
+    res = application_start.reconcile_windows_scheduled_task(home, runner=runner)
+    assert res == "unchanged"
+    assert len(observed_scripts) == 1
+    assert "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)" in (
+        observed_scripts[0]
+    )
+    assert observed_kwargs[0].get("encoding") == "utf-8"
+    assert observed_kwargs[0].get("errors") == "replace"
+
+
+def test_generated_launcher_resolves_slot_streams_output_and_cleans_descendants_on_timeout(
     tmp_path: Path,
 ) -> None:
     home = tmp_path / "logger-root"
@@ -365,44 +433,50 @@ def test_generated_launcher_resolves_slot_streams_output_and_enforces_work_deadl
     assert mod._CLEANUP_RESERVE_SECONDS == 15.0
     assert mod._PRESERVED_ENV == {"AGENT_LOGGER_REPO_CONFIG": "/cfg/a.yaml"}
 
-    # Verify streaming output + timeout termination within cleanup reserve using a real child.
-    real_popen = subprocess.Popen
+    # Verify production interpreter flags (-I -B -u -X utf8) stream an ordinary print()
+    # without flush=True AND that timeout terminates descendants via the Job/process group.
+    grandchild_pid_file = tmp_path / "grandchild.pid"
+    captured_argv: list[str] = []
     captured_env: dict[str, str] = {}
+    child_code = (
+        "import pathlib, subprocess, sys, time; "
+        "p = subprocess.Popen("
+        "[sys.executable, '-c', 'import time; time.sleep(60)'], "
+        "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
+        f"pathlib.Path({str(grandchild_pid_file)!r}).write_text(str(p.pid), encoding='utf-8'); "
+        "print('streamed-before-timeout'); "
+        "time.sleep(30)"
+    )
 
-    def slow_popen(_argv: list[str], **kwargs: Any) -> subprocess.Popen[bytes]:
+    def slow_spawn(argv: list[str], **kwargs: Any) -> Any:
+        captured_argv.extend(argv)
         captured_env.update(kwargs.get("env") or {})
-        return real_popen(
-            [
-                sys.executable, "-u", "-c",
-                "import time; print('streamed-before-timeout', flush=True); time.sleep(30)",
-            ],
-            cwd=kwargs.get("cwd"),
-            env=kwargs.get("env"),
-            stdin=kwargs.get("stdin"),
-            stdout=kwargs.get("stdout"),
-            stderr=kwargs.get("stderr"),
-            **no_window_kwargs(),
+        # Keep the exact production interpreter flags (everything between exe and '-m').
+        m_idx = argv.index("-m")
+        flags = argv[1:m_idx]
+        return spawn_sync_in_kill_on_close_job(
+            [sys.executable, *flags, "-c", child_code],
+            **kwargs,
         )
 
-    mod._WORK_TIMEOUT_SECONDS = 0.25
-    mod._CLEANUP_RESERVE_SECONDS = 3.0
-    mod.subprocess = type(
-        "_Sub", (), {
-            "Popen": staticmethod(slow_popen),
-            "DEVNULL": subprocess.DEVNULL,
-            "STDOUT": subprocess.STDOUT,
-            "TimeoutExpired": subprocess.TimeoutExpired,
-            "CREATE_NO_WINDOW": getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        },
-    )
+    mod._WORK_TIMEOUT_SECONDS = 2.5
+    mod._CLEANUP_RESERVE_SECONDS = 5.0
+    mod.spawn_sync_in_kill_on_close_job = slow_spawn
     rc = mod.main()
     assert rc == 124
+    assert "-I" in captured_argv and "-u" in captured_argv
     assert captured_env.get("AGENT_LOGGER_REPO_CONFIG") == "/cfg/a.yaml"
-    assert captured_env.get("PYTHONUNBUFFERED") == "1"
     log_text = (home / "logs" / "session-sync.log").read_text(encoding="utf-8")
     assert "streamed-before-timeout" in log_text
-    assert "timeout after 0.25s" in log_text
+    assert "timeout after 2.5s" in log_text
     assert "exit=124" in log_text
+
+    assert grandchild_pid_file.is_file(), "child did not spawn grandchild before timeout"
+    grandchild_pid = int(grandchild_pid_file.read_text(encoding="utf-8").strip())
+    deadline = time.monotonic() + 3.0
+    while _pid_is_alive(grandchild_pid) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert not _pid_is_alive(grandchild_pid), f"grandchild {grandchild_pid} survived timeout"
 
 
 _GUARD_MODES = ["explicit-apps-path", "explicit-slot-json", "default-new-footprint"]
