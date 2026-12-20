@@ -798,7 +798,10 @@ def match_registered_repo(
                 best_matches.append(candidate)
 
     if explicit_project_conflict and best_score < 5:
-        return MatchedRegistration()
+        raise ValueError(
+            f"explicit project {project!r} conflicts with requested protocol/endpoint "
+            f"(protocol={expected_protocol!r}, api_base={norm_expected_api!r})"
+        )
     if len(best_matches) > 1:
         names = ", ".join(sorted(item.project for item in best_matches))
         hint = (

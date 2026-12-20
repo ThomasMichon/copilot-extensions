@@ -306,9 +306,18 @@ def test_ambiguous_ado_registrations_fail_closed_and_explicit_project_resolves_m
     tok = resolve_driver_token(cfg, home=home, worktrees_home=wt_home)
     assert tok.value == "scoped-ado-pat" and tok.auth_kind == "basic-pat"
 
+    with pytest.raises(ValueError, match="conflicts with explicit project"):
+        resolve_repo_config(
+            "ExampleProj/example-app",
+            project="app-primary",
+            protocol="azure-devops",
+            api_base="https://dev.azure.com/other-org",
+            cwd=empty_cwd,
+            home=home,
+            worktrees_home=wt_home,
+        )
     cfg_bad_org = resolve_repo_config(
         "ExampleProj/example-app",
-        project="app-primary",
         protocol="azure-devops",
         api_base="https://dev.azure.com/other-org",
         cwd=empty_cwd,
@@ -2098,7 +2107,6 @@ def test_github_to_ghe_isolation_project_anchor_dedup_and_cleared_api_base_match
     )
     cfg_ghe_override = resolve_repo_config(
         "org/ghe-prefix",
-        project="ghe-prefix",
         protocol="github",
         api_base="https://forge.example.test/tenant",
         cwd=empty_cwd,
@@ -2108,6 +2116,16 @@ def test_github_to_ghe_isolation_project_anchor_dedup_and_cleared_api_base_match
     assert cfg_ghe_override.api_base == "https://forge.example.test/tenant"
     assert cfg_ghe_override.token_env == ""
     assert cfg_ghe_override.source == "inferred"
+    with pytest.raises(ValueError, match="conflicts with explicit project"):
+        resolve_repo_config(
+            "org/ghe-prefix",
+            project="ghe-prefix",
+            protocol="github",
+            api_base="https://forge.example.test/tenant",
+            cwd=empty_cwd,
+            home=home,
+            worktrees_home=wt_home,
+        )
 
     # 27. Global ADO credentials matching a registered pr.api_base override survive a distinct Git remote org,
     #     and explicit -p with a mismatched --repo fails closed instead of silently dropping -p.
@@ -2309,5 +2327,37 @@ def test_github_to_ghe_isolation_project_anchor_dedup_and_cleared_api_base_match
     assert cfg_rebind.api_base == "https://dev.azure.com/org-new"
     assert cfg_rebind.token_env == ""
     assert cfg_rebind.token_command == ""
+
+    # 30. Explicit -p conflicting with --api-base fails closed even when global PR defaults match --api-base.
+    (wt_home / "config.yaml").write_text(
+        yaml.safe_dump({
+            "pr": {
+                "provider": "azure-devops",
+                "api_base": "https://dev.azure.com/org-b",
+                "token_env": "GLOBAL_ORG_B_PAT",
+            },
+        }),
+        encoding="utf-8",
+    )
+    (wt_home / "repos.yaml").write_text(
+        yaml.safe_dump({
+            "repos": {
+                "app-a": {
+                    "remote": "https://dev.azure.com/org-a/ConflictProj/_git/app-a",
+                },
+            },
+        }),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="conflicts with explicit project"):
+        resolve_repo_config(
+            "ConflictProj/app-a",
+            project="app-a",
+            protocol="azure-devops",
+            api_base="https://dev.azure.com/org-b",
+            cwd=empty_cwd,
+            home=home,
+            worktrees_home=wt_home,
+        )
 
 

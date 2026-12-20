@@ -743,6 +743,21 @@ def resolve_repo_config(
     if project_matches_repo:
         project_proto = normalize_protocol(raw_proj_proto)
         project_norm_api = proj_api
+        project_eff_api = project_norm_api or ("https://github.com" if project_proto == "github" else "")
+        if explicit_proto is not None and project_proto is not None and explicit_proto != project_proto:
+            raise ValueError(
+                f"explicit --protocol {explicit_proto!r} conflicts with explicit project {project!r} "
+                f"(bound to {project_proto!r})"
+            )
+        if (
+            explicit_api
+            and project_eff_api
+            and not _api_bases_match(explicit_proto or project_proto, project_eff_api, explicit_api)
+        ):
+            raise ValueError(
+                f"explicit --api-base {explicit_api!r} conflicts with explicit project {project!r} "
+                f"(bound to {project_eff_api!r})"
+            )
 
     checkout_norm_api = _validate_api_base(checkout_api) if checkout_api else ""
     checkout_eff_api = checkout_norm_api or ("https://github.com" if checkout_proto == "github" else "")
