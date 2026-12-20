@@ -36,7 +36,7 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, cast
 
 from agent_logger.journal_chain import segment_number
 from agent_logger.secret_patterns import (
@@ -48,9 +48,11 @@ from agent_logger.secret_patterns import (
     bytes_may_contain_secret,
     is_sensitive_key,
     redact_sync_text,
-    scan_stream_for_secret,
 )
-from agent_logger.sync.rescue_validation import ALLOWED_MEMBERS
+from agent_logger.secret_patterns import (
+    scan_stream_for_secret as scan_stream_for_secret,
+)
+from agent_logger.sync.rescue_validation import ALLOWED_MEMBERS as ALLOWED_MEMBERS
 
 SESSION_FILES_ALL = "all"
 SESSION_FILES_ESSENTIAL = "essential"
@@ -137,7 +139,7 @@ _BLANK_LINE = re.compile(rb"[ \t\r\n]*")
 _JSON_WS = re.compile(r"[ \t\r\n]*")
 _LEADING_NUMBER = re.compile(r"[ \t\r\n]*[-0-9]")
 _LONE_SURROGATE = re.compile("[\ud800-\udfff]")
-_scanstring = json.decoder.scanstring
+_scanstring: Callable[[str, int, bool], tuple[str, int]] = getattr(json.decoder, "scanstring")
 
 Sink = Callable[[bytes], object]
 
@@ -274,7 +276,7 @@ class BoundedReader:
         budget = self._budget(size)
         if budget <= 0:
             return b""
-        data = self._source.read(budget)
+        data = cast(bytes, self._source.read(budget))
         self._remaining -= len(data)
         return data
 
@@ -282,7 +284,7 @@ class BoundedReader:
         budget = self._budget(size)
         if budget <= 0:
             return b""
-        data = self._source.readline(budget)
+        data = cast(bytes, self._source.readline(budget))
         self._remaining -= len(data)
         return data
 
@@ -342,10 +344,15 @@ def redact_json_text(text: str) -> tuple[str, int]:
     quote = text.find('"')
     while quote != -1:
         value, end = _scanstring(text, quote + 1, True)
-        after = _JSON_WS.match(text, end).end()
+        ws_after = _JSON_WS.match(text, end)
+        after = ws_after.end() if ws_after is not None else end
         if after < length and text[after] == ":":
             replacement, changed = redact_sync_text(value)
-            next_sensitive = _JSON_WS.match(text, after + 1).end() if is_sensitive_key(value) else -1
+            if is_sensitive_key(value):
+                ws_next = _JSON_WS.match(text, after + 1)
+                next_sensitive = ws_next.end() if ws_next is not None else after + 1
+            else:
+                next_sensitive = -1
         elif quote == sensitive_value_at:
             replacement = REDACTION_MARKER
             changed = bool(value) and value != REDACTION_MARKER
@@ -478,7 +485,7 @@ class _ProbedReader:
         self._probe = probe
 
     def read(self, size: int | None = -1) -> bytes:
-        data = self._reader.read(size)
+        data = cast(bytes, self._reader.read(size))
         self._probe.feed(data)
         return data
 
