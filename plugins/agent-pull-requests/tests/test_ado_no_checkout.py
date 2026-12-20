@@ -694,6 +694,11 @@ def test_no_checkout_ado_status_create_wait_merge_and_dry_run_parity(
                 "lastMergeSourceCommit": {"commitId": head_sha},
             })
         if method == "GET" and path.endswith("/_apis/connectionData"):
+            mode = pr_state.get("connectionDataMode", "ok")
+            if mode == "error":
+                return _json_resp(500, {"message": "connectionData unavailable"})
+            if mode == "missing_id":
+                return _json_resp(200, {"authenticatedUser": {}})
             return _json_resp(200, {"authenticatedUser": {"id": "u-1"}})
         if method == "PATCH" and "/pullRequests/42?" in path:
             body = json.loads(raw.decode("utf-8"))
@@ -902,6 +907,36 @@ def test_no_checkout_ado_status_create_wait_merge_and_dry_run_parity(
         assert pol_out["ok"] is False and "blocking branch policy unsatisfied" in pol_out["error"]
         assert pol_out["prerequisites"]["blocking_policies_ok"] is False
         pr_state["policyStatus"] = "approved"
+        assert mutations == []
+
+        # 4c. ADO merge --auto --dry-run verifies connectionData authenticatedUser.id (fails closed if missing/error).
+        pr_state["connectionDataMode"] = "missing_id"
+        rc_no_uid = cli.main([
+            "-p", "ado-bound", "merge", "--repo", "ExampleProj/example-app",
+            "--number", "42", "--auto", "--dry-run", "--json",
+        ])
+        assert rc_no_uid == 1
+        no_uid_out = json.loads(capsys.readouterr().out)
+        assert no_uid_out["ok"] is False and "authenticatedUser.id" in no_uid_out["error"]
+
+        pr_state["connectionDataMode"] = "error"
+        rc_cd_err = cli.main([
+            "-p", "ado-bound", "merge", "--repo", "ExampleProj/example-app",
+            "--number", "42", "--auto", "--dry-run", "--json",
+        ])
+        assert rc_cd_err == 1
+        cd_err_out = json.loads(capsys.readouterr().out)
+        assert cd_err_out["ok"] is False and "500" in cd_err_out["error"]
+
+        pr_state["connectionDataMode"] = "ok"
+        rc_auto_ok = cli.main([
+            "-p", "ado-bound", "merge", "--repo", "ExampleProj/example-app",
+            "--number", "42", "--auto", "--dry-run", "--json",
+        ])
+        assert rc_auto_ok == 0
+        auto_ok_out = json.loads(capsys.readouterr().out)
+        assert auto_ok_out["ok"] is True
+        assert auto_ok_out["steps"][0]["prerequisites"]["auto_complete_identity_verified"] is True
         assert mutations == []
 
         # 5. Eligible PR: merge --dry-run succeeds, resolves credentials ONCE, and sends zero PATCHes.
@@ -1220,6 +1255,28 @@ def test_dry_run_no_open_skips_provider_auth_gitea_no_label_and_github_unknown_m
     assert rc_blocked == 2
     blocked_out = json.loads(capsys.readouterr().out)
     assert blocked_out["ok"] is False and "GitHub merge state is BLOCKED" in blocked_out["error"]
+
+    # 5a. GitHub mergeStateStatus="UNSTABLE" means required checks passed and only optional checks failed;
+    #     immediate merge --now --dry-run must allow it rather than rejecting on aggregate optional failure.
+    class _UnstableOptionalChecksDriver(_ExpectedChecksDriver):
+        def get_status(self, repo: str, number: int, *, config: Any, token: Any = None) -> dict[str, Any]:
+            return {
+                "repo": repo, "number": number, "state": "OPEN", "isDraft": False,
+                "mergeable": "MERGEABLE", "mergeStateStatus": "UNSTABLE",
+                "reviewDecision": "APPROVED", "headRefOid": "c" * 40,
+            }
+
+        def get_checks(self, repo: str, number: int, *, config: Any, token: Any = None) -> dict[str, Any]:
+            return {"state": "failure", "head_sha": "c" * 40, "checks": [{"name": "optional-lint", "state": "failure"}]}
+
+    monkeypatch.setitem(protocol_drivers._DRIVERS, "github", _UnstableOptionalChecksDriver())
+    rc_unstable = cli.main([
+        "merge", "--repo", "octo/demo", "--number", "7", "--now", "--dry-run", "--json",
+    ])
+    assert rc_unstable == 0
+    unstable_out = json.loads(capsys.readouterr().out)
+    assert unstable_out["ok"] is True
+    assert unstable_out["steps"][0]["prerequisites"]["eligible"] is True
 
     class _MissingAdoShaDriver:
         protocol = "azure-devops"
@@ -2401,5 +2458,113 @@ def test_github_to_ghe_isolation_project_anchor_dedup_and_cleared_api_base_match
     assert cfg_split.api_base == "https://dev.azure.com/org-new"
     assert cfg_split.token_command == ""
     assert cfg_split.token_env == "NEW_ORG_PAT"
+
+    # 32. Drop-in config.d/*.yaml credentials are isolated when config.yaml overrides endpoint (top-level & repos).
+    (wt_home / "repos.yaml").write_text(
+        yaml.safe_dump({
+            "repos": {
+                "dropin-top": {"remote": "https://dev.azure.com/org-old/DropProj/_git/drop-top"},
+                "dropin-repo": {"remote": "https://dev.azure.com/org-old/DropProj/_git/drop-repo"},
+            },
+        }),
+        encoding="utf-8",
+    )
+    (home / ".dropin-top" / "config.d").mkdir(parents=True, exist_ok=True)
+    (home / ".dropin-top" / "config.d" / "10-old.yaml").write_text(
+        yaml.safe_dump({
+            "pr": {
+                "provider": "azure-devops",
+                "api_base": "https://dev.azure.com/org-old",
+                "token_env": "DROPIN_OLD_PAT",
+            },
+        }),
+        encoding="utf-8",
+    )
+    (home / ".dropin-top" / "config.yaml").write_text(
+        yaml.safe_dump({"pr": {"api_base": "https://dev.azure.com/org-new"}}),
+        encoding="utf-8",
+    )
+    cfg_dropin_top = resolve_repo_config(
+        "DropProj/drop-top", project="dropin-top", cwd=empty_cwd, home=home, worktrees_home=wt_home,
+    )
+    assert cfg_dropin_top.api_base == "https://dev.azure.com/org-new"
+    assert cfg_dropin_top.token_env == ""
+
+    (home / ".dropin-repo" / "config.d").mkdir(parents=True, exist_ok=True)
+    (home / ".dropin-repo" / "config.d" / "10-old.yaml").write_text(
+        yaml.safe_dump({
+            "repos": {
+                "DropProj/drop-repo": {
+                    "pr": {
+                        "provider": "azure-devops",
+                        "api_base": "https://dev.azure.com/org-old",
+                        "token_env": "DROPIN_REPO_OLD_PAT",
+                    },
+                },
+            },
+        }),
+        encoding="utf-8",
+    )
+    (home / ".dropin-repo" / "config.yaml").write_text(
+        yaml.safe_dump({
+            "repos": {
+                "DropProj/drop-repo": {
+                    "pr": {"api_base": "https://dev.azure.com/org-new"},
+                },
+            },
+        }),
+        encoding="utf-8",
+    )
+    cfg_dropin_repo = resolve_repo_config(
+        "DropProj/drop-repo", project="dropin-repo", cwd=empty_cwd, home=home, worktrees_home=wt_home,
+    )
+    assert cfg_dropin_repo.api_base == "https://dev.azure.com/org-new"
+    assert cfg_dropin_repo.token_env == ""
+
+    # 33. URL-encoded ADO project/repo names in registered remotes decode cleanly and match spaced slugs,
+    #     while encoded path separators (%2F) fail closed.
+    assert parse_remote_slug_and_protocol("https://dev.azure.com/contoso/My%20Project/_git/my%20app") == (
+        "My Project/my app", "azure-devops", "https://dev.azure.com/contoso",
+    )
+    assert parse_remote_slug_and_protocol("https://dev.azure.com/contoso/Bad%2FProj/_git/app") == (None, None, "")
+    (wt_home / "repos.yaml").write_text(
+        yaml.safe_dump({
+            "repos": {
+                "spaced-ado": {"remote": "https://dev.azure.com/contoso/My%20Project/_git/app"},
+            },
+        }),
+        encoding="utf-8",
+    )
+    cfg_spaced_p = resolve_repo_config(None, project="spaced-ado", cwd=empty_cwd, home=home, worktrees_home=wt_home)
+    assert cfg_spaced_p.repo == "My Project/app" and cfg_spaced_p.source == "registry"
+    cfg_spaced_3 = resolve_repo_config(
+        "contoso/My Project/app", protocol="azure-devops", cwd=empty_cwd, home=home, worktrees_home=wt_home,
+    )
+    assert cfg_spaced_3.project == "spaced-ado" and cfg_spaced_3.source == "registry"
+
+    # 34. Daemon polling from an unrelated directory rediscovers approved registered control-plane related.yaml.
+    daemon_cwd = tmp_path / "daemon-unrelated-cwd"
+    daemon_cwd.mkdir()
+    (wt_home / "repos.yaml").write_text(
+        yaml.safe_dump({
+            "repos": {
+                "cp-overlay": {"remote": "https://github.com/org/cp-overlay.git", "anchor": str(cp_root)},
+                "know-overlay": {"remote": "https://github.com/org/know-overlay.git", "anchor": str(know_overlay)},
+            },
+        }),
+        encoding="utf-8",
+    )
+    protocol_drivers.clear_binding_caches()
+    daemon_bound = protocol_drivers._config_for_binding(
+        "OverlayProj/keep-me",
+        "azure-devops",
+        "https://dev.azure.com/contoso",
+        cwd=daemon_cwd,
+        home=home,
+        worktrees_home=wt_home,
+    )
+    assert daemon_bound.project == "keep-me"
+    assert daemon_bound.source == "related"
+    assert daemon_bound.reviewer == "kept-cp-bot"
 
 

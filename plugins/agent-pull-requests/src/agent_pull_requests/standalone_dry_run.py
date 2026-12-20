@@ -261,6 +261,10 @@ def execute_merge_dry_run(
     policies_checked = False
     review_decision = str(pr_status.get("reviewDecision") or "")
     merge_state_status = str(pr_status.get("mergeStateStatus") or "").strip().upper()
+    github_required_checks_verified = (
+        config.protocol == "github"
+        and merge_state_status in {"CLEAN", "HAS_HOOKS", "UNSTABLE"}
+    )
     if eligible and immediate_merge:
         if checks_head and head_sha and checks_head.casefold() != head_sha.casefold():
             eligible = False
@@ -277,7 +281,7 @@ def execute_merge_dry_run(
         elif (
             config.protocol == "github"
             and merge_state_status
-            and merge_state_status not in {"CLEAN", "HAS_HOOKS", "UNSTABLE"}
+            and not github_required_checks_verified
         ):
             eligible = False
             ineligible_reason = (
@@ -289,10 +293,10 @@ def execute_merge_dry_run(
             ineligible_reason = (
                 f"pull request mergeability is not confirmed (observed: {mergeable or 'unknown'})"
             )
-        elif checks_state in {"failure", "error"}:
+        elif not github_required_checks_verified and checks_state in {"failure", "error"}:
             eligible = False
             ineligible_reason = f"checks are failing ({checks_state})"
-        elif checks_state in {"pending", "in_progress", "queued", "expected"}:
+        elif not github_required_checks_verified and checks_state in {"pending", "in_progress", "queued", "expected"}:
             eligible = False
             ineligible_reason = f"checks are still pending ({checks_state})"
         else:
@@ -316,6 +320,15 @@ def execute_merge_dry_run(
                     detail = ", ".join(f"{p['name']} ({p['status']})" for p in unmet_policies)
                     eligible = False
                     ineligible_reason = f"blocking branch policy unsatisfied: {detail}"
+    identity_checked = False
+    if eligible and config.protocol == "azure-devops" and (eff_auto or explicit_consent):
+        id_reader = getattr(driver, "_authenticated_user_id", None)
+        if callable(id_reader) and resolved_tok is not None:
+            uid = id_reader(config, resolved_tok)
+            identity_checked = True
+            if not isinstance(uid, str) or not uid.strip():
+                eligible = False
+                ineligible_reason = "Azure DevOps connectionData did not include authenticatedUser.id"
     label_checked = False
     if eligible and config.protocol == "gitea" and eff_label:
         label_reader = getattr(driver, "_all_repo_labels", None)
@@ -346,6 +359,8 @@ def execute_merge_dry_run(
         "head_sha": head_sha,
         "eligible": eligible,
     }
+    if identity_checked:
+        prerequisites["auto_complete_identity_verified"] = eligible
     if label_checked:
         prerequisites["consent_label_exists"] = eligible
     if policies_checked:

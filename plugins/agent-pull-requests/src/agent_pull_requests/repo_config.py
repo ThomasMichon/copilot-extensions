@@ -25,30 +25,19 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 import yaml
 from agent_procutil import no_window_kwargs
 
 from .repo_config_matching import (
     api_bases_match as _api_bases_match,
-)
-from .repo_config_matching import (
     layer_pr_sections as _layer_pr_sections,
-)
-from .repo_config_matching import (
     load_control_plane_related_pr as _load_control_plane_related_pr,
-)
-from .repo_config_matching import (
     match_registered_repo as _match_registered_repo,
-)
-from .repo_config_matching import (
     merge_pr_section as _merge_pr_section_impl,
-)
-from .repo_config_matching import (
+    merge_project_config_layer as _merge_project_config_layer_impl,
     normalize_ado_three_part_repo as _normalize_ado_three_part_repo_impl,
-)
-from .repo_config_matching import (
     resolve_project_binding as _resolve_project_binding,
 )
 
@@ -220,7 +209,7 @@ def parse_remote_slug_and_protocol(
     # Azure DevOps: https://dev.azure.com/{org}/{project}/_git/{repo}
     # or https://{org}.visualstudio.com/{project}/_git/{repo}
     # or git@ssh.dev.azure.com:v3/{org}/{project}/{repo}
-    from .repository_contract import canonical_ado_org
+    from .repository_contract import canonical_ado_org, validate_repo_slug
 
     if host == "dev.azure.com" and "_git" in segments:
         if scheme != "https" or parsed_port not in (None, 443):
@@ -229,14 +218,22 @@ def parse_remote_slug_and_protocol(
         if git_idx >= 2 and git_idx + 1 < len(segments):
             org = segments[0]
             if canonical_ado_org(f"https://dev.azure.com/{org}") is not None:
-                project = segments[git_idx - 1]
-                repo_name = segments[git_idx + 1]
-                return f"{project}/{repo_name}", "azure-devops", f"https://dev.azure.com/{org}"
+                project = unquote(segments[git_idx - 1])
+                repo_name = unquote(segments[git_idx + 1])
+                slug = f"{project}/{repo_name}"
+                if validate_repo_slug(slug, provider="azure-devops"):
+                    return slug, "azure-devops", f"https://dev.azure.com/{org}"
         return None, None, ""
     if host == "ssh.dev.azure.com" and len(segments) >= 4 and segments[0] == "v3":
-        org, project, repo_name = segments[1], segments[2], segments[3]
-        if canonical_ado_org(f"https://dev.azure.com/{org}") is not None:
-            return f"{project}/{repo_name}", "azure-devops", f"https://dev.azure.com/{org}"
+        org = segments[1]
+        project = unquote(segments[2])
+        repo_name = unquote(segments[3])
+        slug = f"{project}/{repo_name}"
+        if (
+            canonical_ado_org(f"https://dev.azure.com/{org}") is not None
+            and validate_repo_slug(slug, provider="azure-devops")
+        ):
+            return slug, "azure-devops", f"https://dev.azure.com/{org}"
         return None, None, ""
     if host.endswith(".visualstudio.com") and "_git" in segments:
         if scheme != "https" or parsed_port not in (None, 443):
@@ -244,9 +241,12 @@ def parse_remote_slug_and_protocol(
         ado_org = canonical_ado_org(f"https://{host}")
         git_idx = segments.index("_git")
         if ado_org is not None and git_idx + 1 < len(segments):
-            project = segments[git_idx - 1] if git_idx >= 1 else segments[git_idx + 1]
-            repo_name = segments[git_idx + 1]
-            return f"{project}/{repo_name}", "azure-devops", f"https://dev.azure.com/{ado_org}"
+            raw_proj = segments[git_idx - 1] if git_idx >= 1 else segments[git_idx + 1]
+            project = unquote(raw_proj)
+            repo_name = unquote(segments[git_idx + 1])
+            slug = f"{project}/{repo_name}"
+            if validate_repo_slug(slug, provider="azure-devops"):
+                return slug, "azure-devops", f"https://dev.azure.com/{ado_org}"
         return None, None, ""
 
     if len(segments) >= 2:
@@ -444,19 +444,6 @@ def _load_inrepo_config(root: Path, *, default_branch: str = "") -> tuple[dict[s
     return {}, ""
 
 
-def _deep_merge_dicts(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:
-    merged = dict(base)
-    for key, value in overlay.items():
-        if value is None:
-            continue
-        existing = merged.get(key)
-        if isinstance(existing, dict) and isinstance(value, dict):
-            merged[key] = _deep_merge_dicts(existing, value)
-        else:
-            merged[key] = value
-    return merged
-
-
 def _load_project_config(project_dir: Path) -> dict[str, Any]:
     """Load machine-project layers: sorted ``config.d/*.yaml`` beneath ``config.yaml``."""
     merged: dict[str, Any] = {}
@@ -472,10 +459,22 @@ def _load_project_config(project_dir: Path) -> dict[str, Any]:
         for path in dropins:
             data = _load_yaml(path)
             if data:
-                merged = _deep_merge_dicts(merged, data)
+                merged = _merge_project_config_layer_impl(
+                    merged,
+                    data,
+                    normalize_protocol=normalize_protocol,
+                    validate_api_base=_validate_api_base,
+                    parse_remote=parse_remote_slug_and_protocol,
+                )
     top = _load_yaml(project_dir / "config.yaml")
     if top:
-        merged = _deep_merge_dicts(merged, top)
+        merged = _merge_project_config_layer_impl(
+            merged,
+            top,
+            normalize_protocol=normalize_protocol,
+            validate_api_base=_validate_api_base,
+            parse_remote=parse_remote_slug_and_protocol,
+        )
     return merged
 
 

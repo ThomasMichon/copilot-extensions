@@ -146,6 +146,95 @@ def merge_pr_section(
     return merged
 
 
+def _deep_merge_plain(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:
+    merged = dict(base)
+    for key, value in overlay.items():
+        if value is None:
+            continue
+        existing = merged.get(key)
+        if isinstance(existing, dict) and isinstance(value, dict):
+            merged[key] = _deep_merge_plain(existing, value)
+        else:
+            merged[key] = value
+    return merged
+
+
+def merge_project_config_layer(
+    base: dict[str, Any],
+    overlay: dict[str, Any],
+    *,
+    normalize_protocol: Callable[[object], Any],
+    validate_api_base: Callable[[str], str],
+    parse_remote: Callable[[str], tuple[str | None, Any, str]],
+) -> dict[str, Any]:
+    """Merge ``config.d/*.yaml`` and ``config.yaml`` while isolating PR credentials on endpoint changes."""
+    merged = dict(base)
+    for key, value in overlay.items():
+        if value is None:
+            continue
+        existing = merged.get(key)
+        if key == "pr" and isinstance(existing, dict) and isinstance(value, dict):
+            merged[key] = merge_pr_section(
+                existing, value, normalize_protocol=normalize_protocol, validate_api_base=validate_api_base,
+            )
+        elif key == "repos" and isinstance(existing, dict) and isinstance(value, dict):
+            repos_merged = dict(existing)
+            for repo_key, over_entry in value.items():
+                if over_entry is None:
+                    continue
+                base_entry = repos_merged.get(repo_key)
+                if not (isinstance(base_entry, dict) and isinstance(over_entry, dict)):
+                    repos_merged[repo_key] = over_entry
+                    continue
+                entry_out = _deep_merge_plain(
+                    {k: v for k, v in base_entry.items() if k != "pr"},
+                    {k: v for k, v in over_entry.items() if k != "pr"},
+                )
+                base_rem = str(base_entry.get("remote") or "")
+                over_rem = str(over_entry.get("remote") or base_rem)
+                _, b_r_proto, b_r_api = parse_remote(base_rem)
+                _, o_r_proto, o_r_api = parse_remote(over_rem)
+                base_pr = dict(base_entry["pr"]) if isinstance(base_entry.get("pr"), dict) else None
+                over_pr = over_entry.get("pr") if isinstance(over_entry.get("pr"), dict) else None
+                if base_pr is not None and over_entry.get("remote") and over_rem != base_rem:
+                    if not str(base_pr.get("api_base") or "").strip():
+                        b_eff_proto = normalize_protocol(base_pr.get("provider")) or b_r_proto
+                        o_eff_proto = o_r_proto or b_eff_proto
+                        try:
+                            b_eff_api = _effective_endpoint(b_eff_proto, b_r_api, validate_api_base)
+                            o_eff_api = _effective_endpoint(o_eff_proto, o_r_api, validate_api_base)
+                        except ValueError:
+                            b_eff_api, o_eff_api = "", "mismatch"
+                        if (b_eff_proto is not None and o_eff_proto is not None and b_eff_proto != o_eff_proto) or (
+                            (bool(b_eff_api) or bool(o_eff_api))
+                            and not api_bases_match(o_eff_proto or b_eff_proto, b_eff_api, o_eff_api)
+                        ):
+                            base_pr.pop("token_command", None)
+                            base_pr.pop("token_env", None)
+                if base_pr is not None and over_pr is not None:
+                    entry_out["pr"] = merge_pr_section(
+                        base_pr,
+                        over_pr,
+                        normalize_protocol=normalize_protocol,
+                        validate_api_base=validate_api_base,
+                        base_default_proto=b_r_proto,
+                        base_default_api=b_r_api,
+                        overlay_default_proto=o_r_proto,
+                        overlay_default_api=o_r_api,
+                    )
+                elif over_pr is not None:
+                    entry_out["pr"] = dict(over_pr)
+                elif base_pr is not None:
+                    entry_out["pr"] = base_pr
+                repos_merged[repo_key] = entry_out
+            merged[key] = repos_merged
+        elif isinstance(existing, dict) and isinstance(value, dict):
+            merged[key] = _deep_merge_plain(existing, value)
+        else:
+            merged[key] = value
+    return merged
+
+
 def _layer_endpoint(
     layer_obj: dict[str, Any],
     layer_r_proto: str | None,
@@ -407,69 +496,19 @@ def _git_common_dir(checkout: Path) -> Path | None:
     return None
 
 
-def load_control_plane_related_pr(
-    checkout: Path | None,
+def _load_one_control_plane_related_pr(
+    cp_project: str,
+    root: Path,
     *,
-    checkout_slug: str | None,
-    checkout_proto: str | None,
-    checkout_api: str,
+    registered_entries: list[tuple[str, dict[str, Any]]],
     home: Path,
     worktrees_home: Path,
     mode: str,
-    gitea_hosts: frozenset[str],
     platform: str,
 ) -> dict[str, dict[str, Any]]:
-    """Read checkout-free ``related.<name>.pr`` bindings only from an approved registered control plane."""
-    if checkout is None or not checkout.is_dir() or not checkout_slug:
-        return {}
     from . import repo_config as rc
 
-    registered_entries = rc._iter_registered_repos(worktrees_home)
-    norm_checkout_api = rc._validate_api_base(checkout_api) if checkout_api else ""
-    checkout_resolved = checkout.resolve()
-    checkout_git_common = _git_common_dir(checkout_resolved)
-    path_matched: list[str] = []
-    seen_cp: set[str] = set()
-    for name, meta in registered_entries:
-        if name.casefold() in seen_cp:
-            continue
-        seen_cp.add(name.casefold())
-        ident = _resolve_entry_identity(
-            name,
-            meta,
-            repo=checkout_slug,
-            home=home,
-            worktrees_home=worktrees_home,
-            mode=mode,
-            gitea_hosts=gitea_hosts,
-            platform=platform,
-            rel_map={},
-        )
-        slug_ok = (
-            (ident.explicit_repo and ident.explicit_repo.casefold() == checkout_slug.casefold())
-            or (ident.remote_slug and ident.remote_slug.casefold() == checkout_slug.casefold())
-        )
-        if not slug_ok:
-            continue
-        if checkout_proto is not None and ident.entry_proto is not None and ident.entry_proto != checkout_proto:
-            continue
-        eff_checkout_api = _github_default_api(checkout_proto, norm_checkout_api)
-        eff_entry_api = _github_default_api(ident.entry_proto, ident.entry_api)
-        if eff_checkout_api and eff_entry_api and not api_bases_match(
-            ident.entry_proto or checkout_proto, eff_entry_api, eff_checkout_api,
-        ):
-            continue
-        if ident.anchor is not None and ident.anchor.is_dir():
-            anchor_resolved = ident.anchor.resolve()
-            if checkout_resolved == anchor_resolved:
-                path_matched.append(name)
-                continue
-            if checkout_git_common is not None and _git_common_dir(anchor_resolved) == checkout_git_common:
-                path_matched.append(name)
-    if len(path_matched) != 1:
-        return {}
-    cp_project = path_matched[0]
-    merged = _load_related_pr_from_root(checkout, load_yaml=rc._load_yaml)
+    merged = _load_related_pr_from_root(root, load_yaml=rc._load_yaml)
     proj_dir = rc._project_config_dir(cp_project, home=home, worktrees_home=worktrees_home, mode=mode)
     proj_cfg = rc._load_project_config(proj_dir) if proj_dir is not None else {}
     knowledge_root = _resolve_knowledge_root(
@@ -487,6 +526,108 @@ def load_control_plane_related_pr(
             if pr_block:
                 merged[name] = pr_block
     return {name: block for name, block in merged.items() if block}
+
+
+def load_control_plane_related_pr(
+    checkout: Path | None,
+    *,
+    checkout_slug: str | None,
+    checkout_proto: str | None,
+    checkout_api: str,
+    home: Path,
+    worktrees_home: Path,
+    mode: str,
+    gitea_hosts: frozenset[str],
+    platform: str,
+) -> dict[str, dict[str, Any]]:
+    """Read checkout-free ``related.<name>.pr`` bindings only from approved registered control planes."""
+    from . import repo_config as rc
+
+    registered_entries = rc._iter_registered_repos(worktrees_home)
+    if not registered_entries:
+        return {}
+    norm_checkout_api = rc._validate_api_base(checkout_api) if checkout_api else ""
+    checkout_resolved = checkout.resolve() if checkout is not None and checkout.is_dir() else None
+    checkout_git_common = _git_common_dir(checkout_resolved) if checkout_resolved is not None else None
+    path_matched: list[str] = []
+    anchors_by_project: list[tuple[str, Path]] = []
+    seen_cp: set[str] = set()
+    for name, meta in registered_entries:
+        if name.casefold() in seen_cp:
+            continue
+        seen_cp.add(name.casefold())
+        ident = _resolve_entry_identity(
+            name,
+            meta,
+            repo=checkout_slug or "",
+            home=home,
+            worktrees_home=worktrees_home,
+            mode=mode,
+            gitea_hosts=gitea_hosts,
+            platform=platform,
+            rel_map={},
+        )
+        if ident.anchor is not None and ident.anchor.is_dir():
+            anchor_resolved = ident.anchor.resolve()
+            anchors_by_project.append((name, anchor_resolved))
+            if checkout_resolved is not None and checkout_slug:
+                slug_ok = (
+                    (ident.explicit_repo and ident.explicit_repo.casefold() == checkout_slug.casefold())
+                    or (ident.remote_slug and ident.remote_slug.casefold() == checkout_slug.casefold())
+                )
+                if not slug_ok:
+                    continue
+                if checkout_proto is not None and ident.entry_proto is not None and ident.entry_proto != checkout_proto:
+                    continue
+                eff_checkout_api = _github_default_api(checkout_proto, norm_checkout_api)
+                eff_entry_api = _github_default_api(ident.entry_proto, ident.entry_api)
+                if eff_checkout_api and eff_entry_api and not api_bases_match(
+                    ident.entry_proto or checkout_proto, eff_entry_api, eff_checkout_api,
+                ):
+                    continue
+                if checkout_resolved == anchor_resolved or (
+                    checkout_git_common is not None and _git_common_dir(anchor_resolved) == checkout_git_common
+                ):
+                    path_matched.append(name)
+    if len(path_matched) == 1 and checkout_resolved is not None:
+        return _load_one_control_plane_related_pr(
+            path_matched[0],
+            checkout_resolved,
+            registered_entries=registered_entries,
+            home=home,
+            worktrees_home=worktrees_home,
+            mode=mode,
+            platform=platform,
+        )
+    if len(path_matched) > 1:
+        return {}
+    # Outside any registered control-plane checkout (e.g. background daemon polling), recover approved
+    # related.yaml bindings solely from registered control-plane anchors without trusting CWD.
+    aggregated: dict[str, dict[str, Any]] = {}
+    owners: dict[str, str] = {}
+    for cp_name, anchor_dir in anchors_by_project:
+        cp_map = _load_one_control_plane_related_pr(
+            cp_name,
+            anchor_dir,
+            registered_entries=registered_entries,
+            home=home,
+            worktrees_home=worktrees_home,
+            mode=mode,
+            platform=platform,
+        )
+        for rel_name, pr_block in cp_map.items():
+            existing_key = next((k for k in aggregated if k.casefold() == rel_name.casefold()), None)
+            if existing_key is None:
+                aggregated[rel_name] = pr_block
+                owners[rel_name.casefold()] = cp_name
+            elif aggregated[existing_key] != pr_block:
+                # Preserve conflicting definitions under distinct names so matcher fails closed as ambiguous.
+                prev_owner = owners.pop(existing_key.casefold(), "")
+                prev_block = aggregated.pop(existing_key)
+                if prev_owner:
+                    aggregated[f"{prev_owner}:{existing_key}"] = prev_block
+                aggregated[f"{cp_name}:{rel_name}"] = pr_block
+    return aggregated
 
 
 def lookup_related_pr(related_pr_map: dict[str, dict[str, Any]], name: str) -> dict[str, Any]:
