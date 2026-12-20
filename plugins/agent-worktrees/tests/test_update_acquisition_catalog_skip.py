@@ -19,7 +19,7 @@ import pytest
 from plugin_resolve.conventions import MARKETPLACE_MANIFEST_RELS, SETTINGS_RELS
 
 from agent_worktrees import activation_preservation, promoted_footprint_overlay, reconcile
-from agent_worktrees import update_acquisition, update_runtime
+from agent_worktrees import update_acquisition, update_payload_proof, update_runtime
 from agent_worktrees import update_auth_context as _auth
 from agent_worktrees.update_acquisition import CatalogSnapshots, RefreshedCatalog, _CatalogPlugin
 
@@ -29,8 +29,9 @@ VERSIONS = {PLUGIN: "2.0.0"}
 SOURCE = {"hooks/session-start.json": '{"hooks": []}\n', "bin/run.sh": "#!/bin/sh\necho ok\n"}
 MISSING = object()
 PROOF = RefreshedCatalog(
-    marketplace=MARKETPLACE, home=Path("home"), catalog_root=Path("catalog"), origin="network:proof",
-    raw_origin="https://example.invalid/proof.git", head=COMMIT, plugins={PLUGIN: _CatalogPlugin(version="2.0.0", source_dir=Path("source"))},
+    marketplace=MARKETPLACE, home=Path("home"), cache=Path("cache"), catalog_root=Path("catalog"),
+    manifest_rel=".claude-plugin/marketplace.json", origin="network:proof", raw_origin="https://example.invalid/proof.git",
+    head=COMMIT, plugins={PLUGIN: _CatalogPlugin(version="2.0.0", source_dir=Path("source"), rel_path="plugins/agent-mcp")},
 )
 
 
@@ -80,9 +81,8 @@ def _github(**extra: str) -> dict[str, Any]:
     return {"source": {"source": "github", "repo": REPO, **extra}}
 
 
-@pytest.fixture
-def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> World:
-    world = World(tmp_path)
+def _make_world(root: Path, monkeypatch: pytest.MonkeyPatch, *, stub_git: bool = True) -> World:
+    world = World(root)
     world.manifest.parent.mkdir(parents=True)
     world.manifest.write_text(json.dumps(_catalog()), encoding="utf-8")
     _source(world)
@@ -96,7 +96,14 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> World:
         return {"env": {"COPILOT_HOME": str(world.home), "COPILOT_CACHE_HOME": str(world.cache)}}
 
     monkeypatch.setattr(_auth, "child_environment", child_environment)
+    if stub_git:  # this synthetic cache is no Git checkout; the real Git proof is in test_update_payload_proof
+        monkeypatch.setattr(update_acquisition, "_checkout_matches_commit", lambda *args, **kwargs: True)
     return world
+
+
+@pytest.fixture
+def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> World:
+    return _make_world(tmp_path, monkeypatch)
 
 
 def _read(world: World) -> RefreshedCatalog | None:
@@ -307,6 +314,7 @@ def test_unlinked_path_refusal_refuses_skip(world: World, monkeypatch: pytest.Mo
 
 def _acquire(
     monkeypatch: pytest.MonkeyPatch, world: World, catalog: RefreshedCatalog | None, *, blocked: bool = False,
+    started: float | None = None,
 ) -> tuple[str, list[object]]:
     spawned: list[object] = []
 
@@ -319,7 +327,7 @@ def _acquire(
     monkeypatch.setattr(_auth, "run_acquisition", run_acquisition)
     status = update_acquisition._acquire(
         PLUGIN, MARKETPLACE, "copilot", cwd=world.repo, engine=True,
-        started=time.monotonic(), refreshed_catalog=catalog,
+        started=time.monotonic() if started is None else started, refreshed_catalog=catalog,
     )
     return status, spawned
 
@@ -402,7 +410,7 @@ def test_non_regular_payload_entry_refuses_skip(world: World, monkeypatch: pytes
         for root in (world.source, world.installed):
             os.mkfifo(root / "pipe")
     else:  # simulate a FIFO or device entry where mkfifo is unavailable
-        monkeypatch.setattr(update_acquisition, "stat", SimpleNamespace(**{**vars(stat), "S_ISREG": lambda mode: False}))
+        monkeypatch.setattr(update_payload_proof, "stat", SimpleNamespace(**{**vars(stat), "S_ISREG": lambda mode: False}))
     assert not _current(world, catalog)
 
 
@@ -518,7 +526,7 @@ def test_promoted_remap_refuses_skip(monkeypatch: pytest.MonkeyPatch, tmp_path: 
         seen.update(kwargs)
         return "OK"
 
-    monkeypatch.setattr(activation_preservation, "activation_custody", lambda: nullcontext(None))
+    monkeypatch.setattr(activation_preservation, "activation_custody", lambda **kwargs: nullcontext(None))
     monkeypatch.setattr(promoted_footprint_overlay, "promoted_acquisition_contexts", remap)
     monkeypatch.setattr(update_acquisition, "_acquire", acquire)
 
@@ -671,7 +679,7 @@ def _engine_upfront(
     monkeypatch.setattr(_auth, "_marketplace_context", lambda: engine)
     monkeypatch.setattr(_auth, "prepare_marketplace", lambda context, required: log["prepared"].append(context))
     monkeypatch.setattr(promoted_footprint_overlay, "promoted_acquisition_contexts", contexts)
-    monkeypatch.setattr(activation_preservation, "activation_custody", lambda: nullcontext(None))
+    monkeypatch.setattr(activation_preservation, "activation_custody", lambda **kwargs: nullcontext(None))
     monkeypatch.setattr(update_acquisition, "_acquire", acquire_one)
     monkeypatch.setattr(update_acquisition, "read_refreshed_catalog", lambda marketplace, cwd: PROOF)
 
@@ -709,7 +717,8 @@ def test_promoted_engine_context_is_left_to_the_peer_refresh(
 
 def test_force_bypasses_engine_and_peer_payload_skip(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     log = _engine_upfront(monkeypatch, tmp_path, force=True, phase=None)
-    assert log["catalog"] is None and log["allow_payload_skip"] is False
+    # A forced update leaves the refresh to the peer step, after the engine acquisition.
+    assert log["catalog"] is None and log["allow_payload_skip"] is False and log["refreshed"] == []
 
 
 def test_targeted_payload_repair_bypasses_the_skip(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -763,7 +772,7 @@ def test_engine_acquisition_retirement_disables_peer_skip_without_upfront_refres
 
     monkeypatch.setattr(update_cli, "_core_helper", core_helper)
     monkeypatch.setattr(update_cli, "_resolve_copilot", lambda: "copilot")
-    monkeypatch.setattr(activation_preservation, "activation_custody", lambda: nullcontext(None))
+    monkeypatch.setattr(activation_preservation, "activation_custody", lambda **kwargs: nullcontext(None))
     monkeypatch.setattr(promoted_footprint_overlay, "promoted_acquisition_contexts", contexts)
     monkeypatch.setattr(update_acquisition, "_acquire", acquire_one)
     peer_options: dict[str, Any] = {}
@@ -843,7 +852,7 @@ def test_upfront_overlay_failure_is_a_plugin_state_error(
 
     monkeypatch.setattr(update_cli, "_core_helper", lambda name, local: local)
     monkeypatch.setattr(update_cli, "_resolve_copilot", lambda: "copilot")
-    monkeypatch.setattr(activation_preservation, "activation_custody", lambda: nullcontext(None))
+    monkeypatch.setattr(activation_preservation, "activation_custody", lambda **kwargs: nullcontext(None))
     monkeypatch.setattr(promoted_footprint_overlay, "promoted_acquisition_contexts", contexts)
     status = update_acquisition.refresh_and_acquire_engine(
         tmp_path, update_registered, {}, upfront=True, force=False,
@@ -856,7 +865,7 @@ def test_unsettled_activation_refreshes_no_marketplace(monkeypatch: pytest.Monke
 
     touched: list[object] = []
 
-    def unsettled() -> NoReturn:
+    def unsettled(**kwargs: object) -> NoReturn:
         raise activation_preservation.PluginStateError("activation transaction is unsettled")
 
     def refresh(*args: Any, **kwargs: Any) -> bool:
@@ -898,78 +907,3 @@ def test_force_is_accepted_for_payload_updates(argv: list[str], valid: bool) -> 
     else:
         with pytest.raises(SystemExit):
             update_options.validate_auth_flags(args)
-
-
-def _not_regular(monkeypatch: pytest.MonkeyPatch, module: object, path: Path) -> None:
-    """Make ``path`` a FIFO where possible, else make ``module`` see no regular files."""
-    if hasattr(os, "mkfifo"):
-        path.unlink(missing_ok=True)
-        os.mkfifo(path)
-    else:
-        monkeypatch.setattr(module, "stat", SimpleNamespace(**{**vars(stat), "S_ISREG": lambda mode: False}))
-
-
-def test_non_regular_settings_fail_closed_without_blocking(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
-    from plugin_activation import state
-
-    _not_regular(monkeypatch, state, world.home / "settings.local.json")
-    assert _read(world) is None
-
-
-def test_non_regular_git_metadata_fails_closed_without_blocking(
-    world: World, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _not_regular(monkeypatch, update_acquisition, world.catalog / ".git" / "HEAD")
-    assert _read(world) is None
-
-
-@pytest.mark.parametrize(("declared", "proven"), [
-    (f"https://github.com/{REPO}.git", True),
-    (f"https://github.com/{REPO}", False),
-    (f"https://someone@github.com/{REPO}.git", False),
-], ids=["exact", "missing-suffix", "other-user"])
-def test_generic_git_source_requires_the_exact_clone_url(world: World, declared: str, proven: bool) -> None:
-    _write(world.home / "settings.json", {"source": {"source": "git", "url": declared}})
-    assert (_read(world) is not None) is proven
-
-
-def test_switching_marketplace_clone_retires_the_earlier_proof(monkeypatch: pytest.MonkeyPatch) -> None:
-    marketplaces = Path("cache") / "marketplaces"
-    legacy = dataclasses.replace(PROOF, catalog_root=marketplaces / "copilot-extensions")
-    preferred = dataclasses.replace(PROOF, catalog_root=marketplaces / "ThomasMichon-copilot-extensions")
-    proofs = iter([legacy, preferred])
-    monkeypatch.setattr(update_acquisition, "read_refreshed_catalog", lambda marketplace, cwd: next(proofs))
-    snapshots = CatalogSnapshots()
-    snapshots.record(Path("a"), True)
-    snapshots.record(Path("b"), True)
-    assert snapshots.catalog(Path("a")) is None and snapshots.catalog(Path("b")) == preferred
-
-
-def test_head_moving_during_the_tree_walk_refuses_skip(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
-    _install(world)
-    catalog = _read(world)
-    walk = update_acquisition._payload_trees_match
-
-    def racing(source: Path, installed: Path) -> bool:
-        matched = walk(source, installed)
-        _head(world, "2" * 40)  # a concurrent refresh moves the shared cache mid-compare
-        return matched
-
-    monkeypatch.setattr(update_acquisition, "_payload_trees_match", racing)
-    assert not _current(world, catalog)
-
-
-def test_oversized_stale_clone_config_fails_closed(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
-    stale = world.cache / "marketplaces" / "copilot-extensions"
-    manifest = stale.joinpath(*MARKETPLACE_MANIFEST_RELS[0])
-    manifest.parent.mkdir(parents=True)
-    _rewrite(manifest, json.dumps(_catalog()))
-    config = stale / ".git" / "config"
-    config.parent.mkdir()
-    _rewrite(config, '[remote "origin"]\n\turl = https://github.com/someone/stale.git\n')
-    # The registered origin narrows the stale same-named clone away.
-    catalog = _read(world)
-    assert catalog is not None and catalog.catalog_root == world.catalog.resolve()
-    monkeypatch.setattr(update_acquisition, "_MAX_JSON_BYTES", 256)
-    _rewrite(config, '[remote "origin"]\n\turl = https://github.com/someone/stale.git\n' + "# pad\n" * 80)
-    assert _read(world) is None  # every candidate's config is read bounded, once

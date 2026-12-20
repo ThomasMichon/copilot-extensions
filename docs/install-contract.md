@@ -1883,7 +1883,9 @@ manifest, and service restart (see "What NOT to Do" and "Deploying: one command
 > exactly one registered cached catalog cloned from that network remote must still
 > be at the refreshed commit, every JSON layer rejects duplicate keys, and a
 > promoted or just-retired local footprint never skips. Anything unproven keeps
-> normal Copilot acquisition. This is separate from runtime reconcile below.
+> normal Copilot acquisition. Git must also prove the cached catalog checkout clean at its
+> refreshed commit, and the optional proof runs under a bounded deadline that
+> always leaves a full normal acquisition attempt. This is separate from runtime reconcile below.
 > `--force` bypasses this payload skip as well as the runtime skip, including
 > `--phase payloads --force` and a targeted `--phase payloads --plugin NAME --force`
 > repair.

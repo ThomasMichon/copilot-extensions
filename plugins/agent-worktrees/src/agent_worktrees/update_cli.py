@@ -337,7 +337,7 @@ def _update_in_plugin_steps(args: argparse.Namespace) -> int:
             engine_context = _auth._marketplace_context()
             payload_status = update_acquisition.refresh_and_acquire_engine(
                 engine_context, update_registered, peer_options,
-                upfront=any(target.context == engine_context for target in peers.values()), force=force,
+                upfront=not force and any(target.context == engine_context for target in peers.values()), force=force,
             )
             payloads_ok = payload_status.startswith("OK")
             _events.record("payload_refresh", plugin_ref, payload_status, changed=False if payload_status == "OK (current)" else None)
