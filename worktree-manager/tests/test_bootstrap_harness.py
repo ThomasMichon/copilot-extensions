@@ -340,3 +340,106 @@ def test_repository_remote_accepts_azure_repos_defaultcollection_and_optimized_u
 def test_repository_remote_rejects_malformed_azure_repos_urls(bad_remote: str) -> None:
     with pytest.raises(ValueError):
         boot.repository_remote(bad_remote)
+
+
+def test_acquire_checkout_dirty_error_includes_checkout_path(tmp_path: Path) -> None:
+    srcroot = tmp_path / "src"
+    checkout = srcroot / "dirty-anchor"
+    checkout.mkdir(parents=True)
+    boot._git(checkout, "init", "--quiet")
+    boot._git(checkout, "remote", "add", "origin", "https://github.com/example/dirty-anchor")
+    (checkout / "untracked.txt").write_text("pending", encoding="utf-8")
+
+    with pytest.raises(boot.DirtyCheckoutError) as exc_info:
+        boot.acquire_checkout(srcroot, checkout, "https://github.com/example/dirty-anchor")
+    assert isinstance(exc_info.value, ValueError)
+    assert "Refusing to update a dirty checkout:" in str(exc_info.value)
+    assert str(checkout) in str(exc_info.value)
+
+
+def test_refresh_registrations_warns_and_skips_dirty_secondary_anchor_but_fails_dirty_default(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    import json
+    from worktree_manager import harness_state
+
+    root = tmp_path / "footprint"
+    registry = root / "registry"
+    registry.mkdir(parents=True)
+    srcroot = tmp_path / "src"
+    primary = srcroot / "primary-harness"
+    secondary = srcroot / "secondary-wiki"
+    clean_other = srcroot / "clean-other"
+    for checkout, remote in (
+        (primary, "https://github.com/example/primary-harness"),
+        (secondary, "https://dev.azure.com/example/project/_git/secondary-wiki"),
+        (clean_other, "https://github.com/example/clean-other"),
+    ):
+        checkout.mkdir(parents=True)
+        boot._git(checkout, "init", "--quiet")
+        boot._git(checkout, "remote", "add", "origin", remote)
+    (secondary / "local-change.txt").write_text("dirty", encoding="utf-8")
+
+    platform_key = harness_state._platform_key()
+    (registry / "projects.yaml").write_text(
+        json.dumps({"projects": {
+            "primary-harness": {}, "secondary-wiki": {}, "clean-other": {},
+        }}),
+        encoding="utf-8",
+    )
+    (registry / "repos.yaml").write_text(
+        json.dumps({"repos": {
+            "primary-harness": {
+                "class": "worktree", platform_key: str(primary),
+                "remote": "https://github.com/example/primary-harness",
+            },
+            "secondary-wiki": {
+                "class": "worktree", platform_key: str(secondary),
+                "remote": "https://dev.azure.com/example/project/_git/secondary-wiki",
+            },
+            "clean-other": {
+                "class": "worktree", platform_key: str(clean_other),
+                "remote": "https://github.com/example/clean-other",
+            },
+        }}),
+        encoding="utf-8",
+    )
+    (registry / "footprint.json").write_text(
+        json.dumps({
+            "schema": "copilot-extensions.suite-footprint",
+            "version": 1,
+            "root": str(root),
+            "default_project": "primary-harness",
+            "srcroot": str(srcroot),
+        }),
+        encoding="utf-8",
+    )
+
+    real_acquire = boot.acquire_checkout
+    refreshed: list[Path] = []
+
+    def stub_acquire(sr: Path, co: Path, rem: str) -> Path:
+        if co in (primary, secondary):
+            return real_acquire(sr, co, rem)
+        refreshed.append(co)
+        return co
+
+    with patch.object(boot, "acquire_checkout", side_effect=stub_acquire):
+        selected = boot.refresh_registrations(root, srcroot, str(primary))
+        assert selected.samefile(primary)
+        assert refreshed == [clean_other]
+        stderr = capsys.readouterr().err
+        assert "skipping refresh of dirty secondary anchor secondary-wiki" in stderr
+        assert str(secondary) in stderr
+
+        # Default harness anchor stays strict and fails closed with its exact path.
+        (primary / "dirty-default.txt").write_text("dirty", encoding="utf-8")
+        with pytest.raises(boot.DirtyCheckoutError) as exc_info:
+            boot.refresh_registrations(root, srcroot, None)
+        assert str(primary) in str(exc_info.value)
+
+        # Secondary anchor with a mismatched origin still fails closed even when dirty.
+        boot._git(secondary, "remote", "set-url", "origin", "https://github.com/example/wrong-origin")
+        with pytest.raises(ValueError, match="different origin"):
+            boot.refresh_registrations(root, srcroot, str(primary))
+
