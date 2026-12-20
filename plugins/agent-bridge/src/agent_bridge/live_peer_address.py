@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import re
 import asyncio
+import time
+import uuid
 from dataclasses import dataclass
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any
@@ -14,6 +16,276 @@ if TYPE_CHECKING:
     from .db import Database
 
 _PART = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@-]*")
+
+
+def registration_is_routable(
+    row: Mapping[str, object] | None,
+    *,
+    now: float | None = None,
+) -> bool:
+    """Return True only when a resolved live-session row represents a fresh active inbox."""
+    if not isinstance(row, Mapping):
+        return False
+    status = row.get("status")
+    if status is not None and status != "live":
+        return False
+    liveness = row.get("liveness")
+    if liveness in {"stale", "wedged", "expired"}:
+        return False
+    updated_at = row.get("updated_at")
+    if isinstance(updated_at, (int, float)) and not isinstance(updated_at, bool):
+        from .db_core import LIVE_SESSION_STALE_SECONDS
+
+        ref_now = time.time() if now is None else now
+        if updated_at < ref_now - LIVE_SESSION_STALE_SECONDS:
+            return False
+    return True
+
+
+def verify_local_reply_to(
+    state: Any,
+    reply_to: str | None,
+    *,
+    now: float,
+    host: str | None = None,
+    target: str | None = None,
+    idempotency_key: str | None = None,
+    reply_to_auto: bool = False,
+) -> tuple[str | None, str | None]:
+    """Verify a qualified ``reply_to`` targeting this local host has a fresh inbox."""
+    effective, omitted_reason, _origin_token = bind_local_reply_to(
+        state,
+        reply_to,
+        now=now,
+        host=host,
+        target=target,
+        idempotency_key=idempotency_key,
+        reply_to_auto=reply_to_auto,
+    )
+    return effective, omitted_reason
+
+
+_CREATE_REPLY_TO_DECISIONS_SQL = (
+    "CREATE TABLE IF NOT EXISTS remote_reply_to_decisions ("
+    "host TEXT NOT NULL, target TEXT NOT NULL, idempotency_key TEXT NOT NULL, "
+    "original_reply_to TEXT, effective_reply_to TEXT, omitted_reason TEXT, "
+    "reply_to_auto INTEGER NOT NULL DEFAULT 0, "
+    "origin_token TEXT NOT NULL DEFAULT '', "
+    "in_flight INTEGER NOT NULL DEFAULT 0, sticky INTEGER NOT NULL DEFAULT 0, "
+    "updated_at REAL NOT NULL, "
+    "PRIMARY KEY (host, target, idempotency_key))"
+)
+
+
+def bind_local_reply_to(
+    state: Any,
+    reply_to: str | None,
+    *,
+    now: float,
+    host: str | None = None,
+    target: str | None = None,
+    idempotency_key: str | None = None,
+    reply_to_auto: bool = False,
+) -> tuple[str | None, str | None, str | None]:
+    """Verify and bind a qualified ``reply_to`` targeting this local host.
+
+    Foreign-machine qualified addresses and resolver-less fixtures pass through
+    unchanged; a local-machine ``live:<host>:<project>:<worktree>`` address with
+    no fresh live registration is omitted so recipients are not handed a
+    guaranteed ``session_not_found`` trap. When ``idempotency_key`` is supplied,
+    the omission decision is persisted per ``(host, target, idempotency_key)``
+    so keyed retries keep the exact original wire payload even if local
+    registration freshness changes between attempts. Lookup, input matching,
+    and ``in_flight`` accounting run inside a single SQLite write transaction.
+    """
+    from .owner_membership_signal import commit as commit_membership
+    from .remote_errors import RemoteBridgeError
+
+    def _match_persisted(row: Mapping[str, Any]) -> tuple[str | None, str | None]:
+        same_input = row["original_reply_to"] == reply_to and bool(row["reply_to_auto"]) == reply_to_auto
+        both_auto = bool(row["reply_to_auto"]) and reply_to_auto
+        if not (same_input or both_auto):
+            raise RemoteBridgeError(
+                409,
+                "idempotency_conflict",
+                "idempotency_key was already used with a different reply_to",
+            )
+        return row["effective_reply_to"], row["omitted_reason"]
+
+    db = getattr(state, "db", None)
+    keyed = (
+        bool(idempotency_key)
+        and host is not None
+        and target is not None
+        and db is not None
+        and not getattr(db, "_read_only", False)
+        and hasattr(db, "_write_lock")
+        and hasattr(db, "_get_conn")
+    )
+    if keyed and db is not None:
+        conn = db._get_conn()
+        with db._write_lock:
+            try:
+                conn.execute(_CREATE_REPLY_TO_DECISIONS_SQL)
+                prior = conn.execute(
+                    "SELECT original_reply_to, effective_reply_to, omitted_reason, "
+                    "reply_to_auto, origin_token, in_flight, sticky "
+                    "FROM remote_reply_to_decisions "
+                    "WHERE host=? AND target=? AND idempotency_key=?",
+                    (host, target, idempotency_key),
+                ).fetchone()
+                if prior is not None and (prior["in_flight"] > 0 or prior["sticky"]):
+                    eff, reason = _match_persisted(prior)
+                    conn.execute(
+                        "UPDATE remote_reply_to_decisions SET in_flight = in_flight + 1 "
+                        "WHERE host=? AND target=? AND idempotency_key=?",
+                        (host, target, idempotency_key),
+                    )
+                    commit_membership(conn, membership=False)
+                    return eff, reason, str(prior["origin_token"])
+                commit_membership(conn, membership=False)
+            except BaseException:
+                conn.rollback()
+                raise
+
+    effective, omitted_reason = _evaluate_local_reply_to(state, reply_to, now=now)
+
+    if keyed and db is not None:
+        origin_token = uuid.uuid4().hex
+        conn = db._get_conn()
+        with db._write_lock:
+            try:
+                winner = conn.execute(
+                    "SELECT original_reply_to, effective_reply_to, omitted_reason, "
+                    "reply_to_auto, origin_token, in_flight, sticky "
+                    "FROM remote_reply_to_decisions "
+                    "WHERE host=? AND target=? AND idempotency_key=?",
+                    (host, target, idempotency_key),
+                ).fetchone()
+                if winner is not None and (winner["in_flight"] > 0 or winner["sticky"]):
+                    eff, reason = _match_persisted(winner)
+                    conn.execute(
+                        "UPDATE remote_reply_to_decisions SET in_flight = in_flight + 1 "
+                        "WHERE host=? AND target=? AND idempotency_key=?",
+                        (host, target, idempotency_key),
+                    )
+                    commit_membership(conn, membership=False)
+                    return eff, reason, str(winner["origin_token"])
+                conn.execute(
+                    "INSERT OR REPLACE INTO remote_reply_to_decisions "
+                    "(host, target, idempotency_key, original_reply_to, effective_reply_to, "
+                    "omitted_reason, reply_to_auto, origin_token, in_flight, sticky, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?)",
+                    (
+                        host, target, idempotency_key, reply_to, effective, omitted_reason,
+                        1 if reply_to_auto else 0, origin_token, now,
+                    ),
+                )
+                commit_membership(conn, membership=False)
+                return effective, omitted_reason, origin_token
+            except BaseException:
+                conn.rollback()
+                raise
+    return effective, omitted_reason, None
+
+
+def settle_reply_to_decision(
+    state: Any,
+    *,
+    host: str,
+    target: str,
+    idempotency_key: str | None,
+    origin_token: str | None,
+    admitted_or_uncertain: bool,
+) -> None:
+    """Settle one attempt against a persisted keyed reply-to binding.
+
+    Accepted or uncertain outcomes mark the binding ``sticky=1`` so later
+    transient 404 retries preserve the original wire payload. Proven
+    non-admission (400/404/422) decrements ``in_flight`` and deletes the
+    binding once every participating attempt has been confirmed refused.
+    """
+    from .owner_membership_signal import commit as commit_membership
+
+    if not idempotency_key or not origin_token:
+        return
+    db = getattr(state, "db", None)
+    if (
+        db is None
+        or getattr(db, "_read_only", False)
+        or not hasattr(db, "_write_lock")
+        or not hasattr(db, "_get_conn")
+    ):
+        return
+    conn = db._get_conn()
+    with db._write_lock:
+        try:
+            if not conn.execute(
+                "SELECT 1 FROM sqlite_master "
+                "WHERE type='table' AND name='remote_reply_to_decisions'",
+            ).fetchone():
+                return
+            if admitted_or_uncertain:
+                conn.execute(
+                    "UPDATE remote_reply_to_decisions "
+                    "SET sticky = 1, "
+                    "in_flight = CASE WHEN in_flight > 0 THEN in_flight - 1 ELSE 0 END "
+                    "WHERE host=? AND target=? AND idempotency_key=? AND origin_token=?",
+                    (host, target, idempotency_key, origin_token),
+                )
+            else:
+                conn.execute(
+                    "UPDATE remote_reply_to_decisions "
+                    "SET in_flight = CASE WHEN in_flight > 0 THEN in_flight - 1 ELSE 0 END "
+                    "WHERE host=? AND target=? AND idempotency_key=? AND origin_token=?",
+                    (host, target, idempotency_key, origin_token),
+                )
+                conn.execute(
+                    "DELETE FROM remote_reply_to_decisions "
+                    "WHERE host=? AND target=? AND idempotency_key=? AND origin_token=? "
+                    "AND in_flight = 0 AND sticky = 0",
+                    (host, target, idempotency_key, origin_token),
+                )
+            commit_membership(conn, membership=False)
+        except BaseException:
+            conn.rollback()
+            raise
+
+
+def _evaluate_local_reply_to(
+    state: Any,
+    reply_to: str | None,
+    *,
+    now: float,
+) -> tuple[str | None, str | None]:
+    if not reply_to:
+        return reply_to, None
+    try:
+        address = LivePeerAddress.parse(reply_to)
+    except ValueError:
+        return reply_to, None
+    if address is None:
+        return reply_to, None
+    from .bridge_inventory import BridgeSelectionError
+    from .bridge_observations import local_machine
+    from .represented_scope import resolve_registration
+
+    local_host = local_machine(getattr(state, "resolver", None))
+    if not local_host or address.machine.casefold() != local_host.casefold():
+        return reply_to, None
+    if getattr(state, "db", None) is None:
+        return reply_to, None
+    try:
+        row = resolve_registration(state, reply_to, now=now, qualified_peer=True)
+    except BridgeSelectionError as exc:
+        if exc.status == 503:
+            return None, "local_reply_to_unverified"
+        return None, "local_reply_to_unregistered"
+    except ValueError:
+        return None, "local_reply_to_unregistered"
+    if not registration_is_routable(row, now=now):
+        return None, "local_reply_to_unregistered"
+    return reply_to, None
 
 
 @dataclass(frozen=True)
@@ -39,6 +311,8 @@ class LivePeerAddress:
 
     @classmethod
     def from_registration(cls, row: Mapping[str, object]) -> LivePeerAddress | None:
+        if not registration_is_routable(row):
+            return None
         parts = [row.get(key) for key in ("machine", "repo", "worktree_id")]
         if any(not isinstance(part, str) or not part for part in parts):
             return None
@@ -96,7 +370,7 @@ def caller_reply_address(args: Namespace, client_factory: Callable[[], BridgeCli
     from .protocol import QUALIFIED_LIVE_PEER_PROTOCOL_VERSION
 
     explicit = getattr(args, "reply_to", None)
-    if explicit:
+    if isinstance(explicit, str) and explicit:
         return explicit
     handle = worktree_handle()
     session = (os.environ.get("AGENT_BRIDGE_SESSION_ID") or os.environ.get("SESSION_ID")
@@ -121,7 +395,8 @@ def send_remote_peer(client: BridgeClient, args: Namespace, address: LivePeerAdd
 
     from .send_outcome import SendRefused
 
-    if reply_to and not getattr(args, "reply_to", None):
+    auto_reply = not getattr(args, "reply_to", None)
+    if reply_to and auto_reply:
         try:
             qualified = LivePeerAddress.parse(reply_to)
         except ValueError:
@@ -140,6 +415,7 @@ def send_remote_peer(client: BridgeClient, args: Namespace, address: LivePeerAdd
         idempotency_key=getattr(args, "idempotency_key", None),
         timeout=peer_operation_timeout(20.0, wait=wait, wait_timeout=wait_timeout),
         qualified_peer=True,
+        **({"reply_to_auto": True} if auto_reply else {}),
     )
     if not result.get("message_id"):
         raise SendRefused(
