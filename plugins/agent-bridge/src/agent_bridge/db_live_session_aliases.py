@@ -22,130 +22,17 @@ MESSAGE_TARGET_SQL = (
 
 import json
 import logging
-import time
+from collections.abc import Callable
 from typing import Any, cast
 
 from .db_core import LIVE_SESSION_STALE_SECONDS, local_pid_alive
+from .ordinary_resume_gates import (
+    clear_orphaned_ordinary_resume_gate,
+    release_satisfied_ordinary_resume_gate,
+)
 from .owner_membership_signal import commit
 
 log = logging.getLogger("agent-bridge")
-
-
-def _has_table(conn: Any, table_name: str) -> bool:
-    return conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
-        (table_name,),
-    ).fetchone() is not None
-
-
-def _clear_orphaned_ordinary_resume_gate(
-    conn: Any,
-    worktree_id: str,
-    cur_sid: str,
-    now: float,
-    *,
-    expected_head_session_id: str | None = None,
-) -> None:
-    """Clear a proven-obsolete ``ordinary-resume:*:cli`` launch gate in-tx.
-
-    Ordinary CLI resume retains its gate if its 30s confirmation loop times out,
-    so a late-arriving target session can still register. Once that target
-    session has already claimed the reservation and exited, or the workspace's
-    authoritative head has moved on with no active reservation or acquisition
-    attempt, keeping the old gate would permanently block successor sessions.
-    """
-    if not _has_table(conn, "acquisition_launch_gates"):
-        return
-    gate = conn.execute(
-        "SELECT delivery_id, mode, native_session_id FROM acquisition_launch_gates "
-        "WHERE worktree_id=?",
-        (worktree_id,),
-    ).fetchone()
-    if gate is None or gate["mode"] != "cli":
-        return
-    delivery_id = gate["delivery_id"]
-    gated_native = gate["native_session_id"]
-    if (
-        not isinstance(delivery_id, str)
-        or not delivery_id.startswith("ordinary-resume:")
-        or not isinstance(gated_native, str)
-        or not gated_native
-        or gated_native == cur_sid
-    ):
-        return
-    fresh_gated = conn.execute(
-        "SELECT 1 FROM live_sessions WHERE session_id=? AND status='live' AND updated_at>=?",
-        (gated_native, now - LIVE_SESSION_STALE_SECONDS),
-    ).fetchone()
-    if fresh_gated is not None:
-        return
-    res_row = conn.execute(
-        "SELECT claimed_by_session_id, expires_at FROM cli_mode_reservations "
-        "WHERE worktree_id=?",
-        (worktree_id,),
-    ).fetchone()
-    claimed_by_gated = (
-        res_row is not None and res_row["claimed_by_session_id"] == gated_native
-    )
-    unclaimed_active = (
-        res_row is not None
-        and res_row["claimed_by_session_id"] is None
-        and (res_row["expires_at"] or 0.0) > now
-    )
-    active_attempt = False
-    if _has_table(conn, "acquisition_attempts"):
-        active_attempt = conn.execute(
-            "SELECT 1 FROM acquisition_attempts WHERE delivery_id=? "
-            "AND state NOT IN ('completed', 'refused', 'failed', 'cancelled')",
-            (delivery_id,),
-        ).fetchone() is not None
-    superseded_by_owner = (
-        isinstance(expected_head_session_id, str)
-        and expected_head_session_id == cur_sid
-        and not unclaimed_active
-        and not active_attempt
-    )
-    if not (claimed_by_gated or superseded_by_owner):
-        return
-    conn.execute(
-        "DELETE FROM acquisition_launch_gates WHERE worktree_id=? AND delivery_id=?",
-        (worktree_id, delivery_id),
-    )
-    conn.execute(
-        "DELETE FROM cli_mode_reservations WHERE worktree_id=? AND claimed_by_session_id=?",
-        (worktree_id, gated_native),
-    )
-    log.warning(
-        "Cleared orphaned ordinary-resume CLI launch gate on %s (prior=%s, successor=%s, reason=%s)",
-        worktree_id,
-        gated_native,
-        cur_sid,
-        "reservation_already_claimed" if claimed_by_gated else "owner_head_superseded",
-    )
-
-
-def _release_satisfied_ordinary_resume_gate(
-    conn: Any,
-    worktree_id: str,
-    cur_sid: str,
-    now: float,
-) -> None:
-    """Release an ``ordinary-resume:*:cli`` gate once its exact native registers fresh."""
-    if abs(time.time() - now) >= LIVE_SESSION_STALE_SECONDS:
-        return
-    if not _has_table(conn, "acquisition_launch_gates"):
-        return
-    deleted = conn.execute(
-        "DELETE FROM acquisition_launch_gates "
-        "WHERE worktree_id=? AND mode='cli' "
-        "AND delivery_id LIKE 'ordinary-resume:%' AND native_session_id=?",
-        (worktree_id, cur_sid),
-    ).rowcount
-    if deleted:
-        conn.execute(
-            "DELETE FROM cli_mode_reservations WHERE worktree_id=? AND claimed_by_session_id=?",
-            (worktree_id, cur_sid),
-        )
 
 #: How far two reports of one process's start time may differ: only float
 #: round-tripping (JSON, SQLite REAL). The extension pins the value on its
@@ -364,6 +251,7 @@ def register_live_session_atomic(
     clear_targeting_metadata: bool = False,
     local_machine: str | None = None,
     expected_head_session_id: str | None = None,
+    head_lookup: Callable[[str], str | None] | None = None,
 ) -> str:
     """Upsert a registration, claim a pending CLI-mode reservation and fold in a
     same-process predecessor in **one** write transaction, so a concurrent
@@ -617,12 +505,10 @@ def register_live_session_atomic(
                         else None
                     )
                     if eff_wt is not None:
-                        _clear_orphaned_ordinary_resume_gate(
-                            conn,
-                            eff_wt,
-                            cur_sid,
-                            now,
+                        clear_orphaned_ordinary_resume_gate(
+                            conn, eff_wt, cur_sid, now,
                             expected_head_session_id=expected_head_session_id,
+                            head_lookup=head_lookup,
                         )
                     cur = conn.execute(
                         _REGISTER_SQL,
@@ -675,7 +561,8 @@ def register_live_session_atomic(
                             conn, worktree_id, cur_sid, now=now, existing_conversation=existing is not None,
                         )
                         membership_changed = membership_changed or predecessor is not None
-                        _release_satisfied_ordinary_resume_gate(conn, worktree_id, cur_sid, now)
+                    if eff_wt is not None and not clear_targeting_metadata:
+                        release_satisfied_ordinary_resume_gate(conn, eff_wt, cur_sid, now)
                     sync_cli_placement_assignment_in_tx(conn, cur_sid, retired_session_id=predecessor)
                     commit(conn, membership=membership_changed)
                     return "live"

@@ -1733,3 +1733,96 @@ async def test_orphaned_ordinary_resume_cli_gate_heals_for_successor_and_active_
         assert healed.status_code == 200
         assert not boundary.db.execute_read("SELECT * FROM acquisition_launch_gates")
         assert boundary.db.get_cli_mode_reservation("wt-example") is None
+
+
+@pytest.mark.asyncio
+async def test_owner_head_recovery_blocked_by_pending_attempt_with_different_delivery_id(
+    boundary: SimpleNamespace,
+) -> None:
+    from dataclasses import replace as dc_replace
+    from agent_bridge.acquisition_store import AcquisitionStore
+    from agent_bridge.routes import live_sessions as live_sessions_route
+
+    store = AcquisitionStore(boundary.db)
+    delivery = "ordinary-resume:wt-example:native-prior:cli"
+    store.gate_workspace("wt-example", delivery, "cli", None, "native-prior", delivery)
+    now = time.time()
+    boundary.db.execute_write(
+        "INSERT INTO acquisition_attempts "
+        "(delivery_id, target, worktree_id, request_digest, token, state, created_at, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        ("other-pending-delivery", "example", "wt-example", "digest-1", "tok-1", "pending", now, now),
+    )
+
+    app = FastAPI()
+    app.state.db = boundary.db
+    resolver = boundary.request.app.state.resolver
+    resolver._local_machine = SimpleNamespace(key=boundary.entry.machine)
+    resolver.agents["example"].worktree_discovery = True
+    app.state.resolver = resolver
+    app.state.worktree_discovery_cache = SimpleNamespace(
+        get_all=lambda: {
+            "example": [dc_replace(boundary.entry, last_session_id="native-successor")],
+        },
+    )
+    app.include_router(live_sessions_route.router)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://fixture",
+    ) as api:
+        blocked = await api.post("/api/v1/live-sessions", json={
+            "session_id": "native-successor",
+            "machine": "example",
+            "cwd": boundary.entry.path,
+            "worktree_id": "wt-example",
+            "repo": "example-project",
+        })
+        assert blocked.status_code == 409
+        assert blocked.json()["detail"]["reason"] == "launch_gate_held"
+        assert boundary.db.execute_read("SELECT * FROM acquisition_launch_gates")
+
+        # Once that pending attempt settles, owner-head recovery clears the orphaned gate.
+        boundary.db.execute_write(
+            "UPDATE acquisition_attempts SET state='refused' WHERE delivery_id=?",
+            ("other-pending-delivery",),
+        )
+        healed = await api.post("/api/v1/live-sessions", json={
+            "session_id": "native-successor",
+            "machine": "example",
+            "cwd": boundary.entry.path,
+            "worktree_id": "wt-example",
+            "repo": "example-project",
+        })
+        assert healed.status_code == 200
+        assert not boundary.db.execute_read("SELECT * FROM acquisition_launch_gates")
+
+
+@pytest.mark.asyncio
+async def test_id_only_heartbeat_settles_ordinary_resume_cli_gate_via_retained_worktree(
+    boundary: SimpleNamespace,
+) -> None:
+    from agent_bridge.acquisition_store import AcquisitionStore
+    from agent_bridge.routes import live_sessions as live_sessions_route
+
+    # Prior stale row recorded worktree_id before the gate was created.
+    boundary.db.register_live_session(
+        "native-original", machine="example", cwd=boundary.entry.path,
+        worktree_id="wt-example", repo="example-project", branch="worktree/example",
+        pid=123, role=None, now=time.time() - 600,
+    )
+    store = AcquisitionStore(boundary.db)
+    delivery = "ordinary-resume:wt-example:native-original:cli"
+    store.gate_workspace("wt-example", delivery, "cli", None, "native-original", delivery)
+
+    app = FastAPI()
+    app.state.db = boundary.db
+    app.state.resolver = boundary.request.app.state.resolver
+    app.include_router(live_sessions_route.router)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://fixture",
+    ) as api:
+        # Fresh ID-only heartbeat omits worktree_id but retains eff_wt == "wt-example".
+        resp = await api.post("/api/v1/live-sessions", json={"session_id": "native-original"})
+        assert resp.status_code == 200
+        assert not boundary.db.execute_read("SELECT * FROM acquisition_launch_gates")

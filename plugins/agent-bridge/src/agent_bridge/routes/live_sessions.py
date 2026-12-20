@@ -233,43 +233,6 @@ def _require_finite_start(started: float | None) -> None:
         raise HTTPException(status_code=422, detail="process_started_at must be a finite timestamp")
 
 
-def _cached_local_worktree_head(state: Any, worktree_id: str | None) -> str | None:
-    """Return the unique cached local owner head for ``worktree_id``, if any."""
-    if not worktree_id:
-        return None
-    cache = getattr(state, "worktree_discovery_cache", None)
-    resolver = getattr(state, "resolver", None)
-    if cache is None or resolver is None:
-        return None
-    from ..bridge_observations import local_machine
-    from .worktree_refresh import worktree_sources
-
-    machine = local_machine(resolver)
-    if not machine:
-        return None
-    configured = worktree_sources(resolver)
-    heads: set[str] = set()
-    for name, entries in cache.get_all().items():
-        config = configured.get(name)
-        if (
-            config is None
-            or not config.project
-            or not config.worktree_discovery
-            or config.host
-            or config.provider
-        ):
-            continue
-        for entry in entries:
-            if (
-                entry.id == worktree_id
-                and entry.machine.casefold() == machine.casefold()
-                and isinstance(entry.last_session_id, str)
-                and entry.last_session_id
-            ):
-                heads.add(entry.last_session_id)
-    return next(iter(heads)) if len(heads) == 1 else None
-
-
 @router.post("", response_model=LiveSessionInfo)
 async def register_live_session(
     body: RegisterLiveSessionRequest, request: Request
@@ -279,44 +242,32 @@ async def register_live_session(
     Idempotent: a re-POST for the same ``session_id`` upserts the row and
     refreshes ``updated_at``, which is how the extension heartbeats liveness.
     """
+    from ..ordinary_resume_gates import cached_local_worktree_head
     from ..placement_locality import sync_resolver_locality
 
     _require_finite_start(body.process_started_at)
     db = _db(request)
     now = time.time()
     local_host = sync_resolver_locality(db, getattr(request.app.state, "resolver", None))
-    expected_head = _cached_local_worktree_head(request.app.state, body.worktree_id)
     # Whether another process may take this id over is decided inside the
     # atomic upsert (``_incarnation_mismatch``): never a live row, always a dead one.
     try:
         status = await asyncio.to_thread(
-            db.register_live_session,
-            body.session_id,
-            machine=body.machine,
-            cwd=body.cwd,
-            worktree_id=body.worktree_id,
-            repo=body.repo,
-            branch=body.branch,
-            pid=body.pid,
-            role=body.role,
+            db.register_live_session, body.session_id,
+            machine=body.machine, cwd=body.cwd, worktree_id=body.worktree_id,
+            repo=body.repo, branch=body.branch, pid=body.pid, role=body.role,
             driven_by=body.driven_by,
             venue=body.venue.model_dump_json() if body.venue is not None else None,
             process_started_at=body.process_started_at,
-            clear_targeting_metadata=body.clear_targeting_metadata,
-            local_machine=local_host,
-            expected_head_session_id=expected_head,
-            now=now,
+            clear_targeting_metadata=body.clear_targeting_metadata, local_machine=local_host,
+            head_lookup=lambda wid: cached_local_worktree_head(request.app.state, wid), now=now,
         )
     except sqlite3.IntegrityError as exc:
         if "acquisition launch fence held" not in str(exc):
             raise
         raise HTTPException(
             status_code=409,
-            detail={
-                "reason": "launch_gate_held",
-                "session_id": body.session_id,
-                "worktree_id": body.worktree_id,
-            },
+            detail={"reason": "launch_gate_held", "session_id": body.session_id, "worktree_id": body.worktree_id},
         ) from exc
     if status != "live":
         # Registration refused by an ownership primitive (#2912): either an

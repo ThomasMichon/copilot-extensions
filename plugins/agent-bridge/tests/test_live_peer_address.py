@@ -705,6 +705,12 @@ def test_explicit_remote_qualified_mode_is_fenced_and_cannot_hit_a_colliding_exa
          None),
         ({"machine": "host-a", "repo": "proj", "worktree_id": "wt", "status": "taken-over"},
          None),
+        ({"machine": "host-a", "repo": "proj", "worktree_id": "wt", "status": "live",
+          "liveness": "idle", "updated_at": time.time() - 600},
+         None),
+        ({"machine": "host-a", "repo": "proj", "worktree_id": "wt", "status": "live",
+          "liveness": "idle", "updated_at": time.time()},
+         "live:host-a:proj:wt"),
     ],
 )
 def test_non_routable_registration_rejected_for_reply_address(
@@ -712,6 +718,62 @@ def test_non_routable_registration_rejected_for_reply_address(
 ) -> None:
     parsed = LivePeerAddress.from_registration(row)
     assert (str(parsed) if parsed is not None else None) == expected
+
+
+def test_keyed_remote_retry_preserves_reply_to_decision_across_freshness_transitions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    source, hosting = Database(tmp_path / "source.db"), Database(tmp_path / "hosting.db")
+    try:
+        _register(hosting, "recipient", "host-b", worktree="wt-b")
+        source_app, source_client = _bridge(source)
+        source_app.state.resolver = SimpleNamespace(_local_machine=SimpleNamespace(key="host-a"))
+        _hosting_app, hosting_client = _bridge(hosting)
+        _route_through_versioned_carrier(source_app, hosting_client, 5)
+        monkeypatch.setattr(cli, "_get_client", lambda: source_client)
+        monkeypatch.setattr(cli, "_live_sender_label", lambda _: "wt-a")
+
+        # Transition 1: first send while unregistered -> reply_to omitted; retry after registering
+        # with the same idempotency key reuses omission instead of raising HTTP 409 conflict.
+        args1 = argparse.Namespace(
+            target="live:host-b:project-a:wt-b",
+            prompt="keyed transition 1",
+            reply_to="live:host-a:project-a:wt-a",
+            idempotency_key="key-unreg-to-reg",
+            no_wait=True,
+            json=True,
+        )
+        cli._cmd_send(args1)
+        first = json.loads(capsys.readouterr().out)
+        _register(source, "sender-live", "host-a", project="project-a", worktree="wt-a")
+        cli._cmd_send(args1)
+        retry1 = json.loads(capsys.readouterr().out)
+        assert retry1["message_id"] == first["message_id"]
+        assert retry1["duplicate"] is True
+
+        # Transition 2: first send while freshly registered -> reply_to kept; retry after lease
+        # expires with the same idempotency key reuses original reply_to without HTTP 409.
+        args2 = argparse.Namespace(
+            target="live:host-b:project-a:wt-b",
+            prompt="keyed transition 2",
+            reply_to="live:host-a:project-a:wt-a",
+            idempotency_key="key-reg-to-expired",
+            no_wait=True,
+            json=True,
+        )
+        cli._cmd_send(args2)
+        second = json.loads(capsys.readouterr().out)
+        source.execute_write(
+            "UPDATE live_sessions SET updated_at=? WHERE session_id=?",
+            (time.time() - 600, "sender-live"),
+        )
+        cli._cmd_send(args2)
+        retry2 = json.loads(capsys.readouterr().out)
+        assert retry2["message_id"] == second["message_id"]
+        assert retry2["duplicate"] is True
+    finally:
+        source.close()
+        hosting.close()
 
 
 def test_remote_send_omits_unregistered_local_reply_to_and_keeps_verified_or_foreign(

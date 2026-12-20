@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import asyncio
+import time
 from dataclasses import dataclass
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any
@@ -16,8 +17,12 @@ if TYPE_CHECKING:
 _PART = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@-]*")
 
 
-def registration_is_routable(row: Mapping[str, object] | None) -> bool:
-    """Return True only when a resolved live-session row represents an active inbox."""
+def registration_is_routable(
+    row: Mapping[str, object] | None,
+    *,
+    now: float | None = None,
+) -> bool:
+    """Return True only when a resolved live-session row represents a fresh active inbox."""
     if not isinstance(row, Mapping):
         return False
     status = row.get("status")
@@ -26,6 +31,13 @@ def registration_is_routable(row: Mapping[str, object] | None) -> bool:
     liveness = row.get("liveness")
     if liveness in {"stale", "wedged", "expired"}:
         return False
+    updated_at = row.get("updated_at")
+    if isinstance(updated_at, (int, float)) and not isinstance(updated_at, bool):
+        from .db_core import LIVE_SESSION_STALE_SECONDS
+
+        ref_now = time.time() if now is None else now
+        if updated_at < ref_now - LIVE_SESSION_STALE_SECONDS:
+            return False
     return True
 
 
@@ -34,14 +46,70 @@ def verify_local_reply_to(
     reply_to: str | None,
     *,
     now: float,
+    host: str | None = None,
+    target: str | None = None,
+    idempotency_key: str | None = None,
 ) -> tuple[str | None, str | None]:
     """Verify a qualified ``reply_to`` targeting this local host has a fresh inbox.
 
     Foreign-machine qualified addresses and resolver-less fixtures pass through
     unchanged; a local-machine ``live:<host>:<project>:<worktree>`` address with
     no fresh live registration is omitted so recipients are not handed a
-    guaranteed ``session_not_found`` trap.
+    guaranteed ``session_not_found`` trap. When ``idempotency_key`` is supplied,
+    the omission decision is persisted per ``(host, target, idempotency_key)``
+    so keyed retries keep the exact original wire payload even if local
+    registration freshness changes between attempts.
     """
+    db = getattr(state, "db", None)
+    if (
+        idempotency_key
+        and host is not None
+        and target is not None
+        and db is not None
+        and hasattr(db, "execute_read")
+        and hasattr(db, "execute_write")
+    ):
+        db.execute_write(
+            "CREATE TABLE IF NOT EXISTS remote_reply_to_decisions ("
+            "host TEXT NOT NULL, target TEXT NOT NULL, idempotency_key TEXT NOT NULL, "
+            "original_reply_to TEXT, effective_reply_to TEXT, omitted_reason TEXT, "
+            "updated_at REAL NOT NULL, PRIMARY KEY (host, target, idempotency_key))"
+        )
+        prior = db.execute_read(
+            "SELECT original_reply_to, effective_reply_to, omitted_reason "
+            "FROM remote_reply_to_decisions WHERE host=? AND target=? AND idempotency_key=?",
+            (host, target, idempotency_key),
+        )
+        if prior and prior[0]["original_reply_to"] == reply_to:
+            return prior[0]["effective_reply_to"], prior[0]["omitted_reason"]
+    else:
+        prior = None
+
+    effective, omitted_reason = _evaluate_local_reply_to(state, reply_to, now=now)
+
+    if (
+        idempotency_key
+        and host is not None
+        and target is not None
+        and db is not None
+        and hasattr(db, "execute_write")
+        and (not prior or prior[0]["original_reply_to"] == reply_to)
+    ):
+        db.execute_write(
+            "INSERT OR IGNORE INTO remote_reply_to_decisions "
+            "(host, target, idempotency_key, original_reply_to, effective_reply_to, "
+            "omitted_reason, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (host, target, idempotency_key, reply_to, effective, omitted_reason, now),
+        )
+    return effective, omitted_reason
+
+
+def _evaluate_local_reply_to(
+    state: Any,
+    reply_to: str | None,
+    *,
+    now: float,
+) -> tuple[str | None, str | None]:
     if not reply_to:
         return reply_to, None
     try:
@@ -67,7 +135,7 @@ def verify_local_reply_to(
         return None, "local_reply_to_unregistered"
     except ValueError:
         return None, "local_reply_to_unregistered"
-    if not registration_is_routable(row):
+    if not registration_is_routable(row, now=now):
         return None, "local_reply_to_unregistered"
     return reply_to, None
 
