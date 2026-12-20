@@ -268,11 +268,11 @@ def _collect(
             continue
         if record.get("state") == "finished":
             continue
+        identity = record.get("process_identity_state")
+        if record.get("state") in {"bound", "running"} and identity in {"dead", "reused"}:
+            continue
         if record.get("state") != "running":
             incomplete = True
-            continue
-        identity = record.get("process_identity_state")
-        if identity in {"dead", "reused"}:
             continue
         if identity != "matching":
             incomplete = True

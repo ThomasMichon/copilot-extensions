@@ -1,6 +1,6 @@
 {
   "last_promotion": {
-    "content_tree": "c04105760fc4f459776d61315ac27fb399590a02",
+    "content_tree": "2c5eee1719f66fefc260dd55ed395055adffb123",
     "control_preserved": {
       "files": {
         ".github/promotion-control.json": "afab28d33694384f5167b7d268e0586be2b691c5",
@@ -9,14 +9,14 @@
         ".github/workflows/copilot-code-review.yml": "e4e9b375d839f3b791c128739f59da3c9d6051a4",
         ".github/workflows/validate-and-promote.yml": "3af737a1500a984e28babcda9dbdc3c9cd757718"
       },
-      "main_head": "d756fc2419d2afbbc96a56b8f20fc7845a2e4222",
+      "main_head": "9314741bd4d6e8b855d3dca2406ef089028902b8",
       "manifest_blob": "afab28d33694384f5167b7d268e0586be2b691c5"
     },
-    "dev_head": "698b71cd33cc0e1540e11102a6a3a6650249e208",
-    "main_before": "d756fc2419d2afbbc96a56b8f20fc7845a2e4222",
-    "promoted_at": "2026-12-19T15:52:31Z",
-    "release_id": "698b71cd33cc0e1540e11102a6a3a6650249e208",
-    "tag": "promote-dev-698b71cd33cc0e1540e11102a6a3a6650249e208"
+    "dev_head": "f08b16659861ad12f177bbc6094e73a83a64ca18",
+    "main_before": "9314741bd4d6e8b855d3dca2406ef089028902b8",
+    "promoted_at": "2026-12-20T02:50:31Z",
+    "release_id": "f08b16659861ad12f177bbc6094e73a83a64ca18",
+    "tag": "promote-dev-f08b16659861ad12f177bbc6094e73a83a64ca18"
   },
   "last_rollback": null,
   "pause_reason": null,
