@@ -911,6 +911,93 @@ def test_keyed_remote_retry_preserves_reply_to_decision_across_freshness_transit
         recovered_retry = json.loads(capsys.readouterr().out)
         assert recovered_retry["message_id"] == accepted_first["message_id"]
         assert recovered_retry["duplicate"] is True
+
+        # Transition 8 (overlapping double-404 vs overlapping 404 + accepted):
+        # Two overlapping same-key sends that both get 404 must release the binding
+        # once both settle, so a later retry after sender expiry re-evaluates and omits
+        # the stale reply_to. Conversely, if one overlapping send is accepted/uncertain,
+        # the binding becomes sticky and survives the other's 404.
+        from agent_bridge.live_peer_address import bind_local_reply_to, settle_reply_to_decision
+
+        _register(source, "sender-auto", "host-a", project="project-a", worktree="wt-auto")
+        now_t = time.time()
+        eff_a, reason_a, tok_a = bind_local_reply_to(
+            source_app.state, "live:host-a:project-a:wt-auto", now=now_t,
+            host="host-b", target="live:host-b:project-a:wt-double-404",
+            idempotency_key="key-overlapping-double-404",
+        )
+        eff_b, reason_b, tok_b = bind_local_reply_to(
+            source_app.state, "live:host-a:project-a:wt-auto", now=now_t,
+            host="host-b", target="live:host-b:project-a:wt-double-404",
+            idempotency_key="key-overlapping-double-404",
+        )
+        assert eff_a == eff_b == "live:host-a:project-a:wt-auto"
+        assert reason_a is None and reason_b is None
+        assert tok_a and tok_a == tok_b
+        # First overlapping 404 keeps the binding alive while the second is still in flight.
+        settle_reply_to_decision(
+            source_app.state, host="host-b", target="live:host-b:project-a:wt-double-404",
+            idempotency_key="key-overlapping-double-404", origin_token=tok_a,
+            admitted_or_uncertain=False,
+        )
+        assert source.execute_read(
+            "SELECT in_flight, sticky FROM remote_reply_to_decisions WHERE idempotency_key=?",
+            ("key-overlapping-double-404",),
+        )[0]["in_flight"] == 1
+        # Second overlapping 404 settles the last outstanding attempt -> binding deleted.
+        settle_reply_to_decision(
+            source_app.state, host="host-b", target="live:host-b:project-a:wt-double-404",
+            idempotency_key="key-overlapping-double-404", origin_token=tok_b,
+            admitted_or_uncertain=False,
+        )
+        assert source.execute_read(
+            "SELECT 1 FROM remote_reply_to_decisions WHERE idempotency_key=?",
+            ("key-overlapping-double-404",),
+        ) == []
+        # Sender now expires -> next retry re-evaluates fresh and omits stale reply_to.
+        source.execute_write(
+            "UPDATE live_sessions SET updated_at=? WHERE session_id=?",
+            (time.time() - 600, "sender-auto"),
+        )
+        eff_c, reason_c, tok_c = bind_local_reply_to(
+            source_app.state, "live:host-a:project-a:wt-auto", now=time.time(),
+            host="host-b", target="live:host-b:project-a:wt-double-404",
+            idempotency_key="key-overlapping-double-404",
+        )
+        assert eff_c is None and reason_c == "local_reply_to_unregistered" and tok_c
+
+        # Overlapping 404 + accepted (200) keeps the binding sticky.
+        _register(source, "sender-auto", "host-a", project="project-a", worktree="wt-auto")
+        _, _, tok_d1 = bind_local_reply_to(
+            source_app.state, "live:host-a:project-a:wt-auto", now=time.time(),
+            host="host-b", target="live:host-b:project-a:wt-mixed",
+            idempotency_key="key-overlapping-404-and-200",
+        )
+        _, _, tok_d2 = bind_local_reply_to(
+            source_app.state, "live:host-a:project-a:wt-auto", now=time.time(),
+            host="host-b", target="live:host-b:project-a:wt-mixed",
+            idempotency_key="key-overlapping-404-and-200",
+        )
+        settle_reply_to_decision(
+            source_app.state, host="host-b", target="live:host-b:project-a:wt-mixed",
+            idempotency_key="key-overlapping-404-and-200", origin_token=tok_d1,
+            admitted_or_uncertain=True,
+        )
+        settle_reply_to_decision(
+            source_app.state, host="host-b", target="live:host-b:project-a:wt-mixed",
+            idempotency_key="key-overlapping-404-and-200", origin_token=tok_d2,
+            admitted_or_uncertain=False,
+        )
+        source.execute_write(
+            "UPDATE live_sessions SET updated_at=? WHERE session_id=?",
+            (time.time() - 600, "sender-auto"),
+        )
+        eff_d3, reason_d3, _ = bind_local_reply_to(
+            source_app.state, "live:host-a:project-a:wt-auto", now=time.time(),
+            host="host-b", target="live:host-b:project-a:wt-mixed",
+            idempotency_key="key-overlapping-404-and-200",
+        )
+        assert eff_d3 == "live:host-a:project-a:wt-auto" and reason_d3 is None
     finally:
         source.close()
         hosting.close()

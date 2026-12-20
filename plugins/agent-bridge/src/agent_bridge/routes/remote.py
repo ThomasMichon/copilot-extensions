@@ -28,8 +28,8 @@ from ..remote_operations import (
 )
 from ..live_peer_address import (
     bind_local_reply_to,
-    clear_unadmitted_reply_to_decision,
     peer_operation_timeout,
+    settle_reply_to_decision,
 )
 from ..remote_observation import parse_request
 from ..remote_native_prompt import NativePromptBody, parse_request as parse_prompt_request
@@ -392,16 +392,27 @@ async def remote_send_live_message(
             **({"qualified_peer": True} if body.qualified_peer else {}),
         )
     except RemoteBridgeError as exc:
-        if exc.status in {400, 404, 422} and body.idempotency_key and reply_to_origin_token:
+        if body.idempotency_key and reply_to_origin_token:
             await asyncio.to_thread(
-                clear_unadmitted_reply_to_decision,
+                settle_reply_to_decision,
                 request.app.state,
                 host=host,
                 target=target,
                 idempotency_key=body.idempotency_key,
                 origin_token=reply_to_origin_token,
+                admitted_or_uncertain=exc.status not in {400, 404, 422},
             )
         _raise(exc)
+    if body.idempotency_key and reply_to_origin_token:
+        await asyncio.to_thread(
+            settle_reply_to_decision,
+            request.app.state,
+            host=host,
+            target=target,
+            idempotency_key=body.idempotency_key,
+            origin_token=reply_to_origin_token,
+            admitted_or_uncertain=True,
+        )
     if omitted_reason is not None or verified_reply_to != body.reply_to:
         return {
             **result,
