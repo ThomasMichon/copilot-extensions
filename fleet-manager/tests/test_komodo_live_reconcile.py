@@ -713,3 +713,104 @@ def test_select_latest_suite_release_prefers_newest_published_at_over_tag_order(
     mixed_sel = select_latest_suite_release(mixed)
     assert mixed_sel is not None
     assert mixed_sel.tag_name == "suite-oci-v2026.12.20-1111000000"
+
+
+def test_reconcile_invalidates_legacy_etag_and_ranks_across_pages(tmp_path: Path) -> None:
+    from fleet_manager.komodo_live_reconcile import DEFAULT_RELEASES_URL
+
+    priv, _, pub_b64 = generate_ed25519_keypair()
+    older_rel, older_lock = _signed_release_pair(
+        release_id="v2026.12.20-fe9d523032",
+        published_at=1_766_200_000,
+        digest_hex_char="a",
+        priv_bytes=priv,
+        pub_b64=pub_b64,
+    )
+    newer_rel, newer_lock = _signed_release_pair(
+        release_id="v2026.12.20-0011223344",
+        published_at=1_766_210_000,
+        digest_hex_char="c",
+        priv_bytes=priv,
+        pub_b64=pub_b64,
+    )
+    pubkeys_path = tmp_path / "pubkeys.json"
+    pubkeys_path.write_text(
+        json.dumps({"keys": {"suite-release-test-2026": pub_b64}}), encoding="utf-8"
+    )
+    state_path = tmp_path / "reconcile-state.json"
+    # Pre-upgrade state lacks selection_algorithm and carries a stale ETag pinned to fe9d523032.
+    state_path.write_text(
+        json.dumps(
+            {
+                "schema": "fleet-manager.komodo-live-reconcile-state",
+                "version": 1,
+                "releases_url": DEFAULT_RELEASES_URL,
+                "tag_prefix": "suite-oci-",
+                "etag": '"stale-pre-upgrade-etag"',
+                "tag_name": "suite-oci-v2026.12.20-fe9d523032",
+                "published_at": 1_766_200_000,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    seen_etags: list[str | None] = []
+
+    def multi_page_get(url: str, etag: str | None) -> tuple[int, bytes, str | None]:
+        seen_etags.append(etag)
+        if url == DEFAULT_RELEASES_URL:
+            # Full page 1 (20 entries) with older lexicographically-higher fe... release.
+            page1: list[dict[str, Any]] = [
+                {
+                    "id": 100,
+                    "tag_name": "suite-oci-v2026.12.20-fe9d523032",
+                    "published_at": "2026-12-20T10:09:53Z",
+                    "draft": False,
+                    "assets": [
+                        {"name": "suite-release.json", "browser_download_url": "https://example.invalid/old-rel.json"},
+                        {"name": "suite-release.lock.json", "browser_download_url": "https://example.invalid/old-lock.json"},
+                    ],
+                }
+            ] + [{"id": i, "tag_name": f"other-{i}", "draft": False, "assets": []} for i in range(19)]
+            return 200, json.dumps(page1).encode("utf-8"), '"page1-etag"'
+        if "page=2" in url:
+            # Page 2 holds the newer published_at release pushed down by tag sort.
+            page2 = [
+                {
+                    "id": 105,
+                    "tag_name": "suite-oci-v2026.12.20-0011223344",
+                    "published_at": "2026-12-20T13:00:39Z",
+                    "draft": False,
+                    "assets": [
+                        {"name": "suite-release.json", "browser_download_url": "https://example.invalid/new-rel.json"},
+                        {"name": "suite-release.lock.json", "browser_download_url": "https://example.invalid/new-lock.json"},
+                    ],
+                }
+            ]
+            return 200, json.dumps(page2).encode("utf-8"), '"page2-etag"'
+        if url.endswith("new-rel.json"):
+            return 200, canonical(newer_rel), None
+        if url.endswith("new-lock.json"):
+            return 200, canonical(newer_lock), None
+        if url.endswith("old-rel.json"):
+            return 200, canonical(older_rel), None
+        return 200, canonical(older_lock), None
+
+    api = _FakeKomodoAPI({"fleet-dispatch": "ghcr.io/example/agent-dispatch-service@sha256:" + "a" * 64})
+    client = LiveKomodoClient("http://127.0.0.1:9121", http_post=api, sleep=lambda _: None)
+    res = reconcile_komodo_live(
+        pubkeys_path=pubkeys_path,
+        state_path=state_path,
+        komodo_url="http://127.0.0.1:9121",
+        admin_username="admin",
+        admin_password="secret",
+        http_get=multi_page_get,
+        komodo_client=client,
+    )
+    # Pre-upgrade ETag was ignored (unconditional fetch) and newer page-2 release won over page-1 fe... tag.
+    assert seen_etags[0] is None
+    assert res["status"] == "converged"
+    assert res["tag_name"] == "suite-oci-v2026.12.20-0011223344"
+    persisted = json.loads(state_path.read_text(encoding="utf-8"))
+    assert persisted["selection_algorithm"] == "published-at-v1"
+    assert persisted["etag"] is None

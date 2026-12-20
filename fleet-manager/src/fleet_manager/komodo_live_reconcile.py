@@ -37,6 +37,7 @@ from .suite_release import (
 
 RECONCILE_STATE_SCHEMA = "fleet-manager.komodo-live-reconcile-state"
 RECONCILE_STATE_VERSION = 1
+SELECTION_ALGORITHM = "published-at-v1"
 DEFAULT_RELEASES_URL = (
     "https://api.github.com/repos/ThomasMichon/copilot-extensions/releases?per_page=20"
 )
@@ -583,6 +584,7 @@ def _load_cached_verified_release(
     if (
         state.get("releases_url") != releases_url
         or state.get("tag_prefix") != tag_prefix
+        or state.get("selection_algorithm") != SELECTION_ALGORITHM
         or not isinstance(state.get("suite_release_sha256"), str)
     ):
         return None
@@ -641,32 +643,44 @@ def _fetch_verified_release(
         releases_obj = json.loads(body.decode("utf-8"))
     except (UnicodeError, json.JSONDecodeError):
         raise PlanError("release listing response is not valid JSON") from None
-    selection = select_latest_suite_release(
-        releases_obj, tag_prefix=tag_prefix, etag=page1_etag
-    )
+    if not isinstance(releases_obj, list):
+        raise PlanError("GitHub releases payload must be a JSON list")
+    all_releases: list[Any] = list(releases_obj)
     per_page = _releases_per_page(releases_url)
     page = 1
+    multi_page = False
     while (
-        selection is None
-        and page < max_pages
-        and isinstance(releases_obj, list)
+        page < max_pages
         and len(releases_obj) > 0
-        and (per_page is None or len(releases_obj) >= per_page)
+        and (
+            (per_page is not None and len(releases_obj) >= per_page)
+            or (
+                per_page is None
+                and select_latest_suite_release(all_releases, tag_prefix=tag_prefix) is None
+            )
+        )
     ):
         page += 1
         next_url = _releases_page_url(releases_url, page)
         if next_url is None:
             break
+        multi_page = True
         next_status, next_body, _ = http_get(next_url, None)
         if next_status != 200:
             raise PlanError(f"release listing page {page} returned unexpected HTTP {next_status}")
         try:
-            releases_obj = json.loads(next_body.decode("utf-8"))
+            next_obj = json.loads(next_body.decode("utf-8"))
         except (UnicodeError, json.JSONDecodeError):
             raise PlanError(f"release listing page {page} response is not valid JSON") from None
-        selection = select_latest_suite_release(
-            releases_obj, tag_prefix=tag_prefix, etag=None
-        )
+        if not isinstance(next_obj, list):
+            raise PlanError("GitHub releases payload must be a JSON list")
+        releases_obj = next_obj
+        all_releases.extend(releases_obj)
+    selection = select_latest_suite_release(
+        all_releases,
+        tag_prefix=tag_prefix,
+        etag=None if multi_page else page1_etag,
+    )
     if selection is None:
         return "no_release", None, None, None, None, None
 
@@ -721,6 +735,7 @@ def reconcile_komodo_live(
                 isinstance(state.get("etag"), str)
                 and state.get("releases_url") == releases_url
                 and state.get("tag_prefix") == tag_prefix
+                and state.get("selection_algorithm") == SELECTION_ALGORITHM
             )
             else None
         )
@@ -803,6 +818,7 @@ def reconcile_komodo_live(
             new_state: dict[str, Any] = {
                 "schema": RECONCILE_STATE_SCHEMA,
                 "version": RECONCILE_STATE_VERSION,
+                "selection_algorithm": SELECTION_ALGORITHM,
                 "releases_url": releases_url,
                 "tag_prefix": tag_prefix,
                 "etag": etag,
