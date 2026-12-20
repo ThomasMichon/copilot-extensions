@@ -2005,6 +2005,8 @@ class SupervisorDaemon(BoundedReconciliation, SupervisorCycleReconciliation):
         from .supervisor_source import _sleep_checking_retire, try_self_update, wait_or_handoff
         daemon_audit(self, "start", "singleton-acquired" if single_instance else "unguarded-run", outcome="ok")
         reconnect_streak = 0
+        completed_cycles = 0
+        startup_indeterminate_streak = 0
         try:
             from .config import run_dir as _run_dir
             from .supervisor_retire_signal import clear_retire_request, is_retire_requested
@@ -2079,32 +2081,28 @@ class SupervisorDaemon(BoundedReconciliation, SupervisorCycleReconciliation):
                     if on_cycle is not None:
                         on_cycle(summary)
                     cycle_finished = True
+                    completed_cycles += 1
+                    startup_indeterminate_streak = 0
                     reconnect_streak = 0
                 except KeyboardInterrupt:
                     break
-                except CompanionIndeterminate:
-                    if (
-                        on_cycle_failure is not None and cycle_id is not None
-                        and cycle_started and not cycle_finished
-                    ):
+                except (CompanionIndeterminate, Exception) as exc:  # pragma: no cover -- never die on a blip
+                    if on_cycle_failure is not None and cycle_id is not None and cycle_started and not cycle_finished:
                         try:
                             on_cycle_failure(cycle_id)
                         except Exception as failure_error:
                             log.error("supervisor cycle failure status could not be published (%s)", type(failure_error).__name__)
-                    log.warning("supervisor reconcile cycle is indeterminate")
-                except Exception as exc:  # pragma: no cover -- never die on a blip
-                    if (
-                        on_cycle_failure is not None and cycle_id is not None
-                        and cycle_started and not cycle_finished
-                    ):
-                        try:
-                            on_cycle_failure(cycle_id)
-                        except Exception as failure_error:
-                            log.error("supervisor cycle failure status could not be published (%s)", type(failure_error).__name__)
-                    log.exception("supervisor reconcile cycle failed")
-                    if _is_connection_error(exc) or _is_coordinator_demoted(exc):
-                        reconnected = self._reconnect()
-                        reconnect_streak = reconnect_streak + 1 if reconnected else 0
+                    if isinstance(exc, CompanionIndeterminate):
+                        reconnect_streak = 0
+                        if completed_cycles == 0:
+                            startup_indeterminate_streak += 1
+                        log.warning("supervisor reconcile cycle is indeterminate")
+                    else:
+                        startup_indeterminate_streak = 0
+                        log.exception("supervisor reconcile cycle failed")
+                        if _is_connection_error(exc) or _is_coordinator_demoted(exc):
+                            reconnected = self._reconnect()
+                            reconnect_streak = reconnect_streak + 1 if reconnected else 0
                 if try_self_update(self):
                     self.self_update_triggered = True
                     break
@@ -2112,6 +2110,8 @@ class SupervisorDaemon(BoundedReconciliation, SupervisorCycleReconciliation):
                     break
                 try:
                     interval = min(self.poll_interval, 5.0) if self.pool_publication_enabled else self.poll_interval
+                    if completed_cycles == 0 and 0 < startup_indeterminate_streak <= 30:
+                        interval = min(interval, float(1 << (startup_indeterminate_streak - 1)))
                     if wait_or_handoff(self, interval, reconnected=reconnected, reconnect_attempt=reconnect_streak):
                         self.self_update_triggered = True
                         break
