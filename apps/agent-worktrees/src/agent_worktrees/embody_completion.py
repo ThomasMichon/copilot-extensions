@@ -62,7 +62,10 @@ def prepare_startup_seed(
         raise ValueError("Startup prompt cannot contain a NUL character")
     current = launch_seed_state.pending(record_path)
     if current is not None and current.handoff_id:
-        raise ValueError("A launch-prompt handoff is in progress or unconfirmed; do not resend")
+        raise ValueError(
+            "A launch-prompt handoff is in progress or unconfirmed; do not resend. "
+            f"If the prior launch is confirmed dead, run 'agent-worktrees launch-seed-clear --worktree-id {record_path.stem}'."
+        )
     if current is not None and current.kind != "new":
         raise ValueError("Typed Resume prompt belongs to its existing launch owner")
     if explicit:
@@ -128,9 +131,12 @@ def complete_launch(
         return 0
     new_pane = result.get("new_pane")
     # Reserve only New intent at delivery; failed typing retains it.
+    # Unseeded cold launches run under admission_only (preserving any retained
+    # seed while the new launcher holds launch admission), so skip claiming here.
     claimed_seed: str | None = None
     creation_receipt = {"seed": None}
-    if record is not None and not acquisition and not deferred and not native_seed_id:
+    preserve_only = not seed and not acquisition and not deferred
+    if record is not None and not acquisition and not deferred and not native_seed_id and not preserve_only:
         try:
             creation_receipt = launch_seed_state.claim_creation(cfg.tracking_dir() / f"{wt_id}.yaml")
         except (ValueError, OSError, TimeoutError, tracking_write.AmbiguousWriteOutcome, tracking_write.ResidentRecoveryHeld) as exc:
