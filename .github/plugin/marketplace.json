@@ -104,7 +104,7 @@
     {
       "name": "copilot-extensions-harness",
       "description": "Consumer awareness and diagnosis for copilot-extensions. Identifies artifact ownership and separates authorized installer-equivalent repair from prohibited package-code patches. Dependency failures do not authorize source contributions or upstream publication.",
-      "version": "0.1.43-dev1",
+      "version": "0.1.44-dev1",
       "source": "plugins/copilot-extensions-harness"
     },
     {
