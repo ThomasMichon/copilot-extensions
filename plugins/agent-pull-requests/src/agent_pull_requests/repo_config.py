@@ -444,7 +444,7 @@ def _load_inrepo_config(root: Path, *, default_branch: str = "") -> tuple[dict[s
     return {}, ""
 
 
-def _load_project_config(project_dir: Path) -> dict[str, Any]:
+def _load_project_config(project_dir: Path, *, default_remote: str = "") -> dict[str, Any]:
     """Load machine-project layers: sorted ``config.d/*.yaml`` beneath ``config.yaml``."""
     merged: dict[str, Any] = {}
     dropin_dir = project_dir / "config.d"
@@ -465,6 +465,7 @@ def _load_project_config(project_dir: Path) -> dict[str, Any]:
                     normalize_protocol=normalize_protocol,
                     validate_api_base=_validate_api_base,
                     parse_remote=parse_remote_slug_and_protocol,
+                    default_remote=default_remote,
                 )
     top = _load_yaml(project_dir / "config.yaml")
     if top:
@@ -474,6 +475,7 @@ def _load_project_config(project_dir: Path) -> dict[str, Any]:
             normalize_protocol=normalize_protocol,
             validate_api_base=_validate_api_base,
             parse_remote=parse_remote_slug_and_protocol,
+            default_remote=default_remote,
         )
     return merged
 
@@ -806,7 +808,10 @@ def resolve_repo_config(
         _project_config_dir(matched_project, home=resolved_home, worktrees_home=wt_home, mode=wt_mode)
         if matched_project else None
     )
-    project_cfg = _load_project_config(proj_dir) if proj_dir is not None else {}
+    project_cfg = (
+        _load_project_config(proj_dir, default_remote=matched.project_remote or matched.registry_remote)
+        if proj_dir is not None else {}
+    )
     machine_repo = _repo_override_block(
         project_cfg, repo=effective_repo, project_name=matched_project,
     )

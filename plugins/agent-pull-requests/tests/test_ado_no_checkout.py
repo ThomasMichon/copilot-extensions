@@ -2567,4 +2567,203 @@ def test_github_to_ghe_isolation_project_anchor_dedup_and_cleared_api_base_match
     assert daemon_bound.source == "related"
     assert daemon_bound.reviewer == "kept-cp-bot"
 
+    # 35. Daemon candidate selection unifies registry + related bindings (refuses same-endpoint
+    #     registry+related collisions and disambiguates related-only entries across endpoints).
+    rel_multi_cp = tmp_path / "rel-multi-cp"
+    (rel_multi_cp / ".agent-worktrees").mkdir(parents=True)
+    (rel_multi_cp / ".agent-worktrees" / "related.yaml").write_text(
+        yaml.safe_dump({
+            "related": {
+                "rel-org-a": {
+                    "pr": {
+                        "provider": "azure-devops",
+                        "repository": "MultiProj/shared-app",
+                        "api_base": "https://dev.azure.com/org-a",
+                        "reviewer": "rel-a-bot",
+                    },
+                },
+                "rel-org-b": {
+                    "pr": {
+                        "provider": "azure-devops",
+                        "repository": "MultiProj/shared-app",
+                        "api_base": "https://dev.azure.com/org-b",
+                        "reviewer": "rel-b-bot",
+                    },
+                },
+            },
+        }),
+        encoding="utf-8",
+    )
+    (wt_home / "repos.yaml").write_text(
+        yaml.safe_dump({
+            "repos": {
+                "rel-multi-cp": {"remote": "https://github.com/org/rel-multi-cp.git", "anchor": str(rel_multi_cp)},
+                "reg-org-a": {"remote": "https://dev.azure.com/org-a/MultiProj/_git/shared-app"},
+            },
+        }),
+        encoding="utf-8",
+    )
+    protocol_drivers.clear_binding_caches()
+    with pytest.raises(ProtocolError, match="ambiguous repository"):
+        protocol_drivers._config_for_binding(
+            "MultiProj/shared-app", "azure-devops", "https://dev.azure.com/org-a",
+            cwd=daemon_cwd, home=home, worktrees_home=wt_home,
+        )
+    bound_rel_b = protocol_drivers._config_for_binding(
+        "MultiProj/shared-app", "azure-devops", "https://dev.azure.com/org-b",
+        cwd=daemon_cwd, home=home, worktrees_home=wt_home,
+    )
+    assert bound_rel_b.project == "rel-org-b"
+    assert bound_rel_b.source == "related"
+    assert bound_rel_b.reviewer == "rel-b-bot"
+
+    # 36. Drop-in token_env survives when config.yaml adds the same registered org's api_base
+    #     (both top-level pr and repository-keyed repos.<slug>.pr).
+    (wt_home / "repos.yaml").write_text(
+        yaml.safe_dump({
+            "repos": {
+                "same-org-dropin": {"remote": "https://dev.azure.com/contoso/KeepProj/_git/keep-top"},
+                "same-org-repo-dropin": {"remote": "https://dev.azure.com/contoso/KeepProj/_git/keep-repo"},
+            },
+        }),
+        encoding="utf-8",
+    )
+    (home / ".same-org-dropin" / "config.d").mkdir(parents=True, exist_ok=True)
+    (home / ".same-org-dropin" / "config.d" / "10-tok.yaml").write_text(
+        yaml.safe_dump({"pr": {"provider": "azure-devops", "token_env": "CONTOSO_KEEP_PAT"}}),
+        encoding="utf-8",
+    )
+    (home / ".same-org-dropin" / "config.yaml").write_text(
+        yaml.safe_dump({"pr": {"api_base": "https://dev.azure.com/contoso"}}),
+        encoding="utf-8",
+    )
+    cfg_keep_top = resolve_repo_config(
+        "KeepProj/keep-top", project="same-org-dropin", cwd=empty_cwd, home=home, worktrees_home=wt_home,
+    )
+    assert cfg_keep_top.token_env == "CONTOSO_KEEP_PAT"
+
+    (home / ".same-org-repo-dropin" / "config.d").mkdir(parents=True, exist_ok=True)
+    (home / ".same-org-repo-dropin" / "config.d" / "10-tok.yaml").write_text(
+        yaml.safe_dump({
+            "repos": {
+                "KeepProj/keep-repo": {"pr": {"provider": "azure-devops", "token_env": "CONTOSO_REPO_PAT"}},
+            },
+        }),
+        encoding="utf-8",
+    )
+    (home / ".same-org-repo-dropin" / "config.yaml").write_text(
+        yaml.safe_dump({
+            "repos": {
+                "KeepProj/keep-repo": {"pr": {"api_base": "https://dev.azure.com/contoso"}},
+            },
+        }),
+        encoding="utf-8",
+    )
+    cfg_keep_repo = resolve_repo_config(
+        "KeepProj/keep-repo", project="same-org-repo-dropin", cwd=empty_cwd, home=home, worktrees_home=wt_home,
+    )
+    assert cfg_keep_repo.token_env == "CONTOSO_REPO_PAT"
+
+    # 37. Three control planes defining conflicting entries for the same related name keep all three
+    #     owner-qualified so -p <original-name> never silently selects the third definition.
+    cp_dirs: list[Path] = []
+    for idx in (1, 2, 3):
+        cdir = tmp_path / f"cp-conflict-{idx}"
+        (cdir / ".agent-worktrees").mkdir(parents=True)
+        (cdir / ".agent-worktrees" / "related.yaml").write_text(
+            yaml.safe_dump({
+                "related": {
+                    "tri-rel": {
+                        "pr": {
+                            "provider": "azure-devops",
+                            "repository": "TriProj/tri-app",
+                            "api_base": f"https://dev.azure.com/org-{idx}",
+                        },
+                    },
+                },
+            }),
+            encoding="utf-8",
+        )
+        cp_dirs.append(cdir)
+    (wt_home / "repos.yaml").write_text(
+        yaml.safe_dump({
+            "repos": {
+                f"cp-{idx}": {"remote": f"https://github.com/org/cp-{idx}.git", "anchor": str(cp_dirs[idx - 1])}
+                for idx in (1, 2, 3)
+            },
+        }),
+        encoding="utf-8",
+    )
+    protocol_drivers.clear_binding_caches()
+    with pytest.raises(ValueError, match="cannot resolve repository for project"):
+        resolve_repo_config(None, project="tri-rel", cwd=daemon_cwd, home=home, worktrees_home=wt_home)
+
+    # 38. Deterministic work-count regression: shared TTL+mtime related inventory avoids re-scanning
+    #     control planes across R distinct watched repositories, and invalidates immediately on edits.
+    from agent_pull_requests import repo_config_related
+
+    cache_cp = tmp_path / "cache-cp"
+    (cache_cp / ".agent-worktrees").mkdir(parents=True)
+    rel_file = cache_cp / ".agent-worktrees" / "related.yaml"
+    rel_file.write_text(
+        yaml.safe_dump({
+            "related": {
+                f"watch-app-{i}": {
+                    "pr": {
+                        "provider": "azure-devops",
+                        "repository": f"CacheProj/watch-app-{i}",
+                        "api_base": "https://dev.azure.com/contoso",
+                        "reviewer": "rev-v1",
+                    },
+                }
+                for i in range(4)
+            },
+        }),
+        encoding="utf-8",
+    )
+    (wt_home / "repos.yaml").write_text(
+        yaml.safe_dump({"repos": {"cache-cp": {"remote": "https://github.com/org/cache-cp.git", "anchor": str(cache_cp)}}}),
+        encoding="utf-8",
+    )
+    protocol_drivers.clear_binding_caches()
+    scans = 0
+    orig_loader = repo_config_related._load_one_control_plane_related_pr
+
+    def _counting_loader(*args: Any, **kwargs: Any) -> dict[str, dict[str, Any]]:
+        nonlocal scans
+        scans += 1
+        return orig_loader(*args, **kwargs)
+
+    monkeypatch.setattr(repo_config_related, "_load_one_control_plane_related_pr", _counting_loader)
+    for i in range(4):
+        b = protocol_drivers._config_for_binding(
+            f"CacheProj/watch-app-{i}", "azure-devops", "https://dev.azure.com/contoso",
+            cwd=daemon_cwd, home=home, worktrees_home=wt_home,
+        )
+        assert b.source == "related" and b.reviewer == "rev-v1"
+    assert scans == 1
+
+    # Editing related.yaml invalidates the mtime/size fingerprint immediately without waiting for TTL.
+    rel_file.write_text(
+        yaml.safe_dump({
+            "related": {
+                "watch-app-0": {
+                    "pr": {
+                        "provider": "azure-devops",
+                        "repository": "CacheProj/watch-app-0",
+                        "api_base": "https://dev.azure.com/contoso",
+                        "reviewer": "rev-v2-updated",
+                    },
+                },
+            },
+        }),
+        encoding="utf-8",
+    )
+    refreshed = resolve_repo_config(
+        "CacheProj/watch-app-0", protocol="azure-devops", api_base="https://dev.azure.com/contoso",
+        cwd=daemon_cwd, home=home, worktrees_home=wt_home,
+    )
+    assert refreshed.reviewer == "rev-v2-updated"
+    assert scans == 2
+
 

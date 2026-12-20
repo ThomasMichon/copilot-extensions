@@ -8,13 +8,28 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .repo_config_related import (
+    clear_related_inventory_cache,
+    load_control_plane_related_pr,
+    lookup_related_pr,
+)
 from .repository_contract import endpoint_matches, validate_repo_slug
 
-_RELATED_CANDIDATES = (
-    Path(".copilot-extensions") / "agent-worktrees" / "related.yaml",
-    Path(".agent-worktrees") / "related.yaml",
-)
 _ADO_ORG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
+__all__ = [
+    "MatchedRegistration",
+    "api_bases_match",
+    "clear_related_inventory_cache",
+    "layer_pr_sections",
+    "load_control_plane_related_pr",
+    "lookup_related_pr",
+    "match_registered_repo",
+    "merge_pr_section",
+    "merge_project_config_layer",
+    "normalize_ado_three_part_repo",
+    "resolve_project_binding",
+    "resolve_repo_slug_for_project",
+]
 
 
 def _github_default_api(protocol: str | None, api_base: str) -> str:
@@ -166,8 +181,10 @@ def merge_project_config_layer(
     normalize_protocol: Callable[[object], Any],
     validate_api_base: Callable[[str], str],
     parse_remote: Callable[[str], tuple[str | None, Any, str]],
+    default_remote: str = "",
 ) -> dict[str, Any]:
     """Merge ``config.d/*.yaml`` and ``config.yaml`` while isolating PR credentials on endpoint changes."""
+    _, def_proto, def_api = parse_remote(default_remote) if default_remote else (None, None, "")
     merged = dict(base)
     for key, value in overlay.items():
         if value is None:
@@ -175,7 +192,14 @@ def merge_project_config_layer(
         existing = merged.get(key)
         if key == "pr" and isinstance(existing, dict) and isinstance(value, dict):
             merged[key] = merge_pr_section(
-                existing, value, normalize_protocol=normalize_protocol, validate_api_base=validate_api_base,
+                existing,
+                value,
+                normalize_protocol=normalize_protocol,
+                validate_api_base=validate_api_base,
+                base_default_proto=def_proto,
+                base_default_api=def_api,
+                overlay_default_proto=def_proto,
+                overlay_default_api=def_api,
             )
         elif key == "repos" and isinstance(existing, dict) and isinstance(value, dict):
             repos_merged = dict(existing)
@@ -190,7 +214,7 @@ def merge_project_config_layer(
                     {k: v for k, v in base_entry.items() if k != "pr"},
                     {k: v for k, v in over_entry.items() if k != "pr"},
                 )
-                base_rem = str(base_entry.get("remote") or "")
+                base_rem = str(base_entry.get("remote") or default_remote)
                 over_rem = str(over_entry.get("remote") or base_rem)
                 _, b_r_proto, b_r_api = parse_remote(base_rem)
                 _, o_r_proto, o_r_api = parse_remote(over_rem)
@@ -428,219 +452,6 @@ def layer_pr_sections(
     return merged_pr, source
 
 
-def _load_related_pr_from_root(
-    root: Path, *, load_yaml: Callable[[Path], dict[str, Any]],
-) -> dict[str, dict[str, Any]]:
-    for rel in _RELATED_CANDIDATES:
-        candidate = root / rel
-        if not candidate.is_file():
-            continue
-        data = load_yaml(candidate)
-        related = data.get("related")
-        if not isinstance(related, dict):
-            continue
-        out: dict[str, dict[str, Any]] = {}
-        for name, entry in related.items():
-            if isinstance(name, str) and isinstance(entry, dict) and isinstance(entry.get("pr"), dict):
-                # Committed related.yaml carries endpoint/policy metadata, never arbitrary shell token commands.
-                sanitized = {
-                    k: v for k, v in entry["pr"].items()
-                    if k not in {"token_command", "token_env"}
-                }
-                # Preserve explicitly declared empty `pr: {}` blocks so higher overlays clear inherited defaults.
-                out[name] = sanitized
-        return out
-    return {}
-
-
-def _resolve_knowledge_root(
-    raw_knowledge: object,
-    *,
-    registered_entries: list[tuple[str, dict[str, Any]]],
-    platform: str,
-    platform_anchor_from_meta: Callable[..., Path | None],
-) -> Path | None:
-    if not isinstance(raw_knowledge, str) or not raw_knowledge.strip():
-        return None
-    token = raw_knowledge.strip()
-    for name, meta in registered_entries:
-        if name.casefold() == token.casefold():
-            anchor = platform_anchor_from_meta(meta, platform=platform)
-            return anchor if anchor is not None and anchor.is_dir() else None
-    direct = Path(token).expanduser()
-    if direct.is_absolute() and direct.is_dir():
-        return direct
-    return None
-
-
-def _git_common_dir(checkout: Path) -> Path | None:
-    dot_git = checkout / ".git"
-    if dot_git.is_dir():
-        return dot_git.resolve()
-    if dot_git.is_file():
-        try:
-            text = dot_git.read_text(encoding="utf-8").strip()
-        except (OSError, UnicodeError):
-            return None
-        if text.startswith("gitdir:"):
-            raw_dir = Path(text.split(":", 1)[1].strip())
-            resolved = raw_dir if raw_dir.is_absolute() else (checkout / raw_dir).resolve()
-            commondir = resolved / "commondir"
-            if commondir.is_file():
-                try:
-                    common = Path(commondir.read_text(encoding="utf-8").strip())
-                    return (common if common.is_absolute() else (resolved / common)).resolve()
-                except (OSError, UnicodeError):
-                    return resolved
-            return resolved
-    return None
-
-
-def _load_one_control_plane_related_pr(
-    cp_project: str,
-    root: Path,
-    *,
-    registered_entries: list[tuple[str, dict[str, Any]]],
-    home: Path,
-    worktrees_home: Path,
-    mode: str,
-    platform: str,
-) -> dict[str, dict[str, Any]]:
-    from . import repo_config as rc
-
-    merged = _load_related_pr_from_root(root, load_yaml=rc._load_yaml)
-    proj_dir = rc._project_config_dir(cp_project, home=home, worktrees_home=worktrees_home, mode=mode)
-    proj_cfg = rc._load_project_config(proj_dir) if proj_dir is not None else {}
-    knowledge_root = _resolve_knowledge_root(
-        proj_cfg.get("knowledge_repo") or proj_cfg.get("state_root"),
-        registered_entries=registered_entries,
-        platform=platform,
-        platform_anchor_from_meta=rc._platform_anchor_from_meta,
-    )
-    if knowledge_root is not None:
-        overlay = _load_related_pr_from_root(knowledge_root, load_yaml=rc._load_yaml)
-        for name, pr_block in overlay.items():
-            # Explicit pr blocks (including pr: {}) replace inherited lower related pr blocks wholesale.
-            for existing_key in [k for k in merged if k.casefold() == name.casefold()]:
-                del merged[existing_key]
-            if pr_block:
-                merged[name] = pr_block
-    return {name: block for name, block in merged.items() if block}
-
-
-def load_control_plane_related_pr(
-    checkout: Path | None,
-    *,
-    checkout_slug: str | None,
-    checkout_proto: str | None,
-    checkout_api: str,
-    home: Path,
-    worktrees_home: Path,
-    mode: str,
-    gitea_hosts: frozenset[str],
-    platform: str,
-) -> dict[str, dict[str, Any]]:
-    """Read checkout-free ``related.<name>.pr`` bindings only from approved registered control planes."""
-    from . import repo_config as rc
-
-    registered_entries = rc._iter_registered_repos(worktrees_home)
-    if not registered_entries:
-        return {}
-    norm_checkout_api = rc._validate_api_base(checkout_api) if checkout_api else ""
-    checkout_resolved = checkout.resolve() if checkout is not None and checkout.is_dir() else None
-    checkout_git_common = _git_common_dir(checkout_resolved) if checkout_resolved is not None else None
-    path_matched: list[str] = []
-    anchors_by_project: list[tuple[str, Path]] = []
-    seen_cp: set[str] = set()
-    for name, meta in registered_entries:
-        if name.casefold() in seen_cp:
-            continue
-        seen_cp.add(name.casefold())
-        ident = _resolve_entry_identity(
-            name,
-            meta,
-            repo=checkout_slug or "",
-            home=home,
-            worktrees_home=worktrees_home,
-            mode=mode,
-            gitea_hosts=gitea_hosts,
-            platform=platform,
-            rel_map={},
-        )
-        if ident.anchor is not None and ident.anchor.is_dir():
-            anchor_resolved = ident.anchor.resolve()
-            anchors_by_project.append((name, anchor_resolved))
-            if checkout_resolved is not None and checkout_slug:
-                slug_ok = (
-                    (ident.explicit_repo and ident.explicit_repo.casefold() == checkout_slug.casefold())
-                    or (ident.remote_slug and ident.remote_slug.casefold() == checkout_slug.casefold())
-                )
-                if not slug_ok:
-                    continue
-                if checkout_proto is not None and ident.entry_proto is not None and ident.entry_proto != checkout_proto:
-                    continue
-                eff_checkout_api = _github_default_api(checkout_proto, norm_checkout_api)
-                eff_entry_api = _github_default_api(ident.entry_proto, ident.entry_api)
-                if eff_checkout_api and eff_entry_api and not api_bases_match(
-                    ident.entry_proto or checkout_proto, eff_entry_api, eff_checkout_api,
-                ):
-                    continue
-                if checkout_resolved == anchor_resolved or (
-                    checkout_git_common is not None and _git_common_dir(anchor_resolved) == checkout_git_common
-                ):
-                    path_matched.append(name)
-    if len(path_matched) == 1 and checkout_resolved is not None:
-        return _load_one_control_plane_related_pr(
-            path_matched[0],
-            checkout_resolved,
-            registered_entries=registered_entries,
-            home=home,
-            worktrees_home=worktrees_home,
-            mode=mode,
-            platform=platform,
-        )
-    if len(path_matched) > 1:
-        return {}
-    # Outside any registered control-plane checkout (e.g. background daemon polling), recover approved
-    # related.yaml bindings solely from registered control-plane anchors without trusting CWD.
-    aggregated: dict[str, dict[str, Any]] = {}
-    owners: dict[str, str] = {}
-    for cp_name, anchor_dir in anchors_by_project:
-        cp_map = _load_one_control_plane_related_pr(
-            cp_name,
-            anchor_dir,
-            registered_entries=registered_entries,
-            home=home,
-            worktrees_home=worktrees_home,
-            mode=mode,
-            platform=platform,
-        )
-        for rel_name, pr_block in cp_map.items():
-            existing_key = next((k for k in aggregated if k.casefold() == rel_name.casefold()), None)
-            if existing_key is None:
-                aggregated[rel_name] = pr_block
-                owners[rel_name.casefold()] = cp_name
-            elif aggregated[existing_key] != pr_block:
-                # Preserve conflicting definitions under distinct names so matcher fails closed as ambiguous.
-                prev_owner = owners.pop(existing_key.casefold(), "")
-                prev_block = aggregated.pop(existing_key)
-                if prev_owner:
-                    aggregated[f"{prev_owner}:{existing_key}"] = prev_block
-                aggregated[f"{cp_name}:{rel_name}"] = pr_block
-    return aggregated
-
-
-def lookup_related_pr(related_pr_map: dict[str, dict[str, Any]], name: str) -> dict[str, Any]:
-    direct = related_pr_map.get(name)
-    if direct is not None:
-        return direct
-    name_cf = name.casefold()
-    for key, val in related_pr_map.items():
-        if key.casefold() == name_cf:
-            return val
-    return {}
-
-
 @dataclass(frozen=True)
 class _EntryIdentity:
     anchor: Path | None
@@ -671,11 +482,16 @@ def _resolve_entry_identity(
     """Resolve one project's anchor, remote, and key-presence-aware effective PR binding."""
     from . import repo_config as rc
 
+    meta_anchor = rc._platform_anchor_from_meta(meta, platform=platform) if meta else None
+    raw_registry_remote = str(meta.get("remote") or meta.get("url") or meta.get("origin") or "")
+    registry_remote = raw_registry_remote or (
+        rc._read_git_origin_url(meta_anchor) if meta_anchor is not None and meta_anchor.is_dir() else ""
+    )
+
     proj_dir = rc._project_config_dir(name, home=home, worktrees_home=worktrees_home, mode=mode)
-    proj_cfg = rc._load_project_config(proj_dir) if proj_dir is not None else {}
+    proj_cfg = rc._load_project_config(proj_dir, default_remote=registry_remote) if proj_dir is not None else {}
     machine_repo = rc._repo_override_block(proj_cfg, repo=repo, project_name=name)
 
-    meta_anchor = rc._platform_anchor_from_meta(meta, platform=platform) if meta else None
     raw_proj_anchor = proj_cfg.get("anchor")
     proj_anchor = (
         Path(raw_proj_anchor.strip()).expanduser()
@@ -690,10 +506,6 @@ def _resolve_entry_identity(
     )
     anchor = repo_anchor or proj_anchor or meta_anchor
 
-    raw_registry_remote = str(meta.get("remote") or meta.get("url") or meta.get("origin") or "")
-    registry_remote = raw_registry_remote or (
-        rc._read_git_origin_url(meta_anchor) if meta_anchor is not None and meta_anchor.is_dir() else ""
-    )
     project_remote = (
         raw_registry_remote
         or (rc._read_git_origin_url(proj_anchor) if proj_anchor is not None and proj_anchor.is_dir() else "")

@@ -11,6 +11,7 @@ import threading
 import time
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 from .dynamic_subscriptions import _normalize_api_base
 from .protocol_azure_devops import AzureDevOpsProtocolDriver
@@ -63,12 +64,15 @@ def _lock_for_key(key: tuple[object, ...]) -> threading.Lock:
 
 
 def clear_binding_caches() -> None:
-    """Clear shared standalone binding config and credential caches."""
+    """Clear shared standalone binding config, credential, and related-inventory caches."""
+    from .repo_config_related import clear_related_inventory_cache
+
     with _CACHE_LOCK:
         _CONFIG_CACHE.clear()
         _TOKEN_CACHE.clear()
         _TOKEN_FAILURE_BACKOFF.clear()
         _KEY_LOCKS.clear()
+    clear_related_inventory_cache()
 
 
 def get_protocol_driver(protocol: str) -> PRProtocolDriver:
@@ -142,22 +146,52 @@ def _resolve_matching_registered_binding(
     worktrees_home: Path | None,
     worktrees_root: Path,
 ) -> ResolvedRepoConfig | None:
-    """Resolve a registered project matching ``(repo, protocol, norm_api)`` unambiguously."""
+    """Resolve a registered or approved-related project matching ``(repo, protocol, norm_api)`` unambiguously."""
     from .repo_config import (
         _current_platform,
+        _find_git_root,
         _known_gitea_hosts,
         _load_project_config,
+        _read_git_origin_url,
+        parse_remote_slug_and_protocol,
     )
-    from .repo_config_matching import _resolve_entry_identity
+    from .repo_config_matching import _resolve_entry_identity, load_control_plane_related_pr
 
     eff_home = _home_dir(home)
     wt_root, wt_mode = _resolve_worktrees_root(eff_home, worktrees_home)
     gitea_hosts = _known_gitea_hosts(_load_project_config(wt_root))
     platform = _current_platform()
+
+    checkout = _find_git_root(cwd) if cwd is not None else None
+    checkout_remote = _read_git_origin_url(checkout) if checkout is not None else ""
+    checkout_slug, checkout_proto, checkout_api = parse_remote_slug_and_protocol(
+        checkout_remote, gitea_hosts=gitea_hosts,
+    )
+    related_pr_map = load_control_plane_related_pr(
+        checkout,
+        checkout_slug=checkout_slug,
+        checkout_proto=checkout_proto,
+        checkout_api=checkout_api,
+        home=eff_home,
+        worktrees_home=wt_root,
+        mode=wt_mode,
+        gitea_hosts=gitea_hosts,
+        platform=platform,
+    )
+
+    entries: list[tuple[str, dict[str, Any], bool]] = [
+        (name, meta, False) for name, meta in _iter_registered_repos(worktrees_root)
+    ]
+    seen_entry_names = {name.casefold() for name, _, _ in entries}
+    for rel_name in related_pr_map:
+        if rel_name.casefold() not in seen_entry_names:
+            seen_entry_names.add(rel_name.casefold())
+            entries.append((rel_name, {}, True))
+
     candidates: list[ResolvedRepoConfig] = []
     seen_projects: set[str] = set()
     repo_cf = repo.casefold()
-    for proj_name, meta in _iter_registered_repos(worktrees_root):
+    for proj_name, meta, is_related_only in entries:
         proj_key = proj_name.casefold()
         if proj_key in seen_projects:
             continue
@@ -170,7 +204,7 @@ def _resolve_matching_registered_binding(
             mode=wt_mode,
             gitea_hosts=gitea_hosts,
             platform=platform,
-            rel_map={},
+            rel_map=related_pr_map,
         )
         slug_matches = (
             (ident.explicit_repo and ident.explicit_repo.casefold() == repo_cf)
@@ -179,12 +213,13 @@ def _resolve_matching_registered_binding(
         if not slug_matches:
             continue
         try:
-            # Resolve independently of any ambient checkout (cwd) so a daemon started
-            # inside forge A's worktree cannot filter out forge B's registered project.
+            # Resolve registered projects independently of any ambient checkout (cwd) so a daemon
+            # started inside forge A's worktree cannot filter out forge B's registered project;
+            # related-only entries honor the active control-plane cwd when present.
             resolved = resolve_repo_config(
                 repo=repo,
                 project=proj_name,
-                cwd=worktrees_root,
+                cwd=cwd if is_related_only else worktrees_root,
                 home=home,
                 worktrees_home=worktrees_home,
             )
