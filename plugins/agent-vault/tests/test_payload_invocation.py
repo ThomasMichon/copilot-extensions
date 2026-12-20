@@ -52,6 +52,7 @@ def _windows_shell() -> str:
         ("preserve", "linked-launcher", "update", "refused"),
         ("enabled", "missing", "install", "registered"),
         ("enabled", "owned", "update", "unchanged"),
+        ("enabled", "owned-s4u", "update", "registered"),
         ("enabled", "disabled", "update", "unchanged"),
         ("enabled", "missing", "schedule", "registered"),
         ("enabled", "missing", "inactive-schedule", "refused"),
@@ -137,8 +138,12 @@ def test_windows_scheduling_is_separate_from_service_and_state(
         "function New-ScheduledTaskTrigger { param([switch]$AtLogOn,$User) [pscustomobject]@{Delay=''} }\n"
         "function New-ScheduledTaskSettingsSet { param([switch]$AllowStartIfOnBatteries,[switch]$DontStopIfGoingOnBatteries,"
         "[switch]$StartWhenAvailable,$ExecutionTimeLimit,$MultipleInstances,$RestartCount,$RestartInterval) @{} }\n"
-        "function Register-ScheduledTask { param($TaskName,$Action,$Trigger,$Settings,$Description) "
-        "$script:registered++; $script:task=[pscustomobject]@{Actions=@($Action); State='Running'} }\n"
+        "function New-ScheduledTaskPrincipal { param($UserId,$LogonType,$RunLevel) "
+        "[pscustomobject]@{UserId=$UserId; LogonType=$LogonType; RunLevel=$RunLevel} }\n"
+        "function Register-ScheduledTask { param($TaskName,$Action,$Trigger,$Settings,$Principal,$Description,[switch]$Force,$ErrorAction) "
+        "if ($Principal.LogonType -ne 'Interactive' -or $Principal.RunLevel -ne 'Limited') { throw 'unsafe Vault registration' }; "
+        "$script:registered++; $script:task=[pscustomobject]@{Actions=@($Action); Principal=$Principal; "
+        "Triggers=@($Trigger); Settings=$Settings; State='Running'} }\n"
         "function Set-ScheduledTask { param($TaskName,$Action,$ErrorAction)\n"
         " if ($script:kind -notin @('legacy-owned','legacy-disabled','legacy-command-owned','legacy-command-disabled')) { throw 'unrelated registration must not be rewritten' }\n"
         " $script:updated++; $script:task.Actions=@($Action) }\n"
@@ -176,7 +181,9 @@ def test_windows_scheduling_is_separate_from_service_and_state(
         "  $python=Join-Path $oldRoot 'versions\\old\\Scripts\\python.exe'\n"
         "  $actions[0].Arguments=\"--headless `\"$python`\" -m agent_vault.service --persistent\"\n"
         " }\n"
-        " $script:task=[pscustomobject]@{Actions=$actions; Principal='retained'; Triggers=@('retained');"
+        " $principal=New-ScheduledTaskPrincipal -UserId $env:USERNAME -RunLevel Limited "
+        "-LogonType $(if ($script:kind -eq 'owned-s4u') {'S4U'} else {'Interactive'})\n"
+        " $script:task=[pscustomobject]@{Actions=$actions; Principal=$principal; Triggers=@('retained');"
         " Settings='retained'; State=$(if ($script:kind -like '*disabled') {'Disabled'} else {'Running'})}\n"
         "}\n"
         "$before=if ($script:task) { $script:task | Select-Object State,Principal,Triggers,Settings } else {$null}\n"
@@ -209,7 +216,10 @@ def test_windows_scheduling_is_separate_from_service_and_state(
         2 if normal_service and policy == "enabled" and not task.endswith("disabled") else 0,
         2 if normal_service else 0,
     )
-    if actual["before"] is not None and expected != "removed":
+    if task == "owned-s4u":
+        assert actual["before"]["Principal"]["LogonType"] == "S4U"
+        assert actual["after"]["Principal"]["LogonType"] == "Interactive"
+    elif actual["before"] is not None and expected != "removed":
         assert actual["after"] == actual["before"]
     if normal_service:
         assert actual["launcher"] is True
@@ -620,9 +630,11 @@ def test_scheduled_task_registration_skips_reregister_when_already_correct() -> 
     assert "$matchesDesired = $existingAction -and" in body
     assert "if ($matchesDesired) {" in body
     matches_idx = body.index("if ($matchesDesired) {")
-    match_block = body[matches_idx : body.index("} else {", matches_idx)]
+    match_block = body[matches_idx : body.index("} elseif", matches_idx)]
     assert "Set-ScheduledTask" not in match_block
     assert "Register-ScheduledTask" not in match_block
+    assert "-LogonType Interactive -RunLevel Limited" in body
+    assert "-LogonType S4U" not in body
 
 
 def test_start_does_not_require_a_registered_scheduled_task() -> None:

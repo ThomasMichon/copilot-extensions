@@ -296,7 +296,7 @@ class ServiceGeneration:
                 except Exception:
                     self.handoff_result = "private-channel-unavailable"
             replacing = bool(self.previous and pid_alive(self.previous.pid))
-            self.service._runtime_can_work = (
+            can_work = (
                 self._take_writer() and self.receiver is None
                 and not self._legacy_writer_pending()
             )
@@ -312,7 +312,6 @@ class ServiceGeneration:
                 self.servers.append(listener)
                 os.chmod(self.socket, 0o600)
                 self._record_socket(self.socket)
-            await self._tcp(0)
             if api.IS_WINDOWS:
                 self.pipe = api.PIPE_PATH + suffix if replacing else api.PIPE_PATH
                 try:
@@ -320,8 +319,13 @@ class ServiceGeneration:
                         self.pipe, self.connections.callback("pipe"),
                     ))
                 except Exception:
-                    log.warning("Named pipe unavailable; TCP discovery remains available")
-                    self.pipe = None
+                    from .serving_context import ServingContextError
+
+                    raise ServingContextError(
+                        "named_pipe_unavailable",
+                        "The serving Vault could not open its Windows named pipe",
+                    ) from None
+            await self._tcp(0)
             if not selected():
                 self.service._shutdown = True
                 return
@@ -336,6 +340,7 @@ class ServiceGeneration:
                 installation_id=installation_id(), alt=advertised[2] or None,
             )
             self._write_pid()
+            self.service._runtime_can_work = can_work
             if self.legacy_predecessor or self.writer_predecessor is not None:
                 from .service_predecessor import GRACE_SECONDS
 
@@ -672,7 +677,14 @@ class ServiceGeneration:
 def ensure_selected(timeout: float = 60.0) -> bool:
     """Ensure the selected generation, waiting up to timeout seconds (60 by default)."""
     from . import service
-    from .launch import spawn_service
+    from .launch import request_interactive_owner, spawn_service
+    from .serving_context import ServingContextError, verified_windows_owner
+
+    def ready(status: dict[str, Any] | None) -> bool:
+        return bool(
+            status is not None and same_generation(status) and status.get("accepting_work") is True
+            and (not service.IS_WINDOWS or verified_windows_owner(status))
+        )
 
     def _report_unready(
         elapsed: float,
@@ -725,7 +737,7 @@ def ensure_selected(timeout: float = 60.0) -> bool:
         return False
     endpoint = read_endpoint(run_directory)
     status = endpoint_health(endpoint)
-    if status is not None and same_generation(status) and status.get("accepting_work") is True:
+    if ready(status):
         if selected():
             return True
         _report_unready(0.0, endpoint, status, selection_valid=False, run_directory=run_directory)
@@ -733,7 +745,14 @@ def ensure_selected(timeout: float = 60.0) -> bool:
     if not selected():
         _report_unready(0.0, endpoint, status, selection_valid=False, run_directory=run_directory)
         return False
-    spawn_service(["--foreground", "--persistent"])
+    try:
+        handed_off = request_interactive_owner()
+    except ServingContextError as error:
+        log.warning("Vault launch refused (%s): %s", error.code, error)
+        print(f"Vault launch refused ({error.code}): {error}", file=sys.stderr)
+        return False
+    if not handed_off:
+        spawn_service(["--foreground", "--persistent"])
     started = time.monotonic()
     deadline = started + timeout
     now = started
@@ -746,7 +765,7 @@ def ensure_selected(timeout: float = 60.0) -> bool:
             return False
         endpoint = read_endpoint(run_directory)
         status = endpoint_health(endpoint)
-        if status is not None and same_generation(status) and status.get("accepting_work") is True:
+        if ready(status):
             if selected():
                 return True
             _report_unready(

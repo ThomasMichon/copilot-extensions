@@ -1,0 +1,119 @@
+"""Every resident proves protected-cache admission before opening endpoints."""
+
+import asyncio
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+from agent_vault import cache, config, launch, service, service_generation, serving_context
+
+
+@pytest.fixture
+def paths(monkeypatch, tmp_path):
+    root = tmp_path / "vault"
+    monkeypatch.setenv(config.HOME_ENV, str(root))
+    monkeypatch.setenv(config.RUN_DIR_ENV, str(root / "run"))
+    monkeypatch.setenv(cache.CACHE_DIR_ENV, str(root / "cache"))
+    monkeypatch.setattr(config, "SOCKET_PATH", str(root / "vault.sock"))
+    return root
+
+
+def test_noninteractive_windows_never_reads_or_serves_cache(monkeypatch):
+    monkeypatch.setattr(config, "IS_WINDOWS", True)
+    monkeypatch.setattr(serving_context, "_windows_interactive", lambda: False)
+    monkeypatch.setattr(serving_context, "cache_enabled_state", lambda: True)
+    monkeypatch.setattr(serving_context, "get_cache", lambda: pytest.fail("read outside cache owner"))
+    monkeypatch.setattr(service, "_serve", lambda *args: pytest.fail("opened a listener"))
+
+    with pytest.raises(serving_context.ServingContextError, match="Session 0, S4U") as caught:
+        asyncio.run(service.run_server(service.VaultService()))
+    assert caught.value.code == "context_mismatch"
+
+
+def test_primary_refusal_does_not_replace_cache_or_use_replica(paths, monkeypatch):
+    from agent_vault import cache_machine
+
+    monkeypatch.setattr(config, "IS_WINDOWS", True)
+    monkeypatch.setattr(cache, "IS_WINDOWS", True)
+    monkeypatch.setattr(serving_context, "_windows_interactive", lambda: True)
+    directory = paths / "cache"
+    directory.mkdir(parents=True)
+    primary = directory / "credential-cache.enc"
+    primary.write_bytes(b"malformed protected cache")
+    monkeypatch.setattr(cache_machine, "read_store", lambda _: pytest.fail("used a replica"))
+
+    with pytest.raises(serving_context.ServingContextError, match="primary protected cache") as caught:
+        serving_context.verify()
+    assert caught.value.code == "cache_primary_unreadable"
+    assert primary.read_bytes() == b"malformed protected cache"
+    assert list(directory.iterdir()) == [primary]
+
+
+def test_updater_hands_off_to_task_without_spawning_in_s4u(paths, monkeypatch):
+    monkeypatch.setattr(config, "IS_WINDOWS", True)
+    monkeypatch.setattr(service, "IS_WINDOWS", True)
+    monkeypatch.setattr(serving_context, "_windows_interactive", lambda: False)
+    monkeypatch.setattr(service_generation, "selected", lambda: True)
+    monkeypatch.setattr(service_generation, "same_generation", lambda status: True)
+    monkeypatch.setattr(launch, "spawn_service", lambda *args: pytest.fail("spawned from updater"))
+    monkeypatch.delenv(config.TASK_NAME_ENV, raising=False)
+    observed = iter([
+        {"accepting_work": True},  # An older resident does not prove custody.
+        {"accepting_work": True, "serving_context": {
+            "state": "verified", "context": "windows-interactive", "primary_at_start": "readable",
+        }},
+    ])
+    monkeypatch.setattr(service_generation, "endpoint_health", lambda _: next(observed))
+    invocations = []
+
+    def run(argv, **kwargs):
+        invocations.append(argv)
+        return SimpleNamespace(
+            returncode=0, stdout=b"<Task><Principals><Principal>"
+            b"<LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel>"
+            b"</Principal></Principals></Task>",
+        )
+
+    monkeypatch.setattr(serving_context.subprocess, "run", run)
+    assert service_generation.ensure_selected(timeout=1)
+    assert invocations == [
+        ["schtasks.exe", "/Query", "/TN", "AgentVault", "/XML"],
+        ["schtasks.exe", "/Run", "/TN", "AgentVault"],
+    ]
+
+
+def test_stale_s4u_task_is_never_triggered(monkeypatch):
+    monkeypatch.setattr(config, "IS_WINDOWS", True)
+    monkeypatch.setattr(serving_context, "_windows_interactive", lambda: False)
+    monkeypatch.setattr(serving_context, "cache_enabled_state", lambda: True)
+
+    def run(argv, **kwargs):
+        assert argv[1] == "/Query"
+        return SimpleNamespace(
+            returncode=0, stdout=b"<Task><Principals><Principal><LogonType>S4U</LogonType>"
+            b"</Principal></Principals></Task>",
+        )
+
+    monkeypatch.setattr(serving_context.subprocess, "run", run)
+    with pytest.raises(serving_context.ServingContextError, match="no enabled, limited interactive"):
+        launch.request_interactive_owner()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Unix filesystem and UID checks")
+def test_unix_refuses_redirected_runtime_and_foreign_endpoint(paths, monkeypatch):
+    monkeypatch.setattr(config, "IS_WINDOWS", False)
+    monkeypatch.setattr(serving_context, "cache_enabled_state", lambda: False)
+    paths.mkdir(mode=0o700)
+    assert serving_context.verify()["context"] == "unix-user"
+    socket = Path(config.SOCKET_PATH)
+    socket.touch()
+    with pytest.raises(serving_context.ServingContextError, match="not a socket"):
+        serving_context.verify()
+    socket.unlink()
+    target = paths / "other"
+    target.mkdir()
+    (paths / "run").symlink_to(target, target_is_directory=True)
+    with pytest.raises(serving_context.ServingContextError, match="rendezvous directory"):
+        serving_context.verify()

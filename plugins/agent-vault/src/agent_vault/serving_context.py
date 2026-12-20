@@ -1,0 +1,186 @@
+"""Admission checks for the process that will own the local Vault endpoint."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+from xml.etree import ElementTree
+
+from . import config
+from .cache import cache_enabled_state, get_cache
+from .cache_protection import inspect
+
+
+class ServingContextError(RuntimeError):
+    def __init__(self, code: str, reason: str) -> None:
+        super().__init__(reason)
+        self.code = code
+
+
+def _windows_interactive() -> bool:
+    import ctypes as ct
+    from ctypes import wintypes as wt
+
+    kernel = ct.WinDLL("kernel32", use_last_error=True)
+    user = ct.WinDLL("user32", use_last_error=True)
+    security = ct.WinDLL("advapi32", use_last_error=True)
+    kernel.ProcessIdToSessionId.argtypes = [wt.DWORD, ct.POINTER(wt.DWORD)]
+    kernel.ProcessIdToSessionId.restype = wt.BOOL
+    user.GetProcessWindowStation.argtypes = []
+    user.GetProcessWindowStation.restype = wt.HANDLE
+    user.GetUserObjectInformationW.argtypes = [
+        wt.HANDLE, ct.c_int, wt.LPVOID, wt.DWORD, ct.POINTER(wt.DWORD),
+    ]
+    user.GetUserObjectInformationW.restype = wt.BOOL
+    security.CreateWellKnownSid.argtypes = [ct.c_int, wt.LPVOID, wt.LPVOID, ct.POINTER(wt.DWORD)]
+    security.CreateWellKnownSid.restype = wt.BOOL
+    security.CheckTokenMembership.argtypes = [wt.HANDLE, wt.LPVOID, ct.POINTER(wt.BOOL)]
+    security.CheckTokenMembership.restype = wt.BOOL
+
+    session = wt.DWORD()
+    if not kernel.ProcessIdToSessionId(os.getpid(), ct.byref(session)):
+        raise ct.WinError(ct.get_last_error())
+    if session.value == 0:
+        return False
+    station = user.GetProcessWindowStation()
+    station_name = ct.create_unicode_buffer(256)
+    size = wt.DWORD()
+    if not station or not user.GetUserObjectInformationW(
+        station, 2, station_name, ct.sizeof(station_name), ct.byref(size),  # UOI_NAME
+    ):
+        raise ct.WinError(ct.get_last_error())
+    sid = ct.create_string_buffer(68)  # SECURITY_MAX_SID_SIZE
+    size.value = ct.sizeof(sid)
+    interactive = wt.BOOL()
+    if not security.CreateWellKnownSid(11, None, sid, ct.byref(size)):  # WinInteractiveSid
+        raise ct.WinError(ct.get_last_error())
+    if not security.CheckTokenMembership(None, sid, ct.byref(interactive)):
+        raise ct.WinError(ct.get_last_error())
+    return bool(interactive.value and station_name.value.casefold() == "winsta0")
+
+
+def _unix_directory(path: Path, label: str, *, shared_socket_parent: bool = False) -> None:
+    try:
+        path = Path(os.path.abspath(path))
+        if path.resolve() != path:
+            raise ValueError
+        while True:
+            try:
+                info = path.lstat()
+                break
+            except FileNotFoundError:
+                path = path.parent
+        if stat.S_ISDIR(info.st_mode):
+            if info.st_uid == os.geteuid() and not info.st_mode & 0o022:
+                return
+            if shared_socket_parent and info.st_uid == 0 and info.st_mode & stat.S_ISVTX:
+                return
+    except (OSError, RuntimeError, ValueError):
+        pass
+    raise ServingContextError(
+        "context_mismatch", f"Unix Vault {label} must be an unredirected directory owned by the serving user",
+    )
+
+
+def _unix_owner() -> None:
+    if os.getuid() != os.geteuid():
+        raise ServingContextError("context_mismatch", "Unix Vault requires matching real and effective users")
+    _unix_directory(config.home_dir(), "runtime root")
+    _unix_directory(config.run_dir(), "rendezvous directory")
+    socket = Path(config.SOCKET_PATH)
+    _unix_directory(socket.absolute().parent, "socket parent", shared_socket_parent=True)
+    try:
+        info = socket.lstat()
+    except FileNotFoundError:
+        return
+    except OSError:
+        raise ServingContextError("context_mismatch", "Unix Vault socket ownership could not be verified") from None
+    if not (stat.S_ISSOCK(info.st_mode) and info.st_uid == os.geteuid()):
+        raise ServingContextError("context_mismatch", "Unix Vault socket belongs to another owner or is not a socket")
+
+
+def verify() -> dict[str, str]:
+    """Prove launch custody without unlocking, writing or falling back to a replica."""
+    enabled = cache_enabled_state()
+    if enabled is None:
+        raise ServingContextError("cache_policy_unknown", "Protected cache policy could not be read")
+    if config.IS_WINDOWS:
+        try:
+            interactive = _windows_interactive()
+        except OSError:
+            raise ServingContextError(
+                "context_mismatch", "Windows Vault could not verify its interactive logon and desktop",
+            ) from None
+        if not interactive:
+            raise ServingContextError(
+                "context_mismatch",
+                "Windows Vault requires the signed-in user's interactive desktop for protected cache access; "
+                "Session 0, S4U and other noninteractive launches cannot own the Vault",
+            )
+        context = "windows-interactive"
+    else:
+        _unix_owner()
+        context = "unix-user"
+    try:
+        primary = inspect(get_cache())["primary"] if enabled else "disabled"
+    except (OSError, RuntimeError, ValueError, ImportError):
+        primary = "unreadable"
+    if primary not in {"readable", "empty", "disabled"} or (enabled and primary == "disabled"):
+        raise ServingContextError(
+            "cache_primary_unreadable",
+            "Vault cannot read the configured primary protected cache in this launch context; "
+            "existing cache data was not changed",
+        )
+    return {"state": "verified", "context": context, "primary_at_start": primary}
+
+
+def verified_windows_owner(response: Mapping[str, object]) -> bool:
+    check = response.get("serving_context")
+    return (
+        isinstance(check, dict) and check.get("state") == "verified"
+        and check.get("context") == "windows-interactive"
+        and check.get("primary_at_start") in ("readable", "empty", "disabled")
+    )
+
+
+def use_interactive_task(error: ServingContextError) -> bool:
+    """Request the existing owner, never grant admission to the calling logon."""
+    if not config.IS_WINDOWS or error.code != "context_mismatch":
+        return False
+    task = os.environ.get(config.TASK_NAME_ENV) or "AgentVault"
+    if not re.fullmatch(r"AgentVault(?:-[A-Za-z0-9._-]+)?", task):
+        raise ServingContextError(error.code, f"{error}; configured AgentVault task name is invalid")
+    try:
+        query = subprocess.run(
+            ["schtasks.exe", "/Query", "/TN", task, "/XML"], capture_output=True, timeout=10,
+        )
+        if query.returncode != 0 or len(query.stdout) > 65536:
+            raise ValueError
+        definition = ElementTree.fromstring(query.stdout)
+        principal = definition.findall("./{*}Principals/{*}Principal")
+        if (
+            len(principal) != 1
+            or principal[0].findtext("{*}LogonType") != "InteractiveToken"
+            or principal[0].findtext("{*}RunLevel", "LeastPrivilege") != "LeastPrivilege"
+            or definition.findtext("./{*}Settings/{*}Enabled", "true") != "true"
+        ):
+            raise ValueError
+    except (OSError, ValueError, ElementTree.ParseError, subprocess.SubprocessError):
+        raise ServingContextError(
+            error.code, f"{error}; no enabled, limited interactive AgentVault task could be verified",
+        ) from None
+    try:
+        result = subprocess.run(
+            ["schtasks.exe", "/Run", "/TN", task], capture_output=True, timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        result = None
+    if result is None or result.returncode != 0:
+        raise ServingContextError(
+            error.code, f"{error}; the registered interactive AgentVault task did not accept the start request",
+        )
+    return True

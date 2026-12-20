@@ -3,14 +3,46 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import sys
+from argparse import Namespace
 from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from .service_connections import Closable as PipeServer, VaultConnections, settle_owned
 
 if TYPE_CHECKING:
     from .service import VaultService
+
+
+def prepare_resident(
+    args: Namespace, *, handoff_payload: dict[str, Any] | None = None, handoff_consumed: bool = False,
+    password_ttl: int | None = None,
+) -> VaultService:
+    from . import service as api
+    from .password_lifetime import configured_password_ttl
+    from .service_logging import configure_logging
+
+    configure_logging(api.log, str(api.LOG_FILE), verbose=args.verbose)
+    service = api.VaultService()
+    service.password_ttl = (
+        configured_password_ttl(api.PASSWORD_TTL) if password_ttl is None else password_ttl
+    )
+    if args.persistent:
+        service.ttl_override = 0
+        api.log.info("Persistent mode - inactivity timeout disabled")
+    service.initialize()
+    if args.handoff_stdin:
+        from .cutover import apply_handoff_payload, consume_pending_handoff
+
+        payload = handoff_payload if handoff_consumed else consume_pending_handoff(
+            environ=os.environ, stdin=sys.stdin,
+        )
+        warmed = apply_handoff_payload(service, payload)
+        api.log.info("Drain-safe cutover: warmed %d vault(s) from predecessor handoff", warmed)
+    return service
+
 
 class UnixServerFactory(Protocol):
     def __call__(

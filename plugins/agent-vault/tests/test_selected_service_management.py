@@ -53,6 +53,9 @@ def _health(identity: str) -> dict[str, Any]:
     return {
         "ok": True, "pid": 123, "generation_protocol": 1,
         "runtime_generation": identity, "accepting_work": True,
+        "serving_context": {
+            "state": "verified", "context": "windows-interactive", "primary_at_start": "readable",
+        },
     }
 
 
@@ -68,6 +71,7 @@ def selected_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr(generation, "PROCESS_GENERATION", "a" * 32)
     monkeypatch.setattr(service, "run_dir", lambda: tmp_path / "run")
     monkeypatch.setattr(generation, "read_endpoint", lambda _: None)
+    monkeypatch.setattr(launch, "request_interactive_owner", lambda: False)
     return tmp_path
 
 

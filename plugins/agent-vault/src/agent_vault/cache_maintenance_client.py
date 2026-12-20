@@ -7,6 +7,7 @@ import subprocess
 import sys
 from typing import Any
 
+from .cache_maintenance import FAILURE_MESSAGES, protection_failure
 from .cache_write import CacheWriteStage
 from .command_transport import CommandRoute
 
@@ -50,8 +51,11 @@ def _write_failure(response: object) -> str | None:
         return None
     code = response.get("code")
     stage = response.get("write_stage")
-    if code == "cache_unavailable" and stage == CacheWriteStage.READBACK.value:
-        return "selected service protected cache is unavailable (cache_unavailable); write_stage=readback"
+    if (
+        code in ("cache_unavailable", "cache_primary_unreadable", "cache_replica_unavailable")
+        and stage == CacheWriteStage.READBACK.value
+    ):
+        return f"{FAILURE_MESSAGES[code]} ({code}); write_stage=readback"
     if code != "cache_write_failed":
         return None
     message = "selected service could not verify its protected cache write (cache_write_failed)"
@@ -78,15 +82,31 @@ def command(args: Any, entries: list[tuple[str, str]], operation: str) -> int:
         context = config.resolve_context()
         route = CommandRoute()
         provider = cli.send_command(
-            {"action": "ping"}, timeout=5.0, strict_endpoint=True, require_endpoint=True,
+            {"action": "ping", **({"inspect_cache_protection": True} if operation == "status" else {})},
+            timeout=5.0, strict_endpoint=True, require_endpoint=True,
             _context=context, _route=route,
         )
+        serving = provider.get("serving_context") if provider else None
+        protection = provider.get("cache_protection") if provider else None
+        if config.IS_WINDOWS and provider and provider.get("ok"):
+            from .serving_context import verified_windows_owner
+
+            if not verified_windows_owner(provider):
+                return _failure(FAILURE_MESSAGES["context_mismatch"])
         if not _supported(provider, request_operation):
             return _failure(
                 "selected running service does not advertise the required cache-maintenance contract",
             )
         if route.sender is None:
             return _failure("selected service qualification did not retain a transport")
+        if isinstance(protection, dict) and (code := protection_failure(protection)):
+            if getattr(args, "json", False):
+                print(json.dumps({
+                    "owner": "selected-service", "state": "unavailable", "code": code,
+                    "serving_context": serving, "cache_protection": protection,
+                }, sort_keys=True))
+                return 1
+            return _failure(FAILURE_MESSAGES[code])
         present = 0
         missing: list[str] = []
         for entry, field in entries:
@@ -95,11 +115,13 @@ def command(args: Any, entries: list[tuple[str, str]], operation: str) -> int:
                 "entry": entry, "field": field,
             }, timeout=15.0, strict_endpoint=True, require_endpoint=True, _context=context, _route=route)
             if not _result(response):
-                diagnostic = _write_failure(response) if operation == "populate" else None
+                code = response.get("code") if isinstance(response, dict) else None
                 if isinstance(response, dict) and response.get("needs_unlock") is True:
-                    message = "selected service requires an existing operator unlock"
-                else:
-                    message = diagnostic or "selected service cache maintenance was not confirmed"
+                    code = "needs_unlock"
+                diagnostic = _write_failure(response) if operation == "populate" and code != "needs_unlock" else None
+                message = (
+                    diagnostic or (FAILURE_MESSAGES.get(code) if isinstance(code, str) else None)
+                ) or "selected service cache maintenance was not confirmed"
                 return _failure(f"{message}; verified {present}/{len(entries)} protected records")
             assert response is not None
             if response["present"]:
@@ -116,12 +138,19 @@ def command(args: Any, entries: list[tuple[str, str]], operation: str) -> int:
             "owner": "selected-service", "configured_target_count": len(entries),
             "present": present, "missing": missing,
             "state": "inspected" if entries else "no-targets",
+            "serving_context": serving if isinstance(serving, dict) else {"state": "unverified"},
+            "cache_protection": protection if isinstance(protection, dict) else {"primary": "unverified"},
         }
         if getattr(args, "json", False):
             print(json.dumps(payload, indent=2, sort_keys=True))
         else:
             print(f"owner: selected-service\nconfigured targets: {len(entries)}")
             print(f"protected present: {present}/{len(entries)}")
+            context = payload["serving_context"]
+            health = payload["cache_protection"]
+            print(f"serving context: {context.get('context', 'unverified')}")
+            print(f"primary protected cache: {health.get('primary', 'unverified')}")
+            print(f"machine replica: {health.get('replica', 'unverified')}")
         return 0
     if operation == "verify":
         if getattr(args, "json", False):

@@ -52,6 +52,48 @@ def native_transport(
     )
 
 
+@pytest.mark.parametrize(("code", "detail"), [
+    ("cache_primary_unreadable", "cannot read the primary protected cache"),
+    ("cache_replica_unavailable", "or its configured replica"),
+    ("cache_write_failed", "could not verify its protected cache write"),
+])
+def test_population_renders_fixed_service_failure(
+    selected, monkeypatch, capsys, code, detail,
+):
+    repository = configure(selected, monkeypatch)
+    monkeypatch.setattr(config, "IS_WINDOWS", False)
+
+    def respond(request):
+        if request["action"] == "ping":
+            return {"ok": True, "accepting_work": True, "cache_maintenance": cache_maintenance.describe()}
+        return {"ok": False, "code": code, "error": "fixture-private-diagnostic"}
+
+    native_transport(monkeypatch, respond)
+    assert cli.main(["--configuration-root", str(repository), "cache-populate"]) == 1
+    error = capsys.readouterr().err
+    assert detail in error and "verified 0/2 protected records" in error
+    assert "fixture-private-diagnostic" not in error
+
+
+def test_status_checks_the_selected_primary_even_without_entries(selected, monkeypatch, capsys):
+    repository = configure(selected, monkeypatch, entries=False)
+    monkeypatch.setattr(config, "IS_WINDOWS", True)
+
+    def respond(request):
+        assert request["action"] == "ping" and request["inspect_cache_protection"] is True
+        return {
+            "ok": True, "accepting_work": True, "cache_maintenance": cache_maintenance.describe(),
+            "serving_context": {
+                "state": "verified", "context": "windows-interactive", "primary_at_start": "readable",
+            },
+            "cache_protection": {"primary": "unreadable", "replica": "unavailable"},
+        }
+
+    native_transport(monkeypatch, respond)
+    assert cli.main(["--configuration-root", str(repository), "cache-status", "--json"]) == 1
+    assert json.loads(capsys.readouterr().out)["code"] == "cache_replica_unavailable"
+
+
 @pytest.mark.parametrize("caller_database", [True, False])
 def test_real_cli_and_json_transport_use_service_records_after_password_expiry(
     selected: SelectedFixture, cached_service: ServiceFixture,

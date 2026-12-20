@@ -106,7 +106,18 @@ The resolver also supports legacy flat global keys (`kpdb`, `group`/`vault_group
 The daemon is local-only. It serves the same newline-framed JSON protocol over the transports that are available on the host:
 
 - POSIX: a Unix socket (`AGENT_VAULT_SOCKET`, default currently `/tmp/agent-vault-service.sock`) and an OS-assigned loopback TCP listener. If TCP bind fails but the Unix socket is up, the daemon keeps serving over the socket.
-- Windows: loopback TCP plus a best-effort named pipe (`AGENT_VAULT_PIPE`, default `\\.\pipe\agent-vault`). The named pipe is the preferred advertised endpoint when it binds; TCP is advertised as an alternate for WSL/host-boundary callers.
+- Windows: the named pipe (`AGENT_VAULT_PIPE`, default `\\.\pipe\agent-vault`) is required before readiness. Dynamic loopback TCP is advertised as an alternate for WSL/host-boundary callers.
+
+The resident checks launch custody before opening either listener. Windows
+requires an interactive logon in the user's interactive window station, not
+Session 0 or an S4U logon. Unix/WSL requires the serving user's runtime and
+rendezvous directories and refuses a foreign or redirected Unix socket. When
+protected caching is enabled, startup verifies the primary store read-only;
+neither an in-memory cache nor an optional machine replica qualifies the
+resident as the primary cache owner. A new, empty store is allowed. The
+existing generation and single-writer leases serialize credential work during
+replacement. `ping` reports the receiving resident's serving-context and
+primary-cache startup check; an older peer without evidence is `unverified`.
 
 On startup the daemon writes a rendezvous file at `~/.agent-vault/run/endpoint.json` (`AGENT_VAULT_RUN_DIR` overrides) using `src/agent_vault/rendezvous.py`. Clients resolve in this order:
 
@@ -288,15 +299,15 @@ master passwords, so these commands work while the vault is locked.
 - **Default tier: 2 — scheduled activation**, layered around the tier-1
   user-mode ensure path. `install`/`update`/`start`/session-start readiness
   all converge on the same non-elevated daemon-start path (#1836); the
-  scheduled trigger below only adds a login/startup kick around it and is
-  never a prerequisite for `start` or `stop`.
+  scheduled trigger adds an at-logon start; it is not required for an
+  interactive start or stop. On Windows it also owns headless activation.
 - **Availability promise:** starts with the user's session; restarts on
   logon; does **not** survive full logout (the daemon exits when the
   session ends) and does **not** start before login. This matches the
   vault's own security posture — the unlocked master secret is memory-
   resident and deliberately does not persist across a real logout.
 - **Windows:** Scheduled Task `AgentVault`, `AtLogOn` trigger, 15-second
-  delay, non-elevated (`RunLevel Limited`), running the resolved
+  delay, interactive and non-elevated (`RunLevel Limited`), running the resolved
   version-slot Python via `conhost.exe --headless`.
 - **POSIX:** systemd **user** unit `agent-vault.service` (no system-level
   unit, no root requirement).
@@ -319,8 +330,15 @@ disables bytecode writes for an unsealed or older provider before invoking
 remain explicit; no resident cache collector is added.
 
 The Windows installer registers a Scheduled Task named `AgentVault`, triggered at logon with a 15-second delay, running the resolved version-slot Python through `conhost.exe --headless ... -m agent_vault.service --foreground --persistent`.
+The Vault task does not inherit the machine's S4U preference. A headless
+`start` or selected-generation activation may ask the registered task to run;
+it waits for the selected, verified resident and never spawns a Vault in the
+headless logon as fallback. If there is no usable task or signed-in desktop,
+start from the user's interactive session or repair the interactive task
+through normal installation management.
 
-`--no-service` / `-NoService` installs a client-only runtime. Even without supervision, the CLI can cold-start the daemon on demand.
+`--no-service` / `-NoService` installs a client-only runtime. Even without
+supervision, the CLI can cold-start from an eligible serving context.
 
 Cold-start and Windows self-daemonization use the shared resident launcher from
 the owned vault runtime directory. A pinned package-root bootstrap retains the

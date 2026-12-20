@@ -40,6 +40,13 @@ and present counts, missing references and `state: "inspected"`. With no targets
 it reports `state: "no-targets"`, not protected-cache readiness. These counts
 refer to the selected service, not caller-side storage.
 
+Windows clients require the resident's `serving_context` proof before
+maintenance. Status asks the selected resident for a fresh `cache_protection`
+check (primary and optional machine replica), even with no configured targets.
+It reports a failed protection check separately from missing entries. A busy
+or unreachable service is not proof of cache health. Older providers may
+omit these additive fields; unknown protection is not reported as readable.
+
 ## Running contract and compatibility
 
 The existing full `ping` response adds `cache_maintenance`:
@@ -105,8 +112,9 @@ through the current protected-cache owner. It never runs an unlock provider or
 dialog, even if a caller sends `allow_prompt`. A successful backend read is not
 enough: the value and generation must match a protected readback before
 `present: true` is returned. Neither success nor failure returns a credential.
-Missing values, locked state, unavailable protection and unverified writes have
-fixed, credential-free failures. Unknown effects are not permission to replay.
+Missing values, locked state, an unreadable primary, an unavailable configured
+replica and unverified writes have fixed, credential-free failures. Unknown
+effects are not permission to replay.
 
 For population, a failure may carry an additive v1 `write_stage`. The
 selected-service CLI reports only recognized stages, never the provider's raw

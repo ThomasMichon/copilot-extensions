@@ -7,7 +7,7 @@ import sys
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from .config import ResolvedVault
+from .config import IS_WINDOWS, ResolvedVault
 
 MODULE_ID = "agent-vault/runtime"
 
@@ -57,6 +57,15 @@ def evaluate(
             "not admitting credential work during replacement. Runtime "
             "installation and service readiness are separate outcomes.",
         )
+    if IS_WINDOWS:
+        from .serving_context import verified_windows_owner
+
+        if not verified_windows_owner(service):
+            return _result(
+                "failed",
+                "The Windows Vault is reachable but has not verified its interactive serving "
+                "context and protected-cache access. Use the managed interactive task cutover.",
+            )
     backend = service.get("cli")
     if backend == "not_found":
         return _result(

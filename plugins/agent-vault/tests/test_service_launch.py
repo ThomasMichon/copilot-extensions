@@ -31,7 +31,12 @@ def _cache_args(argv: Sequence[str], root: Path) -> None:
 def recorded_spawns(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
     calls: list[list[str]] = []
     monkeypatch.setattr(launch, "spawn_service", lambda args: calls.append(list(args)))
-    monkeypatch.setattr(cli, "send_command", lambda *_a, **_k: {"ok": True} if calls else None)
+    monkeypatch.setattr(launch, "request_interactive_owner", lambda: False)
+    monkeypatch.setattr(cli, "send_command", lambda *_a, **_k: {
+        "ok": True, "serving_context": {
+            "state": "verified", "context": "windows-interactive", "primary_at_start": "readable",
+        },
+    } if calls else None)
     monkeypatch.setattr(time, "sleep", lambda _s: None)
     monkeypatch.setattr("agent_vault.configuration.runtime_enabled", lambda: True)
     return calls

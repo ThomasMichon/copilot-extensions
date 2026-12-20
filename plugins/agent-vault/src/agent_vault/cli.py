@@ -297,40 +297,17 @@ def _startup_ping() -> dict[str, Any] | None:
 
 
 def _start_service_systemd() -> bool:
-    """Start the vault service via systemd user unit if available."""
-    unit = os.environ.get(config.SYSTEMD_UNIT_ENV)
-    if not unit:
-        # On the application footprint, never fall back to the legacy
-        # agent-vault.service unit — that would start the legacy daemon.
-        own_root = config.home_dir()
-        if own_root.name == "agent-vault" and own_root.parent.name == "apps":
-            return False
-        unit = "agent-vault.service"  # marketplace-isolation: allow legacy-compatibility
-    try:
-        result = subprocess.run(
-            ["systemctl", "--user", "is-enabled", unit],
-            capture_output=True, text=True, timeout=5,
-        )
-        if result.returncode != 0:
-            return False
-        subprocess.run(
-            ["systemctl", "--user", "start", unit],
-            capture_output=True, timeout=10,
-        )
-        for _ in range(20):
-            time.sleep(0.25)
-            resp = _startup_ping()
-            if _ready_for_work(resp):
-                return True
-        return False
-    except (FileNotFoundError, subprocess.TimeoutExpired):
-        return False
+    return launch.start_systemd(_startup_ping, _ready_for_work)
 
 
 def _ready_for_work(response: dict[str, Any] | None) -> bool:
-    return bool(
-        response and response.get("ok") and response.get("accepting_work", True) is True
-    )
+    if not response or not response.get("ok") or response.get("accepting_work", True) is not True:
+        return False
+    if not IS_WINDOWS:
+        return True
+    from .serving_context import verified_windows_owner
+
+    return verified_windows_owner(response)
 
 
 def _runtime_active() -> bool:
@@ -358,7 +335,13 @@ def start_service(tcp_port: int | None = None) -> bool:
         and config.BIND_PORT_ENV not in os.environ and _start_service_systemd()
     ):
         return True
-    return launch.start_serialized(bound_port, ping=_startup_ping, ready=_ready_for_work)
+    from .serving_context import ServingContextError
+
+    try:
+        return launch.start_serialized(bound_port, ping=_startup_ping, ready=_ready_for_work)
+    except ServingContextError as error:
+        print(f"Vault launch refused ({error.code}): {error}", file=sys.stderr)
+        return False
 
 
 def ensure_service(tcp_port: int | None = None) -> bool:
@@ -674,6 +657,16 @@ def cmd_start(args: Any) -> int:
         status = _vault_status_label(resp["cli"])
         print(f"Already running - PID {resp['pid']}, status={status}")
         return 0
+    if IS_WINDOWS and resp and resp.get("ok"):
+        from .serving_context import verified_windows_owner
+
+        if not verified_windows_owner(resp):
+            print(
+                "Error: the existing Windows Vault has not verified its serving context; "
+                "use the managed interactive AgentVault cutover",
+                file=sys.stderr,
+            )
+            return 1
 
     if ensure_service():
         resp = _startup_ping()

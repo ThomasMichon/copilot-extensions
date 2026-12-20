@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -69,7 +70,7 @@ def test_ping_reports_selected_vault_locked_when_another_is_unlocked():
     )
 
     assert response["cli"] == "locked"
-    assert response["unlocked_vaults"] == ["other.kdbx"]
+    assert response["unlocked_vaults"] == [str(Path("other.kdbx").resolve())]
 
 
 def test_corrupt_config_or_service_failure_is_failed():

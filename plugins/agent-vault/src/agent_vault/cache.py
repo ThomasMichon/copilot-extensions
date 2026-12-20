@@ -902,7 +902,7 @@ class PersistentCache:
             return False
 
     def status(self) -> Store:
-        """Return cache metadata (enabled, location, counts, staleness)."""
+        from .cache_protection import inspect
         self._refresh_selection()
         readable = True
         try:
@@ -947,6 +947,7 @@ class PersistentCache:
             "oldest": oldest,
             "newest": newest,
             "readable": readable,
+            "cache_protection": inspect(self, inspect_replica=True),
             "recovery": self._recovery,
         }
 
