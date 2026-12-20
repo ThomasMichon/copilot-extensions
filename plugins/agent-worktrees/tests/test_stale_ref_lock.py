@@ -241,6 +241,41 @@ class TestGitFetchRefLockHelpers:
         with pytest.raises(git_ops.GitError, match="could not be verified locally"):
             git_fetch.fetch_branch_head_sha("origin", "dev", cwd=repo)
 
+    def test_inspect_ref_lock_handles_git_probe_timeout(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import subprocess
+
+        def _timeout(*_a: object, **_k: object) -> subprocess.CompletedProcess[str]:
+            raise subprocess.TimeoutExpired(["git", "rev-parse", "--git-common-dir"], 5)
+
+        monkeypatch.setattr(git_ops, "git", _timeout)
+        exc = git_ops.GitError(
+            ["git", "fetch", "origin"], 1,
+            "error: cannot lock ref 'refs/remotes/origin/dev': Unable to create '/repo/.git/refs/remotes/origin/dev.lock': File exists.",
+        )
+
+        info = git_fetch.inspect_ref_lock(exc, cwd=tmp_path, remote="origin", branch="dev")
+        assert info.ref == "refs/remotes/origin/dev"
+        assert info.exists is False
+        assert info.path == ""
+
+        monkeypatch.setattr(
+            git_ops, "fetch",
+            lambda *_a, **_k: (_ for _ in ()).throw(exc),
+        )
+        monkeypatch.setattr(
+            git_fetch, "fetch_branch_head_sha",
+            lambda *_a, **_k: "a" * 40,
+        )
+        resolved = git_fetch.fetch_upstream_or_fetch_head(
+            "origin", "dev", fetch_cwd=tmp_path, upstream="origin/dev", operation="create-pr",
+        )
+        assert resolved.used_fetch_head is True
+        assert resolved.upstream_ref == "a" * 40
+        assert resolved.error == ""
+        assert "refs/remotes/origin/dev" in resolved.warning
+
 
 class TestCreatePRStaleRefLock:
     def test_create_pr_resolves_verified_fetch_head_when_default_branch_ref_locked(

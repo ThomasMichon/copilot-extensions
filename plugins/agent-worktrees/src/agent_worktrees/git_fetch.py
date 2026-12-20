@@ -83,10 +83,13 @@ def format_lock_age(age_seconds: float) -> str:
 def _resolve_git_path(flag: str, *, cwd: str | Path, isolated_repository: bool = False) -> Path | None:
     from . import git_ops
 
-    result = git_ops.git(
-        "rev-parse", flag, cwd=cwd, check=False, timeout=5,
-        isolated_repository=isolated_repository,
-    )
+    try:
+        result = git_ops.git(
+            "rev-parse", flag, cwd=cwd, check=False, timeout=5,
+            isolated_repository=isolated_repository,
+        )
+    except (subprocess.TimeoutExpired, TimeoutError, OSError):
+        return None
     raw = (result.stdout or "").strip() if result.returncode == 0 else ""
     if not raw:
         return None
@@ -194,13 +197,16 @@ def _cleanup_temp_fetch_ref(
 ) -> None:
     from . import git_ops
 
-    deleted = git_ops.git(
-        "update-ref", "-d", "--no-deref", temp_ref,
-        cwd=cwd, check=False, isolated_repository=isolated_repository,
-    )
-    if deleted.returncode == 0:
-        return
-    # When packed-refs.lock blocks update-ref -d, remove only our own loose temp ref file.
+    try:
+        deleted = git_ops.git(
+            "update-ref", "-d", "--no-deref", temp_ref,
+            cwd=cwd, check=False, timeout=5, isolated_repository=isolated_repository,
+        )
+        if deleted.returncode == 0:
+            return
+    except (subprocess.TimeoutExpired, TimeoutError, OSError):
+        pass
+    # When packed-refs.lock blocks update-ref -d (or it times out), remove only our own loose temp ref file.
     common_dir = _resolve_git_path(
         "--git-common-dir", cwd=cwd, isolated_repository=isolated_repository,
     )
