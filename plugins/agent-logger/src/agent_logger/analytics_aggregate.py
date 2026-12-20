@@ -18,16 +18,22 @@ def aggregate_model_maps(
     """Aggregate per-model usage maps, applying *rate_card* or preserving pre-priced costs."""
     buckets: dict[str, UsageBucket] = defaultdict(UsageBucket)
     preserved_cost: dict[str, float] = defaultdict(float)
+    preserved_priced_tokens: dict[str, int] = defaultdict(int)
     preserved_all_priced: dict[str, bool] = {}
 
     for mmap in model_maps:
         for model, mdata in mmap.items():
+            u_in = int(mdata.get("uncached_input_tokens") or 0)
+            c_r = int(mdata.get("cache_read_tokens") or 0)
+            c_w = int(mdata.get("cache_write_tokens") or 0)
+            out_t = int(mdata.get("output_tokens") or 0)
+            entry_tokens = u_in + c_r + c_w + out_t
             buckets[model].add(
-                uncached_input=int(mdata.get("uncached_input_tokens") or 0),
+                uncached_input=u_in,
                 input_total=int(mdata.get("input_tokens_total") or 0),
-                cache_read=int(mdata.get("cache_read_tokens") or 0),
-                cache_write=int(mdata.get("cache_write_tokens") or 0),
-                output=int(mdata.get("output_tokens") or 0),
+                cache_read=c_r,
+                cache_write=c_w,
+                output=out_t,
                 reasoning=int(mdata.get("reasoning_tokens") or 0),
                 nano_aiu=int(mdata.get("total_nano_aiu") or 0),
                 multiplier=float(mdata.get("request_multiplier") or 0.0),
@@ -38,6 +44,7 @@ def aggregate_model_maps(
             cval = mdata.get("cost_usd")
             if isinstance(cval, (int, float)):
                 preserved_cost[model] += float(cval)
+                preserved_priced_tokens[model] += entry_tokens
                 preserved_all_priced.setdefault(model, True)
             else:
                 preserved_all_priced[model] = False
@@ -47,17 +54,21 @@ def aggregate_model_maps(
     priced_cost = 0.0
     priced_tokens = 0
     unpriced_models: list[str] = []
+    eff_active = active_duration_ms or None
 
     for model in sorted(buckets):
         b = buckets[model]
-        md = b.to_dict(model, rate_card=rate_card)
-        if rate_card is None and preserved_all_priced.get(model):
+        md = b.to_dict(model, rate_card=rate_card, active_duration_ms=eff_active)
+        if rate_card is None and preserved_priced_tokens.get(model, 0) > 0:
             cost_val = round(preserved_cost[model], 6)
+            complete_m = preserved_all_priced.get(model, False)
             md["cost_usd"] = cost_val
-            md["cost_source"] = "preserved-rate-card"
+            md["cost_source"] = "preserved-rate-card" if complete_m else "preserved-partial"
             api_min = b.api_duration_ms / 60_000.0
+            eff_ms = active_duration_ms if active_duration_ms > 0 else b.api_duration_ms
+            act_min = eff_ms / 60_000.0
             md["usd_per_api_minute"] = round(cost_val / api_min, 6) if api_min > 0 else None
-            md["usd_per_active_minute"] = md["usd_per_api_minute"]
+            md["usd_per_active_minute"] = round(cost_val / act_min, 6) if act_min > 0 else None
         by_model[model] = md
         grand.add(
             uncached_input=b.uncached_input_tokens,
@@ -74,7 +85,11 @@ def aggregate_model_maps(
         grand.subagent_calls += b.subagent_calls
         if md["cost_usd"] is not None:
             priced_cost += md["cost_usd"]
-            priced_tokens += md["total_tokens"]
+            if rate_card is not None or preserved_all_priced.get(model, False):
+                priced_tokens += md["total_tokens"]
+            else:
+                priced_tokens += preserved_priced_tokens.get(model, 0)
+                unpriced_models.append(model)
         else:
             unpriced_models.append(model)
 

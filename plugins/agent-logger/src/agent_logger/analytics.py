@@ -184,11 +184,12 @@ def analyze_session(
     active_turn_duration_ms = 0.0
     last_event_type = ""
 
-    pending_tools: dict[str, tuple[str, datetime | None, str | None, str]] = {}
+    pending_tools: dict[str, tuple[str, datetime | None, str | None, str, str]] = {}
     tool_stats: dict[str, dict[str, Any]] = {}
     duration_samples_capped = False
-    last_tool_fp = ""
-    current_tool_fp_streak = 0
+    parse_errors = 0
+    last_failed_tool_fp = ""
+    current_failed_fp_streak = 0
     max_identical_tool_retry_streak = 0
     retry_streak_tools: Counter[str] = Counter()
 
@@ -265,14 +266,18 @@ def analyze_session(
         line = raw_line.strip()
         if not line:
             continue
+        if not raw_line.endswith("\n"):
+            parse_errors += 1
         if _TRACKED_EVENT_FAST_RE.search(line) is None:
             event_count += 1
             continue
         try:
             event = json.loads(line)
         except json.JSONDecodeError:
+            parse_errors += 1
             continue
         if not isinstance(event, dict):
+            parse_errors += 1
             continue
         event_count += 1
         etype = event.get("type")
@@ -330,6 +335,8 @@ def analyze_session(
 
         elif etype == "user.message":
             user_message_count += 1
+            last_failed_tool_fp = ""
+            current_failed_fp_streak = 0
 
         elif etype == "assistant.turn_start":
             if not data.get("parentToolCallId"):
@@ -511,17 +518,8 @@ def analyze_session(
                 if isinstance(raw_p, str):
                     gpath = classify_guidance_path(raw_p)
             fp = args_fingerprint(tname, targs)
-            if fp == last_tool_fp:
-                current_tool_fp_streak += 1
-            else:
-                last_tool_fp = fp
-                current_tool_fp_streak = 1
-            if current_tool_fp_streak > max_identical_tool_retry_streak:
-                max_identical_tool_retry_streak = current_tool_fp_streak
-            if current_tool_fp_streak == _RETRY_STREAK_MIN:
-                retry_streak_tools[tname] += 1
             if call_id:
-                pending_tools[call_id] = (tname, ts, gpath, day)
+                pending_tools[call_id] = (tname, ts, gpath, day, fp)
 
         elif etype == "tool.execution_complete":
             call_id = str(data.get("toolCallId") or "")
@@ -530,6 +528,7 @@ def analyze_session(
             started_ts = started_info[1] if started_info else None
             gpath = started_info[2] if started_info else None
             tool_day = started_info[3] if started_info else day
+            tool_fp = started_info[4] if started_info else args_fingerprint(tname, None)
             success = data.get("success", True) is not False
 
             entry = _ensure_tool_entry(tname)
@@ -568,6 +567,15 @@ def analyze_session(
                 entry["current_fail_streak"] += 1
                 if entry["current_fail_streak"] > entry["max_consecutive_failures"]:
                     entry["max_consecutive_failures"] = entry["current_fail_streak"]
+                if tool_fp == last_failed_tool_fp:
+                    current_failed_fp_streak += 1
+                else:
+                    last_failed_tool_fp = tool_fp
+                    current_failed_fp_streak = 1
+                if current_failed_fp_streak > max_identical_tool_retry_streak:
+                    max_identical_tool_retry_streak = current_failed_fp_streak
+                if current_failed_fp_streak == _RETRY_STREAK_MIN:
+                    retry_streak_tools[tname] += 1
                 err_obj = data.get("error")
                 err_msg = (
                     err_obj.get("message")
@@ -577,6 +585,8 @@ def analyze_session(
                 entry["errors"][error_signature(str(err_msg))] += 1
             else:
                 entry["current_fail_streak"] = 0
+                last_failed_tool_fp = ""
+                current_failed_fp_streak = 0
 
             if gpath is not None and success:
                 for target_map in (
@@ -890,8 +900,12 @@ def analyze_session(
         "event_count": event_count,
         "limits": {
             "complete": not (
-                dedup_capped or duration_samples_capped or footprint_samples_capped
+                dedup_capped
+                or duration_samples_capped
+                or footprint_samples_capped
+                or parse_errors > 0
             ),
+            "parse_errors": parse_errors,
             "dedup_capped": dedup_capped,
             "duration_samples_capped": duration_samples_capped,
             "footprint_samples_capped": footprint_samples_capped,

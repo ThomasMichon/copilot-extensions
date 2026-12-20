@@ -6,9 +6,49 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from agent_logger import sessions
 from agent_logger.analytics_daily import compile_daily_analytics
 from agent_logger.analytics_pricing import load_rate_card
+from agent_logger.sync.origin import resolve_repo_opt_in
 from agent_logger.sync.timing import timed_call
+
+
+def _hub_ref_admitted(ref: sessions.SessionRef, cfg: Any) -> bool:
+    """Re-verify a hub session/archive against the current sync policy."""
+    allowlist = [p.lower() for p in (cfg.sync_repo_allowlist or [])]
+    denylist = [p.lower() for p in (cfg.sync_repo_denylist or [])]
+    fail_closed = bool(cfg.sync_repo_allowlist_fail_closed)
+    require_opt_in = bool(cfg.sync_require_repo_opt_in)
+    if not allowlist and not denylist and not require_opt_in:
+        return True
+
+    ws = sessions.read_workspace(ref)
+    origin = sessions.read_origin(ref)
+    candidates = [
+        str(v).strip()
+        for v in (
+            ws.get("git_root"),
+            ws.get("cwd"),
+            ws.get("repository"),
+            origin.get("source_repo"),
+            origin.get("repo"),
+        )
+        if v and str(v).strip()
+    ]
+    haystack = " ".join(candidates).lower()
+
+    if denylist and any(d in haystack for d in denylist):
+        return False
+    if allowlist:
+        if not candidates:
+            return not fail_closed
+        if not any(a in haystack for a in allowlist):
+            return False
+    if require_opt_in:
+        root_str = ws.get("git_root") or ws.get("cwd") or ""
+        if not root_str or not resolve_repo_opt_in(Path(root_str)):
+            return False
+    return True
 
 
 def resolve_sync_analytics(data: dict[str, Any]) -> dict[str, Any]:
@@ -69,8 +109,8 @@ def run_post_push_analytics(
             else None
         )
         if corpus_root is not None:
-            # The synced hub contains only policy-admitted sessions (plus
-            # hub-only archives reclaimed from local source), so scan it whole.
+            # Re-verify hub live sessions and archives against the current sync
+            # policy so narrowed allowlists or new denylists exclude stale items.
             summary = timed_call(
                 "daily-analytics",
                 compile_daily_analytics,
@@ -79,6 +119,7 @@ def run_post_push_analytics(
                 machine=machine,
                 rate_card=rc,
                 tz_name=analytics_cfg["timezone"],
+                session_filter=lambda ref: _hub_ref_admitted(ref, cfg),
             )
         else:
             # Raw-source fallback (e.g. SSH/ingest): restrict strictly to

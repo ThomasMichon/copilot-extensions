@@ -789,14 +789,22 @@ def test_sync_analytics_respects_allowlist_and_resolves_target_root_with_archive
         workspace={"id": "sess-denied", "cwd": "/src/private-repo"},
     )
     dest = tmp_path / "hub" / "sessions"
-    # Pre-place a hub-only archive in dest/sync-host/archived/
+    # Pre-place an allowed hub-only archive AND a stale disallowed hub-only archive
     hub_tmp = tmp_path / "hub-tmp"
     hub_sdir = _make_session(
         hub_tmp,
         "sess-hub-arc",
         _rich_events("sess-hub-arc", start_day="2026-12-15", next_day="2026-12-16"),
+        workspace={"id": "sess-hub-arc", "cwd": "/src/allowed-repo"},
     )
     sessions.archive_session(hub_sdir, dest / "sync-host" / "archived")
+    hub_denied = _make_session(
+        hub_tmp,
+        "sess-hub-denied",
+        _rich_events("sess-hub-denied", start_day="2026-12-15", next_day="2026-12-16"),
+        workspace={"id": "sess-hub-denied", "cwd": "/src/private-repo"},
+    )
+    sessions.archive_session(hub_denied, dest / "sync-host" / "archived")
 
     (home / "config.yaml").write_text(
         "\n".join(
@@ -830,6 +838,7 @@ def test_sync_analytics_respects_allowlist_and_resolves_target_root_with_archive
     assert "sess-allowed" in found_ids
     assert "sess-hub-arc" in found_ids
     assert "sess-denied" not in found_ids
+    assert "sess-hub-denied" not in found_ids
 
     # Raw-source fallback with explicit include_session_ids also excludes sess-denied
     raw_out = tmp_path / "raw-out"
@@ -841,4 +850,98 @@ def test_sync_analytics_respects_allowlist_and_resolves_target_root_with_archive
     )
     raw_idx = json.loads((raw_out / "rollups" / "sessions-index.json").read_text())
     assert {s["session_id"] for s in raw_idx["sessions"]} == {"sess-allowed"}
+
+
+def test_review_regressions_round2_categories_streaks_parse_errors_and_reconciliation(
+    tmp_path: Path,
+) -> None:
+    # 1. Five identical SUCCESSFUL tool calls do NOT mark likely_stuck;
+    #    error signatures use content-free categories; partial tail marks incomplete.
+    sdir = tmp_path / "session-state" / "sess-r2"
+    sdir.mkdir(parents=True)
+    events: list[dict[str, Any]] = [
+        {
+            "type": "session.start",
+            "timestamp": "2026-12-18T10:00:00Z",
+            "data": {"sessionId": "sess-r2"},
+        }
+    ]
+    for i in range(5):
+        events.append({
+            "type": "tool.execution_start",
+            "timestamp": f"2026-12-18T10:00:0{i}Z",
+            "data": {
+                "toolCallId": f"ok-{i}",
+                "toolName": "view",
+                "arguments": {"path": "/repo/src/a.py"},
+            },
+        })
+        events.append({
+            "type": "tool.execution_complete",
+            "timestamp": f"2026-12-18T10:00:0{i + 1}Z",
+            "data": {"toolCallId": f"ok-{i}", "success": True, "result": {"content": "ok"}},
+        })
+    events.append({
+        "type": "tool.execution_start",
+        "timestamp": "2026-12-18T10:01:00Z",
+        "data": {"toolCallId": "err-1", "toolName": "bash", "arguments": {"command": "pytest"}},
+    })
+    events.append({
+        "type": "tool.execution_complete",
+        "timestamp": "2026-12-18T10:01:01Z",
+        "data": {
+            "toolCallId": "err-1",
+            "success": False,
+            "result": {"content": "AssertionError in /home/alice/secret/file.py"},
+        },
+    })
+    raw = "\n".join(json.dumps(e) for e in events) + '\n{"type":"session.usage_record","partial'
+    (sdir / "events.jsonl").write_text(raw, encoding="utf-8")
+
+    doc = analyze_session(sdir, machine="host-a")
+    assert doc["health"]["max_identical_tool_retry_streak"] == 1
+    assert doc["health"]["likely_stuck"] is False
+    assert doc["limits"]["parse_errors"] >= 1
+    assert doc["limits"]["complete"] is False
+    top_err = doc["tools"]["by_tool"]["bash"]["top_errors"][0]["signature"]
+    assert top_err == "assertion-or-test"
+    assert "alice" not in top_err and "secret" not in top_err
+
+    # 2. Missing daily file triggers rebuild; removed session prunes obsolete daily files;
+    #    mixed priced + unpriced sessions preserve partial spend.
+    corpus = tmp_path / "corpus"
+    out_dir = tmp_path / "analytics"
+    rc = load_rate_card(_sample_rate_card(tmp_path))
+    _make_session(
+        corpus / "host-a" / "session-state",
+        "sess-priced",
+        _rich_events("sess-priced", start_day="2026-12-18", next_day="2026-12-19"),
+    )
+    _make_session(
+        corpus / "host-b" / "session-state",
+        "sess-unpriced",
+        _rich_events("sess-unpriced", start_day="2026-12-18", next_day="2026-12-19"),
+    )
+    compile_daily_analytics(out_dir=out_dir, corpus_root=corpus, machine="host-a", rate_card=rc)
+    compile_daily_analytics(out_dir=out_dir, corpus_root=corpus, machine="host-b", rate_card=None)
+
+    # Partial preserved pricing retains host-a's known spend instead of dropping to None
+    rep = build_report(out_dir)
+    assert rep["totals"]["cost_usd"] == pytest.approx(0.175, abs=1e-6)
+    assert rep["totals"]["cost_source"] == "preserved-partial"
+
+    # Deleting a daily file forces restoration on next compile
+    day18_fleet = out_dir / "daily" / "2026-12-18" / "fleet.json"
+    day18_fleet.unlink()
+    res_restore = compile_daily_analytics(out_dir=out_dir, corpus_root=corpus, rate_card=rc)
+    assert res_restore["files_written"] > 0
+    assert day18_fleet.is_file()
+
+    # Removing all host-b sessions prunes obsolete daily/2026-12-18/host-b.json
+    import shutil
+
+    shutil.rmtree(corpus / "host-b" / "session-state" / "sess-unpriced")
+    compile_daily_analytics(out_dir=out_dir, corpus_root=corpus, rate_card=rc)
+    assert not (out_dir / "daily" / "2026-12-18" / "host-b.json").exists()
+
 

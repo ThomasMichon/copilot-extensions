@@ -551,16 +551,62 @@ def extract_worktree_id(
     return None
 
 
-def error_signature(text: str) -> str:
-    from agent_logger.secret_patterns import redact
+_ERROR_CATEGORIES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("timeout", re.compile(r"timed?\s*out|deadline|timeoutexpired", re.IGNORECASE)),
+    (
+        "permission-denied",
+        re.compile(
+            r"permission\s+denied|access\s+is\s+denied|eacces|eperm|unauthorized|forbidden",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "not-found",
+        re.compile(
+            r"no\s+such\s+file|not\s+found|enoent|does\s+not\s+exist|cannot\s+find",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "rate-limited",
+        re.compile(r"rate\s*limit|too\s+many\s+requests|\b429\b|throttl", re.IGNORECASE),
+    ),
+    (
+        "network-error",
+        re.compile(
+            r"connection\s+(refused|reset|closed)|network|dns|econn|ssl|tls|\b50[234]\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "parse-or-syntax",
+        re.compile(
+            r"syntaxerror|jsondecodeerror|parse\s+error|invalid\s+json|yaml", re.IGNORECASE
+        ),
+    ),
+    (
+        "assertion-or-test",
+        re.compile(r"assertionerror|pytest|failed\s+test|expected\s+.*\bgot\b", re.IGNORECASE),
+    ),
+    (
+        "exit-nonzero",
+        re.compile(
+            r"exit\s+(code|status)\s+[1-9]|returncode\s+[1-9]|command\s+failed",
+            re.IGNORECASE,
+        ),
+    ),
+)
 
-    cleaned = redact(text).strip()
+
+def error_signature(text: str) -> str:
+    """Classify tool error text into a content-free allowlisted category."""
+    cleaned = text.strip()
     if not cleaned:
         return "empty-error"
-    first_line = cleaned.splitlines()[0].strip()
-    first_line = re.sub(r"\b[0-9a-f]{8,}\b", "<id>", first_line, flags=re.IGNORECASE)
-    first_line = re.sub(r"\b\d{4,}\b", "<n>", first_line)
-    return first_line[:117] + "..." if len(first_line) > 120 else first_line
+    for category, pattern in _ERROR_CATEGORIES:
+        if pattern.search(cleaned):
+            return category
+    return "tool-error"
 
 
 def args_fingerprint(tool_name: str, args: Any) -> str:
@@ -618,7 +664,9 @@ def finalize_model_map(
 
     for model_name in sorted(buckets):
         b = buckets[model_name]
-        b_dict = b.to_dict(model_name, rate_card=rate_card)
+        b_dict = b.to_dict(
+            model_name, rate_card=rate_card, active_duration_ms=active_duration_ms
+        )
         models_out[model_name] = b_dict
         totals_bucket.add(
             uncached_input=b.uncached_input_tokens,

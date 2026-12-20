@@ -8,6 +8,7 @@ import os
 import re
 import tempfile
 from collections import defaultdict
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -28,6 +29,7 @@ from agent_logger.analytics_pricing import (
 )
 from agent_logger.journal_chain import segment_number
 from agent_logger.source_roots import iter_archive_sources
+from agent_logger.sync.lock import sync_lock
 
 DAILY_MACHINE_SCHEMA = "agent-logger.daily-machine-analytics"
 DAILY_FLEET_SCHEMA = "agent-logger.daily-fleet-analytics"
@@ -187,14 +189,18 @@ def _discover_sources(
     state_root: Path | None,
     machine: str | None,
     include_session_ids: set[str] | None,
+    session_filter: Callable[[sessions.SessionRef], bool] | None = None,
 ) -> tuple[list[tuple[str, list[sessions.SessionRef]]], list[str]]:
     errors: list[str] = []
     discovered: list[tuple[str, list[sessions.SessionRef]]] = []
 
     def _filter_refs(refs: list[sessions.SessionRef]) -> list[sessions.SessionRef]:
-        if include_session_ids is None:
-            return refs
-        return [r for r in refs if r.id in include_session_ids]
+        out_refs = refs if include_session_ids is None else [
+            r for r in refs if r.id in include_session_ids
+        ]
+        if session_filter is not None:
+            out_refs = [r for r in out_refs if session_filter(r)]
+        return out_refs
 
     if corpus_root is not None:
         root = corpus_root.expanduser().resolve()
@@ -300,36 +306,36 @@ def compile_daily_analytics(
     tz_name: str | None = None,
     use_cache: bool = True,
     include_session_ids: set[str] | None = None,
+    session_filter: Callable[[sessions.SessionRef], bool] | None = None,
 ) -> dict[str, Any]:
     """Compile daily per-machine and fleet JSON datasets plus rollups.
 
-    - Incremental: unchanged sessions hit ``.cache/session-fingerprints.json``;
-      if nothing changed and outputs already exist with the same pricing/window,
-      zero files are rewritten.
-    - Multi-machine safe: when scoped to ``machine``, unaffected machines'
-      records already present in ``rollups/sessions-index.json`` are preserved
-      so concurrent single-machine sync hooks never erase peers from fleet
-      rollups or ``fleet.json``.
+    Transcript parsing runs outside the publication lock; the read-merge-write
+    phase is serialized via ``.cache/publish.lock`` so concurrent single-machine
+    compiles never overwrite each other's shared index or fleet datasets.
     """
     effective_tz = tz_name or "UTC"
     resolve_timezone(effective_tz)
     out = out_dir.expanduser().resolve()
     cache_path = out / ".cache" / "session-fingerprints.json"
     state_path = out / ".cache" / "compile-state.json"
+    lock_path = out / ".cache" / "publish.lock"
     cache_entries = _load_cache(cache_path, tz_name=effective_tz) if use_cache else {}
-    next_cache: dict[str, dict[str, Any]] = dict(cache_entries)
+    updated_cache_entries: dict[str, dict[str, Any]] = {}
 
     sources, errors = _discover_sources(
         corpus_root=corpus_root,
         state_root=state_root,
         machine=machine,
         include_session_ids=include_session_ids,
+        session_filter=session_filter,
     )
     scanned_machines = {source_key for source_key, _ in sources}
     if machine:
         scanned_machines.add(machine)
 
     scanned_docs: list[dict[str, Any]] = []
+    consumed_fps: dict[str, str] = {}
     cache_hits = 0
     cache_misses = 0
     skipped_pre_since = 0
@@ -372,26 +378,86 @@ def compile_daily_analytics(
                     if isinstance(cached, dict) and isinstance(cached.get("doc"), dict):
                         changed_days.update(cached["doc"].get("by_day") or {})
                     if fp:
-                        next_cache[cache_key] = {"fingerprint": fp, "doc": doc}
+                        updated_cache_entries[cache_key] = {"fingerprint": fp, "doc": doc}
                 except Exception as exc:
                     errors.append(f"{source_key}/{ref.id}: {exc}")
                     continue
+            if fp:
+                consumed_fps[cache_key] = fp
             scanned_docs.append(doc)
 
-    # Preserve unaffected machines already in sessions-index.json when compiling a subset.
+    # Serialize shared-output read/merge/publish outside transcript parsing.
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with sync_lock(lock_path, timeout=30) as acquired:
+        if not acquired:
+            raise TimeoutError(f"analytics publish lock busy: {lock_path}")
+        return _publish_compiled_analytics(
+            out=out,
+            cache_path=cache_path,
+            state_path=state_path,
+            effective_tz=effective_tz,
+            since=since,
+            until=until,
+            rate_card=rate_card,
+            use_cache=use_cache,
+            sources_count=len(sources),
+            scanned_machines=scanned_machines,
+            scanned_docs=scanned_docs,
+            consumed_fps=consumed_fps,
+            updated_cache_entries=updated_cache_entries,
+            changed_days=changed_days,
+            cache_dirty=cache_dirty,
+            cache_hits=cache_hits,
+            cache_misses=cache_misses,
+            skipped_pre_since=skipped_pre_since,
+            errors=errors,
+        )
+
+
+def _publish_compiled_analytics(
+    *,
+    out: Path,
+    cache_path: Path,
+    state_path: Path,
+    effective_tz: str,
+    since: str | None,
+    until: str | None,
+    rate_card: RateCard | None,
+    use_cache: bool,
+    sources_count: int,
+    scanned_machines: set[str],
+    scanned_docs: list[dict[str, Any]],
+    consumed_fps: dict[str, str],
+    updated_cache_entries: dict[str, dict[str, Any]],
+    changed_days: set[str],
+    cache_dirty: bool,
+    cache_hits: int,
+    cache_misses: int,
+    skipped_pre_since: int,
+    errors: list[str],
+) -> dict[str, Any]:
     existing_index = _load_existing_index_sessions(out)
-    preserved_docs = [
+    raw_preserved = [
         d for d in existing_index if str(d.get("machine") or "") not in scanned_machines
     ]
+    preserved_docs = (
+        [_price_session_for_index(d, rate_card=rate_card) for d in raw_preserved]
+        if rate_card is not None
+        else raw_preserved
+    )
     priced_scanned = [_price_session_for_index(d, rate_card=rate_card) for d in scanned_docs]
     all_index_docs = preserved_docs + priced_scanned
 
+    fp_digest = hashlib.sha256(
+        json.dumps(consumed_fps, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()[:16]
     compile_sig = {
         "tz": effective_tz,
         "since": since,
         "until": until,
         "rate_card": _rate_card_signature(rate_card),
-        "scanned_keys": sorted(f"{d['machine']}::{d['session_id']}" for d in scanned_docs),
+        "fingerprint_digest": fp_digest,
+        "index_keys": sorted(f"{d['machine']}::{d['session_id']}" for d in all_index_docs),
     }
     prev_state: dict[str, Any] = {}
     if state_path.is_file():
@@ -400,18 +466,6 @@ def compile_daily_analytics(
         except (OSError, json.JSONDecodeError):
             prev_state = {}
 
-    full_rewrite_needed = (
-        not (out / "rollups" / "sessions-index.json").is_file()
-        or prev_state.get("compile_sig") != compile_sig
-        or not use_cache
-    )
-
-    files_written = 0
-    if cache_dirty and use_cache:
-        _save_cache(cache_path, next_cache, tz_name=effective_tz)
-        files_written += 1
-
-    # Window-scoped projections for rollups so out-of-range days never inflate totals.
     window_docs: list[dict[str, Any]] = []
     day_machine_slices: dict[str, dict[str, list[tuple[dict[str, Any], dict[str, Any]]]]] = (
         defaultdict(lambda: defaultdict(list))
@@ -430,7 +484,32 @@ def compile_daily_analytics(
         if projected is not None:
             window_docs.append(projected)
 
-    # Fast-path no-op: zero sessions changed and outputs already match signature.
+    expected_rollups = (
+        "models.json",
+        "guidance.json",
+        "tools.json",
+        "charters.json",
+        "sessions-index.json",
+    )
+    expected_daily_rel: set[str] = set()
+    for day, mmap in day_machine_slices.items():
+        expected_daily_rel.add(f"daily/{day}/fleet.json")
+        for mname in mmap:
+            expected_daily_rel.add(f"daily/{day}/{_slugify_machine(mname)}.json")
+
+    all_outputs_present = all(
+        (out / "rollups" / name).is_file() for name in expected_rollups
+    ) and all((out / rel).is_file() for rel in expected_daily_rel)
+
+    prev_daily_rel = set(prev_state.get("published_daily_files") or [])
+    obsolete_daily_rel = prev_daily_rel - expected_daily_rel
+    full_rewrite_needed = (
+        not all_outputs_present
+        or bool(obsolete_daily_rel)
+        or prev_state.get("compile_sig") != compile_sig
+        or not use_cache
+    )
+
     if not cache_dirty and not full_rewrite_needed:
         _, rollup_totals = aggregate_model_maps(
             [(d.get("usage") or {}).get("by_model") or {} for d in window_docs],
@@ -445,7 +524,7 @@ def compile_daily_analytics(
             "timezone": effective_tz,
             "since": since,
             "until": until,
-            "sources_scanned": len(sources),
+            "sources_scanned": sources_count,
             "sessions_scanned": len(scanned_docs),
             "sessions_included": len(window_docs),
             "sessions_skipped_pre_since": skipped_pre_since,
@@ -456,6 +535,14 @@ def compile_daily_analytics(
             "totals": rollup_totals,
             "errors": errors,
         }
+
+    files_written = 0
+    # Reconcile obsolete daily files whose sessions were removed or moved.
+    for rel in sorted(obsolete_daily_rel):
+        stale = out / rel
+        if stale.is_file():
+            stale.unlink(missing_ok=True)
+            files_written += 1
 
     generated_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     days_written: list[str] = []
@@ -497,7 +584,10 @@ def compile_daily_analytics(
             )
             guidance = aggregate_guidance(m_docs, day_guidance_overrides=m_day_guidance)
 
-            if write_day and (mname in scanned_machines or full_rewrite_needed):
+            m_file = day_dir / f"{_slugify_machine(mname)}.json"
+            if write_day and (
+                mname in scanned_machines or full_rewrite_needed or not m_file.is_file()
+            ):
                 session_rows = []
                 for doc, dslice in pairs:
                     sm_by_model, sm_totals = aggregate_model_maps(
@@ -519,7 +609,7 @@ def compile_daily_analytics(
                         "likely_stuck": bool((doc.get("health") or {}).get("likely_stuck")),
                     })
                 _atomic_write_json(
-                    day_dir / f"{_slugify_machine(mname)}.json",
+                    m_file,
                     {
                         "schema": DAILY_MACHINE_SCHEMA,
                         "version": DAILY_SCHEMA_VERSION,
@@ -658,7 +748,21 @@ def compile_daily_analytics(
         _atomic_write_json(rollups_dir / fname, body)
         files_written += 1
 
-    _atomic_write_json(state_path, {"compile_sig": compile_sig, "updated_at": generated_at})
+    # Commit cache and compile state ONLY after all derived outputs succeed.
+    if updated_cache_entries and use_cache:
+        merged_cache = _load_cache(cache_path, tz_name=effective_tz)
+        merged_cache.update(updated_cache_entries)
+        _save_cache(cache_path, merged_cache, tz_name=effective_tz)
+        files_written += 1
+
+    _atomic_write_json(
+        state_path,
+        {
+            "compile_sig": compile_sig,
+            "published_daily_files": sorted(expected_daily_rel),
+            "updated_at": generated_at,
+        },
+    )
     files_written += 1
 
     return {
@@ -666,7 +770,7 @@ def compile_daily_analytics(
         "timezone": effective_tz,
         "since": since,
         "until": until,
-        "sources_scanned": len(sources),
+        "sources_scanned": sources_count,
         "sessions_scanned": len(scanned_docs),
         "sessions_included": len(window_docs),
         "sessions_skipped_pre_since": skipped_pre_since,
