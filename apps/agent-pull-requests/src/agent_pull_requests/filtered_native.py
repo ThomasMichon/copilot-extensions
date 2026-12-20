@@ -38,12 +38,14 @@ _V2_RESULT_FIELDS = _V1_RESULT_FIELDS | {"retry_after_seconds"}
 
 class _QualifiedSupport(dict[str, Any]):
     result_version: int = 1
+    max_pages_v3: int = 20
 
 
 def qualify(
     binding: NativeObservationBinding, *, checkpoint: Checkpoint,
     budget: OwnedExecutionBudget | None = None,
     native_groups: bool = False,
+    require_pulls_views: bool = False,
 ) -> Document:
     identity = cast(RepositoryIdentity, binding.repository_identity)
     result = _invoke(
@@ -53,6 +55,8 @@ def qualify(
     try:
         value = json_object(result.stdout.encode())
         versions = value.get("result_versions")
+        if require_pulls_views and value.get("pulls_views") != "ado-prs-list-data-provider/v1":
+            raise ValueError
         if native_groups:
             if not (isinstance(versions, list) and any(type(item) is int and item == 3 for item in versions)):
                 raise ValueError
@@ -85,6 +89,13 @@ def qualify(
         qualified = _QualifiedSupport(support)
         if native_groups:
             qualified.result_version = 3
+            raw_v3_pages = value.get("max_pages_v3")
+            if raw_v3_pages is not None:
+                if type(raw_v3_pages) is not int or not 20 <= raw_v3_pages <= 48:
+                    raise ValueError
+                qualified.max_pages_v3 = raw_v3_pages
+            else:
+                qualified.max_pages_v3 = 20
         else:
             qualified.result_version = (
                 2 if isinstance(versions, list) and any(type(item) is int and item == 2 for item in versions)
@@ -112,6 +123,7 @@ def population(
     on_retry_after: Callable[[int], None] | None = None,
     native_groups: bool = False,
     qualified_support: Document | None = None,
+    allow_extended_pages: bool = False,
 ) -> Document:
     """Keep immutable input until the actual native reader and cleanup settle."""
     start_checkpoint = checkpoint if start_checkpoint is None else start_checkpoint
@@ -121,13 +133,20 @@ def population(
     budget = OwnedExecutionBudget(deadline - 1, 2)
     start_checkpoint()
     _seconds(budget, qualified=False)
+    pulls_views = tuple(getattr(binding, "pulls_views", ()) or ())
     support = (
         qualified_support
         if qualified_support is not None
-        else qualify(binding, checkpoint=start_checkpoint, budget=budget, native_groups=native_groups)
+        else qualify(
+            binding, checkpoint=start_checkpoint, budget=budget,
+            native_groups=native_groups, require_pulls_views=bool(pulls_views),
+        )
     )
     result_version = 3 if native_groups else (2 if getattr(support, "result_version", 1) == 2 else 1)
-    max_pages = 20 if native_groups else 4
+    max_pages = (
+        (getattr(support, "max_pages_v3", 20) if allow_extended_pages else 20)
+        if native_groups else 4
+    )
     identity = cast(RepositoryIdentity, binding.repository_identity)
     expression.require(support, {identity.repo})
     plan(expression, support["acquisition"])
@@ -137,6 +156,7 @@ def population(
         with os.fdopen(descriptor, "wb") as stream:
             stream.write(expression.canonical.encode("utf-8"))
         start_checkpoint()
+        view_args = [arg for vid in pulls_views for arg in ("--pulls-view", vid)]
         argv = [
             *(binding.prefix or (binding.command,)), "pr-watch", "population", identity.repo,
             "--config", cast(str, binding.inventory_config),
@@ -144,6 +164,7 @@ def population(
             "--filter-file", filename,
             "--query-offset", str(query_offset),
             *(("--result-version", str(result_version)) if result_version >= 2 else ()),
+            *view_args,
             "--max-pages", str(max_pages), "--max-pulls", "200",
         ]
         admitted = False

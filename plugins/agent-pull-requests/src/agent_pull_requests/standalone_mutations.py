@@ -59,6 +59,7 @@ from .standalone_subscriptions import (
     enroll_for_author_lifecycle,
     enroll_for_read,
     enroll_for_review_lifecycle,
+    notify_master_refresh_hint,
     resolve_state_root,
     retire_for_pr,
 )
@@ -376,6 +377,7 @@ def run_update(
         if not has_metadata:
             if push_result is None:
                 raise RuntimeError("update --push did not produce a push result")
+            notify_master_refresh_hint(repo, number, config=config, state_root=root)
             out = {"ok": True, "repo": repo, "number": number, "push": push_result}
             if json_mode:
                 print(json.dumps(out, indent=2, sort_keys=True))
@@ -405,6 +407,7 @@ def run_update(
         if push_result is not None:
             result["push"] = push_result
         enroll_for_read(repo, number, config=config, watch_request=watch_request, state_root=root)
+        notify_master_refresh_hint(repo, number, config=config, state_root=root)
         if reviewer_failed:
             if json_mode:
                 print(json.dumps(result, indent=2, sort_keys=True))
@@ -452,6 +455,7 @@ def run_ready(
         sub_res = enroll_for_author_lifecycle(
             repo, number, config=config, watch_request=watch_request, state_root=root,
         )
+        notify_master_refresh_hint(repo, number, config=config, state_root=root)
         sub_obj = sub_res.get("subscription") if isinstance(sub_res, dict) else None
         if isinstance(sub_obj, dict):
             result["subscription_id"] = sub_obj.get("subscription_id")
@@ -488,6 +492,7 @@ def run_nudge(
             sub_res = enroll_for_author_lifecycle(
                 repo, number, config=config, watch_request=watch_request, state_root=root,
             )
+            notify_master_refresh_hint(repo, number, config=config, state_root=root)
             sub_obj = sub_res.get("subscription") if isinstance(sub_res, dict) else None
             if isinstance(sub_obj, dict):
                 result["subscription_id"] = sub_obj.get("subscription_id")
@@ -530,6 +535,7 @@ def run_comment(
         result = driver.post_comment(repo, number, body, config=config)
         result.setdefault("ok", True)
         enroll_for_read(repo, number, config=config, watch_request=watch_request, state_root=root)
+        notify_master_refresh_hint(repo, number, config=config, state_root=root)
     except (ValueError, RuntimeError, ProtocolError, OSError) as exc:
         emit_error(str(exc), json_mode=json_mode, repo=getattr(args, "repo", None), number=getattr(args, "number", None))
         return 2 if isinstance(exc, ValueError) else 1
@@ -580,6 +586,7 @@ def run_review(
         sub_res = enroll_for_review_lifecycle(
             repo, number, config=config, watch_request=watch_request, state_root=root,
         )
+        notify_master_refresh_hint(repo, number, config=config, state_root=root)
         sub_obj = sub_res.get("subscription") if isinstance(sub_res, dict) else None
         if isinstance(sub_obj, dict):
             result["subscription_id"] = sub_obj.get("subscription_id")
@@ -628,6 +635,7 @@ def run_thread_resolution(
         sub_res = enroll_for_review_lifecycle(
             repo, number, config=config, watch_request=watch_request, state_root=root,
         )
+        notify_master_refresh_hint(repo, number, config=config, state_root=root)
         sub_obj = sub_res.get("subscription") if isinstance(sub_res, dict) else None
         if isinstance(sub_obj, dict):
             result["subscription_id"] = sub_obj.get("subscription_id")
@@ -692,6 +700,7 @@ def run_close_or_abandon(
         result.setdefault("repo", repo)
         result.setdefault("number", number)
         retired = retire_for_pr(repo, number, config=config, watch_request=watch_request, state_root=root)
+        notify_master_refresh_hint(repo, number, config=config, state_root=root)
         result["retired_subscriptions"] = retired
         if mark_local_tracked_pr_closed(
             resolve_cwd(args),

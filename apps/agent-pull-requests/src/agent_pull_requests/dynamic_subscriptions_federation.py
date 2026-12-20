@@ -132,10 +132,10 @@ def validate_ensure_request(payload: Mapping[str, Any]) -> dict[str, Any]:
         raise ValueError(f"unknown ensure fields: {sorted(extra)}")
 
     scope = _validate_scope(payload["scope"])
-    repo = _validate_repo(payload["repo"])
     protocol = normalize_protocol(payload["protocol"])
     if protocol is None:
         raise ValueError(f"unsupported protocol: {payload['protocol']!r}")
+    repo = _validate_repo(payload["repo"], protocol=protocol)
 
     raw_persp = payload.get("perspective", "author")
     perspective = normalize_perspective(raw_persp)
@@ -218,16 +218,20 @@ def validate_retire_request(payload: Mapping[str, Any]) -> dict[str, Any]:
             raise ValueError("retire by subscription_id cannot be combined with repo/number selectors")
         return {"subscription_id": sub_id}
 
-    repo = _validate_repo(payload.get("repo"))
+    proto: str | None = None
+    if payload.get("protocol") is not None:
+        proto = normalize_protocol(payload["protocol"])
+        if proto is None:
+            raise ValueError(f"unsupported protocol: {payload['protocol']!r}")
+    repo = _validate_repo(
+        payload.get("repo"), protocol=proto, allow_ado_spaces=(proto is None),
+    )
     number = payload.get("number")
     if type(number) is not int or number <= 0:
         raise ValueError("retire requires subscription_id or (repo, positive integer number)")
 
     out: dict[str, Any] = {"repo": repo, "number": number}
-    if payload.get("protocol") is not None:
-        proto = normalize_protocol(payload["protocol"])
-        if proto is None:
-            raise ValueError(f"unsupported protocol: {payload['protocol']!r}")
+    if proto is not None:
         out["protocol"] = proto
     if payload.get("api_base") is not None:
         out["api_base"] = _validate_api_base_field(payload["api_base"])
@@ -269,13 +273,16 @@ def validate_list_request(payload: Mapping[str, Any] | None) -> dict[str, Any]:
         if persp is None:
             raise ValueError(f"unsupported perspective: {payload['perspective']!r}")
         out["perspective"] = persp
-    if payload.get("repo") is not None:
-        out["repo"] = _validate_repo(payload["repo"])
+    proto: str | None = None
     if payload.get("protocol") is not None:
         proto = normalize_protocol(payload["protocol"])
         if proto is None:
             raise ValueError(f"unsupported protocol: {payload['protocol']!r}")
         out["protocol"] = proto
+    if payload.get("repo") is not None:
+        out["repo"] = _validate_repo(
+            payload["repo"], protocol=proto, allow_ado_spaces=(proto is None),
+        )
     if payload.get("api_base") is not None:
         out["api_base"] = _validate_api_base_field(payload["api_base"])
     inc = payload.get("include_retired", False)
@@ -322,13 +329,13 @@ def validate_observe_request(payload: Mapping[str, Any]) -> dict[str, Any]:
     extra = keys - _OBSERVE_REQUIRED - _OBSERVE_OPTIONAL
     if extra:
         raise ValueError(f"unknown observe fields: {sorted(extra)}")
-    repo = _validate_repo(payload["repo"])
-    number = payload["number"]
-    if type(number) is not int or number <= 0:
-        raise ValueError("number must be a positive integer")
     protocol = normalize_protocol(payload["protocol"])
     if protocol is None:
         raise ValueError(f"unsupported protocol: {payload['protocol']!r}")
+    repo = _validate_repo(payload["repo"], protocol=protocol)
+    number = payload["number"]
+    if type(number) is not int or number <= 0:
+        raise ValueError("number must be a positive integer")
     api_base = _validate_api_base_field(payload.get("api_base", ""))
     raw_snap = payload["snapshot"]
     if not isinstance(raw_snap, Mapping):
