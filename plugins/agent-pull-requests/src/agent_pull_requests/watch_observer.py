@@ -216,6 +216,7 @@ class ReplayObserver:
             )
         self._repository_cursor = 0
         self._repository_reconcile_cursor = 0
+        self._waiting_cursor = 0
         self._deferred_member_resume: dict[str, TargetKey] = {}
         self._deferred_reconcile_resume: dict[str, TargetKey] = {}
         self._query_cursors: dict[str, int] = {}
@@ -415,15 +416,36 @@ class ReplayObserver:
             else self.native_read_burst_limit
         )
         waiting_reads = 0
+        waiting_budget = (
+            max(1, cycle_read_budget // 2)
+            if self.native_read_burst_limit is not None and cycle_read_budget > 1
+            else cycle_read_budget
+        )
+        configured_waiting = [
+            target for target in waiting if (target.account, target.repo) in configured
+        ]
+        if self.native_read_burst_limit is not None and configured_waiting:
+            w_start = self._waiting_cursor % len(configured_waiting)
+            rotated_waiting = configured_waiting[w_start:] + configured_waiting[:w_start]
+            selected_waiting = rotated_waiting[:waiting_budget]
+            self._waiting_cursor = (w_start + len(selected_waiting)) % len(configured_waiting)
+        else:
+            selected_waiting = configured_waiting
         for binding in self.bindings.values():
             if binding.repository_identity is None:
                 continue
-            if binding.population_filter is not None and self._is_ado_cooled_down(binding):
-                inventories[binding.account] = {
+            if self._is_read_backed_off(binding):
+                inv_cool: Document = {
                     "outcome": "unavailable", "numbers": [], "pages": 0,
-                    "error": "provider_retry_after_cooldown",
-                    "filter_revision": binding.filter_revision,
+                    "error": (
+                        "provider_retry_after_cooldown"
+                        if binding.population_filter is not None and self._is_ado_cooled_down(binding)
+                        else "provider_read_backoff_cooldown"
+                    ),
                 }
+                if binding.filter_revision is not None:
+                    inv_cool["filter_revision"] = binding.filter_revision
+                inventories[binding.account] = inv_cool
                 continue
             try:
                 if binding.population_filter is not None:
@@ -446,12 +468,9 @@ class ReplayObserver:
                     inv_err["filter_revision"] = binding.filter_revision
                 inventories[binding.account] = inv_err
                 continue
-            current = [target for target in waiting if (
+            current = [target for target in selected_waiting if (
                 target.account, target.repo
             ) == (binding.account, binding.repo)]
-            if self.native_read_burst_limit is not None:
-                remaining_for_waiting = max(0, cycle_read_budget - waiting_reads)
-                current = current[:remaining_for_waiting]
             if not current:
                 continue
             result = self._consume(
@@ -466,6 +485,15 @@ class ReplayObserver:
         pre_inventory_hints = self._refresh_hints.snapshot()
         for binding in self.bindings.values():
             if (binding.account, binding.repo) not in qualified:
+                continue
+            if self._is_read_backed_off(binding):
+                inv_backed: Document = {
+                    "outcome": "unavailable", "numbers": [], "pages": 0,
+                    "error": "provider_read_backoff_cooldown",
+                }
+                if binding.filter_revision is not None:
+                    inv_backed["filter_revision"] = binding.filter_revision
+                inventories[binding.account] = inv_backed
                 continue
             try:
                 if binding.population_filter is not None:

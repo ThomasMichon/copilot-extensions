@@ -142,14 +142,18 @@ def _read_outcome(
     if resolved:
         admission.finish(key, operation, backoff, expires_at=expires_at, checkpoint=checkpoint)
     if not deferred and not stopped.is_set():
-        batch_succeeded = resolved and backoff is None and any(
-            snap is not None for snap in snapshots.values()
-        )
-        owner._record_read_outcome(
-            binding,
-            succeeded=batch_succeeded,
-            pr_keys=((t.repo, t.number) for t in group),
-        )
+        # When a resolved GitHub batch already returned an explicit resource-scoped
+        # backoff (e.g. graphql-primary vs shared-secondary), BatchAdmission owns the
+        # durable cooldown without conflating GraphQL-only limits with REST inventory.
+        if not (resolved and backoff is not None):
+            batch_succeeded = resolved and any(
+                snap is not None for snap in snapshots.values()
+            )
+            owner._record_read_outcome(
+                binding,
+                succeeded=batch_succeeded,
+                pr_keys=((t.repo, t.number) for t in group),
+            )
     return [(target, snapshots.get(target.number)) for target in group], deferred
 
 

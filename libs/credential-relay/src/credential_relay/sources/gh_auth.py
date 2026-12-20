@@ -96,9 +96,19 @@ class GhAuthSource:
                     return response_text
                 self._cache.pop(host, None)
 
+        deadline = time.monotonic() + timeout
         lock_key = host if pin_host else "__ambient__"
         lock = self._locks.setdefault(lock_key, asyncio.Lock())
-        async with lock:
+        remaining_lock = deadline - time.monotonic()
+        if remaining_lock <= 0.0:
+            log.error("gh auth token timed out before lock acquisition (%.0fs)", timeout)
+            return None
+        try:
+            await asyncio.wait_for(lock.acquire(), timeout=remaining_lock)
+        except (TimeoutError, asyncio.TimeoutError):
+            log.error("gh auth token timed out waiting for single-flight lock (%.0fs)", timeout)
+            return None
+        try:
             if cacheable:
                 cached = self._cache.get(host)
                 if cached is not None:
@@ -106,6 +116,11 @@ class GhAuthSource:
                     if time.monotonic() < expiry:
                         return response_text
                     self._cache.pop(host, None)
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                log.error("gh auth token timed out (%.0fs)", timeout)
+                return None
 
             argv = ["gh", "auth", "token"]
             # Pin the host only when the request names one or an account is bound;
@@ -132,7 +147,7 @@ class GhAuthSource:
                     ),
                 )
                 stdout, stderr = await asyncio.wait_for(
-                    proc.communicate(), timeout=timeout,
+                    proc.communicate(), timeout=remaining,
                 )
             except (TimeoutError, asyncio.TimeoutError):
                 if proc is not None and proc.returncode is None:
@@ -168,3 +183,5 @@ class GhAuthSource:
                     int(self._cache_ttl_seconds),
                 )
             return response_text
+        finally:
+            lock.release()

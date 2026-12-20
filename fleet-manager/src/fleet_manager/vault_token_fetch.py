@@ -40,6 +40,7 @@ from .gateway_vault_available import NORMAL_FETCH_CONTRACT
 from .machine_identity import PROFILE as MACHINE_PROFILE
 from .machine_identity import machine_headers, make_machine_proof
 from .planning import PlanError, canonical, decode
+from .private_state import create_private_file, private_directory, windows_private
 
 GITHUB_API_BASE = "https://api.github.com"
 
@@ -101,18 +102,19 @@ def _open_verified_cache_dir(cache_dir: Path) -> int | None:
         raise PlanError("vault token cache_dir must be a canonical absolute path")
     if cache_dir.is_symlink() or _is_reparse_point(cache_dir):
         raise PlanError("vault token cache_dir must not be a symlink or reparse point")
+    if os.name == "nt":
+        try:
+            cache_dir.parent.mkdir(parents=True, exist_ok=True)
+            private_directory(cache_dir)
+        except PlanError:
+            raise
+        except OSError:
+            raise PlanError("vault token cache_dir could not be prepared privately") from None
+        return None
     try:
         cache_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     except OSError:
         raise PlanError("vault token cache_dir could not be prepared") from None
-    if os.name == "nt":
-        try:
-            info = cache_dir.lstat()
-        except OSError:
-            raise PlanError("vault token cache_dir could not be verified") from None
-        if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode) or _is_reparse_point(cache_dir):
-            raise PlanError("vault token cache_dir must be an ordinary non-reparse directory")
-        return None
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
         dir_fd = os.open(cache_dir, flags)
@@ -235,7 +237,12 @@ def _read_cached_credential(
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_CACHE_ENTRY_BYTES:
             return None
-        if hasattr(os, "geteuid") and (info.st_uid != os.geteuid() or (stat.S_IMODE(info.st_mode) & 0o077)):
+        if os.name == "nt":
+            try:
+                windows_private(cache_dir / cache_name, descriptor=fd)
+            except (PlanError, OSError):
+                return None
+        elif hasattr(os, "geteuid") and (info.st_uid != os.geteuid() or (stat.S_IMODE(info.st_mode) & 0o077)):
             return None
         with os.fdopen(fd, "rb") as stream:
             fd = -1
@@ -304,7 +311,7 @@ def _write_cached_credential(
             os.replace(stage_name, cache_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
         else:
             stage_path = cache_dir / stage_name
-            fd = os.open(stage_path, flags, 0o600)
+            fd = create_private_file(stage_path)
             try:
                 os.write(fd, encoded)
             finally:
@@ -426,6 +433,7 @@ def _https_exchange(
     body: bytes,
     *,
     ca_file: Path | None,
+    ca_data: str | None = None,
     connect_host: str | None,
     connect_port: int | None,
     timeout: float,
@@ -434,10 +442,10 @@ def _https_exchange(
     assert parsed.hostname is not None
     port = parsed.port if parsed.port is not None else 443
     ca_str: str | None = None
-    if ca_file is not None:
+    if ca_data is None and ca_file is not None:
         _read_ordinary_file(ca_file, label="gateway CA", limit=1024 * 1024)
         ca_str = str(ca_file)
-    context = ssl.create_default_context(cafile=ca_str)
+    context = ssl.create_default_context(cafile=ca_str, cadata=ca_data)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     conn = _LoopbackSNIHTTPSConnection(
         parsed.hostname,
@@ -641,9 +649,14 @@ def fetch_vault_forge_credential(
         request.key_file, label="machine proof key", require_owner_private=True
     )
     ca_digest: str | None = None
+    ca_pem: str | None = None
     if request.ca_file is not None:
         ca_raw = _read_ordinary_file(request.ca_file, label="gateway CA", limit=1024 * 1024)
         ca_digest = hashlib.sha256(ca_raw).hexdigest()
+        try:
+            ca_pem = ca_raw.decode("ascii")
+        except UnicodeError:
+            raise PlanError("gateway CA bundle must be ASCII PEM") from None
 
     def _fetch_live() -> dict[str, Any]:
         jwk_key = _load_p256_jwk_bytes(key_raw)
@@ -662,7 +675,8 @@ def fetch_vault_forge_credential(
                 path,
                 hdrs,
                 body,
-                ca_file=request.ca_file,
+                ca_file=None,
+                ca_data=ca_pem,
                 connect_host=request.connect_host,
                 connect_port=request.connect_port,
                 timeout=min(request.timeout, remaining),

@@ -221,11 +221,44 @@ def test_burst_limit_caps_waiting_and_periodic_reads_in_one_cycle(
         },
     )
 
-    def fake_snapshot(*args: object, **kwargs: object) -> None:
-        fetched.append(int(args[1]))  # type: ignore[arg-type]
-        return None
+    def fake_snapshot(*args: object, **kwargs: object) -> object:
+        from agent_pull_requests.watch_contract import PRSnapshot
+
+        pr_num = int(args[1])  # type: ignore[arg-type]
+        fetched.append(pr_num)
+        return PRSnapshot(
+            pr_state="open",
+            merged=False,
+            head_sha="a" * 40,
+            mergeable="MERGEABLE",
+            checks_state="SUCCESS",
+            provider="azure-devops",
+            native_snapshot={
+                "schema": "agent-worktrees.pr-snapshot",
+                "version": 1,
+                "repo": ident.repo,
+                "pr": pr_num,
+                "provider": "azure-devops",
+                "api_base": ident.endpoint,
+                "pr_state": "open",
+                "merged": False,
+                "head_sha": "a" * 40,
+                "base_ref": "main",
+                "mergeable": True,
+                "checks_state": "SUCCESS",
+                "title": f"PR {pr_num}",
+                "draft": False,
+            },
+        )
 
     monkeypatch.setattr("agent_pull_requests.watch_observer.fetch_snapshot", fake_snapshot)
     result = obs.cycle(expires_at=expires_at, checkpoint=None)
     assert result["status"] == "observed"
-    assert len(fetched) <= 2
+    assert not obs._is_read_backed_off(binding)
+    assert len(fetched) == 2
+    # Second cycle rotates waiting cursor so waiting targets beyond index 0 are not starved.
+    fetched.clear()
+    result2 = obs.cycle(expires_at=expires_at, checkpoint=None)
+    assert result2["status"] == "observed"
+    assert len(fetched) == 2
+    assert fetched[0] == 2

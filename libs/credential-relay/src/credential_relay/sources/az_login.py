@@ -247,9 +247,19 @@ class AzLoginSource:
                 return response_text
             self._cache.pop(cache_key, None)
 
-        # Single-flight per (target, tenant) so concurrent misses mint one token.
+        # Single-flight per (target, tenant) within one per-request deadline.
+        deadline = time.monotonic() + timeout
         lock = self._locks.setdefault(cache_key, asyncio.Lock())
-        async with lock:
+        remaining_lock = deadline - time.monotonic()
+        if remaining_lock <= 0.0:
+            log.error("az account get-access-token timed out before lock acquisition (%.0fs)", timeout)
+            return None
+        try:
+            await asyncio.wait_for(lock.acquire(), timeout=remaining_lock)
+        except (TimeoutError, asyncio.TimeoutError):
+            log.error("az account get-access-token timed out waiting for lock (%.0fs)", timeout)
+            return None
+        try:
             cached = self._cache.get(cache_key)
             if cached is not None:
                 response_text, expiry = cached
@@ -262,9 +272,14 @@ class AzLoginSource:
                     return response_text
                 self._cache.pop(cache_key, None)
 
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                log.error("az account get-access-token timed out (%.0fs) for target=%s", timeout, target)
+                return None
+
             # Call az CLI
             result = await self._run_az_get_token(
-                resource=resource, scope=scope, tenant=tenant, timeout=timeout,
+                resource=resource, scope=scope, tenant=tenant, timeout=remaining,
             )
             if result is None:
                 return None
@@ -283,6 +298,8 @@ class AzLoginSource:
                 )
 
             return response_text
+        finally:
+            lock.release()
 
     def _compute_cache_expiry(self, token_data: dict[str, Any]) -> float:
         """Compute cache expiry from Azure CLI token response."""
