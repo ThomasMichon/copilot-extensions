@@ -14,8 +14,68 @@ Split out of ``finalize.py`` (module-size guard).
 
 from __future__ import annotations
 
-from . import git_ops
+from . import git_fetch, git_ops, output, tracking_session_registry
 from .finalize_ref import Landing, creation_point, landing, report_history_snapshot
+
+
+def resolve_finalize_fetch(
+    repo,
+    record,
+    *,
+    pr_mode: bool,
+    worktree_path: str,
+    anchor: str,
+    wt_exists: bool,
+    upstream: str,
+) -> tuple[str | None, dict[str, str], bool]:
+    """Fetch remote refs for finalize, falling back to verified ``FETCH_HEAD`` on ref locks.
+
+    Returns ``(effective_upstream, upstream_overrides, used_fetch_head)``.
+    On failure, emits a structured diagnostic via :func:`output.err` and returns
+    ``(None, {}, False)`` so ``finalize`` never crashes with an unhandled
+    ``GitError`` traceback (#16932).
+    """
+    fallback_cwd = worktree_path if wt_exists else anchor
+    fetched = git_fetch.fetch_upstream_or_fetch_head(
+        repo.remote,
+        repo.default_branch,
+        fetch_cwd=anchor,
+        fallback_cwd=fallback_cwd,
+        upstream=upstream,
+        operation="finalize",
+    )
+    if fetched.error:
+        output.err(fetched.error)
+        return None, {}, False
+    if not fetched.used_fetch_head:
+        if record and record.repo:
+            tracking_session_registry.record_repo_fetch_confirmed(record.repo)
+        return upstream, {}, False
+
+    output.warn(fetched.warning)
+    overrides = {remote_ref(repo, repo.default_branch): fetched.upstream_ref}
+    if pr_mode and record is not None:
+        other_ref = pr_base(record, repo)
+        if other_ref:
+            prefix = f"refs/remotes/{repo.remote}/"
+            other_branch = other_ref.removeprefix(prefix)
+            try:
+                overrides[other_ref] = git_fetch.fetch_branch_head_sha(
+                    repo.remote, other_branch, cwd=fallback_cwd,
+                )
+            except git_ops.GitError as exc:
+                info = fetched.ref_lock or git_fetch.RefLockInfo(ref=other_ref)
+                output.err(
+                    git_fetch.format_ref_lock_diagnostic(
+                        info,
+                        remote=repo.remote,
+                        branch=other_branch,
+                        operation="finalize",
+                        fallback_error=str(exc),
+                    )
+                )
+                return None, {}, False
+    return fetched.upstream_ref, overrides, True
 
 
 def remote_ref(repo, branch: str) -> str:
@@ -57,6 +117,7 @@ def describe(evidence: list[Landing]) -> str:
 
 def pr_content_landed(
     record, repo, content_ref: str | None, *, cwd: str,
+    upstream_overrides: dict[str, str] | None = None,
 ) -> tuple[bool | None, str | None, list[Landing]]:
     """Steps (1) and (2) of ``finalize._pr_finalize_precondition`` on every base
     the PR's work may have landed on.
@@ -74,17 +135,21 @@ def pr_content_landed(
     most once per call."""
     from . import finalize_open_pr_gate as fopg
     with fopg.one_read_per_pr():
-        return _pr_content_landed(record, repo, content_ref, cwd=cwd)
+        return _pr_content_landed(
+            record, repo, content_ref, cwd=cwd, upstream_overrides=upstream_overrides,
+        )
 
 
 def _pr_content_landed(
     record, repo, content_ref: str | None, *, cwd: str,
     checked: dict[str, Landing] | None = None,
     existing_bases: set[str] | None = None,
+    upstream_overrides: dict[str, str] | None = None,
 ) -> tuple[bool | None, str | None, list[Landing]]:
     """Use base availability from this read-only report, or probe it fresh."""
     from . import finalize_open_pr_gate as fopg
     evidence: list[Landing] = []
+    overrides = upstream_overrides or {}
 
     def fast(upstream: str) -> bool:
         if content_ref is None or not upstream:
@@ -108,10 +173,12 @@ def _pr_content_landed(
         return result.landed and fopg.upstream_match_is_trustworthy(
             record, content_ref, upstream, cwd=cwd, repo=repo)
 
-    default = remote_ref(repo, repo.default_branch)
+    default_ref = remote_ref(repo, repo.default_branch)
+    default = overrides.get(default_ref, default_ref)
     if fast(default):
         return True, None, evidence
-    other = pr_base(record, repo)
+    other_ref = pr_base(record, repo)
+    other = overrides.get(other_ref, other_ref) if other_ref else ""
     if fast(other):
         return True, None, evidence
     if fopg.pr_merge_status(record, repo) is not True:
