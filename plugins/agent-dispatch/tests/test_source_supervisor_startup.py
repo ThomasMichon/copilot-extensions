@@ -931,9 +931,10 @@ def test_legacy_leaked_service_env_scrubbed_on_bootstrap_and_successor_handoff(
     assert os.environ[install_paths.SUPERVISOR_ISOLATED_ENV] == "1"
 
     # Once marked isolated, a deliberate operator override matching service.env is preserved.
-    os.environ["AGENT_DISPATCH_SHARED_URL"] = "https://hub.example/agent-dispatch"
-    assert install_paths.scrub_leaked_coordinator_env(os.environ, tmp_path) == []
-    assert os.environ["AGENT_DISPATCH_SHARED_URL"] == "https://hub.example/agent-dispatch"
+    isolated_env = dict(os.environ)
+    isolated_env["AGENT_DISPATCH_SHARED_URL"] = "https://hub.example/agent-dispatch"
+    assert install_paths.scrub_leaked_coordinator_env(isolated_env, tmp_path) == []
+    assert isolated_env["AGENT_DISPATCH_SHARED_URL"] == "https://hub.example/agent-dispatch"
 
 
 def test_coordinator_config_identity_preserves_inherited_host_and_ignores_profile_pool_flag(
