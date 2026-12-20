@@ -10,6 +10,7 @@ cache-keys = [
     { file = "src/agent_bridge/**/*.html" },
     { file = "src/agent_bridge/**/*.js" },
     { file = "src/agent_bridge/**/*.json" },
+    { file = "src/agent_bridge/**/*.mjs" },
     { file = "src/agent_bridge/**/*.py" },
 ]
 exclude-newer = "7 days"

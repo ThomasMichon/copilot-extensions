@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import os
 import re
 import subprocess
@@ -282,6 +283,87 @@ def read_refreshed_catalog_versions(
         return versions
     except Exception:
         return None
+
+
+def _accepts_keyword(function: Callable[..., Any], name: str) -> bool:
+    """Whether ``function`` (possibly a test double) declares keyword ``name``."""
+    try:
+        return name in inspect.signature(function).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def catalog_skip_options(
+    update_one: Callable[..., str], refreshed: list[Path | None], *, allow: bool,
+) -> Callable[[Path | None, Path | None], dict[str, Any]]:
+    """Per-target payload options licensing a catalog version skip; fail closed.
+
+    --force passes ``allow=False`` (payload repair never trusts a version match),
+    and only a successfully refreshed, unremapped context may license a skip.
+    """
+    from . import reconcile
+
+    accepts = allow and _accepts_keyword(update_one, "catalog_versions")
+    catalogs: dict[Path | None, dict[str, str] | None] = {}
+
+    def options(context: Path | None, registered: Path | None) -> dict[str, Any]:
+        if not accepts or context not in refreshed or context != registered:
+            return {}
+        if context not in catalogs:
+            catalogs[context] = read_refreshed_catalog_versions(reconcile.MARKETPLACE, cwd=context)
+        catalog = catalogs[context]
+        return {} if catalog is None else {"catalog_versions": catalog}
+
+    return options
+
+
+def peer_refresh_options(update_registered: Callable[..., bool], *, fallback: bool, force: bool) -> dict[str, Any]:
+    """Options for the peer payload step; --force never trusts a catalog version match."""
+    options: dict[str, Any] = {} if fallback else {"allow_project_fallback": False}
+    if force and _accepts_keyword(update_registered, "allow_version_skip"):
+        options["allow_version_skip"] = False
+    return options
+
+
+def refresh_and_acquire_engine(
+    context: Path | None, update_registered: Callable[..., bool], peer_options: dict[str, Any], *,
+    upfront: bool, force: bool,
+) -> str:
+    """Acquire the engine payload, refreshing its marketplace once up front.
+
+    The refresh runs under the promoted-footprint isolation acquisition uses, so a
+    promoted local footprint is refreshed in place, and the peer step reuses it.
+    Only an unremapped, successfully refreshed context without --force may skip.
+    """
+    from . import promoted_footprint_overlay, reconcile, update_cli, update_runtime
+
+    catalog = None
+    if upfront and _accepts_keyword(update_registered, "pre_refreshed_contexts"):
+        with promoted_footprint_overlay.promoted_acquisition_contexts(
+            [context],
+            fallback_resolver=update_cli._core_helper("_project_update_context", update_runtime._project_update_context),
+        ) as effective_contexts:
+            effective = effective_contexts.get(context, context)
+            _auth.prepare_marketplace(effective, required=True)
+            update_events.enter("payload_refresh")
+            refresh = update_cli._core_helper("_refresh_marketplace", update_cli._refresh_marketplace)
+            refreshed = refresh(reconcile.MARKETPLACE, cwd=effective)
+        peer_options["pre_refreshed_contexts"] = {effective: refreshed}
+        if not force and refreshed and effective == context and _accepts_keyword(acquire, "catalog_versions"):
+            catalog = read_refreshed_catalog_versions(reconcile.MARKETPLACE, cwd=context)
+    copilot = update_cli._resolve_copilot() or "copilot"
+    if catalog is None:
+        return acquire("agent-worktrees", "copilot-extensions", copilot, cwd=context, engine=True)
+    return acquire("agent-worktrees", "copilot-extensions", copilot, cwd=context, engine=True, catalog_versions=catalog)
+
+
+def acquire_payload(
+    name: str, marketplace: str, copilot: str, *, cwd: Path | None, catalog_versions: Mapping[str, str] | None,
+) -> str:
+    """Acquire one payload, passing catalog versions only when a skip is licensed."""
+    if catalog_versions is None:
+        return acquire(name, marketplace, copilot, cwd=cwd)
+    return acquire(name, marketplace, copilot, cwd=cwd, catalog_versions=catalog_versions)
 
 
 def _current_in_catalog(

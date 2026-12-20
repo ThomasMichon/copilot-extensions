@@ -2,22 +2,28 @@
 
 from __future__ import annotations
 
+import contextvars
 import json
 import os
 import re
 import subprocess
-from collections.abc import Mapping
+import time
+from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from agent_procutil import no_window_flags
 
-from . import installer_run, output
+from . import installer_run, output, update_events
 from .installer_capabilities import (
     HUMAN_UTF8_ENV,
     powershell_file_target,
     powershell_human_utf8_supported,
 )
+
+if TYPE_CHECKING:
+    from .update_runtime_plan import RuntimeUpdateStep
 
 
 def _installer_timeout(
@@ -130,3 +136,84 @@ def _run_human_installer(argv: Any, *, label: str, receipt_owned: bool = False,
     finally:
         if line_buffer is not None:
             line_buffer.flush()
+
+
+# A runtime that owns no service, scheduled task or zero-downtime cutover may
+# declare ``parallelLeafReconcile`` and install beside other such leaves;
+# everything else runs in the strict serial tail.
+_DEFAULT_MAX_PARALLEL_LEAF_WORKERS = 3
+
+
+def _max_parallel_leaf_workers() -> int:
+    try:
+        value = int(os.environ.get("AGENT_WORKTREES_UPDATE_PARALLEL_LEAVES", ""))
+    except ValueError:
+        return _DEFAULT_MAX_PARALLEL_LEAF_WORKERS
+    return min(max(value, 1), _DEFAULT_MAX_PARALLEL_LEAF_WORKERS)
+
+
+def _is_parallel_leaf_step(step: RuntimeUpdateStep) -> bool:
+    """Whether a pending step may run beside other leaves; fail closed."""
+    if step.status:
+        return False
+    try:
+        manifest = json.loads((step.artifact / "plugin.json").read_text(encoding="utf-8"))
+        scripts = step.artifact / "scripts"
+        return (
+            isinstance(manifest, dict) and manifest.get("parallelLeafReconcile") is True
+            and not manifest.get("zeroDowntimeUpdate")
+            and not (scripts / "service.yaml").exists()
+            and not (scripts / "windows-scheduled-task.ps1").exists()
+        )
+    except (OSError, ValueError):
+        return False
+
+
+def run_planned_steps(
+    plan: Sequence[RuntimeUpdateStep], execute_step: Callable[..., str], *,
+    is_leaf: Callable[[RuntimeUpdateStep], bool], max_workers: int,
+) -> bool:
+    """Run declared leaves side by side, then every other step strictly in plan order."""
+    def run(step: RuntimeUpdateStep, **options: Any) -> tuple[str, int]:
+        started = time.monotonic()
+        status = execute_step(step, **options)
+        return status, int((time.monotonic() - started) * 1000)
+
+    leaves = [index for index, step in enumerate(plan) if is_leaf(step)]
+    workers = min(max_workers, len(leaves))
+    captured: dict[int, list[str]] = {index: [] for index in leaves}
+    futures: dict[int, Future[tuple[str, int]]] = {}
+    if workers > 1:
+        # Each task gets its own context copy; leaving the pool waits for
+        # every leaf before any serial-tail step starts.
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = {
+                index: pool.submit(
+                    contextvars.copy_context().run, run, plan[index],
+                    suppress_header=True, capture_log=captured[index],
+                )
+                for index in leaves
+            }
+    planned_results: list[str] = []
+    for index, step in enumerate(plan):
+        if index in futures:
+            status, elapsed_ms = futures[index].result()
+            output.header(f"Updating Runtime: {step.name}")
+            for line in captured[index]:
+                output.info(line)
+        else:
+            status, elapsed_ms = run(step)
+        update_events.record(
+            step.phase, f"{step.name}@copilot-extensions", status,
+            changed=status.startswith("OK"), duration_ms=elapsed_ms,
+        )
+        planned_results.append(status)
+        if status not in ("SKIPPED (current)", "payload-only"):
+            report = output.ok if status.startswith("OK") else (
+                output.info if status.startswith("SKIPPED") else output.warn
+            )
+            report(f"{step.name}: {status}")
+    return all(
+        status.startswith(("OK", "SKIPPED")) or status == "payload-only"
+        for status in planned_results
+    )

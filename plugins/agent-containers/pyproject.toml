@@ -6,6 +6,11 @@ build-backend = "setuptools.build_meta"
 cache-keys = [
     { file = "pyproject.toml" },
     { file = "readiness-isolation.json" },
+    { file = "setup.py" },
+    { file = "_standalone_runtime_build.py" },
+    { file = "scripts/standalone_build.py" },
+    { file = "scripts/runtime_profile.py" },
+    { file = "scripts/versioned_runtime*.py" },
     { file = "src/agent_containers/**/*.json" },
     { file = "src/agent_containers/**/*.py" },
 ]

@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import contextvars
 import dataclasses
 import enum
 import functools
-import inspect
 import json
 import os
 import re
@@ -14,7 +12,6 @@ import socket
 import subprocess
 import time
 from collections.abc import Callable, Collection, Mapping
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import ModuleType
 from typing import Any, ParamSpec, TypeVar, TypedDict, cast
@@ -29,7 +26,10 @@ from .update_gate import (  # noqa: F401 - re-exported for callers and tests
     MachineDetectionError,
     _machine_gate_blocks,
 )
-from .update_installer_process import (
+from .update_acquisition import _accepts_keyword as _accepts_keyword, catalog_skip_options
+from .update_installer_process import (  # leaf helpers re-exported for callers and tests
+    _DEFAULT_MAX_PARALLEL_LEAF_WORKERS as _DEFAULT_MAX_PARALLEL_LEAF_WORKERS, run_planned_steps,
+    _is_parallel_leaf_step as _is_parallel_leaf_step, _max_parallel_leaf_workers as _max_parallel_leaf_workers,
     _installer_timeout,  # noqa: F401 - planning seam
     _run_human_installer,
     installer_deadline_status,  # noqa: F401 - planning seam
@@ -119,22 +119,12 @@ def _uninstall_one_plugin_payload(*args: Any, **kwargs: Any) -> str:
     return update_cli._uninstall_one_plugin_payload(*args, **kwargs)
 
 
-def _accepts_keyword(function: Callable[..., Any], name: str) -> bool:
-    """Whether ``function`` (possibly a test double) declares keyword ``name``."""
-    try:
-        return name in inspect.signature(function).parameters
-    except (TypeError, ValueError):
-        return False
-
-
-def _update_one_plugin_payload(
-    *args: Any, catalog_versions: Mapping[str, str] | None = None, **kwargs: Any,
-) -> str:
+def _update_one_plugin_payload(name: str, marketplace: str, *, cwd: Path | None = None,
+                               catalog_versions: Mapping[str, str] | None = None) -> str:
     from . import update_cli
 
-    if catalog_versions is not None:
-        kwargs["catalog_versions"] = catalog_versions
-    return update_cli._update_one_plugin_payload(*args, **kwargs)
+    options: dict[str, Any] = {} if catalog_versions is None else {"catalog_versions": catalog_versions}
+    return update_cli._update_one_plugin_payload(name, marketplace, cwd=cwd, **options)
 
 
 def _project_update_context() -> Path | None:
@@ -197,8 +187,7 @@ def _update_registered_plugins(
     targets: dict[str, _RegisteredPluginTarget] | None = None,
     *,
     allow_project_fallback: bool = True,
-    pre_refreshed_contexts: Mapping[Path | None, bool] | None = None,
-    allow_version_skip: bool = True,
+    pre_refreshed_contexts: Mapping[Path | None, bool] | None = None, allow_version_skip: bool = True,
 ) -> bool:
     """Acquire required payloads first; stop before advisory work on failure."""
     targets = dict(
@@ -218,8 +207,7 @@ def _update_registered_plugins(
     ) as effective_contexts:
         return _update_registered_plugins_with_contexts(
             targets, effective_contexts, allow_project_fallback=allow_project_fallback,
-            pre_refreshed_contexts=pre_refreshed_contexts or {},
-            allow_version_skip=allow_version_skip,
+            pre_refreshed_contexts=pre_refreshed_contexts or {}, allow_version_skip=allow_version_skip,
         )
 
 
@@ -228,10 +216,9 @@ def _update_registered_plugins_with_contexts(
     effective_contexts: Mapping[Path | None, Path | None],
     *,
     allow_project_fallback: bool,
-    pre_refreshed_contexts: Mapping[Path | None, bool] | None = None,
-    allow_version_skip: bool = True,
+    pre_refreshed_contexts: Mapping[Path | None, bool] | None = None, allow_version_skip: bool = True,
 ) -> bool:
-    from . import reconcile, update_acquisition
+    from . import reconcile
 
     def _effective_context(target: _RegisteredPluginTarget) -> Path | None:
         return effective_contexts.get(target.context, target.context)
@@ -247,10 +234,8 @@ def _update_registered_plugins_with_contexts(
         if context in refreshed_contexts:
             continue
         refreshed_contexts.add(context)
-        if pre_refreshed_contexts and context in pre_refreshed_contexts:
-            # The caller already prepared and refreshed this exact context.
-            if pre_refreshed_contexts[context]:
-                browse_contexts.append(context)
+        if pre_refreshed_contexts and context in pre_refreshed_contexts:  # the caller already refreshed it
+            browse_contexts.extend([context] if pre_refreshed_contexts[context] else [])
             continue
         _auth.prepare_marketplace(context, required=context in required_contexts)
         update_events.enter("payload_refresh")
@@ -313,23 +298,12 @@ def _update_registered_plugins_with_contexts(
 
     results: list[tuple[str, str, _RegisteredPluginTarget]] = []
     payloads_ok = True
-    # --force repairs payloads, so it never trusts a catalog version match.
-    accepts_catalog = allow_version_skip and _accepts_keyword(update_one_plugin_payload, "catalog_versions")
-    catalogs: dict[Path | None, Mapping[str, str] | None] = {}
+    skip_options = catalog_skip_options(update_one_plugin_payload, browse_contexts, allow=allow_version_skip)
     for name in sorted(targets, key=lambda name: (not targets[name].required, name)):
         target = targets[name]
         context = _effective_context(target)
-        options: dict[str, Any] = {}
-        # Only a successfully refreshed, unremapped context may license a skip.
-        if accepts_catalog and context in browse_contexts and context == target.context:
-            if context not in catalogs:
-                catalogs[context] = update_acquisition.read_refreshed_catalog_versions(
-                    reconcile.MARKETPLACE, cwd=context,
-                )
-            if catalogs[context] is not None:
-                options["catalog_versions"] = catalogs[context]
         status = update_one_plugin_payload(
-            name, reconcile.MARKETPLACE, cwd=context, **options,
+            name, reconcile.MARKETPLACE, cwd=context, **skip_options(context, target.context),
         )
         results.append((name, status, target))
         if target.required and not status.startswith("OK"):
@@ -526,37 +500,6 @@ def _module_names(plugin_dir: Path) -> set[str]:
     return out
 
 
-# A runtime that owns no service, scheduled task or zero-downtime cutover may
-# declare ``parallelLeafReconcile`` and install beside other such leaves;
-# everything else runs in the strict serial tail.
-_DEFAULT_MAX_PARALLEL_LEAF_WORKERS = 3
-
-
-def _max_parallel_leaf_workers() -> int:
-    try:
-        value = int(os.environ.get("AGENT_WORKTREES_UPDATE_PARALLEL_LEAVES", ""))
-    except ValueError:
-        return _DEFAULT_MAX_PARALLEL_LEAF_WORKERS
-    return min(max(value, 1), _DEFAULT_MAX_PARALLEL_LEAF_WORKERS)
-
-
-def _is_parallel_leaf_step(step: update_runtime_plan.RuntimeUpdateStep) -> bool:
-    """Whether a pending step may run beside other leaves; fail closed."""
-    if step.status:
-        return False
-    try:
-        manifest = json.loads((step.artifact / "plugin.json").read_text(encoding="utf-8"))
-        scripts = step.artifact / "scripts"
-        return (
-            isinstance(manifest, dict) and manifest.get("parallelLeafReconcile") is True
-            and not manifest.get("zeroDowntimeUpdate")
-            and not (scripts / "service.yaml").exists()
-            and not (scripts / "windows-scheduled-task.ps1").exists()
-        )
-    except (OSError, ValueError):
-        return False
-
-
 def _reconcile_registered_runtimes(
     plugin_dir: Path,
     platform_name: str,
@@ -572,49 +515,8 @@ def _reconcile_registered_runtimes(
         return True
 
     if plan is not None:
-        def run(step: update_runtime_plan.RuntimeUpdateStep, **options: Any) -> tuple[str, int]:
-            started = time.monotonic()
-            status = _execute_runtime_step(step, **options)
-            return status, int((time.monotonic() - started) * 1000)
-
-        leaves = [index for index, step in enumerate(plan) if _is_parallel_leaf_step(step)]
-        workers = min(_max_parallel_leaf_workers(), len(leaves))
-        captured: dict[int, list[str]] = {index: [] for index in leaves}
-        futures = {}
-        if workers > 1:
-            # Each task gets its own context copy; leaving the pool waits for
-            # every leaf before any serial-tail step starts.
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                futures = {
-                    index: pool.submit(
-                        contextvars.copy_context().run, run, plan[index],
-                        suppress_header=True, capture_log=captured[index],
-                    )
-                    for index in leaves
-                }
-        planned_results: list[str] = []
-        for index, step in enumerate(plan):
-            if index in futures:
-                status, elapsed_ms = futures[index].result()
-                output.header(f"Updating Runtime: {step.name}")
-                for line in captured[index]:
-                    output.info(line)
-            else:
-                status, elapsed_ms = run(step)
-            update_events.record(
-                step.phase, f"{step.name}@copilot-extensions", status,
-                changed=status.startswith("OK"), duration_ms=elapsed_ms,
-            )
-            planned_results.append(status)
-            if status not in ("SKIPPED (current)", "payload-only"):
-                report = output.ok if status.startswith("OK") else (
-                    output.info if status.startswith("SKIPPED") else output.warn
-                )
-                report(f"{step.name}: {status}")
-        return all(
-            status.startswith(("OK", "SKIPPED")) or status == "payload-only"
-            for status in planned_results
-        )
+        return run_planned_steps(plan, _execute_runtime_step, is_leaf=_is_parallel_leaf_step,
+                                 max_workers=_max_parallel_leaf_workers())
 
     targets = (
         _core_helper("_registered_plugin_targets", _registered_plugin_targets)()
@@ -772,10 +674,8 @@ def _is_application_footprint_step(step: update_runtime_plan.RuntimeUpdateStep) 
         return False
 
 
-def _execute_runtime_installer_step(
-    step: update_runtime_plan.RuntimeUpdateStep, *,
-    suppress_header: bool = False, capture_log: list[str] | None = None,
-) -> str:
+def _execute_runtime_installer_step(step: update_runtime_plan.RuntimeUpdateStep, *, suppress_header: bool = False,
+                                    capture_log: list[str] | None = None) -> str:
     from . import reconcile
 
     if step.status:

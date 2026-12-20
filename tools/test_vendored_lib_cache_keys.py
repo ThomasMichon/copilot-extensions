@@ -8,8 +8,10 @@ source changed without a version bump.
 
 from __future__ import annotations
 
+import json
 import os
 import re
+import runpy
 import shutil
 import subprocess
 import sys
@@ -36,13 +38,17 @@ def _glob_regex(pattern: str) -> re.Pattern[str]:
     return re.compile(body + r"\Z")
 
 
-def _tracked_sources(lib_dir: Path) -> list[str]:
+def _tracked(directory: Path) -> list[str]:
     try:
-        listed = subprocess.run(
-            ["git", "ls-files", "--", "."], cwd=lib_dir, capture_output=True, text=True, check=True
+        return subprocess.run(
+            ["git", "ls-files", "--", "."], cwd=directory, capture_output=True, text=True, check=True
         ).stdout.split()
     except (OSError, subprocess.CalledProcessError):
-        pytest.skip("git checkout required to enumerate tracked lib sources")
+        pytest.skip("git checkout required to enumerate tracked sources")
+
+
+def _tracked_sources(lib_dir: Path) -> list[str]:
+    listed = _tracked(lib_dir)
     if (lib_dir / "src").is_dir():
         return [path for path in listed if path.startswith("src/") and ".egg-info/" not in path]
     return [path for path in listed if "/" not in path and path.endswith(".py")]
@@ -62,6 +68,39 @@ def test_vendored_lib_declares_source_cache_keys(pyproject: Path) -> None:
     assert not uncovered, f"{pyproject}: cache-keys miss tracked sources {uncovered}"
 
 
+# Suffixes standalone_build.application_resources embeds from its patterns.
+_EMBEDDED_SUFFIXES = {".py", ".ps1", ".sh", ".cmd", ".conf", ".pyz", ".json", ".yaml", ".awk", ".cs", ".mjs"}
+
+
+def _packaged_destinations(plugin: Path) -> list[str]:
+    manifest = plugin / "packaged-assets.json"
+    if not manifest.is_file():
+        return []
+    groups = json.loads(manifest.read_text(encoding="utf-8"))["groups"]
+    return [f"{group['payloadDir']}/{name}" for group in groups for name in group["files"]]
+
+
+def _setup_inputs(plugin: Path, candidates: list[str]) -> list[str]:
+    """Wheel inputs outside src/: setup.py, its helper and companions, embedded application resources."""
+    setup = plugin / "setup.py"
+    if not setup.is_file():
+        return []
+    text = setup.read_text(encoding="utf-8")
+    build = runpy.run_path(str(REPO / "libs/versioned-runtime/standalone_build.py"))
+    required = ["setup.py", build["HELPER_NAME"], *(f"scripts/{name}" for name in re.findall(r'scripts / "([^"]+)"', text))]
+    if "canonical = scripts if" in text:  # the plugin's own scripts/ supplies the helper and runtime resources
+        required += ["scripts/standalone_build.py", *(f"scripts/{name}" for name in build["RUNTIME_RESOURCES"])]
+    for package in re.findall(r'application_resources"\]\(project, "(\w+)"\)', text):
+        embedded = [_glob_regex(pattern) for pattern in build["APPLICATION_RESOURCES"][package]]
+        metadata = [_glob_regex(pattern) for pattern in build["APPLICATION_METADATA_RESOURCES"].get(package, ())]
+        required += [
+            path for path in candidates
+            if any(p.match(path) for p in metadata)
+            or (Path(path).suffix in _EMBEDDED_SUFFIXES and any(p.match(path) for p in embedded))
+        ]
+    return required
+
+
 def _plugin_pyprojects() -> list[Path]:
     return sorted(REPO.glob("plugins/*/pyproject.toml")) + [REPO / "plugins/agent-index/server/pyproject.toml"]
 
@@ -76,7 +115,12 @@ def test_plugin_root_declares_source_and_data_cache_keys(pyproject: Path) -> Non
     data_files = [
         name for names in data["tool"].get("setuptools", {}).get("data-files", {}).values() for name in names
     ]
-    required = _tracked_sources(pyproject.parent) + data_files
+    plugin = pyproject.parent
+    destinations = _packaged_destinations(plugin)
+    required = (
+        _tracked_sources(plugin) + data_files + [path for path in destinations if path.startswith("src/")]
+        + _setup_inputs(plugin, _tracked(plugin) + destinations)
+    )
     uncovered = [path for path in required if not any(p.match(path) for p in patterns)]
     assert not uncovered, f"{pyproject}: cache-keys miss {uncovered}"
 
@@ -85,13 +129,17 @@ def _write_lib(root: Path, name: str, value: str, *, cache_keys: bool) -> None:
     package = root / name / "src" / name
     package.mkdir(parents=True)
     (package / "__init__.py").write_text(f'VALUE = "{value}"\n', encoding="utf-8")
+    (root / name / "scripts").mkdir()
+    (root / name / "scripts" / "helper.sh").write_text(f"echo {value}\n", encoding="utf-8")
     pyproject = (
         '[build-system]\nrequires = ["setuptools>=61"]\nbuild-backend = "setuptools.build_meta"\n\n'
-        f'[project]\nname = "{name}"\nversion = "0.1.0"\n'
+        f'[project]\nname = "{name}"\nversion = "0.1.0"\n\n'
+        f'[tool.setuptools.data-files]\n"share/{name}" = ["scripts/helper.sh"]\n'
     )
     if cache_keys:
         pyproject += (
-            f'\n[tool.uv]\ncache-keys = [{{ file = "pyproject.toml" }}, {{ file = "src/{name}/**/*.py" }}]\n'
+            f'\n[tool.uv]\ncache-keys = [{{ file = "pyproject.toml" }}, {{ file = "src/{name}/**/*.py" }}, '
+            '{ file = "scripts/**/*.sh" }]\n'
         )
     (root / name / "pyproject.toml").write_text(pyproject, encoding="utf-8")
 
@@ -147,3 +195,9 @@ def test_edit_without_version_bump_rebuilds_only_cache_keyed_lib(tmp_path: Path)
 
     _, values = install("a")
     assert values.split()[:2] == ["v2", "v2"]
+
+    # An embedded non-src resource edit without a version bump also rebuilds the lib.
+    (tmp_path / "cklib" / "scripts" / "helper.sh").write_text("echo v3\n", encoding="utf-8")
+    output, _ = install("d")
+    assert "Built cklib" in output, output
+    assert (tmp_path / "d" / "share" / "cklib" / "helper.sh").read_text(encoding="utf-8").strip() == "echo v3"
