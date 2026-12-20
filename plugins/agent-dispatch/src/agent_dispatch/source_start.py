@@ -648,6 +648,7 @@ def supervisor_plan(
 
 
 _SUPERVISOR_READINESS_TIMEOUT_S = 60.0
+_SUPERVISOR_OWNER_SETTLE_GRACE_S = 30.0
 _SUPERVISOR_CANDIDATE_REDISCOVERY_S = 5.0
 
 
@@ -798,6 +799,7 @@ def ensure_supervisor(
             if initial_error is None:
                 _maybe_spawn_candidate(initial_status)
     deadline = started + _SUPERVISOR_READINESS_TIMEOUT_S
+    owner_observed_at: float | None = None
 
     def _current_prepared_pid() -> int | None:
         candidate = read_prepared(root, __version__, scope, authority=authority, expected=expected_criteria)
@@ -840,6 +842,10 @@ def ensure_supervisor(
                 and is_locked(lock) and read_holder_pid(lock) == pid
             )
             if current_owner:
+                if owner_observed_at is None:
+                    owner_observed_at = time.monotonic()
+                    settle_grace = min(_SUPERVISOR_OWNER_SETTLE_GRACE_S, _SUPERVISOR_READINESS_TIMEOUT_S)
+                    deadline = max(deadline, owner_observed_at + settle_grace)
                 ready = completed_cycle_ready(status)
                 pending = pending_on_timeout and first_cycle_pending(status)
                 if ready or (time.monotonic() >= deadline and pending):
