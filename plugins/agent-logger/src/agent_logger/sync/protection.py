@@ -17,9 +17,11 @@ targets (every other target refuses to sync while either is enabled):
     published raw because of its size.
 
 ``sync.session_files: essential``
-    Each session publishes only :data:`ESSENTIAL_SESSION_FILES`; every other
-    file -- including kinds added in the future -- stays local until the
-    list names it. The same filter drives change detection.
+    Each session publishes only :data:`ESSENTIAL_SESSION_FILES` plus
+    canonical rotated journal segments (``events.<n>.jsonl``, matched by
+    :func:`agent_logger.journal_chain.segment_number`); every other file --
+    including kinds added in the future -- stays local until the projection
+    accepts it. The same filter drives change detection.
 
 Both default off; with both off nothing in this module runs. Matching is
 pattern-based and best-effort (see :mod:`agent_logger.secret_patterns`).
@@ -36,6 +38,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
+from agent_logger.journal_chain import segment_number
 from agent_logger.secret_patterns import (
     ASSIGNMENT_KEY_END_RE,
     PATTERN_SET_VERSION,
@@ -56,8 +59,20 @@ SESSION_FILES_CHOICES = (SESSION_FILES_ALL, SESSION_FILES_ESSENTIAL)
 #: Targets that implement protection; the others refuse to run with it on.
 PROTECTED_TARGETS = frozenset({"local", "onedrive"})
 
-#: ``session_files: essential`` -- the rescue set plus review annotations.
-ESSENTIAL_SESSION_FILES = (*ALLOWED_MEMBERS, "review-annotations.json")
+#: ``session_files: essential`` static allowlist -- the rescue set plus
+#: review annotations and captured usage accounting evidence. Canonical
+#: rotated journal segments (``events.<n>.jsonl``) are matched alongside
+#: these by :func:`is_essential_member`.
+ESSENTIAL_SESSION_FILES = (
+    *ALLOWED_MEMBERS,
+    "review-annotations.json",
+    "usage-evidence.json",
+)
+
+
+def is_essential_member(member: str) -> bool:
+    """Whether *member* (a session-relative POSIX path) is in the essential set."""
+    return member in ESSENTIAL_SESSION_FILES or segment_number(member) is not None
 
 #: Destination directory (under the machine root) for per-session receipts.
 RECEIPT_DIR = ".session-sync-projection"
@@ -171,7 +186,7 @@ class ProtectionSettings:
 
     def member_included(self, member: str) -> bool:
         """Whether a session-relative POSIX path is published."""
-        return not self.essential_only or member in ESSENTIAL_SESSION_FILES
+        return not self.essential_only or is_essential_member(member)
 
     def path_included(self, rel: str) -> bool:
         """Whether a source-root-relative POSIX path is published.
@@ -185,7 +200,8 @@ class ProtectionSettings:
         return (
             len(parts) >= 3
             and parts[0] == "session-state"
-            and "/".join(parts[2:]) in ESSENTIAL_SESSION_FILES
+            and bool(parts[1])
+            and is_essential_member("/".join(parts[2:]))
         )
 
 

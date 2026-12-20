@@ -944,7 +944,7 @@ def test_failed_head_rename_cleans_moved_segments_and_manifest_mismatch_rejected
     assert sorted(p.name for p in sdir.glob("events.*.jsonl")) == segs_before
 
 
-def test_cli_refuses_essential_sync_and_default_sync_preserves_chunked_history(
+def test_cli_chunk_events_preserves_history_under_essential_and_default_sync(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     from agent_logger.sync.targets.filesystem import LocalTarget
@@ -953,33 +953,29 @@ def test_cli_refuses_essential_sync_and_default_sync_preserves_chunked_history(
     state = copilot_dir / "session-state"
     home = tmp_path / "logger-home"
     home.mkdir()
+    essential_dest = tmp_path / "sync-dest-essential"
     sync_dest = tmp_path / "sync-dest"
     sid = "sess-sync-roundtrip"
     raw_lines, _ = _sample_history(sid, filler_count=10)
     original_bytes = b"".join(raw_lines)
-    sdir = _make_session(state, sid, raw_lines)
+    _make_session(state, sid, raw_lines)
 
-    # 1. sync.session_files=essential must refuse chunk-events without mutating session
+    # 1. sync.session_files=essential allows chunk-events and preserves 100% history on sync
     essential_cfg = Config(
-        data={"sync": {"source": str(copilot_dir), "session_files": "essential"}},
+        data={
+            "sync": {
+                "source": str(copilot_dir),
+                "target": "local",
+                "session_files": "essential",
+                "usage_capture": False,
+                "targets": {"local": {"path": str(essential_dest)}},
+            }
+        },
         home=home,
     )
     monkeypatch.setattr(engine, "load_config", lambda **_kw: essential_cfg)
+    monkeypatch.setattr(engine, "_machine", lambda _cfg: "test-machine")
     rc = engine.main(
-        ["chunk-events", "--apply", "--threshold-mb", "0.001", "--max-chunk-mb", "0.002", "--json"]
-    )
-    assert rc == 1
-    err_payload = json.loads(capsys.readouterr().out)
-    assert "essential" in err_payload["error"]
-    assert (sdir / "events.jsonl").read_bytes() == original_bytes
-
-    # 2. Normal sync (session_files=all): chunk -> push -> iter_session_history preserves 100%
-    normal_cfg = Config(
-        data={"sync": {"source": str(copilot_dir), "target": "local", "local_path": str(sync_dest)}},
-        home=home,
-    )
-    monkeypatch.setattr(engine, "load_config", lambda **_kw: normal_cfg)
-    rc_ok = engine.main(
         [
             "chunk-events",
             "--apply",
@@ -992,9 +988,19 @@ def test_cli_refuses_essential_sync_and_default_sync_preserves_chunked_history(
             "--json",
         ]
     )
-    assert rc_ok == 0
-    _ = capsys.readouterr()
+    assert rc == 0
+    chunk_payload = json.loads(capsys.readouterr().out)
+    assert chunk_payload["chunked"] == 1
 
+    assert engine.run_sync(essential_cfg) == 0
+    _ = capsys.readouterr()
+    synced_essential = essential_dest / "test-machine" / "session-state" / sid
+    reconstructed_essential = "".join(
+        journal_chain.iter_session_history(synced_essential)
+    ).encode("utf-8")
+    assert reconstructed_essential == original_bytes
+
+    # 2. Normal sync (session_files=all): push -> iter_session_history also preserves 100%
     target = LocalTarget({"path": str(sync_dest)})
     push_res = target.push(copilot_dir, "test-machine")
     assert push_res.ok

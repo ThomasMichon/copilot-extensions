@@ -283,15 +283,33 @@ def test_settings_fingerprints_and_description():
 def test_essential_projection_membership():
     essential = protection.ProtectionSettings(session_files="essential")
     assert set(protection.ESSENTIAL_SESSION_FILES) == set(protection.ALLOWED_MEMBERS) | {
-        "review-annotations.json"
+        "review-annotations.json",
+        "usage-evidence.json",
     }
-    for member in protection.ESSENTIAL_SESSION_FILES:
+    for member in (*protection.ESSENTIAL_SESSION_FILES, "events.1.jsonl", "events.2.jsonl", "events.42.jsonl"):
+        assert protection.is_essential_member(member)
         assert essential.member_included(member)
         assert essential.path_included(f"session-state/{SID}/{member}")
-    for member in ("files/x.txt", "rewind-file-snapshots/a.json", "checkpoints/other.md",
-                   "session.db", "instructions/a.md", "new-kind.dat"):
+    for member in (
+        "files/x.txt",
+        "files/events.1.jsonl",
+        "checkpoints/events.1.jsonl",
+        "events.0.jsonl",
+        "events.01.jsonl",
+        "events.-1.jsonl",
+        "events.abc.jsonl",
+        "events..jsonl",
+        "events.1.jsonl.bak",
+        "rewind-file-snapshots/a.json",
+        "checkpoints/other.md",
+        "session.db",
+        "instructions/a.md",
+        "new-kind.dat",
+    ):
+        assert not protection.is_essential_member(member)
         assert not essential.member_included(member)
         assert not essential.path_included(f"session-state/{SID}/{member}")
+    assert not essential.path_included("session-state//events.1.jsonl")
     assert not essential.path_included("session-store.db")
     everything = protection.ProtectionSettings()
     assert everything.member_included("new-kind.dat")
@@ -1311,3 +1329,396 @@ def test_jsonl_transform_memory_tracks_records_not_file_size(tmp_path):
     assert outcome.redacted >= count and written["leaks"] == 0 and written["bytes"] > 0
     # One record is held at a time, never the whole transcript.
     assert peak < size // 16
+
+
+# --- rotated journal segments & usage-evidence.json under essential -----------
+
+
+def _usage_evidence_payload(session_id: str = SID, *, input_tokens: int = 4200) -> bytes:
+    payload = {
+        "schema": "agent-logger.usage-evidence",
+        "version": 1,
+        "session_id": session_id,
+        "records": [
+            {
+                "source": "session-store",
+                "multiplicity": 2,
+                "values": {
+                    "model": "model-alpha",
+                    "input_tokens": input_tokens,
+                    "output_tokens": 350,
+                    "cache_read_tokens": 1000,
+                    "cache_write_tokens": 200,
+                    "duration": 1500,
+                },
+            }
+        ],
+    }
+    return (json.dumps(payload, sort_keys=True) + "\n").encode("utf-8")
+
+
+def _rotated_essential_source(root: Path, *, include_secrets: bool = True) -> Path:
+    src = root / "copilot"
+    sess = src / "session-state" / SID
+    sess.mkdir(parents=True)
+    secret_a = " token=" + _gh() if include_secrets else ""
+    secret_b = " auth=" + _bearer() if include_secrets else ""
+    secret_c = " aws=" + _aws() if include_secrets else ""
+
+    seg1_events = [
+        {
+            "type": "session.start",
+            "timestamp": "2026-03-01T10:00:00Z",
+            "data": {"sessionId": SID, "startTime": "2026-03-01T10:00:00Z"},
+        },
+        {
+            "type": "user.message",
+            "timestamp": "2026-03-01T10:00:05Z",
+            "data": {"content": "First rotated turn" + secret_a},
+        },
+        {
+            "type": "assistant.message",
+            "timestamp": "2026-03-01T10:00:10Z",
+            "data": {"content": "First answer"},
+        },
+        {
+            "type": "session.usage_record",
+            "timestamp": "2026-03-01T10:00:10Z",
+            "id": "u-1",
+            "data": {
+                "usage": {
+                    "apiCallId": "call-1",
+                    "model": "model-alpha",
+                    "inputTokens": 1200,
+                    "outputTokens": 150,
+                    "duration": 500,
+                }
+            },
+        },
+    ]
+    seg2_link = {
+        "type": "session.journal_link",
+        "data": {"version": 1, "previousFile": "events.1.jsonl", "sessionId": SID},
+    }
+    seg2_replay = {**seg1_events[-1], "checkpoint": True}
+    seg2_events = [
+        seg2_link,
+        seg2_replay,
+        {
+            "type": "user.message",
+            "timestamp": "2026-03-01T10:05:00Z",
+            "data": {"content": "Second rotated turn" + secret_b},
+        },
+        {
+            "type": "assistant.message",
+            "timestamp": "2026-03-01T10:05:05Z",
+            "data": {"content": "Second answer"},
+        },
+        {
+            "type": "session.usage_record",
+            "timestamp": "2026-03-01T10:05:05Z",
+            "id": "u-2",
+            "data": {
+                "usage": {
+                    "apiCallId": "call-2",
+                    "model": "model-alpha",
+                    "inputTokens": 2300,
+                    "outputTokens": 250,
+                    "duration": 700,
+                }
+            },
+        },
+    ]
+    head_link = {
+        "type": "session.journal_link",
+        "data": {"version": 1, "previousFile": "events.2.jsonl", "sessionId": SID},
+    }
+    head_replay = {**seg2_events[-1], "checkpoint": True}
+    head_events = [
+        head_link,
+        head_replay,
+        {
+            "type": "user.message",
+            "timestamp": "2026-03-01T10:10:00Z",
+            "data": {"content": "Head turn" + secret_c},
+        },
+        {
+            "type": "assistant.message",
+            "timestamp": "2026-03-01T10:10:05Z",
+            "data": {"content": "Head answer"},
+        },
+        {
+            "type": "session.usage_record",
+            "timestamp": "2026-03-01T10:10:05Z",
+            "id": "u-3",
+            "data": {
+                "usage": {
+                    "apiCallId": "call-3",
+                    "model": "model-alpha",
+                    "inputTokens": 3400,
+                    "outputTokens": 350,
+                    "duration": 900,
+                }
+            },
+        },
+    ]
+
+    def _dump(rows: list[dict]) -> bytes:
+        return "".join(json.dumps(row) + "\n" for row in rows).encode("utf-8")
+
+    (sess / "events.1.jsonl").write_bytes(_dump(seg1_events))
+    (sess / "events.2.jsonl").write_bytes(_dump(seg2_events))
+    (sess / "events.jsonl").write_bytes(_dump(head_events))
+    (sess / "workspace.yaml").write_bytes(f"id: {SID}\ncwd: /repo\n".encode("utf-8"))
+    (sess / "usage-evidence.json").write_bytes(_usage_evidence_payload(SID))
+
+    # Non-canonical segment names and non-essential files that must stay local.
+    (sess / "events.0.jsonl").write_bytes(b'{"type": "noncanonical"}\n')
+    (sess / "events.01.jsonl").write_bytes(b'{"type": "noncanonical"}\n')
+    (sess / "events.1.jsonl.bak").write_bytes(b'{"type": "backup"}\n')
+    (sess / "files").mkdir()
+    (sess / "files" / "events.1.jsonl").write_bytes(b'{"type": "nested"}\n')
+    (sess / "files" / "notes.txt").write_bytes(b"non-essential\n")
+    return src
+
+
+@pytest.mark.parametrize("target", ["local", "onedrive"])
+@pytest.mark.parametrize("redact", [None, True])
+def test_essential_live_sync_includes_rotated_segments_and_usage_evidence(
+    tmp_path, capsys, target, redact,
+):
+    src = _rotated_essential_source(tmp_path)
+    cfg, base = _target(tmp_path, src, target, redact=redact, files="essential")
+    code, out, err = _run(cfg, capsys)
+    assert code == 0, err
+
+    published = _tree(_dest_session(base))
+    assert set(published) == {
+        "events.jsonl",
+        "events.1.jsonl",
+        "events.2.jsonl",
+        "origin.json",
+        "workspace.yaml",
+        "usage-evidence.json",
+    }
+    assert json.loads(published["usage-evidence.json"]) == json.loads(
+        (src / "session-state" / SID / "usage-evidence.json").read_bytes()
+    )
+
+    if redact:
+        assert not any(_has_secret(data) for data in _tree(base).values())
+        assert not _has_secret(out + err)
+        for seg in ("events.1.jsonl", "events.2.jsonl", "events.jsonl"):
+            lines = [json.loads(line) for line in published[seg].decode("utf-8").splitlines()]
+            assert any(
+                MARKER in str(row.get("data", {}).get("content", ""))
+                for row in lines
+                if row.get("type") == "user.message"
+            )
+        receipt = protection.decode_receipt(
+            (base / "machine" / protection.RECEIPT_DIR / f"{SID}.json").read_bytes(), SID
+        )
+        assert receipt is not None
+        assert {"events.jsonl", "events.1.jsonl", "events.2.jsonl", "usage-evidence.json"} <= set(
+            receipt.files
+        )
+        assert all(
+            receipt.files[m]["state"] == protection.PUBLISHED
+            for m in ("events.jsonl", "events.1.jsonl", "events.2.jsonl", "usage-evidence.json")
+        )
+    else:
+        for member in published:
+            assert published[member] == (src / "session-state" / SID / member).read_bytes()
+
+    # Doctor must recognize rotated segments and usage-evidence.json as part of
+    # the essential projection (no false unprotected-file warnings).
+    engine.do_doctor(cfg)
+    rows = [line for line in capsys.readouterr().out.splitlines() if "session protection" in line]
+    assert len(rows) == 1
+    assert "warning:" not in rows[0]
+    assert rows[0].endswith("no destination copies outside these settings found)")
+
+
+def test_essential_doctor_warns_on_unredacted_rotated_segment_and_noncanonical(tmp_path, capsys):
+    src = _rotated_essential_source(tmp_path)
+    cfg, base = _target(tmp_path, src, "local", redact=True, files="essential")
+    assert _run(cfg, capsys)[0] == 0
+
+    # A non-canonical segment copied onto the destination must be flagged.
+    (_dest_session(base) / "events.01.jsonl").write_bytes(b'{"stale": true}\n')
+    engine.do_doctor(cfg)
+    rows = [line for line in capsys.readouterr().out.splitlines() if "session protection" in line]
+    assert len(rows) == 1 and "warning: 1 destination file(s)" in rows[0]
+
+    # Removing the non-canonical file and tampering with events.1.jsonl (so its
+    # stat no longer matches its projection receipt) must also be flagged.
+    (_dest_session(base) / "events.01.jsonl").unlink()
+    (_dest_session(base) / "events.1.jsonl").write_bytes(b'{"unredacted": true}\n')
+    engine.do_doctor(cfg)
+    rows = [line for line in capsys.readouterr().out.splitlines() if "session protection" in line]
+    assert len(rows) == 1 and "warning: 1 destination file(s)" in rows[0]
+
+
+def test_essential_rotated_segment_defers_whole_file_when_incomplete(tmp_path, capsys):
+    src = _rotated_essential_source(tmp_path)
+    seg1 = src / "session-state" / SID / "events.1.jsonl"
+    valid_seg1 = seg1.read_bytes()
+    seg1.write_bytes(valid_seg1 + b'{"type": "user.message", "data": "' + _gh().encode())
+
+    cfg, base = _target(tmp_path, src, "local", redact=True, files="essential")
+    code, out, err = _run(cfg, capsys)
+    assert code == 0, err
+    assert not (_dest_session(base) / "events.1.jsonl").exists()
+    assert (_dest_session(base) / "events.jsonl").is_file()
+    assert (_dest_session(base) / "usage-evidence.json").is_file()
+    assert f"session-state/{SID}/events.1.jsonl [{protection.REASON_INCOMPLETE_RECORD}]" in out
+    assert not _has_secret(out + err)
+    assert not any(_has_secret(data) for data in _tree(base).values())
+
+    seg1.write_bytes(valid_seg1)
+    code, out, err = _run(cfg, capsys)
+    assert code == 0, err
+    assert "deferred" not in out
+    assert (_dest_session(base) / "events.1.jsonl").is_file()
+    assert not any(_has_secret(data) for data in _tree(base).values())
+    assert read_sync_meta(base / "machine")["status"] == "ok"
+
+
+@pytest.mark.parametrize("redact", [None, True])
+def test_essential_incremental_detection_tracks_rotated_segments_and_usage_evidence(
+    tmp_path, capsys, monkeypatch, redact,
+):
+    src = _make_source(tmp_path)
+    sess = src / "session-state" / SID
+    cfg, base = _target(tmp_path, src, "local", redact=redact, files="essential")
+    assert _run(cfg, capsys)[0] == 0
+
+    pushes = _count_pushes(monkeypatch)
+    copies = _count_copies(monkeypatch)
+
+    # Unchanged pass -> no push.
+    code, out, err = _run(cfg, capsys)
+    assert code == 0, err
+    assert "no session changes detected" in out and pushes == []
+
+    # Non-canonical segment names and nested segments must NOT trigger a push.
+    (sess / "events.0.jsonl").write_bytes(b'{"a": 1}\n')
+    (sess / "events.01.jsonl").write_bytes(b'{"a": 1}\n')
+    (sess / "files").mkdir(exist_ok=True)
+    (sess / "files" / "events.1.jsonl").write_bytes(b'{"a": 1}\n')
+    code, out, err = _run(cfg, capsys)
+    assert code == 0, err
+    assert "no session changes detected" in out and pushes == []
+
+    # Adding canonical events.1.jsonl triggers an incremental push.
+    (sess / "events.1.jsonl").write_bytes(
+        (json.dumps({"type": "user.message", "data": {"content": "old " + _gh()}}) + "\n").encode()
+    )
+    code, out, err = _run(cfg, capsys)
+    assert code == 0, err
+    assert len(pushes) == 1
+    dest_seg1 = (_dest_session(base) / "events.1.jsonl").read_bytes()
+    assert _has_secret(dest_seg1) == (redact is None)
+
+    # Adding / updating usage-evidence.json triggers an incremental push.
+    (sess / "usage-evidence.json").write_bytes(_usage_evidence_payload(SID, input_tokens=5000))
+    code, out, err = _run(cfg, capsys)
+    assert code == 0, err
+    assert len(pushes) == 2
+    assert json.loads((_dest_session(base) / "usage-evidence.json").read_bytes())[
+        "records"
+    ][0]["values"]["input_tokens"] == 5000
+
+    # Forced full reconcile with unchanged inputs must not re-copy or re-derive.
+    copies.clear()
+    code, out, err = _run(cfg, capsys, full=True)
+    assert code == 0, err
+    assert copies == []
+
+
+@pytest.mark.parametrize("redact", [None, True])
+def test_essential_readback_analytics_and_digest_for_rotated_journal_and_usage_evidence(
+    tmp_path, capsys, redact,
+):
+    from agent_logger import journal_chain, sessions
+    from agent_logger.analytics import analyze_session
+    from agent_logger.segmenter.digest import build_session_digest
+
+    src = _rotated_essential_source(tmp_path)
+    # Second session whose accounting comes solely from usage-evidence.json.
+    sid_ev = "evidence-only-456"
+    sess_ev = src / "session-state" / sid_ev
+    sess_ev.mkdir(parents=True)
+    (sess_ev / "events.jsonl").write_bytes(
+        (
+            json.dumps(
+                {
+                    "type": "session.start",
+                    "timestamp": "2026-03-01T11:00:00Z",
+                    "data": {"sessionId": sid_ev, "startTime": "2026-03-01T11:00:00Z"},
+                }
+            )
+            + "\n"
+            + json.dumps(
+                {
+                    "type": "user.message",
+                    "timestamp": "2026-03-01T11:00:05Z",
+                    "data": {"content": "Check accounting"},
+                }
+            )
+            + "\n"
+        ).encode("utf-8")
+    )
+    (sess_ev / "workspace.yaml").write_bytes(f"id: {sid_ev}\ncwd: /repo\n".encode("utf-8"))
+    (sess_ev / "usage-evidence.json").write_bytes(
+        _usage_evidence_payload(sid_ev, input_tokens=9100)
+    )
+
+    cfg, base = _target(tmp_path, src, "local", redact=redact, files="essential")
+    code, _out, err = _run(cfg, capsys)
+    assert code == 0, err
+
+    dest_state = base / "machine" / "session-state"
+    dest_rotated = dest_state / SID
+    dest_ev = dest_state / sid_ev
+
+    # 1. Journal chain & open_events_stream reconstruct deduplicated rotated history.
+    ref_rot = sessions.SessionRef(SID, "live", dest_rotated, dest_state)
+    with sessions.open_events_stream(ref_rot) as stream:
+        assert stream is not None
+        events = [json.loads(line) for line in stream if line.strip()]
+    usage_ids = [ev["data"]["usage"]["apiCallId"] for ev in events if ev.get("type") == "session.usage_record"]
+    assert usage_ids == ["call-1", "call-2", "call-3"]
+    assert len(list(journal_chain.iter_session_history(dest_rotated))) == len(events)
+
+    # 2. Analytics reads all 3 rotated usage calls once (no checkpoint double-counting).
+    summary_rot = analyze_session(ref_rot)
+    assert summary_rot is not None
+    totals = summary_rot["usage"]["totals"]
+    assert totals["calls"] == 3
+    assert totals["input_tokens_total"] == 1200 + 2300 + 3400
+    assert totals["output_tokens"] == 150 + 250 + 350
+
+    # 3. Analytics reads usage-evidence.json fallback for evidence-only session.
+    ref_ev = sessions.SessionRef(sid_ev, "live", dest_ev, dest_state)
+    summary_ev = analyze_session(ref_ev)
+    assert summary_ev is not None
+    assert summary_ev["accounting_source"] == "usage-evidence"
+    ev_totals = summary_ev["usage"]["totals"]
+    assert ev_totals["calls"] == 2
+    assert ev_totals["input_tokens_total"] == 9100 * 2
+    assert ev_totals["output_tokens"] == 350 * 2
+
+    # 4. Digest build_session_digest reads turns across rotated segments and head.
+    digest_dir = tmp_path / f"digest-{redact}"
+    digest_result = build_session_digest(dest_rotated, digest_dir)
+    assert digest_result.turn_count == 3
+    digest_text = "\n".join(
+        path.read_text(encoding="utf-8") for path in sorted(digest_dir.glob("*.md"))
+    )
+    assert "First rotated turn" in digest_text
+    assert "Second rotated turn" in digest_text
+    assert "Head turn" in digest_text
+    if redact:
+        assert not _has_secret(digest_text)
+        assert MARKER in digest_text
