@@ -2002,9 +2002,7 @@ class SupervisorDaemon(BoundedReconciliation, SupervisorCycleReconciliation):
                 log.info("another supervisor daemon already holds %s; standing down",
                          supervisor_lease_scope(self.machine, self.env))
                 return 3
-        from .supervisor_source import (
-            _backoff_cap, _sleep_checking_retire, try_self_update, wait_or_handoff,
-        )
+        from .supervisor_source import _sleep_checking_retire, try_self_update, wait_or_handoff
         daemon_audit(self, "start", "singleton-acquired" if single_instance else "unguarded-run", outcome="ok")
         reconnect_streak = 0
         completed_cycles = 0
@@ -2099,6 +2097,7 @@ class SupervisorDaemon(BoundedReconciliation, SupervisorCycleReconciliation):
                             startup_indeterminate_streak += 1
                         log.warning("supervisor reconcile cycle is indeterminate")
                     else:
+                        startup_indeterminate_streak = 0
                         log.exception("supervisor reconcile cycle failed")
                         if _is_connection_error(exc) or _is_coordinator_demoted(exc):
                             reconnected = self._reconnect()
@@ -2110,8 +2109,8 @@ class SupervisorDaemon(BoundedReconciliation, SupervisorCycleReconciliation):
                     break
                 try:
                     interval = min(self.poll_interval, 5.0) if self.pool_publication_enabled else self.poll_interval
-                    if completed_cycles == 0 and startup_indeterminate_streak > 0:
-                        interval = _backoff_cap(startup_indeterminate_streak, interval)
+                    if completed_cycles == 0 and 0 < startup_indeterminate_streak <= 30:
+                        interval = min(interval, float(1 << (startup_indeterminate_streak - 1)))
                     if wait_or_handoff(self, interval, reconnected=reconnected, reconnect_attempt=reconnect_streak):
                         self.self_update_triggered = True
                         break

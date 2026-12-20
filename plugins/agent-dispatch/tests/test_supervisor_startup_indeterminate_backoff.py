@@ -199,3 +199,79 @@ def test_cold_start_declaration_timeout_harvests_on_cycle_two_without_30s_stall(
     assert failed == [1]
     assert completed == [2]
     assert cycle_sleeps[0] == 1.0
+
+
+def test_serve_resets_startup_indeterminate_streak_on_non_indeterminate_error(
+    tmp_path: Path,
+) -> None:
+    """A startup CompanionIndeterminate followed by non-connection errors must
+    reset the startup streak and restore the configured poll_interval."""
+    (tmp_path / "daemon-instances").mkdir(exist_ok=True)
+    cycle_sleeps: list[float] = []
+    current_sleep = [0.0]
+    cycles = [0]
+
+    class _MixedFailureClient(_StubClient):
+        def list_registrations(self, **_kwargs: Any) -> list[dict[str, Any]]:
+            cycles[0] += 1
+            if cycles[0] == 1:
+                raise CompanionIndeterminate("declaration discovery pending")
+            raise RuntimeError("persistent non-connection failure")
+
+    def on_cycle_start(_cycle_id: int, _started_at: float) -> None:
+        if current_sleep[0] > 0:
+            cycle_sleeps.append(current_sleep[0])
+            current_sleep[0] = 0.0
+        if cycles[0] >= 3:
+            raise KeyboardInterrupt()
+
+    def track_sleep(duration: float) -> None:
+        current_sleep[0] += duration
+
+    daemon = SupervisorDaemon(
+        _MixedFailureClient(),
+        "host",
+        launcher=_NoopLauncher(),
+        lock=_Lock(granted=True),
+        poll_interval=30.0,
+        sleep=track_sleep,
+    )
+    assert daemon.serve(once=False, on_cycle_start=on_cycle_start) == 0
+    assert cycle_sleeps == [1.0, 30.0, 30.0]
+
+
+def test_serve_startup_indeterminate_backoff_reaches_poll_interval_above_64s(
+    tmp_path: Path,
+) -> None:
+    """Startup indeterminate backoff must reach configured intervals > 64s (e.g. 120s)."""
+    (tmp_path / "daemon-instances").mkdir(exist_ok=True)
+    cycle_sleeps: list[float] = []
+    current_sleep = [0.0]
+    cycles = [0]
+
+    class _AlwaysIndeterminateClient(_StubClient):
+        def list_registrations(self, **_kwargs: Any) -> list[dict[str, Any]]:
+            cycles[0] += 1
+            raise CompanionIndeterminate("persistent discovery pending")
+
+    def on_cycle_start(_cycle_id: int, _started_at: float) -> None:
+        if current_sleep[0] > 0:
+            cycle_sleeps.append(current_sleep[0])
+            current_sleep[0] = 0.0
+        if cycles[0] >= 9:
+            raise KeyboardInterrupt()
+
+    def track_sleep(duration: float) -> None:
+        current_sleep[0] += duration
+
+    daemon = SupervisorDaemon(
+        _AlwaysIndeterminateClient(),
+        "host",
+        launcher=_NoopLauncher(),
+        lock=_Lock(granted=True),
+        poll_interval=120.0,
+        sleep=track_sleep,
+    )
+    assert daemon.serve(once=False, on_cycle_start=on_cycle_start) == 0
+    assert cycle_sleeps == [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 120.0, 120.0]
+
