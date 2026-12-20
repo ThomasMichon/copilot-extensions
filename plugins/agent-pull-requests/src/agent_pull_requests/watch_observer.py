@@ -188,7 +188,7 @@ class ReplayObserver:
         self.bindings = MappingProxyType(selected)
         identities = tuple(b.repository_identity for b in bindings if b.repository_identity is not None)
         filtered_inventory_revisions = {
-            b.account: cast(str, b.filter_revision)
+            b.account: b.filter_revision
             for b in bindings
             if b.repository_identity is not None and b.filter_revision is not None
         }
