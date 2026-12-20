@@ -17,10 +17,10 @@ from pathlib import Path
 
 import pytest
 
-try:
+if sys.version_info >= (3, 11):
     import tomllib
-except ModuleNotFoundError:  # Python 3.10
-    import tomli as tomllib  # type: ignore[no-redef,import-not-found,unused-ignore]
+else:
+    import tomli as tomllib
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -62,6 +62,25 @@ def test_vendored_lib_declares_source_cache_keys(pyproject: Path) -> None:
     assert not uncovered, f"{pyproject}: cache-keys miss tracked sources {uncovered}"
 
 
+def _plugin_pyprojects() -> list[Path]:
+    return sorted(REPO.glob("plugins/*/pyproject.toml")) + [REPO / "plugins/agent-index/server/pyproject.toml"]
+
+
+@pytest.mark.parametrize("pyproject", _plugin_pyprojects(), ids=lambda p: p.parent.relative_to(REPO).as_posix())
+def test_plugin_root_declares_source_and_data_cache_keys(pyproject: Path) -> None:
+    data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+    keys = [entry["file"] for entry in data["tool"]["uv"]["cache-keys"]]
+    assert "pyproject.toml" in keys
+    assert not any(key.startswith("src/**") or key.endswith("/*") for key in keys), keys
+    patterns = [_glob_regex(key) for key in keys]
+    data_files = [
+        name for names in data["tool"].get("setuptools", {}).get("data-files", {}).values() for name in names
+    ]
+    required = _tracked_sources(pyproject.parent) + data_files
+    uncovered = [path for path in required if not any(p.match(path) for p in patterns)]
+    assert not uncovered, f"{pyproject}: cache-keys miss {uncovered}"
+
+
 def _write_lib(root: Path, name: str, value: str, *, cache_keys: bool) -> None:
     package = root / name / "src" / name
     package.mkdir(parents=True)
@@ -87,11 +106,12 @@ def test_edit_without_version_bump_rebuilds_only_cache_keyed_lib(tmp_path: Path)
     _write_lib(tmp_path, "plainlib", "v1", cache_keys=False)
     root = tmp_path / "ckroot"
     root.mkdir()
-    (root / "ckroot.py").write_text("", encoding="utf-8")
+    (root / "ckroot.py").write_text('VALUE = "v1"\n', encoding="utf-8")
     (root / "pyproject.toml").write_text(
         '[build-system]\nrequires = ["setuptools>=61"]\nbuild-backend = "setuptools.build_meta"\n\n'
         '[project]\nname = "ckroot"\nversion = "0.1.0"\ndependencies = ["cklib", "plainlib"]\n\n'
         '[tool.setuptools]\npy-modules = ["ckroot"]\n\n'
+        '[tool.uv]\ncache-keys = [{ file = "pyproject.toml" }, { file = "*.py" }]\n\n'
         '[tool.uv.sources]\ncklib = { path = "../cklib" }\nplainlib = { path = "../plainlib" }\n',
         encoding="utf-8",
     )
@@ -105,24 +125,25 @@ def test_edit_without_version_bump_rebuilds_only_cache_keyed_lib(tmp_path: Path)
             env=env, capture_output=True, text=True, check=True,
         )
         values = subprocess.run(
-            [str(python), "-c", "import cklib, plainlib; print(cklib.VALUE, plainlib.VALUE)"],
+            [str(python), "-c", "import ckroot, cklib, plainlib; print(ckroot.VALUE, cklib.VALUE, plainlib.VALUE)"],
             capture_output=True, text=True, check=True,
         ).stdout.split()
         return result.stderr, " ".join(values)
 
     output, values = install("a")
-    assert "Built cklib" in output and values == "v1 v1"
+    assert "Built cklib" in output and values == "v1 v1 v1"
 
     output, values = install("b")
     assert "Built cklib" not in output, output
-    assert values == "v1 v1"
+    assert values == "v1 v1 v1"
 
+    (root / "ckroot.py").write_text('VALUE = "v2"\n', encoding="utf-8")
     for name in ("cklib", "plainlib"):
         (tmp_path / name / "src" / name / "__init__.py").write_text('VALUE = "v2"\n', encoding="utf-8")
 
     output, values = install("c")
-    assert "Built cklib" in output, output
-    assert values == "v2 v1"  # the control lib without cache-keys serves its stale wheel
+    assert "Built cklib" in output and "Built ckroot" in output, output
+    assert values == "v2 v2 v1"  # the control lib without cache-keys serves its stale wheel
 
     _, values = install("a")
-    assert values.split()[0] == "v2"
+    assert values.split()[:2] == ["v2", "v2"]

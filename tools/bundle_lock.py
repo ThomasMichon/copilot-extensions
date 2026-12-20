@@ -6,14 +6,14 @@ import argparse
 import json
 import re
 import sys
-try:
+if sys.version_info >= (3, 11):
     import tomllib
-except ModuleNotFoundError:  # Python 3.10
-    import tomli as tomllib  # type: ignore[no-redef,import-not-found,unused-ignore]
+else:
+    import tomli as tomllib
 from collections import deque
 from collections.abc import Collection
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 from packaging.markers import Environment, Marker
 from packaging.requirements import InvalidRequirement, Requirement
@@ -36,7 +36,8 @@ class InputError(ValueError):
 
 def _read(path: Path) -> dict[str, Any]:
     with path.open("rb") as stream:
-        return cast(dict[str, Any], tomllib.load(stream))
+        data: dict[str, Any] = tomllib.load(stream)
+    return data
 
 
 def _catalog(root: Path) -> dict[str, tuple[Path, dict[str, Any]]]:

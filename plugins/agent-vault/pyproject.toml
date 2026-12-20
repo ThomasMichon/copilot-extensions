@@ -3,6 +3,11 @@ requires = ["setuptools>=83.0.0"]
 build-backend = "setuptools.build_meta"
 
 [tool.uv]
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "readiness-isolation.json" },
+    { file = "src/agent_vault/**/*.py" },
+]
 exclude-newer = "7 days"
 
 [project]

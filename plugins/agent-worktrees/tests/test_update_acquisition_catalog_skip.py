@@ -197,7 +197,7 @@ def test_promoted_remap_refuses_skip(monkeypatch: pytest.MonkeyPatch, tmp_path: 
 
 def _peer_refresh(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, refreshed: bool,
-    pre_refreshed: dict[Path | None, bool],
+    pre_refreshed: dict[Path | None, bool], allow_version_skip: bool = True,
 ) -> tuple[list[Path | None], list[Path | None], dict[str, object]]:
     engine, peer = tmp_path / "engine", tmp_path / "peer"
     prepared: list[Path | None] = []
@@ -230,6 +230,7 @@ def _peer_refresh(
     assert update_runtime._update_registered_plugins_with_contexts(
         targets, {}, allow_project_fallback=False,
         pre_refreshed_contexts={engine: True} if pre_refreshed else {},
+        allow_version_skip=allow_version_skip,
     )
     return prepared, refreshes, catalogs
 
@@ -249,3 +250,86 @@ def test_engine_upfront_refresh_still_prepares_distinct_peer_context(
     # The engine context is reused; a distinct peer context is still prepared and refreshed.
     assert prepared == [tmp_path / "peer"] and refreshes == [tmp_path / "peer"]
     assert catalogs == {"agent-mcp": VERSIONS, "agent-vault": VERSIONS}
+
+
+def test_force_never_trusts_catalog_versions_for_peers(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _, _, catalogs = _peer_refresh(
+        monkeypatch, tmp_path, refreshed=True, pre_refreshed={tmp_path / "engine": True},
+        allow_version_skip=False,
+    )
+    assert catalogs == {"agent-mcp": None, "agent-vault": None}
+
+
+def _engine_upfront(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, force: bool, remap: bool,
+) -> dict[str, Any]:
+    import argparse
+
+    from agent_worktrees import update_cli, update_runtime_application
+
+    engine = tmp_path / "engine"
+    log: dict[str, Any] = {"prepared": [], "refreshed": []}
+
+    @contextmanager
+    def contexts(raw: object, *, fallback_resolver: object) -> Iterator[dict[Path | None, Path | None]]:
+        yield {engine: tmp_path / "promoted"} if remap else {}
+
+    def refresh(marketplace: str, *, cwd: Path | None = None) -> bool:
+        log["refreshed"].append(cwd)
+        return True
+
+    def update_registered(
+        targets: object, *, allow_project_fallback: bool = True,
+        pre_refreshed_contexts: dict[Path | None, bool] | None = None, allow_version_skip: bool = True,
+    ) -> bool:
+        log["pre_refreshed"], log["allow_version_skip"] = pre_refreshed_contexts, allow_version_skip
+        return True
+
+    def acquire(
+        name: str, marketplace: str, copilot: str, *, cwd: Path | None = None, engine: bool = False,
+        catalog_versions: dict[str, str] | None = None,
+    ) -> str:
+        log["catalog_versions"] = catalog_versions
+        return "OK"
+
+    active = update_runtime._PluginActivation.ACTIVE
+    helpers: dict[str, Any] = {
+        "_registered_plugin_targets": lambda: {
+            "agent-mcp": update_runtime._RegisteredPluginTarget(context=engine, activation=active),
+        },
+        "_update_registered_plugins": update_registered,
+        "_refresh_marketplace": refresh,
+        "_project_update_context": lambda: None,
+    }
+    monkeypatch.setattr(update_cli, "_core_helper", lambda name, local: helpers.get(name, local))
+    monkeypatch.setattr(update_cli, "_resolve_copilot", lambda: "copilot")
+    monkeypatch.setattr(update_runtime_application, "uses_decoupled_applications", lambda sources: False)
+    monkeypatch.setattr(_auth, "_marketplace_context", lambda: engine)
+    monkeypatch.setattr(_auth, "prepare_marketplace", lambda context, required: log["prepared"].append(context))
+    monkeypatch.setattr(promoted_footprint_overlay, "promoted_acquisition_contexts", contexts)
+    monkeypatch.setattr(update_acquisition, "acquire", acquire)
+    monkeypatch.setattr(update_acquisition, "read_refreshed_catalog_versions", lambda marketplace, cwd: VERSIONS)
+
+    assert update_cli._update_in_plugin_steps(argparse.Namespace(phase="payloads", plugin=None, force=force)) == 0
+    return log
+
+
+def test_engine_upfront_refresh_skips_on_a_proven_catalog(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    log = _engine_upfront(monkeypatch, tmp_path, force=False, remap=False)
+    assert log["refreshed"] == [tmp_path / "engine"] and log["catalog_versions"] == VERSIONS
+    assert log["pre_refreshed"] == {tmp_path / "engine": True} and log["allow_version_skip"] is True
+
+
+def test_engine_upfront_refresh_uses_the_promoted_context_and_refuses_skip(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    log = _engine_upfront(monkeypatch, tmp_path, force=False, remap=True)
+    promoted = tmp_path / "promoted"
+    # A promoted local footprint is refreshed in place, never via the remote engine context.
+    assert log["prepared"] == [promoted] and log["refreshed"] == [promoted]
+    assert log["catalog_versions"] is None and log["pre_refreshed"] == {promoted: True}
+
+
+def test_force_bypasses_engine_and_peer_version_skip(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    log = _engine_upfront(monkeypatch, tmp_path, force=True, remap=False)
+    assert log["catalog_versions"] is None and log["allow_version_skip"] is False

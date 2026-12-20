@@ -216,6 +216,9 @@ def read_refreshed_catalog_versions(
         declared: list[object] = []
 
         def declare(path: Path, *, jsonc: bool) -> bool:
+            # Strict parsing on purpose: the fail-safe read_repo_settings (which swallows
+            # corrupt JSON and drops explicit null) and the parent-environment
+            # update_auth_sources.settings() cannot prove the child's catalog authority.
             # An explicitly present entry (even null) is a declaration to validate.
             if not path.exists():
                 return True

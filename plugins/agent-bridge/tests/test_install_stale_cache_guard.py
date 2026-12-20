@@ -15,14 +15,15 @@ These are static-text guards, checked at both call sites in each installer
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import pytest
 
-try:
+if sys.version_info >= (3, 11):
     import tomllib
-except ModuleNotFoundError:  # Python 3.10
-    import tomli as tomllib  # type: ignore[no-redef,import-not-found,unused-ignore]
+else:
+    import tomli as tomllib
 
 _PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 _INSTALL_SH = (_PLUGIN_ROOT / "scripts" / "install.sh").read_text(encoding="utf-8")
@@ -31,6 +32,13 @@ _INSTALL_PS1 = (_PLUGIN_ROOT / "scripts" / "install.ps1").read_text(encoding="ut
 _SOURCES = tomllib.loads((_PLUGIN_ROOT / "pyproject.toml").read_text(encoding="utf-8"))["tool"]["uv"][
     "sources"
 ]
+
+
+@pytest.mark.guard
+def test_plugin_root_declares_its_own_cache_keys() -> None:
+    project = tomllib.loads((_PLUGIN_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    keys = {entry["file"] for entry in project["tool"]["uv"]["cache-keys"]}
+    assert {"pyproject.toml", "readiness-isolation.json", "src/agent_bridge/**/*.py"} <= keys
 
 
 @pytest.mark.guard

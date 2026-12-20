@@ -174,10 +174,10 @@ import shutil
 import subprocess
 import sys
 import sysconfig
-try:
+if sys.version_info >= (3, 11):
     import tomllib
-except ModuleNotFoundError:  # Python 3.10
-    import tomli as tomllib  # type: ignore[no-redef,import-not-found,unused-ignore]
+else:
+    import tomli as tomllib
 import venv
 import zipfile
 from datetime import datetime, timedelta, timezone
@@ -1795,10 +1795,10 @@ _VENDORED_LIB_DIRS = sorted(_vendored_path_dependencies().values())
 def test_installers_resolve_every_vendored_lib_in_one_transaction() -> None:
     """uv resolves the helper closure through [tool.uv.sources] in one call;
     each vendored lib's [tool.uv] cache-keys rebuild it on source change."""
-    try:
+    if sys.version_info >= (3, 11):
         import tomllib
-    except ModuleNotFoundError:  # Python 3.10
-        import tomli as tomllib  # type: ignore[no-redef,import-not-found,unused-ignore]
+    else:
+        import tomli as tomllib
 
     sh = _INSTALL_SH.read_text(encoding="utf-8")
     ps1 = _INSTALL_PS1.read_text(encoding="utf-8")

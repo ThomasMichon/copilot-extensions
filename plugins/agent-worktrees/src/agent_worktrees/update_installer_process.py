@@ -64,9 +64,19 @@ def _run_human_installer(argv: Any, *, label: str, receipt_owned: bool = False,
                          capture_log: list[str] | None = None, **kwargs: Any) -> Any:
     """Adapt only known-human installer streams, never a parsed JSON command."""
     run = installer_run.run_installer if receipt_owned else subprocess.run
-    if capture_log is not None and receipt_owned and output.current_operation() is None:
-        # Concurrent plain-console installers buffer their lines for ordered replay.
-        kwargs["log"] = capture_log.append
+    buffered = capture_log is not None and receipt_owned
+    line_buffer: Any = None
+    if capture_log is not None and receipt_owned:
+        # Concurrent installers buffer their lines; the caller replays them in plan
+        # order (inside any active human operation), never interleaved. A credential
+        # prefix stays joined with its continuation line so replay redacts both.
+        try:
+            from update_telemetry.human import HumanLineBuffer
+        except ImportError:  # pragma: no cover - a runtime built before the library existed
+            kwargs["log"] = capture_log.append
+        else:
+            line_buffer = HumanLineBuffer(capture_log.append)
+            kwargs["log"] = line_buffer.feed
 
     def complete(human: Any, result: Any) -> None:
         if human is not None:
@@ -74,43 +84,49 @@ def _run_human_installer(argv: Any, *, label: str, receipt_owned: bool = False,
             succeeded = status == "OK" if receipt_owned else result.returncode == 0
             human.complete("done" if succeeded else "failed", status)
 
-    with output.human_operation(
-        label, enabled=output.current_operation() is not None,
-    ) as human:
-        target = powershell_file_target(argv)
-        if human is not None:
-            # Admission changes only this child's process environment, never
-            # its host/options/target invocation or the parent environment.
-            environment = dict(kwargs.get("env", os.environ))
-            environment.pop(HUMAN_UTF8_ENV, None)
-            kwargs["env"] = environment
-            host = Path(str(argv[0])).name.lower() if argv else ""
-            captured_powershell = (
-                os.name == "nt" and target is not None
-                and powershell_human_utf8_supported(target)
-            )
-            captured_posix = (
-                os.name != "nt" and host in {"bash", "sh"} and len(argv) > 1
-                and Path(str(argv[1])).suffix == ".sh"
-            )
-            if not (captured_powershell or captured_posix):
-                human.progress(
-                    "native UTF-8 output contract unavailable; retaining inherited installer streams",
-                    state="warning",
+    try:
+        with output.human_operation(
+            label, enabled=output.current_operation() is not None and "log" not in kwargs,
+        ) as human:
+            target = powershell_file_target(argv)
+            captured_powershell = False
+            if human is not None or buffered:
+                # Admission changes only this child's process environment, never
+                # its host/options/target invocation or the parent environment.
+                environment = dict(kwargs.get("env", os.environ))
+                environment.pop(HUMAN_UTF8_ENV, None)
+                kwargs["env"] = environment
+                captured_powershell = (
+                    os.name == "nt" and target is not None
+                    and powershell_human_utf8_supported(target)
                 )
+                if captured_powershell:
+                    environment[HUMAN_UTF8_ENV] = "1"
+            if human is not None:
+                host = Path(str(argv[0])).name.lower() if argv else ""
+                captured_posix = (
+                    os.name != "nt" and host in {"bash", "sh"} and len(argv) > 1
+                    and Path(str(argv[1])).suffix == ".sh"
+                )
+                if not (captured_powershell or captured_posix):
+                    human.progress(
+                        "native UTF-8 output contract unavailable; retaining inherited installer streams",
+                        state="warning",
+                    )
+                    result = run(argv, **kwargs)
+                    complete(human, result)
+                    return result
+            with output.native_output() as fd:
+                if fd is not None:
+                    if receipt_owned and "log" not in kwargs:
+                        kwargs["output_fd"] = fd
+                    elif not receipt_owned:
+                        kwargs.update(stdout=fd, stderr=fd)
+                    if os.name == "nt" and not receipt_owned:
+                        kwargs.setdefault("creationflags", no_window_flags())
                 result = run(argv, **kwargs)
-                complete(human, result)
-                return result
-            if captured_powershell:
-                environment[HUMAN_UTF8_ENV] = "1"
-        with output.native_output() as fd:
-            if fd is not None:
-                if receipt_owned and "log" not in kwargs:
-                    kwargs["output_fd"] = fd
-                elif not receipt_owned:
-                    kwargs.update(stdout=fd, stderr=fd)
-                if os.name == "nt" and not receipt_owned:
-                    kwargs.setdefault("creationflags", no_window_flags())
-            result = run(argv, **kwargs)
-        complete(human, result)
-        return result
+            complete(human, result)
+            return result
+    finally:
+        if line_buffer is not None:
+            line_buffer.flush()

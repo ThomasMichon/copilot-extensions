@@ -198,6 +198,7 @@ def _update_registered_plugins(
     *,
     allow_project_fallback: bool = True,
     pre_refreshed_contexts: Mapping[Path | None, bool] | None = None,
+    allow_version_skip: bool = True,
 ) -> bool:
     """Acquire required payloads first; stop before advisory work on failure."""
     targets = dict(
@@ -218,6 +219,7 @@ def _update_registered_plugins(
         return _update_registered_plugins_with_contexts(
             targets, effective_contexts, allow_project_fallback=allow_project_fallback,
             pre_refreshed_contexts=pre_refreshed_contexts or {},
+            allow_version_skip=allow_version_skip,
         )
 
 
@@ -227,6 +229,7 @@ def _update_registered_plugins_with_contexts(
     *,
     allow_project_fallback: bool,
     pre_refreshed_contexts: Mapping[Path | None, bool] | None = None,
+    allow_version_skip: bool = True,
 ) -> bool:
     from . import reconcile, update_acquisition
 
@@ -310,7 +313,8 @@ def _update_registered_plugins_with_contexts(
 
     results: list[tuple[str, str, _RegisteredPluginTarget]] = []
     payloads_ok = True
-    accepts_catalog = _accepts_keyword(update_one_plugin_payload, "catalog_versions")
+    # --force repairs payloads, so it never trusts a catalog version match.
+    accepts_catalog = allow_version_skip and _accepts_keyword(update_one_plugin_payload, "catalog_versions")
     catalogs: dict[Path | None, Mapping[str, str] | None] = {}
     for name in sorted(targets, key=lambda name: (not targets[name].required, name)):
         target = targets[name]
@@ -522,9 +526,9 @@ def _module_names(plugin_dir: Path) -> set[str]:
     return out
 
 
-# Leaf runtimes own no service, scheduled task or zero-downtime cutover, so a
-# few may install side by side; everything else runs in the strict serial tail.
-_PARALLEL_LEAF_ALLOWLIST = frozenset({"agent-containers", "agent-machines"})
+# A runtime that owns no service, scheduled task or zero-downtime cutover may
+# declare ``parallelLeafReconcile`` and install beside other such leaves;
+# everything else runs in the strict serial tail.
 _DEFAULT_MAX_PARALLEL_LEAF_WORKERS = 3
 
 
@@ -538,13 +542,14 @@ def _max_parallel_leaf_workers() -> int:
 
 def _is_parallel_leaf_step(step: update_runtime_plan.RuntimeUpdateStep) -> bool:
     """Whether a pending step may run beside other leaves; fail closed."""
-    if step.status or step.name not in _PARALLEL_LEAF_ALLOWLIST:
+    if step.status:
         return False
     try:
         manifest = json.loads((step.artifact / "plugin.json").read_text(encoding="utf-8"))
         scripts = step.artifact / "scripts"
         return (
-            isinstance(manifest, dict) and not manifest.get("zeroDowntimeUpdate")
+            isinstance(manifest, dict) and manifest.get("parallelLeafReconcile") is True
+            and not manifest.get("zeroDowntimeUpdate")
             and not (scripts / "service.yaml").exists()
             and not (scripts / "windows-scheduled-task.ps1").exists()
         )

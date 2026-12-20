@@ -120,9 +120,9 @@ def add_parsers(sub: Any) -> None:
     p.add_argument(
         "--force",
         action="store_true",
-        help="Re-deploy every runtime installer even when the "
-        "deployed version already matches the payload "
-        "(default: skip already-current runtimes for speed)",
+        help="Re-run every plugin payload update and re-deploy every runtime "
+        "installer even when the payload and deployed versions already match "
+        "(default: skip already-current payloads and runtimes for speed)",
     )
     p.add_argument(
         "--no-manager",
@@ -331,6 +331,10 @@ def _update_in_plugin_steps(args: argparse.Namespace) -> int:
         peer_options: dict[str, Any] = (
             {"allow_project_fallback": False} if phase == "payloads" and selected else {}
         )
+        # --force repairs payloads: never skip an update on a catalog version match.
+        force = bool(getattr(args, "force", False))
+        if force and update_runtime._accepts_keyword(update_registered, "allow_version_skip"):
+            peer_options["allow_version_skip"] = False
         if not selected or "agent-worktrees" in selected:
             output.info(f"Updating plugin: {plugin_ref}")
             engine_context = _auth._marketplace_context()
@@ -338,18 +342,28 @@ def _update_in_plugin_steps(args: argparse.Namespace) -> int:
             if (phase is None or peers) and update_runtime._accepts_keyword(
                 update_registered, "pre_refreshed_contexts",
             ):
-                # Refresh the engine context once, up front: an unchanged engine
-                # payload may then skip its update, and the peer step reuses
-                # this refresh instead of repeating it.
-                from . import reconcile
+                # Refresh the engine context once, up front, under the same
+                # promoted-footprint isolation acquisition uses: an unchanged
+                # engine payload may then skip its update, and the peer step
+                # reuses this refresh instead of repeating it.
+                from . import promoted_footprint_overlay, reconcile
 
-                _auth.prepare_marketplace(engine_context, required=True)
-                engine_refreshed = _core_helper("_refresh_marketplace", _refresh_marketplace)(
-                    reconcile.MARKETPLACE, cwd=engine_context,
-                )
-                peer_options["pre_refreshed_contexts"] = {engine_context: engine_refreshed}
-                if engine_refreshed and update_runtime._accepts_keyword(
-                    update_acquisition.acquire, "catalog_versions",
+                with promoted_footprint_overlay.promoted_acquisition_contexts(
+                    [engine_context],
+                    fallback_resolver=_core_helper(
+                        "_project_update_context", update_runtime._project_update_context,
+                    ),
+                ) as effective_contexts:
+                    effective_context = effective_contexts.get(engine_context, engine_context)
+                    _auth.prepare_marketplace(effective_context, required=True)
+                    _events.enter("payload_refresh")
+                    engine_refreshed = _core_helper("_refresh_marketplace", _refresh_marketplace)(
+                        reconcile.MARKETPLACE, cwd=effective_context,
+                    )
+                peer_options["pre_refreshed_contexts"] = {effective_context: engine_refreshed}
+                if (
+                    not force and engine_refreshed and effective_context == engine_context
+                    and update_runtime._accepts_keyword(update_acquisition.acquire, "catalog_versions")
                 ):
                     engine_catalog = update_acquisition.read_refreshed_catalog_versions(
                         reconcile.MARKETPLACE, cwd=engine_context,
