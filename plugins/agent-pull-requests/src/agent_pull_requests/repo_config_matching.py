@@ -147,15 +147,17 @@ def merge_pr_section(
 
 
 def _layer_endpoint(
-    pr_dict: dict[str, Any],
+    layer_obj: dict[str, Any],
     layer_r_proto: str | None,
     layer_r_api: str,
     *,
+    repo_explicit_proto: str | None,
+    repo_explicit_api: str,
     normalize_protocol: Callable[[object], Any],
     validate_api_base: Callable[[str], str],
 ) -> tuple[str | None, str]:
-    proto = normalize_protocol(pr_dict.get("provider")) or layer_r_proto
-    raw_api = str(pr_dict.get("api_base") or "").strip() or layer_r_api
+    proto = normalize_protocol(layer_obj.get("provider")) or repo_explicit_proto or layer_r_proto
+    raw_api = str(layer_obj.get("api_base") or "").strip() or repo_explicit_api or layer_r_api
     try:
         api = _effective_endpoint(proto, raw_api, validate_api_base)
     except ValueError:
@@ -234,13 +236,16 @@ def layer_pr_sections(
         if merged_pr.get("token_command") or merged_pr.get("token_env"):
             cred_proto, cred_api = g_proto, g_api
 
+    repo_explicit_proto: str | None = None
+    repo_explicit_api = ""
+
     def _apply_layer(
         layer_obj: object,
         next_source: str,
         layer_r_proto: str | None,
         layer_r_api: str,
     ) -> None:
-        nonlocal merged_pr, source, cred_proto, cred_api
+        nonlocal merged_pr, source, cred_proto, cred_api, repo_explicit_proto, repo_explicit_api
         if not isinstance(layer_obj, dict):
             return
         has_existing_creds = bool(merged_pr.get("token_command") or merged_pr.get("token_env"))
@@ -259,15 +264,43 @@ def layer_pr_sections(
             overlay_default_api=layer_r_api,
         )
         source = next_source
+        if "provider" in layer_obj and layer_obj["provider"] is not None:
+            repo_explicit_proto = rc.normalize_protocol(layer_obj["provider"])
+        if "api_base" in layer_obj and layer_obj["api_base"] is not None:
+            repo_explicit_api = str(layer_obj["api_base"]).strip()
         if layer_obj.get("token_command") or layer_obj.get("token_env"):
             cred_proto, cred_api = _layer_endpoint(
-                merged_pr,
+                layer_obj,
                 layer_r_proto,
                 layer_r_api,
+                repo_explicit_proto=repo_explicit_proto,
+                repo_explicit_api=repo_explicit_api,
                 normalize_protocol=rc.normalize_protocol,
                 validate_api_base=rc._validate_api_base,
             )
         elif not (merged_pr.get("token_command") or merged_pr.get("token_env")):
+            cred_proto, cred_api = None, ""
+
+    def _clear_creds_if_endpoint_shifted() -> None:
+        nonlocal cred_proto, cred_api
+        if not (merged_pr.get("token_command") or merged_pr.get("token_env")):
+            return
+        final_proto = rc.normalize_protocol(merged_pr.get("provider")) or inferred_proto or cred_proto
+        explicit_merged_api = str(merged_pr.get("api_base") or "").strip()
+        final_api_raw = explicit_merged_api or inferred_api
+        try:
+            final_api = _effective_endpoint(final_proto, final_api_raw, rc._validate_api_base)
+        except ValueError:
+            final_api = ""
+        proto_shifted = (
+            cred_proto is not None and final_proto is not None and cred_proto != final_proto
+        )
+        api_shifted = (bool(cred_api) or bool(final_api)) and not api_bases_match(
+            final_proto or cred_proto, cred_api, final_api,
+        )
+        if proto_shifted or api_shifted:
+            merged_pr.pop("token_command", None)
+            merged_pr.pop("token_env", None)
             cred_proto, cred_api = None, ""
 
     reg_remote = matched.registry_remote
@@ -290,28 +323,11 @@ def layer_pr_sections(
     ):
         _apply_layer(layer_obj, next_source, lr_proto, lr_api)
 
-    # Clear lower-layer credentials if a higher remote/anchor override changed the effective endpoint
-    # (even when the overriding repos.<name> block defines only ``remote``/``anchor`` and no ``pr``).
-    if merged_pr.get("token_command") or merged_pr.get("token_env"):
-        final_proto = rc.normalize_protocol(merged_pr.get("provider")) or inferred_proto or cred_proto
-        explicit_merged_api = str(merged_pr.get("api_base") or "").strip()
-        final_api_raw = explicit_merged_api or inferred_api
-        try:
-            final_api = _effective_endpoint(final_proto, final_api_raw, rc._validate_api_base)
-        except ValueError:
-            final_api = ""
-        proto_shifted = (
-            cred_proto is not None and final_proto is not None and cred_proto != final_proto
-        )
-        api_shifted = (bool(cred_api) or bool(final_api)) and not api_bases_match(
-            final_proto or cred_proto, cred_api, final_api,
-        )
-        if proto_shifted or api_shifted:
-            merged_pr.pop("token_command", None)
-            merged_pr.pop("token_env", None)
-            cred_proto, cred_api = None, ""
-
+    # Clear lower-layer credentials if a higher remote/anchor or endpoint override changed the effective
+    # endpoint (including when global pr.api_base was inherited or repos.<name> defines only remote/anchor).
+    _clear_creds_if_endpoint_shifted()
     _apply_layer(machine_repo.get("pr"), "project", inferred_proto, inferred_api)
+    _clear_creds_if_endpoint_shifted()
 
     if source == "inferred" and matched.project and (inferred_proto is not None or bool(inferred_api)):
         source = "registry"

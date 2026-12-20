@@ -2277,4 +2277,37 @@ def test_github_to_ghe_isolation_project_anchor_dedup_and_cleared_api_base_match
     assert cfg_kept.source == "related"
     assert cfg_kept.reviewer == "kept-cp-bot"
 
+    # 29. Inherited global pr.api_base=org-new must NOT rebind a registry org-old token_env across orgs.
+    (wt_home / "config.yaml").write_text(
+        yaml.safe_dump({
+            "pr": {
+                "provider": "azure-devops",
+                "api_base": "https://dev.azure.com/org-new",
+            },
+        }),
+        encoding="utf-8",
+    )
+    (wt_home / "repos.yaml").write_text(
+        yaml.safe_dump({
+            "repos": {
+                "global-rebind": {
+                    "remote": "https://dev.azure.com/org-old/RebindProj/_git/rebind-app",
+                    "pr": {"token_env": "OLD_ORG_PAT"},
+                },
+            },
+        }),
+        encoding="utf-8",
+    )
+    (home / ".global-rebind").mkdir(exist_ok=True)
+    (home / ".global-rebind" / "config.yaml").write_text(
+        yaml.safe_dump({"pr": {"api_base": "https://dev.azure.com/org-new"}}),
+        encoding="utf-8",
+    )
+    cfg_rebind = resolve_repo_config(
+        "RebindProj/rebind-app", project="global-rebind", cwd=empty_cwd, home=home, worktrees_home=wt_home,
+    )
+    assert cfg_rebind.api_base == "https://dev.azure.com/org-new"
+    assert cfg_rebind.token_env == ""
+    assert cfg_rebind.token_command == ""
+
 
