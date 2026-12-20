@@ -19,12 +19,19 @@ from .queue_common import CompletionOutcome, Task
 from .queue_records import Status, TaskError
 from .queue_relevance_binding import capture_target, closeout_detail
 from .queue_relevance_registration import (
-    RelevanceAdmission, RelevanceRegistration, registration_revision, resolve_registration,
+    RelevanceAdmission, RelevanceRegistration, emitter_candidate_scope,
+    registration_revision, resolve_registration,
 )
 
 if TYPE_CHECKING:
     from .queue import TaskQueue
     from .queue_common import WakeOperation
+
+
+_RELEVANCE_CANDIDATE_FILTER = (
+    "kind='finite' AND hold_reason IS NULL "
+    "AND status NOT IN ('completed','abandoned','dead_letter')"
+)
 
 
 @dataclass(frozen=True)
@@ -129,6 +136,11 @@ class QueueRelevanceMixin:
 
     @staticmethod
     def _migrate_task_relevance(conn: sqlite3.Connection) -> None:
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_relevance_emitter_candidates "
+            "ON tasks(repo,source,origin_ref,evaluator_ref,id) "
+            f"WHERE {_RELEVANCE_CANDIDATE_FILTER}"
+        )
         for name, table, columns in (
             ("idx_task_events_task", "task_events", "task_id, id"),
             ("idx_acquisition_receipts_task", "acquisition_receipts", "task_id"),
@@ -179,6 +191,26 @@ class QueueRelevanceMixin:
             authority_guard=authority_guard,
         )
 
+    def relevance_candidate_ids(
+        self, *, registration: RelevanceRegistration, after: str, limit: int,
+        disabled_ids: frozenset[str], registration_admission: RelevanceAdmission,
+    ) -> list[str]:
+        """Page the active source lane independently of producer receipt retention."""
+        if type(limit) is not int or not 1 <= limit <= 100:
+            raise TaskError("relevance candidate limit must be from 1 to 100")
+        with self._connect() as conn:
+            conn.execute("BEGIN")
+            scope = emitter_candidate_scope(
+                conn, registration, disabled_ids=disabled_ids, admission=registration_admission,
+            )
+            rows = conn.execute(
+                "SELECT id FROM tasks WHERE repo=? AND source=? AND origin_ref=? "
+                "AND evaluator_ref IS ? AND id>? "
+                f"AND {_RELEVANCE_CANDIDATE_FILTER} ORDER BY id LIMIT ?",  # noqa: S608
+                (*scope, after, limit),
+            )
+            return [str(row["id"]) for row in rows]
+
     def relevance_snapshot(
         self, task_id: str, *, registration: RelevanceRegistration | None = None,
         disabled_ids: frozenset[str] = frozenset(),
@@ -203,6 +235,7 @@ class QueueRelevanceMixin:
                 "revision": _revision(conn, task_id), "status": task.status,
                 "custody": _custody(conn, task),
                 "closeout": closeout_detail(closeout),
+                "held": task.hold_reason is not None,
                 **({"dedup_key": task.dedup_key} if task.dedup_key else {}),
                 **({"payload_inline": task.payload_inline} if task.payload_inline else {}),
                 **({
