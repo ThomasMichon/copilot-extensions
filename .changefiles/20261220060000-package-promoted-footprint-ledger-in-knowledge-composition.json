@@ -1,0 +1,13 @@
+{
+  "comment": "Extract zero-dependency promoted_footprint_ledger reader and package it in worktree-manager knowledge_composition assets",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    },
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}
