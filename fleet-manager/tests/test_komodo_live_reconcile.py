@@ -759,7 +759,7 @@ def test_reconcile_invalidates_legacy_etag_and_ranks_across_pages(tmp_path: Path
     def multi_page_get(url: str, etag: str | None) -> tuple[int, bytes, str | None]:
         seen_etags.append(etag)
         if url == DEFAULT_RELEASES_URL:
-            # Full page 1 (20 entries) with older lexicographically-higher fe... release.
+            # Full page 1 (20 suite-oci-* entries overflowing onto page 2) with older fe... tag first.
             page1: list[dict[str, Any]] = [
                 {
                     "id": 100,
@@ -771,7 +771,16 @@ def test_reconcile_invalidates_legacy_etag_and_ranks_across_pages(tmp_path: Path
                         {"name": "suite-release.lock.json", "browser_download_url": "https://example.invalid/old-lock.json"},
                     ],
                 }
-            ] + [{"id": i, "tag_name": f"other-{i}", "draft": False, "assets": []} for i in range(19)]
+            ] + [
+                {
+                    "id": 50 + i,
+                    "tag_name": f"suite-oci-v2026.12.19-{i:010x}",
+                    "published_at": "2026-12-19T10:00:00Z",
+                    "draft": False,
+                    "assets": [],
+                }
+                for i in range(19)
+            ]
             return 200, json.dumps(page1).encode("utf-8"), '"page1-etag"'
         if "page=2" in url:
             # Page 2 holds the newer published_at release pushed down by tag sort.

@@ -625,6 +625,17 @@ def _releases_per_page(releases_url: str) -> int | None:
     return None
 
 
+def _page_may_overflow_prefix(releases_obj: list[Any], *, tag_prefix: str) -> bool:
+    """True when the last entry on a full page also matches ``tag_prefix`` (same-prefix overflow)."""
+    if not releases_obj:
+        return False
+    last = releases_obj[-1]
+    if not isinstance(last, dict):
+        return False
+    tag = last.get("tag_name")
+    return isinstance(tag, str) and tag.startswith(tag_prefix)
+
+
 def _fetch_verified_release(
     *,
     releases_url: str,
@@ -652,12 +663,10 @@ def _fetch_verified_release(
     while (
         page < max_pages
         and len(releases_obj) > 0
+        and (per_page is None or len(releases_obj) >= per_page)
         and (
-            (per_page is not None and len(releases_obj) >= per_page)
-            or (
-                per_page is None
-                and select_latest_suite_release(all_releases, tag_prefix=tag_prefix) is None
-            )
+            select_latest_suite_release(all_releases, tag_prefix=tag_prefix) is None
+            or _page_may_overflow_prefix(releases_obj, tag_prefix=tag_prefix)
         )
     ):
         page += 1
