@@ -2152,4 +2152,129 @@ def test_github_to_ghe_isolation_project_anchor_dedup_and_cleared_api_base_match
             worktrees_home=wt_home,
         )
 
+    # 28. Knowledge related.yaml explicit `pr` overrides replace lower control-plane `pr` blocks wholesale
+    #     (both partial overrides and explicit empty `pr: {}` clearing inherited defaults).
+    cp_root = tmp_path / "cp-overlay-root"
+    cp_root.mkdir()
+    subprocess.run([git_bin, "init", "-b", "main"], cwd=cp_root, check=True, capture_output=True)  # noqa: S603
+    subprocess.run(  # noqa: S603
+        [git_bin, "remote", "add", "origin", "https://github.com/org/cp-overlay.git"],
+        cwd=cp_root, check=True, capture_output=True,
+    )
+    (cp_root / ".agent-worktrees").mkdir()
+    (cp_root / ".agent-worktrees" / "related.yaml").write_text(
+        yaml.safe_dump({
+            "related": {
+                "clear-me": {
+                    "pr": {
+                        "provider": "azure-devops",
+                        "repository": "OverlayProj/clear-me",
+                        "api_base": "https://dev.azure.com/contoso",
+                        "review_blocking": True,
+                    },
+                },
+                "replace-me": {
+                    "pr": {
+                        "provider": "azure-devops",
+                        "repository": "OverlayProj/replace-me",
+                        "api_base": "https://dev.azure.com/contoso",
+                        "review_blocking": True,
+                        "reviewer": "old-cp-bot",
+                    },
+                },
+                "keep-me": {
+                    "pr": {
+                        "provider": "azure-devops",
+                        "repository": "OverlayProj/keep-me",
+                        "api_base": "https://dev.azure.com/contoso",
+                        "reviewer": "kept-cp-bot",
+                    },
+                },
+            },
+        }),
+        encoding="utf-8",
+    )
+    know_overlay = tmp_path / "know-overlay-root"
+    (know_overlay / ".agent-worktrees").mkdir(parents=True)
+    (know_overlay / ".agent-worktrees" / "related.yaml").write_text(
+        yaml.safe_dump({
+            "related": {
+                "clear-me": {"pr": {}},
+                "replace-me": {
+                    "pr": {
+                        "provider": "azure-devops",
+                        "repository": "OverlayProj/replace-me",
+                        "api_base": "https://dev.azure.com/new-org",
+                    },
+                },
+                "keep-me": {"role": "consumer"},
+            },
+        }),
+        encoding="utf-8",
+    )
+    (wt_home / "config.yaml").write_text("{}\n", encoding="utf-8")
+    (wt_home / "repos.yaml").write_text(
+        yaml.safe_dump({
+            "repos": {
+                "cp-overlay": {"remote": "https://github.com/org/cp-overlay.git", "anchor": str(cp_root)},
+                "know-overlay": {"remote": "https://github.com/org/know-overlay.git", "anchor": str(know_overlay)},
+            },
+        }),
+        encoding="utf-8",
+    )
+    (home / ".cp-overlay").mkdir(exist_ok=True)
+    (home / ".cp-overlay" / "config.yaml").write_text(
+        yaml.safe_dump({"knowledge_repo": "know-overlay"}),
+        encoding="utf-8",
+    )
+    # Explicit `pr: {}` clears the inherited control-plane binding completely.
+    cfg_cleared = resolve_repo_config(
+        "OverlayProj/clear-me",
+        protocol="azure-devops",
+        api_base="https://dev.azure.com/contoso",
+        cwd=cp_root,
+        home=home,
+        worktrees_home=wt_home,
+    )
+    assert cfg_cleared.project == ""
+    assert cfg_cleared.source == "inferred"
+    assert cfg_cleared.review_blocking is False
+
+    # Partial knowledge `pr` replaces lower block wholesale (does not inherit old reviewer/review_blocking or old org).
+    cfg_replaced = resolve_repo_config(
+        "OverlayProj/replace-me",
+        protocol="azure-devops",
+        api_base="https://dev.azure.com/new-org",
+        cwd=cp_root,
+        home=home,
+        worktrees_home=wt_home,
+    )
+    assert cfg_replaced.project == "replace-me"
+    assert cfg_replaced.source == "related"
+    assert cfg_replaced.reviewer == ""
+    assert cfg_replaced.review_blocking is False
+    cfg_replaced_old = resolve_repo_config(
+        "OverlayProj/replace-me",
+        protocol="azure-devops",
+        api_base="https://dev.azure.com/contoso",
+        cwd=cp_root,
+        home=home,
+        worktrees_home=wt_home,
+    )
+    assert cfg_replaced_old.project == ""
+    assert cfg_replaced_old.source == "inferred"
+
+    # Omitting `pr` in the knowledge entry preserves the lower control-plane `pr` defaults.
+    cfg_kept = resolve_repo_config(
+        "OverlayProj/keep-me",
+        protocol="azure-devops",
+        api_base="https://dev.azure.com/contoso",
+        cwd=cp_root,
+        home=home,
+        worktrees_home=wt_home,
+    )
+    assert cfg_kept.project == "keep-me"
+    assert cfg_kept.source == "related"
+    assert cfg_kept.reviewer == "kept-cp-bot"
+
 

@@ -337,8 +337,8 @@ def _load_related_pr_from_root(
                     k: v for k, v in entry["pr"].items()
                     if k not in {"token_command", "token_env"}
                 }
-                if sanitized:
-                    out[name] = sanitized
+                # Preserve explicitly declared empty `pr: {}` blocks so higher overlays clear inherited defaults.
+                out[name] = sanitized
         return out
     return {}
 
@@ -460,9 +460,12 @@ def load_control_plane_related_pr(
     if knowledge_root is not None:
         overlay = _load_related_pr_from_root(knowledge_root, load_yaml=rc._load_yaml)
         for name, pr_block in overlay.items():
-            existing = merged.get(name)
-            merged[name] = rc._merge_pr_section(existing, pr_block) if existing else pr_block
-    return merged
+            # Explicit pr blocks (including pr: {}) replace inherited lower related pr blocks wholesale.
+            for existing_key in [k for k in merged if k.casefold() == name.casefold()]:
+                del merged[existing_key]
+            if pr_block:
+                merged[name] = pr_block
+    return {name: block for name, block in merged.items() if block}
 
 
 def lookup_related_pr(related_pr_map: dict[str, dict[str, Any]], name: str) -> dict[str, Any]:
