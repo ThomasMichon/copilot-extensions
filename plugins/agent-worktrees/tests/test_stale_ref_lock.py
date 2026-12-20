@@ -647,3 +647,43 @@ class TestFinalizeStaleRefLock(PRWorkflowSetup):
 
         assert finalize.validate_and_finalize(wid, config) is True
         assert tracking.load_record(cfg.tracking_dir() / f"{wid}.yaml").status == "finalized"
+
+    def test_finalize_detach_mode_blocks_when_locked_feature_tracking_ref_is_stale(
+        self, published_pr_repo: _PRRepoFixture, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from dataclasses import replace
+
+        config, wid, wt_path, remote_dir = published_pr_repo
+        anchor = Path(config.default_repo.anchor)
+        feature = "feature/add-feature-aaaa"
+        # Configure detach strategy (PR still open; finalize allows early ok only if feature is pushed).
+        repo = config.default_repo
+        detach_repo = replace(repo, pr=replace(repo.pr, strategy="detach"))
+        detach_config = replace(config, repos={config.repo_name: detach_repo})
+
+        # Ensure anchor has local origin/<feature> matching the pushed feature commit.
+        _git("fetch", "-q", "origin", cwd=anchor)
+        local_feature_sha = _git("rev-parse", feature, cwd=wt_path)
+        assert _git("rev-parse", f"origin/{feature}", cwd=anchor) == local_feature_sha
+
+        # Force-rewrite the remote feature branch to an earlier commit (dropping local_feature_sha),
+        # while locking refs/remotes/origin/<feature>.lock so local origin/<feature> remains stale.
+        rewriter = tmp_path / "feature-rewriter"
+        _git("clone", "-q", str(remote_dir), str(rewriter), cwd=tmp_path)
+        _git("config", "user.name", "Rewriter", cwd=rewriter)
+        _git("config", "user.email", "rewriter@example.com", cwd=rewriter)
+        _git("checkout", "-q", "-B", feature, "origin/master", cwd=rewriter)
+        _git("push", "-q", "--force", "origin", feature, cwd=rewriter)
+
+        _create_stale_ref_lock(anchor, "origin", feature, age_seconds=300)
+        monkeypatch.setattr(finalize, "_has_live_session", lambda _rec: True)
+
+        # Must refuse finalize because the verified remote feature head no longer contains local commits.
+        assert finalize.validate_and_finalize(wid, detach_config, force_open_pr=True) is False
+        assert tracking.load_record(cfg.tracking_dir() / f"{wid}.yaml").status != "finalized"
+
+        # Once the remote feature branch actually holds the commit again, detach finalize succeeds
+        # even while the stale lock still blocks refs/remotes/origin/<feature>.
+        _git("push", "-q", "--force", "origin", f"{local_feature_sha}:refs/heads/{feature}", cwd=wt_path)
+        assert finalize.validate_and_finalize(wid, detach_config, force_open_pr=True) is True
+        assert tracking.load_record(cfg.tracking_dir() / f"{wid}.yaml").status == "finalized"

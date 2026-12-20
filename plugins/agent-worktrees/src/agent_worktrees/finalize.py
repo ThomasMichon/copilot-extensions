@@ -949,21 +949,12 @@ def _pr_finalize_precondition(
     # (3) DETACHED mode only: "code is upstream in an OPEN PR" (feature branch on
     #     the remote) is an early ok. keep-alive never consults the feature
     #     branch -- it tracks only alignment with origin/<default>.
-    if strategy == "detach" and feature and git_ops.remote_branch_exists(remote, feature, cwd=cwd):
-        local = git_ops.git("rev-parse", feature, cwd=cwd, check=False)
-        remote_ref = git_ops.git("rev-parse", f"{remote}/{feature}", cwd=cwd, check=False)
-        if local.returncode == 0 and remote_ref.returncode == 0:
-            ahead = git_ops.git(
-                "rev-list", "--count", f"{remote}/{feature}..{feature}",
-                cwd=cwd, check=False,
-            )
-            if ahead.returncode == 0 and ahead.stdout.strip() not in ("", "0"):
-                return False, (
-                    f"Feature branch '{feature}' has unpushed commits. Run "
-                    f"'agent-worktrees push-changes' to update the PR branch, "
-                    f"then finalize."
-                )
-        return True, None
+    if strategy == "detach":
+        detach_result = finalize_landing.detach_feature_ready(
+            remote, feature, content_ref, cwd=cwd, upstream_overrides=upstream_overrides,
+        )
+        if detach_result is not None:
+            return detach_result
 
     # (4) Not upstream. Guide by mode -- never point at a (possibly deleted)
     #     feature branch as the fix.

@@ -82,7 +82,83 @@ def resolve_finalize_fetch(
                     f"during ref-lock fallback ({exc}); verifying against verified "
                     f"'{repo.remote}/{repo.default_branch}' only."
                 )
+        strategy = (getattr(getattr(repo, "pr", None), "strategy", "") or "keep-alive").strip().lower()
+        feature_branch = (getattr(getattr(record, "pr", None), "branch", "") or "").strip()
+        if strategy == "detach" and feature_branch:
+            feature_ref = remote_ref(repo, feature_branch)
+            try:
+                overrides[feature_ref] = git_fetch.fetch_branch_head_sha(
+                    repo.remote, feature_branch, cwd=fallback_cwd,
+                )
+            except git_ops.GitError:
+                overrides[feature_ref] = ""
     return fetched.upstream_ref, overrides, True
+
+
+def detach_feature_ready(
+    remote: str,
+    feature: str,
+    content_ref: str | None,
+    *,
+    cwd: str,
+    upstream_overrides: dict[str, str] | None = None,
+) -> tuple[bool, str | None] | None:
+    """Detach-mode early-ok check against the remote PR feature branch.
+
+    Returns ``(ok, err)`` when a decision is made, or ``None`` when the remote
+    feature branch is absent (caller falls through to its standard not-upstream
+    guidance). When *upstream_overrides* is active (ref-lock fallback), never
+    consults the unrefreshed ``origin/<feature>`` tracking ref: verifies against
+    the invocation-owned fetched SHA or fails closed.
+    """
+    if not feature or not git_ops.remote_branch_exists(remote, feature, cwd=cwd):
+        return None
+    if upstream_overrides:
+        verified_remote = upstream_overrides.get(f"refs/remotes/{remote}/{feature}", "")
+        if not verified_remote:
+            return False, (
+                f"Cannot verify remote feature branch '{remote}/{feature}' during "
+                f"ref-lock fallback -- refusing detach-mode finalize. Resolve the "
+                f"stale lock and retry."
+            )
+        local_ref = feature if git_ops.ref_exists(feature, cwd=cwd) else (content_ref or "")
+        if not local_ref or not git_ops.ref_exists(local_ref, cwd=cwd):
+            return False, (
+                f"Cannot resolve local content ref for '{feature}' during "
+                f"ref-lock fallback -- refusing detach-mode finalize."
+            )
+        ahead = git_ops.git(
+            "rev-list", "--count", "--end-of-options", f"{verified_remote}..{local_ref}", "--",
+            cwd=cwd, check=False,
+        )
+        count = ahead.stdout.strip()
+        if ahead.returncode != 0 or not count.isascii() or not count.isdigit():
+            return False, (
+                f"Could not compare '{local_ref}' against verified remote head "
+                f"for '{remote}/{feature}' -- refusing detach-mode finalize."
+            )
+        if count != "0":
+            return False, (
+                f"Feature branch '{feature}' has unpushed commits. Run "
+                f"'agent-worktrees push-changes' to update the PR branch, "
+                f"then finalize."
+            )
+        return True, None
+
+    local = git_ops.git("rev-parse", feature, cwd=cwd, check=False)
+    remote_tracking = git_ops.git("rev-parse", f"{remote}/{feature}", cwd=cwd, check=False)
+    if local.returncode == 0 and remote_tracking.returncode == 0:
+        ahead = git_ops.git(
+            "rev-list", "--count", f"{remote}/{feature}..{feature}",
+            cwd=cwd, check=False,
+        )
+        if ahead.returncode == 0 and ahead.stdout.strip() not in ("", "0"):
+            return False, (
+                f"Feature branch '{feature}' has unpushed commits. Run "
+                f"'agent-worktrees push-changes' to update the PR branch, "
+                f"then finalize."
+            )
+    return True, None
 
 
 def remote_ref(repo: Any, branch: str) -> str:
@@ -190,12 +266,16 @@ def _pr_content_landed(
         return result.landed and fopg.upstream_match_is_trustworthy(
             record, content_ref, upstream, cwd=cwd, repo=repo)
 
-    with symbolic_base_aliases(overrides):
-        default_ref = remote_ref(repo, repo.default_branch)
+    default_ref = remote_ref(repo, repo.default_branch)
+    other_ref = pr_base(record, repo)
+    base_aliases = {
+        ref: sha for ref, sha in overrides.items()
+        if ref in (default_ref, other_ref) and sha
+    }
+    with symbolic_base_aliases(base_aliases):
         default = resolve_base(default_ref)
         if fast(default):
             return True, None, evidence
-        other_ref = pr_base(record, repo)
         other = resolve_base(other_ref)
         if fast(other):
             return True, None, evidence
