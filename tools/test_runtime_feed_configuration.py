@@ -201,6 +201,53 @@ def test_native_tls_refuses_unprojected_certificate_directory(tmp_path: Path) ->
         )
 
 
+@pytest.mark.skipif(sys.platform == "darwin", reason="native certificate provider is unsupported on macOS")
+def test_native_tls_accepts_uv_0_14_certificate_settings_and_refuses_other_stores() -> None:
+    from installer_native_feed import NativeFeedError, _certificate_settings, _tls
+
+    raw = CERTIFICATE.read_text(encoding="ascii")
+    end_marker = "-----END CERTIFICATE-----"
+    pem = raw[raw.index("-----BEGIN CERTIFICATE-----"):raw.index(end_marker) + len(end_marker)]
+    cert_der_hex = ssl.PEM_cert_to_DER_cert(pem).hex()
+    custom_some = f"Some(Certificates([CertificateDer(0x{cert_der_hex}),]))"
+    assert _certificate_settings({
+        "certificates": "CertificateSettings { custom: None, stores: System }",
+    }) == (True, "None")
+    assert _certificate_settings({
+        "certificates": f"CertificateSettings {{ custom: {custom_some}, stores: System }}",
+    }) == (True, custom_some)
+
+    context = _tls(
+        {
+            "allow_insecure_host": "[]",
+            "certificates": f"CertificateSettings {{ custom: {custom_some}, stores: System }}",
+        },
+        environment={}, deadline=time.monotonic() + 10,
+    )
+    assert context.get_ca_certs()
+
+    for store in ("Bundled", "SystemAndBundled"):
+        with pytest.raises(AcquisitionUnavailable, match="certificate provider"):
+            _tls(
+                {
+                    "allow_insecure_host": "[]",
+                    "certificates": f"CertificateSettings {{ custom: None, stores: {store} }}",
+                },
+                environment={}, deadline=time.monotonic() + 10,
+            )
+
+    with pytest.raises(NativeFeedError, match="duplicate"):
+        _certificate_settings({
+            "system_certs": "true",
+            "certificates": "CertificateSettings { custom: None, stores: System }",
+        })
+
+    with pytest.raises(NativeFeedError, match="unsupported"):
+        _certificate_settings({
+            "certificates": "CertificateSettings { custom: None, stores: System, extra: true }",
+        })
+
+
 @pytest.mark.parametrize("wrapper", ["SafeUrl", "DisplaySafeUrl"])
 @pytest.mark.parametrize(("username", "password", "expected"), [
     ('""', "None", ("https://feed.example:8443/simple/", "", False)),
