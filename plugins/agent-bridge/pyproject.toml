@@ -3,11 +3,22 @@ requires = ["setuptools>=83.0.0"]
 build-backend = "setuptools.build_meta"
 
 [tool.uv]
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "readiness-isolation.json" },
+    { file = "src/agent_bridge/**/*.css" },
+    { file = "src/agent_bridge/**/*.html" },
+    { file = "src/agent_bridge/**/*.js" },
+    { file = "src/agent_bridge/**/*.json" },
+    { file = "src/agent_bridge/**/*.mjs" },
+    { file = "src/agent_bridge/**/*.sh" },
+    { file = "src/agent_bridge/**/*.py" },
+]
 exclude-newer = "7 days"
 
 [project]
 name = "agent-bridge"
-version = "0.23.18-dev1"
+version = "0.23.19-dev1"
 description = "Persistent inter-agent communication service for Copilot CLI"
 readme = "README.md"
 license = "MIT"

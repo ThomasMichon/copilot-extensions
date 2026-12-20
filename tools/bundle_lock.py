@@ -6,9 +6,14 @@ import argparse
 import json
 import re
 import sys
-import tomllib
+if sys.version_info >= (3, 11):
+    import tomllib
+else:
+    import tomli as tomllib
 from collections import deque
+from collections.abc import Collection
 from pathlib import Path
+from typing import Any
 
 from packaging.markers import Environment, Marker
 from packaging.requirements import InvalidRequirement, Requirement
@@ -29,13 +34,14 @@ class InputError(ValueError):
     """The candidate inputs would omit or misrepresent runtime dependencies."""
 
 
-def _read(path: Path) -> dict:
+def _read(path: Path) -> dict[str, Any]:
     with path.open("rb") as stream:
-        return tomllib.load(stream)
+        data: dict[str, Any] = tomllib.load(stream)
+    return data
 
 
-def _catalog(root: Path) -> dict[str, tuple[Path, dict]]:
-    result = {}
+def _catalog(root: Path) -> dict[str, tuple[Path, dict[str, Any]]]:
+    result: dict[str, tuple[Path, dict[str, Any]]] = {}
     for manifest in manifests(root):
         if manifest == root / OUTPUT:
             continue
@@ -59,7 +65,7 @@ def _catalog(root: Path) -> dict[str, tuple[Path, dict]]:
     return result
 
 
-def _requirements(project: dict, extra: str, name: str) -> list[str]:
+def _requirements(project: dict[str, Any], extra: str, name: str) -> list[str]:
     if extra:
         extras = project.get("optional-dependencies", {})
         if not isinstance(extras, dict):
@@ -75,7 +81,7 @@ def _requirements(project: dict, extra: str, name: str) -> list[str]:
     return requirements
 
 
-def _runtime_metadata(project: dict, name: str) -> tuple[str, dict[str, frozenset[str]]]:
+def _runtime_metadata(project: dict[str, Any], name: str) -> tuple[str, dict[str, frozenset[str]]]:
     dynamic = project.get("dynamic", [])
     if not isinstance(dynamic, list) or any(not isinstance(value, str) for value in dynamic):
         raise InputError(f"{name}: dynamic fields must be a list of names")
@@ -100,14 +106,14 @@ def _runtime_metadata(project: dict, name: str) -> tuple[str, dict[str, frozense
 
 
 def _source_mapping(
-    root: Path, manifest: Path, data: dict, name: str, *, first_party: bool = True,
+    root: Path, manifest: Path, data: dict[str, Any], name: str, *, first_party: bool = True,
 ) -> Path | None:
     sources = data.get("tool", {}).get("uv", {}).get("sources", {})
     if not isinstance(sources, dict):
         raise InputError(f"{manifest.relative_to(root)}: sources must be a table")
     matches = [entry for key, entry in sources.items() if canonicalize_name(key) == name]
     if not matches:
-        return
+        return None
     if len(matches) != 1 or not isinstance(matches[0], dict):
         raise InputError(f"{name}: conditional or ambiguous source mapping is unsupported")
     source = matches[0]
@@ -125,7 +131,8 @@ def _source_mapping(
 
 
 def _roots(
-    root: Path, catalog: dict, groups=GROUPS, root_names=None,
+    root: Path, catalog: dict[str, Any], groups: Collection[str] = GROUPS,
+    root_names: tuple[str, ...] | None = None,
 ) -> dict[str, list[tuple[str, str, frozenset[str]]]]:
     if (
         not isinstance(groups, (tuple, list)) or not groups
@@ -152,7 +159,7 @@ def _roots(
     return {group: selected[group] for group in GROUPS if group in groups}
 
 
-def _build_inputs(data: dict, name: str, catalog: dict) -> list[str]:
+def _build_inputs(data: dict[str, Any], name: str, catalog: dict[str, Any]) -> list[str]:
     groups = data.get("dependency-groups", {})
     if not isinstance(groups, dict):
         raise InputError(f"{name}: dependency groups must be a table")
@@ -222,7 +229,7 @@ def _active(conditions: frozenset[str], environment: dict[str, str] | None) -> b
     )
 
 
-def _inactive_source(data: dict, name: str, environment: dict[str, str] | None) -> bool:
+def _inactive_source(data: dict[str, Any], name: str, environment: dict[str, str] | None) -> bool:
     if environment is None:
         return False
     metadata = _runtime_metadata(data["project"], data["project"]["name"])
@@ -240,7 +247,7 @@ def _inactive_source(data: dict, name: str, environment: dict[str, str] | None) 
     )
 
 
-def _resolver_settings(root: Path, manifest: Path, data: dict, documents: dict) -> None:
+def _resolver_settings(root: Path, manifest: Path, data: dict[str, Any], documents: dict[Any, Any]) -> None:
     for directory in (manifest.parent, *manifest.parent.parents):
         if not directory.is_relative_to(root):
             break
@@ -257,7 +264,8 @@ def _resolver_settings(root: Path, manifest: Path, data: dict, documents: dict) 
         uv = settings.get("tool", {}).get("uv", {})
         if not isinstance(uv, dict):
             raise InputError(f"{ancestor.relative_to(root)}: native UV settings must be a table")
-        allowed = {"exclude-newer"}
+        # cache-keys only key uv's build cache; they never change resolution.
+        allowed = {"exclude-newer", "cache-keys"}
         if ancestor == manifest or ancestor in documents:
             allowed.add("sources")
         if set(uv) - allowed:
@@ -269,7 +277,7 @@ def _resolver_settings(root: Path, manifest: Path, data: dict, documents: dict) 
 
 
 def collect_inputs(
-    root: Path, *, groups=GROUPS, target_environment: dict[str, str] | None = None,
+    root: Path, *, groups: Collection[str] = GROUPS, target_environment: dict[str, str] | None = None,
     root_names: tuple[str, ...] | None = None,
 ) -> tuple[dict[str, list[str]], dict[str, str]]:
     """Project selected runtime roots, optionally for an explicit complete marker context."""
@@ -278,7 +286,8 @@ def collect_inputs(
     catalog = _catalog(root)
     documents = {manifest: data for manifest, data in catalog.values()}
     selected_groups = _roots(root, catalog, groups, root_names)
-    groups, python_ranges = {}, {}
+    grouped: dict[str, list[str]] = {}
+    python_ranges: dict[str, str] = {}
     for group, roots in selected_groups.items():
         pending = deque((name, extra, inherited, catalog[name][0]) for name, extra, inherited in roots)
         seen = set()
@@ -374,14 +383,14 @@ def collect_inputs(
                 )
                 if selected is not None:
                     raise InputError(f"{dependency}: local dependency is absent from canonical inventory")
-        groups[group] = sorted(external)
+        grouped[group] = sorted(external)
         unconditional_python = SpecifierSet(",".join(sorted(python)))
         for name, value in sorted(conditional_python):
             # Group metadata cannot express a marker-dependent Python intersection.
             if not set(SpecifierSet(value)).issubset(set(unconditional_python)):
                 raise InputError(f"{name}: conditional first-party Python range cannot be flattened")
         python_ranges[group] = str(unconditional_python)
-    return groups, python_ranges
+    return grouped, python_ranges
 
 
 def _python_floor(value: str) -> Version:
@@ -396,7 +405,7 @@ def _python_floor(value: str) -> Version:
 
 
 def render(
-    root: Path, *, groups=GROUPS, target_environment: dict[str, str] | None = None,
+    root: Path, *, groups: Collection[str] = GROUPS, target_environment: dict[str, str] | None = None,
     root_names: tuple[str, ...] | None = None,
 ) -> str:
     """Render inert inputs; target attribution is not native qualification or approval."""

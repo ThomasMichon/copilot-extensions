@@ -1589,65 +1589,10 @@ function Install-Package {
         exit 1
     }
     # Local first-party code still resolves its external and build dependencies
-    # through the configured, seasoned index, in one retained transaction.
-    $installArgs = @('--python', $VenvPython)
-    foreach ($lib in @(
-        @{
-            Name = 'configuration-layers'
-            Package = 'agent-configuration-layers'
-            Dir = 'configuration-layers'
-        },
-        @{
-            Name = 'config-migrate'
-            Package = 'agent-config-migrate'
-            Dir = 'config-migrate'
-        },
-        @{
-            Name = 'agent-procutil'
-            Package = 'agent-procutil'
-            Dir = 'agent-procutil'
-        },
-        @{
-            Name = 'single-instance-lease'
-            Package = 'agent-single-instance-lease'
-            Dir = 'single-instance-lease'
-        },
-        @{
-            Name = 'update-driver'
-            Package = 'agent-update-driver'
-            Dir = 'update-driver'
-        },
-        @{
-            Name = 'dropin-registry'
-            Package = 'agent-dropin-registry'
-            Dir = 'dropin-registry'
-        },
-        @{
-            Name = 'plugin-resolve'
-            Package = 'agent-plugin-resolve'
-            Dir = 'plugin-resolve'
-        },
-        @{
-            Name = 'plugin-activation'
-            Package = 'agent-plugin-activation'
-            Dir = 'plugin-activation'
-        }
-    )) {
-        # Prefer the plugin-local vendored copy; fall back to the monorepo's
-        # top-level libs\ directory for a local dev checkout where the payload
-        # was staged without its own libs\ copy (mirrors install.sh's own
-        # ${PLUGIN_DIR}/../../libs/<lib> fallback).
-        $libPath = Join-Path $PluginDir "libs\$($lib.Dir)"
-        if (-not (Test-Path (Join-Path $libPath 'pyproject.toml'))) {
-            $monorepoLibPath = Join-Path $PluginDir "..\..\libs\$($lib.Dir)"
-            if (Test-Path (Join-Path $monorepoLibPath 'pyproject.toml')) {
-                $libPath = $monorepoLibPath
-            }
-        }
-        if (-not (Test-Path (Join-Path $libPath 'pyproject.toml'))) { continue }
-        $installArgs += @('--reinstall-package', $lib.Package, $libPath)
-    }
-    $installArgs += @('--reinstall-package', 'agent-logger', $PluginDir, '--quiet')
+    # through the configured, seasoned index, in one retained transaction: uv
+    # resolves every vendored lib through [tool.uv.sources], and each lib's
+    # [tool.uv] cache-keys rebuilds it when its source changes.
+    $installArgs = @('--python', $VenvPython, $PluginDir, '--quiet')
     $installResult = Invoke-UvPipInstallResilient -UvCommand $uvPath -PayloadDirToScrub $PluginDir -Arguments $installArgs
     $out = $installResult.Output
     $result = $installResult.ExitCode

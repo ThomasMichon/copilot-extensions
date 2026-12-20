@@ -3,11 +3,21 @@ requires = ["setuptools>=83.0.0"]
 build-backend = "setuptools.build_meta"
 
 [tool.uv]
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "readiness-isolation.json" },
+    { file = "src/agent_codespaces/**/*.json" },
+    { file = "src/agent_codespaces/**/*.md" },
+    { file = "src/agent_codespaces/**/*.py" },
+    { file = "src/agent_codespaces/**/.gitattributes" },
+    { file = "src/agent_codespaces/**/ado-auth-helper-relay" },
+    { file = "src/agent_codespaces/**/ado-auth-helper-wrapper" },
+]
 exclude-newer = "7 days"
 
 [project]
 name = "agent-codespaces"
-version = "0.8.66-dev1"
+version = "0.8.67-dev1"
 description = "GitHub Codespaces lifecycle management, SSH transport, and credential relay"
 readme = "README.md"
 license = "MIT"
