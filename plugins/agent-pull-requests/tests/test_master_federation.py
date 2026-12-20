@@ -1459,11 +1459,19 @@ def test_filtered_native_pulls_views_forwarding_refusal_and_max_pages_v3_negotia
     view_pairs = [pop_argv[i + 1] for i, a in enumerate(pop_argv) if a == "--pulls-view"]
     assert view_pairs == ["customQuery2", "AssignedToMe"]
 
-    # 3. Provider advertising max_pages_v3=48 negotiates the 48-page budget.
+    # 3. Default repository-filtered/v2 calls stay at 20 pages; allow_extended_pages=True negotiates 48.
     invoked.clear()
     contract_state["max_pages_v3"] = 48
+    res_filtered_cap = filtered_native.population(
+        binding, expr, root=tmp_path, checkpoint=lambda: None, native_groups=True,
+    )
+    assert res_filtered_cap["max_pages"] == 20
+    assert invoked[-1][invoked[-1].index("--max-pages") + 1] == "20"
+
+    invoked.clear()
     res_48 = filtered_native.population(
         binding, expr, root=tmp_path, checkpoint=lambda: None, native_groups=True,
+        allow_extended_pages=True,
     )
     assert res_48["max_pages"] == 48
     assert invoked[-1][invoked[-1].index("--max-pages") + 1] == "48"

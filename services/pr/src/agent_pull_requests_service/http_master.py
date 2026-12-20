@@ -307,6 +307,8 @@ class _BoundedHTTPServer(ThreadingHTTPServer):
         self._slots = slots
         self._stopping = stopping
         self._header_timeout = header_timeout
+        self._inflight = 0
+        self._inflight_cv = threading.Condition()
         super().__init__(server_address, handler_class)
 
     def process_request(self, request: Any, client_address: Any) -> None:
@@ -325,10 +327,16 @@ class _BoundedHTTPServer(ThreadingHTTPServer):
                 pass
             self.shutdown_request(request)
             return
+        with self._inflight_cv:
+            self._inflight += 1
         try:
             request.settimeout(self._header_timeout)
             super().process_request(request, client_address)
         except BaseException:
+            with self._inflight_cv:
+                self._inflight -= 1
+                if self._inflight == 0:
+                    self._inflight_cv.notify_all()
             self._slots.release()
             self.shutdown_request(request)
             raise
@@ -337,7 +345,21 @@ class _BoundedHTTPServer(ThreadingHTTPServer):
         try:
             super().process_request_thread(request, client_address)
         finally:
+            with self._inflight_cv:
+                self._inflight -= 1
+                if self._inflight == 0:
+                    self._inflight_cv.notify_all()
             self._slots.release()
+
+    def drain_handlers(self, *, timeout: float) -> bool:
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        with self._inflight_cv:
+            while self._inflight > 0:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._inflight_cv.wait(timeout=remaining)
+            return True
 
 
 class HttpMasterServer:
@@ -835,6 +857,13 @@ class HttpMasterServer:
         self._stopping.set()
         self._httpd.shutdown()
         self._httpd.server_close()
+        drain_timeout = (
+            float(relay_timeout)
+            if relay_timeout is not None
+            else min(5.0, float(self.config.read_deadline_seconds))
+        )
+        handlers_settled = self._httpd.drain_handlers(timeout=drain_timeout)
+        relay_settled = True
         if self._owns_webhook_relay and self._webhook_relay is not None:
             if relay_timeout is not None:
                 effective_timeout = relay_timeout
@@ -846,15 +875,14 @@ class HttpMasterServer:
                 effective_timeout = max(5.0, max_rule + 5.0)
             else:
                 effective_timeout = 5.0
-            settled = bool(self._webhook_relay.close(timeout=effective_timeout))
-            if not settled:
+            relay_settled = bool(self._webhook_relay.close(timeout=effective_timeout))
+            if not relay_settled:
                 print(
                     "agent-pull-requests-service: serve-master webhook relay did not "
                     "settle before shutdown timeout",
                     file=sys.stderr,
                 )
-            return settled
-        return True
+        return handlers_settled and relay_settled
 
 
 COMMAND = "serve-master"

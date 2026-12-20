@@ -331,6 +331,7 @@ def inventory(
                 on_retry_after=note_cooldown,
                 native_groups=True,
                 qualified_support=cached_support,
+                allow_extended_pages=True,
             )
         else:
             scan = filtered_native.population(
@@ -345,6 +346,7 @@ def inventory(
                 owner_checkpoint=check,
                 on_retry_after=note_cooldown,
                 native_groups=True,
+                allow_extended_pages=True,
             )
     except RepositoryNativeUnsupported:
         raise

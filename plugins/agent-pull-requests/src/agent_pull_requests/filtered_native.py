@@ -123,6 +123,7 @@ def population(
     on_retry_after: Callable[[int], None] | None = None,
     native_groups: bool = False,
     qualified_support: Document | None = None,
+    allow_extended_pages: bool = False,
 ) -> Document:
     """Keep immutable input until the actual native reader and cleanup settle."""
     start_checkpoint = checkpoint if start_checkpoint is None else start_checkpoint
@@ -142,7 +143,10 @@ def population(
         )
     )
     result_version = 3 if native_groups else (2 if getattr(support, "result_version", 1) == 2 else 1)
-    max_pages = getattr(support, "max_pages_v3", 20) if native_groups else 4
+    max_pages = (
+        (getattr(support, "max_pages_v3", 20) if allow_extended_pages else 20)
+        if native_groups else 4
+    )
     identity = cast(RepositoryIdentity, binding.repository_identity)
     expression.require(support, {identity.repo})
     plan(expression, support["acquisition"])
