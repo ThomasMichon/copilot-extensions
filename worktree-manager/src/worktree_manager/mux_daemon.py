@@ -232,10 +232,11 @@ def remove_managed_mapping(
 def _republish_live_mappings(
     registry: MuxMappingRegistry, *, ensure_monitor: bool,
     status_monitor_lock: Callable[[], Path | None] | None = None,
+    republisher: mux_daemon_live.LiveMappingRepublisher | None = None,
 ) -> bool:
-    extra: dict[str, Any] = {} if status_monitor_lock is None else {
-        "status_monitor_lock": status_monitor_lock}
-    return mux_daemon_live.republish_live_mappings(
+    extra: dict[str, Any] = {} if status_monitor_lock is None else {"status_monitor_lock": status_monitor_lock}
+    runner = republisher.republish if republisher is not None else mux_daemon_live.republish_live_mappings
+    return runner(
         registry, ensure_monitor=ensure_monitor,
         publish=lambda entry, **kwargs: publish_live_observation(entry, **kwargs, **extra),
     )
@@ -865,6 +866,7 @@ def run_daemon_foreground(
         published_monitor_generation: str | None = None
         last_live_republish_at: float | None = None
         monitor_lock = mux_daemon_live.StatusMonitorLockCache(_status_monitor_lock_path)
+        republisher = mux_daemon_live.LiveMappingRepublisher(verify_interval_s=backstop_interval_s)
         lock_refresher = mux_daemon_process.LockRefresher(lock, write_lock_data)
         try:
             while True:
@@ -925,24 +927,22 @@ def run_daemon_foreground(
                 status_monitor_lock = monitor_lock()
                 status_monitor_data = (
                     mux_daemon_live.read_lock_data(status_monitor_lock)
-                    if status_monitor_lock is not None
-                    else None
+                    if status_monitor_lock is not None else None
                 )
                 status_monitor_generation = _status_monitor_generation(status_monitor_data)
                 now = time.monotonic()  # immune to clock steps; diffed only against itself
                 if (
                     lease is not None and runtime.republish_enabled
-                    and
-                    live_mapping_republish_due(
+                    and live_mapping_republish_due(
                         status_monitor_generation, published_monitor_generation,
                         last_live_republish_at, now, backstop_interval_s,
                     )
-                    and runtime.registry.has_any_live()
+                    and republisher.has_pending_work(runtime.registry)
                 ):
                     with runtime.loop_mutation():
                         republished = runtime.republish_enabled and _republish_live_mappings(
-                            runtime.registry,
-                            ensure_monitor=False, status_monitor_lock=monitor_lock,
+                            runtime.registry, ensure_monitor=False,
+                            status_monitor_lock=monitor_lock, republisher=republisher,
                         )
                     if republished:
                         last_live_republish_at = now
@@ -951,7 +951,7 @@ def run_daemon_foreground(
                     break
                 if lease is None and runtime._self_retire_generation is not None:
                     pass  # Selection, not elapsed idle time, owns this wait.
-                elif runtime.has_active_demand():
+                elif runtime.has_active_demand() or republisher.has_pending_tombstones:
                     idle_since = None
                 elif idle_since is None:
                     idle_since = time.time()

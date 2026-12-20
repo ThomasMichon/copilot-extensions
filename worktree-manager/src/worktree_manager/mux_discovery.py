@@ -147,13 +147,14 @@ def status_fence_failure(
     return None
 
 
-def retire_missing_mapping(
+def retire_missing_mapping_with_status(
     registry: MuxMappingRegistry,
     entry: dict[str, Any],
     *,
     publish: Callable[..., dict[str, Any]] | None = None,
     ensure_monitor: bool = False,
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any] | None, bool]:
+    """Retire a confirmed-absent mapping; return ``(tombstone, published)``."""
     from .mux_daemon_live import publish_live_observation
 
     publish_fn = publish if publish is not None else publish_live_observation
@@ -168,7 +169,21 @@ def retire_missing_mapping(
             current.get(field) == entry.get(field)
             for field in ("mapping_revision", "mux_session", "session_incarnation")
         ):
-            publish_fn(current, ensure_monitor=ensure_monitor)
+            pub_result = publish_fn(current, ensure_monitor=ensure_monitor)
+            return current, bool(isinstance(pub_result, dict) and pub_result.get("applied"))
+    return None, True
+
+
+def retire_missing_mapping(
+    registry: MuxMappingRegistry,
+    entry: dict[str, Any],
+    *,
+    publish: Callable[..., dict[str, Any]] | None = None,
+    ensure_monitor: bool = False,
+) -> dict[str, Any]:
+    retire_missing_mapping_with_status(
+        registry, entry, publish=publish, ensure_monitor=ensure_monitor,
+    )
     return {"applied": False, "reason": "not-live"}
 
 
@@ -192,7 +207,7 @@ def list_live_sessions(
             [mux_bin, "list-sessions", "-F", "#{session_name}\t#{session_id}:#{session_created}"],
             capture_output=True, text=True, timeout=timeout_s, **no_window_kwargs(),
         )
-    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+    except (OSError, RuntimeError, subprocess.SubprocessError, UnicodeError) as exc:
         LOG.warning("Batch mux session enumeration failed using %s: %s", mux_bin, exc)
         return None
     if probe.returncode != 0:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib
 import json
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -84,6 +85,27 @@ def test_default_backstop_keeps_a_slow_partially_failed_pass_inside_stale_window
         assert gaps and max(gaps) < _CONSUMER_STALE_AFTER_S, (name, gaps)
 
 
+def _require_entry(
+    registry: mux_mapping_registry.MuxMappingRegistry, project: str, worktree_id: str,
+) -> dict[str, Any]:
+    stored = registry.get(project, worktree_id)
+    assert stored is not None
+    return stored
+
+
+def _recording_publish(
+    published: list[tuple[str, bool]],
+    *,
+    should_apply: Callable[[dict[str, Any]], bool] | None = None,
+) -> Callable[..., dict[str, Any]]:
+    def _publish(entry: dict[str, Any], *, ensure_monitor: bool = False) -> dict[str, Any]:
+        applied = True if should_apply is None else should_apply(entry)
+        published.append((str(entry["worktree_id"]), bool(entry["live"])))
+        return {"applied": applied}
+
+    return _publish
+
+
 def test_republish_retires_confirmed_absent_tmux_sessions_with_one_batch_call_per_bin(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -107,16 +129,13 @@ def test_republish_retires_confirmed_absent_tmux_sessions_with_one_batch_call_pe
 
     monkeypatch.setattr(mux_discovery, "run_mux_child", fake_run)
     published: list[tuple[str, bool]] = []
-
-    def publish(entry: dict[str, Any], *, ensure_monitor: bool) -> dict[str, Any]:
-        published.append((entry["worktree_id"], bool(entry["live"])))
-        return {"applied": True}
+    publish = _recording_publish(published)
 
     assert mux_daemon_live.republish_live_mappings(registry, ensure_monitor=False, publish=publish)
     assert [argv[0] for argv in calls] == ["tmux", "/usr/bin/tmux"]
-    assert registry.get("proj", "wt-alive")["live"] is True
-    assert registry.get("proj", "wt-dead")["live"] is False
-    assert registry.get("proj", "wt-empty-server")["live"] is False
+    assert _require_entry(registry, "proj", "wt-alive")["live"] is True
+    assert _require_entry(registry, "proj", "wt-dead")["live"] is False
+    assert _require_entry(registry, "proj", "wt-empty-server")["live"] is False
     assert ("wt-dead", False) in published
     assert ("wt-empty-server", False) in published
     assert ("wt-alive", True) in published
@@ -146,11 +165,10 @@ def test_republish_retires_stale_native_incarnation_but_preserves_legacy_incarna
     )
     published: list[tuple[str, bool]] = []
     assert mux_daemon_live.republish_live_mappings(
-        registry, ensure_monitor=False,
-        publish=lambda entry, **kw: published.append((entry["worktree_id"], bool(entry["live"]))) or {"applied": True},
+        registry, ensure_monitor=False, publish=_recording_publish(published),
     )
-    assert registry.get("proj", "wt-replaced")["live"] is False
-    assert registry.get("proj", "wt-legacy")["live"] is True
+    assert _require_entry(registry, "proj", "wt-replaced")["live"] is False
+    assert _require_entry(registry, "proj", "wt-legacy")["live"] is True
     assert published == [("wt-replaced", False), ("wt-legacy", True)]
 
 
@@ -173,18 +191,18 @@ def test_republish_psmux_uses_native_list_psmux_once_without_cli_execution(
     monkeypatch.setattr(mux_discovery, "list_psmux", fake_list_psmux)
     published: list[tuple[str, bool]] = []
     assert mux_daemon_live.republish_live_mappings(
-        registry, ensure_monitor=False,
-        publish=lambda entry, **kw: published.append((entry["worktree_id"], bool(entry["live"]))) or {"applied": True},
+        registry, ensure_monitor=False, publish=_recording_publish(published),
     )
     assert len(list_calls) == 1
-    assert registry.get("proj", "wt-live")["live"] is True
-    assert registry.get("proj", "wt-gone")["live"] is False
+    assert _require_entry(registry, "proj", "wt-live")["live"] is True
+    assert _require_entry(registry, "proj", "wt-gone")["live"] is False
     assert published == [("wt-gone", False), ("wt-live", True)]
 
 
 @pytest.mark.parametrize("mux_bin,outcome", [
     ("tmux", subprocess.TimeoutExpired(["tmux", "list-sessions"], 2.0)),
     ("tmux", OSError("boom")),
+    ("tmux", UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")),
     ("tmux", subprocess.CompletedProcess(["tmux", "list-sessions"], 1, stdout="", stderr="Permission denied\n")),
     ("tmux", subprocess.CompletedProcess(["tmux", "list-sessions"], 0, stdout="", stderr="warning\n")),
     ("tmux", subprocess.CompletedProcess(["tmux", "list-sessions"], 0, stdout="wt-1\tnot-native\n", stderr="")),
@@ -211,8 +229,7 @@ def test_republish_fails_closed_on_enumeration_error(
 
     published: list[tuple[str, bool]] = []
     assert mux_daemon_live.republish_live_mappings(
-        registry, ensure_monitor=False,
-        publish=lambda entry, **kw: published.append((entry["worktree_id"], bool(entry["live"]))) or {"applied": True},
+        registry, ensure_monitor=False, publish=_recording_publish(published),
     )
     assert registry.snapshot() == before
     assert published == [("wt-1", True)]
@@ -234,17 +251,144 @@ def test_republish_retirement_does_not_clobber_concurrent_replacement(
         )
 
     monkeypatch.setattr(mux_discovery, "run_mux_child", fake_run)
-    published: list[dict[str, Any]] = []
+    published: list[tuple[str, bool]] = []
     assert mux_daemon_live.republish_live_mappings(
-        registry, ensure_monitor=False,
-        publish=lambda entry, **kw: published.append(dict(entry)) or {"applied": True},
+        registry, ensure_monitor=False, publish=_recording_publish(published),
     )
-    stored = registry.get("proj", "wt-1")
-    assert stored is not None
+    stored = _require_entry(registry, "proj", "wt-1")
     assert stored["live"] is True
     assert stored["session_incarnation"] == "$2:200"
     assert stored["mapping_revision"] == 2
     assert published == []
+
+
+def test_republish_does_not_revive_mapping_torn_down_during_enumeration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A concurrent revisioned teardown during enumeration must not be overwritten
+    by the stale live:true snapshot at the same mapping_revision."""
+    registry = mux_mapping_registry.MuxMappingRegistry(tmp_path / "mux-mapping.json")
+    assert registry.register(
+        _entry("wt-teardown", mux_bin="tmux", session_incarnation="$1:100", mapping_revision=1)
+    )["applied"]
+    assert registry.register(
+        _entry("wt-stay", mux_bin="tmux", session_incarnation="$2:200", mapping_revision=1)
+    )["applied"]
+
+    def fake_run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        # Teardown commits a same-revision tombstone while enumeration is in flight.
+        assert registry.remove(
+            "proj", "wt-teardown",
+            mapping_revision=1, mux_session="wt-teardown", session_incarnation="$1:100",
+        )["applied"]
+        return subprocess.CompletedProcess(
+            argv, 0, stdout="wt-teardown\t$1:100\nwt-stay\t$2:200\n", stderr="",
+        )
+
+    monkeypatch.setattr(mux_discovery, "run_mux_child", fake_run)
+    published: list[tuple[str, bool]] = []
+    assert mux_daemon_live.republish_live_mappings(
+        registry, ensure_monitor=False, publish=_recording_publish(published),
+    )
+    assert _require_entry(registry, "proj", "wt-teardown")["live"] is False
+    assert published == [("wt-stay", True)]
+
+
+def test_republish_backs_off_verification_during_repeated_publish_failures(
+    tmp_path: Path,
+) -> None:
+    """Repeated publication failures reuse recent verification for unchanged
+    identities until verify_interval_s elapses, while immediately verifying
+    changed or newly registered identities."""
+    registry = mux_mapping_registry.MuxMappingRegistry(tmp_path / "mux-mapping.json")
+    assert registry.register(
+        _entry("wt-1", mux_bin="tmux", session_incarnation="$1:100", mapping_revision=1)
+    )["applied"]
+
+    now = [100.0]
+    enumerations: list[str] = []
+
+    def enumerate_sessions(mux_bin: str) -> dict[str, str | None]:
+        enumerations.append(mux_bin)
+        return {"wt-1": "$1:100", "wt-2": "$2:200"}
+
+    republisher = mux_daemon_live.LiveMappingRepublisher(
+        verify_interval_s=20.0, clock=lambda: now[0],
+    )
+    monitor_up = [False]
+    published: list[tuple[str, bool]] = []
+    publish = _recording_publish(published, should_apply=lambda _: monitor_up[0])
+
+    # Tick 1 (t=100): verifies once, publish fails.
+    assert not republisher.republish(
+        registry, ensure_monitor=False, publish=publish, enumerate_sessions=enumerate_sessions,
+    )
+    assert len(enumerations) == 1
+
+    # Ticks 2..5 (t=101..104): publish keeps failing, no repeated enumeration.
+    for step in range(1, 5):
+        now[0] = 100.0 + step
+        assert not republisher.republish(
+            registry, ensure_monitor=False, publish=publish, enumerate_sessions=enumerate_sessions,
+        )
+    assert len(enumerations) == 1
+
+    # New mapping identity at t=105 triggers verification for the new identity only.
+    now[0] = 105.0
+    assert registry.register(
+        _entry("wt-2", mux_bin="tmux", session_incarnation="$2:200", mapping_revision=1)
+    )["applied"]
+    assert not republisher.republish(
+        registry, ensure_monitor=False, publish=publish, enumerate_sessions=enumerate_sessions,
+    )
+    assert len(enumerations) == 2
+
+    # Backstop interval elapses for wt-1 (t=120) and monitor recovers.
+    now[0] = 120.0
+    monitor_up[0] = True
+    published.clear()
+    assert republisher.republish(
+        registry, ensure_monitor=False, publish=publish, enumerate_sessions=enumerate_sessions,
+    )
+    assert len(enumerations) == 3
+    assert set(published) == {("wt-1", True), ("wt-2", True)}
+
+
+def test_republish_retains_failed_tombstone_and_retries_after_monitor_recovery(
+    tmp_path: Path,
+) -> None:
+    """A tombstone whose delivery fails marks the pass failed, stays queued even
+    when no live mappings remain, and is delivered once the monitor recovers."""
+    registry = mux_mapping_registry.MuxMappingRegistry(tmp_path / "mux-mapping.json")
+    assert registry.register(
+        _entry("wt-dead", mux_bin="tmux", session_incarnation="$1:100", mapping_revision=1)
+    )["applied"]
+
+    republisher = mux_daemon_live.LiveMappingRepublisher()
+    monitor_up = [False]
+    published: list[tuple[str, bool]] = []
+    publish = _recording_publish(published, should_apply=lambda _: monitor_up[0])
+
+    # Enumeration confirms wt-dead is absent, retires it on disk, but tombstone delivery fails.
+    assert not republisher.republish(
+        registry, ensure_monitor=False, publish=publish, enumerate_sessions=lambda _: {},
+    )
+    assert _require_entry(registry, "proj", "wt-dead")["live"] is False
+    assert not registry.has_any_live()
+    assert republisher.has_pending_tombstones is True
+    assert republisher.has_pending_work(registry) is True
+    assert published == [("wt-dead", False)]
+
+    # Monitor recovers: retry delivers the pending tombstone and drains the queue.
+    monitor_up[0] = True
+    published.clear()
+    assert republisher.republish(
+        registry, ensure_monitor=False, publish=publish,
+        enumerate_sessions=lambda _: pytest.fail("no live entries to enumerate"),
+    )
+    assert published == [("wt-dead", False)]
+    assert republisher.has_pending_tombstones is False
+    assert republisher.has_pending_work(registry) is False
 
 
 def test_republish_tombstone_clears_real_managed_mux_cache_and_unblocks_reclaim(
@@ -312,13 +456,13 @@ def test_republish_tombstone_clears_real_managed_mux_cache_and_unblocks_reclaim(
         live_rc[0] = 1
         live_stdout[0] = ""
         live_stderr[0] = "no server running on /tmp/tmux-1000/default\n"
-        assert registry.get("proj", "wt-dead")["live"] is True
+        assert _require_entry(registry, "proj", "wt-dead")["live"] is True
 
         # 3. Next periodic verification retires the mapping and publishes live=False over mux-live-v1.
         assert mux_daemon._republish_live_mappings(
             registry, ensure_monitor=False, status_monitor_lock=lambda: lock,
         )
-        assert registry.get("proj", "wt-dead")["live"] is False
+        assert _require_entry(registry, "proj", "wt-dead")["live"] is False
         assert cache.live_session_names() == set()
         assert cache.has_any_live() is False
         assert status_monitor_runtime._monitor_managed_session_union(cache, {})[1] == set()
