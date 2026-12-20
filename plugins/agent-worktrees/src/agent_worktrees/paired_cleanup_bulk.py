@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +17,7 @@ from .checkout_hydration_catalog import CATALOG_DIRNAME, is_dehydrated
 _DEFAULT_LIST_RECORDS = tracking.list_records
 _DEFAULT_ABSENT = paired_cleanup_state.absent
 _MAX_FAST_HEADER_BYTES = 256 * 1024
+_PLAIN_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
 _FAST_HEADER_KEYS = frozenset({
     "status",
     "kind",
@@ -28,11 +30,19 @@ _FAST_HEADER_KEYS = frozenset({
     "dispatch_attempt",
     "hydration",
 })
-_PRESENCE_ONLY_KEYS = frozenset({"hydration", "dispatch_attempt"})
+_FALLBACK_IF_PRESENT_KEYS = frozenset({"hydration", "dispatch_attempt"})
 
 
 def _norm(name: str) -> str:
     return name.casefold() if os.name == "nt" else name
+
+
+def _has_indented_continuation(lines: list[str], idx: int) -> bool:
+    next_idx = idx + 1
+    total = len(lines)
+    while next_idx < total and not lines[next_idx].strip():
+        next_idx += 1
+    return next_idx < total and lines[next_idx][:1] in {" ", "\t"}
 
 
 def _fast_header(path: Path, stat_result: os.stat_result | None = None) -> dict[str, str] | None:
@@ -69,38 +79,44 @@ def _fast_header(path: Path, stat_result: os.stat_result | None = None) -> dict[
 
     lines = text.split("\n")
     fields: dict[str, str] = {}
-    total = len(lines)
+    saw_first_content = False
     for idx, raw_line in enumerate(lines):
         line = raw_line[:-1] if raw_line.endswith("\r") else raw_line
-        if not line or line[0] in {" ", "\t", "#"}:
+        if not line or not line.strip() or line.lstrip().startswith("#"):
             continue
+        if line[0] in {" ", "\t"}:
+            if not saw_first_content:
+                # Indented top-level mapping: fall back to full YAML loader.
+                return None
+            continue
+        saw_first_content = True
         colon = line.find(":")
         if colon <= 0:
             return None
         key = line[:colon]
+        if not _PLAIN_KEY_RE.fullmatch(key):
+            # Quoted or complex top-level key: fall back to full YAML loader.
+            return None
         if key not in _FAST_HEADER_KEYS:
             continue
         if key in fields:
             return None
         val = line[colon + 1 :].strip()
-        if key in _PRESENCE_ONLY_KEYS:
-            if val in {"null", "~", "None", "{}", "[]"}:
+        indented_next = _has_indented_continuation(lines, idx)
+        if key in _FALLBACK_IF_PRESENT_KEYS:
+            if val in {"null", "~", "None", "{}", "[]"} and not indented_next:
                 fields[key] = ""
-            elif val == "":
-                next_idx = idx + 1
-                while next_idx < total and not lines[next_idx].strip():
-                    next_idx += 1
-                has_block = next_idx < total and lines[next_idx][:1] in {" ", "\t"}
-                fields[key] = "<present>" if has_block else ""
-            else:
-                fields[key] = "<present>"
-            continue
+                continue
+            if val == "" and not indented_next:
+                fields[key] = ""
+                continue
+            # Nonempty dispatch_attempt/hydration (including incomplete opaque mappings)
+            # must be parsed by the full loader so selection matches exactly.
+            return None
+        if indented_next:
+            # Indented continuation after a scalar (empty or nonempty): fall back.
+            return None
         if val == "":
-            next_idx = idx + 1
-            while next_idx < total and not lines[next_idx].strip():
-                next_idx += 1
-            if next_idx < total and lines[next_idx][:1] in {" ", "\t"}:
-                return None
             fields[key] = ""
             continue
         if val[0] in {"&", "*", "|", ">", "!", "{", "["}:
@@ -125,7 +141,7 @@ def _fast_header(path: Path, stat_result: os.stat_result | None = None) -> dict[
             if val in {"null", "~", "None"}:
                 val = ""
         fields[key] = val
-    return fields
+    return fields if fields else None
 
 
 class _CleanupScanCache:
@@ -322,13 +338,12 @@ def list_unpaired_cleanup_records(tracking_path: Path) -> list[tracking.Worktree
             if (
                 hdr.get("status") == "archived"
                 or hdr.get("kind", "user") in tracking.MANAGED_KINDS
-                or bool(hdr.get("dispatch_attempt"))
                 or cache.is_fast_absent_paired_tombstone(hdr, yaml_file.stem)
             ):
                 continue
         try:
             rec = tracking.load_record(
-                yaml_file, copy_result=False, reporting_context=reporting_context,
+                yaml_file, copy_result=True, reporting_context=reporting_context,
                 stat_result=stat_result,
             )
             reporting_context = rec._reporting_context
@@ -376,7 +391,6 @@ def list_paired_cleanup_candidates(tracking_path: Path) -> list[tracking.Worktre
                 or hdr.get("pair_kind") != "worktree"
                 or not hdr.get("pair_id")
                 or not hdr.get("pair_ref")
-                or (bool(hdr.get("dispatch_attempt")) and status != "finalized")
                 or cache.is_fast_absent_paired_tombstone(hdr, yaml_file.stem)
             ):
                 continue

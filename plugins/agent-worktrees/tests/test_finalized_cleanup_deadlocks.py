@@ -1298,3 +1298,113 @@ def test_fast_cleanup_scan_skips_archived_and_absent_tombstones_without_yaml_par
     assert "wt-tomb-k.yaml" not in parsed
 
 
+def test_fast_cleanup_scan_falls_back_on_complex_yaml_and_returns_isolated_copies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Quoted keys, indented top-level mappings, incomplete dispatch_attempt
+    mappings, and wrapped plain scalars fall back to the full YAML loader, and
+    unpaired cleanup returns independent record copies (safe for PR mutation)."""
+    harness_tdir = tmp_path / "repos" / "harness-repo" / "worktrees"
+    knowledge_tdir = tmp_path / "repos" / "knowledge-repo" / "worktrees"
+    harness_root = tmp_path / "checkouts" / "harness"
+    knowledge_root = tmp_path / "checkouts" / "knowledge"
+    for directory in (harness_tdir, knowledge_tdir, harness_root, knowledge_root):
+        directory.mkdir(parents=True)
+
+    # 1. Quoted key ("pair_role": harness) -> must fall back and be included.
+    (harness_root / "wt-quoted").mkdir()
+    (harness_tdir / "wt-quoted.yaml").write_text(
+        "worktree_id: wt-quoted\n"
+        "branch: worktree/wt-quoted\n"
+        f"worktree_path: {harness_root / 'wt-quoted'}\n"
+        "repo: harness-repo\n"
+        "started_at: '2026-10-01T10:00:00'\n"
+        "last_resumed_at: '2026-10-01T10:00:00'\n"
+        "resume_count: 0\n"
+        "status: finalized\n"
+        "pair_id: p-quoted\n"
+        '"pair_role": harness\n'
+        "pair_kind: worktree\n"
+        "pair_ref: host/knowledge-repo/wt-quoted-k\n",
+        encoding="utf-8",
+    )
+    # 2. Indented top-level mapping -> must fall back and be included.
+    (harness_root / "wt-indented").mkdir()
+    (harness_tdir / "wt-indented.yaml").write_text(
+        "  worktree_id: wt-indented\n"
+        "  branch: worktree/wt-indented\n"
+        f"  worktree_path: {harness_root / 'wt-indented'}\n"
+        "  repo: harness-repo\n"
+        "  started_at: '2026-10-01T10:00:00'\n"
+        "  last_resumed_at: '2026-10-01T10:00:00'\n"
+        "  resume_count: 0\n"
+        "  status: finalized\n"
+        "  pair_id: p-indented\n"
+        "  pair_role: harness\n"
+        "  pair_kind: worktree\n"
+        "  pair_ref: host/knowledge-repo/wt-indented-k\n",
+        encoding="utf-8",
+    )
+    # 3. Incomplete (opaque) dispatch_attempt mapping -> must fall back and stay included.
+    (harness_root / "wt-opaque-dispatch").mkdir()
+    (harness_tdir / "wt-opaque-dispatch.yaml").write_text(
+        "worktree_id: wt-opaque-dispatch\n"
+        "branch: worktree/wt-opaque-dispatch\n"
+        f"worktree_path: {harness_root / 'wt-opaque-dispatch'}\n"
+        "repo: harness-repo\n"
+        "started_at: '2026-10-01T10:00:00'\n"
+        "last_resumed_at: '2026-10-01T10:00:00'\n"
+        "resume_count: 0\n"
+        "status: active\n"
+        "pair_id: p-opaque\n"
+        "pair_role: harness\n"
+        "pair_kind: worktree\n"
+        "pair_ref: host/knowledge-repo/wt-opaque-dispatch-k\n"
+        "dispatch_attempt:\n"
+        "  note: incomplete-opaque\n"
+        "prs:\n"
+        "  - number: 42\n"
+        "    url: https://github.com/example/repo/pull/42\n"
+        "    state: open\n",
+        encoding="utf-8",
+    )
+    # 4. Nonempty plain scalar wrapped across lines -> extant directory must not be skipped.
+    wrapped_dir = harness_root / "wrapped target"
+    wrapped_dir.mkdir()
+    (harness_tdir / "wt-wrapped.yaml").write_text(
+        "worktree_id: wt-wrapped\n"
+        "branch: worktree/wt-wrapped\n"
+        f"worktree_path: {harness_root / 'wrapped'}\n"
+        "  target\n"
+        "repo: harness-repo\n"
+        "started_at: '2026-10-01T10:00:00'\n"
+        "last_resumed_at: '2026-10-01T10:00:00'\n"
+        "resume_count: 0\n"
+        "status: finalized\n"
+        "pair_id: p-wrapped\n"
+        "pair_role: harness\n"
+        "pair_kind: worktree\n"
+        "pair_ref: host/knowledge-repo/wt-wrapped-k\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr("agent_worktrees.config.project_dir", lambda name: tmp_path / "repos" / name)
+
+    unpaired = paired_cleanup_bulk.list_unpaired_cleanup_records(harness_tdir)
+    assert [r.worktree_id for r in unpaired] == [
+        "wt-indented", "wt-opaque-dispatch", "wt-quoted", "wt-wrapped",
+    ]
+    paired = paired_cleanup_bulk.list_paired_cleanup_candidates(harness_tdir)
+    assert [r.worktree_id for r in paired] == [
+        "wt-indented", "wt-opaque-dispatch", "wt-quoted", "wt-wrapped",
+    ]
+
+    # Mutating nested PR state on an unpaired candidate must not pollute record_cache.
+    opaque_rec = next(r for r in unpaired if r.worktree_id == "wt-opaque-dispatch")
+    assert opaque_rec.prs and opaque_rec.prs[0].state == "open"
+    opaque_rec.prs[0].state = "merged"
+    fresh = tracking.load_record(harness_tdir / "wt-opaque-dispatch.yaml")
+    assert fresh.prs and fresh.prs[0].state == "open"
+
+
+
