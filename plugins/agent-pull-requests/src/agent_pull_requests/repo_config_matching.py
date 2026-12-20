@@ -32,19 +32,10 @@ def api_bases_match(protocol: str | None, left: str, right: str) -> bool:
         from .protocol_github import github_endpoints
 
         try:
-            # github_endpoints treats empty as https://api.github.com and preserves case-sensitive paths.
-            left_rest = github_endpoints(left)[0]
-            right_rest = github_endpoints(right)[0]
+            # Equivalence requires identical canonical REST and GraphQL routes from github_endpoints().
+            return github_endpoints(left) == github_endpoints(right)
         except ValueError:
             return False
-        if left_rest == right_rest:
-            return True
-        # A GHE remote under a web path prefix (e.g. https://host/tenant/org/repo.git)
-        # yields https://host/tenant, corresponding to REST endpoint https://host/tenant/api/v3.
-        return (
-            (not right_rest.endswith("/api/v3") and left_rest == f"{right_rest}/api/v3")
-            or (not left_rest.endswith("/api/v3") and right_rest == f"{left_rest}/api/v3")
-        )
     if protocol is not None and left and right:
         return endpoint_matches(protocol, left, right)
     return False

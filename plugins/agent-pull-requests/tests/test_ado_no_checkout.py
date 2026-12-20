@@ -2064,34 +2064,53 @@ def test_github_to_ghe_isolation_project_anchor_dedup_and_cleared_api_base_match
     with pytest.raises(ValueError, match="cannot resolve repository for project"):
         resolve_repo_config(None, project="repo-only-proj", cwd=empty_cwd, home=home, worktrees_home=wt_home)
 
-    # 26. GHE web-prefix remote (/tenant) matches configured REST endpoint (/tenant/api/v3) case-sensitively.
-    assert api_bases_match("github", "https://forge.example.test/tenant", "https://forge.example.test/tenant/api/v3") is True
-    assert api_bases_match("github", "https://forge.example.test/Tenant", "https://forge.example.test/tenant/api/v3") is False
-    (wt_home / "config.yaml").write_text(
-        yaml.safe_dump({
-            "pr": {
-                "provider": "github",
-                "api_base": "https://forge.example.test/tenant/api/v3",
-                "token_env": "GHE_PREFIX_PAT",
-            },
-        }),
-        encoding="utf-8",
+    # 26. Endpoints whose github_endpoints() REST/GraphQL routes differ (/tenant vs /tenant/api/v3)
+    #     must NOT be treated as equivalent, and overriding with /tenant must strip credentials.
+    from agent_pull_requests.protocol_github import github_endpoints
+
+    assert github_endpoints("https://forge.example.test/tenant") == (
+        "https://forge.example.test/tenant",
+        "https://forge.example.test/tenant/graphql",
     )
+    assert github_endpoints("https://forge.example.test/tenant/api/v3") == (
+        "https://forge.example.test/tenant/api/v3",
+        "https://forge.example.test/tenant/api/graphql",
+    )
+    assert api_bases_match("github", "https://forge.example.test/tenant", "https://forge.example.test/tenant/api/v3") is False
+    assert api_bases_match("github", "https://forge.example.test/Tenant", "https://forge.example.test/tenant/api/v3") is False
+    assert github_endpoints("https://ghe.example.test") == github_endpoints("https://ghe.example.test/api/v3")
+    assert api_bases_match("github", "https://ghe.example.test", "https://ghe.example.test/api/v3") is True
+    (wt_home / "config.yaml").write_text("{}\n", encoding="utf-8")
     (wt_home / "repos.yaml").write_text(
         yaml.safe_dump({
             "repos": {
-                "ghe-prefix": {"remote": "https://forge.example.test/tenant/org/ghe-prefix.git"},
+                "ghe-prefix": {
+                    "pr": {
+                        "provider": "github",
+                        "repository": "org/ghe-prefix",
+                        "api_base": "https://forge.example.test/tenant/api/v3",
+                        "token_env": "GHE_PREFIX_PAT",
+                    },
+                },
             },
         }),
         encoding="utf-8",
     )
-    cfg_ghe_prefix = resolve_repo_config(
-        "org/ghe-prefix", project="ghe-prefix", cwd=empty_cwd, home=home, worktrees_home=wt_home,
+    cfg_ghe_override = resolve_repo_config(
+        "org/ghe-prefix",
+        project="ghe-prefix",
+        protocol="github",
+        api_base="https://forge.example.test/tenant",
+        cwd=empty_cwd,
+        home=home,
+        worktrees_home=wt_home,
     )
-    assert cfg_ghe_prefix.api_base == "https://forge.example.test/tenant/api/v3"
-    assert cfg_ghe_prefix.token_env == "GHE_PREFIX_PAT"
+    assert cfg_ghe_override.api_base == "https://forge.example.test/tenant"
+    assert cfg_ghe_override.token_env == ""
+    assert cfg_ghe_override.source == "inferred"
 
-    # 27. Global ADO credentials matching a registered pr.api_base override survive a distinct Git remote org.
+    # 27. Global ADO credentials matching a registered pr.api_base override survive a distinct Git remote org,
+    #     and explicit -p with a mismatched --repo fails closed instead of silently dropping -p.
     (wt_home / "config.yaml").write_text(
         yaml.safe_dump({
             "pr": {
@@ -2121,5 +2140,16 @@ def test_github_to_ghe_isolation_project_anchor_dedup_and_cleared_api_base_match
     )
     assert cfg_global_override.api_base == "https://dev.azure.com/api-org"
     assert cfg_global_override.token_env == "GLOBAL_API_ORG_PAT"
+
+    with pytest.raises(ValueError, match="does not match explicit project"):
+        resolve_repo_config(
+            "ApiProj/other-app",
+            project="ado-api-override",
+            protocol="azure-devops",
+            api_base="https://dev.azure.com/api-org",
+            cwd=empty_cwd,
+            home=home,
+            worktrees_home=wt_home,
+        )
 
 

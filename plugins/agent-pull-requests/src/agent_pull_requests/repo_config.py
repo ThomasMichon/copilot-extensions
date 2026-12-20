@@ -735,6 +735,11 @@ def resolve_repo_config(
             f"cannot resolve repository slug ({effective_repo!r}); pass --repo owner/name"
         )
     project_matches_repo = bool(project and proj_slug and proj_slug.casefold() == effective_repo.casefold())
+    if project and not project_matches_repo:
+        raise ValueError(
+            f"repository {effective_repo!r} does not match explicit project {project!r} "
+            f"(bound to {proj_slug!r})"
+        )
     if project_matches_repo:
         project_proto = normalize_protocol(raw_proj_proto)
         project_norm_api = proj_api
