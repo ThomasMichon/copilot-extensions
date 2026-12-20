@@ -445,6 +445,48 @@ def test_control_plane_related_yaml_checkout_free_ado_binding_and_strict_endpoin
     assert cfg_isolated.token_env == ""
     assert cfg_isolated.token_command == ""
 
+    # Empty api_base override resetting to remote-derived org must also clear inherited credentials.
+    (home / ".remote-ado-app").mkdir(exist_ok=True)
+    (home / ".remote-ado-app" / "config.yaml").write_text(
+        yaml.safe_dump({"pr": {"api_base": ""}}),
+        encoding="utf-8",
+    )
+    (wt_home / "repos.yaml").write_text(
+        yaml.safe_dump({
+            "repos": {
+                "control-harness": {
+                    "remote": "https://github.com/org/control-harness.git",
+                    "anchor": str(harness),
+                },
+                "knowledge-repo": {
+                    "remote": "https://github.com/org/knowledge-repo.git",
+                    "anchor": str(knowledge),
+                },
+                "remote-ado-app": {
+                    "remote": "https://dev.azure.com/org-new/ExampleProj/_git/example-app",
+                    "pr": {
+                        "provider": "azure-devops",
+                        "api_base": "https://dev.azure.com/org-old",
+                        "token_env": "OLD_ORG_SECRET",
+                    },
+                },
+            },
+        }),
+        encoding="utf-8",
+    )
+    cfg_cleared_api = resolve_repo_config(
+        "ExampleProj/example-app",
+        project="remote-ado-app",
+        protocol="azure-devops",
+        api_base="https://dev.azure.com/org-new",
+        cwd=harness,
+        home=home,
+        worktrees_home=wt_home,
+    )
+    assert cfg_cleared_api.api_base == "https://dev.azure.com/org-new"
+    assert cfg_cleared_api.token_env == ""
+    assert cfg_cleared_api.token_command == ""
+
     monkeypatch.setenv("AZURE_DEVOPS_EXT_PAT", "test-pat")
     assert resolve_driver_token(cfg).value == "test-pat"
 

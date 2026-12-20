@@ -78,15 +78,20 @@ def merge_pr_section(
     proto_changed = over_proto is not None and base_proto is not None and over_proto != base_proto
 
     base_api_raw = str(base.get("api_base") or "").strip() or base_default_api.strip()
-    over_api_raw = str(overlay.get("api_base") or "").strip() if overlay.get("api_base") is not None else ""
+    over_has_api = "api_base" in overlay and overlay["api_base"] is not None
+    over_api_raw = str(overlay["api_base"]).strip() if over_has_api else ""
+    effective_over_api = over_api_raw or (base_default_api.strip() if over_has_api else "")
     api_changed = False
-    if over_api_raw and base_api_raw:
-        try:
-            b_api = validate_api_base(base_api_raw)
-            o_api = validate_api_base(over_api_raw)
-            api_changed = not api_bases_match(over_proto or base_proto, b_api, o_api)
-        except ValueError:
+    if over_has_api and base_api_raw:
+        if not effective_over_api:
             api_changed = True
+        else:
+            try:
+                b_api = validate_api_base(base_api_raw)
+                o_api = validate_api_base(effective_over_api)
+                api_changed = not api_bases_match(over_proto or base_proto, b_api, o_api)
+            except ValueError:
+                api_changed = True
     if proto_changed or api_changed:
         merged.pop("token_command", None)
         merged.pop("token_env", None)
