@@ -142,10 +142,20 @@ def _live_upstream_commit(remote: str, upstream_ref: str, cwd: str) -> tuple[str
     return live_sha, False
 
 
+def _remaining_deadline(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("creation reconciliation exceeded its shared deadline")
+    return remaining
+
+
 @repository_identity_scope()
-def _verify_clean_and_landed(record: tracking.WorktreeRecord, config: cfg.Config) -> tuple[str, str]:
+def _verify_clean_and_landed(
+    record: tracking.WorktreeRecord, config: cfg.Config, *, deadline: float | None = None,
+) -> tuple[str, str]:
     cwd = record.worktree_path
-    with git_acquisition_budget.acquisition_budget(time.monotonic() + _RECONCILE_BUDGET_SECONDS):
+    effective_deadline = deadline if deadline is not None else time.monotonic() + _RECONCILE_BUDGET_SECONDS
+    with git_acquisition_budget.acquisition_budget(effective_deadline, no_replace_objects=True):
         head_sha = _clean_head(cwd)
         repo = config.default_repo
         candidates = [finalize_landing.remote_ref(repo, repo.default_branch)]
@@ -181,6 +191,7 @@ def _verify_clean_and_landed(record: tracking.WorktreeRecord, config: cfg.Config
 
 def _verify_remote_and_provider(
     record: tracking.WorktreeRecord, pr: tracking.PRRecord, config: cfg.Config,
+    *, deadline: float,
 ) -> None:
     from .git_push_transport import pinned_destination
 
@@ -198,7 +209,7 @@ def _verify_remote_and_provider(
         raise ValueError("Provider cannot authoritatively confirm PR-head absence for this reconciliation contract.")
     remote = pr.creation["remote"]
     cwd = record.worktree_path
-    with pr_publish.publish_lock(cwd):
+    with pr_publish.publish_lock(cwd, acquire_timeout=_remaining_deadline(deadline)):
         fetch, urls, destination = pr_publish._remote_snapshot(remote, cwd=cwd)
         if destination.head_identity != pr.creation["identity"]:
             raise ValueError("Creation remote destination changed or is unreadable; reconciliation refused.")
@@ -236,8 +247,10 @@ def _settle(
     reason: str,
     head_sha: str,
     upstream_ref: str,
+    *,
+    deadline: float,
 ) -> dict[str, Any]:
-    with tracking._RecordLock(path, require_sidecar=True):
+    with tracking._RecordLock(path, timeout=min(2.0, _remaining_deadline(deadline)), require_sidecar=True):
         fresh = tracking.load_record(path)
         current = pr_publish._publication_pr(fresh, pr)
         if (
@@ -324,12 +337,15 @@ def reconcile_creation(
             "error": "Local reconciliation requires an exact --creation ID and --expected-revision.",
         }
     path = cfg.tracking_dir(config.repo_name) / f"{worktree_id}.yaml"
+    deadline = time.monotonic() + _RECONCILE_BUDGET_SECONDS
     try:
         with (
             repository_identity_scope(),
-            git_acquisition_budget.acquisition_budget(time.monotonic() + _RECONCILE_BUDGET_SECONDS),
-            pr_authority.guard(),
-            pr_publish.metadata_lock(worktree_id, project=config.repo_name),
+            git_acquisition_budget.acquisition_budget(deadline, no_replace_objects=True),
+            pr_authority.guard(timeout=_remaining_deadline(deadline)),
+            pr_publish.metadata_lock(
+                worktree_id, project=config.repo_name, timeout=_remaining_deadline(deadline),
+            ),
         ):
             record = tracking.load_record(path)
             if record.worktree_id != worktree_id or record.repo != config.repo_name:
@@ -361,18 +377,21 @@ def reconcile_creation(
                     "No qualified ambiguous publishing reservation: numbered, prepared, changed, "
                     "or owner-mismatched attempts cannot be locally retired by this contract."
                 )
-            head_sha, upstream_ref = _verify_clean_and_landed(record, config)
-            _verify_remote_and_provider(record, pr, config)
+            head_sha, upstream_ref = _verify_clean_and_landed(record, config, deadline=deadline)
+            _verify_remote_and_provider(record, pr, config, deadline=deadline)
             if dry_run:
                 return _dry_run_result(
                     base, pr, already=False, head_sha=head_sha, upstream_ref=upstream_ref,
                 )
-            with pr_publish.publish_lock(record.worktree_path):
+            with pr_publish.publish_lock(record.worktree_path, acquire_timeout=_remaining_deadline(deadline)):
                 if pr_publish.push_identity(pr.creation["remote"], cwd=record.worktree_path) != pr.creation["identity"]:
                     raise ValueError("Creation destination changed during observation; reconciliation refused.")
                 if _clean_head(record.worktree_path) != head_sha:
                     raise ValueError("Worktree source changed during observation; reconciliation refused.")
-                return _settle(base, path, record, pr, expected_revision, reason, head_sha, upstream_ref)
+                return _settle(
+                    base, path, record, pr, expected_revision, reason, head_sha, upstream_ref,
+                    deadline=deadline,
+                )
     except OwnedCleanupError:
         raise
     except subprocess.TimeoutExpired as exc:

@@ -15,7 +15,7 @@ import pytest
 
 from agent_worktrees import __main__ as cli
 from agent_worktrees import config as cfg
-from agent_worktrees import finalize, finalize_open_pr_gate, finalize_ref, git_ops
+from agent_worktrees import finalize, finalize_open_pr_gate, finalize_ref, git_ops, pr_authority
 from agent_worktrees import pr_creation_cancel, pr_creation_reconcile as reconcile
 from agent_worktrees import pr_creation_state as state
 from agent_worktrees import pr_ops, pr_publish, providers, tracking
@@ -546,3 +546,77 @@ def test_refuses_when_upstream_rewritten_leaving_stale_tracking_ref(
     assert confirmed["success"] is False
     assert "stale relative to the live remote head" in confirmed["error"]
     assert path.read_bytes() == before
+
+
+def test_landing_check_ignores_git_replacement_refs(
+    publishing_reservation: _Fixture,
+) -> None:
+    _config, _wid, wt, _remote, path, _record, _provider = publishing_reservation
+    landed_sha = git_ops.git("rev-parse", "HEAD", cwd=str(wt)).stdout.strip()
+    (Path(wt) / "unlanded_secret.txt").write_text("unlanded\n", encoding="utf-8")
+    git_ops.git("add", "unlanded_secret.txt", cwd=str(wt))
+    git_ops.git("commit", "-m", "unlanded commit", cwd=str(wt))
+    unlanded_sha = git_ops.git("rev-parse", "HEAD", cwd=str(wt)).stdout.strip()
+    # Forge a local replacement ref mapping the unlanded HEAD to the landed upstream commit.
+    git_ops.git("replace", unlanded_sha, landed_sha, cwd=str(wt))
+    before = path.read_bytes()
+
+    preview = run_reconcile(publishing_reservation, confirm=False, dry_run=True)
+    assert preview["success"] is False
+    assert "not yet landed" in preview["error"]
+
+    confirmed = run_reconcile(publishing_reservation, confirm=True, dry_run=False)
+    assert confirmed["success"] is False
+    assert "not yet landed" in confirmed["error"]
+    assert path.read_bytes() == before
+
+
+def test_lock_waits_are_clamped_to_shared_deadline(
+    publishing_reservation: _Fixture, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    observed_timeouts: dict[str, list[float | None]] = {
+        "guard": [], "metadata": [], "publish": [],
+    }
+    real_guard = pr_authority.guard
+    real_metadata = pr_publish.metadata_lock
+    real_lock_file = cast(Any, getattr(pr_publish, "_lock_publish_file"))
+
+    def spy_guard(*, timeout: float | None = None) -> Any:
+        observed_timeouts["guard"].append(timeout)
+        return real_guard(timeout=timeout)
+
+    def spy_metadata(worktree_id: str, *, project: str | None = None, timeout: float | None = None) -> Any:
+        observed_timeouts["metadata"].append(timeout)
+        return real_metadata(worktree_id, project=project, timeout=timeout)
+
+    def spy_lock_file(fh: Any, *, timeout: float) -> None:
+        observed_timeouts["publish"].append(timeout)
+        real_lock_file(fh, timeout=timeout)
+
+    monkeypatch.setattr(pr_authority, "guard", spy_guard)
+    monkeypatch.setattr(pr_publish, "metadata_lock", spy_metadata)
+    monkeypatch.setattr(pr_publish, "_lock_publish_file", spy_lock_file)
+
+    res = run_reconcile(publishing_reservation, confirm=True, dry_run=False)
+    assert res["success"] is True
+    assert observed_timeouts["guard"]
+    outer_guard = observed_timeouts["guard"][0]
+    assert outer_guard is not None and 0 < outer_guard <= reconcile._RECONCILE_BUDGET_SECONDS + 1e-3
+    for name in ("metadata", "publish"):
+        values = observed_timeouts[name]
+        assert values, f"expected {name} lock call"
+        assert all(
+            v is not None and 0 < v <= reconcile._RECONCILE_BUDGET_SECONDS + 1e-3 for v in values
+        ), f"{name}: {values}"
+
+    # Contended lock fails fast under a short budget instead of stalling for 53 minutes.
+    monkeypatch.setattr(reconcile, "_RECONCILE_BUDGET_SECONDS", 0.05)
+
+    def busy_metadata(*args: Any, **kwargs: Any) -> Any:
+        assert kwargs["timeout"] is not None and kwargs["timeout"] <= 0.06
+        raise TimeoutError("metadata lock busy")
+
+    monkeypatch.setattr(pr_publish, "metadata_lock", busy_metadata)
+    contended = run_reconcile(publishing_reservation, confirm=False, dry_run=True)
+    assert contended["success"] is False
+    assert "metadata lock busy" in contended["error"]
