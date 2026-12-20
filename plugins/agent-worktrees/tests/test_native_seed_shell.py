@@ -763,7 +763,8 @@ def _delayed_phase(
 @pytest.mark.parametrize("arguments", [
     ["--phase", "prepare", "--backend-mode", "headed-live-owner-v1", "--", "copilot"],
     ["--phase=prepare", "--backend-mode=headed-live-owner-v1", "--", "copilot"],
-], ids=["separate-values", "equals-values"])
+    ["--phase", "prepare", "--", "copilot"],
+], ids=["headed-separate-values", "headed-equals-values", "non-headed-prepare"])
 def test_headed_preparation_keeps_a_valid_reply_after_the_callback_deadline(
     tmp_path: Path, arguments: list[str],
 ) -> None:
@@ -777,7 +778,12 @@ def test_headed_preparation_keeps_a_valid_reply_after_the_callback_deadline(
 
 def test_literal_backend_arguments_cannot_extend_the_finite_phase_deadline(tmp_path: Path) -> None:
     result, reply = _delayed_phase(
-        tmp_path, ["--phase", "prepare", "--", "copilot", "--backend-mode", "headed-live-owner-v1"], 11,
+        tmp_path,
+        [
+            "--phase", "returned", "--", "copilot",
+            "--phase", "prepare", "--describe-contract", "--backend-mode", "headed-live-owner-v1",
+        ],
+        11,
     )
     assert reply["reply"] is None
     assert 10 <= reply["elapsed"] < 15
@@ -818,7 +824,7 @@ def test_finite_phase_kills_a_stalled_child_at_the_ten_second_bound(tmp_path: Pa
         f"return @{{Python={_literal(Path(sys.executable))};Bootstrap={_literal(bootstrap)}}}\n"
         "}\n"
         "$watch=[Diagnostics.Stopwatch]::StartNew()\n"
-        f"$reply=Invoke-AwNativeSeedPhase {_literal(tmp_path)} @('--phase','prepare')\n"
+        f"$reply=Invoke-AwNativeSeedPhase {_literal(tmp_path)} @('--phase','admit')\n"
         "$watch.Stop()\n"
         "$stopped=$false\ntry {\n"
         f"  $child=[Diagnostics.Process]::GetProcessById([int]([IO.File]::ReadAllText({_literal(started)}).Trim()))\n"
