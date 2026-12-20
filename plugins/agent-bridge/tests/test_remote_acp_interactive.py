@@ -575,7 +575,7 @@ def test_readonly_stream_backs_off_on_empty_reopens_until_progress(monkeypatch: 
     async def fake_sleep(delay: float) -> None:
         delays.append(delay)
 
-    monkeypatch.setattr(rai.asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
 
     async def run() -> list[Any]:
         stream = rai._readonly_event_stream(cast(Any, client), session_id="sess-1", after=None, continuity_id=None)
