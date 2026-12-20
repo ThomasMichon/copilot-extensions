@@ -262,9 +262,9 @@ class ServiceCacheStore:
         state = cache_enabled_state()
         if state is None:
             return False
-        if state is False and not _has_persisted_cache(self.persistent):
-            return True
         try:
+            if state is False and not _has_persisted_cache(self.persistent):
+                return True
             entry = config.normalize_entry(entry, "" if canonical else self.group)
             field = canonical_field(field) if field is not None else None
             with service_cache_epochs.guard(self.persistent):
@@ -305,9 +305,9 @@ def revoke_records(persistent: PersistentCache, prefix: str) -> bool:
     state = cache_enabled_state()
     if state is None:
         return False
-    if state is False and not _has_persisted_cache(persistent):
-        return True
     try:
+        if state is False and not _has_persisted_cache(persistent):
+            return True
         with service_cache_epochs.guard(persistent):
             service_cache_epochs.revoke(persistent._root_dir, None if prefix == PREFIX else prefix)
             _available(persistent, allow_disabled=(state is False))
